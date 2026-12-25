@@ -47,7 +47,8 @@ pub use wiring::{
 use clap::Parser;
 use impromptu_core::config as ic;
 use impromptu_core::plugin::{ModelDecl, PluginSpec};
-use impromptu_core::{Context, IMP_VERSION};
+use impromptu_core::Context;
+pub use impromptu_services::auto_update::{build_version, set_build_version};
 use impromptu_models::PluginModel;
 use impromptu_store::Store;
 use serde_json::Value;
@@ -200,7 +201,7 @@ impl Agent {
     }
 
     pub async fn run(mut self) -> Result<(), String> {
-        if impromptu_core::plugin::maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), IMP_VERSION)
+        if impromptu_core::plugin::maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), build_version())
         {
             return Ok(());
         }
@@ -413,7 +414,7 @@ pub async fn execute_engine_command(
         return cli::inspect::run_inspect_command(&synth, &args, opts.cfg_path, &[]).await;
     }
     if !is_headless(&cmd, opts.output_format) {
-        opts.print_banner.then(|| println!("[{}] Harness v{IMP_VERSION}", opts.bin_name));
+        opts.print_banner.then(|| println!("[{}] Harness v{}", opts.bin_name, build_version()));
     }
     runner::dispatch_engine_command(cmd, ctx, opts).await
 }

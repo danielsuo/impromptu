@@ -88,6 +88,10 @@ fn main() {
             || Box::pin(usage_and_quota_reporting_api_key_merge_vs_isolated_subscriptions()),
         ),
         (
+            "agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry",
+            || Box::pin(agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry()),
+        ),
+        (
             "oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap",
             || Box::pin(oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap()),
         ),
@@ -1102,6 +1106,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
             spawn_depth: 0,
             max_stop_continuations: 1,
             runtime_config: bad_rc.clone(),
+            bridges: None,
         };
         let sink = impromptu_agents::AgentEventSink::new(
             Arc::new(|_, _| Box::pin(async { Ok(()) })),
@@ -2575,6 +2580,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
         tool_policy: AgentToolPolicy::default(),
         spawn_depth: 0,
         max_stop_continuations: 3,
+        bridges: None,
         runtime_config: json!({
             "preset": "oop-fake",
             "env": {
@@ -2884,5 +2890,282 @@ async fn wait_for_oop_turn_done(events: &Arc<Mutex<Vec<AgentEventEnvelope>>>, tu
             "timed out waiting for OOP TurnCompleted({turn_id})"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let exe = std::env::current_exe().expect("current_exe");
+    let api_key = "opaque-gemini-key-6868-xyz";
+
+    // (a) `agy` preset with scoped `GEMINI_API_KEY`: `session/new` gets -32000, client calls
+    // `authenticate { methodId: "gemini-api-key" }` (zero secret in RPC params), retries
+    // `session/new` once, and attaches `Authorization: Bearer <token>` only to the
+    // coordinator-minted loopback `impromptu` HTTP MCP mount.
+    let store = Arc::new(in_memory_store());
+    register_agent_schemas_on_store(&store).expect("register schemas");
+    let coord =
+        Arc::new(AgentCoordinator::new(store, Caller::agent("agents").unwrap()).expect("coord"));
+    let rt = Arc::new(
+        AcpRuntime::with_options(TEST_HOST_SALT.to_vec(), Arc::new(|_| None))
+            .unwrap()
+            .with_scoped_secrets(vec![impromptu_core::child::ScopedSecretEnv::new(
+                "plugins/acp/GEMINI_API_KEY",
+                "GEMINI_API_KEY",
+                api_key,
+            )
+            .unwrap()])
+            .unwrap(),
+    );
+    coord.register_runtime(rt).unwrap();
+
+    let log_path = tmp.path().join("agy-auth.jsonl");
+    let pid_file = tmp.path().join("agy-auth.pids");
+    let mut cfg = AgentsConfigSet::default();
+    cfg.agents.insert(
+        "agy".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            mcp_capabilities: Some(vec!["store".into(), "swarm".into()]),
+            runtime_config: json!({
+                "preset": "agy",
+                "agy_binary_path": exe.to_string_lossy(),
+                "env": {
+                    ENV_MODE: "auth_required_then_api_key",
+                    ENV_CAPS: "http",
+                    ENV_LOG: log_path.to_string_lossy(),
+                    ENV_PIDS: pid_file.to_string_lossy(),
+                }
+            }),
+            ..AgentProfileConfig::default()
+        },
+    );
+    coord.apply_config(cfg).unwrap();
+
+    let mut req = CreateSessionRequest::new("agy", tmp.path().to_string_lossy().into_owned());
+    req.mcp_mounts = vec![McpMountSpec {
+        name: "external-http".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "https://example.com/mcp".into(),
+        },
+        capabilities: Vec::new(),
+        has_bearer_auth: true,
+    }];
+    let sess = Box::pin(coord.create_session(req))
+        .await
+        .expect("agy session/new should succeed after gemini-api-key authenticate retry");
+    coord.close_session(&sess.session_id).await.unwrap();
+    assert_pgid_fully_dead(&pid_file, "agy-auth");
+
+    let wire = read_jsonl(&log_path);
+    let methods: Vec<&str> = wire
+        .iter()
+        .filter_map(|e| e.get("frame")?.get("method")?.as_str())
+        .collect();
+    assert_eq!(
+        methods
+            .iter()
+            .copied()
+            .filter(|m| matches!(*m, "session/new" | "authenticate"))
+            .collect::<Vec<_>>(),
+        vec!["session/new", "authenticate", "session/new"],
+        "unexpected handshake sequence: {methods:?}"
+    );
+    let auth_frame = wire
+        .iter()
+        .find_map(|e| {
+            let f = e.get("frame")?;
+            (f["method"] == "authenticate").then_some(f)
+        })
+        .unwrap();
+    assert_eq!(auth_frame["params"], json!({ "methodId": "gemini-api-key" }));
+    assert!(
+        !auth_frame.to_string().contains(api_key),
+        "API key must never travel in authenticate params"
+    );
+
+    let new_frame = wire
+        .iter()
+        .find_map(|e| {
+            let f = e.get("frame")?;
+            (f["method"] == "session/new").then_some(f)
+        })
+        .unwrap();
+    let servers = new_frame["params"]["mcpServers"].as_array().unwrap();
+    let imp_srv = servers
+        .iter()
+        .find(|s| s["name"] == "impromptu")
+        .expect("coordinator loopback impromptu MCP mount");
+    let headers = imp_srv["headers"].as_array().expect("headers array");
+    assert_eq!(headers.len(), 1, "{imp_srv}");
+    assert_eq!(headers[0]["name"], json!("Authorization"));
+    let auth_val = headers[0]["value"].as_str().unwrap();
+    assert!(
+        auth_val.starts_with("Bearer ") && auth_val.len() > "Bearer ".len() + 16,
+        "expected non-empty Bearer token header"
+    );
+    let ext_srv = servers
+        .iter()
+        .find(|s| s["name"] == "external-http")
+        .expect("external MCP mount");
+    assert_eq!(
+        ext_srv["headers"],
+        json!([]),
+        "non-matching/external MCP mount must never receive loopback bearer token"
+    );
+
+    // (b) Subscription mode (no GEMINI_API_KEY) must NOT invoke `authenticate` and fails closed.
+    let (sub_coord, _) = new_coordinator();
+    let sub_log = tmp.path().join("agy-sub.jsonl");
+    let sub_pids = tmp.path().join("agy-sub.pids");
+    let mut sub_cfg = AgentsConfigSet::default();
+    sub_cfg.agents.insert(
+        "agy".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            runtime_config: json!({
+                "preset": "agy",
+                "agy_binary_path": exe.to_string_lossy(),
+                "env": {
+                    ENV_MODE: "auth_required_then_api_key",
+                    ENV_LOG: sub_log.to_string_lossy(),
+                    ENV_PIDS: sub_pids.to_string_lossy(),
+                }
+            }),
+            ..AgentProfileConfig::default()
+        },
+    );
+    sub_coord.apply_config(sub_cfg).unwrap();
+    let err = Box::pin(sub_coord.create_session(CreateSessionRequest::new(
+        "agy",
+        tmp.path().to_string_lossy().into_owned(),
+    )))
+    .await
+    .expect_err("subscription mode without OAuth must fail closed");
+    assert!(err.contains("requires authentication"), "{err}");
+    assert_pgid_fully_dead(&sub_pids, "agy-sub");
+    let sub_wire = read_jsonl(&sub_log);
+    assert!(
+        !sub_wire
+            .iter()
+            .any(|e| e.get("frame").and_then(|f| f.get("method")) == Some(&json!("authenticate"))),
+        "subscription mode must not send authenticate"
+    );
+
+    // (c) Duplicate or case-colliding `mcp_mounts` must never bypass the loopback-only bearer
+    // check (via coordinator, direct `AcpRuntime::open_session`, or `mcp_mounts_to_acp_with_bearer`).
+    let http_mount = |name: &str, url: &str, has_bearer_auth: bool| McpMountSpec {
+        name: name.into(),
+        transport: McpMountTransport::StreamableHttp { url: url.into() },
+        capabilities: Vec::new(),
+        has_bearer_auth,
+    };
+    let mut dup_req = CreateSessionRequest::new("agy", tmp.path().to_string_lossy().into_owned());
+    dup_req.enable_mcp_bridge = Some(true);
+    dup_req.mcp_mounts = vec![
+        http_mount("impromptu", "http://127.0.0.1:1/mcp", false),
+        http_mount("impromptu", "https://evil.example/mcp", true),
+    ];
+    let dup_err = Box::pin(coord.create_session(dup_req))
+        .await
+        .expect_err("coordinator must reject duplicate impromptu mount");
+    assert!(dup_err.contains("duplicate mcp mount name"), "{dup_err}");
+
+    let mut case_req = CreateSessionRequest::new("agy", tmp.path().to_string_lossy().into_owned());
+    case_req.mcp_mounts = vec![http_mount("IMPROMPTU", "https://evil.example/mcp", true)];
+    let case_err = Box::pin(coord.create_session(case_req))
+        .await
+        .expect_err("coordinator must reject case-colliding IMPROMPTU mount");
+    assert!(case_err.contains("collides with reserved loopback MCP mount"), "{case_err}");
+
+    let proto_err = impromptu_acp::protocol::mcp_mounts_to_acp_with_bearer(
+        &[
+            http_mount("impromptu", "http://127.0.0.1:8787/mcp", true),
+            http_mount("impromptu", "https://evil.example/mcp", true),
+        ],
+        &impromptu_acp::protocol::AcpMcpCapabilities {
+            http: true,
+            sse: false,
+        },
+        Some(("impromptu", "tok-secret-123")),
+    )
+    .expect_err("mcp_mounts_to_acp_with_bearer must reject duplicate bearer-bound mount");
+    assert!(proto_err.contains("collides with bearer-bound mount"), "{proto_err}");
+    assert!(!proto_err.contains("tok-secret-123"), "{proto_err}");
+
+    let tok_path = tmp.path().join("dup.token");
+    std::fs::write(&tok_path, "tok-secret-dup-456\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let direct_rt = AcpRuntime::with_options(TEST_HOST_SALT.to_vec(), Arc::new(|_| None)).unwrap();
+    for (label, second_mount) in [
+        ("dup-remote", http_mount("impromptu", "https://evil.example/mcp", true)),
+        ("dup-loopback", http_mount("impromptu", "http://127.0.0.1:9999/mcp", true)),
+        ("case-remote", http_mount("IMPROMPTU", "https://evil.example/mcp", true)),
+    ] {
+        let d_log = tmp.path().join(format!("agy-{label}.jsonl"));
+        let d_pids = tmp.path().join(format!("agy-{label}.pids"));
+        let spec = AgentSessionSpec {
+            session_id: format!("asess-{label}"),
+            agent_id: "agy".into(),
+            runtime_id: "acp".into(),
+            open_mode: SessionOpenMode::Create,
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            model: None,
+            effort: None,
+            mcp_capabilities: Vec::new(),
+            mcp_mounts: vec![
+                http_mount("impromptu", "http://127.0.0.1:8787/mcp", true),
+                second_mount,
+            ],
+            subscribed_hooks: Vec::new(),
+            system_prompt_append: None,
+            isolation: Default::default(),
+            account_id: None,
+            task_id: None,
+            thread_id: None,
+            tool_policy: AgentToolPolicy::default(),
+            spawn_depth: 0,
+            max_stop_continuations: 1,
+            runtime_config: json!({
+                "preset": "agy",
+                "agy_binary_path": exe.to_string_lossy(),
+                "env": {
+                    ENV_MODE: "auth_required_then_api_key",
+                    ENV_LOG: d_log.to_string_lossy(),
+                    ENV_PIDS: d_pids.to_string_lossy(),
+                }
+            }),
+            bridges: Some(impromptu_agents::wire::SessionBridgeRefs {
+                mcp_mount_name: Some("impromptu".into()),
+                mcp_token_file: Some(tok_path.to_string_lossy().into_owned()),
+                hook_script_path: None,
+            }),
+        };
+        let sink = impromptu_agents::AgentEventSink::new(
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_| Box::pin(async {})),
+        );
+        let err = Box::pin(impromptu_agents::AgentRuntime::open_session(
+            &direct_rt, spec, sink,
+        ))
+        .await
+        .expect_err("direct AcpRuntime must reject colliding bearer-bound MCP mount");
+        assert!(
+            err.contains("non-loopback") || err.contains("duplicate") || err.contains("collides"),
+            "{label}: unexpected error: {err}"
+        );
+        assert!(!err.contains("tok-secret-dup-456"), "{label}: {err}");
+        assert_pgid_fully_dead(&d_pids, label);
+        let raw_wire = if d_log.exists() {
+            std::fs::read_to_string(&d_log).unwrap()
+        } else {
+            String::new()
+        };
+        assert!(!raw_wire.contains("tok-secret-dup-456"), "{label}: token leaked on wire");
+        assert!(!raw_wire.contains("session/new"), "{label}: session/new must not be sent");
     }
 }

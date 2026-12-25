@@ -26,7 +26,10 @@ mod snapshot;
 pub(crate) use snapshot::{project_merge_train_metrics, prune_merge_train_events, MergeTrainEvent};
 #[cfg(test)]
 pub(crate) use snapshot::{MergeTrainEventKind, MAX_MERGE_TRAIN_EVENTS};
-use snapshot::{assemble_base_snapshot, assemble_health_json, record_merge_train_event};
+use snapshot::{
+    assemble_base_snapshot, assemble_base_snapshot_scoped, assemble_health_json,
+    record_merge_train_event,
+};
 
 pub(crate) const STALE_SNAPSHOT_AFTER_MS: i64 = 5 * 60 * 1000;
 pub(crate) const SNAPSHOT_TAG: &str = "flywheel_executor_snapshot";
@@ -296,10 +299,24 @@ pub(crate) struct CanonicalItem {
 pub(crate) struct ExecutorMeta {
     pub(crate) label: String,
     pub(crate) kind: String,
+    pub(crate) enabled: bool,
+    pub(crate) stack_layer: Option<String>,
+    pub(crate) shadowed_layers: Vec<String>,
     pub(crate) available: bool,
     pub(crate) is_local_store: bool,
     pub(crate) updated_at_ms: Option<i64>,
     pub(crate) lane_health: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceMeta {
+    pub(crate) label: String,
+    pub(crate) kind: String,
+    pub(crate) triage: String,
+    pub(crate) executor: String,
+    pub(crate) enabled: bool,
+    pub(crate) stack_layer: Option<String>,
+    pub(crate) shadowed_layers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -406,7 +423,9 @@ pub(crate) struct FlywheelBaseSnapshot {
     pub(crate) worker_pool_max: Option<usize>,
     pub(crate) executor_meta: BTreeMap<String, ExecutorMeta>,
     pub(crate) executor_capacity: HashMap<String, SnapshotCapacity>,
-    pub(crate) source_meta: BTreeMap<String, (String, String)>,
+    pub(crate) source_meta: BTreeMap<String, SourceMeta>,
+    pub(crate) configured_executors: Vec<ConfiguredExecutor>,
+    pub(crate) configured_sources: Vec<ConfiguredSource>,
     pub(crate) items: Vec<CanonicalItem>,
     pub(crate) bindings: Vec<BindingSnapshotEntry>,
     pub(crate) triage_floors: FlywheelTriageCounts,
@@ -446,18 +465,26 @@ struct CachedHealth {
 }
 
 #[derive(Clone, Debug)]
-struct ConfiguredExecutor {
-    id: String,
-    label: String,
-    kind: String,
+pub(crate) struct ConfiguredExecutor {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) kind: String,
+    pub(crate) enabled: bool,
+    pub(crate) stack_layer: Option<String>,
+    pub(crate) shadowed_layers: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
-struct ConfiguredSource {
-    id: String,
-    label: String,
-    kind: String,
-    channel: Option<String>,
+pub(crate) struct ConfiguredSource {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) kind: String,
+    pub(crate) triage: String,
+    pub(crate) executor: String,
+    pub(crate) enabled: bool,
+    pub(crate) stack_layer: Option<String>,
+    pub(crate) shadowed_layers: Vec<String>,
+    pub(crate) channel: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -474,7 +501,7 @@ struct ConfiguredSuite {
     timeout_secs: Option<u64>,
 }
 
-type CfgStamp = Option<(PathBuf, Option<(u64, u128)>)>;
+type CfgStamp = Vec<(PathBuf, Option<(u64, u128)>)>;
 
 #[derive(Clone, Debug)]
 struct ParsedFlywheelConfig {
@@ -491,7 +518,7 @@ struct ParsedFlywheelConfig {
 impl Default for ParsedFlywheelConfig {
     fn default() -> Self {
         Self {
-            stamp: None,
+            stamp: Vec::new(),
             executors: Vec::new(),
             sources: Vec::new(),
             feedback_channel: "imp::flywheel".to_string(),
@@ -576,6 +603,7 @@ struct CachedStoreNodes {
     tasks: BTreeMap<String, Node>,
     tasks_truncated: bool,
     task_deps: BTreeMap<String, Vec<String>>,
+    task_children: BTreeMap<String, Vec<String>>,
     bindings: BTreeMap<String, BindingSummary>,
     binding_tasks: HashMap<String, LinkedTaskSummary>,
     bindings_truncated: bool,
@@ -706,6 +734,114 @@ fn resolve_worker_pool_max_from_config(root: &Value) -> Option<usize> {
         .map(|v| v as usize)
 }
 
+type UiMergedIdEntry = (String, serde_json::Map<String, Value>, Option<String>, Vec<String>);
+
+fn merge_ui_id_entries(
+    acc: &mut Vec<UiMergedIdEntry>,
+    index: &mut HashMap<String, usize>,
+    label: Option<&str>,
+    arr: &[Value],
+    allow_alt_id: bool,
+) {
+    let mut seen_in_layer = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let id_opt = obj
+            .get("id")
+            .or_else(|| obj.get("name"))
+            .or_else(|| allow_alt_id.then(|| obj.get("repo")).flatten())
+            .or_else(|| allow_alt_id.then(|| obj.get("channel")).flatten())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(raw_id) = id_opt else { continue };
+        let key = raw_id.to_ascii_lowercase();
+        if !seen_in_layer.insert(key.clone()) {
+            eprintln!(
+                "[ui/flywheel] ignoring duplicate id '{raw_id}' in stack layer '{}'",
+                label.unwrap_or("config")
+            );
+            continue;
+        }
+        if let Some(&pos) = index.get(&key) {
+            let entry = &mut acc[pos];
+            let mut base = Value::Object(std::mem::take(&mut entry.1));
+            impromptu_core::stack::merge_config_leaf_keys(&mut base, &Value::Object(obj.clone()));
+            if let Value::Object(next) = base {
+                entry.1 = next;
+            }
+            if let Some(lbl) = label.filter(|s| !s.is_empty()) {
+                if let Some(prev) = entry.2.as_deref() {
+                    if prev != lbl && !entry.3.iter().any(|s| s == prev) {
+                        entry.3.push(prev.to_string());
+                    }
+                }
+                entry.2 = Some(lbl.to_string());
+            }
+        } else {
+            let pos = acc.len();
+            index.insert(key.clone(), pos);
+            acc.push((
+                key,
+                obj.clone(),
+                label.filter(|s| !s.is_empty()).map(str::to_string),
+                Vec::new(),
+            ));
+        }
+    }
+}
+
+fn collect_stack_layer_paths(path: &Path, root: &Value) -> (Vec<(String, PathBuf)>, CfgStamp) {
+    let stack_env = std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok();
+    let entries = match impromptu_core::stack::parse_stack_entries(root, path.parent()) {
+        Ok(decl)
+            if decl.is_empty()
+                && stack_env.as_deref().map(str::trim).is_none_or(str::is_empty) =>
+        {
+            Vec::new()
+        }
+        Ok(decl) => match impromptu_core::stack::resolve_bootstrap_stack(
+            None,
+            stack_env.as_deref(),
+            None,
+            &decl,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!("[ui/flywheel] failed to resolve [[stack]] for '{}': {e}", path.display());
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            eprintln!("[ui/flywheel] failed to parse [[stack]] in '{}': {e}", path.display());
+            Vec::new()
+        }
+    };
+    let root_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut layer_files = Vec::new();
+    let mut stamp = Vec::with_capacity(entries.len() + 1);
+    for entry in entries {
+        let Some(dir) = entry.path else { continue };
+        let lcfg = dir.join("config.toml");
+        if lcfg.is_file() {
+            let lc = std::fs::canonicalize(&lcfg).unwrap_or_else(|_| lcfg.clone());
+            if lc == root_canon {
+                continue;
+            }
+            stamp.push((lcfg.clone(), file_len_mtime(&lcfg)));
+            layer_files.push((entry.label, lcfg));
+        } else {
+            stamp.push((lcfg, None));
+        }
+    }
+    stamp.push((path.to_path_buf(), file_len_mtime(path)));
+    (layer_files, stamp)
+}
+
+fn stamps_fresh(stamp: &CfgStamp) -> bool {
+    !stamp.is_empty() && stamp.iter().all(|(p, prev)| file_len_mtime(p) == *prev)
+}
+
 fn load_cached_config(cfg_path: Option<&Path>) -> Arc<ParsedFlywheelConfig> {
     let Some(path) = cfg_path else {
         return Arc::new(ParsedFlywheelConfig::default());
@@ -713,25 +849,72 @@ fn load_cached_config(cfg_path: Option<&Path>) -> Arc<ParsedFlywheelConfig> {
     let mtime = file_len_mtime(path);
     if mtime.is_none() {
         return Arc::new(ParsedFlywheelConfig {
-            stamp: Some((path.to_path_buf(), None)),
+            stamp: vec![(path.to_path_buf(), None)],
             ..Default::default()
         });
     }
-    let stamp: CfgStamp = Some((path.to_path_buf(), mtime));
-    {
+    let cached = {
         let g = lock_cache();
-        if let Some(hit) = g.configs.get(path) {
-            if hit.stamp == stamp {
-                return Arc::clone(hit);
-            }
+        g.configs.get(path).map(Arc::clone)
+    };
+    if let Some(hit) = cached {
+        if stamps_fresh(&hit.stamp) {
+            return hit;
         }
     }
     let mut parsed = ParsedFlywheelConfig {
-        stamp,
+        stamp: vec![(path.to_path_buf(), mtime)],
         ..Default::default()
     };
     if let Ok(root) = load_config_json(path) {
-        if let Some(ch) = root
+        let (stack_files, full_stamp) = collect_stack_layer_paths(path, &root);
+        parsed.stamp = full_stamp;
+        let mut root_docs: Vec<(Option<String>, Value)> = Vec::with_capacity(stack_files.len() + 1);
+        for (lbl, lpath) in stack_files {
+            match load_config_json(&lpath) {
+                Ok(mut doc) => {
+                    if let Some(o) = doc.as_object_mut() {
+                        o.remove("stack");
+                    }
+                    root_docs.push((Some(lbl), doc));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[ui/flywheel] failed to load stack layer '{lbl}' ('{}'): {e}",
+                        lpath.display()
+                    );
+                }
+            }
+        }
+        root_docs.push((Some("config".to_string()), root));
+
+        let mut merged_root = Value::Object(serde_json::Map::new());
+        let mut exec_acc = Vec::new();
+        let mut exec_idx = HashMap::new();
+        let mut src_acc = Vec::new();
+        let mut src_idx = HashMap::new();
+        let mut fw_layers: Vec<Value> = Vec::new();
+        for (lbl, doc) in &root_docs {
+            impromptu_core::stack::merge_config_leaf_keys(&mut merged_root, doc);
+            for fw_val in [
+                doc.get("flywheel"),
+                doc.get("plugins").and_then(|p| p.get("flywheel")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(fw) = fw_val.as_object() else { continue };
+                if let Some(arr) = fw.get("executors").and_then(Value::as_array) {
+                    merge_ui_id_entries(&mut exec_acc, &mut exec_idx, lbl.as_deref(), arr, false);
+                }
+                if let Some(arr) = fw.get("sources").and_then(Value::as_array) {
+                    merge_ui_id_entries(&mut src_acc, &mut src_idx, lbl.as_deref(), arr, true);
+                }
+                fw_layers.push(fw_val.clone());
+            }
+        }
+
+        if let Some(ch) = merged_root
             .get("ui")
             .and_then(|u| u.get("feedback"))
             .and_then(|f| f.get("channel"))
@@ -741,107 +924,97 @@ fn load_cached_config(cfg_path: Option<&Path>) -> Arc<ParsedFlywheelConfig> {
         {
             parsed.feedback_channel = ch.to_string();
         }
-        parsed.worker_pool_max = resolve_worker_pool_max_from_config(&root);
+        parsed.worker_pool_max = resolve_worker_pool_max_from_config(&merged_root);
 
-        let fw_obj = root
-            .get("plugins")
-            .and_then(|p| p.get("flywheel"))
-            .or_else(|| root.get("flywheel"));
-        if let Some(fw) = fw_obj.and_then(Value::as_object) {
-            if let Some(arr) = fw.get("executors").and_then(Value::as_array) {
-                for item in arr {
-                    let Some(obj) = item.as_object() else { continue };
-                    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let Some(id) = obj
-                        .get("id")
-                        .or_else(|| obj.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let id_lc = id.to_ascii_lowercase();
-                    let kind = obj
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&id_lc)
-                        .to_ascii_lowercase();
-                    let label = obj
-                        .get("label")
-                        .or_else(|| obj.get("display_name"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| title_case_id(&id_lc));
-                    if !parsed.executors.iter().any(|e| e.id == id_lc) {
-                        parsed.executors.push(ConfiguredExecutor { id: id_lc, label, kind });
-                    }
-                }
-            }
-            if let Some(arr) = fw.get("sources").and_then(Value::as_array) {
-                for item in arr {
-                    let Some(obj) = item.as_object() else { continue };
-                    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let Some(id) = obj
-                        .get("id")
-                        .or_else(|| obj.get("name"))
-                        .or_else(|| obj.get("repo"))
-                        .or_else(|| obj.get("channel"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let id_lc = id.to_ascii_lowercase();
-                    let kind = obj
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("source")
-                        .to_ascii_lowercase();
-                    let label = obj
-                        .get("label")
-                        .or_else(|| obj.get("repo"))
-                        .or_else(|| obj.get("channel"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| title_case_id(&id_lc));
-                    let channel = obj
-                        .get("channel")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if !parsed.sources.iter().any(|s| s.id == id_lc) {
-                        parsed.sources.push(ConfiguredSource { id: id_lc, label, kind, channel });
-                    }
-                }
-            }
+        for (id_lc, obj, stack_layer, shadowed_layers) in exec_acc {
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("impromptu")
+                .to_ascii_lowercase();
+            let label = obj
+                .get("label")
+                .or_else(|| obj.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| title_case_id(&id_lc));
+            parsed.executors.push(ConfiguredExecutor {
+                id: id_lc,
+                label,
+                kind,
+                enabled,
+                stack_layer,
+                shadowed_layers,
+            });
+        }
+        let default_exec = parsed
+            .executors
+            .iter()
+            .find(|e| e.enabled && (e.kind == DEFAULT_LOCAL_EXECUTOR_ID || e.id == DEFAULT_LOCAL_EXECUTOR_ID))
+            .or_else(|| parsed.executors.iter().find(|e| e.enabled))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| DEFAULT_LOCAL_EXECUTOR_ID.to_string());
+        for (id_lc, obj, stack_layer, shadowed_layers) in src_acc {
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("store_channel")
+                .to_ascii_lowercase();
+            let triage = obj
+                .get("triage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("manual")
+                .to_ascii_lowercase();
+            let executor = obj
+                .get("executor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| default_exec.clone());
+            let label = obj
+                .get("label")
+                .or_else(|| obj.get("repo"))
+                .or_else(|| obj.get("channel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| title_case_id(&id_lc));
+            let channel = obj
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            parsed.sources.push(ConfiguredSource {
+                id: id_lc,
+                label,
+                kind,
+                triage,
+                executor,
+                enabled,
+                stack_layer,
+                shadowed_layers,
+                channel,
+            });
         }
 
         let mut fw_enabled = true;
         let mut health_enabled = true;
         let mut suites_by_id: BTreeMap<String, ConfiguredSuite> = BTreeMap::new();
         let mut suite_order: Vec<String> = Vec::new();
-        for layer in [
-            root.get("flywheel"),
-            root.get("plugins").and_then(|p| p.get("flywheel")),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for layer in &fw_layers {
             if let Some(b) = layer.get("enabled").and_then(Value::as_bool) {
                 fw_enabled = b;
             }
@@ -1331,7 +1504,14 @@ impl DirtyFlags {
             }
             "edge.put" | "edge.added" | "edge.removed" | "edge.deleted" => {
                 let kind = ev.payload.get("kind").and_then(Value::as_str);
-                if kind.is_none() || kind == Some(impromptu_tasks::EDGE_KIND_DEPENDS_ON) {
+                if matches!(
+                    kind,
+                    None | Some(
+                        impromptu_tasks::EDGE_KIND_DEPENDS_ON
+                            | impromptu_tasks::EDGE_KIND_SUBTASK_OF
+                            | impromptu_tasks::EDGE_KIND_CHILD_OF
+                    )
+                ) {
                     self.deps = true;
                 }
             }
@@ -1885,10 +2065,13 @@ fn next_health_defer_expiry_ms(
 /// Delegates first to [`impromptu_swarm::task_dispatch::is_task_user_stopped`] so tasks stopped via
 /// `TaskDispatcher::stop_task_worker` (`parked_stage == "stopped"` with arbitrary `parked_reason`)
 /// always classify as `Stopped` and never trip false `attention_blocked` / `parked_items` alerts.
-pub(super) fn is_task_stopped_node(node: &Node, status_raw: &str) -> bool {
+pub(crate) fn is_task_stopped_node(node: &Node, status_raw: &str) -> bool {
     impromptu_swarm::task_dispatch::is_task_user_stopped(node)
         || status_raw.eq_ignore_ascii_case("stopped")
-        || node.tags.iter().any(|t| t.eq_ignore_ascii_case("stopped"))
+        || node
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("stopped") || t.eq_ignore_ascii_case("user-stopped"))
         || node
             .body
             .get("stopped")
@@ -1911,9 +2094,74 @@ pub(super) fn is_task_stopped_node(node: &Node, status_raw: &str) -> bool {
             })
 }
 
+/// Returns `true` iff `tags`/`body` carry an explicit dispatch/circuit/operator park marker
+/// (excluding `stopped`/`user-stopped` markers and non-parked `blocked_kind` values).
+pub(crate) fn has_explicit_park_marker(tags: &[String], body: &Value) -> bool {
+    tags.iter()
+        .any(|t| t.eq_ignore_ascii_case("parked") || t.eq_ignore_ascii_case("circuit-open"))
+        || body.get("parked").and_then(Value::as_bool) == Some(true)
+        || body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+        || body
+            .get("parked_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || body
+            .get("parked_stage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("stopped"))
+        || body
+            .get("blocked_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("parked"))
+}
+
+/// Returns `true` iff `node` is explicitly parked on the node itself and NOT operator-stopped.
+pub(super) fn is_task_explicitly_parked(node: &Node, status_raw: &str) -> bool {
+    !is_task_stopped_node(node, status_raw) && has_explicit_park_marker(&node.tags, &node.body)
+}
+
+/// Returns `true` iff `node` is a canonical container task (`task:container`, non-null `rollup`,
+/// or parent of a live non-superseded child via `subtask_of` / `child_of`).
+pub(super) fn is_task_container_cached(
+    node: &Node,
+    task_children: &BTreeMap<String, Vec<String>>,
+    tasks: &BTreeMap<String, Node>,
+) -> bool {
+    impromptu_tasks::is_container_node(node)
+        || task_children.get(&node.id).is_some_and(|children| {
+            children.iter().any(|cid| {
+                tasks.get(cid).is_some_and(|cn| {
+                    !cn.deleted
+                        && impromptu_tasks::has_tag(&cn.tags, impromptu_tasks::TAG_TASK)
+                        && !impromptu_tasks::has_tag(&cn.tags, impromptu_tasks::TAG_SUPERSEDED)
+                })
+            })
+        })
+}
+
+/// Loads active `swarm.task_dispatch.state` parked-task watermarks from the latest state node.
+pub(crate) fn load_dispatch_parked_map(store: &Store) -> Result<HashMap<String, Option<i64>>, String> {
+    let entries = store.tag_entries_page("state", None, None, Some(MAX_STATE_TAG_ENTRIES))?;
+    let mut want: Vec<String> = entries
+        .into_iter()
+        .map(|e| e.node_id)
+        .filter(|id| is_state_key_match(id, DISPATCH_STATE_KEY))
+        .collect();
+    want.sort();
+    want.dedup();
+    if want.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let fetched = fetch_nodes_by_ids(store, &want)?;
+    Ok(pick_latest_state_node(&fetched, DISPATCH_STATE_KEY)
+        .map(|d| impromptu_swarm::load_dispatch_parked_tasks(store, d))
+        .unwrap_or_default())
+}
+
 /// Returns `true` iff `node` is an active (non-terminal, non-handed-off, non-stopped) task parked
 /// in `state:swarm.task_dispatch` without a newer unconsumed `body.circuit_reset_at_ms`.
-pub(super) fn is_task_actively_dispatch_parked(
+pub(crate) fn is_task_actively_dispatch_parked(
     node: &Node,
     parked_tasks: &HashMap<String, Option<i64>>,
 ) -> bool {
@@ -1948,38 +2196,26 @@ pub(super) fn is_task_actively_dispatch_parked(
         .and_then(Value::as_i64)
         .filter(|&ts| ts > 0)
         .is_some_and(|reset_ms| consumed_reset_ms.is_none_or(|prev| reset_ms > prev));
-    if !has_park_tag && !status.trim().eq_ignore_ascii_case("blocked") && fresh_reset {
-        return false;
-    }
-    true
+    has_park_tag || status.trim().eq_ignore_ascii_case("blocked") || !fresh_reset
 }
 
-fn summarize_dispatch(node: &Node) -> (DispatchSummary, HashMap<String, Option<i64>>) {
-    let parked_ids = node
-        .body
-        .get("tasks")
-        .and_then(Value::as_object)
-        .map_or_else(HashMap::new, |m| {
-            m.iter()
-                .filter(|(_, v)| v.get("parked").and_then(Value::as_bool) == Some(true))
-                .map(|(id, v)| {
-                    let consumed = v
-                        .get("consumed_circuit_reset_ms")
-                        .and_then(Value::as_i64)
-                        .filter(|&ts| ts > 0);
-                    (id.clone(), consumed)
-                })
-                .collect()
-        });
+fn summarize_dispatch(store: &Store, node: &Node) -> (DispatchSummary, HashMap<String, Option<i64>>) {
+    let parked_ids = impromptu_swarm::load_dispatch_parked_tasks(store, node);
     let last_reset_at_ms = node
         .body
-        .get("consumed_circuit_resets")
-        .and_then(Value::as_object)
-        .and_then(|m| {
-            m.values()
-                .filter_map(|v| v.as_array().and_then(|a| a.first()).and_then(Value::as_i64))
-                .filter(|&t| t > 0)
-                .max()
+        .get("last_reset_at_ms")
+        .and_then(Value::as_i64)
+        .filter(|&t| t > 0)
+        .or_else(|| {
+            node.body
+                .get("consumed_circuit_resets")
+                .and_then(Value::as_object)
+                .and_then(|m| {
+                    m.values()
+                        .filter_map(|v| v.as_array().and_then(|a| a.first()).and_then(Value::as_i64))
+                        .filter(|&t| t > 0)
+                        .max()
+                })
         });
     let summary = DispatchSummary {
         parked_count: 0,
@@ -2190,7 +2426,7 @@ fn load_targeted_state_slice(
     }
     if let Some(d) = pick_latest_state_node(&fetched, DISPATCH_STATE_KEY) {
         slice.dispatch_id = Some(d.id.clone());
-        let (summary, parked_ids) = summarize_dispatch(d);
+        let (summary, parked_ids) = summarize_dispatch(store, d);
         slice.dispatch = summary;
         slice.dispatch_parked_ids = parked_ids;
     }
@@ -2356,6 +2592,7 @@ fn load_store_nodes_bounded(store: &Store, full_cap: bool) -> Result<CachedStore
             tags: vec!["task".into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(FAST_NODES_CLAMP),
         },
         StoreRead::Nodes {
@@ -2363,6 +2600,7 @@ fn load_store_nodes_bounded(store: &Store, full_cap: bool) -> Result<CachedStore
             tags: vec![BINDING_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(FAST_NODES_CLAMP),
         },
         StoreRead::Nodes {
@@ -2370,6 +2608,7 @@ fn load_store_nodes_bounded(store: &Store, full_cap: bool) -> Result<CachedStore
             tags: vec![SNAPSHOT_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_SNAPSHOT_NODES),
         },
         StoreRead::NodeTagEntries {
@@ -2384,6 +2623,7 @@ fn load_store_nodes_bounded(store: &Store, full_cap: bool) -> Result<CachedStore
             tags: vec![HEALTH_SNAPSHOT_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_HEALTH_SNAPSHOT_NODES),
         },
     ];
@@ -2445,11 +2685,13 @@ fn load_store_nodes_bounded(store: &Store, full_cap: bool) -> Result<CachedStore
         count_active_parked_tasks(store, &state.dispatch_parked_ids, &tasks, tasks_truncated)?;
     let (health_snapshots, health_node_ids) = collect_health_snapshots(raw_health);
     let task_deps = load_task_deps(store)?;
+    let task_children = load_task_children(store)?;
 
     Ok(CachedStoreNodes {
         tasks,
         tasks_truncated,
         task_deps,
+        task_children,
         bindings,
         binding_tasks,
         bindings_truncated,
@@ -2468,6 +2710,24 @@ fn load_task_deps(store: &Store) -> Result<BTreeMap<String, Vec<String>>, String
     for edge in store.edge_list_kind(None, None, Some(impromptu_tasks::EDGE_KIND_DEPENDS_ON))? {
         if let Some(dep_id) = impromptu_tasks::parse_node_handle(&edge.dst) {
             out.entry(edge.src).or_default().push(dep_id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn load_task_children(store: &Store) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for kind in [
+        impromptu_tasks::EDGE_KIND_SUBTASK_OF,
+        impromptu_tasks::EDGE_KIND_CHILD_OF,
+    ] {
+        for edge in store.edge_list_kind(None, None, Some(kind))? {
+            if let Some(parent_id) = impromptu_tasks::parse_node_handle(&edge.dst) {
+                if !edge.src.is_empty() && edge.src != parent_id && seen.insert(edge.src.clone()) {
+                    out.entry(parent_id.to_string()).or_default().push(edge.src);
+                }
+            }
         }
     }
     Ok(out)
@@ -2498,6 +2758,7 @@ fn apply_dirty_nodes(
     }
     if dirty.deps {
         next.task_deps = load_task_deps(store)?;
+        next.task_children = load_task_children(store)?;
     }
     if dirty.bindings_full || !dirty.bindings.is_empty() {
         if dirty.bindings_full || dirty.bindings.len() > MAX_DIRTY_POINT_FETCH {
@@ -2574,7 +2835,7 @@ fn apply_dirty_nodes(
             if !dirty.dispatch_ids.is_empty() {
                 if let Some(d) = pick_latest_state_node(&fetched, DISPATCH_STATE_KEY) {
                     next.state.dispatch_id = Some(d.id.clone());
-                    let (summary, parked_ids) = summarize_dispatch(d);
+                    let (summary, parked_ids) = summarize_dispatch(store, d);
                     next.state.dispatch = summary;
                     next.state.dispatch_parked_ids = parked_ids;
                     dispatch_changed = true;
@@ -2884,6 +3145,190 @@ pub(crate) fn seed_dashboard_snapshot_bounded(
     Ok(snap)
 }
 
+/// Builds a Tasks-owned all-tasks pipeline [`FlywheelBaseSnapshot`] sharing the store's cached
+/// [`CachedStoreNodes`] and [`EventTimelineIndex`] (including non-flywheel tasks and zero
+/// coupling to `plugins/flywheel` enablement).
+pub(crate) fn load_tasks_pipeline_snapshot_bounded(
+    cfg_path: Option<&Path>,
+    store: &Store,
+    store_path: &Path,
+    now_ms: i64,
+    include_flywheel: bool,
+) -> Result<(FlywheelBaseSnapshot, bool), String> {
+    let mut cfg = (*load_cached_config(cfg_path)).clone();
+    let cfg_stamp = cfg.stamp.clone();
+    if !include_flywheel {
+        cfg.executors.clear();
+        cfg.sources.clear();
+        cfg.health_enabled = false;
+        cfg.health_suites.clear();
+    }
+    let head_seq = store.head_seq()?;
+    let (cached_nodes, idx_arc, generation, needs_refresh, warming, seq_or_cfg_dirty) = {
+        let g = lock_cache();
+        if let Some(e) = g.stores.get(store_path) {
+            let stale = e
+                .checked_at
+                .is_none_or(|t| t.elapsed() >= DASHBOARD_FRESH_TTL);
+            let snap_warm = e.snapshot.as_ref().is_some_and(|s| s.warming);
+            let dirty = e.index.last_seq != head_seq || e.cfg_stamp != cfg_stamp;
+            (
+                e.nodes.clone(),
+                Arc::clone(&e.index),
+                e.next_gen,
+                stale || snap_warm || dirty,
+                snap_warm,
+                dirty,
+            )
+        } else {
+            (None, Arc::new(EventTimelineIndex::default()), 0, true, false, true)
+        }
+    };
+    let can_inline_refresh = seq_or_cfg_dirty
+        && !warming
+        && ((idx_arc.backfilled
+            && head_seq >= idx_arc.last_seq
+            && head_seq.saturating_sub(idx_arc.last_seq) <= COLD_INLINE_EVENT_CAP)
+            || head_seq <= COLD_INLINE_EVENT_CAP);
+    let (nodes, idx, gen_no, need_bg, is_warm) = match (cached_nodes, can_inline_refresh) {
+        (Some(n), false) => (
+            n,
+            idx_arc,
+            generation.max(1),
+            needs_refresh,
+            warming || seq_or_cfg_dirty,
+        ),
+        (prev, _) => {
+            let seeded = if prev.is_some() {
+                refresh_flywheel_snapshot_sync(cfg_path, store, store_path, now_ms)?
+            } else {
+                seed_dashboard_snapshot_bounded(cfg_path, store, store_path, now_ms)?
+            };
+            let g = lock_cache();
+            let (n_opt, i_arc) = match g.stores.get(store_path) {
+                Some(e) => (e.nodes.clone(), Arc::clone(&e.index)),
+                None => (None, Arc::new(EventTimelineIndex::default())),
+            };
+            drop(g);
+            let n = match n_opt {
+                Some(v) => v,
+                None => Arc::new(load_store_nodes_bounded(store, false)?),
+            };
+            (n, i_arc, seeded.generation, seeded.warming, seeded.warming)
+        }
+    };
+    let mut scoped_nodes;
+    let nodes_ref: &CachedStoreNodes = if include_flywheel {
+        &nodes
+    } else {
+        scoped_nodes = (*nodes).clone();
+        scoped_nodes.bindings.clear();
+        scoped_nodes.binding_tasks.clear();
+        scoped_nodes.triage_floors = FlywheelTriageCounts::default();
+        scoped_nodes.snapshots.clear();
+        scoped_nodes.health_snapshots.clear();
+        scoped_nodes.health_node_ids.clear();
+        scoped_nodes.state.merge_id = None;
+        scoped_nodes.state.merge_active_prep = None;
+        scoped_nodes.state.promote_id = None;
+        scoped_nodes.state.promote_rev = None;
+        scoped_nodes.state.promote_binary_rev = None;
+        scoped_nodes.state.promote_active_prep = None;
+        scoped_nodes.state.train_health = TrainHealthSummary::default();
+        &scoped_nodes
+    };
+    let mut snap =
+        assemble_base_snapshot_scoped(&cfg, nodes_ref, &idx, gen_no, is_warm, now_ms, true);
+    if !include_flywheel {
+        snap.last_promoted_rev = None;
+        snap.last_promoted_binary_rev = None;
+        snap.active_prep = None;
+        snap.train_health = TrainHealthSummary::default();
+        snap.health_alerts.clear();
+        snap.active_suites_count = 0;
+        snap.clean_suites_count = 0;
+        snap.merge_train_events.clear();
+    }
+    // Overlay direct operator pause state (`state:human:owner:swarm.task_dispatch.pause`) when the
+    // dispatcher loop has not yet folded it into `swarm.task_dispatch.state` (e.g. standalone UI or
+    // flywheel-disabled mode), keeping pause/resume/reset read-your-writes immediate.
+    if let Ok(pause_id) = impromptu_store::format_state_node_id(
+        impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL,
+        impromptu_swarm::task_dispatch::STATE_TASK_DISPATCH_PAUSE,
+    ) {
+        if let Ok(Some(pn)) = store.node_get(&pause_id) {
+            if !pn.deleted {
+                let pause_at = pn
+                    .body
+                    .get("updated_at_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(pn.updated_at);
+                let disp_at = snap
+                    .dispatch
+                    .circuit_opened_at_ms
+                    .into_iter()
+                    .chain(snap.dispatch.last_reset_at_ms)
+                    .max()
+                    .unwrap_or(0);
+                if pause_at >= disp_at {
+                    let paused = pn.body.get("paused").and_then(Value::as_bool).unwrap_or(false);
+                    let reset =
+                        pn.body.get("reset_circuit").and_then(Value::as_bool).unwrap_or(false);
+                    snap.dispatch.external_pause_active = paused;
+                    if paused {
+                        if !snap.dispatch.circuit_open {
+                            snap.dispatch.circuit_opened_by_external_pause = true;
+                        }
+                        snap.dispatch.circuit_open = true;
+                        if let Some(r) = pn
+                            .body
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            snap.dispatch.circuit_reason = Some(r.to_string());
+                        }
+                    } else if reset || snap.dispatch.circuit_opened_by_external_pause {
+                        snap.dispatch.circuit_open = false;
+                        snap.dispatch.circuit_opened_by_external_pause = false;
+                        snap.dispatch.circuit_reason = None;
+                    }
+                }
+            }
+        }
+    }
+    // Reconcile `dispatch.parked_count` with the deduplicated union of active ledger-parked and
+    // explicitly parked non-container/non-stopped tasks (`is_task_stopped_node` excluded).
+    let item_parked = snap
+        .items
+        .iter()
+        .filter(|it| it.stage.is_active() && it.dispatch_parked)
+        .count();
+    if !nodes_ref.tasks_truncated {
+        snap.dispatch.parked_count = item_parked;
+    } else {
+        let container_ledger_parked = nodes_ref
+            .state
+            .dispatch_parked_ids
+            .keys()
+            .filter(|id| {
+                nodes_ref.tasks.get(id.as_str()).is_some_and(|n| {
+                    (impromptu_tasks::has_tag(&n.tags, impromptu_tasks::TAG_SUPERSEDED)
+                        || is_task_container_cached(n, &nodes_ref.task_children, &nodes_ref.tasks))
+                        && is_task_actively_dispatch_parked(n, &nodes_ref.state.dispatch_parked_ids)
+                })
+            })
+            .count();
+        snap.dispatch.parked_count = snap
+            .dispatch
+            .parked_count
+            .saturating_sub(container_ledger_parked)
+            .max(item_parked);
+    }
+    Ok((snap, need_bg))
+}
+
 /// Full bounded, incremental refresh executed on background threads (and tests).
 pub(crate) fn refresh_flywheel_snapshot_sync(
     cfg_path: Option<&Path>,
@@ -2903,7 +3348,7 @@ pub(crate) fn refresh_flywheel_snapshot_sync(
                 e.invalidated_epoch,
                 e.health_invalidated_epoch,
             ),
-            None => (Arc::new(EventTimelineIndex::default()), None, None, None, None, 0, 0),
+            None => (Arc::new(EventTimelineIndex::default()), None, None, Vec::new(), None, 0, 0),
         }
     };
 
@@ -3101,6 +3546,7 @@ fn build_health_scorecard_with_expiry(
             tags: vec![HEALTH_SNAPSHOT_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_HEALTH_SNAPSHOT_NODES),
         },
         StoreRead::Nodes {
@@ -3108,6 +3554,7 @@ fn build_health_scorecard_with_expiry(
             tags: vec![BINDING_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(FAST_NODES_CLAMP),
         },
         StoreRead::Nodes {
@@ -3115,6 +3562,7 @@ fn build_health_scorecard_with_expiry(
             tags: vec!["state".into(), "flywheel".into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_SNAPSHOT_NODES),
         },
     ];

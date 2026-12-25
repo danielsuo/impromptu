@@ -10,6 +10,7 @@ export const MAX_PAGES_PER_PLUGIN = 8;
 export const MAX_ALIASES_PER_PAGE = 8;
 export const MAX_PARAMS_PER_PAGE = 16;
 export const SETTINGS_PAGE_ID = 'settings' as const;
+export const DRAFTS_PAGE_ID = 'drafts' as const;
 export const SETTINGS_FALLBACK_PRIORITY = 1000;
 
 const WORKBENCH_PLUGIN = 'workbench';
@@ -256,6 +257,40 @@ export const SETTINGS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
     label: 'Settings',
     placeholder: 'Search settings, keys, values\u2026',
     icon: 'settings',
+  }),
+  pluginOmniboxEnabled: true,
+  builtin: true,
+});
+
+/** Workbench's built-in secondary Omnibox Drafts page (`nav = "none"`, lazy-loaded). */
+export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
+  id: DRAFTS_PAGE_ID,
+  plugin: WORKBENCH_PLUGIN,
+  title: 'Drafts',
+  description: 'Browse, resume, or discard unsent Omnibox drafts.',
+  icon: 'edit',
+  ariaLabel: 'Drafts',
+  nav: 'none',
+  navOrder: 110,
+  defaultPriority: 999,
+  mode: 'module',
+  layout: 'pane',
+  widget: 'workbench.drafts',
+  params: Object.freeze(['q']),
+  paramDefaults: Object.freeze({}),
+  filterParams: Object.freeze(['q']),
+  keepInactiveFilters: false,
+  unwindParams: Object.freeze([]),
+  aliases: Object.freeze([]),
+  slash: 'drafts',
+  slashArgParam: 'q',
+  omnibox: true,
+  focus: true,
+  search: Object.freeze({
+    enabled: true,
+    label: 'Drafts',
+    placeholder: 'Search drafts\u2026',
+    icon: 'edit',
   }),
   pluginOmniboxEnabled: true,
   builtin: true,
@@ -1076,9 +1111,14 @@ function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function isShellSecondary(p: WorkbenchPageDescriptor): boolean {
+  return p.plugin === WORKBENCH_PLUGIN && p.id !== SETTINGS_PAGE_ID && p.nav === 'none';
+}
+
 function compareDefaultPriority(a: WorkbenchPageDescriptor, b: WorkbenchPageDescriptor): number {
   return (
-    a.defaultPriority - b.defaultPriority
+    Number(isShellSecondary(a)) - Number(isShellSecondary(b))
+    || a.defaultPriority - b.defaultPriority
     || a.navOrder - b.navOrder
     || compareAscii(a.id, b.id)
     || compareAscii(a.plugin, b.plugin)
@@ -1182,7 +1222,389 @@ export function pageDetailPaneId(page: WorkbenchPageDescriptor): string {
   return `pane-${page.id}-detail`;
 }
 
-/** True when `registry` has zero non-`settings` pages enabled (zero-plugin workspace state). */
+/** True when `registry` has zero non-shell workspace pages enabled (zero-plugin workspace state). */
 export function hasOnlySettingsPage(registry: WorkbenchPageRegistry): boolean {
-  return registry.pages.length > 0 && registry.pages.every((p) => p.id === SETTINGS_PAGE_ID);
+  return registry.pages.length > 0 && registry.pages.every((p) => p.id === SETTINGS_PAGE_ID || isShellSecondary(p));
+}
+
+export const MAX_NAV_LAYOUT_ITEMS = 64;
+export const MIN_MOBILE_NAV_SLOT_PX = 44;
+export const MAX_MOBILE_NAV_SLOTS = 8;
+export const NAV_OS_EDGE_GUARD_PX = 20;
+
+/** Persisted shared desktop/mobile nav customization (ordered pinned IDs + explicit unpins). */
+export interface WorkbenchNavLayout {
+  readonly pinned: readonly string[];
+  readonly unpinned: readonly string[];
+}
+
+/** Minimal nav-orderable item descriptor shared by pages and nav rendering. */
+export interface WorkbenchNavItem {
+  readonly id: string;
+  readonly nav: WorkbenchPageNav;
+  readonly navOrder: number;
+}
+
+/** Resolved effective nav partition for a set of currently enabled items. */
+export interface ResolvedWorkbenchNav<T extends WorkbenchNavItem = WorkbenchNavItem> {
+  readonly pinned: readonly T[];
+  readonly unpinned: readonly T[];
+  readonly defaults: readonly T[];
+  readonly customized: boolean;
+  readonly canUnpin: boolean;
+}
+
+/** Result of a pure nav layout mutation. */
+export interface WorkbenchNavMutation {
+  readonly layout: WorkbenchNavLayout | null;
+  readonly changed: boolean;
+  readonly reason?: 'unchanged' | 'last_pinned' | 'unknown';
+}
+
+/** Visible vs. overflowed partition for the horizontal mobile nav bar. */
+export interface MobileNavSplit<T> {
+  readonly visible: readonly T[];
+  readonly overflow: readonly T[];
+}
+
+const navRank = (nav: WorkbenchPageNav): number => (nav === 'primary' ? 0 : nav === 'actions' ? 1 : 2);
+
+const compareDefaultNav = (a: WorkbenchNavItem, b: WorkbenchNavItem): number =>
+  navRank(a.nav) - navRank(b.nav) || a.navOrder - b.navOrder || a.id.localeCompare(b.id);
+
+const isNavigablePageId = (id: unknown): id is string =>
+  typeof id === 'string'
+  && PAGE_ID_RE.test(id)
+  && id !== 'constructor'
+  && id !== 'prototype'
+  && (id === SETTINGS_PAGE_ID || !SHELL_RESERVED_PAGE_IDS.has(id));
+
+const sameIdList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((id, i) => id === b[i]);
+
+/** Fail-closed normalizer for persisted nav layouts; strips reserved/invalid IDs and duplicates. */
+export function normalizeWorkbenchNavLayout(raw: unknown): WorkbenchNavLayout | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const pinned: string[] = [];
+  const pinnedSet = new Set<string>();
+  if (Array.isArray(rec['pinned'])) {
+    for (const entry of rec['pinned']) {
+      if (!isNavigablePageId(entry) || pinnedSet.has(entry)) continue;
+      pinnedSet.add(entry);
+      pinned.push(entry);
+      if (pinned.length >= MAX_NAV_LAYOUT_ITEMS) break;
+    }
+  }
+  const unpinned: string[] = [];
+  const unpinnedSet = new Set<string>();
+  if (Array.isArray(rec['unpinned'])) {
+    for (const entry of rec['unpinned']) {
+      if (!isNavigablePageId(entry) || pinnedSet.has(entry) || unpinnedSet.has(entry)) continue;
+      unpinnedSet.add(entry);
+      unpinned.push(entry);
+      if (unpinned.length >= MAX_NAV_LAYOUT_ITEMS) break;
+    }
+  }
+  if (pinned.length === 0 && unpinned.length === 0) return null;
+  return Object.freeze({ pinned: Object.freeze(pinned), unpinned: Object.freeze(unpinned) });
+}
+
+/** Structural equality for normalized (or nullish) nav layouts. */
+export function sameWorkbenchNavLayout(
+  a: WorkbenchNavLayout | null | undefined,
+  b: WorkbenchNavLayout | null | undefined,
+): boolean {
+  const na = a ?? null;
+  const nb = b ?? null;
+  if (na === nb) return true;
+  if (!na || !nb) return false;
+  return sameIdList(na.pinned, nb.pinned) && sameIdList(na.unpinned, nb.unpinned);
+}
+
+function indexNavItems<T extends WorkbenchNavItem>(items: readonly T[]): {
+  readonly byId: Map<string, T>;
+  readonly sorted: T[];
+  readonly defaults: T[];
+} {
+  const byId = new Map<string, T>();
+  for (const item of items) {
+    if (!isNavigablePageId(item.id) || byId.has(item.id)) continue;
+    byId.set(item.id, item);
+  }
+  const sorted = [...byId.values()].sort(compareDefaultNav);
+  const defaults = sorted.filter((item) => item.nav !== 'none');
+  return { byId, sorted, defaults };
+}
+
+function findTrailingActionsStart(pinned: readonly WorkbenchNavItem[]): number {
+  let idx = pinned.length;
+  while (idx > 0 && pinned[idx - 1]!.nav === 'actions') idx -= 1;
+  return idx;
+}
+
+function findDefaultInsertIndex<T extends WorkbenchNavItem>(
+  pinned: readonly T[],
+  defaults: readonly T[],
+  item: T,
+): number {
+  if (pinned.length === 0) return 0;
+  if (item.nav === 'none') return findTrailingActionsStart(pinned);
+  const defIdx = defaults.findIndex((d) => d.id === item.id);
+  if (defIdx >= 0) {
+    for (let i = defIdx - 1; i >= 0; i -= 1) {
+      const pred = defaults[i]!;
+      if (item.nav === 'actions' && pred.nav !== 'actions') break;
+      const pos = pinned.findIndex((p) => p.id === pred.id);
+      if (pos >= 0) return pos + 1;
+    }
+    for (let i = defIdx + 1; i < defaults.length; i += 1) {
+      const succ = defaults[i]!;
+      const pos = pinned.findIndex((p) => p.id === succ.id);
+      if (pos >= 0) return pos;
+    }
+  }
+  return item.nav === 'actions' ? pinned.length : findTrailingActionsStart(pinned);
+}
+
+function resolvePinnedFromClean<T extends WorkbenchNavItem>(
+  byId: ReadonlyMap<string, T>,
+  sorted: readonly T[],
+  defaults: readonly T[],
+  pinnedIds: readonly string[],
+  unpinnedIds: readonly string[],
+): T[] {
+  if (sorted.length === 0) return [];
+  const unpinnedSet = new Set(unpinnedIds);
+  const pinned: T[] = [];
+  const pinnedSet = new Set<string>();
+  for (const id of pinnedIds) {
+    const item = byId.get(id);
+    if (!item || unpinnedSet.has(id) || pinnedSet.has(id)) continue;
+    pinnedSet.add(id);
+    pinned.push(item);
+  }
+  for (const item of defaults) {
+    if (pinnedSet.has(item.id) || unpinnedSet.has(item.id)) continue;
+    const at = findDefaultInsertIndex(pinned, defaults, item);
+    pinned.splice(at, 0, item);
+    pinnedSet.add(item.id);
+  }
+  if (pinned.length === 0) {
+    pinned.push(defaults[0] ?? sorted[0]!);
+  }
+  return pinned;
+}
+
+/** Resolves ordered pinned and unpinned nav items, preserving >= 1 pinned view and inserting new defaults cleanly. */
+export function resolveWorkbenchNav<T extends WorkbenchNavItem>(
+  items: readonly T[],
+  layout: WorkbenchNavLayout | null | undefined,
+): ResolvedWorkbenchNav<T> {
+  const { byId, sorted, defaults } = indexNavItems(items);
+  if (sorted.length === 0) {
+    return Object.freeze({
+      pinned: Object.freeze([]),
+      unpinned: Object.freeze([]),
+      defaults: Object.freeze([]),
+      customized: false,
+      canUnpin: false,
+    });
+  }
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  const pinned = resolvePinnedFromClean(byId, sorted, defaults, clean?.pinned ?? [], clean?.unpinned ?? []);
+  const pinnedSet = new Set(pinned.map((item) => item.id));
+  const unpinned = sorted.filter((item) => !pinnedSet.has(item.id));
+  const defaultPinned = defaults.length > 0 ? defaults : [sorted[0]!];
+  const customized = clean !== null
+    && (pinned.length !== defaultPinned.length || pinned.some((item, i) => item.id !== defaultPinned[i]!.id));
+  return Object.freeze({
+    pinned: Object.freeze(pinned),
+    unpinned: Object.freeze(unpinned),
+    defaults: Object.freeze(defaults),
+    customized,
+    canUnpin: pinned.length > 1,
+  });
+}
+
+function mergeWithAbsentPinned(
+  prevPinned: readonly string[],
+  nextEnabled: readonly string[],
+  enabledIds: ReadonlyMap<string, unknown>,
+): string[] {
+  const absent: Array<{ readonly id: string; readonly before: number }> = [];
+  let seenEnabled = 0;
+  for (const id of prevPinned) {
+    if (enabledIds.has(id)) seenEnabled += 1;
+    else absent.push({ id, before: seenEnabled });
+  }
+  if (absent.length === 0) return [...nextEnabled];
+  const out = [...nextEnabled];
+  let inserted = 0;
+  for (const entry of absent) {
+    const at = Math.min(out.length, entry.before + inserted);
+    out.splice(at, 0, entry.id);
+    inserted += 1;
+  }
+  return out;
+}
+
+/** Drops redundant order or stale `nav = "none"` unpins while keeping absent/disabled plugin entries intact. */
+export function compactWorkbenchNavLayout(
+  items: readonly WorkbenchNavItem[],
+  layout: WorkbenchNavLayout | null | undefined,
+): WorkbenchNavLayout | null {
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  if (!clean) return null;
+  const { byId, sorted, defaults } = indexNavItems(items);
+  const nextUnpinned = clean.unpinned.filter((id) => {
+    const item = byId.get(id);
+    return !item || item.nav !== 'none';
+  });
+  const hasAbsentPinned = clean.pinned.some((id) => !byId.has(id));
+  let nextPinned: readonly string[] = clean.pinned;
+  if (!hasAbsentPinned && clean.pinned.length > 0) {
+    const withOrder = resolvePinnedFromClean(byId, sorted, defaults, clean.pinned, nextUnpinned).map((x) => x.id);
+    const withoutOrder = resolvePinnedFromClean(byId, sorted, defaults, [], nextUnpinned).map((x) => x.id);
+    if (sameIdList(withOrder, withoutOrder)) nextPinned = [];
+  }
+  return normalizeWorkbenchNavLayout({ pinned: nextPinned, unpinned: nextUnpinned });
+}
+
+/** Pins or unpins a single enabled nav item while guarding the >= 1 pinned invariant. */
+export function setWorkbenchNavPinned(
+  items: readonly WorkbenchNavItem[],
+  layout: WorkbenchNavLayout | null | undefined,
+  id: string,
+  pinned: boolean,
+): WorkbenchNavMutation {
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  const { byId, sorted, defaults } = indexNavItems(items);
+  const target = isNavigablePageId(id) ? byId.get(id) : undefined;
+  if (!target) return { layout: clean, changed: false, reason: 'unknown' };
+  const curPinned = resolvePinnedFromClean(byId, sorted, defaults, clean?.pinned ?? [], clean?.unpinned ?? []);
+  const curIdx = curPinned.findIndex((item) => item.id === id);
+  const prevUnpinned = clean?.unpinned ?? [];
+
+  if (pinned) {
+    if (curIdx >= 0 && !prevUnpinned.includes(id)) {
+      return { layout: clean, changed: false, reason: 'unchanged' };
+    }
+    const nextItems = [...curPinned];
+    if (curIdx < 0) {
+      nextItems.splice(findDefaultInsertIndex(nextItems, defaults, target), 0, target);
+    }
+    const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextItems.map((x) => x.id), byId);
+    const nextUnpinned = prevUnpinned.filter((entry) => entry !== id);
+    const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: nextUnpinned });
+    return sameWorkbenchNavLayout(clean, next)
+      ? { layout: clean, changed: false, reason: 'unchanged' }
+      : { layout: next, changed: true };
+  }
+
+  if (curIdx < 0) return { layout: clean, changed: false, reason: 'unchanged' };
+  if (curPinned.length <= 1) return { layout: clean, changed: false, reason: 'last_pinned' };
+  const nextItems = curPinned.filter((item) => item.id !== id);
+  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextItems.map((x) => x.id), byId);
+  const nextUnpinned = target.nav !== 'none' && !prevUnpinned.includes(id)
+    ? [...prevUnpinned, id]
+    : [...prevUnpinned];
+  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: nextUnpinned });
+  return sameWorkbenchNavLayout(clean, next)
+    ? { layout: clean, changed: false, reason: 'unchanged' }
+    : { layout: next, changed: true };
+}
+
+/** Moves a pinned nav item to a clamped 0-based index among currently pinned enabled items. */
+export function moveWorkbenchNavItem(
+  items: readonly WorkbenchNavItem[],
+  layout: WorkbenchNavLayout | null | undefined,
+  id: string,
+  toIndex: number,
+): WorkbenchNavMutation {
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  const { byId, sorted, defaults } = indexNavItems(items);
+  if (!isNavigablePageId(id) || !byId.has(id)) return { layout: clean, changed: false, reason: 'unknown' };
+  const curIds = resolvePinnedFromClean(byId, sorted, defaults, clean?.pinned ?? [], clean?.unpinned ?? []).map((x) => x.id);
+  const from = curIds.indexOf(id);
+  if (from < 0) return { layout: clean, changed: false, reason: 'unknown' };
+  const clamped = Number.isFinite(toIndex) ? Math.max(0, Math.min(curIds.length - 1, Math.trunc(toIndex))) : from;
+  if (clamped === from) return { layout: clean, changed: false, reason: 'unchanged' };
+  const nextIds = [...curIds];
+  nextIds.splice(from, 1);
+  nextIds.splice(clamped, 0, id);
+  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextIds, byId);
+  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: clean?.unpinned ?? [] });
+  return sameWorkbenchNavLayout(clean, next)
+    ? { layout: clean, changed: false, reason: 'unchanged' }
+    : { layout: next, changed: true };
+}
+
+/** Steps a pinned nav item one slot earlier (`-1`) or later (`1`). */
+export function stepWorkbenchNavItem(
+  items: readonly WorkbenchNavItem[],
+  layout: WorkbenchNavLayout | null | undefined,
+  id: string,
+  delta: -1 | 1,
+): WorkbenchNavMutation {
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  const cur = resolveWorkbenchNav(items, clean);
+  const from = cur.pinned.findIndex((item) => item.id === id);
+  if (from < 0) return { layout: clean, changed: false, reason: 'unknown' };
+  return moveWorkbenchNavItem(items, clean, id, from + delta);
+}
+
+/** Reorders pinned nav items using a full or leading-subset ID list, keeping omitted pinned items in tail order. */
+export function reorderWorkbenchNav(
+  items: readonly WorkbenchNavItem[],
+  layout: WorkbenchNavLayout | null | undefined,
+  order: readonly string[],
+): WorkbenchNavMutation {
+  const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
+  const { byId, sorted, defaults } = indexNavItems(items);
+  const curIds = resolvePinnedFromClean(byId, sorted, defaults, clean?.pinned ?? [], clean?.unpinned ?? []).map((x) => x.id);
+  const curSet = new Set(curIds);
+  const nextIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of order) {
+    if (!curSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    nextIds.push(id);
+  }
+  for (const id of curIds) {
+    if (!seen.has(id)) nextIds.push(id);
+  }
+  if (sameIdList(curIds, nextIds)) return { layout: clean, changed: false, reason: 'unchanged' };
+  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextIds, byId);
+  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: clean?.unpinned ?? [] });
+  return sameWorkbenchNavLayout(clean, next)
+    ? { layout: clean, changed: false, reason: 'unchanged' }
+    : { layout: next, changed: true };
+}
+
+/** Computes total horizontal mobile nav slot capacity (including trailing Customize/More) keeping >= 44px targets. */
+export function resolveMobileNavCapacity(availPx: number, minSlotPx = MIN_MOBILE_NAV_SLOT_PX): number {
+  const slot = Number.isFinite(minSlotPx) && minSlotPx > 0 ? minSlotPx : MIN_MOBILE_NAV_SLOT_PX;
+  if (!Number.isFinite(availPx) || availPx <= 0) return 2;
+  return Math.max(2, Math.min(MAX_MOBILE_NAV_SLOTS, Math.floor(availPx / slot)));
+}
+
+/** Splits ordered mobile nav items into visible and overflowed slices for a given total slot capacity. */
+export function splitMobileNavItems<T>(
+  items: readonly T[],
+  capacity: number,
+  reserveTrailing: boolean,
+): MobileNavSplit<T> {
+  const cap = Number.isFinite(capacity) ? Math.max(2, Math.floor(capacity)) : 2;
+  const maxVis = reserveTrailing ? cap - 1 : (items.length <= cap ? items.length : cap - 1);
+  if (items.length <= maxVis) return { visible: items, overflow: [] };
+  return { visible: items.slice(0, maxVis), overflow: items.slice(maxVis) };
+}
+
+/** True when `clientX` falls within the inclusive 20px OS horizontal edge guard. */
+export function isInNavOsEdge(clientX: number, viewportWidth: number): boolean {
+  return Number.isFinite(clientX)
+    && Number.isFinite(viewportWidth)
+    && viewportWidth > NAV_OS_EDGE_GUARD_PX * 2
+    && (clientX <= NAV_OS_EDGE_GUARD_PX || clientX >= viewportWidth - NAV_OS_EDGE_GUARD_PX);
 }

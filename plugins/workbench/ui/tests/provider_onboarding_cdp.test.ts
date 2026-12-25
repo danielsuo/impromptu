@@ -454,10 +454,11 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
 
       const client = createImpClient({
         fetch: async (input, init) => {
-          const url = String(input);
+          const url = new URL(String(input), location.origin).pathname;
           const method = init?.method ?? 'GET';
           if (url === '/api/hello') return jsonResp({ capabilities: [] });
           if (url === '/api/plugins/setup' && method === 'GET') {
+            state.setupGets = (state.setupGets ?? 0) + 1;
             return jsonResp({ plugins: buildReports(), secret_store: { default_backend: 'vault' } });
           }
           const secM = /^\\/api\\/plugins\\/([^/]+)\\/secrets/.exec(url);
@@ -535,7 +536,7 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       const snapSig = signal(makeSnap());
       const querySig = signal('');
       const modSig = signal(false);
-      const secSig = signal('providers');
+      const secSig = signal('');
       const ac = new AbortController();
       window.__sigs = { snapSig, querySig, modSig, secSig, ac };
 
@@ -567,6 +568,16 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
         signal: ac.signal,
       });
       window.__mounted = mounted;
+      await new Promise((r) => setTimeout(r, 80));
+      const provBtn0 = document.querySelector('[data-disc-key="cat:providers"]');
+      const initialCollapsed = {
+        visible: !document.querySelector('[data-part="provider-onboarding"]').hidden,
+        expanded: provBtn0?.getAttribute('aria-expanded'),
+        setupGets: state.setupGets ?? 0,
+        chunkLoaded: performance.getEntriesByType('resource').some((e) => e.name.includes('provider_onboarding.js')),
+        cards: document.querySelectorAll('article[data-provider]').length,
+      };
+      secSig.value = 'providers';
       await mounted.refreshProviders();
 
       const waitFor = (fn, label) => new Promise((r, j) => {
@@ -580,6 +591,10 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       const cards = [...sec.querySelectorAll('[data-provider]')].filter((e) => e.tagName === 'ARTICLE');
       const emptyCard = document.querySelector('.imp-wb-settings-body > div.imp-wb-settings-cat');
       return {
+        initialCollapsed,
+        expandedAfterFilter: provBtn0?.getAttribute('aria-expanded'),
+        countCue: provBtn0?.querySelector('[data-part="disc-count"]')?.textContent ?? null,
+        hasCategoryAttr: sec.hasAttribute('data-category'),
         visible: !sec.hidden,
         emptyContentHidden: emptyCard ? emptyCard.hidden : null,
         adoptedCount: document.adoptedStyleSheets.length,
@@ -596,6 +611,16 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       };
     })()`);
 
+    assert.deepEqual(setupRes['initialCollapsed'], {
+      visible: true,
+      expanded: 'false',
+      setupGets: 0,
+      chunkLoaded: false,
+      cards: 0,
+    });
+    assert.equal(setupRes['expandedAfterFilter'], 'true');
+    assert.equal(setupRes['countCue'], '4');
+    assert.equal(setupRes['hasCategoryAttr'], false);
     assert.equal(setupRes['visible'], true);
     assert.equal(setupRes['emptyContentHidden'], true, 'hides No matching settings on section=providers');
     assert.ok((setupRes['adoptedCount'] as number) >= 1, 'adoptedStyleSheets loaded under strict CSP');
@@ -918,6 +943,25 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
         }
       }
     }
+
+    // Clearing section=providers restores collapsed L1 with enabled/count cues; click expands.
+    const restoreRes = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      const btn = document.querySelector('[data-disc-key="cat:providers"]');
+      window.__sigs.secSig.value = '';
+      const collapsed = btn.getAttribute('aria-expanded');
+      const panelHidden = document.getElementById(btn.getAttribute('aria-controls')).hidden;
+      const statusCue = btn.querySelector('[data-part="disc-status"]')?.textContent ?? null;
+      const countCue = btn.querySelector('[data-part="disc-count"]')?.textContent ?? null;
+      btn.click();
+      return { collapsed, panelHidden, statusCue, countCue, reopened: btn.getAttribute('aria-expanded') };
+    })()`);
+    assert.deepEqual(restoreRes, {
+      collapsed: 'false',
+      panelHidden: true,
+      statusCue: '2 on',
+      countCue: '4',
+      reopened: 'true',
+    });
 
     // Also verify Agents empty-state & setup-banner links navigate straight to Settings -> Providers.
     const agLinks = await cdp.evalJs<Record<string, unknown>>(`(async () => {

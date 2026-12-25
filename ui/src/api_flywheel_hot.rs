@@ -23,11 +23,11 @@ mod verdict;
 use self::verdict::{
     binding_matches_source_filter, extract_prep_candidate_ids, finalize_verdict,
     format_bucket_label, local_day_start_epoch_ms, percentile_ms, push_dedup_attention,
-    push_local_lane_attention, round2, sanitize_filter_token, summarize_promoting_targets,
-    tier_counts_json, AttentionItem, AttentionKind, AttentionSeverity, AutoFixingItem,
-    FinalizedVerdict, LocalLaneAttentionInput, QUEUE_READY_SLA_MS,
+    push_local_lane_attention, round2, summarize_promoting_targets, tier_counts_json,
+    AttentionItem, AttentionKind, AttentionSeverity, AutoFixingItem, FinalizedVerdict,
+    LocalLaneAttentionInput, QUEUE_READY_SLA_MS,
 };
-pub(crate) use self::verdict::{parse_tz_offset_min, FlywheelWindow};
+pub(crate) use self::verdict::{parse_tz_offset_min, sanitize_filter_token, FlywheelWindow};
 use impromptu_store::epoch_now_ms;
 use impromptu_tasks::BlockerCategory;
 use serde_json::{json, Map, Value};
@@ -932,6 +932,9 @@ pub(crate) fn project_dashboard_json_with_tz(
                 "id": id,
                 "label": meta.label,
                 "kind": meta.kind,
+                "enabled": meta.enabled,
+                "stack_layer": meta.stack_layer,
+                "shadowed_layers": meta.shadowed_layers,
                 "active_count": act,
                 "landed_count": lnd,
                 "changes_per_hr": round2(lnd as f64 / window_hours),
@@ -945,16 +948,31 @@ pub(crate) fn project_dashboard_json_with_tz(
     let sources_json: Vec<Value> = snap
         .source_meta
         .iter()
-        .map(|(id, (label, kind))| {
+        .map(|(id, meta)| {
             let (act, lnd) = src_stats.get(id.as_str()).copied().unwrap_or((0, 0));
             json!({
                 "id": id,
-                "label": label,
-                "kind": kind,
+                "label": meta.label,
+                "kind": meta.kind,
+                "triage": meta.triage,
+                "executor": meta.executor,
+                "enabled": meta.enabled,
+                "stack_layer": meta.stack_layer,
+                "shadowed_layers": meta.shadowed_layers,
                 "active_count": act,
                 "landed_count": lnd,
             })
         })
+        .collect();
+    let cfg_execs: Vec<Value> = snap
+        .configured_executors
+        .iter()
+        .map(|e| json!({"id": e.id, "label": e.label, "kind": e.kind, "enabled": e.enabled, "stack_layer": e.stack_layer, "shadowed_layers": e.shadowed_layers}))
+        .collect();
+    let cfg_srcs: Vec<Value> = snap
+        .configured_sources
+        .iter()
+        .map(|s| json!({"id": s.id, "label": s.label, "kind": s.kind, "triage": s.triage, "executor": s.executor, "enabled": s.enabled, "stack_layer": s.stack_layer, "shadowed_layers": s.shadowed_layers}))
         .collect();
 
     let th = &snap.train_health;
@@ -1154,6 +1172,8 @@ pub(crate) fn project_dashboard_json_with_tz(
         "auto_fixing": auto_fixing,
         "executors": executors_json,
         "sources": sources_json,
+        "configured_executors": cfg_execs,
+        "configured_sources": cfg_srcs,
         "summary": Value::Object(summary_map),
         "stages": stages_json,
         "pressure_series": {

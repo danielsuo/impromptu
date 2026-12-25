@@ -146,6 +146,7 @@ pub fn run(mode: &str) {
     let mut out = stdout.lock();
     let mut next_sess: u64 = 1;
     let mut next_server_req: u64 = 500;
+    let mut authenticated_api_key = false;
     let mut line = String::new();
 
     loop {
@@ -262,10 +263,17 @@ pub fn run(mode: &str) {
                         "result": {
                             "protocolVersion": 1,
                             "agentCapabilities": agent_caps,
-                            "authMethods": [
-                                { "id": "oauth-personal", "name": "Sign in with OAuth" },
-                                { "id": "api-key", "name": "Use API key" }
-                            ],
+                            "authMethods": if mode == "auth_required_then_api_key" {
+                                json!([
+                                    { "id": "oauth-personal", "name": "Sign in with OAuth" },
+                                    { "id": "gemini-api-key", "name": "Use Gemini API key" }
+                                ])
+                            } else {
+                                json!([
+                                    { "id": "oauth-personal", "name": "Sign in with OAuth" },
+                                    { "id": "api-key", "name": "Use API key" }
+                                ])
+                            },
                             "agentInfo": {
                                 "name": "fake-acp-agent",
                                 "title": "Fake ACP v1 Agent",
@@ -275,9 +283,37 @@ pub fn run(mode: &str) {
                     }),
                 );
             }
+            "authenticate" => {
+                let Some(id) = id else { continue };
+                let method_id = params
+                    .get("methodId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_env_key = std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if method_id == "gemini-api-key" && has_env_key {
+                    authenticated_api_key = true;
+                    write_line(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                } else {
+                    write_line(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": format!("unsupported auth method '{method_id}' or missing GEMINI_API_KEY") }
+                        }),
+                    );
+                }
+            }
             "session/new" => {
                 let Some(id) = id else { continue };
-                if mode == "auth_required_new" {
+                if mode == "auth_required_new"
+                    || (mode == "auth_required_then_api_key" && !authenticated_api_key)
+                {
                     write_line(
                         &mut out,
                         &json!({

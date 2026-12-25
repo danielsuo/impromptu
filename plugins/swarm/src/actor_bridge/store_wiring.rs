@@ -146,8 +146,17 @@ pub const EVENT_WAKE_RETRY_EXHAUSTED: &str = "wake.retry_exhausted";
 struct DeferredCursorState {
     /// Emitted turn-triggering `StoreEvent` seqs not yet committed by a finished turn.
     unacked: BTreeSet<u64>,
+    /// Subset of `unacked` currently owned by an in-flight prefix fork (keeps `watcher_cursors`
+    /// behind the fork wake until the fork records completion or emits a durable recovery wake).
+    fork_held: BTreeSet<u64>,
+    /// Seqs already executed in a committed trunk turn during this process lifetime (used to dedup
+    /// a trailing `fork_recovery` wake whose original `seq` was already replayed directly on trunk).
+    trunk_completed: BTreeSet<u64>,
     /// Subset of `unacked` dispatched into the currently active turn.
     delivered_in_turn: BTreeSet<u64>,
+    /// Highest turn-triggering `seq` committed on trunk (flushed into `consumed_wake_seq` once all
+    /// earlier `unacked` seqs drain).
+    max_committed_turn_seq: u64,
     /// Durable `wake.deliver` seqs mirrored for direct `parent_sink` fork recovery/follow-up
     /// pushes (`fork_dispatch_id -> seq`), held unacked until that pushed turn completes.
     dispatch_seqs: BTreeMap<String, u64>,
@@ -159,6 +168,14 @@ struct DeferredCursorState {
     staged_head: u64,
     /// Highest `seq` known to be persisted in `watcher_cursors`.
     committed: u64,
+}
+
+#[derive(Default)]
+struct CommittedTurnSeqs {
+    delivered: Vec<u64>,
+    max_committed_seq: Option<u64>,
+    max_contiguous_seq: Option<u64>,
+    out_of_order: Vec<u64>,
 }
 
 /// Defers `watcher_cursors` persistence past emitted turn-triggering events until a non-stopping,
@@ -179,7 +196,31 @@ impl DeferredWatcherCursor {
     }
 
     fn has_unacked(&self) -> bool {
+        let st = lock_or_recover(&self.state);
+        st.unacked.iter().any(|s| !st.fork_held.contains(s))
+    }
+
+    fn has_unacked_any(&self) -> bool {
         !lock_or_recover(&self.state).unacked.is_empty()
+    }
+
+    fn has_unacked_or_completed_trunk_seq(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let st = lock_or_recover(&self.state);
+        (st.unacked.contains(&seq) && !st.fork_held.contains(&seq))
+            || st.trunk_completed.contains(&seq)
+    }
+
+    fn hold_for_fork(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let mut st = lock_or_recover(&self.state);
+        if st.unacked.contains(&seq) {
+            st.fork_held.insert(seq);
+        }
     }
 
     fn persist_monotonic(&self, store: &Store, principal: &str, seq: u64) -> Result<u64, String> {
@@ -244,6 +285,7 @@ impl DeferredWatcherCursor {
         let target = {
             let mut st = lock_or_recover(&self.state);
             st.unacked.remove(&seq);
+            st.fork_held.remove(&seq);
             st.delivered_in_turn.remove(&seq);
             let safe = match st.unacked.first().copied() {
                 Some(oldest) => oldest.saturating_sub(1),
@@ -258,8 +300,8 @@ impl DeferredWatcherCursor {
         Ok(())
     }
 
-    fn commit_turn(&self, store: &Store, principal: &str) -> Result<Vec<u64>, String> {
-        let (target, committed_seqs) = {
+    fn commit_turn(&self, store: &Store, principal: &str) -> Result<CommittedTurnSeqs, String> {
+        let (target, report) = {
             let mut st = lock_or_recover(&self.state);
             let mut delivered = std::mem::take(&mut st.delivered_in_turn);
             let dispatches = std::mem::take(&mut st.delivered_dispatches);
@@ -274,22 +316,43 @@ impl DeferredWatcherCursor {
             }
             for &s in &delivered {
                 st.unacked.remove(&s);
+                st.fork_held.remove(&s);
+                st.trunk_completed.insert(s);
+                while st.trunk_completed.len() > MAX_COMPLETED_DISPATCH_IDS {
+                    st.trunk_completed.pop_first();
+                }
+                st.max_committed_turn_seq = st.max_committed_turn_seq.max(s);
             }
             {
                 let DeferredCursorState { dispatch_seqs, unacked, .. } = &mut *st;
                 dispatch_seqs.retain(|_, seq| unacked.contains(seq));
             }
-            let safe = match st.unacked.first().copied() {
-                Some(oldest) => oldest.saturating_sub(1),
-                None => st.staged_head,
+            let oldest = st.unacked.first().copied();
+            let (safe, max_contiguous_seq, out_of_order) = match oldest {
+                Some(old) => (
+                    old.saturating_sub(1),
+                    Some(old.saturating_sub(1)),
+                    delivered.iter().copied().filter(|&s| s > old).collect(),
+                ),
+                None => (st.staged_head, None, Vec::new()),
             };
-            ((safe > st.committed).then_some(safe), delivered.into_iter().collect::<Vec<_>>())
+            let max_committed_seq =
+                (st.max_committed_turn_seq > 0).then_some(st.max_committed_turn_seq);
+            (
+                (safe > st.committed).then_some(safe),
+                CommittedTurnSeqs {
+                    delivered: delivered.into_iter().collect(),
+                    max_committed_seq,
+                    max_contiguous_seq,
+                    out_of_order,
+                },
+            )
         };
         if let Some(safe) = target {
             let persisted = self.persist_monotonic(store, principal, safe)?;
             self.observe_persisted(persisted);
         }
-        Ok(committed_seqs)
+        Ok(report)
     }
 }
 
@@ -349,6 +412,22 @@ fn mutate_wake_attempts(
     };
     let _ = store.commit_as(&caller, &[], &[op]);
     Some(map)
+}
+
+fn has_wake_attempt(store: &Store, principal: &str, seq: u64) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    let Some((owner, id)) = wake_attempts_node_id(principal) else {
+        return false;
+    };
+    store
+        .node_get(&id)
+        .ok()
+        .flatten()
+        .filter(|n| !n.deleted && n.owner == owner)
+        .and_then(|n| n.body.get("attempts")?.get(seq.to_string())?.as_u64())
+        .is_some_and(|n| n > 0)
 }
 
 fn record_wake_attempt(store: &Store, principal: &str, seq: u64) -> u32 {
@@ -536,12 +615,16 @@ pub fn register_agent_spec(
                     .unwrap_or(0);
                 let cursor_opt = crate::edges::watcher_cursor_get(store, principal).ok().flatten();
                 let cursor_seq = cursor_opt.unwrap_or(0);
-                // When a persisted watcher cursor sits behind the interrupted turn's wake `seq`,
-                // `StoreWatcher` will replay that uncommitted wake on boot — do not prematurely mark
-                // it consumed in `meta.consumed_wake_seq` / `meta.last_turn_done_ms`.
+                // When a persisted watcher cursor sits behind the interrupted turn's wake `seq`
+                // (or a first-boot watched agent with no cursor yet recorded an uncommitted wake
+                // attempt for it), `StoreWatcher` will replay that wake on boot — do not
+                // prematurely mark it consumed in `meta.consumed_wake_seq` / `last_turn_done_ms`.
+                // Unwatched callers with neither cursor nor recorded attempt still clear ghosts.
                 let will_replay_active = was_active
                     && prev_active_seq > 0
-                    && cursor_opt.is_some_and(|c| c < prev_active_seq);
+                    && (cursor_opt.is_some_and(|c| c < prev_active_seq)
+                        || (cursor_opt.is_none()
+                            && has_wake_attempt(store, principal, prev_active_seq)));
                 let next_consumed = prev_consumed
                     .max(cursor_seq)
                     .max(if was_active && !will_replay_active { prev_active_seq } else { 0 });
@@ -1131,9 +1214,15 @@ pub fn wire_store_agent_lifecycle(
                 b.role_fork.config().is_enabled_for_role(effective_fork_role.as_deref())
             }));
     let mut fork_watchers: Vec<ForkAwareWatcherSpec> = Vec::new();
-    if wrap_for_fork {
-        for (att_cfg, att_item) in atts.iter().zip(attached.iter_mut()) {
-            if !att_item.primary {
+    let mut priority_watchers: Vec<ForkAwareWatcherSpec> = Vec::new();
+    if !crate::role_fork::is_fork_process_env() {
+        for ((att_cfg, att_item), &is_scoped_pm) in
+            atts.iter().zip(attached.iter_mut()).zip(scoped_pm_flags.iter())
+        {
+            if !att_item.primary || is_scoped_pm {
+                continue;
+            }
+            if !wrap_for_fork && !att_item.watcher.as_ref().is_some_and(|w| w.turn) {
                 continue;
             }
             let Some(ref p) = att_item.principal else {
@@ -1174,7 +1263,7 @@ pub fn wire_store_agent_lifecycle(
             }
             let control_kinds = wcfg.filter.control_kinds.clone().unwrap_or_else(Vec::new);
             let cursor = cursor_map.get(&att_item.alias).cloned();
-            fork_watchers.push(ForkAwareWatcherSpec {
+            let spec = ForkAwareWatcherSpec {
                 alias: att_item.alias.clone(),
                 store: att_item.store.clone(),
                 principal: p.clone(),
@@ -1182,7 +1271,12 @@ pub fn wire_store_agent_lifecycle(
                 shutdown_targets: shut,
                 control_kinds,
                 cursor,
-            });
+            };
+            if wrap_for_fork {
+                fork_watchers.push(spec);
+            } else {
+                priority_watchers.push(spec);
+            }
         }
     }
     // Scoped `pm-<id>` shepherds own a single task; detach their watcher before
@@ -1227,9 +1321,10 @@ pub fn wire_store_agent_lifecycle(
             cursor,
         });
     }
-    let has_unwrapped_primary_watcher = attached
-        .iter()
-        .any(|a| a.primary && a.watcher.as_ref().is_some_and(|w| w.turn))
+    let has_unwrapped_primary_watcher = !priority_watchers.is_empty()
+        || attached
+            .iter()
+            .any(|a| a.primary && a.watcher.as_ref().is_some_and(|w| w.turn))
         || scoped_pm_watchers
             .iter()
             .any(|s| s.cfg.turn && pri.is_some_and(|w| w.alias == s.alias));
@@ -1265,7 +1360,7 @@ pub fn wire_store_agent_lifecycle(
             });
         }
     }
-    for spec in scoped_pm_watchers {
+    for spec in priority_watchers.into_iter().chain(scoped_pm_watchers) {
         let slot_c = RoleForkWatcherSlot::default();
         let ta = Arc::clone(&turn_active);
         ctx.source(move |sink, stop| {
@@ -1820,9 +1915,13 @@ async fn handle_presence_lifecycle(
         turn_active.store(true, Ordering::Release);
         lock_or_recover(&progress).reset();
     }
-    let force_stop = kind == "turn.done"
-        && payload["status"] == "preempted"
+    let done_status = (kind == "turn.done")
+        .then(|| payload.get("status").and_then(Value::as_str))
+        .flatten();
+    let force_stop = done_status == Some("preempted")
         && payload["force_stop"].as_bool() == Some(true);
+    let aborted_done = matches!(done_status, Some("aborted" | "cancelled" | "preempted"));
+    let errored_done = matches!(done_status, Some("error" | "failed"));
     let stopping = inp.ctx().is_some_and(|c| {
         c.cancel.is_cancelled() || c.shutting_down || c.turn_state().shutting_down
     });
@@ -1834,8 +1933,11 @@ async fn handle_presence_lifecycle(
         && payload["error"]
             .as_str()
             .is_some_and(|s| s.trim_start().starts_with("[turn parked with no active wake source:"));
-    let interrupted_turn = !parked_no_wake && (stopping || pausing || force_stop);
-    if kind == "turn.done" && payload["status"] == "denied" {
+    let interrupted_turn =
+        !parked_no_wake && (stopping || pausing || force_stop || aborted_done);
+    let uncommitted_error_turn =
+        !parked_no_wake && !interrupted_turn && (kind == "turn.error" || errored_done);
+    if kind == "turn.done" && done_status == Some("denied") {
         if let Some(denied_pl) = payload.get("payload") {
             record_delivered_store_event(&cursors, denied_pl);
         }
@@ -1855,17 +1957,37 @@ async fn handle_presence_lifecycle(
                 |t| caller_for_store_ctx(t, Some(&ws.alias), None, &def).principal,
             );
             let delivered_max = cursors.get(&ws.alias).and_then(|c| c.max_delivered_in_turn());
-            if kind == "turn.done" || (kind == "turn.error" && interrupted_turn) {
+            let mut commit_bounds: Option<(Option<u64>, Option<u64>, Vec<u64>)> = None;
+            let mut keep_unconsumed = false;
+            if kind == "turn.done" || kind == "turn.error" {
                 if let Some(cursor) = cursors.get(&ws.alias) {
-                    // Graceful mid-turn `shutdown` or pause-checkpoint interrupt emits
-                    // `turn.done` / `turn.error` after setting `shutting_down` / `pausing`; keep
-                    // its cursor uncommitted so the interrupted event replays on restart.
+                    // Graceful mid-turn `shutdown`, pause-checkpoint, or aborted/preempted turn
+                    // refunds attempts and keeps its cursor uncommitted for restart replay;
+                    // errored turns keep the attempt count (bounded by `MAX_WAKE_CRASH_ATTEMPTS`)
+                    // while also leaving the failed wake uncommitted and unconsumed.
                     if interrupted_turn {
                         let discarded = cursor.discard_turn();
                         refund_wake_attempts(&ws.store, &p, &discarded);
+                    } else if uncommitted_error_turn {
+                        // Keep `delivered_in_turn` intact across `turn.error` in case a retry/park
+                        // hook resumes and completes the same turn; discard only on terminal
+                        // `turn.done` (`error`/`failed`).
+                        let discarded = if kind == "turn.done" {
+                            cursor.discard_turn()
+                        } else {
+                            Vec::new()
+                        };
+                        keep_unconsumed = !discarded.is_empty() || cursor.has_unacked_any();
                     } else if kind == "turn.done" {
                         match cursor.commit_turn(&ws.store, &p) {
-                            Ok(committed) => clear_wake_attempts(&ws.store, &p, &committed),
+                            Ok(report) => {
+                                clear_wake_attempts(&ws.store, &p, &report.delivered);
+                                commit_bounds = Some((
+                                    report.max_committed_seq,
+                                    report.max_contiguous_seq,
+                                    report.out_of_order,
+                                ));
+                            }
                             Err(err) => {
                                 eprintln!("[store-wiring] cursor commit failed for {p}: {err}");
                             }
@@ -1886,10 +2008,24 @@ async fn handle_presence_lifecycle(
                 let _ = crate::activity::promote_turn_thinking(&ws.store, &p);
             } else if kind == "tool.call" {
                 let _ = crate::activity::record_turn_tool_call(&ws.store, &p, tool_name.as_deref());
-            } else if (kind == "turn.done" || kind == "turn.error") && interrupted_turn {
+            } else if (kind == "turn.done" || kind == "turn.error")
+                && (interrupted_turn || keep_unconsumed)
+            {
                 let _ = crate::activity::clear_interrupted_turn(&ws.store, &p);
             } else if kind == "turn.done" || kind == "turn.error" {
-                let _ = crate::activity::record_turn_end(&ws.store, &p, delivered_max);
+                let (consumed_hint, max_contig, ooo) = match commit_bounds {
+                    Some((max_committed, cap, seqs)) => {
+                        (delivered_max.max(max_committed), cap, seqs)
+                    }
+                    None => (delivered_max, None, Vec::new()),
+                };
+                let _ = crate::activity::record_turn_end_bounded(
+                    &ws.store,
+                    &p,
+                    consumed_hint,
+                    max_contig,
+                    &ooo,
+                );
             } else {
                 touch_heartbeat_throttled(&ws.store, &p, 0);
             }
@@ -1905,6 +2041,135 @@ async fn handle_presence_lifecycle(
     Ok(Output::default())
 }
 
+const WAKE_PRIORITY_HUMAN: i32 = 1;
+const WAKE_PRIORITY_URGENT: i32 = 2;
+const CONTROL_SHUTDOWN_PRIORITY: i32 = 3;
+const ORPHAN_FORK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn bind_trunk_wake_acker(
+    spec: &ForkAwareWatcherSpec,
+    slot: &RoleForkWatcherSlot,
+    self_canon: &str,
+    bound: &mut bool,
+) {
+    if *bound {
+        return;
+    }
+    let (Some(ref cursor), Some(bridge)) = (&spec.cursor, slot.get()) else {
+        return;
+    };
+    let c = Arc::clone(cursor);
+    let st = spec.store.clone();
+    let p = spec.principal.clone();
+    bridge.role_fork.set_trunk_wake_acker(
+        self_canon,
+        Arc::new(move |seq| {
+            let _ = c.ack_seq(&st, &p, seq);
+        }),
+    );
+    *bound = true;
+}
+
+struct OrphanForkMonitor {
+    store: Store,
+    principal: String,
+    self_canon: String,
+    fork_principal: String,
+    wake: StoreEvent,
+    is_followup: bool,
+    role_fork: crate::role_fork::RoleForkCoordinator,
+    stop: CancellationToken,
+}
+
+fn spawn_orphan_fork_monitor(mon: OrphanForkMonitor) {
+    let OrphanForkMonitor {
+        store,
+        principal,
+        self_canon,
+        fork_principal,
+        wake,
+        is_followup,
+        role_fork,
+        stop,
+    } = mon;
+    if !role_fork.claim_orphan_monitor(&self_canon, wake.seq) {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let st = store.clone();
+            let fp = fork_principal.clone();
+            let wseq = wake.seq;
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::role_fork::poll_orphaned_fork(&st, &fp, wseq, is_followup, epoch_now_ms())
+            })
+            .await
+            .unwrap_or(crate::role_fork::OrphanForkPoll::Running);
+            match outcome {
+                crate::role_fork::OrphanForkPoll::Running => {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(ORPHAN_FORK_POLL_INTERVAL) => {}
+                    }
+                }
+                crate::role_fork::OrphanForkPoll::Completed => {
+                    let st = store.clone();
+                    let p = principal.clone();
+                    let sc = self_canon.clone();
+                    let rf = role_fork.clone();
+                    let pl = wake.payload.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if crate::activity::record_fork_consumed_wake(&st, &p, wseq, &pl).is_ok() {
+                            rf.ack_trunk_wake(&sc, wseq);
+                        }
+                        rf.finish_orphan_monitor(&sc, wseq);
+                    })
+                    .await;
+                    break;
+                }
+                crate::role_fork::OrphanForkPoll::NeedsReplay => {
+                    let st = store.clone();
+                    let p = principal.clone();
+                    let sc = self_canon.clone();
+                    let fp = fork_principal.clone();
+                    let rf = role_fork.clone();
+                    let src = if is_followup {
+                        crate::role_fork::FORK_FOLLOWUP_SOURCE
+                    } else {
+                        crate::role_fork::FORK_RECOVERY_SOURCE
+                    };
+                    let mut pl = wake.payload.clone();
+                    if let Some(obj) = pl.as_object_mut() {
+                        obj.insert("source".into(), json!(src));
+                        obj.insert("target".into(), json!(&self_canon));
+                        if wseq > 0 {
+                            obj.insert(
+                                crate::role_fork::META_RECOVERED_WAKE_SEQ.into(),
+                                json!(wseq),
+                            );
+                        }
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let res = crate::role_fork::emit_durable_trunk_wake(
+                            &st,
+                            Some(fp.as_str()),
+                            &p,
+                            &sc,
+                            pl,
+                        );
+                        if res.is_ok() {
+                            rf.ack_trunk_wake(&sc, wseq);
+                        }
+                        rf.finish_orphan_monitor(&sc, wseq);
+                    })
+                    .await;
+                    break;
+                }
+            }
+        }
+    });
+}
+
 async fn run_fork_aware_watcher(
     spec: ForkAwareWatcherSpec,
     slot: RoleForkWatcherSlot,
@@ -1912,43 +2177,113 @@ async fn run_fork_aware_watcher(
     sink: EventQueue,
     stop: CancellationToken,
 ) {
+    let boot_store = spec.store.clone();
+    let boot_head_seq = tokio::task::spawn_blocking(move || boot_store.head_seq().unwrap_or(0))
+        .await
+        .unwrap_or(0);
     let raw_q = EventQueue::default();
-    let watcher = StoreWatcher::new(spec.store.clone(), spec.cfg)
+    let filter_for_urg = spec.cfg.filter.clone();
+    let ta_for_urg = Arc::clone(&turn_active);
+    let watcher = StoreWatcher::new(spec.store.clone(), spec.cfg.clone())
         .with_alias(&spec.alias)
-        .with_turn_active(Arc::clone(&turn_active));
+        .with_turn_active(Arc::clone(&turn_active))
+        .with_urgent_predicate(move |ev, p| {
+            if ev.kind == crate::attention_cap::EVENT_WAKE_DELIVER {
+                // Deliver urgent `wake.deliver` as a mid-turn `interrupt` only when a live turn is
+                // already running; when idle or replaying pre-boot uncommitted wakes on restart,
+                // keep it as a turn-triggering `store.event` elevated to `WAKE_PRIORITY_URGENT` so
+                // `StoreWatcher`'s pre-boot urgent skip and idle `interrupt` drop never swallow it.
+                ev.seq > boot_head_seq
+                    && ta_for_urg.load(Ordering::Acquire)
+                    && crate::role_fork::is_urgent_wake_event(ev)
+                    && impromptu_store::urgent_targets_principal(ev, p)
+            } else {
+                filter_for_urg.is_urgent_event(ev)
+                    && impromptu_store::urgent_targets_principal(ev, p)
+            }
+        });
     let watcher_task = tokio::spawn(watcher.run(raw_q.clone(), stop.clone()));
     let self_canon = impromptu_store::backend::canonical_caller_principal(&spec.principal)
         .unwrap_or_else(|_| format!("agent:{}", spec.principal));
+    let mut acker_bound = false;
+    bind_trunk_wake_acker(&spec, &slot, &self_canon, &mut acker_bound);
     loop {
-        while let Some(ev) = raw_q.try_pop() {
-            if stop.is_cancelled() {
-                break;
-            }
-            match should_suppress_for_fork(&spec.store, &slot, &self_canon, &ev, &turn_active).await {
-                ForkSuppress::Deliver => {}
-                ForkSuppress::AckNow => {
-                    if let (Some(ref cursor), Some(seq)) =
-                        (&spec.cursor, ev.payload.get("seq").and_then(Value::as_u64))
-                    {
-                        let c = Arc::clone(cursor);
-                        let st = spec.store.clone();
-                        let p = spec.principal.clone();
-                        let _ = tokio::task::spawn_blocking(move || c.ack_seq(&st, &p, seq)).await;
+        let mut drained = raw_q.drain_where(|_| true);
+        if !drained.is_empty() && !turn_active.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+            drained.extend(raw_q.drain_where(|_| true));
+        }
+        if !drained.is_empty() {
+            bind_trunk_wake_acker(&spec, &slot, &self_canon, &mut acker_bound);
+            let mut out_batch = Vec::with_capacity(drained.len());
+            let mut pending_acks = Vec::new();
+            for mut ev in drained {
+                if stop.is_cancelled() {
+                    break;
+                }
+                let seq = ev.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                match should_suppress_for_fork(
+                    &spec,
+                    &slot,
+                    &self_canon,
+                    &ev,
+                    &turn_active,
+                    boot_head_seq,
+                    &stop,
+                )
+                .await
+                {
+                    ForkSuppress::Deliver { priority } => {
+                        if priority > ev.priority {
+                            ev = ev.with_priority(priority);
+                        }
+                        let shutdown_ev = maybe_build_shutdown_event(
+                            &ev,
+                            &spec.alias,
+                            &spec.principal,
+                            &spec.shutdown_targets,
+                            &spec.control_kinds,
+                        );
+                        out_batch.push(ev);
+                        if let Some(sev) = shutdown_ev {
+                            out_batch.push(sev);
+                        }
                     }
-                    continue;
+                    ForkSuppress::HoldForFork => {
+                        if let (Some(ref cursor), true) = (&spec.cursor, seq > 0) {
+                            cursor.hold_for_fork(seq);
+                            if slot
+                                .get()
+                                .is_some_and(|b| b.role_fork.is_seq_settled(&self_canon, seq))
+                            {
+                                pending_acks.push(seq);
+                            }
+                        }
+                    }
+                    ForkSuppress::AckNow => {
+                        if seq > 0 {
+                            pending_acks.push(seq);
+                        }
+                    }
                 }
             }
-            let shutdown_ev = maybe_build_shutdown_event(
-                &ev,
-                &spec.alias,
-                &spec.principal,
-                &spec.shutdown_targets,
-                &spec.control_kinds,
-            );
-            sink.push(ev);
-            if let Some(sev) = shutdown_ev {
-                sink.push(sev);
+            if !pending_acks.is_empty() {
+                if let Some(ref cursor) = spec.cursor {
+                    let c = Arc::clone(cursor);
+                    let st = spec.store.clone();
+                    let p = spec.principal.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for seq in pending_acks {
+                            let _ = c.ack_seq(&st, &p, seq);
+                        }
+                    })
+                    .await;
+                }
             }
+            if !out_batch.is_empty() {
+                sink.push_all(out_batch);
+            }
+            continue;
         }
         if stop.is_cancelled() {
             break;
@@ -1970,7 +2305,8 @@ async fn run_fork_aware_watcher(
 const EVENT_KIND_INTERRUPT: &str = "interrupt";
 
 enum ForkSuppress {
-    Deliver,
+    Deliver { priority: i32 },
+    HoldForFork,
     AckNow,
 }
 
@@ -2003,17 +2339,22 @@ async fn claim_trunk_or_ack(
     self_canon: &str,
     seq: u64,
     reason: crate::role_fork::ForkSkipReason,
+    priority: i32,
 ) -> ForkSuppress {
-    if seq > 0
-        && bridge
-            .role_fork
-            .claim_trunk_delivery(self_canon, seq, reason)
-            .await
-            .suppresses_trunk_delivery()
-    {
+    if seq == 0 {
+        return ForkSuppress::Deliver { priority };
+    }
+    let decision = bridge.role_fork.claim_trunk_delivery(self_canon, seq, reason).await;
+    if matches!(decision, crate::role_fork::WakeForkDecision::AlreadyConsumed) {
         ForkSuppress::AckNow
+    } else if decision.suppresses_trunk_delivery() {
+        if bridge.role_fork.is_seq_in_flight(self_canon, seq) {
+            ForkSuppress::HoldForFork
+        } else {
+            ForkSuppress::AckNow
+        }
     } else {
-        ForkSuppress::Deliver
+        ForkSuppress::Deliver { priority }
     }
 }
 
@@ -2032,18 +2373,69 @@ fn tracks_mid_turn_trunk_thread(
     }
 }
 
-async fn should_suppress_for_fork(
+async fn classify_wake_replay_and_priority(
     store: &Store,
+    principal: &str,
+    self_canon: &str,
+    cursor: Option<&Arc<DeferredWatcherCursor>>,
+    sev: &StoreEvent,
+    is_boot_replay: bool,
+) -> Option<i32> {
+    let recovered_seq = sev
+        .payload
+        .get(crate::role_fork::META_RECOVERED_WAKE_SEQ)
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0);
+    if recovered_seq
+        .is_some_and(|rs| cursor.is_some_and(|c| c.has_unacked_or_completed_trunk_seq(rs)))
+    {
+        return None;
+    }
+    let st = store.clone();
+    let p = principal.to_string();
+    let sc = self_canon.to_string();
+    let ev_c = sev.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(Some(actor)) = actor_get(&st, &p) {
+            if (ev_c.seq > 0 && crate::activity::actor_fork_consumed_contains(&actor, ev_c.seq))
+                || recovered_seq
+                    .is_some_and(|rs| crate::activity::actor_fork_consumed_contains(&actor, rs))
+            {
+                return None;
+            }
+        }
+        if is_boot_replay && crate::role_fork::is_already_answered_human_wake(&st, &sc, &ev_c) {
+            let _ = crate::activity::record_fork_consumed_wake(&st, &p, ev_c.seq, &ev_c.payload);
+            return None;
+        }
+        let prio = if crate::role_fork::is_urgent_wake_event(&ev_c) {
+            WAKE_PRIORITY_URGENT
+        } else if crate::role_fork::is_prioritized_human_wake(&st, &ev_c) {
+            WAKE_PRIORITY_HUMAN
+        } else {
+            0
+        };
+        Some(prio)
+    })
+    .await
+    .unwrap_or(Some(0))
+}
+
+async fn should_suppress_for_fork(
+    spec: &ForkAwareWatcherSpec,
     slot: &RoleForkWatcherSlot,
     self_canon: &str,
     ev: &Event,
     turn_active: &AtomicBool,
+    boot_head_seq: u64,
+    stop: &CancellationToken,
 ) -> ForkSuppress {
     use crate::role_fork::{ForkSkipReason, WakeForkDecision};
 
+    let store = &spec.store;
     let is_interrupt = ev.kind == EVENT_KIND_INTERRUPT;
     if ev.kind != DEFAULT_STORE_EVENT_KIND && ev.kind != STEER_EVENT_KIND && !is_interrupt {
-        return ForkSuppress::Deliver;
+        return ForkSuppress::Deliver { priority: 0 };
     }
     let inner_kind = ev.payload.get("kind").and_then(Value::as_str).unwrap_or("");
     let seq = ev.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
@@ -2054,54 +2446,116 @@ async fn should_suppress_for_fork(
         {
             return ForkSuppress::AckNow;
         }
-        return ForkSuppress::Deliver;
+        return ForkSuppress::Deliver { priority: 0 };
     }
     if inner_kind != crate::attention_cap::EVENT_WAKE_DELIVER {
-        return ForkSuppress::Deliver;
+        return ForkSuppress::Deliver { priority: 0 };
     }
-    let Some(bridge) = slot.get() else {
-        return ForkSuppress::Deliver;
-    };
     let outer_target = wake_target(
         ev.payload.get("payload"),
         ev.payload.get("target").and_then(Value::as_str).unwrap_or(""),
     );
     let outer_targets_self = targets_principal_local(outer_target, self_canon);
+    let bridge_opt = slot.get();
     if is_interrupt {
-        return if outer_targets_self {
-            claim_trunk_or_ack(&bridge, self_canon, seq, ForkSkipReason::Urgent).await
-        } else {
-            ForkSuppress::Deliver
+        return match (outer_targets_self, bridge_opt) {
+            (true, Some(bridge)) => {
+                claim_trunk_or_ack(&bridge, self_canon, seq, ForkSkipReason::Urgent, 0).await
+            }
+            _ => ForkSuppress::Deliver { priority: 0 },
         };
     }
-    if seq > 0
-        && bridge
-            .role_fork
-            .cached_decision(self_canon, seq)
-            .is_some_and(|d| d.suppresses_trunk_delivery())
-    {
-        return ForkSuppress::AckNow;
+    if let Some(ref bridge) = bridge_opt {
+        if seq > 0 {
+            if let Some(cached) = bridge.role_fork.cached_decision(self_canon, seq) {
+                if matches!(cached, WakeForkDecision::AlreadyConsumed) {
+                    return ForkSuppress::AckNow;
+                }
+                if cached.suppresses_trunk_delivery() {
+                    if bridge.role_fork.is_seq_in_flight(self_canon, seq) {
+                        return ForkSuppress::HoldForFork;
+                    }
+                    if bridge.role_fork.is_seq_settled(self_canon, seq) {
+                        return ForkSuppress::AckNow;
+                    }
+                    // Otherwise fall through so a cached orphan-fork decision (e.g. routed first
+                    // by `relay_wake_deliver` after trunk restart) still starts its monitor.
+                }
+            }
+        }
     }
     // `StoreWatcher` omits `created_at` on `store.event` and raw `StoreEvent::payload` on mid-turn
     // `steer` previews; fall back to loading the authoritative event by `seq`.
     let mut store_ev = (ev.kind == DEFAULT_STORE_EVENT_KIND)
         .then(|| super::relay::parse_wrapped_store_event(&ev.payload))
         .flatten();
-    if store_ev.is_none() {
-        store_ev = load_store_event_by_seq(store, seq).await;
+    if store_ev.is_none() || (seq > 0 && seq <= boot_head_seq) {
+        if let Some(loaded) = load_store_event_by_seq(store, seq).await {
+            store_ev = Some(loaded);
+        }
     }
     let Some(sev) = store_ev else {
-        return if outer_targets_self {
-            claim_trunk_or_ack(&bridge, self_canon, seq, ForkSkipReason::ActiveThreadConflict).await
-        } else {
-            ForkSuppress::Deliver
+        return match (outer_targets_self, bridge_opt) {
+            (true, Some(bridge)) => {
+                claim_trunk_or_ack(
+                    &bridge,
+                    self_canon,
+                    seq,
+                    ForkSkipReason::ActiveThreadConflict,
+                    0,
+                )
+                .await
+            }
+            _ => ForkSuppress::Deliver { priority: 0 },
         };
     };
     if !targets_principal_local(wake_target(Some(&sev.payload), &sev.target), self_canon) {
-        return ForkSuppress::Deliver;
+        return ForkSuppress::Deliver { priority: 0 };
     }
+    let is_boot_replay = ev.kind == DEFAULT_STORE_EVENT_KIND && seq > 0 && seq <= boot_head_seq;
+    let Some(priority) = classify_wake_replay_and_priority(
+        store,
+        &spec.principal,
+        self_canon,
+        spec.cursor.as_ref(),
+        &sev,
+        is_boot_replay,
+    )
+    .await
+    else {
+        return ForkSuppress::AckNow;
+    };
+    let effective_prio = if ev.kind == DEFAULT_STORE_EVENT_KIND { priority } else { 0 };
+    let Some(bridge) = bridge_opt else {
+        return ForkSuppress::Deliver { priority: effective_prio };
+    };
     match bridge.decide_self_wake(&sev).await {
-        Ok(decision) if decision.suppresses_trunk_delivery() => ForkSuppress::AckNow,
+        Ok(WakeForkDecision::AlreadyConsumed) => ForkSuppress::AckNow,
+        Ok(decision @ (WakeForkDecision::Forked { .. } | WakeForkDecision::QueuedOnFork { .. })) => {
+            let (fork_principal, is_followup) = match decision {
+                WakeForkDecision::Forked { fork_principal, .. } => (fork_principal, false),
+                WakeForkDecision::QueuedOnFork { fork_principal, .. } => (fork_principal, true),
+                _ => unreachable!(),
+            };
+            if bridge.role_fork.is_seq_settled(self_canon, sev.seq) {
+                return ForkSuppress::AckNow;
+            }
+            if !bridge.role_fork.is_tracked_fork(&fork_principal)
+                && !bridge.role_fork.is_seq_in_flight(self_canon, sev.seq)
+            {
+                spawn_orphan_fork_monitor(OrphanForkMonitor {
+                    store: store.clone(),
+                    principal: spec.principal.clone(),
+                    self_canon: self_canon.to_string(),
+                    fork_principal,
+                    wake: sev,
+                    is_followup,
+                    role_fork: bridge.role_fork.clone(),
+                    stop: stop.clone(),
+                });
+            }
+            ForkSuppress::HoldForFork
+        }
         Ok(WakeForkDecision::DeliverToTrunk { reason }) => {
             if ev.kind == STEER_EVENT_KIND && tracks_mid_turn_trunk_thread(reason, &sev) {
                 let epoch = bridge.role_fork.local_turn_epoch(self_canon);
@@ -2121,13 +2575,18 @@ async fn should_suppress_for_fork(
                     }
                 }
             }
-            ForkSuppress::Deliver
+            ForkSuppress::Deliver { priority: effective_prio }
         }
-        Ok(_) => ForkSuppress::Deliver,
         Err(err) => {
             eprintln!("[role_fork] watcher wake routing failed for {self_canon}: {err}");
-            claim_trunk_or_ack(&bridge, self_canon, sev.seq, ForkSkipReason::ActiveThreadConflict)
-                .await
+            claim_trunk_or_ack(
+                &bridge,
+                self_canon,
+                sev.seq,
+                ForkSkipReason::ActiveThreadConflict,
+                effective_prio,
+            )
+            .await
         }
     }
 }
@@ -2160,7 +2619,7 @@ fn maybe_build_shutdown_event(
     if alias != DEFAULT_STORE_ALIAS {
         pl["store"] = json!(alias);
     }
-    Some(Event::new("shutdown", pl).with_priority(1))
+    Some(Event::new("shutdown", pl).with_priority(CONTROL_SHUTDOWN_PRIORITY))
 }
 
 fn targets_principal_local(target: &str, principal: &str) -> bool {
@@ -2554,8 +3013,18 @@ mod tests {
             json!({ "seq": mig.events[0].seq, "kind": "edge.put", "target": "role:lead" }),
         );
         let idle = AtomicBool::new(false);
+        let stop = CancellationToken::new();
+        let spec = ForkAwareWatcherSpec {
+            alias: "default".into(),
+            store: store.clone(),
+            principal: "lead".into(),
+            cfg: Default::default(),
+            shutdown_targets: Vec::new(),
+            control_kinds: Vec::new(),
+            cursor: None,
+        };
         assert!(matches!(
-            should_suppress_for_fork(&store, &slot, "agent:lead", &mig_ev, &idle).await,
+            should_suppress_for_fork(&spec, &slot, "agent:lead", &mig_ev, &idle, 0, &stop).await,
             ForkSuppress::AckNow
         ));
 
@@ -2576,8 +3045,8 @@ mod tests {
             json!({ "seq": normal.events[0].seq, "kind": "edge.put", "target": "role:lead" }),
         );
         assert!(matches!(
-            should_suppress_for_fork(&store, &slot, "agent:lead", &normal_ev, &idle).await,
-            ForkSuppress::Deliver
+            should_suppress_for_fork(&spec, &slot, "agent:lead", &normal_ev, &idle, 0, &stop).await,
+            ForkSuppress::Deliver { .. }
         ));
     }
 
@@ -2728,20 +3197,33 @@ mod tests {
         };
 
         let turn_active = AtomicBool::new(false);
+        let stop = CancellationToken::new();
+        let mk_spec = |st: &Store| ForkAwareWatcherSpec {
+            alias: "default".into(),
+            store: st.clone(),
+            principal: "lead".into(),
+            cfg: Default::default(),
+            shutdown_targets: Vec::new(),
+            control_kinds: Vec::new(),
+            cursor: None,
+        };
+        let spec = mk_spec(&store);
 
         // 1. Watcher-first `store.event` (no `created_at`) while idle pins `DeliverToTrunk` so a
         //    later `relay_wake_deliver` after trunk turns busy cannot fork the same `seq`.
         let w_idle = emit("t_idle", false);
         assert!(matches!(
             should_suppress_for_fork(
-                &store,
+                &spec,
                 &slot,
                 "agent:lead",
                 &as_watcher_store_event(&w_idle),
                 &turn_active,
+                0,
+                &stop,
             )
             .await,
-            ForkSuppress::Deliver
+            ForkSuppress::Deliver { priority: WAKE_PRIORITY_HUMAN }
         ));
         turn_active.store(true, Ordering::Release);
         actor_patch_meta(
@@ -2762,47 +3244,49 @@ mod tests {
         );
         assert_eq!(bridge.role_fork().active_fork_count("lead"), 0);
 
-        // 2. Relay-first fork: watcher's mid-turn `steer` preview is suppressed (`AckNow`).
+        // 2. Relay-first fork: watcher's mid-turn `steer` preview is suppressed and held until fork exit.
         let w1 = emit("t1", false);
         assert!(bridge.relay_wake_deliver(&w1).await.unwrap());
         let w1_steer = build_mid_turn_preview_event(&w1, Some("default"));
         assert!(
             matches!(
-                should_suppress_for_fork(&store, &slot, "agent:lead", &w1_steer, &turn_active)
+                should_suppress_for_fork(&spec, &slot, "agent:lead", &w1_steer, &turn_active, 0, &stop)
                     .await,
-                ForkSuppress::AckNow
+                ForkSuppress::HoldForFork
             ),
-            "forked wake must be suppressed on mid-turn steer preview"
+            "forked wake must be suppressed and held on mid-turn steer preview"
         );
 
         // 3. Relay-first queued follow-up: both `steer` and `created_at`-less `store.event` are
-        //    suppressed (`AckNow`).
+        //    suppressed and held until fork exit.
         let w1_fu = emit("t1", false);
         assert!(bridge.relay_wake_deliver(&w1_fu).await.unwrap());
         let w1_fu_steer = build_mid_turn_preview_event(&w1_fu, Some("default"));
         assert!(
             matches!(
-                should_suppress_for_fork(&store, &slot, "agent:lead", &w1_fu_steer, &turn_active)
+                should_suppress_for_fork(&spec, &slot, "agent:lead", &w1_fu_steer, &turn_active, 0, &stop)
                     .await,
-                ForkSuppress::AckNow
+                ForkSuppress::HoldForFork
             ),
-            "queued follow-up must be suppressed on mid-turn steer preview"
+            "queued follow-up must be suppressed and held on mid-turn steer preview"
         );
         let w1_fu2 = emit("t1", false);
         assert!(bridge.relay_wake_deliver(&w1_fu2).await.unwrap());
         assert!(
             matches!(
                 should_suppress_for_fork(
-                    &store,
+                    &spec,
                     &slot,
                     "agent:lead",
                     &as_watcher_store_event(&w1_fu2),
                     &turn_active,
+                    0,
+                    &stop,
                 )
                 .await,
-                ForkSuppress::AckNow
+                ForkSuppress::HoldForFork
             ),
-            "queued follow-up must be suppressed on store.event lacking created_at"
+            "queued follow-up must be suppressed and held on store.event lacking created_at"
         );
 
         // 4. Watcher-first `steer`: forks once, suppresses trunk, and relay agrees without
@@ -2810,14 +3294,16 @@ mod tests {
         let w_wf = emit("t_wf", false);
         assert!(matches!(
             should_suppress_for_fork(
-                &store,
+                &spec,
                 &slot,
                 "agent:lead",
                 &build_mid_turn_preview_event(&w_wf, Some("default")),
                 &turn_active,
+                0,
+                &stop,
             )
             .await,
-            ForkSuppress::AckNow
+            ForkSuppress::HoldForFork
         ));
         assert!(bridge.relay_wake_deliver(&w_wf).await.unwrap());
         assert_eq!(bridge.role_fork().active_fork_count("lead"), 2);
@@ -2835,8 +3321,8 @@ mod tests {
                 }),
             );
             assert!(matches!(
-                should_suppress_for_fork(&store, &slot, "agent:lead", &int_ev, &turn_active).await,
-                ForkSuppress::Deliver
+                should_suppress_for_fork(&spec, &slot, "agent:lead", &int_ev, &turn_active, 0, &stop).await,
+                ForkSuppress::Deliver { .. }
             ));
             assert!(
                 !bridge.relay_wake_deliver(&wu).await.unwrap(),
@@ -2845,25 +3331,28 @@ mod tests {
         }
         assert_eq!(bridge.role_fork().active_fork_count("lead"), 2);
 
-        // 6. Missing authoritative event on watcher lookup: already-forked `seq` still acks;
+        // 6. Missing authoritative event on watcher lookup: already-forked `seq` still suppresses;
         //    undecided `seq` delivers to trunk and pins `seq` so relay cannot fork it later.
         let empty_store = in_memory_store();
+        let empty_spec = mk_spec(&empty_store);
         assert!(matches!(
-            should_suppress_for_fork(&empty_store, &slot, "agent:lead", &w1_steer, &turn_active)
+            should_suppress_for_fork(&empty_spec, &slot, "agent:lead", &w1_steer, &turn_active, 0, &stop)
                 .await,
-            ForkSuppress::AckNow
+            ForkSuppress::HoldForFork
         ));
         let w_miss = emit("t_miss", false);
         assert!(matches!(
             should_suppress_for_fork(
-                &empty_store,
+                &empty_spec,
                 &slot,
                 "agent:lead",
                 &build_mid_turn_preview_event(&w_miss, Some("default")),
                 &turn_active,
+                0,
+                &stop,
             )
             .await,
-            ForkSuppress::Deliver
+            ForkSuppress::Deliver { .. }
         ));
         assert!(
             !bridge.relay_wake_deliver(&w_miss).await.unwrap(),
@@ -2884,14 +3373,14 @@ mod tests {
                 .await;
         }
         assert!(matches!(
-            should_suppress_for_fork(&empty_store, &slot, "agent:lead", &w1_steer, &turn_active)
+            should_suppress_for_fork(&empty_spec, &slot, "agent:lead", &w1_steer, &turn_active, 0, &stop)
                 .await,
-            ForkSuppress::AckNow
+            ForkSuppress::HoldForFork
         ));
         assert!(matches!(
-            should_suppress_for_fork(&empty_store, &slot, "agent:lead", &w1_fu_steer, &turn_active)
+            should_suppress_for_fork(&empty_spec, &slot, "agent:lead", &w1_fu_steer, &turn_active, 0, &stop)
                 .await,
-            ForkSuppress::AckNow
+            ForkSuppress::HoldForFork
         ));
 
         // 8. `extract_turn_active_threads` parses both `[store:...]` and `<system-reminder>`
@@ -2950,14 +3439,16 @@ mod tests {
         assert!(!fail_bridge.relay_wake_deliver(&w_fail).await.unwrap());
         assert!(matches!(
             should_suppress_for_fork(
-                &store,
+                &spec,
                 &fail_slot,
                 "agent:lead",
                 &build_mid_turn_preview_event(&w_fail, Some("default")),
                 &turn_active,
+                0,
+                &stop,
             )
             .await,
-            ForkSuppress::Deliver
+            ForkSuppress::Deliver { .. }
         ));
 
         std::fs::write(gate.join("release"), "go").unwrap();

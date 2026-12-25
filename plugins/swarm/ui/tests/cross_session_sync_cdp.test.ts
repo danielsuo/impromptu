@@ -2407,7 +2407,7 @@ describe(
           return {
             sawEmpty: Boolean(window.__sawEmptyFilter),
             cardHidden: Boolean(sc?.hidden),
-            mentionBadge: mb && !mb.hidden ? (mb.textContent ?? '') : '',
+            mentionBadge: mb && !mb.hidden ? (mb.querySelector('imp-icon[name="at-sign"]') ? '@' : 'no-icon:') + (mb.textContent ?? '') : '',
           };
         })()`);
         assert.equal(whileGated.sawEmpty, false, 'must not flash "No matching messages" while page 1 is loading');
@@ -2446,7 +2446,7 @@ describe(
             cardHidden: Boolean(sc?.hidden),
             feedHidden: Boolean(feed?.hidden),
             hasMore: Boolean(feed?.hasMore),
-            mentionBadge: mb && !mb.hidden ? (mb.textContent ?? '') : '',
+            mentionBadge: mb && !mb.hidden ? (mb.querySelector('imp-icon[name="at-sign"]') ? '@' : 'no-icon:') + (mb.textContent ?? '') : '',
             otherBadge: ob && !ob.hidden ? (ob.textContent ?? '') : '',
             pressed: cur?.getAttribute('aria-pressed') ?? null,
           };

@@ -2,9 +2,18 @@
 
 import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import type { JsonObject, QueryResult, TableQuerySpec, UiState as MountUiState } from '@imp/core/mount.js';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
-import type { EdgeRecord, JsonValue, NodeRecord, OutboxEntry, TableRowRecord, UiState as FullUiState } from '@imp/core/state.js';
+import type {
+  EdgeRecord,
+  InboundSyncEvent,
+  JsonValue,
+  NodeRecord,
+  OutboxEntry,
+  TableRowRecord,
+  UiState as FullUiState,
+} from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import {
   type GraphMessage,
@@ -90,6 +99,11 @@ export const EMPTY_SWARM_CHANNEL_OVERLAY: SwarmChannelOverlay = Object.freeze({
   deletes: new Map<string, SwarmChannelDeleteMark>(),
 });
 
+export interface SwarmNodeQueryOptions {
+  readonly limit?: number;
+  readonly orderBy?: { readonly field: 'updated_at' | 'id'; readonly dir: 'asc' | 'desc' };
+}
+
 export interface SwarmSharedBus {
   readonly route: Signal<SwarmRouteSnapshot>;
   readonly activeChannel: Signal<string>;
@@ -99,6 +113,13 @@ export interface SwarmSharedBus {
   readonly threadOpenIntent: Signal<'reply' | 'inspect' | null>;
   readonly mentionDraft: Signal<{ readonly text: string; readonly seq: number } | null>;
   readonly readOverride: Signal<number | null>;
+  readonly liveStreamActive: Signal<boolean>;
+  readonly liveMessages: Signal<QueryResult<NodeRecord>>;
+  readonly liveWakes: Signal<QueryResult<NodeRecord>>;
+  readonly liveTasks: Signal<QueryResult<NodeRecord>>;
+  readonly liveGoals: Signal<QueryResult<NodeRecord>>;
+  readonly liveEdges: Signal<readonly EdgeRecord[]>;
+  readonly liveResyncGen: Signal<number>;
   readonly sendCache: Map<string, SendMessageInput>;
   readonly dismissedOpIds: Set<string>;
   syncFromLocation(win: Window): void;
@@ -107,6 +128,18 @@ export interface SwarmSharedBus {
 const ROUTE_DEFAULTS: SwarmRouteSnapshot = Object.freeze({
   view: 'chat', channel: '', thread: '', q: '', filter: '', status: 'all', focus: '', agent: '', human: '', tab: 'models',
 });
+
+const EMPTY_NODES: QueryResult<NodeRecord> = Object.freeze({
+  items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: 0,
+  hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
+});
+
+const EMPTY_PAGED_NODES: QueryResult<NodeRecord> = Object.freeze({
+  items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: null,
+  hasMore: true, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
+});
+
+const EMPTY_EDGE_LIST: readonly EdgeRecord[] = Object.freeze([]);
 const ROUTE_KEYS = ['view', 'channel', 'thread', 'q', 'filter', 'status', 'focus', 'agent', 'human', 'tab'] as const;
 export const DIRECT_EDGE_SCAN_LIMIT = 512;
 
@@ -149,6 +182,13 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
       threadOpenIntent: signal<'reply' | 'inspect' | null>(null),
       mentionDraft: signal<{ readonly text: string; readonly seq: number } | null>(null),
       readOverride: signal<number | null>(null),
+      liveStreamActive: signal<boolean>(false),
+      liveMessages: signal<QueryResult<NodeRecord>>(EMPTY_PAGED_NODES),
+      liveWakes: signal<QueryResult<NodeRecord>>(EMPTY_NODES),
+      liveTasks: signal<QueryResult<NodeRecord>>(EMPTY_NODES),
+      liveGoals: signal<QueryResult<NodeRecord>>(EMPTY_NODES),
+      liveEdges: signal<readonly EdgeRecord[]>(EMPTY_EDGE_LIST),
+      liveResyncGen: signal<number>(0),
       sendCache: new Map<string, SendMessageInput>(),
       dismissedOpIds: new Set<string>(),
       syncFromLocation(w) {
@@ -328,11 +368,6 @@ export function isUnguardedState(s: AnyUiState): s is FullUiState {
   return typeof (s as { readonly dispose?: unknown }).dispose === 'function';
 }
 
-const EMPTY_NODES: QueryResult<NodeRecord> = Object.freeze({
-  items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: 0,
-  hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
-});
-
 const EMPTY_ROWS: QueryResult<TableRowRecord> = Object.freeze({
   items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: 0,
   hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
@@ -352,11 +387,9 @@ const sharedQueries = new WeakMap<object, Map<string, SharedQuerySlot<unknown>>>
 const stateOwnerKey = (state: AnyUiState): object =>
   (state.sync as unknown as object | undefined) ?? (state as unknown as object);
 
-function canonicalNodeQueryKey(tags?: readonly string[], anyTags?: readonly string[]): string {
-  const t = tags?.length ? [...new Set(tags)].sort().join('\x1f') : '';
-  const a = anyTags?.length ? [...new Set(anyTags)].sort().join('\x1f') : '';
-  return `n:${t}\0${a}`;
-}
+const srtTags = (xs?: readonly string[]): string => (xs?.length ? [...new Set(xs)].sort().join('\x1f') : '');
+const nodeQKey = (t?: readonly string[], a?: readonly string[], o?: SwarmNodeQueryOptions): string =>
+  `n:${srtTags(t)}\0${srtTags(a)}\0${o?.limit && o.limit > 0 ? o.limit : ''}\0${o?.orderBy ? `${o.orderBy.field}_${o.orderBy.dir}` : ''}`;
 
 function acquireSharedQuery<T>(
   state: AnyUiState,
@@ -400,30 +433,25 @@ function acquireSharedQuery<T>(
   return active.query;
 }
 
-/**
- * Subscribes to Store nodes, deduplicating identical live queries across co-mounted swarm surfaces
- * (`swarm.feed`, `swarm.thread`, `swarm.agents_pet`, `swarm.agents`, `swarm.omnibox.mentions`)
- * while enforcing each caller's capability guard and tearing down cleanly when the last consumer aborts.
- */
 export function queryNodes(
   state: AnyUiState,
   tags: readonly string[] | undefined,
   sig: AbortSignal,
   anyTags?: readonly string[],
+  opts?: SwarmNodeQueryOptions,
 ): ReadonlySignal<QueryResult<NodeRecord>> {
-  if (typeof state.query !== 'function') return { value: EMPTY_NODES, peek: () => EMPTY_NODES };
+  if (!state.query) return { value: EMPTY_NODES, peek: () => EMPTY_NODES };
   const spec = {
     kind: 'nodes' as const,
     ...(tags?.length ? { tags } : {}),
     ...(anyTags?.length ? { anyTags } : {}),
+    ...(opts?.limit && opts.limit > 0 ? { limit: opts.limit } : {}),
+    ...(opts?.orderBy ? { orderBy: opts.orderBy } : {}),
   };
   const open = (s: AbortSignal): ReadonlySignal<QueryResult<NodeRecord>> =>
     state.query!(spec, { signal: s }) as unknown as ReadonlySignal<QueryResult<NodeRecord>>;
-  return acquireSharedQuery(state, canonicalNodeQueryKey(tags, anyTags), sig, open, () => {
-    // Enforce caller's `guardState` capability check without registering a second live network query.
-    const probe = new AbortController();
-    probe.abort();
-    state.query!(spec, { signal: probe.signal });
+  return acquireSharedQuery(state, nodeQKey(tags, anyTags, opts), sig, open, () => {
+    const probe = new AbortController(); probe.abort(); state.query!(spec, { signal: probe.signal });
   });
 }
 
@@ -717,7 +745,7 @@ export interface OptimisticSlotStore<T> {
   set(key: string, entry: T | null): void;
   settle(key: string, gen: number, matches: boolean, res: unknown, qr: QueryResult<unknown>): void;
   reconcile(qr: QueryResult<unknown>, matches: (key: string, entry: T) => boolean, sig: AbortSignal): void;
-  checkReset(sync: { readonly storeId: string; readonly lastSeq: number } | undefined, sig: AbortSignal): void;
+  checkReset(sync: { readonly storeId: string; readonly storeEpoch?: number } | undefined, sig: AbortSignal): void;
 }
 
 /** Creates an `ackSeq`-aware optimistic slot map so settled local toggles never mask later remote writes. */
@@ -728,11 +756,10 @@ export function createOptimisticSlotStore<T>(state: AnyUiState): OptimisticSlotS
   const generations = new Map<string, number>();
   const init = state.sync?.peek();
   let lastStoreId: string | null = init?.storeId ?? null;
-  let lastSeq: number | null = typeof init?.lastSeq === 'number' ? init.lastSeq : null;
+  let lastStoreEpoch: number | null = init ? (typeof init.storeEpoch === 'number' ? init.storeEpoch : 0) : null;
   const syncedPast = (ack: number, qr: QueryResult<unknown>): boolean => {
     if (qr.completeness !== 'complete') return false;
-    const s = state.sync?.peek().lastSeq;
-    return Math.max(typeof qr.asOfSeq === 'number' ? qr.asOfSeq : 0, typeof s === 'number' ? s : 0) >= ack;
+    return (typeof qr.asOfSeq === 'number' ? qr.asOfSeq : 0) >= ack;
   };
   const set = (key: string, entry: T | null): void => {
     ackSeqs.delete(key);
@@ -774,11 +801,11 @@ export function createOptimisticSlotStore<T>(state: AnyUiState): OptimisticSlotS
     },
     checkReset(sync, sig) {
       if (!sync) return;
-      const nextSeq = typeof sync.lastSeq === 'number' ? sync.lastSeq : null;
+      const nextEpoch = typeof sync.storeEpoch === 'number' ? sync.storeEpoch : 0;
       const reset = (lastStoreId !== null && sync.storeId !== lastStoreId)
-        || (lastStoreId === sync.storeId && lastSeq !== null && nextSeq !== null && nextSeq < lastSeq);
+        || (lastStoreId === sync.storeId && lastStoreEpoch !== null && nextEpoch !== lastStoreEpoch);
       lastStoreId = sync.storeId;
-      lastSeq = nextSeq;
+      lastStoreEpoch = nextEpoch;
       if (!reset || (!values.peek().size && !ackSeqs.size && !queues.size)) return;
       ackSeqs.clear();
       for (const [k, g] of generations) generations.set(k, g + 1);
@@ -924,6 +951,7 @@ function sameGraphMessage(
     && a.errorMessage === b.errorMessage
     && a.tainted === b.tainted
     && a.isAudit === b.isAudit
+    && a.sourceView === b.sourceView
     && sameStringList(a.tags, b.tags)
     && sameStringList(a.mentions, b.mentions)
     && sameStringList(a.about, b.about)
@@ -1013,6 +1041,7 @@ export function collectGraphEdges(
   actorNodes: readonly NodeRecord[],
   focusThreadId?: string,
   getFallbackEdges?: () => readonly EdgeRecord[],
+  liveEdges?: readonly EdgeRecord[],
 ): readonly EdgeRecord[] {
   const out: EdgeRecord[] = [];
   const seen = new Set<string>();
@@ -1023,15 +1052,18 @@ export function collectGraphEdges(
     }
   };
   if (getFallbackEdges) pushAll(getFallbackEdges());
+  if (liveEdges) pushAll(liveEdges);
   if (!hasFullEdges(state)) return out;
+  const readEdges = (id: string, dir: 'out' | 'in', kind?: string): readonly EdgeRecord[] =>
+    liveEdges !== undefined ? state.edges(id, dir, kind).peek() : state.edges(id, dir, kind).value;
   if (messageNodes.length <= DIRECT_EDGE_SCAN_LIMIT) {
-    for (const n of messageNodes) pushAll(state.edges(n.id, 'out').value);
+    for (const n of messageNodes) pushAll(readEdges(n.id, 'out'));
   } else if (focusThreadId) {
-    pushAll(state.edges(focusThreadId, 'in').value);
-    pushAll(state.edges(focusThreadId, 'out').value);
+    pushAll(readEdges(focusThreadId, 'in'));
+    pushAll(readEdges(focusThreadId, 'out'));
   }
   if (actorNodes.length <= DIRECT_EDGE_SCAN_LIMIT) {
-    for (const a of actorNodes) pushAll(state.edges(a.id, 'out', 'working_on').value);
+    for (const a of actorNodes) pushAll(readEdges(a.id, 'out', 'working_on'));
   }
   return out;
 }
@@ -1095,6 +1127,7 @@ export async function enqueueSwarmMessage(
     readonly text: string;
     readonly replyTo?: string | null;
     readonly channel?: string | null;
+    readonly sourceView?: string | null;
     readonly author?: string;
     readonly clientOpId?: string;
     readonly id?: string;
@@ -1116,6 +1149,7 @@ export async function enqueueSwarmMessage(
     ...(raw.author ? { author: raw.author } : {}),
     ...(raw.replyTo ? { replyTo: raw.replyTo } : {}),
     ...(raw.channel ? { channel: raw.channel } : {}),
+    ...(raw.sourceView !== undefined ? { sourceView: raw.sourceView } : {}),
     ...(raw.attachments?.length ? { attachments: raw.attachments } : {}),
     ...(raw.about?.length ? { about: raw.about } : {}),
     ...(raw.tags?.length ? { tags: raw.tags } : {}),
@@ -1311,4 +1345,167 @@ export async function restoreFailedDraft(
     dismissOutboxOp(state, bus, msg.clientOpId);
   }
   return { restored: accepted, text };
+}
+
+export type SwarmStoreDeltaEvent = Extract<InboundSyncEvent, { readonly kind: 'delta' | 'resync' }>;
+export type SwarmSubscribeStoreDelta = (
+  listener: (ev: SwarmStoreDeltaEvent) => void,
+  signal?: AbortSignal,
+  tables?: readonly string[],
+) => () => void;
+
+export interface LazyNodeQuery {
+  readonly query: ReadonlySignal<QueryResult<NodeRecord>>;
+  ensure(): ReadonlySignal<QueryResult<NodeRecord>>;
+  isStarted(): boolean;
+}
+
+
+const NO_EDGES: readonly EdgeRecord[] = Object.freeze([]);
+const capMap = <V>(m: Map<string, V>, max: number): void => { while (m.size > max) m.delete(m.keys().next().value!); };
+
+export function lazyQueryNodes(
+  state: AnyUiState,
+  tags: readonly string[] | undefined,
+  sig: AbortSignal,
+  anyTags?: readonly string[],
+  opts?: SwarmNodeQueryOptions & { readonly fallback?: ReadonlySignal<QueryResult<NodeRecord>> },
+): LazyNodeQuery {
+  const empty = opts?.fallback ?? { value: EMPTY_NODES, peek: () => EMPTY_NODES };
+  const ref = signal<ReadonlySignal<QueryResult<NodeRecord>>>(empty);
+  let cur: ReadonlySignal<QueryResult<NodeRecord>> | null = null;
+  return {
+    query: computed(() => ref.value.value),
+    ensure: () => cur ?? (sig.aborted ? empty : (ref.value = cur = queryNodes(state, tags, sig, anyTags, opts))),
+    isStarted: () => cur !== null,
+  };
+}
+
+const buildLiveNodeQr = (m: ReadonlyMap<string, NodeRecord>, asOfSeq: number, hasMore: boolean): QueryResult<NodeRecord> => {
+  const items = m.size ? Object.freeze([...m.values()]) : EMPTY_NODES.items;
+  return { ...EMPTY_NODES, items, totalKnown: items.length, totalExact: hasMore ? null : items.length, hasMore, asOfSeq };
+};
+
+export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubscribeStoreDelta, sig: AbortSignal, client?: ImpClient): () => void {
+  if (sig.aborted) return () => {};
+  const pend = new Map<string, number>(), edges = new Map<string, EdgeRecord>();
+  const buckets = [
+    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('message') || t.includes('post'), 512, true, bus.liveMessages],
+    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('swarm_wake'), 256, false, bus.liveWakes],
+    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('task'), 256, false, bus.liveTasks],
+    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('goal'), 256, false, bus.liveGoals],
+  ] as const;
+  let seq = 0, gen = 0;
+  const syncB = (m: Map<string, NodeRecord>, n: NodeRecord, ok: boolean, max: number): boolean =>
+    !ok || n.deleted ? m.delete(n.id) : (m.delete(n.id), m.set(n.id, n), capMap(m, max), true);
+  const hydrate = (id: string, ver: number, sid?: string): void => {
+    if (!client || sig.aborted || (pend.get(id) ?? -1) >= ver) return;
+    pend.set(id, ver);
+    const g = gen;
+    void client.json<{ Node?: Record<string, unknown> }>(sid && sid !== 'default' ? `/api/read?store_id=${encodeURIComponent(sid)}` : '/api/read', {
+      method: 'POST', cache: 'no-store', signal: sig, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ Node: { id } }),
+    }).then((raw) => {
+      const r = !sig.aborted && g === gen && (pend.get(id) ?? -1) >= ver ? raw?.Node : undefined;
+      if (!r || typeof r['id'] !== 'string' || !r['id'] || !r['body'] || typeof r['body'] !== 'object' || Array.isArray(r['body']) || r['deleted'] === true) return;
+      const n: NodeRecord = {
+        id: r['id'], version: typeof r['version'] === 'number' ? r['version'] : 1, updated_at: typeof r['updated_at'] === 'number' ? r['updated_at'] : 0,
+        owner: typeof r['owner'] === 'string' ? r['owner'] : '', deleted: false,
+        tags: Array.isArray(r['tags']) ? r['tags'].filter((t): t is string => typeof t === 'string') : [], body: r['body'] as JsonObject,
+      };
+      for (const [m, ok, max, more, s] of buckets) {
+        if ((m.get(id)?.version ?? 0) <= n.version && syncB(m, n, ok(n.tags), max)) s.value = buildLiveNodeQr(m, seq, more);
+      }
+    }).catch(() => {}).finally(() => { if (pend.get(id) === ver) pend.delete(id); });
+  };
+  const clearAll = (next: number): void => {
+    gen += 1; pend.clear(); seq = next;
+    for (const [m, , , more, s] of buckets) {
+      const had = m.size > 0; m.clear();
+      if (had || (more && next !== s.peek().asOfSeq)) s.value = more ? buildLiveNodeQr(m, seq, true) : EMPTY_NODES;
+    }
+    if (edges.size) { edges.clear(); bus.liveEdges.value = NO_EDGES; }
+  };
+  bus.liveStreamActive.value = true;
+  const unsub = subscribe((ev) => {
+    if (sig.aborted) return;
+    if (ev.kind === 'resync') { clearAll(ev.headSeq ?? 0); bus.liveResyncGen.value = bus.liveResyncGen.peek() + 1; return; }
+    if (ev.lastSeq > seq) seq = ev.lastSeq;
+    const dirty = [false, false, false, false];
+    let dE = false;
+    for (const op of ev.ops) {
+      if (op.kind === 'put_node') buckets.forEach(([m, ok, max], i) => { if (syncB(m, op.node, ok(op.node.tags), max)) dirty[i] = true; });
+      else if (op.kind === 'patch_node') buckets.forEach(([m], i) => {
+        const c = m.get(op.id); if (!c) return;
+        const body: Record<string, JsonValue> = { ...c.body };
+        for (const [k, v] of Object.entries(op.patch)) v === undefined ? delete body[k] : (body[k] = v);
+        m.set(op.id, { ...c, body, version: op.version, updated_at: op.updated_at }); dirty[i] = true;
+      });
+      else if (op.kind === 'set_tags') {
+        const omit = (op as { readonly bodyOmitted?: boolean }).bodyOmitted === true;
+        let need = false;
+        buckets.forEach(([m, ok, max, more], i) => {
+          const c = m.get(op.id), hit = ok(op.tags);
+          if (omit) {
+            if (!hit) { if (m.delete(op.id)) dirty[i] = true; }
+            else if (!c || op.version > c.version || op.version === 0) need = true;
+          } else if (c) {
+            if (syncB(m, { ...c, tags: op.tags, version: op.version, updated_at: op.updated_at }, hit, max)) dirty[i] = true;
+          } else if (more && hit && op.version > 0) need = true;
+        });
+        if (need) hydrate(op.id, Math.max(1, op.version), ev.storeId);
+        else if (omit) pend.delete(op.id);
+      }
+      else if (op.kind === 'delete_node') {
+        pend.delete(op.id); buckets.forEach(([m], i) => { if (m.delete(op.id)) dirty[i] = true; });
+        const dst = /^(?:human|agent|role|node):/.test(op.id) ? op.id : `node:${op.id}`;
+        for (const [k, e] of [...edges]) if (e.src === op.id || e.dst === dst) { edges.delete(k); dE = true; }
+      } else if (op.kind === 'put_edge') {
+        const e = op.edge, k = `${e.src}\0${e.kind}\0${e.dst}`;
+        edges.delete(k); edges.set(k, e); capMap(edges, 1024); dE = true;
+      } else if (op.kind === 'delete_edge') {
+        for (const [k, e] of [...edges]) if (e.src === op.src && (!op.dst || e.dst === op.dst) && (!op.edgeKind || e.kind === op.edgeKind)) { edges.delete(k); dE = true; }
+      }
+    }
+    buckets.forEach(([m, , , more, s], i) => { if (dirty[i]) s.value = buildLiveNodeQr(m, seq, more); });
+    if (dE) bus.liveEdges.value = edges.size ? Object.freeze([...edges.values()]) : NO_EDGES;
+  }, sig);
+  const stop = (): void => { unsub(); bus.liveStreamActive.value = false; clearAll(0); };
+  sig.addEventListener('abort', stop, { once: true });
+  return stop;
+}
+
+export function resolveVisibleKnowledgeNodes(state: AnyUiState, msgNodes: readonly NodeRecord[], knLazy: LazyNodeQuery): readonly NodeRecord[] {
+  const cur = knLazy.query.value.items;
+  if (knLazy.isStarted()) return cur;
+  const out: NodeRecord[] = [], seen = new Set<string>();
+  for (const n of msgNodes) {
+    if (n.deleted) continue;
+    const b = n.body, t = [b['text'], b['body'], b['content']].find((v): v is string => typeof v === 'string') ?? '';
+    if (!t.includes('://')) continue;
+    for (const r of extractAuxRefs(t)) {
+      const h = r.scheme !== 'artifact' && state.node?.(r.id).peek() as unknown as NodeRecord | undefined;
+      if (!h || h.deleted) { queueMicrotask(knLazy.ensure); return out; }
+      if (!seen.has(r.id)) { seen.add(r.id); out.push(h); }
+    }
+  }
+  return out.length ? out : cur;
+}
+
+export function openSurfaceQueries(
+  state: AnyUiState, bus: SwarmSharedBus, sig: AbortSignal, useLive: boolean,
+  knTags: readonly string[], wakeTag: string, lazyTask: boolean,
+) {
+  const rec: SwarmNodeQueryOptions = { limit: 100, orderBy: { field: 'updated_at', dir: 'desc' } };
+  const q = (any: readonly string[]) => queryNodes(state, undefined, sig, any);
+  const knL = useLive ? lazyQueryNodes(state, undefined, sig, knTags, rec) : null;
+  const knQuery = knL ? knL.query : q(knTags);
+  const taskLazy = useLive && lazyTask ? lazyQueryNodes(state, undefined, sig, ['task'], { ...rec, fallback: bus.liveTasks }) : null;
+  return {
+    msgQuery: useLive ? bus.liveMessages : q(['message', 'post']),
+    knQuery,
+    wakesQuery: useLive ? bus.liveWakes : q([wakeTag]),
+    taskQuery: taskLazy ? taskLazy.query : useLive ? bus.liveTasks : q(['task']),
+    taskLazy,
+    resolveKn: (m: readonly NodeRecord[]) => (knL ? resolveVisibleKnowledgeNodes(state, m, knL) : knQuery.value.items),
+  };
 }

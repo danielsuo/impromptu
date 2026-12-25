@@ -256,7 +256,7 @@ Byte units below are binary (`1 KB = 1 KiB = 1,024 B`,
 | **Origin connections & coalescing (`N` open tabs)** | `1` SharedWorker SSE + per-tab uncoalesced GETs (dup `2×` in 1 tab) | `1` SSE, `<= 4` GETs, `0` dups | **`1` SSE + `<= 4` concurrent origin reads across all `N` tabs**, **`0` duplicate in-flight GETs** | `INV-PERF-CONN-01` |
 | **Prefetch discipline** — concurrency / waste / cancel latency / data-saver | Ad hoc (`0` shared scheduler) | `<= 1` slot, abort `< 1 ms` | **`<= 1` concurrent prefetch** (`<= 2` on HTTP/2 loopback), **`<= 256 KB/min`**, **`>= 40%` hit rate** (auto-backoff below `20%`), **`0` prefetches** on `Save-Data`/`2g`/hidden/offline | `INV-PERF-PREFETCH-01` |
 | **Server hot-read latency & `304` short-circuit** | `/api/feed` `894 ms`, `/api/models/catalog` `609 ms` (`304: 503 ms`), `/api/diff/changes` `444 ms`, `/api/inbox` `279 ms`, `/api/flywheel/health` `299 ms` | `p95 <= 30 ms`, `304 <= 3 ms` | **Hot GET `p95 <= 15 ms` (loopback), `304 p99 <= 2 ms` (zero DB/RPC on `rev` match)**; inline item `<= 16 KiB`; page `<= 128 KiB` raw | `INV-PERF-SRV-01` |
-| **Cache safety & plugin isolation** | Scoped IDB (`imp-ui-v2:<inst>:<principal>:<store>`), `0` per-plugin perf caps | Per-plugin static + runtime caps | **`0` cross-principal/cross-store cache hits**; sign-out wipes L1+L2+SW+prefetch across tabs in **`<= 250 ms`**; `@imp/core <= 114 KiB` gz; per-plugin entry `<= 60 KiB` gz | `INV-PERF-SAFE-01` |
+| **Cache safety & plugin isolation** | Scoped IDB (`imp-ui-v2:<inst>:<principal>:<store>`), `0` per-plugin perf caps | Per-plugin static + runtime caps | **`0` cross-principal/cross-store cache hits**; sign-out wipes L1+L2+SW+prefetch across tabs in **`<= 250 ms`**; `@imp/core <= 118 KiB` gz; per-plugin entry `<= 60 KiB` gz | `INV-PERF-SAFE-01` |
 
 <!-- mdformat on -->
 
@@ -408,7 +408,23 @@ is partitioned against landed and in-flight work across both streams:
     SWR; and iOS `WKWebView` optimistic warmed Zone B boot + `32 MiB` mobile
     blob cap + memory-warning revocation.
 
-### 4.2 Currently In-Flight (Integrate & Verify Against `M0`–`M3` Invariants)
+-   **`S3b`–`S3d` (`task-346`, `task-349`, `task-362`, done), `S4d` (`task-345`,
+    done), `S5d`–`S5f` (`task-347`, `task-355`, `task-363`, done), `S6b`–`S6c`
+    (`task-350`, `task-344`, done), & `S9` (`task-378`, done):** Active `/sw.js`
+    `navigationPreload` + hot-reload rollover, server-side coarse pre-gzipped
+    ESM chunk packing, dynamic `import()` splitting of `settings.ts`/
+    `feedback.ts` out of `shell.ts`, generic `[[ui.pages]]` intent prefetch,
+    keep-alive split detail panes + inactive `content-visibility` + paused
+    hidden `ResizeObserver`s + active-page-only boot + deferred
+    `hydrateSettings`, abort-safe single-flight GET dedup, Swarm/Workbench
+    thumbnail isolation + scoped incident `StoreRead::Snapshot` edges (deleting
+    the full-store `Edges` dump), virtualized Tasks board lists + `O(N)`
+    revision-tuple diffing, and shift-left verifier/microbench/CDP gates
+    (`verifiers/{doctor,perf_ratchet,test}.sh`, tightened
+    `verifiers/perf_ratchet.toml`, `ui/tests/s2a_state_perf.test.ts`, and
+    `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
+
+### 4.2 Landed Parallel Slices & Residual `M0`–`M3` Scope (Integrate & Verify)
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -420,7 +436,7 @@ is partitioned against landed and in-flight work across both streams:
 | **`S3b` (`task-346`) & `S3c` (`task-349`)** | SW `navigationPreload` + hot-reload rollover; server-side coarse pre-gzipped ESM chunk packing (`141 -> ~8-12` chunks). | Adds dynamic `import()` splitting of `settings.ts`/`omnibox.ts`/`feedback.ts` (`786.8 KB` raw) out of `shell.ts`, build-time minification/dead-code strip of the `5.95 MB` plugin JS, active-route-only plugin CSS, and `GET /` `SHELL_STORE_CACHE` decoupling from `db_stamp` (`495 ms -> < 5 ms`). |
 | **`S4d` (`task-345`) & `S6c` (`task-344`)** | Keep-alive `[[ui.pages]]` split panes, inactive `content-visibility`, pause hidden `ResizeObserver`s, active-page-only boot, deferred `hydrateSettings`. | Caps warm-frozen views at `K = 2` LRU with full reactive subscription hibernation (`AbortController` teardown -> `< 64 KB` L1 state) so visiting 10+ plugin pages never grows DOM to `9k+` or listeners to `7k+`; skips no-op resize on unhide; splits `/api/settings` values (`< 8 KB`) from schema docs (`432 KB`). |
 | **`S5d` (`task-347`) & `S5e` (`task-355`)** | Abort-safe single-flight GET dedup in `ui/core/host/client.ts`; Swarm inline attachment thumbnails + bounded thread/agent prefetch. | Extends thumbnail URLs to Workbench attachment tray, Tasks detail, and `offline_cache.ts:3394` IDB blob caching (never cache multi-MB originals during passive browse); unifies Swarm (`S5e`) and landed Diff (`S7a` / `task-348`) prefetch onto shared `@imp/core/prefetch` budget/abort/cellular governor. |
-| **`S6b` (`task-350`) & unscoped `S9` (parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` tracks Instant Loads budget verification under parent `task-318` (no child card opened yet). | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and fulfills `S9` under `task-318` with the 4-tier anti-drift ratchet. |
+| **`S6b` (`task-350`) & `S9` (`task-378`, parent `task-318`)** | Virtualized Tasks board lists + `O(N)` revision-tuple diffing; `S9` lands shift-left static/ratchet tightening (`verifiers/{doctor,perf_ratchet}.sh` + `verifiers/perf_ratchet.toml`), `ui/tests/s2a_state_perf.test.ts` wiring in `verifiers/test.sh`, and real-server desktop + `4×`-CPU mobile CDP perf/zero-flash/security gates in `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`. | Extends virtualization + CSS containment + event delegation to Swarm feed/agents (`792 ms` switch, `38/40` slow scroll frames), generalizes `@imp/core/prefetch` to nav items, channels, threads, tasks, and flywheel rows, and adds `M3.2` 30-plugin scale simulation plus `M3.3`–`M3.4` PromoteTrain & `perf_hygiene` tiers. |
 
 <!-- mdformat on -->
 
@@ -486,7 +502,8 @@ is partitioned against landed and in-flight work across both streams:
 
 Slices are single-concern, file-disjoint, sequenced by **measured ms/KB saved
 per line changed**, and preserve a clean kernel boundary (`0` edits to `core/`,
-`@imp/core` stays well below its `114 KiB` gz cap). Wait for in-flight
+`@imp/core` stays within `114 KiB` main-thread / `118 KiB` total gz, and
+`state.js <= 12 KiB` gz). Wait for in-flight
 `task-344..347, 349, 350, 355` and multi-tab lock-in to land (or fold directly
 where noted) before opening touching slices.
 
@@ -690,9 +707,12 @@ protected by the same pending-change owner-waiver guard as
 Blocks every violating commit/CL before review:
 
 1.  **Aggregate + per-plugin byte ratchets (closes the `5.95 MB` blind spot):**
-    -   Existing `@imp/core <= 114 KiB` gz, per-module `<= 12 KiB` gz,
+    -   Existing `@imp/core <= 114 KiB` main-thread gz (`<= 118 KiB` total incl.
+        `host/sse_worker.js`), per-module `<= 12 KiB` gz (incl. `state.js`),
         `<imp-plot> <= 18 KiB` gz, and packed + `<imp-shell>` boot closure
-        `<= 30 KiB` gz (`verifiers/doctor.sh:2144-2211, 3504-3759`) retained.
+        `<= 30 KiB` gz (`verifiers/doctor.sh`) retained, alongside zero-cap bans
+        on full-store `Edges` dumps and static `settings`/`feedback` imports in
+        `boot.ts`/`shell.ts` (`verifiers/perf_ratchet.sh`).
     -   **New:** Cold `/` route static+preload JS closure `<= 220 KiB` gz
         (ratcheted monotonically in `perf_ratchet.toml`); cold `/` CSS closure
         `<= 40 KiB` gz; `<= 6` `<link rel="modulepreload">` entries; per-plugin

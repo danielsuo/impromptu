@@ -58,6 +58,7 @@ pub enum TaskDefaultTab {
     #[default]
     Global,
     Explore,
+    Pipeline,
 }
 
 impl TaskDefaultTab {
@@ -66,6 +67,7 @@ impl TaskDefaultTab {
         match self {
             Self::Auto | Self::Attention | Self::Global => Self::Global,
             Self::Explore => Self::Explore,
+            Self::Pipeline => Self::Pipeline,
         }
     }
 }

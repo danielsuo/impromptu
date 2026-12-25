@@ -31,7 +31,10 @@ change when contracts shift.
     criteria `<= 4` observable bullets; non-trivial slices declare `3–5`
     must-handle edge cases (+ exact oracle) and non-goals, running in isolated
     workspaces. Single-concern means root-cause fix + dead-code deletion, never
-    a LOC-gaming workaround.
+    a LOC-gaming workaround. At UI intake/task-scoping, record the mandatory
+    2-line **UI Generalization Check** (§1.3); split large migrations into a
+    shared-primitive-first slice plus an immediately queued sibling-adoption
+    slice.
 2.  **Three-Part Decision Packets**: Whenever waiting on an owner or lead
     ruling, set `waiting:<target>` and post
     `{done_summary, decision_question, options_with_recommended_default}` (2–3
@@ -44,10 +47,18 @@ change when contracts shift.
     routine milestone/completion updates.
 3.  **Plan, Bitter-Lesson Hygiene & Proportional Tests**: On non-trivial slices,
     post a `<= 3`-bullet plan citing `>= 1` principle from
-    [`../../../../skills/references/principles/`](../../../../skills/references/principles/)
+    [`skills/references/principles/`](../../../../skills/references/principles/)
     and naming the single owning plugin for any shared node/edge/event/config
-    seam (skip plan posts on trivial single-package UI tweaks). Reuse workspace
-    and dependency helpers; delete superseded code/tests in the same change.
+    seam (skip plan posts on trivial single-package UI tweaks). Every worker UI
+    plan-first contract (or receipt if skipped) MUST record the 2-line **UI
+    Generalization Check** before editing: (1) *Sibling scan* — grep all
+    `plugins/*/ui/` for views sharing the pattern; (2) *Abstraction call* —
+    reuse/extend the `specs/visual-style.md` §7 owner, extract into
+    `ui/components/` or `ui/core/` on the rule of two (`>= 2` views; never
+    speculative 1-caller wrappers or `plugins/<a>/ui` -> `plugins/<b>/ui`
+    imports), or stay local with a 1-line domain-unique rationale. Reuse
+    workspace/dependency helpers; delete superseded code/tests in the same
+    change.
     Keep deferred tools KV-prefix-stable via `tool_search` + `tool_execute`
     (`BTreeMap` order, zero mid-turn `tools[]` mutation) and ablate prompt/skill
     edits via `eval compare`. Add a failing-first behavioral regression test for
@@ -97,10 +108,11 @@ change when contracts shift.
     other slices use single-pass `1/1` review (`2/2` only for high-risk
     ABI/infra): audit diff, stage captures, and receipts without duplicate
     passing runs; reject (`changes`) only on `P0`/`P1`
-    ([`../../../../skills/review/SKILL.md`](../../../../skills/review/SKILL.md));
+    ([`skills/review/SKILL.md`](../../../../skills/review/SKILL.md));
     approve over `P2`/`P3` with fold notes. Shift any defect class caught `2x`
     left into deterministic checks (`verifiers/doctor.sh`, `ContractGraph`,
-    `store.commit.before`, or `ui/tests/invariants.test.ts`).
+    `store.commit.before`, or `ui/tests/invariants.test.ts`); graduate any
+    `2x`-repeated UI feedback into a shared primitive + verifier check.
 6.  **`MergeTrain`, `PromoteTrain`, `LandingGate` & Self-Cleanup**
     ([`references/operations.md`](references/operations.md) §1–§2): On
     `status:approved`, `plugins/flywheel` (`MergeTrain` + `PromoteTrain`)
@@ -197,18 +209,17 @@ sweeps):
     and sync TS DOM modules use `*_render.ts` (zero network/storage I/O,
     `innerHTML` wipes, timers, or sync layout reads), enforced by `doctor.sh`.
 -   **Instant (`0 ms`) Optimistic UI Actions**
-    ([`../../../../ui/skills/ui-interactions/SKILL.md`](../../../../ui/skills/ui-interactions/SKILL.md)
-    §2, [`../../../../specs/visual-style.md`](../../../../specs/visual-style.md)
-    §5.4): User actions respond visually on the click frame even when backing
-    RPCs are slow. Apply `two-way` mutations synchronously via non-destructive,
-    generation-fenced overlays (no pre-`200` cached-version bumps, per-item
-    dedup, focus handoff on removal) and cue one `<imp-toast>` working indicator
-    (`tone: 'info'`, `durationMs: 0`) that morphs in place on settle
-    (`ok`/`neutral` + `Undo`, `(queued)` when outbox-backed, rollback +
-    `warn`/`danger` on `409`/failure; dismiss on `401`/scope switch/unmount).
-    Confirm `one-way` actions via `<imp-confirm-gate>` first (fail closed
-    offline), and show immediate working feedback without faking completion for
-    server-computed outcomes.
+    ([`ui-interactions`](../../../../ui/skills/ui-interactions/SKILL.md) §2,
+    [`specs/visual-style.md`](../../../../specs/visual-style.md) §5.5):
+    Respond visually on the click frame even on slow RPCs. Apply `two-way`
+    mutations synchronously via non-destructive, generation-fenced overlays (no
+    pre-`200` cached-version bumps, per-item dedup, focus handoff on removal);
+    cue one `<imp-toast>` working indicator (`tone: 'info'`, `durationMs: 0`)
+    that morphs in place on settle (`ok`/`neutral` + `Undo`, `(queued)` when
+    outbox-backed, rollback + `warn`/`danger` on `409`/failure; dismiss on
+    `401`/scope switch/unmount). Confirm `one-way` actions via
+    `<imp-confirm-gate>` first (fail closed offline); show immediate working
+    feedback without faking completion for server-computed outcomes.
 
 ## 4. Progressive-Disclosure Reference Router
 

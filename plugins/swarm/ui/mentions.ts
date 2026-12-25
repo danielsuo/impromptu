@@ -2,6 +2,7 @@
 // Zero DOM globals at module evaluation time so pure Node tests can import safely.
 
 import type { BadgeTone, BadgeVariant, ImpBadge } from '@imp/components/badge.js';
+import type { IconName } from '@imp/components/icon.js';
 import { formatRelativeTime } from '@imp/core/format.js';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import type { NodeRecord } from '@imp/core/state.js';
@@ -238,6 +239,10 @@ function setDataFlag(el: HTMLElement, key: string, on: boolean): boolean {
   return true;
 }
 
+export const MENTION_BADGE_ICON = 'at-sign' as const;
+export const UNREAD_BADGE_ICON = 'mail' as const;
+const BADGE_ICON_SIZE = '12';
+
 function makeBadge(
   doc: Document,
   cls: string,
@@ -256,23 +261,56 @@ function makeBadge(
   return b;
 }
 
-function insertBadge(parent: HTMLElement, badge: HTMLElement, before: Element | null, spaced: boolean): void {
-  const doc = parent.ownerDocument;
-  if (before && typeof parent.insertBefore === 'function') {
+function placeBadge(parent: HTMLElement, badge: HTMLElement, before: Element | null): boolean {
+  if ((badge.parentElement ?? badge.parentNode) === parent) {
+    if (!before || !parent.children || typeof parent.insertBefore !== 'function') return false;
+    const beforeIdx = Array.prototype.indexOf.call(parent.children, before);
+    if (beforeIdx < 0 || Array.prototype.indexOf.call(parent.children, badge) < beforeIdx) return false;
     parent.insertBefore(badge, before);
-    if (spaced) parent.insertBefore(doc.createTextNode(' '), before);
-  } else if (spaced) {
-    parent.append(doc.createTextNode(' '), badge);
-  } else {
-    parent.appendChild(badge);
+    return true;
   }
+  if (before && typeof parent.insertBefore === 'function') parent.insertBefore(badge, before);
+  else parent.appendChild(badge);
+  return true;
 }
 
-function syncBadgeText(badge: ImpBadge | null, text: string, aria?: string): boolean {
-  if (!badge) return false;
+function syncBadgeContent(badge: HTMLElement, text: string, iconName?: IconName): boolean {
+  const kids = badge.children;
   let changed = false;
+  if (iconName) {
+    let ic = kids[0] as HTMLElement | undefined;
+    let cnt = kids[1] as HTMLElement | undefined;
+    if (!ic || ic.tagName !== 'IMP-ICON' || !cnt || cnt.tagName !== 'SPAN' || kids.length !== 2) {
+      if (!text) {
+        if (kids.length > 0) { badge.replaceChildren(); changed = true; }
+        if (badge.textContent !== '') { badge.textContent = ''; changed = true; }
+        return changed;
+      }
+      const doc = badge.ownerDocument;
+      ic = doc.createElement('imp-icon');
+      ic.setAttribute('name', iconName);
+      ic.setAttribute('size', BADGE_ICON_SIZE);
+      ic.setAttribute('aria-hidden', 'true');
+      cnt = doc.createElement('span');
+      badge.replaceChildren(ic, cnt);
+      changed = true;
+    } else if (ic.getAttribute('name') !== iconName) {
+      ic.setAttribute('name', iconName);
+      changed = true;
+    }
+    if (badge.getAttribute('dir') !== 'ltr') { badge.setAttribute('dir', 'ltr'); changed = true; }
+    if (cnt.textContent !== text) { cnt.textContent = text; changed = true; }
+    return changed;
+  }
+  if (kids.length > 0) { badge.replaceChildren(); changed = true; }
+  if (badge.textContent !== text) { badge.textContent = text; changed = true; }
+  return changed;
+}
+
+function syncBadgeText(badge: ImpBadge | null, text: string, aria?: string, iconName?: IconName): boolean {
+  if (!badge) return false;
+  let changed = syncBadgeContent(badge, text, iconName);
   if (text) {
-    if (badge.textContent !== text) { badge.textContent = text; changed = true; }
     if (aria !== undefined && badge.getAttribute('aria-label') !== aria) {
       badge.setAttribute('aria-label', aria);
       changed = true;
@@ -280,7 +318,6 @@ function syncBadgeText(badge: ImpBadge | null, text: string, aria?: string): boo
     if (badge.hidden) { badge.hidden = false; changed = true; }
   } else {
     if (!badge.hidden) { badge.hidden = true; changed = true; }
-    if (badge.textContent !== '') { badge.textContent = ''; changed = true; }
     if (aria !== undefined && badge.getAttribute('aria-label') !== null) {
       badge.removeAttribute('aria-label');
       changed = true;
@@ -314,8 +351,8 @@ export function formatReplyBarMeta(
   const mentions = clampUnreadCount(mentionCount, unread);
   const otherUnread = unread - mentions;
   const countLabel = count === 1 ? '1 reply' : `${count} replies`;
-  const mentionBadgeText = formatMentionCount(mentions);
-  const badgeText = otherUnread > 0 ? `${capCount(otherUnread)} new` : '';
+  const mentionBadgeText = capCount(mentions);
+  const badgeText = capCount(otherUnread);
   const summary = formatUnreadSummary(unread, mentions);
   const lastRel = msg.lastReplyAt !== null
     ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
@@ -338,7 +375,7 @@ export function formatReplyBarMeta(
   };
 }
 
-/** Updates a `.swarm-reply-bar` pill's `@M` mention and `N new` unread badges in place. */
+/** Updates a `.swarm-reply-bar` pill's `[mention, unread, count]` icon badges in place. */
 export function updateReplyBarEl(
   article: HTMLElement,
   bar: HTMLElement,
@@ -366,18 +403,16 @@ export function updateReplyBarEl(
   }
   let mBadge = bar.querySelector<ImpBadge>(':scope > .swarm-reply-mention');
   let uBadge = bar.querySelector<ImpBadge>(':scope > .swarm-reply-unread');
-  if (fmt.mentionBadgeText && !mBadge) {
-    mBadge = makeBadge(bar.ownerDocument, 'swarm-reply-mention', 'reply-mention', 'warn', 'solid', true);
-    insertBadge(bar, mBadge, uBadge, true);
-    changed = true;
-  }
-  changed = syncBadgeText(mBadge, fmt.mentionBadgeText) || changed;
   if (fmt.badgeText && !uBadge) {
     uBadge = makeBadge(bar.ownerDocument, 'swarm-reply-unread', 'reply-unread', 'accent', 'soft', true);
-    insertBadge(bar, uBadge, null, true);
-    changed = true;
   }
-  changed = syncBadgeText(uBadge, fmt.badgeText) || changed;
+  if (uBadge) changed = placeBadge(bar, uBadge, countSpan) || changed;
+  if (fmt.mentionBadgeText && !mBadge) {
+    mBadge = makeBadge(bar.ownerDocument, 'swarm-reply-mention', 'reply-mention', 'warn', 'solid', true);
+  }
+  if (mBadge) changed = placeBadge(bar, mBadge, uBadge ?? countSpan) || changed;
+  changed = syncBadgeText(mBadge, fmt.mentionBadgeText, undefined, MENTION_BADGE_ICON) || changed;
+  changed = syncBadgeText(uBadge, fmt.badgeText, undefined, UNREAD_BADGE_ICON) || changed;
   if (bar.getAttribute('aria-label') !== fmt.ariaLabel) {
     bar.setAttribute('aria-label', fmt.ariaLabel);
     changed = true;
@@ -446,7 +481,7 @@ export function syncMountedUnreadMentions(
   return changed;
 }
 
-/** Syncs `swarm.thread` header `@M` mention and `N new` unread badges plus `data-*-count` in place. */
+/** Syncs `swarm.thread` header mention and unread icon badges plus `data-*-count` in place. */
 export function syncThreadUnreadBadge(
   badge: HTMLElement,
   wrap: HTMLElement,
@@ -462,15 +497,15 @@ export function syncThreadUnreadBadge(
     const parent = (badge.parentElement ?? badge.parentNode) as HTMLElement | null;
     if (parent && badge.ownerDocument) {
       mBadge = makeBadge(badge.ownerDocument, 'swarm-thread-mention', 'thread-mention', 'warn', 'solid', false);
-      insertBadge(parent, mBadge, badge, false);
+      placeBadge(parent, mBadge, badge);
       companionBadge.set(badge, mBadge);
     }
   }
-  syncBadgeText(mBadge, m > 0 ? `@${format(m)}` : '', m === 1 ? '1 unread mention' : `${m} unread mentions`);
+  syncBadgeText(mBadge, m > 0 ? format(m) : '', m === 1 ? '1 unread mention' : `${m} unread mentions`, MENTION_BADGE_ICON);
   const uAria = other > 0
     ? `${other}${m > 0 ? ' other' : ''} unread ${other === 1 ? 'reply' : 'replies'}`
     : '';
-  syncBadgeText(badge as ImpBadge, other > 0 ? `${format(other)} new` : '', uAria);
+  syncBadgeText(badge as ImpBadge, other > 0 ? format(other) : '', uAria, UNREAD_BADGE_ICON);
   wrap.dataset['unreadCount'] = String(n);
   wrap.dataset['mentionCount'] = String(m);
 }
@@ -493,7 +528,7 @@ export function syncThreadUnreadView(
   return nextIds;
 }
 
-/** Syncs a channel drawer row's mute icon, `@M` mention badge, `N` unread badge, and accessible label in place. */
+/** Syncs a channel drawer row's mute icon, mention/unread icon badges, and accessible label in place. */
 export function syncChannelRowBadges(
   entry: {
     readonly row: HTMLElement;
@@ -528,18 +563,18 @@ export function syncChannelRowBadges(
     let mBadge = companionBadge.get(entry.trailing) ?? null;
     if (m > 0 && !mBadge) {
       mBadge = makeBadge(entry.trailing.ownerDocument, 'swarm-channel-mention', 'channel-mention', 'warn', 'solid', true);
-      insertBadge(entry.trailing, mBadge, entry.badge, false);
+      placeBadge(entry.trailing, mBadge, entry.badge);
       companionBadge.set(entry.trailing, mBadge);
     }
     if (mBadge) {
       mBadge.tone = 'warn';
       mBadge.variant = muted ? 'soft' : 'solid';
     }
-    syncBadgeText(mBadge, m > 0 ? `@${format(m)}` : '');
+    syncBadgeText(mBadge, m > 0 ? format(m) : '', undefined, MENTION_BADGE_ICON);
     entry.badge.tone = muted ? 'neutral' : 'accent';
     entry.badge.variant = 'soft';
     const other = u - m;
-    syncBadgeText(entry.badge, other > 0 ? format(other) : '');
+    syncBadgeText(entry.badge, other > 0 ? format(other) : '', undefined, UNREAD_BADGE_ICON);
     entry.trailing.hidden = u <= 0 && !muted && !pendingLabel;
   }
   const prevPend = entry.row.dataset['pendingLabel'] ?? '';
@@ -549,7 +584,7 @@ export function syncChannelRowBadges(
     let pBadge = entry.trailing.querySelector<ImpBadge>('[data-part="channel-pending"]');
     if (pendingLabel && !pBadge) {
       pBadge = makeBadge(entry.trailing.ownerDocument, 'swarm-channel-pending', 'channel-pending', 'neutral', 'soft', true);
-      insertBadge(entry.trailing, pBadge, entry.muteIcon, false);
+      placeBadge(entry.trailing, pBadge, entry.muteIcon);
     }
     if (pBadge) {
       pBadge.tone = pendingLabel === 'Needs review' ? 'warn' : pendingLabel === 'Failed' ? 'danger' : 'neutral';
@@ -595,13 +630,16 @@ export interface ChannelViewActionMeta {
   readonly indicatorCount: number;
   readonly indicatorMentions?: number;
   readonly badgeCount?: number;
+  readonly badgeIcon?: string;
   readonly mentionBadgeCount?: number;
+  readonly waitingBadgeCount?: number;
   readonly badgeAction?: ChatBreadcrumbBadgeAction;
   readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction;
+  readonly waitingBadgeAction?: ChatBreadcrumbBadgeAction;
   readonly focusKey: 'swarm-channel-trigger';
 }
 
-/** Builds top-left Chat trigger metadata, omitting mention/toggle fields when absent for clean parity. */
+/** Builds top-left Chat trigger metadata, omitting mention/waiting/toggle fields when absent for clean parity. */
 export function buildChannelViewActionMeta(
   activeItem: { readonly label: string; readonly description: string },
   drawerId: string,
@@ -611,11 +649,13 @@ export function buildChannelViewActionMeta(
   otherMentions = 0,
   activeMentions = 0,
   toggle?: ChannelUnreadToggle,
+  activeWaiting = 0,
 ): ChannelViewActionMeta {
   const unread = clampUnreadCount(otherUnread);
   const mentions = clampUnreadCount(otherMentions, unread);
   const badge = clampUnreadCount(activeBadge);
   const mentionBadge = clampUnreadCount(activeMentions, badge);
+  const waitingBadge = clampUnreadCount(activeWaiting);
   const verb = isOpen ? 'close channels' : 'open channels';
   const summary = formatUnreadSummary(unread, mentions);
   const ariaLabel = summary
@@ -633,14 +673,15 @@ export function buildChannelViewActionMeta(
     indicator: unread > 0 && !isOpen,
     indicatorCount: unread,
     ...(mentions > 0 ? { indicatorMentions: mentions } : {}),
-    ...(badge > 0 ? { badgeCount: badge } : {}),
+    ...(badge > 0 ? { badgeCount: badge, badgeIcon: UNREAD_BADGE_ICON } : {}),
     ...(mentionBadge > 0 ? { mentionBadgeCount: mentionBadge } : {}),
-    ...buildChannelBadgeActions(activeItem.label, toggle, badge, mentionBadge),
+    ...(waitingBadge > 0 ? { waitingBadgeCount: waitingBadge } : {}),
+    ...buildChannelBadgeActions(activeItem.label, toggle, badge, mentionBadge, waitingBadge),
     focusKey: 'swarm-channel-trigger' as const,
   });
 }
 
-/** Interactive toggle payload bound to a Chat breadcrumb count or mention badge pill. */
+/** Interactive toggle payload bound to a Chat breadcrumb count, mention, or waiting badge pill. */
 export interface ChatBreadcrumbBadgeAction {
   readonly onActivate: () => void;
   readonly pressed?: boolean;
@@ -651,16 +692,21 @@ export interface ChatBreadcrumbBadgeAction {
 
 /** Interactive action payload published on a Chat channel-view leaf breadcrumb segment. */
 export interface ChatBreadcrumbAction extends ChatBreadcrumbBadgeAction {
+  readonly badgeIcon?: string;
   readonly badgeAction?: ChatBreadcrumbBadgeAction;
   readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction;
+  readonly waitingBadgeAction?: ChatBreadcrumbBadgeAction;
 }
 
-/** Live unread/mentions filter toggle binding shared between `swarm.feed` and `swarm.thread` on one bus. */
+/** Live unread/mentions/waiting filter toggle binding shared between `swarm.feed` and `swarm.thread` on one bus. */
 export interface ChannelUnreadToggle {
   readonly isActive: () => boolean;
   readonly onToggle: () => void;
   readonly isMentionsActive?: () => boolean;
   readonly onToggleMentions?: () => void;
+  readonly isWaitingActive?: () => boolean;
+  readonly onToggleWaiting?: () => void;
+  readonly getWaitingCount?: (channelId: string) => number;
 }
 
 /** Wraps a `ChannelUnreadToggle` so stale callbacks become no-ops after `signal` aborts. */
@@ -671,13 +717,27 @@ export function guardChannelUnreadToggle(
   if (!toggle) return undefined;
   const isMent = toggle.isMentionsActive;
   const onMent = toggle.onToggleMentions;
+  const isWait = toggle.isWaitingActive;
+  const onWait = toggle.onToggleWaiting;
+  const getWait = toggle.getWaitingCount;
   return {
     isActive: toggle.isActive,
     onToggle: () => { if (!signal.aborted) toggle.onToggle(); },
     ...(isMent && onMent
       ? { isMentionsActive: isMent, onToggleMentions: () => { if (!signal.aborted) onMent(); } }
       : {}),
+    ...(isWait && onWait
+      ? { isWaitingActive: isWait, onToggleWaiting: () => { if (!signal.aborted) onWait(); } }
+      : {}),
+    ...(getWait ? { getWaitingCount: (ch: string) => (signal.aborted ? 0 : getWait(ch)) } : {}),
   };
+}
+
+interface ChannelBadgeActions {
+  readonly badgeIcon?: string;
+  readonly badgeAction?: ChatBreadcrumbBadgeAction;
+  readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction;
+  readonly waitingBadgeAction?: ChatBreadcrumbBadgeAction;
 }
 
 function buildChannelBadgeActions(
@@ -685,7 +745,8 @@ function buildChannelBadgeActions(
   toggle: ChannelUnreadToggle | undefined,
   unread = 0,
   mentions = 0,
-): { readonly badgeAction?: ChatBreadcrumbBadgeAction; readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction } {
+  waiting = 0,
+): ChannelBadgeActions {
   if (!toggle) return {};
   const u = clampUnreadCount(unread);
   const m = clampUnreadCount(mentions, u);
@@ -699,25 +760,39 @@ function buildChannelBadgeActions(
     title: uPressed ? `${label} · Unread filter on` : `${label} · Filter unread`,
     focusKey: 'swarm-channel-unread-badge',
   });
-  if (!toggle.isMentionsActive || !toggle.onToggleMentions) return { badgeAction };
-  const mPressed = toggle.isMentionsActive();
-  const mentionBadgeAction: ChatBreadcrumbBadgeAction = Object.freeze({
-    onActivate: toggle.onToggleMentions,
-    pressed: mPressed,
-    ariaLabel: `${m} unread ${m === 1 ? 'mention' : 'mentions'}, filter mentions`,
-    title: mPressed ? `${label} · Mentions filter on` : `${label} · Filter unread mentions`,
-    focusKey: 'swarm-channel-mentions-badge',
-  });
-  return { badgeAction, mentionBadgeAction };
+  const mPressed = toggle.isMentionsActive && toggle.onToggleMentions ? toggle.isMentionsActive() : false;
+  const mentionBadgeAction: ChatBreadcrumbBadgeAction | undefined = toggle.isMentionsActive && toggle.onToggleMentions
+    ? Object.freeze({
+        onActivate: toggle.onToggleMentions,
+        pressed: mPressed,
+        ariaLabel: `${m} unread ${m === 1 ? 'mention' : 'mentions'}, filter mentions`,
+        title: mPressed ? `${label} · Mentions filter on` : `${label} · Filter unread mentions`,
+        focusKey: 'swarm-channel-mentions-badge',
+      })
+    : undefined;
+  const w = clampUnreadCount(waiting);
+  const wPressed = toggle.isWaitingActive && toggle.onToggleWaiting ? toggle.isWaitingActive() : false;
+  const waitingBadgeAction: ChatBreadcrumbBadgeAction | undefined = toggle.isWaitingActive && toggle.onToggleWaiting
+    ? Object.freeze({
+        onActivate: toggle.onToggleWaiting,
+        pressed: wPressed,
+        ariaLabel: `${w} waiting on you, filter waiting on you`,
+        title: wPressed ? `${label} · Waiting on you filter on` : `${label} · Filter waiting on you`,
+        focusKey: 'swarm-channel-waiting-badge',
+      })
+    : undefined;
+  return {
+    badgeIcon: UNREAD_BADGE_ICON,
+    badgeAction,
+    ...(mentionBadgeAction ? { mentionBadgeAction } : {}),
+    ...(waitingBadgeAction ? { waitingBadgeAction } : {}),
+  };
 }
 
 /** Compact deduplication key capturing presence and `pressed` state of paired badge toggle actions. */
-export function channelBadgeActionSig(
-  a?: { readonly badgeAction?: ChatBreadcrumbBadgeAction; readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction },
-): string {
-  const u = a?.badgeAction ? (a.badgeAction.pressed ? '1' : '0') : '';
-  const m = a?.mentionBadgeAction ? (a.mentionBadgeAction.pressed ? '1' : '0') : '';
-  return `${u}:${m}`;
+export function channelBadgeActionSig(a?: ChannelBadgeActions): string {
+  const bit = (x?: ChatBreadcrumbBadgeAction): string => (x ? (x.pressed ? '1' : '0') : '');
+  return `${bit(a?.badgeAction)}:${bit(a?.mentionBadgeAction)}:${bit(a?.waitingBadgeAction)}`;
 }
 
 const unreadToggleByBus = new WeakMap<object, ChannelUnreadToggle>();
@@ -738,9 +813,10 @@ export function buildChannelUnreadAction(
   toggle: ChannelUnreadToggle | undefined,
   unread = 0,
   mentions = 0,
+  waiting = 0,
 ): ChatBreadcrumbAction | undefined {
   if (!toggle) return undefined;
-  const badges = buildChannelBadgeActions(label, toggle, unread, mentions);
+  const badges = buildChannelBadgeActions(label, toggle, unread, mentions, waiting);
   const pressed = Boolean(badges.badgeAction?.pressed);
   return Object.freeze({
     onActivate: toggle.onToggle,
@@ -758,15 +834,23 @@ export function getBusChannelUnreadAction(
   label: string,
   unread = 0,
   mentions = 0,
+  waiting = 0,
 ): ChatBreadcrumbAction | undefined {
-  return buildChannelUnreadAction(label, unreadToggleByBus.get(bus), unread, mentions);
+  return buildChannelUnreadAction(label, unreadToggleByBus.get(bus), unread, mentions, waiting);
+}
+
+/** Reads the bus-registered viewer waiting-on count for `channelId` (0 if unmounted or another channel). */
+export function getBusChannelWaiting(bus: object, channelId: string): number {
+  return clampUnreadCount(unreadToggleByBus.get(bus)?.getWaitingCount?.(channelId));
 }
 
 /** Single Chat breadcrumb tail segment published via `imp-workbench-detail`. */
 export interface ChatBreadcrumbSegment {
   readonly label: string;
   readonly badge?: number;
+  readonly badgeIcon?: string;
   readonly mentionBadge?: number;
+  readonly waitingBadge?: number;
   readonly patch?: Readonly<{ readonly channel?: string; readonly thread?: string }>;
   readonly action?: ChatBreadcrumbAction;
 }
@@ -780,6 +864,7 @@ export function buildChatBreadcrumbSegments(
   channelUnread?: number,
   channelMentions?: number,
   channelAction?: ChatBreadcrumbAction,
+  channelWaiting?: number,
 ): readonly ChatBreadcrumbSegment[] {
   const ch = normalizeChannelParam(activeChannel) || 'main';
   const chLabel = (channelLabel ?? '').trim() || ch;
@@ -791,10 +876,12 @@ export function buildChatBreadcrumbSegments(
     if (!threadSeg) {
       const badge = clampUnreadCount(channelUnread);
       const mentionBadge = clampUnreadCount(channelMentions, badge);
+      const waitingBadge = clampUnreadCount(channelWaiting);
       return Object.freeze([{
         label: chLabel,
-        ...(badge > 0 ? { badge } : {}),
+        ...(badge > 0 ? { badge, badgeIcon: UNREAD_BADGE_ICON } : {}),
         ...(mentionBadge > 0 ? { mentionBadge } : {}),
+        ...(waitingBadge > 0 ? { waitingBadge } : {}),
         ...(channelAction ? { action: channelAction } : {}),
       }]);
     }

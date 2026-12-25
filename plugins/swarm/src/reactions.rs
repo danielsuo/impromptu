@@ -236,7 +236,7 @@ fn hex_decode_utf8(s: &str) -> Option<String> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
     }
     String::from_utf8(out).ok()
@@ -1653,13 +1653,12 @@ pub fn validate_reaction_before_commit(caller: &str, ops: &[CommitOp]) -> Result
                 }
             }
             CommitOp::TableDelete { table, .. }
-                if table.trim().eq_ignore_ascii_case(TABLE_REACTION_CATALOG) =>
+                if table.trim().eq_ignore_ascii_case(TABLE_REACTION_CATALOG)
+                    && !is_privileged =>
             {
-                if !is_privileged {
-                    return Err(CommitError::PermissionDenied(format!(
-                        "permission denied: caller '{caller_norm}' cannot modify reaction_catalog"
-                    )));
-                }
+                return Err(CommitError::PermissionDenied(format!(
+                    "permission denied: caller '{caller_norm}' cannot modify reaction_catalog"
+                )));
             }
             _ => {}
         }

@@ -739,9 +739,9 @@ die_no_release() {
   dnr_ver="$1"
   dnr_repo_url="https://github.com/${IMP_REPO}"
   if [ "${dnr_ver}" = "latest" ]; then
-    die "no published Impromptu release was found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). Install from ${IMP_DEFAULT_BRANCH} HEAD with --head (e.g. '... | sh -s -- --head'), build from source with --from-source, install a specific tag with IMP_VERSION=vX.Y.Z, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+    die "no published Impromptu release was found (releases are published on vX.Y.Z tags or via ${dnr_repo_url}/actions -> Release -> Run workflow). Install from ${IMP_DEFAULT_BRANCH} HEAD with --head (e.g. '... | sh -s -- --head'), build from source with --from-source, install a specific tag with IMP_VERSION=vX.Y.Z, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
   fi
-  die "release '${dnr_ver}' was not found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). Verify the tag exists and is published (not a draft), pass --from-source to build with Cargo, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+  die "release '${dnr_ver}' was not found (releases are published on vX.Y.Z tags or via ${dnr_repo_url}/actions -> Release -> Run workflow). Verify the tag exists and is published (not a draft), pass --from-source to build with Cargo, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
 }
 
 json_extract_tag_name() {

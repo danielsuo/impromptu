@@ -1,4 +1,3 @@
-/* <imp-confirm-gate> — Human-only one-way confirmation modal & inline bar over <imp-dialog> (ui/SPEC.md §§3.5, 7.3 #67). */
 @layer components {
   @scope (imp-confirm-gate) {
     :scope {

@@ -491,14 +491,38 @@ pub fn normalize_author(raw: &str) -> String {
         .to_string()
 }
 
+/// Returns `true` iff `raw` is a valid non-empty human/external author token for `trusted_authors`
+/// (rejecting empty, `human:`, `store`, anonymous placeholders, and `agent:*` / non-human
+/// namespaced principals).
+pub fn is_valid_trusted_author_entry(raw: &str) -> bool {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let handle = if let Some(h) = lowered.strip_prefix("human:") {
+        h.trim()
+    } else if lowered.contains(':') {
+        return false;
+    } else {
+        lowered.as_str()
+    };
+    !handle.is_empty()
+        && !handle.contains(':')
+        && !matches!(
+            handle,
+            impromptu_store::backend::STORE_PRINCIPAL | "anonymous" | "unknown"
+        )
+}
+
 /// Returns `true` iff `author` matches a configured entry in `trusted_authors` after
-/// case-insensitive `human:` principal normalization, rejecting empty tokens.
+/// case-insensitive `human:` principal normalization, rejecting empty, `store`, and non-human
+/// namespaced principals (`agent:*`, `github:*`, etc.).
 pub fn author_matches_trusted(author: &str, trusted_authors: &[String]) -> bool {
+    if !is_valid_trusted_author_entry(author) {
+        return false;
+    }
     let author_norm = normalize_author(author);
     !author_norm.is_empty()
         && trusted_authors
             .iter()
-            .any(|t| normalize_author(t) == author_norm)
+            .any(|t| is_valid_trusted_author_entry(t) && normalize_author(t) == author_norm)
 }
 
 /// Fail-closed policy engine evaluating initial triage and revision-change re-triage.
@@ -527,11 +551,25 @@ impl FlywheelTriage {
                     }
                 }
             }
-            TriageMode::Auto => TriageState::Accepted {
-                accepted_by: "policy:auto".to_string(),
-                accepted_at: now_ms,
-                accepted_revision: item.revision_fingerprint.clone(),
-            },
+            TriageMode::Auto => {
+                // Fail-closed owner safety on `store_channel` feedback: never auto-accept
+                // `agent:*`, `store`, anonymous, spoofed external, or untrusted other-human posts
+                // even when `triage = "auto"`.
+                let untrusted_feedback = item.item_kind == SourceItemKind::Feedback
+                    && (!item.trusted_author || !is_valid_trusted_author_entry(&item.author));
+                if untrusted_feedback {
+                    TriageState::Pending {
+                        re_triage_reason: None,
+                        prior_revision: None,
+                    }
+                } else {
+                    TriageState::Accepted {
+                        accepted_by: "policy:auto".to_string(),
+                        accepted_at: now_ms,
+                        accepted_revision: item.revision_fingerprint.clone(),
+                    }
+                }
+            }
         }
     }
 
@@ -606,12 +644,25 @@ impl FlywheelTriage {
                     b.pending_oss_commit = false;
                 };
                 match mode {
-                    TriageMode::Auto => {
+                    TriageMode::Auto
+                        if item.item_kind != SourceItemKind::Feedback
+                            || (item.trusted_author
+                                && is_valid_trusted_author_entry(&item.author)) =>
+                    {
                         binding.triage_state = TriageState::Accepted {
                             accepted_by: "policy:auto".to_string(),
                             accepted_at: now_ms,
                             accepted_revision: item.revision_fingerprint.clone(),
                         };
+                        reset_execution(binding);
+                    }
+                    TriageMode::Auto => {
+                        if !matches!(binding.triage_state, TriageState::Pending { .. }) {
+                            binding.triage_state = TriageState::Pending {
+                                re_triage_reason: Some("revision_changed".to_string()),
+                                prior_revision: Some(prev_rev),
+                            };
+                        }
                         reset_execution(binding);
                     }
                     TriageMode::TrustedOwners { trusted_authors }
@@ -863,7 +914,7 @@ pub fn load_all_bindings(store: &Store) -> Result<Vec<(Node, FlywheelBinding)>, 
             out.push((node, binding));
         }
     }
-    out.sort_by(|a, b| b.1.updated_at_ms.cmp(&a.1.updated_at_ms));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1.updated_at_ms));
     Ok(out)
 }
 
@@ -1159,14 +1210,19 @@ pub fn handle_triage_rpc_ext(
                         "executor must not be empty".to_string(),
                     ));
                 }
-                let matched_id = if exec_trimmed.eq_ignore_ascii_case("impromptu") {
-                    "impromptu".to_string()
-                } else if let Some(cfg_exec) = config
+                let matched_id = if let Some(cfg_exec) = config
                     .executors
                     .iter()
                     .find(|e| e.enabled && e.id.trim().eq_ignore_ascii_case(exec_trimmed))
                 {
                     cfg_exec.id.trim().to_string()
+                } else if exec_trimmed.eq_ignore_ascii_case("impromptu")
+                    && !config
+                        .executors
+                        .iter()
+                        .any(|e| !e.enabled && e.id.trim().eq_ignore_ascii_case("impromptu"))
+                {
+                    "impromptu".to_string()
                 } else {
                     return Err(TriageRpcError::InvalidParams(format!(
                         "unknown or disabled flywheel executor '{exec_trimmed}'"

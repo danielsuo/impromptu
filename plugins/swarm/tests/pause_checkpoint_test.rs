@@ -74,16 +74,13 @@ fn store_bin_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| Some(e.parent()?.join("impromptu-store")))
-                .filter(|p| p.is_file())
-        })
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| Some(e.parent()?.parent()?.join("impromptu-store")))
-                .filter(|p| p.is_file())
+            std::env::current_exe().ok().and_then(|e| {
+                e.ancestors()
+                    .skip(1)
+                    .take(6)
+                    .map(|d| d.join("impromptu-store"))
+                    .find(|p| p.is_file())
+            })
         })
         .or_else(|| {
             std::env::var("TEST_SRCDIR").ok().and_then(|d| find_bin(d.as_ref(), "impromptu-store"))

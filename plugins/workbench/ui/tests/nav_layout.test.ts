@@ -1,0 +1,568 @@
+// Unit tests for shared desktop/mobile nav bar layout model, scoped persistence,
+// mobile overflow math, OS edge guard, Go-palette entry, and Views pin helpers (task-385).
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WB_UI = resolve(HERE, '..');
+const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme') {
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (base) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
+        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+if (typeof globalThis.HTMLElement === 'undefined') {
+  (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
+}
+
+const [wb, shellMod, stateMod, memTrMod, idbMod, reactiveMod, iconMod, viewsModel, viewsApi] = await Promise.all([
+  import('../index.ts'),
+  import('../shell.ts'),
+  import('@imp/core/state'),
+  import('@imp/core/transports/memory'),
+  import('@imp/core/idb'),
+  import('@imp/core/reactive'),
+  import('@imp/components/icon'),
+  import('../../../views/ui/views_model.ts'),
+  import('../../../views/ui/views_api.ts'),
+]);
+
+const wbApi = wb as unknown as Record<string, unknown>;
+
+interface NavLayout {
+  readonly pinned: readonly string[];
+  readonly unpinned: readonly string[];
+}
+
+interface NavItem {
+  readonly id: string;
+  readonly nav: 'primary' | 'actions' | 'none';
+  readonly navOrder: number;
+}
+
+interface ResolvedNav<T extends NavItem = NavItem> {
+  readonly pinned: readonly T[];
+  readonly unpinned: readonly T[];
+  readonly defaults: readonly T[];
+  readonly customized: boolean;
+  readonly canUnpin: boolean;
+}
+
+interface NavMutation {
+  readonly layout: NavLayout | null;
+  readonly changed: boolean;
+  readonly reason?: 'unchanged' | 'last_pinned' | 'unknown';
+}
+
+function makeMemStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() { return map.size; },
+    clear() { map.clear(); },
+    getItem(k: string) { return map.get(k) ?? null; },
+    key(i: number) { return [...map.keys()][i] ?? null; },
+    removeItem(k: string) { map.delete(k); },
+    setItem(k: string, v: string) { map.set(k, String(v)); },
+  };
+}
+
+const mkPage = (id: string, nav: 'primary' | 'actions' | 'none', navOrder: number, plugin = 'ext') =>
+  wb.normalizeWorkbenchPageInput({
+    id,
+    plugin,
+    title: id[0]!.toUpperCase() + id.slice(1),
+    icon: 'file',
+    nav,
+    navOrder,
+    mode: 'module',
+    layout: 'pane',
+    widget: `${plugin}.${id}`,
+  })!;
+
+const BASE_PAGES = [
+  mkPage('alpha', 'primary', 20, 'p_alpha'),
+  mkPage('beta', 'primary', 30, 'p_beta'),
+  mkPage('gamma', 'primary', 40, 'p_gamma'),
+  mkPage('delta', 'primary', 50, 'p_delta'),
+  wb.SETTINGS_PAGE_DESCRIPTOR,
+  wb.DRAFTS_PAGE_DESCRIPTOR,
+  mkPage('review', 'none', 60, 'p_review'),
+  mkPage('v_ops', 'none', 80, 'p_custom'),
+];
+
+const ids = (list: readonly NavItem[]): string[] => list.map((x) => x.id);
+
+describe('shared Workbench nav layout model, persistence & overflow (task-385)', () => {
+  it('1. normalizes, resolves, pins, unpins, reorders, compacts, and guards >= 1 pinned + back exclusion', () => {
+    const normalize = wbApi['normalizeWorkbenchNavLayout'] as (raw: unknown) => NavLayout | null;
+    const same = wbApi['sameWorkbenchNavLayout'] as (a: NavLayout | null | undefined, b: NavLayout | null | undefined) => boolean;
+    const resolveNav = wbApi['resolveWorkbenchNav'] as <T extends NavItem>(items: readonly T[], layout: NavLayout | null) => ResolvedNav<T>;
+    const setPinned = wbApi['setWorkbenchNavPinned'] as (items: readonly NavItem[], layout: NavLayout | null, id: string, pinned: boolean) => NavMutation;
+    const move = wbApi['moveWorkbenchNavItem'] as (items: readonly NavItem[], layout: NavLayout | null, id: string, toIndex: number) => NavMutation;
+    const step = wbApi['stepWorkbenchNavItem'] as (items: readonly NavItem[], layout: NavLayout | null, id: string, delta: -1 | 1) => NavMutation;
+    const reorder = wbApi['reorderWorkbenchNav'] as (items: readonly NavItem[], layout: NavLayout | null, order: readonly string[]) => NavMutation;
+    const compact = wbApi['compactWorkbenchNavLayout'] as (items: readonly NavItem[], layout: NavLayout | null) => NavLayout | null;
+
+    assert.equal(typeof normalize, 'function', 'normalizeWorkbenchNavLayout exported');
+    assert.equal(typeof same, 'function', 'sameWorkbenchNavLayout exported');
+    assert.equal(typeof resolveNav, 'function', 'resolveWorkbenchNav exported');
+    assert.equal(typeof setPinned, 'function', 'setWorkbenchNavPinned exported');
+    assert.equal(typeof move, 'function', 'moveWorkbenchNavItem exported');
+    assert.equal(typeof step, 'function', 'stepWorkbenchNavItem exported');
+    assert.equal(typeof reorder, 'function', 'reorderWorkbenchNav exported');
+    assert.equal(typeof compact, 'function', 'compactWorkbenchNavLayout exported');
+
+    // Fail-closed normalization strips 'back', reserved IDs, proto keys, invalid slugs, and duplicates.
+    assert.equal(normalize(null), null);
+    assert.equal(normalize('bad'), null);
+    assert.equal(normalize({ pinned: [], unpinned: [] }), null);
+    assert.equal(normalize({ pinned: ['back', 'feedback', '__proto__', 'BAD', ''], unpinned: ['back', 'constructor'] }), null);
+    assert.deepEqual(
+      normalize({ pinned: ['beta', 'alpha', 'beta', 'back', 'settings'], unpinned: ['gamma', 'alpha', 'gamma', 'prototype'] }),
+      { pinned: ['beta', 'alpha', 'settings'], unpinned: ['gamma'] },
+    );
+    assert.equal(same(null, undefined), true);
+    assert.equal(same({ pinned: ['alpha'], unpinned: [] }, { pinned: ['alpha'], unpinned: [] }), true);
+    assert.equal(same({ pinned: ['alpha'], unpinned: [] }, { pinned: ['beta'], unpinned: [] }), false);
+
+    // Default resolution follows primary -> actions by navOrder, omits nav='none' and any rogue 'back'.
+    const withRogueBack: NavItem[] = [{ id: 'back', nav: 'primary', navOrder: 1 }, ...BASE_PAGES];
+    const def = resolveNav(withRogueBack, null);
+    assert.deepEqual(ids(def.pinned), ['alpha', 'beta', 'gamma', 'delta', 'settings']);
+    assert.deepEqual(ids(def.unpinned), ['review', 'v_ops', 'drafts']);
+    assert.equal(def.customized, false);
+    assert.equal(def.canUnpin, true);
+
+    // Unpinning a default page records explicit unpin; re-pinning collapses back to null.
+    const u1 = setPinned(BASE_PAGES, null, 'beta', false);
+    assert.equal(u1.changed, true);
+    assert.deepEqual(u1.layout, { pinned: [], unpinned: ['beta'] });
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, u1.layout).pinned), ['alpha', 'gamma', 'delta', 'settings']);
+    const r1 = setPinned(BASE_PAGES, u1.layout, 'beta', true);
+    assert.equal(r1.changed, true);
+    assert.equal(r1.layout, null);
+
+    // Pinning nav='none' (including drafts & promoted v_ops) inserts before trailing actions (settings).
+    const p1 = setPinned(BASE_PAGES, null, 'review', true);
+    assert.equal(p1.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, p1.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'review', 'settings']);
+    const p2 = setPinned(BASE_PAGES, p1.layout, 'drafts', true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, p2.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'review', 'drafts', 'settings']);
+
+    // Promoted v_ops pinned then server page_nav flips to 'primary' -> compacts cleanly to null.
+    const pv = setPinned(BASE_PAGES, null, 'v_ops', true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, pv.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'v_ops', 'settings']);
+    const promotedPrimary = BASE_PAGES.map((p) => (p.id === 'v_ops' ? mkPage('v_ops', 'primary', 80, 'p_custom') : p));
+    assert.equal(compact(promotedPrimary, pv.layout), null);
+    // Unpinning primary v_ops then server page_nav flips back to 'none' -> drops stale unpin.
+    const uv = setPinned(promotedPrimary, null, 'v_ops', false);
+    assert.deepEqual(uv.layout, { pinned: [], unpinned: ['v_ops'] });
+    assert.equal(compact(BASE_PAGES, uv.layout), null);
+
+    // Unpinning settings is allowed, but never-stranded invariant blocks emptying below 1 item.
+    let cur: NavLayout | null = null;
+    for (const id of ['settings', 'delta', 'gamma', 'beta']) {
+      const res = setPinned(BASE_PAGES, cur, id, false);
+      assert.equal(res.changed, true, `unpin ${id}`);
+      cur = res.layout;
+    }
+    const onlyOne = resolveNav(BASE_PAGES, cur);
+    assert.deepEqual(ids(onlyOne.pinned), ['alpha']);
+    assert.equal(onlyOne.canUnpin, false);
+    const blocked = setPinned(BASE_PAGES, cur, 'alpha', false);
+    assert.equal(blocked.changed, false);
+    assert.equal(blocked.reason, 'last_pinned');
+    assert.equal(setPinned(BASE_PAGES, cur, 'back', true).reason, 'unknown');
+    assert.equal(setPinned(BASE_PAGES, cur, 'missing', true).reason, 'unknown');
+
+    // If the sole pinned plugin is later disabled, resolver falls back to first enabled default (settings).
+    const settingsOnly = [wb.SETTINGS_PAGE_DESCRIPTOR, wb.DRAFTS_PAGE_DESCRIPTOR];
+    assert.deepEqual(ids(resolveNav(settingsOnly, cur).pinned), ['settings']);
+    assert.equal(resolveNav(settingsOnly, cur).canUnpin, false);
+
+    // Move, step, and partial (mobile-visible subset) reorder preserve overflowed tail and collapse when restored.
+    const m1 = move(BASE_PAGES, null, 'gamma', 0);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, m1.layout).pinned), ['gamma', 'alpha', 'beta', 'delta', 'settings']);
+    const s1 = step(BASE_PAGES, m1.layout, 'gamma', 1);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, s1.layout).pinned), ['alpha', 'gamma', 'beta', 'delta', 'settings']);
+    const s2 = step(BASE_PAGES, s1.layout, 'gamma', 1);
+    assert.equal(s2.layout, null, 'stepping back to default collapses to null');
+    assert.equal(step(BASE_PAGES, null, 'alpha', -1).changed, false);
+    const sub = reorder(BASE_PAGES, null, ['beta', 'alpha', 'gamma']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, sub.layout).pinned), ['beta', 'alpha', 'gamma', 'delta', 'settings']);
+
+    // Newly installed nav='primary' plugin inserts at its default slot without clobbering custom order.
+    const withNewMid = [...BASE_PAGES, mkPage('fresh', 'primary', 35, 'p_fresh')];
+    assert.deepEqual(
+      ids(resolveNav(withNewMid, m1.layout).pinned),
+      ['gamma', 'alpha', 'beta', 'fresh', 'delta', 'settings'],
+    );
+    const withNewTail = [...BASE_PAGES, mkPage('omega', 'primary', 70, 'p_omega')];
+    assert.deepEqual(
+      ids(resolveNav(withNewTail, m1.layout).pinned),
+      ['gamma', 'alpha', 'beta', 'delta', 'omega', 'settings'],
+    );
+
+    // Disabled plugin is omitted cleanly and retains its saved position across edits + re-enable.
+    const custom = move(BASE_PAGES, null, 'delta', 0).layout;
+    const withoutDelta = BASE_PAGES.filter((p) => p.id !== 'delta');
+    assert.deepEqual(ids(resolveNav(withoutDelta, custom).pinned), ['alpha', 'beta', 'gamma', 'settings']);
+    const editedWhileOff = step(withoutDelta, custom, 'gamma', -1).layout;
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, editedWhileOff).pinned), ['delta', 'alpha', 'gamma', 'beta', 'settings']);
+  });
+
+  it('2. computes mobile overflow capacity (320/375/443), <= 20px OS edge guard, glyphs & > Customize navigation', () => {
+    const cap = wbApi['resolveMobileNavCapacity'] as (availPx: number, minSlotPx?: number) => number;
+    const split = wbApi['splitMobileNavItems'] as <T>(items: readonly T[], capacity: number, reserveTrailing: boolean) => {
+      readonly visible: readonly T[];
+      readonly overflow: readonly T[];
+    };
+    const inEdge = wbApi['isInNavOsEdge'] as (clientX: number, vw: number) => boolean;
+    assert.equal(typeof cap, 'function');
+    assert.equal(typeof split, 'function');
+    assert.equal(typeof inEdge, 'function');
+
+    // 320 - 16 = 304 -> 6 total (5 views + More); 375 - 16 = 359 -> 8 (7 + Customize/More); 443 - 16 = 427 -> 8.
+    assert.equal(cap(304), 6);
+    assert.equal(cap(359), 8);
+    assert.equal(cap(427), 8);
+    assert.equal(cap(0), 2);
+
+    const seven = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    assert.deepEqual(split(seven, 6, true), { visible: ['a', 'b', 'c', 'd', 'e'], overflow: ['f', 'g'] });
+    assert.deepEqual(split(seven, 8, true), { visible: seven, overflow: [] });
+    assert.deepEqual(split([...seven, 'h', 'i'], 8, true), { visible: seven, overflow: ['h', 'i'] });
+    assert.deepEqual(split(seven, 7, false), { visible: seven, overflow: [] });
+    assert.deepEqual(split(seven, 6, false), { visible: ['a', 'b', 'c', 'd', 'e'], overflow: ['f', 'g'] });
+
+    // Strict <= 20px OS edge guard on both horizontal edges.
+    for (const x of [0, 10, 16, 19, 20, 355, 356, 360, 375]) {
+      assert.equal(inEdge(x, 375), true, `x=${x} must be inside 20px OS edge guard`);
+    }
+    for (const x of [21, 100, 354]) {
+      assert.equal(inEdge(x, 375), false, `x=${x} must be outside 20px OS edge guard`);
+    }
+
+    // Shared pin / pin-off / sliders glyphs registered in @imp/components/icon.
+    for (const name of ['pin', 'pin-off', 'sliders']) {
+      assert.equal(iconMod.hasIcon(name), true, `missing icon ${name}`);
+      assert.equal(iconMod.RTL_FLIP_ICONS.has(name as never), false);
+    }
+
+    // > Go palette includes Customize navigation (below Views, never # or go:settings:).
+    const goItems = shellMod.buildWorkbenchGoItems({
+      activeView: 'alpha',
+      query: 'customize',
+      layouts: [{ id: 'layout:p_alpha:alpha', label: 'Alpha', commandId: 'workbench.view.alpha' }],
+      disabledPlugins: [],
+      sections: [],
+    });
+    const cust = goItems.find((i) => i.commandId === 'workbench.nav.customize');
+    assert.ok(cust, 'expected Customize navigation in > Go items');
+    assert.equal(cust.label, 'Customize navigation');
+    assert.equal(cust.category, 'Layouts');
+    assert.ok((cust.scoreBoost ?? 999) < 200);
+  });
+
+  it('3. scopes nav layout per (instanceId, principalHash, storeId), syncs tabs, and wipes <= 100 ms on purge', async () => {
+    const createStore = wbApi['createWorkbenchNavLayoutStore'] as (opts: Record<string, unknown>) => {
+      readonly hintKey: string;
+      readonly layout: { peek(): NavLayout | null };
+      hydrate(): void;
+      set(next: NavLayout | null): boolean;
+      applyExternalHint(raw: string | null): void;
+      clear(opts?: { readonly persist?: boolean }): void;
+      dispose(): void;
+    };
+    assert.equal(typeof createStore, 'function');
+    assert.equal(wbApi['WORKBENCH_NAV_LAYOUT_KEY'], 'workbench.nav.layout.v1');
+
+    const localBacking = makeMemStorage();
+    const bootBacking = makeMemStorage();
+    const transport = memTrMod.createMemoryTransport({ storeId: 'default', storeUid: 'uid-1' });
+    const mkState = () => stateMod.createState({
+      storeId: 'default',
+      transport,
+      storage: wb.createWorkbenchLocalStateStorage(localBacking),
+      channelFactory: null,
+      url: null,
+    });
+
+    const st1 = mkState();
+    const a = createStore({ state: st1, instanceId: 'inst_a', principalHash: 'p1', storeId: 's1', bootStorage: bootBacking });
+    const bPrincipal = createStore({ state: st1, instanceId: 'inst_a', principalHash: 'p2', storeId: 's1', bootStorage: bootBacking });
+    const bStore = createStore({ state: st1, instanceId: 'inst_a', principalHash: 'p1', storeId: 's2', bootStorage: bootBacking });
+    const bInst = createStore({ state: st1, instanceId: 'inst_b', principalHash: 'p1', storeId: 's1', bootStorage: bootBacking });
+    await st1.ready;
+    for (const s of [a, bPrincipal, bStore, bInst]) s.hydrate();
+
+    assert.equal(a.set({ pinned: ['gamma', 'alpha', 'back'], unpinned: ['beta'] }), true);
+    assert.equal(bInst.set({ pinned: ['delta', 'alpha'], unpinned: [] }), true);
+    assert.deepEqual(a.layout.peek(), { pinned: ['gamma', 'alpha'], unpinned: ['beta'] });
+    assert.equal(bPrincipal.layout.peek(), null, 'isolated by principalHash');
+    assert.equal(bStore.layout.peek(), null, 'isolated by storeId');
+    assert.deepEqual(bInst.layout.peek(), { pinned: ['delta', 'alpha'], unpinned: [] });
+
+    // Frame-0 boot hint paints before state.ready (zero cold-boot flash).
+    const st2 = mkState();
+    const aReload = createStore({ state: st2, instanceId: 'inst_a', principalHash: 'p1', storeId: 's1', bootStorage: bootBacking });
+    assert.deepEqual(aReload.layout.peek(), { pinned: ['gamma', 'alpha'], unpinned: ['beta'] });
+    await st2.ready;
+    aReload.hydrate();
+    assert.deepEqual(aReload.layout.peek(), { pinned: ['gamma', 'alpha'], unpinned: ['beta'] });
+
+    // Same-scope external storage-event hint syncs live without touching sibling scopes.
+    aReload.applyExternalHint(JSON.stringify({ pinned: ['beta', 'alpha'], unpinned: ['settings'] }));
+    assert.deepEqual(aReload.layout.peek(), { pinned: ['beta', 'alpha'], unpinned: ['settings'] });
+    aReload.applyExternalHint('not-json');
+    assert.equal(aReload.layout.peek(), null);
+    aReload.applyExternalHint(JSON.stringify({ pinned: ['gamma', 'alpha'], unpinned: ['beta'] }));
+    aReload.applyExternalHint(null);
+    assert.equal(aReload.layout.peek(), null);
+
+    // purgeInstance wipes inst_a boot hint in <= 100 ms while preserving inst_b.
+    const t0 = performance.now();
+    a.clear({ persist: false });
+    await idbMod.purgeInstance('inst_a', { localStorage: bootBacking, sessionStorage: null, indexedDB: null });
+    assert.ok(performance.now() - t0 <= 100);
+    assert.equal(a.layout.peek(), null);
+    assert.equal(bootBacking.getItem(a.hintKey), null);
+    assert.ok(bootBacking.getItem(bInst.hintKey), 'sibling instance preserved');
+
+    for (const s of [a, bPrincipal, bStore, bInst, aReload]) s.dispose();
+    st1.dispose();
+    st2.dispose();
+  });
+
+  it('4. mounts bottombar with mobile More overflow, active/badge rollup, Alt+Arrow reorder & Views syncNav', async () => {
+    const { signal } = reactiveMod;
+    type Listener = (ev: Record<string, unknown>) => void;
+    const g = globalThis as Record<string, unknown>;
+    const prevHtmlEl = g['HTMLElement'];
+    const prevHtmlBtn = g['HTMLButtonElement'];
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<Listener>>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      id = '';
+      type = '';
+      className = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      _tabIndex = 0;
+      get tabIndex(): number { return this._tabIndex; }
+      set tabIndex(v: number) { this._tabIndex = v; this.attrs.set('tabindex', String(v)); }
+      get isConnected(): boolean { return this.parentNode !== null; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 ? (this.parentNode.children[i + 1] ?? null) : null;
+      }
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      contains(other: unknown): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) { if (n.parentNode) n.remove(); n.parentNode = this; this.children.push(n); }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+      }
+      emit(type: string, ev: Record<string, unknown>): void {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn(ev);
+      }
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 320,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+    g['HTMLElement'] = FakeEl;
+    g['HTMLButtonElement'] = FakeEl;
+    try {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      const rail = doc.createElement('div');
+      const layout = signal<NavLayout | null>(null);
+      const sevenPages = [
+        mkPage('p1', 'primary', 10),
+        mkPage('p2', 'primary', 20),
+        mkPage('p3', 'primary', 30),
+        mkPage('p4', 'primary', 40),
+        mkPage('p5', 'primary', 50),
+        mkPage('p6', 'primary', 60),
+        wb.SETTINGS_PAGE_DESCRIPTOR,
+      ];
+      const view = signal('p6');
+      const unread = signal(new Map([['p6', { count: 4, mentions: 1 }]]));
+      const steps: Array<[string, -1 | 1]> = [];
+      const ac = new AbortController();
+      const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
+        view,
+        pages: signal(sevenPages),
+        pageUnread: unread,
+        pendingRestartCount: signal(0),
+        keyboardOpen: signal(false),
+        railRoot: rail as unknown as HTMLElement,
+        navigateView: () => {},
+        dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as never,
+        signal: ac.signal,
+        navLayout: {
+          layout,
+          onSetPinned: () => true,
+          onStep: (id: string, delta: -1 | 1) => { steps.push([id, delta]); return true; },
+          onReorder: () => true,
+          onReset: () => true,
+        },
+      } as never);
+      const nav = mounted.navElement as unknown as FakeEl;
+      const slotIds = () => nav.children.filter((c) => c.dataset['slotId']).map((c) => c.dataset['slotId']);
+      assert.deepEqual(slotIds(), ['p1', 'p2', 'p3', 'p4', 'p5'], '320px shows 5 views + More');
+      const custBtn = nav.children.find((c) => c.dataset['part'] === 'nav-customize');
+      assert.ok(custBtn, 'trailing customize/more button mounted');
+      assert.equal(custBtn.dataset['slotId'], undefined, 'no data-slot-id on customize/more');
+      assert.equal(custBtn.dataset['overflow'], 'true');
+      assert.equal(custBtn.dataset['overflowCount'], '2');
+      assert.equal(custBtn.dataset['active'], 'true', 'More highlights when overflowed p6 is active');
+      const moreBadge = custBtn.children[0]?.children.find((c) => c.dataset['part'] === 'count');
+      assert.equal(moreBadge?.hidden, false);
+      assert.equal(moreBadge?.textContent, '@1');
+
+      // Resize to 375px: all 7 default views fit + Customize button (0 overflow).
+      doc.defaultView.innerWidth = 375;
+      for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+      assert.deepEqual(slotIds(), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'settings']);
+      assert.equal(custBtn.dataset['overflow'], 'false');
+      assert.equal(custBtn.dataset['overflowCount'], '0');
+      assert.equal(custBtn.dataset['active'], 'false');
+      assert.equal(moreBadge?.hidden, true);
+
+      // RTL-aware Alt+Arrow keyboard reorder on horizontal nav.
+      const p2Btn = nav.children.find((c) => c.dataset['slotId'] === 'p2')!;
+      p2Btn.focus();
+      nav.emit('keydown', { key: 'ArrowRight', altKey: true, target: p2Btn, preventDefault() {}, stopPropagation() {} });
+      doc.documentElement.dir = 'rtl';
+      nav.emit('keydown', { key: 'ArrowRight', altKey: true, target: p2Btn, preventDefault() {}, stopPropagation() {} });
+      assert.deepEqual(steps, [['p2', 1], ['p2', -1]]);
+      ac.abort();
+    } finally {
+      if (prevHtmlEl === undefined) delete g['HTMLElement']; else g['HTMLElement'] = prevHtmlEl;
+      if (prevHtmlBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevHtmlBtn;
+    }
+
+    // Views model nav-pin override label + syncNav promoted page_nav helper.
+    const vm = viewsModel as unknown as Record<string, unknown>;
+    const va = viewsApi as unknown as Record<string, unknown>;
+    assert.equal(typeof vm['describeNavPinOverride'], 'function');
+    assert.equal(typeof va['syncNav'], 'function');
+    const descOv = vm['describeNavPinOverride'] as (nav: 'primary' | 'actions' | 'none' | undefined, pinned: boolean | undefined) => string | null;
+    assert.equal(descOv('primary', true), null);
+    assert.equal(descOv('actions', true), null);
+    assert.equal(descOv('none', false), null);
+    assert.equal(descOv('primary', false), 'Unpinned');
+    assert.equal(descOv('actions', false), 'Unpinned');
+    assert.equal(descOv('none', true), 'Pinned');
+
+    // syncNav skips non-promoted slugs, moves promoted v_<slug> page_nav + refreshes, and fails closed offline.
+    const syncNav = va['syncNav'] as (host: Record<string, unknown>, id: string, pinned: boolean, sig: AbortSignal) => Promise<boolean>;
+    const calls: Array<{ url: string; body?: unknown }> = [];
+    let refreshed = 0;
+    const fakeClient = {
+      baseUrl: '',
+      resolveUrl: (u: string) => u,
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      json: async (u: string, init?: { body?: string }) => {
+        calls.push({ url: u, ...(init?.body ? { body: JSON.parse(init.body) } : {}) });
+        if (u.startsWith('/api/views/instances?')) {
+          return { instances: [{ node_version: 3, owner: 'human:tester', instance: { id: 'vi_1', lifecycle: 'active', surface: 'page', placement: { page_slug: 'v_ops', page_nav: 'none', order: 1 } } }] };
+        }
+        return { record: { node_version: 4, owner: 'human:tester', instance: { id: 'vi_1', lifecycle: 'active', surface: 'page', placement: { page_slug: 'v_ops', page_nav: 'primary', order: 1 } } } };
+      },
+    };
+    const fakeHost = {
+      client: fakeClient,
+      state: { sync: { peek: () => ({ phase: 'live', storeId: 'default' }) } },
+      refreshPages: async () => { refreshed += 1; },
+    };
+    const sAc = new AbortController();
+    assert.equal(await syncNav(fakeHost, 'settings', false, sAc.signal), false);
+    assert.equal(calls.length, 0);
+    assert.equal(await syncNav(fakeHost, 'v_ops', true, sAc.signal), true);
+    assert.equal(refreshed, 1);
+    assert.equal(calls[1]?.url, '/api/views/instances/vi_1/move');
+    assert.equal((calls[1]?.body as Record<string, unknown>)['page_nav'], 'primary');
+    assert.equal((calls[1]?.body as Record<string, unknown>)['expected_version'], 3);
+    await assert.rejects(
+      () => syncNav({ ...fakeHost, state: { sync: { peek: () => ({ phase: 'offline', storeId: 'default' }) } } }, 'v_ops', false, sAc.signal),
+      /offline/i,
+    );
+  });
+});

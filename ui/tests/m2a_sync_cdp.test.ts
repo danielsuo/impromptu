@@ -29,8 +29,11 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
 const HOST_DIST = resolve(TEST_DIR, '..', 'core', 'host', 'dist');
 const TR_DIST = resolve(TEST_DIR, '..', 'core', 'transports', 'dist');
-const CORE_FILES = new Set(['idb.js', 'sw.js', 'reactive.js', 'queue.js', 'state_ops.js', 'state.js']);
-const HOST_FILES = new Set(['sse_worker.js', 'store.js', 'sw.js']);
+const CORE_FILES = new Set([
+  'idb.js', 'sw.js', 'reactive.js', 'queue.js', 'state_ops.js', 'state.js',
+  'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js', 'format.js', 'key.js', 'layout.js', 'mount.js', 'widgets.js',
+]);
+const HOST_FILES = new Set(['client.js', 'sse_worker.js', 'store.js', 'sw.js']);
 const TR_FILES = new Set(['frame.js', 'memory.js']);
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -65,6 +68,11 @@ interface TestServer {
   readonly nodes: Map<string, { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number }>;
   readonly rows: Map<number, { columns: Record<string, unknown>; version: number }>;
   readonly ops: Map<string, { hash: string; status: 'pending' | 'committed' | 'rejected' | 'unknown'; bootId: string; seq?: number; outcome?: unknown; error?: string; result?: unknown }>;
+  readonly readHits: Map<string, number>;
+  readonly readAborts: Set<string>;
+  readonly readGates: Map<string, () => void>;
+  readInFlight: number;
+  readPeakInFlight: number;
   sendSse(event: string, data: unknown, id?: number): void;
   dropSse(): void;
   resetState(): void;
@@ -107,6 +115,11 @@ async function startTestServer(): Promise<TestServer> {
     nodes: new Map<string, { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number }>(),
     rows: new Map<number, { columns: Record<string, unknown>; version: number }>(),
     ops: new Map<string, { hash: string; status: 'pending' | 'committed' | 'rejected' | 'unknown'; bootId: string; seq?: number; outcome?: unknown; error?: string; result?: unknown }>(),
+    readHits: new Map<string, number>(),
+    readAborts: new Set<string>(),
+    readGates: new Map<string, () => void>(),
+    readInFlight: 0,
+    readPeakInFlight: 0,
   };
 
   const writeSse = (res: ServerResponse, event: string, data: unknown, id?: number): void => {
@@ -343,6 +356,39 @@ async function startTestServer(): Promise<TestServer> {
       });
       return;
     }
+    if (p === '/api/waiting' || p === '/api/tasks/summary' || p.startsWith('/api/coalesce/')) {
+      const full = `${req.method ?? 'GET'} ${u.pathname}${u.search}`;
+      const hit = (state.readHits.get(full) ?? 0) + 1;
+      state.readHits.set(full, hit);
+      state.readInFlight++;
+      if (state.readInFlight > state.readPeakInFlight) state.readPeakInFlight = state.readInFlight;
+      let done = false;
+      const dec = (): void => { if (!done) { done = true; state.readInFlight--; } };
+      res.on('close', () => { if (!res.writableEnded) state.readAborts.add(full); dec(); });
+      if (p === '/api/coalesce/flaky' && hit === 1) {
+        await sleep(25);
+        dec();
+        json(res, 500, { ok: false, error: 'transient 500' });
+        return;
+      }
+      if (p.startsWith('/api/coalesce/hold/')) {
+        await new Promise<void>((r) => {
+          state.readGates.set(full, r);
+          res.once('close', r);
+        });
+        dec();
+        if (!res.writableEnded && !res.destroyed) json(res, 200, { ok: true, full, hit });
+        return;
+      }
+      const delayMs = Number(u.searchParams.get('ms') ?? 45);
+      await sleep(Number.isFinite(delayMs) ? delayMs : 45);
+      dec();
+      if (!res.writableEnded && !res.destroyed) {
+        json(res, 200, { ok: true, path: u.pathname + u.search, hit, auth: req.headers['authorization'] ?? null });
+      }
+      return;
+    }
+
     res.writeHead(404);
     res.end('not found');
   });
@@ -372,6 +418,12 @@ async function startTestServer(): Promise<TestServer> {
       state.nodes.clear();
       state.rows.clear();
       state.ops.clear();
+      state.readHits.clear();
+      state.readAborts.clear();
+      for (const r of state.readGates.values()) r();
+      state.readGates.clear();
+      state.readInFlight = 0;
+      state.readPeakInFlight = 0;
       state.storeUid = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
       state.schemaVersion = 1;
       state.headSeq = 0;
@@ -1379,6 +1431,223 @@ describe('M2a live headless Chrome CDP suite', () => {
     } finally {
       await cdp!.closeTab(tabA.targetId).catch(() => {});
       await cdp!.closeTab(tabB.targetId).catch(() => {});
+    }
+  });
+
+  it('task-6772: N=5 tabs coalesce identical reads to 1 origin GET, cap concurrency <= 4, push O(1) chrome_summary with 0 heartbeat refetches, hide lastSeq & degrade without SharedWorker', async () => {
+    srv.dropSse();
+    srv.resetState();
+    srv.headSeq = 10;
+    const tabs: { targetId: string; sessionId: string }[] = [];
+    let fallbackTab: { targetId: string; sessionId: string } | null = null;
+    try {
+      for (let i = 0; i < 5; i++) {
+        tabs.push(await cdp!.openTab(`${srv.baseUrl}/app?tab=c${i + 1}`));
+      }
+      // Boot all 5 tabs against the shared `/core/host/sse_worker.js` SharedWorker (`chrome_summary=1` + `WatchFilter`),
+      // plus `createImpClient` and a mounted first-party widget whose `state.sync` must never expose `lastSeq`.
+      await Promise.all(tabs.map((tab, i) => cdp!.eval(tab.sessionId, `(async () => {
+        const [{ createImpClient }, { createStoreTransport }, { signal, effect }, { createWidgetRegistry }] = await Promise.all([
+          import('/core/host/client.js'),
+          import('/core/host/store.js'),
+          import('/core/reactive.js'),
+          import('/core/widgets.js'),
+        ]);
+        const client = createImpClient({ instanceId: 'step2-5tab', workerUrl: '/core/host/sse_worker.js' });
+        const summaries = [];
+        const events = [];
+        const rawSync = signal({ storeId: 'default', phase: 'live', lastSeq: 10, pendingCount: 0, conflictCount: 0, unknownCount: 0, lastSyncedAt: 1000 });
+        const chromeSig = signal(null);
+        const pluginWakeups = [];
+        const reg = createWidgetRegistry({
+          allowFirstParty: true,
+          state: { sync: rawSync, mutate: async () => ({}), local: (_s, _k, fb) => signal(fb) },
+          chromeSummary: chromeSig,
+        });
+        const wAc = new AbortController();
+        reg.register(
+          { schemaVersion: 1, kind: 'step2.badge', title: 'Step 2 Badge', mode: 'module', capabilities: { capabilities: ['ui.read'] } },
+          {
+            trust: 'first-party',
+            signal: wAc.signal,
+            factory(root, ctx) {
+              const off = effect(() => {
+                const s = ctx.state?.sync?.value;
+                pluginWakeups.push({ phase: s?.phase, lastSeqUndef: s?.lastSeq === undefined, hasLastSeq: s ? ('lastSeq' in s) : false, lastSyncedUndef: s?.lastSyncedAt === undefined });
+              });
+              const el = document.createElement('span');
+              const offSum = effect(() => {
+                const cs = ctx.chromeSummary?.value;
+                el.textContent = cs ? \`w=\${cs.waitingCount},a=\${cs.openApprovals},t=\${cs.activeTasks}\` : 'empty';
+              });
+              root.appendChild(el);
+              ctx.signal.addEventListener('abort', () => { off(); offSum(); }, { once: true });
+            },
+          },
+        );
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const mounted = await reg.mount({ kind: 'step2.badge', root: host, paneId: 'p${i}', signal: wAc.signal });
+        const tr = createStoreTransport({
+          workerUrl: '/core/host/sse_worker.js',
+          instanceId: 'step2-5tab',
+          tabId: 'tab-${i + 1}',
+          chromeSummary: true,
+          watchFilter: { excludePrefixes: ['agent:'] },
+          onChromeSummary(s) { summaries.push(s); chromeSig.value = s; },
+        });
+        tr.connect({ storeId: 'default', storeUid: '${srv.storeUid}', sinceSeq: 10, schemaVersion: 1 }, (msg) => {
+          if (msg.kind === 'delta') { events.push(msg); rawSync.value = { ...rawSync.value, lastSeq: msg.seq, lastSyncedAt: Date.now() }; }
+        }, wAc.signal);
+        window.__t = { client, tr, mounted, host, rawSync, summaries, events, pluginWakeups };
+        return client.readMode;
+      })()`)));
+
+      for (let i = 0; i < 60 && srv.sseConns.filter((c) => !c.closed).length === 0; i++) await sleep(20);
+      assert.equal(srv.sseConns.filter((c) => !c.closed).length, 1, 'all 5 tabs must share 1 upstream /api/events SSE stream');
+      assert.equal(srv.sseUrls.length, 1);
+      assert.match(srv.sseUrls[0]!, /chrome_summary=1/);
+      assert.match(srv.sseUrls[0]!, /exclude_prefixes=agent%3A/);
+
+      // 1. N=5 concurrent identical GETs coalesce to EXACTLY 1 origin GET per resource.
+      const coalesced = await Promise.all(tabs.map((tab) => cdp!.eval<{
+        mode: string;
+        waiting: { hit: number; path: string };
+        tasks: { hit: number; path: string };
+      }>(tab.sessionId, `(async () => {
+        const [waiting, tasks] = await Promise.all([
+          window.__t.client.json('/api/waiting'),
+          window.__t.client.json('/api/tasks/summary'),
+        ]);
+        return { mode: window.__t.client.readMode, waiting, tasks };
+      })()`)));
+      for (const r of coalesced) {
+        assert.equal(r.mode, 'shared-worker');
+        assert.equal(r.waiting.hit, 1);
+        assert.equal(r.tasks.hit, 1);
+      }
+      assert.equal(srv.readHits.get('GET /api/waiting'), 1, '5-tab /api/waiting must hit origin once');
+      assert.equal(srv.readHits.get('GET /api/tasks/summary'), 1, '5-tab /api/tasks/summary must hit origin once');
+
+      // 2. Cross-tab semaphore caps concurrent distinct origin reads at <= 4 across 10 simultaneous GETs (2 per tab).
+      srv.readPeakInFlight = 0;
+      const distinct = await Promise.all(tabs.map((tab, i) => cdp!.eval<number[]>(tab.sessionId, `(async () => {
+        const [a, b] = await Promise.all([
+          window.__t.client.json('/api/coalesce/slow?ms=60&k=${i * 2}'),
+          window.__t.client.json('/api/coalesce/slow?ms=60&k=${i * 2 + 1}'),
+        ]);
+        return [a.hit, b.hit];
+      })()`)));
+      assert.equal(distinct.flat().length, 10);
+      assert.ok(srv.readPeakInFlight >= 2 && srv.readPeakInFlight <= 4, `peak concurrent reads ${srv.readPeakInFlight} exceeded cap 4`);
+
+      // 3. Auth-header isolation, POST mutation bypass, non-sticky 500 retry, and partial vs all-caller AbortSignal.
+      const authRes = await Promise.all([
+        cdp!.eval<{ auth: string }>(tabs[0]!.sessionId, `window.__t.client.json('/api/coalesce/auth?ms=50', { headers: { authorization: 'Bearer tok-a' } })`),
+        cdp!.eval<{ auth: string }>(tabs[1]!.sessionId, `window.__t.client.json('/api/coalesce/auth?ms=50', { headers: { authorization: 'Bearer tok-b' } })`),
+        cdp!.eval<{ auth: string }>(tabs[2]!.sessionId, `window.__t.client.json('/api/coalesce/auth?ms=50', { headers: { authorization: 'Bearer tok-a' } })`),
+      ]);
+      assert.deepEqual(authRes.map((r) => r.auth), ['Bearer tok-a', 'Bearer tok-b', 'Bearer tok-a']);
+      assert.equal(srv.readHits.get('GET /api/coalesce/auth?ms=50'), 2, 'distinct auth headers must never coalesce');
+
+      await Promise.all(tabs.map((tab) => cdp!.eval(tab.sessionId, `window.__t.client.json('/api/coalesce/mut?ms=30', { method: 'POST', body: '{}' })`)));
+      assert.equal(srv.readHits.get('POST /api/coalesce/mut?ms=30'), 5, 'POST mutations must never coalesce');
+
+      const flakyFirst = await Promise.all(tabs.slice(0, 3).map((tab) =>
+        cdp!.eval<number>(tab.sessionId, `window.__t.client.fetch('/api/coalesce/flaky').then((r) => r.status)`)));
+      assert.deepEqual(flakyFirst, [500, 500, 500]);
+      const flakyRetry = await cdp!.eval<number>(tabs[0]!.sessionId, `window.__t.client.fetch('/api/coalesce/flaky').then((r) => r.status)`);
+      assert.equal(flakyRetry, 200, 'failed 500 read must never stick across retry');
+      assert.equal(srv.readHits.get('GET /api/coalesce/flaky'), 2);
+
+      // Partial abort: 4 of 5 tabs abort -> origin stays alive and 5th tab gets 200.
+      const partialKey = 'GET /api/coalesce/hold/partial';
+      const partialPromises = tabs.map((tab) => cdp!.eval<string>(tab.sessionId, `(async () => {
+        const ac = window.__pac = new AbortController();
+        return await window.__t.client.json('/api/coalesce/hold/partial', { signal: ac.signal }).then(() => 'ok', (e) => e.name);
+      })()`));
+      for (let i = 0; i < 60 && !srv.readGates.has(partialKey); i++) await sleep(15);
+      await sleep(25);
+      await Promise.all(tabs.slice(0, 4).map((tab) => cdp!.eval(tab.sessionId, `(window.__pac.abort(), true)`)));
+      assert.deepEqual(await Promise.all(partialPromises.slice(0, 4)), ['AbortError', 'AbortError', 'AbortError', 'AbortError']);
+      await sleep(30);
+      assert.equal(srv.readAborts.has(partialKey), false, 'partial abort must NOT cancel origin GET');
+      srv.readGates.get(partialKey)?.();
+      assert.equal(await partialPromises[4], 'ok');
+      assert.equal(srv.readHits.get(partialKey), 1);
+
+      // Full abort: all 5 tabs abort -> origin fetch IS canceled!
+      const allKey = 'GET /api/coalesce/hold/all';
+      const allPromises = tabs.map((tab) => cdp!.eval<string>(tab.sessionId, `(async () => {
+        const ac = window.__aac = new AbortController();
+        return await window.__t.client.json('/api/coalesce/hold/all', { signal: ac.signal }).then(() => 'ok', (e) => e.name);
+      })()`));
+      for (let i = 0; i < 60 && !srv.readGates.has(allKey); i++) await sleep(15);
+      await sleep(25);
+      await Promise.all(tabs.map((tab) => cdp!.eval(tab.sessionId, `(window.__aac.abort(), true)`)));
+      assert.deepEqual(await Promise.all(allPromises), ['AbortError', 'AbortError', 'AbortError', 'AbortError', 'AbortError']);
+      for (let i = 0; i < 60 && !srv.readAborts.has(allKey); i++) await sleep(15);
+      assert.equal(srv.readAborts.has(allKey), true, 'aborting all waiting callers must cancel origin GET');
+
+      // 4. Push 20 heartbeat ticks + 1 `chrome_summary` delta: 0 `/api/waiting` or `/api/tasks/summary` refetches,
+      // 0 plugin `state.sync` wakeups (and `lastSeq === undefined`), and O(1) badge update across all 5 tabs!
+      for (let s = 11; s <= 30; s++) {
+        srv.headSeq = s;
+        await Promise.all(tabs.map((tab) => cdp!.eval(tab.sessionId, `(window.__t.rawSync.value = { ...window.__t.rawSync.value, lastSeq: ${s}, lastSyncedAt: ${1000 + s} }, true)`)));
+      }
+      srv.headSeq = 31;
+      srv.sendSse('chrome_summary', {
+        seq: 31,
+        store_id: 'default',
+        waiting_count: 3,
+        waiting_for_me_count: 2,
+        open_approvals: 1,
+        active_tasks: 7,
+        tasks: { store_id: 'default', active_count: 7, needs_you_count: 2, pending_tool_access_count: 1 },
+      });
+      await sleep(80);
+      const chromeStates = await Promise.all(tabs.map((tab) => cdp!.eval<{
+        badge: string;
+        count: number;
+        wakeups: { phase: string; lastSeq: unknown; hasLastSeq: boolean; lastSyncedAt: unknown }[];
+      }>(tab.sessionId, `({
+        badge: window.__t.host.textContent || '',
+        count: window.__t.summaries.length,
+        wakeups: window.__t.pluginWakeups,
+      })`)));
+      for (const st of chromeStates) {
+        assert.equal(st.badge, 'w=3,a=1,t=7');
+        assert.equal(st.count, 1);
+        assert.deepEqual(st.wakeups, [{ phase: 'live', lastSeqUndef: true, hasLastSeq: false, lastSyncedUndef: true }]);
+      }
+      assert.equal(srv.readHits.get('GET /api/waiting'), 1, '0 heartbeat-driven /api/waiting refetches');
+      assert.equal(srv.readHits.get('GET /api/tasks/summary'), 1, '0 heartbeat-driven /api/tasks/summary refetches');
+
+      // 5. Graceful non-SharedWorker fallback (Safari / iOS WKWebView): identical coalescing + <= 4 cap + 0 errors.
+      fallbackTab = await cdp!.openTab(`${srv.baseUrl}/app?tab=safari`);
+      srv.readPeakInFlight = 0;
+      const fb = await cdp!.eval<{ mode: string; hits: number[]; distinctCount: number }>(fallbackTab.sessionId, `(async () => {
+        delete globalThis.SharedWorker;
+        const { createImpClient } = await import('/core/host/client.js');
+        const c = createImpClient({ instanceId: 'safari-fb' });
+        const same = await Promise.all(Array.from({ length: 5 }, () => c.json('/api/coalesce/safari-same?ms=40')));
+        const many = await Promise.all(Array.from({ length: 8 }, (_, k) => c.json('/api/coalesce/safari-cap?ms=45&k=' + k)));
+        return { mode: c.readMode, hits: same.map((r) => r.hit), distinctCount: many.length };
+      })()`);
+      assert.equal(fb.mode, 'in-tab');
+      assert.deepEqual(fb.hits, [1, 1, 1, 1, 1]);
+      assert.equal(fb.distinctCount, 8);
+      assert.equal(srv.readHits.get('GET /api/coalesce/safari-same?ms=40'), 1);
+      assert.ok(srv.readPeakInFlight >= 2 && srv.readPeakInFlight <= 4, `fallback peak ${srv.readPeakInFlight} exceeded cap 4`);
+      assert.deepEqual(cdp!.pageErrors.get(fallbackTab.sessionId), []);
+
+      for (const tab of tabs) {
+        await cdp!.eval(tab.sessionId, `(window.__t.mounted.unmount(), window.__t.tr.close(), true)`);
+        assert.deepEqual(cdp!.pageErrors.get(tab.sessionId), []);
+      }
+    } finally {
+      if (fallbackTab) await cdp!.closeTab(fallbackTab.targetId).catch(() => {});
+      for (const tab of tabs) await cdp!.closeTab(tab.targetId).catch(() => {});
     }
   });
 });

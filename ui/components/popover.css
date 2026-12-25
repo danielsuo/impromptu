@@ -1,4 +1,3 @@
-/* <imp-popover> — Top-Layer anchored surface & quiet which-key chord HUD (ui/SPEC.md §§2.5, 3.2, 6.4, 7.3 #92). */
 @layer components {
   @scope (imp-popover) {
     :scope {
@@ -6,15 +5,13 @@
       inset: auto;
       margin: 0;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--imp-space-2);
-      padding-block: var(--imp-space-3);
-      padding-inline: var(--imp-space-3);
+      padding: var(--imp-space-3);
       min-inline-size: var(--imp-space-16);
       background-color: var(--imp-surface-overlay);
       color: var(--imp-fg);
-      border-style: solid;
-      border-width: var(--imp-border-width);
-      border-color: var(--imp-border);
+      border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);
       box-shadow: var(--imp-shadow-2);
       font-size: var(--imp-fs-base);
@@ -30,9 +27,8 @@
       transition-timing-function: var(--imp-ease-standard);
     }
 
-    :scope[hidden] {
-      display: none;
-    }
+    :scope > * { min-inline-size: 0; }
+    :scope[hidden] { display: none; }
 
     :scope[data-state='closed'],
     :scope[data-state='exiting'] {
@@ -65,14 +61,8 @@
       gap: var(--imp-space-2);
     }
 
-    :scope[disabled] {
-      opacity: 0.46;
-      pointer-events: none;
-    }
-
-    :scope[arrow] {
-      overflow: visible;
-    }
+    :scope[disabled] { opacity: 0.46; pointer-events: none; }
+    :scope[arrow] { overflow: visible; }
 
     :scope[arrow] > [data-slot='body'] {
       min-block-size: 0;
@@ -87,46 +77,18 @@
       inline-size: var(--imp-space-2);
       block-size: var(--imp-space-2);
       background-color: var(--imp-surface-overlay);
-      border-style: solid;
-      border-width: var(--imp-border-width);
-      border-color: var(--imp-border);
+      border: var(--imp-border-width) solid var(--imp-border);
       transform: rotate(45deg);
       pointer-events: none;
     }
 
-    :scope:dir(rtl) > .imp-popover-arrow {
-      transform: rotate(-45deg);
-    }
+    :scope:dir(rtl) > .imp-popover-arrow { transform: rotate(-45deg); }
+    :scope[data-placement^='bottom'] > .imp-popover-arrow { inset-block-start: calc(var(--imp-space-1) * -1); border-block-end-width: 0; border-inline-end-width: 0; }
+    :scope[data-placement^='top'] > .imp-popover-arrow { inset-block-end: calc(var(--imp-space-1) * -1); border-block-start-width: 0; border-inline-start-width: 0; }
+    :scope[data-placement^='end'] > .imp-popover-arrow { inset-inline-start: calc(var(--imp-space-1) * -1); border-block-start-width: 0; border-inline-end-width: 0; }
+    :scope[data-placement^='start'] > .imp-popover-arrow { inset-inline-end: calc(var(--imp-space-1) * -1); border-block-end-width: 0; border-inline-start-width: 0; }
 
-    :scope[data-placement^='bottom'] > .imp-popover-arrow {
-      inset-block-start: calc(var(--imp-space-1) * -1);
-      border-block-end-width: 0;
-      border-inline-end-width: 0;
-    }
-
-    :scope[data-placement^='top'] > .imp-popover-arrow {
-      inset-block-end: calc(var(--imp-space-1) * -1);
-      border-block-start-width: 0;
-      border-inline-start-width: 0;
-    }
-
-    :scope[data-placement^='end'] > .imp-popover-arrow {
-      inset-inline-start: calc(var(--imp-space-1) * -1);
-      border-block-start-width: 0;
-      border-inline-end-width: 0;
-    }
-
-    :scope[data-placement^='start'] > .imp-popover-arrow {
-      inset-inline-end: calc(var(--imp-space-1) * -1);
-      border-block-end-width: 0;
-      border-inline-start-width: 0;
-    }
-
-    :scope[data-hud='true'] {
-      padding-block: var(--imp-space-2);
-      padding-inline: var(--imp-space-3);
-      font-size: var(--imp-fs-sm);
-    }
+    :scope[data-hud='true'] { padding: var(--imp-space-2) var(--imp-space-3); font-size: var(--imp-fs-sm); }
 
     .imp-popover-hud-head {
       display: flex;
@@ -138,36 +100,15 @@
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
-    .imp-popover-hud-hint {
-      color: var(--imp-fg-muted);
-      font-size: var(--imp-fs-xs);
-    }
-
-    .imp-popover-hud-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
-      gap: var(--imp-space-1) var(--imp-space-3);
-    }
-
-    .imp-popover-hud-row {
-      display: flex;
-      align-items: center;
-      gap: var(--imp-space-2);
-      min-block-size: var(--imp-control-xs);
-    }
-
-    .imp-popover-hud-label {
-      color: var(--imp-fg);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+    .imp-popover-hud-hint { color: var(--imp-fg-muted); font-size: var(--imp-fs-xs); }
+    .imp-popover-hud-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: var(--imp-space-1) var(--imp-space-3); }
+    .imp-popover-hud-row { display: flex; align-items: center; gap: var(--imp-space-2); min-block-size: var(--imp-control-xs); }
+    .imp-popover-hud-label { color: var(--imp-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .imp-popover-kbd {
       display: inline-flex;
       align-items: center;
-      padding-block: 0;
-      padding-inline: var(--imp-space-1);
+      padding: 0 var(--imp-space-1);
       border: var(--imp-border-width) solid var(--imp-border-strong);
       border-radius: var(--imp-radius-xs);
       background-color: var(--imp-surface-3);
@@ -185,10 +126,104 @@
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
 
     @media (forced-colors: active) {
-      :scope {
-        border-color: CanvasText;
-        forced-color-adjust: auto;
-      }
+      :scope { border-color: CanvasText; forced-color-adjust: auto; }
     }
+  }
+
+  @scope (imp-popover[data-imp-aux], [data-imp-aux]) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      padding: 0;
+      min-inline-size: 0;
+      min-block-size: 0;
+      inline-size: 100%;
+      overflow: hidden;
+      scrollbar-gutter: auto;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-heading);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    :scope:is(imp-popover) {
+      inline-size: min(20rem, calc(100dvi - var(--imp-space-4)));
+      max-inline-size: calc(100dvi - var(--imp-space-4));
+    }
+    :scope:is([data-imp-aux='glance'], [data-imp-aux='inline']) {
+      background-color: var(--imp-surface-1);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+    }
+    :scope > [data-imp-aux],
+    :scope > [data-aux='header'] > [data-aux='title'] { flex: 1 1 auto; }
+    :scope > [data-aux='header'],
+    :scope > [data-aux='footer'] {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      flex: none;
+      min-inline-size: 0;
+      padding: var(--imp-space-1) var(--imp-space-2);
+    }
+    :scope > [data-aux='footer'] {
+      justify-content: flex-end;
+      flex-wrap: nowrap;
+      gap: var(--imp-space-1);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+    :scope > [data-aux='header'],
+    :scope > [data-aux='summary'] {
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+    :scope > [data-aux='summary'],
+    :scope [data-aux='main'] {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+      min-inline-size: 0;
+      overflow: hidden;
+    }
+    :scope > [data-aux='summary'] { flex: none; padding: var(--imp-space-1) var(--imp-space-2); }
+    :scope [data-aux='title-wrap'] { display: flex; align-items: center; gap: var(--imp-space-2); flex: 1 1 auto; min-inline-size: 0; }
+    :scope :is([data-aux='title'], [data-aux='kpi'], [data-aux='sub'], [data-aux='meta']) {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    :scope :is([data-aux='title'], [data-aux='kpi']) { font-size: var(--imp-fs-xs); font-weight: var(--imp-fw-semibold); color: var(--imp-fg); }
+    :scope [data-aux='main'] > [data-aux='title'] { font-weight: var(--imp-fw-medium); }
+    :scope [data-aux='kpi'][data-tone='ok'] { color: var(--imp-ok); }
+    :scope [data-aux='kpi'][data-tone='warn'] { color: var(--imp-warn); }
+    :scope [data-aux='kpi'][data-tone='danger'] { color: var(--imp-danger); }
+    :scope :is([data-aux='sub'], [data-aux='meta']) { font-size: var(--imp-fs-2xs); color: var(--imp-fg-muted); }
+    :scope [data-aux='meta'] { margin-inline-end: auto; }
+    :scope > [data-aux='body'],
+    :scope > [data-aux='empty'] {
+      margin: 0;
+      padding: var(--imp-space-2);
+      min-inline-size: 0;
+      overflow-wrap: anywhere;
+      line-height: var(--imp-lh-prose);
+    }
+    :scope > [data-aux='body'] {
+      flex: 1 1 auto;
+      min-block-size: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+    }
+    :scope > [data-aux='empty'] { flex: none; color: var(--imp-fg-muted); }
+    :scope :is([data-aux='header'], [data-aux='footer']) imp-button[size='sm'] {
+      --_btn-h: var(--imp-control-xs);
+      flex: none;
+      font-size: var(--imp-fs-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+    }
+    :scope[hidden], :scope [hidden] { display: none; }
   }
 }

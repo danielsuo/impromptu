@@ -105,10 +105,13 @@ impl PluginModel {
         messages: &[Message],
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
-    ) -> Result<ModelReply, (String, Option<ModelReply>)> {
+    ) -> Result<ModelReply, (String, Option<Box<ModelReply>>)> {
         self.request_complete_raw(&self.model_name, messages, tools, None, None, on_chunk)
             .await
-            .map_err(rpc_error_to_model)
+            .map_err(|e| {
+                let (msg, reply) = rpc_error_to_model(e);
+                (msg, reply.map(Box::new))
+            })
     }
 
     pub async fn complete_typed(
@@ -116,7 +119,7 @@ impl PluginModel {
         messages: &[Message],
         tools: &[Value],
         on_chunk: ChunkSink<'_>,
-    ) -> Result<ModelReply, ModelRpcError> {
+    ) -> Result<ModelReply, Box<ModelRpcError>> {
         self.complete_typed_with(&self.model_name, messages, tools, None, on_chunk).await
     }
 
@@ -127,7 +130,7 @@ impl PluginModel {
         tools: &[Value],
         cancel: Option<&CancellationToken>,
         on_chunk: ChunkSink<'_>,
-    ) -> Result<ModelReply, ModelRpcError> {
+    ) -> Result<ModelReply, Box<ModelRpcError>> {
         self.complete_typed_with_effort(model, messages, tools, None, cancel, on_chunk).await
     }
 
@@ -139,10 +142,10 @@ impl PluginModel {
         effort: Option<impromptu_turn::ReasoningEffort>,
         cancel: Option<&CancellationToken>,
         on_chunk: ChunkSink<'_>,
-    ) -> Result<ModelReply, ModelRpcError> {
+    ) -> Result<ModelReply, Box<ModelRpcError>> {
         self.request_complete_raw(model, messages, tools, effort, cancel, on_chunk)
             .await
-            .map_err(ModelRpcError::from_rpc_error)
+            .map_err(|e| Box::new(ModelRpcError::from_rpc_error(e)))
     }
 }
 

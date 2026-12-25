@@ -7,6 +7,7 @@ use crate::backend::{
     StoreFileResult, StoreRead, StoreReadResult, TaggedPageQuery, TaggedPageResult,
 };
 use crate::orm::TableSpec;
+pub use crate::pubsub::WatchFilter;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use impromptu_core::plugin::{
     TableDecl,
@@ -300,6 +301,8 @@ pub struct StoreWatchParams {
     pub store_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handles: Option<Vec<Handle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<WatchFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

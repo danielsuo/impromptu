@@ -499,11 +499,29 @@ rm -f "${FIX}/plugins/demo/ui/dist/lazy.js"
 cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
 
 # 4. All 9 §6.1 structural anti-pattern bans (RED with exact file:line -> GREEN).
-# Ban #1: static import of lazy module in shell.ts.
+# Ban #1: static import of lazy module in shell.ts (including hard-0 lock on settings/feedback even when legacy cap > 0).
 printf "import { open } from './settings';\nexport { open };\n" > "${FIX}/plugins/workbench/ui/shell.ts"
 expect_fail_contains "ban #1: static import of ./settings in shell.ts fails with file:line" \
   "plugins/workbench/ui/shell.ts:1" --root "${FIX}" --base "${BASE}"
+HARD0_BASE="${TMP_ROOT}/hard0_base.toml"
+cp "${BASE}" "${HARD0_BASE}"
+set_toml_key "${HARD0_BASE}" "max_legacy_violations" "static_lazy_imports" "3"
+set_toml_key "${HARD0_BASE}" "max_legacy_violations" "unbounded_store_reads" "12"
+cp "${HARD0_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+expect_fail_contains "ban #1b: hard-0 lock rejects static ./settings import even when static_lazy_imports=3" \
+  "hard-0 lock" --root "${FIX}" --base "${HARD0_BASE}"
+printf "import { fb } from './feedback.js';\nexport { fb };\n" > "${FIX}/plugins/workbench/ui/shell.ts"
+expect_fail_contains "ban #1c: hard-0 lock rejects static ./feedback.js import even when static_lazy_imports=3" \
+  "hard-0 lock" --root "${FIX}" --base "${HARD0_BASE}"
+printf "import { ob } from './omnibox';\nexport { ob };\n" > "${FIX}/plugins/workbench/ui/shell.ts"
+expect_pass "ban #1d: legacy ./omnibox import still respects static_lazy_imports=3 ceiling" \
+  --root "${FIX}" --base "${HARD0_BASE}"
 printf "export const open = () => import('./settings');\n" > "${FIX}/plugins/workbench/ui/shell.ts"
+printf "export const dump = { Edges: { src: null, dst: null, kind: null } };\n" > "${FIX}/plugins/demo/ui/probe.ts"
+expect_fail_contains "ban #2-hard0: full-store Edges dump fails even when unbounded_store_reads=12" \
+  "hard-0 lock: full-store" --root "${FIX}" --base "${HARD0_BASE}"
+rm -f "${FIX}/plugins/demo/ui/probe.ts"
+cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
 
 # Ban #2: Edges({src:null,dst:null}), unbounded state.query, REACTION_QUERY_LIMIT > 200.
 printf "export const x = Edges({ src: null, dst: null });\n" > "${FIX}/plugins/demo/ui/probe.ts"

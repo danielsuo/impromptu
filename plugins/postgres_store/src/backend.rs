@@ -34,7 +34,7 @@ use impromptu_store::scratch::{
 };
 use impromptu_store::{
     apply_json_merge_patch, cas_conflict, compute_commit_request_hash, edge_event_payload,
-    epoch_now_ms, has_create_if_absent_node_pre, id_event_payload, next_node_id,
+    epoch_now_ms, has_create_if_absent_node_pre, next_node_id, node_deleted_payload,
     node_put_event_payload, node_tags_delta_payload, normalize_filter_tags, normalize_tag,
     normalize_tags, opt_trimmed, opt_trimmed_str, resolve_op_status, resolve_put_node_owner,
     validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
@@ -975,12 +975,51 @@ impl StoreBackend for PostgresBackend {
         sub
     }
 
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &impromptu_store::WatchFilter,
+    ) -> StoreSubscription {
+        let sub = self.inner.listen.hub.subscribe_filtered(
+            handles.unwrap_or(&[]),
+            handles.is_none(),
+            Some(filter.clone()),
+        );
+        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        sub
+    }
+
     fn isolate_edge_kind(&self, kind: &str) {
         self.inner.listen.hub.isolate_edge_kind(kind);
     }
 
     fn isolated_edge_kinds(&self) -> Vec<String> {
         self.inner.listen.hub.isolated_edge_kinds()
+    }
+
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let nodes_tbl = qualify_table(&self.inner.cfg.pg_schema, "nodes").ok()?;
+        let drv = Arc::clone(&self.inner.driver);
+        let scp = self.inner.cfg.scope.clone();
+        let sql = format!(
+            "SELECT id, tags, owner, body, version, updated_at, deleted \
+             FROM {nodes_tbl} WHERE scope = $1 AND id = $2"
+        );
+        self.inner
+            .block_on(async move {
+                let rows = drv
+                    .query(&sql, &[PgValue::text(scp), PgValue::text(id)])
+                    .await
+                    .ok()?;
+                rows.first()
+                    .and_then(|r| row_to_node(r).ok())
+                    .filter(|n| n.deleted)
+                    .map(|n| n.tags)
+            })
     }
 
     fn now_ms(&self) -> i64 {
@@ -1722,13 +1761,13 @@ async fn apply_op_tx(
             let id = id.trim();
             let cas = cas_nodes.remove(id);
             let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
-            let deleted = match cas {
-                Some(0) => false,
+            let pre_tags = match cas {
+                Some(0) => None,
                 Some(expected) => {
                     let exp_i64 = i64::try_from(expected).unwrap_or(i64::MAX);
                     let sql = format!(
                         "UPDATE {nodes_tbl} SET deleted = TRUE, version = version + 1, updated_at = $3 \
-                         WHERE scope = $1 AND id = $2 AND NOT deleted AND version = $4 RETURNING version"
+                         WHERE scope = $1 AND id = $2 AND NOT deleted AND version = $4 RETURNING version, tags"
                     );
                     let rows = tx
                         .query(
@@ -1741,36 +1780,37 @@ async fn apply_op_tx(
                             ],
                         )
                         .await?;
-                    if rows.is_empty() {
+                    let Some(row) = rows.first() else {
                         let cur = current_live_node_version_tx(tx, pg_schema, scope, id).await?;
                         return Err(CommitError::PreconditionFailed(cas_conflict(
                             "node", id, expected, cur,
                         ))
                         .into());
-                    }
-                    true
+                    };
+                    Some(row.get_text_array(1).unwrap_or_default())
                 }
                 None => {
                     let sql = format!(
                         "UPDATE {nodes_tbl} SET deleted = TRUE, version = version + 1, updated_at = $3 \
-                         WHERE scope = $1 AND id = $2 AND NOT deleted"
+                         WHERE scope = $1 AND id = $2 AND NOT deleted RETURNING version, tags"
                     );
-                    tx.execute(
-                        &sql,
-                        &[PgValue::text(scope), PgValue::text(id), PgValue::int64(now)],
-                    )
-                    .await?
-                        > 0
+                    let rows = tx
+                        .query(
+                            &sql,
+                            &[PgValue::text(scope), PgValue::text(id), PgValue::int64(now)],
+                        )
+                        .await?;
+                    rows.first().map(|r| r.get_text_array(1).unwrap_or_default())
                 }
             };
-            if deleted {
+            if let Some(tags) = pre_tags {
                 purge_node_tags_tx(tx, pg_schema, scope, id).await?;
                 push_ev(
                     events,
                     NodeDeleted.as_str(),
                     actor.trim(),
                     id,
-                    id_event_payload(id, None),
+                    node_deleted_payload(id, None, &tags),
                     now,
                 );
             }

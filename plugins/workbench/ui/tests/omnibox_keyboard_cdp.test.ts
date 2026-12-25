@@ -1,0 +1,970 @@
+// Headless CDP regression tests for omnibox/composer submit focus retention and
+// mobile touch-scroll keyboard dismissal across 1440x900, 443x862, and 375x812 (task-394).
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
+import { type AddressInfo, createServer as createNetServer } from 'node:net';
+import { dirname, extname, join, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const WB_UI = resolve(TEST_DIR, '..');
+const REPO_ROOT = resolve(TEST_DIR, '../../../..');
+const SHA = '2222222222222222';
+const NONCE = 'omni-kb-nonce-01';
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const CHROME = findChromeBin();
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+interface CdpClient {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  on(event: string, fn: (params: Record<string, unknown>) => void): void;
+  close(): void;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function allocPort(): Promise<number> {
+  return new Promise((res, rej) => {
+    const s = createNetServer();
+    s.on('error', rej);
+    s.listen(0, '127.0.0.1', () => {
+      const p = (s.address() as AddressInfo).port;
+      s.close((e) => (e ? rej(e) : res(p)));
+    });
+  });
+}
+
+async function waitUntil(fn: () => Promise<boolean> | boolean, label: string, timeoutMs = 10_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (await fn()) return;
+    await sleep(25);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+async function openCdp(wsUrl: string): Promise<CdpClient> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((res, rej) => {
+    ws.addEventListener('open', () => res(), { once: true });
+    ws.addEventListener('error', (e) => rej(e), { once: true });
+  });
+  let seq = 0;
+  const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+  const listeners = new Map<string, Array<(p: Record<string, unknown>) => void>>();
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data)) as {
+      id?: number; method?: string; params?: Record<string, unknown>;
+      result?: Record<string, unknown>; error?: { message?: string };
+    };
+    if (typeof msg.id === 'number') {
+      const slot = pending.get(msg.id);
+      if (!slot) return;
+      pending.delete(msg.id);
+      if (msg.error) slot.rej(new Error(msg.error.message ?? 'CDP error'));
+      else slot.res(msg.result ?? {});
+    } else if (msg.method) {
+      for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {});
+    }
+  });
+  return {
+    send: (method, params) => new Promise((res, rej) => {
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rej(new Error(`CDP timeout: ${method}`));
+      }, 20_000);
+      pending.set(id, {
+        res: (v) => { clearTimeout(timer); res(v); },
+        rej: (e) => { clearTimeout(timer); rej(e); },
+      });
+      ws.send(JSON.stringify({ id, method, params }));
+    }),
+    on: (event, fn) => {
+      const arr = listeners.get(event) ?? [];
+      arr.push(fn);
+      listeners.set(event, arr);
+    },
+    close: () => { try { ws.close(); } catch { /* ignore */ } },
+  };
+}
+
+async function evalJs<T>(cdp: CdpClient, expression: string): Promise<T> {
+  const out = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (out['exceptionDetails']) {
+    throw new Error(`eval failed: ${JSON.stringify(out['exceptionDetails'])}`);
+  }
+  return (out['result'] as { value: T } | undefined)?.value as T;
+}
+
+describe('Omnibox focus retention & mobile scroll-to-dismiss CDP (task-394)', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome unavailable' : false }, () => {
+  it('retains focus/caret across sends, dismisses mobile keyboard smoothly on touch scroll, guards PTR, and preserves Escape/unfocused invariants', async () => {
+    assert.ok(CHROME, 'headless Chromium required (IMP_REQUIRE_CDP=1)');
+
+    const port = await allocPort();
+    const origin = `http://127.0.0.1:${port}`;
+    let blobSeq = 0;
+    let holdUploads = false;
+    const heldUploads: Array<() => void> = [];
+    let holdOmniboxJs = true;
+    const heldOmniboxJs: Array<() => void> = [];
+    const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+      .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css' && f !== 'diff_view.css')
+      .sort();
+
+    const pluginModules: Record<string, string> = {
+      comm: `export function registerWorkbenchPlugin(wb) {
+        window.__sent = [];
+        window.__ptrCount = 0;
+        const appendRow = (text) => {
+          const sc = document.getElementById('stream-scroll');
+          if (!sc) return;
+          const r = document.createElement('div');
+          r.className = 'kb-row';
+          r.textContent = text;
+          sc.appendChild(r);
+          sc.scrollTop = sc.scrollHeight;
+        };
+        window.__appendStreamRow = appendRow;
+        wb.registerPlugin({
+          plugin: 'comm',
+          commands: [{
+            id: 'comm.send', title: 'Send', description: 'Send message', category: 'Comm', door: 'two-way', capabilities: [],
+            run: (args) => {
+              window.__sent.push(args);
+              appendRow('sent: ' + (args.body || '[att]'));
+              return { ok: true };
+            },
+          }],
+          composer: { commandId: 'comm.send', targetPageId: 'stream', detailParam: 'thread', supportsAttachments: true },
+          widgets: {
+            'comm.feed': (el) => {
+              const sc = document.createElement('imp-scroll');
+              sc.id = 'stream-scroll';
+              sc.pin = 'bottom';
+              sc.className = 'kb-scroller';
+              sc.onRefresh = async () => { window.__ptrCount++; };
+              for (let i = 0; i < 40; i++) {
+                const r = document.createElement('div');
+                r.className = 'kb-row';
+                r.textContent = 'Stream item ' + i;
+                sc.appendChild(r);
+              }
+              el.appendChild(sc);
+            },
+            'comm.thread': (el) => {
+              const d = document.createElement('div');
+              d.id = 'stream-thread';
+              d.textContent = 'Thread detail';
+              el.appendChild(d);
+            },
+          },
+        });
+      }`,
+      work: `export function registerWorkbenchPlugin(wb) {
+        wb.registerPlugin({
+          plugin: 'work',
+          pageHooks: [{ id: 'board', getContextPrefill: (p) => p.tab === 'prefill' ? '@helper ' : '' }],
+          widgets: {
+            'work.list': (el) => {
+              const sc = document.createElement('imp-scroll');
+              sc.id = 'board-scroll';
+              sc.className = 'kb-scroller';
+              for (let i = 0; i < 40; i++) {
+                const r = document.createElement('div');
+                r.className = 'kb-row';
+                r.textContent = 'Board item ' + i;
+                sc.appendChild(r);
+              }
+              el.appendChild(sc);
+            },
+          },
+        });
+      }`,
+    };
+
+    const manifest = {
+      ok: true,
+      ui_version: 'omni-kb-v1',
+      asset_manifest_hash: SHA,
+      user_name: 'alice',
+      disabled: [],
+      enabled: [
+        {
+          name: 'workbench', sha16: SHA, trust: 'first-party', ring: 'ring1a',
+          bootUrl: `/plugin-assets/workbench/${SHA}/ui/dist/boot.js`,
+          entryUrl: `/plugin-assets/workbench/${SHA}/ui/dist/index.js`,
+          omnibox: { enabled: true },
+          pages: [{
+            id: 'settings', plugin: 'workbench', title: 'Settings', description: 'Open Settings.',
+            icon: 'settings', ariaLabel: 'Settings', nav: 'actions', navOrder: 100, defaultPriority: 1000,
+            mode: 'module', layout: 'pane', widget: 'workbench.settings',
+            params: ['section', 'q', 'modified'], filterParams: ['q', 'modified'],
+            unwindParams: ['section'], slash: 'settings', slashArgParam: 'section', omnibox: true, focus: true,
+          }],
+        },
+        {
+          name: 'comm', sha16: SHA, trust: 'first-party', ring: 'ring1a',
+          entryUrl: `/plugin-assets/comm/${SHA}/ui/dist/index.js`,
+          omnibox: { enabled: true },
+          pages: [{
+            id: 'stream', plugin: 'comm', title: 'Stream', description: 'Stream page',
+            icon: 'message-circle', ariaLabel: 'Stream', nav: 'primary', navOrder: 10, defaultPriority: 10,
+            mode: 'module', layout: 'split', widget: 'comm.feed', detailWidget: 'comm.thread',
+            detailParam: 'thread', params: ['thread', 'q'], filterParams: ['q'], unwindParams: ['thread'],
+            slash: 'stream', omnibox: true, focus: true,
+          }],
+        },
+        {
+          name: 'work', sha16: SHA, trust: 'first-party', ring: 'ring1a',
+          entryUrl: `/plugin-assets/work/${SHA}/ui/dist/index.js`,
+          omnibox: { enabled: true },
+          pages: [{
+            id: 'board', plugin: 'work', title: 'Board', description: 'Board page',
+            icon: 'check-square', ariaLabel: 'Board', nav: 'primary', navOrder: 20, defaultPriority: 20,
+            mode: 'module', layout: 'pane', widget: 'work.list',
+            params: ['tab', 'q'], filterParams: ['tab', 'q'], slash: 'board', omnibox: true, focus: true,
+          }],
+        },
+      ],
+    };
+
+    const importMap = {
+      imports: {
+        '@imp/theme': `/assets/${SHA}/ui/theme/index.js`,
+        '@imp/core/': `/assets/${SHA}/ui/core/`,
+        '@imp/components/': `/assets/${SHA}/ui/components/`,
+      },
+    };
+
+    const html = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="imp-ui-build-id" content="omni-kb-v1">
+<meta name="imp-asset-manifest" content="${SHA}">
+<meta name="imp-instance-id" content="omni-kb-inst">
+<meta name="imp-user-name" content="alice">
+<link rel="stylesheet" href="/ui/dist/theme.css">
+<link rel="stylesheet" href="/ui/dist/boot.css">
+${compCss.map((c) => `<link rel="stylesheet" href="/ui/components/${c}">`).join('\n')}
+${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) => `<link rel="stylesheet" href="/plugins/workbench/ui/${c}.css">`).join('\n')}
+<style nonce="${NONCE}">
+  .kb-scroller { display: block; inline-size: 100%; block-size: 100%; min-block-size: 0; }
+  .kb-row { block-size: 56px; padding-inline: 16px; display: flex; align-items: center; }
+  .kb-test-overlay { position: fixed; inset-block-start: 80px; inset-inline: 40px; block-size: 140px; overflow-y: auto; z-index: 999; background: var(--imp-surface-overlay); }
+  .kb-test-tall { block-size: 400px; }
+</style>
+<script type="importmap" nonce="${NONCE}">${JSON.stringify(importMap)}</script>
+<script type="application/json" id="imp-mvp-plugins">${JSON.stringify(manifest)}</script>
+<script nonce="${NONCE}">
+window.__cls = 0;
+new PerformanceObserver((l) => {
+  for (const e of l.getEntries()) if (!e.hadRecentInput) window.__cls += e.value;
+}).observe({ type: 'layout-shift', buffered: true });
+</script>
+</head><body><div id="imp-root"></div>
+<script type="module" nonce="${NONCE}" src="/plugin-assets/workbench/${SHA}/ui/dist/boot.js"></script>
+</body></html>`;
+
+    const sseClients = new Set<ServerResponse>();
+    const httpSrv: Server = createHttpServer((req, res) => {
+      const u = new URL(req.url ?? '/', origin);
+      const p = u.pathname;
+      if (p === '/') {
+        res.writeHead(200, {
+          'content-type': MIME['.html']!,
+          'cache-control': 'no-store',
+          'content-security-policy': `default-src 'self'; script-src 'self' 'nonce-${NONCE}'; style-src 'self' 'nonce-${NONCE}'; img-src 'self' blob: data:; connect-src 'self'`,
+        });
+        res.end(html);
+        return;
+      }
+      if (p.startsWith('/api/')) {
+        if (p === '/api/events') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+          res.write(`event: hello\ndata: ${JSON.stringify({ store_uid: 'uid-kb', seq: 1, schema_version: 1, ui_version: 'omni-kb-v1' })}\n\n`);
+          sseClients.add(res);
+          req.on('close', () => sseClients.delete(res));
+          return;
+        }
+        if (p === '/api/blobs' && req.method === 'POST') {
+          const chunks: Buffer[] = [];
+          req.on('data', (c: Buffer) => chunks.push(c));
+          req.on('end', () => {
+            const name = u.searchParams.get('filename') || 'file.txt';
+            const size = Buffer.concat(chunks).byteLength;
+            const id = `blob-kb-${++blobSeq}`;
+            const finish = () => {
+              res.writeHead(200, { 'content-type': MIME['.json']!, 'cache-control': 'no-store' });
+              res.end(JSON.stringify({ id, filename: name, mime_type: 'text/plain', size_bytes: size }));
+            };
+            if (holdUploads) heldUploads.push(finish);
+            else finish();
+          });
+          return;
+        }
+        res.setHeader('content-type', MIME['.json']!);
+        res.setHeader('cache-control', 'no-store');
+        if (p === '/api/mvp/plugins') res.end(JSON.stringify(manifest));
+        else if (p === '/api/settings') res.end(JSON.stringify({ file: { path: '/tmp/c.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 }, sections: [], pendingRestartKeys: [], allowRestart: false, unmodeledSections: [] }));
+        else if (p === '/api/hello') res.end(JSON.stringify({ ok: true, capabilities: [], auth_required: true, principal: 'alice', instance_id: 'omni-kb-inst' }));
+        else if (p === '/api/version') res.end(JSON.stringify({ ui_version: 'omni-kb-v1', asset_manifest_hash: SHA, build_id: 'omni-kb-v1', schema_version: 1, min_client_schema_version: 1 }));
+        else res.end(JSON.stringify({ ok: true, seq: 1, results: [], nodes: [], edges: [], items: [], messages: [], channels: [], stores: [], has_more: false }));
+        return;
+      }
+      const coreM = new RegExp(`^/assets/${SHA}/ui/(theme|core|components)/(.+)$`).exec(p);
+      if (coreM) {
+        let sub = coreM[2]!;
+        if (!sub.endsWith('.js')) sub += '.js';
+        const slash = sub.lastIndexOf('/');
+        const fp = slash >= 0
+          ? resolve(REPO_ROOT, 'ui', coreM[1]!, sub.slice(0, slash), 'dist', sub.slice(slash + 1))
+          : resolve(REPO_ROOT, 'ui', coreM[1]!, 'dist', sub);
+        if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); return; }
+      }
+      const wbM = /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/(.+)$/.exec(p);
+      if (wbM) {
+        let sub = wbM[1]!;
+        if (!sub.endsWith('.js')) sub += '.js';
+        const fp = resolve(WB_UI, 'dist', sub);
+        if (existsSync(fp)) {
+          const sendJs = () => { res.writeHead(200, { 'content-type': MIME['.js']! }); res.end(readFileSync(fp)); };
+          if (sub === 'omnibox.js' && holdOmniboxJs) heldOmniboxJs.push(sendJs);
+          else sendJs();
+          return;
+        }
+      }
+      const plugM = /^\/plugin-assets\/([a-z0-9_]+)\/[0-9a-f]{16}\/ui\/dist\/index\.js$/.exec(p);
+      if (plugM && plugM[1]! in pluginModules) {
+        res.writeHead(200, { 'content-type': MIME['.js']! });
+        res.end(pluginModules[plugM[1]!]!);
+        return;
+      }
+      if (p.startsWith('/ui/') || p.startsWith('/plugins/workbench/ui/')) {
+        const fp = resolve(REPO_ROOT, p.slice(1));
+        if (existsSync(fp)) { res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' }); res.end(readFileSync(fp)); return; }
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((res) => httpSrv.listen(port, '127.0.0.1', res));
+
+    const cPort = await allocPort();
+    const userDir = mkdtempSync(join(resolveTmpParent(), 'imp-omni-kb-cdp-'));
+    const chr: ChildProcess = spawn(
+      CHROME,
+      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${userDir}`, 'about:blank'],
+      { stdio: 'ignore' },
+    );
+    let cdp: CdpClient | null = null;
+    const errors: string[] = [];
+    const cspErrors: string[] = [];
+
+    try {
+      let wsUrl = '';
+      await waitUntil(async () => {
+        try {
+          const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+          wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
+          return Boolean(wsUrl);
+        } catch { return false; }
+      }, 'chrome debugger');
+      cdp = await openCdp(wsUrl);
+      const c = cdp;
+      await c.send('Page.enable');
+      await c.send('Runtime.enable');
+      c.on('Runtime.exceptionThrown', (p) => errors.push(JSON.stringify(p['exceptionDetails'])));
+      c.on('Runtime.consoleAPICalled', (p) => {
+        if (p['type'] !== 'error') return;
+        const txt = ((p['args'] as Array<{ value?: unknown }>) ?? []).map((a) => String(a.value ?? '')).join(' ');
+        if (/Content Security Policy|CSP/i.test(txt)) cspErrors.push(txt);
+      });
+
+      const raf2 = () => evalJs<void>(c, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      const setVp = async (width: number, height: number, mobile: boolean) => {
+        await c.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+        await c.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        await raf2();
+      };
+      const centerOf = (sel: string) => evalJs<{ x: number; y: number; w: number; h: number }>(c, `(() => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: r.width, h: r.height };
+      })()`);
+      const mouseClick = async (sel: string) => {
+        const pt = await centerOf(sel);
+        await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      };
+      const touchTap = async (sel: string) => {
+        const pt = await centerOf(sel);
+        await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
+        await c.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      };
+      const touchDrag = async (x0: number, y0: number, x1: number, y1: number, steps = 6) => {
+        await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x0, y: y0, id: 1 }] });
+        for (let i = 1; i <= steps; i++) {
+          const x = Math.round(x0 + ((x1 - x0) * i) / steps);
+          const y = Math.round(y0 + ((y1 - y0) * i) / steps);
+          await c.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+          await sleep(12);
+        }
+        await c.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      };
+      const pressKey = async (key: string, code: string, vk: number, modifiers = 0) => {
+        await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers });
+        await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers });
+      };
+      const readFocus = () => evalJs<{ focused: boolean; caretInside: boolean; collapsed: boolean; s: number; e: number; val: string; blurs: number; draft: string }>(c, `(() => {
+        const wb = window.__impWorkbench;
+        const inp = wb.omnibox.element.inputElement;
+        const sel = window.getSelection();
+        return {
+          focused: document.activeElement === inp,
+          caretInside: Boolean(sel && sel.rangeCount > 0 && inp.contains(sel.anchorNode)),
+          collapsed: Boolean(sel && sel.isCollapsed),
+          s: inp.selectionStart ?? -1,
+          e: inp.selectionEnd ?? -1,
+          val: inp.value,
+          blurs: window.__omniBlurs,
+          draft: wb.drafts.get(wb.omnibox.getActiveDraftKey()).text,
+        };
+      })()`);
+      const pasteFile = (name: string) => evalJs<void>(c, `(() => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        const dt = new DataTransfer();
+        dt.items.add(new File(['hello'], ${JSON.stringify(name)}, { type: 'text/plain' }));
+        inp.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      })()`);
+
+      // === 1. Desktop 1440x900 ===
+      await setVp(1440, 900, false);
+      await c.send('Page.navigate', { url: `${origin}/` });
+      await waitUntil(() => evalJs<boolean>(c, `Boolean(window.__impWorkbench && document.getElementById('stream-scroll') && document.querySelector('#workbench-omnibox [data-part="send"]'))`), 'workbench mounted');
+      await raf2();
+
+      await evalJs(c, `(() => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        window.__omniBlurs = 0;
+        inp.addEventListener('blur', () => { window.__omniBlurs++; });
+        inp.focus();
+      })()`);
+
+      // Submit queued in lazy omnibox_bar stub before omnibox.js upgrades replays cleanly with 0 blurs.
+      await c.send('Input.insertText', { text: 'lazy-first' });
+      await pressKey('Enter', 'Enter', 13);
+      await waitUntil(() => heldOmniboxJs.length >= 1, 'omnibox.js lazy fetch queued');
+      assert.equal(await evalJs<number>(c, `window.__sent.length`), 0, 'submit waits for lazy omnibox upgrade');
+      holdOmniboxJs = false;
+      while (heldOmniboxJs.length) heldOmniboxJs.shift()!();
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1 && window.__impWorkbench.omnibox.element.inputElement.value === ''`), 'lazy pendingSubmit replayed');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'lazy omnibox_bar pendingSubmit replay keeps focus & caret with 0 blur frames');
+      await evalJs(c, `window.__sent.length = 0;`);
+
+      // Consecutive rapid sends: Enter, Ctrl+Enter, Meta+Enter, and real mouse click on Send.
+      await c.send('Input.insertText', { text: 'one' });
+      await pressKey('Enter', 'Enter', 13);
+      await c.send('Input.insertText', { text: 'two' });
+      await pressKey('Enter', 'Enter', 13, 2); // Ctrl
+      await c.send('Input.insertText', { text: 'three' });
+      await pressKey('Enter', 'Enter', 13, 4); // Meta
+      await c.send('Input.insertText', { text: 'four' });
+      await mouseClick('#workbench-omnibox [data-part="send"]');
+      await raf2();
+
+      const deskBodies = await evalJs<string[]>(c, `window.__sent.map((m) => m.body)`);
+      assert.deepEqual(deskBodies, ['one', 'two', 'three', 'four'], 'rapid consecutive sends preserve text & order');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'desktop consecutive sends keep focus & caret with 0 blur frames');
+
+      // Simulated incoming SSE append + desktop wheel scroll keep focus.
+      await evalJs(c, `window.__appendStreamRow('sse-1'); window.__appendStreamRow('sse-2');`);
+      const feedPt = await centerOf('#stream-scroll');
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: feedPt.x, y: feedPt.y, deltaX: 0, deltaY: -240 });
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: feedPt.x, y: feedPt.y, deltaX: 0, deltaY: 240 });
+      await raf2();
+      assert.equal((await readFocus()).blurs, 0, 'SSE auto-scroll & desktop wheel scroll preserve focus');
+
+      // Attachment-only send via Enter and via Send mouse click keeps focus (0 blurs).
+      await pasteFile('a1.txt');
+      await waitUntil(() => evalJs<boolean>(c, `document.querySelectorAll('[data-part="attachment-chip"]').length === 1 && !document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), 'a1 ready');
+      await pressKey('Enter', 'Enter', 13);
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 5`), 'a1 sent');
+      await pasteFile('a2.txt');
+      await waitUntil(() => evalJs<boolean>(c, `document.querySelectorAll('[data-part="attachment-chip"]').length === 1 && !document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), 'a2 ready');
+      await mouseClick('#workbench-omnibox [data-part="send"]');
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 6`), 'a2 sent');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'attachment-only sends keep focus & caret with 0 blur frames');
+
+      // Flushed pending send while focused keeps focus & caret; while blurred does NOT steal focus.
+      holdUploads = true;
+      await c.send('Input.insertText', { text: 'pending focused' });
+      await pasteFile('p1.txt');
+      await waitUntil(() => heldUploads.length === 1, 'p1 held');
+      await mouseClick('#workbench-omnibox [data-part="send"]');
+      await waitUntil(() => evalJs<boolean>(c, `!document.querySelector('[data-part="send-pending"]').hidden`), 'p1 pending banner');
+      heldUploads.shift()!();
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 7 && window.__impWorkbench.omnibox.getDraftValue() === ''`), 'p1 flushed');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'flushed pending send keeps focus & caret when focused');
+
+      await c.send('Input.insertText', { text: 'pending blurred' });
+      await pasteFile('p2.txt');
+      await waitUntil(() => heldUploads.length === 1, 'p2 held');
+      await pressKey('Enter', 'Enter', 13);
+      await waitUntil(() => evalJs<boolean>(c, `!document.querySelector('[data-part="send-pending"]').hidden`), 'p2 pending banner');
+      await evalJs(c, `window.__impWorkbench.omnibox.element.inputElement.blur();`);
+      holdUploads = false;
+      heldUploads.shift()!();
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 8 && window.__impWorkbench.omnibox.getDraftValue() === ''`), 'p2 flushed');
+      assert.equal((await readFocus()).focused, false, 'flushed pending send stays unfocused when user blurred');
+
+      // Programmatic omnibox.submit while unfocused stays unfocused.
+      const progDesk = await evalJs<{ ok: boolean; focused: boolean }>(c, `(async () => {
+        const { defaultDispatcher } = await import('@imp/core/dispatch.js');
+        const om = window.__impWorkbench.omnibox.element;
+        om.inputElement.blur();
+        const r = await defaultDispatcher.dispatch('omnibox.submit', { value: 'prog-desk' }, {
+          target: om, source: 'webmcp', manifest: { capabilities: ['ui.select'] },
+        });
+        return { ok: r.ok, focused: document.activeElement === om.inputElement };
+      })()`);
+      assert.deepEqual(progDesk, { ok: true, focused: false }, 'programmatic unfocused submit never steals focus');
+
+      // Contextual desiredPrefill(): restores '@helper ' with caret at end & empty draft; does not clobber sync rapid typing.
+      await evalJs(c, `window.__impWorkbench.setParams({ view: 'board', tab: 'prefill' });`);
+      await waitUntil(() => evalJs<boolean>(c, `window.__impWorkbench.omnibox.element.inputElement.value === '@helper '`), 'prefill applied');
+      await evalJs(c, `(() => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        window.__omniBlurs = 0;
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      })()`);
+      await c.send('Input.insertText', { text: 'ping' });
+      await pressKey('Enter', 'Enter', 13);
+      await raf2();
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 8, e: 8, val: '@helper ', blurs: 0, draft: '',
+      }, 'post-send prefill keeps focus, caret at end, and empty draft');
+      await c.send('Input.insertText', { text: 'pong' });
+      assert.equal((await readFocus()).val, '@helper pong');
+      const rapidVal = await evalJs<string>(c, `(async () => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        inp.value = 'fast';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+        return inp.value;
+      })()`);
+      assert.equal(rapidVal, 'fast', 'post-send prefill microtask must not clobber synchronous rapid input');
+      await evalJs(c, `(() => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        inp.value = '';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__impWorkbench.setParams({ view: 'stream', thread: 't-1' });
+      })()`);
+      await waitUntil(() => evalJs<boolean>(c, `Boolean(document.getElementById('stream-thread'))`), 'thread open');
+
+      // Escape in open detail with empty focused omnibox unwinds detail first; at root Escape preserves & blurs a prose draft, and blurs an empty omnibox.
+      await evalJs(c, `window.__impWorkbench.omnibox.element.openAndFocus();`);
+      await pressKey('Escape', 'Escape', 27);
+      await waitUntil(() => evalJs<boolean>(c, `!window.__impWorkbench.params.peek().thread`), 'empty Escape closes detail');
+      await evalJs(c, `window.__impWorkbench.omnibox.element.openAndFocus();`);
+      await c.send('Input.insertText', { text: 'draft' });
+      await pressKey('Escape', 'Escape', 27);
+      const afterEsc1 = await readFocus();
+      assert.equal(afterEsc1.val, 'draft');
+      assert.equal(afterEsc1.focused, false, 'Escape blurs non-empty docked omnibox without erasing prose draft');
+      await evalJs(c, `(() => {
+        const om = window.__impWorkbench.omnibox.element;
+        const inp = om.inputElement;
+        inp.value = '';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        om.openAndFocus();
+      })()`);
+      await pressKey('Escape', 'Escape', 27);
+      assert.equal((await readFocus()).focused, false, 'Escape blurs empty omnibox at root');
+
+      // <imp-composer> alignment: Enter & real click on [data-part="submit"] keep focus (0 blurs); unfocused stays unfocused.
+      await evalJs(c, `(async () => {
+        await import('@imp/components/composer.js');
+        const comp = document.createElement('imp-composer');
+        comp.id = 'test-comp';
+        comp.className = 'kb-test-overlay';
+        window.__compSent = [];
+        window.__compBlurs = 0;
+        comp.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__compSent.push(e.detail.value); });
+        document.getElementById('shell').appendChild(comp);
+        comp.inputElement.addEventListener('blur', () => { window.__compBlurs++; });
+        comp.inputElement.focus();
+      })()`);
+      await c.send('Input.insertText', { text: 'c1' });
+      await pressKey('Enter', 'Enter', 13);
+      await c.send('Input.insertText', { text: 'c2' });
+      await mouseClick('#test-comp [data-part="submit"]');
+      const compDesk = await evalJs<{ sent: string[]; blurs: number; focused: boolean; unfFocused: boolean }>(c, `(() => {
+        const comp = document.getElementById('test-comp');
+        const focused = document.activeElement === comp.inputElement;
+        const blurs = window.__compBlurs;
+        comp.inputElement.blur();
+        comp.value = 'c3';
+        comp.submit();
+        const unfFocused = document.activeElement === comp.inputElement;
+        comp.remove();
+        return { sent: window.__compSent, blurs, focused, unfFocused };
+      })()`);
+      assert.deepEqual(compDesk, { sent: ['c1', 'c2', 'c3'], blurs: 0, focused: true, unfFocused: false });
+      assert.ok(await evalJs<boolean>(c, `document.documentElement.scrollWidth <= document.documentElement.clientWidth`), '1440x900 0px overflow');
+
+      // === 2. Mobile 443x862 and 375x812 ===
+      await evalJs(c, `(() => {
+        const listeners = { resize: new Set(), scroll: new Set() };
+        const vv = {
+          width: window.innerWidth, height: window.innerHeight, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1,
+          addEventListener(t, fn, opts) {
+            listeners[t]?.add(fn);
+            opts?.signal?.addEventListener('abort', () => listeners[t]?.delete(fn), { once: true });
+          },
+          removeEventListener(t, fn) { listeners[t]?.delete(fn); },
+        };
+        Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
+        window.__setVvKb = (kb) => {
+          vv.width = window.innerWidth;
+          vv.height = Math.max(100, window.innerHeight - kb);
+          for (const fn of [...listeners.resize]) fn(new Event('resize'));
+          for (const fn of [...listeners.scroll]) fn(new Event('scroll'));
+        };
+      })()`);
+
+      for (const vp of [{ w: 443, h: 862 }, { w: 375, h: 812 }] as const) {
+        const tag = `${vp.w}x${vp.h}`;
+        await setVp(vp.w, vp.h, true);
+        await evalJs(c, `(() => {
+          document.documentElement.style.setProperty('--imp-inset-bottom', '34px');
+          window.__setVvKb(0);
+          document.getElementById('shell').measure();
+          window.__impWorkbench.navigateView('stream');
+        })()`);
+        await raf2();
+        assert.equal((await readFocus()).focused, false, `${tag}: no auto-focus on mobile`);
+
+        // Tap omnibox -> open keyboard (300px).
+        await touchTap('#workbench-omnibox [data-part="input"]');
+        await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: tap focuses omnibox`);
+        await evalJs(c, `(() => {
+          window.__setVvKb(300);
+          document.getElementById('shell').measure();
+          window.__omniBlurs = 0;
+          window.__sent.length = 0;
+        })()`);
+        await raf2();
+
+        const kbOpenState = await evalJs<{ kbOpen: boolean; inset: string; navHidden: boolean; botBottom: number; overflow: number }>(c, `(() => {
+          const sh = document.getElementById('shell');
+          const bb = document.getElementById('pane-bottombar');
+          const nav = document.querySelector('[data-widget="workbench.nav"]');
+          return {
+            kbOpen: window.__impWorkbench.keyboardOpen.peek(),
+            inset: sh.style.getPropertyValue('--imp-inset-kb'),
+            navHidden: nav?.dataset.kbHidden === 'true',
+            botBottom: Math.round(bb.getBoundingClientRect().bottom),
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        })()`);
+        assert.deepEqual(kbOpenState, { kbOpen: true, inset: '300px', navHidden: true, botBottom: vp.h - 300, overflow: 0 }, `${tag}: keyboard open state`);
+
+        // Bare Enter inserts newline; real touch tap on Send submits with 0 blurs; Ctrl+Enter & attachment-only tap keep focus.
+        await c.send('Input.insertText', { text: 'line1' });
+        await pressKey('Enter', 'Enter', 13);
+        await c.send('Input.insertText', { text: 'line2' });
+        assert.equal((await readFocus()).val, 'line1\nline2', `${tag}: bare Enter inserts newline`);
+        await touchTap('#workbench-omnibox [data-part="send"]');
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1`), `${tag}: touch Send submitted`);
+        await evalJs(c, `window.__appendStreamRow('mobile-sse');`);
+        await raf2();
+        await c.send('Input.insertText', { text: 'mod-send' });
+        await pressKey('Enter', 'Enter', 13, 2); // Ctrl+Enter
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 2`), `${tag}: Ctrl+Enter submitted`);
+        await pasteFile(`mob-${vp.w}.txt`);
+        await waitUntil(() => evalJs<boolean>(c, `document.querySelectorAll('[data-part="attachment-chip"]').length === 1 && !document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), `${tag}: mob att ready`);
+        // Drag inside attachment tray preserves focus before tapping Send.
+        const attPt = await centerOf('[data-part="attachments"]');
+        await touchDrag(attPt.x, attPt.y, attPt.x, attPt.y + 40, 4);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: attachment tray drag keeps focus`);
+        await touchTap('#workbench-omnibox [data-part="send"]');
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 3`), `${tag}: att-only touch Send submitted`);
+        assert.deepEqual(await readFocus(), {
+          focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+        }, `${tag}: mobile Send tap, SSE auto-scroll, Mod+Enter & att-only Send keep focus with 0 blurs`);
+
+        // Non-dismissing gestures: sub-slop touchmove jitter (touchCancel avoids Chromium synthesizing a native tap click),
+        // horizontal swipe, OS edges, multi-line omnibox scroll, popup scroll, dialog scroll.
+        const scPt = await centerOf('#stream-scroll');
+        await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: scPt.x, y: scPt.y, id: 1 }] });
+        await c.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: scPt.x, y: scPt.y + 8, id: 1 }] });
+        await sleep(12);
+        await c.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: scPt.x, y: scPt.y + 14, id: 1 }] });
+        await sleep(12);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: sub-slop touchmove jitter keeps focus`);
+        await c.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        assert.equal((await readFocus()).blurs, 0, `${tag}: cancelled jitter keeps focus`);
+        await touchDrag(scPt.x - 40, scPt.y, scPt.x + 60, scPt.y + 6, 5);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: horizontal swipe keeps focus`);
+        await touchDrag(12, scPt.y, 12, scPt.y + 80, 5);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: left OS edge swipe keeps focus`);
+        await touchDrag(vp.w - 12, scPt.y, vp.w - 12, scPt.y + 80, 5);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: right OS edge swipe keeps focus`);
+
+        await evalJs(c, `(() => {
+          const inp = window.__impWorkbench.omnibox.element.inputElement;
+          inp.value = Array.from({ length: 14 }, (_, i) => 'L' + i).join('\\n');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await raf2();
+        const inpPt = await centerOf('#workbench-omnibox [data-part="input"]');
+        await touchDrag(inpPt.x, inpPt.y - 20, inpPt.x, inpPt.y + 50, 5);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: omnibox internal scroll keeps focus`);
+
+        await evalJs(c, `(() => {
+          const inp = window.__impWorkbench.omnibox.element.inputElement;
+          inp.value = '/';
+          inp.setSelectionRange(1, 1);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitUntil(() => evalJs<boolean>(c, `window.__impWorkbench.omnibox.element.popupOpen`), `${tag}: / popup open`);
+        const popPt = await centerOf('#workbench-omnibox [data-part="popup"]');
+        await touchDrag(popPt.x, popPt.y - 10, popPt.x, popPt.y + 40, 4);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: popup scroll keeps focus`);
+        await evalJs(c, `(() => {
+          const inp = window.__impWorkbench.omnibox.element.inputElement;
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const dlg = document.createElement('div');
+          dlg.id = 'kb-dlg';
+          dlg.setAttribute('role', 'dialog');
+          dlg.className = 'kb-test-overlay';
+          const tall = document.createElement('div');
+          tall.className = 'kb-test-tall';
+          dlg.appendChild(tall);
+          document.getElementById('shell').appendChild(dlg);
+        })()`);
+        await raf2();
+        const dlgPt = await centerOf('#kb-dlg');
+        await touchDrag(dlgPt.x, dlgPt.y - 20, dlgPt.x, dlgPt.y + 50, 4);
+        await evalJs(c, `document.getElementById('kb-dlg').remove();`);
+        assert.equal((await readFocus()).blurs, 0, `${tag}: dialog scroll keeps focus`);
+
+        // Downward touch drag at max scroll blurs once & smoothly collapses --imp-inset-kb / keyboardOpen.
+        await evalJs(c, `(() => {
+          const sc = document.getElementById('stream-scroll');
+          sc.scrollTop = sc.scrollHeight;
+          window.__cls = 0;
+          window.__omniBlurs = 0;
+        })()`);
+        await raf2();
+        const dragPt = await centerOf('#stream-scroll');
+        await touchDrag(dragPt.x, dragPt.y - 30, dragPt.x, dragPt.y + 70, 6);
+        const afterDrag = await readFocus();
+        assert.equal(afterDrag.focused, false, `${tag}: downward drag blurs omnibox`);
+        assert.equal(afterDrag.blurs, 1, `${tag}: downward drag blurs strictly once`);
+
+        // Step visualViewport down across 80->79 threshold immediately (within user-input window) & verify no snap-back.
+        const collapse = await evalJs<{ steps: Array<{ kb: number; barBot: number; bbBot: number; overflow: number }>; maxUpJump: number; kbOpen: boolean; inset: string; botPad: number; navOk: boolean; cls: number }>(c, `(async () => {
+          const sh = document.getElementById('shell');
+          const bb = document.getElementById('pane-bottombar');
+          const bar = document.querySelector('#workbench-omnibox [data-part="bar"]');
+          const steps = [];
+          for (const kb of [300, 220, 140, 80, 79, 60, 40, 20, 0]) {
+            window.__setVvKb(kb);
+            steps.push({
+              kb,
+              barBot: bar.getBoundingClientRect().bottom,
+              bbBot: Math.round(bb.getBoundingClientRect().bottom),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            });
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          let maxUpJump = 0;
+          for (let i = 1; i < steps.length; i++) {
+            const up = steps[i - 1].barBot - steps[i].barBot;
+            if (up > maxUpJump) maxUpJump = up;
+          }
+          const btns = [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')];
+          return {
+            steps,
+            maxUpJump,
+            kbOpen: window.__impWorkbench.keyboardOpen.peek(),
+            inset: sh.style.getPropertyValue('--imp-inset-kb'),
+            botPad: parseFloat(getComputedStyle(bb).paddingBottom),
+            navOk: btns.length > 0 && btns.every((b) => b.getBoundingClientRect().height >= 44 && !b.inert),
+            cls: window.__cls,
+          };
+        })()`);
+        assert.equal(collapse.kbOpen, false, `${tag}: keyboardOpen collapsed`);
+        assert.equal(collapse.inset, '0px', `${tag}: --imp-inset-kb collapsed`);
+        assert.equal(collapse.botPad, 34, `${tag}: safe-area chin restored`);
+        assert.equal(collapse.navOk, true, `${tag}: nav row restored >=44px & non-inert`);
+        assert.ok(collapse.maxUpJump <= 2.5, `${tag}: expected no upward snap-back across 80->79, got ${collapse.maxUpJump}px (${JSON.stringify(collapse.steps)})`);
+        assert.ok(collapse.steps.every((s) => s.bbBot === vp.h - s.kb && s.overflow <= 0), `${tag}: bottombar tracks keyboard & 0px overflow: ${JSON.stringify(collapse.steps)}`);
+        assert.ok(collapse.cls <= 0.01, `${tag}: CLS ${collapse.cls} > 0.01`);
+
+        // Programmatic unfocused submit on mobile stays unfocused.
+        const progMob = await evalJs<boolean>(c, `(async () => {
+          const { defaultDispatcher } = await import('@imp/core/dispatch.js');
+          const om = window.__impWorkbench.omnibox.element;
+          await defaultDispatcher.dispatch('omnibox.submit', { value: 'prog-mob' }, {
+            target: om, source: 'webmcp', manifest: { capabilities: ['ui.select'] },
+          });
+          return document.activeElement === om.inputElement;
+        })()`);
+        assert.equal(progMob, false, `${tag}: programmatic unfocused submit stays unfocused`);
+
+        // PTR guard: downward pull at scrollTop=0 while focused dismisses keyboard with 0 PTR; next pull fires PTR.
+        await evalJs(c, `(() => {
+          window.__ptrCount = 0;
+          window.__impWorkbench.omnibox.element.inputElement.focus();
+          window.__setVvKb(300);
+          document.getElementById('shell').measure();
+        })()`);
+        await raf2();
+        await evalJs(c, `document.getElementById('stream-scroll').scrollTop = 0;`);
+        await raf2();
+        assert.equal(await evalJs<number>(c, `document.getElementById('stream-scroll').scrollTop`), 0, `${tag}: PTR guard starts at scrollTop=0`);
+        const ptrPt = await centerOf('#stream-scroll');
+        await touchDrag(ptrPt.x, ptrPt.y - 40, ptrPt.x, ptrPt.y + 100, 6);
+        await raf2();
+        assert.equal((await readFocus()).focused, false, `${tag}: PTR-position drag dismisses keyboard`);
+        assert.equal(await evalJs<number>(c, `window.__ptrCount`), 0, `${tag}: keyboard-dismiss gesture must not trigger PTR`);
+        await evalJs(c, `(() => { window.__setVvKb(0); document.getElementById('stream-scroll').scrollTop = 0; })()`);
+        await raf2();
+        const ptrPt2 = await centerOf('#stream-scroll');
+        await touchDrag(ptrPt2.x, ptrPt2.y - 40, ptrPt2.x, ptrPt2.y + 100, 6);
+        await raf2();
+        assert.equal(await evalJs<number>(c, `window.__ptrCount`), 1, `${tag}: subsequent unfocused pull triggers PTR`);
+
+        // Scrollable view (board, no prefill tab): upward touch drag (scrollTop increasing) dismisses keyboard once.
+        await evalJs(c, `window.__impWorkbench.setParams({ view: 'board', tab: '' });`);
+        await waitUntil(() => evalJs<boolean>(c, `Boolean(document.getElementById('board-scroll'))`), `${tag}: board mounted`);
+        await evalJs(c, `(() => {
+          document.getElementById('board-scroll').scrollTop = 0;
+          window.__impWorkbench.omnibox.element.inputElement.focus();
+          window.__setVvKb(300);
+          document.getElementById('shell').measure();
+          document.getElementById('board-scroll').scrollTop = 0;
+          window.__omniBlurs = 0;
+        })()`);
+        await raf2();
+        const bPt = await centerOf('#board-scroll');
+        await touchDrag(bPt.x, bPt.y + 50, bPt.x, bPt.y - 70, 6);
+        await raf2();
+        const boardAfter = await evalJs<{ top: number; focused: boolean; blurs: number }>(c, `({
+          top: document.getElementById('board-scroll').scrollTop,
+          focused: document.activeElement === window.__impWorkbench.omnibox.element.inputElement,
+          blurs: window.__omniBlurs,
+        })`);
+        assert.ok(boardAfter.top > 0, `${tag}: board scrolled down (scrollTop=${boardAfter.top})`);
+        assert.equal(boardAfter.focused, false, `${tag}: downward scrollTop advance blurs omnibox`);
+        assert.equal(boardAfter.blurs, 1, `${tag}: downward scrollTop advance blurs once`);
+
+        // Escape on empty focused omnibox blurs on mobile.
+        await evalJs(c, `window.__impWorkbench.omnibox.element.inputElement.focus();`);
+        assert.equal((await readFocus()).val, '', `${tag}: omnibox empty before Escape`);
+        await pressKey('Escape', 'Escape', 27);
+        assert.equal((await readFocus()).focused, false, `${tag}: Escape blurs empty omnibox`);
+        await evalJs(c, `window.__setVvKb(0);`);
+      }
+
+      // 375x812 sa=0 strict monotonicity + reduced-motion / [data-motion="none"] 0ms settle + <imp-composer> touch tap.
+      const sa0Jump = await evalJs<number>(c, `(() => {
+        document.documentElement.style.setProperty('--imp-inset-bottom', '0px');
+        const bar = document.querySelector('#workbench-omnibox [data-part="bar"]');
+        let prev = -Infinity, maxUp = 0;
+        for (const kb of [300, 160, 80, 79, 60, 48, 24, 0]) {
+          window.__setVvKb(kb);
+          const cur = bar.getBoundingClientRect().bottom;
+          if (prev !== -Infinity && prev - cur > maxUp) maxUp = prev - cur;
+          prev = cur;
+        }
+        return maxUp;
+      })()`);
+      assert.ok(sa0Jump <= 0.5, `375x812 sa=0 expected monotonic collapse, got ${sa0Jump}px`);
+
+      await c.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      const checkMotion = (mode: string | null) => evalJs<{ durs: string[]; openBot: number; closeBot: number }>(c, `(() => {
+        const r = document.documentElement;
+        if (${JSON.stringify(mode)}) r.setAttribute('data-motion', ${JSON.stringify(mode)});
+        else r.removeAttribute('data-motion');
+        const sels = ['#shell', '#pane-bottombar', '#workbench-omnibox [data-part="bar"]', '#workbench-omnibox [data-part="send"]'];
+        const durs = sels.map((s) => getComputedStyle(document.querySelector(s)).transitionDuration);
+        const bb = document.getElementById('pane-bottombar');
+        window.__setVvKb(260);
+        const openBot = Math.round(bb.getBoundingClientRect().bottom);
+        window.__setVvKb(0);
+        const closeBot = Math.round(bb.getBoundingClientRect().bottom);
+        return { durs, openBot, closeBot };
+      })()`);
+      assert.deepEqual(await checkMotion(null), { durs: ['0s', '0s', '0s', '0s'], openBot: 812 - 260, closeBot: 812 });
+      await c.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+      assert.deepEqual(await checkMotion('none'), { durs: ['0s', '0s', '0s', '0s'], openBot: 812 - 260, closeBot: 812 });
+      await evalJs(c, `document.documentElement.removeAttribute('data-motion');`);
+
+      // <imp-composer> touch tap keeps focus (0 blurs) and content drag dismisses it.
+      await evalJs(c, `(() => {
+        const comp = document.createElement('imp-composer');
+        comp.id = 'mob-comp';
+        comp.className = 'kb-test-overlay';
+        window.__mobCompBlurs = 0;
+        window.__mobCompSent = 0;
+        comp.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__mobCompSent++; });
+        document.getElementById('shell').appendChild(comp);
+        comp.inputElement.addEventListener('blur', () => { window.__mobCompBlurs++; });
+        comp.inputElement.focus();
+      })()`);
+      await c.send('Input.insertText', { text: 'tap reply' });
+      await touchTap('#mob-comp [data-part="submit"]');
+      await waitUntil(() => evalJs<boolean>(c, `window.__mobCompSent === 1`), 'mob composer sent');
+      assert.deepEqual(
+        await evalJs(c, `({ focused: document.activeElement === document.getElementById('mob-comp').inputElement, blurs: window.__mobCompBlurs })`),
+        { focused: true, blurs: 0 },
+      );
+      await touchDrag(180, 320, 180, 400, 5);
+      assert.equal(await evalJs<boolean>(c, `document.activeElement === document.getElementById('mob-comp').inputElement`), false, 'content drag blurs <imp-composer>');
+      await evalJs(c, `document.getElementById('mob-comp').remove();`);
+
+      assert.deepEqual(errors, [], `unexpected runtime errors: ${errors.join('\n')}`);
+      assert.deepEqual(cspErrors, [], `unexpected CSP errors: ${cspErrors.join('\n')}`);
+    } finally {
+      cdp?.close();
+      while (heldOmniboxJs.length) heldOmniboxJs.shift()!();
+      while (heldUploads.length) heldUploads.shift()!();
+      for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
+      httpSrv.closeAllConnections?.();
+      await new Promise<void>((res) => httpSrv.close(() => res()));
+      if (chr.exitCode === null) {
+        chr.kill('SIGTERM');
+        await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
+        if (chr.exitCode === null) chr.kill('SIGKILL');
+      }
+      rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+});

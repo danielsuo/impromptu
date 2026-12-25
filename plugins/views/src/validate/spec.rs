@@ -1820,17 +1820,16 @@ fn validate_doc_node_common(
                 );
             }
         }
-        "imp-table" => {
+        "imp-table"
             if !has_non_empty_doc_prop(props, "empty-label")
-                && !has_non_empty_doc_prop(props, "emptyLabel")
-            {
-                col.err(
-                    format!("{npath}.props.emptyLabel"),
-                    "missing_empty_label",
-                    "<imp-table> requires empty-label/emptyLabel",
-                    None,
-                );
-            }
+                && !has_non_empty_doc_prop(props, "emptyLabel") =>
+        {
+            col.err(
+                format!("{npath}.props.emptyLabel"),
+                "missing_empty_label",
+                "<imp-table> requires empty-label/emptyLabel",
+                None,
+            );
         }
         _ => {}
     }
@@ -2219,6 +2218,23 @@ pub fn validate_spec_for_paradigm(
                     );
                 }
             }
+            meta
+        }
+        ViewParadigm::ImpModuleV1 => {
+            let meta = SpecValidationMeta {
+                tainted: eff_tainted,
+                ..Default::default()
+            };
+            col.err(
+                path,
+                if eff_tainted {
+                    ERR_TAINT_BLOCKED
+                } else {
+                    ERR_CAPABILITY_DENIED
+                },
+                "imp.module@1 is strictly reserved for server-discovered compiled Ring 1 (ring1a/ring1b, first-party) plugin manifests and cannot be authored via ViewClass specs (OD-5(A))",
+                Some("Use declarative imp.view@1, imp.doc@1, imp.markdown@1, or sandboxed imp.frame@1."),
+            );
             meta
         }
     }

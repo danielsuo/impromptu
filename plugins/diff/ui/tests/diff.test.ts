@@ -1522,4 +1522,57 @@ describe('plugins/diff/ui — S7a peekPage SWR, single-flight GETs, and bounded 
     ov.clear();
     assert.equal(ov.active(), false);
   });
+
+  it('16. task-392: registers Diff PageSearchSource and clears picker/change filters on Escape before unwinding change', async () => {
+    const searchMod = await import('@imp/components/omnibox_search');
+    const mock = mkDeferredClient('inst-esc');
+    const navs: Array<{ next: Record<string, unknown>; replace: boolean }> = [];
+    const h = mkMountHarness({
+      params: { view: 'diff', change: 'review:acme:42', rev: '3', tab: 'files', filter: 'unresolved', q: 'lemma' },
+    });
+    app.mountDiffView(h.root, h.ctx, {
+      client: mock.client,
+      offlineCache: null,
+      navigate: (next, opts) => {
+        navs.push({ next: { ...next }, replace: Boolean(opts?.replace) });
+        h.params.value = { ...h.params.peek(), ...next };
+      },
+    });
+    const src = searchMod.findPageSearch(h.page as unknown as Element);
+    assert.ok(src, 'diff.view must register PageSearchSource');
+    assert.equal(src.filterActive?.peek(), true);
+    assert.equal(src.getFilter?.(), 'lemma');
+    h.getCb().onAuthorFilter('alice');
+    assert.equal(src.filterActive?.peek(), true);
+
+    // Non-empty non-filter editable lets shell blur first instead of clearing diff filters.
+    const wbEdit = new CustomEvent('imp-workbench-escape', { cancelable: true, detail: { view: 'diff', nonEmptyEditable: true } });
+    h.doc.dispatchEvent(wbEdit);
+    assert.equal(wbEdit.defaultPrevented, false);
+    assert.equal(h.params.peek()['q'], 'lemma');
+
+    // Plain imp-workbench-escape clears q + filter + authorFilter with replace:true while preserving change/rev/tab.
+    const wb1 = new CustomEvent('imp-workbench-escape', { cancelable: true, detail: { view: 'diff', nonEmptyEditable: false } });
+    h.doc.dispatchEvent(wb1);
+    assert.equal(wb1.defaultPrevented, true);
+    assert.equal(src.filterActive?.peek(), false);
+    assert.equal(src.getFilter?.(), '');
+    assert.deepEqual(navs.at(-1), { next: { view: 'diff', q: '', filter: '' }, replace: true });
+    assert.equal(h.params.peek()['change'], 'review:acme:42');
+    assert.equal(h.params.peek()['rev'], '3');
+    assert.equal(h.params.peek()['tab'], 'files');
+
+    // Second imp-workbench-escape lets shell unwind change.
+    const wb2 = new CustomEvent('imp-workbench-escape', { cancelable: true, detail: { view: 'diff' } });
+    h.doc.dispatchEvent(wb2);
+    assert.equal(wb2.defaultPrevented, false);
+
+    // Picker q is also exposed & cleared via PageSearchSource.
+    h.params.value = { view: 'diff', change: '', rev: '', q: 'needle', filter: '' };
+    assert.equal(src.filterActive?.peek(), true);
+    src.clearFilter?.();
+    assert.equal(src.filterActive?.peek(), false);
+    assert.deepEqual(navs.at(-1), { next: { view: 'diff', q: '' }, replace: true });
+    h.ac.abort();
+  });
 });

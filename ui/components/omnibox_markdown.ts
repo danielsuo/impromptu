@@ -927,13 +927,9 @@ export function attachOmniboxMarkdownEditor(
   };
 
   const syncEmptyAttr = (): void => {
-    const emptyPlain = !hasFormattedBlock(inp) && cleanText(inp.textContent ?? '').length === 0;
-    if (emptyPlain) {
-      if (inp.childNodes.length > 0) inp.replaceChildren();
-      inp.setAttribute('data-empty', '');
-    } else {
-      inp.removeAttribute('data-empty');
-    }
+    const emptyPlain = !composing && !hasFormattedBlock(inp) && cleanText(inp.textContent ?? '').length === 0;
+    if (emptyPlain && inp.childNodes.length > 0) inp.replaceChildren();
+    inp.toggleAttribute('data-empty', emptyPlain);
   };
 
   const pushUndo = (): void => {
@@ -1033,7 +1029,7 @@ export function attachOmniboxMarkdownEditor(
     doc.addEventListener('selectionchange', onSelectionChange, { signal: sig });
   };
 
-  inp.addEventListener('compositionstart', () => { composing = true; lastAuto = null; });
+  inp.addEventListener('compositionstart', () => { composing = true; lastAuto = null; syncEmptyAttr(); });
   inp.addEventListener('compositionend', () => {
     composing = false;
     syncEmptyAttr();
@@ -1133,7 +1129,7 @@ export function attachOmniboxMarkdownEditor(
   inp.addEventListener('input', (e) => {
     if (internalDispatch) return;
     if (composing || (e as InputEvent).isComposing) {
-      syncEmptyAttr();
+      inp.removeAttribute('data-empty');
       opts.onChange(currentMd());
       return;
     }

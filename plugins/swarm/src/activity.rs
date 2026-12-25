@@ -81,7 +81,7 @@ pub const META_FORK_CONSUMED_SEQS: &str = "fork_consumed_seqs";
 pub const META_LAST_TURN_DONE_MS: &str = "last_turn_done_ms";
 
 const MAX_ACTIVE_TOOL_CHARS: usize = 64;
-const MAX_FORK_CONSUMED_SEQS: usize = 32;
+const MAX_FORK_CONSUMED_SEQS: usize = 64;
 
 /// All ephemeral per-turn `meta` keys cleared on turn end, offline, retire, or restart.
 pub const ACTIVE_TURN_META_KEYS: &[&str] = &[
@@ -1061,6 +1061,38 @@ pub fn record_turn_tool_call(
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
 }
 
+/// Returns `true` when `actor.meta.fork_consumed_seqs` already records `seq` (`seq > 0`).
+pub(crate) fn actor_fork_consumed_contains(actor: &Actor, seq: u64) -> bool {
+    seq > 0
+        && actor
+            .meta
+            .get(META_FORK_CONSUMED_SEQS)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().filter_map(Value::as_u64).any(|s| s == seq))
+}
+
+fn merge_fork_consumed_seqs(existing: Option<&Actor>, add: impl IntoIterator<Item = u64>) -> Option<Vec<u64>> {
+    let mut seqs: Vec<u64> = existing
+        .and_then(|a| a.meta.get(META_FORK_CONSUMED_SEQS))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&s| s > 0).collect())
+        .unwrap_or_default();
+    let orig_len = seqs.len();
+    for s in add {
+        if s > 0 && !seqs.contains(&s) {
+            seqs.push(s);
+        }
+    }
+    if seqs.len() == orig_len {
+        return None;
+    }
+    if seqs.len() > MAX_FORK_CONSUMED_SEQS {
+        let drop_n = seqs.len() - MAX_FORK_CONSUMED_SEQS;
+        seqs.drain(0..drop_n);
+    }
+    Some(seqs)
+}
+
 /// Records the `wake.seq` and `source_seq` values handled by a completed prefix fork on its trunk
 /// actor's `meta.fork_consumed_seqs` so the trunk's projected `swarm_wake` clears immediately
 /// without advancing `consumed_wake_seq` past unrelated earlier wakes.
@@ -1077,29 +1109,18 @@ pub fn record_fork_consumed_wake(
     let Some(actor) = actor_get(store, clean)? else {
         return Ok(None);
     };
-    let mut seqs: Vec<u64> = actor
-        .meta
-        .get(META_FORK_CONSUMED_SEQS)
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&s| s > 0).collect())
-        .unwrap_or_default();
-    let orig_len = seqs.len();
-    let mut push_seq = |v: Option<u64>| {
+    let mut extra = Vec::new();
+    if wake_seq > 0 {
+        extra.push(wake_seq);
+    }
+    bump_payload_seqs(wake_payload, &mut |v| {
         if let Some(s) = v.filter(|&s| s > 0) {
-            if !seqs.contains(&s) {
-                seqs.push(s);
-            }
+            extra.push(s);
         }
-    };
-    push_seq(Some(wake_seq));
-    bump_payload_seqs(wake_payload, &mut push_seq);
-    if seqs.len() == orig_len {
+    });
+    let Some(seqs) = merge_fork_consumed_seqs(Some(&actor), extra) else {
         return Ok(Some(actor));
-    }
-    if seqs.len() > MAX_FORK_CONSUMED_SEQS {
-        let drop_n = seqs.len() - MAX_FORK_CONSUMED_SEQS;
-        seqs.drain(0..drop_n);
-    }
+    };
     actor_patch_meta(
         store,
         &Caller::new(clean),
@@ -1116,6 +1137,20 @@ pub fn record_turn_end(
     store: &Store,
     principal: &str,
     consumed_seq_hint: Option<u64>,
+) -> Result<Option<Actor>, String> {
+    record_turn_end_bounded(store, principal, consumed_seq_hint, None, &[])
+}
+
+/// Bounded variant of [`record_turn_end`] used by `DeferredWatcherCursor` so out-of-order
+/// completion of a prioritized urgent/`human_post` wake records its exact seqs in
+/// `meta.fork_consumed_seqs` without advancing `meta.consumed_wake_seq` past older unacked trunk or
+/// prefix-fork wakes.
+pub(crate) fn record_turn_end_bounded(
+    store: &Store,
+    principal: &str,
+    consumed_seq_hint: Option<u64>,
+    max_contiguous_seq: Option<u64>,
+    out_of_order_seqs: &[u64],
 ) -> Result<Option<Actor>, String> {
     let clean = strip_agent_prefix(principal);
     if clean.is_empty() {
@@ -1139,13 +1174,20 @@ pub fn record_turn_end(
         .as_ref()
         .and_then(|a| a.meta.get(META_ACTIVE_WAKE_SEQ).and_then(Value::as_u64))
         .unwrap_or(0);
-    let next_consumed = prev_consumed.max(prev_active_seq).max(consumed_seq_hint.unwrap_or(0));
+    let raw_candidate = prev_active_seq.max(consumed_seq_hint.unwrap_or(0));
+    let bounded_candidate = max_contiguous_seq.map_or(raw_candidate, |cap| raw_candidate.min(cap));
+    let next_consumed = prev_consumed.max(bounded_candidate);
 
     let mut patch = clear_active_turn_patch();
     patch.push((META_LAST_TURN_MS.into(), Some(json!(now_ms.max(prev_turn_ms)))));
     patch.push((META_LAST_TURN_DONE_MS.into(), Some(json!(now_ms.max(prev_done_ms)))));
     if next_consumed > 0 {
         patch.push((META_CONSUMED_WAKE_SEQ.into(), Some(json!(next_consumed))));
+    }
+    if let Some(next_fork_seqs) =
+        merge_fork_consumed_seqs(existing.as_ref(), out_of_order_seqs.iter().copied())
+    {
+        patch.push((META_FORK_CONSUMED_SEQS.into(), Some(json!(next_fork_seqs))));
     }
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
 }
@@ -1326,6 +1368,7 @@ pub fn collect_activity_snapshot(
             tags: vec![TAG_ACTOR.into(), TAG_AGENT.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: None,
         },
         StoreRead::Edges {
@@ -1340,6 +1383,7 @@ pub fn collect_activity_snapshot(
             tags: vec![TAG_SWARM_WAKE.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: None,
         });
     }

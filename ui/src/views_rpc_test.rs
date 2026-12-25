@@ -324,8 +324,11 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
                 multi_user: false,
                 viewer_scope: viewer.into(),
                 principal: format!("human:{viewer}"),
+                projected_digest: "0".into(),
                 query: canonical_params_key(params),
             },
+            params: params.clone(),
+            projected: pages::ProjectedViewsSnapshot::default(),
             has_class_id: kind == ViewsListKind::Instances && params.contains_key("class_id"),
             empty_ok: is_valid_empty_list_query(kind, params),
             fast_ok,
@@ -547,4 +550,270 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
     let fresh_l2 = impromptu_store::open_store_path(&leg_path).expect("reopen legacy after read");
     assert!(!read_raw(&fresh_l2).columns.contains_key("skills_count"), "fallback must stay non-DDL");
     assert!(matches!(prepare_views_list_sync(&mk_fresh_req("fl", (&fresh_p, &db_path), (&fresh_l, &leg_path), "legacy", ViewsListKind::Classes)), Ok(ListPrep::Hit { .. })));
+}
+
+#[test]
+fn projected_page_views_merge_is_host_authoritative_and_validates_get_query() {
+    let proj_cls = json!({
+        "node_version": 1,
+        "owner": "plugin:alpha",
+        "updated_at_ms": 0,
+        "class": {
+            "id": "alpha.board",
+            "slug": "board",
+            "origin": "builtin",
+            "plugin": "alpha",
+            "paradigm": "imp.module@1",
+            "spec": { "v": 1, "page_id": "board" },
+            "spec_sha256": "deadbeef",
+            "page": { "page_id": "board", "nav": "primary", "nav_order": 20 },
+            "lifecycle": "active",
+        }
+    });
+    let proj_inst = json!({
+        "node_version": 1,
+        "owner": "plugin:alpha",
+        "updated_at_ms": 0,
+        "instance": {
+            "id": "vp_alpha_board",
+            "class_id": "alpha.board",
+            "surface": "page",
+            "placement": { "workspace_id": "default", "page_slug": "board", "page_nav": "primary", "order": 20 },
+            "lifecycle": "active",
+        }
+    });
+    let snap = pages::ProjectedViewsSnapshot {
+        classes: vec![proj_cls.clone()],
+        instances: vec![proj_inst],
+        digest: "abc123".into(),
+    };
+    // Stale/disabled OOP-projected `builtin`/`plugin` records are dropped while user `vc_board`
+    // coexists without colliding with `alpha.board`.
+    let base_classes = json!({
+        "classes": [
+            { "owner": "plugin:disabled", "class": { "id": "disabled.old", "slug": "old", "origin": "plugin", "page": { "page_id": "old" } } },
+            { "owner": "human:owner", "class": { "id": "vc_board", "slug": "board", "origin": "user", "lifecycle": "active" } },
+        ],
+        "truncated": false,
+    });
+    let merged = pages::merge_projected_classes(Some(base_classes), &snap, &Map::new());
+    let ids: Vec<&str> = merged["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.pointer("/class/id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(ids, vec!["alpha.board", "vc_board"]);
+
+    let mut only_user = Map::new();
+    only_user.insert("origin".into(), json!("user"));
+    assert_eq!(pages::merge_projected_classes(None, &snap, &only_user)["classes"], json!([]));
+
+    let base_insts = json!({
+        "instances": [
+            { "owner": "plugin:disabled", "instance": { "id": "vp_disabled_old", "class_id": "disabled.old", "surface": "page", "placement": { "order": 1 } } },
+            { "owner": "human:owner", "instance": { "id": "vi_user_1", "class_id": "vc_board", "surface": "grid", "placement": { "order": 5 } } },
+        ],
+        "truncated": false,
+    });
+    let merged_i = pages::merge_projected_instances(Some(base_insts), &snap, &Map::new());
+    let iids: Vec<&str> = merged_i["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.pointer("/instance/id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(iids, vec!["vi_user_1", "vp_alpha_board"]);
+
+    let mut only_grid = Map::new();
+    only_grid.insert("surface".into(), json!("grid"));
+    assert_eq!(pages::merge_projected_instances(None, &snap, &only_grid)["instances"], json!([]));
+
+    let ok_get = pages::projected_class_get_response(
+        &proj_cls,
+        &HashMap::from([("version".into(), "1".into()), ("include_revisions".into(), "true".into())]),
+    )
+    .unwrap_or_else(|e| panic!("projected get failed: {}: {}", e.0, e.1));
+    assert_eq!(ok_get["active_version"], 1);
+    assert_eq!(ok_get["mirror_state"], "disabled");
+    assert_eq!(pages::projected_class_get_response(&proj_cls, &HashMap::from([("version".into(), "2".into())])).unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(pages::projected_class_get_response(&proj_cls, &HashMap::from([("version".into(), "nope".into())])).unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(pages::projected_class_get_response(&proj_cls, &HashMap::from([("include_revisions".into(), "maybe".into())])).unwrap_err().0, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn project_enabled_page_views_discovers_prebuilt_specs_widgets_and_dedupes_store() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("store.db");
+    let store = impromptu_store::open_store_path(&db_path).expect("open store");
+    let caller = Caller::new("human:owner");
+    let ui_dir = tmp.path().join("ui");
+    let ext_dir = tmp.path().join("ext_view_only");
+    let repo_dir = tmp.path().join("repo/.impromptu/plugins/r3b");
+    let cfg_path = tmp.path().join("config.toml");
+
+    let mk_spec = |id: &str, title: &str| {
+        serde_json::to_string(&json!({
+            "v": 1, "id": id, "title": title, "layout": "stack",
+            "capabilities": ["ui.read"],
+            "atoms": [{ "kind": "text", "id": "t", "variant": "body", "title": title, "template": title }]
+        }))
+        .unwrap()
+    };
+    let outside = tmp.path().join("outside.view.json");
+    std::fs::write(&outside, mk_spec("outside", "Outside")).unwrap();
+
+    for sub in ["ui/views", "widgets/.trash", "widgets/exports", "assets"] {
+        std::fs::create_dir_all(ext_dir.join(sub)).unwrap();
+    }
+    std::fs::write(ext_dir.join("ui/views/pulse.view.json"), mk_spec("pulse", "Pulse")).unwrap();
+    std::fs::write(ext_dir.join("ui/views/bad.view.json"), "{broken").unwrap();
+    std::fs::write(
+        ext_dir.join("ui/views/oversized.view.json"),
+        mk_spec("oversized", &"a".repeat(crate::surface_verify::MAX_VIEW_SPEC_BYTES + 64)),
+    )
+    .unwrap();
+    std::fs::write(ext_dir.join("widgets/board.view.json"), mk_spec("board", "Board")).unwrap();
+    std::fs::write(ext_dir.join("widgets/.trash/t.view.json"), mk_spec("t", "T")).unwrap();
+    std::fs::write(ext_dir.join("widgets/exports/e.view.json"), mk_spec("e", "E")).unwrap();
+    std::fs::write(ext_dir.join("assets/w.js"), "export const w = 1;\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, ext_dir.join("ui/views/sym.view.json")).unwrap();
+    std::fs::write(
+        ext_dir.join("plugin.toml"),
+        "name = \"ext_view_only\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+         [capabilities]\nallow = [\"widgets\"]\n\
+         [[widgets]]\nkind = \"panel\"\ntitle = \"Panel\"\nmode = \"iframe\"\nentry = \"w.js\"\n\
+         [[widgets]]\nkind = \"inline_s\"\ntitle = \"Inline\"\nmode = \"spec\"\n\
+         spec = { v = 1, id = \"inline-s\", title = \"Inline S\", layout = \"stack\", capabilities = [\"ui.read\"], atoms = [{ kind = \"text\", id = \"t\", variant = \"body\", title = \"S\", template = \"S\" }] }\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(repo_dir.join("ui/views")).unwrap();
+    std::fs::write(
+        repo_dir.join("ui/views/card.view.json"),
+        serde_json::to_string(&json!({
+            "v": 1, "id": "card", "title": "R3b Card", "layout": "stack",
+            "capabilities": ["ui.read", "state.read:*", "state.write:task"],
+            "atoms": [{ "kind": "text", "id": "t", "variant": "body", "title": "C", "template": "C" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("plugin.toml"),
+        "name = \"r3b\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n[capabilities]\nallow = [\"widgets\"]\n",
+    )
+    .unwrap();
+
+    for sub in ["widgets/.trash", "widgets/exports"] {
+        std::fs::create_dir_all(ui_dir.join(sub)).unwrap();
+    }
+    std::fs::write(ui_dir.join("widgets/free.view.json"), mk_spec("free", "Free")).unwrap();
+    std::fs::write(ui_dir.join("widgets/dep.view.json"), mk_spec("dep", "Dep")).unwrap();
+    std::fs::write(ui_dir.join("widgets/.trash/gone.view.json"), mk_spec("gone", "Gone")).unwrap();
+    std::fs::write(ui_dir.join("widgets/exports/out.view.json"), mk_spec("out", "Out")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, ui_dir.join("widgets/link.view.json")).unwrap();
+    store
+        .commit_as(
+            &caller,
+            &[],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some("vc_dep".into()),
+                tags: vec!["view_class".into()],
+                owner: caller.principal.clone(),
+                body: json!({ "id": "vc_dep", "slug": "dep", "lifecycle": "deprecated" }),
+            }],
+        )
+        .expect("seed deprecated vc_dep");
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [{:?}, {:?}]\n[plugins.ext_view_only]\ngrant_manifest = true\n[plugins.r3b]\ngrant_manifest = true\n",
+            ext_dir.display().to_string(),
+            repo_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    static VIEWS_ASSETS: &[(&str, &[u8])] = &[
+        (
+            "plugin.toml",
+            b"name = \"views\"\nversion = \"0.1.0\"\nrpc_version = 1\ndistribution = \"external-only\"\ncmd = [\"impromptu-views\"]\n\
+              [ui]\nentry = \"ui/dist/index.js\"\n\
+              [[ui.blocks]]\nkind = \"views.catalog\"\ntitle = \"Views\"\n\
+              [[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"snapshot\"\ndisplay_modes = [\"pane\"]\nentry = \"ui/dist/index.js\"\n\
+              [[ui.blocks]]\nkind = \"views.dashboard\"\ntitle = \"Dash\"\n\
+              [[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"snapshot\"\ndisplay_modes = [\"pane\"]\nentry = \"ui/dist/index.js\"\n\
+              [[ui.pages]]\nid = \"views\"\ntitle = \"Views\"\ndescription = \"Views\"\nicon = \"eye\"\nnav = \"primary\"\nnav_order = 45\ndefault_priority = 910\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"views.catalog\"\n",
+        ),
+        ("ui/dist/index.js", b"export {};\n"),
+    ];
+    let mut scfg = ServerConfig::new(&db_path).with_embedded_plugin_assets([
+        crate::EmbeddedPluginAssetPack { plugin: "views", assets: VIEWS_ASSETS },
+    ]);
+    scfg.config_path = Some(cfg_path);
+    let rc = crate::services::UiReadCache::new();
+    let ov = crate::asset_pack::UiAssetOverlay::default();
+    let snap = pages::project_enabled_page_views(&store, &db_path, &rc, &scfg, &ov, Some(&ui_dir));
+    let by_id: BTreeMap<String, &Value> = snap
+        .classes
+        .iter()
+        .filter_map(|r| r.pointer("/class/id").and_then(Value::as_str).map(|s| (s.to_string(), r)))
+        .collect();
+    for want in [
+        "views.views",
+        "ext_view_only.pulse",
+        "ext_view_only.board",
+        "ext_view_only.panel",
+        "ext_view_only.inline_s",
+        "r3b.card",
+        "vc_free",
+    ] {
+        assert!(by_id.contains_key(want), "missing {want}; got {:?}", by_id.keys().collect::<Vec<_>>());
+    }
+    for skip in [
+        "views.catalog", "views.dashboard",
+        "ext_view_only.bad", "ext_view_only.oversized", "ext_view_only.sym",
+        "ext_view_only.t", "ext_view_only.e",
+        "vc_dep", "vc_gone", "vc_out", "vc_link",
+    ] {
+        assert!(!by_id.contains_key(skip), "unexpected {skip}");
+    }
+    assert_eq!(by_id["views.views"].pointer("/class/origin"), Some(&json!("builtin")));
+    assert_eq!(by_id["views.views"].pointer("/class/paradigm"), Some(&json!("imp.module@1")));
+    assert_eq!(by_id["r3b.card"].pointer("/class/tainted"), Some(&json!(true)));
+    assert_eq!(by_id["r3b.card"].pointer("/class/capabilities/capabilities"), Some(&json!(["ui.read"])));
+    assert_eq!(by_id["r3b.card"].pointer("/class/spec/capabilities"), Some(&json!(["ui.read"])));
+    assert_eq!(by_id["ext_view_only.panel"].pointer("/class/spec/entry"), Some(&json!("assets/w.js")));
+    let frame_src = pages::read_projected_plugin_frame_asset(
+        &store, &db_path, &rc, &scfg, &ov, "ext_view_only", "assets/w.js",
+    );
+    assert_eq!(frame_src.as_deref(), Some("export const w = 1;\n"));
+    let free_get = pages::projected_class_get_response(by_id["vc_free"], &HashMap::new())
+        .unwrap_or_else(|e| panic!("vc_free get failed: {}: {}", e.0, e.1));
+    assert_eq!(free_get["mirror_state"], "in_sync");
+    // Host-authoritative merge drops stale `local:widgets` and lets Store `vc_free` supersede disk.
+    let merged = pages::merge_projected_classes(
+        Some(json!({
+            "classes": [
+                { "owner": "local:widgets", "class": { "id": "vc_stale", "slug": "stale", "origin": "user", "lifecycle": "active" } },
+                { "owner": "human:owner", "class": { "id": "vc_free", "slug": "free", "origin": "user", "lifecycle": "active" } },
+            ],
+            "truncated": false
+        })),
+        &snap,
+        &Map::new(),
+    );
+    let m_arr = merged["classes"].as_array().unwrap();
+    assert!(!m_arr.iter().any(|r| r.pointer("/class/id") == Some(&json!("vc_stale"))));
+    let m_free = m_arr.iter().find(|r| r.pointer("/class/id") == Some(&json!("vc_free"))).unwrap();
+    assert_eq!(m_free["owner"], "human:owner");
+    // Digest invalidates when a view file is added.
+    std::fs::write(ui_dir.join("widgets/second.view.json"), mk_spec("second", "Second")).unwrap();
+    let snap2 = pages::project_enabled_page_views(&store, &db_path, &rc, &scfg, &ov, Some(&ui_dir));
+    assert_ne!(snap.digest, snap2.digest);
+    assert!(snap2.find_class("vc_second").is_some());
 }

@@ -252,13 +252,9 @@ fn is_private_ipv6_addr(v6: std::net::Ipv6Addr, raw: &str, bracketed: bool) -> b
         let lo = segs[2].to_be_bytes();
         return is_private_ipv4_addr(std::net::Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]));
     }
-    if (segs[0] & 0xffc0) == 0xfec0
+    (segs[0] & 0xffc0) == 0xfec0
         || segs[..4] == [0x0100, 0, 0, 0]
         || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1)
-    {
-        return true;
-    }
-    false
 }
 
 fn find_private_ipv6_literal(text: &str) -> Option<String> {

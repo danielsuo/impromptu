@@ -1,5 +1,3 @@
-/* Built-in theme: warm-paper — Low-blue warm stone neutral (H=60..84, terracotta accent, 100% sRGB).
-   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
 @layer tokens {
   html[data-theme='warm-paper'] {
     --imp-bg: light-dark(oklch(0.936 0.013 78), oklch(0.150 0.010 65));

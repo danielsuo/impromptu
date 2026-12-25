@@ -906,8 +906,8 @@ if _has_ui_router and _probe_vcs_specs:
 from concurrent.futures import ThreadPoolExecutor as _DoctorPool
 
 _vcs_specs = tuple(_vcs_spec_list)
-# Overlap read-only external VCS and gen_cem.ts subprocesses with Python scans.
-_bg_pool = _DoctorPool(max_workers=2)
+# Overlap read-only external VCS, gen_cem.ts, and scroll_contract.test.ts subprocesses with Python scans.
+_bg_pool = _DoctorPool(max_workers=3)
 _vcs_future = _bg_pool.submit(_collect_vcs_changed, _vcs_specs)
 _vcs_resolved = False
 _pending_vcs_kind: str | None = None
@@ -916,6 +916,8 @@ _pending_vcs_err: str | None = None
 _pending_vcs_bases: list[_VcsBase] = []
 _cem_future = None
 _cem_finding_idx = 0
+_scroll_future = None
+_scroll_finding_idx = 0
 
 
 def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
@@ -931,7 +933,7 @@ def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
 
 
 def _resolve_pending_vcs() -> None:
-    global _vcs_resolved, _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases, _cem_finding_idx
+    global _vcs_resolved, _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases, _cem_finding_idx, _scroll_finding_idx
     if _vcs_resolved:
         return
     _vcs_resolved = True
@@ -965,6 +967,7 @@ def _resolve_pending_vcs() -> None:
     if _inv_findings:
         arch_findings[0:0] = _inv_findings
         _cem_finding_idx += len(_inv_findings)
+        _scroll_finding_idx += len(_inv_findings)
 
 if not ui_only:
     # 1. Retired paths & banned *Plugin suffix
@@ -1742,16 +1745,19 @@ if not ui_only:
                 add_finding("agent-composition", f"{rel_rs}:{lineno}", f"inline Context hook `.{m.group(1)}(` in {rel_rs}")
 
 # 10. Frontend TypeScript-only, @imp/* SDK DAG, supply-chain & feature-map sync (#10a-#10g)
-# Start read-only gen_cem.ts --check early so Node overlaps #10-#14 Python scans;
-# #10h still owns invalid-NODE_BIN findings, missing-node warnings, and finding order.
+# Start read-only gen_cem.ts --check and scroll_contract.test.ts early so Node
+# overlaps #10-#14 Python scans; #10h still owns invalid-NODE_BIN findings,
+# missing-node warnings, and finding order.
 _early_cem_future = None
+_early_scroll_future = None
 _early_cem_node: str | None = None
 _early_cem_script = ui_dir / "scripts" / "gen_cem.ts"
+_early_scroll_script = ui_dir / "tests" / "scroll_contract.test.ts"
 if (
     (ui_dir / "theme" / "tokens.css").is_file()
     and (ui_dir / "components").is_dir()
     and any((ui_dir / "components").glob("*.css"))
-    and _early_cem_script.is_file()
+    and (_early_cem_script.is_file() or _early_scroll_script.is_file())
 ):
     _exp_node = os.environ.get("NODE_BIN")
     if _exp_node is not None and _exp_node != "":
@@ -1760,7 +1766,7 @@ if (
             _early_cem_node = _exp_node
     else:
         _early_cem_node = shutil.which("node")
-    if _early_cem_node:
+    if _early_cem_node and _early_cem_script.is_file():
         _early_cem_future = _bg_pool.submit(
             subprocess.run,
             [
@@ -1772,6 +1778,20 @@ if (
                 "--root",
                 str(root),
             ],
+            capture_output=True,
+            text=True,
+        )
+    if _early_cem_node and _early_scroll_script.is_file():
+        _early_scroll_future = _bg_pool.submit(
+            subprocess.run,
+            [
+                _early_cem_node,
+                "--experimental-strip-types",
+                "--no-warnings",
+                str(_early_scroll_script),
+            ],
+            cwd=str(root),
+            env={**os.environ, "IMP_SCROLL_CONTRACT_ROOT": str(root)},
             capture_output=True,
             text=True,
         )
@@ -2286,6 +2306,961 @@ for css_path in _v2_motion_css:
                         lineno = sc_base + sc_body.count("\n", 0, mrs.start())
                         add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", f"dead `@scope` ancestor selector `{s}` (missing `:scope` or `&`; implicitly becomes `:where(:scope) :root...`)")
 
+# 10d-density: deterministic high-density CSS contract (specs/visual-style.md).
+# Monotonic legacy allowlists track out-of-scope/in-flight plugin debt only;
+# remove entries as each plugin is compacted and never expand them.
+_DENSITY_LEGACY_KICKERS: dict[str, frozenset[str]] = {}
+_DENSITY_LEGACY_TINY_FONT: dict[str, frozenset[str]] = {}
+_DENSITY_LEGACY_DESKTOP_TOUCH_ROWS: dict[str, frozenset[str]] = {}
+_DENSITY_TOUCH_MEDIA_RE = re.compile(r"coarse|max-width|max-inline-size|width\s*<", re.I)
+_DENSITY_KICKER_RE = re.compile(r"\.[a-z0-9_-]*(?:eyebrow|kicker)[a-z0-9_-]*", re.I)
+_DENSITY_NESTED_CARD_RE = re.compile(
+    r"(?:^|[\s>+~])(?:imp-state-card|\.[a-z0-9_-]*-card)(?![a-z0-9_-])[^,]*[\s>]+"
+    r"(?:imp-state-card|\.[a-z0-9_-]*-card)(?![a-z0-9_-])",
+    re.I,
+)
+_DENSITY_BADGE_SEL_RE = re.compile(r"(?:^|[\s>+~])(?:imp-badge|\.[a-z0-9_-]*-badge)(?![a-z0-9_-])", re.I)
+_DENSITY_ROW_SEL_RE = re.compile(
+    r"(?:^|[\s>+~])(?:imp-row|:scope\[data-disclosure\]|\.[a-z0-9_-]*-(?:row|option))(?![a-z0-9_-])",
+    re.I,
+)
+_DENSITY_FONT_RE = re.compile(r"(?<![-\w])font-size\s*:\s*([0-9]*\.?[0-9]+)(px|rem|pt)\b", re.I)
+_DENSITY_HEIGHT_DECL_RE = re.compile(r"^\s*(?:min-)?(?:block-size|height)\s*:\s*(.+)$", re.I)
+_DENSITY_RAW_LEN_RE = re.compile(r"^([0-9]*\.?[0-9]+)(px|rem)\b", re.I)
+_DENSITY_THICK_TRANS_BORDER_RE = re.compile(
+    r"(?<![-\w])border(?:-(?:block|inline|top|right|bottom|left)(?:-(?:start|end))?)?\s*:\s*"
+    r"([0-9]*\.?[0-9]+)px\s+solid\s+transparent\b",
+    re.I,
+)
+_DENSITY_QUICK_RE = re.compile(
+    r"eyebrow|kicker|data-density|-card|imp-state-card|badge|--imp-touch-min|font-size|padding-box",
+    re.I,
+)
+
+
+def _iter_css_rules_linear(src: str) -> list[tuple[str, str, int, tuple[str, ...]]]:
+    """Extracts (selector, direct_decls, line, ancestor_headers) in O(n)."""
+    stack: list[tuple[str, int]] = []
+    decls_stack: list[list[str]] = []
+    out: list[tuple[str, str, int, tuple[str, ...]]] = []
+    pos = 0
+    line = 1
+    for m in re.finditer(r"[{}]", src):
+        chunk = src[pos : m.start()]
+        chunk_nl = chunk.count("\n")
+        if m.group(0) == "{":
+            semi = chunk.rfind(";")
+            if semi != -1 and decls_stack:
+                decls_stack[-1].append(chunk[: semi + 1])
+                hdr_raw = chunk[semi + 1 :]
+            else:
+                hdr_raw = chunk
+            hdr = " ".join(hdr_raw.split())
+            hdr_line = line + chunk_nl
+            stack.append((hdr, hdr_line))
+            decls_stack.append([])
+        else:
+            if decls_stack:
+                decls_stack[-1].append(chunk)
+                body = " ".join(decls_stack.pop()).strip()
+                hdr, hdr_line = stack.pop()
+                if hdr and not hdr.startswith("@") and ":" in body:
+                    out.append((hdr, body, hdr_line, tuple(h for h, _ in stack)))
+        line += chunk_nl
+        pos = m.end()
+    return out
+
+
+for css_path in _v2_motion_css:
+    if not css_path.is_file():
+        continue
+    rel_css = css_path.relative_to(root).as_posix()
+    _d_raw = css_path.read_text(encoding="utf-8", errors="ignore")
+    if not _DENSITY_QUICK_RE.search(_d_raw):
+        continue
+    _d_nc = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), _d_raw, flags=re.S)
+    _d_nc_safe = re.sub(
+        r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+        lambda m: m.group(0).replace("{", " ").replace("}", " ").replace(";", " "),
+        _d_nc,
+        flags=re.S,
+    )
+    _allow_kick = _DENSITY_LEGACY_KICKERS.get(rel_css, frozenset())
+    _allow_font = _DENSITY_LEGACY_TINY_FONT.get(rel_css, frozenset())
+    _allow_row = _DENSITY_LEGACY_DESKTOP_TOUCH_ROWS.get(rel_css, frozenset())
+    for _sel, _body, _ln, _anc in _iter_css_rules_linear(_d_nc_safe):
+        if "[data-density" in _sel:
+            add_finding(
+                "ui-density-budget",
+                f"{rel_css}:{_ln}",
+                f"stale `[data-density]` selector `{_sel}`; scale via numeric `--imp-density` (ui/theme/tokens.css)",
+            )
+        for _mk in _DENSITY_KICKER_RE.finditer(_sel):
+            _kcls = _mk.group(0)
+            if _kcls not in _allow_kick:
+                add_finding(
+                    "ui-density-budget",
+                    f"{rel_css}:{_ln}",
+                    f"decorative kicker/eyebrow selector `{_kcls}` is banned; place metadata inline",
+                )
+        _parts = [p.strip() for p in _split_css_commas(_sel) if p.strip()]
+        for _part in _parts:
+            if _DENSITY_NESTED_CARD_RE.search(_part):
+                add_finding(
+                    "ui-density-budget",
+                    f"{rel_css}:{_ln}",
+                    f"nested card selector `{_part}` is banned; use 1px hairline rows instead",
+                )
+        if "font-size" in _body and _sel not in _allow_font:
+            for _mf in _DENSITY_FONT_RE.finditer(_body):
+                _fv, _fu = float(_mf.group(1)), _mf.group(2).lower()
+                _fpx = _fv if _fu == "px" else (_fv * 16.0 if _fu == "rem" else _fv * 4.0 / 3.0)
+                if 0 < _fpx < 11.0:
+                    add_finding(
+                        "ui-density-budget",
+                        f"{rel_css}:{_ln}",
+                        f"raw `{_mf.group(0)}` ({_fpx:.2f}px) is below the 11px `--imp-fs-2xs` floor",
+                    )
+        _in_touch = rel_css.startswith("mobile/") or any(_DENSITY_TOUCH_MEDIA_RE.search(a) for a in _anc)
+        if "badge" in _sel or "--imp-touch-min" in _body:
+            _decls = [d.strip() for d in _body.split(";") if d.strip()]
+            for _part in _parts:
+                if (
+                    _DENSITY_BADGE_SEL_RE.search(_part)
+                    and not re.search(r"btn|button|link|::", _part, re.I)
+                ):
+                    for _d in _decls:
+                        _mh = _DENSITY_HEIGHT_DECL_RE.match(_d)
+                        if not _mh:
+                            continue
+                        _hv = _mh.group(1).strip()
+                        _ml = _DENSITY_RAW_LEN_RE.match(_hv)
+                        _hpx = (
+                            float(_ml.group(1)) * (16.0 if _ml.group(2).lower() == "rem" else 1.0)
+                            if _ml
+                            else 0.0
+                        )
+                        if "--imp-touch-min" in _hv or _hpx > 24.0:
+                            add_finding(
+                                "ui-density-budget",
+                                f"{rel_css}:{_ln}",
+                                f"read-only badge `{_part}` sets `{_d}` (keep badges 20-24px, never `--imp-touch-min`)",
+                            )
+                if (
+                    not _in_touch
+                    and "--imp-touch-min" in _body
+                    and _part not in _allow_row
+                    and _DENSITY_ROW_SEL_RE.search(_part)
+                    and not re.search(r"::|max-block-size", _part, re.I)
+                ):
+                    _tail = re.split(r"[\s>+~]+", _part)[-1]
+                    if _DENSITY_ROW_SEL_RE.search(_tail):
+                        for _d in _decls:
+                            if "--imp-touch-min" in _d and re.match(
+                                r"^(?:(?:min-)?(?:block-size|height)|grid-template-rows)\s*:", _d, re.I
+                            ):
+                                add_finding(
+                                    "ui-density-budget",
+                                    f"{rel_css}:{_ln}",
+                                    f"unconditional desktop `--imp-touch-min` on `{_part}` (`{_d}`); gate inside `@media (any-pointer: coarse)`",
+                                )
+        if "padding-box" in _body and "background-clip" in _body:
+            _in_fc_none = any(re.search(r"forced-colors\s*:\s*none", a, re.I) for a in _anc)
+            if not _in_fc_none:
+                for _mb in _DENSITY_THICK_TRANS_BORDER_RE.finditer(_body):
+                    if float(_mb.group(1)) > 2.0:
+                        add_finding(
+                            "ui-density-budget",
+                            f"{rel_css}:{_ln}",
+                            f"transparent-border `padding-box` hit ring `{_mb.group(0)}` must be gated inside `@media (forced-colors: none)`",
+                        )
+
+# 10d-scroll: deterministic static CSS scrollability contract (mirrors
+# ui/tests/scroll_contract.test.ts and catches regressions even without node).
+_SCROLL_SKIP_DIRS = frozenset({"dist", "tests", "__tests__", "gallery", "node_modules", "target"})
+_SCROLL_Y_RE = re.compile(r"(?:^|[;\s])overflow(?:-y|-block)\s*:\s*(?:auto|scroll)\b", re.I)
+_SCROLL_X_RE = re.compile(r"(?:^|[;\s])overflow(?:-x|-inline)\s*:\s*(?:auto|scroll)\b", re.I)
+_SCROLL_SHORT_RE = re.compile(r"(?:^|[;\s])overflow\s*:\s*[^;]*\b(?:auto|scroll)\b", re.I)
+_SCROLL_SHORT_MIX_RE = re.compile(
+    r"(?:^|[;\s])overflow\s*:\s*(?:clip\s+(?:auto|scroll)|(?:auto|scroll)\s+clip)\b", re.I
+)
+_SCROLL_X_CLIP_RE = re.compile(r"(?:^|[;\s])overflow(?:-x|-inline)\s*:\s*clip\b", re.I)
+_SCROLL_Y_CLIP_RE = re.compile(r"(?:^|[;\s])overflow(?:-y|-block)\s*:\s*clip\b", re.I)
+_SCROLL_MIN_100_RE = re.compile(r"(?:^|[;\s])min-(?:block-size|height)\s*:\s*100%(?!\w)", re.I)
+_SCROLL_MAX_H_RE = re.compile(r"(?:^|[;\s])max-(?:block-size|height)\s*:", re.I)
+_SCROLL_OB_Y_CONTAIN_RE = re.compile(r"(?:^|[;\s])overscroll-behavior(?:-y|-block)\s*:\s*contain\b", re.I)
+_SCROLL_OB_CONTAIN_RE = re.compile(
+    r"(?:^|[;\s])overscroll-behavior\s*:\s*contain(?:\s+contain)?\s*(?:;|$)", re.I
+)
+_SCROLL_OB_Y_AUTO_RE = re.compile(r"(?:^|[;\s])overscroll-behavior(?:-y|-block)\s*:\s*auto\b", re.I)
+_SCROLL_PAN_X_ONLY_RE = re.compile(r"(?:^|[;\s])touch-action\s*:\s*pan-x\s*(?:;|$)", re.I)
+_SCROLL_BLANKET_SHRINK_RE = re.compile(r"(?:^|,)\s*:scope\s*>\s*(?:\*|:not\([^)]*\))\s*(?:,|$)")
+_scroll_has_v2_theme = (ui_dir / "theme" / "tokens.css").is_file()
+_scroll_css_roots = [ui_dir / "components"] + (
+    sorted(plugins_dir.glob("*/ui")) if plugins_dir.is_dir() else []
+)
+_scroll_css_files: list[Path] = []
+for _sr in _scroll_css_roots:
+    if not _sr.is_dir():
+        continue
+    for _cp in sorted(_sr.rglob("*.css")):
+        if not _cp.is_file():
+            continue
+        if any(seg in _SCROLL_SKIP_DIRS for seg in _cp.relative_to(_sr).parts):
+            continue
+        _scroll_css_files.append(_cp)
+for _cp in _scroll_css_files:
+    _srel = _cp.relative_to(root).as_posix()
+    _sraw = _cp.read_text(encoding="utf-8", errors="ignore")
+    _is_plugin_css = _srel.startswith("plugins/")
+    _is_overlay_css = _srel in ("ui/components/drawer.css", "ui/components/sheet.css")
+    if (
+        "overflow" not in _sraw
+        and not (_is_overlay_css and "flex-shrink" in _sraw)
+        and not (_scroll_has_v2_theme and _is_plugin_css)
+    ):
+        continue
+    _snc = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), _sraw, flags=re.S)
+    _snc_safe = re.sub(
+        r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+        lambda m: m.group(0).replace("{", " ").replace("}", " ").replace(";", " "),
+        _snc,
+        flags=re.S,
+    )
+    if _scroll_has_v2_theme and _is_plugin_css:
+        _top_hdrs: list[str] = []
+        _si = 0
+        while _si < len(_snc_safe):
+            _ob = _snc_safe.find("{", _si)
+            if _ob < 0:
+                break
+            _top_hdrs.append(" ".join(_snc_safe[_si:_ob].split()))
+            _depth = 1
+            _cur = _ob + 1
+            while _cur < len(_snc_safe) and _depth > 0:
+                _ch = _snc_safe[_cur]
+                if _ch == "{":
+                    _depth += 1
+                elif _ch == "}":
+                    _depth -= 1
+                _cur += 1
+            _si = _cur
+        if not _top_hdrs or any(h != "@layer widgets" for h in _top_hdrs):
+            add_finding(
+                "ui-scroll-contract",
+                _srel,
+                f"plugin CSS must live in `@layer widgets` (found {_top_hdrs[:3]})",
+            )
+    if "overflow" not in _snc_safe and not (_is_overlay_css and "flex-shrink" in _snc_safe):
+        continue
+    for _sel, _body, _ln, _anc in _iter_css_rules_linear(_snc_safe):
+        if (
+            _is_overlay_css
+            and re.search(r"(?:^|[;\s])flex-shrink\s*:\s*0\b", _body, re.I)
+            and _SCROLL_BLANKET_SHRINK_RE.search(_sel)
+        ):
+            add_finding(
+                "ui-scroll-contract",
+                f"{_srel}:{_ln}",
+                f"blanket `flex-shrink: 0` on `{_sel}` traps slotted inner scroll bodies; "
+                "scope to chrome and `[data-slot='header'|'actions'|'footer']`",
+            )
+        _hy = bool(_SCROLL_Y_RE.search(_body))
+        _hx = bool(_SCROLL_X_RE.search(_body))
+        _hs = bool(_SCROLL_SHORT_RE.search(_body))
+        if (_hy or _hs) and _SCROLL_MIN_100_RE.search(_body) and _SCROLL_MAX_H_RE.search(_body):
+            add_finding(
+                "ui-scroll-contract",
+                f"{_srel}:{_ln}",
+                f"scroller `{_sel}` pairs `min-block-size`/`min-height: 100%` which "
+                "defeats `max-block-size`/`max-height`",
+            )
+        if (
+            _SCROLL_SHORT_MIX_RE.search(_body)
+            or ((_hy or _hs) and _SCROLL_X_CLIP_RE.search(_body))
+            or ((_hx or _hs) and _SCROLL_Y_CLIP_RE.search(_body))
+        ):
+            add_finding(
+                "ui-scroll-contract",
+                f"{_srel}:{_ln}",
+                f"scroller `{_sel}` uses mixed `clip` and `auto|scroll`; use `hidden` on the cross axis",
+            )
+        if _hx and not _hy and not _hs:
+            if _SCROLL_OB_Y_CONTAIN_RE.search(_body) or (
+                _SCROLL_OB_CONTAIN_RE.search(_body) and not _SCROLL_OB_Y_AUTO_RE.search(_body)
+            ):
+                add_finding(
+                    "ui-scroll-contract",
+                    f"{_srel}:{_ln}",
+                    f"horizontal-only scroller traps vertical scroll on `{_sel}`; "
+                    "use `overscroll-behavior-x: contain; overscroll-behavior-y: auto`",
+                )
+            if _is_plugin_css and _SCROLL_PAN_X_ONLY_RE.search(_body):
+                add_finding(
+                    "ui-scroll-contract",
+                    f"{_srel}:{_ln}",
+                    f"horizontal-only scroller `{_sel}` uses `touch-action: pan-x`; "
+                    "use `touch-action: pan-x pan-y` so vertical touch scrolling chains",
+                )
+
+# 10d-primitive-drift: deterministic shared-primitive reuse contract across
+# production `plugins/*/ui/*.{ts,css}` (specs/visual-style.md §5.4 & §7).
+# Frozen legacy allowlist is strictly downward-only (never add or raise caps;
+# deleted files fail closed so stale entries cannot linger).
+_UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS = 250.0
+_UI_PRIMITIVE_DRIFT_LEGACY: dict[tuple[str, str], int] = {
+    # Legacy reaction picker (`div[popover="manual"][role="dialog"]` + fixed scrim/sheet) -> `<imp-popover>` / `<imp-sheet>`.
+    ("plugins/swarm/ui/reactions.ts", "bespoke-overlay-role"): 1,
+    ("plugins/swarm/ui/reactions.css", "fixed-overlay"): 2,
+    # Off-DOM foreignObject screenshot-clone top-layer hoisting in `hoistCaptureTopLayer` (count-capped; not a live overlay).
+    ("plugins/workbench/ui/feedback.ts", "fixed-overlay"): 2,
+    # Legacy omnibox attach picker (`div[popover="manual"][role="dialog"]` + fixed card) -> `<imp-popover>` / `<imp-sheet>`.
+    ("plugins/workbench/ui/omnibox.ts", "bespoke-overlay-role"): 1,
+    ("plugins/workbench/ui/omnibox.css", "fixed-overlay"): 1,
+}
+_PD_TS_JUMP_RE = re.compile(r"""//|/\*|["'`/]|[{}]""")
+_PD_TS_JUMP_FLAT_RE = re.compile(r"""//|/\*|["'`/]""")
+_PD_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_PD_TS_SIMPLE_RE = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""",
+    re.S,
+)
+_PD_REGEX_PREV_KW = frozenset({
+    "return", "throw", "case", "typeof", "void", "delete", "in", "of", "new", "yield", "await",
+})
+_PD_EL_FACTORY = r"(?:createElement|el|makeEl|mk|mkEl|h|dom)"
+_PD_SEL_NEEDLES = (
+    "'select'", '"select"', "`select`", "<select",
+    "'option'", '"option"', "`option`", "<option",
+    "'optgroup'", '"optgroup"', "`optgroup`", "<optgroup",
+)
+_PD_DLG_NEEDLES = ("'dialog'", '"dialog"', "`dialog`", "<dialog")
+_PD_NEW_OPT_RE = re.compile(r"\bnew\s+option\s*\(", re.A)
+_PD_RAW_SELECT_RE = re.compile(
+    rf"""\b{_PD_EL_FACTORY}\s*\(\s*(?:[A-Za-z_$][\w$.]*\s*,\s*)?['"`](?:select|option|optgroup)['"`]"""
+    r"""|\bcreateElementNS\s*\([^,)\n]*,\s*['"`](?:select|option|optgroup)['"`]"""
+    r"""|\bnew\s+Option\s*\("""
+    r"""|(?<![A-Za-z0-9_$])<(?:select|option|optgroup)(?=[\s/>])""",
+    re.I | re.A,
+)
+_PD_RAW_DIALOG_RE = re.compile(
+    rf"""\b{_PD_EL_FACTORY}\s*\(\s*(?:[A-Za-z_$][\w$.]*\s*,\s*)?['"`]dialog['"`]"""
+    r"""|\bcreateElementNS\s*\([^,)\n]*,\s*['"`]dialog['"`]"""
+    r"""|(?<![A-Za-z0-9_$])<dialog(?=[\s/>])""",
+    re.I | re.A,
+)
+_PD_MODAL_QUICK_RE = re.compile(r"(?:alert|confirm|prompt)\s*(?:\?\.\s*)?\(", re.A)
+_PD_WIN_MODAL_QUAL_RE = re.compile(
+    r"""\b(?:window|globalThis|self)\s*\??\.\s*(alert|confirm|prompt)\s*(?:\?\.\s*)?\(""",
+    re.A,
+)
+_PD_WIN_MODAL_BARE_RE = re.compile(r"""(?<![.\w$])(alert|confirm|prompt)\s*\(""", re.A)
+_PD_WIN_MODAL_SKIP_PRE_RE = re.compile(r"""(?:\bfunction|\basync|\breadonly|\?\.)\s*$""", re.A)
+_PD_ROLE_QUICK_RE = re.compile(
+    r"""role['"`]?\s*[,:=]\s*\\?['"`](?:dialog|alertdialog|tooltip)\b""",
+    re.I | re.A,
+)
+_PD_ROLE_SETATTR_RE = re.compile(
+    r"""\b([A-Za-z_$][\w$]*)\s*\??\.\s*setAttribute\s*\(\s*['"`]role['"`]\s*,\s*['"`](dialog|alertdialog|tooltip)['"`]\s*\)""",
+    re.I | re.A,
+)
+_PD_ROLE_PROP_RE = re.compile(
+    r"""\b([A-Za-z_$][\w$]*)\s*\.\s*(?:role|ariaRole)\s*=\s*['"`](dialog|alertdialog|tooltip)['"`]""",
+    re.I | re.A,
+)
+_PD_ROLE_OBJ_RE = re.compile(
+    r"""[{,]\s*['"]?role['"]?\s*:\s*['"`](dialog|alertdialog|tooltip)['"`]""",
+    re.I | re.A,
+)
+_PD_ROLE_HTML_RE = re.compile(
+    r"""<([A-Za-z][A-Za-z0-9-]*)\b[^>`]*?\brole\s*=\s*\\?['"](dialog|alertdialog|tooltip)\\?['"]""",
+    re.I | re.A,
+)
+_PD_FIXED_QUICK_RE = re.compile(r"""position['"`]?\s*[,:=]\s*\\?['"`]?fixed\b""", re.I | re.A)
+_PD_TS_FIXED_RE = re.compile(
+    r"""\b([A-Za-z_$][\w$]*)\s*\??\.\s*style\s*\??\.\s*(?:position\s*=\s*['"`]fixed['"`]|setProperty\s*\(\s*['"`]position['"`]\s*,\s*['"`]fixed['"`])"""
+    r"""|\bcssText\s*[+]?=\s*['"`][^'"`]*\bposition\s*:\s*fixed\b"""
+    r"""|<([A-Za-z][A-Za-z0-9-]*)\b[^>`]*?\bstyle\s*=\s*\\?['"][^'"`]*\bposition\s*:\s*fixed\b""",
+    re.I | re.A,
+)
+_PD_TRANS_QUICK_RE = re.compile(
+    r"""\.style\s*\??\.\s*(?:transition|setProperty\s*\(\s*['"`]transition)""",
+    re.I | re.A,
+)
+_PD_MOTION_QUICK_RE = re.compile(r"""\b(?:slidePane|runPaneSlide|presence)\s*\(""", re.A)
+_PD_TS_TRANS_STYLE_RE = re.compile(
+    r"""\.style\s*\??\.\s*(?:(transition(?:Duration)?)\s*=\s*['"`]([^'"`]+)['"`]|setProperty\s*\(\s*['"`](transition(?:-duration)?)['"`]\s*,\s*['"`]([^'"`]+)['"`])""",
+    re.I | re.A,
+)
+_PD_TS_MOTION_DUR_RE = re.compile(
+    r"""\b(slidePane|runPaneSlide|presence)\s*\([^;]{0,240}?\b(durationMs|duration|maxExitMs)\s*:\s*(\d+(?:\.\d+)?)\b""",
+    re.S | re.A,
+)
+_PD_CSS_STRIP_RE = re.compile(
+    r"""/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""",
+    re.S,
+)
+_PD_CSS_TIME_RE = re.compile(r"(?<![-\w])(\d*\.?\d+)(ms|s)\b", re.I)
+_PD_CSS_FIXED_RE = re.compile(r"(?<![-\w])position\s*:\s*fixed\b", re.I)
+_PD_CSS_TRANS_RE = re.compile(r"(?<![-\w])(transition(?:-duration)?)\s*:\s*([^;{}]+)", re.I)
+_PD_CSS_ANIM_RE = re.compile(r"(?<![-\w])(animation(?:-duration)?)\s*:\s*([^;{}]+)", re.I)
+_PD_CSS_PANE_SEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:imp-(?:pane|split|drawer|sheet|dialog|popover|toast|nav-stack)|pane|drawer|sheet|dialog|modal|popover|toast|slide)(?:$|[^a-z0-9])",
+    re.I,
+)
+_PD_CSS_VISUALLY_HIDDEN = (
+    re.compile(r"(?<![-\w])(?:inline-size|width)\s*:\s*1px\b", re.I),
+    re.compile(r"(?<![-\w])(?:block-size|height)\s*:\s*1px\b", re.I),
+    re.compile(r"(?<![-\w])opacity\s*:\s*0(?:\.0+)?\b", re.I),
+    re.compile(r"(?<![-\w])pointer-events\s*:\s*none\b", re.I),
+)
+
+
+def _pd_can_start_regex(src: str, idx: int) -> bool:
+    j = idx - 1
+    while j >= 0 and src[j].isspace():
+        j -= 1
+    if j < 0:
+        return True
+    ch = src[j]
+    if ch in "=(,[!:;&|?+-~^%*{<>":
+        return True
+    if ch.isalnum() or ch in "_$":
+        k = j
+        while k > 0 and (src[k - 1].isalnum() or src[k - 1] in "_$"):
+            k -= 1
+        return src[k : j + 1] in _PD_REGEX_PREV_KW
+    return False
+
+
+def _pd_scan_regex_end(src: str, idx: int) -> int:
+    n = len(src)
+    j = idx + 1
+    in_cls = False
+    while j < n:
+        ch = src[j]
+        if ch == "\n":
+            return -1
+        if ch == "\\":
+            if j + 1 >= n or src[j + 1] == "\n":
+                return -1
+            j += 2
+            continue
+        if ch == "[":
+            in_cls = True
+        elif ch == "]" and in_cls:
+            in_cls = False
+        elif ch == "/" and not in_cls:
+            j += 1
+            while j < n and src[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return -1
+
+
+def _pd_strip_ts(raw: str) -> tuple[str, str, list[tuple[int, int]]]:
+    """Strips TS comments in O(n), returning (no_comments, no_strings, str_spans_in_nc)."""
+    nc: list[str] = []
+    ns: list[str] = []
+    sr: list[tuple[int, int]] = []
+    n = len(raw)
+    nc_len = 0
+    if "${" not in raw and "/'" not in raw and '/"' not in raw and "/`" not in raw and "/[" not in raw:
+        pos = 0
+        for m in _PD_TS_SIMPLE_RE.finditer(raw):
+            s, e = m.start(), m.end()
+            if s > pos:
+                seg = raw[pos:s]
+                nc.append(seg)
+                ns.append(seg)
+                nc_len += len(seg)
+            tok = m.group(0)
+            if tok[0] == "/":
+                nl = "\n" * tok.count("\n")
+                nc.append(nl)
+                ns.append(nl)
+                nc_len += len(nl)
+            else:
+                sr.append((nc_len, nc_len + len(tok)))
+                nc.append(tok)
+                nc_len += len(tok)
+                ns.append(tok[0] + ("\n" * tok.count("\n")) + tok[0])
+            pos = e
+        if pos < n:
+            tail = raw[pos:]
+            nc.append(tail)
+            ns.append(tail)
+        return "".join(nc), "".join(ns), sr
+
+    tpl_stack: list[int] = []
+    brace_depth = 0
+    i = 0
+    seg_start = 0
+
+    def _flush(end: int) -> None:
+        nonlocal nc_len
+        if end > seg_start:
+            seg = raw[seg_start:end]
+            nc.append(seg)
+            ns.append(seg)
+            nc_len += len(seg)
+
+    def _scan_tpl(start: int, open_ch: str) -> int:
+        nonlocal nc_len
+        j = start + 1
+        while j < n:
+            c = raw[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "`":
+                tok = raw[start : j + 1]
+                sr.append((nc_len, nc_len + len(tok)))
+                nc.append(tok)
+                nc_len += len(tok)
+                ns.append(open_ch + ("\n" * tok.count("\n")) + "`")
+                return j + 1
+            if c == "$" and j + 1 < n and raw[j + 1] == "{":
+                tok = raw[start : j + 2]
+                sr.append((nc_len, nc_len + len(tok)))
+                nc.append(tok)
+                nc_len += len(tok)
+                ns.append(open_ch + ("\n" * tok.count("\n")) + "${")
+                tpl_stack.append(brace_depth)
+                return j + 2
+            j += 1
+        tok = raw[start:]
+        sr.append((nc_len, nc_len + len(tok)))
+        nc.append(tok)
+        nc_len += len(tok)
+        ns.append(open_ch + ("\n" * tok.count("\n")))
+        return n
+
+    while True:
+        m = (_PD_TS_JUMP_RE if tpl_stack else _PD_TS_JUMP_FLAT_RE).search(raw, i)
+        if m is None:
+            _flush(n)
+            break
+        s, t = m.start(), m.group(0)
+        if t == "//":
+            _flush(s)
+            nl_i = raw.find("\n", s + 2)
+            i = seg_start = n if nl_i == -1 else nl_i
+        elif t == "/*":
+            _flush(s)
+            end_i = raw.find("*/", s + 2)
+            end_i = n if end_i == -1 else end_i + 2
+            nl = "\n" * raw.count("\n", s, end_i)
+            nc.append(nl)
+            ns.append(nl)
+            nc_len += len(nl)
+            i = seg_start = end_i
+        elif t == "/":
+            rx_end = _pd_scan_regex_end(raw, s) if _pd_can_start_regex(raw, s) else -1
+            if rx_end != -1:
+                _flush(s)
+                nc.append("/ /")
+                ns.append("/ /")
+                nc_len += 3
+                i = seg_start = rx_end
+            else:
+                i = s + 1
+        elif t in ('"', "'"):
+            _flush(s)
+            j = s + 1
+            while j < n:
+                c = raw[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == t:
+                    j += 1
+                    break
+                if c == "\n":
+                    break
+                j += 1
+            tok = raw[s:j]
+            sr.append((nc_len, nc_len + len(tok)))
+            nc.append(tok)
+            nc_len += len(tok)
+            ns.append(t + ("\n" * tok.count("\n")) + t)
+            i = seg_start = j
+        elif t == "`":
+            _flush(s)
+            i = seg_start = _scan_tpl(s, "`")
+        elif t == "{":
+            brace_depth += 1
+            i = s + 1
+        else:
+            if tpl_stack and brace_depth == tpl_stack[-1]:
+                tpl_stack.pop()
+                _flush(s)
+                i = seg_start = _scan_tpl(s, "}")
+            else:
+                brace_depth = max(0, brace_depth - 1)
+                i = s + 1
+    return "".join(nc), "".join(ns), sr
+
+
+def _pd_in_str(spans: list[tuple[int, int]], idx: int) -> bool:
+    lo, hi = 0, len(spans) - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        a, b = spans[mid]
+        if idx < a:
+            hi = mid - 1
+        elif idx >= b:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+
+def _pd_slow_duration(prop: str, val: str) -> tuple[float, str]:
+    dur_only = "duration" in prop.lower()
+    for clause in _split_css_commas(val):
+        times = list(_PD_CSS_TIME_RE.finditer(clause))
+        for tm in (times if dur_only else times[:1]):
+            ms = float(tm.group(1)) * (1000.0 if tm.group(2).lower() == "s" else 1.0)
+            if ms > _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS:
+                return ms, tm.group(0)
+    return 0.0, ""
+
+
+_pd_hits: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
+
+def _pd_record(rel_p: str, rule: str, lineno: int, msg: str) -> None:
+    _pd_hits.setdefault((rel_p, rule), []).append((lineno, msg))
+
+
+def _pd_merge_windows(
+    spans: list[tuple[int, int]], total: int, before: int, after: int
+) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    spans.sort()
+    out: list[tuple[int, int]] = []
+    for s, e in spans:
+        lo = 0 if s <= before else s - before
+        hi = total if e + after >= total else e + after
+        if out and lo <= out[-1][1]:
+            if hi > out[-1][1]:
+                out[-1] = (out[-1][0], hi)
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _pd_find_needles(low: str, needles: tuple[str, ...]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for nd in needles:
+        pos = low.find(nd)
+        nlen = len(nd)
+        while pos != -1:
+            spans.append((pos, pos + nlen))
+            pos = low.find(nd, pos + nlen)
+    return spans
+
+
+def _pd_is_hidden_1px_shim(ctx: str, vname: str) -> bool:
+    vn = re.escape(vname)
+    return (
+        bool(re.search(rf"""\b{vn}\.setAttribute\(\s*['"]aria-hidden['"]\s*,\s*['"]true['"]\s*\)""", ctx, re.A))
+        and bool(re.search(rf"""\b{vn}\.style\.pointerEvents\s*=\s*['"]none['"]""", ctx, re.A))
+        and bool(re.search(rf"""\b{vn}\.style\.(?:inlineSize|width)\s*=\s*['"]1px['"]""", ctx, re.A))
+        and bool(re.search(rf"""\b{vn}\.style\.(?:blockSize|height)\s*=\s*['"]1px['"]""", ctx, re.A))
+    )
+
+
+_PD_CSS_SCOPE_SELF_RE = re.compile(r"^:scope(?:\[[^\]]*\]|:[a-z-]+(?:\([^)]*\))?)*$", re.I | re.A)
+
+
+def _pd_lower_same_len(s: str) -> str:
+    low = s.lower()
+    return low if len(low) == len(s) else s.translate(_PD_ASCII_LOWER)
+
+
+for _pd_ts, _pd_rel in _plugin_ui_ts_prod:
+    if _pd_rel.endswith(".d.ts") or "/__tests__/" in f"/{_pd_rel}" or "/node_modules/" in f"/{_pd_rel}":
+        continue
+    _pd_raw = _pd_ts.read_text(encoding="utf-8", errors="ignore")
+    _pd_low = _pd_raw.lower()
+    _c_sel = (
+        ("select" in _pd_low or "option" in _pd_low or "optgroup" in _pd_low)
+        and (
+            any(_k in _pd_low for _k in _PD_SEL_NEEDLES)
+            or ("option" in _pd_low and bool(_PD_NEW_OPT_RE.search(_pd_low)))
+        )
+    )
+    _c_dlg = "dialog" in _pd_low and any(_k in _pd_low for _k in _PD_DLG_NEEDLES)
+    _c_mod = (
+        ("alert" in _pd_raw or "confirm" in _pd_raw or "prompt" in _pd_raw)
+        and bool(_PD_MODAL_QUICK_RE.search(_pd_raw))
+    )
+    _c_role = (
+        ("dialog" in _pd_low or "tooltip" in _pd_low)
+        and "role" in _pd_low
+        and bool(_PD_ROLE_QUICK_RE.search(_pd_raw))
+    )
+    _c_fix = "fixed" in _pd_low and "position" in _pd_low and bool(_PD_FIXED_QUICK_RE.search(_pd_raw))
+    _c_mot = (
+        ("transition" in _pd_low and "style" in _pd_low and bool(_PD_TRANS_QUICK_RE.search(_pd_raw)))
+        or (
+            ("duration" in _pd_low or "maxexitms" in _pd_low)
+            and bool(_PD_MOTION_QUICK_RE.search(_pd_raw))
+        )
+    )
+    if not (_c_sel or _c_dlg or _c_mod or _c_role or _c_fix or _c_mot):
+        continue
+    _pd_nc, _pd_ns, _pd_sr = _pd_strip_ts(_pd_raw)
+    _pd_nc_len = len(_pd_nc)
+    _pd_nc_low = _pd_lower_same_len(_pd_nc) if (_c_sel or _c_dlg) else ""
+    if _c_sel:
+        _sel_spans = _pd_find_needles(_pd_nc_low, _PD_SEL_NEEDLES)
+        if "option" in _pd_nc_low:
+            _sel_spans.extend((_m.start(), _m.end()) for _m in _PD_NEW_OPT_RE.finditer(_pd_nc_low))
+        for _lo, _hi in _pd_merge_windows(_sel_spans, _pd_nc_len, 256, 16):
+            for _m in _PD_RAW_SELECT_RE.finditer(_pd_nc, _lo, _hi):
+                if _m.group(0).startswith("<") != _pd_in_str(_pd_sr, _m.start()):
+                    continue
+                _pd_record(
+                    _pd_rel,
+                    "raw-select",
+                    _pd_nc.count("\n", 0, _m.start()) + 1,
+                    "raw native `<select>`/`<option>`/`<optgroup>` in plugin UI; reuse `<imp-select>` (`@imp/components/select`, specs/visual-style.md §7)",
+                )
+    if _c_dlg:
+        _dlg_spans = _pd_find_needles(_pd_nc_low, _PD_DLG_NEEDLES)
+        for _lo, _hi in _pd_merge_windows(_dlg_spans, _pd_nc_len, 256, 16):
+            for _m in _PD_RAW_DIALOG_RE.finditer(_pd_nc, _lo, _hi):
+                if _m.group(0).startswith("<") != _pd_in_str(_pd_sr, _m.start()):
+                    continue
+                _pd_record(
+                    _pd_rel,
+                    "raw-dialog",
+                    _pd_nc.count("\n", 0, _m.start()) + 1,
+                    "raw native `<dialog>` in plugin UI; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, or `<imp-confirm-gate>` (specs/visual-style.md §7)",
+                )
+    if _c_mod:
+        _seen_modal_ends: set[int] = set()
+        for _m in _PD_WIN_MODAL_QUAL_RE.finditer(_pd_ns):
+            _seen_modal_ends.add(_m.end())
+            _pd_record(
+                _pd_rel,
+                "window-modal",
+                _pd_ns.count("\n", 0, _m.start()) + 1,
+                f"blocking browser modal `window.{_m.group(1)}()` is banned; reuse `<imp-confirm-gate>`, `<imp-dialog>`, or `<imp-toast>` (specs/visual-style.md §7)",
+            )
+        for _m in _PD_WIN_MODAL_BARE_RE.finditer(_pd_ns):
+            if _m.end() in _seen_modal_ends:
+                continue
+            _pre = _pd_ns[max(0, _m.start() - 32) : _m.start()]
+            if _PD_WIN_MODAL_SKIP_PRE_RE.search(_pre):
+                continue
+            _pd_d, _pd_k = 1, _m.end()
+            while _pd_k < len(_pd_ns) and _pd_d > 0:
+                if _pd_ns[_pd_k] == "(":
+                    _pd_d += 1
+                elif _pd_ns[_pd_k] == ")":
+                    _pd_d -= 1
+                _pd_k += 1
+            if not _pre.rstrip().endswith("?") and re.match(r"\s*(?::|\{)", _pd_ns[_pd_k : _pd_k + 16]):
+                continue
+            _pd_record(
+                _pd_rel,
+                "window-modal",
+                _pd_ns.count("\n", 0, _m.start()) + 1,
+                f"blocking browser modal `window.{_m.group(1)}()` is banned; reuse `<imp-confirm-gate>`, `<imp-dialog>`, or `<imp-toast>` (specs/visual-style.md §7)",
+            )
+    if _c_role:
+        _pd_assign_cache: dict[str, list[tuple[int, bool]]] = {}
+
+        def _pd_is_imp_el(vname: str, at_pos: int) -> bool:
+            entries = _pd_assign_cache.get(vname)
+            if entries is None:
+                arx = re.compile(
+                    rf"""\b{re.escape(vname)}\s*=\s*(?:[A-Za-z_$][\w$.]*\.)?(?:{_PD_EL_FACTORY}|createElementNS)\s*\(\s*(?:[^,()\n]+,\s*)?['"`]([A-Za-z][A-Za-z0-9-]*)['"`]""",
+                    re.A,
+                )
+                entries = [
+                    (am.start(), am.group(1).lower().startswith("imp-"))
+                    for am in arx.finditer(_pd_nc)
+                ]
+                _pd_assign_cache[vname] = entries
+            best = False
+            for apos, is_imp in entries:
+                if apos <= at_pos:
+                    best = is_imp
+                else:
+                    break
+            return best
+
+        _role_spans = [(_m.start(), _m.end()) for _m in _PD_ROLE_QUICK_RE.finditer(_pd_nc)]
+        for _lo, _hi in _pd_merge_windows(_role_spans, _pd_nc_len, 512, 32):
+            for _rx in (_PD_ROLE_SETATTR_RE, _PD_ROLE_PROP_RE):
+                for _m in _rx.finditer(_pd_nc, _lo, _hi):
+                    if not _pd_in_str(_pd_sr, _m.start()) and not _pd_is_imp_el(_m.group(1), _m.start()):
+                        _rname = _m.group(2).lower()
+                        _pd_record(
+                            _pd_rel,
+                            "bespoke-overlay-role",
+                            _pd_nc.count("\n", 0, _m.start()) + 1,
+                            f"ad-hoc non-`<imp-*>` `role=\"{_rname}\"` on `{_m.group(1)}`; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, `<imp-popover>`, `<imp-confirm-gate>`, or `<imp-tooltip>` (specs/visual-style.md §7)",
+                        )
+            for _m in _PD_ROLE_OBJ_RE.finditer(_pd_nc, _lo, _hi):
+                if not _pd_in_str(_pd_sr, _m.start()):
+                    _rname = _m.group(1).lower()
+                    _pd_record(
+                        _pd_rel,
+                        "bespoke-overlay-role",
+                        _pd_nc.count("\n", 0, _m.start()) + 1,
+                        f"ad-hoc non-`<imp-*>` `role=\"{_rname}\"` descriptor; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, `<imp-popover>`, or `<imp-tooltip>` (specs/visual-style.md §7)",
+                    )
+            for _m in _PD_ROLE_HTML_RE.finditer(_pd_nc, _lo, _hi):
+                if _pd_in_str(_pd_sr, _m.start()) and not _m.group(1).lower().startswith("imp-"):
+                    _rname = _m.group(2).lower()
+                    _pd_record(
+                        _pd_rel,
+                        "bespoke-overlay-role",
+                        _pd_nc.count("\n", 0, _m.start()) + 1,
+                        f"ad-hoc non-`<imp-*>` `role=\"{_rname}\"` on `<{_m.group(1)}>`; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, `<imp-popover>`, or `<imp-tooltip>` (specs/visual-style.md §7)",
+                    )
+    if _c_fix:
+        _fix_spans = [(_m.start(), _m.end()) for _m in _PD_FIXED_QUICK_RE.finditer(_pd_nc)]
+        for _lo, _hi in _pd_merge_windows(_fix_spans, _pd_nc_len, 512, 16):
+            for _m in _PD_TS_FIXED_RE.finditer(_pd_nc, _lo, _hi):
+                _vname, _htag = _m.group(1), _m.group(2)
+                if _htag:
+                    if not _pd_in_str(_pd_sr, _m.start()) or _htag.lower().startswith("imp-"):
+                        continue
+                elif _pd_in_str(_pd_sr, _m.start()):
+                    continue
+                if _vname and _pd_is_hidden_1px_shim(
+                    _pd_nc[max(0, _m.start() - 280) : min(_pd_nc_len, _m.end() + 360)],
+                    _vname,
+                ):
+                    continue
+                _pd_record(
+                    _pd_rel,
+                    "fixed-overlay",
+                    _pd_nc.count("\n", 0, _m.start()) + 1,
+                    "bespoke `position: fixed` overlay/toast wrapper in plugin UI; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, `<imp-popover>`, or `<imp-toast>` (specs/visual-style.md §7)",
+                )
+    if _c_mot:
+        for _m in _PD_TS_TRANS_STYLE_RE.finditer(_pd_nc):
+            if _pd_in_str(_pd_sr, _m.start()):
+                continue
+            _prop = _m.group(1) or _m.group(3) or "transition"
+            _val = _m.group(2) or _m.group(4) or ""
+            _ms, _tok = _pd_slow_duration(_prop, _val)
+            if _ms > _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS:
+                _pd_record(
+                    _pd_rel,
+                    "slow-transition",
+                    _pd_nc.count("\n", 0, _m.start()) + 1,
+                    f"slow `{_prop}` duration `{_tok}` ({_ms:g}ms > 250ms budget); reuse `slidePane` / `--imp-duration-*` (specs/visual-style.md §5.4)",
+                )
+        for _m in _PD_TS_MOTION_DUR_RE.finditer(_pd_nc):
+            if _pd_in_str(_pd_sr, _m.start()):
+                continue
+            _ms = float(_m.group(3))
+            if _ms > _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS:
+                _pd_record(
+                    _pd_rel,
+                    "slow-transition",
+                    _pd_nc.count("\n", 0, _m.start()) + 1,
+                    f"slow `{_m.group(1)}` `{_m.group(2)}: {_m.group(3)}` ({_ms:g}ms > 250ms budget); keep pane/drawer/sheet transitions <= 250ms (specs/visual-style.md §5.4)",
+                )
+
+for _pd_pui in plugin_ui_dirs:
+    for _pd_css in sorted(_pd_pui.rglob("*.css")):
+        if not _pd_css.is_file():
+            continue
+        _pd_crel = _pd_css.relative_to(root).as_posix()
+        if any(_seg in f"/{_pd_crel}" for _seg in ("/dist/", "/tests/", "/__tests__/", "/node_modules/")):
+            continue
+        _pd_craw = _pd_css.read_text(encoding="utf-8", errors="ignore")
+        _pd_clow = _pd_craw.lower()
+        _has_fix = "fixed" in _pd_clow
+        _has_tr = "transition" in _pd_clow
+        _has_an = "animation" in _pd_clow
+        if not (_has_fix or _has_tr or _has_an):
+            continue
+        _pd_cnc = _PD_CSS_STRIP_RE.sub(
+            lambda m: (
+                ("\n" * m.group(0).count("\n"))
+                if m.group(0).startswith("/*")
+                else ('"' + ("\n" * m.group(0).count("\n")) + '"')
+            ),
+            _pd_craw,
+        )
+        for _sel, _body, _ln, _anc in _iter_css_rules_linear(_pd_cnc):
+            if _has_fix and _PD_CSS_FIXED_RE.search(_body):
+                if not all(_rx.search(_body) for _rx in _PD_CSS_VISUALLY_HIDDEN):
+                    for _ in _PD_CSS_FIXED_RE.finditer(_body):
+                        _pd_record(
+                            _pd_crel,
+                            "fixed-overlay",
+                            _ln,
+                            f"bespoke `position: fixed` rule `{_sel}` in plugin CSS; reuse `<imp-dialog>`, `<imp-drawer>`, `<imp-sheet>`, `<imp-popover>`, or `<imp-toast>` (specs/visual-style.md §7)",
+                        )
+            if _has_tr:
+                for _m in _PD_CSS_TRANS_RE.finditer(_body):
+                    _ms, _tok = _pd_slow_duration(_m.group(1), _m.group(2))
+                    if _ms > _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS:
+                        _pd_record(
+                            _pd_crel,
+                            "slow-transition",
+                            _ln,
+                            f"slow `{_m.group(1)}` `{_tok}` ({_ms:g}ms > 250ms budget); reuse `--imp-duration-fast` / `--imp-duration-normal` / `slidePane` (specs/visual-style.md §5.4)",
+                        )
+            if _has_an:
+                for _m in _PD_CSS_ANIM_RE.finditer(_body):
+                    _ms, _tok = _pd_slow_duration(_m.group(1), _m.group(2))
+                    if _ms <= _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS:
+                        continue
+                    _is_pane_sel = bool(_PD_CSS_PANE_SEL_RE.search(_sel)) or (
+                        any(_PD_CSS_SCOPE_SELF_RE.match(_p.strip()) for _p in _split_css_commas(_sel))
+                        and any(_a.startswith("@scope") and _PD_CSS_PANE_SEL_RE.search(_a) for _a in _anc)
+                    )
+                    if _is_pane_sel:
+                        _pd_record(
+                            _pd_crel,
+                            "slow-transition",
+                            _ln,
+                            f"slow pane/drawer/sheet `{_m.group(1)}` `{_tok}` on `{_sel}` ({_ms:g}ms > 250ms budget; specs/visual-style.md §5.4)",
+                        )
+
+for (_pd_rel, _pd_rule), _pd_items in sorted(_pd_hits.items()):
+    _pd_cap = _UI_PRIMITIVE_DRIFT_LEGACY.get((_pd_rel, _pd_rule), 0)
+    if _pd_cap == 0:
+        for _pd_ln, _pd_msg in _pd_items:
+            add_finding("ui-primitive-drift", f"{_pd_rel}:{_pd_ln}", _pd_msg)
+    elif len(_pd_items) > _pd_cap:
+        for _pd_ln, _pd_msg in _pd_items[_pd_cap:]:
+            add_finding(
+                "ui-primitive-drift",
+                f"{_pd_rel}:{_pd_ln}",
+                f"`{_pd_rule}` count ({len(_pd_items)}) exceeds frozen legacy baseline <= {_pd_cap}: {_pd_msg}",
+            )
+
+if (root / "specs" / "visual-style.md").is_file():
+    for (_pd_rel, _pd_rule), _pd_cap in sorted(_UI_PRIMITIVE_DRIFT_LEGACY.items()):
+        if _pd_cap <= 0:
+            add_finding(
+                "ui-primitive-drift",
+                _pd_rel,
+                f"stale non-positive legacy allowlist cap ({_pd_cap}) for `{_pd_rule}`; delete drained entries from `_UI_PRIMITIVE_DRIFT_LEGACY`",
+            )
+        elif not (root / _pd_rel).is_file():
+            add_finding(
+                "ui-primitive-drift",
+                _pd_rel,
+                f"stale legacy allowlist entry (`{_pd_rule}`: {_pd_cap}) references missing file `{_pd_rel}`; delete it from `_UI_PRIMITIVE_DRIFT_LEGACY`",
+            )
+
 # 10e: api-and-door-parity (DoorClass/sealConfirmHandler contract + zero raw fetch('/api/') in components/theme + client<->server route parity)
 doors_ts = ui_dir / "core" / "doors.ts"
 if doors_ts.is_file():
@@ -2458,15 +3433,21 @@ if core_src_dir.is_dir():
 
 # Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
-#   - per-module ui/core/dist/**/*.js <= 12 KiB (12 * 1024 B) stripped-gz
-#   - cumulative 28-module @imp/core  <= 114 KiB (114 * 1024 B) joint stripped-gz (incl. lazy modules)
+#   - per-module ui/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
+#   - main-thread 27-module @imp/core      <= 114 KiB (114 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
+#   - cumulative 28-module @imp/core       <= 118 KiB (118 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
 CORE_MODULE_BUDGET_GZ = 12 * 1024
-CORE_TOTAL_BUDGET_GZ = 114 * 1024
+CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024
+CORE_TOTAL_BUDGET_GZ = 118 * 1024
+OFF_MAIN_THREAD_CORE_REL = frozenset({"host/sse_worker.js"})
 v2_core_stripped: list[bytes] = []
+v2_core_main_stripped: list[bytes] = []
 for rel_c in sorted(v2_core_map):
     p = v2_core_map[rel_c]
     stripped = minify_js_bytes(p.read_text(encoding="utf-8", errors="ignore"))
     v2_core_stripped.append(stripped)
+    if rel_c not in OFF_MAIN_THREAD_CORE_REL:
+        v2_core_main_stripped.append(stripped)
     mod_gz = len(gzip.compress(stripped, compresslevel=9, mtime=0))
     if mod_gz > CORE_MODULE_BUDGET_GZ:
         add_finding(
@@ -2474,6 +3455,18 @@ for rel_c in sorted(v2_core_map):
             p.relative_to(root).as_posix(),
             f"@imp/core module '{rel_c}' {mod_gz}B stripped-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module budget (ui/SPEC.md §1.2)",
         )
+
+v2_core_main_gz_bytes = (
+    len(gzip.compress(b"\n".join(v2_core_main_stripped), compresslevel=9, mtime=0))
+    if v2_core_main_stripped
+    else 0
+)
+if v2_core_main_gz_bytes > CORE_MAIN_THREAD_BUDGET_GZ:
+    add_finding(
+        "bundle-and-supply-chain",
+        "ui/core/dist/",
+        f"@imp/core main-thread unmangled-stripped bundle {v2_core_main_gz_bytes}B gz exceeds 114KiB ({CORE_MAIN_THREAD_BUDGET_GZ}B) budget (excl. host/sse_worker.js; specs/offline.md §1)",
+    )
 
 v2_core_gz_bytes = (
     len(gzip.compress(b"\n".join(v2_core_stripped), compresslevel=9, mtime=0))
@@ -2484,7 +3477,7 @@ if v2_core_gz_bytes > CORE_TOTAL_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
         "ui/core/dist/",
-        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 114KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
+        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 118KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
     )
 
 # Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (ui/SPEC.md §1.2, §7.2.2, §8.4).
@@ -3054,8 +4047,8 @@ def _wb_check_pages_and_isolation() -> None:
                     fail(mrel, f"[[ui.pages]][{idx}] invalid or missing `id` ({pid!r}); must match ^[a-z][a-z0-9_-]{{0,31}}$")
                 elif pid in _WB_RESERVED_PAGE_IDS and not (pname == "workbench" and pid == "settings"):
                     fail(mrel, f"[[ui.pages]] id `{pid}` is reserved by the Workbench shell")
-                elif pname == "workbench" and pid != "settings":
-                    fail(mrel, f"[[ui.pages]] `{pid}`: workbench may only own `settings`")
+                elif pname == "workbench" and pid not in ("settings", "drafts"):
+                    fail(mrel, f"[[ui.pages]] `{pid}`: workbench may only own `settings` and `drafts`")
                 title = pg.get("title")
                 if not isinstance(title, str) or _wb_has_ctrl(title) or not (1 <= len(title.strip()) <= 48):
                     fail(mrel, f"[[ui.pages]] `{pid_label}` requires single-line `title` (1..=48 chars)")
@@ -3558,6 +4551,7 @@ CORE_SUB_CDP_TESTS = {
         "m2a_sync_cdp.test.ts",
         "m2b_core_cdp.test.ts",
         "m4d_frame_annotator_cdp.test.ts",
+        "multitab_budget_cdp.test.ts",
         "offline_m3_cdp.test.ts",
     ],
     "transports": ["m2a_sync_cdp.test.ts"],
@@ -3606,6 +4600,293 @@ if ui_tests_dir.is_dir():
             if re.search(r"except\s+(?:ImportError|Exception)[^\n]*:\s*\n\s*sys\.exit\(0\)", ttxt):
                 add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing websockets bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
 
+# 10h-conn: ui-connection-hygiene (hard fail-closed ban on raw sync.lastSeq outside
+# plugins/workbench/ui/ & ui/core/, direct new EventSource('/api/events') outside
+# ui/core/host/, and steady-state setInterval /api/* network polling in plugins/*/ui/).
+def _ch_load_mask_ts():
+    _sdir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else (root / "verifiers")
+    _pg_dir = _sdir if (_sdir / "_path_guards.py").is_file() else (root / "verifiers")
+    if not (_pg_dir / "_path_guards.py").is_file():
+        return None
+    if str(_pg_dir) not in sys.path:
+        sys.path.insert(0, str(_pg_dir))
+    import _path_guards as _ch_pg  # noqa: E402
+    return _ch_pg.mask_ts
+
+
+def _ch_find_matching(s: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for idx in range(open_idx, len(s)):
+        ch = s[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _ch_block_end(ncs: str, start: int) -> int:
+    depth = 0
+    for idx in range(start, len(ncs)):
+        ch = ncs[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                return idx
+            depth -= 1
+    return len(ncs)
+
+
+def _ch_line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+_CH_SYNC_ALLOW_PREFIXES = ("plugins/workbench/ui/", "ui/core/")
+_CH_EVENTSOURCE_ALLOW_PREFIXES = ("ui/core/host/",)
+_CH_SYNC_ACCESS = r"(?:\s*!)?(?:\s*\??\.\s*(?:value|peek\s*(?:\?\.)?\s*\(\s*\))|\s*\(\s*\))?(?:\s*!)?"
+_CH_SYNC_DIRECT_RE = re.compile(rf"\bsync{_CH_SYNC_ACCESS}\s*\??\.\s*lastSeq\b")
+_CH_SYNC_BRACKET_RE = re.compile(
+    rf"""\bsync{_CH_SYNC_ACCESS}\s*(?:\?\.)?\s*\[\s*['"`]lastSeq['"`]\s*\]"""
+)
+_CH_SYNC_SUB_RE = re.compile(r"\bsync(?:\s*!)?\s*\??\.\s*subscribe\s*(?:\?\.)?\s*\(")
+_CH_SYNC_DESTRUCT_RE = re.compile(
+    rf"\b(?:const|let|var)\s*\{{[^}}]*\blastSeq\b[^}}]*\}}\s*=\s*[^;\n]*\bsync{_CH_SYNC_ACCESS}(?![A-Za-z0-9_$]|\s*\??\.\s*[A-Za-z_$])"
+)
+_CH_SYNC_BIND_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=;\n]+)?\s*=\s*[^;\n]*"
+    r"(?:\bsync(?:\s*!)?(?:\s*\??\.\s*(?:value|peek\s*(?:\?\.)?\s*\(\s*\))|\s*\(\s*\))"
+    r"|\bstate(?:\s*!)?\s*\??\.\s*sync)"
+    r"(?![A-Za-z0-9_$]|\s*\??\.\s*[A-Za-z_$])"
+)
+_CH_NEW_ES_RE = re.compile(r"\bnew\s+(?:(?:window|globalThis|self)\s*\.\s*)?EventSource\s*\(")
+_CH_API_EVENTS_RE = re.compile(
+    r"""(?:/api/events(?:[/?#'"`&\s]|$)|['"`]api['"`]\s*,\s*['"`]events['"`])"""
+)
+_CH_VAR_DECL_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=;\n]+)?\s*="
+)
+_CH_SET_INTERVAL_RE = re.compile(r"\bsetInterval\s*\(")
+_CH_NET_CALL_RE = re.compile(
+    r"(?:\b(?:fetch|fetchImpl|fetchJson)\s*\("
+    r"|\bclient(?:\s*!)?\s*\??\.\s*(?:get|getJson|fetch|json|request)\s*\("
+    r"|\bnew\s+(?:(?:window|globalThis|self)\s*\.\s*)?XMLHttpRequest\s*\()"
+)
+_CH_FN_DECL_RE = re.compile(
+    r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{;]*>)?\s*\("
+)
+_CH_FN_VAR_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=;\n]+)?\s*=\s*"
+    r"(?:async\s+)?(?:function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*)?(?:<[^>{;]*>)?\s*\("
+)
+_CH_IDENT_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
+_CH_BARE_IDENT_RE = re.compile(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|$)")
+
+
+def _ch_collect_local_fns(ncs: str) -> dict[str, list[str]]:
+    fns: dict[str, list[str]] = {}
+    for pat, is_var in ((_CH_FN_DECL_RE, False), (_CH_FN_VAR_RE, True)):
+        for mf in pat.finditer(ncs):
+            name = mf.group(1)
+            cp = _ch_find_matching(ncs, mf.end() - 1, "(", ")")
+            if cp == -1:
+                continue
+            tail = ncs[cp + 1:cp + 240]
+            if is_var and "function" not in mf.group(0):
+                ma = re.search(r"=>", tail)
+                if not ma:
+                    continue
+                pos = cp + 1 + ma.end()
+                while pos < len(ncs) and ncs[pos].isspace():
+                    pos += 1
+                if pos < len(ncs) and ncs[pos] == "{":
+                    be = _ch_find_matching(ncs, pos, "{", "}")
+                    if be != -1:
+                        fns.setdefault(name, []).append(ncs[pos + 1:be])
+                else:
+                    semi = ncs.find(";", pos)
+                    nl = ncs.find("\n", pos)
+                    end = min(x for x in (semi, nl, len(ncs)) if x != -1)
+                    fns.setdefault(name, []).append(ncs[pos:end])
+            else:
+                mb = tail.find("{")
+                if mb == -1:
+                    continue
+                pos = cp + 1 + mb
+                be = _ch_find_matching(ncs, pos, "{", "}")
+                if be != -1:
+                    fns.setdefault(name, []).append(ncs[pos + 1:be])
+    return fns
+
+
+def _ch_net_fn_closure(ncs: str) -> set[str]:
+    fns = _ch_collect_local_fns(ncs)
+    net: set[str] = {
+        name for name, bodies in fns.items() if any(_CH_NET_CALL_RE.search(b) for b in bodies)
+    }
+    if not net:
+        return net
+    changed = True
+    while changed:
+        changed = False
+        for name, bodies in fns.items():
+            if name in net:
+                continue
+            if any(mc.group(1) in net for b in bodies for mc in _CH_IDENT_CALL_RE.finditer(b)):
+                net.add(name)
+                changed = True
+    return net
+
+
+_ch_ts_candidates: list[tuple[Path, str]] = []
+for _ch_sub in ("ui/core", "ui/components", "ui/theme", "mobile/src"):
+    for _ch_p in _fe_ts_by_rel.get(_ch_sub, ()):
+        _ch_ts_candidates.append((_ch_p, _ch_p.relative_to(root).as_posix()))
+for _ch_sub in ("ui/shell", "ui/gallery", "ui/static"):
+    _ch_dir = root / _ch_sub
+    if _ch_dir.is_dir():
+        for _ch_p in sorted(_ch_dir.rglob("*.ts")):
+            _ch_ts_candidates.append((_ch_p, _ch_p.relative_to(root).as_posix()))
+_ch_ts_candidates.extend(_plugin_ui_ts_prod)
+
+_ch_mask_ts = None
+_ch_mask_ts_checked = False
+for _ch_p, _ch_rel in _ch_ts_candidates:
+    if (
+        "/dist/" in f"/{_ch_rel}"
+        or "/tests/" in f"/{_ch_rel}"
+        or _ch_rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
+    ):
+        continue
+    _ch_is_plugin_ui = _ch_rel.startswith("plugins/") and "/ui/" in _ch_rel
+    _ch_check_sync = not _ch_rel.startswith(_CH_SYNC_ALLOW_PREFIXES)
+    _ch_check_es = not _ch_rel.startswith(_CH_EVENTSOURCE_ALLOW_PREFIXES)
+    _ch_raw = _ch_p.read_text(encoding="utf-8", errors="ignore")
+    _ch_has_sync = _ch_check_sync and "lastSeq" in _ch_raw
+    _ch_has_es = _ch_check_es and "EventSource" in _ch_raw
+    _ch_has_iv = _ch_is_plugin_ui and "setInterval" in _ch_raw
+    if not (_ch_has_sync or _ch_has_es or _ch_has_iv):
+        continue
+    if not _ch_mask_ts_checked:
+        _ch_mask_ts = _ch_load_mask_ts()
+        _ch_mask_ts_checked = True
+    if _ch_mask_ts is None:
+        add_finding(
+            "ui-connection-hygiene",
+            "verifiers/_path_guards.py",
+            "missing `_path_guards.mask_ts` required to run UI connection hygiene gate fail-closed",
+        )
+        break
+    _ch_nc, _ch_ncs = _ch_mask_ts(_ch_raw)
+
+    # (a) Raw sync.lastSeq reads/subscriptions outside plugins/workbench/ui/ and ui/core/.
+    if _ch_has_sync and "lastSeq" in _ch_nc:
+        _ch_seen_sync: set[int] = set()
+
+        def _ch_flag_sync(pos: int, why: str) -> None:
+            ln = _ch_line_of(_ch_raw, pos)
+            if ln in _ch_seen_sync:
+                return
+            _ch_seen_sync.add(ln)
+            add_finding(
+                "ui-connection-hygiene",
+                f"{_ch_rel}:{ln}",
+                f"{why} forbidden outside `plugins/workbench/ui/` and `ui/core/`; "
+                "use `ctx.subscribeScopedDelta`, `ctx.chromeSummary`, or `sync.storeEpoch`",
+            )
+
+        for _ms in _CH_SYNC_DIRECT_RE.finditer(_ch_ncs):
+            _ch_flag_sync(_ms.start(), "raw `sync.lastSeq` read/subscription")
+        for _ms in _CH_SYNC_BRACKET_RE.finditer(_ch_nc):
+            if _ch_ncs[_ms.start():_ms.start() + 4] == "sync":
+                _ch_flag_sync(_ms.start(), "raw `sync['lastSeq']` read/subscription")
+        for _ms in _CH_SYNC_DESTRUCT_RE.finditer(_ch_ncs):
+            _ch_flag_sync(_ms.start(), "destructuring raw `lastSeq` from `sync`")
+        for _ms in _CH_SYNC_SUB_RE.finditer(_ch_ncs):
+            _cp = _ch_find_matching(_ch_ncs, _ms.end() - 1, "(", ")")
+            if _cp != -1 and (
+                re.search(r"\blastSeq\b", _ch_ncs[_ms.end():_cp])
+                or re.search(r"""\[\s*['"`]lastSeq['"`]\s*\]""", _ch_nc[_ms.end():_cp])
+            ):
+                _ch_flag_sync(_ms.start(), "`sync.subscribe(...)` reading raw `lastSeq`")
+        for _mb in _CH_SYNC_BIND_RE.finditer(_ch_ncs):
+            _var = _mb.group(1)
+            _b_ln = _ch_line_of(_ch_raw, _mb.start())
+            _bend = _ch_block_end(_ch_ncs, _mb.end())
+            _v_dot = re.compile(rf"\b{re.escape(_var)}{_CH_SYNC_ACCESS}\s*\??\.\s*lastSeq\b")
+            _v_brk = re.compile(
+                rf"""\b{re.escape(_var)}{_CH_SYNC_ACCESS}\s*(?:\?\.)?\s*\[\s*['"`]lastSeq['"`]\s*\]"""
+            )
+            for _mu in _v_dot.finditer(_ch_ncs, _mb.end(), _bend):
+                _ch_flag_sync(_mu.start(), f"raw `sync.lastSeq` read via `{_var}` (bound at line {_b_ln})")
+            for _mu in _v_brk.finditer(_ch_nc, _mb.end(), _bend):
+                if _ch_ncs[_mu.start():_mu.start() + len(_var)] == _var:
+                    _ch_flag_sync(_mu.start(), f"raw `sync['lastSeq']` read via `{_var}` (bound at line {_b_ln})")
+
+    # (b) Direct new EventSource('/api/events') outside ui/core/host/.
+    if _ch_has_es and "EventSource" in _ch_ncs:
+        _es_matches = list(_CH_NEW_ES_RE.finditer(_ch_ncs))
+        if _es_matches:
+            _ev_vars: set[str] = set()
+            for _mv in _CH_VAR_DECL_RE.finditer(_ch_ncs):
+                _semi = _ch_ncs.find(";", _mv.end())
+                _nl = _ch_ncs.find("\n", _mv.end())
+                _iend = min(x for x in (_semi, _nl, len(_ch_ncs)) if x != -1)
+                if _CH_API_EVENTS_RE.search(_ch_nc[_mv.end():_iend]):
+                    _ev_vars.add(_mv.group(1))
+            for _me in _es_matches:
+                _cp = _ch_find_matching(_ch_ncs, _me.end() - 1, "(", ")")
+                _arg_end = _cp if _cp != -1 else min(len(_ch_nc), _me.end() + 200)
+                _arg_nc = _ch_nc[_me.end():_arg_end]
+                _arg_ncs = _ch_ncs[_me.end():_arg_end]
+                _hits_events = bool(_CH_API_EVENTS_RE.search(_arg_nc)) or any(
+                    re.search(rf"\b{re.escape(v)}\b", _arg_ncs) for v in _ev_vars
+                )
+                if _hits_events:
+                    add_finding(
+                        "ui-connection-hygiene",
+                        f"{_ch_rel}:{_ch_line_of(_ch_raw, _me.start())}",
+                        "direct `new EventSource('/api/events')` forbidden outside `ui/core/host/`; "
+                        "share the multiplexed SSE stream via `@imp/core/host/store` or `@imp/core/host/client`",
+                    )
+
+    # (c) Unguarded steady-state setInterval /api/* network polling in plugins/*/ui/.
+    if _ch_has_iv and "setInterval" in _ch_ncs:
+        _ch_net_fns: set[str] | None = None
+        for _mi in _CH_SET_INTERVAL_RE.finditer(_ch_ncs):
+            _cp = _ch_find_matching(_ch_ncs, _mi.end() - 1, "(", ")")
+            if _cp == -1:
+                continue
+            _body_ncs = _ch_ncs[_mi.end():_cp]
+            _mn = _CH_NET_CALL_RE.search(_body_ncs)
+            if _mn:
+                add_finding(
+                    "ui-connection-hygiene",
+                    f"{_ch_rel}:{_ch_line_of(_ch_raw, _mi.start())}",
+                    f"steady-state `setInterval` network/API polling (`{_mn.group(0).strip()}`) "
+                    "forbidden in `plugins/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
+                )
+                continue
+            if _ch_net_fns is None:
+                _ch_net_fns = _ch_net_fn_closure(_ch_ncs)
+            _mbare = _CH_BARE_IDENT_RE.match(_body_ncs)
+            _called = [_mbare.group(1)] if (_mbare and _mbare.group(1) in _ch_net_fns) else []
+            if not _called:
+                _called = [
+                    _mc.group(1)
+                    for _mc in _CH_IDENT_CALL_RE.finditer(_body_ncs)
+                    if _mc.group(1) in _ch_net_fns
+                ]
+            if _called:
+                add_finding(
+                    "ui-connection-hygiene",
+                    f"{_ch_rel}:{_ch_line_of(_ch_raw, _mi.start())}",
+                    f"steady-state `setInterval` network/API polling via `{_called[0]}()` "
+                    "forbidden in `plugins/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
+                )
+
 # 10h (v2 CEM 2.1.0, /llms.txt, dev fixture parity, 0 prod gallery leaks & <= 30 KiB gz critical boot; ui/SPEC.md §§1.2, 8.4):
 v2_css_stems = sorted(p.stem for p in (ui_dir / "components").glob("*.css")) if (ui_dir / "components").is_dir() else []
 if has_v2_theme and v2_css_stems:
@@ -3614,6 +4895,14 @@ if has_v2_theme and v2_css_stems:
     for inv_rel in ("ui/tests/invariants.test.ts", "ui/tests/invariants_cdp.test.ts"):
         if not (root / inv_rel).is_file():
             add_finding("ui-invariant-protected", inv_rel, f"required write-protected UI invariant suite `{inv_rel}` is missing")
+
+    scroll_contract_script = ui_dir / "tests" / "scroll_contract.test.ts"
+    if not scroll_contract_script.is_file():
+        add_finding(
+            "ui-scroll-contract",
+            "ui/tests/scroll_contract.test.ts",
+            "required UI scrollability contract suite `ui/tests/scroll_contract.test.ts` is missing",
+        )
 
     gen_cem_script = ui_dir / "scripts" / "gen_cem.ts"
     cem_path = ui_dir / "dist" / "custom-elements.json"
@@ -3638,6 +4927,12 @@ if has_v2_theme and v2_css_stems:
                 "ui/scripts/gen_cem.ts",
                 f"explicit NODE_BIN={explicit_node!r} is missing or not executable",
             )
+            if scroll_contract_script.is_file():
+                add_finding(
+                    "ui-scroll-contract",
+                    "ui/tests/scroll_contract.test.ts",
+                    f"explicit NODE_BIN={explicit_node!r} is missing or not executable",
+                )
             node_bin = None
         else:
             node_bin = explicit_node
@@ -3646,6 +4941,11 @@ if has_v2_theme and v2_css_stems:
         if not node_bin and gen_cem_script.is_file():
             print(
                 "  ⚠ WARN [doctor #10h]: node not in PATH (set NODE_BIN); skipping live gen_cem.ts --check (enforcing manifest SHA-256 + 1:1 bijection)",
+                file=sys.stderr,
+            )
+        if not node_bin and scroll_contract_script.is_file():
+            print(
+                "  ⚠ WARN [doctor #10h]: node not in PATH (set NODE_BIN); skipping live ui/tests/scroll_contract.test.ts (enforcing static #10d-scroll CSS checks)",
                 file=sys.stderr,
             )
     if node_bin and gen_cem_script.is_file():
@@ -3664,6 +4964,25 @@ if has_v2_theme and v2_css_stems:
                     "--root",
                     str(root),
                 ],
+                capture_output=True,
+                text=True,
+            )
+        )
+    if node_bin and scroll_contract_script.is_file():
+        _scroll_finding_idx = len(arch_findings)
+        _scroll_future = (
+            _early_scroll_future
+            if _early_scroll_future is not None and _early_cem_node == node_bin
+            else _bg_pool.submit(
+                subprocess.run,
+                [
+                    node_bin,
+                    "--experimental-strip-types",
+                    "--no-warnings",
+                    str(scroll_contract_script),
+                ],
+                cwd=str(root),
+                env={**os.environ, "IMP_SCROLL_CONTRACT_ROOT": str(root)},
                 capture_output=True,
                 text=True,
             )
@@ -4831,8 +6150,61 @@ if feature_map_md.is_file() and create_layout_md.is_file() and ui_widgets_md.is_
             if not (root / reg_sk).is_file():
                 add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
 
+# Strict raw UTF-8 byte ceiling (including YAML frontmatter), matching
+# register_bundled_ui_skills (`skill.body = Some(entry.markdown.to_string())`),
+# ui/src/api_skills.rs, and ui/tests/workspace_3win_test.rs (`< 12_000`).
+# Runs in both full and --ui-only modes and hard-fails under STRICT_ARCH=0.
+BUNDLED_UI_SKILL_BYTE_LIMIT = 12_000
 _ui_skills_dir = root / "ui" / "skills"
-_ui_skill_names = sorted(p.parent.name for p in _ui_skills_dir.glob("*/SKILL.md")) if _ui_skills_dir.is_dir() else []
+_ui_skill_mds = sorted(_ui_skills_dir.glob("*/SKILL.md")) if _ui_skills_dir.is_dir() else []
+_ui_skill_names = sorted(p.parent.name for p in _ui_skill_mds)
+_bundled_ui_skill_paths: dict[str, Path] = {
+    p.relative_to(root).as_posix(): p for p in _ui_skill_mds
+}
+if api_skills_rs.is_file():
+    _api_sk_code = "\n".join(
+        strip_line_comment(ln)
+        for ln in api_skills_rs.read_text(encoding="utf-8", errors="ignore").splitlines()
+    )
+    for _inc_rel in sorted(set(re.findall(r'include_str!\(\s*"(\.\./skills/[^"]+)"\s*\)', _api_sk_code))):
+        _inc_path = Path(os.path.normpath(api_skills_rs.parent / _inc_rel))
+        try:
+            _inc_key = _inc_path.relative_to(root).as_posix()
+        except ValueError:
+            add_finding(
+                "ui-skills-inventory-sync",
+                "ui/src/api_skills.rs",
+                f"bundled UI skill include_str!(`{_inc_rel}`) escapes repo root",
+            )
+            continue
+        if _inc_path.is_file():
+            _bundled_ui_skill_paths.setdefault(_inc_key, _inc_path)
+        else:
+            add_finding(
+                "ui-skills-inventory-sync",
+                "ui/src/api_skills.rs",
+                f"bundled UI skill include_str!(`{_inc_rel}`) does not exist on disk",
+            )
+for _sk_rel, _sk_path in sorted(_bundled_ui_skill_paths.items()):
+    if not _sk_path.is_file():
+        add_finding("ui-skills-inventory-sync", _sk_rel, "bundled UI skill is not a regular file")
+        continue
+    _sk_raw = _sk_path.read_bytes()
+    if not _sk_raw:
+        add_finding("ui-skills-inventory-sync", _sk_rel, "bundled UI skill is empty (0 B)")
+        continue
+    try:
+        _sk_raw.decode("utf-8", "strict")
+    except UnicodeDecodeError as _exc:
+        add_finding("ui-skills-inventory-sync", _sk_rel, f"bundled UI skill is not valid UTF-8: {_exc}")
+        continue
+    if len(_sk_raw) >= BUNDLED_UI_SKILL_BYTE_LIMIT:
+        add_finding(
+            "ui-skills-inventory-sync",
+            _sk_rel,
+            f"bundled UI skill is {len(_sk_raw)} UTF-8 bytes (incl. YAML frontmatter); "
+            f"must be < {BUNDLED_UI_SKILL_BYTE_LIMIT} B to match ui/tests/workspace_3win_test.rs",
+        )
 if _ui_skill_names and (ui_dir / "README.md").is_file():
     _ui_rm_sk = (ui_dir / "README.md").read_text(encoding="utf-8", errors="ignore")
     for _sk in _ui_skill_names:
@@ -5497,9 +6869,10 @@ if not ui_only:
     })
     _BUDGET_CONSTS_KIB = {
         "CORE_MODULE_BUDGET_GZ": CORE_MODULE_BUDGET_GZ // 1024,
+        "CORE_MAIN_THREAD_BUDGET_GZ": CORE_MAIN_THREAD_BUDGET_GZ // 1024,
         "CORE_TOTAL_BUDGET_GZ": CORE_TOTAL_BUDGET_GZ // 1024,
     }
-    _BUDGET_CLAIM_RE = re.compile(r"\b(CORE_MODULE_BUDGET_GZ|CORE_TOTAL_BUDGET_GZ)\s*=\s*(\d+)\s*KiB\b")
+    _BUDGET_CLAIM_RE = re.compile(r"\b(CORE_MODULE_BUDGET_GZ|CORE_MAIN_THREAD_BUDGET_GZ|CORE_TOTAL_BUDGET_GZ)\s*=\s*(\d+)\s*KiB\b")
 
     def _is_oss_test_path(rel_p: str) -> bool:
         fn_p = Path(rel_p).name
@@ -10719,6 +12092,23 @@ if _cem_future is not None:
                 err_lines[-1].strip() if err_lines else "gen_cem.ts --check failed",
             ),
         )
+        _scroll_finding_idx += 1
+if _scroll_future is not None:
+    _sc_res = _scroll_future.result()
+    if _sc_res.returncode != 0:
+        _sc_raw = re.sub(r"\x1b\[[0-9;]*m", "", f"{_sc_res.stdout}\n{_sc_res.stderr}")
+        _sc_lines = [ln.strip() for ln in _sc_raw.splitlines() if ln.strip()]
+        _sc_detail = next(
+            (ln for ln in _sc_lines if "AssertionError" in ln or "Error:" in ln or "[ERR_" in ln),
+            None,
+        ) or next(
+            (ln for ln in _sc_lines if ln.startswith("✖") and "failing tests" not in ln),
+            _sc_lines[-1] if _sc_lines else "ui/tests/scroll_contract.test.ts failed",
+        )
+        arch_findings.insert(
+            _scroll_finding_idx,
+            ("ui-scroll-contract", "ui/tests/scroll_contract.test.ts", _sc_detail),
+        )
 _bg_pool.shutdown(wait=True)
 
 if arch_warnings:
@@ -10745,6 +12135,10 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "execution-zone",
     "boundary-oss-downstream",
     "provider-onboarding",
+    "ui-connection-hygiene",
+    "ui-scroll-contract",
+    "ui-skills-inventory-sync",
+    "ui-primitive-drift",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")

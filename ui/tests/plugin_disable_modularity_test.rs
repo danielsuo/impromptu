@@ -1483,7 +1483,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     assert_eq!(pages["tasks"], vec!["tasks"]);
     assert_eq!(pages["flywheel"], vec!["flywheel"]);
     assert_eq!(pages["models"], vec!["quota"]);
-    assert_eq!(pages["workbench"], vec!["settings"]);
+    assert_eq!(pages["workbench"], vec!["settings", "drafts"]);
     assert_eq!(pages["speech2text"], Vec::<String>::new());
     let s2t = full["enabled"]
         .as_array()
@@ -1614,7 +1614,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
                 "disabled {name} leaked layout {gl}: {all_layouts:?}"
             );
         }
-        assert_eq!(pmap["workbench"], vec!["settings"]);
+        assert_eq!(pmap["workbench"], vec!["settings", "drafts"]);
     }
 
     // 3. Disabling all four at once leaves only workbench's `settings` page (and default/settings layouts);
@@ -1627,7 +1627,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     let only_wb = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
     let only_wb_pages = collect_page_map(&only_wb);
     let remaining_pages: Vec<&str> = only_wb_pages.values().flatten().map(String::as_str).collect();
-    assert_eq!(remaining_pages, vec!["settings"]);
+    assert_eq!(remaining_pages, vec!["settings", "drafts"]);
     assert_eq!(collect_all_layout_ids(&only_wb), vec!["default"]);
     let gr = raw_http(ui.addr, "GET", "/guardrails?window=5m", &[], None).await;
     assert_eq!(gr.status, 303);
@@ -1712,7 +1712,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     let tasks_off_map = collect_page_map(&after_tasks_off);
     assert!(!tasks_off_map.contains_key("tasks"), "after_tasks_off={after_tasks_off}");
     assert!(!collect_all_layout_ids(&after_tasks_off).iter().any(|l| l == "tasks"));
-    assert_eq!(tasks_off_map["workbench"], vec!["settings"]);
+    assert_eq!(tasks_off_map["workbench"], vec!["settings", "drafts"]);
     assert_eq!(tasks_off_map["swarm"], vec!["chat", "agents"]);
     std::fs::write(&cfg_path, "").expect("reset cfg_path before /api/settings patch");
 
@@ -1803,7 +1803,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     let wb_only = fetch_mvp_plugins_and_assert_inline_parity(ui_wb_only.addr).await;
     let wb_only_map = collect_page_map(&wb_only);
     assert_eq!(wb_only_map.len(), 1);
-    assert_eq!(wb_only_map["workbench"], vec!["settings"]);
+    assert_eq!(wb_only_map["workbench"], vec!["settings", "drafts"]);
     assert_eq!(collect_all_layout_ids(&wb_only), vec!["default"]);
     ui_wb_only.end().await;
 }
@@ -2090,7 +2090,7 @@ allow = ["widgets"]
 
     let snap = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
     let pmap = collect_page_map(&snap);
-    assert_eq!(pmap["workbench"], vec!["settings"]);
+    assert_eq!(pmap["workbench"], vec!["settings", "drafts"]);
     assert_eq!(pmap["tasks"], vec!["tasks"], "builtin tasks wins over OOP alpha-notes");
     assert_eq!(
         pmap["alpha-notes"],
@@ -2199,7 +2199,7 @@ allow = ["widgets"]
     let pmap_rm = collect_page_map(&snap_rm);
     assert!(!pmap_rm.contains_key("zeta-board"));
     assert_eq!(raw_http(ui.addr, "GET", frame_url, &[], None).await.status, 404);
-    assert_eq!(pmap_rm["workbench"], vec!["settings"]);
+    assert_eq!(pmap_rm["workbench"], vec!["settings", "drafts"]);
     assert_eq!(pmap_rm["tasks"], vec!["tasks"]);
 
     ui.end().await;

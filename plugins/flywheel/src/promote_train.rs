@@ -958,6 +958,26 @@ pub(crate) fn task_has_pending_field(task: &Node) -> bool {
     select_change_field(&task.body, "pending_change", "pending_cl").is_some()
 }
 
+fn is_preswap_receipt_preflight_rejection(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("automatic lkg rollback") || low.contains("(rolled back)") {
+        return false;
+    }
+    low.contains("refusing to promote:")
+        && (low.contains("unsubmitted/dirty")
+            || low.contains("workspace_dirty")
+            || (low.contains("dev_verified")
+                && (low.contains("dirty")
+                    || low.contains("is older than")
+                    || low.contains("does not match staged")
+                    || low.contains("recorded gate_passed=false")))
+            || (low.contains("verification receipt")
+                && (low.contains("missing") || low.contains("recorded gate_passed=false")))
+            || low.contains("digest changed since")
+            || low.contains("was not verified in")
+            || low.contains("slim --dev-only receipt missing"))
+}
+
 fn is_submit_conflict(detail: &str) -> bool {
     let low = detail.to_ascii_lowercase();
     [
@@ -1326,7 +1346,8 @@ impl PromoteRunner for CmdPromoteRunner {
                 return Ok(());
             };
             let timeout = Duration::from_secs(cfg.promotion.canary_timeout_secs.clamp(5, 300));
-            run_batch_subcmd(argv, &[], "rollback", timeout)
+            let env = [("FLYWHEEL_PROMOTER_ISOLATED", "1".to_string())];
+            run_batch_subcmd(argv, &env, "rollback", timeout)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.message().to_string())
@@ -2679,9 +2700,7 @@ impl PromoteTrain {
                     );
                 }
                 Err(BatchPromoteErr::TempFail(error)) => {
-                    state.last_error = Some(error.clone());
-                    state.updated_at_ms = self.store.now_ms();
-                    let _ = self.save_state(&state, state_ver);
+                    self.record_tempfail_diagnostic(&mut state, state_ver, &error);
                     return Ok(PromoteStepOutcome::TempFail { error });
                 }
                 Err(BatchPromoteErr::Fatal { error, rolled_back }) => {
@@ -3161,6 +3180,20 @@ impl PromoteTrain {
         Ok((tier, max_binary_cl))
     }
 
+    fn record_tempfail_diagnostic(
+        &self,
+        state: &mut PromoteTrainState,
+        state_ver: u64,
+        error: &str,
+    ) {
+        if state.last_error.as_deref() == Some(error) {
+            return;
+        }
+        state.last_error = Some(error.to_string());
+        state.updated_at_ms = self.store.now_ms();
+        let _ = self.save_state(state, state_ver);
+    }
+
     async fn execute_batch_promotion(
         &self,
         target: BatchPromoteTarget<'_>,
@@ -3211,6 +3244,11 @@ impl PromoteTrain {
                         "promote": prom,
                     })),
                     Err(PromoteCmdError::TempFail(msg)) => Err(BatchPromoteErr::TempFail(msg)),
+                    Err(PromoteCmdError::Fatal(msg))
+                        if is_preswap_receipt_preflight_rejection(&msg) =>
+                    {
+                        Err(BatchPromoteErr::TempFail(msg))
+                    }
                     Err(PromoteCmdError::Fatal(msg)) => {
                         let rb_note = match self.promote_runner.rollback_main(cfg).await {
                             Ok(()) => "rollback ok".to_string(),
@@ -4276,6 +4314,10 @@ impl PromoteTrain {
                         ) => {
                             promote_train.wake_ui_lane();
                             continue;
+                        }
+                        Ok(PromoteStepOutcome::TempFail { .. }) => {
+                            had_err = true;
+                            break;
                         }
                         Ok(_) => break,
                         Err(e) => {

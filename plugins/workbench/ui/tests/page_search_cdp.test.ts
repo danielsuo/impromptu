@@ -325,7 +325,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // 1. Settings @ 1440x900: zero search button, ARIA, page-scoped items + preserved cross-page ?, enum match, preserveDom, keyboard jump, [data-imp-preserve-overlays].
     await setVp(1440, 900, 1, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings` });
-    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="view-toml"]') && document.querySelector('[data-setting-path="ui.theme"]'))`, 'settings ready');
+    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="view-toml"]') && document.querySelector('[data-disc-key="cat:appearance"]'))`, 'settings ready');
     await assertNoSearchButtons('settings-1440');
     assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search') && document.querySelectorAll('imp-omnibox').length === 1 && document.querySelector('imp-omnibox') === window.__impWorkbench.omnibox.element`), true);
     assert.deepEqual(
@@ -483,6 +483,9 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Reopen starts empty; select a deep setting wrapped in a closed <details> via Enter -> expands, clears sticky header, focuses, highlights.
     const deepPath = await ev<string>(`
+      for (const k of ['cat:appearance', 'sec:ui']) {
+        document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+      }
       const rows = [...document.querySelectorAll('.imp-wb-settings [data-setting-path]')];
       const target = rows[Math.max(0, rows.length - 4)];
       const det = document.createElement('details');
@@ -697,7 +700,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // Dock omnibox retains quiet default & global '/' commands.
     const dockOk = await ev<boolean>(`
       const dock = window.__impWorkbench.omnibox.element;
-      const phOk = dock.placeholder === 'Message · ? > # / @';
+      const phOk = dock.placeholder === 'Message · ? · > · # · / · @';
       dock.openBrowse('/');
       const hasGlobal = dock.popupOpen && !dock.querySelector('[data-part="filters"]').hidden && dock.querySelectorAll('[role="option"]').length > 0;
       dock.value = '';

@@ -119,7 +119,7 @@ additionalProperties = false
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
-default_tab = { type = "string", enum = ["global", "explore", "auto", "attention"], default = "global", title = "Default Tasks tab", description = "Initial Tasks tab selection when opening Tasks view (legacy auto/attention normalize to global).", "x-reload" = "hot" }
+default_tab = { type = "string", enum = ["global", "explore", "pipeline", "auto", "attention"], default = "global", title = "Default Tasks tab", description = "Initial Tasks tab selection when opening Tasks view (legacy auto/attention normalize to global).", "x-reload" = "hot" }
 override_roles = { type = "array", items = { type = "string", minLength = 1 }, default = ["role:lead", "role:pm", "role:program_manager", "role:owner", "role:admin"], title = "Override roles", description = "Explicit role tags allowed to pass force = true on task updates.", "x-reload" = "hot" }
 store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to task_* tools.", "x-reload" = "hot" }
 expose_task_crud = { type = "boolean", default = true, title = "Expose task_create/update/get/list/review", description = "Expose canonical single-owner task_create, task_update, task_get, task_list, and task_review tools from plugins/tasks (set false only when bridged to an external task board).", "x-reload" = "hot" }
@@ -714,7 +714,7 @@ writes = ["tasks:*"]
 [[ui.pages]]
 id = "tasks"
 title = "Tasks"
-description = "Open Tasks board, decision queue, and workstream DAG."
+description = "Open Tasks board, decision queue, workstream DAG, and task pipeline."
 icon = "check-square"
 aria_label = "Tasks"
 nav = "primary"
@@ -726,9 +726,9 @@ widget = "tasks.board"
 detail_widget = "tasks.detail"
 detail_title = "Task"
 detail_param = "task"
-params = ["task", "tab", "scope", "focus", "status", "filter", "q"]
+params = ["task", "tab", "scope", "focus", "status", "filter", "q", "window", "stage", "section"]
 param_defaults = { status = "all" }
-filter_params = ["tab", "scope", "status", "filter", "q"]
+filter_params = ["tab", "scope", "status", "filter", "q", "window", "stage", "section"]
 keep_inactive_filters = true
 unwind_params = ["task", "focus"]
 slash = "tasks"
@@ -761,7 +761,7 @@ edge_budget_pct = 15
 [[ui.commands]]
 id = "tasks.open"
 title = "Tasks"
-description = "Open the Tasks view (Global status and Explore workstream DAG)."
+description = "Open the Tasks view (Global status, Explore workstream DAG, and Pipeline)."
 door = "read"
 target = "?view=tasks"
 aliases = ["tasks", "/tasks"]
@@ -789,3 +789,11 @@ description = "Open Tasks directly on the Explore workstream DAG view."
 door = "read"
 target = "?view=tasks&tab=explore"
 aliases = ["tasks explore"]
+
+[[ui.commands]]
+id = "tasks.pipeline"
+title = "Tasks: Pipeline"
+description = "Open Tasks directly on the Pipeline stages, lanes, items, and trends view."
+door = "read"
+target = "?view=tasks&tab=pipeline"
+aliases = ["tasks pipeline", "/tasks pipeline"]

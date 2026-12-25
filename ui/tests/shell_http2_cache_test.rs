@@ -1649,7 +1649,7 @@ async fn m0_3_etags_survive_head_seq_churn_rotate_on_writes_and_fence_viewers_an
     let views_state = tmp.path().join("views_state.json");
     std::fs::write(
         &views_state,
-        r#"{"ok":true,"classes":[{"class_id":"notes.card","version":1,"title":"Card"}]}"#,
+        r#"{"classes":[{"node_version":1,"owner":"human:owner","updated_at_ms":0,"class":{"id":"vc_notes_card","slug":"notes_card","origin":"user","class_version":1,"title":"Card","lifecycle":"active"}}],"truncated":false}"#,
     )
     .unwrap();
     let diff_dir = write_stateful_oop_rpc_plugin(&plug_root, "diff", &diff_state);
@@ -2155,7 +2155,7 @@ async fn m0_3_etags_survive_head_seq_churn_rotate_on_writes_and_fence_viewers_an
     // 4h. /api/views/classes
     std::fs::write(
         &views_state,
-        r#"{"ok":true,"classes":[{"class_id":"notes.card","version":2,"title":"Card v2"}]}"#,
+        r#"{"classes":[{"node_version":2,"owner":"human:owner","updated_at_ms":0,"class":{"id":"vc_notes_card","slug":"notes_card","origin":"user","class_version":2,"title":"Card v2","lifecycle":"active"}}],"truncated":false}"#,
     )
     .unwrap();
     let views_body =

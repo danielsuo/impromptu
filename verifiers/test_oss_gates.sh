@@ -660,4 +660,38 @@ assert_pass "doctor.sh arch-ratchet re-scopes CARGO_TARGET_DIR for foreign --roo
 assert_pass "doctor.sh arch-ratchet scopes CARGO_TARGET_DIR when unset" \
   check_arch_target_dir unset "${ARCH_FIX}"
 
+# ── ui-connection-hygiene (raw sync.lastSeq, /api/events EventSource, setInterval poll) ──
+CONN_FIX="${TMP_ROOT}/conn_hygiene"
+mkdir -p "${CONN_FIX}/plugins/demo/ui/tests" "${CONN_FIX}/ui/tests"
+printf '// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n' > "${CONN_FIX}/ui/tests/common.rs"
+printf '// stub\n' > "${CONN_FIX}/plugins/demo/ui/tests/demo_cdp.test.ts"
+cat > "${CONN_FIX}/plugins/demo/ui/clean.ts" <<'TS'
+// sync.value.lastSeq and new EventSource('/api/events') in comments are allowed.
+export const tick = (fn: () => void) => setInterval(fn, 1000);
+TS
+check_conn_hygiene_clean() {
+  local out
+  out="$("${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict 2>&1 || true)"
+  if printf '%s\n' "${out}" | grep -q 'ui-connection-hygiene'; then
+    printf '%s\n' "${out}" >&2
+    return 1
+  fi
+}
+assert_pass "doctor.sh ui-connection-hygiene ignores comments and pure timers" \
+  check_conn_hygiene_clean
+cat > "${CONN_FIX}/plugins/demo/ui/bad.ts" <<'TS'
+export const a = (sync: { value: { lastSeq: number } }) => sync.value.lastSeq;
+export const b = () => new EventSource('/api/events');
+export const c = () => setInterval(() => { void fetch('/api/status'); }, 5000);
+TS
+assert_fail_contains "doctor.sh --strict rejects raw sync.lastSeq in plugin UI" \
+  "plugins/demo/ui/bad.ts:1" \
+  "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
+assert_fail_contains "doctor.sh --strict rejects direct new EventSource('/api/events') in plugin UI" \
+  "plugins/demo/ui/bad.ts:2" \
+  "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
+assert_fail_contains "doctor.sh --strict rejects setInterval fetch polling in plugin UI" \
+  "plugins/demo/ui/bad.ts:3" \
+  "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
+
 echo "=== [test_oss_gates] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

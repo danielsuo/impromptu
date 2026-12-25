@@ -5,7 +5,8 @@
 
 use crate::config::{
     claude_runtime_descriptor, ClaudeEffort, ClaudeRuntimeConfig, ClaudeSystemPromptMode,
-    ANTHROPIC_API_KEY_ENV, CLAUDE_DISABLE_CRON_ENV, PLUGIN_NAME,
+    ANTHROPIC_API_KEY_ENV, CLAUDE_DISABLE_CRON_ENV, CLAUDE_ENABLE_FILE_CHECKPOINTING_ENV,
+    PLUGIN_NAME,
 };
 use crate::protocol::{
     encode_control_interrupt, encode_control_response, encode_control_rewind_files,
@@ -26,7 +27,10 @@ use impromptu_agents::wire::{
     RuntimeSessionHandle, RuntimeUsageSnapshot, SessionCheckpoint, SessionOpenMode, SteerInput,
     TurnInput,
 };
-use impromptu_agents::{AgentEventSink, AgentRuntime};
+use impromptu_agents::{
+    read_loopback_mcp_bearer_token, shell_single_quote, validate_private_bridge_file,
+    AgentEventSink, AgentRuntime, HookEventKind,
+};
 use impromptu_core::child::{
     inject_scoped_std_child_env, run_command_pgid, scrub_std_child_env, ChildProcessGroup,
     CommandRunOutcome, ScopedSecretEnv,
@@ -93,6 +97,66 @@ pub type SecretLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 fn secret_slot_for_session(handle_id: &str) -> String {
     format!("plugins.claude.session.{handle_id}.anthropic_api_key")
+}
+
+fn mcp_bearer_slot_for_session(handle_id: &str) -> String {
+    format!("plugins.claude.session.{handle_id}.mcp_bearer")
+}
+
+fn resolve_mcp_bearer_env(
+    spec: &AgentSessionSpec,
+) -> Result<Option<(String, ZeroizingSecret)>, String> {
+    let mut found: Option<(usize, String, String, ZeroizingSecret)> = None;
+    for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
+        if let Some(token) = read_loopback_mcp_bearer_token(mount, spec.bridges.as_ref())? {
+            let name = mount.name.trim().to_string();
+            if found.is_some() {
+                return Err(format!(
+                    "duplicate MCP mount '{name}' matches loopback mcp_token_file"
+                ));
+            }
+            let suffix = sanitize_env_suffix(&name);
+            found = Some((idx, name, suffix, token));
+        }
+    }
+    let Some((bound_idx, bound_name, bound_suffix, token)) = found else {
+        return Ok(None);
+    };
+    let var = format!("IMP_MCP_BEARER_{bound_suffix}");
+    let var_ref_prefix = format!("${{{var}");
+    let contains_var_ref = |s: &str| {
+        s.match_indices(&var_ref_prefix).any(|(pos, _)| {
+            !s.as_bytes()
+                .get(pos + var_ref_prefix.len())
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+    };
+    for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
+        if idx == bound_idx {
+            continue;
+        }
+        let name = mount.name.trim();
+        if name.eq_ignore_ascii_case(&bound_name)
+            || (mount.has_bearer_auth && sanitize_env_suffix(name) == bound_suffix)
+        {
+            return Err(format!(
+                "MCP mount '{name}' collides with bearer-bound loopback mount '{bound_name}' ({var})"
+            ));
+        }
+        let references_bearer = match &mount.transport {
+            McpMountTransport::StreamableHttp { url } => contains_var_ref(url),
+            McpMountTransport::Stdio { command, args } => {
+                contains_var_ref(command) || args.iter().any(|a| contains_var_ref(a))
+            }
+            McpMountTransport::UnixSocket { path } => contains_var_ref(path),
+        };
+        if references_bearer {
+            return Err(format!(
+                "MCP mount '{name}' must not reference loopback bearer env var '{var}'"
+            ));
+        }
+    }
+    Ok(Some((var, token)))
 }
 
 /// Runtime options for [`ClaudeRuntime`] supporting both live CLI discovery and hermetic tests.
@@ -257,9 +321,43 @@ pub fn build_mcp_config_json(mounts: &[McpMountSpec]) -> Result<Value, String> {
                 })
             }
         };
-        servers.insert(name.to_string(), entry);
+        if servers.insert(name.to_string(), entry).is_some() {
+            return Err(format!("duplicate mcp_mounts[].name '{name}'"));
+        }
     }
     Ok(json!({ "mcpServers": Value::Object(servers) }))
+}
+
+/// Serializes the coordinator's ephemeral `0600` hook relay script into Claude Code's `--settings`
+/// JSON shape (merged per-session without touching `~/.claude/settings.json` or repo settings, and
+/// with zero secrets in `argv` or the settings file).
+pub fn build_hooks_settings_json(
+    hook_script_path: &Path,
+    subscribed_hooks: &[String],
+) -> Result<Value, String> {
+    let meta = validate_private_bridge_file(hook_script_path, "hook_script_path")?;
+    if meta.len() == 0 {
+        return Err(format!(
+            "hook_script_path '{}' must not be empty",
+            hook_script_path.display()
+        ));
+    }
+    let quoted_script = shell_single_quote(&hook_script_path.to_string_lossy());
+    let mut hooks = Map::new();
+    for raw in subscribed_hooks {
+        let kind = HookEventKind::parse(raw)?;
+        let ev = kind.as_str();
+        hooks.insert(
+            ev.to_string(),
+            json!([{
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("/bin/sh {quoted_script} {ev}"),
+                }]
+            }]),
+        );
+    }
+    Ok(json!({ "hooks": Value::Object(hooks) }))
 }
 
 /// Owns a session's `0700` ephemeral directory and `0600` config/prompt files, removing them on
@@ -267,6 +365,7 @@ pub fn build_mcp_config_json(mounts: &[McpMountSpec]) -> Result<Value, String> {
 pub struct EphemeralSessionFiles {
     dir: PathBuf,
     pub mcp_config_path: Option<PathBuf>,
+    pub hooks_settings_path: Option<PathBuf>,
     pub system_prompt_path: Option<PathBuf>,
     pub system_prompt_mode: ClaudeSystemPromptMode,
     cleaned: bool,
@@ -336,6 +435,7 @@ impl EphemeralSessionFiles {
         let mut holder = Self {
             dir,
             mcp_config_path: None,
+            hooks_settings_path: None,
             system_prompt_path: None,
             system_prompt_mode: cfg.system_prompt_mode,
             cleaned: false,
@@ -348,6 +448,24 @@ impl EphemeralSessionFiles {
             let path = holder.dir.join("mcp-config.json");
             write_secret_mode_file(&path, &bytes)?;
             holder.mcp_config_path = Some(path);
+        }
+
+        if let Some(raw_hook) = spec
+            .bridges
+            .as_ref()
+            .and_then(|b| b.hook_script_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !spec.subscribed_hooks.is_empty() {
+                let hooks_json =
+                    build_hooks_settings_json(Path::new(raw_hook), &spec.subscribed_hooks)?;
+                let bytes = serde_json::to_vec(&hooks_json)
+                    .map_err(|e| format!("serialize hooks-settings.json: {e}"))?;
+                let path = holder.dir.join("hooks-settings.json");
+                write_secret_mode_file(&path, &bytes)?;
+                holder.hooks_settings_path = Some(path);
+            }
         }
 
         if let Some((mode, prompt_text)) = cfg.resolved_system_prompt(spec) {
@@ -370,6 +488,9 @@ impl EphemeralSessionFiles {
         }
         self.cleaned = true;
         if let Some(p) = self.mcp_config_path.take() {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(p) = self.hooks_settings_path.take() {
             let _ = fs::remove_file(p);
         }
         if let Some(p) = self.system_prompt_path.take() {
@@ -480,6 +601,10 @@ pub fn build_claude_argv(
             .join(",");
         args.push("--setting-sources".to_string());
         args.push(csv);
+    }
+    if let Some(settings_path) = &files.hooks_settings_path {
+        args.push("--settings".to_string());
+        args.push(settings_path.to_string_lossy().to_string());
     }
     if let Some(mcp_path) = &files.mcp_config_path {
         args.push("--mcp-config".to_string());
@@ -1042,7 +1167,12 @@ impl ClaudeRuntime {
             if s.closing {
                 return Err(format!("session '{}' is closing", s.handle_id));
             }
-            let (secret, _, redactor) = self.resolve_session_auth(s.spec.account_id.as_deref())?;
+            let (secret, _, mut redactor) =
+                self.resolve_session_auth(s.spec.account_id.as_deref())?;
+            let mcp_bearer = resolve_mcp_bearer_env(&s.spec)?;
+            if let Some((_, ref tok)) = mcp_bearer {
+                redactor.register(tok.as_str());
+            }
             let model = s.parser.current_model().to_string();
             let argv = build_claude_argv(&mode, &s.cfg, &s.spec, &model, s.effort, &s.files);
 
@@ -1075,12 +1205,27 @@ impl ClaudeRuntime {
                 cmd.env_remove(ANTHROPIC_API_KEY_ENV);
             }
 
-            // 4. Enforce durable vs ephemeral cron isolation.
+            // 3b. Inject the coordinator-minted loopback MCP bearer token post-scrub so
+            // `--mcp-config`'s `${IMP_MCP_BEARER_<NAME>}` header expands without writing a
+            // plaintext secret into `mcp-config.json` or `argv`.
+            if let Some((env_var, tok)) = mcp_bearer {
+                let scoped = ScopedSecretEnv::new(
+                    mcp_bearer_slot_for_session(&s.handle_id),
+                    env_var.clone(),
+                    tok.as_str(),
+                )?;
+                drop(tok);
+                inject_scoped_std_child_env(&mut cmd, &[env_var.as_str()], &[scoped])?;
+            }
+
+            // 4. Enforce durable vs ephemeral cron isolation and enable SDK file checkpointing
+            // so `rewind_files` control requests are honored by the Claude Code CLI.
             if s.cfg.should_disable_ephemeral_cron(&s.spec) {
                 cmd.env(CLAUDE_DISABLE_CRON_ENV, "1");
             } else {
                 cmd.env_remove(CLAUDE_DISABLE_CRON_ENV);
             }
+            cmd.env(CLAUDE_ENABLE_FILE_CHECKPOINTING_ENV, "true");
 
             s.next_generation += 1;
             let gen = s.next_generation;
@@ -1575,9 +1720,12 @@ impl AgentRuntime for ClaudeRuntime {
             }
         };
 
-        let (secret, credential, redactor) =
+        let (secret, credential, mut redactor) =
             self.resolve_session_auth(spec.account_id.as_deref())?;
         drop(secret);
+        if let Some((_, tok)) = resolve_mcp_bearer_env(&spec)? {
+            redactor.register(tok.as_str());
+        }
         let resolved_account = match &credential {
             CredentialBinding::Subscription { account_id, .. } => Some(account_id.clone()),
             CredentialBinding::Enterprise { account_id, .. } => account_id.clone(),
@@ -1643,6 +1791,7 @@ impl AgentRuntime for ClaudeRuntime {
 
         if let Err(err) = self.spawn_child_for_session(&session, spawn_mode) {
             unregister_secret_literal(&secret_slot_for_session(&handle_id));
+            unregister_secret_literal(&mcp_bearer_slot_for_session(&handle_id));
             return Err(err);
         }
         lock_or_recover(&self.sessions).insert(handle_id.clone(), session);
@@ -2009,15 +2158,20 @@ impl AgentRuntime for ClaudeRuntime {
         let Some(sess) = lock_or_recover(&self.sessions).remove(runtime_session_id.trim()) else {
             return Ok(());
         };
-        let (child, secret_slot) = {
+        let (child, secret_slot, mcp_bearer_slot) = {
             let mut s = lock_or_recover(&sess);
             s.closing = true;
             s.pending_interactions.clear();
             s.pending_control_replies.clear();
             s.always_allow_rules.clear();
-            (s.child.take(), secret_slot_for_session(&s.handle_id))
+            (
+                s.child.take(),
+                secret_slot_for_session(&s.handle_id),
+                mcp_bearer_slot_for_session(&s.handle_id),
+            )
         };
         unregister_secret_literal(&secret_slot);
+        unregister_secret_literal(&mcp_bearer_slot);
         if let Some(mut c) = child {
             *lock_or_recover(&c.intentional_stop) = true;
             // Close stdin first to let well-behaved `stream-json` children exit cleanly.

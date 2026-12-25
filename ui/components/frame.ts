@@ -387,7 +387,7 @@ export class ImpFrame extends Host {
     if (back && this._rb) foc(this._rb);
     this._emit('imp-error', { frameId, code: 'E_FRAME_QUARANTINED', detail } satisfies FrameErrorDetail);
   }
-  private _emit(type: string, detail: unknown): void { this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail })); }
+  private _emit(type: string, detail: unknown): void { this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, cancelable: type === 'imp-frame-chord', detail })); }
   private _rdy(): void { if (this._st === 'connected' || this._st === 'loading') { this._setSt('ready'); this._emit('imp-ready', { frameId: this._id, protocol: this.protocol }); } }
   private _post(m: FrameBridgeMsg | Record<string, unknown>): boolean { return !!this._ep && !this._ep.send(m as Record<string, unknown>); }
   private _rE(reqId: string, code: string, msg = code): void { this._post({ type: 'host.rpc_result', reqId, ok: false, error: { code, message: clean(msg) } }); }

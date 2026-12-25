@@ -1477,6 +1477,601 @@ class DoctorGatesTest(unittest.TestCase):
     )
     css.unlink()
 
+  def test_css_density_budget_gate(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    css = self.ws / "plugins/store/ui/store.css"
+    ok_css = (
+        ".st-row { min-block-size: var(--imp-control-md); font-size: 11px; }\n"
+        ".st-badge { block-size: 22px; }\n"
+        ".st-badge-btn { min-block-size: var(--imp-touch-min); }\n"
+        ".st-card .st-card-title { font-size: 0.75rem; }\n"
+        "@media (any-pointer: coarse) {\n"
+        "  .st-row { min-block-size: var(--imp-touch-min); }\n"
+        "  @media (forced-colors: none) {\n"
+        "    .st-btn { border: 8px solid transparent;"
+        " background-clip: padding-box; }\n"
+        "  }\n"
+        "}\n"
+    )
+    _write(css, ok_css)
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+
+    bad_cases = (
+        (".st-kicker { font-size: 11px; }\n", "decorative kicker/eyebrow"),
+        (
+            "[data-density='compact'] .st-row { gap: 0; }\n",
+            "stale `[data-density]` selector",
+        ),
+        (".st-card > .st-sub-card { padding: 4px; }\n", "nested card selector"),
+        (".st-micro { font-size: 10px; }\n", "below the 11px `--imp-fs-2xs`"),
+        (
+            ".st-badge { min-block-size: var(--imp-touch-min); }\n",
+            "read-only badge `.st-badge`",
+        ),
+        (".st-badge { block-size: 28px; }\n", "read-only badge `.st-badge`"),
+        (
+            ".st-row { min-block-size: var(--imp-touch-min); }\n",
+            "unconditional desktop `--imp-touch-min`",
+        ),
+        (
+            (
+                ".st-btn { border-block: 6px solid transparent;"
+                " background-clip: padding-box; }\n"
+            ),
+            "must be gated inside `@media (forced-colors: none)`",
+        ),
+    )
+    for snippet, needle in bad_cases:
+      with self.subTest(needle=needle):
+        _write(css, ok_css + snippet)
+        self._assert_fail(
+            self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+            needle,
+        )
+    css.unlink()
+
+  def test_scroll_contract_gate(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    css = self.ws / "plugins/store/ui/store.css"
+    ok_css = (
+        "@layer widgets {\n"
+        "  .st-scroll { overflow-y: auto; overflow-x: hidden;"
+        " overscroll-behavior: contain; }\n"
+        "  .st-h { overflow-x: auto; overflow-y: hidden;"
+        " overscroll-behavior-x: contain; overscroll-behavior-y: auto;"
+        " touch-action: pan-x pan-y; }\n"
+        "  .st-sticky-wrap { overflow-x: clip; }\n"
+        "}\n"
+    )
+    _write(css, ok_css)
+    no_node_path = self._minimal_path_without("node")
+    self._assert_pass(
+        self._run_doctor(
+            extra_args=("--ui-only", "--skip-build-fe"),
+            path_override=no_node_path,
+        )
+    )
+
+    bad_cases = (
+        (
+            ".st-bad { overflow-y: auto; overflow-x: clip; }\n",
+            "mixed `clip` and `auto|scroll`",
+        ),
+        (
+            ".st-bad { overflow-x: auto; overflow-y: clip; }\n",
+            "mixed `clip` and `auto|scroll`",
+        ),
+        (
+            ".st-bad { overflow: clip auto; }\n",
+            "mixed `clip` and `auto|scroll`",
+        ),
+        (
+            (
+                ".st-bad { overflow-y: auto; min-block-size: 100%;"
+                " max-block-size: 100dvb; }\n"
+            ),
+            "defeats `max-block-size`/`max-height`",
+        ),
+        (
+            ".st-bad { overflow-x: auto; overscroll-behavior: contain; }\n",
+            "horizontal-only scroller traps vertical scroll",
+        ),
+    )
+    for snippet, needle in bad_cases:
+      with self.subTest(needle=snippet.strip()):
+        _write(css, f"@layer widgets {{\n{snippet}}}\n")
+        self._assert_fail(
+            self._run_doctor(
+                extra_args=("--ui-only", "--skip-build-fe"),
+                path_override=no_node_path,
+            ),
+            needle,
+        )
+
+    # Hard-fails even in non-strict AUDIT mode (STRICT_ARCH=0).
+    env = dict(os.environ)
+    env.pop("NODE_BIN", None)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = no_node_path
+    env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--ui-only",
+            "--skip-build-fe",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "[ui-scroll-contract]")
+
+    # v2 #10h: requires ui/tests/scroll_contract.test.ts, checks invalid
+    # NODE_BIN, runs live suite with IMP_SCROLL_CONTRACT_ROOT, and falls back
+    # to static drawer/layer checks when node is absent from PATH.
+    _write(css, ".st-unlayered { color: var(--imp-fg); }\n")
+    _write(self.ws / "ui/theme/tokens.css", "@layer tokens {}\n")
+    drawer_css = self.ws / "ui/components/drawer.css"
+    _write(
+        drawer_css,
+        "@layer components { @scope (imp-drawer) {"
+        " :scope > :not(.imp-drawer-edge) { flex-shrink: 0; } } }\n",
+    )
+    missing_res = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe"),
+        path_override=no_node_path,
+    )
+    self._assert_fail(
+        missing_res,
+        "required UI scrollability contract suite"
+        " `ui/tests/scroll_contract.test.ts` is missing",
+    )
+    self.assertIn("blanket `flex-shrink: 0`", missing_res.stdout)
+    self.assertIn("must live in `@layer widgets`", missing_res.stdout)
+
+    _write(css, ok_css)
+    _write(
+        drawer_css,
+        "@layer components { @scope (imp-drawer) {"
+        " .imp-drawer-head { flex-shrink: 0; } } }\n",
+    )
+    sc_path = self.ws / "ui/tests/scroll_contract.test.ts"
+    _write(sc_path, "// stub scroll contract\n")
+    warn_res = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe"),
+        path_override=no_node_path,
+    )
+    self.assertNotIn("[ui-scroll-contract]", warn_res.stdout)
+    self.assertIn(
+        "skipping live ui/tests/scroll_contract.test.ts", warn_res.stderr
+    )
+
+    bad_node_res = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe"),
+        extra_env={"NODE_BIN": str(self.tmp / "no-such-node")},
+        path_override=no_node_path,
+    )
+    self._assert_fail(bad_node_res, "[ui-scroll-contract]")
+    self.assertIn("explicit NODE_BIN=", bad_node_res.stdout)
+
+    log_path = self.tmp / "scroll_node.log"
+    stub_node = self.tmp / "stub_node.sh"
+    _write(
+        stub_node,
+        (
+            "#!/usr/bin/env bash\n"
+            f'printf "%s|%s\\n" "${{IMP_SCROLL_CONTRACT_ROOT:-}}" "$*"'
+            f' >> "{log_path}"\n'
+            'if [[ "${STUB_SCROLL_FAIL:-0}" == "1" ]]; then\n'
+            '  echo "AssertionError [ERR_ASSERTION]: injected scroll trap"\n'
+            '  echo "}"\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n"
+        ),
+    )
+    stub_node.chmod(0o755)
+    ok_node_res = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe"),
+        extra_env={"NODE_BIN": str(stub_node)},
+        path_override=no_node_path,
+    )
+    self.assertNotIn("[ui-scroll-contract]", ok_node_res.stdout)
+    logged = log_path.read_text(encoding="utf-8")
+    self.assertIn(
+        f"{self.ws.resolve()}|--experimental-strip-types --no-warnings"
+        f" {sc_path.resolve()}",
+        logged,
+    )
+
+    fail_node_res = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe"),
+        extra_env={"NODE_BIN": str(stub_node), "STUB_SCROLL_FAIL": "1"},
+        path_override=no_node_path,
+    )
+    self._assert_fail(fail_node_res, "[ui-scroll-contract]")
+    self.assertIn("injected scroll trap", fail_node_res.stdout)
+
+  def test_ui_primitive_drift_gate_and_legacy_ratchet(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(
+        fmap,
+        fmap.read_text(encoding="utf-8")
+        + "plugins/store/ui/\nplugins/swarm/ui/\nplugins/workbench/ui/\n",
+    )
+    for plug in ("store", "swarm", "workbench"):
+      _write(
+          self.ws / f"plugins/{plug}/ui/tests/ok_cdp.test.ts",
+          "export const s = document.createElement('select');\n"
+          "export const d = document.createElement('dialog');\n"
+          "window.alert('test only');\n"
+          "d.setAttribute('role', 'alertdialog');\n"
+          "d.style.position = 'fixed';\n"
+          "d.style.transition = 'opacity 400ms ease';\n",
+      )
+    # Legitimate ui/components internals, comments, selector queries, <imp-*>
+    # overlay roles, 1x1 hidden input shims, <=250ms transitions, and ambient
+    # non-pane keyframe pulses must produce zero false positives.
+    _write(
+        self.ws / "ui/components/dialog.ts",
+        "export function mk(doc: Document): HTMLDialogElement {\n"
+        "  const d = doc.createElement('dialog');\n"
+        "  d.setAttribute('role', 'alertdialog');\n"
+        "  d.style.position = 'fixed';\n"
+        "  return d;\n"
+        "}\n",
+    )
+    _write(
+        self.ws / "ui/components/dialog.css",
+        ".imp-dialog { position: fixed; inset: 0; }\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/dist/ignored.js",
+        "// Code generated by tsc from plugins/store/ui/ok.ts. DO NOT EDIT.\n"
+        "// @generated\n"
+        "export const ok = () => window.confirm('ignored dist');\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/dist/ignored.css",
+        ".ignored-dist { position: fixed; inset: 0; }\n",
+    )
+    ok_ts = (
+        "// <dialog open> <select> window.alert('comment') role=\"dialog\"\n"
+        "/* position: fixed; transition: opacity 600ms ease; prompt('x') */\n"
+        "export type Option = { readonly value: string };\n"
+        "export type Dialog = { readonly open: boolean };\n"
+        "export type Pair = [Array<Option>, Readonly<Dialog>];\n"
+        "export interface Gate { confirm(msg: string): Promise<boolean>; }\n"
+        "export const OPEN_SEL = 'dialog[open], [role=\"dialog\"], "
+        "[role=\"tooltip\"]';\n"
+        "export function mount(doc: Document, gate: Gate): HTMLElement {\n"
+        "  const quoteRe = /['\"]/g;\n"
+        "  const price = `$100`;\n"
+        "  void quoteRe; void price;\n"
+        "  void gate.confirm('ok');\n"
+        "  const pop = doc.createElement('imp-popover');\n"
+        "  pop.setAttribute('role', 'dialog');\n"
+        "  const pin = doc.createElement('span');\n"
+        "  pin.setAttribute('aria-hidden', 'true');\n"
+        "  pin.style.position = 'fixed';\n"
+        "  pin.style.inlineSize = '1px';\n"
+        "  pin.style.blockSize = '1px';\n"
+        "  pin.style.pointerEvents = 'none';\n"
+        "  pop.style.transition = 'opacity 180ms ease 320ms';\n"
+        "  return pop;\n"
+        "}\n"
+    )
+    ok_css = (
+        ".st-pane { transition: transform var(--imp-duration-normal)"
+        " var(--imp-ease-standard); }\n"
+        ".st-drawer { transition: transform 180ms ease-out, opacity 140ms"
+        " ease-out 300ms; }\n"
+        ".st-file-input { position: fixed; inset: 0 auto auto 0;"
+        " inline-size: 1px; block-size: 1px; opacity: 0;"
+        " pointer-events: none; }\n"
+        "@keyframes st-pulse { from { opacity: 0.5; } to { opacity: 1; } }\n"
+        ".st-dot { animation: st-pulse 1.4s ease-in-out infinite; }\n"
+    )
+    ts_path = self.ws / "plugins/store/ui/ok.ts"
+    css_path = self.ws / "plugins/store/ui/store.css"
+    _write(ts_path, ok_ts)
+    _write(css_path, ok_css)
+    for args in (
+        ("--ui-only", "--skip-build-fe"),
+        ("--strict", "--skip-build-fe"),
+    ):
+      self._assert_pass(self._run_doctor(extra_args=args))
+
+    ts_bad_cases = (
+        (
+            "export const bad = (d: Document) => d.createElement('select');\n",
+            "raw native `<select>`",
+        ),
+        (
+            "export const bad = (d: Document) => d.createElement('dialog');\n",
+            "raw native `<dialog>`",
+        ),
+        (
+            "export const bad = '<dialog open>hi</dialog>';\n",
+            "raw native `<dialog>`",
+        ),
+        (
+            "export const bad = () => window.confirm('sure?');\n",
+            "blocking browser modal",
+        ),
+        (
+            "export const bad = () => window?.confirm('sure?');\n",
+            "blocking browser modal",
+        ),
+        (
+            "export const bad = () => globalThis.alert('boom');\n",
+            "blocking browser modal",
+        ),
+        (
+            "export const bad = () => prompt('name');\n",
+            "blocking browser modal",
+        ),
+        (
+            (
+                "export function bad(d: Document): void {\n"
+                "  const box = d.createElement('div');\n"
+                "  box.setAttribute('role', 'dialog');\n"
+                "}\n"
+            ),
+            "ad-hoc non-`<imp-*>` `role=",
+        ),
+        (
+            (
+                "export function bad(d: Document): void {\n"
+                "  const box = d.createElement('div');\n"
+                "  box?.setAttribute('role', 'dialog');\n"
+                "}\n"
+            ),
+            "ad-hoc non-`<imp-*>` `role=",
+        ),
+        (
+            (
+                "export function bad(d: Document): void {\n"
+                "  const box = d.createElement('div');\n"
+                "  box.setAttribute('role', 'alertdialog');\n"
+                "}\n"
+            ),
+            "ad-hoc non-`<imp-*>` `role=",
+        ),
+        (
+            (
+                "export function bad(d: Document): void {\n"
+                "  const tip = d.createElement('span');\n"
+                "  tip.setAttribute('role', 'tooltip');\n"
+                "}\n"
+            ),
+            "ad-hoc non-`<imp-*>` `role=",
+        ),
+        (
+            "export const bad = '<div role=\"tooltip\">tip</div>';\n",
+            "ad-hoc non-`<imp-*>` `role=",
+        ),
+        (
+            (
+                "export function bad(d: Document): void {\n"
+                "  const toastEl = d.createElement('div');\n"
+                "  toastEl.style.position = 'fixed';\n"
+                "}\n"
+            ),
+            "bespoke `position: fixed`",
+        ),
+        (
+            (
+                "export function bad(el: HTMLElement): void {\n"
+                "  el.style.transition = 'transform 320ms ease-out';\n"
+                "}\n"
+            ),
+            "> 250ms",
+        ),
+        (
+            (
+                "export function bad(el: HTMLElement, s: unknown): void {\n"
+                "  presence(el, s, { maxExitMs: 360 });\n"
+                "}\n"
+            ),
+            "> 250ms",
+        ),
+    )
+    bad_ts = self.ws / "plugins/store/ui/drift.ts"
+    for snippet, needle in ts_bad_cases:
+      with self.subTest(ts_needle=needle, snippet=snippet.splitlines()[0]):
+        _write(bad_ts, snippet)
+        res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+        self._assert_fail(res, "[ui-primitive-drift]")
+        self._assert_fail(res, needle)
+    # Also fails under full --strict and non-strict AUDIT mode (STRICT_ARCH=0,
+    # omitting --strict so doctor.sh does not override STRICT_ARCH back to 1).
+    _write(
+        bad_ts,
+        "export const bad = (d: Document) => d.createElement('dialog');\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--strict", "--skip-build-fe")),
+        "[ui-primitive-drift]",
+    )
+    audit_env = dict(os.environ)
+    audit_env.pop("NODE_BIN", None)
+    audit_env["PYTHON3_BIN"] = self.python_bin
+    audit_env["PATH"] = f"{self.stub_bin}:{audit_env.get('PATH', '')}"
+    audit_env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--ui-only",
+            "--skip-build-fe",
+        ],
+        env=audit_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "[ui-primitive-drift]")
+    self.assertIn("[AUDIT]", audit_res.stdout)
+    bad_ts.unlink()
+
+    css_bad_cases = (
+        (
+            (
+                ".st-modal { position: fixed; inset: 0;"
+                " z-index: var(--imp-z-modal); }\n"
+            ),
+            "bespoke `position: fixed`",
+        ),
+        (
+            (
+                ".st-toast { position: fixed;"
+                " inset-block-end: var(--imp-space-3); }\n"
+            ),
+            "bespoke `position: fixed`",
+        ),
+        (
+            ".st-drawer { transition: transform 320ms ease-out; }\n",
+            "> 250ms",
+        ),
+        (
+            ".st-sheet { transition-duration: 0.35s; }\n",
+            "> 250ms",
+        ),
+        (
+            (
+                "@keyframes st-slide { from { opacity: 0; }"
+                " to { opacity: 1; } }\n"
+                ".st-pane-enter { animation: st-slide 400ms ease-out; }\n"
+            ),
+            "> 250ms",
+        ),
+        (
+            (
+                "@keyframes st-slide { from { opacity: 0; }"
+                " to { opacity: 1; } }\n"
+                "@scope (.st-drawer) { :scope { animation: st-slide 400ms"
+                " ease-out; } }\n"
+            ),
+            "> 250ms",
+        ),
+    )
+    for snippet, needle in css_bad_cases:
+      with self.subTest(css_needle=needle, snippet=snippet.splitlines()[0]):
+        _write(css_path, ok_css + snippet)
+        res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+        self._assert_fail(res, "[ui-primitive-drift]")
+        self._assert_fail(res, needle)
+    _write(css_path, ok_css)
+
+    # Strictly downward-only legacy allowlist + stale-file fail-closed check
+    # (activated when specs/visual-style.md marks the canonical UI repo).
+    rx_ts = self.ws / "plugins/swarm/ui/reactions.ts"
+    rx_css = self.ws / "plugins/swarm/ui/reactions.css"
+    fb_ts = self.ws / "plugins/workbench/ui/feedback.ts"
+    ob_ts = self.ws / "plugins/workbench/ui/omnibox.ts"
+    ob_css = self.ws / "plugins/workbench/ui/omnibox.css"
+    _write(
+        self.ws / "specs/visual-style.md",
+        "---\ntitle: Visual Style\nstatus: active\n"
+        "summary: Fixture visual style.\nupdated: 2026-12-22\n---\n\n"
+        "# Visual Style\n",
+    )
+    _write(
+        self.ws / "specs/README.md",
+        (self.ws / "specs/README.md")
+        .read_text(encoding="utf-8")
+        .replace(
+            "### `active`\n\n*None.*\n",
+            "### `active`\n\n| Spec | Summary | Updated |\n|---|---|---|\n"
+            "| [`visual-style.md`](visual-style.md) | Fixture visual style."
+            " | 2026-12-22 |\n",
+        ),
+    )
+    _write(
+        rx_ts,
+        "export function f(d: Document): void {\n"
+        "  const picker = d.createElement('div');\n"
+        "  picker.setAttribute('role', 'dialog');\n"
+        "}\n",
+    )
+    _write(
+        rx_css,
+        ".swarm-rx-scrim { position: fixed; inset: 0; }\n"
+        ".swarm-rx-sheet { position: fixed; inset: auto 0 0; }\n",
+    )
+    _write(
+        fb_ts,
+        "export function f(d: Document): void {\n"
+        "  const bd = d.createElement('div');\n"
+        "  bd.style.position = 'fixed';\n"
+        "  const copy = d.createElement('div');\n"
+        "  copy.style.position = 'fixed';\n"
+        "}\n",
+    )
+    _write(
+        ob_ts,
+        "export function f(d: Document): void {\n"
+        "  const pickerEl = d.createElement('div');\n"
+        "  pickerEl.setAttribute('role', 'dialog');\n"
+        "}\n",
+    )
+    _write(ob_css, ".imp-wb-attach-picker { position: fixed; inset: auto; }\n")
+    # At frozen baseline: pass.
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+    # Downward reduction (removing legacy drift): pass.
+    _write(ob_ts, "export function f(): void {}\n")
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+    # Upward divergence above frozen count (2 > 1): fail closed.
+    _write(
+        ob_ts,
+        "export function f(d: Document): void {\n"
+        "  const a = d.createElement('div');\n"
+        "  a.setAttribute('role', 'dialog');\n"
+        "  const b = d.createElement('div');\n"
+        "  b.setAttribute('role', 'dialog');\n"
+        "}\n",
+    )
+    res_up = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res_up, "[ui-primitive-drift]")
+    self._assert_fail(res_up, "exceeds frozen legacy baseline")
+    # Stale allowlist entry referencing a deleted file: fail closed.
+    ob_ts.unlink()
+    res_stale = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res_stale, "[ui-primitive-drift]")
+    self._assert_fail(res_stale, "stale legacy allowlist entry")
+
   def test_crate_inventory_dead_paths_and_generated_parity(self) -> None:
     orig_arch = (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
     _write(
@@ -1559,9 +2154,12 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         self.ws / "specs/sample.md",
         (self.ws / "specs/sample.md").read_text()
-        + "CORE_TOTAL_BUDGET_GZ = 104 KiB\n",
+        + "CORE_TOTAL_BUDGET_GZ = 104 KiB\n"
+        + "CORE_MAIN_THREAD_BUDGET_GZ = 108 KiB\n",
     )
-    self._assert_fail(self._run_doctor(), "CORE_TOTAL_BUDGET_GZ = 104 KiB")
+    budget_res = self._run_doctor()
+    self._assert_fail(budget_res, "CORE_TOTAL_BUDGET_GZ = 104 KiB")
+    self._assert_fail(budget_res, "CORE_MAIN_THREAD_BUDGET_GZ = 108 KiB")
 
     _write(
         self.ws / "ui/src/auth.rs",
@@ -1585,6 +2183,113 @@ class DoctorGatesTest(unittest.TestCase):
     res = self._run_doctor()
     self._assert_fail(res, "claims 1 bundled UI skills, expected 2")
     self._assert_fail(res, "missing bundled UI skill `beta`")
+
+  def test_bundled_ui_skill_utf8_byte_cap(self) -> None:
+    """#11i enforces strict < 12,000 raw UTF-8 bytes on bundled UI skills."""
+    fm = "---\nname: brand-new\ndescription: Newly added bundled skill.\n---\n"
+    fm_len = len(fm.encode("utf-8"))
+    skill_md = self.ws / "ui/skills/brand-new/SKILL.md"
+    # Non-bundled references/*.md may exceed 12,000 B without tripping #11i.
+    _write(self.ws / "ui/skills/brand-new/references/deep.md", "r" * 13_000)
+
+    # 11,999 raw UTF-8 bytes (including YAML frontmatter) passes in --ui-only
+    # and full modes.
+    ok_body = "a" * (11_999 - fm_len - 1) + "\n"
+    _write(skill_md, fm + ok_body)
+    self.assertEqual(len(skill_md.read_bytes()), 11_999)
+    self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
+    self._assert_pass(self._run_doctor())
+
+    # Exactly 12,000 raw bytes fails strictly even when post-frontmatter body
+    # alone is < 12,000 B, in both --ui-only and full modes.
+    exact_body = "a" * (12_000 - fm_len - 1) + "\n"
+    self.assertLess(len(exact_body.encode("utf-8")), 12_000)
+    _write(skill_md, fm + exact_body)
+    self.assertEqual(len(skill_md.read_bytes()), 12_000)
+    for extra in (("--ui-only",), ()):
+      res = self._run_doctor(extra_args=extra)
+      self._assert_fail(res, "[ui-skills-inventory-sync]")
+      self._assert_fail(
+          res,
+          "ui/skills/brand-new/SKILL.md: bundled UI skill is 12000 UTF-8"
+          " bytes",
+      )
+      self._assert_fail(res, "must be < 12000 B")
+
+    # Hard-fails even in non-strict AUDIT mode (STRICT_ARCH=0, no --strict).
+    env = dict(os.environ)
+    env.pop("NODE_BIN", None)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--ui-only",
+            "--skip-build-fe",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "[ui-skills-inventory-sync]")
+    self._assert_fail(audit_res, "12000 UTF-8 bytes")
+
+    # Multibyte UTF-8: strictly < 12,000 code points, >= 12,000 raw bytes.
+    dashes = "\u2014" * 4_000  # 4,000 chars, 12,000 UTF-8 bytes
+    mb_text = fm + dashes
+    self.assertLess(len(mb_text), 12_000)
+    _write(skill_md, mb_text)
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        f"bundled UI skill is {fm_len + 12_000} UTF-8 bytes",
+    )
+
+    # Raw CRLF bytes are not normalized away (matches Rust include_str!).
+    crlf_raw = (
+        fm.encode("utf-8") + b"a" * (12_000 - fm_len - 20) + b"\r\n" * 10
+    )
+    self.assertEqual(len(crlf_raw), 12_000)
+    self.assertLess(len(crlf_raw.replace(b"\r\n", b"\n")), 12_000)
+    skill_md.write_bytes(crlf_raw)
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "bundled UI skill is 12000 UTF-8 bytes",
+    )
+
+    # Empty (0 B) and invalid UTF-8 fail cleanly under --ui-only.
+    skill_md.write_bytes(b"")
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "bundled UI skill is empty (0 B)",
+    )
+    skill_md.write_bytes(b"---\nname: brand-new\n---\n\xff\xfe")
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "bundled UI skill is not valid UTF-8",
+    )
+
+    # Skills compiled in via include_str!("../skills/...") in api_skills.rs are
+    # also discovered and capped even outside the flat */SKILL.md glob.
+    _write(skill_md, fm + "ok\n")
+    nested = self.ws / "ui/skills/nested/extra/SKILL.md"
+    _write(nested, fm + exact_body)
+    _write(
+        self.ws / "ui/src/api_skills.rs",
+        (
+            "const EXTRA: &str ="
+            ' include_str!("../skills/nested/extra/SKILL.md");\n'
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "ui/skills/nested/extra/SKILL.md: bundled UI skill is 12000 UTF-8"
+        " bytes",
+    )
 
   def test_mobile_boundary_no_npm_and_no_cdn(self) -> None:
     _write(self.ws / "mobile/src/ok.ts", "export const ok = true;\n")
@@ -2771,6 +3476,220 @@ class DoctorGatesTest(unittest.TestCase):
     )
     leak_rs.unlink()
     shutil.rmtree(prov_dir)
+
+  def test_ui_connection_hygiene_gate(self) -> None:
+    """Bans raw sync.lastSeq, direct /api/events EventSource, and setInterval polling."""
+    # Allowlisted infrastructure, comments, string literals, tests, unrelated
+    # `.lastSeq` fields, and pure timer `setInterval` must all pass GREEN.
+    _write(
+        self.ws / "ui/core/host/sse_worker.ts",
+        "export const open = () =>"
+        " new EventSource('/api/events?chrome_summary=1');\n"
+        "export const read = (sync: { lastSeq: number }) => sync.lastSeq;\n",
+    )
+    for cdp_name in (
+        "m2a_sync_cdp.test.ts",
+        "m2b_core_cdp.test.ts",
+        "m4d_frame_annotator_cdp.test.ts",
+        "multitab_budget_cdp.test.ts",
+        "offline_m3_cdp.test.ts",
+    ):
+      _write(self.ws / f"ui/tests/{cdp_name}", "// stub\n")
+    _write(
+        self.ws / "plugins/workbench/ui/shell.ts",
+        "export const seq = (sync: { value: { lastSeq: number } }) =>"
+        " sync.value.lastSeq;\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/tests/shell_cdp.test.ts",
+        "// stub\n",
+    )
+    _write(
+        self.ws / "plugins/demo/ui/clean.ts",
+        "// sync.value.lastSeq and new EventSource('/api/events') in comment\n"
+        "/* setInterval(() => fetch('/api/status'), 1000); */\n"
+        "export const note = \"sync.lastSeq new EventSource('/api/events')\";\n"
+        'export const note2 = "setInterval(() => fetch(\'/api/x\'), 1000)";\n'
+        "export const epoch = (sync: { value: { storeEpoch?: number } }) =>"
+        " sync.value.storeEpoch ?? 0;\n"
+        "export const evSeq = (ev: { lastSeq: number }) => ev.lastSeq;\n"
+        "export const otherEs = () => new EventSource('/api/other-stream');\n"
+        "export function startClock(cb: (n: number) => void): number {\n"
+        "  return setInterval(() => cb(Date.now()), 1000);\n"
+        "}\n",
+    )
+    _write(
+        self.ws / "plugins/demo/ui/tests/demo_cdp.test.ts",
+        "const s = (sync: { value: { lastSeq: number } }) =>"
+        " sync.value.lastSeq;\n"
+        "const es = () => new EventSource('/api/events');\n"
+        "const t = () => setInterval(() => fetch('/api/status'), 1000);\n"
+        "export { s, es, t };\n",
+    )
+    clean_res = self._run_doctor(extra_args=("--ui-only",))
+    self.assertNotIn(
+        "ui-connection-hygiene",
+        f"{clean_res.stdout}\n{clean_res.stderr}",
+    )
+
+    bad_cases = (
+        (
+            "plugins/demo/ui/bad_sync_dot.ts",
+            "export const f = (ctx: any) =>\n  ctx.state.sync.value.lastSeq;\n",
+            "plugins/demo/ui/bad_sync_dot.ts:2",
+        ),
+        (
+            "plugins/demo/ui/bad_sync_peek.ts",
+            "export const f = (sync: any) => sync?.peek?.()?.lastSeq ?? 0;\n",
+            "plugins/demo/ui/bad_sync_peek.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_sync_bracket.ts",
+            "export const f = (sync: any) => sync.value['lastSeq'];\n",
+            "plugins/demo/ui/bad_sync_bracket.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_sync_sub.ts",
+            (
+                "export const f = (sync: any) =>"
+                " sync.subscribe((s: any) => s.lastSeq);\n"
+            ),
+            "plugins/demo/ui/bad_sync_sub.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_sync_destruct.ts",
+            (
+                "export function f(sync: any) {"
+                " const { lastSeq } = sync.value; return lastSeq; }\n"
+            ),
+            "plugins/demo/ui/bad_sync_destruct.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_sync_bind.ts",
+            (
+                "export function f(ctx: any) {\n"
+                "  const st = ctx.state.sync.value;\n"
+                "  return st.lastSeq;\n"
+                "}\n"
+            ),
+            "plugins/demo/ui/bad_sync_bind.ts:3",
+        ),
+        (
+            "plugins/demo/ui/bad_es_lit.ts",
+            "export const open = () => new EventSource('/api/events');\n",
+            "plugins/demo/ui/bad_es_lit.ts:1",
+        ),
+        (
+            "plugins/workbench/ui/bad_es_tpl.ts",
+            (
+                "export const open = (b: string) =>"
+                " new window.EventSource(`${b}/api/events?after_seq=1`);\n"
+            ),
+            "plugins/workbench/ui/bad_es_tpl.ts:1",
+        ),
+        (
+            "ui/core/bad_es_var.ts",
+            (
+                "const u = ['', 'api', 'events'].join('/');\n"
+                "export const open = () => new EventSource(u);\n"
+            ),
+            "ui/core/bad_es_var.ts:2",
+        ),
+        (
+            "plugins/demo/ui/bad_poll_inline.ts",
+            (
+                "export const p = () => setInterval("
+                "() => { void fetch('/api/status'); }, 5000);\n"
+            ),
+            "plugins/demo/ui/bad_poll_inline.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_poll_client.ts",
+            (
+                "export const p = (client: any) => setInterval("
+                "() => client.json('/api/x'), 2000);\n"
+            ),
+            "plugins/demo/ui/bad_poll_client.ts:1",
+        ),
+        (
+            "plugins/demo/ui/bad_poll_helper.ts",
+            (
+                "const leaf = async (): Promise<void> =>"
+                " { await fetch('/api/x'); };\n"
+                "function poll() { void leaf(); }\n"
+                "export const p = () => setInterval(poll, 5000);\n"
+            ),
+            "plugins/demo/ui/bad_poll_helper.ts:3",
+        ),
+    )
+
+    def _conn_section(out: str) -> str:
+      lines: list[str] = []
+      capture = False
+      for line in out.splitlines():
+        if "[ui-connection-hygiene]" in line:
+          capture = True
+          lines.append(line)
+        elif capture and line.startswith("      - "):
+          lines.append(line)
+        elif capture:
+          break
+      return "\n".join(lines)
+
+    # doctor.sh prints up to 5 findings per category; run in 3 batches of 4 so
+    # every single violation's exact file:line is asserted verbatim.
+    for start in range(0, len(bad_cases), 4):
+      batch = bad_cases[start : start + 4]
+      for rel, body, _ in batch:
+        _write(self.ws / rel, body)
+      strict_res = self._run_doctor(extra_args=("--ui-only",))
+      self._assert_fail(
+          strict_res, f"[ui-connection-hygiene] {len(batch)} finding(s):"
+      )
+      section = _conn_section(f"{strict_res.stdout}\n{strict_res.stderr}")
+      for _, _, loc in batch:
+        self.assertIn(
+            loc, section, f"missing expected violation at {loc}:\n{section}"
+        )
+      for clean_rel in (
+          "plugins/demo/ui/clean.ts:",
+          "plugins/demo/ui/tests/demo_cdp.test.ts:",
+          "ui/core/host/sse_worker.ts:",
+          "plugins/workbench/ui/shell.ts:",
+      ):
+        self.assertNotIn(clean_rel, section)
+      for rel, _, _ in batch:
+        (self.ws / rel).unlink()
+
+    # Verify ui-connection-hygiene alone hard-fails even in non-strict AUDIT
+    # mode (STRICT_ARCH=0), with zero execution-zone / frontend-esm findings.
+    (self.ws / "plugins/demo/ui/clean.ts").unlink()
+    _write(
+        self.ws / "plugins/demo/ui/only_sync.ts",
+        "export const f = (sync: { value: { lastSeq: number } }) =>"
+        " sync.value.lastSeq;\n",
+    )
+    env = dict(os.environ)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--ui-only",
+            "--skip-build-fe",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "plugins/demo/ui/only_sync.ts:1")
+    audit_out = f"{audit_res.stdout}\n{audit_res.stderr}"
+    self.assertNotIn("[execution-zone]", audit_out)
 
 
 if __name__ == "__main__":

@@ -130,28 +130,6 @@
     border: 0;
   }
 
-  @keyframes imp-wb-peek-enter {
-    from {
-      opacity: 0;
-      transform: translate3d(10px, 0, 0);
-    }
-    to {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
-  }
-
-  @keyframes imp-wb-peek-enter-rtl {
-    from {
-      opacity: 0;
-      transform: translate3d(-10px, 0, 0);
-    }
-    to {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
-  }
-
   .imp-wb-peek-edge {
     position: absolute;
     inset-block: 0;
@@ -209,7 +187,6 @@
     background: var(--imp-surface-1);
     border-inline-start: var(--imp-border-width) solid var(--imp-border);
     box-shadow: var(--imp-shadow-2);
-    animation: imp-wb-peek-enter var(--imp-duration-normal) var(--imp-ease-spring);
   }
 
   .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
@@ -226,24 +203,6 @@
     box-shadow: var(--imp-shadow-3);
     z-index: var(--imp-z-float);
     overflow: clip;
-    animation: imp-wb-peek-enter var(--imp-duration-normal) var(--imp-ease-spring);
-  }
-
-  .imp-wb-page-split:dir(rtl) > imp-pane[data-page-role='detail'][data-wb-peeking='true'],
-  .imp-wb-page-split[data-floating='true']:dir(rtl) > imp-pane[data-page-role='detail'] {
-    animation-name: imp-wb-peek-enter-rtl;
-  }
-
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-page-split > imp-pane[data-page-role='detail'],
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
-    animation: none;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    :root:not([data-motion='full']) .imp-wb-page-split > imp-pane[data-page-role='detail'],
-    :root:not([data-motion='full']) .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
-      animation: none;
-    }
   }
 
   .imp-wb-views .imp-wb-slot > * {
@@ -255,34 +214,29 @@
     min-block-size: 0;
   }
 
-  /* <imp-split>'s separator (and peek/float pane frames) already draw the single divider. */
   .imp-wb-page-split > imp-pane[data-page-role='detail'] .imp-wb-slot > * {
     border-inline-start: 0;
   }
 
-  /* Hold plugin-populated chrome clusters invisible until the atomic plugin registration batch
-   * settles so nav columns, omnibox actions, and topbar actions appear at final positions (0 CLS). */
+  /* Hold plugin-populated chrome until registration settles (0 CLS). */
   imp-shell[data-widget='workbench.shell'][data-plugins-pending='true']
     :is(.imp-wb-nav, .imp-wb-topbar-right, .imp-omnibox-actions) {
     visibility: hidden;
   }
 
-  /* Reveal declarative [[ui.pages]] nav once the active route plugin finishes so sibling
-   * tabs can be clicked for immediate P0 promotion before P2 idle finishes, while keeping
-   * plugin-populated topbar and omnibox action clusters held until plugins settle (0 CLS). */
   imp-shell[data-widget='workbench.shell'][data-plugins-pending='true'][data-active-plugin-ready='true']
     .imp-wb-nav {
     visibility: visible;
   }
 
-  /* Suppress slide-in entrance when a detail pane is already open on initial page load. */
+  /* Detail pane owns slide-in; suppress duplicate child/boot enter keyframes. */
+  .imp-wb-page-split > imp-pane[data-page-role='detail'] > .imp-wb-slot > *,
+  .imp-wb-page-split > imp-pane[data-page-role='detail'] > .imp-wb-slot > * > [data-surface],
   imp-pane[data-boot-detail='true'] > .imp-wb-slot > * {
     animation: none;
   }
 
-  /* Non-focus-stealing global one-tap network/tool-access approval card.
-   * Anchored inside .imp-wb-views (grid-row 2, above bottombar/omnibox) at --imp-z-float,
-   * below drawers/sheets (--imp-z-sheet), toasts (--imp-z-toast), and Top-Layer dialogs. */
+  /* Floating tool-access approval card inside .imp-wb-views. */
   .imp-wb-approval {
     position: absolute;
     inset-block-end: calc(var(--imp-space-3) + var(--imp-reserve-bottom, 0px));
@@ -305,7 +259,7 @@
     color: var(--imp-fg);
     box-shadow: var(--imp-shadow-3);
     overflow-y: auto;
-    overflow-x: clip;
+    overflow-x: hidden;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
@@ -543,8 +497,9 @@
     overflow-wrap: anywhere;
     word-break: break-word;
     overflow-y: auto;
-    overflow-x: clip;
-    overscroll-behavior: contain;
+    overflow-x: hidden;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
@@ -646,8 +601,7 @@
     }
   }
 
-  /* Live sandboxed `ui_construct` surface (specs/blocks.md §§3.4, 4.2, 9.2 M1(c)).
-   * Hidden with zero chrome when no active construction sessions exist. */
+  /* Live sandboxed ui_construct surface. */
   @keyframes imp-wb-construct-shimmer {
     from {
       transform: translate3d(-100%, 0, 0);
@@ -699,6 +653,24 @@
     background: var(--imp-surface-2);
   }
 
+  .imp-wb-construct[data-slide-state='exiting'] {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    inline-size: var(--_slide-sz, 100%);
+    max-inline-size: 100%;
+    block-size: 100%;
+    z-index: var(--imp-z-float);
+    pointer-events: none;
+  }
+
+  .imp-wb-construct[data-slide-state='exiting'][data-slide-side='bottom'] {
+    inset-inline: 0;
+    inset-block: auto 0;
+    inline-size: 100%;
+    block-size: var(--_slide-sz, 58%);
+  }
+
   .imp-wb-construct[hidden],
   .imp-wb-construct-progress[hidden],
   .imp-wb-construct-tabs[hidden],
@@ -747,8 +719,9 @@
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     background: var(--imp-surface-1);
     overflow-x: auto;
-    overflow-y: clip;
-    overscroll-behavior: contain;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
     -webkit-overflow-scrolling: touch;
   }
 
@@ -921,7 +894,7 @@
     padding-block-end: calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     padding-inline: var(--imp-space-3);
     overflow-y: auto;
-    overflow-x: clip;
+    overflow-x: hidden;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
@@ -999,17 +972,9 @@
     .imp-wb-construct-doc imp-grid {
       grid-template-columns: minmax(0, 1fr);
     }
-
-    .imp-wb-construct-tab,
-    .imp-wb-construct-mode,
-    .imp-wb-construct-close,
-    .imp-wb-construct-doc imp-button {
-      min-inline-size: var(--imp-touch-min);
-      min-block-size: var(--imp-touch-min);
-    }
   }
 
-  @media (any-pointer: coarse) {
+  @media (max-width: 767px), (any-pointer: coarse) {
     .imp-wb-construct-tab,
     .imp-wb-construct-mode,
     .imp-wb-construct-close,
@@ -1034,11 +999,11 @@
     }
   }
 
-  :root:is([data-motion='reduce'], [data-motion='reduced']) :is(.imp-wb-construct, .imp-wb-construct-tab, .imp-wb-construct-mode, .imp-wb-construct-close) {
+  :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) :is(.imp-wb-construct, .imp-wb-construct-tab, .imp-wb-construct-mode, .imp-wb-construct-close) {
     transition-duration: 0s;
   }
 
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-construct-progress::after {
+  :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) .imp-wb-construct-progress::after {
     animation: none;
     transform: none;
     inline-size: 100%;

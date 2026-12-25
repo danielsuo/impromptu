@@ -1874,3 +1874,239 @@ fn resolve_group_scope(
         (false, false) => Err(format!("plugin group '{group}' not found")),
     }
 }
+
+const MAX_MANIFEST_VERSIONING_CACHE: usize = 256;
+
+type ManifestVersionStamp = (
+    crate::services::PathMetaStamp,
+    Option<crate::services::PathMetaStamp>,
+);
+type ManifestVersionCache = BTreeMap<
+    PathBuf,
+    (
+        ManifestVersionStamp,
+        Option<impromptu_services::auto_update::PluginVersionRegistration>,
+    ),
+>;
+
+fn cached_manifest_versioning(
+    plugin: &str,
+    manifest_path: &Path,
+) -> Option<impromptu_services::auto_update::PluginVersionRegistration> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<ManifestVersionCache>> = OnceLock::new();
+
+    let ls = crate::services::path_lstat_stamp(manifest_path)?;
+    let target = if ls.is_symlink() {
+        std::fs::metadata(manifest_path)
+            .ok()
+            .map(|m| crate::services::PathMetaStamp::from_metadata(&m))
+    } else {
+        None
+    };
+    let stamp = (ls, target);
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some((prev_stamp, prev_val)) = impromptu_core::lock_or_recover(cache).get(manifest_path)
+    {
+        if *prev_stamp == stamp {
+            return prev_val.clone();
+        }
+    }
+    let parsed = match impromptu_services::auto_update::read_manifest_versioning_file(
+        plugin,
+        manifest_path,
+    ) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!(
+                "[ui/version] ignoring invalid [versioning] for plugin '{plugin}': {}",
+                impromptu_core::redact::redact_secrets(&err)
+            );
+            None
+        }
+    };
+    let mut guard = impromptu_core::lock_or_recover(cache);
+    if !guard.contains_key(manifest_path) && guard.len() >= MAX_MANIFEST_VERSIONING_CACHE {
+        guard.clear();
+    }
+    guard.insert(manifest_path.to_path_buf(), (stamp, parsed.clone()));
+    parsed
+}
+
+/// Collects bounded, scrubbed, deterministic plugin version & update reports for `GET /api/version`
+/// using strictly read-only local Store/manifest reads and zero outbound network probes.
+pub(crate) fn collect_plugin_version_reports(
+    store: &Store,
+    cfg: &crate::ServerConfig,
+    registered: &BTreeMap<String, impromptu_services::auto_update::PluginVersionRegistration>,
+) -> Vec<impromptu_services::auto_update::PluginVersionReport> {
+    use impromptu_core::plugin::validate_plugin_name;
+    use impromptu_services::auto_update::{
+        build_plugin_version_report, parse_manifest_versioning, MAX_REGISTERED_PLUGIN_VERSIONS,
+    };
+
+    let records = match crate::plugins::try_read_plugin_records(store) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!(
+                "[ui/version] warning: failed to read plugins table: {}",
+                impromptu_core::redact::redact_secrets(&err)
+            );
+            Vec::new()
+        }
+    };
+    let user_overlay = crate::api_settings::resolve_settings_paths(cfg)
+        .user_path
+        .filter(|up| cfg.config_path.as_ref() != Some(up));
+    let disabled = match crate::plugins::disabled_plugin_names_from_records_with_overlay(
+        &records,
+        cfg.config_path.as_deref(),
+        user_overlay.as_deref(),
+    ) {
+        Ok(set) => set,
+        Err(err) => {
+            eprintln!(
+                "[ui/version] warning: failed to resolve disabled plugins: {}",
+                impromptu_core::redact::redact_secrets(&err)
+            );
+            records
+                .iter()
+                .filter(|r| !r.enabled || r.removed)
+                .map(|r| r.name.clone())
+                .collect()
+        }
+    };
+
+    let mut removed = BTreeSet::new();
+    let mut by_name = BTreeMap::new();
+    for rec in &records {
+        let Ok(name) = validate_plugin_name(&rec.name) else {
+            continue;
+        };
+        if rec.removed {
+            removed.insert(name);
+            continue;
+        }
+        let enabled = rec.enabled && !disabled.contains(&name);
+        let manifest_reg = if enabled && !registered.contains_key(&name) {
+            crate::plugins::manifest_path_for_entry(&rec.path)
+                .and_then(|(_, mp)| cached_manifest_versioning(&name, &mp))
+        } else {
+            None
+        };
+        let reg = registered.get(&name).or(manifest_reg.as_ref());
+        by_name.insert(
+            name.clone(),
+            build_plugin_version_report(
+                &name,
+                enabled,
+                &rec.source,
+                rec.plugin_version.as_deref(),
+                reg,
+            ),
+        );
+    }
+
+    if records.is_empty()
+        && (!cfg.plugin_roots.is_empty()
+            || !cfg.builtin_plugin_roots.is_empty()
+            || cfg.config_path.is_some())
+    {
+        use impromptu_core::plugin::{
+            discover_config_and_root_plugins_tolerant,
+            discover_config_root_and_builtin_plugins_tolerant, is_spec_enabled_in_config,
+        };
+        let report = if cfg.builtin_plugin_roots.is_empty() {
+            discover_config_and_root_plugins_tolerant(cfg.config_path.as_deref(), &cfg.plugin_roots)
+        } else {
+            discover_config_root_and_builtin_plugins_tolerant(
+                cfg.config_path.as_deref(),
+                &cfg.plugin_roots,
+                &cfg.builtin_plugin_roots,
+            )
+        };
+        for (spec, cfg_enabled, source) in report.plugins {
+            let Ok(name) = validate_plugin_name(&spec.name) else {
+                continue;
+            };
+            if by_name.contains_key(&name) || removed.contains(&name) {
+                continue;
+            }
+            let enabled = cfg_enabled
+                && !disabled.contains(&name)
+                && (cfg.config_path.is_some()
+                    || is_spec_enabled_in_config(&spec, None, None, None));
+            let manifest_reg = if enabled
+                && !registered.contains_key(&name)
+                && !spec.root_dir.as_os_str().is_empty()
+            {
+                cached_manifest_versioning(&name, &spec.root_dir.join("plugin.toml"))
+            } else {
+                None
+            };
+            let reg = registered.get(&name).or(manifest_reg.as_ref());
+            by_name.insert(
+                name.clone(),
+                build_plugin_version_report(
+                    &name,
+                    enabled,
+                    &source,
+                    spec.version.as_deref(),
+                    reg,
+                ),
+            );
+        }
+    }
+
+    for pack in &cfg.embedded_plugin_assets {
+        let Ok(name) = validate_plugin_name(pack.plugin) else {
+            continue;
+        };
+        if by_name.contains_key(&name) || removed.contains(&name) {
+            continue;
+        }
+        let manifest_text = pack
+            .assets
+            .iter()
+            .find(|(k, _)| *k == "plugin.toml")
+            .and_then(|(_, b)| std::str::from_utf8(b).ok());
+        let manifest_doc: Option<Value> = manifest_text.and_then(|raw| parse_toml_str(raw).ok());
+        let manifest_ver = manifest_doc
+            .as_ref()
+            .and_then(|doc| doc.get("version").and_then(Value::as_str).map(str::to_string));
+        let default_enabled = manifest_doc
+            .as_ref()
+            .and_then(|doc| doc.get("default_enabled").and_then(Value::as_bool))
+            .unwrap_or(true);
+        let enabled = default_enabled && !disabled.contains(&name);
+        let manifest_reg = if enabled && !registered.contains_key(&name) {
+            manifest_text.and_then(|raw| parse_manifest_versioning(&name, raw).ok().flatten())
+        } else {
+            None
+        };
+        let reg = registered.get(&name).or(manifest_reg.as_ref());
+        by_name.insert(
+            name.clone(),
+            build_plugin_version_report(&name, enabled, "builtin", manifest_ver.as_deref(), reg),
+        );
+    }
+
+    for (raw_name, reg) in registered {
+        let Ok(name) = validate_plugin_name(raw_name) else {
+            continue;
+        };
+        if by_name.contains_key(&name) || removed.contains(&name) {
+            continue;
+        }
+        let enabled = !disabled.contains(&name);
+        by_name.insert(
+            name.clone(),
+            build_plugin_version_report(&name, enabled, "builtin", None, Some(reg)),
+        );
+    }
+
+    by_name
+        .into_values()
+        .take(MAX_REGISTERED_PLUGIN_VERSIONS)
+        .collect()
+}

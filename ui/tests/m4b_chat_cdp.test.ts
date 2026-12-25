@@ -456,13 +456,17 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       stage.appendChild(omni2);
       const aAfterReload = omni2.value;
 
-      // Submit to target A clears A draft and blurs editor without touching B draft.
+      // Submit to target A clears A draft and keeps editor focused (0 blur frames) without touching B draft.
       const submits = [];
+      let sendBlurs = 0;
       omni2.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') submits.push(e.detail); });
       omni2.inputElement.focus();
+      const onSendBlur = () => { sendBlurs++; };
+      omni2.inputElement.addEventListener('blur', onSendBlur);
       omni2.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      omni2.inputElement.removeEventListener('blur', onSendBlur);
       const aClearedAfterSend = omni2.value;
-      const blurredAfterSend = document.activeElement !== omni2.inputElement;
+      const focusedAfterSend = document.activeElement === omni2.inputElement && sendBlurs === 0;
       omni2.target = { id: 'thread-b', label: 'Thread B' };
       const bUntouched = omni2.value;
       // Clear target pill returns to root target.
@@ -504,6 +508,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       const agentOpts = { target: modal, source: 'webmcp', manifest: { capabilities: ['ui.select', 'ui.navigate'] } };
       const r1 = await defaultDispatcher.dispatch('omnibox.set_value', { value: 'agent hello' }, agentOpts);
       const r2 = await defaultDispatcher.dispatch('omnibox.submit', {}, agentOpts);
+      const modalClosedAfterSend = !modal.hasAttribute('open') && document.activeElement !== modal.inputElement;
       const r3 = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'view.toggle_theme' }, agentOpts);
       await defaultDispatcher.dispatch('omnibox.set_value', { value: 'scratch' }, agentOpts);
       const r4 = await defaultDispatcher.dispatch('omnibox.clear', {}, { ...agentOpts, source: 'keyboard' });
@@ -521,14 +526,15 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         firstAborted, secondLive, popupTopLayer, optionsBefore, optionsAfter,
         activeBeforeId, activeAfterId, activeAfterIdx, activeDescBefore, activeDescAfter,
         updatedChord, ranTheme, ranHidden, ranReset, mentionOpen, afterMention,
-        pillShown, bInitial, aRestored, bRestored, aAfterReload, submits, aClearedAfterSend, blurredAfterSend, bUntouched, backAtRoot,
+        pillShown, bInitial, aRestored, bRestored, aAfterReload, submits, aClearedAfterSend, focusedAfterSend, modalClosedAfterSend, bUntouched, backAtRoot,
         esc0, esc1, esc2, esc3, modalOpened0ms, modalSubmits,
         drivableOk: [r1.ok, r2.ok, r3.ok, r4.ok], clearedVal, undoneClear, drvKind,
       };
     })()`);
 
-    assert.equal(res['rootPlaceholder'], 'Message · ? > # / @');
-    assert.equal(res['blurredAfterSend'], true, 'successful Enter submit must blur omnibox input');
+    assert.equal(res['rootPlaceholder'], 'Message · ? · > · # · / · @');
+    assert.equal(res['focusedAfterSend'], true, 'successful Enter submit must keep docked omnibox input focused with 0 blur frames');
+    assert.equal(res['modalClosedAfterSend'], true, 'modal omnibox submit must close overlay and release input focus');
     assert.equal((res['rootPlaceholder'] as string).startsWith('>'), false, 'zero leading > terminal prompt in placeholder');
     assert.equal(res['rootPillHidden'], true);
     assert.equal(res['wrongModFocused'], false, 'wrong-platform modifier + p must not focus omnibox');
@@ -819,14 +825,12 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     }
   });
 
-  it('Edge 2b: <imp-omnibox> placeholder fits unclipped across 320-1440px widths with all 3 sigils, and hides on first char / block markdown', async () => {
+  it('Edge 2b: <imp-omnibox> placeholder delimits all 5 sigils with lighter ` · `, fits 320-1440px, aligns with caret, and hides on input / IME / block markdown', async () => {
     const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
       const stage = document.getElementById('stage');
       stage.replaceChildren();
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const widths = [320, 360, 390, 443, 851, 1440];
+      const widths = [320, 360, 375, 390, 443, 851, 1440];
       const byWidth = {};
       for (const w of widths) {
         const wrap = document.createElement('div');
@@ -837,65 +841,340 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         await raf2();
         const bar = el.querySelector('[data-part="bar"]');
         const inp = el.querySelector('[data-part="input"]');
-        const barH = bar.getBoundingClientRect().height;
-        const inpW = inp.getBoundingClientRect().width;
-        const ps = getComputedStyle(inp, '::before');
+        const ph = el.querySelector('[data-part="placeholder"]');
+        const barR = bar.getBoundingClientRect();
+        const inpR = inp.getBoundingClientRect();
+        const phR = ph ? ph.getBoundingClientRect() : null;
+        const ps = ph ? getComputedStyle(ph) : null;
+        const beforeContent = getComputedStyle(inp, '::before').content;
         const is = getComputedStyle(inp);
-        ctx.font = is.fontWeight + ' ' + is.fontSize + ' ' + is.fontFamily;
-        const textW = ctx.measureText(inp.placeholder).width;
+        let textW = -1;
+        if (ph) {
+          const rg = document.createRange();
+          rg.selectNodeContents(ph);
+          textW = rg.getBoundingClientRect().width;
+        }
         byWidth[w] = {
-          barH, inpW, textW, placeholder: inp.placeholder,
-          whiteSpace: ps.whiteSpace, overflow: ps.overflow, textOverflow: ps.textOverflow,
-          maxInlineSize: ps.maxInlineSize, inputWhiteSpace: is.whiteSpace,
+          barH: barR.height, inpW: inpR.width, inpH: inpR.height, textW,
+          phScrollW: ph ? ph.scrollWidth : -1, phClientW: ph ? ph.clientWidth : -1,
+          phH: phR ? phR.height : -1,
+          topDelta: phR ? Math.abs(phR.top - inpR.top) : 999,
+          leftDelta: phR ? Math.abs(phR.left - inpR.left) : 999,
+          placeholder: inp.placeholder,
+          phText: ph ? ph.textContent : null,
+          sepCount: ph ? ph.querySelectorAll('[data-part="placeholder-sep"]').length : 0,
+          beforeContent,
+          whiteSpace: ps?.whiteSpace, overflow: ps?.overflow, textOverflow: ps?.textOverflow,
+          pointerEvents: ps?.pointerEvents, ariaHidden: ph?.getAttribute('aria-hidden'),
+          inputWhiteSpace: is.whiteSpace,
           emptyAttr: inp.hasAttribute('data-empty'),
         };
         wrap.remove();
       }
 
+      // Synchronous hide/show on first char, IME composition, paste, block markdown, baseline parity,
+      // hit-testing, in-place swaps (Message/Reply/Search/commands/custom), search mode, target pill & RTL.
       const el = document.createElement('imp-omnibox');
       stage.appendChild(el);
       await raf2();
+      const bar = el.querySelector('[data-part="bar"]');
       const inp = el.querySelector('[data-part="input"]');
-      const emptyBefore = inp.hasAttribute('data-empty');
-      el.value = 'a';
-      await raf2();
-      const emptyOnChar = inp.hasAttribute('data-empty');
+      const ph = el.querySelector('[data-part="placeholder"]');
+      if (!ph) return { byWidth, missingOverlay: true };
+      const isPhVis = () => getComputedStyle(ph).display !== 'none';
+      const inpR0 = inp.getBoundingClientRect();
+      const barH0 = bar.getBoundingClientRect().height;
+      const hitIsInput = document.elementFromPoint(inpR0.left + 20, inpR0.top + inpR0.height / 2) === inp;
+      const phFirst = document.createRange();
+      phFirst.selectNodeContents(ph.firstChild);
+      const phTextTop = phFirst.getBoundingClientRect().top;
+      const phTextLeft = phFirst.getBoundingClientRect().left;
+      const emptyBefore = inp.hasAttribute('data-empty') && isPhVis();
+      const emptyKidsBefore = inp.childNodes.length;
+      const ariaLabel = inp.getAttribute('aria-label');
+
+      // IME compositionstart hides synchronously while value is still empty;
+      // input(isComposing:true) keeps it hidden; cancelled compositionend restores it.
+      inp.focus();
+      const visAfterFocus = isPhVis();
+      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+      const visOnCompStart = isPhVis();
+      const emptyOnCompStart = inp.hasAttribute('data-empty');
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '' }));
+      const visOnCompEmptyInput = isPhVis();
+      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+      const visOnCompCancel = isPhVis();
+
+      // Committed IME text keeps overlay hidden until cleared.
+      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+      inp.textContent = '漢';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '漢' }));
+      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '漢' }));
+      const visOnCompCommit = isPhVis();
+      el.value = '';
+      const visAfterCompClear = isPhVis();
+
+      // Synchronous hide on first char + exact baseline/left alignment + 0px bar height shift.
+      el.value = 'M';
+      const emptyOnChar = inp.hasAttribute('data-empty') || isPhVis();
+      const barHOnChar = bar.getBoundingClientRect().height;
+      const inpFirst = document.createRange();
+      inpFirst.selectNodeContents(inp.firstChild);
+      const baselineDelta = Math.abs(inpFirst.getBoundingClientRect().top - phTextTop);
+      const startDelta = Math.abs(inpFirst.getBoundingClientRect().left - phTextLeft);
       el.value = '> quote';
       await raf2();
-      const emptyOnQuote = inp.hasAttribute('data-empty');
+      const emptyOnQuote = inp.hasAttribute('data-empty') || isPhVis();
       el.value = '- item';
       await raf2();
-      const emptyOnBullet = inp.hasAttribute('data-empty');
+      const emptyOnBullet = inp.hasAttribute('data-empty') || isPhVis();
       el.value = '\`\`\`js\\nconst x = 1;\\n\`\`\`';
       await raf2();
-      const emptyOnCode = inp.hasAttribute('data-empty');
+      const emptyOnCode = inp.hasAttribute('data-empty') || isPhVis();
       el.value = '';
+      const emptyRestored = inp.hasAttribute('data-empty') && isPhVis();
+      const emptyKidsAfter = inp.childNodes.length;
+
+      // Plain-text paste hides synchronously and clearing restores.
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'pasted');
+      inp.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      const visOnPaste = isPhVis();
+      el.value = '';
+      const visAfterPasteClear = isPhVis();
+
+      // Dynamic placeholder swaps (including direct inp.placeholder setter) preserve DOM identity.
+      const firstSep = ph.querySelector('[data-part="placeholder-sep"]');
+      const firstNode = ph.firstChild;
+      inp.placeholder = 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @';
+      const replySameNodes = ph.firstChild === firstNode && ph.querySelector('[data-part="placeholder-sep"]') === firstSep && ph.textContent === 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @';
+      el.placeholder = 'Type / for commands or ? to jump\u2026';
+      const cmdPlainOk = ph.textContent === 'Type / for commands or ? to jump\u2026' && ph.querySelectorAll('[data-part="placeholder-sep"]').length === 0 && ph.firstChild === firstNode;
+      el.placeholder = 'Ask \u00b7 /';
+      const customOk = ph.textContent === 'Ask \u00b7 /' && ph.querySelectorAll('[data-part="placeholder-sep"]').length === 1;
+      el.placeholder = '';
+      el.mode = 'search';
+      el.openAndFocus();
       await raf2();
-      const emptyRestored = inp.hasAttribute('data-empty');
-      el.remove();
-      return { byWidth, emptyBefore, emptyOnChar, emptyOnQuote, emptyOnBullet, emptyOnCode, emptyRestored };
+      const searchOk = ph.textContent === 'Search this page\u2026' && ph.querySelectorAll('[data-part="placeholder-sep"]').length === 0 && isPhVis() && inp.getAttribute('aria-label') === 'Search this page';
+      el.closeModal(false);
+      el.mode = 'dock';
+      await raf2();
+      const dockRestoredOk = ph.textContent === 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @' && ph.querySelectorAll('[data-part="placeholder-sep"]').length === 5;
+
+      // Target pill visible: overlay stays locked to input row (never jumps to row 1).
+      el.target = { id: 't1', label: 'Thread', clearable: true };
+      await raf2();
+      const pill = el.querySelector('[data-part="target"]');
+      const pillAligned = Math.abs(ph.getBoundingClientRect().top - inp.getBoundingClientRect().top) <= 0.5
+        && inp.getBoundingClientRect().top >= pill.getBoundingClientRect().bottom;
+      el.target = null;
+
+      // RTL: overlay mirrors to the exact input rect and stays right of Send with 0 overflow.
+      document.documentElement.dir = 'rtl';
+      await raf2();
+      const rInp = inp.getBoundingClientRect();
+      const rPh = ph.getBoundingClientRect();
+      const rSend = el.querySelector('[data-part="send"]').getBoundingClientRect();
+      const rRange = document.createRange();
+      rRange.selectNodeContents(ph);
+      const rtlOk = Math.abs(rPh.left - rInp.left) <= 0.5 && Math.abs(rPh.right - rInp.right) <= 0.5
+        && rPh.left >= rSend.right - 0.5 && Math.abs(rRange.getBoundingClientRect().right - rInp.right) <= 1
+        && ph.scrollWidth <= ph.clientWidth;
+      document.documentElement.dir = 'ltr';
+
+      // Keep el mounted momentarily for AXTree, contrast, forced-colors, and narrow-mobile viewport checks.
+      window.__phEl = el;
+      return {
+        byWidth, missingOverlay: false, hitIsInput, emptyBefore, emptyKidsBefore, ariaLabel,
+        visAfterFocus, visOnCompStart, emptyOnCompStart, visOnCompEmptyInput, visOnCompCancel,
+        visOnCompCommit, visAfterCompClear, emptyOnChar, barShift: Math.abs(barHOnChar - barH0),
+        baselineDelta, startDelta, emptyOnQuote, emptyOnBullet, emptyOnCode, emptyRestored,
+        emptyKidsAfter, visOnPaste, visAfterPasteClear, replySameNodes, cmdPlainOk, customOk,
+        searchOk, dockRestoredOk, pillAligned, rtlOk,
+      };
     })()`);
 
     const byWidth = res['byWidth'] as Record<string, Record<string, unknown>>;
-    for (const w of [320, 360, 390, 443, 851, 1440]) {
+    assert.equal(res['missingOverlay'], false, 'omnibox must mount [data-part="placeholder"] sibling overlay');
+    for (const w of [320, 360, 375, 390, 443, 851, 1440]) {
       const m = byWidth[String(w)]!;
       const ph = String(m['placeholder']);
+      assert.equal(ph, 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @', `${w}px: exact delimited placeholder`);
+      assert.equal(m['phText'], ph, `${w}px: overlay textContent must match inp.placeholder`);
+      assert.equal(m['sepCount'], 5, `${w}px: expected 5 middle-dot separator spans`);
+      assert.equal(m['beforeContent'], 'none', `${w}px: zero double-rendered ::before placeholder`);
       assert.ok((m['barH'] as number) <= 52, `${w}px: resting omnibox height must stay <= 52px, got ${m['barH']}`);
-      assert.equal(m['whiteSpace'], 'nowrap', `${w}px: placeholder ::before must stay nowrap`);
-      assert.equal(m['overflow'], 'hidden', `${w}px: placeholder ::before must clip overflow`);
-      assert.equal(m['textOverflow'], 'ellipsis', `${w}px: placeholder ::before must ellipsis-truncate`);
+      assert.ok((m['topDelta'] as number) <= 0.5 && (m['leftDelta'] as number) <= 0.5, `${w}px: overlay must align with input rect (top=${m['topDelta']}, left=${m['leftDelta']})`);
+      assert.ok(Math.abs((m['phH'] as number) - (m['inpH'] as number)) <= 0.5, `${w}px: overlay height ${m['phH']} must match input height ${m['inpH']}`);
+      assert.equal(m['whiteSpace'], 'nowrap', `${w}px: placeholder overlay must stay nowrap`);
+      assert.equal(m['overflow'], 'hidden', `${w}px: placeholder overlay must clip overflow`);
+      assert.equal(m['textOverflow'], 'ellipsis', `${w}px: placeholder overlay must ellipsis-truncate`);
+      assert.equal(m['pointerEvents'], 'none', `${w}px: placeholder overlay must be pointer-events: none`);
+      assert.equal(m['ariaHidden'], 'true', `${w}px: placeholder overlay must be aria-hidden="true"`);
       assert.equal(m['inputWhiteSpace'], 'pre-wrap', `${w}px: typed editor content must keep pre-wrap`);
       assert.equal(m['emptyAttr'], true, `${w}px: empty resting input must carry data-empty`);
       for (const sym of ['?', '>', '#', '/', '@']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
       for (const removed of [':']) assert.equal(ph.includes(removed), false, `${w}px: zero ${removed} in placeholder`);
-      assert.ok((m['textW'] as number) <= (m['inpW'] as number), `${w}px must fit full placeholder (textW=${m['textW']} > inpW=${m['inpW']})`);
+      assert.ok((m['textW'] as number) > 0 && (m['textW'] as number) <= (m['inpW'] as number) + 0.5, `${w}px must fit full placeholder (textW=${m['textW']} vs inpW=${m['inpW']})`);
+      assert.ok((m['phClientW'] as number) > 0 && (m['phScrollW'] as number) <= (m['phClientW'] as number), `${w}px overlay must be visible and unclipped (${m['phScrollW']} vs ${m['phClientW']})`);
     }
+    assert.equal(res['hitIsInput'], true, 'clicks/taps over placeholder must hit input directly');
     assert.equal(res['emptyBefore'], true);
-    assert.equal(res['emptyOnChar'], false, 'placeholder must hide on first character');
+    assert.equal(res['emptyKidsBefore'], 0, 'zero residual DOM inside empty contenteditable');
+    assert.equal(res['ariaLabel'], 'Message or command');
+    assert.equal(res['visAfterFocus'], true, 'placeholder stays visible on empty focus');
+    assert.equal(res['visOnCompStart'], false, 'placeholder must hide synchronously on compositionstart');
+    assert.equal(res['emptyOnCompStart'], false, 'data-empty must clear synchronously on compositionstart');
+    assert.equal(res['visOnCompEmptyInput'], false, 'placeholder must stay hidden during empty IME input');
+    assert.equal(res['visOnCompCancel'], true, 'placeholder must reappear after cancelled IME compositionend');
+    assert.equal(res['visOnCompCommit'], false, 'placeholder must stay hidden after committed IME compositionend');
+    assert.equal(res['visAfterCompClear'], true, 'placeholder must reappear after clearing IME text');
+    assert.equal(res['emptyOnChar'], false, 'placeholder must hide synchronously on first character');
+    assert.ok((res['barShift'] as number) <= 0.5, `0px CLS on first char, got ${res['barShift']}`);
+    assert.ok((res['baselineDelta'] as number) <= 0.5, `caret/text baseline mismatch: ${res['baselineDelta']}px`);
+    assert.ok((res['startDelta'] as number) <= 0.5, `inline-start mismatch: ${res['startDelta']}px`);
     assert.equal(res['emptyOnQuote'], false, 'placeholder must hide on blockquote markdown');
     assert.equal(res['emptyOnBullet'], false, 'placeholder must hide on bullet markdown');
     assert.equal(res['emptyOnCode'], false, 'placeholder must hide on fenced code markdown');
-    assert.equal(res['emptyRestored'], true, 'placeholder must reappear when cleared');
+    assert.equal(res['emptyRestored'], true, 'placeholder must reappear synchronously when cleared');
+    assert.equal(res['emptyKidsAfter'], 0, 'zero residual DOM inside cleared contenteditable');
+    assert.equal(res['visOnPaste'], false, 'placeholder must hide synchronously on paste');
+    assert.equal(res['visAfterPasteClear'], true, 'placeholder must reappear after clearing pasted text');
+    assert.equal(res['replySameNodes'], true, 'direct inp.placeholder swap must reuse overlay nodes in place');
+    assert.equal(res['cmdPlainOk'], true, 'COMMANDS_PLACEHOLDER swap must render 0 separator spans in place');
+    assert.equal(res['customOk'], true, 'custom placeholder with middle dot must render 1 separator span');
+    assert.equal(res['searchOk'], true, 'mode="search" must render plain placeholder with 0 separator spans');
+    assert.equal(res['dockRestoredOk'], true, 'returning to dock mode must restore default 5-separator placeholder');
+    assert.equal(res['pillAligned'], true, 'overlay must stay aligned with input when target pill is visible');
+    assert.equal(res['rtlOk'], true, 'RTL overlay must mirror input rect without overlapping Send or clipping');
+
+    // AXTree exposes clean combobox aria-label and zero unignored placeholder/dot StaticText fragments.
+    const ax = await cdp!.send('Accessibility.getFullAXTree');
+    const axNodes = ((ax['nodes'] as Array<{ ignored?: boolean; role?: { value?: string }; name?: { value?: string } }>) ?? [])
+      .filter((n) => !n.ignored);
+    assert.ok(axNodes.some((n) => n.role?.value === 'combobox' && n.name?.value === 'Message or command'), 'AXTree must expose combobox with clean aria-label');
+    assert.equal(
+      axNodes.some((n) => n.role?.value === 'StaticText' && (n.name?.value?.includes('\u00b7') || n.name?.value === 'Message')),
+      false,
+      'AXTree must exclude aria-hidden placeholder fragments',
+    );
+
+    // Computed alpha & contrast across all themes x light/dark (words/sigils >= 4.5:1, dots noticeably lighter & visible).
+    for (const theme of ['default', 'warm-paper', 'terminal', 'terminal-one-dark'] as const) {
+      for (const scheme of ['light', 'dark'] as const) {
+        await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+        const c = await cdp!.eval<{ textAlpha: number; dotAlpha: number; textRatio: number; dotRatio: number; matchesMuted: boolean }>(`(() => {
+          const root = document.documentElement;
+          root.dataset.theme = '${theme}';
+          root.style.colorScheme = '${scheme}';
+          const el = window.__phEl;
+          const ph = el.querySelector('[data-part="placeholder"]');
+          const sep = ph.querySelector('[data-part="placeholder-sep"]');
+          const probe = document.createElement('span');
+          probe.style.color = 'var(--imp-fg-muted)';
+          el.appendChild(probe);
+          const muted = getComputedStyle(probe).color;
+          probe.remove();
+          const cvs = document.createElement('canvas'); cvs.width = cvs.height = 1;
+          const ctx = cvs.getContext('2d', { willReadFrequently: true });
+          const parse = (s) => {
+            if (!s || s === 'transparent') return [0, 0, 0, 0];
+            ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = s; ctx.fillRect(0, 0, 1, 1);
+            const d = ctx.getImageData(0, 0, 1, 1).data;
+            return [d[0], d[1], d[2], d[3] / 255];
+          };
+          const blend = (fg, bg) => [fg[0]*fg[3]+bg[0]*(1-fg[3]), fg[1]*fg[3]+bg[1]*(1-fg[3]), fg[2]*fg[3]+bg[2]*(1-fg[3])];
+          const lum = (rgb) => {
+            const ch = (v) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+            return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2]);
+          };
+          const ratio = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+          const bg = parse(getComputedStyle(el.querySelector('[data-part="bar"]')).backgroundColor);
+          const tc = getComputedStyle(ph).color;
+          const fg = parse(tc);
+          const dg = parse(getComputedStyle(sep).color);
+          return { textAlpha: fg[3], dotAlpha: dg[3], textRatio: ratio(blend(fg, bg), bg), dotRatio: ratio(blend(dg, bg), bg), matchesMuted: tc === muted };
+        })()`);
+        const tag = `${theme}/${scheme}`;
+        assert.equal(c.matchesMuted, true, `${tag}: placeholder words/sigils must keep --imp-fg-muted`);
+        assert.ok(c.textRatio >= 4.5, `${tag}: placeholder text contrast ${c.textRatio.toFixed(2)} < 4.5`);
+        assert.ok(c.dotAlpha > 0.15 && c.dotAlpha < c.textAlpha * 0.6, `${tag}: dot alpha ${c.dotAlpha.toFixed(2)} must be noticeably lower than text ${c.textAlpha.toFixed(2)}`);
+        assert.ok(c.dotRatio >= 1.4 && c.dotRatio < c.textRatio * 0.5, `${tag}: dot contrast ${c.dotRatio.toFixed(2)} must be visible yet much lower than text ${c.textRatio.toFixed(2)}`);
+      }
+    }
+
+    // forced-colors: active uses opaque GrayText on separator spans.
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+    const fcSep = await cdp!.eval<{ sep: string; gray: string; ph: string }>(`(() => {
+      const el = window.__phEl;
+      const ph = el.querySelector('[data-part="placeholder"]');
+      const sep = ph.querySelector('[data-part="placeholder-sep"]');
+      const probe = document.createElement('span');
+      probe.style.color = 'GrayText';
+      el.appendChild(probe);
+      const gray = getComputedStyle(probe).color;
+      probe.remove();
+      return { sep: getComputedStyle(sep).color, gray, ph: getComputedStyle(ph).color };
+    })()`);
+    assert.equal(fcSep.sep, fcSep.gray, `forced-colors separator must resolve to GrayText (got ${fcSep.sep} vs ${fcSep.gray})`);
+
+    // Narrow coarse mobile with 2 extra 44px action buttons (attach + mic + send) in monospace terminal theme.
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'any-pointer', value: 'coarse' }] });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    for (const w of [320, 360, 375, 443] as const) {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: w === 375 ? 812 : w === 443 ? 862 : 800, deviceScaleFactor: 2, mobile: true });
+      const nm = await cdp!.eval<Record<string, number>>(`(async () => {
+        document.documentElement.dataset.theme = 'terminal';
+        const stage = document.getElementById('stage');
+        stage.style.padding = '8px';
+        const el = window.__phEl;
+        const acts = el.querySelector('[data-part="actions"]');
+        while (acts.querySelectorAll('[data-fake-act]').length < 2) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.dataset.fakeAct = '1';
+          b.style.cssText = 'inline-size:44px;block-size:44px;padding:0;border:0;flex:none;';
+          acts.prepend(b);
+        }
+        const out = {};
+        for (const [k, text] of [['msg', 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @'], ['rep', 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @']]) {
+          el.placeholder = text;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const bar = el.querySelector('[data-part="bar"]');
+          const ph = el.querySelector('[data-part="placeholder"]');
+          const inp = el.querySelector('[data-part="input"]');
+          out[k + 'BarH'] = bar.getBoundingClientRect().height;
+          out[k + 'Sw'] = ph.scrollWidth;
+          out[k + 'Cw'] = ph.clientWidth;
+          out[k + 'BarOv'] = bar.scrollWidth - bar.clientWidth;
+          out[k + 'RightGap'] = acts.getBoundingClientRect().left - ph.getBoundingClientRect().right;
+          out[k + 'InpH'] = inp.getBoundingClientRect().height;
+        }
+        return out;
+      })()`);
+      for (const k of ['msg', 'rep'] as const) {
+        assert.ok(nm[`${k}BarH`]! <= 52, `${w}px ${k}: barH <= 52, got ${nm[`${k}BarH`]}`);
+        assert.ok(nm[`${k}BarOv`]! <= 0, `${w}px ${k}: bar overflow ${nm[`${k}BarOv`]}`);
+        assert.ok(nm[`${k}RightGap`]! >= 0, `${w}px ${k}: placeholder overlaps actions (${nm[`${k}RightGap`]})`);
+        assert.ok(nm[`${k}Cw`]! > 0, `${w}px ${k}: placeholder overlay must be visible (cw=${nm[`${k}Cw`]})`);
+        if (w >= 360) {
+          assert.ok(nm[`${k}Sw`]! <= nm[`${k}Cw`]!, `${w}px ${k}: monospace placeholder clipped (${nm[`${k}Sw`]} > ${nm[`${k}Cw`]})`);
+        }
+      }
+    }
+
+    // Restore default stage, theme, media, and viewport.
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.eval(`(() => {
+      document.documentElement.dataset.theme = 'default';
+      document.documentElement.style.colorScheme = '';
+      document.getElementById('stage').style.padding = '';
+      window.__phEl?.remove();
+      delete window.__phEl;
+    })()`);
   });
 
   it('Edge 3: <imp-feed> 10k variable-height virtualization (< 80 DOM, p95 <= 16.6ms), 30-delta stream pin, 0px unpin append & <= 1px history prepend', async () => {

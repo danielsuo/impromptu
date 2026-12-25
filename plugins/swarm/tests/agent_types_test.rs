@@ -698,3 +698,52 @@ lifecycle = "scoped"
     assert_eq!(bounds.token_job, Some(TokenJob::Coding));
     assert_eq!(bounds.allowed_peers, Some(vec!["lead".into()]));
 }
+
+#[test]
+fn catalog_skips_peer_runtime_agent_profiles_and_keeps_native_validation_strict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[agents.worker]
+description = "native imp worker"
+
+[agents.agy]
+runtime = "acp"
+display_name = "AGY Builder"
+mcp_capabilities = ["store", "swarm"]
+
+[agents.agy.runtime_config]
+preset = "agy"
+
+[agents.claude]
+runtime = "claude"
+display_name = "Claude Reviewer"
+model = "sonnet"
+"#,
+    )
+    .unwrap();
+    let root = load_config_json(&cfg).unwrap();
+    let cat = AgentCatalog::from_config_root(&root, &cfg).expect("mixed native + peer config");
+    assert!(cat.agents.contains_key(&AgentTypeId::parse("worker").unwrap()));
+    assert!(!cat.agents.contains_key(&AgentTypeId::parse("agy").unwrap()));
+    assert!(!cat.agents.contains_key(&AgentTypeId::parse("claude").unwrap()));
+
+    for bad in [
+        "[agents.bad]\nruntime = \"\"\n",
+        "[agents.bad]\nruntime = \"   \"\n",
+        "[agents.bad]\nruntime = \" imp \"\n",
+        "[agents.bad]\nruntime = \" exec \"\n",
+        "[agents.bad]\nruntime = 42\n",
+        "[agents.bad]\nruntime = \"imp\"\ndisplay_name = \"nope\"\n",
+        "[agents.bad]\ndisplay_name = \"nope\"\n",
+    ] {
+        std::fs::write(&cfg, bad).unwrap();
+        let bad_root = load_config_json(&cfg).unwrap();
+        assert!(
+            AgentCatalog::from_config_root(&bad_root, &cfg).is_err(),
+            "must fail closed on: {bad}"
+        );
+    }
+}

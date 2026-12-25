@@ -703,6 +703,33 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertNil(SessionCookie.parse(setCookieHeader: "imp_ui_session=abc; HttpOnly; Secure; Path=/imp; Domain=evil.com", serverURL: serverURL, fallbackExpiresAtMs: baseNowMs + 900_000, nowMs: baseNowMs))
         XCTAssertNil(SessionCookie.parse(setCookieHeader: "imp_ui_session=abc; HttpOnly; Secure; Path=/", serverURL: serverURL, fallbackExpiresAtMs: baseNowMs + 900_000, nowMs: baseNowMs))
 
+        // Cleartext LAN HTTP (including unqualified single-label hosts and *.localhost) accepts
+        // non-Secure HttpOnly cookies and rejects Secure cookies that WKWebView would drop.
+        for rawLAN in ["http://192.168.1.42:7700", "http://box.local:7700", "http://macbook:7700", "http://app.localhost:7700"] {
+            let lanURL = try NormalizedServerURL.parse(rawLAN, requireExplicitScheme: true)
+            XCTAssertNil(
+                SessionCookie.parse(
+                    setCookieHeader: "imp_ui_session=lan1; HttpOnly; SameSite=Lax; Path=/; Max-Age=900; Secure",
+                    serverURL: lanURL,
+                    fallbackExpiresAtMs: baseNowMs + 900_000,
+                    nowMs: baseNowMs
+                ),
+                "expected Secure cookie to be rejected on \(rawLAN)"
+            )
+            let lanCookie = try XCTUnwrap(
+                SessionCookie.parse(
+                    setCookieHeader: "imp_ui_session=lan1; HttpOnly; SameSite=Lax; Path=/; Max-Age=900",
+                    serverURL: lanURL,
+                    fallbackExpiresAtMs: baseNowMs + 900_000,
+                    nowMs: baseNowMs
+                ),
+                "expected non-Secure HttpOnly cookie to succeed on \(rawLAN)"
+            )
+            XCTAssertFalse(lanCookie.isSecure)
+            XCTAssertTrue(lanCookie.isHTTPOnly)
+            XCTAssertNotNil(lanCookie.makeHTTPCookie(nowMs: baseNowMs))
+        }
+
         // Comma-joined Set-Cookie with Expires date succeeds.
         let joined = "other=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, imp_ui_session=tok99; HttpOnly; SameSite=Lax; Path=/imp; Max-Age=900; Secure"
         let parsed = try XCTUnwrap(SessionCookie.parse(setCookieHeader: joined, serverURL: serverURL, fallbackExpiresAtMs: baseNowMs + 900_000, nowMs: baseNowMs))
@@ -2075,5 +2102,13 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "../ui/dist/theme.css", manifestURL: pagesManifest))
         XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "/ui/dist/theme.css", manifestURL: pagesManifest))
         XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "demo.sqlite", manifestURL: pagesManifest))
+
+        // Large monotonic patch numbers (e.g. 0.0.1420) parse and compare numerically.
+        let vOld = try XCTUnwrap(UIBundleManifest.parseSemver("0.0.4"))
+        let vCur = try XCTUnwrap(UIBundleManifest.parseSemver("0.0.1420"))
+        let vFuture = try XCTUnwrap(UIBundleManifest.parseSemver("0.0.9999"))
+        XCTAssertTrue(vOld < vCur)
+        XCTAssertTrue(vCur < vFuture)
+        XCTAssertNil(UIBundleManifest.parseSemver("0.0.01420"))
     }
 }

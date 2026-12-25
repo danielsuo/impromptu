@@ -159,10 +159,9 @@ pub fn parse_window_duration_ms(raw: &str) -> Option<i64> {
         (n, 60_000_i64)
     } else if let Some(n) = s.strip_suffix('h') {
         (n, 3_600_000_i64)
-    } else if let Some(n) = s.strip_suffix('d') {
-        (n, 86_400_000_i64)
     } else {
-        return None;
+        let n = s.strip_suffix('d')?;
+        (n, 86_400_000_i64)
     };
     num_str
         .trim()

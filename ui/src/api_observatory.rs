@@ -855,7 +855,7 @@ fn decode_versioned_profile_row(
     })
 }
 
-pub(super) fn list_quota_profiles_readonly(
+pub(crate) fn list_quota_profiles_readonly(
     store: &Store,
 ) -> Result<Vec<VersionedRow<QuotaProfile>>, String> {
     let target = telemetry_store(store)?;
@@ -1045,10 +1045,10 @@ pub(super) fn hydrate_profile_rows_readonly(
                         );
                     }
                 }
-                QuotaConstraint::SharedPoolGuardrail { axes, .. } => {
-                    if axes.iter().any(|a| a.local_mine.is_unavailable()) {
-                        has_missing_local_mine = true;
-                    }
+                QuotaConstraint::SharedPoolGuardrail { axes, .. }
+                    if axes.iter().any(|a| a.local_mine.is_unavailable()) =>
+                {
+                    has_missing_local_mine = true;
                 }
                 _ => {}
             }

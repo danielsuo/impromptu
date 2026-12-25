@@ -10,14 +10,16 @@ pub use spec::{
 
 use crate::model::{
     DataOwnershipSpec, GridPlacement, MountMode, OwnedCollectionSpec, ParamLinkBinding,
-    ParamMigration, ParamType, PerTierLayoutDeltas, SharedSourceKind, ViewCapabilityManifest,
-    ViewDiagnostic, ViewOrigin, ViewParadigm, ViewParamDef, ViewPlacement, ViewSurface,
-    ViewTrustRing, ViewValidationReport, ERR_CAPABILITY_DENIED, ERR_SHARED_DATA_PROTECTED,
-    ERR_TAINT_BLOCKED, ERR_VIEW_LINK_CYCLE, MAX_BOARD_LANES, MAX_CHART_SERIES, MAX_DOC_ID_LEN,
-    MAX_KPIS_PER_STRIP, MAX_NODE_ID_LEN, MAX_OWNED_COLLECTION_ROWS, MAX_PAGE_ID_LEN,
-    MAX_PRIMARY_REGIONS_WARN, MAX_QUERY_LIMIT, MAX_RPC_POLL_MS, MAX_SLUG_LEN, MAX_SNAPSHOT_READS,
-    MAX_SPLIT_RATIO, MAX_VIEW_ATOMS, MAX_VIEW_DEPTH, MAX_VIEW_SOURCES, MAX_VIEW_SPEC_BYTES,
-    MAX_WIDGET_SOURCE_BYTES, MIN_RPC_POLL_MS, MIN_SPLIT_RATIO,
+    ParamMigration, ParamMigrationOp, ParamType, PerTierLayoutDeltas, RollupAgg,
+    RollupSourceQuery, SharedSourceKind, ViewCapabilityManifest, ViewDiagnostic, ViewOrigin,
+    ViewParadigm, ViewParamDef, ViewPlacement, ViewSurface, ViewTriggerBudget, ViewTrustRing,
+    ViewValidationReport, ERR_CAPABILITY_DENIED, ERR_SHARED_DATA_PROTECTED, ERR_TAINT_BLOCKED,
+    ERR_VIEW_LINK_CYCLE, MAX_BOARD_LANES, MAX_CHART_SERIES, MAX_DOC_ID_LEN, MAX_KPIS_PER_STRIP,
+    MAX_NODE_ID_LEN, MAX_OWNED_COLLECTION_ROWS, MAX_PAGE_ID_LEN, MAX_PRIMARY_REGIONS_WARN,
+    MAX_QUERY_LIMIT, MAX_ROLLUP_METRICS, MAX_RPC_POLL_MS, MAX_SLUG_LEN, MAX_SNAPSHOT_READS,
+    MAX_SPLIT_RATIO, MAX_TRIGGER_RUNS_PER_DAY, MAX_TRIGGER_TOKENS_PER_RUN, MAX_VIEW_ATOMS,
+    MAX_VIEW_DEPTH, MAX_VIEW_SOURCES, MAX_VIEW_SPEC_BYTES, MAX_WIDGET_SOURCE_BYTES,
+    MIN_RPC_POLL_MS, MIN_SPLIT_RATIO, MIN_TRIGGER_INTERVAL_MS,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -1436,7 +1438,129 @@ pub fn validate_and_resolve_param_values(
     Ok(resolved)
 }
 
-/// Applies declarative `ParamMigration`s from `from_ver` -> `to_ver` when updating a `ViewClass`.
+/// Validates declarative `ParamMigration` entries on `view_class_save`.
+pub fn validate_param_migrations(
+    migrations: &[ParamMigration],
+    path: &str,
+    col: &mut Collector,
+) {
+    for (idx, m) in migrations.iter().enumerate() {
+        let mp = format!("{path}[{idx}]");
+        if m.from_version < 1 || m.to_version <= m.from_version {
+            col.err(
+                &mp,
+                "invalid_migration_version",
+                format!(
+                    "param_migration requires 1 <= from_version ({}) < to_version ({})",
+                    m.from_version, m.to_version
+                ),
+                None,
+            );
+        }
+        if !is_valid_ident(&m.param) {
+            col.err(
+                format!("{mp}.param"),
+                "invalid_identifier",
+                format!("param_migration param '{}' is invalid", m.param),
+                None,
+            );
+        }
+        match m.op {
+            ParamMigrationOp::Rename => match m.to_param.as_deref() {
+                Some(dest) if is_valid_ident(dest) && dest != m.param => {}
+                Some(dest) => col.err(
+                    format!("{mp}.to_param"),
+                    "invalid_identifier",
+                    format!("rename migration to_param '{dest}' must be a distinct valid identifier"),
+                    None,
+                ),
+                None => col.err(
+                    format!("{mp}.to_param"),
+                    "missing_field",
+                    "rename migration requires 'to_param'",
+                    None,
+                ),
+            },
+            ParamMigrationOp::SetDefault => match m.default_value.as_ref() {
+                Some(dv) if !dv.is_null() => {
+                    scan_tree(dv, &format!("{mp}.default_value"), 0, 6, false, true, col);
+                }
+                _ => col.err(
+                    format!("{mp}.default_value"),
+                    "missing_field",
+                    "set_default migration requires non-null 'default_value'",
+                    None,
+                ),
+            },
+            ParamMigrationOp::Drop => {}
+            ParamMigrationOp::MapValue => match m.value_map.as_ref() {
+                Some(vmap) if !vmap.is_empty() => {
+                    for (k, v) in vmap {
+                        if is_proto_segment(k) {
+                            col.err(
+                                format!("{mp}.value_map"),
+                                "prototype_key",
+                                format!("forbidden key '{k}'"),
+                                None,
+                            );
+                        }
+                        scan_tree(v, &format!("{mp}.value_map.{k}"), 0, 6, false, true, col);
+                    }
+                }
+                _ => col.err(
+                    format!("{mp}.value_map"),
+                    "missing_field",
+                    "map_value migration requires a non-empty 'value_map'",
+                    None,
+                ),
+            },
+        }
+    }
+}
+
+fn scalar_map_key(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn apply_single_migration(out: &mut Map<String, Value>, m: &ParamMigration) {
+    match m.op {
+        ParamMigrationOp::Rename => {
+            if let Some(ref dest) = m.to_param {
+                if let Some(v) = out.remove(&m.param) {
+                    out.entry(dest.clone()).or_insert(v);
+                }
+            }
+        }
+        ParamMigrationOp::SetDefault => {
+            if !out.contains_key(&m.param) {
+                if let Some(ref dv) = m.default_value {
+                    out.insert(m.param.clone(), dv.clone());
+                }
+            }
+        }
+        ParamMigrationOp::Drop => {
+            out.remove(&m.param);
+        }
+        ParamMigrationOp::MapValue => {
+            if let (Some(cur_key), Some(ref vmap)) =
+                (out.get(&m.param).and_then(scalar_map_key), &m.value_map)
+            {
+                if let Some(mapped) = vmap.get(&cur_key) {
+                    out.insert(m.param.clone(), mapped.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Applies declarative `ParamMigration`s from `from_ver` -> `to_ver` (supporting both direct
+/// `from_ver -> to_ver` rules and sequential multi-step `v1 -> v2 -> ... -> vK` chains while
+/// preserving declaration order within each version step).
 pub fn apply_param_migrations(
     current: &Map<String, Value>,
     migrations: &[ParamMigration],
@@ -1444,39 +1568,27 @@ pub fn apply_param_migrations(
     to_ver: u32,
 ) -> Map<String, Value> {
     let mut out = current.clone();
-    for m in migrations {
-        if m.from_version != from_ver || m.to_version != to_ver {
-            continue;
-        }
-        match m.op {
-            crate::model::ParamMigrationOp::Rename => {
-                if let Some(ref dest) = m.to_param {
-                    if let Some(v) = out.remove(&m.param) {
-                        out.entry(dest.clone()).or_insert(v);
-                    }
-                }
-            }
-            crate::model::ParamMigrationOp::SetDefault => {
-                if !out.contains_key(&m.param) {
-                    if let Some(ref dv) = m.default_value {
-                        out.insert(m.param.clone(), dv.clone());
-                    }
-                }
-            }
-            crate::model::ParamMigrationOp::Drop => {
-                out.remove(&m.param);
-            }
-            crate::model::ParamMigrationOp::MapValue => {
-                if let (Some(cur_str), Some(ref vmap)) = (
-                    out.get(&m.param).and_then(Value::as_str).map(str::to_string),
-                    &m.value_map,
-                ) {
-                    if let Some(mapped) = vmap.get(&cur_str) {
-                        out.insert(m.param.clone(), mapped.clone());
-                    }
-                }
+    if from_ver >= to_ver || migrations.is_empty() {
+        return out;
+    }
+    let mut cur_ver = from_ver;
+    while cur_ver < to_ver {
+        // Prefer the longest valid jump starting at `cur_ver` and landing `<= to_ver` so an
+        // explicit `v1 -> v3` migration takes precedence, otherwise step `v1 -> v2 -> v3`.
+        let next_ver = migrations
+            .iter()
+            .filter(|m| m.from_version == cur_ver && m.to_version > cur_ver && m.to_version <= to_ver)
+            .map(|m| m.to_version)
+            .max();
+        let Some(target) = next_ver else {
+            break;
+        };
+        for m in migrations {
+            if m.from_version == cur_ver && m.to_version == target {
+                apply_single_migration(&mut out, m);
             }
         }
+        cur_ver = target;
     }
     out
 }
@@ -1565,6 +1677,11 @@ pub fn validate_placement(surface: ViewSurface, placement: &ViewPlacement) -> Re
         );
     }
     if surface == ViewSurface::Page {
+        if placement.page_nav == Some(crate::model::PageNavMode::Actions) {
+            return Err(
+                "invalid_page_nav: placement.page_nav 'actions' is reserved for built-in pages (use 'primary' or 'none')".into(),
+            );
+        }
         let Some(ref pslug) = placement.page_slug else {
             return Err("invalid_page_slug: surface 'page' requires placement.page_slug ('v_<slug>')".into());
         };
@@ -1584,6 +1701,19 @@ pub fn validate_placement(surface: ViewSurface, placement: &ViewPlacement) -> Re
 pub fn check_param_link_cycles(
     instance_bindings: &BTreeMap<String, Vec<ParamLinkBinding>>,
 ) -> Result<(), String> {
+    check_view_link_cycles(instance_bindings, &BTreeMap::new())
+}
+
+/// Rejects self-loops and multi-hop cycles across the combined inter-view reactive graph:
+/// - `link_bindings` (`from_instance -> target_instance` parameter flow), and
+/// - `follows_selection` (`follower -> {sources}` edges, representing `source -> follower`
+///   selection flow)
+///
+/// Returns deterministic `E_VIEW_LINK_CYCLE` on any cycle (`specs/views.md` 4.3.2).
+pub fn check_view_link_cycles(
+    instance_bindings: &BTreeMap<String, Vec<ParamLinkBinding>>,
+    follows_selection: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), String> {
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (owner_id, bindings) in instance_bindings {
         for b in bindings {
@@ -1598,6 +1728,16 @@ pub fn check_param_link_cycles(
                 ));
             }
             adj.entry(src.to_string()).or_default().insert(dst.to_string());
+        }
+    }
+    for (follower, sources) in follows_selection {
+        for src in sources {
+            if src == follower {
+                return Err(format!(
+                    "{ERR_VIEW_LINK_CYCLE}: view_instance '{follower}' cannot follow its own selection"
+                ));
+            }
+            adj.entry(src.clone()).or_default().insert(follower.clone());
         }
     }
     let mut state: BTreeMap<String, u8> = BTreeMap::new();
@@ -1623,9 +1763,155 @@ pub fn check_param_link_cycles(
     for n in nodes {
         if state.get(&n).copied().unwrap_or(0) == 0 && dfs(&n, &adj, &mut state) {
             return Err(format!(
-                "{ERR_VIEW_LINK_CYCLE}: cyclic inter-view parameter link detected"
+                "{ERR_VIEW_LINK_CYCLE}: cyclic inter-view selection/parameter link detected"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates a free-form JSON object used in `view_saved_filter` or `view_rollup` rows against
+/// prototype pollution, control chars, NaN/Inf, and excessive nesting.
+pub fn validate_safe_json_map(map: &Map<String, Value>, path: &str) -> Result<(), String> {
+    let mut col = Collector::default();
+    let val = Value::Object(map.clone());
+    scan_tree(&val, path, 0, 8, false, true, &mut col);
+    if let Some(err) = col.first_error_summary() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Validates a bounded `RollupSourceQuery` (`1..=MAX_QUERY_LIMIT`, non-empty normalized tags,
+/// valid metric IDs/paths, positive optional `bucket_ms`).
+pub fn validate_rollup_source_query(q: &RollupSourceQuery) -> Result<(), String> {
+    if q.tags.is_empty() {
+        return Err("empty_field: source_query.tags must declare at least 1 tag".into());
+    }
+    for (label, list) in [
+        ("tags", Some(&q.tags)),
+        ("any_tags", q.any_tags.as_ref()),
+        ("exclude_tags", q.exclude_tags.as_ref()),
+    ] {
+        if let Some(items) = list {
+            for raw in items {
+                let t = raw.trim();
+                if t.is_empty() || is_proto_segment(t) || t.chars().any(char::is_control) {
+                    return Err(format!("invalid_tag: source_query.{label} entry '{raw}' is invalid"));
+                }
+            }
+        }
+    }
+    if q.limit < 1 || q.limit > MAX_QUERY_LIMIT {
+        return Err(format!(
+            "limit_out_of_range: source_query.limit ({}) must be in 1..={MAX_QUERY_LIMIT}",
+            q.limit
+        ));
+    }
+    if let Some(ref gb) = q.group_by {
+        if !is_valid_dotted_field_path(gb) {
+            return Err(format!(
+                "invalid_path: source_query.group_by '{gb}' must be a clean dotted field path"
+            ));
+        }
+    }
+    if let Some(bms) = q.bucket_ms {
+        if bms < 1_000 {
+            return Err("out_of_range: source_query.bucket_ms must be >= 1000".into());
+        }
+        if q.group_by.is_none() {
+            return Err("missing_field: source_query.bucket_ms requires source_query.group_by".into());
+        }
+    }
+    if q.metrics.len() > MAX_ROLLUP_METRICS {
+        return Err(format!(
+            "limit_out_of_range: source_query.metrics count ({}) exceeds {MAX_ROLLUP_METRICS}",
+            q.metrics.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for m in &q.metrics {
+        if !is_valid_ident(&m.id) {
+            return Err(format!("invalid_identifier: rollup metric id '{}' is invalid", m.id));
+        }
+        if !seen.insert(m.id.as_str()) {
+            return Err(format!("duplicate_id: duplicate rollup metric id '{}'", m.id));
+        }
+        match m.agg {
+            RollupAgg::Count => {
+                if let Some(ref p) = m.path {
+                    if !is_valid_dotted_field_path(p) {
+                        return Err(format!("invalid_path: rollup metric '{}' path '{p}' is invalid", m.id));
+                    }
+                }
+            }
+            RollupAgg::Sum | RollupAgg::Avg | RollupAgg::Min | RollupAgg::Max => {
+                let Some(ref p) = m.path else {
+                    return Err(format!(
+                        "missing_field: rollup metric '{}' ({:?}) requires 'path'",
+                        m.id, m.agg
+                    ));
+                };
+                if !is_valid_dotted_field_path(p) {
+                    return Err(format!("invalid_path: rollup metric '{}' path '{p}' is invalid", m.id));
+                }
+            }
+            RollupAgg::Pct => {
+                let Some(ref p) = m.path else {
+                    return Err(format!("missing_field: rollup metric '{}' (pct) requires 'path'", m.id));
+                };
+                if !is_valid_dotted_field_path(p) {
+                    return Err(format!("invalid_path: rollup metric '{}' path '{p}' is invalid", m.id));
+                }
+                if m.match_value.is_none() {
+                    return Err(format!(
+                        "missing_field: rollup metric '{}' (pct) requires 'match_value'",
+                        m.id
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_dotted_field_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() > 6 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        !seg.is_empty()
+            && !is_proto_segment(seg)
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+/// Validates mandatory `owns_trigger` budget fields (`specs/views.md` 4.3.3).
+pub fn validate_trigger_budget(budget: &ViewTriggerBudget) -> Result<(), String> {
+    if budget.min_interval_ms < MIN_TRIGGER_INTERVAL_MS {
+        return Err(format!(
+            "out_of_range: budget.min_interval_ms ({}) must be >= {MIN_TRIGGER_INTERVAL_MS}",
+            budget.min_interval_ms
+        ));
+    }
+    if budget.max_runs_per_day < 1 || budget.max_runs_per_day > MAX_TRIGGER_RUNS_PER_DAY {
+        return Err(format!(
+            "out_of_range: budget.max_runs_per_day ({}) must be in 1..={MAX_TRIGGER_RUNS_PER_DAY}",
+            budget.max_runs_per_day
+        ));
+    }
+    if budget.max_tokens_per_run > MAX_TRIGGER_TOKENS_PER_RUN {
+        return Err(format!(
+            "out_of_range: budget.max_tokens_per_run ({}) exceeds {MAX_TRIGGER_TOKENS_PER_RUN}",
+            budget.max_tokens_per_run
+        ));
     }
     Ok(())
 }

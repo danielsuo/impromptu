@@ -131,7 +131,8 @@ export class ImpInput extends ImpElement {
         if (ev.key === 'Enter' || ev.key === 'Escape') ev.stopPropagation();
         return;
       }
-      if (ev.key === 'Escape' && (this.clearable || this.type === 'search') && !this.disabled && !this.readonly && this.value.length > 0) {
+      if (ev.key === 'Escape' && !ev.defaultPrevented && (this.clearable || this.type === 'search') && !this.disabled && !this.readonly && this.value.length > 0) {
+        if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) { if (this.type === 'search') ev.preventDefault(); return; }
         ev.preventDefault(); ev.stopPropagation(); this.clear(); return;
       }
       if (ev.key === 'Enter' && !this.disabled && !ev.defaultPrevented) {

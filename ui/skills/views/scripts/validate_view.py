@@ -39,6 +39,24 @@ MAX_KPIS_PER_STRIP = 6
 MAX_CHART_SERIES = 7
 MAX_BOARD_LANES = 8
 MAX_PRIMARY_REGIONS_WARN = 5
+MAX_DESKTOP_ROW_HEIGHT_PX = 40
+MAX_MOBILE_ROW_HEIGHT_PX = 56
+MAX_BADGE_HEIGHT_PX = 24
+MIN_MOBILE_CONTENT_RATIO = 0.65
+MIN_DESKTOP_CONTENT_RATIO = 0.75
+MIN_FONT_SIZE_PX = 11
+MAX_FILTER_BARS_PER_REGION = 1
+MAX_FILTERS_PER_BAR_WARN = 4
+MAX_LIST_ROW_ACTIONS = 2
+MAX_FEED_CHIPS_WARN = 3
+MAX_TOOLBARS_PER_CONTAINER = 1
+MAX_SECTION_NESTING_DEPTH = 2
+KICKER_CLASS_RE = re.compile(
+    r"(?:^|[\s_-])(?:kicker|eyebrow)(?:$|[\s_-])", re.IGNORECASE
+)
+RAW_FONT_SIZE_RE = re.compile(
+    r"(?<![-\w])font-size\s*:\s*([0-9]*\.?[0-9]+)(px|rem|pt)\b", re.IGNORECASE
+)
 
 UI_DOCUMENT_SCHEMA_VERSION = 1
 MAX_DOC_ID_LEN = 96
@@ -1462,6 +1480,7 @@ def _validate_view_spec(
   gated_one_way: set[str] = set()
   kpis_by_region: dict[str, int] = {}
   primary_btns_by_region: dict[str, int] = {}
+  filter_bars_by_region: dict[str, int] = {}
   primary_focal_count = 0
   seen_atom_ids: set[str] = set()
 
@@ -1837,7 +1856,16 @@ def _validate_view_spec(
           _check_binding_path(
               atom.get(optk), f"{ap}.{optk}", col, params=params
           )
-      for ci, chip in enumerate(atom.get("chips", [])):
+      feed_chips = atom.get("chips", [])
+      if isinstance(feed_chips, list) and len(feed_chips) > MAX_FEED_CHIPS_WARN:
+        col.warn(
+            f"{ap}.chips",
+            "row_chip_sprawl",
+            f"feed declares {len(feed_chips)} chips per row; recommended"
+            f" ceiling is {MAX_FEED_CHIPS_WARN} (move extra metadata to"
+            " detail/disclosure)",
+        )
+      for ci, chip in enumerate(feed_chips):
         _check_binding_path(chip, f"{ap}.chips[{ci}]", col, params=params)
       _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
 
@@ -1877,7 +1905,22 @@ def _validate_view_spec(
               atom.get(optk), f"{ap}.{optk}", col, params=params
           )
       _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-      for ri, raid in enumerate(atom.get("row_actions", [])):
+      row_actions = atom.get("row_actions", [])
+      if (
+          isinstance(row_actions, list)
+          and len(row_actions) > MAX_LIST_ROW_ACTIONS
+      ):
+        col.err(
+            f"{ap}.row_actions",
+            "row_actions_overflow",
+            f"list declares {len(row_actions)} inline row_actions; maximum is"
+            f" {MAX_LIST_ROW_ACTIONS} to keep rows <="
+            f" {MAX_DESKTOP_ROW_HEIGHT_PX}px desktop / <="
+            f" {MAX_MOBILE_ROW_HEIGHT_PX}px mobile",
+            "Keep <= 2 primary inline row actions (<= 1 on mobile) and move"
+            " secondary actions into the detail drawer/sheet.",
+        )
+      for ri, raid in enumerate(row_actions):
         if raid not in actions:
           col.err(
               f"{ap}.row_actions[{ri}]",
@@ -2032,6 +2075,7 @@ def _validate_view_spec(
         )
 
     elif kind == "filter_bar":
+      filter_bars_by_region[reg_key] = filter_bars_by_region.get(reg_key, 0) + 1
       _check_exact_keys(
           atom,
           frozenset({
@@ -2054,7 +2098,18 @@ def _validate_view_spec(
         pv = atom.get(pkey)
         if pv is not None and pv not in params:
           col.err(f"{ap}.{pkey}", "unknown_param", f"unknown {pkey} {pv!r}")
-      for fi, fitem in enumerate(atom.get("filters", [])):
+      bar_filters = atom.get("filters", [])
+      if (
+          isinstance(bar_filters, list)
+          and len(bar_filters) > MAX_FILTERS_PER_BAR_WARN
+      ):
+        col.warn(
+            f"{ap}.filters",
+            "filter_bar_sprawl",
+            f"filter_bar declares {len(bar_filters)} filters; recommended"
+            f" ceiling is {MAX_FILTERS_PER_BAR_WARN} to stay on a single row",
+        )
+      for fi, fitem in enumerate(bar_filters):
         fp = f"{ap}.filters[{fi}]"
         if not isinstance(fitem, dict):
           col.err(fp, "invalid_type", "filter item must be an object")
@@ -2215,6 +2270,17 @@ def _validate_view_spec(
           f"region '{reg_key}' declares {count} primary buttons; at most 1"
           " primary CTA is allowed",
           "Demote secondary triggers to 'secondary', 'outline', or 'ghost'.",
+      )
+  for reg_key, count in sorted(filter_bars_by_region.items()):
+    if count > MAX_FILTER_BARS_PER_REGION:
+      col.err(
+          f"{path}.atoms",
+          "stacked_filter_bars",
+          f"region '{reg_key}' declares {count} filter_bar atoms; maximum is"
+          f" {MAX_FILTER_BARS_PER_REGION} (keep >="
+          f" {int(MIN_MOBILE_CONTENT_RATIO * 100)}% mobile / >="
+          f" {int(MIN_DESKTOP_CONTENT_RATIO * 100)}% desktop content height)",
+          "Merge narrowing controls into one single-row filter_bar.",
       )
   if primary_focal_count > MAX_PRIMARY_REGIONS_WARN:
     col.warn(
@@ -2892,6 +2958,37 @@ def _validate_ui_document(
             "missing_empty_label",
             "<imp-table> requires empty-label/emptyLabel",
         )
+      for rh_key in ("row-height", "rowHeight"):
+        if rh_key not in props:
+          continue
+        rh_raw = props[rh_key]
+        rh_val: float | None = None
+        if isinstance(rh_raw, (int, float)) and not isinstance(rh_raw, bool):
+          rh_val = float(rh_raw)
+        elif isinstance(rh_raw, str):
+          try:
+            rh_val = float(rh_raw.strip())
+          except ValueError:
+            rh_val = None
+        if rh_val is not None and rh_val > MAX_DESKTOP_ROW_HEIGHT_PX:
+          col.err(
+              f"{npath}.props.{rh_key}",
+              "row_height_overflow",
+              f"<imp-table> {rh_key}={rh_raw!r} exceeds desktop"
+              f" {MAX_DESKTOP_ROW_HEIGHT_PX}px row-height ceiling",
+              f"Set {rh_key} <= {MAX_DESKTOP_ROW_HEIGHT_PX} or omit it for the"
+              " adaptive 34px desktop / 44px coarse-pointer default.",
+          )
+    for cls_key in ("class", "className"):
+      cls_val = props.get(cls_key)
+      if isinstance(cls_val, str) and KICKER_CLASS_RE.search(cls_val):
+        col.err(
+            f"{npath}.props.{cls_key}",
+            "decorative_kicker",
+            f"decorative kicker/eyebrow class {cls_val!r} is banned",
+            "Place metadata inline in the title/status strip instead of"
+            " stacking a kicker line above headings.",
+        )
 
     if node.get("when") is not None and not _is_valid_binding_or_lit(
         node["when"], 0
@@ -2928,11 +3025,65 @@ def _validate_ui_document(
               "invalid each.source binding",
           )
         extra_depth = _measure_template(
-            each["template"], f"{npath}.each.template", 1
+            each["template"],
+            f"{npath}.each.template",
+            1,
+            in_row=tag in ("imp-row", "imp-list"),
+            in_card=tag == "imp-state-card",
+            sec_depth=1 if tag == "imp-section" else 0,
         )
     return extra_depth
 
-  def _measure_template(tmpl: dict[str, Any], tpath: str, d: int) -> int:
+  def _check_density_context(
+      node: dict[str, Any],
+      npath: str,
+      *,
+      in_row: bool,
+      in_card: bool,
+      sec_depth: int,
+  ) -> tuple[bool, bool, int]:
+    """Checks nested cards, deep sections, and oversized badges inside rows."""
+    ntag = node.get("tag")
+    nprops = node.get("props") if isinstance(node.get("props"), dict) else {}
+    if ntag == "imp-badge" and in_row and nprops.get("size") == "lg":
+      col.err(
+          f"{npath}.props.size",
+          "oversized_row_badge",
+          "<imp-badge size='lg'> inside a repeating row exceeds the"
+          f" {MAX_BADGE_HEIGHT_PX}px compact badge ceiling",
+          "Use default or size='sm' (20-24px painted height) inside rows.",
+      )
+    if ntag == "imp-state-card" and in_card:
+      col.err(
+          npath,
+          "nested_card",
+          "nested <imp-state-card> is banned",
+          "Separate sub-groups with 1px hairlines instead of nested cards.",
+      )
+    next_sec = sec_depth + (1 if ntag == "imp-section" else 0)
+    if ntag == "imp-section" and next_sec > MAX_SECTION_NESTING_DEPTH:
+      col.err(
+          npath,
+          "nested_section_depth",
+          f"<imp-section> nesting depth {next_sec} exceeds maximum"
+          f" {MAX_SECTION_NESTING_DEPTH}",
+          "Flatten nested sections into hairline rows or a detail pane.",
+      )
+    return (
+        in_row or ntag in ("imp-row", "imp-list"),
+        in_card or ntag == "imp-state-card",
+        next_sec,
+    )
+
+  def _measure_template(
+      tmpl: dict[str, Any],
+      tpath: str,
+      d: int,
+      *,
+      in_row: bool = False,
+      in_card: bool = False,
+      sec_depth: int = 0,
+  ) -> int:
     """Recursively validates and measures the depth of an each.template tree."""
     if d > limits["max_depth"]:
       col.err(
@@ -2942,11 +3093,22 @@ def _validate_ui_document(
       )
       return d
     sub_extra = _validate_node_common(tmpl, tpath)
+    nr, nc, ns = _check_density_context(
+        tmpl, tpath, in_row=in_row, in_card=in_card, sec_depth=sec_depth
+    )
     best = d + sub_extra
     for ci, ch in enumerate(tmpl.get("children") or []):
       if isinstance(ch, dict):
         best = max(
-            best, _measure_template(ch, f"{tpath}.children[{ci}]", d + 1)
+            best,
+            _measure_template(
+                ch,
+                f"{tpath}.children[{ci}]",
+                d + 1,
+                in_row=nr,
+                in_card=nc,
+                sec_depth=ns,
+            ),
         )
     return best
 
@@ -2984,6 +3146,19 @@ def _validate_ui_document(
             f"container '{nid}' has {kpi_children} <imp-kpi> children; maximum"
             f" is {MAX_KPIS_PER_STRIP}",
         )
+      tb_children = sum(
+          1
+          for ch in children
+          if isinstance(ch, dict) and ch.get("tag") == "imp-toolbar"
+      )
+      if tb_children > MAX_TOOLBARS_PER_CONTAINER:
+        col.err(
+            f"{npath}.children",
+            "stacked_toolbars",
+            f"container '{nid}' has {tb_children} <imp-toolbar> children;"
+            f" maximum is {MAX_TOOLBARS_PER_CONTAINER}",
+            "Keep pinned chrome to a single toolbar row.",
+        )
       for ci, ch in enumerate(children):
         _register_node(ch, f"{npath}.children[{ci}]")
 
@@ -3010,9 +3185,15 @@ def _validate_ui_document(
       )
     else:
       visiting: set[str] = set()
-      memo: dict[str, int] = {}
+      memo: dict[tuple[str, bool, bool, int], int] = {}
 
-      def _walk(nid: str, depth: int) -> None:
+      def _walk(
+          nid: str,
+          depth: int,
+          in_row: bool = False,
+          in_card: bool = False,
+          sec_depth: int = 0,
+      ) -> None:
         """Walks the node DAG to reject cycles, missing IDs, and depth."""
         if depth + tmpl_depths.get(nid, 0) > limits["max_depth"]:
           col.err(
@@ -3024,10 +3205,23 @@ def _validate_ui_document(
         if nid in visiting:
           col.err(f"{path}.root", "E_CYCLE", f"cycle detected at node '{nid}'")
           return
-        if memo.get(nid, 0) >= depth:
+        mkey = (
+            nid,
+            in_row,
+            in_card,
+            min(sec_depth, MAX_SECTION_NESTING_DEPTH + 1),
+        )
+        if memo.get(mkey, 0) >= depth:
           return
-        memo[nid] = depth
+        memo[mkey] = depth
         node = nodes_map[nid]
+        nr, nc, ns = _check_density_context(
+            node,
+            f"{path}.nodes[{nid}]",
+            in_row=in_row,
+            in_card=in_card,
+            sec_depth=sec_depth,
+        )
         cids: list[str] = []
         if isinstance(node.get("childIds"), list):
           cids = [c for c in node["childIds"] if isinstance(c, str)]
@@ -3040,6 +3234,19 @@ def _validate_ui_document(
                 "kpi_strip_overflow",
                 f"container '{nid}' has {kpi_c} <imp-kpi> children; maximum is"
                 f" {MAX_KPIS_PER_STRIP}",
+            )
+          tb_c = sum(
+              1
+              for c in cids
+              if nodes_map.get(c, {}).get("tag") == "imp-toolbar"
+          )
+          if tb_c > MAX_TOOLBARS_PER_CONTAINER:
+            col.err(
+                path,
+                "stacked_toolbars",
+                f"container '{nid}' has {tb_c} <imp-toolbar> children; maximum"
+                f" is {MAX_TOOLBARS_PER_CONTAINER}",
+                "Keep pinned chrome to a single toolbar row.",
             )
         elif isinstance(node.get("children"), list):
           cids = [
@@ -3056,7 +3263,7 @@ def _validate_ui_document(
                 f"node '{nid}' references missing child '{cid}'",
             )
           else:
-            _walk(cid, depth + 1)
+            _walk(cid, depth + 1, nr, nc, ns)
         visiting.remove(nid)
 
       _walk(root_id, 1)
@@ -3719,6 +3926,31 @@ def _validate_view_class(
               "size_exceeded",
               "module_ts exceeds 64 KiB cap",
           )
+        else:
+          mts_str = str(mts)
+          for m_fs in RAW_FONT_SIZE_RE.finditer(mts_str):
+            fv, fu = float(m_fs.group(1)), m_fs.group(2).lower()
+            if fu == "px":
+              fpx = fv
+            elif fu == "rem":
+              fpx = fv * 16.0
+            else:
+              fpx = fv * 4.0 / 3.0
+            if 0 < fpx < MIN_FONT_SIZE_PX:
+              col.err(
+                  f"{path}.spec.module_ts",
+                  "font_below_floor",
+                  f"module_ts sets `{m_fs.group(0)}` ({fpx:.2f}px) below the"
+                  f" {MIN_FONT_SIZE_PX}px (--imp-fs-2xs) floor",
+                  "Use var(--imp-fs-2xs) or larger.",
+              )
+          if "[data-density" in mts_str:
+            col.warn(
+                f"{path}.spec.module_ts",
+                "legacy_data_density_selector",
+                "module_ts references [data-density]; scale with numeric"
+                " var(--imp-density) instead",
+            )
       if spec.get("protocol", "imp") not in ("imp", "mcp-apps"):
         col.err(
             f"{path}.spec.protocol",

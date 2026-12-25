@@ -31,7 +31,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private var keyboardHeight: CGFloat = 0
-    private var backgroundedAtUptime: TimeInterval?
+    private var backgroundedAtMs: Int64?
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
     private var activeOpen: ActiveOpen?
@@ -168,6 +168,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.keyboardDismissMode = .interactive
         wv.scrollView.bounces = false
         wv.scrollView.alwaysBounceVertical = false
         wv.scrollView.alwaysBounceHorizontal = false
@@ -386,14 +387,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     // MARK: - Scene Lifecycle & Deep Links
 
     func handleSceneDidEnterBackground() {
-        backgroundedAtUptime = ProcessInfo.processInfo.systemUptime
+        // Use wall-clock ms because ProcessInfo.systemUptime pauses during iOS deep sleep.
+        backgroundedAtMs = EpochClock.nowMs()
         instanceManager.handlePause()
     }
 
     func handleSceneDidBecomeActive() {
-        guard let started = backgroundedAtUptime else { return }
-        backgroundedAtUptime = nil
-        let hiddenMs = Int64(max(0, (ProcessInfo.processInfo.systemUptime - started) * 1_000.0))
+        guard let started = backgroundedAtMs else { return }
+        backgroundedAtMs = nil
+        let hiddenMs = max(0, EpochClock.nowMs() - started)
         Task { @MainActor in
             await instanceManager.handleResume(hiddenMs: hiddenMs)
         }
@@ -622,6 +624,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             guard let self else { return }
             Task { @MainActor in
                 if let result = try? await self.coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: true) {
+                    await self.clearStalePairedHostUIBundleManifest(remaining: result.registry)
                     self.showZoneA()
                     await self.emitRegistryUpdated(result.registry)
                 }
@@ -722,6 +725,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
         case let .instanceDisconnect(pairingId):
             let result = try await coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: true)
+            await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             if instanceManager.activePairingId == nil {
                 showZoneA()
             }
@@ -904,6 +908,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 clearActiveOpen(token: openToken)
                 showZoneA()
                 if revoked {
+                    await clearStalePairedHostUIBundleManifest(remaining: registry)
                     await emitRegistryUpdated(registry)
                 }
                 return (fallbackReply(reason: reason, registry: registry), false)
@@ -913,6 +918,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             clearActiveOpen(token: openToken)
             showZoneA()
             if revoked {
+                await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
             return (fallbackReply(reason: reason, registry: registry), false)
@@ -1057,6 +1063,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             instanceManager.destroySlot(pairingId: pairingId)
             showZoneA()
             if revoked {
+                await clearStalePairedHostUIBundleManifest(remaining: updatedRegistry)
                 await emitRegistryUpdated(updatedRegistry)
             }
             return (fallbackReply(reason: reason, registry: updatedRegistry), false)
@@ -1184,6 +1191,20 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if !uiBundleChannelConfig.autoCheckEnabled,
            let hostManifest = UIBundleManager.pairedHostManifestURL(serverBaseURL: serverURL.baseURLString) {
             try? await uiBundleManager.setDefaultManifestURL(hostManifest)
+        }
+    }
+
+    private func clearStalePairedHostUIBundleManifest(remaining registry: InstanceRegistry) async {
+        guard !uiBundleChannelConfig.autoCheckEnabled,
+              let current = (await uiBundleManager.status()).manifestURL else {
+            return
+        }
+        let stillPaired = registry.instances.contains {
+            UIBundleManager.pairedHostManifestURL(serverBaseURL: $0.baseURL) == current
+        }
+        if !stillPaired {
+            try? await uiBundleManager.setDefaultManifestURL(nil)
+            emitZoneAEvent(.uiBundleUpdated(status: await uiBundleManager.status()))
         }
     }
 
@@ -1375,6 +1396,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             && (activeOpen == nil || activeOpen?.pairingId == key)
         if revoked {
             Task { @MainActor in
+                await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
         }
@@ -1392,6 +1414,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func instanceViewManager(_ manager: InstanceViewManager, didSignOut pairingId: String, result: DisconnectResult) {
         showZoneA()
         Task { @MainActor in
+            await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await emitRegistryUpdated(result.registry)
         }
     }

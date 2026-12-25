@@ -626,7 +626,10 @@ impl SpawnExtension for ActorBridge {
                     active_work.first().map(String::as_str),
                 )
                 .is_some();
-            let suppress_wake = plan.is_some() || suppress_for_pm;
+            let suppress_wake = plan
+                .as_ref()
+                .is_some_and(|p| p.recovery_wake.is_some() || !p.queued_followups.is_empty())
+                || suppress_for_pm;
             (AfterExitReport { active_work, suppress_wake }, plan)
         })
         .await

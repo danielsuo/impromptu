@@ -238,7 +238,7 @@ impl TokenWindowAgg {
         }
         // Strictly cache-capable calls so missing `cache_read` telemetry never deflates hit rate.
         let cap_in = self.cache_read.saturating_add(self.cache_capable_uncached);
-        (cap_in > 0).then(|| (self.cache_read as f64 / cap_in as f64) * 100.0)
+        (cap_in > 0).then_some((self.cache_read as f64 / cap_in as f64) * 100.0)
     }
 
     fn rate_429_pct(&self, min_samples: usize) -> Option<f64> {

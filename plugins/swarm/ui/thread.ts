@@ -1,7 +1,7 @@
-// swarm.thread — Collapsible reply thread over `replies_to` edges (zero chrome when idle; zero second composer).
+// swarm.thread — Reply thread pane over `replies_to` edges.
 
 import type { ImpClient } from '@imp/core/host/client.js';
-import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
+import { recoverFilterFocus, shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
@@ -113,8 +113,10 @@ import {
   syncMountedFeedActivity,
 } from './activity_preview.js';
 import { bindThreadProvenance } from './provenance.js';
-import { createSwarmReactionsController } from './reactions.js';
-import { createThreadSearch } from './search_tags.js';
+import { openSurfaceQueries } from './bus.js';
+import { bindLiveHistory } from './history_cache.js';
+import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
+import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
 
 export const SWARM_THREAD_KIND = 'swarm.thread' as const;
 
@@ -324,7 +326,15 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       },
     });
 
-    const prov = bindThreadProvenance({
+    let waitHlEl: HTMLElement | null = null;
+    let waitHlTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearWaitHl = (): void => {
+      if (waitHlTimer !== null) { clearTimeout(waitHlTimer); waitHlTimer = null; }
+      if (waitHlEl) { delete waitHlEl.dataset['waitHighlight']; waitHlEl = null; }
+    };
+    sig.addEventListener('abort', clearWaitHl, { once: true });
+
+    const prov: ReturnType<typeof bindThreadProvenance> = bindThreadProvenance({
       doc, host: wrap, feed, ctx, bus, getEdges: mountOpts.getEdges,
       client: mountOpts.client,
       getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.peek()),
@@ -332,6 +342,33 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       getSelf,
       getMsgs,
       ...agentLinks,
+      getWaitActionLabel: (rw, mid) => {
+        const t = prov.resolveWaitTarget(rw, mid);
+        return t?.kind === 'task' && prov.canOpenTask()
+          ? `Waiting on you — open ${t.taskId}`
+          : 'Waiting on you — jump to message and reply';
+      },
+      onActivateWait: (rw, mid) => {
+        const t = prov.resolveWaitTarget(rw, mid);
+        if (t?.kind === 'task' && prov.canOpenTask()) {
+          overlays.close();
+          prov.close();
+          prov.openTask(t.taskId);
+          return;
+        }
+        const targetId = t?.kind === 'message' ? t.messageId : (mid || currentRootId);
+        const rootAtClick = currentRootId;
+        if (targetId) {
+          void resolveFeedMessageTarget(feed, targetId).then((el) => {
+            if (sig.aborted || currentRootId !== rootAtClick || !el) return;
+            clearWaitHl();
+            el.dataset['waitHighlight'] = 'true';
+            waitHlEl = el;
+            waitHlTimer = setTimeout(clearWaitHl, 2200);
+          });
+        }
+        focusOmniboxInput(ctx, doc, sig);
+      },
     });
     const offlineOlderEl = createOfflineOlderNote(doc);
     const loader = createDelayedLoader(doc, 3, true, sig, wrap);
@@ -356,12 +393,11 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     win?.addEventListener('resize', updateLayoutAttr, { passive: true, signal: sig });
     root.replaceChildren(wrap);
 
-    const msgQuery = queryNodes(ctx.state, undefined, sig, ['message', 'post']);
-    const knQuery = queryNodes(ctx.state, undefined, sig, KNOWLEDGE_ANY_TAGS);
+    const live = Boolean((mountOpts.client || mountOpts.historyApi) && bus.liveStreamActive.peek());
+    const { msgQuery, taskQuery, wakesQuery, resolveKn } = openSurfaceQueries(ctx.state, bus, sig, live, KNOWLEDGE_ANY_TAGS, TAG_SWARM_WAKE, false);
     const chQuery = queryNodes(ctx.state, undefined, sig, CHANNEL_QUERY_TAGS);
-    const taskQuery = queryNodes(ctx.state, undefined, sig, ['task']);
     const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
-    const wakesQuery = queryNodes(ctx.state, undefined, sig, [TAG_SWARM_WAKE]);
+    const liveHist = bindLiveHistory(ctx.state, bus, live, sig, ctx.owner, (rx, ids, startSeq) => seedEmbeddedReactions(bus, rx, ids, startSeq));
     const reviewQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
     const activityTick = signal(0);
     let latestActivityByMessage: ReadonlyMap<string, ThreadActivity> = new Map();
@@ -387,11 +423,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       isAuthBlocked: () => isSwarmAuthBlocked(ctx.state.sync?.peek()),
       getPartition: () => ({ storeId: getStoreId() || ctx.state.sync?.peek().storeId || 'default' }),
       getViewer: () => selfIdSig.peek(),
-      getSeq: () => ctx.state.sync?.peek().lastSeq,
+      getSeq: () => ctx.state.sync?.peek().storeEpoch ?? 0,
       warmBus: bus,
       getKnownNodes: () => msgQuery.peek().items,
+      ...liveHist.rxHooks,
       signal: sig,
     });
+    liveHist.watchResync(() => { if (history.state.peek().fetched) void history.revalidate({ force: true }); });
     feed.onLoadOlder = () => loadOlderHistory(msgQuery.peek(), history, ctx.state.sync?.peek().phase);
     feed.onRefresh = async () => {
       bumpActivity();
@@ -484,7 +522,8 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         'imp-dialog[open],imp-confirm-gate[open],imp-popover[open],imp-menu[open],imp-select[open],imp-sheet[open],imp-drawer[open]:not([pin="docked"]),dialog[open],imp-omnibox[open],imp-omnibox[data-page-search],imp-omnibox [data-part="input"][aria-expanded="true"],.imp-wb-attach-picker[data-state="open"],[data-construct-mode="tab"]',
       ));
 
-    const handleFrameChord = ({ chord }: FrameChordDetail): void => {
+    let clearThreadFilter: () => boolean = () => false;
+    const handleFrameChord = ({ chord, event }: FrameChordDetail): void => {
       if (chord === 'Mod+Shift+p') {
         void ctx.dispatch('workbench.omnibox.focus').then((r) => {
           if (!r.ok && r.code === 'E_NOT_FOUND') void ctx.dispatch('omnibox.focus');
@@ -492,9 +531,11 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       } else if (chord === 'Mod+Shift+f') {
         void ctx.dispatch('workbench.feedback.open');
       } else if (chord === 'Escape') {
-        if (overlays.close()) return;
-        if (prov.close()) return;
+        if (overlays.close()) { event?.preventDefault(); return; }
+        if (prov.close()) { event?.preventDefault(); return; }
         if (hasBlockingEsc()) return;
+        event?.preventDefault();
+        if (clearThreadFilter()) return;
         closeThread(true);
       }
     };
@@ -522,6 +563,11 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         e.preventDefault();
         e.stopPropagation();
         if (prov.close()) return;
+        const prev = doc.activeElement;
+        if (clearThreadFilter()) {
+          recoverFilterFocus(doc, prev, wrap);
+          return;
+        }
         closeThread(true);
       } else if (e.key === 'ArrowLeft' && !editable) {
         const rtl = getComputedStyle(wrap).direction === 'rtl';
@@ -579,6 +625,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const reactions = createSwarmReactionsController({
       host: feed,
       state: ctx.state,
+      hubKey: bus,
       getSelfId: () => selfIdSig.peek(),
       selfIdSignal: selfIdSig,
       ...(mountOpts.client ? { client: mountOpts.client } : {}),
@@ -617,6 +664,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         lastRowsRef = null;
         lastRenderedThreadId = '';
         feed.items = [];
+        clearWaitHl();
         prov.clear();
         rowStabilizer.reset();
       },
@@ -635,15 +683,16 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const threadId = threadIdSig.value;
       if (!threadId) return null;
       const mq = msgQuery.value;
-      const kq = knQuery.value;
       const hd = historyDataSig.value;
       const selfId = selfIdSig.value;
       const msgNodes = mergeHistoryNodes(hd.nodes, mq.items);
-      const nodes: NodeRecord[] = kq.items.length === 0 ? (msgNodes as NodeRecord[]) : [...msgNodes, ...kq.items];
+      const knItems = resolveKn(msgNodes);
+      const nodes: NodeRecord[] = knItems.length === 0 ? (msgNodes as NodeRecord[]) : [...msgNodes, ...knItems];
       const edgeFocus = hd.rootId || threadId;
-      let liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus, mountOpts.getEdges);
+      const streamEdges = live ? bus.liveEdges.value : undefined;
+      let liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus, mountOpts.getEdges, streamEdges);
       if (edgeFocus !== threadId) {
-        liveEdges = mergeHistoryEdges(liveEdges, collectGraphEdges(ctx.state, mq.items, [], threadId, mountOpts.getEdges));
+        liveEdges = mergeHistoryEdges(liveEdges, collectGraphEdges(ctx.state, mq.items, [], threadId, mountOpts.getEdges, streamEdges));
       }
       const edges = mergeHistoryEdges(liveEdges, hd.edges);
       const outbox = collectOutboxEntries(ctx.state, bus);
@@ -767,6 +816,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       getDivider: () => dividerCursor,
       getActivity: () => latestActivityByMessage,
     });
+    clearThreadFilter = () => ts.clearIfActive();
 
     const drv = attachDrivable(wrap, {
       kind: SWARM_THREAD_KIND,
@@ -903,6 +953,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         if (lastSearchMetaSig !== '') { lastSearchMetaSig = ''; searchDirty = true; }
         if (expandedAudits.peek().size > 0) expandedAudits.value = new Set();
         activityBar.clear();
+        clearWaitHl();
         prov.clear();
         ts.hideEmpty();
         loader.sync(false, feed);
@@ -957,13 +1008,14 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         lastRenderedThreadId = '';
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
         activityBar.clear();
+        clearWaitHl();
         prov.clear();
         openRead.reset();
         rowStabilizer.reset();
       } else if (!vm.hydrating) {
         const threadChanged = lastRenderedThreadId !== vm.requestedId;
         const rootChanged = dividerRootId !== vm.rootId;
-        if (threadChanged || rootChanged) clearDivider(vm.rootId);
+        if (threadChanged || rootChanged) { clearDivider(vm.rootId); clearWaitHl(); }
         const override = bus.readOverride.peek();
         const liveCursor = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
         const wasPinnedVisible = !threadChanged && !rootChanged && isPaneVisible() && (feed.pinned.peek() || isScrollerAtBottom());
@@ -1043,7 +1095,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       drv.bumpEpoch();
     }, { signal: sig, owner: ctx.owner });
 
-    // React to late persisted-watermark hydration, cross-tab sync, and `swarm.feed.mark_read` without re-projecting rows.
+    // React to watermark changes without re-projecting rows.
     effect(() => {
       const st = readStore.state.value;
       const override = bus.readOverride.value;
@@ -1122,7 +1174,9 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         wakeNodes,
         rawOptimistic,
         messagesById: vm.messagesById,
-        edges: anyActive ? collectGraphEdges(ctx.state, [], actors, undefined, mountOpts.getEdges) : [],
+        edges: anyActive
+          ? collectGraphEdges(ctx.state, [], actors, undefined, mountOpts.getEdges, live ? bus.liveEdges.value : undefined)
+          : [],
         nodeLists: [taskQuery.value.items, rq ? rq.value.items : []],
         state: ctx.state,
         nowMs,

@@ -1957,7 +1957,7 @@ export function buildTaskFilterShortcuts(
 
   const out: TaskFilterShortcut[] = [
     makeShortcut('needs_you', 'Needs You', ft.needsYou, needsYou.total, 'inbox'),
-    makeShortcut('scope:waiting:me', 'Waiting on me', activeScope === 'waiting:me', needsYou.counts.decision + needsYou.counts.review, 'user'),
+    makeShortcut('scope:waiting:me', 'Waiting on me', activeScope === 'waiting:me', needsYou.counts.decision + needsYou.counts.review, 'hourglass'),
   ];
   for (const r of ATTENTION_REASONS) {
     const meta = ATTENTION_BUCKET_META[r];

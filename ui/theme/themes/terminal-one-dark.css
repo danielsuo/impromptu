@@ -1,12 +1,3 @@
-/* Built-in theme: terminal-one-dark — Crisp 2px/4px mono-forward Atom One Dark (H=258..266, 100% sRGB)
-   with an Atom One Light companion for explicit light scheme selection.
-   Dark anchors: bg #21252b, surface-1 #282c34 (shell canvas & theme-color), surface-2 #2c313c,
-   surface-3 #343944, surface-4 #3c414d, border #424854, border-strong #a9b0bb (~#abb2bf),
-   blue #67b5f4 (from #61afef), green #98c379, yellow #e5bd79 (from #e5c07b),
-   red #f79491 (from #e06c75), cyan #5ebfca (from #56b6c2), orange #e0a36f (from #d19a66),
-   purple #d798e0 (from #c678dd); ink & solid-status lightness are
-   calibrated inside the One Dark hue family to satisfy ui/SPEC.md §2.4 WCAG + APCA + CVD gates.
-   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
 @layer tokens {
   html[data-theme='terminal-one-dark'] {
     --imp-bg: light-dark(oklch(0.938 0.004 264), oklch(0.263 0.013 258));

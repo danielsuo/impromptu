@@ -684,6 +684,11 @@ public struct SessionCookie: Equatable, Sendable, CustomDebugStringConvertible {
             if serverURL.isHTTPS && !secure {
                 return nil
             }
+            // WKWebView never sends a `Secure` cookie over cleartext LAN/loopback `http://`;
+            // fail closed instead of silently injecting an unusable session cookie.
+            if !serverURL.isHTTPS && secure {
+                return nil
+            }
             if let explicitDomain {
                 let stripped = explicitDomain.hasPrefix(".") ? String(explicitDomain.dropFirst()) : explicitDomain
                 guard stripped == serverURL.origin.host else { return nil }

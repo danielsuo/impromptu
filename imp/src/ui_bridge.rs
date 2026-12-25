@@ -1,9 +1,21 @@
 //! Binary-only adapter wiring [`impromptu_ui::Ui`] into `imp` without coupling the `impromptu` lib.
 
+use impromptu_turn::ContextTurnExt;
 use std::any::Any;
 use std::path::Path;
 
 pub struct EmbeddedUi(pub impromptu_ui::Ui);
+
+fn with_default_oss_update_checker(
+    mut ui: impromptu_ui::Ui,
+    cfg: Option<&Path>,
+) -> Result<impromptu_ui::Ui, String> {
+    let upgrade_cfg = impromptu_ui::upgrade::ui_upgrade_config(cfg)?;
+    if let Some(checker) = impromptu_ui::upgrade::default_oss_update_checker(&upgrade_cfg) {
+        ui = ui.with_update_checker(checker);
+    }
+    Ok(ui.with_upgrade_config(upgrade_cfg))
+}
 
 struct EmbeddedUiHandle(impromptu_ui::ServerHandle);
 
@@ -38,6 +50,7 @@ impl impromptu::UiBackend for EmbeddedUi {
         has_br: bool,
         args: impromptu::UiCliArgs,
     ) -> Result<(), String> {
+        let preset = with_default_oss_update_checker(self.0.clone(), cfg)?;
         impromptu_ui::Ui::run_subcommand(
             store,
             cfg,
@@ -54,7 +67,7 @@ impl impromptu::UiBackend for EmbeddedUi {
                 watch_exe: args.watch_exe,
                 reexec_args_json: args.reexec_args_json,
             },
-            Some(self.0.clone()),
+            Some(preset),
         )
         .await
     }
@@ -66,8 +79,17 @@ impl impromptu::UiBackend for EmbeddedUi {
         idle: bool,
         ctx: &mut impromptu_core::Context,
     ) -> Result<(bool, Option<Box<dyn impromptu::UiHandle>>), String> {
-        let (bg, srv) = self
-            .0
+        let cfg_p = impromptu_core::config::config_path(&ctx.trusted());
+        let ui_enabled = opts.ui
+            || opts.ui_port.is_some()
+            || (!impromptu_core::config::is_child_agent_process(&ctx.trusted())
+                && impromptu_ui::settings::is_ui_enabled(cfg_p.as_deref())?);
+        let ui = if ui_enabled {
+            with_default_oss_update_checker(self.0.clone(), cfg_p.as_deref())?
+        } else {
+            self.0.clone()
+        };
+        let (bg, srv) = ui
             .wire_with_opts(
                 impromptu_ui::UiWireOpts {
                     ui: opts.ui,

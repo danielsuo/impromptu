@@ -128,6 +128,8 @@ export interface HistoryPagerOptions {
   readonly getSeq?: () => number | undefined;
   readonly warmBus?: object;
   readonly isAuthBlocked?: () => boolean;
+  readonly onPageReactions?: (reactions: Readonly<Record<string, unknown>> | undefined, messageIds: readonly string[], startSeq: number) => void;
+  readonly getStartSeq?: () => number;
   readonly signal: AbortSignal;
 }
 
@@ -142,7 +144,7 @@ export interface HistoryPager {
   /** Seeds a prefetched head page into this pager's bounded L1 LRU without disturbing the active scope. */
   seedPage(scope: HistoryScope, page: HistoryPageResult): void;
   loadMore(opts?: { readonly cacheOnly?: boolean }): Promise<boolean>;
-  revalidate(): Promise<boolean>;
+  revalidate(opts?: { readonly force?: boolean }): Promise<boolean>;
   wipe(reseed?: boolean): void;
   reset(): void;
 }
@@ -287,11 +289,7 @@ export interface FeedHydrationState {
   readonly hasMore: boolean;
 }
 
-/**
- * Resolves one-shot initial channel hydration for `swarm.feed`. Active filters still load page 1
- * (or probe the offline page cache) once so roots outside the bounded live query window and their
- * `reply_summaries` remain filterable, while backward `load-more` stays suppressed while filtered.
- */
+/** One-shot initial channel hydration. */
 export function resolveFeedHydration(inp: FeedHydrationInput): FeedHydrationState {
   const { snap, syncPhase, completeness, hasFilter, freshChannel, channelCount, rowCount } = inp;
   const complete = completeness === 'complete';
@@ -421,6 +419,8 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const hit = api.peekPage({ scope: sc, cursor, limit: pageSize });
     return hit && !hit.page.notFound && !isMismatchedChannelPage(sc, hit.page) ? hit : null;
   };
+  const emitRx = (p: HistoryPageResult, sq = 0): void =>
+    opts.onPageReactions?.(p.reactions, [...(p.root ? [p.root.id] : []), ...p.items.map((x) => x.id)], sq);
   const cancelInflight = (): void => {
     gen += 1;
     inflight = null;
@@ -463,6 +463,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const page = warm?.page ?? busWarm?.page;
     if (!page) return null;
     const { snap } = applyPeekedPage(emptySnapshot(key), page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+    emitRx(page, 0);
     saveLru(sc, key, snap, warm);
     return snap;
   };
@@ -540,11 +541,12 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
 
   opts.signal.addEventListener('abort', () => { cancelInflight(); seededEmpty.clear(); }, { once: true });
 
-  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult): boolean => {
+  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult, reqSeq = 0): boolean => {
     if (myGen !== gen || opts.signal.aborted || isBlocked() || page.notFound || isMismatchedChannelPage(myScope, page)) return false;
     const cur = state.peek();
     if (cur.scopeKey !== myKey) return false;
     const incoming = page.root ? [page.root, ...page.items] : page.items;
+    emitRx(page, reqSeq);
     const nextNodes = mergeRevalidatedNodes(cur.nodes, incoming, opts.getKnownNodes?.());
     const nextEdges = mergeRevalidatedEdges(cur.edges, page.edges);
     let sums = cur.replySummaries;
@@ -587,19 +589,21 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     return true;
   };
 
-  const revalidate = (): Promise<boolean> => {
-    if (opts.signal.aborted || !scope || !needsReval || !isOnline() || isBlocked()) return Promise.resolve(false);
-    if (revalInflight) return revalInflight;
+  const revalidate = (rOpts?: { readonly force?: boolean }): Promise<boolean> => {
+    const force = rOpts?.force === true;
+    if (opts.signal.aborted || !scope || (!needsReval && !force) || !isOnline() || isBlocked()) return Promise.resolve(false);
+    if (revalInflight && !force) return revalInflight;
     needsReval = false;
-    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc;
+    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, reqSeq = opts.getStartSeq?.() ?? 0;
     const run = Promise.resolve().then(() => api.fetchPage({
       scope: myScope,
       cursor: null,
       limit: pageSize,
       signal: ac.signal,
-      onRevalidated: (fresh) => { applyRevalidated(myGen, myScope, myKey, fresh); },
+      ...(force ? { bypassCache: true } : {}),
+      onRevalidated: (fresh) => { applyRevalidated(myGen, myScope, myKey, fresh, reqSeq); },
     })).then(
-      (page) => applyRevalidated(myGen, myScope, myKey, page),
+      (page) => applyRevalidated(myGen, myScope, myKey, page, reqSeq),
       () => false,
     ).finally(() => { if (revalInflight === run) revalInflight = null; });
     revalInflight = run;
@@ -612,15 +616,16 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     let snap = state.peek();
     if (snap.hasMore === false) return Promise.resolve(false);
 
-    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc;
+    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, baseSeq = opts.getStartSeq?.() ?? 0;
     const cacheOnly = loadOpts?.cacheOnly === true;
-    const onRevalidated = (fresh: HistoryPageResult): void => { applyRevalidated(myGen, myScope, myKey, fresh); };
+    const onRevalidated = (fresh: HistoryPageResult): void => { applyRevalidated(myGen, myScope, myKey, fresh, baseSeq); };
     let added = 0, hop = 0;
     while (hop < maxBridge) {
       const warmCur = snap.cursor;
       const warm = peekFor(myScope, warmCur);
       if (!warm) break;
       const r = applyPeekedPage(snap, warm.page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+      emitRx(warm.page, 0);
       snap = r.snap;
       added += r.added;
       hop += 1;
@@ -628,7 +633,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         if (warmCur === null) needsReval = false;
         void Promise.resolve().then(() => api.fetchPage({
           scope: myScope, cursor: warmCur, limit: pageSize, signal: ac.signal, onRevalidated,
-        })).then((p) => { applyRevalidated(myGen, myScope, myKey, p); }, () => undefined);
+        })).then((p) => { applyRevalidated(myGen, myScope, myKey, p, baseSeq); }, () => undefined);
       }
       if (added > 0 || snap.hasMore === false) break;
     }
@@ -645,6 +650,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         let acc = snap;
         let skipLru = false;
         for (; hop < maxBridge; hop++) {
+          const reqSeq = opts.getStartSeq?.() ?? Number.POSITIVE_INFINITY;
           const page = await awaitWithAbort(
             Promise.resolve().then(() => api.fetchPage({
               scope: myScope,
@@ -663,6 +669,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
             break;
           }
           const r = applyPeekedPage(acc, page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+          emitRx(page, reqSeq);
           acc = r.snap;
           added += r.added;
           if (!acc.hasMore || added > 0) break;
@@ -1076,7 +1083,7 @@ function syncSummariesCache<M extends ThreadReadMessage, S extends UnreadSnapsho
       const root = snapshot.messagesById.get(rootId);
       if (!root) continue;
       const ch = classifyChannel(root, snapshot) ?? entry.channel;
-      // Keep cached summaries for other channels while `history` is scoped away from them.
+      // Preserve other channels' cached summaries while scoped elsewhere.
       const sameScope = sums !== undefined && (sums.size === 0 ? ch === activeChannel : Boolean(sumChannels?.has(ch)));
       if (sameScope && (root as { readonly replyCount?: number }).replyCount === 0) {
         cache.summaries.delete(rootId);
@@ -1158,7 +1165,7 @@ export function countThreadUnread(
   if (typeof rootSeq === 'number' && Number.isFinite(rootSeq) && rootSeq > 0 && !sameSeqSpace(rootSeq, sTs)) {
     return baseUnread;
   }
-  // `cursor.h` also absorbs the few-ms skew between `body.created_at` and server edge `created_at`.
+  // `cursor.h` absorbs skew between `body.created_at` and edge `created_at`.
   if (coversSeq(cursor, sTs, sId) || (sId && cursor.h?.includes(sId))) return baseUnread;
 
   const selfLower = normalizeUserHandle(selfId) || 'user';

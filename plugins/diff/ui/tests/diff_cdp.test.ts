@@ -1026,7 +1026,7 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       await evalJs(cdp, `document.querySelector('[data-comment-id="c-shift"] [data-action="fix-with-task"]').dispatchEvent(new CustomEvent('imp-action'));`);
       await waitFor(cdp, `document.querySelector('[data-comment-id="c-shift"] [data-task-id="task-91"]')`, 'fix-with-task task-91');
       await evalJs(cdp, `document.querySelector('[data-comment-id="c-shift"] [data-action="resolve-comment"]').dispatchEvent(new CustomEvent('imp-action'));`);
-      await waitFor(cdp, `document.querySelector('[data-comment-id="c-shift"][data-status="resolved"]')`, 'resolved');
+      await waitFor(cdp, `document.querySelector('[data-comment-id="c-shift"][data-status="resolved"] [data-action="resolve-comment"]:not([disabled])')`, 'resolved');
       await evalJs(cdp, `document.querySelector('[data-comment-id="c-shift"] [data-action="resolve-comment"]').dispatchEvent(new CustomEvent('imp-action'));`);
       await waitFor(cdp, `document.querySelector('[data-comment-id="c-shift"][data-status="open"]')`, 'reopened');
 
@@ -2013,6 +2013,242 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       for (let i = 0; i < 40 && !heldDiffPosts.length; i++) await new Promise((r) => setTimeout(r, 20));
       heldDiffPosts.shift()!.proceed();
       await waitFor(cdp, `window.__dfOk?.tone === 'ok' && document.querySelector('[data-comment-id="c-shift"]')?.dataset.status === 'resolved'`, 'resolve 200 settle');
+      assert.deepEqual(await evalJs<string[]>(cdp, `return window.__errors;`), []);
+    } finally {
+      resetMock();
+      cdp.close();
+    }
+  });
+
+  it('6. task-375: reviewDrawer .df-drawer-body scrolls via wheel & touch, .df-fix-code chains vertically, and sticky .df-file-head holds', async () => {
+    resetMock();
+    const now = Date.now() - 30_000;
+    for (let i = 0; i < 10; i++) {
+      comments.push({
+        id: `c-tall-${i}`, version: 1, change_ref: 'review:acme:42', change_key: 'ck-42',
+        kind: 'action', status: 'open', publish_state: 'published', is_reply: false,
+        anchor: { kind: 'line', path: 'src/kernel/eval.lean', side: 'new', line: 11, hunk_id: 'h1', rev_id: '2', snapshot_hash: 'sh-2' },
+        resolved_anchor: { status: 'exact', path: 'src/kernel/eval.lean', hunk_id: 'h1', side: 'new', start_line: 11, end_line: 11 },
+        body: `Follow-up review item ${i}: verify bounded scrollport behavior across long comment lists.`,
+        author: { id: 'alice', display_name: 'Alice', kind: 'human' },
+        linked_task_ids: [], created_at_ms: now + i, updated_at_ms: now + i,
+      });
+    }
+    const cdp = await openCdp(wsUrl);
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 640, deviceScaleFactor: 1, mobile: false });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=diff&change=review:acme:42&tab=files` });
+      await waitFor(cdp, `document.querySelector('.df-file-card[data-file-path="src/kernel/eval.lean"] imp-diff-view') && document.querySelector('[data-comment-id="c-mod"] [data-part="suggested-fix"]')`, 'files + fix ready');
+
+      // 1. .df-scroll uses overflow-x: hidden with 0px overflow and keeps .df-file-head sticky.
+      const sticky = await evalJs<{ ovX: string; ovY: string; docOv: number; scOv: number; headDelta: number; fixPt: { x: number; y: number }; stBefore: number; fixObX: string; fixObY: string }>(cdp, `
+        const sc = document.querySelector('[data-part="scroll"]');
+        const card = document.querySelector('.df-file-card[data-file-path="src/kernel/eval.lean"]');
+        const head = card.querySelector('.df-file-head');
+        const scs = getComputedStyle(sc);
+        sc.scrollTop = Math.round(card.offsetTop + 180);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const headDelta = Math.abs(head.getBoundingClientRect().top - sc.getBoundingClientRect().top);
+        const det = document.querySelector('[data-comment-id="c-mod"] [data-part="suggested-fix"]');
+        det.open = true;
+        const pre = det.querySelector('.df-fix-code');
+        pre.scrollIntoView({ block: 'center' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const pr = pre.getBoundingClientRect();
+        const pcs = getComputedStyle(pre);
+        return {
+          ovX: scs.overflowX,
+          ovY: scs.overflowY,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          scOv: sc.scrollWidth - sc.clientWidth,
+          headDelta: Math.round(headDelta),
+          fixPt: { x: Math.round(pr.left + Math.min(80, pr.width / 2)), y: Math.round(pr.top + pr.height / 2) },
+          stBefore: sc.scrollTop,
+          fixObX: pcs.overscrollBehaviorX,
+          fixObY: pcs.overscrollBehaviorY,
+        };
+      `);
+      assert.equal(sticky.ovX, 'hidden', '.df-scroll must use overflow-x: hidden');
+      assert.equal(sticky.ovY, 'auto');
+      assert.ok(sticky.docOv <= 0 && sticky.scOv <= 0, `0px horizontal overflow: ${JSON.stringify(sticky)}`);
+      assert.ok(sticky.headDelta <= 2, `.df-file-head must stay sticky at top of .df-scroll: ${JSON.stringify(sticky)}`);
+      assert.equal(sticky.fixObX, 'contain');
+      assert.equal(sticky.fixObY, 'auto', '.df-fix-code must chain vertical scroll');
+
+      // Wheel over non-overflowing .df-fix-code chains vertically to .df-scroll.
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: sticky.fixPt.x, y: sticky.fixPt.y, deltaX: 0, deltaY: -180 });
+      await new Promise((r) => setTimeout(r, 150));
+      const stAfterFixWheel = await evalJs<number>(cdp, `return document.querySelector('[data-part="scroll"]').scrollTop;`);
+      assert.ok(stAfterFixWheel < sticky.stBefore - 20, `wheel over .df-fix-code must scroll .df-scroll: ${sticky.stBefore} -> ${stAfterFixWheel}`);
+
+      // 2. Open reviewDrawer, select all unresolved comments, and verify .df-drawer-body shrinks & scrolls via wheel and touch.
+      await evalJs(cdp, `document.querySelector('[data-part="review-btn"]').dispatchEvent(new CustomEvent('imp-action'));`);
+      await waitFor(cdp, `document.querySelector('[data-part="review-drawer"][open][data-state="open"]')`, 'review drawer open');
+      await evalJs(cdp, `document.querySelector('[data-part="review-drawer"] [data-action="select-unresolved"]').dispatchEvent(new CustomEvent('imp-action'));`);
+      await waitFor(cdp, `document.querySelectorAll('[data-part="review-drawer"] .df-drawer-item').length >= 10`, '10+ drawer items');
+
+      const geom = await evalJs<{
+        drCh: number; drSh: number; bCh: number; bSh: number; bBot: number; edgeTa: string;
+        pt: { x: number; y: number };
+      }>(cdp, `
+        const dr = document.querySelector('[data-part="review-drawer"]');
+        await Promise.allSettled(dr.getAnimations().map((a) => a.finished));
+        const b = dr.querySelector('.df-drawer-body');
+        const br = b.getBoundingClientRect();
+        const edge = dr.querySelector('.imp-drawer-edge');
+        b.scrollTop = 0;
+        dr.scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          drCh: dr.clientHeight,
+          drSh: dr.scrollHeight,
+          bCh: b.clientHeight,
+          bSh: b.scrollHeight,
+          bBot: Math.round(br.bottom),
+          edgeTa: getComputedStyle(edge).touchAction,
+          pt: { x: Math.round(br.left + br.width / 2), y: Math.round(Math.min(520, br.top + Math.min(br.height, 400) * 0.7)) },
+        };
+      `);
+      assert.equal(geom.edgeTa, 'pan-y', 'reviewDrawer .imp-drawer-edge must keep touch-action: pan-y');
+      assert.ok(geom.bSh > geom.bCh + 100, `.df-drawer-body must shrink and overflow internally: ${JSON.stringify(geom)}`);
+      assert.ok(geom.drSh <= geom.drCh + 2, `reviewDrawer host must not overflow around .df-drawer-body: ${JSON.stringify(geom)}`);
+      assert.ok(geom.bBot <= 640, `.df-drawer-body stays inside viewport: ${JSON.stringify(geom)}`);
+
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: geom.pt.x, y: geom.pt.y, deltaX: 0, deltaY: 260 });
+      await new Promise((r) => setTimeout(r, 150));
+      const wheelSt = await evalJs<number>(cdp, `return document.querySelector('[data-part="review-drawer"] .df-drawer-body').scrollTop;`);
+      assert.ok(wheelSt > 40, `wheel must scroll .df-drawer-body, got ${wheelSt}`);
+
+      await evalJs(cdp, `
+        document.querySelector('[data-part="review-drawer"] .df-drawer-body').scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: geom.pt.x, y: geom.pt.y, id: 1 }] });
+      for (let i = 1; i <= 8; i++) {
+        await new Promise((r) => setTimeout(r, 14));
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: geom.pt.x, y: geom.pt.y - i * 25, id: 1 }] });
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await new Promise((r) => setTimeout(r, 150));
+      const touchEnd = await evalJs<{ touchSt: number; lastBot: number; bBot: number }>(cdp, `
+        const b = document.querySelector('[data-part="review-drawer"] .df-drawer-body');
+        const touchSt = b.scrollTop;
+        b.scrollTop = b.scrollHeight;
+        return {
+          touchSt,
+          lastBot: Math.round(b.lastElementChild.getBoundingClientRect().bottom),
+          bBot: Math.round(b.getBoundingClientRect().bottom),
+        };
+      `);
+      assert.ok(touchEnd.touchSt > 40, `real touch drag must scroll .df-drawer-body, got ${touchEnd.touchSt}`);
+      assert.ok(touchEnd.lastBot <= touchEnd.bBot + 1 && touchEnd.lastBot <= 640, `last child reachable at maxScrollTop: ${JSON.stringify(touchEnd)}`);
+      assert.deepEqual(await evalJs<string[]>(cdp, `return window.__errors;`), []);
+    } finally {
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
+      resetMock();
+      cdp.close();
+    }
+  });
+
+  it('7. task-392: clears Diff picker q and files/review q, filter & authorFilter on Escape at 1440x900 and 443x862', async () => {
+    resetMock();
+    const cdp = await openCdp(wsUrl);
+    const pressEsc = async (modifiers = 0): Promise<void> => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, modifiers });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, modifiers });
+    };
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+      // 1. Picker ?q=: non-filter picker-ref-input blurs first keeping text; next Escape clears q via replaceState; next is no-op.
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=diff&q=no-such-change` });
+      await waitFor(cdp, `document.querySelector('[data-part="picker-ref-input"] input') && document.querySelector('[data-action="clear-filter"]')`, 'picker filtered empty');
+      const pickHist = await evalJs<number>(cdp, `
+        const inp = document.querySelector('[data-part="picker-ref-input"] input');
+        inp.focus();
+        inp.value = 'git:HEAD';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        return history.length;
+      `);
+      await pressEsc();
+      assert.deepEqual(
+        await evalJs<{ val: string; focused: boolean; q: string | null }>(cdp, `
+          const inp = document.querySelector('[data-part="picker-ref-input"] input');
+          return { val: inp.value, focused: document.activeElement === inp, q: new URLSearchParams(location.search).get('q') };
+        `),
+        { val: 'git:HEAD', focused: false, q: 'no-such-change' },
+        '1st Escape blurs non-filter picker-ref-input without erasing text or clearing q',
+      );
+      await pressEsc();
+      await waitFor(cdp, `!new URLSearchParams(location.search).get('q') && !document.querySelector('[data-action="clear-filter"]')`, 'picker q cleared');
+      assert.equal(await evalJs<number>(cdp, 'return history.length;'), pickHist, 'picker clear uses replaceState');
+      assert.equal(await evalJs<string>(cdp, `return document.querySelector('[data-part="picker-ref-input"] input').value;`), 'git:HEAD');
+
+      // 2. Files/review focused <imp-filter-box> clears q + filter + authorFilter keeping change/rev/tab & box open.
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=diff&change=review:acme:42&rev=2&tab=files&filter=unresolved&q=eval` });
+      await waitFor(cdp, `document.querySelector('[data-part="outline-filter"] input') && !document.querySelector('[data-part="author-filter"]')?.hidden`, 'diff files filtered ready');
+      await evalJs(cdp, `
+        const sel = document.querySelector('[data-part="author-filter"]');
+        const opt = (sel.options || []).find((o) => o.value);
+        if (opt) { sel.value = opt.value; sel.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, detail: { value: opt.value } })); }
+        document.querySelector('[data-part="outline-filter"] input').focus();
+      `);
+      await pressEsc(8);
+      assert.equal(await evalJs<string | null>(cdp, `return new URLSearchParams(location.search).get('q');`), 'eval', 'Shift+Escape ignored');
+      await pressEsc();
+      await waitFor(cdp, `!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('filter') && document.querySelector('[data-part="author-filter"]')?.value === ''`, 'focused outline-filter cleared all');
+      assert.deepEqual(
+        await evalJs<Record<string, unknown>>(cdp, `
+          const u = new URLSearchParams(location.search);
+          return { change: u.get('change'), rev: u.get('rev'), tab: u.get('tab'), open: Boolean(document.querySelector('[data-part="outline-filter"]')?.open) };
+        `),
+        { change: 'review:acme:42', rev: '2', tab: 'files', open: true },
+      );
+
+      // 3. Unfocused (on Clear filters button) clears q + filter + authorFilter at 0ms (replaceState), keeps valid focus; next Escape unwinds change.
+      await evalJs(cdp, `
+        await window.__cdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'diff', filter: 'unresolved', q: 'zzzz', replace: true });
+      `);
+      await waitFor(cdp, `document.querySelector('imp-diff-page [data-action="clear-filter"]')`, 'diff empty filter CTA');
+      const fileHist = await evalJs<number>(cdp, `
+        document.querySelector('imp-diff-page [data-action="clear-filter"]').focus();
+        return history.length;
+      `);
+      await pressEsc();
+      await waitFor(cdp, `!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('filter') && document.querySelector('.df-file-card')`, 'diff unfocused cleared');
+      assert.deepEqual(
+        await evalJs<Record<string, unknown>>(cdp, `
+          const u = new URLSearchParams(location.search);
+          const ae = document.activeElement;
+          return {
+            change: u.get('change'), rev: u.get('rev'), tab: u.get('tab'),
+            d: history.length - ${fileHist},
+            focusOk: Boolean(ae && ae.isConnected && ae !== document.body && !ae.closest('[hidden]')),
+          };
+        `),
+        { change: 'review:acme:42', rev: '2', tab: 'files', d: 0, focusOk: true },
+      );
+      await pressEsc();
+      await waitFor(cdp, `!new URLSearchParams(location.search).get('change')`, 'next Escape unwinds diff change');
+
+      // 4. Mobile 443x862: open review sheet closes first keeping filter, next Escape clears filter keeping change/rev/tab.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 1, mobile: true });
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=diff&change=review:acme:42&rev=2&tab=files&filter=unresolved&q=eval` });
+      await waitFor(cdp, `document.querySelector('imp-diff-page[data-load-state="ready"] [data-part="review-btn"]')`, 'mobile diff ready');
+      await evalJs(cdp, `document.querySelector('[data-part="review-btn"]').dispatchEvent(new CustomEvent('imp-action'));`);
+      await waitFor(cdp, `document.querySelector('[data-part="review-sheet"][open]')`, 'mobile review sheet open');
+      await pressEsc();
+      await waitFor(cdp, `!document.querySelector('[data-part="review-sheet"][open]')`, 'mobile review sheet closed');
+      assert.equal(await evalJs<string | null>(cdp, `return new URLSearchParams(location.search).get('filter');`), 'unresolved');
+      await pressEsc();
+      await waitFor(cdp, `!new URLSearchParams(location.search).get('filter') && !new URLSearchParams(location.search).get('q')`, 'mobile diff filter cleared');
+      assert.deepEqual(
+        await evalJs<Record<string, string | null>>(cdp, `const u = new URLSearchParams(location.search); return { change: u.get('change'), rev: u.get('rev'), tab: u.get('tab') };`),
+        { change: 'review:acme:42', rev: '2', tab: 'files' },
+      );
       assert.deepEqual(await evalJs<string[]>(cdp, `return window.__errors;`), []);
     } finally {
       resetMock();

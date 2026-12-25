@@ -3,1038 +3,160 @@
 import '@imp/components/dialog.js';
 import '@imp/components/menu.js';
 import '@imp/components/select.js';
-import { defineButton } from '@imp/components/button.js';
-import { defineCallout } from '@imp/components/callout.js';
-import { defineCheckbox } from '@imp/components/checkbox.js';
-import { defineField } from '@imp/components/field.js';
-import { defineInput } from '@imp/components/input.js';
-import { defineStack } from '@imp/components/stack.js';
-import { defineTextarea } from '@imp/components/textarea.js';
-import { createWorkingToasts, showToast } from '@imp/components/toast.js';
-import { createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
-import { agentOrPoolApiPath, createAgentDeleteDialog, parseAgentLifecycle } from './agent_lifecycle.js';
-import { fetchSwarmSnap, getSharedOfflineCache, invalidateSwarmGet, peekSwarmSnap, singleFlightGet, wipeSwarmAuth, } from './channel_mute.js';
-import { parseRolePoolMutation, parseRolePools, } from './role_pool.js';
-export const BUILTIN_AGENT_TYPES = Object.freeze(['lead', 'chat', 'reviewer', 'service', 'worker']);
-export const RESERVED_AGENT_IDS = new Set([
-    'admin', 'agent', 'all', 'any', 'auto', 'bulk', 'default', 'editor', 'human', 'me', 'new',
-    'none', 'null', 'owner', 'role', 'root', 'self', 'store', 'supervisor', 'system', 'unknown', 'user',
-]);
-const MANAGED_TAGS = new Set([
-    'actor', 'agent', 'human', 'offline', 'retired', 'standing', 'user_created', 'ephemeral',
-    'tool', 'disabled', 'pinned',
-]);
-const MANAGED_TAG_PREFIXES = ['role:', 'model:', 'host:', 'ephemeral_for:', 'spawned_by:', 'status:'];
-const MAX_AGENT_ID_LEN = 64;
-const MAX_AGENT_TYPE_DEPTH = 8;
-const MAX_AGENT_TYPE_ID_LEN = 123;
-const DEFAULT_AGENT_TYPE_UI_ORDER = 100;
-const AGENT_TYPE_SEG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
-const RESERVED_AGENT_TYPE_IDS = new Set(['owner', 'admin', 'editor', 'revoked']);
-const MAX_CUSTOM_TAGS = 32;
-const MODEL_FILTER_THRESHOLD = 10;
-export const EMPTY_MODEL_CATALOG = Object.freeze({
-    models: Object.freeze([]),
-    defaultModel: null,
-    sourcePlugins: Object.freeze([]),
-    loaded: false,
-    error: null,
-});
-function isObj(v) {
-    return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-function asStr(v) {
-    return typeof v === 'string' ? v.trim() : '';
-}
-export function isAgentTypeId(raw) {
-    if (!raw || raw.length > MAX_AGENT_TYPE_ID_LEN || RESERVED_AGENT_TYPE_IDS.has(raw))
-        return false;
-    const segs = raw.split('/');
-    return segs.length <= MAX_AGENT_TYPE_DEPTH && segs.every((s) => AGENT_TYPE_SEG_RE.test(s));
-}
-function normalizeAgentTypes(items) {
-    const byId = new Map();
-    for (const item of items) {
-        if (!isObj(item) || typeof item['id'] !== 'string')
-            continue;
-        const id = item['id'];
-        if (!isAgentTypeId(id) || byId.has(id))
-            continue;
-        const ord = item['ui_order'];
-        byId.set(id, {
-            id,
-            ui_order: typeof ord === 'number' && Number.isFinite(ord) ? ord : (id === 'lead' ? 0 : DEFAULT_AGENT_TYPE_UI_ORDER),
-            supervisor: item['supervisor'] === true,
-            builtin: item['builtin'] === true,
-        });
-    }
-    return [...byId.values()].sort((a, b) => a.ui_order !== b.ui_order ? (a.ui_order < b.ui_order ? -1 : 1) : (a.id < b.id ? -1 : 1));
-}
-export function parseAgentTypesResponse(raw) {
-    return isObj(raw) && Array.isArray(raw['agent_types']) ? normalizeAgentTypes(raw['agent_types']) : [];
-}
-export function buildAgentTypeOptions(agentTypes, currentType = '') {
-    const registered = normalizeAgentTypes(agentTypes).map((t) => t.id);
-    const base = registered.length > 0 ? registered : BUILTIN_AGENT_TYPES;
-    const cur = currentType.trim();
-    const opts = isAgentTypeId(cur) && !base.includes(cur)
-        ? [{ value: cur, label: `${cur} (current)` }]
-        : [];
-    for (const id of base)
-        opts.push({ value: id, label: id });
-    return opts;
-}
-export function isManagedAgentTag(tag) {
-    const low = tag.trim().toLowerCase();
-    return MANAGED_TAGS.has(low) || MANAGED_TAG_PREFIXES.some((p) => low.startsWith(p));
-}
-export function extractCustomTags(tags) {
-    return tags.map((t) => t.trim()).filter((t) => t.length > 0 && !isManagedAgentTag(t));
-}
-export function parseCustomTags(raw) {
-    const seen = new Set();
-    const parts = raw.split(',');
-    for (const part of parts) {
-        const t = part.trim();
-        if (!t)
-            continue;
-        if (t.length > 64)
-            return { tags: [], error: `Tag '${t}' exceeds 64 characters.` };
-        if (/\s/.test(t))
-            return { tags: [], error: `Tag '${t}' must not contain whitespace.` };
-        if (isManagedAgentTag(t))
-            return { tags: [], error: `Tag '${t}' is reserved and managed by the system.` };
-        seen.add(t.toLowerCase());
-    }
-    if (seen.size > MAX_CUSTOM_TAGS)
-        return { tags: [], error: `Maximum ${MAX_CUSTOM_TAGS} custom tags allowed.` };
-    return { tags: [...seen].sort(), error: null };
-}
-export function validateAgentId(raw, existingIds = []) {
-    if (!raw)
-        return 'Agent ID is required.';
-    if (/\s/.test(raw))
-        return 'Agent ID must not contain whitespace.';
-    if (raw.startsWith('@'))
-        return "Omit the leading '@' prefix.";
-    if (raw.includes(':'))
-        return "Omit namespace prefixes such as 'agent:' and ':' characters.";
-    if (raw.length > MAX_AGENT_ID_LEN)
-        return `Agent ID must be ${MAX_AGENT_ID_LEN} characters or fewer.`;
-    if (!/^[A-Za-z0-9]/.test(raw))
-        return 'Agent ID must start with an ASCII letter or digit.';
-    if (!/^[A-Za-z0-9_-]+$/.test(raw))
-        return "Use only ASCII letters, digits, '-' and '_'.";
-    const low = raw.toLowerCase();
-    if (RESERVED_AGENT_IDS.has(low))
-        return `Agent ID '${raw}' is reserved.`;
-    if (existingIds.some((id) => id.toLowerCase() === low))
-        return `Agent '${raw}' already exists.`;
-    return null;
-}
-export function isAgentActive(agent, rawNode) {
-    if (agent.state === 'offline')
-        return false;
-    const meta = rawNode && isObj(rawNode.body['meta']) ? rawNode.body['meta'] : null;
-    return agent.state === 'working'
-        || Boolean(agent.activeForm)
-        || Boolean(agent.workingOn)
-        || meta?.['active_turn'] === true;
-}
-export function dedupeModelOptions(raw) {
-    const byId = new Map();
-    for (const item of raw) {
-        const id = asStr(item.id);
-        if (!id || item.available === false)
-            continue;
-        const source = asStr(item.source_plugin) || 'plugin';
-        const label = asStr(item.label) || id;
-        const provider = asStr(item.provider);
-        const prev = byId.get(id);
-        const srcSet = new Set([...(prev?.sources ?? []), ...(item.sources ?? []), source]);
-        if (prev && prev.source_plugin <= source) {
-            byId.set(id, {
-                ...prev,
-                label: prev.label === prev.id && label !== id ? label : prev.label,
-                ...(prev.provider ? {} : (provider ? { provider } : {})),
-                sources: [...srcSet].sort(),
-            });
-        }
-        else {
-            byId.set(id, {
-                id,
-                label: label === id && prev && prev.label !== prev.id ? prev.label : label,
-                source_plugin: source,
-                ...(provider ? { provider } : (prev?.provider ? { provider: prev.provider } : {})),
-                ...(item.tier ? { tier: item.tier } : {}),
-                ...(item.status ? { status: item.status } : {}),
-                available: true,
-                sources: [...srcSet].sort(),
-            });
-        }
-    }
-    return [...byId.values()].sort((a, b) => {
-        const pa = (a.provider ?? a.source_plugin).toLowerCase();
-        const pb = (b.provider ?? b.source_plugin).toLowerCase();
-        return pa.localeCompare(pb) || a.label.toLowerCase().localeCompare(b.label.toLowerCase()) || a.id.localeCompare(b.id);
-    });
-}
-function formatOptionLabel(m, compact, dupLabels) {
-    if (!m.label || m.label === m.id)
-        return m.id;
-    if (compact && !dupLabels.has(m.label.toLowerCase()))
-        return m.label;
-    return `${m.label} (${m.id})`;
-}
-export function buildModelSelectEntries(models, currentModel, filterQuery = '', compact = false) {
-    const deduped = dedupeModelOptions(models);
-    const labelCounts = new Map();
-    for (const m of deduped) {
-        const k = m.label.toLowerCase();
-        labelCounts.set(k, (labelCounts.get(k) ?? 0) + 1);
-    }
-    const dupLabels = new Set([...labelCounts].filter(([, n]) => n > 1).map(([k]) => k));
-    const cur = currentModel.trim();
-    const q = filterQuery.trim().toLowerCase();
-    const inCatalog = cur.length > 0 && deduped.some((m) => m.id === cur);
-    const hasCurrentUnregistered = cur.length > 0 && !inCatalog;
-    const matched = q
-        ? deduped.filter((m) => m.id === cur
-            || m.id.toLowerCase().includes(q)
-            || m.label.toLowerCase().includes(q)
-            || (m.provider ?? '').toLowerCase().includes(q)
-            || m.source_plugin.toLowerCase().includes(q))
-        : deduped;
-    const groups = new Map();
-    for (const m of matched) {
-        const g = m.provider && m.provider !== m.source_plugin
-            ? `${m.provider} · ${m.source_plugin}`
-            : (m.provider || m.source_plugin);
-        const list = groups.get(g) ?? [];
-        list.push({ value: m.id, label: formatOptionLabel(m, compact, dupLabels) });
-        groups.set(g, list);
-    }
-    const entries = [];
-    if (hasCurrentUnregistered) {
-        entries.push({
-            label: 'Current',
-            options: [{ value: cur, label: `${cur} (unregistered)` }],
-        });
-    }
-    for (const [label, options] of groups) {
-        if (groups.size === 1 && !hasCurrentUnregistered) {
-            entries.push(...options);
-        }
-        else {
-            entries.push({ label, options });
-        }
-    }
-    return {
-        entries,
-        hasCurrentUnregistered,
-        emptyCatalog: deduped.length === 0,
-        selectableCount: deduped.length,
-    };
-}
-export function clampModelSelection(cat, preferred, mode, preservedModel = '') {
-    const deduped = dedupeModelOptions(cat.models);
-    const preserved = mode === 'create' ? '' : preservedModel.trim();
-    if (deduped.length === 0)
-        return preserved;
-    const allowed = new Set(deduped.map((m) => m.id));
-    if (preserved)
-        allowed.add(preserved);
-    const pref = preferred.trim();
-    if (pref && allowed.has(pref))
-        return pref;
-    if (mode !== 'create')
-        return preserved;
-    const def = (cat.defaultModel ?? '').trim();
-    if (def && allowed.has(def))
-        return def;
-    return deduped[0]?.id ?? '';
-}
-const latestInlineModel = new WeakMap();
-export function syncInlineModelSelect(sel, row, cat, api, offline = false) {
-    const built = buildModelSelectEntries(cat.models, row.model, '', true);
-    const externalNoModel = Boolean(row.isPool && row.poolCommand && !row.model);
-    const poolReadOnly = Boolean(row.isPool && (row.poolModelEditable === false || row.poolWritable === false || externalNoModel || !api.setRolePoolModel));
-    const isDisabled = built.emptyCatalog || poolReadOnly || offline;
-    sel.size = 'sm';
-    sel.dataset['action'] = 'change-agent-model';
-    sel.dataset['agentId'] = row.id;
-    if (row.isPool) {
-        sel.dataset['pool'] = 'true';
-        sel.dataset['poolRole'] = row.role;
-    }
-    else {
-        delete sel.dataset['pool'];
-        delete sel.dataset['poolRole'];
-    }
-    sel.dataset['emptyCatalog'] = built.emptyCatalog ? 'true' : 'false';
-    sel.setAttribute('aria-label', row.isPool ? `Default model for @${row.role} pool` : `Model for @${row.id}`);
-    sel.placeholder = externalNoModel
-        ? 'External command'
-        : (built.emptyCatalog ? 'No models registered' : 'Select model');
-    sel.options = built.entries;
-    latestInlineModel.set(sel, row.model);
-    if (!sel.loading)
-        sel.value = row.model;
-    sel.disabled = isDisabled || sel.loading;
-    const readonlyReason = row.poolReadonlyReason
-        || (externalNoModel ? 'External command pool has no configured model' : 'Config file is read-only');
-    sel.title = offline
-        ? 'Unavailable offline'
-        : externalNoModel
-            ? readonlyReason
-            : (built.emptyCatalog
-                ? (row.model ? `${row.model} — no enabled plugin registers models` : 'No enabled plugin registers models')
-                : (poolReadOnly
-                    ? (row.model ? `${row.model} — ${readonlyReason}` : readonlyReason)
-                    : (built.hasCurrentUnregistered ? `${row.model} (unregistered)` : (row.model || 'Select model'))));
-    return isDisabled;
-}
-export function commitInlineModelChange(sel, ev, sig, row, api, curModel, isDisabled, onSaved, onPoolSaved) {
-    if (sel.loading || sig.aborted)
-        return;
-    const nextModel = String(ev.detail?.value ?? sel.value).trim();
-    if (!nextModel || nextModel === curModel || isDisabled) {
-        sel.value = curModel;
-        return;
-    }
-    const isPool = Boolean(row.isPool && api.setRolePoolModel);
-    const label = isPool ? 'default model' : 'model';
-    const target = isPool ? row.role : row.id;
-    const toasts = createWorkingToasts(sel.ownerDocument, sig);
-    const wt = toasts.open(`Updating ${label} for @${target}\u2026`, nextModel);
-    latestInlineModel.set(sel, curModel);
-    sel.value = nextModel;
-    sel.loading = true;
-    sel.disabled = true;
-    const finish = (err, status = 0) => {
-        if (sig.aborted) {
-            toasts.dismiss(wt);
-            return false;
-        }
-        sel.loading = false;
-        sel.disabled = isDisabled;
-        if (err !== null) {
-            sel.value = latestInlineModel.get(sel) ?? curModel;
-            toasts.settle(wt, { tone: status === 409 ? 'warn' : 'danger', message: `Could not update ${label} for @${row.id}: ${err}` });
-            return false;
-        }
-        return true;
-    };
-    let settled = false;
-    const settle = (o) => { settled = true; toasts.settle(wt, o); };
-    const onErr = (e) => { finish(e instanceof Error ? e.message : String(e)); };
-    if (isPool) {
-        api.setRolePoolModel(row.role, nextModel, sig).then((res) => {
-            if (finish(res.ok ? null : res.error, res.status) && res.ok) {
-                onPoolSaved?.(res.data, settle);
-                if (!settled)
-                    settle({ tone: 'ok', message: `Updated default model for @${row.role} to ${nextModel}` });
-            }
-        }, onErr);
-    }
-    else {
-        api.setAgentModel(row.id, nextModel, sig).then((res) => {
-            if (finish(res.ok ? null : res.error, res.status) && res.ok) {
-                onSaved(res.data, settle);
-                if (!settled)
-                    settle({ tone: 'ok', message: `Updated model for @${row.id}` });
-            }
-        }, onErr);
-    }
-}
-export function catalogDigest(cat) {
-    return `${cat.loaded ? 1 : 0}:${cat.models.map((m) => `${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;
-}
-export function syncRowModelControls(doc, slot, row, cat, api, offline, mkQuota) {
-    const sel = (slot.modelSel ??= doc.createElement('imp-select'));
-    slot.modelDis = syncInlineModelSelect(sel, row, cat, api, offline);
-    if (!row.model)
-        return [sel];
-    const lbl = `View quota for ${row.model}`;
-    let qBtn = slot.quotaBtn;
-    if (!qBtn) {
-        qBtn = slot.quotaBtn = mkQuota(row.id, lbl);
-        qBtn.className = 'swarm-agent-model-link';
-    }
-    else {
-        qBtn.dataset['agentId'] = row.id;
-        qBtn.setAttribute('aria-label', lbl);
-        qBtn.title = lbl;
-    }
-    qBtn.dataset['model'] = row.model;
-    qBtn.tone = row.poolRisk ?? 'neutral';
-    return [sel, qBtn];
-}
-export function createInlineModelSelect(doc, sig, row, cat, api, getCurrentModel, onSaved, onPoolSaved, offline = false) {
-    const sel = doc.createElement('imp-select');
-    const isDisabled = syncInlineModelSelect(sel, row, cat, api, offline);
-    const stop = (ev) => { ev.stopPropagation(); };
-    sel.addEventListener('click', stop, { signal: sig });
-    sel.addEventListener('dblclick', stop, { signal: sig });
-    sel.addEventListener('keydown', (ev) => {
-        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter' || ev.key === ' ' || (ev.key === 'Escape' && sel.open)) {
-            ev.stopPropagation();
-        }
-    }, { signal: sig });
-    sel.addEventListener('imp-change', (ev) => {
-        ev.stopPropagation();
-        commitInlineModelChange(sel, ev, sig, row, api, getCurrentModel(), isDisabled, onSaved, onPoolSaved);
-    }, { signal: sig });
-    return sel;
-}
-export function agentRecordToNode(rec) {
-    const id = asStr(rec.id).replace(/^agent:/, '');
-    if (!id)
-        return null;
-    const body = {
-        spec: isObj(rec.spec) ? rec.spec : {},
-        meta: isObj(rec.meta) ? rec.meta : {},
-    };
-    if (Array.isArray(rec.endpoints) && rec.endpoints.length > 0) {
-        body['endpoints'] = rec.endpoints.map(String);
-    }
-    if (typeof rec.heartbeat_ms === 'number' && Number.isFinite(rec.heartbeat_ms)) {
-        body['heartbeat_ms'] = rec.heartbeat_ms;
-    }
-    return {
-        id: asStr(rec.actor_id) || `agent:${id}`,
-        tags: Array.isArray(rec.tags) ? rec.tags.map(String) : ['actor', 'agent'],
-        owner: 'human:owner',
-        body,
-        version: typeof rec.version === 'number' && Number.isFinite(rec.version) ? rec.version : 1,
-        updated_at: typeof rec.updated_at === 'number' && Number.isFinite(rec.updated_at) ? rec.updated_at : Date.now(),
-        deleted: false,
-    };
-}
-export function readAgentEditableFields(agent, rawNode) {
-    const spec = rawNode && isObj(rawNode.body['spec']) ? rawNode.body['spec'] : null;
-    const meta = rawNode && isObj(rawNode.body['meta']) ? rawNode.body['meta'] : null;
-    const role = [asStr(spec?.['role']), agent.role.trim()].find(isAgentTypeId) ?? 'worker';
-    const keepAlive = typeof spec?.['keep_alive'] === 'boolean'
-        ? spec['keep_alive']
-        : (rawNode ? rawNode.tags.includes('standing') || !rawNode.tags.includes('ephemeral') : true);
-    return {
-        id: agent.id,
-        role,
-        model: agent.model,
-        displayName: asStr(spec?.['display_name'] ?? meta?.['display_name']),
-        description: asStr(spec?.['description'] ?? meta?.['description']),
-        cwd: asStr(spec?.['cwd'] ?? meta?.['cwd']),
-        host: asStr(spec?.['host']) || agent.host,
-        tags: extractCustomTags(rawNode ? rawNode.tags : agent.tags),
-        keepAlive,
-        version: rawNode ? rawNode.version : null,
-    };
-}
-function parseCatalogResponse(raw) {
-    const obj = isObj(raw) ? raw : {};
-    const list = Array.isArray(obj['models']) ? obj['models'] : [];
-    const parsed = [];
-    for (const item of list) {
-        if (!isObj(item))
-            continue;
-        const id = asStr(item['id']);
-        if (!id)
-            continue;
-        const provider = asStr(item['provider']);
-        const tier = asStr(item['tier']);
-        const status = asStr(item['status']);
-        const sources = Array.isArray(item['sources']) ? item['sources'].map(asStr).filter(Boolean) : [];
-        parsed.push({
-            id,
-            label: asStr(item['label']) || id,
-            source_plugin: asStr(item['source_plugin']) || 'plugin',
-            ...(provider ? { provider } : {}),
-            ...(tier ? { tier } : {}),
-            ...(status ? { status } : {}),
-            available: item['available'] !== false,
-            ...(sources.length ? { sources } : {}),
-        });
-    }
-    const models = dedupeModelOptions(parsed);
-    const srcPlugins = Array.isArray(obj['source_plugins'])
-        ? obj['source_plugins'].map(asStr).filter(Boolean)
-        : [...new Set(models.map((m) => m.source_plugin))].sort();
-    const def = asStr(obj['default_model']);
-    return { models, defaultModel: def || null, sourcePlugins: srcPlugins, loaded: true, error: null };
-}
-export function createHttpAgentsApi(opts = {}) {
-    const client = opts.client ?? (opts.fetch ? createImpClient({ fetch: opts.fetch }) : null);
-    const getCl = () => client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
-    const getSid = () => opts.getStoreId?.().trim() ?? '';
-    const cacheOf = () => opts.cache !== undefined ? opts.cache : (opts.fetch ? null : getSharedOfflineCache());
-    const withStore = (path, extra) => {
-        const sp = new URLSearchParams(extra);
-        const sid = getSid();
-        if (sid && sid !== 'default')
-            sp.set('store_id', sid);
-        const qs = sp.toString();
-        return qs ? `${path}?${qs}` : path;
-    };
-    const call = async (method, url, body, signal, map) => {
-        if (method !== 'GET' && opts.isOffline?.()) {
-            return { ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' };
-        }
-        const activeClient = getCl();
-        if (!activeClient)
-            return { ok: false, status: 0, error: 'HTTP transport unavailable.' };
-        const sid = getSid(), cache = cacheOf();
-        try {
-            let ok, status, text, json = null;
-            if (method === 'GET') {
-                const r = await singleFlightGet(activeClient, url, { storeId: sid, signal, cache });
-                ok = r.ok;
-                status = r.status;
-                text = r.text;
-                json = r.json;
-            }
-            else {
-                const doFetch = activeClient.fetch.bind(activeClient);
-                const res = await doFetch(url, {
-                    method,
-                    cache: 'no-store',
-                    ...(signal ? { signal } : {}),
-                    headers: body !== undefined
-                        ? { 'content-type': 'application/json', accept: 'application/json' }
-                        : { accept: 'application/json' },
-                    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-                });
-                ok = res.ok;
-                status = res.status;
-                if (status === 401)
-                    wipeSwarmAuth(cache, sid);
-                text = await res.text();
-                if (text) {
-                    try {
-                        json = JSON.parse(text);
-                    }
-                    catch {
-                        json = null;
-                    }
-                }
-                if (ok) {
-                    invalidateSwarmGet(activeClient, '/api/agents');
-                    invalidateSwarmGet(activeClient, '/api/roles/pools');
-                }
-            }
-            if (!ok) {
-                const msg = (isObj(json) && asStr(json['error'])) || text.trim() || `Request failed (HTTP ${status})`;
-                return { ok: false, status, error: msg };
-            }
-            return { ok: true, status, data: map(json) };
-        }
-        catch (err) {
-            return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
-        }
-    };
-    const mapMutation = (v) => {
-        const o = isObj(v) ? v : {};
-        const ag = isObj(o['agent']) ? o['agent'] : { id: asStr(o['principal']) };
-        const warning = asStr(o['warning']);
-        return {
-            agent: ag,
-            ...(typeof o['spawned'] === 'boolean' ? { spawned: o['spawned'] } : {}),
-            ...(warning ? { warning } : {}),
-        };
-    };
-    const callSnap = (snapName, path, signal, map) => fetchSwarmSnap({ client: getCl(), url: withStore(path), snapName, storeId: getSid(), cache: cacheOf(), signal, map });
-    return {
-        peekModelCatalog: () => peekSwarmSnap(cacheOf(), 'models_catalog', getSid(), parseCatalogResponse),
-        getModelCatalog: (signal) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse),
-        getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
-        createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
-        updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),
-        setAgentModel: (id, model, signal) => call('POST', withStore(`/api/agents/${encodeURIComponent(id)}/model`), { model }, signal, mapMutation),
-        deleteAgent: (id, delOpts, signal) => call('DELETE', withStore(agentOrPoolApiPath(id), delOpts?.force ? { force: 'true' } : undefined), undefined, signal, (v) => {
-            const o = isObj(v) ? v : {};
-            return {
-                deleted: o['deleted'] !== false,
-                ...(typeof o['was_active'] === 'boolean' ? { was_active: o['was_active'] } : {}),
-                ...(typeof o['was_online'] === 'boolean' ? { was_online: o['was_online'] } : {}),
-                ...(typeof o['cleaned_edges'] === 'number' ? { cleaned_edges: o['cleaned_edges'] } : {}),
-                ...(isObj(o['snapshot']) ? { snapshot: parseRolePools(o['snapshot']) } : {}),
-            };
-        }),
-        stopAgent: (id, stopOpts, signal) => call('POST', withStore(`${agentOrPoolApiPath(id)}/stop`), stopOpts?.reason ? { reason: stopOpts.reason } : {}, signal, (v) => parseAgentLifecycle(v, id, 'stop')),
-        resumeAgent: (id, signal) => call('POST', withStore(`${agentOrPoolApiPath(id)}/resume`), {}, signal, (v) => parseAgentLifecycle(v, id, 'resume')),
-        peekRolePools: () => peekSwarmSnap(cacheOf(), 'role_pools', getSid(), parseRolePools),
-        getRolePools: (signal) => callSnap('role_pools', '/api/roles/pools', signal, parseRolePools),
-        setRolePoolModel: (role, model, signal) => call('POST', withStore(`/api/roles/pools/${encodeURIComponent(role.trim())}/model`), { model }, signal, (v) => parseRolePoolMutation(v, role, model)),
-    };
-}
-function mkField(doc, label, control, hint = '') {
-    const f = doc.createElement('imp-field');
-    f.label = label;
-    if (hint)
-        f.hint = hint;
-    f.appendChild(control);
-    return f;
-}
-function mkInput(doc, name, placeholder) {
-    const el = doc.createElement('imp-input');
-    el.name = name;
-    el.size = 'sm';
-    el.placeholder = placeholder;
-    el.dataset['field'] = name;
-    return el;
-}
-function mkActions(doc, ...btns) {
-    const row = doc.createElement('imp-stack');
-    row.direction = 'row';
-    row.gap = '2';
-    row.justify = 'end';
-    row.wrap = true;
-    row.append(...btns);
-    return row;
-}
-export function createAgentCrudController(doc, sig, deps) {
-    defineButton();
-    defineCallout();
-    defineCheckbox();
-    defineField();
-    defineInput();
-    defineStack();
-    defineTextarea();
-    const formDlg = doc.createElement('imp-dialog');
-    formDlg.dataset['part'] = 'agent-form-dialog';
-    formDlg.size = 'md';
-    const form = doc.createElement('form');
-    form.noValidate = true;
-    const fields = doc.createElement('imp-stack');
-    fields.gap = '2';
-    const errBox = doc.createElement('imp-callout');
-    errBox.tone = 'danger';
-    errBox.dataset['part'] = 'form-error';
-    errBox.hidden = true;
-    const errText = doc.createElement('span');
-    errBox.appendChild(errText);
-    const idInput = mkInput(doc, 'id', 'e.g. worker-docs');
-    const idField = mkField(doc, 'Agent ID', idInput, "Letters, digits, '-' or '_'; no '@' or 'agent:' prefix.");
-    idField.required = true;
-    const roleSelect = doc.createElement('imp-select');
-    roleSelect.name = 'role';
-    roleSelect.size = 'sm';
-    roleSelect.dataset['field'] = 'role';
-    roleSelect.setAttribute('aria-label', 'Role');
-    const roleField = mkField(doc, 'Role', roleSelect);
-    const modelStack = doc.createElement('imp-stack');
-    modelStack.gap = '1';
-    const modelFilter = mkInput(doc, 'model-filter', 'Filter registered models…');
-    modelFilter.type = 'search';
-    modelFilter.clearable = true;
-    modelFilter.hidden = true;
-    modelFilter.setAttribute('aria-label', 'Filter models');
-    const modelSelect = doc.createElement('imp-select');
-    modelSelect.name = 'model';
-    modelSelect.size = 'sm';
-    modelSelect.dataset['field'] = 'model';
-    modelSelect.setAttribute('aria-label', 'Model');
-    modelStack.append(modelFilter, modelSelect);
-    const modelField = mkField(doc, 'Model', modelStack);
-    const nameInput = mkInput(doc, 'display_name', 'Optional human-friendly name');
-    const nameField = mkField(doc, 'Display name', nameInput);
-    const descInput = doc.createElement('imp-textarea');
-    descInput.name = 'description';
-    descInput.rows = 2;
-    descInput.placeholder = 'Optional purpose or specialty notes';
-    descInput.dataset['field'] = 'description';
-    const descField = mkField(doc, 'Description', descInput);
-    const cwdInput = mkInput(doc, 'cwd', 'Optional working directory path');
-    const cwdField = mkField(doc, 'Working directory', cwdInput);
-    const hostInput = mkInput(doc, 'host', 'Optional host label');
-    const hostField = mkField(doc, 'Host', hostInput);
-    const tagsInput = mkInput(doc, 'tags', 'Comma-separated, e.g. rust, ui');
-    const tagsField = mkField(doc, 'Tags', tagsInput);
-    const keepAliveChk = doc.createElement('imp-checkbox');
-    keepAliveChk.dataset['field'] = 'keep_alive';
-    keepAliveChk.appendChild(doc.createTextNode('Keep alive (standing agent)'));
-    const spawnChk = doc.createElement('imp-checkbox');
-    spawnChk.dataset['field'] = 'spawn';
-    spawnChk.appendChild(doc.createTextNode('Start agent now (if a supervisor is online)'));
-    const cancelBtn = doc.createElement('imp-button');
-    cancelBtn.variant = 'ghost';
-    cancelBtn.size = 'sm';
-    cancelBtn.type = 'button';
-    cancelBtn.dataset['action'] = 'cancel-agent-form';
-    cancelBtn.textContent = 'Cancel';
-    const submitBtn = doc.createElement('imp-button');
-    submitBtn.variant = 'primary';
-    submitBtn.size = 'sm';
-    submitBtn.type = 'submit';
-    submitBtn.dataset['action'] = 'submit-agent-form';
-    submitBtn.textContent = 'Save';
-    const metaFields = [nameField, descField, cwdField, hostField, tagsField, keepAliveChk];
-    fields.append(errBox, idField, roleField, modelField, ...metaFields, spawnChk, mkActions(doc, cancelBtn, submitBtn));
-    form.appendChild(fields);
-    formDlg.appendChild(form);
-    let mode = 'create';
-    let editing = null;
-    let editingPoolRole = null;
-    let busy = false;
-    let agentTypes = [];
-    let agentTypesStore = '';
-    let roleFetchSeq = 0;
-    let roleOptions = [];
-    let roleOptionsKey = '';
-    const readStoreKey = () => deps.getStoreId?.().trim() || 'default';
-    const applyRoleOptions = (preferred) => {
-        const preserved = mode === 'edit' ? (editing?.role ?? '') : '';
-        const opts = buildAgentTypeOptions(agentTypes, preserved);
-        const key = opts.map((o) => `${o.value}\0${o.label}`).join('\n');
-        roleOptions = opts;
-        if (key !== roleOptionsKey) {
-            roleOptionsKey = key;
-            roleSelect.options = opts;
-        }
-        const has = (v) => Boolean(v) && opts.some((o) => o.value === v);
-        roleSelect.value = [preferred.trim(), preserved, 'worker'].find(has) ?? opts[0]?.value ?? '';
-    };
-    applyRoleOptions('worker');
-    const setFormError = (msg) => {
-        errText.textContent = msg;
-        errBox.hidden = !msg;
-    };
-    const applyModelOptions = (cat, preferred) => {
-        const built = buildModelSelectEntries(cat.models, mode === 'create' ? '' : (editing?.model ?? ''), modelFilter.value);
-        modelFilter.hidden = built.selectableCount <= MODEL_FILTER_THRESHOLD;
-        modelSelect.options = built.entries;
-        modelSelect.disabled = busy || built.emptyCatalog;
-        modelSelect.dataset['emptyCatalog'] = built.emptyCatalog ? 'true' : 'false';
-        if (built.emptyCatalog) {
-            modelSelect.placeholder = 'No models registered';
-            modelSelect.value = mode === 'create' ? '' : (editing?.model ?? '');
-            modelField.hint = mode === 'create'
-                ? 'No enabled plugin registers models. Enable a model plugin to choose a model.'
-                : 'No enabled plugin registers models. Existing model is preserved.';
-        }
-        else {
-            modelSelect.placeholder = 'Select a model';
-            modelSelect.value = clampModelSelection(cat, preferred, mode, editing?.model ?? '');
-            const srcNote = cat.sourcePlugins.length ? `Registered by: ${cat.sourcePlugins.join(', ')}.` : '';
-            modelField.hint = built.hasCurrentUnregistered
-                ? `Current model is no longer registered. ${srcNote}`.trim()
-                : srcNote;
-        }
-        if (mode === 'model')
-            submitBtn.disabled = busy || built.emptyCatalog || Boolean(deps.isOffline?.());
-    };
-    const setBusy = (next) => {
-        busy = next;
-        const off = Boolean(deps.isOffline?.());
-        formDlg.loading = next;
-        submitBtn.loading = next;
-        submitBtn.disabled = next || off || (mode === 'model' && modelSelect.dataset['emptyCatalog'] === 'true');
-        submitBtn.title = off ? 'Unavailable offline' : '';
-        cancelBtn.disabled = next;
-    };
-    const openForm = (nextMode, initial, poolRole = null) => {
-        if (deps.isOffline?.()) {
-            showToast({ document: doc, tone: 'warn', message: 'Unavailable offline' });
-            return;
-        }
-        mode = nextMode;
-        editing = initial;
-        editingPoolRole = nextMode === 'model' && poolRole ? poolRole : null;
-        formDlg.dataset['mode'] = nextMode;
-        formDlg.dataset['pool'] = editingPoolRole ? 'true' : 'false';
-        formDlg.dataset['poolRole'] = editingPoolRole ?? '';
-        setFormError('');
-        idField.error = '';
-        tagsField.error = '';
-        modelFilter.value = '';
-        setBusy(false);
-        const isCreate = nextMode === 'create';
-        const isModelOnly = nextMode === 'model';
-        idField.hidden = isModelOnly;
-        idInput.disabled = !isCreate;
-        roleField.hidden = isModelOnly;
-        for (const el of metaFields)
-            el.hidden = isModelOnly;
-        spawnChk.hidden = !isCreate;
-        if (isCreate) {
-            formDlg.title = 'Add agent';
-            formDlg.description = 'Register a new agent in the Store.';
-            submitBtn.textContent = 'Create agent';
-            idInput.value = '';
-            nameInput.value = '';
-            descInput.value = '';
-            cwdInput.value = '';
-            hostInput.value = '';
-            tagsInput.value = '';
-            keepAliveChk.checked = true;
-            spawnChk.checked = false;
-        }
-        else if (initial) {
-            formDlg.title = isModelOnly
-                ? (editingPoolRole ? `Change default model for @${editingPoolRole}` : `Change model for @${initial.id}`)
-                : `Edit @${initial.id}`;
-            formDlg.description = isModelOnly
-                ? (editingPoolRole
-                    ? `Updates the default model for newly spawned @${editingPoolRole} pool instances (hot-reloaded).`
-                    : 'Updates the configured model immediately without resetting live status.')
-                : 'Update role, model, or configuration metadata.';
-            submitBtn.textContent = isModelOnly ? 'Save model' : 'Save changes';
-            idInput.value = initial.id;
-            nameInput.value = initial.displayName;
-            descInput.value = initial.description;
-            cwdInput.value = initial.cwd;
-            hostInput.value = initial.host;
-            tagsInput.value = initial.tags.join(', ');
-            keepAliveChk.checked = initial.keepAlive;
-        }
-        const storeKey = readStoreKey();
-        if (storeKey !== agentTypesStore) {
-            agentTypes = [];
-            agentTypesStore = storeKey;
-            roleFetchSeq++;
-        }
-        if (!isModelOnly)
-            applyRoleOptions(isCreate ? 'worker' : (initial?.role ?? 'worker'));
-        const cat = deps.getCatalog();
-        applyModelOptions(cat, initial?.model ?? '');
-        formDlg.open = true;
-        if (!isModelOnly && deps.api.getAgentTypes) {
-            const seq = ++roleFetchSeq;
-            void deps.api.getAgentTypes(sig).then((res) => {
-                if (sig.aborted || seq !== roleFetchSeq || readStoreKey() !== storeKey || !res.ok)
-                    return;
-                agentTypes = res.data;
-                if (formDlg.open && mode === nextMode && editing?.id === initial?.id) {
-                    applyRoleOptions(roleSelect.value || initial?.role || 'worker');
-                }
-            });
-        }
-        void deps.refreshCatalog().then((fresh) => {
-            if (!sig.aborted && formDlg.open && mode === nextMode && editing?.id === initial?.id) {
-                applyModelOptions(fresh, modelSelect.value || initial?.model || '');
-            }
-        });
-    };
-    const onModelFilter = (e) => {
-        const d = e.detail;
-        if (typeof d?.value === 'string' && modelFilter.value !== d.value)
-            modelFilter.value = d.value;
-        applyModelOptions(deps.getCatalog(), modelSelect.value);
-    };
-    modelFilter.addEventListener('imp-input', onModelFilter, { signal: sig });
-    idInput.addEventListener('imp-input', () => { if (idField.error)
-        idField.error = ''; }, { signal: sig });
-    tagsInput.addEventListener('imp-input', () => { if (tagsField.error)
-        tagsField.error = ''; }, { signal: sig });
-    cancelBtn.addEventListener('click', () => { if (!busy)
-        formDlg.open = false; }, { signal: sig });
-    form.addEventListener('submit', (ev) => {
-        ev.preventDefault();
-        if (busy)
-            return;
-        if (deps.isOffline?.()) {
-            setFormError('Unavailable offline');
-            return;
-        }
-        setFormError('');
-        idField.error = '';
-        tagsField.error = '';
-        const submit = async () => {
-            const emptyCat = modelSelect.dataset['emptyCatalog'] === 'true';
-            const chosenModel = modelSelect.value.trim();
-            if (mode === 'model' && editing) {
-                if (emptyCat || !chosenModel) {
-                    setFormError('No registered model selected.');
-                    return;
-                }
-                if (chosenModel === editing.model) {
-                    formDlg.open = false;
-                    return;
-                }
-                if (editingPoolRole) {
-                    if (!deps.api.setRolePoolModel) {
-                        setFormError('Role pool model updates are unavailable.');
-                        return;
-                    }
-                    setBusy(true);
-                    const res = await deps.api.setRolePoolModel(editingPoolRole, chosenModel, sig);
-                    if (sig.aborted)
-                        return;
-                    setBusy(false);
-                    if (!res.ok) {
-                        setFormError(res.error);
-                        return;
-                    }
-                    formDlg.open = false;
-                    deps.onPoolUpdated?.(res.data);
-                    return;
-                }
-                setBusy(true);
-                const res = await deps.api.setAgentModel(editing.id, chosenModel, sig);
-                if (sig.aborted)
-                    return;
-                setBusy(false);
-                if (!res.ok) {
-                    setFormError(res.error);
-                    return;
-                }
-                formDlg.open = false;
-                deps.onUpserted(res.data, 'model');
-                return;
-            }
-            const roleRaw = roleSelect.value.trim();
-            if (!isAgentTypeId(roleRaw) || !roleOptions.some((o) => o.value === roleRaw)) {
-                setFormError(`Unknown agent role '${roleRaw}'.`);
-                return;
-            }
-            const parsedTags = parseCustomTags(tagsInput.value);
-            if (parsedTags.error) {
-                tagsField.error = parsedTags.error;
-                setFormError(parsedTags.error);
-                return;
-            }
-            if (mode === 'create') {
-                const rawId = idInput.value;
-                const idErr = validateAgentId(rawId, deps.getExistingIds());
-                if (idErr) {
-                    idField.error = idErr;
-                    setFormError(idErr);
-                    return;
-                }
-                const payload = {
-                    id: rawId,
-                    role: roleRaw,
-                    ...(!emptyCat && chosenModel ? { model: chosenModel } : {}),
-                    ...(nameInput.value.trim() ? { display_name: nameInput.value.trim() } : {}),
-                    ...(descInput.value.trim() ? { description: descInput.value.trim() } : {}),
-                    ...(cwdInput.value.trim() ? { cwd: cwdInput.value.trim() } : {}),
-                    ...(hostInput.value.trim() ? { host: hostInput.value.trim() } : {}),
-                    ...(parsedTags.tags.length ? { tags: parsedTags.tags } : {}),
-                    keep_alive: keepAliveChk.checked,
-                    spawn: spawnChk.checked,
-                };
-                setBusy(true);
-                const res = await deps.api.createAgent(payload, sig);
-                if (sig.aborted)
-                    return;
-                setBusy(false);
-                if (!res.ok) {
-                    if (res.status === 409)
-                        idField.error = res.error;
-                    setFormError(res.error);
-                    return;
-                }
-                formDlg.open = false;
-                deps.onUpserted(res.data, 'create');
-                return;
-            }
-            if (!editing)
-                return;
-            const patch = {
-                role: roleRaw,
-                ...(!emptyCat && chosenModel && chosenModel !== editing.model ? { model: chosenModel } : {}),
-                display_name: nameInput.value.trim(),
-                description: descInput.value.trim(),
-                cwd: cwdInput.value.trim(),
-                host: hostInput.value.trim(),
-                tags: parsedTags.tags,
-                keep_alive: keepAliveChk.checked,
-            };
-            setBusy(true);
-            const res = await deps.api.updateAgent(editing.id, patch, sig);
-            if (sig.aborted)
-                return;
-            setBusy(false);
-            if (!res.ok) {
-                setFormError(res.error);
-                return;
-            }
-            formDlg.open = false;
-            deps.onUpserted(res.data, 'edit');
-        };
-        void submit();
-    }, { signal: sig });
-    const delCtl = createAgentDeleteDialog(doc, sig, {
-        isActive: isAgentActive,
-        ...(deps.isOffline ? { isOffline: deps.isOffline } : {}),
-        deleteAgent: (id, delOpts, s) => deps.api.deleteAgent(id, delOpts, s),
-        onDeleted: deps.onDeleted,
-    });
-    const openDelete = (agent, rawNode) => {
-        if (deps.isOffline?.()) {
-            showToast({ document: doc, tone: 'warn', message: 'Unavailable offline' });
-            return;
-        }
-        delCtl.open(agent, rawNode);
-    };
-    const rowMenu = doc.createElement('imp-menu');
-    rowMenu.dataset['part'] = 'agent-row-menu';
-    rowMenu.placement = 'bottom-end';
-    rowMenu.addEventListener('imp-close', () => { rowMenu.anchor = null; }, { signal: sig });
-    return {
-        elements: [formDlg, delCtl.element, rowMenu],
-        openCreate: () => openForm('create', null),
-        openEdit: (agent, rawNode) => openForm('edit', readAgentEditableFields(agent, rawNode)),
-        openModel: (agent, rawNode) => openForm('model', readAgentEditableFields(agent, rawNode), agent.isPool ? agent.role : null),
-        openDelete,
-        openRowMenu: (anchor, agent, rawNode) => {
-            if (rowMenu.open && rowMenu.anchor === anchor) {
-                rowMenu.hide();
-                return;
-            }
-            const off = Boolean(deps.isOffline?.());
-            const offLbl = (s) => off ? `${s} (Unavailable offline)` : s;
-            if (agent.isPool) {
-                const poolItems = [
-                    { id: 'inspect', label: `Inspect @${agent.id}`, onSelect: () => deps.onInspect(agent.nodeId) },
-                    ...(deps.getLifecycleMenuItems?.(agent, null) ?? []),
-                ];
-                if (agent.poolModelEditable !== false && agent.poolWritable !== false && deps.api.setRolePoolModel) {
-                    poolItems.push({
-                        id: 'model',
-                        label: offLbl('Change model…'),
-                        ...(off ? { disabled: true } : { onSelect: () => openForm('model', readAgentEditableFields(agent, null), agent.role) }),
-                    });
-                }
-                if (agent.model) {
-                    poolItems.push({ id: 'quota', label: 'View model quota', onSelect: () => deps.onOpenQuota(agent.model) });
-                }
-                poolItems.push({ kind: 'separator' }, {
-                    id: 'delete',
-                    label: offLbl('Delete pool…'),
-                    tone: 'danger',
-                    ...(off || agent.poolWritable === false ? { disabled: true } : { onSelect: () => openDelete(agent, null) }),
-                });
-                rowMenu.items = poolItems;
-                rowMenu.show(anchor);
-                return;
-            }
-            const canMutate = !agent.isEphemeral || Boolean(rawNode);
-            const items = [
-                { id: 'inspect', label: `Inspect @${agent.id}`, onSelect: () => deps.onInspect(agent.id) },
-                { id: 'mention', label: `Mention @${agent.id}`, onSelect: () => deps.onMention(agent.id) },
-                ...(deps.getLifecycleMenuItems?.(agent, rawNode) ?? []),
-            ];
-            if (canMutate) {
-                items.push({ id: 'model', label: offLbl('Change model…'), ...(off ? { disabled: true } : { onSelect: () => openForm('model', readAgentEditableFields(agent, rawNode)) }) }, { id: 'edit', label: offLbl('Edit agent…'), ...(off ? { disabled: true } : { onSelect: () => openForm('edit', readAgentEditableFields(agent, rawNode)) }) });
-            }
-            if (agent.model) {
-                items.push({ id: 'quota', label: 'View model quota', onSelect: () => deps.onOpenQuota(agent.model) });
-            }
-            if (canMutate) {
-                items.push({ kind: 'separator' }, { id: 'delete', label: offLbl('Delete agent…'), tone: 'danger', ...(off ? { disabled: true } : { onSelect: () => openDelete(agent, rawNode) }) });
-            }
-            rowMenu.items = items;
-            rowMenu.show(anchor);
-        },
-        syncCatalog: (catalog) => {
-            if (formDlg.open)
-                applyModelOptions(catalog, modelSelect.value);
-        },
-        syncOffline: () => {
-            if (formDlg.open)
-                setBusy(busy);
-            delCtl.sync();
-        },
-    };
-}
+import {defineButton} from '@imp/components/button.js';
+import {defineCallout} from '@imp/components/callout.js';
+import {defineCheckbox} from '@imp/components/checkbox.js';
+import {defineField} from '@imp/components/field.js';
+import {defineInput} from '@imp/components/input.js';
+import {defineStack} from '@imp/components/stack.js';
+import {defineTextarea} from '@imp/components/textarea.js';
+import {createWorkingToasts,showToast} from '@imp/components/toast.js';
+import {createImpClient,getDefaultImpClient} from '@imp/core/host/client.js';
+import {agentOrPoolApiPath,createAgentDeleteDialog,parseAgentLifecycle} from './agent_lifecycle.js';
+import {fetchSwarmSnap,getSharedOfflineCache,invalidateSwarmGet,peekSwarmSnap,singleFlightGet,wipeSwarmAuth,} from './channel_mute.js';
+import {parseRolePoolMutation,parseRolePools,} from './role_pool.js';
+export const BUILTIN_AGENT_TYPES = Object.freeze(['lead','chat','reviewer','service','worker']);
+export const RESERVED_AGENT_IDS = new Set(['admin','agent','all','any','auto','bulk','default','editor','human','me','new','none','null','owner','role','root','self','store','supervisor','system','unknown','user',]);
+const MANAGED_TAGS=new Set(['actor','agent','human','offline','retired','standing','user_created','ephemeral','tool','disabled','pinned',]);
+const MANAGED_TAG_PREFIXES=['role:','model:','host:','ephemeral_for:','spawned_by:','status:'];
+const MAX_AGENT_ID_LEN=64;
+const MAX_AGENT_TYPE_DEPTH=8;
+const MAX_AGENT_TYPE_ID_LEN=123;
+const DEFAULT_AGENT_TYPE_UI_ORDER=100;
+const AGENT_TYPE_SEG_RE=/^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_AGENT_TYPE_IDS=new Set(['owner','admin','editor','revoked']);
+const MAX_CUSTOM_TAGS=32;
+const MODEL_FILTER_THRESHOLD=10;
+export const EMPTY_MODEL_CATALOG = Object.freeze({models: Object.freeze([]),defaultModel: null,sourcePlugins: Object.freeze([]),loaded: false,error: null,});
+function isObj(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
+function asStr(v){return typeof v==='string'?v.trim():'';}
+export function isAgentTypeId(raw){if(!raw||raw.length>MAX_AGENT_TYPE_ID_LEN||RESERVED_AGENT_TYPE_IDS.has(raw))
+return false;const segs=raw.split('/');return segs.length<=MAX_AGENT_TYPE_DEPTH&&segs.every((s)=>AGENT_TYPE_SEG_RE.test(s));}
+function normalizeAgentTypes(items){const byId=new Map();for(const item of items){if(!isObj(item)||typeof item['id']!=='string')
+continue;const id=item['id'];if(!isAgentTypeId(id)||byId.has(id))
+continue;const ord=item['ui_order'];byId.set(id,{id,ui_order: typeof ord==='number'&&Number.isFinite(ord)?ord:(id==='lead'?0:DEFAULT_AGENT_TYPE_UI_ORDER),supervisor: item['supervisor']===true,builtin: item['builtin']===true,});}
+return[...byId.values()].sort((a,b)=>a.ui_order!==b.ui_order?(a.ui_order<b.ui_order?-1:1):(a.id<b.id?-1:1));}
+export function parseAgentTypesResponse(raw){return isObj(raw)&&Array.isArray(raw['agent_types'])?normalizeAgentTypes(raw['agent_types']):[];}
+export function buildAgentTypeOptions(agentTypes,currentType=''){const registered=normalizeAgentTypes(agentTypes).map((t)=>t.id);const base=registered.length>0?registered:BUILTIN_AGENT_TYPES;const cur=currentType.trim();const opts=isAgentTypeId(cur)&&!base.includes(cur)?[{value: cur,label: `${cur} (current)`}]:[];for(const id of base)
+opts.push({value: id,label: id});return opts;}
+export function isManagedAgentTag(tag){const low=tag.trim().toLowerCase();return MANAGED_TAGS.has(low)||MANAGED_TAG_PREFIXES.some((p)=>low.startsWith(p));}
+export function extractCustomTags(tags){return tags.map((t)=>t.trim()).filter((t)=>t.length>0&&!isManagedAgentTag(t));}
+export function parseCustomTags(raw){const seen=new Set();const parts=raw.split(',');for(const part of parts){const t=part.trim();if(!t)
+continue;if(t.length>64)
+return{tags: [],error: `Tag '${t}' exceeds 64 characters.`};if(/\s/.test(t))
+return{tags: [],error: `Tag '${t}' must not contain whitespace.`};if(isManagedAgentTag(t))
+return{tags: [],error: `Tag '${t}' is reserved and managed by the system.`};seen.add(t.toLowerCase());}
+if(seen.size>MAX_CUSTOM_TAGS)
+return{tags: [],error: `Maximum ${MAX_CUSTOM_TAGS} custom tags allowed.`};return{tags: [...seen].sort(),error: null};}
+export function validateAgentId(raw,existingIds=[]){if(!raw)
+return'Agent ID is required.';if(/\s/.test(raw))
+return'Agent ID must not contain whitespace.';if(raw.startsWith('@'))
+return"Omit the leading '@' prefix.";if(raw.includes(':'))
+return"Omit namespace prefixes such as 'agent:' and ':' characters.";if(raw.length>MAX_AGENT_ID_LEN)
+return`Agent ID must be ${MAX_AGENT_ID_LEN} characters or fewer.`;if(!/^[A-Za-z0-9]/.test(raw))
+return'Agent ID must start with an ASCII letter or digit.';if(!/^[A-Za-z0-9_-]+$/.test(raw))
+return"Use only ASCII letters, digits, '-' and '_'.";const low=raw.toLowerCase();if(RESERVED_AGENT_IDS.has(low))
+return`Agent ID '${raw}' is reserved.`;if(existingIds.some((id)=>id.toLowerCase()===low))
+return`Agent '${raw}' already exists.`;return null;}
+export function isAgentActive(agent,rawNode){if(agent.state==='offline')
+return false;const meta=rawNode&&isObj(rawNode.body['meta'])?rawNode.body['meta']:null;return agent.state==='working'||Boolean(agent.activeForm)||Boolean(agent.workingOn)||meta?.['active_turn']===true;}
+export function dedupeModelOptions(raw){const byId=new Map();for(const item of raw){const id=asStr(item.id);if(!id||item.available===false)
+continue;const source=asStr(item.source_plugin)||'plugin';const label=asStr(item.label)||id;const provider=asStr(item.provider);const prev=byId.get(id);const srcSet=new Set([...(prev?.sources??[]),...(item.sources??[]),source]);if(prev&&prev.source_plugin<=source){byId.set(id,{...prev,label: prev.label===prev.id&&label!==id?label:prev.label,...(prev.provider?{}:(provider?{provider}:{})),sources: [...srcSet].sort(),});}else{byId.set(id,{id,label: label===id&&prev&&prev.label!==prev.id?prev.label:label,source_plugin: source,...(provider?{provider}:(prev?.provider?{provider: prev.provider}:{})),...(item.tier?{tier: item.tier}:{}),...(item.status?{status: item.status}:{}),available: true,sources: [...srcSet].sort(),});}}
+return[...byId.values()].sort((a,b)=>{const pa=(a.provider??a.source_plugin).toLowerCase();const pb=(b.provider??b.source_plugin).toLowerCase();return pa.localeCompare(pb)||a.label.toLowerCase().localeCompare(b.label.toLowerCase())||a.id.localeCompare(b.id);});}
+function formatOptionLabel(m,compact,dupLabels){if(!m.label||m.label===m.id)
+return m.id;if(compact&&!dupLabels.has(m.label.toLowerCase()))
+return m.label;return`${m.label} (${m.id})`;}
+export function buildModelSelectEntries(models,currentModel,filterQuery='',compact=false){const deduped=dedupeModelOptions(models);const labelCounts=new Map();for(const m of deduped){const k=m.label.toLowerCase();labelCounts.set(k,(labelCounts.get(k)??0)+1);}
+const dupLabels=new Set([...labelCounts].filter(([,n])=>n>1).map(([k])=>k));const cur=currentModel.trim();const q=filterQuery.trim().toLowerCase();const inCatalog=cur.length>0&&deduped.some((m)=>m.id===cur);const hasCurrentUnregistered=cur.length>0&&!inCatalog;const matched=q?deduped.filter((m)=>m.id===cur||m.id.toLowerCase().includes(q)||m.label.toLowerCase().includes(q)||(m.provider??'').toLowerCase().includes(q)||m.source_plugin.toLowerCase().includes(q)):deduped;const groups=new Map();for(const m of matched){const g=m.provider&&m.provider!==m.source_plugin?`${m.provider} · ${m.source_plugin}`:(m.provider||m.source_plugin);const list=groups.get(g)??[];list.push({value: m.id,label: formatOptionLabel(m,compact,dupLabels)});groups.set(g,list);}
+const entries=[];if(hasCurrentUnregistered){entries.push({label: 'Current',options: [{value: cur,label: `${cur} (unregistered)`}],});}
+for(const[label,options]of groups){if(groups.size===1&&!hasCurrentUnregistered){entries.push(...options);}else{entries.push({label,options});}}
+return{entries,hasCurrentUnregistered,emptyCatalog: deduped.length===0,selectableCount: deduped.length,};}
+export function clampModelSelection(cat,preferred,mode,preservedModel=''){const deduped=dedupeModelOptions(cat.models);const preserved=mode==='create'?'':preservedModel.trim();if(deduped.length===0)
+return preserved;const allowed=new Set(deduped.map((m)=>m.id));if(preserved)
+allowed.add(preserved);const pref=preferred.trim();if(pref&&allowed.has(pref))
+return pref;if(mode!=='create')
+return preserved;const def=(cat.defaultModel??'').trim();if(def&&allowed.has(def))
+return def;return deduped[0]?.id??'';}
+const latestInlineModel=new WeakMap();
+export function syncInlineModelSelect(sel,row,cat,api,offline=false){const built=buildModelSelectEntries(cat.models,row.model,'',true);const externalNoModel=Boolean(row.isPool&&row.poolCommand&&!row.model);const poolReadOnly=Boolean(row.isPool&&(row.poolModelEditable===false||row.poolWritable===false||externalNoModel||!api.setRolePoolModel));const isDisabled=built.emptyCatalog||poolReadOnly||offline;sel.size='sm';sel.dataset['action']='change-agent-model';sel.dataset['agentId']=row.id;if(row.isPool){sel.dataset['pool']='true';sel.dataset['poolRole']=row.role;}else{delete sel.dataset['pool'];delete sel.dataset['poolRole'];}
+sel.dataset['emptyCatalog']=built.emptyCatalog?'true':'false';sel.setAttribute('aria-label',row.isPool?`Default model for @${row.role} pool`:`Model for @${row.id}`);sel.placeholder=externalNoModel?'External command':(built.emptyCatalog?'No models registered':'Select model');sel.options=built.entries;latestInlineModel.set(sel,row.model);if(!sel.loading)
+sel.value=row.model;sel.disabled=isDisabled||sel.loading;const readonlyReason=row.poolReadonlyReason||(externalNoModel?'External command pool has no configured model':'Config file is read-only');sel.title=offline?'Unavailable offline':externalNoModel?readonlyReason:(built.emptyCatalog?(row.model?`${row.model} — no enabled plugin registers models`:'No enabled plugin registers models'):(poolReadOnly?(row.model?`${row.model} — ${readonlyReason}`:readonlyReason):(built.hasCurrentUnregistered?`${row.model} (unregistered)`:(row.model||'Select model'))));return isDisabled;}
+export function commitInlineModelChange(sel,ev,sig,row,api,curModel,isDisabled,onSaved,onPoolSaved){if(sel.loading||sig.aborted)
+return;const nextModel=String(ev.detail?.value??sel.value).trim();if(!nextModel||nextModel===curModel||isDisabled){sel.value=curModel;return;}
+const isPool=Boolean(row.isPool&&api.setRolePoolModel);const label=isPool?'default model':'model';const target=isPool?row.role:row.id;const toasts=createWorkingToasts(sel.ownerDocument,sig);const wt=toasts.open(`Updating ${label} for @${target}\u2026`,nextModel);latestInlineModel.set(sel,curModel);sel.value=nextModel;sel.loading=true;sel.disabled=true;const finish=(err,status=0)=>{if(sig.aborted){toasts.dismiss(wt);return false;}
+sel.loading=false;sel.disabled=isDisabled;if(err!==null){sel.value=latestInlineModel.get(sel)??curModel;toasts.settle(wt,{tone: status===409?'warn':'danger',message: `Could not update ${label} for @${row.id}: ${err}`});return false;}
+return true;};let settled=false;const settle=(o)=>{settled=true;toasts.settle(wt,o);};const onErr=(e)=>{finish(e instanceof Error?e.message:String(e));};if(isPool){api.setRolePoolModel(row.role,nextModel,sig).then((res)=>{if(finish(res.ok?null:res.error,res.status)&&res.ok){onPoolSaved?.(res.data,settle);if(!settled)
+settle({tone: 'ok',message: `Updated default model for @${row.role} to ${nextModel}`});}},onErr);}else{api.setAgentModel(row.id,nextModel,sig).then((res)=>{if(finish(res.ok?null:res.error,res.status)&&res.ok){onSaved(res.data,settle);if(!settled)
+settle({tone: 'ok',message: `Updated model for @${row.id}`});}},onErr);}}
+export function catalogDigest(cat){return`${cat.loaded?1:0}:${cat.models.map((m)=>`${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;}
+export function syncRowModelControls(doc,slot,row,cat,api,offline,mkQuota){const sel=(slot.modelSel??=doc.createElement('imp-select'));slot.modelDis=syncInlineModelSelect(sel,row,cat,api,offline);if(!row.model)
+return[sel];const lbl=`View quota for ${row.model}`;let qBtn=slot.quotaBtn;if(!qBtn){qBtn=slot.quotaBtn=mkQuota(row.id,lbl);qBtn.className='swarm-agent-model-link';}else{qBtn.dataset['agentId']=row.id;qBtn.setAttribute('aria-label',lbl);qBtn.title=lbl;}
+qBtn.dataset['model']=row.model;qBtn.tone=row.poolRisk??'neutral';return[sel,qBtn];}
+export function createInlineModelSelect(doc,sig,row,cat,api,getCurrentModel,onSaved,onPoolSaved,offline=false){const sel=doc.createElement('imp-select');const isDisabled=syncInlineModelSelect(sel,row,cat,api,offline);const stop=(ev)=>{ev.stopPropagation();};sel.addEventListener('click',stop,{signal: sig});sel.addEventListener('dblclick',stop,{signal: sig});sel.addEventListener('keydown',(ev)=>{if(ev.key==='ArrowDown'||ev.key==='ArrowUp'||ev.key==='Enter'||ev.key===' '||(ev.key==='Escape'&&sel.open)){ev.stopPropagation();}},{signal: sig});sel.addEventListener('imp-change',(ev)=>{ev.stopPropagation();commitInlineModelChange(sel,ev,sig,row,api,getCurrentModel(),isDisabled,onSaved,onPoolSaved);},{signal: sig});return sel;}
+export function agentRecordToNode(rec){const id=asStr(rec.id).replace(/^agent:/,'');if(!id)
+return null;const body={spec: isObj(rec.spec)?rec.spec:{},meta: isObj(rec.meta)?rec.meta:{},};if(Array.isArray(rec.endpoints)&&rec.endpoints.length>0){body['endpoints']=rec.endpoints.map(String);}
+if(typeof rec.heartbeat_ms==='number'&&Number.isFinite(rec.heartbeat_ms)){body['heartbeat_ms']=rec.heartbeat_ms;}
+return{id: asStr(rec.actor_id)||`agent:${id}`,tags: Array.isArray(rec.tags)?rec.tags.map(String):['actor','agent'],owner: 'human:owner',body,version: typeof rec.version==='number'&&Number.isFinite(rec.version)?rec.version:1,updated_at: typeof rec.updated_at==='number'&&Number.isFinite(rec.updated_at)?rec.updated_at:Date.now(),deleted: false,};}
+export function readAgentEditableFields(agent,rawNode){const spec=rawNode&&isObj(rawNode.body['spec'])?rawNode.body['spec']:null;const meta=rawNode&&isObj(rawNode.body['meta'])?rawNode.body['meta']:null;const role=[asStr(spec?.['role']),agent.role.trim()].find(isAgentTypeId)??'worker';const keepAlive=typeof spec?.['keep_alive']==='boolean'?spec['keep_alive']:(rawNode?rawNode.tags.includes('standing')||!rawNode.tags.includes('ephemeral'):true);return{id: agent.id,role,model: agent.model,displayName: asStr(spec?.['display_name']??meta?.['display_name']),description: asStr(spec?.['description']??meta?.['description']),cwd: asStr(spec?.['cwd']??meta?.['cwd']),host: asStr(spec?.['host'])||agent.host,tags: extractCustomTags(rawNode?rawNode.tags:agent.tags),keepAlive,version: rawNode?rawNode.version:null,};}
+function parseCatalogResponse(raw){const obj=isObj(raw)?raw:{};const list=Array.isArray(obj['models'])?obj['models']:[];const parsed=[];for(const item of list){if(!isObj(item))
+continue;const id=asStr(item['id']);if(!id)
+continue;const provider=asStr(item['provider']);const tier=asStr(item['tier']);const status=asStr(item['status']);const sources=Array.isArray(item['sources'])?item['sources'].map(asStr).filter(Boolean):[];parsed.push({id,label: asStr(item['label'])||id,source_plugin: asStr(item['source_plugin'])||'plugin',...(provider?{provider}:{}),...(tier?{tier}:{}),...(status?{status}:{}),available: item['available']!==false,...(sources.length?{sources}:{}),});}
+const models=dedupeModelOptions(parsed);const srcPlugins=Array.isArray(obj['source_plugins'])?obj['source_plugins'].map(asStr).filter(Boolean):[...new Set(models.map((m)=>m.source_plugin))].sort();const def=asStr(obj['default_model']);return{models,defaultModel: def||null,sourcePlugins: srcPlugins,loaded: true,error: null};}
+export function createHttpAgentsApi(opts={}){const client=opts.client??(opts.fetch?createImpClient({fetch: opts.fetch}):null);const getCl=()=>client??(typeof globalThis.fetch==='function'?getDefaultImpClient():null);const getSid=()=>opts.getStoreId?.().trim()??'';const cacheOf=()=>opts.cache!==undefined?opts.cache:(opts.fetch?null:getSharedOfflineCache());const withStore=(path,extra)=>{const sp=new URLSearchParams(extra);const sid=getSid();if(sid&&sid!=='default')
+sp.set('store_id',sid);const qs=sp.toString();return qs?`${path}?${qs}`:path;};const call=async(method,url,body,signal,map)=>{if(method!=='GET'&&opts.isOffline?.()){return{ok: false,status: 0,error: 'Unavailable offline',code: 'E_OFFLINE_ONE_WAY'};}
+const activeClient=getCl();if(!activeClient)
+return{ok: false,status: 0,error: 'HTTP transport unavailable.'};const sid=getSid(),cache=cacheOf();try{let ok,status,text,json=null;if(method==='GET'){const r=await singleFlightGet(activeClient,url,{storeId: sid,signal,cache});ok=r.ok;status=r.status;text=r.text;json=r.json;}else{const doFetch=activeClient.fetch.bind(activeClient);const res=await doFetch(url,{method,cache: 'no-store',...(signal?{signal}:{}),headers: body!==undefined?{'content-type':'application/json',accept: 'application/json'}:{accept: 'application/json'},...(body!==undefined?{body: JSON.stringify(body)}:{}),});ok=res.ok;status=res.status;if(status===401)
+wipeSwarmAuth(cache,sid);text=await res.text();if(text){try{json=JSON.parse(text);}catch{json=null;}}
+if(ok){invalidateSwarmGet(activeClient,'/api/agents');invalidateSwarmGet(activeClient,'/api/roles/pools');}}
+if(!ok){const msg=(isObj(json)&&asStr(json['error']))||text.trim()||`Request failed (HTTP ${status})`;return{ok: false,status,error: msg};}
+return{ok: true,status,data: map(json)};}catch(err){return{ok: false,status: 0,error: err instanceof Error?err.message:String(err)};}};const mapMutation=(v)=>{const o=isObj(v)?v:{};const ag=isObj(o['agent'])?o['agent']:{id: asStr(o['principal'])};const warning=asStr(o['warning']);return{agent: ag,...(typeof o['spawned']==='boolean'?{spawned: o['spawned']}:{}),...(warning?{warning}:{}),};};const callSnap=(snapName,path,signal,map)=>fetchSwarmSnap({client: getCl(),url: withStore(path),snapName,storeId: getSid(),cache: cacheOf(),signal,map});return{peekModelCatalog: ()=>peekSwarmSnap(cacheOf(),'models_catalog',getSid(),parseCatalogResponse),getModelCatalog: (signal)=>callSnap('models_catalog','/api/models/catalog',signal,parseCatalogResponse),getAgentTypes: (signal)=>call('GET',withStore('/api/agents'),undefined,signal,parseAgentTypesResponse),createAgent: (input,signal)=>call('POST',withStore('/api/agents'),input,signal,mapMutation),updateAgent: (id,patch,signal)=>call('PATCH',withStore(`/api/agents/${encodeURIComponent(id)}`),patch,signal,mapMutation),setAgentModel: (id,model,signal)=>call('POST',withStore(`/api/agents/${encodeURIComponent(id)}/model`),{model},signal,mapMutation),deleteAgent: (id,delOpts,signal)=>call('DELETE',withStore(agentOrPoolApiPath(id),delOpts?.force?{force: 'true'}:undefined),undefined,signal,(v)=>{const o=isObj(v)?v:{};return{deleted: o['deleted']!==false,...(typeof o['was_active']==='boolean'?{was_active: o['was_active']}:{}),...(typeof o['was_online']==='boolean'?{was_online: o['was_online']}:{}),...(typeof o['cleaned_edges']==='number'?{cleaned_edges: o['cleaned_edges']}:{}),...(isObj(o['snapshot'])?{snapshot: parseRolePools(o['snapshot'])}:{}),};}),stopAgent: (id,stopOpts,signal)=>call('POST',withStore(`${agentOrPoolApiPath(id)}/stop`),stopOpts?.reason?{reason: stopOpts.reason}:{},signal,(v)=>parseAgentLifecycle(v,id,'stop')),resumeAgent: (id,signal)=>call('POST',withStore(`${agentOrPoolApiPath(id)}/resume`),{},signal,(v)=>parseAgentLifecycle(v,id,'resume')),peekRolePools: ()=>peekSwarmSnap(cacheOf(),'role_pools',getSid(),parseRolePools),getRolePools: (signal)=>callSnap('role_pools','/api/roles/pools',signal,parseRolePools),setRolePoolModel: (role,model,signal)=>call('POST',withStore(`/api/roles/pools/${encodeURIComponent(role.trim())}/model`),{model},signal,(v)=>parseRolePoolMutation(v,role,model)),};}
+function mkField(doc,label,control,hint=''){const f=doc.createElement('imp-field');f.label=label;if(hint)
+f.hint=hint;f.appendChild(control);return f;}
+function mkInput(doc,name,placeholder){const el=doc.createElement('imp-input');el.name=name;el.size='sm';el.placeholder=placeholder;el.dataset['field']=name;return el;}
+function mkActions(doc,...btns){const row=doc.createElement('imp-stack');row.direction='row';row.gap='2';row.justify='end';row.wrap=true;row.append(...btns);return row;}
+export function createAgentCrudController(doc,sig,deps){defineButton();defineCallout();defineCheckbox();defineField();defineInput();defineStack();defineTextarea();const formDlg=doc.createElement('imp-dialog');formDlg.dataset['part']='agent-form-dialog';formDlg.size='md';const form=doc.createElement('form');form.noValidate=true;const fields=doc.createElement('imp-stack');fields.gap='2';const errBox=doc.createElement('imp-callout');errBox.tone='danger';errBox.dataset['part']='form-error';errBox.hidden=true;const errText=doc.createElement('span');errBox.appendChild(errText);const idInput=mkInput(doc,'id','e.g. worker-docs');const idField=mkField(doc,'Agent ID',idInput,"Letters, digits, '-' or '_'; no '@' or 'agent:' prefix.");idField.required=true;const roleSelect=doc.createElement('imp-select');roleSelect.name='role';roleSelect.size='sm';roleSelect.dataset['field']='role';roleSelect.setAttribute('aria-label','Role');const roleField=mkField(doc,'Role',roleSelect);const modelStack=doc.createElement('imp-stack');modelStack.gap='1';const modelFilter=mkInput(doc,'model-filter','Filter registered models…');modelFilter.type='search';modelFilter.clearable=true;modelFilter.hidden=true;modelFilter.setAttribute('aria-label','Filter models');const modelSelect=doc.createElement('imp-select');modelSelect.name='model';modelSelect.size='sm';modelSelect.dataset['field']='model';modelSelect.setAttribute('aria-label','Model');modelStack.append(modelFilter,modelSelect);const modelField=mkField(doc,'Model',modelStack);const nameInput=mkInput(doc,'display_name','Optional human-friendly name');const nameField=mkField(doc,'Display name',nameInput);const descInput=doc.createElement('imp-textarea');descInput.name='description';descInput.rows=2;descInput.placeholder='Optional purpose or specialty notes';descInput.dataset['field']='description';const descField=mkField(doc,'Description',descInput);const cwdInput=mkInput(doc,'cwd','Optional working directory path');const cwdField=mkField(doc,'Working directory',cwdInput);const hostInput=mkInput(doc,'host','Optional host label');const hostField=mkField(doc,'Host',hostInput);const tagsInput=mkInput(doc,'tags','Comma-separated, e.g. rust, ui');const tagsField=mkField(doc,'Tags',tagsInput);const keepAliveChk=doc.createElement('imp-checkbox');keepAliveChk.dataset['field']='keep_alive';keepAliveChk.appendChild(doc.createTextNode('Keep alive (standing agent)'));const spawnChk=doc.createElement('imp-checkbox');spawnChk.dataset['field']='spawn';spawnChk.appendChild(doc.createTextNode('Start agent now (if a supervisor is online)'));const cancelBtn=doc.createElement('imp-button');cancelBtn.variant='ghost';cancelBtn.size='sm';cancelBtn.type='button';cancelBtn.dataset['action']='cancel-agent-form';cancelBtn.textContent='Cancel';const submitBtn=doc.createElement('imp-button');submitBtn.variant='primary';submitBtn.size='sm';submitBtn.type='submit';submitBtn.dataset['action']='submit-agent-form';submitBtn.textContent='Save';const metaFields=[nameField,descField,cwdField,hostField,tagsField,keepAliveChk];fields.append(errBox,idField,roleField,modelField,...metaFields,spawnChk,mkActions(doc,cancelBtn,submitBtn));form.appendChild(fields);formDlg.appendChild(form);let mode='create';let editing=null;let editingPoolRole=null;let busy=false;let agentTypes=[];let agentTypesStore='';let roleFetchSeq=0;let roleOptions=[];let roleOptionsKey='';const readStoreKey=()=>deps.getStoreId?.().trim()||'default';const applyRoleOptions=(preferred)=>{const preserved=mode==='edit'?(editing?.role??''):'';const opts=buildAgentTypeOptions(agentTypes,preserved);const key=opts.map((o)=>`${o.value}\0${o.label}`).join('\n');roleOptions=opts;if(key!==roleOptionsKey){roleOptionsKey=key;roleSelect.options=opts;}
+const has=(v)=>Boolean(v)&&opts.some((o)=>o.value===v);roleSelect.value=[preferred.trim(),preserved,'worker'].find(has)??opts[0]?.value??'';};applyRoleOptions('worker');const setFormError=(msg)=>{errText.textContent=msg;errBox.hidden=!msg;};const applyModelOptions=(cat,preferred)=>{const built=buildModelSelectEntries(cat.models,mode==='create'?'':(editing?.model??''),modelFilter.value);modelFilter.hidden=built.selectableCount<=MODEL_FILTER_THRESHOLD;modelSelect.options=built.entries;modelSelect.disabled=busy||built.emptyCatalog;modelSelect.dataset['emptyCatalog']=built.emptyCatalog?'true':'false';if(built.emptyCatalog){modelSelect.placeholder='No models registered';modelSelect.value=mode==='create'?'':(editing?.model??'');modelField.hint=mode==='create'?'No enabled plugin registers models. Enable a model plugin to choose a model.':'No enabled plugin registers models. Existing model is preserved.';}else{modelSelect.placeholder='Select a model';modelSelect.value=clampModelSelection(cat,preferred,mode,editing?.model??'');const srcNote=cat.sourcePlugins.length?`Registered by: ${cat.sourcePlugins.join(', ')}.`:'';modelField.hint=built.hasCurrentUnregistered?`Current model is no longer registered. ${srcNote}`.trim():srcNote;}
+if(mode==='model')
+submitBtn.disabled=busy||built.emptyCatalog||Boolean(deps.isOffline?.());};const setBusy=(next)=>{busy=next;const off=Boolean(deps.isOffline?.());formDlg.loading=next;submitBtn.loading=next;submitBtn.disabled=next||off||(mode==='model'&&modelSelect.dataset['emptyCatalog']==='true');submitBtn.title=off?'Unavailable offline':'';cancelBtn.disabled=next;};const openForm=(nextMode,initial,poolRole=null)=>{if(deps.isOffline?.()){showToast({document: doc,tone: 'warn',message: 'Unavailable offline'});return;}
+mode=nextMode;editing=initial;editingPoolRole=nextMode==='model'&&poolRole?poolRole:null;formDlg.dataset['mode']=nextMode;formDlg.dataset['pool']=editingPoolRole?'true':'false';formDlg.dataset['poolRole']=editingPoolRole??'';setFormError('');idField.error='';tagsField.error='';modelFilter.value='';setBusy(false);const isCreate=nextMode==='create';const isModelOnly=nextMode==='model';idField.hidden=isModelOnly;idInput.disabled=!isCreate;roleField.hidden=isModelOnly;for(const el of metaFields)
+el.hidden=isModelOnly;spawnChk.hidden=!isCreate;if(isCreate){formDlg.title='Add agent';formDlg.description='Register a new agent in the Store.';submitBtn.textContent='Create agent';idInput.value='';nameInput.value='';descInput.value='';cwdInput.value='';hostInput.value='';tagsInput.value='';keepAliveChk.checked=true;spawnChk.checked=false;}else if(initial){formDlg.title=isModelOnly?(editingPoolRole?`Change default model for @${editingPoolRole}`:`Change model for @${initial.id}`):`Edit @${initial.id}`;formDlg.description=isModelOnly?(editingPoolRole?`Updates the default model for newly spawned @${editingPoolRole} pool instances (hot-reloaded).`:'Updates the configured model immediately without resetting live status.'):'Update role, model, or configuration metadata.';submitBtn.textContent=isModelOnly?'Save model':'Save changes';idInput.value=initial.id;nameInput.value=initial.displayName;descInput.value=initial.description;cwdInput.value=initial.cwd;hostInput.value=initial.host;tagsInput.value=initial.tags.join(', ');keepAliveChk.checked=initial.keepAlive;}
+const storeKey=readStoreKey();if(storeKey!==agentTypesStore){agentTypes=[];agentTypesStore=storeKey;roleFetchSeq++;}
+if(!isModelOnly)
+applyRoleOptions(isCreate?'worker':(initial?.role??'worker'));const cat=deps.getCatalog();applyModelOptions(cat,initial?.model??'');formDlg.open=true;if(!isModelOnly&&deps.api.getAgentTypes){const seq=++roleFetchSeq;void deps.api.getAgentTypes(sig).then((res)=>{if(sig.aborted||seq!==roleFetchSeq||readStoreKey()!==storeKey||!res.ok)
+return;agentTypes=res.data;if(formDlg.open&&mode===nextMode&&editing?.id===initial?.id){applyRoleOptions(roleSelect.value||initial?.role||'worker');}});}
+void deps.refreshCatalog().then((fresh)=>{if(!sig.aborted&&formDlg.open&&mode===nextMode&&editing?.id===initial?.id){applyModelOptions(fresh,modelSelect.value||initial?.model||'');}});};const onModelFilter=(e)=>{const d=e.detail;if(typeof d?.value==='string'&&modelFilter.value!==d.value)
+modelFilter.value=d.value;applyModelOptions(deps.getCatalog(),modelSelect.value);};modelFilter.addEventListener('imp-input',onModelFilter,{signal: sig});idInput.addEventListener('imp-input',()=>{if(idField.error)
+idField.error='';},{signal: sig});tagsInput.addEventListener('imp-input',()=>{if(tagsField.error)
+tagsField.error='';},{signal: sig});cancelBtn.addEventListener('click',()=>{if(!busy)
+formDlg.open=false;},{signal: sig});form.addEventListener('submit',(ev)=>{ev.preventDefault();if(busy)
+return;if(deps.isOffline?.()){setFormError('Unavailable offline');return;}
+setFormError('');idField.error='';tagsField.error='';const submit=async()=>{const emptyCat=modelSelect.dataset['emptyCatalog']==='true';const chosenModel=modelSelect.value.trim();if(mode==='model'&&editing){if(emptyCat||!chosenModel){setFormError('No registered model selected.');return;}
+if(chosenModel===editing.model){formDlg.open=false;return;}
+if(editingPoolRole){if(!deps.api.setRolePoolModel){setFormError('Role pool model updates are unavailable.');return;}
+setBusy(true);const res=await deps.api.setRolePoolModel(editingPoolRole,chosenModel,sig);if(sig.aborted)
+return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
+formDlg.open=false;deps.onPoolUpdated?.(res.data);return;}
+setBusy(true);const res=await deps.api.setAgentModel(editing.id,chosenModel,sig);if(sig.aborted)
+return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
+formDlg.open=false;deps.onUpserted(res.data,'model');return;}
+const roleRaw=roleSelect.value.trim();if(!isAgentTypeId(roleRaw)||!roleOptions.some((o)=>o.value===roleRaw)){setFormError(`Unknown agent role '${roleRaw}'.`);return;}
+const parsedTags=parseCustomTags(tagsInput.value);if(parsedTags.error){tagsField.error=parsedTags.error;setFormError(parsedTags.error);return;}
+if(mode==='create'){const rawId=idInput.value;const idErr=validateAgentId(rawId,deps.getExistingIds());if(idErr){idField.error=idErr;setFormError(idErr);return;}
+const payload={id: rawId,role: roleRaw,...(!emptyCat&&chosenModel?{model: chosenModel}:{}),...(nameInput.value.trim()?{display_name: nameInput.value.trim()}:{}),...(descInput.value.trim()?{description: descInput.value.trim()}:{}),...(cwdInput.value.trim()?{cwd: cwdInput.value.trim()}:{}),...(hostInput.value.trim()?{host: hostInput.value.trim()}:{}),...(parsedTags.tags.length?{tags: parsedTags.tags}:{}),keep_alive: keepAliveChk.checked,spawn: spawnChk.checked,};setBusy(true);const res=await deps.api.createAgent(payload,sig);if(sig.aborted)
+return;setBusy(false);if(!res.ok){if(res.status===409)
+idField.error=res.error;setFormError(res.error);return;}
+formDlg.open=false;deps.onUpserted(res.data,'create');return;}
+if(!editing)
+return;const patch={role: roleRaw,...(!emptyCat&&chosenModel&&chosenModel!==editing.model?{model: chosenModel}:{}),display_name: nameInput.value.trim(),description: descInput.value.trim(),cwd: cwdInput.value.trim(),host: hostInput.value.trim(),tags: parsedTags.tags,keep_alive: keepAliveChk.checked,};setBusy(true);const res=await deps.api.updateAgent(editing.id,patch,sig);if(sig.aborted)
+return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
+formDlg.open=false;deps.onUpserted(res.data,'edit');};void submit();},{signal: sig});const delCtl=createAgentDeleteDialog(doc,sig,{isActive: isAgentActive,...(deps.isOffline?{isOffline: deps.isOffline}:{}),deleteAgent: (id,delOpts,s)=>deps.api.deleteAgent(id,delOpts,s),onDeleted: deps.onDeleted,});const openDelete=(agent,rawNode)=>{if(deps.isOffline?.()){showToast({document: doc,tone: 'warn',message: 'Unavailable offline'});return;}
+delCtl.open(agent,rawNode);};const rowMenu=doc.createElement('imp-menu');rowMenu.dataset['part']='agent-row-menu';rowMenu.placement='bottom-end';rowMenu.addEventListener('imp-close',()=>{rowMenu.anchor=null;},{signal: sig});return{elements: [formDlg,delCtl.element,rowMenu],openCreate: ()=>openForm('create',null),openEdit: (agent,rawNode)=>openForm('edit',readAgentEditableFields(agent,rawNode)),openModel: (agent,rawNode)=>openForm('model',readAgentEditableFields(agent,rawNode),agent.isPool?agent.role:null),openDelete,openRowMenu: (anchor,agent,rawNode)=>{if(rowMenu.open&&rowMenu.anchor===anchor){rowMenu.hide();return;}
+const off=Boolean(deps.isOffline?.());const offLbl=(s)=>off?`${s} (Unavailable offline)`:s;if(agent.isPool){const poolItems=[{id: 'inspect',label: `Inspect @${agent.id}`,onSelect: ()=>deps.onInspect(agent.nodeId)},...(deps.getLifecycleMenuItems?.(agent,null)??[]),];if(agent.poolModelEditable!==false&&agent.poolWritable!==false&&deps.api.setRolePoolModel){poolItems.push({id: 'model',label: offLbl('Change model…'),...(off?{disabled: true}:{onSelect: ()=>openForm('model',readAgentEditableFields(agent,null),agent.role)}),});}
+if(agent.model){poolItems.push({id: 'quota',label: 'View model quota',onSelect: ()=>deps.onOpenQuota(agent.model)});}
+poolItems.push({kind: 'separator'},{id: 'delete',label: offLbl('Delete pool…'),tone: 'danger',...(off||agent.poolWritable===false?{disabled: true}:{onSelect: ()=>openDelete(agent,null)}),});rowMenu.items=poolItems;rowMenu.show(anchor);return;}
+const canMutate=!agent.isEphemeral||Boolean(rawNode);const items=[{id: 'inspect',label: `Inspect @${agent.id}`,onSelect: ()=>deps.onInspect(agent.id)},{id: 'mention',label: `Mention @${agent.id}`,onSelect: ()=>deps.onMention(agent.id)},...(deps.getLifecycleMenuItems?.(agent,rawNode)??[]),];if(canMutate){items.push({id: 'model',label: offLbl('Change model…'),...(off?{disabled: true}:{onSelect: ()=>openForm('model',readAgentEditableFields(agent,rawNode))})},{id: 'edit',label: offLbl('Edit agent…'),...(off?{disabled: true}:{onSelect: ()=>openForm('edit',readAgentEditableFields(agent,rawNode))})});}
+if(agent.model){items.push({id: 'quota',label: 'View model quota',onSelect: ()=>deps.onOpenQuota(agent.model)});}
+if(canMutate){items.push({kind: 'separator'},{id: 'delete',label: offLbl('Delete agent…'),tone: 'danger',...(off?{disabled: true}:{onSelect: ()=>openDelete(agent,rawNode)})});}
+rowMenu.items=items;rowMenu.show(anchor);},syncCatalog: (catalog)=>{if(formDlg.open)
+applyModelOptions(catalog,modelSelect.value);},syncOffline: ()=>{if(formDlg.open)
+setBusy(busy);delCtl.sync();},};}

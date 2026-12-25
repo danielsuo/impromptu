@@ -369,7 +369,7 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     assert.equal(afterOps.cmdMode, 'false');
     assert.equal(afterOps.draft, '');
 
-    // 3. '>imp::flywheel' matches namespaced plugin channel; jumping from an open thread preserves both thread & omni drafts and clears thread.
+    // 3. '>imp::flywheel' matches namespaced plugin channel; jumping from an open thread preserves both thread & ops channel drafts and clears thread.
     await replaceOmniInput('omni saved draft');
     await ev(`window.__impWorkbench.openThread(${JSON.stringify(rootId)});`);
     await waitFor(`window.__impWorkbench.params.peek().thread === ${JSON.stringify(rootId)}`, 'thread opened');
@@ -379,16 +379,16 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     assert.equal(fwGo.options[0]?.id, 'swarm.go:channel:imp::flywheel');
     await pressKey('Enter', 'Enter', 13);
     await waitFor('window.__impWorkbench.params.peek().channel === "imp::flywheel" && window.__impWorkbench.params.peek().thread === ""', 'jump to imp::flywheel clears thread');
-    const draftsAfter = await ev<{ omni: string; thread: string; val: string }>(`
+    const draftsAfter = await ev<{ ops: string; thread: string; val: string }>(`
       const wb = window.__impWorkbench;
       return {
-        omni: wb.drafts.get('omni').text,
+        ops: wb.drafts.get('channel:ops').text,
         thread: wb.drafts.get('thread:' + ${JSON.stringify(rootId)}).text,
         val: wb.omnibox.element.value,
       };
     `);
-    assert.deepEqual(draftsAfter, { omni: 'omni saved draft', thread: 'thread saved draft', val: 'omni saved draft' });
-    await replaceOmniInput('');
+    assert.deepEqual(draftsAfter, { ops: 'omni saved draft', thread: 'thread saved draft', val: '' });
+    await ev(`window.__impWorkbench.drafts.clear('channel:ops');`);
 
     // 4. '>tasks' -> Tasks view; empty '>' prioritizes Tasks slices + top-level container; jump to Blocked & Atlas Workstream, then cross-view '>main' -> '/'.
     await typeChars('>tasks');

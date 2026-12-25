@@ -948,20 +948,32 @@ fn head_seq_sync(backend: &dyn StoreBackend) -> Result<u64, RpcError> {
     }
 }
 
+fn event_matches_watch_filter(
+    backend: &dyn StoreBackend,
+    ev: &crate::backend::StoreEvent,
+    filter: &crate::pubsub::WatchFilter,
+    isolated: &[String],
+) -> bool {
+    filter.matches_event_with_backend(backend, ev, isolated)
+}
+
 async fn drain_watch_events(
     backend: &Arc<dyn StoreBackend>,
     policy: &SessionReadPolicy,
     last_seq: &mut u64,
     handles: Option<&[Handle]>,
+    filter: Option<&crate::pubsub::WatchFilter>,
     sink: &RpcChunkSink<crate::backend::StoreEvent>,
 ) -> Result<bool, RpcError> {
     let mut vis_cache = HashMap::new();
     let handles_owned: Option<Vec<Handle>> = handles.map(<[Handle]>::to_vec);
+    let filter_owned: Option<crate::pubsub::WatchFilter> = filter.cloned();
     loop {
         let since = *last_seq;
         let b = backend.clone();
         let pol = policy.clone();
         let hs = handles_owned.clone();
+        let wf = filter_owned.clone();
         let cache_in = std::mem::take(&mut vis_cache);
         let (visible, new_last, count, cache_out) = run_blocking(move || {
             let events = match b.read(StoreRead::EventsSince { since_seq: since, limit: Some(256) })
@@ -982,6 +994,12 @@ async fn drain_watch_events(
             let mut out = Vec::with_capacity(count);
             for ev in events {
                 max_seq = max_seq.max(ev.seq);
+                if wf
+                    .as_ref()
+                    .is_some_and(|f| !event_matches_watch_filter(b.as_ref(), &ev, f, &isolated))
+                {
+                    continue;
+                }
                 let matched = hs
                     .as_deref()
                     .is_none_or(|h| event_matches_handles_isolated(&ev, h, &isolated));
@@ -1024,11 +1042,21 @@ async fn handle_watch(
             "permission denied: unauthenticated store client cannot watch store events",
         ));
     }
+    let filter = match p.filter.as_ref() {
+        Some(raw) => {
+            let norm = raw
+                .normalized()
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            (!norm.is_empty()).then_some(norm)
+        }
+        None => None,
+    };
     let backend = table.get(&p.store_id).await?;
     // Subscribe BEFORE replaying since_seq so zero events fall into the gap.
-    let mut sub = match &p.handles {
-        Some(hs) => backend.subscribe(hs),
-        None => backend.subscribe_all(),
+    let mut sub = match (&p.handles, filter.as_ref()) {
+        (hs, Some(wf)) => backend.subscribe_filtered(hs.as_deref(), wf),
+        (Some(hs), None) => backend.subscribe(hs),
+        (None, None) => backend.subscribe_all(),
     };
     let mut last_seq = p.since_seq.unwrap_or(0);
     if !drain_watch_events(
@@ -1036,6 +1064,7 @@ async fn handle_watch(
         &policy,
         &mut last_seq,
         p.handles.as_deref(),
+        filter.as_ref(),
         &sink,
     )
     .await?
@@ -1056,7 +1085,7 @@ async fn handle_watch(
                     break "closed";
                 }
                 while sub.try_recv().is_some() {}
-                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), &sink).await? {
+                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), filter.as_ref(), &sink).await? {
                     break "closed";
                 }
             }
@@ -1066,7 +1095,7 @@ async fn handle_watch(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), &sink).await? {
+                if !drain_watch_events(&backend, &policy, &mut last_seq, p.handles.as_deref(), filter.as_ref(), &sink).await? {
                     break "closed";
                 }
             }

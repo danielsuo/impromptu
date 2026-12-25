@@ -247,6 +247,7 @@ async fn rpc_store_watch_stream_since_seq_filter_and_cancel() {
                 &StoreWatchParams {
                     store_id,
                     handles: Some(hs(&["agent:w1"])),
+                    filter: None,
                     since_seq: Some(0),
                     poll_ms: None,
                 },
@@ -4485,6 +4486,7 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
             tags: vec![],
             any_tags: vec![],
             exclude_tags: vec![],
+            order_by: None,
             limit: Some(10),
         },
         StoreRead::NodeTagEntries { id: None, tag: Some("note".into()), before_ts: None, before_id: None, limit: Some(10) },
@@ -4574,6 +4576,7 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
             &StoreWatchParams {
                 store_id: opened_ro.store_id.clone(),
                 handles: None,
+                filter: None,
                 since_seq: Some(0),
                 poll_ms: None,
             },
@@ -4657,6 +4660,7 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
                     tags: vec![],
                     any_tags: vec![],
                     exclude_tags: vec![],
+                    order_by: None,
                     limit: Some(50),
                 },
             },
@@ -4884,6 +4888,7 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
                 &StoreWatchParams {
                     store_id: w1_store_id,
                     handles: None,
+                    filter: None,
                     since_seq: Some(0),
                     poll_ms: None,
                 },
@@ -5663,6 +5668,7 @@ async fn rpc_sqlite_wal_reader_pool_concurrent_reads_readonly_promotion_and_memo
                                         tags: vec!["feed".into()],
                                         any_tags: vec![],
                                         exclude_tags: vec![],
+                                        order_by: None,
                                         limit: Some(20),
                                     },
                                     StoreRead::EventsSince { since_seq: 0, limit: Some(20) },
@@ -6116,4 +6122,432 @@ async fn pooled_unix_rpc_multiplexes_handles_pushes_ro_sibling_and_isolates_toke
 
     sd2.cancel();
     srv2.await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_store_watch_filter_excludes_heartbeats_before_uds_fails_closed_and_advances_cursor() {
+    use impromptu_store::{CommitOp, CommitResult, StoreCommitParams, WatchFilter};
+
+    // 1. Direct `store/watch` RPC over duplex transport: fail-closed validation + 0 chunks on excluded commits.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let sd_srv = shutdown.clone();
+    let reg =
+        build_store_registry("store", Some("0.1.0"), Arc::new(SqliteStoreOpener), sd_srv.clone())
+            .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(sd_srv)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+
+    let opened: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: "memory".into(),
+                poll_ms: Some(25),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = opened.store_id;
+
+    // Invalid `WatchFilter` fails closed with `InvalidParams`.
+    let bad = WatchFilter {
+        exclude_prefixes: vec!["agent:\0bad".into()],
+        ..WatchFilter::default()
+    };
+    let bad_err = peer
+        .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+            METHOD_STORE_WATCH,
+            &StoreWatchParams {
+                store_id: sid.clone(),
+                handles: None,
+                filter: Some(bad.clone()),
+                since_seq: Some(0),
+                poll_ms: None,
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.code, RpcErrorCode::InvalidParams.code());
+
+    // Open filtered watch excluding `agent:*` prefixes and `heartbeat` tags while keeping non-heartbeat writes.
+    let filter = WatchFilter {
+        exclude_prefixes: vec!["agent:".into()],
+        exclude_tags: vec!["heartbeat".into()],
+        ..WatchFilter::default()
+    };
+    let chunks: Arc<Mutex<Vec<StoreEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let chunks_c = Arc::clone(&chunks);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    let sid_w = sid.clone();
+    let peer_w = peer.clone();
+    let filter_w = filter.clone();
+    let watch_task = tokio::spawn(async move {
+        peer_w
+            .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+                METHOD_STORE_WATCH,
+                &StoreWatchParams {
+                    store_id: sid_w,
+                    handles: None,
+                    filter: Some(filter_w),
+                    since_seq: Some(0),
+                    poll_ms: Some(20),
+                },
+                None,
+                Some(cancel_c),
+                move |ev| {
+                    chunks_c.lock().unwrap().push(ev.clone());
+                    let _ = ev_tx.send(ev);
+                    Ok(())
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Commit 15 noisy `agent:*` + `heartbeat`-tagged writes, then 1 `task:keep` write.
+    for i in 0..15u64 {
+        let (id, owner, tags) = if i % 3 == 0 {
+            (format!("telemetry:hb-{i}"), "agent:w0".to_string(), vec!["heartbeat".into()])
+        } else {
+            let a = format!("agent:w{}", i % 5);
+            (a.clone(), a, vec!["agent".into()])
+        };
+        let _: CommitResult = peer
+            .call_typed(
+                impromptu_store::rpc::METHOD_STORE_COMMIT,
+                &StoreCommitParams {
+                    store_id: sid.clone(),
+                    ops: vec![CommitOp::PutNode {
+                        id: Some(id),
+                        tags,
+                        owner,
+                        body: json!({"i": i}),
+                    }],
+                    ..Default::default()
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let keep_res: CommitResult = peer
+        .call_typed(
+            impromptu_store::rpc::METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: sid.clone(),
+                ops: vec![CommitOp::PutNode {
+                    id: Some("task:keep".into()),
+                    tags: vec!["task".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"title": "kept"}),
+                }],
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // The ONLY chunk crossing the RPC boundary must be `task:keep` (all 15 filtered commits dropped server-side!).
+    let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+        .await
+        .expect("timed out waiting for unfiltered task:keep event")
+        .expect("stream closed unexpectedly");
+    assert_eq!(ev.target, "task:keep");
+    assert_eq!(ev.seq, keep_res.head_seq);
+    assert_eq!(chunks.lock().unwrap().len(), 1);
+    cancel.cancel();
+    let _ = watch_task.await;
+
+    // 2. Include+exclude composition & reconnect replay from mid-heartbeat `since_seq: 4`:
+    //    never misses post-heartbeat `task:keep` and never emits excluded commits.
+    let (rep_tx, mut rep_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel2 = CancellationToken::new();
+    let cancel2_c = cancel2.clone();
+    let sid_r = sid.clone();
+    let peer_r = peer.clone();
+    let rep_task = tokio::spawn(async move {
+        peer_r
+            .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+                METHOD_STORE_WATCH,
+                &StoreWatchParams {
+                    store_id: sid_r,
+                    handles: None,
+                    filter: Some(WatchFilter {
+                        include_prefixes: vec!["task:".into(), "agent:".into()],
+                        exclude_prefixes: vec!["agent:".into()],
+                        include_tags: vec!["task".into()],
+                        exclude_tags: vec!["heartbeat".into()],
+                    }),
+                    since_seq: Some(4),
+                    poll_ms: None,
+                },
+                None,
+                Some(cancel2_c),
+                move |ev| {
+                    let _ = rep_tx.send(ev);
+                    Ok(())
+                },
+            )
+            .await
+    });
+    let replayed = tokio::time::timeout(Duration::from_secs(3), rep_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.target, "task:keep");
+    assert_eq!(replayed.seq, keep_res.head_seq);
+    cancel2.cancel();
+    let _ = rep_task.await;
+    shutdown.cancel();
+    let _ = server.await;
+
+    // 3. In-process `Store::subscribe_filtered` fails closed on invalid filters & skips excluded `agent:*` heartbeats.
+    let mem = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    assert!(mem.subscribe_filtered(None, &bad).is_err());
+    let mut sub = mem.subscribe_filtered(None, &filter).unwrap();
+    for i in 0..5u64 {
+        let a = format!("agent:w{i}");
+        mem.commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(a.clone()),
+                tags: vec!["agent".into()],
+                owner: a,
+                body: json!({"i": i}),
+            }],
+        )
+        .unwrap();
+    }
+    assert!(sub.try_recv().is_none(), "excluded agent:* commits must not wake filtered subscriber");
+    let res = mem
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg:hello".into()),
+                tags: vec!["post".into()],
+                owner: "human:owner".into(),
+                body: json!({"text": "hi"}),
+            }],
+        )
+        .unwrap();
+    let note = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+        .await
+        .unwrap()
+        .expect("matching commit must wake filtered subscriber");
+    assert_eq!(note.head_seq, res.head_seq);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_watch_filter_matches_node_deleted_on_uds_rpc_backend_and_post_recreate_replay() {
+    use impromptu_store::{
+        run_unix_store_server, MemoryBackend, RpcStoreBackend, SqliteBackend, SqliteStoreOpener,
+        Store, StoreBackend, StoreEvent, StoreOpenParams, WatchFilter,
+    };
+
+    // 1. Real UDS `RpcStoreBackend` (`deleted_node_tags == None`) + SQLite backing store:
+    //    `include_tags=task` keeps task `node.deleted` (with inline `tags`) and skips non-task
+    //    deletes; `exclude_tags=agent` suppresses `node.deleted` even for non-`agent:` IDs; and
+    //    delete-then-recreate with swapped tags preserves historical tag accuracy on replay.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("watch_del.db");
+    let sock = dir.path().join("watch_del.sock");
+    let srv_sock = sock.clone();
+    let srv = tokio::spawn(async move {
+        let _ = run_unix_store_server("store", Some("0.1.0"), Arc::new(SqliteStoreOpener), &srv_sock)
+            .await;
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rpc_backend: Arc<dyn StoreBackend> = Arc::new(
+        RpcStoreBackend::connect_unix(
+            &sock,
+            StoreOpenParams {
+                target: db.to_string_lossy().into_owned(),
+                poll_ms: Some(15),
+                ..Default::default()
+            },
+        )
+        .expect("connect_unix"),
+    );
+    assert!(
+        rpc_backend.deleted_node_tags("card-1").is_none(),
+        "RpcStoreBackend relies on inline node.deleted tags without extra UDS reads"
+    );
+    let inc_task = WatchFilter {
+        include_tags: vec!["task".into()],
+        ..Default::default()
+    }
+    .normalized()
+    .unwrap();
+    let exc_agent = WatchFilter {
+        exclude_tags: vec!["agent".into()],
+        ..Default::default()
+    }
+    .normalized()
+    .unwrap();
+    let mut sub_task = rpc_backend.subscribe_filtered(None, &inc_task);
+
+    let put = |id: &str, tags: &[&str]| CommitOp::PutNode {
+        id: Some(id.into()),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        owner: "human:owner".into(),
+        body: json!({ "id": id }),
+    };
+    let del = |id: &str| CommitOp::DeleteNode {
+        id: id.into(),
+        actor: "human:owner".into(),
+    };
+
+    rpc_backend
+        .commit(
+            &[],
+            &[
+                put("card-1", &["task", "status:todo"]),
+                put("worker-42", &["agent", "actor"]), // intentionally NOT `agent:`-prefixed
+                put("bare-1", &[]),
+            ],
+        )
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sub_task.recv())
+        .await
+        .unwrap()
+        .expect("initial card-1 put wakes task subscriber");
+    while sub_task.try_recv().is_some() {}
+
+    // Deleting untagged + non-`agent:` agent nodes must NOT wake `include_tags=task`.
+    rpc_backend.commit(&[], &[del("bare-1"), del("worker-42")]).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        sub_task.try_recv().is_none(),
+        "deleting untagged/agent nodes must not wake include_tags=task subscriber"
+    );
+
+    // Deleting `card-1` MUST wake `include_tags=task` and carry inline pre-delete tags.
+    let del_task = rpc_backend.commit(&[], &[del("card-1")]).unwrap();
+    let wake = tokio::time::timeout(Duration::from_secs(2), sub_task.recv())
+        .await
+        .unwrap()
+        .expect("deleting task node must wake include_tags=task subscriber");
+    assert_eq!(wake.head_seq, del_task.head_seq);
+    assert_eq!(
+        del_task.events[0].payload["tags"],
+        json!(["status:todo", "task"])
+    );
+
+    // Recreate all three with SWAPPED tags, and delete `bare-1` a second time now tagged `task`.
+    rpc_backend
+        .commit(
+            &[],
+            &[
+                put("card-1", &["note"]),
+                put("worker-42", &["task"]),
+                put("bare-1", &["task"]),
+                del("bare-1"),
+            ],
+        )
+        .unwrap();
+
+    let all_events = Store::from_backend(rpc_backend.clone()).events_since(0, None).unwrap();
+    let task_deletes: Vec<String> = all_events
+        .iter()
+        .filter(|e| e.kind == "node.deleted" && inc_task.matches_event_with_backend(rpc_backend.as_ref(), e, &[]))
+        .map(|e| format!("{}@{}", e.target, e.payload["tags"]))
+        .collect();
+    assert_eq!(
+        task_deletes,
+        vec![
+            "card-1@[\"status:todo\",\"task\"]".to_string(),
+            "bare-1@[\"task\"]".to_string(),
+        ],
+        "RpcStoreBackend include_tags=task must match exact pre-delete tags across recreate"
+    );
+    let non_agent_deletes: Vec<&str> = all_events
+        .iter()
+        .filter(|e| e.kind == "node.deleted" && exc_agent.matches_event_with_backend(rpc_backend.as_ref(), e, &[]))
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(
+        non_agent_deletes,
+        vec!["bare-1", "card-1", "bare-1"],
+        "RpcStoreBackend exclude_tags=agent must drop non-agent:-prefixed worker-42 delete across recreate"
+    );
+    drop(sub_task);
+    drop(rpc_backend);
+    srv.abort();
+
+    // 2. Memory & SQLite parity across delete-then-recreate + legacy tagless `node.deleted` fallback.
+    let sq_path = dir.path().join("legacy_del.db");
+    let backends: Vec<Arc<dyn StoreBackend>> = vec![
+        Arc::new(MemoryBackend::new()),
+        Arc::new(SqliteBackend::open(&sq_path).unwrap()),
+    ];
+    for b in backends {
+        b.commit(
+            &[],
+            &[
+                put("t-swap", &["task"]),
+                del("t-swap"),
+                put("t-swap", &["note"]),
+                put("a-swap", &["agent"]),
+                del("a-swap"),
+                put("a-swap", &["task"]),
+                put("t-legacy", &["task"]),
+                del("t-legacy"),
+                put("a-legacy", &["agent"]),
+                del("a-legacy"),
+            ],
+        )
+        .unwrap();
+        let evs = Store::from_backend(b.clone()).events_since(0, None).unwrap();
+        let inc_del: Vec<&str> = evs
+            .iter()
+            .filter(|e| e.kind == "node.deleted" && inc_task.matches_event_with_backend(b.as_ref(), e, &[]))
+            .map(|e| e.target.as_str())
+            .collect();
+        assert_eq!(inc_del, vec!["t-swap", "t-legacy"]);
+        let exc_del: Vec<&str> = evs
+            .iter()
+            .filter(|e| e.kind == "node.deleted" && exc_agent.matches_event_with_backend(b.as_ref(), e, &[]))
+            .map(|e| e.target.as_str())
+            .collect();
+        assert_eq!(exc_del, vec!["t-swap", "t-legacy"]);
+
+        // Legacy pre-tag `node.deleted` payload (no `"tags"` key) still falls back to `deleted_node_tags`.
+        let leg = |seq: u64, id: &str| StoreEvent {
+            seq,
+            kind: "node.deleted".into(),
+            actor: "human:owner".into(),
+            target: id.into(),
+            payload: json!({ "id": id }),
+            created_at: 1,
+            client_op_id: None,
+        };
+        let (leg_t, leg_a) = (leg(99, "t-legacy"), leg(100, "a-legacy"));
+        assert!(inc_task.matches_event_with_backend(b.as_ref(), &leg_t, &[]));
+        assert!(!inc_task.matches_event_with_backend(b.as_ref(), &leg_a, &[]));
+        assert!(exc_agent.matches_event_with_backend(b.as_ref(), &leg_t, &[]));
+        assert!(!exc_agent.matches_event_with_backend(b.as_ref(), &leg_a, &[]));
+    }
 }

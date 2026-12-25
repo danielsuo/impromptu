@@ -185,7 +185,7 @@ fn views_plugin_toml_matches_builder_doors_and_gemini_safe_schemas() {
     let builder_decls = builder.tool_decls();
     let builder_tools: Vec<String> = builder_decls.iter().map(|t| t.name.clone()).collect();
     assert_eq!(manifest_tools, builder_tools);
-    assert_eq!(manifest_tools.len(), 17);
+    assert_eq!(manifest_tools.len(), 32);
 
     for (mt, bt) in spec.tools.iter().zip(builder_decls.iter()) {
         assert!(mt.door.is_some(), "missing explicit door for {}", mt.name);
@@ -195,8 +195,12 @@ fn views_plugin_toml_matches_builder_doors_and_gemini_safe_schemas() {
             | TOOL_VIEW_CLASS_GET
             | TOOL_VIEW_CLASS_DELETE_PLAN
             | TOOL_VIEW_INSTANCE_LIST
-            | TOOL_VIEW_RECORD_LIST => DoorClass::Read.as_str(),
-            TOOL_VIEW_CLASS_DELETE => DoorClass::OneWay.as_str(),
+            | TOOL_VIEW_RECORD_LIST
+            | TOOL_VIEW_ANNOTATION_LIST
+            | TOOL_VIEW_SAVED_FILTER_LIST
+            | TOOL_VIEW_ROLLUP_LIST
+            | TOOL_VIEW_TRIGGER_LIST => DoorClass::Read.as_str(),
+            TOOL_VIEW_CLASS_DELETE | TOOL_VIEW_CLASS_APPROVE_STAGED => DoorClass::OneWay.as_str(),
             _ => DoorClass::TwoWay.as_str(),
         };
         assert_eq!(
@@ -324,7 +328,7 @@ async fn inproc_and_oop_stdio_views_rpc_lifecycle_and_clean_group_disablement() 
     )
     .await;
     assert_eq!(hello.name.as_deref(), Some(PLUGIN_NAME));
-    assert_eq!(hello.tools.len(), 17);
+    assert_eq!(hello.tools.len(), 32);
     for decl in &hello.tools {
         assert_gemini_clean_schema(&decl.parameters, &format!("hello:{}", decl.name));
     }
@@ -470,12 +474,23 @@ async fn inproc_and_oop_stdio_views_rpc_lifecycle_and_clean_group_disablement() 
     )
     .await;
     assert_eq!(oop_hello.name.as_deref(), Some(PLUGIN_NAME));
-    assert_eq!(oop_hello.tools.len(), 17);
+    assert_eq!(oop_hello.tools.len(), 32);
 
-    let listed: ViewClassListResp =
+    let listed_user: ViewClassListResp =
+        call_typed(&oop_peer, METHOD_VIEWS_CLASS_LIST, json!({ "origin": "user" })).await;
+    assert_eq!(listed_user.classes.len(), 1);
+    assert_eq!(listed_user.classes[0].class.slug, "rpc_pulse");
+    let listed_all: ViewClassListResp =
         call_typed(&oop_peer, METHOD_VIEWS_CLASS_LIST, json!({})).await;
-    assert_eq!(listed.classes.len(), 1);
-    assert_eq!(listed.classes[0].class.slug, "rpc_pulse");
+    assert!(listed_all.classes.iter().any(|r| r.class.id == "vc_rpc_pulse"));
+    assert!(listed_all.classes.iter().all(|r| {
+        r.class.id == "vc_rpc_pulse"
+            || (r.class.origin.is_compiled_builtin()
+                && !matches!(
+                    r.class.id.as_str(),
+                    "views.catalog" | "views.host" | "views.dashboard" | "views.page"
+                ))
+    }));
 
     oop_peer
         .notify(METHOD_PLUGIN_SHUTDOWN, json!({}))
@@ -551,15 +566,25 @@ async fn inproc_views_rpc_does_not_block_current_thread_runtime() {
         call_typed(&peer, METHOD_VIEWS_CLASS_LIST, json!({ "include_trashed": true })),
         call_typed(&peer, METHOD_VIEWS_INSTANCE_LIST, json!({})),
     );
-    assert!(classes.classes.is_empty());
-    assert!(instances.instances.is_empty());
+    assert!(classes.classes.iter().all(|r| {
+        r.class.origin.is_compiled_builtin()
+            && !matches!(
+                r.class.id.as_str(),
+                "views.catalog" | "views.host" | "views.dashboard" | "views.page"
+            )
+    }));
+    assert!(instances.instances.iter().all(|r| {
+        r.owner.starts_with("plugin:") && r.instance.surface == ViewSurface::Page
+    }));
+    let page_class_count = classes.classes.iter().filter(|r| r.class.page.is_some()).count();
+    assert_eq!(page_class_count, instances.instances.len());
 
     let tool_res: ToolCallResult = call_typed(
         &peer,
         METHOD_TOOLS_CALL,
         json!({
             "name": TOOL_VIEW_CLASS_LIST,
-            "args": {},
+            "args": { "origin": "user" },
             "turn": 0,
             "trusted": { "caller": "human:alice", "principal": "human:alice" }
         }),

@@ -716,6 +716,7 @@ async fn models_workbench_dark_cls_and_sse_stability_cdp() {
         }
     });
 
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let mut cfg = with_workbench_models_assets(ServerConfig::new(&db));
     cfg.port = 0;
     cfg.poll_ms = 25;

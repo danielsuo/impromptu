@@ -5,22 +5,28 @@
 
 import { formatNumber, isSafeUrl } from '@imp/core/format';
 import { attachDrag, rubberBand } from '@imp/core/gesture';
-import { getMotionScale, hapticTick } from '@imp/core/motion';
+import { getMotionScale, hapticTick, withHydrating } from '@imp/core/motion';
 import { signal } from '@imp/core/reactive';
-import { ImpDrawer } from '@imp/components/drawer';
+import '@imp/components/drawer';
+import type { ImpDrawer } from '@imp/components/drawer';
 import { defineIcon } from '@imp/components/icon';
 import { type ImpSelect, defineSelect } from '@imp/components/select';
 import {
   type PageSearchItem,
   type PageSearchTag,
+  hasPageSearchHost,
+  isPlainEscape,
+  recoverFilterFocus,
   registerPageSearch,
   sanitizeNodeSearchTag,
   splitSearchTagTokens,
 } from '@imp/components/omnibox_search';
 import { type AxisSpec, type ImpPlot, type PlotMark, definePlot } from '@imp/components/plot';
-import { ImpPopover } from '@imp/components/popover';
+import '@imp/components/popover';
+import type { ImpPopover } from '@imp/components/popover';
 import { type StableScrollBodyHandle, createStableScrollBody } from '@imp/components/scroll_helpers';
-import { ImpSheet } from '@imp/components/sheet';
+import '@imp/components/sheet';
+import type { ImpSheet } from '@imp/components/sheet';
 import { defineSkeleton } from '@imp/components/skeleton';
 import { defineStateCard } from '@imp/components/state_card';
 import {
@@ -30,14 +36,18 @@ import {
   describeHealthSuite,
   evaluateHealthFreshness,
   extractTaskRefs,
-  hEl,
+  hEl as el,
+  hIcon as iconEl,
   isHealthSuiteActive,
+  isNum,
   normalizeTriageCounts,
   parseHealthViolation,
+  plural,
   presentHealthSuite,
   renderInlineDagPreview,
   renderSuiteDrawerContent,
   setData,
+  setOfflineHint,
   setTxt as setText,
   syncKids as syncChildren,
   type FlywheelHealthData,
@@ -94,6 +104,10 @@ const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const DEFAULT_STALE_AFTER_MS = 5 * 60 * 1_000;
+const QUEUE_READY_SLA_MS = 45 * MINUTE_MS;
+const MERGE_TRAIN_ERROR_THRESHOLD = 3;
+const MAX_STAGE_ERR_CHARS = 96;
+const LANE_ERROR_STATE_RE = /^(?:error|failed|blocked|rollback|rolled_back)$/i;
 const WINDOWS: readonly FlywheelWindowId[] = Object.freeze(['6h', '24h', '4d', '7d']);
 const WINDOW_MS: Readonly<Record<FlywheelWindowId, number>> = Object.freeze({
   '6h': 6 * HOUR_MS,
@@ -108,7 +122,13 @@ export type FlywheelVerdictSeverity = 'blocking' | 'action_needed' | 'none';
 export type FlywheelAttentionKind = 'breaker' | 'train' | 'parked' | 'triage' | 'stranded' | 'gate';
 export type FlywheelStageTileId = 'queued' | 'in_flight' | 'approved' | 'promoting' | 'landed';
 export type FlywheelItemsTabId = 'action' | 'active' | 'deps' | 'landed';
-export type FlywheelLaneId = 'submit' | 'promote' | 'breaker' | 'train';
+export type FlywheelActiveLaneId = 'breaker' | 'workers' | 'submit' | 'promote';
+export type FlywheelLaneId = FlywheelActiveLaneId | 'train';
+
+/** Maps legacy `train` lane references onto the canonical `submit` lane hosting batch history. */
+export function resolveFlywheelLaneId(id: FlywheelLaneId): FlywheelActiveLaneId {
+  return id === 'train' ? 'submit' : id;
+}
 export type FlywheelKpiExplainId = FlywheelStageTileId | 'cycle' | 'revision';
 export type FlywheelTrainLane = 'submit' | 'promote' | 'both';
 export type FlywheelSectionId = '' | 'attention' | 'health' | 'items' | 'trends';
@@ -153,25 +173,22 @@ export function resolveFlywheelLoadState(input: {
 export type FlywheelDrawerTarget =
   | { readonly kind: 'triage'; readonly id: string }
   | { readonly kind: 'suite'; readonly id: string }
-  | { readonly kind: 'lane'; readonly id: FlywheelLaneId; readonly batchId?: string | null }
+  | {
+      readonly kind: 'lane';
+      readonly id: FlywheelLaneId;
+      readonly batchId?: string | null;
+      readonly section?: 'batches';
+    }
   | { readonly kind: 'task'; readonly id: string }
   | { readonly kind: 'kpi'; readonly id: FlywheelKpiExplainId };
 
-const VALID_LANE_IDS: ReadonlySet<string> = new Set<FlywheelLaneId>([
-  'submit',
-  'promote',
-  'breaker',
-  'train',
-]);
-const VALID_KPI_IDS: ReadonlySet<string> = new Set<FlywheelKpiExplainId>([
+const STAGE_IDS: readonly FlywheelStageTileId[] = [
   'queued',
   'in_flight',
   'approved',
   'promoting',
   'landed',
-  'cycle',
-  'revision',
-]);
+];
 const FOCUS_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$/;
 
 /** Fail-closed parser for URL `focus=` into a typed {@link FlywheelDrawerTarget}. */
@@ -191,13 +208,14 @@ export function parseFlywheelDrawerTarget(raw: string | null | undefined): Flywh
     case 'suite':
       return { kind: 'suite', id };
     case 'lane':
-      return VALID_LANE_IDS.has(id) ? { kind: 'lane', id: id as FlywheelLaneId } : null;
+      if (id === 'train') return { kind: 'lane', id: 'submit', section: 'batches' };
+      return Object.hasOwn(LANE_CRUMB_LABELS, id) ? { kind: 'lane', id: id as FlywheelLaneId } : null;
     case 'batch':
       return { kind: 'lane', id: 'submit', batchId: id };
     case 'task':
       return { kind: 'task', id };
     case 'kpi':
-      return VALID_KPI_IDS.has(id) ? { kind: 'kpi', id: id as FlywheelKpiExplainId } : null;
+      return Object.hasOwn(KPI_CRUMB_LABELS, id) ? { kind: 'kpi', id: id as FlywheelKpiExplainId } : null;
     default:
       return null;
   }
@@ -206,7 +224,10 @@ export function parseFlywheelDrawerTarget(raw: string | null | undefined): Flywh
 /** Canonical URL `focus=` serializer (round-trips through {@link parseFlywheelDrawerTarget}). */
 export function serializeFlywheelDrawerTarget(target: FlywheelDrawerTarget | null): string {
   if (!target) return '';
-  if (target.kind === 'lane' && target.batchId) return `batch:${target.batchId}`;
+  if (target.kind === 'lane') {
+    if (target.batchId) return `batch:${target.batchId}`;
+    if (target.id === 'train' || (target.id === 'submit' && target.section === 'batches')) return 'lane:train';
+  }
   return `${target.kind}:${target.id}`;
 }
 
@@ -677,11 +698,20 @@ export interface KpiExplainRow {
   readonly value: string;
 }
 
+export type FlywheelStageHealthTone = 'neutral' | 'warn' | 'danger';
+
+export interface KpiExplainStatus {
+  readonly tone: FlywheelStageHealthTone;
+  readonly label: string;
+  readonly detail: string;
+}
+
 export interface KpiExplainContent {
   readonly title: string;
   readonly headline: string;
   readonly definition: string;
   readonly scope: string;
+  readonly status?: KpiExplainStatus;
   readonly rows: readonly KpiExplainRow[];
 }
 
@@ -781,6 +811,7 @@ export interface FlywheelViewStatePatch {
   readonly loading?: boolean;
   readonly loadingVisible?: boolean;
   readonly revalidating?: boolean;
+  readonly revalidatingVisible?: boolean;
   readonly error?: string | null;
   readonly actionError?: string | null;
   readonly actionErrorCode?: string | null;
@@ -832,7 +863,8 @@ const PRESSURE_STAGES: readonly {
   { key: 'submitted', label: 'Promoting', tone: 'warn' },
 ]);
 
-const ATTENTION_KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = Object.freeze({
+/** Canonical short display labels for Flywheel attention item kinds. */
+export const ATTENTION_KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = Object.freeze({
   breaker: 'Breaker',
   train: 'Train',
   parked: 'Parked',
@@ -842,25 +874,6 @@ const ATTENTION_KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = O
 });
 
 let popUid = 0;
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  doc: Document,
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const n = hEl(doc, tag, className, text);
-  if (tag === 'button') (n as HTMLButtonElement).type = 'button';
-  return n;
-}
-
-function iconEl(doc: Document, name: string, hidden = false): HTMLElement {
-  const ic = doc.createElement('imp-icon');
-  ic.setAttribute('name', name);
-  ic.setAttribute('size', 'sm');
-  if (hidden) ic.setAttribute('aria-hidden', 'true');
-  return ic;
-}
 
 /** Single plain-text or inline-code token produced by {@link splitInlineCodeSpans}. */
 export interface InlineCodeSpan {
@@ -966,10 +979,11 @@ const SECTION_CRUMB_LABELS: Readonly<Record<Exclude<FlywheelSectionId, ''>, stri
 });
 
 const LANE_CRUMB_LABELS: Readonly<Record<FlywheelLaneId, string>> = Object.freeze({
+  breaker: 'Circuit Breaker',
+  workers: 'Workers',
   submit: 'Submit Lane',
   promote: 'Promote Lane',
-  breaker: 'Circuit Breaker',
-  train: 'Merge Train',
+  train: 'Submit Lane',
 });
 
 const KPI_CRUMB_LABELS: Readonly<Record<FlywheelKpiExplainId, string>> = Object.freeze({
@@ -981,6 +995,15 @@ const KPI_CRUMB_LABELS: Readonly<Record<FlywheelKpiExplainId, string>> = Object.
   cycle: 'Cycle Time',
   revision: 'Live Revision',
 });
+
+const kpiLabel = (id: FlywheelKpiExplainId, win: string): string =>
+  id === 'landed' || id === 'cycle' ? `${KPI_CRUMB_LABELS[id]} (${win})` : KPI_CRUMB_LABELS[id];
+
+function clipStageNote(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  return clean.length > MAX_STAGE_ERR_CHARS ? `${clean.slice(0, MAX_STAGE_ERR_CHARS - 1)}…` : clean;
+}
 
 function formatDur(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
@@ -1042,17 +1065,9 @@ export function computeFlywheelXDomain(
 export function resolveFlywheelVerdict(data: FlywheelDashboardData): FlywheelVerdict {
   const v = data.verdict;
   const s = data.summary;
-  const liveRev =
-    v?.live_promoted_rev ??
-    s.live_promoted_rev ??
-    data.lane_health?.promote_lane?.live_promoted_rev ??
-    data.lane_health?.promote_lane?.last_promoted_rev ??
-    null;
-  const binRev =
-    v?.last_promoted_binary_rev ??
-    s.last_promoted_binary_rev ??
-    data.lane_health?.promote_lane?.last_promoted_binary_rev ??
-    null;
+  const revs = readPromoteRevs(data);
+  const liveRev = v?.live_promoted_rev ?? revs.live;
+  const binRev = v?.last_promoted_binary_rev ?? revs.bin;
   if (v && typeof v.state === 'string' && typeof v.headline === 'string') {
     const needs = intCount(v.needs_you_count);
     const blocking = intCount(v.blocking_count);
@@ -1197,6 +1212,187 @@ export function reconcileQueuedPartition(s: FlywheelDashboardSummary): {
   return { total, ready: Math.max(0, total - blocked), dagWaiting: 0, attentionBlocked: blocked, stopped: 0 };
 }
 
+export interface FlywheelPipelineStage {
+  readonly step: number;
+  readonly id: FlywheelStageTileId;
+  readonly label: string;
+  readonly count: number;
+  readonly countText: string;
+  readonly sub: string;
+  readonly state: 'active' | 'idle';
+  readonly bottleneck: boolean;
+  readonly tone: FlywheelStageHealthTone;
+  readonly statusLabel: string | null;
+  readonly statusDetail: string | null;
+  readonly ariaLabel: string;
+}
+
+type StageIssue = readonly ['danger' | 'warn', string, string];
+
+function countDownstreamBlocked(d: FlywheelDashboardData) {
+  const sets = { in_flight: new Set<string>(), approved: new Set<string>(), promoting: new Set<string>() };
+  const add = (stage: string | null | undefined, id: string | null | undefined): void => {
+    if (!id) return;
+    if (stage === 'working' || stage === 'in_review') sets.in_flight.add(id);
+    else if (stage === 'approved') sets.approved.add(id);
+    else if (stage === 'submitted') sets.promoting.add(id);
+  };
+  for (const it of d.items ?? []) {
+    if (it.is_active !== false && it.blocker && it.blocker.category !== 'dependency') add(it.stage, it.id);
+  }
+  for (const p of d.lane_health?.circuit_breaker?.parked_items ?? []) add(p.parked_stage, p.task_id);
+  return { in_flight: sets.in_flight.size, approved: sets.approved.size, promoting: sets.promoting.size };
+}
+
+/** Builds the ordered 5-stage live pipeline model with problem-only health tones for Band 2. */
+export function buildFlywheelPipelineStages(d: FlywheelDashboardData): readonly FlywheelPipelineStage[] {
+  const s = d.summary;
+  const lh = d.lane_health;
+  const q = reconcileQueuedPartition(s);
+  const qParts: string[] = [];
+  if (q.ready > 0 || q.total === 0) qParts.push(`${q.ready} ready`);
+  if (q.dagWaiting > 0) qParts.push(`${q.dagWaiting} on deps`);
+  if (q.attentionBlocked > 0) qParts.push(`${q.attentionBlocked} blocked`);
+  if (q.stopped > 0) qParts.push(`${q.stopped} stopped`);
+  const working = intCount(s.working);
+  const review = intCount(s.in_review);
+  const inFlight = intCount(s.in_flight ?? working + review);
+  const approved = intCount(s.approved);
+  const inBatch = intCount(s.approved_in_batch);
+  const waitBatch = intCount(s.approved_waiting_batch ?? Math.max(0, approved - inBatch));
+  const promoting = intCount(s.submitted);
+  const { pl, tip, live } = readPromoteRevs(d);
+  const promSub = promoting > 0 && tip ? `to @${tip}` : live ? `live @${live}` : 'Idle';
+  const today = intCount(s.landed_today_local ?? s.landed_today);
+  const noChange = intCount(s.closed_no_change_in_window);
+  const bn = s.bottleneck_stage;
+  const bnDetail = `Bottleneck: ${s.bottleneck_reason || 'highest stage load'}`;
+  const blocked = countDownstreamBlocked(d);
+
+  // Push danger issues before warn issues so pauses/bottlenecks never mask blockers or errors.
+  const qIssues: StageIssue[] = [];
+  const br = readBreaker(lh?.circuit_breaker);
+  if (br.tripped) {
+    qIssues.push([
+      'danger',
+      'Breaker open',
+      br.paused ? 'Circuit breaker open and dispatch paused' : 'Circuit breaker open (only P0 tasks start)',
+    ]);
+  }
+  if (q.attentionBlocked > 0) {
+    qIssues.push(['danger', `${q.attentionBlocked} blocked`, `${plural(q.attentionBlocked, 'queued task')} blocked or parked`]);
+  }
+  if (br.paused && !br.tripped) qIssues.push(['warn', 'Paused', 'Dispatch paused (new tasks held)']);
+  if (q.ready > 0 && isNum(s.oldest_ready_age_ms) && s.oldest_ready_age_ms > QUEUE_READY_SLA_MS) {
+    qIssues.push(['warn', 'Stalled', `Oldest ready task waiting ${formatDur(s.oldest_ready_age_ms)} (>45m)`]);
+  }
+
+  const fIssues: StageIssue[] = [];
+  if (blocked.in_flight > 0) {
+    fIssues.push(['danger', `${blocked.in_flight} blocked`, `${plural(blocked.in_flight, 'in-flight task')} blocked or parked`]);
+  }
+  const staleExecs = countStaleExecutors(d);
+  if (inFlight > 0 && staleExecs > 0) {
+    fIssues.push(['warn', 'Stale', `${plural(staleExecs, 'active executor')} stale`]);
+  }
+
+  const aIssues: StageIssue[] = [];
+  const sl = lh?.submit_lane;
+  const slErrs = intCount(sl?.consecutive_errors);
+  const slBo = readBackoffMs(d, sl);
+  const slErr = clipStageNote(sl?.last_error);
+  const slPause = clipStageNote(sl?.pause_reason);
+  const slInBackoff = sl?.state === 'backoff' || slBo !== null;
+  const slErrState = Boolean(sl?.state && LANE_ERROR_STATE_RE.test(sl.state));
+  const slBaselineRed = Boolean(sl?.baseline_red || sl?.state === 'baseline_red');
+  if (slBaselineRed) {
+    aIssues.push(['danger', 'Baseline red', `Baseline verification red${slErr ? `: ${slErr}` : ''}`]);
+  } else if (slErrs >= MERGE_TRAIN_ERROR_THRESHOLD || slErrState) {
+    aIssues.push([
+      'danger',
+      'Train error',
+      `Submit lane error${slErrs > 0 ? ` (${plural(slErrs, 'consecutive error')})` : ''}${slErr ? `: ${slErr}` : ''}`,
+    ]);
+  }
+  if (blocked.approved > 0) {
+    aIssues.push(['danger', `${blocked.approved} blocked`, `${plural(blocked.approved, 'approved task')} blocked or parked`]);
+  }
+  if (sl?.paused) aIssues.push(['warn', 'Paused', `Submit lane paused${slPause ? `: ${slPause}` : ''}`]);
+  if (!slBaselineRed && !slErrState && slErrs < MERGE_TRAIN_ERROR_THRESHOLD) {
+    if (slInBackoff) {
+      aIssues.push([
+        'warn',
+        'Backoff',
+        `Submit lane in backoff${slBo !== null ? ` (${formatDur(slBo)} left)` : ''}${slErrs > 0 ? `, ${plural(slErrs, 'consecutive error')}` : ''}${slErr ? `: ${slErr}` : ''}`,
+      ]);
+    } else if (slErrs > 0) {
+      aIssues.push(['warn', plural(slErrs, 'error'), `Submit lane: ${plural(slErrs, 'consecutive error')}${slErr ? `: ${slErr}` : ''}`]);
+    }
+  }
+
+  const pIssues: StageIssue[] = [];
+  const culp = pl?.blocked_culprit_rev;
+  const plErr = clipStageNote(pl?.last_error);
+  const plPause = clipStageNote(pl?.pause_reason);
+  const plErrState = Boolean(pl?.state && LANE_ERROR_STATE_RE.test(pl.state));
+  if (culp) {
+    pIssues.push(['danger', `Blocked @${culp}`, `Promote blocked on @${culp}${plErr ? `: ${plErr}` : ''}`]);
+  } else if (plErrState) {
+    pIssues.push(['danger', 'Promote error', `Promote lane ${pl!.state}${plErr ? `: ${plErr}` : ''}`]);
+  }
+  if (blocked.promoting > 0) {
+    pIssues.push(['danger', `${blocked.promoting} blocked`, `${plural(blocked.promoting, 'promoting task')} blocked or parked`]);
+  }
+  if (pl?.paused) pIssues.push(['warn', 'Paused', `Promote lane paused${plPause ? `: ${plPause}` : ''}`]);
+  if (plErr && !culp && !plErrState && promoting > 0) {
+    pIssues.push(['warn', 'Promote issue', `Recent promote error: ${plErr}`]);
+  }
+
+  const rows: readonly (readonly [number, string, boolean, StageIssue[], string?])[] = [
+    [q.total, qParts.join(' · '), bn === 'queued', qIssues],
+    [inFlight, inFlight > 0 ? `${working} working · ${review} review` : 'Idle', bn === 'working' || bn === 'in_review', fIssues],
+    [
+      approved,
+      approved === 0 ? 'None waiting' : inBatch > 0 ? `${inBatch} in batch · ${waitBatch} waiting` : `${waitBatch} ready to merge`,
+      bn === 'approved',
+      aIssues,
+    ],
+    [promoting, promSub, bn === 'submitted', pIssues, promoting > 0 && tip && live ? `to @${tip} · live @${live}` : promSub],
+    [
+      intCount(s.landed_in_window),
+      `${formatRate(s.changes_per_hr)}/hr · ${today} today${noChange > 0 ? ` · +${noChange} no-change` : ''}`,
+      false,
+      [],
+    ],
+  ];
+  return STAGE_IDS.map((id, i) => {
+    const [count, sub, bottleneck, issues, subFull = sub] = rows[i]!;
+    if (bottleneck) issues.push(['warn', 'Bottleneck', bnDetail]);
+    const lead = issues[0];
+    const tone: FlywheelStageHealthTone = lead ? lead[0] : 'neutral';
+    const statusLabel = lead ? lead[1] : null;
+    const statusDetail = issues.length > 0 ? issues.map((x) => x[2]).join(' · ') : null;
+    const step = i + 1;
+    const label = kpiLabel(id, d.window);
+    const countText = formatNumber(count, { maxDecimals: 0 });
+    const healthNote = statusDetail ? ` · ${statusDetail}` : '';
+    return {
+      step,
+      id,
+      label,
+      count,
+      countText,
+      sub,
+      state: count > 0 ? 'active' : 'idle',
+      bottleneck,
+      tone,
+      statusLabel,
+      statusDetail,
+      ariaLabel: `Stage ${step} of ${STAGE_IDS.length}, ${label}: ${countText} (${subFull})${healthNote}`,
+    };
+  });
+}
+
 /** Builds exact algebraic KPI explain popover content (`explain-the-number.md`, §2.2, Edge Case #3). */
 export function buildKpiExplainContent(
   data: FlywheelDashboardData,
@@ -1205,10 +1401,28 @@ export function buildKpiExplainContent(
 ): KpiExplainContent {
   const s = data.summary;
   const win = data.window;
+  const title = kpiLabel(id, win);
   const scopeParts = [`Window: ${win}`];
   if (data.executor && data.executor !== 'all') scopeParts.push(`Executor: ${data.executor}`);
   if (data.source && data.source !== 'all') scopeParts.push(`Source: ${data.source}`);
   const scope = scopeParts.join(' · ');
+  const stageKpi = (
+    headline: string,
+    definition: string,
+    kpiScope: string,
+    rows: KpiExplainRow[],
+  ): KpiExplainContent => {
+    const st = buildFlywheelPipelineStages(data).find((x) => x.id === id)!;
+    const status: KpiExplainStatus =
+      st.tone === 'neutral'
+        ? { tone: 'neutral', label: 'Healthy', detail: 'No active issues.' }
+        : { tone: st.tone, label: st.statusLabel!, detail: st.statusDetail! };
+    const value =
+      st.tone === 'neutral'
+        ? 'Healthy (no active issues)'
+        : `${st.tone === 'danger' ? 'Error' : 'Warning'} — ${status.detail}`;
+    return { title, headline, definition, scope: kpiScope, status, rows: [{ label: 'Stage health', value }, ...rows] };
+  };
 
   switch (id) {
     case 'queued': {
@@ -1240,47 +1454,44 @@ export function buildKpiExplainContent(
           value: `${hTriage.pending} pending · ${hTriage.fixing} fixing`,
         });
       }
-      return {
-        title: 'Queued',
-        headline: `${q.total} queued tasks`,
-        definition: 'Disjoint 4-way partition of live pre-work tasks. Healthy dependency waits never count as blockers.',
-        scope: `Live snapshot · ${scope}`,
+      return stageKpi(
+        `${q.total} queued tasks`,
+        'Disjoint 4-way partition of live pre-work tasks. Healthy dependency waits never count as blockers.',
+        `Live snapshot · ${scope}`,
         rows,
-      };
+      );
     }
     case 'in_flight': {
       const working = intCount(s.working);
       const review = intCount(s.in_review);
-      const total = s.in_flight !== undefined ? intCount(s.in_flight) : working + review;
+      const total = intCount(s.in_flight ?? working + review);
       const rows: KpiExplainRow[] = [
         { label: 'Working', value: String(working) },
         { label: 'In review', value: String(review) },
         { label: 'In Flight sum', value: `${working} + ${review} = ${total}` },
         { label: 'Total active WIP (all open stages)', value: String(intCount(s.active_wip)) },
       ];
-      if (intCount(s.workers_max) > 0) {
+      const w = readWorkers(s);
+      if (w.max !== null) {
         rows.push({
           label: 'Workers active / capacity',
-          value: `${intCount(s.workers_active)} / ${intCount(s.workers_max)}`,
+          value: `${w.active ?? '—'} / ${w.max}`,
         });
       }
-      if (s.reviewers_active !== undefined) {
-        rows.push({ label: 'Reviewers active', value: String(intCount(s.reviewers_active)) });
+      if (w.reviewers !== null) {
+        rows.push({ label: 'Reviewers active', value: String(w.reviewers) });
       }
-      return {
-        title: 'In Flight',
-        headline: `${total} tasks executing or in review`,
-        definition: 'Live tasks actively assigned to workers (`in_progress`) plus tasks awaiting review (`in_review`).',
-        scope: `Live snapshot · ${scope}`,
+      return stageKpi(
+        `${total} tasks executing or in review`,
+        'Live tasks actively assigned to workers (`in_progress`) plus tasks awaiting review (`in_review`).',
+        `Live snapshot · ${scope}`,
         rows,
-      };
+      );
     }
     case 'approved': {
       const total = intCount(s.approved);
       const inBatch = intCount(s.approved_in_batch);
-      const waiting = s.approved_waiting_batch !== undefined
-        ? intCount(s.approved_waiting_batch)
-        : Math.max(0, total - inBatch);
+      const waiting = intCount(s.approved_waiting_batch ?? Math.max(0, total - inBatch));
       const sl = data.lane_health?.submit_lane;
       const rows: KpiExplainRow[] = [
         { label: 'Assembled in active batch', value: String(inBatch) },
@@ -1294,21 +1505,17 @@ export function buildKpiExplainContent(
           value: `#${sl.active_prep.batch_id} (${sl.active_prep.phase ?? 'preparing'})`,
         });
       }
-      return {
-        title: 'Approved',
-        headline: `${total} approved awaiting submit`,
-        definition: 'Reviewed tasks cleared to enter the merge-train submit lane.',
-        scope: `Live snapshot · ${scope}`,
+      return stageKpi(
+        `${total} approved awaiting submit`,
+        'Reviewed tasks cleared to enter the merge-train submit lane.',
+        `Live snapshot · ${scope}`,
         rows,
-      };
+      );
     }
     case 'promoting': {
       const total = intCount(s.submitted);
-      const pl = data.lane_health?.promote_lane;
+      const { pl, tip, live, bin } = readPromoteRevs(data);
       const targets = countPromotingTargets(s.promoting_targets ?? pl?.promoting_targets);
-      const tip = s.promoting_target_tip ?? pl?.target_tip ?? null;
-      const live = s.live_promoted_rev ?? pl?.live_promoted_rev ?? pl?.last_promoted_rev ?? null;
-      const bin = s.last_promoted_binary_rev ?? pl?.last_promoted_binary_rev ?? null;
       const rows: KpiExplainRow[] = [
         { label: 'Submitted tasks promoting', value: String(total) },
         { label: 'Distinct target revisions', value: String(targets) },
@@ -1319,13 +1526,12 @@ export function buildKpiExplainContent(
       if (pl?.blocked_culprit_rev) {
         rows.push({ label: 'Blocked culprit revision', value: `@${pl.blocked_culprit_rev}` });
       }
-      return {
-        title: 'Promoting',
-        headline: `${total} submitted in canary promotion`,
-        definition: 'Submitted changes awaiting canary verification and promotion to the live runtime.',
-        scope: `Live snapshot · ${scope}`,
+      return stageKpi(
+        `${total} submitted in canary promotion`,
+        'Submitted changes awaiting canary verification and promotion to the live runtime.',
+        `Live snapshot · ${scope}`,
         rows,
-      };
+      );
     }
     case 'landed': {
       const landed = intCount(s.landed_in_window);
@@ -1358,19 +1564,18 @@ export function buildKpiExplainContent(
         });
       }
       rows.push({ label: `Closed no-change in ${win} (excluded)`, value: String(noChange) });
-      return {
-        title: `Landed (${win})`,
-        headline: `${landed} landed · ${formatRate(s.changes_per_hr)}/hr`,
-        definition: 'Tasks that produced a verified landed change in the selected window. Duplicate/superseded no-change closures are tracked separately and never inflate throughput.',
+      return stageKpi(
+        `${landed} landed · ${formatRate(s.changes_per_hr)}/hr`,
+        'Tasks that produced a verified landed change in the selected window. Duplicate/superseded no-change closures are tracked separately and never inflate throughput.',
         scope,
         rows,
-      };
+      );
     }
     case 'cycle': {
-      const n = intCount(s.cycle_sample_count ?? s.landed_in_window);
+      const { n, has, p50, p90 } = readCycle(s);
       const rows: KpiExplainRow[] = [
-        { label: 'Median (p50)', value: n > 0 ? formatDur(s.median_cycle_ms) : '—' },
-        { label: '90th percentile (p90)', value: n > 0 ? formatDur(s.p90_cycle_ms) : '—' },
+        { label: 'Median (p50)', value: p50 },
+        { label: '90th percentile (p90)', value: p90 },
         { label: `Sample count (N in ${win})`, value: String(n) },
       ];
       const post = s.post_recovery_cycle;
@@ -1380,10 +1585,20 @@ export function buildKpiExplainContent(
           value: `p50 ${formatDur(post.median_ms)} · p90 ${formatDur(post.p90_ms)}`,
         });
       }
+      const cycleRole = `End-to-end elapsed time from task creation to landed promotion in ${win}. `;
+      if (!has) {
+        return {
+          title: `Cycle Time (${win})`,
+          headline: '— · No completed cycles in window',
+          definition: `${cycleRole}No completed cycles recorded yet (—).`,
+          scope,
+          rows,
+        };
+      }
       return {
-        title: `Cycle Time (${win})`,
+        title,
         headline: n > 0 ? `p50 ${formatDur(s.median_cycle_ms)} · p90 ${formatDur(s.p90_cycle_ms)}` : 'No completed cycles in window',
-        definition: 'End-to-end elapsed time from task creation to landed promotion over the N changes landed in the active window.',
+        definition: `${cycleRole}Across ${plural(n, 'landed change')}, half finished in ${p50} (p50) and 90% in ${p90} (p90).`,
         scope,
         rows,
       };
@@ -1392,7 +1607,7 @@ export function buildKpiExplainContent(
       const v = resolveFlywheelVerdict(data);
       const live = v.live_promoted_rev ?? s.live_promoted_rev ?? null;
       const bin = v.last_promoted_binary_rev ?? s.last_promoted_binary_rev ?? null;
-      const tip = s.promoting_target_tip ?? data.lane_health?.promote_lane?.target_tip ?? null;
+      const { tip } = readPromoteRevs(data);
       const rows: KpiExplainRow[] = [
         { label: 'Live promoted revision', value: live ? `@${live}` : '—' },
         { label: 'Live compiled binary', value: bin ? `@${bin}` : '—' },
@@ -1402,7 +1617,7 @@ export function buildKpiExplainContent(
         rows.push({ label: 'Fast-path delta', value: `Docs/UI @${live} ahead of binary @${bin}` });
       }
       return {
-        title: 'Live Revision',
+        title,
         headline: live ? `Live @${live}` : 'No promoted revision recorded',
         definition: 'Highest revision promoted to the running environment, tracking docs/UI fast-path promotions alongside full binary promotions.',
         scope: 'Live runtime provenance',
@@ -1482,6 +1697,7 @@ export interface FlywheelControlsModelInput {
   readonly actionError: string | null;
   readonly loading: boolean;
   readonly revalidating: boolean;
+  readonly revalidatingVisible?: boolean;
   readonly fetchedAtMs: number | null;
   readonly nowMs: number;
   readonly includeView: boolean;
@@ -1517,6 +1733,277 @@ function actionSigPart(a: FlywheelControlActionSpec): string {
   return `${a.cmd}:${a.slot}:${a.label}:${a.ariaLabel}:${a.title}:${a.disabled ? 1 : 0}:${a.busy ? 1 : 0}:${a.variant}`;
 }
 
+/** Normalized tone, pill copy, status chip label, and plain-language description for one lane. */
+export interface FlywheelLaneSummary {
+  readonly id: FlywheelLaneId;
+  readonly tone: FlywheelControlTone;
+  readonly shortVal: string;
+  readonly fullVal: string;
+  readonly statusLabel: string;
+  readonly description: string;
+}
+
+/** Ordered 1:1 pipeline engine lanes paired with the first 4 stages (`Cycle` sits under `landed`). */
+export const FLYWHEEL_LANE_SPECS: ReadonlyArray<readonly [FlywheelActiveLaneId, string, FlywheelStageTileId]> =
+  Object.freeze([
+    ['breaker', 'Breaker', 'queued'],
+    ['workers', 'Workers', 'in_flight'],
+    ['submit', 'Submit', 'approved'],
+    ['promote', 'Promote', 'promoting'],
+  ]);
+const LANE_ROLES: Readonly<Record<FlywheelLaneId, string>> = {
+  breaker: 'Gates worker dispatch and halts after repeated failures.',
+  workers: 'Runs active workers and reviewers on in-flight tasks.',
+  submit: 'Batches, verifies, and lands approved changes.',
+  promote: 'Canary-checks landed changes and rolls them out live.',
+  train: 'Tracks batch assembly, checks, conflict peels, and promotions.',
+};
+const BASELINE_RED_MSG = 'Baseline checks are failing; new batches wait until green.';
+
+type LaneHealth = NonNullable<FlywheelDashboardData['lane_health']>;
+
+const optCount = (v: unknown): number | null => (isNum(v) && v >= 0 ? Math.floor(v) : null);
+
+function countStaleExecutors(d: FlywheelDashboardData): number {
+  const execFilter = normalizeFlywheelFacet(d.executor);
+  return (d.executors ?? []).filter(
+    (ex) => ex.stale === true && intCount(ex.active_count) > 0 && (execFilter === 'all' || ex.id.toLowerCase() === execFilter),
+  ).length;
+}
+
+function readWorkers(s: FlywheelDashboardSummary) {
+  const rawMax = optCount(s.workers_max);
+  return {
+    active: optCount(s.workers_active),
+    max: rawMax !== null && rawMax > 0 ? rawMax : null,
+    reviewers: optCount(s.reviewers_active),
+  };
+}
+
+function readMergeTrain(d: FlywheelDashboardData) {
+  const mt = d.lane_health?.merge_train;
+  if (!mt) return null;
+  const win = mt.window ?? d.window;
+  const asm = intCount(mt.batches_assembled);
+  const sub = intCount(mt.batches_submitted);
+  const prom = intCount(mt.batches_promoted);
+  const pct = asm > 0 && isNum(mt.pass_pct) ? Math.round(mt.pass_pct) : null;
+  const low = pct !== null && pct < 70;
+  const summary = !asm
+    ? `No batches assembled in ${win} (—).`
+    : pct === null
+      ? `${prom} promoted of ${asm} in ${win}; pass rate —.`
+      : `${pct}% clean (${sub}/${asm}), ${prom} promoted in ${win}${low ? '; below 70%' : ''}.`;
+  return { mt, win, asm, sub, prom, pct, low, summary };
+}
+
+// Manual operator pauses set `circuit_open = true` with `state = "paused"` on the backend.
+function readBreaker(cb: LaneHealth['circuit_breaker']) {
+  return {
+    paused: cb?.external_pause_active === true || cb?.state === 'paused' || cb?.state === 'paused_breaker_open',
+    tripped: cb?.circuit_open === true && cb.state !== 'paused',
+    parked: intCount(cb?.parked_count ?? cb?.parked_items?.length),
+  };
+}
+
+function readBackoffMs(d: FlywheelDashboardData | null, sl: LaneHealth['submit_lane']): number | null {
+  return d && isNum(sl?.backoff_until_ms) && sl.backoff_until_ms > d.now_ms ? sl.backoff_until_ms - d.now_ms : null;
+}
+
+function readPromoteRevs(
+  d: FlywheelDashboardData | null | undefined,
+  s = d?.summary,
+  pl = d?.lane_health?.promote_lane,
+) {
+  return {
+    pl,
+    tip: s?.promoting_target_tip ?? pl?.target_tip ?? null,
+    live: s?.live_promoted_rev ?? pl?.live_promoted_rev ?? pl?.last_promoted_rev ?? null,
+    bin: s?.last_promoted_binary_rev ?? pl?.last_promoted_binary_rev ?? null,
+  };
+}
+
+function readCycle(s: FlywheelDashboardSummary) {
+  const hasMed = isNum(s.median_cycle_ms);
+  const n = intCount(s.cycle_sample_count ?? (hasMed ? s.landed_in_window : 0));
+  const has = n > 0 && hasMed;
+  return { n, has, p50: has ? formatDur(s.median_cycle_ms) : '—', p90: has ? formatDur(s.p90_cycle_ms) : '—' };
+}
+
+interface LaneBandContext {
+  readonly sl: LaneHealth['submit_lane'];
+  readonly pl: LaneHealth['promote_lane'];
+  readonly approved: number;
+  readonly promoting: number;
+  readonly tip: number | string | null;
+  readonly live: number | null;
+}
+
+/** Summarizes a Flywheel lane's tone, compact/full pill text, status chip, and 2-sentence explanation. */
+export function describeFlywheelLane(d: FlywheelDashboardData, id: FlywheelLaneId): FlywheelLaneSummary {
+  const lh = d.lane_health;
+  const { tip, live } = readPromoteRevs(d);
+  return describeLane(d, id, {
+    sl: lh?.submit_lane,
+    pl: lh?.promote_lane,
+    approved: intCount(d.summary.approved),
+    promoting: intCount(d.summary.submitted),
+    tip,
+    live,
+  });
+}
+
+function describeLane(d: FlywheelDashboardData, id: FlywheelLaneId, ctx: LaneBandContext): FlywheelLaneSummary {
+  const lh = d.lane_health;
+  const role = LANE_ROLES[id];
+  const mk = (
+    tone: FlywheelControlTone,
+    shortVal: string,
+    state: string,
+    fullVal = shortVal,
+    statusLabel = fullVal,
+  ): FlywheelLaneSummary => ({ id, tone, shortVal, fullVal, statusLabel, description: `${role} ${state}` });
+  const miss = () => mk('neutral', '—', 'Status unavailable (—).');
+
+  if (id === 'workers') {
+    const { active, max, reviewers } = readWorkers(d.summary);
+    if (active === null && max === null && reviewers === null) return miss();
+    const wTxt = `${active ?? '—'}/${max ?? '—'}`;
+    const rTxt = `${reviewers ?? '—'} rev`;
+    const val = `${wTxt} · ${rTxt}`;
+    const stale = countStaleExecutors(d);
+    const full = active !== null && max !== null && active >= max;
+    const busy = (active ?? 0) > 0 || (reviewers ?? 0) > 0;
+    const unknownLive = active === null && reviewers === null;
+    const tone: FlywheelControlTone =
+      stale > 0 || full ? 'warn' : unknownLive ? 'neutral' : busy ? 'accent' : 'ok';
+    const status = stale > 0
+      ? 'Stale executor'
+      : full
+        ? `${wTxt} full`
+        : unknownLive
+          ? '—'
+          : busy
+            ? `${active !== null ? wTxt : rTxt} active`
+            : 'Idle';
+    const wDesc = active === null
+      ? (max !== null ? `Worker count unavailable (— of ${max})` : 'Worker count unavailable (—)')
+      : max !== null
+        ? `${active} of ${max} workers active${full ? ' (at capacity)' : ''}`
+        : `${plural(active, 'worker')} active (capacity —)`;
+    const rDesc = reviewers === null ? 'reviewers unavailable (—)' : `${plural(reviewers, 'reviewer')} active`;
+    const sDesc = stale > 0 ? `; ${plural(stale, 'active executor')} stale` : '';
+    return mk(tone, val, `${wDesc}, ${rDesc}${sDesc}.`, val, status);
+  }
+
+  if (id === 'submit') {
+    const { sl } = ctx;
+    if (!sl) return miss();
+    const tr = readMergeTrain(d);
+    const q = intCount(sl.queued ?? ctx.approved);
+    const prep = sl.active_prep;
+    const bid = prep?.batch_id;
+    const ph = prep?.phase ?? 'active';
+    const bo = readBackoffMs(d, sl);
+    const errs = intCount(sl.consecutive_errors);
+    const tone: FlywheelControlTone = sl.baseline_red
+      ? 'danger'
+      : sl.paused || sl.state === 'backoff' || bo !== null || errs > 0 || tr?.low === true
+        ? 'warn'
+        : prep || q > 0
+          ? 'accent'
+          : 'ok';
+    const pt = tr && tr.asm > 0 ? (tr.pct !== null ? `${tr.pct}%` : '—') : '';
+    const pctShort = pt ? ` · ${pt}` : '';
+    const pctFull = pt ? ` · ${pt} clean` : '';
+    const trNote = tr ? ` ${tr.summary}` : '';
+    if (sl.paused) {
+      return mk(tone, 'Paused', `Holding approved changes${q > 0 ? ` (${q} waiting)` : ''}.${trNote}`, `Paused${pctFull}`, 'Paused');
+    }
+    if (sl.baseline_red) return mk('danger', 'Red', `${BASELINE_RED_MSG}${trNote}`, `Baseline red${pctFull}`, 'Baseline red');
+    if (sl.state === 'backoff' || bo !== null) {
+      return mk('warn', 'Backoff', `Backoff: waiting${bo !== null ? ` ${formatDur(bo)}` : ''} after an error.${trNote}`, `Backoff${pctFull}`, 'Backoff');
+    }
+    const en = errs > 0 ? ` (${plural(errs, 'error')})` : '';
+    if (bid) {
+      return mk(
+        tone,
+        `#${bid}${pctShort}`,
+        `Batch #${bid} is ${ph} (${q} queued)${en}.${trNote}`,
+        pctFull ? `#${bid} ${ph}${pctFull}` : `#${bid} ${ph} · ${q} queued`,
+        sl.state || ph,
+      );
+    }
+    if (q > 0) {
+      return mk(tone, `${q} wait${pctShort}`, `${plural(q, 'change')} queued${en}.${trNote}`, `${q} queued${pctFull}`, sl.state || 'queued');
+    }
+    return mk(tone, `Idle${pctShort}`, `Idle; no approved changes waiting${en}.${trNote}`, `Idle${pctFull}`, sl.state || 'idle');
+  }
+
+  if (id === 'promote') {
+    const { pl, tip, live } = ctx;
+    if (!pl) return miss();
+    const n = intCount(pl.promoting ?? ctx.promoting);
+    const culp = pl.blocked_culprit_rev;
+    if (pl.paused) return mk(culp ? 'danger' : 'warn', 'Paused', `Holding live rollouts${n > 0 ? ` (${n} waiting)` : ''}.`);
+    if (culp) return mk('danger', 'Blocked', `Blocked on @${culp}. Override below with a reason.`, `Blocked @${culp}`);
+    const full = tip && live ? `live @${live} → @${tip}` : tip ? `→ @${tip}` : live ? `live @${live}` : 'Idle';
+    if (n > 0) {
+      return mk(
+        'accent',
+        `${n} active`,
+        `Rolling out ${plural(n, 'change')}${tip ? ` to @${tip}` : ''}${live ? ` (live @${live})` : ''}.`,
+        full,
+        pl.state || 'promoting',
+      );
+    }
+    return live
+      ? mk('ok', 'Live', `Live @${live}; nothing queued.`, full, pl.state || 'live')
+      : mk('ok', 'Idle', 'Idle; no live revision (—).', full, pl.state || 'idle');
+  }
+
+  if (id === 'breaker') {
+    const cb = lh?.circuit_breaker;
+    if (!cb) return miss();
+    const { paused, tripped, parked } = readBreaker(cb);
+    const pk = parked > 0 ? ` (${parked} parked)` : '';
+    if (tripped) {
+      return mk(
+        'danger',
+        'Open',
+        `${paused ? 'Paused and open; new dispatches are held' : 'Open; only P0 tasks start'} until reset${pk}.`,
+        parked > 0 ? `Open · ${parked} parked` : 'Open',
+        'Circuit open',
+      );
+    }
+    if (paused) {
+      return mk(
+        'warn',
+        'Paused',
+        `New dispatches are held${pk}.`,
+        parked > 0 ? `Paused · ${parked} parked` : 'Dispatch paused',
+        'Dispatch paused',
+      );
+    }
+    if (parked > 0) {
+      return mk('warn', `${parked} parked`, `Closed; ${plural(parked, 'task')} parked for review.`, `${parked} parked`, cb.label || `${parked} parked`);
+    }
+    return mk('ok', 'OK', 'Closed (OK); dispatch running normally.', 'OK', cb.label || 'Closed (OK)');
+  }
+
+  const tr = readMergeTrain(d);
+  if (!tr) return miss();
+  if (!tr.asm) return mk('neutral', '—', tr.summary, 'No batches', 'No batches (—)');
+  const pt = tr.pct !== null ? `${tr.pct}%` : '—';
+  return mk(
+    tr.low ? 'warn' : tr.pct === null ? 'neutral' : 'ok',
+    `${tr.prom} · ${pt}`,
+    tr.summary,
+    `${tr.prom} promoted · ${pt} clean`,
+    tr.pct === null ? 'Pass rate —' : `${tr.pct}% clean${tr.low ? ' · Low' : ''}`,
+  );
+}
+
 /** Builds the grouped, state-aware Operator Controls view model for the mobile sheet and desktop popover. */
 export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): FlywheelControlsModel {
   const d = input.data;
@@ -1525,53 +2012,30 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
   const pl = d?.lane_health?.promote_lane;
   const canCtrl = input.hasControl && !input.offline;
   const busyKey = input.busyKey;
-  const gateReason = input.offline
-    ? 'Needs connection'
-    : !input.hasControl
-      ? 'Read-only view'
-      : null;
+  const gateReason = input.offline ? 'Needs connection' : !input.hasControl ? 'Read-only view' : null;
 
   const notices: FlywheelControlNotice[] = [];
   if (input.offline) {
-    notices.push({
-      kind: 'offline',
-      tone: 'warn',
-      text: 'Offline — live controls disabled. Needs connection.',
-    });
+    notices.push({ kind: 'offline', tone: 'warn', text: 'Offline — live controls disabled. Needs connection.' });
   } else if (!input.hasControl) {
-    notices.push({
-      kind: 'readonly',
-      tone: 'neutral',
-      text: 'Read-only view — operator actions unavailable.',
-    });
+    notices.push({ kind: 'readonly', tone: 'neutral', text: 'Read-only view — operator actions unavailable.' });
   }
   const errText = input.actionError?.trim() ?? '';
-  if (errText) {
-    notices.push({ kind: 'error', tone: 'danger', text: errText });
-  }
+  if (errText) notices.push({ kind: 'error', tone: 'danger', text: errText });
 
-  // Manual operator pauses set `circuit_open = true` with `state = "paused"` on the backend;
-  // only surface the one-way breaker reset when a real failure breaker is open.
-  const dispPaused =
-    cb?.external_pause_active === true ||
-    cb?.state === 'paused' ||
-    cb?.state === 'paused_breaker_open';
-  const breakerTripped = cb?.circuit_open === true && cb.state !== 'paused';
-  const parkedN = intCount(cb?.parked_count ?? cb?.parked_items?.length);
+  const { paused: dispPaused, tripped: breakerTripped, parked: parkedN } = readBreaker(cb);
   const resetBusy = busyKey === 'control:reset_breaker';
   const parkedPart = parkedN > 0 ? ` (${parkedN} parked)` : '';
   const breaker: FlywheelControlBreakerSpec | null = breakerTripped
     ? {
         title: 'Circuit breaker open',
-        description: dispPaused
-          ? `Tripped after repeated failures${parkedPart}. Reset clears the failure lock and resumes dispatch (asks to confirm).`
-          : `Only P0 tasks start while tripped${parkedPart}. Reset clears the failure lock and resumes dispatch (asks to confirm).`,
+        description: `${dispPaused ? 'Tripped after repeated failures' : 'Only P0 tasks start while tripped'}${parkedPart}. Reset clears the failure lock and resumes dispatch (asks to confirm).`,
         action: {
           cmd: 'reset_breaker',
           slot: 'breaker-reset',
           label: resetBusy ? 'Resetting…' : 'Reset breaker…',
           ariaLabel: 'Reset circuit breaker',
-          title: gateReason ?? 'Confirm and clear the open circuit breaker',
+          title: gateReason ?? (resetBusy ? 'Resetting circuit breaker…' : 'Confirm and clear the open circuit breaker'),
           disabled: !canCtrl || resetBusy,
           busy: resetBusy,
           variant: 'danger',
@@ -1584,28 +2048,25 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
   const readyN = d ? reconcileQueuedPartition(d.summary).ready : 0;
   const dispStatus: readonly [string, FlywheelControlTone] = !d
     ? ['Unknown', 'neutral']
-    : breakerTripped && dispPaused
-      ? ['Paused · Open', 'danger']
-      : breakerTripped
-        ? ['Breaker open', 'danger']
-        : dispPaused
-          ? ['Paused', 'warn']
-          : parkedN > 0
-            ? [`${parkedN} parked`, 'warn']
-            : workingN > 0
-              ? [`${workingN} working`, 'ok']
-              : ['Active', 'ok'];
+    : breakerTripped
+      ? [dispPaused ? 'Paused · Open' : 'Breaker open', 'danger']
+      : dispPaused
+        ? ['Paused', 'warn']
+        : parkedN > 0
+          ? [`${parkedN} parked`, 'warn']
+          : [workingN > 0 ? `${workingN} working` : 'Active', 'ok'];
+  const readyPart = readyN > 0 ? ` (${readyN} ready)` : '';
   const dispDesc = !d
     ? 'Starts workers on ready queued tasks.'
-    : breakerTripped && dispPaused
-      ? 'Paused and blocked by the open breaker above.'
-      : breakerTripped
-        ? 'Only P0 tasks start until the breaker above is reset.'
-        : dispPaused
-          ? `New dispatches are held${readyN > 0 ? ` (${readyN} ready)` : ''}.`
-          : parkedN > 0 && workingN > 0
-            ? `Starts workers on ready tasks (${workingN} working, ${readyN} ready).`
-            : `Starts workers on ready queued tasks${readyN > 0 ? ` (${readyN} ready)` : ''}.`;
+    : breakerTripped
+      ? dispPaused
+        ? 'Paused and blocked by the open breaker above.'
+        : 'Only P0 tasks start until the breaker above is reset.'
+      : dispPaused
+        ? `New dispatches are held${readyPart}.`
+        : parkedN > 0 && workingN > 0
+          ? `Starts workers on ready tasks (${workingN} working, ${readyN} ready).`
+          : `Starts workers on ready queued tasks${readyPart}.`;
   const dispPausing = busyKey === 'control:pause_dispatch';
   const dispResuming = busyKey === 'control:resume_dispatch';
   const dispBusy = dispPausing || dispResuming;
@@ -1613,13 +2074,11 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
   // Stage 2: Submit
   const subPaused = sl?.paused === true;
   const subQueued = intCount(sl?.queued ?? d?.summary.approved);
-  const subBackoffMs =
-    d && typeof sl?.backoff_until_ms === 'number' && sl.backoff_until_ms > d.now_ms
-      ? sl.backoff_until_ms - d.now_ms
-      : null;
+  const subBackoffMs = readBackoffMs(d, sl);
   const subBackoff = !subPaused && !sl?.baseline_red && (sl?.state === 'backoff' || subBackoffMs !== null);
   const subPrep = sl?.active_prep ?? null;
-  const subErrs = intCount(sl?.consecutive_errors);
+  const subErrTone = (ok: FlywheelControlTone): FlywheelControlTone =>
+    intCount(sl?.consecutive_errors) > 0 ? 'warn' : ok;
   const subStatus: readonly [string, FlywheelControlTone] = !d
     ? ['Unknown', 'neutral']
     : subPaused
@@ -1629,23 +2088,21 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
         : subBackoff
           ? ['Backoff', 'warn']
           : subPrep?.batch_id
-            ? [`Batch #${subPrep.batch_id}`, subErrs > 0 ? 'warn' : 'accent']
+            ? [`Batch #${subPrep.batch_id}`, subErrTone('accent')]
             : subQueued > 0
-              ? [`${subQueued} queued`, subErrs > 0 ? 'warn' : 'accent']
-              : ['Idle', subErrs > 0 ? 'warn' : 'ok'];
+              ? [`${subQueued} queued`, subErrTone('accent')]
+              : ['Idle', subErrTone('ok')];
   const subDesc = !d
-    ? 'Batches, verifies, and lands approved changes.'
+    ? LANE_ROLES.submit
     : subPaused
       ? `Holding approved changes${subQueued > 0 ? ` (${subQueued} waiting)` : ''}. Resume to enable Run now.`
       : sl?.baseline_red
-        ? 'Baseline checks are failing; new batches wait until green.'
+        ? BASELINE_RED_MSG
         : subBackoff
-          ? subBackoffMs !== null
-            ? `Waiting ${formatDur(subBackoffMs)} after an error. Retry now clears the wait.`
-            : 'Waiting after an error. Retry now clears the wait.'
+          ? `Waiting${subBackoffMs !== null ? ` ${formatDur(subBackoffMs)}` : ''} after an error. Retry now clears the wait.`
           : subPrep?.batch_id
             ? `Batches and lands approved changes (${subPrep.phase ?? 'active'}${subQueued > 0 ? `, ${subQueued} queued` : ''}).`
-            : 'Batches, verifies, and lands approved changes.';
+            : LANE_ROLES.submit;
   const subPausing = busyKey === 'control:pause_train:submit';
   const subResuming = busyKey === 'control:resume_train:submit';
   const subKicking = busyKey === 'control:kick_train:submit';
@@ -1654,8 +2111,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
   // Stage 3: Promote
   const promPaused = pl?.paused === true;
   const promCount = intCount(pl?.promoting ?? d?.summary.submitted);
-  const promTip = d?.summary.promoting_target_tip ?? pl?.target_tip ?? null;
-  const promLive = d?.summary.live_promoted_rev ?? pl?.live_promoted_rev ?? pl?.last_promoted_rev ?? null;
+  const { tip: promTip, live: promLive } = readPromoteRevs(d);
   const culprit = pl?.blocked_culprit_rev ?? null;
   const promStatus: readonly [string, FlywheelControlTone] = !d
     ? ['Unknown', 'neutral']
@@ -1663,26 +2119,26 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
       ? ['Paused', 'warn']
       : culprit
         ? ['Blocked', 'danger']
-        : promCount > 0 && promTip
-          ? [`To @${promTip}`, 'accent']
-          : promCount > 0
-            ? [`${promCount} active`, 'accent']
-            : promLive
-              ? [`Live @${promLive}`, 'ok']
-              : ['Idle', 'ok'];
+        : promCount > 0
+          ? [promTip ? `To @${promTip}` : `${promCount} active`, 'accent']
+          : [promLive ? `Live @${promLive}` : 'Idle', 'ok'];
   const promDesc = !d
-    ? 'Canary-checks landed changes and rolls them out live.'
+    ? LANE_ROLES.promote
     : promPaused
       ? `Holding live rollouts${promCount > 0 ? ` (${promCount} waiting)` : ''}. Resume to enable Run now.`
       : culprit
         ? `Blocked on @${culprit}. Open the Promote lane to override with a reason.`
         : promCount > 0 && promLive
           ? `Canary-checks and rolls out live (now @${promLive}).`
-          : 'Canary-checks landed changes and rolls them out live.';
+          : LANE_ROLES.promote;
   const promPausing = busyKey === 'control:pause_train:promote';
   const promResuming = busyKey === 'control:resume_train:promote';
   const promKicking = busyKey === 'control:kick_train:promote';
   const promBusy = promPausing || promResuming || promKicking;
+
+  const dispBusyReason = dispPausing ? 'Pausing dispatch…' : dispResuming ? 'Resuming dispatch…' : null;
+  const subBusyReason = subPausing ? 'Pausing Submit…' : subResuming ? 'Resuming Submit…' : subKicking ? 'Starting Submit…' : null;
+  const promBusyReason = promPausing ? 'Pausing Promote…' : promResuming ? 'Resuming Promote…' : promKicking ? 'Starting Promote…' : null;
 
   const stages: readonly FlywheelControlStageSpec[] = [
     {
@@ -1700,6 +2156,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
           ariaLabel: dispPaused ? 'Resume dispatch' : 'Pause dispatch',
           title:
             gateReason ??
+            dispBusyReason ??
             (dispPaused
               ? 'Resume starting workers on ready tasks'
               : 'Stop starting new tasks; active workers keep running'),
@@ -1724,6 +2181,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
           ariaLabel: subBackoff ? 'Retry submit lane now' : 'Run submit lane now',
           title:
             gateReason ??
+            subBusyReason ??
             (subPaused
               ? 'Resume Submit before running now'
               : 'Clear retry backoff and check approved changes now'),
@@ -1738,6 +2196,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
           ariaLabel: subPaused ? 'Resume submit lane' : 'Pause submit lane',
           title:
             gateReason ??
+            subBusyReason ??
             (subPaused
               ? 'Resume landing approved changes'
               : 'Hold new submits after the current safe checkpoint'),
@@ -1762,6 +2221,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
           ariaLabel: 'Run promote lane now',
           title:
             gateReason ??
+            promBusyReason ??
             (promPaused
               ? 'Resume Promote before running now'
               : 'Check and run the next live promotion step now'),
@@ -1776,6 +2236,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
           ariaLabel: promPaused ? 'Resume promote lane' : 'Pause promote lane',
           title:
             gateReason ??
+            promBusyReason ??
             (promPaused
               ? 'Resume rolling out landed changes'
               : 'Hold new rollouts after the current safe checkpoint'),
@@ -1880,21 +2341,22 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
   }
 
   const refreshing = input.loading || input.revalidating;
+  const showRefreshing = input.loading || (input.revalidating && (input.revalidatingVisible ?? true));
   const refresh: FlywheelControlRowSpec | null = input.includeView
     ? {
         id: 'refresh',
         title: 'Dashboard data',
-        description: refreshing
-          ? 'Syncing latest pipeline and health data…'
+        description: showRefreshing
+          ? 'Syncing…'
           : formatControlsSnapshotAge(input.fetchedAtMs, input.nowMs),
         action: {
           cmd: 'refresh',
           slot: 'view-refresh',
-          label: refreshing ? 'Refreshing…' : 'Refresh',
+          label: 'Refresh',
           ariaLabel: 'Refresh Flywheel snapshot',
           title: 'Reload pipeline and health data',
           disabled: refreshing,
-          busy: refreshing,
+          busy: showRefreshing,
           variant: 'default',
           icon: 'refresh-cw',
         },
@@ -1909,7 +2371,6 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
       (s) => `${s.id}:${s.statusLabel}:${s.statusTone}:${s.description}:${s.actions.map(actionSigPart).join(',')}`,
     ),
     ...checks.map((c) => `${c.id}:${c.description}:${actionSigPart(c.action)}`),
-    refresh ? `${refresh.description}:${actionSigPart(refresh.action)}` : '',
   ];
   if (input.includeView) {
     sigParts.push(
@@ -1919,6 +2380,7 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
       (d?.sources ?? []).map((s) => `${s.id}=${s.label}`).join('\x1f'),
     );
   }
+  const refreshSig = refresh ? `${refresh.description}:${actionSigPart(refresh.action)}` : '';
 
   return {
     notices,
@@ -1927,8 +2389,172 @@ export function buildFlywheelControlsModel(input: FlywheelControlsModelInput): F
     pipelineNote,
     checks,
     refresh,
-    sig: sigParts.join('\x1e'),
+    sig: `${sigParts.join('\x1e')}\x1d${refreshSig}`,
   };
+}
+
+export type FlywheelLaneActionCmdId =
+  | FlywheelControlCmdId
+  | 'unpark_parked'
+  | 'open_agents'
+  | 'override_promote';
+
+export interface FlywheelLaneActionSpec {
+  readonly cmd: FlywheelLaneActionCmdId;
+  readonly slot: string;
+  readonly label: string;
+  readonly ariaLabel: string;
+  readonly title: string;
+  readonly disabled: boolean;
+  readonly busy: boolean;
+  readonly variant: FlywheelControlVariant;
+  readonly onlineOnly: boolean;
+  readonly armed?: boolean;
+  readonly opensDialog?: boolean;
+}
+
+export interface FlywheelLaneActionsInput {
+  readonly data: FlywheelDashboardData | null;
+  readonly controls: Pick<FlywheelControlsModel, 'breaker' | 'stages'>;
+  readonly hasControl: boolean;
+  readonly hasNavigate: boolean;
+  readonly agentsAvailable?: boolean;
+  readonly offline: boolean;
+  readonly busyKey: string | null;
+  readonly armedKey: string | null;
+}
+
+function compactLaneAction(
+  spec: FlywheelControlActionSpec,
+  label = spec.label,
+  opensDialog = false,
+): FlywheelLaneActionSpec {
+  return {
+    cmd: spec.cmd,
+    slot: spec.slot,
+    label,
+    ariaLabel: spec.ariaLabel,
+    title: spec.title,
+    disabled: spec.disabled,
+    busy: spec.busy,
+    variant: spec.variant,
+    onlineOnly: true,
+    ...(opensDialog ? { opensDialog: true } : {}),
+  };
+}
+
+/** Derives always-visible inline lane action specs directly from {@link buildFlywheelControlsModel}. */
+export function buildFlywheelLaneActions(
+  input: FlywheelLaneActionsInput,
+): Readonly<Record<FlywheelActiveLaneId, readonly FlywheelLaneActionSpec[]>> {
+  const { data: d, controls, hasControl, hasNavigate, offline, busyKey, armedKey } = input;
+  const canCtrl = hasControl && !offline;
+  const gateReason = offline ? 'Needs connection' : !hasControl ? 'Read-only view' : null;
+  const [dispStage, subStage, promStage] = controls.stages;
+
+  const breaker: FlywheelLaneActionSpec[] = [compactLaneAction(dispStage!.actions[0]!)];
+  if (controls.breaker) {
+    const rs = controls.breaker.action;
+    breaker.push(compactLaneAction(rs, rs.busy ? 'Resetting…' : 'Reset…', true));
+  }
+  const cb = d?.lane_health?.circuit_breaker;
+  const parkedIds = (cb?.parked_items ?? []).map((p) => p.task_id).filter(Boolean).slice(0, 100);
+  const unparkCount = Math.max(readBreaker(cb).parked, parkedIds.length);
+  if (unparkCount > 0) {
+    const singleId = parkedIds.length === 1 ? parkedIds[0]! : null;
+    const unparkBusy =
+      busyKey === 'control:unpark_all' || (singleId !== null && busyKey === `control:unpark_task:${singleId}`);
+    const needsModal = parkedIds.length > FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD;
+    const needsArm = parkedIds.length >= 2 && !needsModal;
+    const armed = needsArm && armedKey === 'unpark_all';
+    const noIds = parkedIds.length === 0;
+    breaker.push({
+      cmd: 'unpark_parked',
+      slot: 'breaker-unpark',
+      label: unparkBusy ? 'Unparking…' : armed ? 'Confirm' : needsModal ? 'Unpark…' : 'Unpark',
+      ariaLabel: armed
+        ? `Confirm unpark ${parkedIds.length} parked tasks`
+        : singleId
+          ? `Unpark and retry ${singleId}`
+          : `Unpark ${plural(unparkCount, 'parked task')}`,
+      title:
+        gateReason ??
+        (unparkBusy
+          ? 'Unparking tasks…'
+          : noIds
+            ? 'Parked task details unavailable; open Breaker lane to inspect'
+            : armed
+              ? `Click again to unpark ${parkedIds.length} parked tasks`
+              : needsModal
+                ? `Confirm and unpark ${parkedIds.length} parked tasks`
+                : needsArm
+                  ? `Unpark ${parkedIds.length} parked tasks (click twice to confirm)`
+                  : `Unpark and retry ${singleId}`),
+      disabled: !canCtrl || unparkBusy || noIds,
+      busy: unparkBusy,
+      variant: 'default',
+      onlineOnly: true,
+      ...(armed ? { armed: true } : {}),
+      ...(needsModal ? { opensDialog: true } : {}),
+    });
+  }
+
+  const agentsOk = input.agentsAvailable ?? true;
+  const workers: readonly FlywheelLaneActionSpec[] = [
+    {
+      cmd: 'open_agents',
+      slot: 'workers-agents',
+      label: 'Agents',
+      ariaLabel: 'Open Agents view',
+      title: !hasNavigate
+        ? 'Navigation unavailable'
+        : !agentsOk
+          ? 'Agents view unavailable'
+          : 'Open live agents and workers',
+      disabled: !hasNavigate || !agentsOk,
+      busy: false,
+      variant: 'default',
+      onlineOnly: false,
+    },
+  ];
+
+  const subKick = subStage!.actions[0]!;
+  const submit: readonly FlywheelLaneActionSpec[] = [
+    compactLaneAction(subKick, subKick.busy ? 'Starting…' : subKick.label === 'Retry now' ? 'Retry' : 'Run'),
+    compactLaneAction(subStage!.actions[1]!),
+  ];
+
+  const promKick = promStage!.actions[0]!;
+  const promToggle = promStage!.actions[1]!;
+  const promote: FlywheelLaneActionSpec[] = [
+    compactLaneAction(promKick, promKick.busy ? 'Starting…' : 'Run'),
+    compactLaneAction(promToggle),
+  ];
+  const pl = d?.lane_health?.promote_lane;
+  const culprit = pl?.blocked_culprit_rev ?? null;
+  if (culprit) {
+    const promBusy = promKick.busy || promToggle.busy;
+    promote.push({
+      cmd: 'override_promote',
+      slot: 'promote-override',
+      label: 'Override…',
+      ariaLabel: `Override blocked promote culprit @${culprit}`,
+      title:
+        gateReason ??
+        (promBusy
+          ? promKick.title
+          : pl?.paused === true
+            ? `Resume Promote before overriding @${culprit}`
+            : `Open Promote lane to override @${culprit} with a reason`),
+      disabled: promKick.disabled,
+      busy: false,
+      variant: 'danger',
+      onlineOnly: true,
+      opensDialog: true,
+    });
+  }
+
+  return { breaker, workers, submit, promote };
 }
 
 type MobileAuxSheetKind = 'controls' | 'window' | 'filters' | 'resolved';
@@ -1969,17 +2595,22 @@ interface ItemRowRefs {
 interface StageTileRefs {
   readonly wrap: HTMLElement;
   readonly btn: HTMLButtonElement;
-  readonly label: HTMLElement;
   readonly count: HTMLElement;
+  readonly flag: HTMLElement;
+  readonly dot: HTMLElement;
+  readonly reason: HTMLElement;
   readonly sub: HTMLElement;
   readonly infoBtn: HTMLButtonElement;
 }
 
 interface LanePillRefs {
+  readonly cell: HTMLElement;
   readonly btn: HTMLButtonElement;
   readonly dot: HTMLElement;
   readonly name: HTMLElement;
   readonly val: HTMLElement;
+  readonly actions: HTMLElement;
+  readonly actionBtns: Map<string, HTMLButtonElement>;
 }
 
 interface LazyTrendsRefs {
@@ -1996,49 +2627,18 @@ interface LazyTrendsRefs {
   tablesSig: string;
 }
 
-function ensureElements(): void {
-  defineIcon();
-  defineSkeleton();
-  defineStateCard();
-  if (typeof customElements !== 'undefined') {
-    if (!customElements.get('imp-popover')) customElements.define('imp-popover', ImpPopover);
-    if (!customElements.get('imp-drawer')) customElements.define('imp-drawer', ImpDrawer);
-    if (!customElements.get('imp-sheet')) customElements.define('imp-sheet', ImpSheet);
-  }
-}
-
 function isDiffViewAvailable(doc: Document): boolean {
   return Boolean(doc.querySelector?.('[data-wb-view="diff"]:not([data-wb-disabled="true"])'));
+}
+
+function isAgentsViewAvailable(doc: Document): boolean {
+  if (!doc.querySelector?.('[data-wb-view]')) return true;
+  return Boolean(doc.querySelector('[data-wb-view="agents"]:not([data-wb-disabled="true"])'));
 }
 
 function formatCacheAge(ms: number): string {
   if (!Number.isFinite(ms) || ms < 1_000) return 'just now';
   return `${formatDur(ms)} ago`;
-}
-
-function markNeedsConnection(btn: HTMLButtonElement, offline: boolean, onlineTitle = ''): void {
-  btn.title = offline ? 'Needs connection' : onlineTitle;
-  setData(btn, 'offlineReason', offline ? 'Needs connection' : null);
-}
-
-function markOfflineTriageButton(
-  btn: HTMLButtonElement,
-  offline: boolean,
-  queueable: boolean,
-): void {
-  if (!offline) {
-    setData(btn, 'offlineReason', null);
-    setData(btn, 'offlineQueueable', null);
-    return;
-  }
-  if (queueable) {
-    btn.title = 'Queues offline until reconnected';
-    setData(btn, 'offlineReason', null);
-    setData(btn, 'offlineQueueable', 'true');
-  } else {
-    markNeedsConnection(btn, true);
-    setData(btn, 'offlineQueueable', null);
-  }
 }
 
 function queuedActionLabel(action: FlywheelQueuedTriageEntry['action']): string {
@@ -2067,6 +2667,7 @@ export class ImpFlywheelView extends HTMLElement {
   private _loading = true;
   private _loadingVisible = false;
   private _revalidating = false;
+  private _revalidatingVisible = false;
   private _error: string | null = null;
   private _actionError: string | null = null;
   private _actionErrorCode: string | null = null;
@@ -2129,76 +2730,77 @@ export class ImpFlywheelView extends HTMLElement {
   private _selectedNavKey: string | null = null;
 
   private _built = false;
-  private _verdictDot: HTMLElement | null = null;
-  private _verdictHeadline: HTMLElement | null = null;
-  private _revBtn: HTMLButtonElement | null = null;
-  private _syncChip: HTMLElement | null = null;
+  declare private _verdictDot: HTMLElement | null;
+  declare private _verdictHeadline: HTMLElement | null;
+  declare private _revBtn: HTMLButtonElement | null;
+  declare private _syncChip: HTMLElement | null;
   private _winBtns = new Map<FlywheelWindowId, HTMLButtonElement>();
-  private _mobileWinBtn: HTMLButtonElement | null = null;
-  private _filterBtn: HTMLButtonElement | null = null;
-  private _controlsBtn: HTMLButtonElement | null = null;
-  private _refreshBtn: HTMLButtonElement | null = null;
-  private _statusStrip: HTMLElement | null = null;
-  private _statusStripText: HTMLElement | null = null;
+  declare private _mobileWinBtn: HTMLButtonElement | null;
+  declare private _filterBtn: HTMLButtonElement | null;
+  declare private _controlsBtn: HTMLButtonElement | null;
+  declare private _refreshBtn: HTMLButtonElement | null;
+  declare private _statusStrip: HTMLElement | null;
+  declare private _statusStripText: HTMLElement | null;
   private _statusStripRetry: HTMLButtonElement | null = null;
-  private _outboxBanner: HTMLElement | null = null;
+  declare private _outboxBanner: HTMLElement | undefined;
   private _outboxBannerSig = '';
-  private _noticeBar: HTMLElement | null = null;
-  private _noticeText: HTMLElement | null = null;
-  private _stateWrap: HTMLElement | null = null;
-  private _stateCard: HTMLElement | null = null;
-  private _stateCardActions: HTMLElement | null = null;
-  private _skeletonStack: HTMLElement | null = null;
-  private _mainStack: HTMLElement | null = null;
-  private _calmCard: HTMLElement | null = null;
-  private _calmDot: HTMLElement | null = null;
-  private _calmText: HTMLElement | null = null;
-  private _band1: HTMLElement | null = null;
-  private _band1Title: HTMLElement | null = null;
-  private _unparkAllBtn: HTMLButtonElement | null = null;
-  private _resolvedBtn: HTMLButtonElement | null = null;
-  private _attentionList: HTMLElement | null = null;
-  private _attentionMoreBtn: HTMLButtonElement | null = null;
+  declare private _noticeBar: HTMLElement | undefined;
+  declare private _noticeText: HTMLElement | undefined;
+  declare private _stateWrap: HTMLElement | undefined;
+  declare private _stateCard: HTMLElement | undefined;
+  declare private _stateCardActions: HTMLElement | undefined;
+  declare private _skeletonStack: HTMLElement | undefined;
+  declare private _mainStack: HTMLElement | undefined;
+  declare private _calmCard: HTMLElement | undefined;
+  declare private _calmDot: HTMLElement | undefined;
+  declare private _calmText: HTMLElement | undefined;
+  declare private _band1: HTMLElement | undefined;
+  declare private _band1Title: HTMLElement | undefined;
+  declare private _unparkAllBtn: HTMLButtonElement | undefined;
+  declare private _resolvedBtn: HTMLButtonElement | undefined;
+  declare private _attentionList: HTMLElement | undefined;
+  declare private _attentionMoreBtn: HTMLButtonElement | undefined;
   private _attentionRefs = new Map<string, AttentionRowRefs>();
   private _stageRefs = new Map<FlywheelStageTileId, StageTileRefs>();
-  private _laneRefs = new Map<FlywheelLaneId, LanePillRefs>();
-  private _cycleName: HTMLElement | null = null;
-  private _cycleText: HTMLElement | null = null;
-  private _autoFixCard: HTMLElement | null = null;
-  private _autoFixToggle: HTMLButtonElement | null = null;
-  private _autoFixIcon: HTMLElement | null = null;
-  private _autoFixLabel: HTMLElement | null = null;
-  private _autoFixList: HTMLElement | null = null;
+  private _landedWin: HTMLElement | null = null;
+  private _laneRefs = new Map<FlywheelActiveLaneId, LanePillRefs>();
+  declare private _cycleName: HTMLElement | undefined;
+  declare private _cycleText: HTMLElement | undefined;
+  declare private _autoFixCard: HTMLElement | undefined;
+  declare private _autoFixToggle: HTMLButtonElement | undefined;
+  declare private _autoFixIcon: HTMLElement | undefined;
+  declare private _autoFixLabel: HTMLElement | undefined;
+  declare private _autoFixList: HTMLElement | undefined;
   private _autoFixRefs = new Map<string, AutoFixRowRefs>();
-  private _healthCard: HTMLElement | null = null;
+  declare private _healthCard: HTMLElement | undefined;
   private _healthRenderer = new FlywheelHealthRenderer();
-  private _itemsCard: HTMLElement | null = null;
-  private _itemsToggle: HTMLButtonElement | null = null;
-  private _itemsIcon: HTMLElement | null = null;
-  private _itemsSummary: HTMLElement | null = null;
-  private _itemsBody: HTMLElement | null = null;
+  declare private _itemsCard: HTMLElement | undefined;
+  declare private _itemsToggle: HTMLButtonElement | undefined;
+  declare private _itemsIcon: HTMLElement | undefined;
+  declare private _itemsSummary: HTMLElement | undefined;
+  declare private _itemsBody: HTMLElement | undefined;
   private _itemsTabBtns = new Map<FlywheelItemsTabId, HTMLButtonElement>();
-  private _itemsStageChip: HTMLButtonElement | null = null;
-  private _itemsSearchInput: HTMLInputElement | null = null;
-  private _searchClearChip: HTMLButtonElement | null = null;
-  private _itemsList: HTMLElement | null = null;
-  private _itemsEmpty: HTMLElement | null = null;
-  private _itemsEmptyCard: HTMLElement | null = null;
-  private _itemsEmptyActions: HTMLElement | null = null;
-  private _itemsMoreBtn: HTMLButtonElement | null = null;
+  declare private _itemsStageChip: HTMLButtonElement | undefined;
+  declare private _itemsSearchInput: HTMLInputElement | undefined;
+  declare private _searchClearChip: HTMLButtonElement | undefined;
+  declare private _itemsList: HTMLElement | undefined;
+  declare private _itemsEmpty: HTMLElement | undefined;
+  declare private _itemsEmptyCard: HTMLElement | undefined;
+  declare private _itemsEmptyActions: HTMLElement | undefined;
+  declare private _itemsMoreBtn: HTMLButtonElement | undefined;
   private _itemRefs = new Map<string, ItemRowRefs>();
-  private _trendsCard: HTMLElement | null = null;
-  private _trendsToggle: HTMLButtonElement | null = null;
-  private _trendsIcon: HTMLElement | null = null;
-  private _trendsSummary: HTMLElement | null = null;
-  private _lazyTrends: LazyTrendsRefs | null = null;
+  declare private _trendsCard: HTMLElement | undefined;
+  declare private _trendsToggle: HTMLButtonElement | undefined;
+  declare private _trendsIcon: HTMLElement | undefined;
+  declare private _trendsSummary: HTMLElement | undefined;
+  declare private _lazyTrends: LazyTrendsRefs | undefined;
   private _workspace: HTMLElement | null = null;
-  private _drawer: ImpDrawer | null = null;
-  private _sheet: ImpSheet | null = null;
-  private _drawerBody: HTMLElement | null = null;
+  declare private _drawer: ImpDrawer | null;
+  declare private _sheet: ImpSheet | null;
+  declare private _drawerBody: HTMLElement | null;
   private _drawerStable: StableScrollBodyHandle | null = null;
-  private _pop: ImpPopover | null = null;
-  private _popBody: HTMLElement | null = null;
+  declare private _pop: ImpPopover | undefined;
+  declare private _popBody: HTMLElement | undefined;
   private _popKind:
     | { readonly type: 'filters' }
     | { readonly type: 'controls' }
@@ -2208,6 +2810,7 @@ export class ImpFlywheelView extends HTMLElement {
   private _popControlsSig = '';
   private _sheetControlsSig = '';
   private _pendingControlFocusSlot: string | null = null;
+  private _pendingLaneFocus: { readonly lane: FlywheelActiveLaneId; readonly slot: string } | null = null;
 
   private _searchText = '';
   private _searchFilter = signal('');
@@ -2232,7 +2835,7 @@ export class ImpFlywheelView extends HTMLElement {
       clearFilter: () => this._applySearchFilter(''),
       getItems: () => this._buildSearchItems(),
     });
-    this._render();
+    withHydrating(() => this._render());
   }
 
   connectedMoveCallback(): void {
@@ -2371,7 +2974,11 @@ export class ImpFlywheelView extends HTMLElement {
     }
     if (this._searchText) parts.push(this._searchText);
     const q = parts.join(' ');
-    const active = q.length > 0;
+    const active =
+      q.length > 0 ||
+      this._executor !== 'all' ||
+      this._source !== 'all' ||
+      Boolean(this._itemsSearchInput?.value.length);
     if (this._searchFilter.peek() !== q) this._searchFilter.value = q;
     if (this._searchActive.peek() !== active) this._searchActive.value = active;
     this._searchVersion.value = this._searchVersion.peek() + 1;
@@ -2384,14 +2991,8 @@ export class ImpFlywheelView extends HTMLElement {
     let nextExec = 'all';
     let nextSrc = 'all';
     for (const t of tags) {
-      if (
-        t === 'queued' ||
-        t === 'in_flight' ||
-        t === 'approved' ||
-        t === 'promoting' ||
-        t === 'landed'
-      ) {
-        nextStage = t;
+      if ((STAGE_IDS as readonly string[]).includes(t)) {
+        nextStage = t as FlywheelStageTileId;
         nextTab = t === 'landed' ? 'landed' : 'active';
       } else if (t === 'submitted') {
         nextStage = 'promoting';
@@ -2413,6 +3014,9 @@ export class ImpFlywheelView extends HTMLElement {
     this._stageFilter = nextStage;
     this._itemsTab = nextTab;
     this._searchText = rest.trim();
+    if (this._itemsSearchInput && this._itemsSearchInput.value !== this._searchText) {
+      this._itemsSearchInput.value = this._searchText;
+    }
     this._executor = nextExec;
     this._source = nextSrc;
     this._itemsLimit = FLYWHEEL_ITEMS_PAGE_SIZE;
@@ -2422,8 +3026,7 @@ export class ImpFlywheelView extends HTMLElement {
     if (
       nextExec === 'all' &&
       nextSrc === 'all' &&
-      nextExec !== prevExec &&
-      nextSrc !== prevSrc &&
+      (nextExec !== prevExec || nextSrc !== prevSrc) &&
       this._cb.onResetFilters
     ) {
       this._cb.onResetFilters();
@@ -2507,7 +3110,7 @@ export class ImpFlywheelView extends HTMLElement {
         resolveTarget: () => {
           this._showAllNeedsYou = true;
           this._render();
-          return this._attentionRefs.get(att.subject)?.row ?? this._band1;
+          return this._attentionRefs.get(att.subject)?.row ?? this._band1 ?? null;
         },
       });
     }
@@ -2538,7 +3141,7 @@ export class ImpFlywheelView extends HTMLElement {
             const row = this._healthRenderer.focusSuite(suite.suite_id);
             this.openDrawer({ kind: 'suite', id: suite.suite_id }, row);
           },
-          resolveTarget: () => this._healthRenderer.focusSuite(suite.suite_id) ?? this._healthCard,
+          resolveTarget: () => this._healthRenderer.focusSuite(suite.suite_id) ?? this._healthCard ?? null,
         });
       }
       for (const v of suite.open_violations.slice(0, 6)) {
@@ -2574,14 +3177,22 @@ export class ImpFlywheelView extends HTMLElement {
     const sl = d.lane_health?.submit_lane;
     const pl = d.lane_health?.promote_lane;
     const cb = d.lane_health?.circuit_breaker;
-    const laneEntries: ReadonlyArray<{ id: FlywheelLaneId; label: string; sub: string }> = [
-      { id: 'submit', label: 'Submit Lane', sub: sl?.state ?? 'idle' },
-      { id: 'promote', label: 'Promote Lane', sub: pl?.state ?? 'idle' },
-      { id: 'breaker', label: 'Dispatch & Circuit Breaker', sub: cb?.label ?? cb?.state ?? 'OK' },
-      { id: 'train', label: `Merge Train (${d.window})`, sub: 'Batch pass rate & timings' },
+    const laneEntries: ReadonlyArray<{
+      id: FlywheelLaneId;
+      label: string;
+      sub: string;
+      target: FlywheelDrawerTarget;
+      extra?: readonly string[];
+    }> = [
+      { id: 'breaker', label: 'Dispatch & Circuit Breaker', sub: cb?.label ?? cb?.state ?? 'OK', target: { kind: 'lane', id: 'breaker' } },
+      { id: 'workers', label: 'Workers & Reviewers', sub: describeFlywheelLane(d, 'workers').fullVal, target: { kind: 'lane', id: 'workers' }, extra: ['agents', 'reviewers'] },
+      { id: 'submit', label: 'Submit Lane', sub: sl?.state ?? 'idle', target: { kind: 'lane', id: 'submit' } },
+      { id: 'train', label: `Submit Batch History (${d.window})`, sub: 'Merge train batch pass rate & timings', target: { kind: 'lane', id: 'submit', section: 'batches' }, extra: ['merge-train', 'batch'] },
+      { id: 'promote', label: 'Promote Lane', sub: pl?.state ?? 'idle', target: { kind: 'lane', id: 'promote' } },
     ];
     for (const le of laneEntries) {
       if (!matches(`${le.id} ${le.label} ${le.sub}`)) continue;
+      const laneKey = resolveFlywheelLaneId(le.id);
       out.push({
         id: `flywheel:lane:${le.id}`,
         label: le.label,
@@ -2589,10 +3200,10 @@ export class ImpFlywheelView extends HTMLElement {
         category: 'Lanes',
         icon: 'pinwheel',
         badge: 'Lane',
-        keywords: [le.id, `lane:${le.id}`],
+        keywords: [le.id, `lane:${le.id}`, ...(le.extra ?? [])],
         tags: ['lane'],
-        onSelect: () => this.openDrawer({ kind: 'lane', id: le.id }, this._laneRefs.get(le.id)?.btn),
-        resolveTarget: () => this._laneRefs.get(le.id)?.btn ?? null,
+        onSelect: () => this.openDrawer(le.target, this._laneRefs.get(laneKey)?.btn),
+        resolveTarget: () => this._laneRefs.get(laneKey)?.btn ?? null,
       });
     }
     if (sl?.active_prep?.batch_id && matches(`batch ${sl.active_prep.batch_id} ${sl.active_prep.phase ?? ''}`)) {
@@ -2612,26 +3223,19 @@ export class ImpFlywheelView extends HTMLElement {
     }
 
     // 4. KPI reconciliation breakdowns
-    const kpiEntries: ReadonlyArray<{ id: FlywheelKpiExplainId; label: string }> = [
-      { id: 'queued', label: 'Queued KPI' },
-      { id: 'in_flight', label: 'In Flight KPI' },
-      { id: 'approved', label: 'Approved KPI' },
-      { id: 'promoting', label: 'Promoting KPI' },
-      { id: 'landed', label: `Landed (${d.window}) KPI` },
-      { id: 'cycle', label: `Cycle Time (${d.window}) KPI` },
-    ];
-    for (const ke of kpiEntries) {
-      if (!matches(`${ke.id} ${ke.label} kpi explain`)) continue;
+    for (const id of [...STAGE_IDS, 'cycle'] as const) {
+      const label = `${kpiLabel(id, d.window)} KPI`;
+      if (!matches(`${id} ${label} kpi explain`)) continue;
       out.push({
-        id: `flywheel:kpi:${ke.id}`,
-        label: ke.label,
-        description: `Reconciled breakdown (${ke.id})`,
+        id: `flywheel:kpi:${id}`,
+        label,
+        description: `Reconciled breakdown (${id})`,
         category: 'Metrics',
         icon: 'info',
         badge: 'KPI',
-        keywords: [ke.id, `kpi:${ke.id}`, 'explain'],
+        keywords: [id, `kpi:${id}`, 'explain'],
         tags: ['kpi'],
-        onSelect: () => this.openDrawer({ kind: 'kpi', id: ke.id }, this._resolveOpenerForTarget({ kind: 'kpi', id: ke.id })),
+        onSelect: () => this.openDrawer({ kind: 'kpi', id }, this._resolveOpenerForTarget({ kind: 'kpi', id })),
       });
     }
 
@@ -2663,7 +3267,7 @@ export class ImpFlywheelView extends HTMLElement {
         resolveTarget: () => {
           this._itemsOpen = true;
           this._render();
-          return this._itemRefs.get(it.id)?.row ?? this._itemsToggle;
+          return this._itemRefs.get(it.id)?.row ?? this._itemsToggle ?? null;
         },
       });
     }
@@ -2671,43 +3275,34 @@ export class ImpFlywheelView extends HTMLElement {
     // 6. Capability-gated operator commands
     if (this._cb.onControl && !this._offline) {
       const dispPaused = cb?.external_pause_active === true;
-      const subPaused = sl?.paused === true;
-      const promPaused = pl?.paused === true;
+      const dAct = dispPaused ? 'resume_dispatch' : 'pause_dispatch';
       const cmds: Array<{ id: string; label: string; desc: string; run: () => void }> = [
         {
-          id: dispPaused ? 'resume_dispatch' : 'pause_dispatch',
-          label: dispPaused ? 'Resume dispatch' : 'Pause dispatch',
-          desc: dispPaused ? 'Re-enable automated task dispatch' : 'Pause new automated task dispatch',
-          run: () => this._cb.onControl?.({ action: dispPaused ? 'resume_dispatch' : 'pause_dispatch' }),
-        },
-        {
-          id: subPaused ? 'resume_submit' : 'pause_submit',
-          label: subPaused ? 'Resume submit lane' : 'Pause submit lane',
-          desc: 'Toggle merge-train submit lane',
-          run: () => this._cb.onControl?.({ action: subPaused ? 'resume_train' : 'pause_train', lane: 'submit' }),
-        },
-        {
-          id: promPaused ? 'resume_promote' : 'pause_promote',
-          label: promPaused ? 'Resume promote lane' : 'Pause promote lane',
-          desc: 'Toggle live promotion lane',
-          run: () => this._cb.onControl?.({ action: promPaused ? 'resume_train' : 'pause_train', lane: 'promote' }),
+          id: dAct,
+          label: `${dispPaused ? 'Resume' : 'Pause'} dispatch`,
+          desc: `${dispPaused ? 'Re-enable' : 'Pause new'} automated task dispatch`,
+          run: () => this._cb.onControl?.({ action: dAct }),
         },
       ];
-      if (!subPaused) {
+      for (const [lane, paused, desc, kick] of [
+        ['submit', sl?.paused === true, 'merge-train submit', 'Kick merge train (submit)'],
+        ['promote', pl?.paused === true, 'live promotion', 'Kick promote lane'],
+      ] as const) {
+        const op = paused ? 'resume' : 'pause';
         cmds.push({
-          id: 'kick_submit',
-          label: 'Kick merge train (submit)',
-          desc: 'Trigger immediate submit-lane evaluation',
-          run: () => this._cb.onControl?.({ action: 'kick_train', lane: 'submit' }),
+          id: `${op}_${lane}`,
+          label: `${paused ? 'Resume' : 'Pause'} ${lane} lane`,
+          desc: `Toggle ${desc} lane`,
+          run: () => this._cb.onControl?.({ action: `${op}_train`, lane }),
         });
-      }
-      if (!promPaused) {
-        cmds.push({
-          id: 'kick_promote',
-          label: 'Kick promote lane',
-          desc: 'Trigger immediate promote-lane evaluation',
-          run: () => this._cb.onControl?.({ action: 'kick_train', lane: 'promote' }),
-        });
+        if (!paused) {
+          cmds.push({
+            id: `kick_${lane}`,
+            label: kick,
+            desc: `Trigger immediate ${lane}-lane evaluation`,
+            run: () => this._cb.onControl?.({ action: 'kick_train', lane }),
+          });
+        }
       }
       if (cb?.circuit_open) {
         cmds.push({
@@ -2760,6 +3355,7 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   setState(patch: FlywheelViewStatePatch): void {
+    let hydrate = !this._data && Boolean(patch.data);
     if (patch.data !== undefined) {
       const nextData = patch.data;
       if (nextData && nextData.sources.some((src) => formatFlywheelSourceLabel(src.label) !== src.label)) {
@@ -2773,7 +3369,11 @@ export class ImpFlywheelView extends HTMLElement {
     }
     if (patch.loading !== undefined) this._loading = patch.loading;
     if (patch.loadingVisible !== undefined) this._loadingVisible = patch.loadingVisible;
-    if (patch.revalidating !== undefined) this._revalidating = patch.revalidating;
+    if (patch.revalidating !== undefined) {
+      this._revalidating = patch.revalidating;
+      if (patch.revalidatingVisible === undefined) this._revalidatingVisible = patch.revalidating;
+    }
+    if (patch.revalidatingVisible !== undefined) this._revalidatingVisible = patch.revalidatingVisible;
     if (patch.error !== undefined) this._error = patch.error;
     if (patch.actionError !== undefined) {
       this._actionError = patch.actionError;
@@ -2834,8 +3434,12 @@ export class ImpFlywheelView extends HTMLElement {
     if (patch.taskDetail !== undefined) this._taskDetail = patch.taskDetail;
     if (patch.triageDetail !== undefined) this._triageDetail = patch.triageDetail;
     if (patch.triageConflict !== undefined) this._triageConflict = patch.triageConflict;
-    if (patch.drawerDocked !== undefined) this._drawerDocked = patch.drawerDocked;
+    if (patch.drawerDocked !== undefined && patch.drawerDocked !== this._drawerDocked) {
+      this._drawerDocked = patch.drawerDocked;
+      hydrate = true;
+    }
     if (patch.mobileLayout !== undefined && patch.mobileLayout !== this._mobileLayout) {
+      hydrate = true;
       this._mobileLayout = patch.mobileLayout;
       this._drawerRenderKey = '';
       this._popControlsSig = '';
@@ -2857,7 +3461,10 @@ export class ImpFlywheelView extends HTMLElement {
     }
 
     if (!this._built && this.isConnected) this._build();
-    if (this._built) this._render();
+    if (this._built) {
+      if (hydrate) withHydrating(() => this._render());
+      else this._render();
+    }
 
     if (patch.focusTarget) this.resolveFocusElement(patch.focusTarget);
   }
@@ -2888,7 +3495,7 @@ export class ImpFlywheelView extends HTMLElement {
   setDrawerDocked(docked: boolean): void {
     if (this._drawerDocked === docked) return;
     this._drawerDocked = docked;
-    if (this._built) this._syncDrawerChrome();
+    if (this._built) withHydrating(() => this._syncDrawerChrome());
   }
 
   setMobileLayout(mobile: boolean): void {
@@ -2906,8 +3513,17 @@ export class ImpFlywheelView extends HTMLElement {
     this._mobileAuxSheet = null;
     this._mobileAuxOpener = null;
     const changed = this._setDrawerTargetInternal(target, opener ?? null, opts?.emit !== false);
+    const wantOverride = this._overrideFocusPending;
     if (this._built) this._render();
     if (opts?.focusDrawer && (changed || opener)) {
+      if (wantOverride) {
+        const ovInp = this._drawerBody?.querySelector<HTMLInputElement>('input[data-lane-input="override-reason"]');
+        if (ovInp) {
+          this._overrideFocusPending = false;
+          ovInp.focus({ preventScroll: true });
+          return;
+        }
+      }
       const host = this._mobileLayout
         ? (this._sheet?.open ? this._sheet : null)
         : (this._drawer?.open && this._drawerDocked ? this._drawer : null);
@@ -2921,11 +3537,13 @@ export class ImpFlywheelView extends HTMLElement {
 
   /** Closes the active detail `<imp-drawer>` or `<imp-sheet>`, clears `focus=`, and restores opener focus. */
   closeDrawer(opts?: { readonly emit?: boolean; readonly restoreFocus?: boolean }): boolean {
+    return this._closeDrawer(opts?.emit !== false, opts?.restoreFocus !== false);
+  }
+
+  private _closeDrawer(emit: boolean, restore: boolean, fromSheet = false): boolean {
     const hadAux = this._mobileAuxSheet !== null;
     const hadTarget = this._drawerTarget !== null;
-    const had = hadAux || hadTarget || Boolean(this._drawer?.open) || Boolean(this._sheet?.open);
-    if (!had) return false;
-    const restore = opts?.restoreFocus !== false;
+    if (!hadAux && !hadTarget && !this._drawer?.open && !this._sheet?.open) return false;
     if (hadAux && !hadTarget) {
       const auxOpener = this._mobileAuxOpener;
       this._mobileAuxSheet = null;
@@ -2941,8 +3559,8 @@ export class ImpFlywheelView extends HTMLElement {
     }
     const prevTarget = this._drawerTarget;
     const opener = this._drawerOpener;
-    const wasDocked = !this._mobileLayout && this._drawerDocked;
-    const wasSheet = Boolean(this._sheet?.open);
+    const wasDocked = !fromSheet && !this._mobileLayout && this._drawerDocked;
+    const wasSheet = fromSheet || Boolean(this._sheet?.open);
     this._mobileAuxSheet = null;
     this._mobileAuxOpener = null;
     this._drawerTarget = null;
@@ -2951,13 +3569,13 @@ export class ImpFlywheelView extends HTMLElement {
     this._overrideDraftReason = '';
     this._overrideFocusPending = false;
     if (this._armedKey?.startsWith('drawer_')) this._armedKey = null;
-    if (this._dagPreview) this._dagPreview = null;
+    this._dagPreview = null;
     this._withDrawerSync(() => {
       if (this._drawer?.open) this._drawer.close('programmatic', undefined, { restoreFocus: restore && !wasDocked });
       if (this._sheet?.open) this._sheet.close('programmatic');
     });
     if (this._built) this._render();
-    if (opts?.emit !== false) this._cb.onDrawerChange?.(null);
+    if (emit) this._cb.onDrawerChange?.(null);
     if (restore) {
       if (wasDocked) this._restoreOpenerFocus(opener, prevTarget);
       else if (wasSheet) this._ensureRestoredFocus(opener, prevTarget);
@@ -3028,10 +3646,14 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   private _setDrawerTargetInternal(
-    next: FlywheelDrawerTarget | null,
+    rawNext: FlywheelDrawerTarget | null,
     opener: HTMLElement | null,
     emit: boolean,
   ): boolean {
+    const next: FlywheelDrawerTarget | null =
+      rawNext?.kind === 'lane' && rawNext.id === 'train'
+        ? { kind: 'lane', id: 'submit', ...(rawNext.batchId ? { batchId: rawNext.batchId } : { section: 'batches' }) }
+        : rawNext;
     const same = sameFlywheelDrawerTarget(this._drawerTarget, next);
     if (opener && !this._drawer?.contains(opener) && !this._sheet?.contains(opener)) {
       this._drawerOpener = opener;
@@ -3063,7 +3685,7 @@ export class ImpFlywheelView extends HTMLElement {
     if (!target || !this._built) return null;
     switch (target.kind) {
       case 'lane':
-        return this._laneRefs.get(target.id)?.btn ?? null;
+        return this._laneRefs.get(resolveFlywheelLaneId(target.id))?.btn ?? null;
       case 'suite': {
         const row = this._healthRenderer.focusSuite(target.id);
         return row?.querySelector<HTMLElement>('.fw-suite-title, button') ?? row;
@@ -3234,25 +3856,23 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   /** Ordered `Escape` ladder: armed double-tap -> popover -> drawer -> active filter -> row cursor. */
-  stepEscape(): boolean {
+  stepEscape(opts?: { readonly overlayOnly?: boolean }): boolean {
     if (!this._built) return false;
     if (this.disarmPendingConfirm()) return true;
     if (this._pop?.open) {
       const anchor = this._pop.anchor instanceof HTMLElement ? this._pop.anchor : null;
-      this._popKind = null;
-      this._pop.hide();
+      this._hidePopover();
       anchor?.focus({ preventScroll: true });
       return true;
     }
     if (this.drawerOpen) {
       return this.closeDrawer({ emit: true, restoreFocus: true });
     }
-    if (this._searchText || this._stageFilter) {
-      this._searchText = '';
-      this._stageFilter = null;
-      if (this._itemsSearchInput) this._itemsSearchInput.value = '';
-      this._render();
-      this._syncSearchState();
+    if (opts?.overlayOnly) return false;
+    if (!hasPageSearchHost(this) && (this._searchActive.peek() || this._hasActiveItemsFilter())) {
+      const prev = this.ownerDocument.activeElement;
+      this._applySearchFilter('');
+      recoverFilterFocus(this.ownerDocument, prev, this);
       return true;
     }
     if (this._selectedNavKey !== null) {
@@ -3267,10 +3887,10 @@ export class ImpFlywheelView extends HTMLElement {
   resolveFocusElement(raw: string): HTMLElement | null {
     const clean = raw.trim();
     if (!clean || !this._built) return null;
-    if (clean === 'section:health') return this._healthCard;
-    if (clean === 'section:trends') return this._trendsCard;
-    if (clean === 'section:items') return this._itemsCard;
-    if (clean === 'section:attention') return this._band1;
+    if (clean === 'section:health') return this._healthCard!;
+    if (clean === 'section:trends') return this._trendsCard!;
+    if (clean === 'section:items') return this._itemsCard!;
+    if (clean === 'section:attention') return this._band1!;
     if (clean.startsWith('suite:')) {
       return this._healthRenderer.focusSuite(clean.slice('suite:'.length));
     }
@@ -3283,23 +3903,9 @@ export class ImpFlywheelView extends HTMLElement {
     return this._itemRefs.get(itemId)?.row ?? null;
   }
 
-  setTrendsOpen(open: boolean): void {
-    if (this._trendsOpen === open) return;
-    this._trendsOpen = open;
-    if (this._built) this._render();
-  }
-
-  get trendsOpen(): boolean {
-    return this._trendsOpen;
-  }
-
   closeFilters(): void {
-    this._popKind = null;
-    this._popControlsSig = '';
-    this._pendingControlFocusSlot = null;
     this._armedKey = null;
-    if (this._pop?.open) this._pop.hide();
-    this._syncControlsExpanded();
+    this._hidePopover();
     this._healthRenderer.closePopovers();
   }
 
@@ -3319,6 +3925,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._triageConflict = null;
     this._overrideDraftReason = '';
     this._overrideFocusPending = false;
+    this._pendingLaneFocus = null;
     this._error = null;
     this._actionError = null;
     this._actionErrorCode = null;
@@ -3335,6 +3942,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._loading = true;
     this._loadingVisible = false;
     this._revalidating = false;
+    this._revalidatingVisible = false;
     this._purgeRenderedRows();
     if (this._built) this._render();
   }
@@ -3392,7 +4000,9 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   private _build(): void {
-    ensureElements();
+    defineIcon();
+    defineSkeleton();
+    defineStateCard();
     this._built = true;
     const doc = this.ownerDocument;
 
@@ -3450,6 +4060,7 @@ export class ImpFlywheelView extends HTMLElement {
 
     const mobileWinBtn = el(doc, 'button', 'fw-btn fw-mobile-win-btn', this._windowId);
     mobileWinBtn.dataset['action'] = 'mobile-window';
+    mobileWinBtn.dataset['sizer'] = '24h';
     mobileWinBtn.setAttribute('aria-haspopup', 'dialog');
     mobileWinBtn.hidden = true;
     mobileWinBtn.addEventListener('click', () => this._openAuxSheet('window', mobileWinBtn));
@@ -3489,16 +4100,16 @@ export class ImpFlywheelView extends HTMLElement {
     });
     statusStrip.append(statusStripText, statusStripRetry, statusStripDismiss);
 
-    const outboxBanner = el(doc, 'div', 'fw-outbox-banner');
+    const outboxBanner = (this._outboxBanner = el(doc, 'div', 'fw-outbox-banner'));
     outboxBanner.dataset['band'] = 'outbox';
     outboxBanner.setAttribute('role', 'region');
     outboxBanner.setAttribute('aria-label', 'Offline triage queue and conflicts');
     outboxBanner.hidden = true;
 
-    const noticeBar = el(doc, 'div', 'fw-inline-notice fw-notice-banner');
+    const noticeBar = (this._noticeBar = el(doc, 'div', 'fw-inline-notice fw-notice-banner'));
     noticeBar.setAttribute('role', 'status');
     noticeBar.hidden = true;
-    const noticeText = el(doc, 'span', 'fw-notice-text');
+    const noticeText = (this._noticeText = el(doc, 'span', 'fw-notice-text'));
     const noticeDismiss = el(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
     noticeDismiss.dataset['action'] = 'dismiss-notice';
     noticeDismiss.setAttribute('aria-label', 'Dismiss notice');
@@ -3511,31 +4122,31 @@ export class ImpFlywheelView extends HTMLElement {
     });
     noticeBar.append(noticeText, noticeDismiss);
 
-    const stateWrap = el(doc, 'div', 'fw-state-wrap');
+    const stateWrap = (this._stateWrap = el(doc, 'div', 'fw-state-wrap'));
     stateWrap.hidden = true;
 
-    const mainStack = el(doc, 'div', 'fw-main');
+    const mainStack = (this._mainStack = el(doc, 'div', 'fw-main'));
 
     // Mobile calm summary card (`specs/flywheel.md` — shown on `< 768 px` when `K == 0`)
-    const calmCard = el(doc, 'section', 'fw-card fw-calm-card');
+    const calmCard = (this._calmCard = el(doc, 'section', 'fw-card fw-calm-card'));
     calmCard.dataset['band'] = 'calm-status';
     calmCard.setAttribute('aria-label', 'Flywheel status');
     calmCard.hidden = true;
-    const calmDot = el(doc, 'span', 'fw-lane-dot');
+    const calmDot = (this._calmDot = el(doc, 'span', 'fw-lane-dot'));
     calmDot.dataset['tone'] = 'ok';
     calmDot.setAttribute('aria-hidden', 'true');
-    const calmText = el(doc, 'span', 'fw-calm-text');
+    const calmText = (this._calmText = el(doc, 'span', 'fw-calm-text'));
     calmCard.append(calmDot, calmText);
 
     // Band 1 — `Needs You` Action Queue (0 px / hidden when `K == 0`)
-    const band1 = el(doc, 'section', 'fw-card fw-band1');
+    const band1 = (this._band1 = el(doc, 'section', 'fw-card fw-band1'));
     band1.dataset['band'] = 'needs-you';
     band1.setAttribute('aria-label', 'Needs You');
     band1.hidden = true;
     const b1Head = el(doc, 'div', 'fw-band1-head');
-    const b1Title = el(doc, 'h2', 'fw-section-title', 'Needs You');
+    const b1Title = (this._band1Title = el(doc, 'h2', 'fw-section-title', 'Needs You'));
     const b1Acts = el(doc, 'div', 'fw-row-actions');
-    const resolvedBtn = el(doc, 'button', 'fw-link-btn');
+    const resolvedBtn = (this._resolvedBtn = el(doc, 'button', 'fw-link-btn'));
     resolvedBtn.dataset['action'] = 'resolved-triage';
     resolvedBtn.hidden = true;
     resolvedBtn.addEventListener('click', () => {
@@ -3545,15 +4156,15 @@ export class ImpFlywheelView extends HTMLElement {
       this._cb.onOpenResolvedTriage?.();
       this._togglePopover({ type: 'resolved' }, resolvedBtn);
     });
-    const unparkAllBtn = el(doc, 'button', 'fw-btn');
+    const unparkAllBtn = (this._unparkAllBtn = el(doc, 'button', 'fw-btn'));
     unparkAllBtn.dataset['action'] = 'unpark-all';
     unparkAllBtn.hidden = true;
     unparkAllBtn.addEventListener('click', (ev) => this._handleUnparkAll(ev));
     b1Acts.append(resolvedBtn, unparkAllBtn);
     b1Head.append(b1Title, b1Acts);
-    const attentionList = el(doc, 'div', 'fw-attention-list');
+    const attentionList = (this._attentionList = el(doc, 'div', 'fw-attention-list'));
     attentionList.setAttribute('role', 'list');
-    const attentionMore = el(doc, 'button', 'fw-disclosure-btn fw-more-btn');
+    const attentionMore = (this._attentionMoreBtn = el(doc, 'button', 'fw-disclosure-btn fw-more-btn'));
     attentionMore.dataset['action'] = 'toggle-all-attention';
     attentionMore.hidden = true;
     attentionMore.addEventListener('click', () => {
@@ -3562,136 +4173,155 @@ export class ImpFlywheelView extends HTMLElement {
     });
     band1.append(b1Head, attentionList, attentionMore);
 
-    // Band 2 — 5-box Live Pipeline Strip + 4 Interactive Lane Pills + Cycle KPI Pill
+    // Band 2 — 5-stage Live Pipeline Rail + 4 Interactive Lane Pills + Cycle KPI Pill
     const band2 = el(doc, 'section', 'fw-card fw-band2');
     band2.dataset['band'] = 'pipeline';
     band2.setAttribute('aria-label', 'Live Pipeline');
-    const stageGrid = el(doc, 'div', 'fw-stage-grid');
-    const stageSpecs: readonly { readonly id: FlywheelStageTileId; readonly label: string }[] = [
-      { id: 'queued', label: 'Queued' },
-      { id: 'in_flight', label: 'In Flight' },
-      { id: 'approved', label: 'Approved' },
-      { id: 'promoting', label: 'Promoting' },
-      { id: 'landed', label: 'Landed' },
-    ];
-    for (const sp of stageSpecs) {
-      const tile = el(doc, 'div', 'fw-stage-tile');
-      tile.dataset['stage'] = sp.id;
+    const stageGrid = el(doc, 'ol', 'fw-stage-grid');
+    stageGrid.setAttribute('role', 'list');
+    stageGrid.setAttribute('aria-label', 'Pipeline stages');
+    for (const id of STAGE_IDS) {
+      const name = KPI_CRUMB_LABELS[id];
+      const tile = el(doc, 'li', 'fw-stage-tile');
+      tile.dataset['stage'] = id;
       const btn = el(doc, 'button', 'fw-stage-btn');
-      btn.dataset['stageSelect'] = sp.id;
-      const label = el(doc, 'span', 'fw-stage-label', sp.label);
+      btn.dataset['stageSelect'] = id;
+      const label = el(doc, 'span', 'fw-stage-label');
+      const short = id === 'in_flight' ? 'Flight' : id === 'promoting' ? 'Promote' : '';
+      if (short) {
+        label.append(el(doc, 'span', 'fw-stage-full', name), el(doc, 'span', 'fw-stage-short', short));
+      } else if (id === 'landed') {
+        const winEl = el(doc, 'span', 'fw-stage-win');
+        this._landedWin = winEl;
+        label.append(name, winEl);
+      } else {
+        label.textContent = name;
+      }
+      const metric = el(doc, 'span', 'fw-stage-metric');
       const count = el(doc, 'span', 'fw-stage-count', '0');
+      const flag = el(doc, 'span', 'fw-stage-flag');
+      flag.hidden = true;
+      flag.setAttribute('aria-hidden', 'true');
+      const dot = el(doc, 'span', 'fw-lane-dot');
+      const reason = el(doc, 'span', 'fw-stage-reason');
+      flag.append(dot, reason);
+      metric.append(count, flag);
       const sub = el(doc, 'span', 'fw-stage-sub', '—');
-      btn.append(label, count, sub);
+      btn.append(label, metric, sub);
       btn.addEventListener('click', () => {
         if (this._mobileLayout) {
-          const target: FlywheelDrawerTarget = { kind: 'kpi', id: sp.id };
-          if (this.sheetOpen && sameFlywheelDrawerTarget(this._drawerTarget, target)) {
-            this.closeDrawer({ emit: true, restoreFocus: true });
-          } else {
-            this.openDrawer(target, btn, { focusDrawer: true });
-          }
+          this._togglePopover({ type: 'kpi', id }, btn);
           return;
         }
-        if (this._stageFilter === sp.id && this._itemsOpen) {
+        if (this._stageFilter === id && this._itemsOpen) {
           this._stageFilter = null;
         } else {
-          this._stageFilter = sp.id;
+          this._stageFilter = id;
           this._itemsOpen = true;
           this._itemsLimit = FLYWHEEL_ITEMS_PAGE_SIZE;
-          this._itemsTab = this._defaultTabForStage(sp.id);
+          this._itemsTab = this._defaultTabForStage(id);
         }
         this._render();
       });
       const infoBtn = el(doc, 'button', 'fw-kpi-info-btn');
-      infoBtn.dataset['kpiExplain'] = sp.id;
-      infoBtn.setAttribute('aria-label', `Explain ${sp.label}`);
-      infoBtn.title = `Explain ${sp.label}`;
+      infoBtn.dataset['kpiExplain'] = id;
+      infoBtn.setAttribute('aria-label', `Explain ${name}`);
+      infoBtn.title = `Explain ${name}`;
       infoBtn.append(iconEl(doc, 'info'));
-      infoBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id: sp.id }, infoBtn));
+      infoBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id }, infoBtn));
       tile.append(btn, infoBtn);
-      this._stageRefs.set(sp.id, { wrap: tile, btn, label, count, sub, infoBtn });
+      this._stageRefs.set(id, { wrap: tile, btn, count, flag, dot, reason, sub, infoBtn });
       stageGrid.append(tile);
     }
 
     const laneBar = el(doc, 'div', 'fw-lane-bar');
-    const laneSpecs: readonly { readonly id: FlywheelLaneId; readonly label: string }[] = [
-      { id: 'submit', label: 'Submit' },
-      { id: 'promote', label: 'Promote' },
-      { id: 'breaker', label: 'Breaker' },
-      { id: 'train', label: 'Train' },
-    ];
-    for (const ls of laneSpecs) {
+    laneBar.setAttribute('role', 'list');
+    laneBar.setAttribute('aria-label', 'Pipeline lanes');
+    for (const [id, label, stage] of FLYWHEEL_LANE_SPECS) {
+      const cell = el(doc, 'div', 'fw-lane-cell');
+      cell.setAttribute('role', 'listitem');
+      cell.dataset['laneCell'] = id;
+      cell.dataset['laneStage'] = stage;
       const btn = el(doc, 'button', 'fw-lane-pill');
-      btn.dataset['lane'] = ls.id;
+      btn.dataset['lane'] = id;
       btn.setAttribute('aria-haspopup', 'dialog');
       const lDot = el(doc, 'span', 'fw-lane-dot');
       lDot.setAttribute('aria-hidden', 'true');
-      const name = el(doc, 'span', 'fw-lane-name', ls.label);
+      const name = el(doc, 'span', 'fw-lane-name', label);
       const val = el(doc, 'span', 'fw-lane-val', '—');
       btn.append(lDot, name, val);
       btn.addEventListener('click', () => {
-        const target: FlywheelDrawerTarget = { kind: 'lane', id: ls.id };
-        if (this.drawerOpen && sameFlywheelDrawerTarget(this._drawerTarget, target)) {
+        const cur = this._drawerTarget;
+        if (this.drawerOpen && cur?.kind === 'lane' && resolveFlywheelLaneId(cur.id) === id && !cur.batchId) {
           this.closeDrawer({ emit: true, restoreFocus: true });
         } else {
-          this.openDrawer(target, btn, { focusDrawer: true });
+          this.openDrawer({ kind: 'lane', id }, btn, { focusDrawer: true });
         }
       });
-      this._laneRefs.set(ls.id, { btn, dot: lDot, name, val });
-      laneBar.append(btn);
+      const actions = el(doc, 'div', 'fw-lane-actions');
+      actions.setAttribute('role', 'group');
+      actions.setAttribute('aria-label', `${label} actions`);
+      cell.append(btn, actions);
+      this._laneRefs.set(id, { cell, btn, dot: lDot, name, val, actions, actionBtns: new Map() });
+      laneBar.append(cell);
     }
+    const cycleCell = el(doc, 'div', 'fw-lane-cell fw-cycle-cell');
+    cycleCell.setAttribute('role', 'listitem');
+    cycleCell.dataset['laneCell'] = 'cycle';
+    cycleCell.dataset['laneStage'] = 'landed';
     const cycleBtn = el(doc, 'button', 'fw-lane-pill fw-cycle-pill');
     cycleBtn.dataset['kpiExplain'] = 'cycle';
     cycleBtn.setAttribute('aria-haspopup', 'dialog');
-    const cycleName = el(doc, 'span', 'fw-lane-name', 'Cycle');
-    const cycleText = el(doc, 'span', 'fw-lane-val', '—');
-    cycleBtn.append(cycleName, cycleText);
-    this._cycleName = cycleName;
+    cycleBtn.append(
+      (this._cycleName = el(doc, 'span', 'fw-lane-name', 'Cycle')),
+      (this._cycleText = el(doc, 'span', 'fw-lane-val', '—')),
+    );
     cycleBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id: 'cycle' }, cycleBtn));
-    laneBar.append(cycleBtn);
+    cycleCell.append(cycleBtn);
+    laneBar.append(cycleCell);
     band2.append(stageGrid, laneBar);
 
     // Band 3a — `Swarm Auto-Fixing` Strip (disjoint from Needs You; hidden when 0)
-    const autoFixCard = el(doc, 'section', 'fw-card fw-autofix-card');
+    const autoFixCard = (this._autoFixCard = el(doc, 'section', 'fw-card fw-autofix-card'));
     autoFixCard.dataset['band'] = 'auto-fixing';
     autoFixCard.setAttribute('aria-label', 'Swarm Auto-Fixing');
     autoFixCard.hidden = true;
-    const afToggle = el(doc, 'button', 'fw-disclosure-btn fw-autofix-head');
+    const afToggle = (this._autoFixToggle = el(doc, 'button', 'fw-disclosure-btn fw-autofix-head'));
     afToggle.dataset['action'] = 'toggle-autofix';
-    const afIcon = iconEl(doc, 'chevron-right');
-    const afLabel = el(doc, 'span', 'fw-disclosure-label', 'Swarm Auto-Fixing');
-    afToggle.append(afIcon, afLabel);
+    afToggle.append(
+      (this._autoFixIcon = iconEl(doc, 'chevron-right')),
+      (this._autoFixLabel = el(doc, 'span', 'fw-disclosure-label', 'Swarm Auto-Fixing')),
+    );
     afToggle.addEventListener('click', () => {
       this._autoFixOpen = !this._autoFixOpen;
       this._render();
     });
-    const afList = el(doc, 'div', 'fw-autofix-list');
-    autoFixCard.append(afToggle, afList);
+    autoFixCard.append(afToggle, (this._autoFixList = el(doc, 'div', 'fw-autofix-list')));
 
     // Band 3b — Compact 1-Row-Per-Suite `Project Health` Scorecard
-    const healthCard = el(doc, 'section', 'fw-card');
+    const healthCard = (this._healthCard = el(doc, 'section', 'fw-card'));
     healthCard.setAttribute('aria-label', 'Project Health');
     healthCard.hidden = true;
 
     // Band 4a — Progressive Disclosure: `Pipeline Items`
-    const itemsCard = el(doc, 'section', 'fw-card fw-fold-card');
+    const itemsCard = (this._itemsCard = el(doc, 'section', 'fw-card fw-fold-card'));
     itemsCard.dataset['band'] = 'items';
     itemsCard.setAttribute('aria-label', 'Pipeline Items');
-    const itemsToggle = el(doc, 'button', 'fw-fold-toggle');
+    const itemsToggle = (this._itemsToggle = el(doc, 'button', 'fw-fold-toggle'));
     itemsToggle.dataset['action'] = 'toggle-items';
     itemsToggle.setAttribute('aria-expanded', 'false');
-    const itemsIcon = iconEl(doc, 'chevron-right');
-    const itemsTitle = el(doc, 'span', 'fw-fold-title', 'Pipeline Items');
-    const itemsSummary = el(doc, 'span', 'fw-fold-meta');
-    itemsToggle.append(itemsIcon, itemsTitle, itemsSummary);
+    itemsToggle.append(
+      (this._itemsIcon = iconEl(doc, 'chevron-right')),
+      el(doc, 'span', 'fw-fold-title', 'Pipeline Items'),
+      (this._itemsSummary = el(doc, 'span', 'fw-fold-meta')),
+    );
     itemsToggle.addEventListener('click', () => {
       this._itemsOpen = !this._itemsOpen;
       this._section = this._itemsOpen ? 'items' : '';
       this._cb.onSectionChange?.(this._section);
       this._render();
     });
-    const itemsBody = el(doc, 'div', 'fw-fold-body');
+    const itemsBody = (this._itemsBody = el(doc, 'div', 'fw-fold-body'));
     itemsBody.hidden = true;
     const itemsToolbar = el(doc, 'div', 'fw-items-toolbar');
     const itemsSeg = el(doc, 'div', 'fw-seg');
@@ -3709,16 +4339,15 @@ export class ImpFlywheelView extends HTMLElement {
       this._itemsTabBtns.set(tab, b);
       itemsSeg.append(b);
     }
-    const stageChip = el(doc, 'button', 'fw-filter-pill');
+    const stageChip = (this._itemsStageChip = el(doc, 'button', 'fw-filter-pill'));
     stageChip.dataset['action'] = 'clear-stage-filter';
     stageChip.hidden = true;
     stageChip.addEventListener('click', () => {
       this._stageFilter = null;
       this._render();
     });
-    const itemsSearch = doc.createElement('input');
+    const itemsSearch = (this._itemsSearchInput = el(doc, 'input', 'fw-search fw-items-search'));
     itemsSearch.type = 'search';
-    itemsSearch.className = 'fw-search fw-items-search';
     itemsSearch.dataset['fwSearch'] = 'true';
     itemsSearch.placeholder = 'Filter items…';
     itemsSearch.maxLength = 160;
@@ -3728,25 +4357,31 @@ export class ImpFlywheelView extends HTMLElement {
       this._itemsLimit = FLYWHEEL_ITEMS_PAGE_SIZE;
       this._render();
     });
+    let searchComposing = false;
+    itemsSearch.addEventListener('compositionstart', () => { searchComposing = true; });
+    itemsSearch.addEventListener('compositionend', () => { searchComposing = false; });
     itemsSearch.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+      if (ev.key === 'Escape' && !searchComposing && !ev.isComposing && ev.keyCode !== 229 && (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey)) {
+        if (itemsSearch.value.length > 0) ev.preventDefault();
+        return;
+      }
+      if (isPlainEscape(ev, searchComposing)) {
         ev.preventDefault();
         ev.stopPropagation();
-        if (itemsSearch.value.length > 0 || this._searchText.length > 0) {
+        if (itemsSearch.value.length > 0 || this._hasActiveItemsFilter() || this._searchActive.peek()) {
           itemsSearch.value = '';
-          this._searchText = '';
-          this._render();
+          this._applySearchFilter('');
         } else {
           itemsSearch.blur();
         }
       }
     });
     itemsToolbar.append(itemsSeg, stageChip, itemsSearch);
-    const itemsList = el(doc, 'div', 'fw-items-list');
+    const itemsList = (this._itemsList = el(doc, 'div', 'fw-items-list'));
     itemsList.setAttribute('role', 'list');
-    const itemsEmpty = el(doc, 'div', 'fw-empty-slot');
+    const itemsEmpty = (this._itemsEmpty = el(doc, 'div', 'fw-empty-slot'));
     itemsEmpty.hidden = true;
-    const itemsMore = el(doc, 'button', 'fw-disclosure-btn fw-more-btn');
+    const itemsMore = (this._itemsMoreBtn = el(doc, 'button', 'fw-disclosure-btn fw-more-btn'));
     itemsMore.dataset['action'] = 'more-items';
     itemsMore.hidden = true;
     itemsMore.addEventListener('click', () => {
@@ -3757,16 +4392,17 @@ export class ImpFlywheelView extends HTMLElement {
     itemsCard.append(itemsToggle, itemsBody);
 
     // Band 4b — Lazy Collapsed `Trends & Dwell (<window>)` (`OD-6`, Edge Case #4)
-    const trendsCard = el(doc, 'section', 'fw-card fw-fold-card');
+    const trendsCard = (this._trendsCard = el(doc, 'section', 'fw-card fw-fold-card'));
     trendsCard.dataset['band'] = 'trends';
     trendsCard.setAttribute('aria-label', 'Trends and Dwell');
-    const trendsToggle = el(doc, 'button', 'fw-fold-toggle');
+    const trendsToggle = (this._trendsToggle = el(doc, 'button', 'fw-fold-toggle'));
     trendsToggle.dataset['action'] = 'toggle-trends';
     trendsToggle.setAttribute('aria-expanded', 'false');
-    const trendsIcon = iconEl(doc, 'chevron-right');
-    const trendsTitle = el(doc, 'span', 'fw-fold-title', 'Trends & Dwell');
-    const trendsSummary = el(doc, 'span', 'fw-fold-meta');
-    trendsToggle.append(trendsIcon, trendsTitle, trendsSummary);
+    trendsToggle.append(
+      (this._trendsIcon = iconEl(doc, 'chevron-right')),
+      el(doc, 'span', 'fw-fold-title', 'Trends & Dwell'),
+      (this._trendsSummary = el(doc, 'span', 'fw-fold-meta')),
+    );
     trendsToggle.addEventListener('click', () => {
       this._trendsOpen = !this._trendsOpen;
       this._section = this._trendsOpen ? 'trends' : '';
@@ -3777,19 +4413,13 @@ export class ImpFlywheelView extends HTMLElement {
 
     mainStack.append(calmCard, band1, band2, autoFixCard, healthCard, itemsCard, trendsCard);
 
-    const pop = doc.createElement('imp-popover') as ImpPopover;
+    const pop = (this._pop = doc.createElement('imp-popover') as ImpPopover);
     pop.id = `fw-pop-${++popUid}`;
     pop.className = 'fw-popover';
     pop.setAttribute('trigger', 'manual');
     pop.setAttribute('placement', 'bottom-end');
-    const popBody = el(doc, 'div', 'fw-popover-body');
-    pop.append(popBody);
-    pop.addEventListener('imp-close', () => {
-      this._popKind = null;
-      this._popControlsSig = '';
-      this._pendingControlFocusSlot = null;
-      this._syncControlsExpanded();
-    });
+    pop.append((this._popBody = el(doc, 'div', 'fw-popover-body')));
+    pop.addEventListener('imp-close', () => this._hidePopover(false));
 
     // Unified Right Detail Drawer (`specs/flywheel.md`: docked 420 px at >= 1200 px,
     // modal overlay at < 1200 px, single keyed surface switching in place across all 5 focus kinds).
@@ -3811,26 +4441,17 @@ export class ImpFlywheelView extends HTMLElement {
       }
     };
     const onDetailClose = (fromSheet: boolean): void => {
-      if (this._drawerTarget === null) return;
-      const prevTarget = this._drawerTarget;
-      const opener = this._drawerOpener;
-      const wasDocked = this._drawerDocked;
-      this._drawerTarget = null;
-      this._drawerOpener = null;
-      this._drawerRenderKey = '';
-      this._overrideDraftReason = '';
-      this._overrideFocusPending = false;
+      if (
+        this._drawerClosingSync ||
+        (this._drawerTarget === null && (!fromSheet || this._mobileAuxSheet === null))
+      ) {
+        return;
+      }
       this._armedKey = null;
-      this._dagPreview = null;
-      this._render();
-      this._cb.onDrawerChange?.(null);
-      if (fromSheet) this._ensureRestoredFocus(opener, prevTarget);
-      else if (wasDocked) this._restoreOpenerFocus(opener, prevTarget);
+      this._closeDrawer(true, true, fromSheet);
     };
     drawer.addEventListener('keydown', onDetailEsc, { capture: true });
-    drawer.addEventListener('imp-close', () => {
-      if (!this._drawerClosingSync) onDetailClose(false);
-    });
+    drawer.addEventListener('imp-close', () => onDetailClose(false));
 
     // Unified Mobile Bottom Sheet (`specs/flywheel.md`: `< 768 px` replacement for
     // `<imp-drawer>` across all 5 canonical `focus=` targets + mobile Controls/Window/Filters).
@@ -3843,22 +4464,7 @@ export class ImpFlywheelView extends HTMLElement {
     sheet.dismissible = true;
     sheet.hidden = true;
     sheet.addEventListener('keydown', onDetailEsc, { capture: true });
-    sheet.addEventListener('imp-close', () => {
-      if (this._drawerClosingSync) return;
-      if (this._mobileAuxSheet !== null && this._drawerTarget === null) {
-        const auxOpener = this._mobileAuxOpener;
-        this._mobileAuxSheet = null;
-        this._mobileAuxOpener = null;
-        this._drawerRenderKey = '';
-        this._sheetControlsSig = '';
-        this._pendingControlFocusSlot = null;
-        this._armedKey = null;
-        this._render();
-        this._ensureRestoredFocus(auxOpener, null);
-        return;
-      }
-      onDetailClose(true);
-    });
+    sheet.addEventListener('imp-close', () => onDetailClose(true));
 
     const workspace = el(doc, 'div', 'fw-workspace');
     wrap.append(band0, outboxBanner, stateWrap, mainStack, pop);
@@ -3878,42 +4484,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._statusStrip = statusStrip;
     this._statusStripText = statusStripText;
     this._statusStripRetry = statusStripRetry;
-    this._outboxBanner = outboxBanner;
-    this._noticeBar = noticeBar;
-    this._noticeText = noticeText;
-    this._stateWrap = stateWrap;
-    this._mainStack = mainStack;
-    this._calmCard = calmCard;
-    this._calmDot = calmDot;
-    this._calmText = calmText;
-    this._band1 = band1;
-    this._band1Title = b1Title;
-    this._unparkAllBtn = unparkAllBtn;
-    this._resolvedBtn = resolvedBtn;
-    this._attentionList = attentionList;
-    this._attentionMoreBtn = attentionMore;
-    this._cycleText = cycleText;
-    this._autoFixCard = autoFixCard;
-    this._autoFixToggle = afToggle;
-    this._autoFixIcon = afIcon;
-    this._autoFixLabel = afLabel;
-    this._autoFixList = afList;
-    this._healthCard = healthCard;
-    this._itemsCard = itemsCard;
-    this._itemsToggle = itemsToggle;
-    this._itemsIcon = itemsIcon;
-    this._itemsSummary = itemsSummary;
-    this._itemsBody = itemsBody;
-    this._itemsStageChip = stageChip;
-    this._itemsSearchInput = itemsSearch;
     this._searchClearChip = searchClearChip;
-    this._itemsList = itemsList;
-    this._itemsEmpty = itemsEmpty;
-    this._itemsMoreBtn = itemsMore;
-    this._trendsCard = trendsCard;
-    this._trendsToggle = trendsToggle;
-    this._trendsIcon = trendsIcon;
-    this._trendsSummary = trendsSummary;
     this._workspace = workspace;
     this._drawer = drawer;
     this._sheet = sheet;
@@ -3922,8 +4493,6 @@ export class ImpFlywheelView extends HTMLElement {
       body: drawerBody,
       getScroller: () => (this._mobileLayout ? this._drawerBody : this._drawer),
     });
-    this._pop = pop;
-    this._popBody = popBody;
   }
 
   private _defaultTabForStage(stage: FlywheelStageTileId): FlywheelItemsTabId {
@@ -3976,14 +4545,18 @@ export class ImpFlywheelView extends HTMLElement {
       cur.type === kind.type &&
       (!('id' in kind) || ('id' in cur && cur.id === kind.id));
     if (same) {
-      this._popKind = null;
-      this._popControlsSig = '';
-      this._pendingControlFocusSlot = null;
-      this._pop?.hide();
-      this._syncControlsExpanded();
+      this._hidePopover();
       return;
     }
     this._openPopover(kind, anchor);
+  }
+
+  private _hidePopover(hide = true): void {
+    this._popKind = null;
+    this._popControlsSig = '';
+    this._pendingControlFocusSlot = null;
+    if (hide && this._pop?.open) this._pop.hide();
+    this._syncControlsExpanded();
   }
 
   private _openPopover(
@@ -4003,11 +4576,22 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   private _syncControlsExpanded(): void {
-    if (!this._controlsBtn) return;
-    const open = this._mobileLayout
-      ? this._mobileAuxSheet === 'controls' && Boolean(this._sheet?.open)
-      : this._popKind?.type === 'controls' && Boolean(this._pop?.open);
-    this._controlsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const popOpen = !this._mobileLayout && Boolean(this._pop?.open);
+    if (this._controlsBtn) {
+      const open = this._mobileLayout
+        ? this._mobileAuxSheet === 'controls' && Boolean(this._sheet?.open)
+        : popOpen && this._popKind?.type === 'controls';
+      this._controlsBtn.setAttribute('aria-expanded', String(open));
+    }
+    const cycBtn = this._cycleText?.parentElement;
+    if (cycBtn) {
+      const cycOpen =
+        (this._drawerTarget?.kind === 'kpi' && this._drawerTarget.id === 'cycle') ||
+        (popOpen && this._popKind?.type === 'kpi' && this._popKind.id === 'cycle');
+      cycBtn.setAttribute('aria-expanded', String(cycOpen));
+      setData(cycBtn, 'drawerOpen', cycOpen ? 'true' : null);
+      if (cycBtn.parentElement) setData(cycBtn.parentElement, 'drawerOpen', cycOpen ? 'true' : null);
+    }
   }
 
   private _render(): void {
@@ -4087,7 +4671,7 @@ export class ImpFlywheelView extends HTMLElement {
         this._autoFixRefs.size > 0 ||
         this._itemRefs.size > 0 ||
         !this._healthCard!.hidden ||
-        (this._calmCard !== null && !this._calmCard.hidden) ||
+        (this._calmCard && !this._calmCard.hidden) ||
         this._drawerRenderKey !== ''
       ) {
         this._purgeRenderedRows();
@@ -4124,7 +4708,9 @@ export class ImpFlywheelView extends HTMLElement {
                 : '',
       );
       setData(this._revBtn!, 'live', null);
+      setData(this._revBtn!, 'sizer', null);
       this._revBtn!.title = '';
+      this._syncChip!.title = '';
       setData(this._syncChip!, 'tone', isOffline || isReconnecting || this._error ? 'warn' : 'neutral');
       setData(this._syncChip!, 'connection', conn);
       setData(this._syncChip!, 'live', 'false');
@@ -4216,73 +4802,23 @@ export class ImpFlywheelView extends HTMLElement {
     this._verdictHeadline!.title = verdict.headline;
 
     const liveRev = verdict.live_promoted_rev ?? null;
-    if (liveRev && liveRev > 0) {
-      this._revBtn!.hidden = false;
-      setText(
-        this._revBtn!,
-        mobile ? `@${liveRev}` : isOffline ? `Cached @${liveRev}` : `Live @${liveRev}`,
-      );
-      this._revBtn!.setAttribute(
-        'aria-label',
-        isOffline ? `Cached revision @${liveRev}` : `Live revision @${liveRev}`,
-      );
-    } else {
-      this._revBtn!.hidden = true;
+    const hasLiveRev = Boolean(liveRev && liveRev > 0);
+    const revBtn = this._revBtn!;
+    const syncChip = this._syncChip!;
+    const revLabel = hasLiveRev ? `${isOffline ? 'Cached' : 'Live'} revision @${liveRev}` : '';
+    revBtn.hidden = !hasLiveRev;
+    if (hasLiveRev) {
+      setText(revBtn, mobile ? `@${liveRev}` : `${isOffline ? 'Cached' : 'Live'} @${liveRev}`);
+      setData(revBtn, 'sizer', mobile ? null : `Cached @${liveRev}`);
+      revBtn.setAttribute('aria-label', revLabel);
     }
+    if (this._cycleName) setData(this._cycleName, 'sizer', 'Cycle (24h)');
 
     const staleAfter = d.stale_after_ms ?? DEFAULT_STALE_AFTER_MS;
     const snapRefMs = this._fetchedAtMs ?? this._lastSyncedAtMs;
     const snapAge = snapRefMs !== null ? Math.max(0, Date.now() - snapRefMs) : 0;
     const ageLabel = snapRefMs !== null ? formatCacheAge(snapAge) : null;
     const isStale = !isOffline && snapRefMs !== null && snapAge > staleAfter;
-    const syncText = isOffline
-      ? (ageLabel ? `Offline · cached ${ageLabel}` : 'Offline')
-      : isReconnecting
-        ? (ageLabel ? `Reconnecting · cached ${ageLabel}` : 'Reconnecting…')
-        : d.warming
-          ? 'Warming…'
-          : this._revalidating
-            ? 'Syncing…'
-            : isStale
-              ? `Stale · cached ${ageLabel}`
-              : this._fromCache
-                ? (ageLabel ? `Cached · ${ageLabel}` : 'Cached')
-                : 'Live';
-    const isLiveChip = syncText === 'Live';
-    setText(this._syncChip!, syncText);
-    setData(
-      this._syncChip!,
-      'tone',
-      isOffline || isReconnecting || isStale
-        ? 'warn'
-        : this._fromCache || this._revalidating || d.warming
-          ? 'neutral'
-          : 'ok',
-    );
-    setData(this._syncChip!, 'connection', conn);
-    setData(this._syncChip!, 'live', isLiveChip ? 'true' : 'false');
-    const hasLiveRev = Boolean(liveRev && liveRev > 0);
-    const quietSync = isLiveChip && hasLiveRev;
-    setData(this._syncChip!, 'quiet', quietSync ? 'true' : null);
-    if (quietSync) this._syncChip!.setAttribute('aria-hidden', 'true');
-    else this._syncChip!.removeAttribute('aria-hidden');
-    setData(
-      this._revBtn!,
-      'live',
-      !hasLiveRev
-        ? null
-        : isOffline || isReconnecting || isStale
-          ? 'warn'
-          : isLiveChip
-            ? 'ok'
-            : this._fromCache
-              ? 'cached'
-              : 'syncing',
-    );
-    this._revBtn!.title = hasLiveRev
-      ? `${isOffline ? 'Cached revision' : 'Live revision'} @${liveRev} · ${syncText}`
-      : '';
-
     const statusKind: 'offline' | 'reconnecting' | 'stale' | null = isOffline
       ? 'offline'
       : isReconnecting
@@ -4290,6 +4826,49 @@ export class ImpFlywheelView extends HTMLElement {
         : isStale
           ? 'stale'
           : null;
+    const cachedAge = ageLabel ? ` · cached ${ageLabel}` : '';
+    const reconnLabel = ageLabel ? `Reconnecting${cachedAge}` : 'Reconnecting…';
+    const staleLabel = `Stale${cachedAge}`;
+    const showReval = this._revalidating && this._revalidatingVisible;
+    const syncText = isOffline
+      ? `Offline${cachedAge}`
+      : isReconnecting
+        ? reconnLabel
+        : d.warming
+          ? 'Warming…'
+          : showReval
+            ? 'Syncing…'
+            : isStale
+              ? staleLabel
+              : this._fromCache
+                ? (ageLabel ? `Cached · ${ageLabel}` : 'Cached')
+                : 'Live';
+    const isLiveChip = syncText === 'Live';
+    setText(syncChip, syncText);
+    setData(syncChip, 'tone', statusKind ? 'warn' : isLiveChip ? 'ok' : 'neutral');
+    setData(syncChip, 'connection', conn);
+    setData(syncChip, 'live', isLiveChip ? 'true' : 'false');
+    const quietSync = isLiveChip && hasLiveRev;
+    const syncTip = this._revalidating && isLiveChip ? 'Syncing…' : syncText;
+    setData(syncChip, 'quiet', quietSync ? 'true' : null);
+    syncChip.title = quietSync ? '' : syncTip;
+    if (quietSync) syncChip.setAttribute('aria-hidden', 'true');
+    else syncChip.removeAttribute('aria-hidden');
+    setData(
+      revBtn,
+      'live',
+      !hasLiveRev
+        ? null
+        : statusKind
+          ? 'warn'
+          : this._fromCache
+            ? 'cached'
+            : isLiveChip && !this._revalidating
+              ? 'ok'
+              : 'syncing',
+    );
+    revBtn.title = hasLiveRev ? `${revLabel} · ${syncTip}` : '';
+
     if (statusKind !== this._lastStatusKind) {
       this._lastStatusKind = statusKind;
       this._dismissedStatusKind = null;
@@ -4298,20 +4877,15 @@ export class ImpFlywheelView extends HTMLElement {
       if (statusKind !== null && statusKind !== this._dismissedStatusKind) {
         this._statusStrip.hidden = false;
         this._statusStrip.dataset['tone'] = 'warn';
-        this._statusStrip.dataset['state'] = isOffline
-          ? 'offline'
-          : isReconnecting
-            ? 'reconnecting'
-            : 'stale';
+        this._statusStrip.dataset['state'] = statusKind;
         this._statusStrip.dataset['stale'] = isStale ? 'true' : 'false';
         const stripLabel = isOffline
-          ? (ageLabel
-              ? `Offline · cached ${ageLabel}`
-              : 'Offline · live actions need connection')
+          ? (ageLabel ? `Offline${cachedAge}` : 'Offline · live actions need connection')
           : isReconnecting
-            ? (ageLabel ? `Reconnecting · cached ${ageLabel}` : 'Reconnecting…')
-            : `Stale · cached ${ageLabel}`;
+            ? reconnLabel
+            : staleLabel;
         setText(this._statusStripText, stripLabel);
+        this._statusStripText.title = stripLabel;
         this._statusStripRetry.disabled = this._loading || this._revalidating;
       } else {
         this._statusStrip.hidden = true;
@@ -4464,7 +5038,9 @@ export class ImpFlywheelView extends HTMLElement {
     }
     const lb = el(doc, 'div', 'fw-lane-bar');
     for (let i = 0; i < 5; i++) {
-      lb.append(mkSkel(i === 4 ? 'fw-skel-lane fw-cycle-pill' : 'fw-skel-lane'));
+      const cell = el(doc, 'div', 'fw-lane-cell fw-skel-lane-cell');
+      cell.append(mkSkel('fw-skel-lane'));
+      lb.append(cell);
     }
     b2.append(sg, lb);
 
@@ -4530,7 +5106,7 @@ export class ImpFlywheelView extends HTMLElement {
       const busy = this._busyKey === 'control:unpark_all';
       this._unparkAllBtn!.hidden = false;
       this._unparkAllBtn!.disabled = this._offline || busy;
-      markNeedsConnection(this._unparkAllBtn!, this._offline);
+      setOfflineHint(this._unparkAllBtn!, this._offline, false, '');
       const armed = this._armedKey === 'unpark_all';
       setData(this._unparkAllBtn!, 'armed', armed ? 'true' : null);
       setText(
@@ -4751,7 +5327,7 @@ export class ImpFlywheelView extends HTMLElement {
       b.disabled = Boolean(opts?.disabled);
       if (opts?.armed) b.dataset['armed'] = 'true';
       if (this._offline && !opts?.navOnly) {
-        markOfflineTriageButton(b, true, opts?.offlineQueueable === true);
+        setOfflineHint(b, true, opts?.offlineQueueable === true);
       }
       b.addEventListener('click', onClick);
       return b;
@@ -4953,17 +5529,17 @@ export class ImpFlywheelView extends HTMLElement {
     chip.dataset['clientOpId'] = entry.clientOpId;
     chip.dataset['status'] = entry.status;
     const prefix = includeBinding ? `${queuedActionLabel(entry.action)} ${entry.bindingId} · ` : '';
-    const label = el(
-      doc,
-      'span',
-      'fw-queued-chip-label',
-      entry.status === 'inflight' ? `${prefix}Syncing…` : `${prefix}Queued offline ·`,
-    );
+    const queuedText = `${prefix}Queued offline ·`;
+    const inflight = entry.status === 'inflight';
+    const label = el(doc, 'span', 'fw-queued-chip-label', inflight ? `${prefix}Syncing…` : queuedText);
+    label.dataset['sizer'] = queuedText;
     chip.append(label);
-    if (entry.status === 'queued' && this._cb.onUndoQueuedTriage) {
+    if ((entry.status === 'queued' || inflight) && this._cb.onUndoQueuedTriage) {
       const undoBtn = el(doc, 'button', 'fw-btn fw-queued-undo', 'Undo');
       undoBtn.dataset['attentionAction'] = 'undo-queued';
       undoBtn.dataset['clientOpId'] = entry.clientOpId;
+      undoBtn.disabled = inflight;
+      if (inflight) undoBtn.setAttribute('aria-hidden', 'true');
       undoBtn.setAttribute(
         'aria-label',
         `Undo queued ${queuedActionLabel(entry.action).toLowerCase()} for ${entry.bindingId}`,
@@ -5017,64 +5593,47 @@ export class ImpFlywheelView extends HTMLElement {
     this._outboxBannerSig = sig;
 
     const nodes: HTMLElement[] = [];
-    for (const c of conflicts) {
+    const mkCard = (key: string, val: string, opId: string, text: string): HTMLElement => {
       const card = el(doc, 'div', 'fw-conflict-card');
-      card.dataset['outboxConflict'] = c.bindingId;
-      card.dataset['clientOpId'] = c.clientOpId;
+      card.dataset[key] = val;
+      card.dataset['clientOpId'] = opId;
       card.dataset['tone'] = 'warn';
       card.setAttribute('role', 'alert');
+      const acts = el(doc, 'div', 'fw-row-actions');
+      card.append(el(doc, 'span', 'fw-conflict-msg', text), acts);
+      nodes.push(card);
+      return acts;
+    };
+    const mkAct = (cls: string, label: string, key: string, val: string, opId: string, fn: () => void): HTMLButtonElement => {
+      const b = el(doc, 'button', cls, label);
+      b.dataset[key] = val;
+      b.dataset['clientOpId'] = opId;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    for (const c of conflicts) {
       const revHint = c.currentRevision ? ` (latest ${c.currentRevision.slice(0, 12)})` : '';
-      const msg = el(
-        doc,
-        'span',
-        'fw-conflict-msg',
+      const acts = mkCard(
+        'outboxConflict', c.bindingId, c.clientOpId,
         `Needs review · ${queuedActionLabel(c.action)} ${c.bindingId} conflicted (409)${revHint}. Server state was kept.`,
       );
-      const acts = el(doc, 'div', 'fw-row-actions');
-      if (c.currentRevision && this._cb.onResolveTriageConflict) {
-        const applyBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-        applyBtn.dataset['conflictAction'] = 'apply-latest';
-        applyBtn.dataset['clientOpId'] = c.clientOpId;
-        applyBtn.addEventListener('click', () => {
-          this._cb.onResolveTriageConflict?.(c, 'apply-latest');
-        });
-        acts.append(applyBtn);
-      }
       if (this._cb.onResolveTriageConflict) {
-        const keepBtn = el(doc, 'button', 'fw-btn', 'Keep server');
-        keepBtn.dataset['conflictAction'] = 'take-server';
-        keepBtn.dataset['clientOpId'] = c.clientOpId;
-        keepBtn.addEventListener('click', () => {
-          this._cb.onResolveTriageConflict?.(c, 'take-server');
-        });
-        acts.append(keepBtn);
+        if (c.currentRevision) {
+          acts.append(mkAct('fw-btn fw-btn-primary', 'Confirm latest', 'conflictAction', 'apply-latest', c.clientOpId, () => this._cb.onResolveTriageConflict?.(c, 'apply-latest')));
+        }
+        acts.append(mkAct('fw-btn', 'Keep server', 'conflictAction', 'take-server', c.clientOpId, () => this._cb.onResolveTriageConflict?.(c, 'take-server')));
       }
-      card.append(msg, acts);
-      nodes.push(card);
     }
     for (const u of unresolved) {
-      const card = el(doc, 'div', 'fw-conflict-card');
-      card.dataset['outboxStatus'] = u.status;
-      card.dataset['clientOpId'] = u.clientOpId;
-      card.dataset['tone'] = 'warn';
-      card.setAttribute('role', 'alert');
-      const text =
+      const acts = mkCard(
+        'outboxStatus', u.status, u.clientOpId,
         u.status === 'unknown'
           ? `Outcome unknown · ${queuedActionLabel(u.action)} ${u.bindingId} may have applied — inspect state before retrying.`
-          : `Failed · ${queuedActionLabel(u.action)} ${u.bindingId}${u.errorMessage ? `: ${u.errorMessage}` : ''}.`;
-      const msg = el(doc, 'span', 'fw-conflict-msg', text);
-      const acts = el(doc, 'div', 'fw-row-actions');
+          : `Failed · ${queuedActionLabel(u.action)} ${u.bindingId}${u.errorMessage ? `: ${u.errorMessage}` : ''}.`,
+      );
       if (this._cb.onDismissQueuedTriage) {
-        const dismissBtn = el(doc, 'button', 'fw-btn', 'Dismiss');
-        dismissBtn.dataset['outboxAction'] = 'dismiss';
-        dismissBtn.dataset['clientOpId'] = u.clientOpId;
-        dismissBtn.addEventListener('click', () => {
-          this._cb.onDismissQueuedTriage?.(u.clientOpId);
-        });
-        acts.append(dismissBtn);
+        acts.append(mkAct('fw-btn', 'Dismiss', 'outboxAction', 'dismiss', u.clientOpId, () => this._cb.onDismissQueuedTriage?.(u.clientOpId)));
       }
-      card.append(msg, acts);
-      nodes.push(card);
     }
     if (detachedQueued.length > 0) {
       const row = el(doc, 'div', 'fw-outbox-queued-row');
@@ -5134,7 +5693,7 @@ export class ImpFlywheelView extends HTMLElement {
     const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
     retryBtn.dataset[attr] = 'confirm-conflict';
     retryBtn.disabled = !this._cb.onTriage || (this._offline && !canQueueRetry);
-    markOfflineTriageButton(retryBtn, this._offline, canQueueRetry);
+    setOfflineHint(retryBtn, this._offline, canQueueRetry);
     retryBtn.addEventListener('click', () => {
       this._cb.onTriage?.({ ...c.retry, expectedRevision: c.currentRevision });
     });
@@ -5174,190 +5733,172 @@ export class ImpFlywheelView extends HTMLElement {
     const s = d.summary;
     const win = d.window;
     const mobile = this._mobileLayout;
-    const q = reconcileQueuedPartition(s);
-    const qParts: string[] = [];
-    if (q.ready > 0 || q.total === 0) qParts.push(`${q.ready} ready`);
-    if (q.dagWaiting > 0) qParts.push(mobile ? `${q.dagWaiting} deps` : `${q.dagWaiting} on deps`);
-    if (q.attentionBlocked > 0) qParts.push(`${q.attentionBlocked} blocked`);
-    if (q.stopped > 0) qParts.push(`${q.stopped} stopped`);
-    const qSub = (mobile ? qParts.slice(0, 2) : qParts).join(' · ');
-
-    const working = intCount(s.working);
-    const review = intCount(s.in_review);
-    const inFlight = s.in_flight !== undefined ? intCount(s.in_flight) : working + review;
-    const ifSub =
-      inFlight > 0
-        ? mobile
-          ? `${working} work · ${review} rev`
-          : `${working} working · ${review} review`
-        : 'Idle';
-
-    const approved = intCount(s.approved);
-    const inBatch = intCount(s.approved_in_batch);
-    const waitBatch = s.approved_waiting_batch !== undefined
-      ? intCount(s.approved_waiting_batch)
-      : Math.max(0, approved - inBatch);
-    const appSub = approved === 0
-      ? (mobile ? 'Clear' : 'None waiting')
-      : inBatch > 0
-        ? (mobile ? `${inBatch} batch · ${waitBatch} wait` : `${inBatch} in batch · ${waitBatch} waiting`)
-        : (mobile ? `${waitBatch} ready` : `${waitBatch} ready to merge`);
-
-    const promoting = intCount(s.submitted);
-    const pl = d.lane_health?.promote_lane;
-    const tip = s.promoting_target_tip ?? pl?.target_tip ?? null;
-    const live = s.live_promoted_rev ?? pl?.live_promoted_rev ?? pl?.last_promoted_rev ?? null;
-    const promSub = promoting > 0 && tip
-      ? `to @${tip}`
-      : live
-        ? `live @${live}`
-        : 'Idle';
-    const promTip = promoting > 0 && tip && live ? `to @${tip} · live @${live}` : promSub;
-
-    const landed = intCount(s.landed_in_window);
-    const today = intCount(s.landed_today_local ?? s.landed_today);
-    const noChange = intCount(s.closed_no_change_in_window);
-    const landSub = mobile
-      ? `${formatRate(s.changes_per_hr)}/hr · ${today} today`
-      : `${formatRate(s.changes_per_hr)}/hr · ${today} today${noChange > 0 ? ` · +${noChange} no-change` : ''}`;
-
-    const bn = s.bottleneck_stage;
-    const updates: readonly {
-      readonly id: FlywheelStageTileId;
-      readonly label: string;
-      readonly count: number;
-      readonly sub: string;
-      readonly bottleneck: boolean;
-    }[] = [
-      { id: 'queued', label: 'Queued', count: q.total, sub: qSub, bottleneck: bn === 'queued' },
-      { id: 'in_flight', label: 'In Flight', count: inFlight, sub: ifSub, bottleneck: bn === 'working' || bn === 'in_review' },
-      { id: 'approved', label: 'Approved', count: approved, sub: appSub, bottleneck: bn === 'approved' },
-      { id: 'promoting', label: 'Promoting', count: promoting, sub: promSub, bottleneck: bn === 'submitted' },
-      { id: 'landed', label: `Landed (${win})`, count: landed, sub: landSub, bottleneck: false },
-    ];
-
-    for (const u of updates) {
+    const stages = buildFlywheelPipelineStages(d);
+    if (this._landedWin) setText(this._landedWin, ` (${win})`);
+    for (const u of stages) {
       const ref = this._stageRefs.get(u.id)!;
       const selected = this._stageFilter === u.id && this._itemsOpen;
       const kpiSheetOpen = mobile && this._drawerTarget?.kind === 'kpi' && this._drawerTarget.id === u.id;
-      setText(ref.label, u.label);
-      setText(ref.count, formatNumber(u.count, { maxDecimals: 0 }));
+      setText(ref.count, u.countText);
       setText(ref.sub, u.sub);
-      const subFull = u.id === 'promoting' ? promTip : u.sub;
-      const bnNote = u.bottleneck ? ` · Bottleneck: ${s.bottleneck_reason || 'highest stage load'}` : '';
-      ref.btn.title = `${u.label}: ${u.count} (${subFull})${bnNote}`;
+      if (ref.btn.title !== u.ariaLabel) {
+        ref.btn.title = u.ariaLabel;
+        ref.btn.setAttribute('aria-label', u.ariaLabel);
+      }
       if (mobile) {
         ref.btn.setAttribute('aria-haspopup', 'dialog');
-        ref.btn.setAttribute('aria-expanded', kpiSheetOpen ? 'true' : 'false');
+        ref.btn.setAttribute('aria-expanded', String(kpiSheetOpen));
         ref.btn.removeAttribute('aria-pressed');
       } else {
         ref.btn.removeAttribute('aria-haspopup');
         ref.btn.removeAttribute('aria-expanded');
-        ref.btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+        ref.btn.setAttribute('aria-pressed', String(selected));
       }
+      const hasIssue = u.tone !== 'neutral' && u.statusLabel !== null;
+      ref.flag.hidden = !hasIssue;
+      setData(ref.dot, 'tone', hasIssue ? u.tone : null);
+      setText(ref.reason, u.statusLabel ?? '');
+      setData(ref.wrap, 'state', u.state);
+      setData(ref.wrap, 'tone', u.tone);
       setData(ref.wrap, 'selected', selected || kpiSheetOpen ? 'true' : null);
       setData(ref.wrap, 'bottleneck', u.bottleneck ? 'true' : null);
     }
+    const approved = stages[2]!.count;
+    const promoting = stages[3]!.count;
+    const { pl, tip, live } = readPromoteRevs(d);
 
+    const doc = this.ownerDocument;
     const sl = d.lane_health?.submit_lane;
-    const submitTone = sl?.baseline_red
-      ? 'danger'
-      : sl?.paused || sl?.state === 'backoff' || intCount(sl?.consecutive_errors) > 0
-        ? 'warn'
-        : sl?.active_prep || intCount(sl?.queued) > 0
-          ? 'accent'
-          : 'ok';
-    const submitVal = sl?.paused
-      ? 'Paused'
-      : sl?.baseline_red
-        ? 'Baseline red'
-        : sl?.state === 'backoff'
-          ? 'Backoff'
-          : sl?.active_prep?.batch_id
-            ? `#${sl.active_prep.batch_id} ${sl.active_prep.phase ?? 'active'} · ${intCount(sl.queued)} queued`
-            : intCount(sl?.queued ?? approved) > 0
-              ? `${intCount(sl?.queued ?? approved)} queued`
-              : 'Idle';
-    this._updateLanePill('submit', 'Submit', submitVal, submitTone);
+    const laneCtx: LaneBandContext = { sl, pl, approved, promoting, tip, live };
+    const laneActions = buildFlywheelLaneActions({
+      data: d,
+      controls: this._controlsModel(d, false),
+      hasControl: Boolean(this._cb.onControl),
+      hasNavigate: Boolean(this._cb.onNavigate),
+      agentsAvailable: isAgentsViewAvailable(doc),
+      offline: this._offline,
+      busyKey: this._busyKey,
+      armedKey: this._armedKey,
+    });
+    for (const [id, base] of FLYWHEEL_LANE_SPECS) {
+      const info = describeLane(d, id, laneCtx);
+      const ref = this._laneRefs.get(id)!;
+      const label = `${base}: ${info.fullVal}`;
+      const active = this._drawerTarget?.kind === 'lane' && resolveFlywheelLaneId(this._drawerTarget.id) === id;
+      setData(ref.dot, 'tone', info.tone);
+      setData(ref.btn, 'tone', info.tone);
+      setData(ref.cell, 'tone', info.tone);
+      if (ref.btn.title !== label) {
+        ref.btn.title = label;
+        ref.btn.setAttribute('aria-label', label);
+      }
+      ref.btn.setAttribute('aria-expanded', String(active));
+      setData(ref.btn, 'drawerOpen', active ? 'true' : null);
+      setData(ref.cell, 'drawerOpen', active ? 'true' : null);
+      setText(ref.name, base);
+      setText(ref.val, mobile ? info.shortVal : info.fullVal);
+      this._syncLaneActions(doc, id, ref, laneActions[id]);
+    }
 
-    const promoteTone = pl?.blocked_culprit_rev
-      ? 'danger'
-      : pl?.paused
-        ? 'warn'
-        : intCount(pl?.promoting ?? promoting) > 0
-          ? 'accent'
-          : 'ok';
-    const promoteFull = pl?.paused
-      ? 'Paused'
-      : pl?.blocked_culprit_rev
-        ? `Blocked @${pl.blocked_culprit_rev}`
-        : tip && live
-          ? `live @${live} → @${tip}`
-          : tip
-            ? `→ @${tip}`
-            : live
-              ? `live @${live}`
-              : 'Idle';
-    const promoteVal = mobile && tip && live && !pl?.paused && !pl?.blocked_culprit_rev
-      ? `→ @${tip}`
-      : promoteFull;
-    this._updateLanePill('promote', 'Promote', promoteVal, promoteTone, promoteFull);
-
-    const cb = d.lane_health?.circuit_breaker;
-    const parkedN = intCount(cb?.parked_count);
-    const breakerTone = cb?.circuit_open
-      ? 'danger'
-      : cb?.external_pause_active || parkedN > 0
-        ? 'warn'
-        : 'ok';
-    const breakerVal = cb?.circuit_open
-      ? 'Open'
-      : cb?.external_pause_active
-        ? 'Dispatch paused'
-        : parkedN > 0
-          ? `${parkedN} parked`
-          : 'OK';
-    this._updateLanePill('breaker', 'Breaker', breakerVal, breakerTone);
-
-    const mt = d.lane_health?.merge_train;
-    const assembled = intCount(mt?.batches_assembled);
-    const promoted = intCount(mt?.batches_promoted);
-    const passPct = typeof mt?.pass_pct === 'number' && Number.isFinite(mt.pass_pct)
-      ? Math.round(mt.pass_pct)
-      : null;
-    const trainTone = passPct !== null && passPct < 70 ? 'warn' : 'ok';
-    const trainFull = assembled > 0 ? `${promoted} promoted · ${passPct ?? 0}% clean` : 'No batches';
-    const trainVal = mobile && assembled > 0 ? `${promoted} · ${passPct ?? 0}% clean` : trainFull;
-    this._updateLanePill('train', `Train (${win})`, trainVal, trainTone, trainFull);
-
-    const cycleN = intCount(
-      s.cycle_sample_count ?? (s.median_cycle_ms !== null ? s.landed_in_window : 0),
-    );
+    const cyc = readCycle(s);
     const cycleHead = `Cycle (${win})`;
-    const cycleVal = cycleN > 0 && s.median_cycle_ms !== null
-      ? `p50 ${formatDur(s.median_cycle_ms)} · p90 ${formatDur(s.p90_cycle_ms)} (N=${cycleN})`
-      : '— (N=0)';
+    const cycleFull = cyc.has ? `p50 ${cyc.p50} · p90 ${cyc.p90} (N=${cyc.n})` : '— (N=0)';
+    const cycleLabel = `${cycleHead}: ${cycleFull}`;
     if (this._cycleName) setText(this._cycleName, cycleHead);
-    setText(this._cycleText!, cycleVal);
-    if (this._cycleText!.parentElement) this._cycleText!.parentElement.title = `${cycleHead}: ${cycleVal}`;
+    setText(this._cycleText!, cycleFull);
+    const cycleBtn = this._cycleText!.parentElement;
+    if (cycleBtn && cycleBtn.title !== cycleLabel) {
+      cycleBtn.title = cycleLabel;
+      cycleBtn.setAttribute('aria-label', cycleLabel);
+    }
   }
 
-  private _updateLanePill(
-    id: FlywheelLaneId,
-    name: string,
-    val: string,
-    tone: 'ok' | 'warn' | 'danger' | 'accent',
-    fullVal: string = val,
+  private _syncLaneActions(
+    doc: Document,
+    lane: FlywheelActiveLaneId,
+    ref: LanePillRefs,
+    specs: readonly FlywheelLaneActionSpec[],
   ): void {
-    const ref = this._laneRefs.get(id)!;
-    const active = this._drawerTarget?.kind === 'lane' && this._drawerTarget.id === id;
-    ref.dot.dataset['tone'] = tone;
-    ref.btn.dataset['tone'] = tone;
-    ref.btn.title = `${name}: ${fullVal}`;
-    ref.btn.setAttribute('aria-expanded', active ? 'true' : 'false');
-    setData(ref.btn, 'drawerOpen', active ? 'true' : null);
-    setText(ref.name, name);
-    setText(ref.val, val);
+    const active = doc.activeElement;
+    const focusedSlot =
+      active instanceof HTMLElement && ref.actions.contains(active) ? (active.dataset['laneSlot'] ?? null) : null;
+    const pendingSlot =
+      this._pendingLaneFocus?.lane === lane &&
+      (!active || active === doc.body || active === doc.documentElement || active === this)
+        ? this._pendingLaneFocus.slot
+        : null;
+    if (this._pendingLaneFocus?.lane === lane) this._pendingLaneFocus = null;
+    const wantSlot = focusedSlot ?? pendingSlot;
+
+    const nodes: HTMLButtonElement[] = [];
+    const seen = new Set<string>();
+    for (const spec of specs) {
+      seen.add(spec.slot);
+      let b = ref.actionBtns.get(spec.slot);
+      if (!b) {
+        b = el(doc, 'button', 'fw-btn fw-lane-btn');
+        b.dataset['laneSlot'] = spec.slot;
+        b.addEventListener('click', (ev) => {
+          const cmd = b!.dataset['laneCmd'] as FlywheelLaneActionCmdId | undefined;
+          if (cmd) this._runLaneAction(cmd, b!, ev);
+        });
+        ref.actionBtns.set(spec.slot, b);
+      }
+      const cls = spec.variant === 'default' ? 'fw-btn fw-lane-btn' : `fw-btn fw-lane-btn fw-btn-${spec.variant}`;
+      if (b.className !== cls) b.className = cls;
+      setData(b, 'laneCmd', spec.cmd);
+      setData(b, 'armed', spec.armed ? 'true' : null);
+      if (b.disabled !== spec.disabled) b.disabled = spec.disabled;
+      setOfflineHint(b, this._offline && spec.onlineOnly, false, spec.title);
+      if (b.getAttribute('aria-label') !== spec.ariaLabel) b.setAttribute('aria-label', spec.ariaLabel);
+      if (spec.busy) b.setAttribute('aria-busy', 'true');
+      else if (b.hasAttribute('aria-busy')) b.removeAttribute('aria-busy');
+      if (spec.opensDialog) b.setAttribute('aria-haspopup', 'dialog');
+      else if (b.hasAttribute('aria-haspopup')) b.removeAttribute('aria-haspopup');
+      setText(b, spec.label);
+      nodes.push(b);
+    }
+    for (const slot of [...ref.actionBtns.keys()]) {
+      if (!seen.has(slot)) ref.actionBtns.delete(slot);
+    }
+    setData(ref.cell, 'actionCount', String(nodes.length));
+    syncChildren(ref.actions, nodes);
+
+    if (!wantSlot) return;
+    const match = ref.actionBtns.get(wantSlot);
+    if (match?.disabled) {
+      this._pendingLaneFocus = { lane, slot: wantSlot };
+    } else if (match) {
+      if (doc.activeElement !== match) match.focus({ preventScroll: true });
+    } else {
+      ref.btn.focus({ preventScroll: true });
+    }
+  }
+
+  private _runLaneAction(cmd: FlywheelLaneActionCmdId, btn: HTMLButtonElement, ev: MouseEvent): void {
+    if (cmd === 'open_agents') {
+      this._cb.onNavigate?.('/?view=agents');
+      return;
+    }
+    if (cmd === 'override_promote') {
+      this._overrideFocusPending = true;
+      this.openDrawer({ kind: 'lane', id: 'promote' }, btn, { focusDrawer: true });
+      return;
+    }
+    if (cmd === 'unpark_parked') {
+      const ids = (this._data?.lane_health?.circuit_breaker?.parked_items ?? [])
+        .map((p) => p.task_id)
+        .filter(Boolean);
+      if (ids.length === 1) {
+        if (this._cb.onControl && !this._offline) {
+          this._cb.onControl({ action: 'unpark_task', task_id: ids[0]! });
+        }
+        return;
+      }
+      this._handleUnparkAll(ev);
+      return;
+    }
+    this._runControlCmd(cmd, ev);
   }
 
   private _renderAutoFixing(doc: Document, d: FlywheelDashboardData): void {
@@ -5374,7 +5915,7 @@ export class ImpFlywheelView extends HTMLElement {
     setText(
       this._autoFixLabel!,
       this._mobileLayout
-        ? `Swarm auto-fixing ${total} ${total === 1 ? 'item' : 'items'}`
+        ? `Swarm auto-fixing ${plural(total, 'item')}`
         : `Swarm Auto-Fixing (${total})`,
     );
     this._autoFixToggle!.setAttribute('aria-expanded', expanded ? 'true' : 'false');
@@ -5516,14 +6057,7 @@ export class ImpFlywheelView extends HTMLElement {
 
     if (this._stageFilter) {
       this._itemsStageChip!.hidden = false;
-      const stageNames: Record<FlywheelStageTileId, string> = {
-        queued: 'Queued',
-        in_flight: 'In Flight',
-        approved: 'Approved',
-        promoting: 'Promoting',
-        landed: `Landed (${d.window})`,
-      };
-      setText(this._itemsStageChip!, `Stage: ${stageNames[this._stageFilter]} ×`);
+      setText(this._itemsStageChip!, `Stage: ${kpiLabel(this._stageFilter, d.window)} ×`);
     } else {
       this._itemsStageChip!.hidden = true;
     }
@@ -5620,7 +6154,7 @@ export class ImpFlywheelView extends HTMLElement {
           const busy = this._busyKey === `control:unpark_task:${it.id}`;
           const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
           ub.disabled = this._offline || busy;
-          markNeedsConnection(ub, this._offline);
+          setOfflineHint(ub, this._offline);
           ub.addEventListener('click', () => {
             this._cb.onControl?.({ action: 'unpark_task', task_id: it.id });
           });
@@ -5983,21 +6517,14 @@ export class ImpFlywheelView extends HTMLElement {
       const close = el(doc, 'button', 'fw-icon-btn');
       close.setAttribute('aria-label', 'Close popover');
       close.append(iconEl(doc, 'x'));
-      close.addEventListener('click', () => {
-        this._popKind = null;
-        this._popControlsSig = '';
-        this._pendingControlFocusSlot = null;
-        this._pop?.hide();
-        this._syncControlsExpanded();
-      });
+      close.addEventListener('click', () => this._hidePopover());
       h.append(close);
       return h;
     };
 
     if (kind.type === 'kpi' && d) {
       const info = buildKpiExplainContent(d, kind.id, this._health);
-      const list = el(doc, 'div', 'fw-kv-list');
-      for (const r of info.rows) list.append(this._kvRow(doc, r.label, r.value));
+      const list = this._kvList(doc, info.rows.map((r) => [r.label, r.value]));
       const foot = el(doc, 'div', 'fw-pop-foot');
       foot.append(el(doc, 'span', 'fw-pop-scope', info.scope));
       const pinBtn = el(doc, 'button', 'fw-btn', 'Open in drawer');
@@ -6007,13 +6534,11 @@ export class ImpFlywheelView extends HTMLElement {
         this.openDrawer({ kind: 'kpi', id: kind.id }, anchor, { focusDrawer: true });
       });
       foot.append(pinBtn);
-      body.replaceChildren(
-        mkHead(info.title),
-        el(doc, 'div', 'fw-pop-headline', info.headline),
-        el(doc, 'p', 'fw-pop-def', info.definition),
-        list,
-        foot,
-      );
+      const notice = this._kpiHealthNotice(doc, info.status);
+      const parts: HTMLElement[] = [mkHead(info.title), el(doc, 'div', 'fw-pop-headline', info.headline)];
+      if (notice) parts.push(notice);
+      parts.push(el(doc, 'p', 'fw-pop-def', info.definition), list, foot);
+      body.replaceChildren(...parts);
       return;
     }
 
@@ -6026,10 +6551,8 @@ export class ImpFlywheelView extends HTMLElement {
       const model = this._controlsModel(d, false);
       if (this._popControlsSig === model.sig && body.firstElementChild !== null) return;
       this._popControlsSig = model.sig;
-      this._replaceControlsBody(
-        doc,
-        body,
-        [mkHead('Operator Controls'), ...this._buildControlsNodes(doc, d, model, false)],
+      this._replaceControlsBody(doc, body, () =>
+        body.replaceChildren(mkHead('Operator Controls'), ...this._buildControlsNodes(doc, d, model, false)),
       );
       return;
     }
@@ -6051,17 +6574,11 @@ export class ImpFlywheelView extends HTMLElement {
       const g = el(doc, 'div', 'fw-facet-group');
       g.append(el(doc, 'span', 'fw-facet-label', label));
       const chips = el(doc, 'div', 'fw-facet-chips');
-      const allBtn = el(doc, 'button', 'fw-btn', 'All');
-      allBtn.dataset['controlSlot'] = `facet:${key}:all`;
-      allBtn.setAttribute('aria-pressed', current === 'all' ? 'true' : 'false');
-      setData(allBtn, 'active', current === 'all' ? 'true' : null);
-      allBtn.addEventListener('click', () => onPick('all'));
-      chips.append(allBtn);
-      for (const it of items) {
+      for (const it of [{ id: 'all', label: 'All' }, ...items]) {
         const b = el(doc, 'button', 'fw-btn', it.label);
         b.dataset['controlSlot'] = `facet:${key}:${it.id}`;
         const act = normalizeFlywheelFacet(it.id) === current;
-        b.setAttribute('aria-pressed', act ? 'true' : 'false');
+        b.setAttribute('aria-pressed', String(act));
         setData(b, 'active', act ? 'true' : null);
         b.addEventListener('click', () => onPick(toggleFlywheelFacet(current, it.id)));
         chips.append(b);
@@ -6099,6 +6616,7 @@ export class ImpFlywheelView extends HTMLElement {
       actionError: this._actionError !== this._dismissedNotice ? this._actionError : null,
       loading: this._loading,
       revalidating: this._revalidating,
+      revalidatingVisible: this._revalidatingVisible,
       fetchedAtMs: this._fetchedAtMs ?? this._lastSyncedAtMs,
       nowMs: Date.now(),
       includeView,
@@ -6107,41 +6625,22 @@ export class ImpFlywheelView extends HTMLElement {
     });
   }
 
-  private _replaceControlsBody(doc: Document, body: HTMLElement, nodes: readonly HTMLElement[]): void {
+  private _replaceControlsBody(doc: Document, body: HTMLElement, update: () => void): void {
     const active = doc.activeElement;
-    let targetSlot: string | null = null;
-    if (active instanceof HTMLElement && body.contains(active) && active.dataset['controlSlot']) {
-      targetSlot = active.dataset['controlSlot'];
-    } else if (
-      this._pendingControlFocusSlot !== null &&
-      (active === null ||
-        active === doc.body ||
-        active === doc.documentElement ||
-        active === this._sheet ||
-        active === this._pop)
-    ) {
-      targetSlot = this._pendingControlFocusSlot;
-    } else {
-      this._pendingControlFocusSlot = null;
-    }
-    body.replaceChildren(...nodes);
+    const targetSlot =
+      active instanceof HTMLElement && body.contains(active) && active.dataset['controlSlot']
+        ? active.dataset['controlSlot']
+        : !active || active === doc.body || active === doc.documentElement || active === this._sheet || active === this._pop
+          ? this._pendingControlFocusSlot
+          : null;
+    this._pendingControlFocusSlot = null;
+    update();
     if (!targetSlot) return;
-    let match: HTMLButtonElement | null = null;
-    for (const btn of body.querySelectorAll<HTMLButtonElement>('button[data-control-slot]')) {
-      if (btn.dataset['controlSlot'] === targetSlot) {
-        match = btn;
-        break;
-      }
-    }
-    if (!match) {
-      this._pendingControlFocusSlot = null;
-    } else if (match.disabled) {
-      // Remember the slot while an in-flight mutation disables the button, then restore once re-enabled.
-      this._pendingControlFocusSlot = targetSlot;
-    } else {
-      this._pendingControlFocusSlot = null;
-      match.focus({ preventScroll: true });
-    }
+    const match = [...body.querySelectorAll<HTMLButtonElement>('button[data-control-slot]')]
+      .find((btn) => btn.dataset['controlSlot'] === targetSlot);
+    // Remember the slot while an in-flight mutation disables the button, then restore once re-enabled.
+    if (match?.disabled) this._pendingControlFocusSlot = targetSlot;
+    else match?.focus({ preventScroll: true });
   }
 
   private _runControlCmd(cmd: FlywheelControlCmdId, ev: MouseEvent): void {
@@ -6157,23 +6656,15 @@ export class ImpFlywheelView extends HTMLElement {
         this._cb.onControl?.({ action: 'reset_breaker', confirmed: true });
         return;
       case 'pause_submit':
-        this._cb.onControl?.({ action: 'pause_train', lane: 'submit' });
-        return;
       case 'resume_submit':
-        this._cb.onControl?.({ action: 'resume_train', lane: 'submit' });
-        return;
       case 'kick_submit':
-        this._cb.onControl?.({ action: 'kick_train', lane: 'submit' });
-        return;
       case 'pause_promote':
-        this._cb.onControl?.({ action: 'pause_train', lane: 'promote' });
-        return;
       case 'resume_promote':
-        this._cb.onControl?.({ action: 'resume_train', lane: 'promote' });
+      case 'kick_promote': {
+        const [op, lane] = cmd.split('_') as ['pause' | 'resume' | 'kick', 'submit' | 'promote'];
+        this._cb.onControl?.({ action: `${op}_train`, lane });
         return;
-      case 'kick_promote':
-        this._cb.onControl?.({ action: 'kick_train', lane: 'promote' });
-        return;
+      }
       case 'run_due_health':
         this._cb.onRunHealth?.({ onlyDue: true });
         return;
@@ -6206,19 +6697,13 @@ export class ImpFlywheelView extends HTMLElement {
   ): HTMLElement[] {
     const mkIcon = (name: string): HTMLElement => iconEl(doc, name, true);
     const mkActionBtn = (spec: FlywheelControlActionSpec): HTMLButtonElement => {
-      const cls =
-        spec.variant === 'primary'
-          ? 'fw-btn fw-btn-primary'
-          : spec.variant === 'danger'
-            ? 'fw-btn fw-btn-danger'
-            : 'fw-btn';
-      const b = el(doc, 'button', cls);
+      const b = el(doc, 'button', spec.variant === 'default' ? 'fw-btn' : `fw-btn fw-btn-${spec.variant}`);
       b.dataset['controlCmd'] = spec.cmd;
       b.dataset['controlSlot'] = spec.slot;
       b.disabled = spec.disabled;
       const needsConnection =
         this._offline && spec.cmd !== 'refresh' && spec.cmd !== 'open_resolved';
-      markNeedsConnection(b, needsConnection, spec.title);
+      setOfflineHint(b, needsConnection, false, spec.title);
       b.setAttribute('aria-label', spec.ariaLabel);
       if (spec.busy) b.setAttribute('aria-busy', 'true');
       if (spec.icon) b.append(mkIcon(spec.icon));
@@ -6364,7 +6849,7 @@ export class ImpFlywheelView extends HTMLElement {
         );
         btn.dataset['triageAction'] = 'reopen';
         btn.disabled = !this._cb.onTriage || (this._offline && !canQueue) || busy;
-        markOfflineTriageButton(btn, this._offline, canQueue);
+        setOfflineHint(btn, this._offline, canQueue);
         btn.addEventListener('click', () => {
           this._cb.onTriage?.({
             bindingId: it.binding_id,
@@ -6391,11 +6876,29 @@ export class ImpFlywheelView extends HTMLElement {
     if (aux === 'controls') {
       this._setDrawerHeader('Operator Controls');
       const model = this._controlsModel(d, true);
-      if (prevKey === auxKey && this._sheetControlsSig === model.sig && body.firstElementChild !== null) {
-        return;
+      const prevSig = this._sheetControlsSig;
+      if (prevKey === auxKey && body.firstElementChild !== null) {
+        if (prevSig === model.sig) return;
+        const r = model.refresh;
+        const btn = r && prevSig.split('\x1d')[0] === model.sig.split('\x1d')[0]
+          ? body.querySelector<HTMLButtonElement>('button[data-control-cmd="refresh"]')
+          : null;
+        const desc = btn?.parentElement?.querySelector<HTMLElement>('.fw-ctrl-desc');
+        if (r && btn && desc) {
+          this._sheetControlsSig = model.sig;
+          this._replaceControlsBody(doc, body, () => {
+            setText(desc, r.description);
+            btn.disabled = r.action.disabled;
+            if (r.action.busy) btn.setAttribute('aria-busy', 'true');
+            else btn.removeAttribute('aria-busy');
+          });
+          return;
+        }
       }
       this._sheetControlsSig = model.sig;
-      this._replaceControlsBody(doc, body, this._buildControlsNodes(doc, d, model, true));
+      this._replaceControlsBody(doc, body, () =>
+        body.replaceChildren(...this._buildControlsNodes(doc, d, model, true)),
+      );
       this._drawerStable?.reset(prevKey !== auxKey);
       return;
     }
@@ -6450,10 +6953,18 @@ export class ImpFlywheelView extends HTMLElement {
     });
   }
 
-  private _kvRow(doc: Document, key: string, val: string): HTMLElement {
-    const row = el(doc, 'div', 'fw-kv-row');
-    row.append(el(doc, 'span', 'fw-kv-key', key), el(doc, 'span', 'fw-kv-val', val));
-    return row;
+  private _kvList(
+    doc: Document,
+    rows: ReadonlyArray<readonly [string, string] | null | false | undefined>,
+  ): HTMLElement {
+    const kv = el(doc, 'div', 'fw-kv-list');
+    for (const r of rows) {
+      if (!r) continue;
+      const row = el(doc, 'div', 'fw-kv-row');
+      row.append(el(doc, 'span', 'fw-kv-key', r[0]), el(doc, 'span', 'fw-kv-val', r[1]));
+      kv.append(row);
+    }
+    return kv;
   }
 
   private _mountDetailHost(host: HTMLElement): void {
@@ -6528,11 +7039,8 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   private _setDrawerHeader(title: string): void {
-    if (this._mobileLayout) {
-      if (this._sheet && this._sheet.title !== title) this._sheet.title = title;
-      return;
-    }
-    if (this._drawer && this._drawer.title !== title) this._drawer.title = title;
+    const host = this._mobileLayout ? this._sheet : this._drawer;
+    if (host && host.title !== title) host.title = title;
   }
 
   private _renderDrawer(doc: Document, d: FlywheelDashboardData, immediate = false): void {
@@ -6576,7 +7084,14 @@ export class ImpFlywheelView extends HTMLElement {
           case 'suite':
             return this._renderSuiteDrawer(doc, d, target.id, t);
           case 'lane':
-            return this._renderLaneDrawer(doc, d, target.id, target.batchId ?? null, t);
+            return this._renderLaneDrawer(
+              doc,
+              d,
+              target.id,
+              target.batchId ?? null,
+              t,
+              target.id === 'train' || target.section === 'batches',
+            );
           case 'task':
             return this._renderTaskDrawer(doc, d, target.id, t);
           case 'triage':
@@ -6717,16 +7232,29 @@ export class ImpFlywheelView extends HTMLElement {
   private _renderLaneDrawer(
     doc: Document,
     d: FlywheelDashboardData,
-    laneId: FlywheelLaneId,
+    rawLaneId: FlywheelLaneId,
     batchId: string | null,
     body: HTMLElement,
+    batchesFirst = false,
   ): void {
+    const laneId = resolveFlywheelLaneId(rawLaneId);
+    const info = describeFlywheelLane(d, laneId);
     const canCtrl = Boolean(this._cb.onControl) && !this._offline;
-    const mkChip = (text: string, tone?: string): HTMLElement => {
-      const c = el(doc, 'span', 'fw-chip', text);
+    const mkChip = (text: string, tone?: string, withDot = false): HTMLElement => {
+      const c = el(doc, 'span', 'fw-chip');
       if (tone) c.dataset['tone'] = tone;
+      if (withDot && tone) {
+        const dot = el(doc, 'span', 'fw-lane-dot');
+        dot.dataset['tone'] = tone;
+        dot.setAttribute('aria-hidden', 'true');
+        c.append(dot);
+      }
+      c.append(text);
       return c;
     };
+    const strip = el(doc, 'div', 'fw-drawer-strip');
+    strip.append(mkChip(info.statusLabel, info.tone, true));
+    const desc = el(doc, 'p', 'fw-pop-def fw-lane-desc', info.description);
     const laneBtn = (
       label: string,
       action: string,
@@ -6737,7 +7265,7 @@ export class ImpFlywheelView extends HTMLElement {
       const b = el(doc, 'button', primary ? 'fw-btn fw-btn-primary' : 'fw-btn', label);
       b.dataset['laneAction'] = action;
       b.disabled = disabled;
-      markNeedsConnection(b, this._offline);
+      setOfflineHint(b, this._offline);
       b.addEventListener('click', onClick);
       return b;
     };
@@ -6771,71 +7299,51 @@ export class ImpFlywheelView extends HTMLElement {
 
     if (laneId === 'submit') {
       const sl = d.lane_health?.submit_lane;
+      const tr = readMergeTrain(d);
+      const mt = tr?.mt ?? null;
+      const win = tr?.win ?? d.window;
       const paused = sl?.paused === true;
       const prep = sl?.active_prep ?? null;
       const activeBatch = batchId ?? prep?.batch_id ?? null;
+      const bo = readBackoffMs(d, sl);
       this._setDrawerHeader(batchId ? `Batch #${batchId}` : 'Submit Lane');
-      const strip = el(doc, 'div', 'fw-drawer-strip');
-      strip.append(
-        mkChip(
-          paused ? 'Paused' : sl?.baseline_red ? 'Baseline red' : sl?.state ?? 'idle',
-          sl?.baseline_red
-            ? 'danger'
-            : paused || sl?.state === 'backoff' || intCount(sl?.consecutive_errors) > 0
-              ? 'warn'
-              : prep || intCount(sl?.queued) > 0
-                ? 'accent'
-                : 'ok',
-        ),
-      );
       if (activeBatch) strip.append(mkChip(`#${activeBatch} · ${prep?.phase ?? 'active'}`, 'accent'));
-
-      const acts = trainActs('submit', 'Submit', paused);
-
-      const kv = el(doc, 'div', 'fw-kv-list');
-      kv.append(
-        this._kvRow(doc, 'State', sl?.state ?? 'idle'),
-        this._kvRow(doc, 'Approved queued', String(intCount(sl?.queued ?? d.summary.approved))),
-        this._kvRow(doc, 'In active batch', String(intCount(sl?.in_batch ?? d.summary.approved_in_batch))),
-        this._kvRow(doc, 'Waiting for batch', String(intCount(sl?.waiting_batch ?? d.summary.approved_waiting_batch))),
-        this._kvRow(doc, 'Consecutive errors', String(intCount(sl?.consecutive_errors))),
-      );
-      if (prep?.target_rev) kv.append(this._kvRow(doc, 'Batch target', `@${prep.target_rev}`));
-      if (prep?.elapsed_ms != null) kv.append(this._kvRow(doc, 'Batch elapsed', formatDur(prep.elapsed_ms)));
-      if (sl?.backoff_until_ms && sl.backoff_until_ms > d.now_ms) {
-        kv.append(this._kvRow(doc, 'Next retry', `in ${formatDur(sl.backoff_until_ms - d.now_ms)}`));
-      }
-      if (sl?.pause_reason) {
-        kv.append(
-          this._kvRow(
-            doc,
-            'Pause reason',
-            sl.paused_by ? `${sl.pause_reason} (${sl.paused_by})` : sl.pause_reason,
+      if (tr && tr.asm > 0) {
+        strip.append(
+          mkChip(
+            tr.pct === null ? 'Pass rate —' : `${tr.pct}% clean${tr.low ? ' · Low' : ''}`,
+            tr.low ? 'warn' : tr.pct === null ? 'neutral' : 'ok',
           ),
         );
       }
 
-      const parts: HTMLElement[] = [strip, acts, kv];
-      if (sl?.last_error) {
-        const err = el(doc, 'pre', 'fw-run-error', sl.last_error);
-        parts.push(err);
-      }
+      const kv = this._kvList(doc, [
+        ['State', sl?.state ?? '—'],
+        ['Approved queued', String(intCount(sl?.queued ?? d.summary.approved))],
+        ['In active batch', String(intCount(sl?.in_batch ?? d.summary.approved_in_batch))],
+        ['Waiting for batch', String(intCount(sl?.waiting_batch ?? d.summary.approved_waiting_batch))],
+        ['Consecutive errors', sl ? String(intCount(sl.consecutive_errors)) : '—'],
+        prep?.target_rev ? ['Batch target', `@${prep.target_rev}`] : null,
+        prep?.elapsed_ms != null ? ['Batch elapsed', formatDur(prep.elapsed_ms)] : null,
+        bo !== null ? ['Next retry', `in ${formatDur(bo)}`] : null,
+        sl?.pause_reason
+          ? ['Pause reason', sl.paused_by ? `${sl.pause_reason} (${sl.paused_by})` : sl.pause_reason]
+          : null,
+      ]);
+
+      const stateParts: HTMLElement[] = [kv];
+      if (sl?.last_error) stateParts.push(el(doc, 'pre', 'fw-run-error', sl.last_error));
 
       const batchTaskIds = (prep?.task_ids ?? []).filter(Boolean);
       const candidates =
         batchTaskIds.length > 0
           ? batchTaskIds.map(
               (tid) =>
-                d.items.find((i) => i.id === tid) ?? {
-                  id: tid,
-                  title: tid,
-                  stage_label: 'In batch',
-                  change_ref: null,
-                },
+                d.items.find((i) => i.id === tid) ?? { id: tid, title: tid, stage_label: 'In batch', change_ref: null },
             )
           : d.items.filter((i) => i.stage === 'approved').slice(0, 8);
       if (candidates.length > 0) {
-        parts.push(
+        stateParts.push(
           taskSec(
             batchTaskIds.length > 0 ? 'Batch Candidates' : 'Approved Queue',
             candidates.map((c) => ({ id: c.id, title: c.title, tag: c.change_ref ?? c.stage_label, tone: 'info' })),
@@ -6843,6 +7351,57 @@ export class ImpFlywheelView extends HTMLElement {
           ),
         );
       }
+
+      const peeled = intCount(mt?.tasks_peeled ?? mt?.peeled_conflicts);
+      const passText = !tr
+        ? '—'
+        : tr.asm === 0
+          ? '— (0 batches assembled)'
+          : isNum(mt?.pass_pct)
+            ? `${formatNumber(mt.pass_pct, { maxDecimals: 1 })}% (${tr.sub} / ${tr.asm})`
+            : '—';
+      const batchSec = el(doc, 'div', 'fw-drawer-section');
+      batchSec.dataset['laneSection'] = 'batch-history';
+      batchSec.append(
+        el(doc, 'h3', 'fw-subhead', `Batch History (${win})`),
+        this._kvList(doc, [
+          ['Batch pass rate', passText],
+          ['Batches assembled (denominator)', tr ? String(tr.asm) : '—'],
+          ['Batches submitted (numerator)', tr ? String(tr.sub) : '—'],
+          ['Batches promoted', tr ? String(tr.prom) : '—'],
+          ['Conflict peels (tasks)', tr ? plural(peeled, 'task') : '—'],
+          mt?.last_batch_id ? ['Last batch', `#${mt.last_batch_id}`] : null,
+          mt?.last_verify_ms != null || mt?.last_promote_ms != null
+            ? [
+                'Stage timings',
+                `prep ${formatDur(mt?.last_prep_ms)} · verify ${formatDur(mt?.last_verify_ms)} · submit ${formatDur(mt?.last_submit_ms)} · promote ${formatDur(mt?.last_promote_ms)}`,
+              ]
+            : null,
+        ]),
+      );
+      const batchParts: HTMLElement[] = [batchSec];
+      const recent = d.items.filter((i) => i.stage === 'submitted' || i.stage === 'landed').slice(0, 8);
+      if (recent.length > 0) {
+        batchParts.push(
+          taskSec(
+            'Recent Changes',
+            recent.map((it) => ({
+              id: it.id,
+              title: it.title,
+              tag: it.change_ref ?? it.stage_label,
+              tone: it.stage === 'landed' ? 'ok' : 'accent',
+            })),
+          ),
+        );
+      }
+
+      const parts: HTMLElement[] = [
+        strip,
+        desc,
+        trainActs('submit', 'Submit', paused),
+        ...(batchesFirst ? [...batchParts, ...stateParts] : [...stateParts, ...batchParts]),
+        el(doc, 'div', 'fw-pop-scope', `Window: ${win}`),
+      ];
       body.replaceChildren(...parts);
       return;
     }
@@ -6852,36 +7411,21 @@ export class ImpFlywheelView extends HTMLElement {
       const pl = d.lane_health?.promote_lane;
       const paused = pl?.paused === true;
       const culprit = pl?.blocked_culprit_rev ?? null;
-      const live = pl?.live_promoted_rev ?? pl?.last_promoted_rev ?? d.summary.live_promoted_rev ?? null;
-      const bin = pl?.last_promoted_binary_rev ?? d.summary.last_promoted_binary_rev ?? null;
-      const tip = pl?.target_tip ?? d.summary.promoting_target_tip ?? null;
-
-      const strip = el(doc, 'div', 'fw-drawer-strip');
-      strip.append(
-        mkChip(
-          culprit ? `Blocked @${culprit}` : paused ? 'Paused' : pl?.state ?? 'idle',
-          culprit ? 'danger' : paused ? 'warn' : intCount(pl?.promoting) > 0 ? 'accent' : 'ok',
-        ),
-      );
+      const { tip, live, bin } = readPromoteRevs(d);
       if (live) strip.append(mkChip(`Live @${live}`, 'ok'));
 
-      const acts = trainActs('promote', 'Promote', paused);
+      const kv = this._kvList(doc, [
+        ['State', pl?.state ?? '—'],
+        ['Promoting tasks', String(intCount(pl?.promoting ?? d.summary.submitted))],
+        ['Target tip', tip ? `@${tip}` : '—'],
+        ['Live promoted', live ? `@${live}` : '—'],
+        ['Live binary', bin ? `@${bin}` : '—'],
+        culprit ? ['Blocked culprit', `@${culprit}`] : null,
+        pl?.pause_reason ? ['Pause reason', pl.pause_reason] : null,
+      ]);
 
-      const kv = el(doc, 'div', 'fw-kv-list');
-      kv.append(
-        this._kvRow(doc, 'State', pl?.state ?? 'idle'),
-        this._kvRow(doc, 'Promoting tasks', String(intCount(pl?.promoting ?? d.summary.submitted))),
-        this._kvRow(doc, 'Target tip', tip ? `@${tip}` : '—'),
-        this._kvRow(doc, 'Live promoted', live ? `@${live}` : '—'),
-        this._kvRow(doc, 'Live binary', bin ? `@${bin}` : '—'),
-      );
-      if (culprit) kv.append(this._kvRow(doc, 'Blocked culprit', `@${culprit}`));
-      if (pl?.pause_reason) kv.append(this._kvRow(doc, 'Pause reason', pl.pause_reason));
-
-      const parts: HTMLElement[] = [strip, acts, kv];
-      if (pl?.last_error) {
-        parts.push(el(doc, 'pre', 'fw-run-error', pl.last_error));
-      }
+      const parts: HTMLElement[] = [strip, desc, trainActs('promote', 'Promote', paused), kv];
+      if (pl?.last_error) parts.push(el(doc, 'pre', 'fw-run-error', pl.last_error));
 
       if (culprit && !paused) {
         const box = el(doc, 'div', 'fw-drawer-section fw-override-box');
@@ -6905,7 +7449,7 @@ export class ImpFlywheelView extends HTMLElement {
         const submit = el(doc, 'button', 'fw-btn fw-btn-primary', `Override @${culprit}…`);
         submit.dataset['action'] = 'confirm_override_culprit';
         submit.disabled = !canCtrl || this._overrideDraftReason.trim().length === 0;
-        markNeedsConnection(submit, this._offline);
+        setOfflineHint(submit, this._offline);
         inp.addEventListener('input', () => {
           this._overrideDraftReason = inp.value;
           submit.disabled = !canCtrl || inp.value.trim().length === 0;
@@ -6946,21 +7490,13 @@ export class ImpFlywheelView extends HTMLElement {
       this._setDrawerHeader('Dispatch & Circuit Breaker');
       const cb = d.lane_health?.circuit_breaker;
       const parked = cb?.parked_items ?? [];
-      const paused = cb?.external_pause_active === true;
-
-      const strip = el(doc, 'div', 'fw-drawer-strip');
-      strip.append(
-        mkChip(
-          cb?.circuit_open ? 'Circuit open' : paused ? 'Dispatch paused' : cb?.label ?? 'Closed (OK)',
-          cb?.circuit_open ? 'danger' : paused || parked.length > 0 ? 'warn' : 'ok',
-        ),
-      );
+      const { paused, tripped, parked: parkedN } = readBreaker(cb);
 
       const acts = el(doc, 'div', 'fw-drawer-actions');
       const dAct = paused ? 'resume_dispatch' : 'pause_dispatch';
       acts.append(laneBtn(`${paused ? 'Resume' : 'Pause'} Dispatch`, dAct, !canCtrl, () => this._cb.onControl?.({ action: dAct })));
 
-      if (cb?.circuit_open) {
+      if (tripped) {
         const busy = this._busyKey === 'control:reset_breaker';
         acts.append(
           laneBtn(
@@ -6986,17 +7522,15 @@ export class ImpFlywheelView extends HTMLElement {
         acts.append(ua);
       }
 
-      const kv = el(doc, 'div', 'fw-kv-list');
-      kv.append(
-        this._kvRow(doc, 'Breaker state', cb?.label ?? cb?.state ?? 'OK'),
-        this._kvRow(doc, 'Parked tasks', String(intCount(cb?.parked_count ?? parked.length))),
-        this._kvRow(doc, 'Stopped tasks', String(intCount(cb?.stopped_count ?? d.summary.stopped))),
-      );
+      const kv = this._kvList(doc, [
+        ['Breaker state', cb?.label ?? cb?.state ?? '—'],
+        ['Parked tasks', cb ? String(parkedN) : '—'],
+        ['Stopped tasks', String(intCount(cb?.stopped_count ?? d.summary.stopped))],
+      ]);
 
-      const parts: HTMLElement[] = [strip, acts, kv];
+      const parts: HTMLElement[] = [strip, desc, acts, kv];
       if (parked.length > 0) {
         const sec = el(doc, 'div', 'fw-drawer-section');
-        sec.append(el(doc, 'h3', 'fw-subhead', `Parked Tasks (${parked.length})`));
         const list = el(doc, 'div', 'fw-finding-list');
         for (const p of parked.slice(0, 20)) {
           const r = el(doc, 'div', 'fw-finding-row');
@@ -7013,68 +7547,52 @@ export class ImpFlywheelView extends HTMLElement {
           );
           list.append(r);
         }
-        sec.append(list);
+        sec.append(el(doc, 'h3', 'fw-subhead', `Parked Tasks (${parked.length})`), list);
         parts.push(sec);
       }
       body.replaceChildren(...parts);
       return;
     }
 
-    // `lane:train`
-    const mt = d.lane_health?.merge_train;
-    const win = mt?.window ?? d.window;
-    this._setDrawerHeader(`Merge Train (${win})`);
-    const assembled = intCount(mt?.batches_assembled);
-    const submitted = intCount(mt?.batches_submitted);
-    const promoted = intCount(mt?.batches_promoted);
-    const peeled = intCount(mt?.tasks_peeled ?? mt?.peeled_conflicts);
-    const passText =
-      assembled > 0 && mt?.pass_pct != null
-        ? `${formatNumber(mt.pass_pct, { maxDecimals: 1 })}% (${submitted} / ${assembled})`
-        : '— (0 batches assembled)';
-    const kv = el(doc, 'div', 'fw-kv-list');
-    kv.append(
-      this._kvRow(doc, 'Batch pass rate', passText),
-      this._kvRow(doc, 'Batches assembled (denominator)', String(assembled)),
-      this._kvRow(doc, 'Batches submitted (numerator)', String(submitted)),
-      this._kvRow(doc, 'Batches promoted', String(promoted)),
-      this._kvRow(doc, 'Conflict peels (tasks)', `${peeled} ${peeled === 1 ? 'task' : 'tasks'}`),
-    );
-    if (mt?.last_batch_id) kv.append(this._kvRow(doc, 'Last batch', `#${mt.last_batch_id}`));
-    if (mt?.last_verify_ms != null || mt?.last_promote_ms != null) {
-      kv.append(
-        this._kvRow(
-          doc,
-          'Stage timings',
-          `prep ${formatDur(mt?.last_prep_ms)} · verify ${formatDur(mt?.last_verify_ms)} · submit ${formatDur(mt?.last_submit_ms)} · promote ${formatDur(mt?.last_promote_ms)}`,
-        ),
-      );
-    }
-
-    const parts: HTMLElement[] = [
-      el(
-        doc,
-        'p',
-        'fw-drawer-muted',
-        'Speculative batch assembly, verification, conflict peels, and promotion outcomes over the selected window.',
-      ),
-      kv,
-    ];
-    const recent = d.items.filter((i) => i.stage === 'submitted' || i.stage === 'landed').slice(0, 8);
-    if (recent.length > 0) {
+    // `lane:workers`
+    this._setDrawerHeader('Workers & Reviewers');
+    const w = readWorkers(d.summary);
+    const hasNav = Boolean(this._cb.onNavigate);
+    const agentsOk = isAgentsViewAvailable(doc);
+    const acts = el(doc, 'div', 'fw-drawer-actions');
+    const openAgents = el(doc, 'button', 'fw-btn fw-btn-primary', 'Open Agents');
+    openAgents.dataset['laneAction'] = 'open_agents';
+    openAgents.disabled = !hasNav || !agentsOk;
+    openAgents.title = !hasNav
+      ? 'Navigation unavailable'
+      : !agentsOk
+        ? 'Agents view unavailable'
+        : 'Open live agents and workers';
+    openAgents.addEventListener('click', () => this._cb.onNavigate?.('/?view=agents'));
+    acts.append(openAgents);
+    const kv = this._kvList(doc, [
+      ['Workers active', w.active !== null ? String(w.active) : '—'],
+      ['Worker capacity', w.max !== null ? String(w.max) : '—'],
+      ['Reviewers active', w.reviewers !== null ? String(w.reviewers) : '—'],
+      ['Working tasks', String(intCount(d.summary.working))],
+      ['In review tasks', String(intCount(d.summary.in_review))],
+    ]);
+    const parts: HTMLElement[] = [strip, desc, acts, kv];
+    const inFlight = d.items.filter((i) => i.stage === 'working' || i.stage === 'in_review').slice(0, 8);
+    if (inFlight.length > 0) {
       parts.push(
         taskSec(
-          'Recent Changes',
-          recent.map((it) => ({
+          'In Flight',
+          inFlight.map((it) => ({
             id: it.id,
             title: it.title,
             tag: it.change_ref ?? it.stage_label,
-            tone: it.stage === 'landed' ? 'ok' : 'accent',
+            tone: it.stage === 'in_review' ? 'info' : 'accent',
           })),
+          'inspect-task',
         ),
       );
     }
-    parts.push(el(doc, 'div', 'fw-pop-scope', `Window: ${win}`));
     body.replaceChildren(...parts);
   }
 
@@ -7140,7 +7658,7 @@ export class ImpFlywheelView extends HTMLElement {
       const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
       ub.dataset['taskAction'] = 'unpark_task';
       ub.disabled = this._offline || busy;
-      markNeedsConnection(ub, this._offline);
+      setOfflineHint(ub, this._offline);
       ub.addEventListener('click', () => {
         this._cb.onControl?.({ action: 'unpark_task', task_id: taskId });
       });
@@ -7187,14 +7705,6 @@ export class ImpFlywheelView extends HTMLElement {
       parts.push(bNotice);
     }
 
-    const kv = el(doc, 'div', 'fw-kv-list');
-    if (qItem) {
-      kv.append(
-        this._kvRow(doc, 'Stage age', formatDur(qItem.stage_age_ms)),
-        this._kvRow(doc, 'Total age', formatDur(qItem.total_age_ms)),
-        this._kvRow(doc, 'Executor / Source', `${qItem.executor_label} · ${formatFlywheelSourceLabel(qItem.source_label)}`),
-      );
-    }
     const unblocksN = Math.max(
       intCount(td?.unblocksCount),
       intCount(qItem?.blocks_count),
@@ -7202,24 +7712,19 @@ export class ImpFlywheelView extends HTMLElement {
       intCount(att?.blocks_count),
       td?.unblocks.length ?? 0,
     );
-    if (unblocksN > 0 || (td && td.dependsOn.length > 0)) {
-      kv.append(
-        this._kvRow(
-          doc,
-          'DAG readiness',
-          `waiting on ${(td?.dependsOn ?? []).filter((e) => !e.terminal).length} · blocks ${unblocksN}`,
-        ),
-      );
-    }
-    if (td && td.reviewCount > 0) {
-      kv.append(
-        this._kvRow(
-          doc,
-          'Reviews',
-          `${td.reviewCount}${td.latestVerdict ? ` (latest: ${td.latestVerdict})` : ''}`,
-        ),
-      );
-    }
+    const kv = this._kvList(doc, [
+      qItem && ['Stage age', formatDur(qItem.stage_age_ms)],
+      qItem && ['Total age', formatDur(qItem.total_age_ms)],
+      qItem && ['Executor / Source', `${qItem.executor_label} · ${formatFlywheelSourceLabel(qItem.source_label)}`],
+      (unblocksN > 0 || (td && td.dependsOn.length > 0)) && [
+        'DAG readiness',
+        `waiting on ${(td?.dependsOn ?? []).filter((e) => !e.terminal).length} · blocks ${unblocksN}`,
+      ],
+      td && td.reviewCount > 0 && [
+        'Reviews',
+        `${td.reviewCount}${td.latestVerdict ? ` (latest: ${td.latestVerdict})` : ''}`,
+      ],
+    ]);
     if (kv.childElementCount > 0) parts.push(kv);
 
     // Typed `depends_on` mini-DAG + prose-only missing dependency detection (`specs/flywheel.md`)
@@ -7289,7 +7794,7 @@ export class ImpFlywheelView extends HTMLElement {
           const syncBtn = el(doc, 'button', 'fw-btn', 'Sync DAG Edges');
           syncBtn.dataset['taskAction'] = 'sync_dag_edges';
           syncBtn.disabled = this._offline || this._busyKey === 'control:sync_dag_edges';
-          markNeedsConnection(syncBtn, this._offline);
+          setOfflineHint(syncBtn, this._offline);
           // Subject-only `[taskId]`: never rewrite target tasks (`specs/flywheel.md`).
           syncBtn.addEventListener('click', () => this._cb.onPreviewDagSync?.([taskId]));
           missBox.append(syncBtn);
@@ -7347,16 +7852,7 @@ export class ImpFlywheelView extends HTMLElement {
           const r = el(doc, 'div', 'fw-run-line');
           r.append(
             el(doc, 'span', 'fw-run-meta', ev.label),
-            el(
-              doc,
-              'span',
-              'fw-run-count',
-              ev.ts_ms > 0
-                ? d.now_ms - ev.ts_ms < 1_000
-                  ? 'just now'
-                  : `${formatDur(d.now_ms - ev.ts_ms)} ago`
-                : '',
-            ),
+            el(doc, 'span', 'fw-run-count', ev.ts_ms > 0 ? formatCacheAge(d.now_ms - ev.ts_ms) : ''),
           );
           list.append(r);
         }
@@ -7542,7 +8038,7 @@ export class ImpFlywheelView extends HTMLElement {
       );
       acceptBtn.dataset['triageAction'] = 'accept';
       acceptBtn.disabled = !canAccept;
-      markNeedsConnection(acceptBtn, this._offline);
+      setOfflineHint(acceptBtn, this._offline);
       acceptBtn.addEventListener('click', (ev) => {
         const chosenExec = this._triageDraftExecutor || td?.executorName || '';
         const isExt =
@@ -7561,7 +8057,7 @@ export class ImpFlywheelView extends HTMLElement {
       const snoozeBtn = el(doc, 'button', 'fw-btn', this._mobileLayout ? 'Snooze 24h' : 'Snooze 7d');
       snoozeBtn.dataset['triageAction'] = 'defer';
       snoozeBtn.disabled = !canTwoWay;
-      markOfflineTriageButton(snoozeBtn, this._offline, canQueue);
+      setOfflineHint(snoozeBtn, this._offline, canQueue);
       snoozeBtn.addEventListener('click', () => {
         this._cb.onTriage?.({
           bindingId,
@@ -7576,7 +8072,7 @@ export class ImpFlywheelView extends HTMLElement {
       const dismissBtn = el(doc, 'button', 'fw-btn', 'Dismiss');
       dismissBtn.dataset['triageAction'] = 'reject';
       dismissBtn.disabled = !canReject;
-      markOfflineTriageButton(dismissBtn, this._offline, canQueueReject);
+      setOfflineHint(dismissBtn, this._offline, canQueueReject);
       dismissBtn.addEventListener('click', () => {
         this._cb.onTriage?.({
           bindingId,
@@ -7597,7 +8093,7 @@ export class ImpFlywheelView extends HTMLElement {
       );
       reopenBtn.dataset['triageAction'] = 'reopen';
       reopenBtn.disabled = !canTwoWay;
-      markOfflineTriageButton(reopenBtn, this._offline, canQueue);
+      setOfflineHint(reopenBtn, this._offline, canQueue);
       reopenBtn.addEventListener('click', () => {
         this._cb.onTriage?.({ bindingId, action: 'reopen', expectedRevision: rev });
       });
@@ -7645,17 +8141,18 @@ export class ImpFlywheelView extends HTMLElement {
       parts.push(sec);
     }
 
-    const kv = el(doc, 'div', 'fw-kv-list');
-    kv.append(this._kvRow(doc, 'Binding ID', bindingId));
-    if (rev) kv.append(this._kvRow(doc, 'Revision', rev.slice(0, 16)));
-    if (td?.author) kv.append(this._kvRow(doc, 'Author', td.author));
-    if (td?.decisionReason || resolved?.reason) {
-      kv.append(this._kvRow(doc, 'Reason', td?.decisionReason ?? resolved?.reason ?? ''));
-    }
-    if (td?.deferredUntilMs && td.deferredUntilMs > d.now_ms) {
-      kv.append(this._kvRow(doc, 'Snoozed for', formatDur(td.deferredUntilMs - d.now_ms)));
-    }
-    parts.push(kv);
+    const reason = td?.decisionReason || resolved?.reason;
+    parts.push(
+      this._kvList(doc, [
+        ['Binding ID', bindingId],
+        rev ? ['Revision', rev.slice(0, 16)] : null,
+        td?.author ? ['Author', td.author] : null,
+        reason ? ['Reason', reason] : null,
+        td?.deferredUntilMs && td.deferredUntilMs > d.now_ms
+          ? ['Snoozed for', formatDur(td.deferredUntilMs - d.now_ms)]
+          : null,
+      ]),
+    );
 
     if (suiteId || (td?.url && isSafeUrl(td.url))) {
       const links = el(doc, 'div', 'fw-drawer-actions');
@@ -7695,6 +8192,18 @@ export class ImpFlywheelView extends HTMLElement {
     ].join('|');
   }
 
+  private _kpiHealthNotice(doc: Document, status: KpiExplainStatus | undefined): HTMLElement | null {
+    if (!status || status.tone === 'neutral') return null;
+    const box = el(doc, 'div', 'fw-inline-notice fw-kpi-notice');
+    box.dataset['part'] = 'kpi-health';
+    box.dataset['tone'] = status.tone;
+    const dot = el(doc, 'span', 'fw-lane-dot');
+    dot.dataset['tone'] = status.tone;
+    dot.setAttribute('aria-hidden', 'true');
+    box.append(dot, el(doc, 'span', 'fw-notice-text', status.detail));
+    return box;
+  }
+
   private _renderKpiDrawer(
     doc: Document,
     d: FlywheelDashboardData,
@@ -7703,8 +8212,7 @@ export class ImpFlywheelView extends HTMLElement {
   ): void {
     const info = buildKpiExplainContent(d, kpiId, this._health);
     this._setDrawerHeader(info.title);
-    const list = el(doc, 'div', 'fw-kv-list');
-    for (const r of info.rows) list.append(this._kvRow(doc, r.label, r.value));
+    const list = this._kvList(doc, info.rows.map((r) => [r.label, r.value]));
 
     const acts = el(doc, 'div', 'fw-drawer-actions');
     if (kpiId !== 'cycle' && kpiId !== 'revision') {
@@ -7742,13 +8250,11 @@ export class ImpFlywheelView extends HTMLElement {
     });
     acts.append(trendsBtn);
 
-    body.replaceChildren(
-      el(doc, 'div', 'fw-pop-headline', info.headline),
-      el(doc, 'p', 'fw-pop-def', info.definition),
-      list,
-      el(doc, 'div', 'fw-pop-scope', info.scope),
-      acts,
-    );
+    const notice = this._kpiHealthNotice(doc, info.status);
+    const parts: HTMLElement[] = [el(doc, 'div', 'fw-pop-headline', info.headline)];
+    if (notice) parts.push(notice);
+    parts.push(el(doc, 'p', 'fw-pop-def', info.definition), list, el(doc, 'div', 'fw-pop-scope', info.scope), acts);
+    body.replaceChildren(...parts);
   }
 }
 

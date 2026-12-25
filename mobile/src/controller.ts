@@ -4,6 +4,7 @@
 
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
+  DEVICE_PAIR_DISABLED_HINT,
   type DiscoveryHandshake,
   type NormalizedServerUrl,
   type ProtocolCompatibility,
@@ -741,6 +742,14 @@ export class ZoneAController {
       this.#emit();
       return false;
     }
+    if (!probe.handshake.auth_modes.includes('device_pair')) {
+      this.#patchOnboarding({
+        pairErrorCode: null,
+        pairErrorMessage: DEVICE_PAIR_DISABLED_HINT,
+      });
+      this.#emit();
+      return false;
+    }
     if (expectedInstanceId !== null && probe.handshake.instance_id !== expectedInstanceId) {
       this.#patchOnboarding({
         pairErrorCode: 'identity_mismatch',
@@ -1300,7 +1309,7 @@ export class ZoneAController {
       : {
           tone: 'warning',
           message:
-            'Disconnected and wiped all local data. Server revocation could not complete offline — run `imp pair revoke` on the server if needed.',
+            'Disconnected and wiped all local data. Server revocation could not complete offline — revoke this device in Settings → Paired Devices on the server if needed.',
         };
     this.#view = this.#registry.instances.length > 0 ? 'switcher' : 'onboarding';
     this.#emit();

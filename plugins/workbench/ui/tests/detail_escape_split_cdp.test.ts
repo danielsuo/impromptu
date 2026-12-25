@@ -627,12 +627,16 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
       { view: 'flywheel', executor: 'local' },
       'flywheel Escape stays on flywheel and keeps executor filter',
     );
+    const fwHistBefore = await ev<number>('return history.length;');
     await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().executor`, 'second Escape at flywheel root clears executor filter');
     assert.deepEqual(
-      await ev<{ view: string; executor: string }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, executor: p.executor };`),
-      { view: 'flywheel', executor: 'local' },
-      'second Escape at flywheel root stops without clobbering filter',
+      await ev<{ view: string; executor: string; histDelta: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, executor: p.executor, histDelta: history.length - ${fwHistBefore} };`),
+      { view: 'flywheel', executor: '', histDelta: 0 },
+      'second Escape at flywheel root clears executor filter via replaceState',
     );
+    await pressEscape();
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().view;'), 'flywheel', 'third Escape is a no-op');
 
     await ev(`window.__impWorkbench.setParams({ view: 'settings', section: 'models', q: 'theme' }, { history: 'push' });`);
     await waitFor(`window.__impWorkbench.params.peek().view === 'settings' && window.__impWorkbench.params.peek().section === 'models'`, 'settings section');
@@ -874,5 +878,341 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`!window.__impWorkbench.params.peek().focus && document.getElementById('pane-quota-detail')?.hidden === true`, 'mobile Back closes quota');
 
     assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join('; ')}`);
+  });
+
+  it('3. clears active filters on Escape across views, preserves drafts/routes/focus & guards IME at 1440x900 and 443x862 (task-392)', async () => {
+    const errStart = errors.length;
+    const assertValidFocus = async (label: string, forbidEditable = false): Promise<void> => {
+      const info = await ev<{ ok: boolean; tag: string; editable: boolean; hidden: boolean }>(`
+        const ae = document.activeElement;
+        if (!ae || !ae.isConnected || ae === document.body || ae === document.documentElement) {
+          return { ok: false, tag: ae?.tagName ?? 'null', editable: false, hidden: false };
+        }
+        const hidden = Boolean(ae.hidden || ae.closest('[hidden]') || getComputedStyle(ae).display === 'none');
+        const editable = ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable;
+        return { ok: !hidden, tag: ae.tagName, editable, hidden };
+      `);
+      assert.equal(info.ok, true, `${label}: focus must stay connected/visible/non-body (${JSON.stringify(info)})`);
+      if (forbidEditable) assert.equal(info.editable, false, `${label}: must not auto-focus editable (${JSON.stringify(info)})`);
+    };
+    const assertNoopGuards = async (targetSel: string, checkExpr: string, label: string): Promise<void> => {
+      await ev(`
+        const t = document.querySelector(${JSON.stringify(targetSel)}) || document;
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true, cancelable: true }));
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'Escape', bubbles: true, cancelable: true }));
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Dead', code: 'Escape', bubbles: true, cancelable: true }));
+        const prev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        prev.preventDefault();
+        t.dispatchEvent(prev);
+      `);
+      for (const mod of [1, 2, 4, 8]) await pressEscape(mod); // Alt, Ctrl, Meta, Shift
+      assert.equal(await ev<boolean>(`return Boolean(${checkExpr});`), true, `${label}: IME/modifier/defaultPrevented must be no-op`);
+    };
+
+    await setVp(1440, 900, false);
+
+    // --- 1. Chat + Thread full ladder: overlay -> ? popup -> detail filter -> detail close -> primary filter -> no-op ---
+    await navigate(`/?view=chat&channel=main&filter=waiting,unread&q=Anchor&thread=${encodeURIComponent(threadId)}`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] article[data-message-id]'))`, 'chat+thread filtered ready');
+    await ev(`
+      const { findPageSearch } = await import('@imp/components/omnibox_search.js');
+      const thSrc = findPageSearch(document.querySelector('#pane-chat-detail'));
+      if (!thSrc?.applyFilter) throw new Error('missing thread PageSearchSource');
+      thSrc.applyFilter('no-such-reply-xyz');
+    `);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail [data-action="clear-thread-filter"]') && !document.querySelector('#pane-chat-detail [data-part="thread-filter-empty"]')?.hidden)`, 'thread empty filter visible');
+    await assertNoopGuards('#pane-chat-detail .swarm-thread', `document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive === 'true'`, 'thread filter');
+
+    // Overlay closes first, keeping thread filter + thread + chat filter.
+    await openTempPopover('#pane-chat-detail .swarm-thread');
+    await pressEscape();
+    await waitFor(`!document.getElementById('t334-pop')?.open`, 'ladder popover closed');
+    await ev(`document.getElementById('t334-pop')?.remove();`);
+    assert.equal(await ev<string>(`return document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive ?? '';`), 'true');
+
+    // ? page-search popup closes next, keeping thread filter + thread + chat filter.
+    await ev(`document.querySelector('#pane-bottombar imp-omnibox').openBrowse('?');`);
+    await waitFor(`Boolean(document.querySelector('#pane-bottombar imp-omnibox[data-page-search]'))`, 'ladder ? popup open');
+    await pressEscape();
+    await waitFor(`!document.querySelector('#pane-bottombar imp-omnibox[data-page-search]')`, 'ladder ? popup closed');
+    assert.equal(await ev<string>(`return document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive ?? '';`), 'true');
+
+    // Focused detail filter (on Clear filter button) clears first, keeps thread open & valid focus.
+    await ev(`document.querySelector('#pane-chat-detail [data-action="clear-thread-filter"]').focus();`);
+    await pressEscape();
+    await waitFor(`!document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive`, 'ladder thread filter cleared');
+    assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().thread;`), threadId, 'thread stays open after clearing thread filter');
+    await assertValidFocus('thread filter clear');
+
+    // Next Escape closes thread, preserving primary Chat q + filter.
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().thread`, 'ladder thread closed');
+    assert.deepEqual(
+      await ev<{ q: string; filter: string }>(`const p = window.__impWorkbench.params.peek(); return { q: p.q, filter: p.filter };`),
+      { q: 'Anchor', filter: 'waiting,unread' },
+    );
+
+    // Next Escape while focused on active-filter Clear pill clears primary Chat q + filter via replaceState & keeps valid focus.
+    await waitFor(`Boolean(document.querySelector('[data-part="active-filters"]:not([hidden]) [data-action="clear-active-filter"][data-scope-id="chat"]'))`, 'chat pill visible');
+    const chatHist = await ev<number>(`document.querySelector('[data-action="clear-active-filter"][data-scope-id="chat"]').focus(); return history.length;`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('filter') && !document.querySelector('[data-part="active-filters"]:not([hidden])')`, 'ladder chat filter cleared');
+    assert.equal(await ev<number>('return history.length;'), chatHist, 'chat filter clear uses replaceState');
+    await assertValidFocus('chat pill Escape clear');
+
+    // Final Escape is a strict no-op (not defaultPrevented, URL unchanged).
+    const chatNoop = await ev<{ prevented: boolean; href: string }>(`
+      const e = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      document.dispatchEvent(e);
+      return { prevented: e.defaultPrevented, href: location.search };
+    `);
+    assert.equal(chatNoop.prevented, false, 'Escape with no active filter is a no-op');
+
+    // --- 2. Omnibox draft safety (with focus-scope preemptor already armed!) + non-filter input + channel preservation ---
+    await postJson('/api/channels', { name: 'ops', description: 'Release operations' });
+    await navigate('/?view=chat&channel=ops&filter=unread&q=%23ui');
+    await waitFor(`window.__impWorkbench.params.peek().channel === 'ops' && window.__impWorkbench.params.peek().q === '#ui' && window.__impWorkbench.params.peek().filter === 'unread' && Boolean(document.querySelector('#pane-chat [data-imp-page-search]'))`, 'ops channel filtered ready');
+    await openTempPopover('#pane-chat');
+    await pressEscape();
+    await waitFor(`!document.getElementById('t334-pop')?.open`, 'ops popover closed (arms focus-scope preemptor)');
+    await ev(`
+      document.getElementById('t334-pop')?.remove();
+      document.querySelector('#pane-bottombar imp-omnibox').openAndFocus();
+    `);
+    await cdp.send('Input.insertText', { text: 'keep my prose draft' });
+    await waitFor(`document.querySelector('#pane-bottombar imp-omnibox')?.value === 'keep my prose draft'`, 'draft typed');
+    assert.deepEqual(
+      await ev<{ ch: string; q: string; filter: string }>(`const p = window.__impWorkbench.params.peek(); return { ch: p.channel, q: p.q, filter: p.filter };`),
+      { ch: 'ops', q: '#ui', filter: 'unread' },
+      'ops channel & filters remain set before Escape',
+    );
+    await pressEscape();
+    const afterDraftEsc1 = await ev<{ val: string; focused: boolean; q: string; filter: string }>(`
+      const box = document.querySelector('#pane-bottombar imp-omnibox');
+      const p = window.__impWorkbench.params.peek();
+      return { val: box.value, focused: box.contains(document.activeElement), q: p.q, filter: p.filter };
+    `);
+    assert.deepEqual(afterDraftEsc1, { val: 'keep my prose draft', focused: false, q: '#ui', filter: 'unread' }, '1st Escape blurs omnibox keeping draft & filter');
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().q && !window.__impWorkbench.params.peek().filter`, '2nd Escape clears chat filter');
+    assert.deepEqual(
+      await ev<{ val: string; channel: string }>(`return { val: document.querySelector('#pane-bottombar imp-omnibox').value, channel: window.__impWorkbench.params.peek().channel };`),
+      { val: 'keep my prose draft', channel: 'ops' },
+      'draft & channel preserved after clearing filter',
+    );
+    await ev(`
+      window.__impWorkbench.omnibox.flushActiveDraft();
+      window.__impWorkbench.drafts.flush();
+      await new Promise((r) => setTimeout(r, 150));
+    `);
+
+    // Forwarded imp-frame-key Escape clears Chat filter.
+    await ev(`window.__impWorkbench.setParams({ view: 'chat', channel: 'ops', q: 'framed' }, { history: 'replace' });`);
+    await waitFor(`window.__impWorkbench.params.peek().q === 'framed'`, 'framed q set');
+    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { key: 'Escape' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().q`, 'imp-frame-key cleared chat q');
+
+    // --- 3. Tasks: task detail -> q/status/filter/tag clear keeping tab ---
+    await navigate(`/?view=tasks&tab=global&q=${encodeURIComponent('#ui alpha')}&status=in_progress&filter=needs_you&task=${encodeURIComponent(childTaskId)}`);
+    await waitFor(`Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-title'))`, 'tasks filtered detail ready');
+    await ev(`document.activeElement?.blur?.();`);
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().task`, 'tasks detail closed');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().filter;'), 'needs_you', 'tasks detail close keeps filter');
+    const taskHist = await ev<number>('return history.length;');
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('filter')`, 'tasks filters cleared');
+    assert.deepEqual(
+      await ev<{ view: string; tab: string; d: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, tab: p.tab, d: history.length - ${taskHist} };`),
+      { view: 'tasks', tab: 'global', d: 0 },
+    );
+
+    // --- 4. Agents: status + q clear ---
+    await navigate('/?view=agents&status=working&q=alpha');
+    await waitFor(`Boolean(document.querySelector('#pane-agents [data-imp-page-search]'))`, 'agents ready');
+    await ev(`document.activeElement?.blur?.();`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('status')`, 'agents filters cleared');
+
+    // --- 4b. Flywheel: focus unwind keeps executor/source/window -> Escape clears facets (replaceState) -> no-op ---
+    await navigate('/?view=flywheel&window=4d&focus=s1&executor=local&source=ci');
+    await waitFor(`Boolean(document.querySelector('#flywheel [data-imp-page-search]'))`, 'flywheel ready');
+    await ev(`document.activeElement?.blur?.();`);
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().focus`, 'flywheel focus unwound');
+    assert.deepEqual(
+      await ev<{ ex: string; src: string; win: string }>(`const p = window.__impWorkbench.params.peek(); return { ex: p.executor, src: p.source, win: p.window };`),
+      { ex: 'local', src: 'ci', win: '4d' },
+      'flywheel focus unwind preserves executor, source & window',
+    );
+    const fwHist = await ev<number>('return history.length;');
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().executor && !window.__impWorkbench.params.peek().source`, 'flywheel facets cleared');
+    assert.deepEqual(
+      await ev<{ view: string; win: string; d: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, win: p.window, d: history.length - ${fwHist} };`),
+      { view: 'flywheel', win: '4d', d: 0 },
+      'flywheel filter clear preserves view & window via replaceState',
+    );
+    const fwNoop = await ev<boolean>(`const e = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }); document.dispatchEvent(e); return e.defaultPrevented;`);
+    assert.equal(fwNoop, false, 'flywheel Escape with no active filter is a no-op');
+
+    // --- 4c. Dynamic [[ui.pages]] without PageSearchSource: imp-frame-chord unwinds item then clears filterParam ---
+    await ev(`
+      window.__t392Unreg = window.__impWorkbench.registerPage({
+        id: 'notes', plugin: 'notes_p', title: 'Notes', icon: 'file-text', nav: 'none',
+        mode: 'module', layout: 'pane', widget: 'notes_p.main',
+        params: ['item', 'tag'], filterParams: ['tag'], unwindParams: ['item', 'tag'],
+      });
+      window.__impWorkbench.setParams({ view: 'notes', item: 'n-7', tag: 'keep' }, { history: 'push' });
+    `);
+    await waitFor(`window.__impWorkbench.params.peek().view === 'notes' && window.__impWorkbench.params.peek().item === 'n-7'`, 'dynamic notes detail');
+    await ev(`document.getElementById('views').dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, cancelable: true, detail: { frameId: 'f-notes', chord: 'Escape', dir: 'prev' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().item`, 'dynamic notes item unwound');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().tag;'), 'keep');
+    await ev(`document.getElementById('views').dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, cancelable: true, detail: { frameId: 'f-notes', chord: 'Escape', dir: 'prev' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().tag`, 'dynamic notes tag cleared via fallback');
+    await ev(`window.__t392Unreg?.(); delete window.__t392Unreg;`);
+
+    // --- 5. Views: catalog origin/status/q (unfocused + focused) & dashboard surface filter, keeping tab & workspace ---
+    await navigate('/?view=views&tab=catalog&workspace=ws-1&origin=plugin&status=trashed&q=zzz');
+    await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'views filtered empty ready');
+    const vwHist = await ev<number>(`document.querySelector('[data-action="clear-filters"]').focus(); return history.length;`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && Boolean(document.querySelector('.vw-row'))`, 'views catalog cleared');
+    assert.deepEqual(
+      await ev<{ tab: string; ws: string; d: number }>(`const u = new URLSearchParams(location.search); return { tab: u.get('tab') ?? '', ws: u.get('workspace') ?? '', d: history.length - ${vwHist} };`),
+      { tab: 'catalog', ws: 'ws-1', d: 0 },
+    );
+    await assertValidFocus('views catalog clear');
+    await ev(`
+      const inp = document.querySelector('[data-part="catalog-search"] input');
+      inp.focus();
+      inp.value = 'origin:builtin';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    await waitFor(`document.querySelector('[data-part="catalog-search"]')?.active === true`, 'views focused filter active');
+    await pressEscape();
+    await waitFor(`document.querySelector('[data-part="catalog-search"]')?.value === '' && !new URLSearchParams(location.search).get('origin')`, 'views focused Escape cleared');
+    // Dashboard surface filter resets to grid keeping tab & workspace.
+    await ev(`window.__impWorkbench.setParams({ view: 'views', tab: 'dashboard', workspace: 'ws-1' }, { history: 'replace' });`);
+    await waitFor(`Boolean(document.querySelector('[data-part="dash-surface-filter"]'))`, 'views dashboard ready');
+    await ev(`
+      const sel = document.querySelector('[data-part="dash-surface-filter"]');
+      sel.value = 'all';
+      sel.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, detail: { value: 'all' } }));
+      document.activeElement?.blur?.();
+    `);
+    await pressEscape();
+    await waitFor(`document.querySelector('[data-part="dash-surface-filter"]')?.value === 'grid'`, 'views dashboard surface reset to grid');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().tab;'), 'dashboard');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().workspace;'), 'ws-1');
+
+    // --- 6. Quota: unfocused & focused query + provider + visibility reset (replaceState) ---
+    await navigate('/?view=quota&tab=models&q=alpha');
+    await waitFor(`Boolean(document.querySelector('#pane-quota imp-models-quota-view[data-scope="models"] [data-part="search"]'))`, 'quota models ready');
+    const qHist = await ev<number>(`
+      const v = document.querySelector('#pane-quota imp-models-quota-view');
+      v.provider = 'acme';
+      v.visibility = 'all';
+      document.activeElement?.blur?.();
+      return history.length;
+    `);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.visibility === 'usable' && document.querySelector('#pane-quota imp-models-quota-view')?.provider === ''`, 'quota unfocused cleared');
+    assert.deepEqual(
+      await ev<{ tab: string; d: number }>(`return { tab: window.__impWorkbench.params.peek().tab, d: history.length - ${qHist} };`),
+      { tab: 'models', d: 0 },
+    );
+    await ev(`
+      window.__impWorkbench.setParams({ view: 'quota', tab: 'models', q: 'beta' }, { history: 'replace' });
+      const v = document.querySelector('#pane-quota imp-models-quota-view');
+      v.provider = 'acme';
+      v.visibility = 'excluded';
+      v.querySelector('[data-part="search"] input').focus();
+    `);
+    await pressEscape(8); // Shift+Escape must not clear <imp-input type="search">
+    assert.equal(await ev<string>(`return document.querySelector('#pane-quota imp-models-quota-view').query;`), 'beta', 'Shift+Escape ignored in quota search');
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.query === '' && document.querySelector('#pane-quota imp-models-quota-view')?.provider === '' && document.querySelector('#pane-quota imp-models-quota-view')?.visibility === 'usable'`, 'quota focused cleared all');
+
+    // --- 7. Settings: q + modifiedOnly clear (unfocused + focused) restoring pre-filter collapse state ---
+    await navigate('/?view=settings');
+    await waitFor(`Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))`, 'settings ready');
+    const preExpanded = await ev<string | null>(`return document.querySelector('#settings [data-disc-key="cat:appearance"]')?.getAttribute('aria-expanded');`);
+    await ev(`window.__impWorkbench.setParams({ view: 'settings', q: 'theme', modified: '1' }, { history: 'replace' }); document.activeElement?.blur?.();`);
+    await waitFor(`window.__impWorkbench.params.peek().q === 'theme' && window.__impWorkbench.params.peek().modified === '1'`, 'settings filtered');
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('modified')`, 'settings unfocused cleared');
+    assert.equal(
+      await ev<string | null>(`return document.querySelector('#settings [data-disc-key="cat:appearance"]')?.getAttribute('aria-expanded');`),
+      preExpanded,
+      'settings restores pre-filter collapse state',
+    );
+    await ev(`
+      window.__impWorkbench.setParams({ view: 'settings', q: 'theme', modified: '1' }, { history: 'replace' });
+      document.querySelector('#settings .imp-wb-settings-filter input').focus();
+    `);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('modified') && document.querySelector('#settings .imp-wb-settings-filter')?.value === ''`, 'settings focused cleared q + modified');
+
+    // --- 8. Drafts: focused & unfocused q clear + Clear button focus recovery, draft intact ---
+    await navigate('/?view=drafts&q=no-match-xyz');
+    await waitFor(`Boolean(document.querySelector('[data-widget="workbench.drafts"] [data-part="drafts-filter"]') && !document.querySelector('[data-action="clear-drafts-filter"]')?.hidden)`, 'drafts filtered ready');
+    await assertNoopGuards('[data-part="drafts-filter"]', `new URLSearchParams(location.search).get('q') === 'no-match-xyz'`, 'drafts filter');
+    await ev(`document.querySelector('[data-action="clear-drafts-filter"]').focus();`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q')`, 'drafts unfocused q cleared');
+    await waitFor(`document.querySelectorAll('[data-part="draft-row"]').length >= 1`, 'drafts row restored after clear');
+    await assertValidFocus('drafts Clear button Escape');
+    await ev(`
+      const q = document.querySelector('[data-part="drafts-filter"]');
+      q.focus();
+      q.value = 'no-match-2';
+      q.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    await waitFor(`new URLSearchParams(location.search).get('q') === 'no-match-2'`, 'drafts focused q set');
+    await pressEscape(8);
+    assert.equal(await ev<string>(`return document.querySelector('[data-part="drafts-filter"]').value;`), 'no-match-2', 'Shift+Escape ignored in focused drafts search');
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('[data-part="drafts-filter"]')?.value === '' && document.activeElement === document.querySelector('[data-part="drafts-filter"]')`, 'drafts focused Escape cleared immediately');
+
+    // --- 9. Mobile 443x862: Chat+Thread ladder & Drafts/Views without soft-keyboard autofocus ---
+    await setVp(443, 862, true);
+    await navigate(`/?view=chat&filter=waiting&q=Anchor&thread=${encodeURIComponent(threadId)}`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] article[data-message-id]'))`, 'mobile chat+thread ready');
+    await ev(`
+      const { findPageSearch } = await import('@imp/components/omnibox_search.js');
+      findPageSearch(document.querySelector('#pane-chat-detail')).applyFilter('nope-mob');
+      document.activeElement?.blur?.();
+    `);
+    await waitFor(`document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive === 'true'`, 'mobile thread filter active');
+    await pressEscape();
+    await waitFor(`!document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive`, 'mobile thread filter cleared');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().thread;'), threadId);
+    await pressEscape();
+    await waitFor(`!window.__impWorkbench.params.peek().thread`, 'mobile thread closed');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().filter;'), 'waiting');
+    await waitFor(`Boolean(document.querySelector('[data-action="clear-active-filter"][data-scope-id="chat"]'))`, 'mobile chat pill');
+    await ev(`document.querySelector('[data-action="clear-active-filter"][data-scope-id="chat"]').focus();`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('filter') && !new URLSearchParams(location.search).get('q')`, 'mobile chat filter cleared');
+    await assertValidFocus('mobile chat pill clear', true);
+
+    await navigate('/?view=drafts&q=mob-miss');
+    await waitFor(`Boolean(document.querySelector('[data-action="clear-drafts-filter"]:not([hidden])'))`, 'mobile drafts filtered');
+    await ev(`document.querySelector('[data-action="clear-drafts-filter"]').focus();`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('q')`, 'mobile drafts cleared');
+    await assertValidFocus('mobile drafts clear', true);
+
+    await navigate('/?view=views&tab=catalog&workspace=ws-1&origin=plugin&status=trashed&q=mob-zzz');
+    await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'mobile views filtered');
+    await ev(`document.querySelector('[data-action="clear-filters"]').focus();`);
+    await pressEscape();
+    await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && Boolean(document.querySelector('.vw-row'))`, 'mobile views cleared');
+    await assertValidFocus('mobile views clear', true);
+
+    assert.deepEqual(errors.slice(errStart), [], `unexpected runtime/HTTP errors: ${errors.slice(errStart).join('; ')}`);
   });
 });

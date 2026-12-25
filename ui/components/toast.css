@@ -1,4 +1,3 @@
-/* <imp-toast> — Top-Layer non-modal top toast stack w/ tone borders, Undo slot & swipe-dismiss (ui/SPEC.md §§2.5, 7.3 #96). */
 @layer components {
   .imp-toast-region {
     --_inset-s: var(--imp-inset-left);

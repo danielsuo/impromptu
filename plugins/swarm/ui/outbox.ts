@@ -2,6 +2,7 @@
 
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import { mintClientOpId } from '@imp/core/dispatch.js';
+import { VIEW_TAG_PREFIX, isValidSourceView, sourceViewFromTags } from '@imp/components/omnibox_search.js';
 import type { UiState as MountUiState } from '@imp/core/mount.js';
 import { effect, untrack } from '@imp/core/reactive.js';
 import {
@@ -248,14 +249,20 @@ export function extractRetryMessageExtras(
   state: AnyState,
   bus: object,
   clientOpId: string,
-  msg: { readonly id: string; readonly replyTo: string | null; readonly tags: readonly string[]; readonly mentions: readonly string[] },
-): { readonly replyTo: string | null; readonly tags?: readonly string[]; readonly knownRoles?: ReadonlySet<string> } {
+  msg: { readonly id: string; readonly replyTo: string | null; readonly tags: readonly string[]; readonly mentions: readonly string[]; readonly sourceView?: string },
+): { readonly replyTo: string | null; readonly tags?: readonly string[]; readonly knownRoles?: ReadonlySet<string>; readonly sourceView?: string } {
   const stale = peekOutboxSafe(state, bus).find((e) => e.clientOpId === clientOpId);
   const staleOps = stale ? canonicalizeReplyEdgeOps(stale.ops) : [];
   const stalePut = staleOps.find((o) => 'PutNode' in o && o.PutNode.id === msg.id);
   const tags = stalePut && 'PutNode' in stalePut && Array.isArray(stalePut.PutNode.body['tags'])
-    ? stalePut.PutNode.body['tags'].filter((t): t is string => typeof t === 'string')
-    : msg.tags.filter((t) => t !== 'message' && !t.startsWith('channel:'));
+    ? stalePut.PutNode.body['tags'].filter((t): t is string => typeof t === 'string' && !t.trim().toLowerCase().startsWith(VIEW_TAG_PREFIX))
+    : msg.tags.filter((t) => t !== 'message' && !t.startsWith('channel:') && !t.trim().toLowerCase().startsWith(VIEW_TAG_PREFIX));
+  const staleNodeTags = stalePut && 'PutNode' in stalePut && Array.isArray(stalePut.PutNode.tags)
+    ? stalePut.PutNode.tags
+    : null;
+  const sourceView = staleNodeTags
+    ? sourceViewFromTags(staleNodeTags)
+    : (isValidSourceView(msg.sourceView) ? msg.sourceView : undefined);
   const roles = new Set<string>();
   for (const mn of msg.mentions) if (mn.startsWith('role:')) roles.add(mn.slice(5).toLowerCase());
   let replyTo = msg.replyTo;
@@ -271,6 +278,7 @@ export function extractRetryMessageExtras(
     replyTo,
     ...(tags.length ? { tags } : {}),
     ...(roles.size ? { knownRoles: roles } : {}),
+    ...(sourceView ? { sourceView } : {}),
   };
 }
 
@@ -981,7 +989,6 @@ export function registerChannelOutboxExecutors(opts: {
 }): () => void {
   const reg = opts.registerActionExecutor ?? opts.state.registerActionExecutor?.bind(opts.state);
   if (!reg) return () => {};
-  const lastSeq = (): number => opts.state.sync.peek().lastSeq;
   const offCreate = reg(ACTION_CHANNEL_CREATE, async (entry, ctx) => {
     const p = entry.action?.payload;
     const name = normalizeChannelParam(asStr(p?.['name']));
@@ -992,7 +999,7 @@ export function registerChannelOutboxExecutors(opts: {
     opts.onCommitted?.(res.data);
     return {
       ok: true,
-      headSeq: res.seq ?? lastSeq(),
+      headSeq: res.seq ?? 0,
       clientOpId: entry.clientOpId,
       ...(res.deduped !== undefined ? { deduped: res.deduped } : {}),
     };
@@ -1025,7 +1032,7 @@ export function registerChannelOutboxExecutors(opts: {
     opts.onCommitted?.(res.data.channel);
     return {
       ok: true,
-      headSeq: res.seq ?? lastSeq(),
+      headSeq: res.seq ?? 0,
       clientOpId: entry.clientOpId,
       ...(res.deduped !== undefined ? { deduped: res.deduped } : {}),
     };

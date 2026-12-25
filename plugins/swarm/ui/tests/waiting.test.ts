@@ -222,9 +222,13 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
       [wt('human', 'alice', 100), wt('external', 'ci', 500)],
     );
 
-    // Viewer matching: human:<selfId> + generic human:owner match; other concrete humans do not.
+    // Viewer matching: human:<selfId>, generic human:owner, and role:human match; other principals do not.
     assert.equal(waiting.isWaitingOnViewer(wt('human', 'alice'), 'alice'), true);
     assert.equal(waiting.isWaitingOnViewer(wt('human', 'owner'), 'alice'), true);
+    assert.equal(waiting.isWaitingOnViewer(wt('role', 'human'), 'alice'), true);
+    assert.equal(waiting.isWaitingOnViewer(wt('role', 'human'), 'user'), true);
+    assert.equal(waiting.isWaitingOnViewer(wt('role', 'lead'), 'alice'), false);
+    assert.equal(waiting.isWaitingOnViewer(wt('role', 'eng/reviewer'), 'alice'), false);
     assert.equal(waiting.isWaitingOnViewer(wt('human', 'bob'), 'alice'), false);
     assert.equal(waiting.isWaitingOnViewer(wt('human', 'bob'), 'user'), false);
     assert.equal(waiting.isWaitingOnViewer(wt('human', 'owner'), 'user'), true);
@@ -335,10 +339,10 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
         { unread: 1, mentions: 0, working: 0, waiting: 2 },
       ),
       [
-        { id: 'unread', label: 'Unread', icon: 'inbox', active: false, count: 1 },
-        { id: 'mentions', label: 'Mentions', icon: 'message-circle', active: false },
+        { id: 'unread', label: 'Unread', icon: 'mail', active: false, count: 1 },
+        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
-        { id: 'waiting', label: 'Waiting on me', icon: 'user', active: true, count: 2 },
+        { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: true, count: 2 },
       ],
     );
     assert.ok(agentSync.serializeChatFilter({ unread: true, mentions: true, working: true, waiting: true }).length <= 64);
@@ -469,9 +473,15 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
       for (const fn of paramSubs) fn(next);
     };
     const navCalls: Array<Record<string, unknown>> = [];
+    const scopedListeners = new Set<{ filter: Record<string, unknown>; fn: (ev: { kind: 'delta'; storeId: string; ops: readonly unknown[] }) => void }>();
     const ctx = {
       signal: ac.signal,
       owner: undefined,
+      subscribeScopedDelta: (f: Record<string, unknown>, fn: (ev: { kind: 'delta'; storeId: string; ops: readonly unknown[] }) => void) => {
+        const entry = { filter: f, fn };
+        scopedListeners.add(entry);
+        return () => { scopedListeners.delete(entry); };
+      },
       state: {
         sync: syncSig,
         query: () => goalQuery,
@@ -570,7 +580,15 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
       ],
     };
     msgQuery.value = { ...msgQuery.peek(), items: [m1, { ...m2, version: 2, tags: ['message', 'updated'] }] };
-    syncSig.value = mkSync({ lastSeq: 2 });
+    for (const { filter, fn } of scopedListeners) {
+      assert.equal(Array.isArray(filter['excludePrefixes']) && (filter['excludePrefixes'] as string[]).includes('agent:'), false, 'agent:* wait tag transitions must not be excluded');
+      assert.equal(Array.isArray(filter['tags']) && (filter['tags'] as string[]).includes('waiting:'), true, 'waiting: namespace prefix required');
+      fn({
+        kind: 'delta',
+        storeId: 'default',
+        ops: [{ kind: 'put_node', node: { id: 'm2', tags: ['message', 'waiting:owner'], owner: 'human:a', body: {}, version: 2, updated_at: 2_000 } }],
+      });
+    }
     await sleep(30);
     assert.deepEqual(model.value.filtered.map((m) => m.id).sort(), ['m1', 'm2']);
     assert.equal(model.value.filterKey, initialFilterKey);
@@ -584,10 +602,16 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     }), true);
     assert.deepEqual(model.value.filtered.map((m) => m.id), ['m2']);
 
-    // Stale snapshot (seq 2) cannot resurrect m1; identical seq-4 snapshot keeps state ref stable.
+    // Stale snapshot (seq 2) cannot resurrect m1; raw lastSeq tick alone must NOT trigger a global
+    // refetch (task-6772), while a scoped waiting delta refreshes cleanly to seq-4 empty snapshot.
     assert.equal(wStore.applySnapshot(serverSnap), false);
     serverSnap = { asOfSeq: 4, items: [] };
     syncSig.value = mkSync({ lastSeq: 4 });
+    await sleep(35);
+    assert.deepEqual(model.value.filtered.map((m) => m.id), ['m2']);
+    for (const { fn } of scopedListeners) {
+      fn({ kind: 'delta', storeId: 'default', ops: [{ kind: 'emit_event', eventKind: 'wait.resolved', target: 'm2' }] });
+    }
     await sleep(35);
     assert.deepEqual(model.value.filtered, []);
     assert.equal(model.value.hasFilter, true);
@@ -663,6 +687,10 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     const slot = art.querySelector(':scope > .swarm-entry-waiting')!;
     const [pillMe, pillAgent] = slot.children;
     assert.equal(pillMe!.dataset['tone'], 'warn');
+    assert.equal(pillMe!.dataset['bucket'], undefined, 'waiting pill must not carry rotated-diamond bucket');
+    assert.equal(pillMe!.querySelector('.swarm-prov-dot'), null, 'waiting pill drops rotated-diamond dot');
+    assert.equal(pillMe!.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
+    assert.equal(pillAgent!.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
     assert.equal(pillMe!.querySelector('.swarm-wait-label')!.allText(), 'Waiting on you');
     assert.equal(pillMe!.querySelector('.swarm-wait-clear')!.getAttribute('aria-label'), 'Clear waiting on you');
     const agentLink = pillAgent!.querySelector('.swarm-agent-ref')!;
@@ -1157,5 +1185,444 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(store.state.peek().snapshotLoaded, true);
     wAc2.abort();
     assert.equal(store.state.peek().snapshotLoaded, false);
+  });
+
+  it('first storeEpoch undefined -> 1 reset clears bus optimistic state & swarm cache scope guard; agent:* waiting transitions fire (P1-1/P1-5)', async () => {
+    const muteMod = await import('../channel_mute.ts');
+    const waitingMod = await import('../waiting.ts');
+
+    // 1. `createOptimisticSlotStore.checkReset` on unwrapped `SyncStatus` (`storeEpoch: undefined -> 1`).
+    const rawSync = signal<{ storeId: string; phase: 'live'; lastSeq: number; pendingCount: number; conflictCount: number; unknownCount: number; storeEpoch?: number }>({
+      storeId: 'default', phase: 'live', lastSeq: 10, pendingCount: 0, conflictCount: 0, unknownCount: 0,
+    });
+    const ac = new AbortController();
+    const opt = busMod.createOptimisticSlotStore<string>({ sync: rawSync } as never);
+    opt.set('k1', 'pending-v1');
+    assert.equal(opt.values.peek().get('k1'), 'pending-v1');
+    opt.checkReset({ ...rawSync.peek(), lastSeq: 11 }, ac.signal);
+    await Promise.resolve();
+    assert.equal(opt.values.peek().get('k1'), 'pending-v1', 'normal seq advance keeps optimistic entry');
+    opt.checkReset({ ...rawSync.peek(), lastSeq: 2, storeEpoch: 1 }, ac.signal);
+    await Promise.resolve();
+    assert.equal(opt.values.peek().size, 0, 'first undefined -> 1 storeEpoch reset must clear optimistic map');
+
+    // 2. `watchSwarmCacheScope` (`channel_mute.ts`) on unwrapped `SyncStatus` (`storeEpoch: undefined -> 1`).
+    const reasons: string[] = [];
+    const scopeSync = signal<{ storeId: string; phase: 'live'; storeEpoch?: number }>({ storeId: 'default', phase: 'live' });
+    muteMod.watchSwarmCacheScope({
+      sync: scopeSync as never,
+      signal: ac.signal,
+      getStoreId: () => 'default',
+      onWipe: (r) => reasons.push(r),
+      onLive: () => {},
+    });
+    assert.deepEqual(reasons, []);
+    scopeSync.value = { storeId: 'default', phase: 'live', storeEpoch: 1 };
+    assert.deepEqual(reasons, ['reset'], 'first undefined -> 1 storeEpoch must trigger reset wipe');
+
+    // 3. `isWaitingRelevantDelta` detects cold `agent:w1` waiting removal via `set_tags.delta` and `delete_node.tags`,
+    //    while ignoring plain `agent:w1` heartbeats.
+    const waitAgents = new Map<string, string>();
+    assert.equal(waitingMod.isWaitingRelevantDelta({
+      kind: 'delta', ops: [{ kind: 'put_node', node: { id: 'agent:w1', tags: ['actor', 'agent'], owner: 'agent:w1', body: {}, version: 1, updated_at: 1 } }],
+    }, new Set(), waitAgents), false);
+    assert.equal(waitingMod.isWaitingRelevantDelta({
+      kind: 'delta', ops: [{ kind: 'set_tags', id: 'agent:w1', tags: ['actor', 'agent'], delta: ['waiting:human'], version: 2, updated_at: 2 }],
+    }, new Set(), waitAgents), true, 'cold set_tags removing waiting:human fires via delta');
+    assert.equal(waitingMod.isWaitingRelevantDelta({
+      kind: 'delta', ops: [{ kind: 'delete_node', id: 'card-5', tags: ['task', 'waiting:alice'], version: 3 }],
+    }, new Set(), waitAgents), true, 'cold delete_node carrying waiting:* fires via inline tags');
+    ac.abort();
+  });
+
+  it('task-386: Waiting on me chip counts distinct viewer/channel waits, toggles at 0ms, preserves DOM, and wipes cleanly without duplicate /api/waiting GETs', async () => {
+    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const ac = new AbortController();
+    const doc = new FakeDoc();
+    const boxListeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
+    const box = {
+      id: '', className: '', size: 'sm', placeholder: '', value: '', open: false, hidden: true, observed: false,
+      shortcuts: [] as Array<{ id: string; label: string; active: boolean; count?: number }>,
+      get activeShortcuts() { return this.shortcuts.filter((s) => s.active).map((s) => s.id); },
+      get active() { return this.value.trim().length > 0 || this.activeShortcuts.length > 0; },
+      inputElement: {},
+      setAttribute: () => {},
+      addEventListener: (t: string, fn: (ev: Record<string, unknown>) => void) => {
+        boxListeners.set(t, [...(boxListeners.get(t) ?? []), fn]);
+      },
+      toggleShortcut(id: string, force?: boolean) {
+        const cur = this.shortcuts.find((s) => s.id === id);
+        if (!cur) return false;
+        const next = force ?? !cur.active;
+        if (next === cur.active) return next;
+        this.shortcuts = this.shortcuts.map((s) => (s.id === id ? { ...s, active: next } : s));
+        const activeShortcuts = this.activeShortcuts;
+        for (const fn of boxListeners.get('imp-toggle') ?? []) {
+          fn({ detail: { id, active: next, activeShortcuts, hasActive: this.active }, preventDefault: () => {} });
+        }
+        return next;
+      },
+      close: () => { box.open = false; box.hidden = true; return true; },
+      focus: () => {},
+    };
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tag: string) => (tag === 'imp-filter-box' ? (box as unknown as FakeEl) : origCreate(tag));
+
+    const wrap = { dataset: {} as Record<string, string>, closest: () => ({}), dispatchEvent: () => true };
+    const bar = { hidden: true };
+    const mRoot = mkNode('m-root', ['message', 'channel:main'], { author: 'agent:lead', text: 'root ask', channel: 'main', seq: 1, created_at: 1_000 }, 1);
+    const mRep = mkNode('m-rep', ['message', 'channel:main'], { author: 'agent:lead', text: 'reply parent', channel: 'main', seq: 2, created_at: 2_000 }, 2);
+    const rRep = mkNode('r-rep', ['message', 'channel:main'], { author: 'agent:worker', text: 'reply ask', channel: 'main', reply_to: 'm-rep', seq: 3, created_at: 3_000 }, 3);
+    const mTask = mkNode('m-task', ['message', 'channel:main'], { author: 'agent:lead', text: 'task origin', channel: 'main', seq: 4, created_at: 4_000 }, 4);
+    const mGoal = mkNode('m-goal', ['message', 'channel:main'], { author: 'agent:lead', text: 'goal origin', channel: 'main', seq: 5, created_at: 5_000 }, 5);
+    const mOther = mkNode('m-other', ['message', 'channel:main'], { author: 'agent:lead', text: 'other principals', channel: 'main', seq: 6, created_at: 6_000 }, 6);
+    const mDone = mkNode('m-done', ['message', 'channel:main'], { author: 'agent:lead', text: 'done task', channel: 'main', seq: 7, created_at: 7_000 }, 7);
+    const mOps = mkNode('m-ops', ['message', 'channel:ops'], { author: 'agent:lead', text: 'ops ask', channel: 'ops', seq: 8, created_at: 8_000 }, 8);
+
+    const msgQuery = signal({ items: [mRoot, mRep, rRep, mTask, mGoal, mOther, mDone, mOps], completeness: 'complete', hasMore: false, nextCursor: null });
+    const taskQuery = signal({
+      items: [
+        mkNode('t-1', ['task', 'status:in_progress'], { status: 'in_progress', origin_message_id: 'm-task' }, 4),
+        mkNode('t-done', ['task', 'status:done'], { status: 'done', origin_message_id: 'm-done' }, 7),
+      ],
+      completeness: 'complete', hasMore: false, nextCursor: null,
+    });
+    const goalQuery = signal({
+      items: [mkNode('g-1', ['goal', 'status:active'], { status: 'active', origin_message_id: 'm-goal' }, 5)],
+      completeness: 'complete', hasMore: false, nextCursor: null,
+    });
+    const pages = new Map<string, { payload: unknown; asOfSeq?: number }>();
+    const partition = { instanceId: 'inst-386', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:inst-386:ph-alice:default' };
+    const cache = {
+      partition,
+      peekPage: <T,>(k: string, o?: { storeId?: string }) => (
+        o?.storeId && o.storeId !== partition.storeId ? null : ((pages.get(k) as { payload: T; asOfSeq?: number } | undefined) ?? null)
+      ),
+      getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; asOfSeq?: number } | undefined) ?? null,
+      putPage: async (inp: { key: string; payload: unknown; asOfSeq?: number }) => {
+        pages.set(inp.key, { payload: inp.payload, ...(inp.asOfSeq !== undefined ? { asOfSeq: inp.asOfSeq } : {}) });
+        return true;
+      },
+      acquireBlobUrl: async () => { throw new Error('offline'); },
+      clearMemory: () => { pages.clear(); },
+      handleAuthRequired: async () => { pages.clear(); },
+    };
+    const wire = {
+      as_of_seq: 10,
+      items: [
+        // Duplicate viewer waits on m-root + r-rep count once per distinct thread.
+        { node_id: 'm-root', version: 1, kind: 'message', linked_message_ids: [], waiting_on: [wt('human', 'alice', 100), wt('human', 'owner', 110)] },
+        { node_id: 'r-rep', version: 1, kind: 'message', thread_id: 'm-rep', linked_message_ids: [], waiting_on: [wt('human', 'owner', 200)] },
+        { node_id: 't-1', version: 1, kind: 'task', linked_message_ids: [], waiting_on: [wt('role', 'human', 300)] },
+        { node_id: 'g-1', version: 1, kind: 'goal', linked_message_ids: [], waiting_on: [wt('human', 'alice', 400)] },
+        { node_id: 'm-other', version: 1, kind: 'message', linked_message_ids: [], waiting_on: [wt('human', 'bob'), wt('agent', 'alice'), wt('role', 'lead'), wt('external', 'ci')] },
+        { node_id: 't-done', version: 1, kind: 'task', linked_message_ids: ['m-done'], waiting_on: [wt('human', 'alice')] },
+        { node_id: 'm-ops', version: 1, kind: 'message', linked_message_ids: [], waiting_on: [wt('human', 'alice', 500)] },
+      ],
+    };
+    let getCount = 0;
+    let mode: 'ok' | '304' | '401' = 'ok';
+    const client = createImpClient({
+      fetch: (async (_url, init) => {
+        getCount += 1;
+        const h = new Headers(init?.headers);
+        if (mode === '401') return new Response('unauthorized', { status: 401 });
+        if (mode === '304' && h.get('if-none-match') === 'W/"w-10"') return new Response(null, { status: 304, headers: { etag: 'W/"w-10"' } });
+        return new Response(JSON.stringify(wire), { status: 200, headers: { etag: 'W/"w-10"', 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const api = waiting.createHttpWaitingApi({ client, cache });
+    await api.listActive({ storeId: 'default', signal: ac.signal });
+    getCount = 0;
+    mode = '304';
+
+    // Start offline so frame-0 peekActive hydrates synchronously with 0 GETs.
+    const syncSig = signal<SyncStatus>(mkSync({ storeId: 'default', phase: 'offline', lastSeq: 10 }));
+    const paramsSig = signal<Record<string, unknown>>({ view: 'chat', channel: '', thread: 'm-root', q: '', filter: '' });
+    const paramSubs = new Set<(p: Record<string, unknown>) => void>();
+    const setParams = (patch: Record<string, unknown>) => {
+      const next = { ...paramsSig.peek(), ...patch };
+      paramsSig.value = next;
+      for (const fn of paramSubs) fn(next);
+    };
+    const navCalls: Array<Record<string, unknown>> = [];
+    const ctx = {
+      signal: ac.signal,
+      owner: undefined,
+      subscribeScopedDelta: () => () => {},
+      state: { sync: syncSig, query: () => goalQuery },
+      params: {
+        peek: () => paramsSig.peek(),
+        subscribe: (fn: (p: Record<string, unknown>) => void) => { paramSubs.add(fn); return () => paramSubs.delete(fn); },
+      },
+      dispatch: async (_id: string, args: Record<string, unknown>) => {
+        navCalls.push(args);
+        setParams({
+          ...(typeof args['view'] === 'string' ? { view: args['view'] } : {}),
+          ...(typeof args['q'] === 'string' ? { q: args['q'] } : {}),
+          ...(typeof args['filter'] === 'string' ? { filter: args['filter'] } : {}),
+        });
+        return { ok: true };
+      },
+    };
+    const bus = busMod.acquireSwarmBus(doc as unknown as Document, ac.signal);
+    const wStore = waiting.acquireWaitingStore(bus);
+    wStore.configure({ api, fastDebounceMs: 5 });
+    const paramStoreId = computed(() => (typeof paramsSig.value['store_id'] === 'string' ? paramsSig.value['store_id'] : ''));
+    wStore.watch({ doc: doc as unknown as Document, ctx: ctx as never, nodeQueries: [msgQuery, taskQuery, goalQuery], getStoreId: () => paramStoreId.value });
+
+    const inChatSig = computed(() => paramsSig.value['view'] === 'chat');
+    const activeChSig = computed(() => (String(paramsSig.value['channel'] ?? '') || 'main'));
+    const chipCtrl = agentSync.createWaitingFilterChip(doc as never, {
+      signal: ac.signal,
+      onToggle: (next) => { fc.toggleWaiting(next); },
+    });
+    const fc = agentSync.createFeedFilterController({
+      doc: doc as never,
+      wrap: wrap as never,
+      bar: bar as never,
+      ctx: ctx as never,
+      bus,
+      paramsSig: paramsSig as never,
+      inChatSig,
+      activeThreadSig: computed(() => String(paramsSig.value['thread'] ?? '')),
+      taskQuery: taskQuery as never,
+      onWaitingSync: chipCtrl.sync,
+    });
+    const graphSig = computed(() => graphMod.projectStoreGraph(msgQuery.value.items, [], { selfId: 'alice' }));
+    const chMsgsSig = computed(() => graphSig.value.omniMessages.filter((m) => (m.channel || 'main') === activeChSig.value));
+    const model = computed(() => fc.filterMessages({
+      messages: chMsgsSig.value, graph: graphSig.value, wm: null, selfId: 'alice', activeChannel: activeChSig.value,
+    }));
+    let unreadSnapReads = 0;
+    fc.start((needUnread) => {
+      if (needUnread) unreadSnapReads += 1;
+      return { messages: chMsgsSig.value, graph: graphSig.value, wm: null, selfId: 'alice', activeChannel: activeChSig.value };
+    });
+
+    const chipEl = chipCtrl.chip as unknown as FakeEl & { selected?: boolean; tone?: string; size?: string };
+    const [iconRef, labelRef, countRef] = chipEl.children as Array<FakeEl & { name?: string }>;
+    assert.equal(chipEl.tagName, 'IMP-CHIP');
+    assert.equal(chipEl.size, 'sm');
+    assert.equal(chipEl.dataset['quiet'], '');
+    assert.equal(chipEl.dataset['action'], 'toggle-waiting');
+    // Offline warm peekActive: 4 distinct main threads (root, reply, linked task role:human, linked goal), 0 GETs, idle unread skipped.
+    assert.equal(getCount, 0);
+    assert.equal(unreadSnapReads, 0);
+    assert.equal(fc.waitingCountSig.value, 4);
+    assert.equal(chipEl.tone, 'warn');
+    assert.equal(chipEl.selected, false);
+    assert.equal(chipEl.dataset['hasWaiting'], 'true');
+    assert.equal(chipEl.dataset['count'], '4');
+    assert.equal(chipEl.getAttribute('aria-label'), 'Waiting on me (4)');
+    assert.equal(iconRef!.name, 'hourglass');
+    assert.equal(labelRef!.textContent, 'Waiting on me');
+    assert.equal((countRef as unknown as { variant?: string }).variant, 'solid', 'standalone count badge avoids dot diamond');
+    assert.equal(countRef!.hidden, false);
+    assert.equal(countRef!.textContent, '4');
+    assert.equal(box.shortcuts.find((s) => s.id === 'waiting')?.count, 4);
+    assert.equal(box.shortcuts.find((s) => s.id === 'unread')?.count, undefined);
+    assert.equal(bar.hidden, true);
+
+    // Going live fires strictly 1 /api/waiting GET (no duplicate from chip or filter toggles).
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 10 });
+    await sleep(25);
+    assert.equal(getCount, 1);
+
+    // Channel switch recomputes immediately without firing another /api/waiting GET.
+    setParams({ channel: 'ops', q: 'ops', filter: 'unread,mentions,working' });
+    assert.equal(fc.waitingCountSig.value, 1);
+    assert.equal(countRef!.textContent, '1');
+    assert.equal(getCount, 1);
+
+    // Synchronous 0ms toggle preserves channel, thread, q, and sibling filter tokens.
+    chipEl.selected = true;
+    chipEl.dispatch('imp-change', { detail: { selected: true, value: 'waiting' } });
+    assert.equal(paramsSig.peek()['filter'], 'unread,mentions,working,waiting');
+    assert.equal(paramsSig.peek()['channel'], 'ops');
+    assert.equal(paramsSig.peek()['thread'], 'm-root');
+    assert.equal(paramsSig.peek()['q'], 'ops');
+    assert.equal(navCalls.at(-1)!['replace'], true);
+    assert.equal(chipEl.selected, true);
+    assert.equal(iconRef!.name, 'check');
+    assert.equal(bar.hidden, true);
+    assert.equal(getCount, 1);
+
+    // Syncs with swarm.feed.filter command + undo, and keeps chip pressed when last wait resolves (human reply).
+    const cmdRes = fc.command.run({ q: '', filter: 'waiting' }, {} as never) as { undo: () => void };
+    assert.deepEqual(model.value.filtered.map((m) => m.id), ['m-ops']);
+    assert.equal(wStore.ingestEvent({
+      kind: 'wait.resolved', seq: 11, target: 'm-ops',
+      payload: { node_id: 'm-ops', wait_target: 'human:alice', target_kind: 'human', reason: 'replied' },
+    }), true);
+    assert.equal(fc.waitingCountSig.value, 0);
+    assert.equal(chipEl.selected, true);
+    assert.equal(chipEl.tone, 'neutral');
+    assert.equal(chipEl.dataset['hasWaiting'], undefined);
+    assert.equal(chipEl.dataset['count'], '0');
+    assert.equal(chipEl.getAttribute('aria-label'), 'Waiting on me');
+    assert.equal(countRef!.hidden, true);
+    assert.equal(countRef!.textContent, '');
+    assert.equal(iconRef!.name, 'check');
+    assert.deepEqual(model.value.filtered, []);
+    assert.equal(agentSync.describeEmptyChatFilter('', model.value.shortcuts), 'Nothing is waiting on you in this channel.');
+
+    // Toggle off at 0ms restores full channel stream; undo/clearAll stay 1:1 synced.
+    chipEl.selected = false;
+    chipEl.dispatch('imp-change', { detail: { selected: false, value: 'waiting' } });
+    assert.equal(paramsSig.peek()['filter'], '');
+    assert.equal(chipEl.selected, false);
+    assert.equal(iconRef!.name, 'hourglass');
+    assert.deepEqual(model.value.filtered.map((m) => m.id), ['m-ops']);
+    cmdRes.undo();
+    assert.equal(chipEl.selected, true);
+    fc.clearAll(true);
+    assert.equal(chipEl.selected, false);
+    assert.equal(paramsSig.peek()['q'], '');
+    assert.equal(paramsSig.peek()['filter'], '');
+
+    // Live wait.opened while unfiltered bumps count; preserveDom keeps identical child nodes.
+    assert.equal(wStore.ingestEvent({
+      kind: 'wait.opened', seq: 12, target: 'm-ops',
+      payload: { node_id: 'm-ops', wait_target: 'role:human', target_kind: 'role' },
+    }), true);
+    assert.equal(fc.waitingCountSig.value, 1);
+    assert.equal(chipEl.tone, 'warn');
+    assert.equal(chipEl.children[0], iconRef);
+    assert.equal(chipEl.children[1], labelRef);
+    assert.equal(chipEl.children[2], countRef);
+
+    // Store switch (via params.store_id), authRequired (even with inline waiting_on), and HTTP 401 wipe count to 0.
+    setParams({ channel: '', store_id: 'other-store' });
+    assert.equal(fc.waitingCountSig.value, 0);
+    setParams({ store_id: '' });
+    assert.equal(fc.waitingCountSig.value, 4);
+    const seededTask = waiting.attachNodeWaiting(mkNode('t-inline', ['task', 'status:in_progress'], { status: 'in_progress', origin_message_id: 'm-task' }, 9), [wt('human', 'alice')]);
+    taskQuery.value = { ...taskQuery.peek(), items: [...taskQuery.peek().items, seededTask] };
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: true });
+    assert.equal(fc.waitingCountSig.value, 0);
+    taskQuery.value = { ...taskQuery.peek(), items: taskQuery.peek().items.slice(0, 2) };
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: false });
+    assert.equal(fc.waitingCountSig.value, 4);
+    mode = '401';
+    assert.equal(await wStore.refresh('default'), false);
+    assert.equal(fc.waitingCountSig.value, 0);
+    assert.equal(chipEl.dataset['hasWaiting'], undefined);
+    assert.equal(countRef!.hidden, true);
+    ac.abort();
+  });
+
+  it('renders clickable sibling Waiting on you button with isolated clear, hourglass tags & resolveThreadWaitTarget (task-400)', async () => {
+    const doc = new FakeDoc();
+    const host = doc.createElement('div');
+    const art = doc.createElement('article');
+    art.className = 'swarm-entry';
+    art.dataset['messageId'] = 'm-root';
+    let rowEvents = 0;
+    for (const ev of ['click', 'pointerdown', 'dblclick', 'keydown', 'keyup']) {
+      art.addEventListener(ev, () => { rowEvents += 1; });
+    }
+    host.appendChild(art);
+
+    const activated: Array<{ key: string; msgId: string | undefined }> = [];
+    const cleared: string[] = [];
+    const opened: string[] = [];
+    const rwMe: RolledWait = {
+      key: 'me', target: wt('human', 'alice'), targets: [wt('human', 'alice')], isMe: true,
+      sources: [{ nodeId: 'm-root', waitTarget: 'human:alice' }],
+    };
+    const rwAgent: RolledWait = {
+      key: 'agent:lead', target: wt('agent', 'lead'), targets: [wt('agent', 'lead')], isMe: false,
+      sources: [{ nodeId: 'm-root', waitTarget: 'agent:lead' }],
+    };
+    const rwBob: RolledWait = {
+      key: 'human:bob', target: wt('human', 'bob'), targets: [wt('human', 'bob')], isMe: false,
+      sources: [{ nodeId: 'm-root', waitTarget: 'human:bob' }],
+    };
+    const map = new Map([['m-root', [rwMe, rwBob, rwAgent]]]);
+    const actOpts = {
+      onActivate: (rw: RolledWait, msgId?: string) => activated.push({ key: rw.key, msgId }),
+      getLabel: () => 'Waiting on you — open thread to reply',
+    };
+    const linkOpts = {
+      onOpenAgent: (h: string) => opened.push(`agent:${h}`),
+      onOpenHuman: (h: string) => opened.push(`human:${h}`),
+    };
+
+    assert.equal(waiting.syncMountedWaiting(host as never, new Map(), map, (rw) => cleared.push(rw.key), linkOpts, actOpts), true);
+    const slot = art.querySelector(':scope > .swarm-entry-waiting')!;
+    const [pillMe, pillBob, pillAgent] = slot.children;
+    const actBtn = pillMe!.querySelector('.swarm-wait-action')!;
+    const clrBtn = pillMe!.querySelector('.swarm-wait-clear')!;
+    assert.equal(pillMe!.dataset['clickable'], 'true');
+    assert.equal(actBtn.tagName, 'BUTTON');
+    assert.equal(actBtn.type, 'button');
+    assert.equal(actBtn.dataset['part'], 'waiting-action');
+    assert.equal(actBtn.dataset['action'], 'open-waiting');
+    assert.equal(actBtn.getAttribute('aria-label'), 'Waiting on you — open thread to reply');
+    assert.equal(actBtn.parentElement, pillMe);
+    assert.equal(clrBtn.parentElement, pillMe);
+    assert.equal(actBtn.contains(clrBtn), false, 'no nested clear button');
+    assert.equal(clrBtn.contains(actBtn), false, 'no nested action button');
+    assert.equal(actBtn.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
+    assert.equal(actBtn.querySelector('.swarm-wait-label')!.allText(), 'Waiting on you');
+    assert.equal(pillBob!.querySelector('.swarm-wait-action'), null, 'other human pill stays non-button');
+    assert.equal(pillAgent!.querySelector('.swarm-wait-action'), null, 'agent pill stays non-button');
+    assert.equal(pillBob!.dataset['clickable'], undefined);
+
+    // Identical re-sync preserves sibling button DOM identity.
+    assert.equal(waiting.syncMountedWaiting(host as never, map, map, (rw) => cleared.push(rw.key), linkOpts, actOpts), false);
+    assert.equal(pillMe!.querySelector('.swarm-wait-action'), actBtn);
+    assert.equal(pillMe!.querySelector('.swarm-wait-clear'), clrBtn);
+
+    // Isolated activation, keyboard stopPropagation, clear, and @agent/@human links.
+    actBtn.dispatch('pointerdown');
+    actBtn.dispatch('keydown', { key: 'Enter' });
+    actBtn.dispatch('keyup', { key: 'Enter' });
+    actBtn.dispatch('keydown', { key: ' ' });
+    actBtn.click();
+    assert.deepEqual(activated, [{ key: 'me', msgId: 'm-root' }]);
+    assert.deepEqual(cleared, []);
+    clrBtn.click();
+    assert.deepEqual(activated, [{ key: 'me', msgId: 'm-root' }], 'clicking clear never activates');
+    assert.deepEqual(cleared, ['me']);
+    pillBob!.querySelector('.swarm-agent-ref')!.click();
+    pillAgent!.querySelector('.swarm-agent-ref')!.click();
+    assert.deepEqual(opened, ['human:bob', 'agent:lead']);
+    assert.equal(rowEvents, 0, 'zero events leak to parent article');
+
+    // resolveThreadWaitTarget: root, latest reply, clicked row, mixed msg+task, task-only, goal-only, and multi-task.
+    const msgs = new Map<string, { seq?: number; createdAt?: number }>([
+      ['m-root', { seq: 1, createdAt: 100 }],
+      ['m-r1', { seq: 2, createdAt: 200 }],
+      ['m-r2', { seq: 5, createdAt: 500 }],
+    ]);
+    const kinds: Record<string, 'message' | 'task' | 'goal' | 'other'> = {
+      'task-9': 'task',
+      'task-10': 'task',
+      'goal-1': 'goal',
+    };
+    const resolve = (nodeIds: string[], rowMessageId?: string) => waiting.resolveThreadWaitTarget(
+      { sources: nodeIds.map((nodeId) => ({ nodeId, waitTarget: 'human:alice' })) },
+      { rootId: 'm-root', messagesById: msgs, rowMessageId, getNodeKind: (id) => kinds[id] },
+    );
+    assert.deepEqual(resolve(['m-root']), { kind: 'message', messageId: 'm-root' });
+    assert.deepEqual(resolve(['m-root', 'm-r1', 'm-r2']), { kind: 'message', messageId: 'm-r2' });
+    assert.deepEqual(resolve(['m-root', 'm-r1', 'm-r2'], 'm-r1'), { kind: 'message', messageId: 'm-r1' });
+    assert.deepEqual(resolve(['m-r1', 'task-9']), { kind: 'message', messageId: 'm-r1' });
+    assert.deepEqual(resolve(['task-9']), { kind: 'task', taskId: 'task-9' });
+    assert.deepEqual(resolve(['task-9', 'task-10']), { kind: 'task', taskId: 'task-9' });
+    assert.deepEqual(resolve(['goal-1']), { kind: 'message', messageId: 'm-root' });
+    assert.deepEqual(resolve(['goal-1'], 'm-r1'), { kind: 'message', messageId: 'm-r1' });
+    assert.deepEqual(resolve(['task-9', 'goal-1']), { kind: 'message', messageId: 'm-root' });
+
+    // Canonical triad icons (at-sign, mail, hourglass) on Chat & Thread search tags.
+    const searchTags = await import('../search_tags.ts');
+    for (const list of [searchTags.CHAT_SEARCH_TAGS, searchTags.THREAD_SEARCH_TAGS]) {
+      assert.equal(list.find((t) => t.tag === 'mention')?.icon, 'at-sign');
+      assert.equal(list.find((t) => t.tag === 'unread')?.icon, 'mail');
+      assert.equal(list.find((t) => t.tag === 'waiting:me')?.icon, 'hourglass');
+      assert.equal(list.find((t) => t.tag === 'waiting')?.icon, 'hourglass');
+    }
   });
 });

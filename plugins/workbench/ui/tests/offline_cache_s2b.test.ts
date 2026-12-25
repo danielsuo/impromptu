@@ -1688,6 +1688,28 @@ describe('Offline Cache S2b: sync L1 peekPage, O(1) LRU, <=100ms isolation/wipe,
     assert.equal(liveUrls.size, 0);
     assert.ok(performance.now() - tBc <= 100, 'BroadcastChannel thumb wipe <= 100 ms');
 
+    // (g2) M0.4: unsupported/failed thumbnail statuses (400/415/422/500/501/502/503) fall back
+    //      cleanly to full-res, while 403/404/401 stay fail-closed with zero full-res retry.
+    for (const [idx, code] of [400, 415, 422, 500, 501, 502, 503].entries()) {
+      const fbId = (0x80 + idx).toString(16).padStart(64, '0');
+      const before = fetches.length;
+      nextStatus = code;
+      const lease = await cache.acquireBlobUrl(fbId, { thumbWidth: 320 });
+      assert.equal(lease.size, fullBytes.byteLength, `status ${code} must fall back to full-res`);
+      assert.deepEqual(
+        fetches.slice(before).map((f) => f.url),
+        [`/api/blobs/${fbId}?w=320`, `/api/blobs/${fbId}`],
+      );
+      lease.release();
+    }
+    for (const [idx, code] of [403, 404].entries()) {
+      const denyId = (0x90 + idx).toString(16).padStart(64, '0');
+      const before = fetches.length;
+      nextStatus = code;
+      await assert.rejects(cache.acquireBlobUrl(denyId, { thumbWidth: 320 }), { status: code });
+      assert.deepEqual(fetches.slice(before).map((f) => f.url), [`/api/blobs/${denyId}?w=320`]);
+    }
+
     // (h) 401 response during thumbnail fetch triggers handleAuthRequired wipe.
     nextStatus = 401;
     const clearsBefore401 = remoteClears;

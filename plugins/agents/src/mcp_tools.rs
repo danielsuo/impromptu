@@ -1367,14 +1367,13 @@ fn swarm_tool_specs() -> Vec<McpToolSpec> {
                 let to = opt_str_vec(args.get("to"));
                 let id = format!("msg-{}", &generate_store_uid()?[..12]);
                 let now = epoch_now_ms();
-                let mut tags = vec![
+                let effective_thread_id = thread_id.as_deref().unwrap_or(&id);
+                let tags = vec![
                     NODE_KIND_MESSAGE.into(),
                     format!("channel:{channel}"),
                     format!("agent_session:{}", ctx.session_id),
+                    format!("thread:{effective_thread_id}"),
                 ];
-                if let Some(tid) = &thread_id {
-                    tags.push(format!("thread:{tid}"));
-                }
                 let mut ops = vec![CommitOp::PutNode {
                     id: Some(id.clone()),
                     tags,

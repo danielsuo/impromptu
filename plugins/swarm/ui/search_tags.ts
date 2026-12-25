@@ -12,6 +12,8 @@ import {
   matchesSearchTags,
   registerPageSearch,
   sanitizeNodeSearchTag,
+  VIEW_TAG_PREFIX,
+  isValidSourceView,
   splitSearchTagTokens,
 } from '@imp/components/omnibox_helpers.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
@@ -64,12 +66,14 @@ import {
   threadPrefetchRev,
 } from './embed_pool.js';
 import {
+  MENTION_BADGE_ICON,
   SWARM_PREFETCH_DWELL_MS,
   SWARM_PREFETCH_FRESH_MS,
   SWARM_PREFETCH_IDLE_TOP_N,
   SWARM_PREFETCH_MAX_CONCURRENCY,
   SWARM_PREFETCH_NAV_YIELD_MS,
   type SwarmPrefetchDwellSource,
+  UNREAD_BADGE_ICON,
   clearHydratedThreads,
   isDirectSelfMention,
   pickTopUnreadThreads,
@@ -108,7 +112,7 @@ export const HAS_WAITING_TAG_RE = /(?:^|\s)#waiting(?::\S*)?(?:\s|$)/i;
 
 const MSG_TAG_EXCLUDE: SearchTagExclude = {
   tags: new Set(['message', 'post', 'event', 'waiting', TAG_SWARM_WAKE]),
-  prefixes: ['waiting:', 'channel:', 'swarm:', `${TAG_SWARM_WAKE}:`],
+  prefixes: ['waiting:', 'channel:', VIEW_TAG_PREFIX, 'swarm:', `${TAG_SWARM_WAKE}:`],
 };
 
 const AGENT_TAG_EXCLUDE: SearchTagExclude = {
@@ -117,20 +121,20 @@ const AGENT_TAG_EXCLUDE: SearchTagExclude = {
 };
 
 export const CHAT_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
-  { tag: 'unread', description: 'Unread messages or replies', icon: 'inbox', alwaysShow: true },
+  { tag: 'unread', description: 'Unread messages or replies', icon: UNREAD_BADGE_ICON, alwaysShow: true },
   { tag: 'working', description: 'Active agent turn or linked work', icon: 'bot', alwaysShow: true },
-  { tag: 'waiting:me', description: 'Waiting on you', icon: 'user', alwaysShow: true },
-  { tag: 'waiting', description: 'Has active wait', icon: 'user' },
-  { tag: 'mention', description: 'Mentions you', icon: 'user', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
+  { tag: 'mention', description: 'Mentions you', icon: MENTION_BADGE_ICON, alwaysShow: true },
   { tag: 'attachment', description: 'Has attachment', icon: 'paperclip', alwaysShow: true },
 ]);
 
 export const THREAD_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
-  { tag: 'unread', description: 'Unread replies in this thread', icon: 'inbox', alwaysShow: true },
+  { tag: 'unread', description: 'Unread replies in this thread', icon: UNREAD_BADGE_ICON, alwaysShow: true },
   { tag: 'working', description: 'Active agent turn', icon: 'bot', alwaysShow: true },
-  { tag: 'waiting:me', description: 'Waiting on you', icon: 'user', alwaysShow: true },
-  { tag: 'waiting', description: 'Has active wait', icon: 'user' },
-  { tag: 'mention', description: 'Mentions you', icon: 'user', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
+  { tag: 'mention', description: 'Mentions you', icon: MENTION_BADGE_ICON, alwaysShow: true },
   { tag: 'attachment', description: 'Has attachment', icon: 'paperclip', alwaysShow: true },
   { tag: 'root', description: 'Thread root message', icon: 'message-circle' },
 ]);
@@ -219,6 +223,12 @@ export function collectMessageSearchTags(msg: GraphMessage, ctx: MessageSearchTa
   }
   if (ctx.isRoot) out.add('root');
   if (msg.isAudit) out.add('audit');
+  if (isValidSourceView(msg.sourceView)) out.add(`${VIEW_TAG_PREFIX}${msg.sourceView}`);
+  if (ctx.replies) {
+    for (const r of ctx.replies) {
+      if (isValidSourceView(r.sourceView)) out.add(`${VIEW_TAG_PREFIX}${r.sourceView}`);
+    }
+  }
   for (const t of collectRealMessageTags(msg, ctx.replies)) out.add(t);
   return [...out];
 }
@@ -556,6 +566,7 @@ export function createThreadSearch(opts: {
 }): {
   readonly filterRows: (vm: ThreadSearchView) => readonly StreamRow[];
   readonly hideEmpty: () => void;
+  readonly clearIfActive: () => boolean;
 } {
   const { doc, wrap, feed, ctx, bus, readStore, viewModel } = opts;
   const persisted = typeof ctx.state.local === 'function'
@@ -725,6 +736,11 @@ export function createThreadSearch(opts: {
 
   return {
     hideEmpty,
+    clearIfActive(): boolean {
+      if (!filterActive.peek()) return false;
+      setFilter('');
+      return true;
+    },
     filterRows(vm): readonly StreamRow[] {
       const q = queryFor(vm.rootId, true);
       if (!q) { hideEmpty(); return vm.rows; }

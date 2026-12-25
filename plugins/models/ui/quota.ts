@@ -11,7 +11,7 @@ import { ImpElement, type PropSpec, defineComponent } from '@imp/components/elem
 import { defineIcon } from '@imp/components/icon';
 import { type ImpInput, type InputValueDetail, defineInput } from '@imp/components/input';
 import { defineMeter } from '@imp/components/meter';
-import { type PageSearchItem, registerPageSearch } from '@imp/components/omnibox_search';
+import { type PageSearchItem, isPlainEscape, registerPageSearch } from '@imp/components/omnibox_search';
 import '@imp/components/select';
 import type { ImpSelect, SelectOption } from '@imp/components/select';
 import { defineSkeleton } from '@imp/components/skeleton';
@@ -431,7 +431,7 @@ export class ImpModelsQuotaView extends ImpElement {
     if (this.isConnected) this.#render();
   }
 
-  clearFilters(): void {
+  clearFilters(opts?: { readonly replace?: boolean }): void {
     this.#query = '';
     this.#provider = '';
     this.#visibility = 'usable';
@@ -439,7 +439,7 @@ export class ImpModelsQuotaView extends ImpElement {
     if (this.#providerSelect) this.#providerSelect.value = '';
     if (this.#visibilitySelect) this.#visibilitySelect.value = 'usable';
     if (this.isConnected) this.#render();
-    this.#emitRoute();
+    this.#emitRoute(opts?.replace ? { replace: true } : undefined);
     this.bumpEpoch();
   }
 
@@ -496,7 +496,7 @@ export class ImpModelsQuotaView extends ImpElement {
         this.bumpEpoch();
       },
       clearFilter: () => {
-        this.clearFilters();
+        this.clearFilters({ replace: true });
       },
       getItems: () => this.#buildSearchItems(),
     }, signal);
@@ -505,6 +505,18 @@ export class ImpModelsQuotaView extends ImpElement {
       'imp-change',
       (ev) => this.#selectScope((ev as CustomEvent<TabsChangeDetail>).detail.value),
       { signal },
+    );
+
+    this.#searchInput!.addEventListener(
+      'keydown',
+      (ev) => {
+        if (!isPlainEscape(ev, Boolean(this.#searchInput?.composing))) return;
+        if (!this.#query && !this.#provider && this.#visibility === 'usable') return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.clearFilters({ replace: true });
+      },
+      { capture: true, signal },
     );
 
     this.#searchInput!.addEventListener(
@@ -1418,7 +1430,7 @@ export class ImpModelsQuotaView extends ImpElement {
   #syncSearchState(activeScope: QuotaScopeFilter): void {
     const inModels = activeScope === 'models';
     const q = inModels ? this.#query.trim() : '';
-    const active = inModels && (q.length > 0 || this.#provider.length > 0 || this.#visibility !== 'usable');
+    const active = inModels && (this.#query.length > 0 || this.#provider.length > 0 || this.#visibility !== 'usable');
     if (this.#searchFilter.peek() !== q) this.#searchFilter.value = q;
     if (this.#searchActive.peek() !== active) this.#searchActive.value = active;
     this.#searchVersion.value = this.#searchVersion.peek() + 1;

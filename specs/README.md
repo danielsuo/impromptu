@@ -136,7 +136,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`store.md`](store.md) | Typed nodes, typed edges, O(1) schema registry, and edge backfill. | 2026-12-22 |
 | [`tool-access.md`](tool-access.md) | Default agent toolsets, DoorClass risk tiers, and safe escalation. | 2026-12-22 |
 | [`visual-style.md`](visual-style.md) | Calm operational workbench tokens, component rules, and UI rubric. | 2026-12-24 |
-| [`workbench.md`](workbench.md) | Three-plugin Workbench shell, omnibox, settings, quota, and chat. | 2026-12-23 |
+| [`workbench.md`](workbench.md) | Three-plugin Workbench shell, omnibox, settings, quota, and chat. | 2026-12-24 |
 | [`workflows.md`](workflows.md) | Composing multi-step workflows externally over imp spawn and Context. | 2026-12-22 |
 
 <!-- mdformat on -->

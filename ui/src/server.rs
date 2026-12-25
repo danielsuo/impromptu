@@ -181,6 +181,7 @@ pub struct ServerHandle {
     addr: SocketAddr,
     ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
     frames: Arc<crate::frame::FrameRegistry>,
+    plugin_versions: crate::upgrade::PluginVersionRegistry,
     stop: CancellationToken,
     stores: ServerStores,
     restart_target: Arc<StdMutex<Option<PathBuf>>>,
@@ -192,6 +193,9 @@ impl ServerHandle {
     }
     pub fn frame_registry(&self) -> &crate::frame::FrameRegistry {
         &self.frames
+    }
+    pub fn plugin_versions(&self) -> &crate::upgrade::PluginVersionRegistry {
+        &self.plugin_versions
     }
     pub fn mint_turn_token(
         &self,
@@ -613,6 +617,9 @@ fn spawn_ui_plugin_host(
         ),
     };
     host.attach_setup(setup_rt);
+    if let Some(ref versions) = cfg.plugin_versions {
+        host.attach_versions(versions.0.clone());
+    }
     let agents = crate::agents_rpc::AgentsHostState::attach(&host);
     let host_loop_task = host.spawn_loop(stop.clone());
     let mut active_rx = active.subscribe();
@@ -1125,6 +1132,7 @@ pub async fn start_server_with(
         .layer(middleware::from_fn(normalize_http2_authority_middleware));
     let sc = stop.clone();
     let task_stores = stores.clone();
+    let plugin_versions = plugin_host.versions().clone();
     let task = tokio::spawn(async move {
         let _keep_upd_rx = update_status_rx;
         let shutdown_stores = task_stores.clone();
@@ -1158,6 +1166,7 @@ pub async fn start_server_with(
         addr,
         ui_drive,
         frames,
+        plugin_versions,
         stop,
         stores,
         restart_target,

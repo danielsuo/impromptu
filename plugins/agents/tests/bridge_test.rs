@@ -7,21 +7,23 @@
 use async_trait::async_trait;
 use impromptu_agents::wire::{
     AgentCapabilities, AgentEvent, AgentRuntimeDescriptor, AgentSessionSpec, AgentToolPolicy,
-    CancelReason, DefaultAgentPreset, DoorClass, EmptyParams, InteractionDecision,
-    McpMountTransport, RuntimeSessionHandle, SessionIsolation, SessionOpenMode, SessionStatus,
-    SteerInput, TurnCompletionStatus, TurnInput,
+    CancelReason, DefaultAgentPreset, DoorClass, EmptyParams, InteractionDecision, McpMountSpec,
+    McpMountTransport, RuntimeSessionHandle, SessionBridgeRefs, SessionIsolation, SessionOpenMode,
+    SessionStatus, SteerInput, TurnCompletionStatus, TurnInput,
 };
 use impromptu_agents::{
     constant_time_token_eq, generate_session_token, is_forbidden_mcp_capability,
-    is_forbidden_mcp_tool, register_agent_schemas_on_store, send_hook_callback,
-    send_raw_hook_callback, AgentCoordinator, AgentEventSink, AgentRuntime, AgentsConfigSet,
-    CoordinatorBridgeConfig, CreateSessionRequest, CronTriggerStatus, ForkSessionRequest,
-    HookDecision, HookDispatcher, HookEventKind, McpBridgeDescriptor, McpToolRegistry, McpToolSpec,
-    ResumeSessionRequest, SessionBridgeDescriptors, EDGE_DERIVED_FROM, EDGE_RELATES_TO,
-    FORBIDDEN_MCP_CAPABILITIES, FORBIDDEN_MCP_TOOLS, IMPROMPTU_MCP_MOUNT_NAME,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    JSONRPC_PERMISSION_DENIED, MCP_PROTOCOL_VERSION_2025, MCP_SESSION_ID_HEADER,
+    is_forbidden_mcp_tool, read_loopback_mcp_bearer_token, register_agent_schemas_on_store,
+    send_hook_callback, send_raw_hook_callback, AgentCoordinator, AgentEventSink, AgentRuntime,
+    AgentsConfigSet, CoordinatorBridgeConfig, CreateSessionRequest, CronTriggerStatus,
+    ForkSessionRequest, HookDecision, HookDispatcher, HookEventKind, McpBridgeDescriptor,
+    McpToolRegistry, McpToolSpec, ResumeSessionRequest, SessionBridgeDescriptors,
+    EDGE_DERIVED_FROM, EDGE_RELATES_TO, FORBIDDEN_MCP_CAPABILITIES, FORBIDDEN_MCP_TOOLS,
+    IMPROMPTU_MCP_MOUNT_NAME, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JSONRPC_PERMISSION_DENIED,
+    MCP_PROTOCOL_VERSION_2025, MCP_SESSION_ID_HEADER,
 };
+use impromptu_agents::mcp_bridge::MAX_MCP_BEARER_TOKEN_BYTES;
 use impromptu_core::redact::REDACTED;
 use impromptu_core::{Context, Func, Output};
 use impromptu_store::{
@@ -577,6 +579,30 @@ async fn loopback_mcp_strict_bind_constant_time_bearer_auth_and_revocation() {
         init_body["result"]["serverInfo"]["name"],
         IMPROMPTU_MCP_MOUNT_NAME
     );
+
+    // MCP protocolVersion negotiation: newer Streamable HTTP clients receive our latest supported
+    // version (2025-03-26), while explicit 2024-11-05 stays on 2024-11-05.
+    for (requested, expected) in [
+        ("2025-06-18", MCP_PROTOCOL_VERSION_2025),
+        ("2025-11-25", MCP_PROTOCOL_VERSION_2025),
+        ("2024-11-05", "2024-11-05"),
+    ] {
+        let mut req = init_req.clone();
+        req["params"]["protocolVersion"] = json!(requested);
+        let resp = client
+            .post(&desc1.endpoint_url)
+            .bearer_auth(desc1.bearer_token())
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "requested {requested}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["result"]["protocolVersion"], expected,
+            "requested {requested}"
+        );
+    }
 
     // Forged Mcp-Session-Id rejected with 404.
     let bad_mcp_sid = client
@@ -1436,6 +1462,35 @@ two_way = "allow"
     .await;
     assert!(conv["count"].as_u64().unwrap() >= 1);
 
+    // Root `store_reply` (omitting `thread_id`) tags itself with `thread:<id>` so a peer agent
+    // calling `store_conversation(thread_id)` sees both the root message and replies.
+    let root_msg = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "text": "agy root kickoff", "channel": "dev" }),
+    )
+    .await;
+    let root_tid = root_msg["thread_id"].as_str().unwrap().to_string();
+    let _child_msg = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "text": "claude follow-up", "channel": "dev", "thread_id": root_tid }),
+    )
+    .await;
+    let root_conv = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_conversation",
+        json!({ "thread_id": root_tid }),
+    )
+    .await;
+    assert_eq!(root_conv["count"], 2, "root + reply must both appear: {root_conv}");
+    let root_conv_raw = root_conv.to_string();
+    assert!(root_conv_raw.contains("agy root kickoff"), "{root_conv_raw}");
+    assert!(root_conv_raw.contains("claude follow-up"), "{root_conv_raw}");
+
     let spawned = mcp_call_ok(
         &client,
         &mcp,
@@ -2028,10 +2083,38 @@ mcp_capabilities = ["store"]
         String::from_utf8_lossy(&out_mod.stderr)
     );
     let stdout_mod = String::from_utf8(out_mod.stdout).unwrap();
+    let mod_json: Value = serde_json::from_str(&stdout_mod)
+        .unwrap_or_else(|e| panic!("hook.sh modify stdout must be valid JSON ({e}): {stdout_mod}"));
     assert!(
-        stdout_mod.contains("run --safe"),
-        "expected modified command in hook.sh stdout: {stdout_mod}"
+        mod_json.get("decision").is_none(),
+        "top-level `decision` must be omitted for non-block hook outcomes: {mod_json}"
     );
+    assert_eq!(
+        mod_json["hookSpecificOutput"]["hookEventName"],
+        json!("PreToolUse")
+    );
+    assert_eq!(
+        mod_json["hookSpecificOutput"]["permissionDecision"],
+        json!("allow")
+    );
+    assert_eq!(
+        mod_json["hookSpecificOutput"]["updatedInput"]["command"],
+        json!("run --safe")
+    );
+
+    let out_allow = run_script(
+        HookEventKind::PreToolUse,
+        json!({ "tool_name": "Bash", "tool_input": { "command": "echo ok" } }),
+    )
+    .await;
+    assert_eq!(
+        out_allow.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_allow.stderr)
+    );
+    let stdout_allow = String::from_utf8(out_allow.stdout).unwrap();
+    assert!(stdout_allow.is_empty(), "{stdout_allow}");
 
     let out_blk = run_script(
         HookEventKind::PreToolUse,
@@ -2039,6 +2122,8 @@ mcp_capabilities = ["store"]
     )
     .await;
     assert_eq!(out_blk.status.code(), Some(2));
+    let blk_json: Value = serde_json::from_slice(&out_blk.stdout).unwrap();
+    assert_eq!(blk_json["decision"], json!("block"));
     assert!(String::from_utf8_lossy(&out_blk.stderr).contains("destructive command blocked"));
 
     // Verify all 5 HookPhase variants were recorded as canonical AgentEvent::HookFired on the Tape,
@@ -2343,4 +2428,100 @@ mcp_capabilities = ["store"]
         0,
         "runtime_root must have zero leftover session-* dirs after Drop"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_loopback_mcp_bearer_token_enforces_strict_boundary() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+    let tok_file = tmp.path().join("mcp.token");
+    std::fs::write(&tok_file, "tok_abc-123_XYZ\n").unwrap();
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mk_mount = |name: &str, url: &str, has_bearer_auth: bool| McpMountSpec {
+        name: name.into(),
+        transport: McpMountTransport::StreamableHttp { url: url.into() },
+        capabilities: vec!["store".into()],
+        has_bearer_auth,
+    };
+    let refs = SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some(tok_file.to_string_lossy().into_owned()),
+        hook_script_path: None,
+    };
+
+    for ok_url in ["http://127.0.0.1:8787/mcp", "http://[::1]:8787/mcp"] {
+        let got = read_loopback_mcp_bearer_token(&mk_mount("impromptu", ok_url, true), Some(&refs))
+            .unwrap()
+            .expect("valid loopback token");
+        assert_eq!(got.as_str(), "tok_abc-123_XYZ", "{ok_url}");
+    }
+
+    // Mismatched mount name, missing bridges, or has_bearer_auth=false return Ok(None).
+    assert!(
+        read_loopback_mcp_bearer_token(&mk_mount("other", "http://127.0.0.1:8787/mcp", true), Some(&refs))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_loopback_mcp_bearer_token(&mk_mount("impromptu", "http://127.0.0.1:8787/mcp", false), Some(&refs))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_loopback_mcp_bearer_token(&mk_mount("impromptu", "http://127.0.0.1:8787/mcp", true), None)
+            .unwrap()
+            .is_none()
+    );
+
+    // Non-loopback, localhost, https, userinfo, or port-0 URLs fail closed.
+    for bad_url in [
+        "http://example.com:8787/mcp",
+        "http://localhost:8787/mcp",
+        "https://127.0.0.1:8787/mcp",
+        "http://127.0.0.1@example.com:8787/mcp",
+        "http://127.0.0.1:0/mcp",
+        "http://127.0.0.1:+8080/mcp",
+        "http://127.0.0.1/mcp",
+    ] {
+        assert!(
+            read_loopback_mcp_bearer_token(&mk_mount("impromptu", bad_url, true), Some(&refs)).is_err(),
+            "must reject {bad_url}"
+        );
+    }
+
+    // Relative path, symlink, group/world-readable mode, oversized, and CRLF/whitespace fail closed.
+    let rel_refs = SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some("relative.token".into()),
+        hook_script_path: None,
+    };
+    let good_mount = mk_mount("impromptu", "http://127.0.0.1:8787/mcp", true);
+    assert!(read_loopback_mcp_bearer_token(&good_mount, Some(&rel_refs)).is_err());
+
+    let link = tmp.path().join("link.token");
+    symlink(&tok_file, &link).unwrap();
+    let link_refs = SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some(link.to_string_lossy().into_owned()),
+        hook_script_path: None,
+    };
+    assert!(read_loopback_mcp_bearer_token(&good_mount, Some(&link_refs)).is_err());
+
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_loopback_mcp_bearer_token(&good_mount, Some(&refs)).is_err());
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    std::fs::write(&tok_file, "a".repeat(MAX_MCP_BEARER_TOKEN_BYTES + 1)).unwrap();
+    assert!(read_loopback_mcp_bearer_token(&good_mount, Some(&refs)).is_err());
+
+    for bad_tok in ["", "   ", "abc def", "abc\r\nX-Injected: 1"] {
+        std::fs::write(&tok_file, bad_tok).unwrap();
+        assert!(
+            read_loopback_mcp_bearer_token(&good_mount, Some(&refs)).is_err(),
+            "must reject token {bad_tok:?}"
+        );
+    }
 }

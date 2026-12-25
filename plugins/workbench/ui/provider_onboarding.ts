@@ -9,6 +9,7 @@ import {defineSwitch, type ImpSwitch} from '@imp/components/switch';
 import {toast} from '@imp/components/toast';
 import {copyText} from '@imp/core/format';
 import type {ImpClient} from '@imp/core/host/client';
+import {LOADING_DELAY_MS} from '@imp/core/motion';
 
 /** Canonical Settings section ID for harness and model provider onboarding. */
 export const PROVIDERS_SECTION_ID = 'providers' as const;
@@ -214,10 +215,17 @@ export interface ProviderVerifyResponse {
 
 /** Typed client contract for provider setup, secrets, verify, and toggle routes. */
 export interface ProviderSetupApi {
-  listSetup(signal?: AbortSignal): Promise<ProviderSetupOverview>;
+  listSetup(signal?: AbortSignal, opts?: { readonly refresh?: boolean }): Promise<ProviderSetupOverview>;
   putSecret(plugin: string, req: ProviderPutSecretRequest, signal?: AbortSignal): Promise<ProviderSecretMutationResponse>;
   verifySetup(plugin: string, secretKey?: string, signal?: AbortSignal): Promise<ProviderVerifyResponse>;
   togglePlugin(plugin: string, enabled: boolean, signal?: AbortSignal): Promise<void>;
+}
+
+/** Partitioned, redacted cache slot backing frame-0 provider onboarding SWR. */
+export interface ProviderSetupCache {
+  peek(): unknown;
+  save(overview: ProviderSetupOverview): void;
+  clear(status?: number): void;
 }
 
 /** Optional display metadata sourced from the Settings snapshot section. */
@@ -226,21 +234,34 @@ export interface ProviderMeta {
   readonly description?: string;
 }
 
+/** Summary counts reported to a host disclosure header. */
+export interface ProviderOnboardingSummary {
+  readonly total: number;
+  readonly enabled: number;
+  readonly matched: number;
+  readonly loaded: boolean;
+}
+
 /** Configuration passed when mounting the provider onboarding section. */
 export interface ProviderOnboardingOptions {
   readonly api: ProviderSetupApi;
+  readonly cache?: ProviderSetupCache;
   readonly getFilter: () => { readonly query: string; readonly modifiedOnly: boolean; readonly section: string };
   readonly isOffline: () => boolean;
   readonly getMeta?: (plugin: string) => ProviderMeta | null;
   readonly setEnabled: (plugin: string, enabled: boolean) => Promise<boolean>;
   readonly onVisibilityChange?: (visible: boolean) => void;
+  readonly container?: HTMLElement;
+  readonly isExpanded?: () => boolean;
+  readonly onSummaryChange?: (summary: ProviderOnboardingSummary) => void;
   readonly signal: AbortSignal;
 }
 
 /** Handle controlling a mounted provider onboarding section. */
 export interface MountedProviderOnboarding {
   sync(): void;
-  refresh(): Promise<void>;
+  refresh(opts?: { readonly force?: boolean }): Promise<void>;
+  reset(): void;
   isVisible(): boolean;
 }
 
@@ -492,20 +513,250 @@ export function filterProviders(
   });
 }
 
-/** Creates `no-store` HTTP callers for provider setup backed by `ImpClient`. */
+const SETUP_STATES = new Set(['ready', 'needs_binary', 'outdated', 'needs_auth', 'needs_secret', 'error']);
+const SECRET_BACKENDS = new Set(['keychain', 'vault', 'environment']);
+const AUTH_SOURCES = new Set(['cli_auth', 'keychain', 'vault', 'environment']);
+const STEP_KINDS = new Set(['detect', 'install', 'auth', 'secret', 'verify']);
+const STEP_STATUSES = new Set(['complete', 'skipped', 'action_required', 'optional', 'pending']);
+const FRESH_STATUSES = new Set(['fresh', 'stale', 'future', 'missing', 'invalid']);
+const VALIDATE_KINDS = new Set(['http_get', 'auth_probe', 'rpc']);
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const asStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+const asNum = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+const asUrl = (v: unknown): string | undefined =>
+  typeof v === 'string' ? (safeHttpsUrl(v) ?? undefined) : undefined;
+const asStrArr = (v: unknown): string[] | undefined =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+const pickStrs = (src: Record<string, unknown>, dst: Record<string, unknown>, keys: readonly string[]): void => {
+  for (const k of keys) {
+    const v = src[k];
+    if (typeof v === 'string') dst[k] = v;
+  }
+};
+const pickBools = (src: Record<string, unknown>, dst: Record<string, unknown>, keys: readonly string[]): void => {
+  for (const k of keys) {
+    const v = src[k];
+    if (typeof v === 'boolean') dst[k] = v;
+  }
+};
+
+function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
+  if (!isObj(raw)) return null;
+  const plugin = asStr(raw['plugin']);
+  const state = asStr(raw['state']);
+  const badge = asStr(raw['badge']);
+  const summary = asStr(raw['summary']);
+  if (
+    !plugin ||
+    typeof raw['enabled'] !== 'boolean' ||
+    raw['has_setup'] !== true ||
+    !state ||
+    !SETUP_STATES.has(state) ||
+    badge === undefined ||
+    summary === undefined
+  ) {
+    return null;
+  }
+  const out: Record<string, unknown> = {
+    plugin,
+    enabled: raw['enabled'],
+    has_setup: true,
+    state,
+    badge,
+    summary,
+  };
+  pickBools(raw, out, ['default_enabled', 'is_harness_provider']);
+  pickStrs(raw, out, ['next_action']);
+
+  if (Array.isArray(raw['binaries'])) {
+    const bins: Record<string, unknown>[] = [];
+    for (const b of raw['binaries']) {
+      if (!isObj(b)) continue;
+      const name = asStr(b['name']);
+      const binary = asStr(b['binary']);
+      const bs = asStr(b['state']);
+      if (name === undefined || !binary || !bs || !SETUP_STATES.has(bs)) continue;
+      const bo: Record<string, unknown> = { name, binary, state: bs };
+      pickBools(b, bo, ['optional']);
+      pickStrs(b, bo, ['detected_version', 'min_version']);
+      const du = asUrl(b['docs_url']);
+      if (du) bo['docs_url'] = du;
+      if (Array.isArray(b['install_recipes'])) {
+        const recs: Record<string, unknown>[] = [];
+        for (const rc of b['install_recipes']) {
+          if (!isObj(rc)) continue;
+          const id = asStr(rc['id']);
+          const command = asStr(rc['command']);
+          if (!id || !command) continue;
+          const ro: Record<string, unknown> = { id, command };
+          pickStrs(rc, ro, ['label']);
+          pickBools(rc, ro, ['prerequisite_present']);
+          const rdu = asUrl(rc['docs_url']);
+          if (rdu) ro['docs_url'] = rdu;
+          recs.push(ro);
+        }
+        bo['install_recipes'] = recs;
+      }
+      bins.push(bo);
+    }
+    out['binaries'] = bins;
+  }
+
+  if (isObj(raw['auth']) && typeof raw['auth']['authenticated'] === 'boolean') {
+    const a = raw['auth'];
+    const ao: Record<string, unknown> = { authenticated: a['authenticated'] };
+    pickStrs(a, ao, ['label', 'help']);
+    pickBools(a, ao, ['satisfied_by_secret']);
+    const cmd = asStrArr(a['login_cmd']);
+    if (cmd) ao['login_cmd'] = cmd;
+    const du = asUrl(a['docs_url']);
+    if (du) ao['docs_url'] = du;
+    out['auth'] = ao;
+  }
+
+  if (Array.isArray(raw['secrets'])) {
+    const secs: Record<string, unknown>[] = [];
+    for (const s of raw['secrets']) {
+      if (!isObj(s)) continue;
+      const key = asStr(s['key']);
+      if (!key || typeof s['present'] !== 'boolean') continue;
+      const so: Record<string, unknown> = { key, present: s['present'] };
+      pickStrs(s, so, [
+        'env_var', 'fingerprint', 'shareable_from', 'label', 'description',
+        'placeholder', 'key_prefix', 'format_hint', 'find_instructions', 'update_instructions',
+      ]);
+      pickBools(s, so, ['optional', 'grant_required', 'satisfied_by_auth', 'can_override']);
+      const be = asStr(s['backend']);
+      if (be && SECRET_BACKENDS.has(be)) so['backend'] = be;
+      const hu = asUrl(s['help_url']);
+      if (hu) so['help_url'] = hu;
+      if (isObj(s['validate'])) {
+        const vk = asStr(s['validate']['kind']);
+        if (vk && VALIDATE_KINDS.has(vk)) {
+          const vo: Record<string, unknown> = { kind: vk };
+          const vu = asUrl(s['validate']['url']);
+          if (vu) vo['url'] = vu;
+          pickStrs(s['validate'], vo, ['method']);
+          so['validate'] = vo;
+        }
+      }
+      secs.push(so);
+    }
+    out['secrets'] = secs;
+  }
+
+  if (isObj(raw['onboarding'])) {
+    const ob = raw['onboarding'];
+    const fr = ob['freshness'];
+    const ad = ob['auto_detected'];
+    if (isObj(fr) && isObj(ad)) {
+      const fs = asStr(fr['status']);
+      const maxAge = asNum(fr['max_age_days']);
+      if (
+        fs &&
+        FRESH_STATUSES.has(fs) &&
+        maxAge !== undefined &&
+        typeof ad['already_authenticated'] === 'boolean' &&
+        typeof ad['binaries_ready'] === 'boolean'
+      ) {
+        const fo: Record<string, unknown> = { status: fs, max_age_days: maxAge };
+        pickStrs(fr, fo, ['last_verified']);
+        pickBools(fr, fo, ['stale']);
+        const age = asNum(fr['age_days']);
+        if (age !== undefined) fo['age_days'] = age;
+
+        const ado: Record<string, unknown> = {
+          already_authenticated: ad['already_authenticated'],
+          binaries_ready: ad['binaries_ready'],
+        };
+        pickBools(ad, ado, ['can_override_key']);
+        const db = asStrArr(ad['detected_binaries']);
+        if (db) ado['detected_binaries'] = db;
+        const dk = asStrArr(ad['detected_secret_keys']);
+        if (dk) ado['detected_secret_keys'] = dk;
+        const srcs = asStrArr(ad['sources'])?.filter((x) => AUTH_SOURCES.has(x));
+        if (srcs) ado['sources'] = srcs;
+
+        const obo: Record<string, unknown> = { freshness: fo, auto_detected: ado };
+        const du = asUrl(ob['docs_url']);
+        if (du) obo['docs_url'] = du;
+        pickStrs(ob, obo, ['update_instructions']);
+        if (Array.isArray(ob['steps'])) {
+          const steps: Record<string, unknown>[] = [];
+          for (const st of ob['steps']) {
+            if (!isObj(st)) continue;
+            const id = asStr(st['id']);
+            const kind = asStr(st['kind']);
+            const title = asStr(st['title']);
+            const body = asStr(st['body']);
+            const status = asStr(st['status']);
+            if (
+              !id || !kind || !STEP_KINDS.has(kind) ||
+              title === undefined || body === undefined ||
+              !status || !STEP_STATUSES.has(status)
+            ) continue;
+            const sto: Record<string, unknown> = { id, kind, title, body, status };
+            const su = asUrl(st['url']);
+            if (su) sto['url'] = su;
+            pickStrs(st, sto, ['url_label', 'secret_key', 'detail']);
+            pickBools(st, sto, ['optional', 'can_override']);
+            steps.push(sto);
+          }
+          obo['steps'] = steps;
+        }
+        out['onboarding'] = obo;
+      }
+    }
+  }
+
+  const rep = out as unknown as ProviderSetupReport;
+  return isProviderReport(rep) ? rep : null;
+}
+
+/** Allowlist-sanitizes a provider setup overview for client caching (zero secrets, diagnostics, or local paths). */
+export function sanitizeProviderSetupForCache(raw: unknown): ProviderSetupOverview | null {
+  if (!isObj(raw) || !Array.isArray(raw['plugins'])) return null;
+  const plugins: ProviderSetupReport[] = [];
+  for (const item of raw['plugins']) {
+    const clean = sanitizeProviderReport(item);
+    if (clean) plugins.push(clean);
+  }
+  const ss = raw['secret_store'];
+  const backend = isObj(ss) ? asStr(ss['default_backend']) : undefined;
+  return {
+    plugins,
+    ...(backend && SECRET_BACKENDS.has(backend)
+      ? { secret_store: { default_backend: backend as ProviderSecretBackend } }
+      : {}),
+  };
+}
+
+/** Creates HTTP callers for provider setup backed by `ImpClient` (`no-cache` GET, `no-store` refresh/mutations). */
 export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi {
   const enc = encodeURIComponent;
-  const send = <T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> =>
+  const send = <T>(
+    path: string,
+    method: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    cache: RequestCache = 'no-store',
+  ): Promise<T> =>
     client.json<T>(path, {
       method,
-      cache: 'no-store',
+      cache,
       ...(body !== undefined
         ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
         : {}),
       ...(signal ? { signal } : {}),
     });
   return {
-    listSetup: (sig) => send<ProviderSetupOverview>('/api/plugins/setup', 'GET', undefined, sig),
+    listSetup: (sig, opts) =>
+      opts?.refresh
+        ? send<ProviderSetupOverview>('/api/plugins/setup?refresh=1', 'GET', undefined, sig, 'no-store')
+        : send<ProviderSetupOverview>('/api/plugins/setup', 'GET', undefined, sig, 'no-cache'),
     putSecret: (p, req, sig) =>
       send<ProviderSecretMutationResponse>(`/api/plugins/${enc(p)}/secrets`, 'PUT', req, sig),
     verifySetup: (p, key, sig) =>
@@ -519,6 +770,11 @@ export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi 
       await send<unknown>(`/api/plugins/${enc(p)}/toggle`, 'POST', { enabled }, sig);
     },
   };
+}
+
+function errStatus(err: unknown): number {
+  const s = (err as { status?: unknown } | null)?.status;
+  return typeof s === 'number' ? s : 0;
 }
 
 function stripLiteral(msg: string, secret?: string): string {
@@ -686,12 +942,11 @@ export function mountProviderOnboarding(
   ensureStyles(doc);
 
   section.className = 'imp-wb-settings-cat imp-wb-prov';
-  section.dataset['category'] = 'plugins';
+  delete section.dataset['category'];
   section.dataset['part'] = 'provider-onboarding';
   section.dataset['sectionId'] = PROVIDERS_SECTION_ID;
-  section.hidden = true;
+  if (!opts.container) section.hidden = true;
 
-  const catTitle = mk(doc, 'h2', 'imp-wb-settings-cat-title', 'Providers');
   const sec = mk(doc, 'div', 'imp-wb-settings-sec');
   const head = mk(doc, 'div', 'imp-wb-settings-sec-head imp-wb-devices-head');
   const headText = mk(doc, 'div', 'imp-wb-devices-head-text');
@@ -706,7 +961,7 @@ export function mountProviderOnboarding(
   );
   const actions = mk(doc, 'div', 'imp-wb-devices-actions');
   const refreshBtn = mkBtn(doc, 'Refresh', 'ghost', 'refresh-providers', () => {
-    void refresh();
+    void refresh({ force: true });
   });
   actions.append(refreshBtn);
   head.append(headText, actions);
@@ -724,11 +979,15 @@ export function mountProviderOnboarding(
   const list = mk(doc, 'div', 'imp-wb-prov-list');
   list.dataset['part'] = 'providers-list';
   sec.append(head, loadingEl, stateCard, list);
-  section.replaceChildren(catTitle, sec);
+  if (opts.container) opts.container.replaceChildren(sec);
+  else section.replaceChildren(mk(doc, 'h2', 'imp-wb-settings-cat-title', 'Providers'), sec);
 
   let providers: ProviderSetupReport[] = [];
+  let secretStoreMeta: ProviderSetupOverview['secret_store'];
   let loaded = false;
   let loading = false;
+  let loadingShown = false;
+  let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let loadError: string | null = null;
   let reqGen = 0;
   let fetchAc: AbortController | null = null;
@@ -743,13 +1002,60 @@ export function mountProviderOnboarding(
   const cardErrors = new Map<string, string>();
   const receipts = new Map<string, ProviderVerifyResponse>();
   const cardEls = new Map<string, HTMLElement>();
+  const cardSigs = new Map<string, string>();
 
+  const clearLoadingTimer = (): void => {
+    if (loadingTimer !== null) {
+      clearTimeout(loadingTimer);
+      loadingTimer = null;
+    }
+    loadingShown = false;
+  };
   const sk = (plugin: string, key: string): string => `${plugin}\0${key}`;
   const esc = (s: string): string => s.replace(/["\\]/g, '\\$&');
   const clearPluginDrafts = (plugin: string): void => {
     const pfx = `${plugin}\0`;
     for (const k of [...drafts.keys()]) if (k.startsWith(pfx)) drafts.delete(k);
     for (const k of [...openEditors]) if (k.startsWith(pfx)) openEditors.delete(k);
+  };
+  const captureCardDrafts = (plugin: string, card: HTMLElement): void => {
+    for (const inp of card.querySelectorAll<ImpInput>('imp-input[data-secret-key]')) {
+      const k = inp.dataset['secretKey'];
+      if (k && inp.value) drafts.set(sk(plugin, k), inp.value);
+    }
+  };
+  const persistCache = (): void => {
+    if (!opts.cache || opts.signal.aborted) return;
+    const clean = sanitizeProviderSetupForCache({
+      plugins: providers,
+      ...(secretStoreMeta ? { secret_store: secretStoreMeta } : {}),
+    });
+    if (clean) opts.cache.save(clean);
+  };
+  const computeCardSig = (r: ProviderSetupReport, off: boolean): string => {
+    const pfx = `${r.plugin}\0`;
+    const meta = opts.getMeta?.(r.plugin) ?? null;
+    const rec = receipts.get(r.plugin);
+    const saving: string[] = [];
+    for (const k of busySave) if (k.startsWith(pfx)) saving.push(k);
+    const opened: string[] = [];
+    for (const k of openEditors) if (k.startsWith(pfx)) opened.push(k);
+    const notices: Array<[string, SecretNotice]> = [];
+    for (const [k, v] of secretNotices) if (k.startsWith(pfx)) notices.push([k, v]);
+    return JSON.stringify([
+      sanitizeProviderReport(r) ?? { ...r, checked_at_ms: 0 },
+      meta?.title ?? '',
+      meta?.description ?? '',
+      off,
+      expanded.has(r.plugin),
+      busyToggle.has(r.plugin),
+      busyVerify.has(r.plugin),
+      saving,
+      opened,
+      notices,
+      cardErrors.get(r.plugin) ?? '',
+      rec ? [rec.ok, rec.status, rec.secret_key, rec.http_status, rec.latency_ms, rec.message, rec.recovery, rec.help_url] : null,
+    ]);
   };
   const upsertReport = (rep: ProviderSetupReport): void => {
     const i = providers.findIndex((p) => p.plugin === rep.plugin);
@@ -778,6 +1084,7 @@ export function mountProviderOnboarding(
     const next = buildCard(rep);
     old.replaceWith(next);
     cardEls.set(plugin, next);
+    cardSigs.set(plugin, computeCardSig(rep, opts.isOffline()));
     return next;
   };
 
@@ -794,7 +1101,15 @@ export function mountProviderOnboarding(
         return;
       }
       const cur = providers.find((p) => p.plugin === plugin);
-      if (cur) upsertReport({ ...cur, enabled: next });
+      const tGen = ++reqGen;
+      fetchAc?.abort();
+      fetchAc = null;
+      loading = false;
+      refreshBtn.disabled = opts.isOffline();
+      if (cur) {
+        upsertReport({ ...cur, enabled: next });
+        persistCache();
+      }
       if (next) {
         expanded.add(plugin);
       } else {
@@ -803,10 +1118,18 @@ export function mountProviderOnboarding(
       }
       try {
         const fresh = await opts.api.listSetup(opts.signal);
-        if (!opts.signal.aborted) {
+        if (!opts.signal.aborted && tGen === reqGen) {
           providers = sortProviders(fresh.plugins ?? []);
+          secretStoreMeta = fresh.secret_store;
+          loaded = true;
+          loadError = null;
+          persistCache();
         }
-      } catch {
+      } catch (err) {
+        const st = errStatus(err);
+        if (!opts.signal.aborted && tGen === reqGen && (st === 401 || st === 403)) {
+          opts.cache?.clear(st);
+        }
         // Keep optimistic enabled state if follow-up refresh fails transiently.
       }
     } catch (err) {
@@ -815,6 +1138,7 @@ export function mountProviderOnboarding(
       busyToggle.delete(plugin);
       if (!opts.signal.aborted) {
         const card = replaceCard(plugin);
+        emitSummary();
         if (next && expanded.has(plugin) && card) {
           const target =
             card.querySelector<HTMLElement>('imp-input[data-secret="1"]') ??
@@ -851,7 +1175,17 @@ export function mountProviderOnboarding(
         : { key: s.key, value };
       const res = await opts.api.putSecret(plugin, req, opts.signal);
       if (opts.signal.aborted) return;
-      if (res.setup) upsertReport(res.setup);
+      reqGen++;
+      fetchAc?.abort();
+      fetchAc = null;
+      loading = false;
+      refreshBtn.disabled = opts.isOffline();
+      if (res.setup) {
+        upsertReport(res.setup);
+        persistCache();
+      } else {
+        opts.cache?.clear();
+      }
       openEditors.delete(id);
       if (grantExisting || !s.validate) drafts.delete(id);
       receipts.delete(plugin);
@@ -904,7 +1238,17 @@ export function mountProviderOnboarding(
         ...(res.recovery ? { recovery: stripLiteral(res.recovery, lit) } : {}),
       };
       receipts.set(plugin, clean);
-      if (res.setup) upsertReport(res.setup);
+      reqGen++;
+      fetchAc?.abort();
+      fetchAc = null;
+      loading = false;
+      refreshBtn.disabled = opts.isOffline();
+      if (res.setup) {
+        upsertReport(res.setup);
+        persistCache();
+      } else {
+        opts.cache?.clear();
+      }
       if (res.ok) {
         if (targetKey) {
           drafts.delete(sk(plugin, targetKey));
@@ -1385,74 +1729,122 @@ export function mountProviderOnboarding(
     return card;
   };
 
-  let lastRenderedIds = '';
-  let lastOffline = opts.isOffline();
   let lastAutoSec = '';
+  let lastMatched = 0;
+  let lastSumKey = '';
 
-  const sync = (force = false): void => {
+  const emitSummary = (matchedCount = lastMatched): void => {
+    lastMatched = matchedCount;
+    if (!opts.onSummaryChange) return;
+    let enabled = 0;
+    for (const p of providers) if (p.enabled) enabled++;
+    const k = `${providers.length}:${enabled}:${matchedCount}:${loaded ? 1 : 0}`;
+    if (k === lastSumKey) return;
+    lastSumKey = k;
+    opts.onSummaryChange({ total: providers.length, enabled, matched: matchedCount, loaded });
+  };
+
+  const sync = (): void => {
     const prevVisible = !section.hidden;
     const { query, modifiedOnly, section: secFilter } = opts.getFilter();
     const secKey = secFilter.trim().toLowerCase();
     const explicit = !modifiedOnly && EXPLICIT_SECTIONS.has(secKey);
     const matched = filterProviders(providers, query, modifiedOnly, secFilter, opts.getMeta);
-    const visible = matched.length > 0 || (explicit && (!loaded || loading || loadError !== null || providers.length === 0));
+    const hostUnfiltered = Boolean(opts.container) && !modifiedOnly && !query.trim() && !secKey;
+    const visible =
+      matched.length > 0 ||
+      ((explicit || hostUnfiltered) && (!loaded || loading || loadError !== null || providers.length === 0));
     section.hidden = !visible;
-    refreshBtn.disabled = loading || opts.isOffline();
+    const off = opts.isOffline();
+    refreshBtn.disabled = loading || off;
+    emitSummary(matched.length);
+    const open = opts.isExpanded ? opts.isExpanded() : true;
 
-    if (visible) {
+    if (visible && open) {
       if (BROAD_SECTIONS.has(secKey)) {
         lastAutoSec = '';
       } else if (matched.length === 1 && secKey !== lastAutoSec) {
         lastAutoSec = secKey;
         if (matched[0]!.enabled && !expanded.has(matched[0]!.plugin)) {
           expanded.add(matched[0]!.plugin);
-          force = true;
         }
       }
       if (loading && !loaded) {
-        loadingEl.hidden = false;
+        loadingEl.hidden = !loadingShown;
+        if (!loadingShown && loadingTimer === null && !opts.signal.aborted) {
+          loadingTimer = setTimeout(() => {
+            loadingTimer = null;
+            if (!opts.signal.aborted && loading && !loaded) {
+              loadingShown = true;
+              loadingEl.hidden = false;
+            }
+          }, LOADING_DELAY_MS);
+        }
         stateCard.hidden = true;
         list.hidden = true;
       } else if (loadError && providers.length === 0) {
+        clearLoadingTimer();
         loadingEl.hidden = true;
         stateCard.hidden = false;
-        stateCard.kind = opts.isOffline() ? 'offline' : 'error';
-        stateCard.title = opts.isOffline() ? 'Offline' : 'Could not load providers';
+        stateCard.kind = off ? 'offline' : 'error';
+        stateCard.title = off ? 'Offline' : 'Could not load providers';
         stateCard.description = loadError;
         retryBtn.hidden = false;
         list.hidden = true;
       } else if (matched.length === 0) {
+        clearLoadingTimer();
         loadingEl.hidden = true;
-        stateCard.hidden = false;
+        stateCard.hidden = !loaded;
         stateCard.kind = 'empty';
         stateCard.title = 'No provider plugins found';
         stateCard.description = 'Install a harness or model provider plugin declaring setup metadata.';
         retryBtn.hidden = true;
         list.hidden = true;
       } else {
+        clearLoadingTimer();
         loadingEl.hidden = true;
         stateCard.hidden = true;
         list.hidden = false;
-        const ids = matched.map((p) => p.plugin).join('\0');
-        const off = opts.isOffline();
-        if (force || ids !== lastRenderedIds || off !== lastOffline) {
-          lastRenderedIds = ids;
-          lastOffline = off;
-          cardEls.clear();
-          const nodes = matched.map((p) => {
-            const c = buildCard(p);
-            cardEls.set(p.plugin, c);
-            return c;
-          });
-          list.replaceChildren(...nodes);
+        const active = doc.activeElement;
+        const nextIds = new Set(matched.map((p) => p.plugin));
+        for (const [id, el] of [...cardEls]) {
+          if (!nextIds.has(id)) {
+            cardEls.delete(id);
+            cardSigs.delete(id);
+            el.remove();
+          }
+        }
+        for (let i = 0; i < matched.length; i++) {
+          const p = matched[i]!;
+          const sig = computeCardSig(p, off);
+          const prev = cardEls.get(p.plugin);
+          let node = prev;
+          if (!prev || cardSigs.get(p.plugin) !== sig) {
+            if (prev) captureCardDrafts(p.plugin, prev);
+            const focusedKey = prev && active && typeof prev.contains === 'function' && prev.contains(active)
+              ? active.closest?.<HTMLElement>('imp-input[data-secret-key]')?.dataset['secretKey'] ?? null
+              : null;
+            node = buildCard(p);
+            cardEls.set(p.plugin, node);
+            cardSigs.set(p.plugin, sig);
+            if (prev && prev.parentNode === list) prev.replaceWith(node);
+            if (focusedKey) {
+              focusControl(node.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(focusedKey)}"]`));
+            }
+          }
+          const curAt = list.children[i] ?? null;
+          if (curAt !== node) list.insertBefore(node!, curAt);
         }
       }
+    } else if (!loading || loaded) {
+      clearLoadingTimer();
+      loadingEl.hidden = true;
     }
 
     if (prevVisible !== visible) opts.onVisibilityChange?.(visible);
   };
 
-  const refresh = async (): Promise<void> => {
+  const refresh = async (rOpts?: { readonly force?: boolean }): Promise<void> => {
     if (opts.signal.aborted) return;
     if (opts.isOffline()) {
       if (!loaded) loadError = 'Reconnect to load provider setup status.';
@@ -1468,42 +1860,89 @@ export function mountProviderOnboarding(
     loading = true;
     sync();
     try {
-      const res = await opts.api.listSetup(ac.signal);
+      const res = rOpts?.force
+        ? await opts.api.listSetup(ac.signal, { refresh: true })
+        : await opts.api.listSetup(ac.signal);
       if (opts.signal.aborted || gen !== reqGen) return;
       providers = sortProviders(res.plugins ?? []);
+      secretStoreMeta = res.secret_store;
       loaded = true;
       loadError = null;
+      persistCache();
     } catch (err) {
       if (opts.signal.aborted || gen !== reqGen) return;
+      const st = errStatus(err);
+      if (st === 401 || st === 403) {
+        providers = [];
+        secretStoreMeta = undefined;
+        cardEls.clear();
+        cardSigs.clear();
+        list.replaceChildren();
+        opts.cache?.clear(st);
+      }
       loadError = errMsg(err);
       loaded = true;
     } finally {
       opts.signal.removeEventListener('abort', onAbort);
       if (gen === reqGen && !opts.signal.aborted) {
+        fetchAc = null;
         loading = false;
-        sync(true);
+        sync();
       }
     }
+  };
+
+  const reset = (): void => {
+    reqGen++;
+    fetchAc?.abort();
+    fetchAc = null;
+    clearLoadingTimer();
+    providers = [];
+    secretStoreMeta = undefined;
+    loaded = false;
+    loading = false;
+    loadError = null;
+    expanded.clear();
+    openEditors.clear();
+    drafts.clear();
+    secretNotices.clear();
+    cardErrors.clear();
+    receipts.clear();
+    cardEls.clear();
+    cardSigs.clear();
+    list.replaceChildren();
+    lastAutoSec = '';
+    sync();
   };
 
   opts.signal.addEventListener(
     'abort',
     () => {
+      clearLoadingTimer();
       fetchAc?.abort();
       fetchAc = null;
       drafts.clear();
       openEditors.clear();
       cardEls.clear();
+      cardSigs.clear();
     },
     { once: true },
   );
+
+  const seeded = opts.cache ? sanitizeProviderSetupForCache(opts.cache.peek()) : null;
+  if (seeded) {
+    providers = sortProviders(seeded.plugins);
+    secretStoreMeta = seeded.secret_store;
+    loaded = true;
+  }
 
   sync();
   void refresh();
 
   return {
-    sync: () => sync(false),
+    sync,
     refresh,
+    reset,
     isVisible: () => !section.hidden,
   };
 }

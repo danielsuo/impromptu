@@ -3,7 +3,7 @@
 use crate::backend::{
     apply_json_merge_patch, cas_conflict, compute_commit_request_hash, decode_commit_outcome,
     edge_event_payload, encode_bounded_commit_outcome, encode_bounded_op_outcome, epoch_now_ms,
-    generate_store_uid, has_create_if_absent_node_pre, id_event_payload, next_node_id,
+    generate_store_uid, has_create_if_absent_node_pre, next_node_id, node_deleted_payload,
     node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_filter_tags as normalize_tag_filter, normalize_tags, opt_trimmed, opt_trimmed_str,
     resolve_op_status, resolve_put_node_owner, table_event_payload, table_event_target,
@@ -683,20 +683,24 @@ impl MemoryState {
             }
             CommitOp::DeleteNode { id, actor } => {
                 let id = id.trim().to_string();
-                let should_delete = self.nodes.get(&id).is_some_and(|n| !n.deleted);
-                if should_delete {
-                    if let Some(n) = self.nodes.get_mut(&id) {
+                let pre_tags = self
+                    .nodes
+                    .get_mut(&id)
+                    .filter(|n| !n.deleted)
+                    .map(|n| {
                         n.deleted = true;
                         n.version += 1;
                         n.updated_at = now;
-                    }
+                        n.tags.clone()
+                    });
+                if let Some(tags) = pre_tags {
                     self.purge_node_tags(&id);
                     self.push_event(
                         r,
                         NodeDeleted.as_str(),
                         actor.trim(),
                         &id,
-                        id_event_payload(&id, None),
+                        node_deleted_payload(&id, None, &tags),
                         now,
                     );
                 }
@@ -1351,6 +1355,23 @@ impl StoreBackend for MemoryBackend {
         self.hub.subscribe(&[], true)
     }
 
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &crate::pubsub::WatchFilter,
+    ) -> StoreSubscription {
+        self.hub.subscribe_filtered(
+            handles.unwrap_or(&[]),
+            handles.is_none(),
+            Some(filter.clone()),
+        )
+    }
+
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        let state = lock_or_recover(&self.state);
+        state.nodes.get(id.trim()).filter(|n| n.deleted).map(|n| n.tags.clone())
+    }
+
     fn isolate_edge_kind(&self, kind: &str) {
         self.hub.isolate_edge_kind(kind);
     }
@@ -1475,7 +1496,7 @@ fn read_mem_single(st: &MemoryState, req: StoreRead) -> Result<StoreReadResult, 
             let id = validate_id("node id", &id)?;
             Ok(R::Node(st.nodes.get(id).filter(|n| !n.deleted).cloned()))
         }
-        StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+        StoreRead::Nodes { owner, tags, any_tags, exclude_tags, order_by, limit } => {
             let owner = opt_trimmed_str(owner.as_deref());
             let req_tags = normalize_tag_filter(&tags)?;
             let any_tags = normalize_tag_filter(&any_tags)?;
@@ -1490,7 +1511,8 @@ fn read_mem_single(st: &MemoryState, req: StoreRead) -> Result<StoreReadResult, 
                 })
                 .cloned()
                 .collect();
-            nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+            let ord = order_by.unwrap_or_default();
+            nodes.sort_by(|a, b| ord.cmp_nodes(a, b));
             nodes.truncate(limit.unwrap_or(100).clamp(1, 500));
             Ok(R::Nodes(nodes))
         }

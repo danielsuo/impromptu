@@ -9,10 +9,18 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use impromptu_core::config::{is_loopback_host, resolve_config_path, try_load_config_section};
+pub use impromptu_core::IMP_VERSION;
 pub use impromptu_services::auto_update::{
-    load_upgrade_config as ui_upgrade_config, run_command_streaming_with_stdin, ApplyOutcome,
-    UpdateCandidate, UpdateDetector, UpdateFuture as UpgradeFuture, UpdateOutcome, UpdateStatus,
-    Updater, UpgradeConfig,
+    build_plugin_version_report, build_version, load_upgrade_config as ui_upgrade_config,
+    parse_manifest_versioning, run_command_streaming_with_stdin, sanitize_version_text,
+    set_build_version, summarize_server_update, validate_plugin_version_input,
+    validate_release_url,
+    validate_version_token, ApplyOutcome, DetectorConfig, GitHubReleaseDetector,
+    PluginVersionInput, PluginVersionRegistration, PluginVersionRegistry, PluginVersionReport,
+    ServerUpdateSummary, UpdateCandidate, UpdateDetector, UpdateFuture as UpgradeFuture,
+    UpdateOutcome, UpdateStatus, Updater, UpgradeConfig, VersionUpdateState,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, MAX_REGISTERED_PLUGIN_VERSIONS,
+    METHOD_HOST_PLUGIN_VERSION, NOTIFY_PLUGIN_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,6 +105,28 @@ impl PipelineUpdateChecker {
     }
 }
 
+/// Builds the default OSS GitHub Releases [`UpstreamUpdateChecker`] for `imp ui`
+/// when `[upgrade]` is enabled and no explicit `detector` or `check_cmd` is set.
+///
+/// Preserves any configured `[upgrade]` updater / `apply_cmd`. Library callers
+/// of [`crate::ServerConfig`] stay unconfigured (`server_update: null`) unless
+/// they explicitly opt in.
+pub fn default_oss_update_checker(
+    cfg: &UpgradeConfig,
+) -> Option<Arc<dyn UpstreamUpdateChecker>> {
+    if !cfg.enabled || cfg.detector.is_some() || cfg.check_cmd.is_some() {
+        return None;
+    }
+    let mut effective = cfg.clone();
+    effective.detector = Some(DetectorConfig::GithubRelease {
+        repo: DEFAULT_GITHUB_RELEASE_REPO.into(),
+        api_base: DEFAULT_GITHUB_API_BASE.into(),
+        poll_secs: cfg.poll_secs,
+    });
+    PipelineUpdateChecker::from_config(&effective)
+        .map(|c| Arc::new(c) as Arc<dyn UpstreamUpdateChecker>)
+}
+
 pub async fn run_command_with_stdin(
     argv: &[String],
     stdin_bytes: Option<&[u8]>,
@@ -138,10 +168,13 @@ impl UpstreamUpdateChecker for PipelineUpdateChecker {
                 Ok(None) => UpdateStatus {
                     available: false,
                     status: "up_to_date".into(),
+                    current: detector.current_version().map(str::to_string),
                     channel,
                     ..UpdateStatus::default()
                 },
-                Err(_) => UpdateStatus::unknown(channel, None),
+                Err(_) => {
+                    UpdateStatus::unknown(channel, detector.current_version().map(str::to_string))
+                }
             }
         })
     }

@@ -190,6 +190,7 @@ ${swCss}
     const seedExtra = qp.get('extra') === '1';
     const seedScroll72 = qp.get('scroll72') === '1';
     const strictEdges = qp.get('strictEdges') === '1';
+    const sourceViewMode = qp.get('sourceView') === '1';
     const legacyIdbName = qp.get('legacyIdb') || '';
     const baseTransport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
     const rejectedCommits = [];
@@ -345,14 +346,19 @@ ${swCss}
     const widgetErrors = [];
     const root = document.getElementById('imp-root');
     const commitFakeReply = async (input) => {
-      commits.push({ target: input.target, body: input.body, clientOpId: input.clientOpId });
+      commits.push({
+        target: input.target,
+        body: input.body,
+        clientOpId: input.clientOpId,
+        ...(input.sourceView !== undefined ? { sourceView: input.sourceView } : {}),
+      });
       seq += 1;
       const id = 'msg-sent-' + seq;
       const replyTo = input.target.kind === 'thread' ? input.target.threadId : null;
       const sendOps = [{
         PutNode: {
           id,
-          tags: ['message'],
+          tags: input.sourceView ? ['message', 'view:' + input.sourceView] : ['message'],
           body: {
             author: 'jdoe',
             text: input.body,
@@ -403,15 +409,68 @@ ${swCss}
           unwindParams: ['agent', 'human', 'focus'],
           slash: 'agents',
         },
+        ...(sourceViewMode ? [
+          {
+            id: 'tasks',
+            plugin: 'tasks',
+            title: 'Tasks',
+            icon: 'check-square',
+            nav: 'primary',
+            navOrder: 30,
+            defaultPriority: 30,
+            layout: 'split',
+            widget: 'tasks.board',
+            detailWidget: 'tasks.detail',
+            detailTitle: 'Task',
+            detailParam: 'task',
+            params: ['task', 'thread', 'q'],
+            unwindParams: ['task'],
+            slash: 'tasks',
+          },
+          {
+            id: 'flywheel',
+            plugin: 'flywheel',
+            title: 'Flywheel',
+            icon: 'refresh-cw',
+            nav: 'primary',
+            navOrder: 50,
+            defaultPriority: 50,
+            widget: 'flywheel.board',
+            params: ['thread', 'q'],
+            slash: 'flywheel',
+          },
+          {
+            id: 'v_ops-1',
+            plugin: 'views',
+            title: 'Ops Board',
+            icon: 'check-circle',
+            nav: 'none',
+            navOrder: 60,
+            defaultPriority: 60,
+            widget: 'views.vops',
+            params: ['q'],
+          },
+        ] : []),
       ],
       ...(seedScroll72 || qp.has('thread') ? {} : { url: createMemoryUrlDriver('/') }),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
       backend: {
         commitReply: commitFakeReply,
+        ...(sourceViewMode ? {
+          uploadBlob: (file) => new Promise((resolve) => {
+            window.__pendingUploads.push({ file, resolve });
+          }),
+        } : {}),
         async fetchBootstrap() { return { mentions: [], messages: [] }; },
         async fetchPluginManifest() { return { plugins: [] }; },
       },
     });
+    if (sourceViewMode) {
+      window.__pendingUploads = [];
+      for (const k of ['tasks.board', 'tasks.detail', 'flywheel.board', 'views.vops']) {
+        wb.registerWidget(k, (el) => { const d = document.createElement('div'); d.textContent = k; el.append(d); });
+      }
+    }
     swarm.registerWorkbenchPlugin(wb);
     if (!strictEdges) {
       wb.dispatcher.registerCommand(null, {
@@ -481,7 +540,7 @@ ${swCss}
       for (const mw of handles.values()) mw.setParams(p);
     });
 
-    window.__t6342 = { wb, memState, transport, pageAc, swarm, commits, widgetErrors, rejectedCommits, committedEdges };
+    window.__t6342 = { wb, memState, transport, baseTransport, pageAc, swarm, commits, widgetErrors, rejectedCommits, committedEdges };
   </script>
 </body>
 </html>`;
@@ -1832,9 +1891,11 @@ describe(
         hasUnread: string | null;
         btnCount: number;
         barCount: number;
-        barText: string;
+        barOrder: string[];
+        textNodes: number;
         countText: string;
         unreadText: string;
+        unreadIcon: string;
         focusedOnBar: boolean;
         sameSibling: boolean;
       }>(`(async () => {
@@ -1857,9 +1918,11 @@ describe(
           hasUnread: art.getAttribute('data-has-unread'),
           btnCount: art.querySelectorAll('.swarm-reply-action').length,
           barCount: art.querySelectorAll('.swarm-reply-bar').length,
-          barText: bar?.textContent?.trim() ?? '',
+          barOrder: bar ? [...bar.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden).map((el) => el.className) : [],
+          textNodes: bar ? [...bar.childNodes].filter((n) => n.nodeType === 3).length : -1,
           countText: bar?.querySelector('.swarm-reply-count')?.textContent?.trim() ?? '',
           unreadText: bar?.querySelector('.swarm-reply-unread')?.textContent?.trim() ?? '',
+          unreadIcon: bar?.querySelector('.swarm-reply-unread imp-icon')?.getAttribute('name') ?? '',
           focusedOnBar: document.activeElement === bar,
           sameSibling: document.querySelector('#pane-chat [data-message-id="msg-many"]') === window.__manyRef,
         };
@@ -1869,9 +1932,11 @@ describe(
         hasUnread: 'true',
         btnCount: 0,
         barCount: 1,
-        barText: '1 reply 1 new',
+        barOrder: ['swarm-reply-unread', 'swarm-reply-count'],
+        textNodes: 0,
         countText: '1 reply',
-        unreadText: '1 new',
+        unreadText: '1',
+        unreadIcon: 'mail',
         focusedOnBar: true,
         sameSibling: true,
       });
@@ -2041,9 +2106,9 @@ describe(
 
       // 2. Live arrivals (15 on msg-many, 1 other + replay + 1 own on msg-one, 1 on compact row).
       const afterLive = await cdp!.eval<{
-        one: {count: string; unread: string; aria: string; sameArt: boolean; sameBar: boolean};
-        many: {count: string; unread: string; sameArt: boolean; sameBar: boolean};
-        compact: {count: string; unread: string};
+        one: {count: string; unread: string; icon: string; aria: string; sameArt: boolean; sameBar: boolean};
+        many: {count: string; unread: string; icon: string; sameArt: boolean; sameBar: boolean};
+        compact: {count: string; unread: string; icon: string};
       }>(`(async () => {
         const { transport, pageAc } = window.__t6342;
         const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
@@ -2072,24 +2137,27 @@ describe(
             art, bar,
             count: bar.querySelector('.swarm-reply-count')?.textContent ?? '',
             unread: bar.querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '',
+            icon: bar.querySelector('.swarm-reply-unread:not([hidden]) imp-icon')?.getAttribute('name') ?? '',
             aria: bar.getAttribute('aria-label') ?? '',
           };
         };
         const o = read('msg-one'), m = read('msg-many'), c = read('msg-compact-one');
         return {
-          one: { count: o.count, unread: o.unread, aria: o.aria, sameArt: o.art === window.__refs32.oneArt, sameBar: o.bar === window.__refs32.oneBar },
-          many: { count: m.count, unread: m.unread, sameArt: m.art === window.__refs32.manyArt, sameBar: m.bar === window.__refs32.manyBar },
-          compact: { count: c.count, unread: c.unread },
+          one: { count: o.count, unread: o.unread, icon: o.icon, aria: o.aria, sameArt: o.art === window.__refs32.oneArt, sameBar: o.bar === window.__refs32.oneBar },
+          many: { count: m.count, unread: m.unread, icon: m.icon, sameArt: m.art === window.__refs32.manyArt, sameBar: m.bar === window.__refs32.manyBar },
+          compact: { count: c.count, unread: c.unread, icon: c.icon },
         };
       })()`);
       assert.equal(afterLive.one.count, '3 replies');
-      assert.equal(afterLive.one.unread, '1 new');
+      assert.equal(afterLive.one.unread, '1');
+      assert.equal(afterLive.one.icon, 'mail');
       assert.match(afterLive.one.aria, /^Open thread, 3 replies, 1 unread,/);
       assert.equal(afterLive.one.sameArt && afterLive.one.sameBar, true, 'msg-one DOM preserved');
       assert.equal(afterLive.many.count, '143 replies');
-      assert.equal(afterLive.many.unread, '15 new');
+      assert.equal(afterLive.many.unread, '15');
+      assert.equal(afterLive.many.icon, 'mail');
       assert.equal(afterLive.many.sameArt && afterLive.many.sameBar, true, 'msg-many DOM preserved');
-      assert.deepEqual(afterLive.compact, {count: '2 replies', unread: '1 new'});
+      assert.deepEqual(afterLive.compact, {count: '2 replies', unread: '1', icon: 'mail'});
 
       // 3. Open short thread msg-one -> immediately clears to calm `3 replies` while showing `New` divider for this visit.
       await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-unread').click()`);
@@ -2176,7 +2244,7 @@ describe(
         const tr = raw['widget:swarm.feed:swarm.thread.read'];
         return { many: u('msg-many'), compact: u('msg-compact-one'), storedSeq: tr?.t?.['msg-many']?.s ?? null };
       })()`);
-      assert.deepEqual(afterCloseNoScroll, {many: '', compact: '1 new', storedSeq: 150});
+      assert.deepEqual(afterCloseNoScroll, {many: '', compact: '1', storedSeq: 150});
       assert.deepEqual(await checkOverflow(), {doc: 0, clipped: []});
       await maybeShot(cdp!, 'unread-feed-443x862');
 
@@ -2188,9 +2256,9 @@ describe(
         onReopen: {hdrHidden: boolean; feedUnread: boolean; divider: boolean; afterKey: string | null; crumbMeta: string};
         afterBottom: {hdrHidden: boolean; feedUnread: boolean};
         whilePinned: {count: string; feedUnread: boolean; crumbMeta: string};
-        whileScrolledUp: {hdrUnread: string; feedUnread: string; crumbMeta: string; crumbMention: string};
-        whileMentioned: {hdrUnread: string; crumbMeta: string; crumbMention: string};
-        afterRebottom: {hdrHidden: boolean; feedUnread: boolean; crumbMeta: string; crumbMention: string};
+        whileScrolledUp: {hdrUnread: string; hdrUIcon: string; feedUnread: string; feedUIcon: string; crumbMeta: string; crumbMention: string};
+        whileMentioned: {hdrUnread: string; hdrUIcon: string; hdrMention: string; hdrMIcon: string; hdrCmGap: number; hdrMuGap: number; crumbMeta: string; crumbMention: string};
+        afterRebottom: {hdrHidden: boolean; hdrIconsKept: boolean; feedUnread: boolean; crumbMeta: string; crumbMention: string};
       }>(`(async () => {
         const { transport, pageAc } = window.__t6342;
         const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
@@ -2200,7 +2268,10 @@ describe(
         const bar = () => document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar');
         const hdr = () => document.querySelector('#pane-chat-detail .swarm-thread-unread');
         const crumbMeta = () => document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]')?.textContent ?? '';
-        const crumbMention = () => document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]:not([hidden])')?.textContent ?? '';
+        const crumbMention = () => {
+          const el = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]:not([hidden])');
+          return el ? (el.querySelector('imp-icon[name="at-sign"]') ? '@' : 'no-icon:') + (el.textContent ?? '') : '';
+        };
         const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-chat-detail .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null, crumbMeta: crumbMeta() };
         for (let i = 0; i < 4; i++) { sc.scrollTop = sc.scrollHeight; sc.dispatchEvent(new Event('scroll')); await wait(); }
         const afterBottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
@@ -2217,24 +2288,50 @@ describe(
         await wait();
         await addMany(145, 152);
         await wait();
-        const whileScrolledUp = { hdrUnread: hdr().hidden ? '' : hdr().textContent, feedUnread: bar().querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '', crumbMeta: crumbMeta(), crumbMention: crumbMention() };
+        const hdrUIc0 = hdr().querySelector('imp-icon');
+        const whileScrolledUp = {
+          hdrUnread: hdr().hidden ? '' : hdr().textContent,
+          hdrUIcon: hdrUIc0?.getAttribute('name') ?? '',
+          feedUnread: bar().querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '',
+          feedUIcon: bar().querySelector('.swarm-reply-unread:not([hidden]) imp-icon')?.getAttribute('name') ?? '',
+          crumbMeta: crumbMeta(),
+          crumbMention: crumbMention(),
+        };
 
         await addMany(146, 153, ' @jdoe');
         await wait();
-        const whileMentioned = { hdrUnread: hdr().hidden ? '' : hdr().textContent, crumbMeta: crumbMeta(), crumbMention: crumbMention() };
+        const hdrM = document.querySelector('#pane-chat-detail .swarm-thread-mention:not([hidden])');
+        const hdrMIc0 = hdrM?.querySelector('imp-icon') ?? null;
+        const hdrC = document.querySelector('#pane-chat-detail .swarm-thread-count');
+        const whileMentioned = {
+          hdrUnread: hdr().hidden ? '' : hdr().textContent,
+          hdrUIcon: hdr().querySelector('imp-icon')?.getAttribute('name') ?? '',
+          hdrMention: hdrM?.textContent ?? '',
+          hdrMIcon: hdrMIc0?.getAttribute('name') ?? '',
+          hdrCmGap: hdrM && hdrC ? Math.round(hdrM.getBoundingClientRect().left - hdrC.getBoundingClientRect().right) : -1,
+          hdrMuGap: hdrM ? Math.round(hdr().getBoundingClientRect().left - hdrM.getBoundingClientRect().right) : -1,
+          crumbMeta: crumbMeta(),
+          crumbMention: crumbMention(),
+        };
 
         tf.jumpToLatest();
         await wait();
-        const afterRebottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), crumbMeta: crumbMeta(), crumbMention: crumbMention() };
+        const afterRebottom = {
+          hdrHidden: hdr().hidden,
+          hdrIconsKept: Boolean(hdrUIc0 && hdrMIc0 && hdr().querySelector('imp-icon') === hdrUIc0 && hdrM?.querySelector('imp-icon') === hdrMIc0),
+          feedUnread: bar().hasAttribute('data-has-unread'),
+          crumbMeta: crumbMeta(),
+          crumbMention: crumbMention(),
+        };
         return { onReopen, afterBottom, whilePinned, whileScrolledUp, whileMentioned, afterRebottom };
       })()`);
       assert.deepEqual(scrollFlow, {
         onReopen: {hdrHidden: true, feedUnread: false, divider: false, afterKey: null, crumbMeta: ''},
         afterBottom: {hdrHidden: true, feedUnread: false},
         whilePinned: {count: '144 replies', feedUnread: false, crumbMeta: ''},
-        whileScrolledUp: {hdrUnread: '1 new', feedUnread: '1 new', crumbMeta: '', crumbMention: ''},
-        whileMentioned: {hdrUnread: '1 new', crumbMeta: '', crumbMention: '@1'},
-        afterRebottom: {hdrHidden: true, feedUnread: false, crumbMeta: '', crumbMention: ''},
+        whileScrolledUp: {hdrUnread: '1', hdrUIcon: 'mail', feedUnread: '1', feedUIcon: 'mail', crumbMeta: '', crumbMention: ''},
+        whileMentioned: {hdrUnread: '1', hdrUIcon: 'mail', hdrMention: '1', hdrMIcon: 'at-sign', hdrCmGap: 8, hdrMuGap: 8, crumbMeta: '', crumbMention: '@1'},
+        afterRebottom: {hdrHidden: true, hdrIconsKept: true, feedUnread: false, crumbMeta: '', crumbMention: ''},
       });
 
       // 6. Full page reload persists read state for msg-one & msg-many while keeping msg-compact-one unread.
@@ -2245,7 +2342,7 @@ describe(
         const u = (id) => document.querySelector('#pane-chat [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
         return { one: u('msg-one'), many: u('msg-many'), compact: u('msg-compact-one'), widgetErrors: window.__t6342.widgetErrors };
       })()`);
-      assert.deepEqual(reloaded, {one: '', many: '', compact: '1 new', widgetErrors: []});
+      assert.deepEqual(reloaded, {one: '', many: '', compact: '1', widgetErrors: []});
 
       // 7. Direct ?thread= navigation marks msg-compact-one read on open and persists across reload.
       await cdp!.send('Page.navigate', {url: `${origin}/?persist=1&extra=1&thread=msg-compact-one`});
@@ -2267,6 +2364,541 @@ describe(
       await settle();
       const compactAfterReload = await cdp!.eval<string>(`document.querySelector('#pane-chat [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? ''`);
       assert.equal(compactAfterReload, '');
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+    });
+
+    it('orders reply-bar [mention, unread, count] with topbar icon parity, preserveDom, RTL, activation & 0px overflow (task-369, task-fw-f9bdf956089ba15b)', async () => {
+      errors.length = 0;
+      const waitMounted = async (): Promise<void> => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const ok = await cdp!
+            .eval<boolean>('Boolean(window.__t6342 && document.querySelector(\'[data-message-id="msg-many"] .swarm-reply-bar\'))')
+            .catch(() => false);
+          if (ok) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.fail(`timed out waiting for mount; errors=${JSON.stringify(errors)}`);
+      };
+      const settle = async (): Promise<void> => {
+        await new Promise((r) => setTimeout(r, 40));
+        await waitFrames(cdp!, 4);
+      };
+
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.send('Page.navigate', {url: `${origin}/`});
+      await waitMounted();
+      await settle();
+
+      interface PillSnap {
+        tags: string[];
+        text: string;
+        icon: string;
+        iconAriaHidden: string | null;
+        missing: boolean;
+        flipRtl: boolean;
+        paths: number;
+        iconW: number;
+        iconH: number;
+        iconTransform: string;
+        iconBeforeCount: boolean;
+        dir: string | null;
+        tone: string;
+        variant: string;
+        fs: number;
+        fvn: string;
+        insetStart: number;
+        h: number;
+        w: number;
+      }
+
+      interface BarSnap {
+        order: string[];
+        textNodes: number;
+        text: string;
+        cText: string;
+        m: PillSnap | null;
+        u: PillSnap | null;
+        barW: number;
+        barH: number;
+        cInsetStart: number;
+        cInsetEnd: number;
+        mcGap: number | null;
+        muGap: number | null;
+        ucGap: number | null;
+        cH: number;
+        barOv: number;
+        actOv: number;
+        artOv: number;
+        docOv: number;
+        outOfArt: boolean;
+        headOverlap: boolean;
+        aria: string;
+        title: string;
+      }
+
+      const measureMatrix = (dir: 'ltr' | 'rtl', id: string) => cdp!.eval<{
+        s0: BarSnap; sU: BarSnap; s1: BarSnap; s14: BarSnap; s99: BarSnap; s99Both: BarSnap; sUAfter: BarSnap; sBack: BarSnap;
+        sameCount: boolean; sameM: boolean; sameU: boolean; sameMIc: boolean; sameUIc: boolean;
+        growCls: number; clearCls: number;
+      }>(`(async () => {
+        const { updateReplyBarEl } = await import('@plugin/swarm/mentions.js');
+        const html = document.documentElement;
+        html.dir = ${JSON.stringify(dir)};
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await raf2();
+        const art = document.querySelector('#pane-chat [data-message-id=${JSON.stringify(id)}]');
+        const bar = art.querySelector('.swarm-reply-bar');
+        const actions = art.querySelector('.swarm-entry-actions');
+        const head = art.querySelector('.imp-message-header');
+        const now = Date.UTC(2026, 11, 20, 5, 0, 0);
+        const rtl = ${JSON.stringify(dir)} === 'rtl';
+        const readPill = (el, br) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const ic = el.children[0];
+          const cnt = el.children[1];
+          const svg = ic?.tagName === 'IMP-ICON' ? ic.querySelector('svg') : null;
+          const sr = svg?.getBoundingClientRect();
+          const cntR = cnt?.getBoundingClientRect();
+          return {
+            tags: [...el.children].map((ch) => ch.tagName),
+            text: el.textContent || '',
+            icon: ic?.tagName === 'IMP-ICON' ? (ic.getAttribute('name') || '') : '',
+            iconAriaHidden: ic?.tagName === 'IMP-ICON' ? ic.getAttribute('aria-hidden') : null,
+            missing: Boolean(ic?.hasAttribute('data-missing')),
+            flipRtl: Boolean(ic?.hasAttribute('data-flip-rtl')),
+            paths: svg ? svg.querySelectorAll('path').length : 0,
+            iconW: sr ? sr.width : 0,
+            iconH: sr ? sr.height : 0,
+            iconTransform: svg ? getComputedStyle(svg).transform : '',
+            iconBeforeCount: Boolean(sr && cntR && sr.right <= cntR.left + 0.5),
+            dir: el.getAttribute('dir'),
+            tone: el.dataset.tone || el.tone || '',
+            variant: el.dataset.variant || el.variant || '',
+            fs: parseFloat(cs.fontSize) || 0,
+            fvn: cs.fontVariantNumeric,
+            insetStart: rtl ? br.right - r.right : r.left - br.left,
+            h: r.height,
+            w: r.width,
+          };
+        };
+        const gapBetween = (a, b) => (a && b ? (rtl ? a.left - b.right : b.left - a.right) : null);
+        const snap = () => {
+          const m = bar.querySelector(':scope > .swarm-reply-mention:not([hidden])');
+          const c = bar.querySelector(':scope > .swarm-reply-count');
+          const u = bar.querySelector(':scope > .swarm-reply-unread:not([hidden])');
+          const br = bar.getBoundingClientRect(), ar = art.getBoundingClientRect(), cr = c.getBoundingClientRect();
+          const actR = actions.getBoundingClientRect();
+          const hr = head ? head.getBoundingClientRect() : null;
+          const mr = m ? m.getBoundingClientRect() : null;
+          const ur = u ? u.getBoundingClientRect() : null;
+          const headOverlap = Boolean(
+            hr && hr.width > 0 && hr.bottom > actR.top + 0.5 && hr.top < actR.bottom - 0.5
+            && hr.right > actR.left + 0.5 && hr.left < actR.right - 0.5,
+          );
+          return {
+            order: [...bar.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden).map((el) => el.className),
+            textNodes: [...bar.childNodes].filter((n) => n.nodeType === 3).length,
+            text: (bar.textContent || '').trim(),
+            cText: c.textContent || '',
+            m: readPill(m, br),
+            u: readPill(u, br),
+            barW: br.width,
+            barH: br.height,
+            cInsetStart: rtl ? br.right - cr.right : cr.left - br.left,
+            cInsetEnd: rtl ? cr.left - br.left : br.right - cr.right,
+            mcGap: gapBetween(mr, cr),
+            muGap: gapBetween(mr, ur),
+            ucGap: gapBetween(ur, cr),
+            cH: cr.height,
+            barOv: bar.scrollWidth - bar.clientWidth,
+            actOv: actions.scrollWidth - actions.clientWidth,
+            artOv: art.scrollWidth - art.clientWidth,
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            outOfArt: br.right > ar.right + 1 || br.left < ar.left - 1,
+            headOverlap,
+            aria: bar.getAttribute('aria-label') || '',
+            title: bar.title || '',
+          };
+        };
+        const apply = async (rc, u, m) => {
+          updateReplyBarEl(art, bar, { replyCount: rc, replyAuthors: ['lead'], lastReplyAt: null }, u, now, m);
+          await raf2();
+          return snap();
+        };
+        const c0 = bar.querySelector(':scope > .swarm-reply-count');
+        const s0 = await apply(3, 0, 0);
+        let cls = 0;
+        const po = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) if (!e.hadRecentInput) cls += e.value;
+        });
+        po.observe({ type: 'layout-shift', buffered: false });
+        const flushCls = () => {
+          for (const e of po.takeRecords()) if (!e.hadRecentInput) cls += e.value;
+          const v = cls; cls = 0; return v;
+        };
+        const sU = await apply(3, 1, 0);
+        const u0 = bar.querySelector(':scope > .swarm-reply-unread');
+        const uIc0 = u0?.querySelector('imp-icon') ?? null;
+        const s1 = await apply(3, 1, 1);
+        const m0 = bar.querySelector(':scope > .swarm-reply-mention');
+        const mIc0 = m0?.querySelector('imp-icon') ?? null;
+        const s14 = await apply(14, 6, 4);
+        const s99 = await apply(120, 120, 100);
+        const s99Both = await apply(200, 200, 100);
+        const growCls = flushCls();
+        const sUAfter = await apply(3, 2, 0);
+        const sBack = await apply(3, 0, 0);
+        const clearCls = flushCls();
+        po.disconnect();
+        return {
+          s0, sU, s1, s14, s99, s99Both, sUAfter, sBack,
+          sameCount: bar.querySelector(':scope > .swarm-reply-count') === c0,
+          sameM: bar.querySelector(':scope > .swarm-reply-mention') === m0,
+          sameU: bar.querySelector(':scope > .swarm-reply-unread') === u0,
+          sameMIc: Boolean(mIc0 && m0?.querySelector('imp-icon') === mIc0),
+          sameUIc: Boolean(uIc0 && u0?.querySelector('imp-icon') === uIc0),
+          growCls, clearCls,
+        };
+      })()`);
+
+      const assertPill = (
+        p: PillSnap | null,
+        icon: 'at-sign' | 'mail',
+        text: string,
+        tone: 'warn' | 'accent',
+        variant: 'solid' | 'soft',
+        label: string,
+      ) => {
+        assert.ok(p, `${label}: pill visible`);
+        assert.deepEqual(p.tags, ['IMP-ICON', 'SPAN'], `${label}: anatomy`);
+        assert.equal(p.icon, icon, `${label}: icon`);
+        assert.equal(p.iconAriaHidden, 'true', `${label}: icon aria-hidden`);
+        assert.ok(!p.missing && !p.flipRtl && p.paths >= 2, `${label}: glyph ${JSON.stringify(p)}`);
+        assert.ok(Math.abs(p.iconW - 12) <= 0.5 && Math.abs(p.iconH - 12) <= 0.5, `${label}: 12px icon ${p.iconW}x${p.iconH}`);
+        assert.equal(p.iconTransform, 'none', `${label}: icon upright`);
+        assert.equal(p.iconBeforeCount, true, `${label}: icon precedes count`);
+        assert.equal(p.dir, 'ltr', `${label}: dir=ltr`);
+        assert.equal(p.tone, tone, `${label}: tone`);
+        assert.equal(p.variant, variant, `${label}: variant`);
+        assert.equal(p.text, text, `${label}: numeric text`);
+        assert.ok(p.fs >= 11, `${label}: font floor ${p.fs}`);
+        assert.ok(p.fvn.includes('tabular-nums'), `${label}: tabular-nums (${p.fvn})`);
+        assert.ok(p.h <= 22, `${label}: single-line height ${p.h}`);
+      };
+
+      const assertMatrix = (tag: string, coarse: boolean, r: Awaited<ReturnType<typeof measureMatrix>>) => {
+        assert.ok(r.sameCount && r.sameM && r.sameU && r.sameMIc && r.sameUIc, `${tag}: preserveDom badge+icon identity`);
+        assert.deepEqual(r.s0.order, ['swarm-reply-count'], `${tag}: s0 order`);
+        assert.equal(r.s0.text, '3 replies', `${tag}: s0 text`);
+        assert.deepEqual(r.sU.order, ['swarm-reply-unread', 'swarm-reply-count'], `${tag}: sU order`);
+        assertPill(r.sU.u, 'mail', '1', 'accent', 'soft', `${tag}/sU/u`);
+        assert.equal(r.sU.cText, '3 replies', `${tag}: sU count`);
+        assert.deepEqual(r.s1.order, ['swarm-reply-mention', 'swarm-reply-count'], `${tag}: s1 order`);
+        assertPill(r.s1.m, 'at-sign', '1', 'warn', 'solid', `${tag}/s1/m`);
+        assert.equal(r.s1.cText, '3 replies', `${tag}: s1 count`);
+        assert.deepEqual(r.s14.order, ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count'], `${tag}: s14 order`);
+        assertPill(r.s14.m, 'at-sign', '4', 'warn', 'solid', `${tag}/s14/m`);
+        assertPill(r.s14.u, 'mail', '2', 'accent', 'soft', `${tag}/s14/u`);
+        assert.equal(r.s14.cText, '14 replies', `${tag}: s14 count`);
+        assert.equal(r.s14.aria, 'Open thread, 14 replies, 4 unread mentions, 2 other unread, from lead');
+        assert.equal(r.s14.title, '14 replies · 4 unread mentions, 2 other unread · from lead');
+        assert.deepEqual(r.s99.order, ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count'], `${tag}: s99 order`);
+        assertPill(r.s99.m, 'at-sign', '99+', 'warn', 'solid', `${tag}/s99/m`);
+        assertPill(r.s99.u, 'mail', '20', 'accent', 'soft', `${tag}/s99/u`);
+        assert.equal(r.s99.cText, '120 replies', `${tag}: s99 count`);
+        assert.deepEqual(r.s99Both.order, ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count'], `${tag}: s99Both order`);
+        assertPill(r.s99Both.m, 'at-sign', '99+', 'warn', 'solid', `${tag}/s99Both/m`);
+        assertPill(r.s99Both.u, 'mail', '99+', 'accent', 'soft', `${tag}/s99Both/u`);
+        assert.equal(r.s99Both.cText, '200 replies', `${tag}: s99Both count`);
+        assert.deepEqual(r.sUAfter.order, ['swarm-reply-unread', 'swarm-reply-count'], `${tag}: sUAfter order`);
+        assertPill(r.sUAfter.u, 'mail', '2', 'accent', 'soft', `${tag}/sUAfter/u`);
+        assert.deepEqual(r.sBack.order, ['swarm-reply-count'], `${tag}: sBack order`);
+        assert.equal(r.sBack.text, '3 replies', `${tag}: sBack text`);
+        // No phantom leading or middle gap when either or both badges are hidden.
+        assert.ok(Math.abs(r.sUAfter.u!.insetStart - r.s0.cInsetStart) <= 0.5, `${tag}: hidden mention leading inset ${r.s0.cInsetStart} -> ${r.sUAfter.u!.insetStart}`);
+        assert.ok(Math.abs(r.s1.m!.insetStart - r.s0.cInsetStart) <= 0.5, `${tag}: mention leading inset ${r.s0.cInsetStart} -> ${r.s1.m!.insetStart}`);
+        assert.ok(Math.abs(r.sBack.cInsetStart - r.s0.cInsetStart) <= 0.5, `${tag}: leading inset ${r.s0.cInsetStart} -> ${r.sBack.cInsetStart}`);
+        assert.ok(Math.abs(r.sBack.cInsetStart - r.sBack.cInsetEnd) <= 0.5, `${tag}: symmetric inset ${r.sBack.cInsetStart} vs ${r.sBack.cInsetEnd}`);
+        assert.ok(Math.abs(r.sBack.barW - r.s0.barW) <= 0.5, `${tag}: bar width ${r.s0.barW} -> ${r.sBack.barW}`);
+        assert.ok(r.sU.ucGap !== null && r.sU.ucGap >= 7.5 && r.sU.ucGap <= 8.5, `${tag}/sU: unread->count gap=${r.sU.ucGap}`);
+        assert.ok(r.sUAfter.ucGap !== null && r.sUAfter.ucGap >= 7.5 && r.sUAfter.ucGap <= 8.5, `${tag}/sUAfter: unread->count gap=${r.sUAfter.ucGap}`);
+        assert.ok(r.s1.mcGap !== null && r.s1.mcGap >= 7.5 && r.s1.mcGap <= 8.5, `${tag}/s1: mention->count gap=${r.s1.mcGap}`);
+        for (const [k, s] of [['s14', r.s14], ['s99', r.s99], ['s99Both', r.s99Both]] as const) {
+          assert.ok(s.muGap !== null && s.muGap >= 7.5 && s.muGap <= 8.5, `${tag}/${k}: mention->unread gap=${s.muGap}`);
+          assert.ok(s.ucGap !== null && s.ucGap >= 7.5 && s.ucGap <= 8.5, `${tag}/${k}: unread->count gap=${s.ucGap}`);
+        }
+        for (const [k, s] of [
+          ['s0', r.s0], ['sU', r.sU], ['s1', r.s1], ['s14', r.s14],
+          ['s99', r.s99], ['s99Both', r.s99Both], ['sUAfter', r.sUAfter], ['sBack', r.sBack],
+        ] as const) {
+          assert.equal(s.textNodes, 0, `${tag}/${k}: zero spacer text nodes`);
+          assert.ok(Math.abs(s.barH - r.s0.barH) <= 0.5, `${tag}/${k}: 0px vertical inflation (${r.s0.barH} -> ${s.barH})`);
+          assert.ok(s.cH <= 22, `${tag}/${k}: single-line count height c=${s.cH}`);
+          assert.ok(
+            s.barOv <= 0 && s.actOv <= 0 && s.artOv <= 0 && s.docOv <= 0 && !s.outOfArt && !s.headOverlap,
+            `${tag}/${k}: overflow ${JSON.stringify({barOv: s.barOv, actOv: s.actOv, artOv: s.artOv, docOv: s.docOv, outOfArt: s.outOfArt, headOverlap: s.headOverlap, barW: s.barW})}`,
+          );
+          if (coarse) assert.ok(s.barH >= 44 && s.barW >= 44, `${tag}/${k}: coarse hit target ${s.barW}x${s.barH}`);
+        }
+        assert.ok(r.growCls <= 0.01, `${tag}: grow CLS ${r.growCls} > 0.01`);
+        assert.ok(r.clearCls <= 0.01, `${tag}: clear CLS ${r.clearCls} > 0.01`);
+      };
+
+      const stageShowcase = (dir: 'ltr' | 'rtl') => cdp!.eval(`(async () => {
+        const { updateReplyBarEl } = await import('@plugin/swarm/mentions.js');
+        document.documentElement.dir = ${JSON.stringify(dir)};
+        const now = Date.UTC(2026, 11, 20, 5, 0, 0);
+        for (const [id, rc, u, m] of [['msg-compact-one', 3, 1, 0], ['msg-one', 9, 5, 4], ['msg-many', 200, 200, 100]]) {
+          const art = document.querySelector('#pane-chat [data-message-id="' + id + '"]');
+          updateReplyBarEl(art, art.querySelector('.swarm-reply-bar'), { replyCount: rc, replyAuthors: ['lead'], lastReplyAt: null }, u, now, m);
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+
+      for (const [w, h, coarse] of [[1440, 900, false], [1024, 768, false], [443, 862, true], [443, 511, true], [375, 812, true]] as const) {
+        await setViewport(cdp!, w, h, coarse);
+        await settle();
+        for (const dir of ['ltr', 'rtl'] as const) {
+          for (const id of ['msg-one', 'msg-compact-one'] as const) {
+            assertMatrix(`${w}x${h}/${dir}/${id}`, coarse, await measureMatrix(dir, id));
+          }
+        }
+        await stageShowcase('ltr');
+        const manyCheck = await cdp!.eval<{artOv: number; barOv: number; actOv: number; headOverlap: boolean}>(`(() => {
+          const art = document.querySelector('#pane-chat [data-message-id="msg-many"]');
+          const bar = art.querySelector('.swarm-reply-bar');
+          const actEl = art.querySelector('.swarm-entry-actions');
+          const act = actEl.getBoundingClientRect();
+          const head = art.querySelector('.imp-message-header').getBoundingClientRect();
+          return { artOv: art.scrollWidth - art.clientWidth, barOv: bar.scrollWidth - bar.clientWidth, actOv: actEl.scrollWidth - actEl.clientWidth, headOverlap: head.right > act.left + 0.5 };
+        })()`);
+        assert.deepEqual(manyCheck, {artOv: 0, barOv: 0, actOv: 0, headOverlap: false}, `${w}x${h}: msg-many [at-sign 99+] [mail 99+] 200 replies`);
+        await maybeShot(cdp!, `task369-reply-${w}x${h}`);
+        if (w === 443 && h === 511) {
+          await cdp!.eval(`(() => { const el = document.documentElement; el.dataset.theme = 'terminal-one-dark'; el.dataset.scheme = 'dark'; el.style.colorScheme = 'dark'; document.querySelector('#pane-chat [data-message-id="msg-one"]')?.scrollIntoView({ block: 'start' }); })()`);
+          await waitFrames(cdp!, 2);
+          await maybeShot(cdp!, 'task-fw-f9bdf956-443x511-dark');
+        }
+        if (w === 1440) {
+          await stageShowcase('rtl');
+          await maybeShot(cdp!, 'task369-reply-rtl-1440x900');
+        }
+      }
+
+      // Dark/light WCAG AA contrast + icon stroke parity and forced-colors visibility on both reply-bar badges.
+      const themeAudit = await cdp!.eval<Array<{mode: string; cls: string; cr: number; strokeMatch: boolean}>>(`(() => {
+        const html = document.documentElement;
+        const prev = [html.dataset.theme, html.dataset.scheme, html.style.colorScheme];
+        const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+        const lum = (c, base) => {
+          ctx.clearRect(0, 0, 1, 1);
+          if (base) { ctx.fillStyle = base; ctx.fillRect(0, 0, 1, 1); }
+          ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const bar = document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar');
+        const out = [];
+        for (const [th, sc] of [['warm-paper', 'light'], ['terminal-one-dark', 'dark']]) {
+          html.dataset.theme = th; html.dataset.scheme = sc; html.style.colorScheme = sc;
+          const actBg = getComputedStyle(bar.closest('.swarm-entry-actions')).backgroundColor;
+          for (const cls of ['swarm-reply-mention', 'swarm-reply-unread']) {
+            const pill = bar.querySelector('.' + cls);
+            const ps = getComputedStyle(pill);
+            const svg = pill.querySelector('imp-icon svg');
+            const bgL = lum(ps.backgroundColor, actBg);
+            const fgL = lum(ps.color, ps.backgroundColor);
+            out.push({
+              mode: th + '/' + sc,
+              cls,
+              cr: (Math.max(fgL, bgL) + 0.05) / (Math.min(fgL, bgL) + 0.05),
+              strokeMatch: Boolean(svg && getComputedStyle(svg).stroke === ps.color),
+            });
+          }
+        }
+        if (prev[0] === undefined) delete html.dataset.theme; else html.dataset.theme = prev[0];
+        if (prev[1] === undefined) delete html.dataset.scheme; else html.dataset.scheme = prev[1];
+        html.style.colorScheme = prev[2] ?? '';
+        return out;
+      })()`);
+      for (const item of themeAudit) {
+        assert.ok(item.cr >= 4.5 && item.strokeMatch, `reply badge contrast/stroke: ${JSON.stringify(item)}`);
+      }
+      await cdp!.send('Emulation.setEmulatedMedia', {
+        features: [
+          {name: 'pointer', value: 'coarse'},
+          {name: 'any-pointer', value: 'coarse'},
+          {name: 'hover', value: 'none'},
+          {name: 'forced-colors', value: 'active'},
+        ],
+      });
+      await waitFrames(cdp!, 2);
+      const fcAudit = await cdp!.eval<Array<{cls: string; borderW: number; borderVis: boolean; strokeMatch: boolean}>>(`
+        ['swarm-reply-mention', 'swarm-reply-unread'].map((cls) => {
+          const pill = document.querySelector('#pane-chat [data-message-id="msg-one"] .' + cls);
+          const ps = getComputedStyle(pill);
+          const svg = pill.querySelector('imp-icon svg');
+          return {
+            cls,
+            borderW: parseFloat(ps.borderTopWidth) || 0,
+            borderVis: ps.borderTopColor !== 'rgba(0, 0, 0, 0)',
+            strokeMatch: Boolean(svg && getComputedStyle(svg).stroke === ps.color),
+          };
+        })
+      `);
+      await setViewport(cdp!, 375, 812, true);
+      for (const item of fcAudit) {
+        assert.ok(item.borderW >= 1 && item.borderVis && item.strokeMatch, `forced-colors reply badge: ${JSON.stringify(item)}`);
+      }
+
+      // Sibling .swarm-entry-status keeps visible divider + clear padding before @M with 0px overflow at 375x812.
+      const statusGap = await cdp!.eval<{gap: number; divider: boolean; artOv: number; actOv: number; docOv: number}>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const { updateReplyBarEl } = await import('@plugin/swarm/mentions.js');
+        document.documentElement.dir = 'ltr';
+        const now = Date.now();
+        await transport.commit({
+          storeId: 'default', clientOpId: 't369-status', preconditions: [],
+          ops: [{ PutNode: { id: 'agent:lead', tags: ['agent'], body: {
+            id: 'lead', name: 'lead', role: 'lead', heartbeat_ms: now,
+            meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-compact-one', active_turn_started_ms: now },
+          } } }],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 40));
+        const art = document.querySelector('#pane-chat [data-message-id="msg-compact-one"]');
+        const bar = art.querySelector('.swarm-reply-bar');
+        updateReplyBarEl(art, bar, { replyCount: 14, replyAuthors: ['lead'], lastReplyAt: null }, 6, now, 4);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const st = art.querySelector('.swarm-entry-status');
+        const m = bar.querySelector('.swarm-reply-mention');
+        const act = art.querySelector('.swarm-entry-actions');
+        const bcs = getComputedStyle(bar);
+        return {
+          gap: m.getBoundingClientRect().left - st.getBoundingClientRect().right,
+          divider: bcs.borderInlineStartWidth !== '0px' && bcs.borderInlineStartColor !== 'rgba(0, 0, 0, 0)',
+          artOv: art.scrollWidth - art.clientWidth,
+          actOv: act.scrollWidth - act.clientWidth,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.ok(statusGap.gap >= 8 && statusGap.divider, `status->@M gap/divider: ${JSON.stringify(statusGap)}`);
+      assert.ok(statusGap.artOv <= 0 && statusGap.actOv <= 0 && statusGap.docOv <= 0, `status overflow: ${JSON.stringify(statusGap)}`);
+
+      // Live SSE 0 -> mail 1 -> at-sign 4 + mail 2 -> 0 + clicking badges/icons/count and Enter/Space all open msg-one identically.
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.send('Page.navigate', {url: `${origin}/`});
+      await waitMounted();
+      await settle();
+      const liveSse = await cdp!.eval<{
+        order1: string[]; tokens1: string[]; order4: string[]; tokens4: string[];
+        topIcons: string[]; replyIcons: string[];
+        sameArt: boolean; sameBar: boolean; sameCount: boolean; sameU: boolean; sameUIc: boolean;
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const baseTs = Date.UTC(2026, 11, 20, 6, 0, 0);
+        const wait = async () => { await new Promise((r) => setTimeout(r, 40)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+        const art0 = document.querySelector('#pane-chat [data-message-id="msg-one"]');
+        const bar0 = art0.querySelector('.swarm-reply-bar');
+        const c0 = bar0.querySelector(':scope > .swarm-reply-count');
+        const push = (id, seq, author, text) => ([
+          { PutNode: { id, tags: ['message'], body: { author, text, seq, created_at: baseTs + seq * 1000, reply_to: 'msg-one' } } },
+          { PutEdge: { src: id, kind: 'replies_to', dst: 'msg-one' } },
+        ]);
+        await transport.commit({ storeId: 'default', clientOpId: 't369-sse-1', preconditions: [], ops: [
+          ...push('t369-r2', 201, 'human:jdoe', 'Own note'),
+          ...push('t369-r3', 202, 'reviewer', 'FYI 1'),
+        ] }, pageAc.signal);
+        await wait();
+        const u0 = bar0.querySelector(':scope > .swarm-reply-unread');
+        const uIc0 = u0?.querySelector('imp-icon') ?? null;
+        const visEls = () => [...bar0.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden);
+        const vis = () => visEls().map((el) => el.className);
+        const tokens = () => visEls().map((el) => {
+          const ic = el.querySelector('imp-icon')?.getAttribute('name');
+          return ic ? ic + ':' + (el.textContent || '') : (el.textContent || '');
+        });
+        const order1 = vis(), tokens1 = tokens();
+        await transport.commit({ storeId: 'default', clientOpId: 't369-sse-2', preconditions: [], ops: [
+          ...push('t369-r4', 203, 'worker1', 'Ping 1 @jdoe'),
+          ...push('t369-r5', 204, 'worker1', 'Ping 2 @jdoe'),
+          ...push('t369-r6', 205, 'worker1', 'Ping 3 @jdoe'),
+          ...push('t369-r7', 206, 'worker1', 'Ping 4 @jdoe'),
+          ...push('t369-r8', 207, 'reviewer', 'FYI 2'),
+          ...push('t369-r9', 208, 'human:jdoe', 'Own 2'),
+          ...push('t369-r10', 209, 'human:jdoe', 'Own 3'),
+          ...push('t369-r11', 210, 'human:jdoe', 'Own 4'),
+          ...push('t369-r12', 211, 'human:jdoe', 'Own 5'),
+          ...push('t369-r13', 212, 'human:jdoe', 'Own 6'),
+          ...push('t369-r14', 213, 'human:jdoe', 'Own 7'),
+        ] }, pageAc.signal);
+        await wait();
+        const art1 = document.querySelector('#pane-chat [data-message-id="msg-one"]');
+        const bar1 = art1.querySelector('.swarm-reply-bar');
+        const m0 = bar1.querySelector(':scope > .swarm-reply-mention');
+        const mIc0 = m0?.querySelector('imp-icon') ?? null;
+        window.__t369Refs = { m0, u0, c0, mIc0, uIc0 };
+        const topIcons = ['breadcrumb-mention-badge', 'breadcrumb-badge'].map(
+          (p) => document.querySelector('#pane-topbar [data-part="' + p + '"]:not([hidden]) imp-icon')?.getAttribute('name') ?? '',
+        );
+        const replyIcons = [mIc0?.getAttribute('name') ?? '', u0?.querySelector('imp-icon')?.getAttribute('name') ?? ''];
+        return {
+          order1, tokens1,
+          order4: vis(), tokens4: tokens(),
+          topIcons, replyIcons,
+          sameArt: art1 === art0, sameBar: bar1 === bar0,
+          sameCount: bar1.querySelector(':scope > .swarm-reply-count') === c0,
+          sameU: bar1.querySelector(':scope > .swarm-reply-unread') === u0,
+          sameUIc: Boolean(uIc0 && u0?.querySelector('imp-icon') === uIc0),
+        };
+      })()`);
+      assert.deepEqual(liveSse, {
+        order1: ['swarm-reply-unread', 'swarm-reply-count'],
+        tokens1: ['mail:1', '3 replies'],
+        order4: ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count'],
+        tokens4: ['at-sign:4', 'mail:2', '14 replies'],
+        topIcons: ['at-sign', 'mail'],
+        replyIcons: ['at-sign', 'mail'],
+        sameArt: true, sameBar: true, sameCount: true, sameU: true, sameUIc: true,
+      });
+
+      // Click mention icon -> opens msg-one & clears unread/mention badges in place (preserving badge & icon DOM refs).
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-mention imp-icon').click()`);
+      await settle();
+      assertThreadFocusedNoModal(await inspectFocusAndOverlays(cdp!), 'msg-one', 'click mention icon');
+      const cleared = await cdp!.eval<{mHidden: boolean; uHidden: boolean; same: boolean; text: string}>(`(() => {
+        const bar = document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar');
+        const { m0, u0, c0, mIc0, uIc0 } = window.__t369Refs;
+        return {
+          mHidden: m0.hidden, uHidden: u0.hidden,
+          same: bar.querySelector('.swarm-reply-mention') === m0 && bar.querySelector('.swarm-reply-unread') === u0
+            && bar.querySelector('.swarm-reply-count') === c0
+            && m0.querySelector('imp-icon') === mIc0 && u0.querySelector('imp-icon') === uIc0,
+          text: bar.textContent || '',
+        };
+      })()`);
+      assert.deepEqual(cleared, {mHidden: true, uHidden: true, same: true, text: '14 replies'});
+
+      for (const sel of ['.swarm-reply-unread', '.swarm-reply-unread imp-icon', '.swarm-reply-count'] as const) {
+        await cdp!.eval(`window.__t6342.wb.dispatcher.dispatch('swarm.thread.close')`);
+        await settle();
+        await stageShowcase('ltr');
+        await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-one"] ${sel}').click()`);
+        await settle();
+        assertThreadFocusedNoModal(await inspectFocusAndOverlays(cdp!), 'msg-one', `click ${sel}`);
+      }
+      for (const [key, code, vk] of [['Enter', 'Enter', 13], [' ', 'Space', 32]] as const) {
+        await cdp!.eval(`window.__t6342.wb.dispatcher.dispatch('swarm.thread.close')`);
+        await settle();
+        await stageShowcase('ltr');
+        await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').focus()`);
+        await sendKey(cdp!, key, code, vk);
+        await settle();
+        assertThreadFocusedNoModal(await inspectFocusAndOverlays(cdp!), 'msg-one', `key ${code}`);
+      }
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
     });
 
@@ -2592,6 +3224,222 @@ describe(
       assert.deepEqual(res['anyLegacyEdge'], [], `res=${JSON.stringify(res)}`);
       assert.deepEqual(res['rejectedCommits'], [], `res=${JSON.stringify(res)}`);
       assert.deepEqual(res['outboxFailed'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['widgetErrors'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
+    });
+
+    it('[task-393] tags user-sent messages with submit-time view:<slug> across views, replies, deferred upload, offline replay, and #view:<slug> filter', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}; errors=${JSON.stringify(errors)}`);
+      };
+      await cdp!.send('Emulation.setDeviceMetricsOverride', {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await cdp!.send('Page.navigate', {
+        url: `${origin}/?strictEdges=1&sourceView=1`,
+      });
+      await waitUntil(
+        `Boolean(window.__t6342 && document.querySelector('#pane-chat article.swarm-entry[data-message-id="msg-zero"]'))`,
+        'sourceView workbench + swarm.feed ready',
+      );
+
+      const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+        const { wb, memState, baseTransport, pageAc, commits, widgetErrors, swarm } = window.__t6342;
+        const settle = async (n = 4) => {
+          for (let i = 0; i < n; i++) {
+            await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 20)));
+          }
+        };
+        const sendViaOmnibox = async (text) => {
+          const input = wb.omnibox.element.inputElement;
+          input.focus();
+          wb.omnibox.element.value = text;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          await settle(2);
+          const sendBtn = document.querySelector('#workbench-omnibox [data-part="send"]');
+          if (!sendBtn || sendBtn.disabled) {
+            throw new Error('sendBtn unavailable for ' + text + ': val=' + JSON.stringify(wb.omnibox.element.value) + ' mode=' + document.querySelector('.imp-wb-omnibox')?.dataset?.composerMode + ' disabled=' + sendBtn?.disabled);
+          }
+          sendBtn.click();
+          await settle(5);
+        };
+        const findByBody = (text) => {
+          const items = memState.query({ kind: 'nodes', tags: ['message'] }, { signal: pageAc.signal }).peek().items;
+          return items.find((n) => (n.body?.body ?? n.body?.text) === text) ?? null;
+        };
+
+        // 1. Omnibox root posts from chat, tasks, flywheel, settings, and promoted v_ops-1.
+        for (const [view, text] of [
+          ['chat', 'sv-from-chat'],
+          ['tasks', 'sv-from-tasks'],
+          ['flywheel', 'sv-from-flywheel'],
+          ['settings', 'sv-from-settings'],
+          ['v_ops-1', 'sv-from-vops'],
+        ]) {
+          wb.setParams({ view });
+          await settle(3);
+          await sendViaOmnibox(text);
+        }
+
+        // 2. Thread reply from chat and from another view (flywheel with thread param).
+        wb.setParams({ view: 'chat', thread: 'msg-zero' });
+        await settle(3);
+        await sendViaOmnibox('sv-thread-chat');
+        wb.setParams({ view: 'flywheel', thread: 'msg-zero' });
+        await settle(3);
+        await sendViaOmnibox('sv-thread-flywheel');
+
+        // 3. Task reply via detailReplyCommandId (tasks.reply) and fallback reply.send -> commitReply.
+        const taskReplies = [];
+        const unregisterTasks = wb.registerPlugin({
+          plugin: 'tasks',
+          pageHooks: [{ id: 'tasks', detailReplyCommandId: 'tasks.reply' }],
+          commands: [{
+            id: 'tasks.reply',
+            title: 'Reply to task',
+            description: 'Test tasks.reply hook',
+            category: 'Tasks',
+            door: 'two-way',
+            capabilities: [],
+            run: (args) => { taskReplies.push(args); return { ok: true }; },
+          }],
+        });
+        wb.setParams({ view: 'tasks', task: 'tk-1', thread: '' });
+        await settle(3);
+        await sendViaOmnibox('sv-task-cmd');
+        unregisterTasks();
+        await settle(2);
+        await sendViaOmnibox('sv-task-fallback');
+        await settle(6);
+
+        // 4. Deferred-attachment send: submit on flywheel while upload is in flight, switch to settings, then resolve.
+        wb.setParams({ view: 'flywheel', task: '', thread: '' });
+        await settle(3);
+        const wrap = document.querySelector('.imp-wb-omnibox');
+        const dt = new DataTransfer();
+        dt.items.add(new File([new Uint8Array([1, 2, 3])], 'note.txt', { type: 'text/plain' }));
+        wrap.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        await settle(3);
+        await sendViaOmnibox('sv-deferred-fw');
+        const sentBeforeUpload = Boolean(findByBody('sv-deferred-fw'));
+        wb.setParams({ view: 'settings', task: '', thread: '' });
+        await settle(3);
+        const pendingUp = window.__pendingUploads.shift();
+        if (pendingUp) pendingUp.resolve({ blobId: 'b'.repeat(64), name: 'note.txt', mime: 'text/plain', size: 3 });
+        await settle(8);
+
+        // 5. Offline outbox replay: send on v_ops-1 while offline, switch to chat, reconnect & drain.
+        wb.setParams({ view: 'v_ops-1', task: '', thread: '' });
+        await settle(3);
+        baseTransport.setFaults({ offline: true });
+        await settle(2);
+        await sendViaOmnibox('sv-offline-vops');
+        const queuedOffline = memState.outbox.peek().some((e) => e.status === 'queued' || e.status === 'inflight');
+        wb.setParams({ view: 'chat', task: '', thread: '' });
+        await settle(3);
+        baseTransport.clearFaults();
+        await settle(10);
+        const outboxAfterDrain = memState.outbox.peek().filter((e) => e.status !== 'acked').length;
+
+        // 6. Invalid / reserved sourceView rejected fail-closed on swarm.message.send (global + feed-scoped).
+        const feedPane = document.querySelector('#pane-chat [data-widget="swarm.feed"]') ?? document.querySelector('#pane-chat');
+        const badResults = [];
+        for (const bad of ['', ' ', 'Chat', 'class:foo', 'view:class:foo', 'chat/x', 'chat?token=1', 'ops-']) {
+          const r = await wb.dispatcher.dispatch('swarm.message.send', { text: 'sv-bad', sourceView: bad }, {
+            target: feedPane,
+            manifest: swarm.SWARM_FEED_MANIFEST.capabilities,
+          });
+          badResults.push({ bad, ok: r.ok });
+        }
+
+        // 7. Clean default density (data-source-view stamped, zero #view:chat pill text) + #view:<slug> filter.
+        wb.setParams({ view: 'chat', q: '' });
+        await settle(5);
+        const chatNode = findByBody('sv-from-chat');
+        const chatEl = chatNode ? document.querySelector('#pane-chat article.swarm-entry[data-message-id="' + chatNode.id + '"]') : null;
+        const chatAttr = chatEl?.dataset?.sourceView ?? null;
+        const chatHasPillText = (chatEl?.textContent ?? '').includes('view:chat');
+        const agentEl = document.querySelector('#pane-chat article.swarm-entry[data-message-id="msg-zero"]');
+        const agentAttr = agentEl?.dataset?.sourceView ?? null;
+
+        wb.setParams({ view: 'chat', q: '#view:v_ops-1' });
+        await settle(5);
+        const filteredVops = [...document.querySelectorAll('#pane-chat article.swarm-entry')]
+          .map((el) => el.dataset.messageId)
+          .map((id) => memState.node(id).peek()?.body?.body ?? memState.node(id).peek()?.body?.text);
+
+        wb.setParams({ view: 'chat', q: '#view:settings' });
+        await settle(5);
+        const filteredSettings = [...document.querySelectorAll('#pane-chat article.swarm-entry')]
+          .map((el) => el.dataset.messageId)
+          .map((id) => memState.node(id).peek()?.body?.body ?? memState.node(id).peek()?.body?.text);
+
+        const tagsOf = (t) => findByBody(t)?.tags ?? null;
+        const fallbackCommit = commits.find((c) => c.body === 'sv-task-fallback') ?? null;
+        const fallbackOutbox = wb.state?.outbox?.peek?.().find((e) => e.action?.payload?.body === 'sv-task-fallback')?.action?.payload ?? null;
+        return {
+          tags: {
+            chat: tagsOf('sv-from-chat'),
+            tasks: tagsOf('sv-from-tasks'),
+            flywheel: tagsOf('sv-from-flywheel'),
+            settings: tagsOf('sv-from-settings'),
+            vops: tagsOf('sv-from-vops'),
+            threadChat: tagsOf('sv-thread-chat'),
+            threadFlywheel: tagsOf('sv-thread-flywheel'),
+            deferred: tagsOf('sv-deferred-fw'),
+            offline: tagsOf('sv-offline-vops'),
+          },
+          taskCmdSourceView: taskReplies[0]?.sourceView ?? null,
+          fallbackSourceView: fallbackCommit?.sourceView ?? fallbackOutbox?.sourceView ?? null,
+          hadPendingUpload: Boolean(pendingUp),
+          sentBeforeUpload,
+          queuedOffline,
+          outboxAfterDrain,
+          badResults,
+          badPersisted: Boolean(findByBody('sv-bad')),
+          chatAttr,
+          chatHasPillText,
+          agentAttr,
+          filteredVops,
+          filteredSettings,
+          widgetErrors,
+        };
+      })()`);
+
+      assert.deepEqual(res['tags'], {
+        chat: ['message', 'view:chat'],
+        tasks: ['message', 'view:tasks'],
+        flywheel: ['message', 'view:flywheel'],
+        settings: ['message', 'view:settings'],
+        vops: ['message', 'view:v_ops-1'],
+        threadChat: ['message', 'view:chat'],
+        threadFlywheel: ['message', 'view:flywheel'],
+        deferred: ['message', 'view:flywheel'],
+        offline: ['message', 'view:v_ops-1'],
+      }, `tags mismatch: ${JSON.stringify(res)}`);
+      assert.equal(res['taskCmdSourceView'], 'tasks', `res=${JSON.stringify(res)}`);
+      assert.equal(res['fallbackSourceView'], 'tasks', `res=${JSON.stringify(res)}`);
+      assert.equal(res['hadPendingUpload'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['sentBeforeUpload'], false, `res=${JSON.stringify(res)}`);
+      assert.equal(res['queuedOffline'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['outboxAfterDrain'], 0, `res=${JSON.stringify(res)}`);
+      assert.equal((res['badResults'] as Array<{ ok: boolean }>).every((r) => !r.ok), true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['badPersisted'], false, `res=${JSON.stringify(res)}`);
+      assert.equal(res['chatAttr'], 'chat', `res=${JSON.stringify(res)}`);
+      assert.equal(res['chatHasPillText'], false, `res=${JSON.stringify(res)}`);
+      assert.equal(res['agentAttr'], null, `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['filteredVops'], ['sv-from-vops', 'sv-offline-vops'], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['filteredSettings'], ['sv-from-settings'], `res=${JSON.stringify(res)}`);
       assert.deepEqual(res['widgetErrors'], [], `res=${JSON.stringify(res)}`);
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
       await cdp!.send('Page.navigate', { url: 'about:blank' });

@@ -26,23 +26,23 @@ plugin_lazy_chunk_gz_bytes = 81920  # 80 KiB gz
 
 [metrics]
 # Current deterministic ceilings (gzip -9, mtime=0). Compatible with Flywheel RatchetFile.
-workspace_js_gz_bytes = 2009754
-cold_root_js_gz_bytes = 1240038
+workspace_js_gz_bytes = 1920000
+cold_root_js_gz_bytes = 1064960
 cold_root_css_gz_bytes = 116152
-cold_root_modulepreload_count = 124
+cold_root_modulepreload_count = 119
 
 [plugin_entry_gz_bytes]
 # Per-plugin ui/dist entry static-import closure (gzip -9, mtime=0, plugin-local files).
 # Shell plugin includes ui/dist/boot.js + declared [ui].entry (or ui/dist/index.js).
 agents = 21631
-diff = 879
-flywheel = 127301
-models = 150951
-speech2text = 11488
-swarm = 397326
-tasks = 193012
-views = 991
-workbench = 430251
+diff = 680
+flywheel = 119808
+models = 138240
+speech2text = 10240
+swarm = 376832
+tasks = 184320
+views = 960
+workbench = 315392
 
 [plugin_lazy_chunk_gz_bytes]
 # Optional per-plugin overrides for legacy secondary (non-entry) chunks above
@@ -50,15 +50,15 @@ workbench = 430251
 
 [max_legacy_violations]
 # Exact baseline counts for the 9 structural anti-pattern bans in §6.1 (target: 0 each).
-static_lazy_imports = 3
-unbounded_store_reads = 13
-raw_sync_or_interval_poll = 7
+static_lazy_imports = 1
+unbounded_store_reads = 10
+raw_sync_or_interval_poll = 1
 eager_plugin_init_reads = 2
-unthumbnailed_or_unsized_media = 8
+unthumbnailed_or_unsized_media = 7
 missing_row_containment = 0
 unbounded_or_layout_animations = 15
 forced_sync_layout = 5
-untagged_get_api_routes = 59
+untagged_get_api_routes = 54
 
 [allowlists]
 # Explicit auth/nonce/one-shot GET /api/* routes permitted to carry `no_store_json`.

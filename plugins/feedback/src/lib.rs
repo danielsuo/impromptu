@@ -405,7 +405,7 @@ fn turn_start_feedback_patch(
     })?;
 
     let mut newly_surfaced = Vec::new();
-    for item in open_resp.items.into_iter().chain(triaged_resp.items.into_iter()) {
+    for item in open_resp.items.into_iter().chain(triaged_resp.items) {
         if surfaced_set.insert(item.id.clone()) {
             surfaced_order.push(item.id.clone());
             newly_surfaced.push(item);

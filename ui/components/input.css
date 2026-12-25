@@ -1,4 +1,3 @@
-/* Flagship Exemplar #2: <imp-input> — zero-shift 9-state Light-DOM text input (ui/SPEC.md §§2.5, 7.1, 7.3 #6). */
 @layer components {
   @scope (imp-input) {
     :scope {
@@ -45,7 +44,6 @@
       padding-inline: var(--imp-space-4);
     }
 
-    /* 0-reparent leading / control / action / trailing slots */
     :scope > [data-slot='leading'] { order: 0; }
     :scope > [data-part='control'] { order: 1; }
     :scope > [data-part='clear'] { order: 2; }
@@ -103,7 +101,6 @@
       outline: none;
     }
 
-    /* Inline clear & password reveal buttons fit strictly inside control height (0px shift) */
     [data-part='clear'],
     [data-part='reveal'] {
       display: inline-flex;

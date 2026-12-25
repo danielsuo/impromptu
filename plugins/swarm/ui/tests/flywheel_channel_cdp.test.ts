@@ -27,6 +27,12 @@ import {tmpdir} from 'node:os';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {
+  auditFocusVisible,
+  auditLayoutDensity,
+  CLS_OBSERVER_INIT_JS,
+  resetDensityCls,
+} from '../../../../ui/tests/density_audit.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -306,6 +312,16 @@ ${swCss}
       memState.local('persisted', 'widget:swarm.feed:swarm.thread.read', null).value = readSeed;
     }
 
+    const seedWaiting = initSearch.get('seed_waiting') === '1' || window.sessionStorage.getItem('t6346_seed_waiting') === '1';
+    if (seedWaiting) {
+      addMsg('msg-w-reply-parent', 'agent:lead', 'Reply-wait thread on main.', 800_000, { channel: 'main', tags: ['channel:main'] });
+      addMsg('msg-w-reply', 'agent:worker1', 'Need confirmation on reply.', 810_000, { channel: 'main', tags: ['channel:main'], replyTo: 'msg-w-reply-parent' });
+      addMsg('msg-w-task', 'agent:lead', 'Task-wait origin on main.', 820_000, { channel: 'main', tags: ['channel:main'] });
+      addMsg('msg-w-other', 'agent:lead', 'Waiting only on other principals.', 830_000, { channel: 'main', tags: ['channel:main'] });
+      ops.push({ PutNode: { id: 'task-w-1', tags: ['task', 'status:in_progress'], body: { title: 'Approve plan', status: 'in_progress', origin_message_id: 'msg-w-task' } } });
+      ops.push({ PutNode: { id: 'task-w-done', tags: ['task', 'status:done'], body: { title: 'Already shipped', status: 'done', origin_message_id: 'msg-w-other' } } });
+    }
+
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6346', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
     await projectFlywheelChannel();
@@ -420,6 +436,22 @@ ${swCss}
           unwindParams: ['agent', 'human', 'focus'],
           slash: 'agents',
         },
+        ...(initSearch.get('seed_tasks') === '1' || window.sessionStorage.getItem('t6346_seed_tasks') === '1'
+          ? [{
+              id: 'tasks',
+              plugin: 'tasks',
+              title: 'Tasks',
+              icon: 'check-square',
+              nav: 'primary',
+              navOrder: 30,
+              defaultPriority: 30,
+              widget: 'tasks.board',
+              params: ['task', 'tab', 'q', 'filter'],
+              filterParams: ['q', 'filter'],
+              unwindParams: ['task'],
+              slash: 'tasks',
+            }]
+          : []),
       ],
       url: createBrowserUrlDriver(window),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
@@ -479,6 +511,23 @@ ${swCss}
       omniboxConfig: { enabled: false },
     });
 
+    const { acquireSwarmBus } = await import('@plugin/swarm/bus.js');
+    const swarmBus = acquireSwarmBus(document, pageAc.signal);
+    const waitingStore = swarm.acquireWaitingStore(swarmBus);
+    if (seedWaiting) {
+      waitingStore.applySnapshot({
+        asOfSeq: 10,
+        items: [
+          { nodeId: 'msg-main-1', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [{ kind: 'human', id: 'alex', wait_target: 'human:alex', since_ms: baseTs }] },
+          { nodeId: 'msg-w-reply', version: 1, kind: 'message', threadId: 'msg-w-reply-parent', linkedMessageIds: [], waitingOn: [{ kind: 'human', id: 'owner', wait_target: 'human:owner', since_ms: baseTs }] },
+          { nodeId: 'task-w-1', version: 1, kind: 'task', linkedMessageIds: ['msg-w-task'], waitingOn: [{ kind: 'role', id: 'human', wait_target: 'role:human', since_ms: baseTs }] },
+          { nodeId: 'msg-w-other', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [{ kind: 'human', id: 'bob', wait_target: 'human:bob' }, { kind: 'agent', id: 'alex', wait_target: 'agent:alex' }, { kind: 'role', id: 'lead', wait_target: 'role:lead' }] },
+          { nodeId: 'task-w-done', version: 1, kind: 'task', linkedMessageIds: ['msg-w-other'], waitingOn: [{ kind: 'human', id: 'alex', wait_target: 'human:alex' }] },
+          { nodeId: 'msg-fw-root', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [{ kind: 'human', id: 'alex', wait_target: 'human:alex', since_ms: baseTs }] },
+        ],
+      });
+    }
+
     const paramsObj = () => ({ ...wb.params.peek() });
     const handles = new Map();
     for (const kind of ['swarm.feed', 'swarm.thread']) {
@@ -513,6 +562,8 @@ ${swCss}
       pageToken,
       wb,
       reg,
+      swarm,
+      waitingStore,
       memState,
       transport,
       fwState,
@@ -883,6 +934,7 @@ describe(
       cdp = await CdpSession.connect(pageWs);
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source: CLS_OBSERVER_INIT_JS});
       cdp.on('Runtime.exceptionThrown', (p) => {
         errors.push(`exception: ${JSON.stringify(p['exceptionDetails'])}`);
       });
@@ -2903,7 +2955,9 @@ describe(
       const checkT197 = () => cdp!.eval<{
         navText: string; navKind: string; navTone: string; navVar: string; navAria: string; navSame: boolean; navClip: boolean;
         dotText: string; dotKind: string; dotClip: boolean; crumbM: string; crumbU: string; crumbClip: boolean;
+        crumbMIcon: string; crumbUIcon: string; replyMIcon: string; replyUIcon: string; replyOnlyUIcon: string;
         replyM: string; replyU: string; replyOnlyU: string; replyClip: boolean;
+        replyOrder: string[]; replyOnlyUOrder: string[]; replyMuGap: number; replyUcGap: number; replyOnlyUGap: number;
         m1Unread: boolean; u1Self: boolean; otherChipSelf: boolean; docOv: number; topOv: number;
       }>(`(() => {
         const nav = document.querySelector('[data-widget="workbench.nav"]').getBoundingClientRect();
@@ -2920,6 +2974,12 @@ describe(
         const bar99 = document.querySelector('[data-message-id="msg-t29-cap-99"] .swarm-reply-bar');
         const art99 = bar99?.closest('article.swarm-entry');
         const b99r = bar99?.getBoundingClientRect(), a99r = art99?.getBoundingClientRect();
+        const r99m = bar99?.querySelector('.swarm-reply-mention:not([hidden])');
+        const r99c = bar99?.querySelector('.swarm-reply-count');
+        const r99u = bar99?.querySelector('.swarm-reply-unread:not([hidden])');
+        const bar98 = document.querySelector('[data-message-id="msg-t29-cap-98"] .swarm-reply-bar');
+        const r98c = bar98?.querySelector('.swarm-reply-count');
+        const r98u = bar98?.querySelector('.swarm-reply-unread:not([hidden])');
         const m1 = document.querySelector('[data-message-id="msg-t197-m1"]');
         const u1 = document.querySelector('[data-message-id="msg-t197-u1"]');
         return {
@@ -2928,12 +2988,22 @@ describe(
           navClip: nr.left < nav.left - 0.5 || nr.right > nav.right + 0.5 || nr.top < nav.top - 0.5 || nr.bottom > nav.bottom + 0.5,
           dotText: dot.textContent || '', dotKind: dot.getAttribute('data-kind') || '',
           dotClip: dr.right > tr.right + 0.5 || dr.left < tr.left - 0.5 || dr.top < tr.top - 0.5,
-          crumbM: cm?.textContent || '', crumbU: cu?.textContent || '',
+          crumbM: cm ? (cm.querySelector('imp-icon[name="at-sign"]') ? '@' : 'no-icon:') + (cm.textContent || '') : '', crumbU: cu?.textContent || '',
           crumbClip: !cm || !cu || cu.getBoundingClientRect().right > titleR.right + 0.5,
-          replyM: bar99?.querySelector('.swarm-reply-mention:not([hidden])')?.textContent || '',
-          replyU: bar99?.querySelector('.swarm-reply-unread:not([hidden])')?.textContent || '',
-          replyOnlyU: document.querySelector('[data-message-id="msg-t29-cap-98"] .swarm-reply-unread:not([hidden])')?.textContent || '',
+          crumbMIcon: cm?.querySelector('imp-icon')?.getAttribute('name') || '',
+          crumbUIcon: cu?.querySelector('imp-icon')?.getAttribute('name') || '',
+          replyMIcon: r99m?.querySelector('imp-icon')?.getAttribute('name') || '',
+          replyUIcon: r99u?.querySelector('imp-icon')?.getAttribute('name') || '',
+          replyOnlyUIcon: r98u?.querySelector('imp-icon')?.getAttribute('name') || '',
+          replyM: r99m?.textContent || '',
+          replyU: r99u?.textContent || '',
+          replyOnlyU: r98u?.textContent || '',
           replyClip: Boolean(b99r && a99r && (b99r.right > a99r.right + 1 || bar99.scrollWidth > bar99.clientWidth + 1)),
+          replyOrder: bar99 ? [...bar99.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden).map((el) => el.className) : [],
+          replyOnlyUOrder: bar98 ? [...bar98.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden).map((el) => el.className) : [],
+          replyMuGap: r99m && r99u ? r99u.getBoundingClientRect().left - r99m.getBoundingClientRect().right : -1,
+          replyUcGap: r99u && r99c ? r99c.getBoundingClientRect().left - r99u.getBoundingClientRect().right : -1,
+          replyOnlyUGap: r98u && r98c ? r98c.getBoundingClientRect().left - r98u.getBoundingClientRect().right : -1,
           m1Unread: m1?.dataset.unreadMention === 'true', u1Self: u1?.dataset.mentionsSelf === 'true',
           otherChipSelf: Boolean(m1?.querySelector('.swarm-mention-chip[data-mention="w1"][data-mention-self]')),
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -2943,11 +3013,20 @@ describe(
       const t197d = await checkT197();
       assert.deepEqual(
         [t197d.navText, t197d.navKind, t197d.navTone, t197d.navVar, t197d.dotText, t197d.dotKind, t197d.crumbM, t197d.crumbU, t197d.replyM, t197d.replyU, t197d.replyOnlyU],
-        ['@3', 'mention', 'warn', 'solid', '@', 'mention', '@2', '3', '@1', '1 new', '1 new'],
+        ['@3', 'mention', 'warn', 'solid', '@', 'mention', '@2', '3', '1', '1', '1'],
       );
+      assert.deepEqual(
+        [t197d.replyMIcon, t197d.replyUIcon, t197d.replyOnlyUIcon],
+        [t197d.crumbMIcon, t197d.crumbUIcon, t197d.crumbUIcon],
+        'reply-bar mention/unread icons match #pane-topbar filter chips 1:1',
+      );
+      assert.deepEqual([t197d.crumbMIcon, t197d.crumbUIcon], ['at-sign', 'mail']);
       assert.equal(t197d.navAria, 'Chat \u00b7 3 unread mentions, 4 other unread messages');
       assert.ok(t197d.navSame && t197d.m1Unread && !t197d.u1Self && !t197d.otherChipSelf, `t197 state: ${JSON.stringify(t197d)}`);
       assert.ok(!t197d.navClip && !t197d.dotClip && !t197d.crumbClip && !t197d.replyClip && t197d.docOv <= 0 && t197d.topOv <= 0, `t197 1440 clip: ${JSON.stringify(t197d)}`);
+      assert.deepEqual(t197d.replyOrder, ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+      assert.deepEqual(t197d.replyOnlyUOrder, ['swarm-reply-unread', 'swarm-reply-count']);
+      assert.ok(t197d.replyMuGap >= 7.5 && t197d.replyUcGap >= 7.5 && t197d.replyOnlyUGap >= 7.5, `t197 1440 reply gaps: ${JSON.stringify(t197d)}`);
       // Verify WCAG AA contrast across dark, light, and high-contrast, then restore default theme.
       const t197Contrast = await cdp.eval<Array<{ mode: string; min: number; distinct: boolean }>>(`(() => {
         const html = document.documentElement;
@@ -2968,6 +3047,8 @@ describe(
           pillOf('#pane-topbar [data-part="breadcrumb-badge"]'),
           document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention-self="true"]'),
           document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention="w1"]'),
+          document.querySelector('[data-message-id="msg-t29-cap-99"] .swarm-reply-mention'),
+          document.querySelector('[data-message-id="msg-t29-cap-99"] .swarm-reply-unread'),
         ];
         const out = [];
         for (const [th, sc, ct] of [['terminal-one-dark', 'dark', 'normal'], ['warm-paper', 'light', 'normal'], ['terminal-one-dark', 'dark', 'more'], ['warm-paper', 'light', 'more']]) {
@@ -2986,6 +3067,9 @@ describe(
         await waitFrames(cdp, 3);
         const m = await checkT197();
         assert.ok(!m.navClip && !m.dotClip && !m.crumbClip && !m.replyClip && m.docOv <= 0 && m.topOv <= 0, `t197 ${w}x${h} clip: ${JSON.stringify(m)}`);
+        assert.deepEqual(m.replyOrder, ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+        assert.deepEqual(m.replyOnlyUOrder, ['swarm-reply-unread', 'swarm-reply-count']);
+        assert.ok(m.replyMuGap >= 7.5 && m.replyUcGap >= 7.5 && m.replyOnlyUGap >= 7.5, `t197 ${w}x${h} reply gaps: ${JSON.stringify(m)}`);
         if (w === 443) await maybeShot(cdp, 'task197_mentions_443x862');
       }
       await setViewport(cdp, 443, 862, true);
@@ -3003,24 +3087,33 @@ describe(
       await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 't197 flywheel menu open');
       await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
       await waitFor(cdp, `document.querySelector('#imp-wb-nav-chat [data-part="count"]')?.textContent === '@2' && document.querySelector('#pane-topbar button[data-view-action="true"]')?.dataset.indicatorCount === '0'`, 'muting imp::flywheel drops mention badge to @2');
-      const mutedMent = await cdp.eval<{ mTone: string; mVar: string; mTxt: string; uTone: string; uVar: string; uTxt: string; icoVis: boolean; trOv: number; drwOv: number; indMent: number }>(`(() => {
+      const mutedMent = await cdp.eval<{ mTone: string; mVar: string; mTxt: string; mIcon: string; uTone: string; uVar: string; uTxt: string; uIcon: string; icoVis: boolean; gap: number; trOv: number; drwOv: number; cap99Gap: number; cap99TrOv: number; cap99DrwOv: number; indMent: number }>(`(() => {
         const d = document.querySelector('.swarm-channel-drawer');
         const r = d.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]');
         const tr = r.querySelector('[data-slot="trailing"]');
         const ico = r.querySelector('.swarm-channel-muted');
         const mb = r.querySelector('.swarm-channel-mention');
         const ub = r.querySelector('.swarm-channel-badge');
+        const mCnt = mb.querySelector('span') ?? mb;
+        const uCnt = ub.querySelector('span') ?? ub;
         const trig = document.querySelector('#pane-topbar button[data-view-action="true"]');
-        return {
-          mTone: mb.tone, mVar: mb.variant, mTxt: mb.textContent || '',
-          uTone: ub.tone, uVar: ub.variant, uTxt: ub.textContent || '',
+        const base = {
+          mTone: mb.tone, mVar: mb.variant, mTxt: mb.textContent || '', mIcon: mb.querySelector('imp-icon')?.getAttribute('name') || '',
+          uTone: ub.tone, uVar: ub.variant, uTxt: ub.textContent || '', uIcon: ub.querySelector('imp-icon')?.getAttribute('name') || '',
           icoVis: !ico.hidden && ico.getBoundingClientRect().width > 0,
+          gap: Math.round(ub.getBoundingClientRect().left - mb.getBoundingClientRect().right),
           trOv: tr.scrollWidth - tr.clientWidth,
           drwOv: d.scrollWidth - d.clientWidth,
           indMent: Number(trig?.dataset.indicatorMentions || 0),
         };
+        mCnt.textContent = '99+'; uCnt.textContent = '99+';
+        const cap99Gap = Math.round(ub.getBoundingClientRect().left - mb.getBoundingClientRect().right);
+        const cap99TrOv = tr.scrollWidth - tr.clientWidth;
+        const cap99DrwOv = d.scrollWidth - d.clientWidth;
+        mCnt.textContent = base.mTxt; uCnt.textContent = base.uTxt;
+        return { ...base, cap99Gap, cap99TrOv, cap99DrwOv };
       })()`);
-      assert.deepEqual(mutedMent, { mTone: 'warn', mVar: 'soft', mTxt: '@1', uTone: 'neutral', uVar: 'soft', uTxt: '1', icoVis: true, trOv: 0, drwOv: 0, indMent: 0 });
+      assert.deepEqual(mutedMent, { mTone: 'warn', mVar: 'soft', mTxt: '1', mIcon: 'at-sign', uTone: 'neutral', uVar: 'soft', uTxt: '1', uIcon: 'mail', icoVis: true, gap: 8, trOv: 0, drwOv: 0, cap99Gap: 8, cap99TrOv: 0, cap99DrwOv: 0, indMent: 0 });
       await maybeShot(cdp, 'task197_muted_drawer_443x862');
       await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
       await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 't197 flywheel unmute menu open');
@@ -3987,8 +4080,8 @@ describe(
         await cdp.eval(`window.sessionStorage.setItem('t6346_seed_unread', '1');`);
         await waitFor(
           cdp,
-          `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@2' && document.querySelector('${unSel}:not([hidden])')?.textContent === '2'`,
-          'seeded @2 and 2 breadcrumb badges visible',
+          `document.querySelector('${mentSel}:not([hidden])')?.textContent === '2' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]')) && document.querySelector('${unSel}:not([hidden])')?.textContent === '2' && Boolean(document.querySelector('${unSel} imp-icon[name="mail"]'))`,
+          'seeded at-sign 2 and mail 2 breadcrumb badges visible',
         );
         await waitFrames(cdp, 2);
 
@@ -4229,7 +4322,7 @@ describe(
         // 5. Cold deep-links /?filter=mentions & /?filter=unread + reload + thread return + count-drops-to-0 clear.
         await setViewport(cdp, 443, 862, true);
         const mentTok = await loadPage('/?filter=mentions');
-        await waitFor(cdp, `document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true' && document.querySelector('${mentSel}')?.textContent === '@2'`, 'cold /?filter=mentions active');
+        await waitFor(cdp, `document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true' && document.querySelector('${mentSel}')?.textContent === '2' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]'))`, 'cold /?filter=mentions active');
         assert.deepEqual((await measure()).ids, expectedMentions);
         assert.equal((await measure()).indicator, true);
         await cdp.send('Page.reload', {});
@@ -4241,7 +4334,7 @@ describe(
         await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]')`, 'mentioned thread open');
         await waitFor(cdp, `document.querySelector('#imp-wb-nav-chat [data-part="count"]')?.textContent === '@2'`, 'reading msg-main-1 decrements total mentions from @3 to @2');
         await clickCenter(cdp, '#pane-topbar [data-part="breadcrumb-ancestor"]');
-        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && document.querySelector('${mentSel}')?.textContent === '@1' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'return from thread restores active @1 pill');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && document.querySelector('${mentSel}')?.textContent === '1' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]')) && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'return from thread restores active @1 pill');
         assert.deepEqual((await measure()).ids, ['msg-u-root-m']);
         assert.equal((await measure()).urlFilter, 'mentions');
         assert.equal((await measure()).indicator, true);
@@ -4250,7 +4343,7 @@ describe(
         const hBeforeZero = (await measure()).topH;
         const mr1 = await cdp.eval<{ ok?: boolean }>(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
         assert.equal(mr1?.ok, true, `swarm.chat.mark_read failed: ${JSON.stringify(mr1)}`);
-        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0' && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, '@0 pill and empty-state Clear stay visible');
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '0' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]')) && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, '@0 pill and empty-state Clear stay visible');
         const zeroMent = await measure();
         assert.equal(zeroMent.ment?.pressed, 'true');
         assert.equal(zeroMent.un?.hidden, true);
@@ -4266,11 +4359,11 @@ describe(
         assert.deepEqual((await measure()).ids, expectedAll);
         // Also verify empty-state Clear and search Clear reset ?filter=mentions at 0 count.
         await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'mentions' })`);
-        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0' && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, 're-entered @0 empty state');
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '0' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]')) && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, 're-entered @0 empty state');
         await clickCenter(cdp, '.swarm-feed [data-action="reset-filter"]');
         await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${mentSel}:not([hidden])')`, 'empty-state Clear clears @0 filter');
         await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'mentions' })`);
-        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0'`, 're-entered @0 for search Clear');
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '0' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]'))`, 're-entered @0 for search Clear');
         await openChatSearch();
         await waitFor(cdp, `Boolean(document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]'))`, 'search Clear visible for @0');
         await cdp.eval(`document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })`);
@@ -4292,7 +4385,7 @@ describe(
 
         // 6. Single-channel root (depth 1): @2 and 2 are independent toggle buttons that never open the channel drawer.
         await loadPage('/?seed_show=0');
-        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && document.querySelector('${mentSel}:not([hidden])')?.textContent === '@2' && document.querySelector('${unSel}:not([hidden])')?.textContent === '2'`, 'single-channel root badges visible');
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && document.querySelector('${mentSel}:not([hidden])')?.textContent === '2' && Boolean(document.querySelector('${mentSel} imp-icon[name="at-sign"]')) && document.querySelector('${unSel}:not([hidden])')?.textContent === '2' && Boolean(document.querySelector('${unSel} imp-icon[name="mail"]'))`, 'single-channel root badges visible');
         const soloInit = await measure();
         assert.ok(soloInit.cur && soloInit.ment && soloInit.un);
         assert.ok(soloInit.ment.left - soloInit.cur.right >= 2 && soloInit.un.left - soloInit.ment.right >= 2, 'single-channel root badges do not overlap Chat drawer trigger');
@@ -4307,7 +4400,7 @@ describe(
         assert.deepEqual((await measure()).ids, expectedUnread);
         const mr2 = await cdp.eval<{ ok?: boolean }>(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
         assert.equal(mr2?.ok, true, `single-channel swarm.chat.mark_read failed: ${JSON.stringify(mr2)}`);
-        await waitFor(cdp, `document.querySelector('${unSel}:not([hidden])')?.textContent === '0' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'single-channel active unread stays visible as 0');
+        await waitFor(cdp, `document.querySelector('${unSel}:not([hidden])')?.textContent === '0' && Boolean(document.querySelector('${unSel} imp-icon[name="mail"]')) && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'single-channel active unread stays visible as mail 0');
         await clickCenter(cdp, unSel);
         await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${unSel}:not([hidden])')`, 'single-channel 0 tap clears unread filter');
         assert.equal((await measure()).drawerOpen, false);
@@ -4322,6 +4415,1455 @@ describe(
         assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
       } finally {
         await cdp.eval(`window.sessionStorage.removeItem('t6346_seed_unread');`).catch(() => {});
+      }
+    });
+
+    it('renders Waiting on me chip in topbar (shell) & strip (standalone) with live counts, 0ms ?filter=waiting sync, density & a11y (task-386)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const stripSel = '#pane-chat .swarm-feed-strip';
+      const curSel = '#pane-topbar [data-part="breadcrumb-current"]';
+      const btnSel = '#pane-topbar [data-part="breadcrumb-waiting-badge"]';
+      const pillSel = `${btnSel} > imp-badge`;
+      const countSel = `${pillSel} > span`;
+      const activePillSel = '[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="chat"]';
+      const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? {text} : {})});
+        if (text) {
+          await cdp!.send('Input.dispatchKeyEvent', {type: 'char', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text});
+        }
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk});
+      };
+      const readChip = () => cdp!.eval<{
+        stripCount: number;
+        visible: boolean;
+        tone: string;
+        variant: string;
+        pressed: string | null;
+        ariaLabel: string | null;
+        countText: string;
+        icon: string;
+        borderStyle: string;
+        boxShadow: string;
+        bg: string;
+        barHidden: boolean;
+        barH: number;
+        boxOpen: boolean;
+        topH: number;
+        pillH: number;
+        filter: string;
+        urlFilter: string | null;
+        urlQ: string | null;
+        ids: string[];
+        stateHidden: boolean;
+        stateDesc: string;
+        clearVisible: boolean;
+        focused: boolean;
+      }>(`(() => {
+        const btn = document.querySelector('${btnSel}');
+        const pill = document.querySelector('${pillSel}');
+        const cnt = document.querySelector('${countSel}');
+        const ic = pill?.querySelector('imp-icon');
+        const top = document.querySelector('#pane-topbar .imp-wb-topbar');
+        const bar = document.querySelector('#pane-chat .swarm-feed-bar');
+        const box = document.querySelector('#pane-chat .swarm-feed-filter');
+        const st = document.querySelector('#pane-chat .swarm-feed-state');
+        const clr = st?.querySelector('[data-action="reset-filter"]');
+        const feed = document.querySelector('#pane-chat imp-feed.swarm-feed-stream');
+        const cs = pill ? getComputedStyle(pill) : null;
+        const sp = new URLSearchParams(window.location.search);
+        return {
+          stripCount: document.querySelectorAll('${stripSel}').length,
+          visible: Boolean(btn && !btn.hidden && btn.getBoundingClientRect().width > 0),
+          tone: pill?.dataset.tone ?? '',
+          variant: pill?.dataset.variant ?? '',
+          pressed: btn?.getAttribute('aria-pressed') ?? null,
+          ariaLabel: btn?.getAttribute('aria-label') ?? null,
+          countText: cnt?.textContent ?? '',
+          icon: ic?.getAttribute('name') ?? ic?.name ?? '',
+          borderStyle: cs?.borderTopStyle ?? '',
+          boxShadow: cs?.boxShadow ?? '',
+          bg: cs?.backgroundColor ?? '',
+          barHidden: Boolean(bar?.hidden),
+          barH: bar ? bar.getBoundingClientRect().height : -1,
+          boxOpen: Boolean(box?.open),
+          topH: top ? top.getBoundingClientRect().height : 0,
+          pillH: pill ? pill.getBoundingClientRect().height : 0,
+          filter: window.__t6346.wb.params.peek().filter || '',
+          urlFilter: sp.get('filter'),
+          urlQ: sp.get('q'),
+          ids: (feed?.items ?? []).map((r) => r.key),
+          stateHidden: Boolean(st?.hidden),
+          stateDesc: st?.description ?? '',
+          clearVisible: Boolean(clr && !clr.hidden && clr.getBoundingClientRect().height > 0),
+          focused: Boolean(btn && document.activeElement === btn),
+        };
+      })()`);
+
+      try {
+        // 1. Resting 0-wait state (hidden in topbar, no .swarm-feed-strip in shell) + CLS <= 0.01 -> live wait.opened.
+        await setViewport(cdp, 1440, 900, false);
+        await loadPage('/');
+        const rest = await readChip();
+        assert.equal(rest.stripCount, 0, 'duplicate .swarm-feed-strip omitted inside workbench.shell');
+        assert.equal(rest.visible, false, 'topbar waiting chip hidden at 0 when inactive');
+        assert.equal(rest.barHidden && rest.barH === 0 && !rest.boxOpen, true, 'docked .swarm-feed-bar stays hidden in shell');
+
+        // Seed root, reply, linked task (role:human), other-principal, done-task, and cross-channel waits.
+        await cdp.eval(`window.sessionStorage.setItem('t6346_seed_waiting', '1');`);
+        await loadPage('/');
+        await waitFor(cdp, `Boolean(document.querySelector('${btnSel}:not([hidden])'))`, 'topbar waiting chip visible');
+        const seeded = await readChip();
+        assert.equal(seeded.stripCount, 0);
+        assert.equal(seeded.visible, true);
+        assert.equal(seeded.tone, 'warn');
+        assert.equal(seeded.variant, 'soft');
+        assert.equal(seeded.pressed, 'false');
+        assert.equal(seeded.countText, '3');
+        assert.equal(seeded.icon, 'hourglass');
+        assert.equal(seeded.ariaLabel, '3 waiting on you, filter waiting on you');
+        assert.equal(seeded.borderStyle, 'dashed', 'unselected >0 wait uses non-color dashed border cue');
+        assert.equal(seeded.topH, rest.topH, 'topbar height stays invariant between 0 and >0 waits');
+        assert.equal(
+          await cdp.eval<boolean>(`(() => {
+            const pill = document.querySelector('${pillSel}');
+            return getComputedStyle(pill).fontVariantNumeric.includes('tabular-nums') && getComputedStyle(pill, '::before').content === 'none';
+          })()`),
+          true,
+          'waiting badge uses tabular-nums with zero rotated-diamond dot ::before',
+        );
+
+        // Live wait.opened & wait.resolved while unfiltered + preserveDom + 0px topbar shift.
+        await cdp.eval(`(() => {
+          window.__wBtn = document.querySelector('${btnSel}');
+          window.__wPill = document.querySelector('${pillSel}');
+          window.__wIcon = document.querySelector('${pillSel} > imp-icon');
+          window.__wCnt = document.querySelector('${countSel}');
+          window.__wRow = document.querySelector('#pane-chat article[data-message-id="msg-main-1"]');
+        })()`);
+        await resetDensityCls(cdp);
+        await cdp.eval(`window.__t6346.waitingStore.ingestEvent({
+          kind: 'wait.opened', seq: 11, target: 'msg-w-other',
+          payload: { node_id: 'msg-w-other', wait_target: 'human:alex', target_kind: 'human' },
+        })`);
+        await waitFrames(cdp, 3);
+        const afterOpen = await readChip();
+        assert.equal(afterOpen.countText, '4');
+        assert.equal(afterOpen.topH, seeded.topH);
+        assert.equal(
+          await cdp.eval<boolean>(`
+            document.querySelector('${btnSel}') === window.__wBtn
+            && document.querySelector('${pillSel}') === window.__wPill
+            && document.querySelector('${pillSel} > imp-icon') === window.__wIcon
+            && document.querySelector('${countSel}') === window.__wCnt
+            && document.querySelector('#pane-chat article[data-message-id="msg-main-1"]') === window.__wRow
+          `),
+          true,
+          'unfiltered live wait.opened preserves topbar chip and row DOM identity',
+        );
+        await cdp.eval(`window.__t6346.waitingStore.ingestEvent({
+          kind: 'wait.resolved', seq: 12, target: 'msg-w-other',
+          payload: { node_id: 'msg-w-other', wait_target: 'human:alex', target_kind: 'human', reason: 'replied' },
+        })`);
+        await waitFrames(cdp, 2);
+        assert.equal((await readChip()).countText, '3');
+        const liveCls = await cdp.eval<number>('window.__impDensityCls?.sinceReset ?? 0');
+        assert.ok(liveCls <= 0.01, `unfiltered live wait open/resolve CLS=${liveCls}`);
+
+        // 2. Synchronous 0ms toggle on/off (click + keyboard), preserving row DOM, focus, and URL ?filter=waiting.
+        const syncOn = await cdp.eval<{pressed: string | null; urlFilter: string | null; ids: string[]; sameRow: boolean; focused: boolean}>(`(() => {
+          const btn = document.querySelector('${btnSel}');
+          btn.focus();
+          btn.click();
+          const feed = document.querySelector('#pane-chat imp-feed.swarm-feed-stream');
+          return {
+            pressed: btn.getAttribute('aria-pressed'),
+            urlFilter: new URLSearchParams(window.location.search).get('filter'),
+            ids: (feed?.items ?? []).map((r) => r.key).sort(),
+            sameRow: document.querySelector('#pane-chat article[data-message-id="msg-main-1"]') === window.__wRow,
+            focused: document.activeElement === btn,
+          };
+        })()`);
+        assert.deepEqual(syncOn, {
+          pressed: 'true',
+          urlFilter: 'waiting',
+          ids: ['msg-main-1', 'msg-w-reply-parent', 'msg-w-task'],
+          sameRow: true,
+          focused: true,
+        });
+        const onState = await readChip();
+        assert.equal(onState.icon, 'hourglass');
+        assert.equal(onState.variant, 'solid');
+        assert.equal(onState.borderStyle, 'solid');
+        assert.notEqual(onState.bg, seeded.bg, 'pressed waiting chip switches to solid warn fill');
+        assert.notEqual(onState.boxShadow, 'none', 'pressed chip renders explicit selection ring');
+        assert.equal(onState.barHidden && onState.barH === 0 && !onState.boxOpen, true);
+        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${activePillSel}'))`), true, 'active-filter pill synced');
+
+        // 1:1 sync with omnibox `?` page search shortcut chip (hourglass icon) and swarm.feed.filter command.
+        await cdp.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
+        await waitFor(cdp, `document.querySelector('#workbench-omnibox [data-shortcut-id="waiting"]')?.getAttribute('aria-pressed') === 'true' && document.querySelector('#workbench-omnibox [data-shortcut-id="waiting"] .imp-wb-page-search-chip-count')?.textContent === '3'`, 'omnibox ? Waiting on me chip synced');
+        assert.deepEqual(
+          await cdp.eval<string[]>(`(() => { const sc = document.querySelector('#pane-chat .swarm-feed-filter')?.shortcuts ?? []; return ['mentions', 'unread', 'waiting'].map((id) => sc.find((s) => s.id === id)?.icon ?? ''); })()`),
+          ['at-sign', 'mail', 'hourglass'],
+        );
+        await clickCenter(cdp, '#workbench-omnibox [data-shortcut-id="waiting"]');
+        await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'false' && !new URLSearchParams(window.location.search).get('filter')`, 'omnibox ? toggle clears topbar chip');
+        await waitFor(cdp, `!document.querySelector('#workbench-omnibox[data-page-search]')`, 'omnibox ? dismissed');
+        const cmdOn = await cdp.eval<{ ok?: boolean; code?: string }>(`window.__t6346.wb.dispatcher.dispatch('swarm.feed.filter', { filter: 'waiting' }, { target: document.querySelector('#pane-chat .swarm-feed'), manifest: window.__t6346.swarm.SWARM_FEED_MANIFEST.capabilities })`);
+        assert.equal(cmdOn?.ok, true, `swarm.feed.filter on failed: ${JSON.stringify(cmdOn)}`);
+        await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'true'`, 'swarm.feed.filter syncs topbar chip on');
+        const cmdOff = await cdp.eval<{ ok?: boolean; code?: string }>(`window.__t6346.wb.dispatcher.dispatch('swarm.feed.filter', { filter: '' }, { target: document.querySelector('#pane-chat .swarm-feed'), manifest: window.__t6346.swarm.SWARM_FEED_MANIFEST.capabilities })`);
+        assert.equal(cmdOff?.ok, true, `swarm.feed.filter off failed: ${JSON.stringify(cmdOff)}`);
+        await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'false'`, 'swarm.feed.filter syncs topbar chip off');
+
+        // Keyboard activation (Enter on, Space off) + focus retention.
+        await cdp.eval(`document.querySelector('${btnSel}').focus()`);
+        await pressKey('Enter', 'Enter', 13, '\r');
+        await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'true'`, 'Enter toggles chip on');
+        assert.equal((await readChip()).focused, true);
+        await pressKey(' ', 'Space', 32, ' ');
+        await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'false'`, 'Space toggles chip off');
+        assert.equal((await readChip()).focused, true);
+
+        // 3. Composition with channel, q, sibling filter tokens, open-thread transition, and URL reload.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: '', q: 'Morning', filter: 'unread,working' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread,working'`, 'composed base filter');
+        await clickCenter(cdp, btnSel);
+        await waitFor(cdp, `new URLSearchParams(window.location.search).get('filter') === 'unread,working,waiting'`, 'adds waiting preserving siblings');
+        const composed = await cdp.eval<{q: string | null; ids: string[]}>(`(() => {
+          const sp = new URLSearchParams(window.location.search);
+          return { q: sp.get('q'), ids: (document.querySelector('#pane-chat imp-feed')?.items ?? []).map((r) => r.key) };
+        })()`);
+        assert.deepEqual(composed, {q: 'Morning', ids: ['msg-main-1']});
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-main-1' })`);
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && !document.querySelector('${btnSel}:not([hidden])')`, 'open-thread crumb drops channel waiting chip');
+        await cdp.eval(`document.querySelector('#pane-chat .swarm-feed-filter').toggleShortcut('waiting')`);
+        await waitFor(cdp, `new URLSearchParams(window.location.search).get('filter') === 'unread,working' && new URLSearchParams(window.location.search).get('thread') === 'msg-main-1' && new URLSearchParams(window.location.search).get('q') === 'Morning'`, 'toggling waiting while thread open preserves thread & q');
+        await cdp.eval(`document.querySelector('#pane-chat .swarm-feed-filter').toggleShortcut('waiting')`);
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+        await waitFor(cdp, `document.querySelector('${btnSel}:not([hidden])')?.getAttribute('aria-pressed') === 'true'`, 'closing thread restores pressed waiting chip');
+        await clickCenter(cdp, btnSel);
+        await waitFor(cdp, `new URLSearchParams(window.location.search).get('filter') === 'unread,working' && new URLSearchParams(window.location.search).get('q') === 'Morning'`, 'removes only waiting');
+
+        // Reload preserves ?filter=waiting.
+        const relTok = await loadPage('/?filter=waiting');
+        await cdp.send('Page.reload', {});
+        await waitFor(cdp, `window.__t6346?.pageToken && window.__t6346.pageToken !== ${JSON.stringify(relTok)} && document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'true' && (document.querySelector('#pane-chat imp-feed')?.items ?? []).length === 3`, 'reload restores ?filter=waiting');
+
+        // 4. Channel switch recomputes count & filtered rows; live SSE open/resolve while filtered + last-wait-resolved + Clear filter.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel', filter: 'waiting' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().channel === 'imp::flywheel' && document.querySelector('${countSel}')?.textContent === '1'`, 'imp::flywheel shows count 1');
+        assert.deepEqual((await readChip()).ids, ['msg-fw-root']);
+        await cdp.eval(`window.__t6346.waitingStore.ingestEvent({
+          kind: 'wait.opened', seq: 11, target: 'msg-fw-about',
+          payload: { node_id: 'msg-fw-about', wait_target: 'human:owner', target_kind: 'human' },
+        })`);
+        await waitFor(cdp, `document.querySelector('${countSel}')?.textContent === '2'`, 'filtered live wait.opened increments count');
+        assert.deepEqual((await readChip()).ids.sort(), ['msg-fw-about', 'msg-fw-root']);
+        await cdp.eval(`(() => {
+          const ws = window.__t6346.waitingStore;
+          ws.ingestEvent({ kind: 'wait.resolved', seq: 12, target: 'msg-fw-about', payload: { node_id: 'msg-fw-about', wait_target: 'human:owner', target_kind: 'human', reason: 'cleared' } });
+          ws.ingestEvent({ kind: 'wait.resolved', seq: 13, target: 'msg-fw-root', payload: { node_id: 'msg-fw-root', wait_target: 'human:alex', target_kind: 'human', reason: 'replied' } });
+        })()`);
+        await waitFor(cdp, `!document.querySelector('#pane-chat .swarm-feed-state')?.hidden`, 'empty waiting state card shown');
+        const emptyFiltered = await readChip();
+        assert.equal(emptyFiltered.visible, true, 'waiting chip stays visible at 0 while active');
+        assert.equal(emptyFiltered.pressed, 'true');
+        assert.equal(emptyFiltered.tone, 'warn');
+        assert.equal(emptyFiltered.variant, 'solid');
+        assert.equal(emptyFiltered.countText, '0');
+        assert.equal(emptyFiltered.stateDesc, 'Nothing is waiting on you in this channel.');
+        assert.equal(emptyFiltered.clearVisible, true);
+        await clickCenter(cdp, '#pane-chat .swarm-feed-state [data-action="reset-filter"]');
+        await waitFor(cdp, `!document.querySelector('${btnSel}:not([hidden])') && !new URLSearchParams(window.location.search).get('filter') && (document.querySelector('#pane-chat imp-feed')?.items ?? []).length === 2`, 'Clear filter restores stream and hides 0 chip');
+
+        // 5. Scroll & focus preservation across toggle on -> last wait resolves to empty -> toggle off at 0ms.
+        await cdp.eval(`(async () => {
+          const ops = [];
+          const base = Date.UTC(2026, 11, 20, 6, 0, 0);
+          for (let i = 1; i <= 25; i++) {
+            ops.push({ PutNode: { id: 'msg-fw-pad-' + i, tags: ['message', 'channel:imp::flywheel'], body: { author: 'human:alex', text: 'Scroll pad row ' + i, seq: 100 + i, created_at: base + i * 1000, channel: 'imp::flywheel' } } });
+          }
+          const res = await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't386-pad', preconditions: [], ops }, new AbortController().signal);
+          if (!res.ok) throw new Error('pad commit failed: ' + JSON.stringify(res));
+          window.__t6346.waitingStore.ingestEvent({
+            kind: 'wait.opened', seq: 14, target: 'msg-fw-pad-25',
+            payload: { node_id: 'msg-fw-pad-25', wait_target: 'human:alex', target_kind: 'human' },
+          });
+        })()`);
+        await waitFor(cdp, `(document.querySelector('#pane-chat imp-feed')?.items ?? []).length === 27 && document.querySelector('${countSel}')?.textContent === '1'`, 'padded rows & waiting chip ready');
+        await waitFrames(cdp, 4);
+        const scrollRoundTrip = await cdp.eval<{
+          before: number;
+          after: number;
+          anchorBefore: number | null;
+          anchorSync: number | null;
+          anchorAfter: number | null;
+          syncCount: number;
+          syncStateHidden: boolean;
+          syncFocusFallback: boolean;
+          focusFallback: boolean;
+          emptyMid: boolean;
+          zeroMid: string;
+        }>(`(async () => {
+          const feed = document.querySelector('#pane-chat imp-feed');
+          const sc = feed.scrollerElement;
+          const relOf = (k) => {
+            const el = k ? feed.querySelector('[data-key="' + k + '"]') : null;
+            return el ? el.getBoundingClientRect().top - sc.getBoundingClientRect().top : null;
+          };
+          sc.scrollTop = 240;
+          sc.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const before = sc.scrollTop;
+          const anchorKey = feed.saveScroll()?.anchors?.[0]?.key ?? '';
+          const anchorBefore = relOf(anchorKey);
+          const btn = document.querySelector('${btnSel}');
+          const cur = document.querySelector('${curSel}');
+          btn.focus();
+          btn.click();
+          window.__t6346.waitingStore.ingestEvent({
+            kind: 'wait.resolved', seq: 15, target: 'msg-fw-pad-25',
+            payload: { node_id: 'msg-fw-pad-25', wait_target: 'human:alex', target_kind: 'human', reason: 'replied' },
+          });
+          const emptyMid = !document.querySelector('#pane-chat .swarm-feed-state').hidden;
+          const zeroMid = btn.hidden ? 'hidden' : (btn.textContent?.trim() ?? '');
+          btn.click();
+          const syncCount = (feed.items ?? []).length;
+          const syncStateHidden = Boolean(document.querySelector('#pane-chat .swarm-feed-state').hidden);
+          const syncFocusFallback = btn.hidden && document.activeElement === cur;
+          const anchorSync = relOf(anchorKey);
+          // Let content-visibility: auto reveal real heights on remounted rows after the 0ms anchor restore.
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return { before, after: sc.scrollTop, anchorBefore, anchorSync, anchorAfter: relOf(anchorKey), syncCount, syncStateHidden, syncFocusFallback, focusFallback: document.activeElement === cur, emptyMid, zeroMid };
+        })()`);
+        assert.equal(scrollRoundTrip.emptyMid, true);
+        assert.equal(scrollRoundTrip.zeroMid, '0');
+        assert.equal(scrollRoundTrip.syncCount, 27);
+        assert.equal(scrollRoundTrip.syncStateHidden, true);
+        assert.equal(scrollRoundTrip.syncFocusFallback, true);
+        assert.equal(scrollRoundTrip.focusFallback, true);
+        assert.ok(
+          scrollRoundTrip.anchorBefore !== null && scrollRoundTrip.anchorSync !== null && scrollRoundTrip.anchorAfter !== null
+          && Math.abs(scrollRoundTrip.anchorSync - scrollRoundTrip.anchorBefore) <= 1
+          && Math.abs(scrollRoundTrip.anchorAfter - scrollRoundTrip.anchorBefore) <= 1,
+          `anchor restored at 0ms & post-paint: ${JSON.stringify(scrollRoundTrip)}`,
+        );
+        assert.ok(Math.abs(scrollRoundTrip.after - scrollRoundTrip.before) <= 2, `scroll restored (${scrollRoundTrip.before} -> ${scrollRoundTrip.after})`);
+
+        // 6. Responsive density, >= 44px coarse hit target, WCAG AA (dark/light), :focus-visible, LTR/RTL, flush-top & CLS <= 0.01.
+        for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+          await setViewport(cdp, w, h, coarse);
+          await loadPage('/');
+          await waitFrames(cdp, 4);
+          for (const scheme of ['dark', 'light'] as const) {
+            await cdp.eval(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)}; document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};`);
+            await waitFrames(cdp, 2);
+            const rep = await auditLayoutDensity(cdp, {
+              name: `t386-chat@${w}x${h}-${scheme}`,
+              mobile: coarse,
+              scopeSelector: '#pane-chat',
+              scrollerSelector: '#pane-chat imp-feed imp-scroll',
+              chromeSelectors: ['#pane-topbar', '#pane-bottombar'],
+              clsMode: scheme === 'dark' ? 'total' : 'none',
+              // Exclude pre-existing inline prose/author links; waiting pills and topbar badge stay strictly audited.
+              excludeHitSelector: 'button[data-part="avatar-btn"], button.imp-message-author, a.swarm-agent-ref',
+            });
+            assert.equal(rep.ok, true, `${w}x${h} ${scheme} density violations: ${JSON.stringify(rep.violations)}`);
+            assert.ok(rep.snapshot.contentRatio >= (coarse ? 0.65 : 0.75), `${w}x${h} ratio=${rep.snapshot.contentRatio}`);
+            if (scheme === 'dark') {
+              console.log(`task-386 density ${w}x${h}: ratio=${rep.snapshot.contentRatio} cls=${rep.snapshot.clsTotal} fs=${rep.snapshot.minFontSizePx} aa=${rep.snapshot.minContrastRatio} hit=${rep.snapshot.hitTargetsChecked}(dec=${rep.snapshot.decoupledHitTargets})`);
+            }
+          }
+          const fv = await auditFocusVisible(cdp, [btnSel]);
+          assert.equal(fv[0]?.ok, true, `${w}x${h} focus-visible: ${JSON.stringify(fv[0])}`);
+          for (const dir of ['ltr', 'rtl'] as const) {
+            await cdp.eval(`document.documentElement.dir = ${JSON.stringify(dir)}`);
+            await waitFrames(cdp, 2);
+            const geom = await cdp.eval<{
+              stripCount: number;
+              flushTopErr: number;
+              docOv: number;
+              btnW: number;
+              btnH: number;
+              pillH: number;
+              fontPx: number;
+              centerHit: boolean;
+            }>(`(() => {
+              const pane = document.querySelector('#pane-chat').getBoundingClientRect();
+              const scEl = document.querySelector('#pane-chat imp-feed imp-scroll');
+              scEl.scrollTop = 0;
+              const sc = scEl.getBoundingClientRect();
+              const btn = document.querySelector('${btnSel}');
+              const br = btn.getBoundingClientRect();
+              const pill = document.querySelector('${pillSel}');
+              const pr = pill.getBoundingClientRect();
+              return {
+                stripCount: document.querySelectorAll('${stripSel}').length,
+                flushTopErr: Math.abs(sc.top - pane.top),
+                docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                btnW: br.width,
+                btnH: br.height,
+                pillH: pr.height,
+                fontPx: parseFloat(getComputedStyle(pill).fontSize) || 0,
+                centerHit: document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) === btn,
+              };
+            })()`);
+            assert.equal(geom.stripCount, 0);
+            assert.ok(geom.flushTopErr <= 0.5, `${w}x${h} ${dir} scroller flush-top err=${geom.flushTopErr}`);
+            assert.ok(geom.docOv <= 0, `${w}x${h} ${dir} overflow=${geom.docOv}`);
+            assert.ok(geom.fontPx >= 11, `${w}x${h} ${dir} font=${geom.fontPx}px`);
+            assert.ok(geom.pillH <= 32, `${w}x${h} ${dir} compact painted pill=${geom.pillH}px`);
+            assert.equal(geom.centerHit, true, `${w}x${h} ${dir} waiting badge receives click`);
+            if (coarse) {
+              assert.ok(geom.btnW + 0.5 >= 44 && geom.btnH + 0.5 >= 44, `${w}x${h} ${dir} coarse 44x44 hit: ${JSON.stringify(geom)}`);
+            } else {
+              assert.ok(geom.btnH >= 32 && geom.btnH <= 40, `${w}x${h} ${dir} desktop btn=${geom.btnH}px`);
+            }
+          }
+          await cdp.eval(`document.documentElement.dir = 'ltr'`);
+        }
+
+        // 7. Standalone swarm.feed keeps .swarm-feed-strip (hourglass, solid count, no diamond) beside Mark all as read & <imp-filter-box>.
+        await setViewport(cdp, 1440, 900, false);
+        const solo = await cdp.eval<{
+          chipVis: boolean;
+          count: string;
+          icon: string;
+          countVariant: string;
+          countBefore: string;
+          stripH: number;
+          barOpenOnQ: boolean;
+          markReadVis: boolean;
+          noOverlap: boolean;
+          barClosedOnToggle: boolean;
+          pressedAfter: string | null;
+          errs: string[];
+        }>(`(async () => {
+          const headParts = [...document.head.querySelectorAll('meta, link[rel="stylesheet"], style, script[type="importmap"]')]
+            .map((el) => el.outerHTML).join('\\n');
+          const frame = document.createElement('iframe');
+          frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:999;background:var(--imp-surface-2);';
+          frame.srcdoc = '<!doctype html><html lang="en" data-theme="warm-paper" data-scheme="dark"><head>' + headParts + '</head><body><div id="imp-root"></div>'
+            + '<script type="module">'
+            + 'import { createState } from "@imp/core/state.js";'
+            + 'import { createMemoryTransport } from "@imp/core/transports/memory.js";'
+            + 'import { createWidgetRegistry } from "@imp/core/widgets.js";'
+            + 'import { createDispatcher } from "@imp/core/dispatch.js";'
+            + 'import { signal } from "@imp/core/reactive.js";'
+            + 'import { getResolvedTheme } from "@imp/theme";'
+            + 'import { acquireSwarmBus } from "@plugin/swarm/bus.js";'
+            + 'import * as swarm from "@plugin/swarm/index.js";'
+            + 'window.__soloDone = (async () => {'
+            + '  const errs = [];'
+            + '  const ac = new AbortController();'
+            + '  const tr = createMemoryTransport({ storeId: "solo", storeUid: "uid-solo" });'
+            + '  const st = createState({ storeId: "solo", transport: tr, storage: null, channelFactory: null, url: null });'
+            + '  await st.ready;'
+            + '  const sRes = await tr.commit({ storeId: "solo", clientOpId: "t386-solo-1", preconditions: [], ops: ['
+            + '    { PutNode: { id: "msg-solo-1", tags: ["message", "channel:main"], body: { author: "agent:lead", text: "Solo hello", seq: 2, created_at: 2000, channel: "main" } } },'
+            + '  ] }, ac.signal);'
+            + '  if (!sRes.ok) throw new Error("solo commit failed: " + JSON.stringify(sRes));'
+            + '  const bus = acquireSwarmBus(document, ac.signal);'
+            + '  swarm.acquireWaitingStore(bus).applySnapshot({ asOfSeq: 20, items: [{ nodeId: "msg-solo-1", version: 1, kind: "message", linkedMessageIds: [], waitingOn: [{ kind: "human", id: "alice", wait_target: "human:alice" }] }] });'
+            + '  const host = document.getElementById("imp-root");'
+            + '  const reg = createWidgetRegistry({ state: st, theme: signal(getResolvedTheme()), dispatcher: createDispatcher(), allowFirstParty: true, onError: (e) => errs.push(String(e?.stack || e)) });'
+            + '  swarm.registerSwarmWidgets(reg, { getViewerUserName: () => "alice" });'
+            + '  const mw = await reg.mount({ kind: "swarm.feed", paneId: "solo-feed", root: host, signal: ac.signal, params: { view: "chat", selfId: "alice", q: "Solo", lastReadSeq: 1 } });'
+            + '  await new Promise((r) => setTimeout(r, 80));'
+            + '  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));'
+            + '  const bar = host.querySelector(".swarm-feed-bar");'
+            + '  const strip = host.querySelector(".swarm-feed-strip");'
+            + '  const chip = host.querySelector("imp-chip.swarm-waiting-chip");'
+            + '  if (!chip) throw new Error("solo chip missing: " + errs.join("; "));'
+            + '  const btn = chip.querySelector("button[data-part=button]");'
+            + '  const br = bar.getBoundingClientRect(), sr = strip.getBoundingClientRect();'
+            + '  const barOpenOnQ = !bar.hidden && host.querySelector("imp-filter-box").open;'
+            + '  const mr = host.querySelector(".swarm-mark-read-btn");'
+            + '  const markReadVis = Boolean(mr && !mr.hidden && mr.getBoundingClientRect().height > 0 && mr.getBoundingClientRect().bottom <= sr.top + 0.5);'
+            + '  const noOverlap = sr.top >= br.bottom - 0.5 && sr.height > 0;'
+            + '  const count = chip.dataset.count;'
+            + '  const icon = chip.querySelector("imp-icon")?.getAttribute("name") ?? "";'
+            + '  const cntEl = chip.querySelector("[data-part=waiting-count]");'
+            + '  const countVariant = cntEl?.dataset.variant ?? "";'
+            + '  const countBefore = cntEl ? getComputedStyle(cntEl, "::before").content : "";'
+            + '  mw.setParams({ view: "chat", selfId: "alice", q: "", lastReadSeq: 5 });'
+            + '  await new Promise((r) => requestAnimationFrame(r));'
+            + '  btn.click();'
+            + '  const barClosedOnToggle = !host.querySelector("imp-filter-box").open;'
+            + '  const pressedAfter = btn.getAttribute("aria-pressed");'
+            + '  mw.unmount(); ac.abort();'
+            + '  return { chipVis: Boolean(chip && sr.height > 0), count, icon, countVariant, countBefore, stripH: sr.height, barOpenOnQ, markReadVis, noOverlap, barClosedOnToggle, pressedAfter, errs };'
+            + '})();'
+            + '</scr' + 'ipt></body></html>';
+          document.body.appendChild(frame);
+          try {
+            const deadline = Date.now() + 8000;
+            while (!frame.contentWindow?.__soloDone && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            if (!frame.contentWindow?.__soloDone) throw new Error('solo iframe did not boot');
+            return await frame.contentWindow.__soloDone;
+          } finally {
+            frame.remove();
+          }
+        })()`);
+        assert.ok(solo.stripH > 0 && solo.stripH <= 40, `standalone desktop stripH=${solo.stripH}`);
+        assert.deepEqual({ ...solo, stripH: undefined }, {
+          chipVis: true,
+          count: '1',
+          icon: 'hourglass',
+          countVariant: 'solid',
+          countBefore: 'none',
+          stripH: undefined,
+          barOpenOnQ: true,
+          markReadVis: true,
+          noOverlap: true,
+          barClosedOnToggle: true,
+          pressedAfter: 'true',
+          errs: [],
+        });
+
+        assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+        assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+      } finally {
+        await cdp.eval(`window.sessionStorage.removeItem('t6346_seed_waiting'); document.documentElement.dir = 'ltr';`).catch(() => {});
+      }
+    });
+
+    it('renders hourglass waiting icon, clickable Waiting on you pills & topbar waiting chip beside @N/N (task-400)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const stripSel = '#pane-chat .swarm-feed-strip';
+      const curSel = '#pane-topbar [data-part="breadcrumb-current"]';
+      const mentSel = '#pane-topbar [data-part="breadcrumb-mention-badge"]';
+      const unSel = '#pane-topbar [data-part="breadcrumb-badge"]';
+      const waitSel = '#pane-topbar [data-part="breadcrumb-waiting-badge"]';
+      const activePillSel = '[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="chat"]';
+      const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? {text} : {})});
+        if (text) {
+          await cdp!.send('Input.dispatchKeyEvent', {type: 'char', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text});
+        }
+        await cdp!.send('Input.dispatchKeyEvent', {type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk});
+      };
+      const feedIds = () => cdp!.eval<string[]>(
+        `(document.querySelector('#pane-chat imp-feed.swarm-feed-stream')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id).sort()`,
+      );
+
+      try {
+        // 1. Hourglass icon, zero rotated-diamond dots, zero .swarm-feed-strip in shell, hidden at 0 when inactive.
+        await setViewport(cdp, 1440, 900, false);
+        await loadPage('/');
+        const zeroState = await cdp.eval<{ stripCount: number; waitVis: boolean }>(`({
+          stripCount: document.querySelectorAll('${stripSel}').length,
+          waitVis: Boolean(document.querySelector('${waitSel}:not([hidden])')),
+        })`);
+        assert.deepEqual(zeroState, { stripCount: 0, waitVis: false });
+
+        // 2. Orthogonal counts: unread === 0, waiting === 3 (root, reply, linked task), plus multi-target & goal.
+        await cdp.eval(`window.sessionStorage.setItem('t6346_seed_waiting', '1'); window.sessionStorage.setItem('t6346_seed_tasks', '1');`);
+        await loadPage('/');
+        await waitFor(cdp, `Boolean(document.querySelector('${waitSel}:not([hidden])'))`, 'topbar waiting chip visible at unread=0');
+        const iconAudit = await cdp.eval<{
+          stripCount: number;
+          waitText: string;
+          waitIcon: string;
+          waitPaths: number;
+          waitMissing: boolean;
+          waitVariant: string;
+          waitTone: string;
+          waitPressed: string | null;
+          mentVis: boolean;
+          unVis: boolean;
+          pillCount: number;
+          pillDots: number;
+          pillDiamonds: number;
+          pillHourglasses: number;
+          nestedButtons: number;
+          meActionCount: number;
+          otherActionCount: number;
+        }>(`(() => {
+          const wb = document.querySelector('${waitSel}');
+          const wp = wb?.querySelector('imp-badge');
+          const wi = wp?.querySelector('imp-icon');
+          const pills = [...document.querySelectorAll('#pane-chat .swarm-wait-pill')];
+          const rotated = pills.filter((p) => {
+            if (p.dataset.bucket === 'needs_decision') return true;
+            return [...p.querySelectorAll('*')].some((el) => {
+              const cs = getComputedStyle(el);
+              const bf = getComputedStyle(el, '::before');
+              return (cs.rotate && cs.rotate !== 'none') || (bf.content !== 'none' && bf.transform !== 'none');
+            });
+          });
+          return {
+            stripCount: document.querySelectorAll('${stripSel}').length,
+            waitText: wb?.textContent?.trim() ?? '',
+            waitIcon: wi?.getAttribute('name') ?? '',
+            waitPaths: wi?.querySelectorAll('svg path').length ?? 0,
+            waitMissing: Boolean(wi?.hasAttribute('data-missing')),
+            waitVariant: wp?.getAttribute('data-variant') ?? wp?.variant ?? '',
+            waitTone: wp?.getAttribute('data-tone') ?? wp?.tone ?? '',
+            waitPressed: wb?.getAttribute('aria-pressed') ?? null,
+            mentVis: Boolean(document.querySelector('${mentSel}:not([hidden])')),
+            unVis: Boolean(document.querySelector('${unSel}:not([hidden])')),
+            pillCount: pills.length,
+            pillDots: document.querySelectorAll('#pane-chat .swarm-wait-pill .swarm-prov-dot').length,
+            pillDiamonds: rotated.length,
+            pillHourglasses: pills.filter((p) => p.querySelector('imp-icon[name="hourglass"] svg path')).length,
+            nestedButtons: document.querySelectorAll('#pane-chat .swarm-wait-pill button button').length,
+            meActionCount: document.querySelectorAll('#pane-chat .swarm-wait-pill[data-wait-key="me"] > button.swarm-wait-action').length,
+            otherActionCount: document.querySelectorAll('#pane-chat .swarm-wait-pill:not([data-wait-key="me"]) button.swarm-wait-action').length,
+          };
+        })()`);
+        assert.equal(iconAudit.stripCount, 0, 'no duplicate .swarm-feed-strip in shell mode');
+        assert.equal(iconAudit.waitText, '3');
+        assert.equal(iconAudit.waitIcon, 'hourglass');
+        assert.ok(iconAudit.waitPaths >= 3 && !iconAudit.waitMissing, `hourglass svg rendered: ${JSON.stringify(iconAudit)}`);
+        assert.equal(iconAudit.waitVariant, 'soft');
+        assert.equal(iconAudit.waitTone, 'warn');
+        assert.equal(iconAudit.waitPressed, 'false');
+        assert.equal(iconAudit.mentVis, false);
+        assert.equal(iconAudit.unVis, false);
+        assert.ok(iconAudit.pillCount >= 6);
+        assert.equal(iconAudit.pillDots, 0);
+        assert.equal(iconAudit.pillDiamonds, 0);
+        assert.equal(iconAudit.pillHourglasses, iconAudit.pillCount);
+        assert.equal(iconAudit.nestedButtons, 0);
+        assert.equal(iconAudit.meActionCount, 3);
+        assert.equal(iconAudit.otherActionCount, 0);
+
+        // 3. Clickable Waiting on you in feed: pad rows, scroll mid-stream, click -> 0ms thread open,
+        //    omnibox focused, feed scroll preserved <= 1px, wait NOT auto-cleared, and independent x clear + @agent link.
+        await cdp.eval(`(async () => {
+          const ops = [];
+          const base = Date.UTC(2026, 11, 20, 6, 0, 0);
+          for (let i = 1; i <= 20; i++) {
+            ops.push({ PutNode: { id: 'msg-t400-pad-' + i, tags: ['message', 'channel:main'], body: { author: 'human:alex', text: 'Pad ' + i, seq: 100 + i, created_at: base + i * 1000, channel: 'main' } } });
+          }
+          // Add extra replies in msg-w-reply-parent so msg-w-reply starts scrolled off-screen at the top.
+          for (let i = 1; i <= 22; i++) {
+            const id = 'msg-w-rpad-' + i;
+            ops.push({ PutNode: { id, tags: ['message', 'channel:main'], body: { author: 'human:alex', text: 'Thread follow-up ' + i, seq: 200 + i, created_at: base + 50_000 + i * 1000, channel: 'main', thread_id: 'msg-w-reply-parent', reply_to: 'msg-w-reply-parent' } } });
+            ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:msg-w-reply-parent' } });
+          }
+          const res = await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't400-pad', preconditions: [], ops }, new AbortController().signal);
+          if (!res.ok) throw new Error('t400 pad failed: ' + JSON.stringify(res));
+          // Multi-target thread: msg-w-reply-parent has Waiting on you (reply) + Waiting on @lead.
+          window.__t6346.waitingStore.ingestEvent({
+            kind: 'wait.opened', seq: 11, target: 'msg-w-reply-parent',
+            payload: { node_id: 'msg-w-reply-parent', wait_target: 'agent:lead', target_kind: 'agent' },
+          });
+          window.__t400Clears = [];
+          window.__t6346.waitingStore.configure({
+            autoSync: false,
+            api: {
+              async listActive() { return null; },
+              async clearNode(opts) {
+                window.__t400Clears.push(opts);
+                return { nodeId: opts.nodeId, version: 2, changed: true, waitingOn: [] };
+              },
+            },
+          });
+        })()`);
+        await waitFrames(cdp, 4);
+        await cdp.eval(`(() => {
+          const f = document.querySelector('#pane-chat imp-feed');
+          f.scrollToItem('msg-w-reply-parent', { align: 'center' });
+        })()`);
+        await waitFrames(cdp, 3);
+        const feedOpen = await cdp.eval<{
+          beforeTop: number;
+          syncThread: string;
+          syncTop: number;
+          clears: number;
+        }>(`(() => {
+          const sc = document.querySelector('#pane-chat imp-feed').scrollerElement;
+          const beforeTop = sc.scrollTop;
+          const btn = document.querySelector('#pane-chat article[data-message-id="msg-w-reply-parent"] .swarm-wait-pill[data-wait-key="me"] > button.swarm-wait-action');
+          btn.click();
+          return {
+            beforeTop,
+            syncThread: window.__t6346.wb.params.peek().thread || '',
+            syncTop: sc.scrollTop,
+            clears: window.__t400Clears.length,
+          };
+        })()`);
+        assert.equal(feedOpen.syncThread, 'msg-w-reply-parent', 'opens thread at 0ms');
+        assert.equal(feedOpen.clears, 0, 'clicking Waiting on you never clears the wait');
+        await waitFor(
+          cdp,
+          `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] [data-part="thread-waiting"] button.swarm-wait-action')) && Boolean(document.activeElement?.closest('imp-omnibox'))`,
+          'split thread open with waiting pill and omnibox focused',
+        );
+        await waitFrames(cdp, 3);
+        const afterFeedTop = await cdp.eval<number>(`document.querySelector('#pane-chat imp-feed').scrollerElement.scrollTop`);
+        assert.ok(Math.abs(afterFeedTop - feedOpen.beforeTop) <= 1, `feed scroll preserved (${feedOpen.beforeTop} -> ${afterFeedTop})`);
+        await maybeShot(cdp, 'task400_split_thread_1440x900');
+
+        // 4. Inside open thread: clicking header Waiting on you scrolls off-screen waiting reply into view,
+        //    highlights it, and focuses omnibox (without clearing); keyboard Tab separates action & clear.
+        await cdp.eval(`(() => {
+          const tf = document.querySelector('#pane-chat-detail imp-feed');
+          tf.jumpToLatest();
+        })()`);
+        await waitFrames(cdp, 2);
+        const preJump = await cdp.eval<{ top: number; vis: boolean }>(`(() => {
+          const tf = document.querySelector('#pane-chat-detail imp-feed');
+          const sc = tf.scrollerElement;
+          const sr = sc.getBoundingClientRect();
+          const el = tf.querySelector('article[data-message-id="msg-w-reply"]');
+          const r = el?.getBoundingClientRect();
+          return { top: sc.scrollTop, vis: Boolean(r && r.bottom > sr.top && r.top < sr.bottom) };
+        })()`);
+        assert.equal(preJump.vis, false, 'waiting reply starts off-screen before click');
+        await cdp.eval(`document.querySelector('#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action').focus()`);
+        await pressKey('Tab', 'Tab', 9);
+        assert.equal(
+          await cdp.eval<boolean>(`document.activeElement === document.querySelector('#pane-chat-detail [data-part="thread-waiting"] .swarm-wait-pill[data-wait-key="me"] > button.swarm-wait-clear')`),
+          true,
+          'action and clear are distinct consecutive Tab stops',
+        );
+        await cdp.eval(`document.querySelector('#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action').focus()`);
+        await pressKey('Enter', 'Enter', 13, '\r');
+        await waitFor(
+          cdp,
+          `Boolean(document.querySelector('#pane-chat-detail article[data-message-id="msg-w-reply"][data-wait-highlight="true"]')) && Boolean(document.activeElement?.closest('imp-omnibox'))`,
+          'Enter scrolls/highlights waiting reply and focuses omnibox',
+        );
+        const postJump = await cdp.eval<{ vis: boolean; outlineW: number; clears: number }>(`(() => {
+          const tf = document.querySelector('#pane-chat-detail imp-feed');
+          const sr = tf.scrollerElement.getBoundingClientRect();
+          const el = tf.querySelector('article[data-message-id="msg-w-reply"]');
+          const r = el.getBoundingClientRect();
+          return {
+            vis: r.top >= sr.top - 1 && r.bottom <= sr.bottom + 1,
+            outlineW: parseFloat(getComputedStyle(el).outlineWidth) || 0,
+            clears: window.__t400Clears.length,
+          };
+        })()`);
+        assert.equal(postJump.vis, true, 'waiting reply scrolled into view');
+        assert.ok(postJump.outlineW >= 2, 'waiting reply visibly highlighted');
+        assert.equal(postJump.clears, 0);
+
+        // Close thread, verify Space opens task-only thread, then clicking Waiting on you inside thread navigates to task-w-1.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '3'`, 'thread close restores topbar waiting 3');
+        await cdp.eval(`document.querySelector('#pane-chat imp-feed').scrollToItem('msg-w-task', { align: 'center' })`);
+        await waitFrames(cdp, 2);
+        await cdp.eval(`document.querySelector('#pane-chat article[data-message-id="msg-w-task"] button.swarm-wait-action').focus()`);
+        await pressKey(' ', 'Space', 32, ' ');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === 'msg-w-task' && (document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] [data-part="thread-waiting"] button.swarm-wait-action')?.getBoundingClientRect().width ?? 0) > 0`, 'Space opens task-wait thread');
+        assert.equal(
+          await cdp.eval<string | null>(`document.querySelector('#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action')?.getAttribute('aria-label') ?? null`),
+          'Waiting on you — open task-w-1',
+        );
+        await clickCenter(cdp, '#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'tasks' && window.__t6346.wb.params.peek().task === 'task-w-1'`, 'task-only wait navigates to linked task');
+
+        // Return to Chat: clicking x clear on msg-main-1 clears ONLY the wait and never opens thread; @agent link navigates independently.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'chat' && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '3'`, 'back on chat');
+        await cdp.eval(`document.querySelector('#pane-chat imp-feed').scrollToItem('msg-main-1', { align: 'center' })`);
+        await waitFrames(cdp, 2);
+        await clickCenter(cdp, '#pane-chat article[data-message-id="msg-main-1"] .swarm-wait-pill[data-wait-key="me"] > button.swarm-wait-clear');
+        await waitFor(cdp, `window.__t400Clears.length === 1 && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '2'`, 'x clears msg-main-1 wait');
+        assert.equal(await cdp.eval<string>(`window.__t6346.wb.params.peek().thread || ''`), '', 'clicking x never opens thread');
+        await cdp.eval(`document.querySelector('#pane-chat imp-feed').scrollToItem('msg-w-reply-parent', { align: 'center' })`);
+        await waitFrames(cdp, 2);
+        await clickCenter(cdp, '#pane-chat article[data-message-id="msg-w-reply-parent"] .swarm-wait-pill[data-wait-key="agent:lead"] a.swarm-agent-ref');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'agents' && window.__t6346.wb.params.peek().agent === 'lead'`, '@agent link stays independent');
+
+        // 5. All 3 chips (@N, N, hourglass N) simultaneously across 375x812, 443x862, 1024x768, 1440x900, LTR/RTL, dark/light,
+        //    plus WCAG AA (soft & solid warn), forced-colors, >= 44x44px non-overlapping coarse hit targets, 0px overflow, CLS <= 0.01.
+        await cdp.eval(`window.sessionStorage.setItem('t6346_seed_unread', '1');`);
+        const geomLog: Record<string, unknown> = {};
+        for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1024, 768, false], [1440, 900, false]] as const) {
+          await setViewport(cdp, w, h, coarse);
+          await loadPage('/');
+          await waitFor(
+            cdp,
+            `Boolean(document.querySelector('${mentSel}:not([hidden])')) && Boolean(document.querySelector('${unSel}:not([hidden])')) && Boolean(document.querySelector('${waitSel}:not([hidden])'))`,
+            `${w}x${h} all 3 topbar badges visible`,
+          );
+          await waitFrames(cdp, 3);
+          for (const scheme of ['dark', 'light'] as const) {
+            await cdp.eval(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)}; document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};`);
+            await waitFrames(cdp, 2);
+            const rep = await auditLayoutDensity(cdp, {
+              name: `t400-chat@${w}x${h}-${scheme}`,
+              mobile: coarse,
+              scopeSelector: '#pane-chat',
+              scrollerSelector: '#pane-chat imp-feed imp-scroll',
+              chromeSelectors: ['#pane-topbar', '#pane-bottombar'],
+              hitOverlapSelectors: ['#pane-topbar .imp-wb-topbar', '#pane-chat .swarm-entry-waiting'],
+              clsMode: scheme === 'dark' ? 'total' : 'none',
+              excludeHitSelector: 'button[data-part="avatar-btn"], button.imp-message-author, a.swarm-agent-ref',
+            });
+            assert.equal(rep.ok, true, `${w}x${h} ${scheme} density violations: ${JSON.stringify(rep.violations)}`);
+            assert.ok(rep.snapshot.contentRatio >= (coarse ? 0.65 : 0.75), `${w}x${h} ratio=${rep.snapshot.contentRatio}`);
+          }
+          for (const dir of ['ltr', 'rtl'] as const) {
+            await cdp.eval(`document.documentElement.dir = ${JSON.stringify(dir)}`);
+            await waitFrames(cdp, 2);
+            const g = await cdp.eval<{
+              topH: number; topOv: number; docOv: number;
+              titleL: number; titleR: number; rightL: number; rightR: number;
+              btns: Array<{ part: string; l: number; r: number; w: number; h: number; clipped: boolean }>;
+              order: string[];
+              overlaps: string[];
+              pillHit: { actW: number; actH: number; clrW: number; clrH: number; overlap: boolean; actTopOk: boolean; actBotOk: boolean; clrTopOk: boolean; clrBotOk: boolean } | null;
+            }>(`(() => {
+              const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+              const tr = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+              const rr = document.querySelector('#pane-topbar .imp-wb-topbar-right').getBoundingClientRect();
+              const rawBtns = [...bar.querySelectorAll('button')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0);
+              const btns = rawBtns.map((b) => {
+                const r = b.getBoundingClientRect();
+                const inTitle = b.closest('[data-part="context-title"]');
+                return {
+                  part: b.dataset.part || b.dataset.action || b.id,
+                  l: r.left, r: r.right, w: r.width, h: r.height,
+                  clipped: Boolean(inTitle && (r.left < tr.left - 0.5 || r.right > tr.right + 0.5)),
+                };
+              });
+              const sorted = [...btns].sort((a, b) => a.l - b.l);
+              const overlaps = [];
+              for (let i = 1; i < sorted.length; i++) {
+                if (sorted[i].l < sorted[i - 1].r - 0.5) overlaps.push(sorted[i - 1].part + '/' + sorted[i].part);
+              }
+              const f = document.querySelector('#pane-chat imp-feed');
+              f.scrollToItem('msg-w-reply-parent', { align: 'center' });
+              const pill = document.querySelector('#pane-chat article[data-message-id="msg-w-reply-parent"] .swarm-wait-pill[data-wait-key="me"]');
+              let pillHit = null;
+              if (pill) {
+                const act = pill.querySelector('button.swarm-wait-action');
+                const clr = pill.querySelector('button.swarm-wait-clear');
+                const box = (el) => {
+                  const r = el.getBoundingClientRect();
+                  const ps = getComputedStyle(el, '::after');
+                  if (ps.content === 'none' || ps.position !== 'absolute') return { l: r.left, r: r.right, t: r.top, b: r.bottom };
+                  const l = r.left + (parseFloat(ps.left) || 0), t = r.top + (parseFloat(ps.top) || 0);
+                  return { l, t, r: l + (parseFloat(ps.width) || r.width), b: t + (parseFloat(ps.height) || r.height) };
+                };
+                const ab = box(act), cb = box(clr);
+                const ax = (ab.l + ab.r) / 2, cx = (cb.l + cb.r) / 2;
+                pillHit = {
+                  actW: ab.r - ab.l, actH: ab.b - ab.t,
+                  clrW: cb.r - cb.l, clrH: cb.b - cb.t,
+                  overlap: Math.min(ab.r, cb.r) - Math.max(ab.l, cb.l) > 0.5,
+                  actTopOk: document.elementFromPoint(ax, ab.t + 1)?.closest('button') === act,
+                  actBotOk: document.elementFromPoint(ax, ab.b - 1)?.closest('button') === act,
+                  clrTopOk: document.elementFromPoint(cx, cb.t + 1)?.closest('button') === clr,
+                  clrBotOk: document.elementFromPoint(cx, cb.b - 1)?.closest('button') === clr,
+                };
+              }
+              return {
+                topH: bar.getBoundingClientRect().height,
+                topOv: bar.scrollWidth - bar.clientWidth,
+                docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                titleL: tr.left, titleR: tr.right, rightL: rr.left, rightR: rr.right,
+                btns,
+                order: sorted.map((b) => b.part),
+                overlaps,
+                pillHit,
+              };
+            })()`);
+            assert.ok(g.topOv <= 0 && g.docOv <= 0 && g.topH <= 52.5, `${w}x${h} ${dir} overflow/h: ${JSON.stringify(g)}`);
+            assert.deepEqual(g.overlaps, [], `${w}x${h} ${dir} topbar overlaps: ${JSON.stringify(g.btns)}`);
+            assert.deepEqual(g.btns.filter((b) => b.clipped), [], `${w}x${h} ${dir} clipped topbar btns: ${JSON.stringify(g)}`);
+            const expectedOrder = ['nav-back', 'breadcrumb-parent', 'breadcrumb-current', 'breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge', 'reload-ui', 'feedback-trigger'];
+            assert.deepEqual(g.order, dir === 'ltr' ? expectedOrder : [...expectedOrder].reverse(), `${w}x${h} ${dir} order`);
+            if (coarse) {
+              for (const b of g.btns) {
+                assert.ok(b.w + 0.5 >= 44 && b.h + 0.5 >= 44, `${w}x${h} ${dir} ${b.part} hit ${b.w}x${b.h} < 44x44`);
+              }
+              assert.ok(g.pillHit && g.pillHit.actW + 0.5 >= 44 && g.pillHit.actH + 0.5 >= 44 && g.pillHit.clrW + 0.5 >= 44 && g.pillHit.clrH + 0.5 >= 44 && !g.pillHit.overlap && g.pillHit.actTopOk && g.pillHit.actBotOk && g.pillHit.clrTopOk && g.pillHit.clrBotOk, `${w}x${h} ${dir} pill hit: ${JSON.stringify(g.pillHit)}`);
+            }
+            const fv = await auditFocusVisible(cdp, [
+              waitSel,
+              '#pane-chat article[data-message-id="msg-w-reply-parent"] button.swarm-wait-clear',
+              '#pane-chat article[data-message-id="msg-w-reply-parent"] button.swarm-wait-action',
+            ]);
+            assert.ok(fv.every((r) => r.ok), `${w}x${h} ${dir} focus-visible: ${JSON.stringify(fv)}`);
+            if (dir === 'ltr') {
+              geomLog[`${w}x${h}`] = g.btns.map((b) => `${b.part}:${Math.round(b.w)}x${Math.round(b.h)}`);
+              if (w === 375 || w === 443 || w === 1440) await maybeShot(cdp, `task400_all3_${w}x${h}_ltr_light`);
+            } else if (w === 375) {
+              await cdp.eval(`document.documentElement.dataset.scheme = 'dark'; document.documentElement.style.colorScheme = 'dark';`);
+              await waitFrames(cdp, 1);
+              await maybeShot(cdp, 'task400_all3_375x812_rtl_dark');
+            }
+          }
+          await cdp.eval(`document.documentElement.dir = 'ltr'`);
+        }
+        console.log('task-400 geometry:', JSON.stringify(geomLog));
+
+        // 6. Long channel name (imp::flywheel) with all 3 badges at 375x812 ellipsizes without clipping badges.
+        await setViewport(cdp, 375, 812, true);
+        await cdp.eval(`(async () => {
+          await window.__t6346.transport.commit({
+            storeId: 'default', clientOpId: 't400-fw-u', preconditions: [],
+            ops: [{ PutNode: { id: 'msg-fw-u-plain', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:worker1', text: 'Plain ops note', seq: 900, created_at: Date.now(), channel: 'imp::flywheel' } } }],
+          }, new AbortController().signal);
+          await window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel' });
+        })()`);
+        await waitFor(cdp, `document.querySelector('${curSel}')?.textContent === 'imp::flywheel' && Boolean(document.querySelector('${mentSel}:not([hidden])')) && Boolean(document.querySelector('${unSel}:not([hidden])')) && Boolean(document.querySelector('${waitSel}:not([hidden])'))`, 'imp::flywheel all 3 badges');
+        await waitFrames(cdp, 2);
+        const longCh = await cdp.eval<{ ov: number; curW: number; ellipsized: boolean; waitClipped: boolean; topH: number }>(`(() => {
+          const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+          const tr = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+          const cur = document.querySelector('${curSel}');
+          const wr = document.querySelector('${waitSel}').getBoundingClientRect();
+          return {
+            ov: bar.scrollWidth - bar.clientWidth,
+            curW: cur.getBoundingClientRect().width,
+            ellipsized: getComputedStyle(cur).textOverflow === 'ellipsis' && cur.scrollWidth > cur.clientWidth,
+            waitClipped: wr.right > tr.right + 0.5,
+            topH: bar.getBoundingClientRect().height,
+          };
+        })()`);
+        assert.ok(longCh.ov <= 0 && longCh.curW + 0.5 >= 44 && longCh.ellipsized && !longCh.waitClipped && longCh.topH <= 52.5, `375 long channel: ${JSON.stringify(longCh)}`);
+        await maybeShot(cdp, 'task400_long_ch_375x812');
+
+        // 7. Orthogonal composition with mentions/unread/q, soft & solid warn WCAG AA, forced-colors,
+        //    mark-read keeping waiting intact, solo-channel root, and auth-wipe (401) reset.
+        await setViewport(cdp, 1440, 900, false);
+        await loadPage('/');
+        await waitFor(cdp, `Boolean(document.querySelector('${waitSel}:not([hidden])')) && Boolean(document.querySelector('${mentSel}:not([hidden])'))`, 'main ready for toggle');
+        const checkContrast = () => cdp!.eval<Array<{ mode: string; cr: number }>>(`(() => {
+          const html = document.documentElement;
+          const prev = [html.dataset.theme, html.dataset.scheme, html.dataset.contrast, html.style.colorScheme];
+          const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+          const lum = (c, base) => {
+            ctx.clearRect(0, 0, 1, 1);
+            if (base) { ctx.fillStyle = base; ctx.fillRect(0, 0, 1, 1); }
+            ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const pill = document.querySelector('${waitSel} imp-badge');
+          const topbar = document.querySelector('#pane-topbar');
+          const out = [];
+          for (const th of ['default', 'warm-paper', 'terminal', 'terminal-one-dark']) {
+            for (const sc of ['dark', 'light']) {
+              for (const ct of ['normal', 'more']) {
+                html.dataset.theme = th; html.dataset.scheme = sc; html.dataset.contrast = ct; html.style.colorScheme = sc;
+                const s = getComputedStyle(pill);
+                const bg = getComputedStyle(topbar).backgroundColor;
+                const a = lum(s.color, bg), b = lum(s.backgroundColor, bg);
+                out.push({ mode: th + '/' + sc + '/' + ct, cr: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) });
+              }
+            }
+          }
+          ['theme', 'scheme', 'contrast'].forEach((k, i) => { if (prev[i] === undefined) delete html.dataset[k]; else html.dataset[k] = prev[i]; });
+          html.style.colorScheme = prev[3] ?? '';
+          return out;
+        })()`);
+        for (const c of await checkContrast()) assert.ok(c.cr >= 4.5, `soft warn contrast: ${JSON.stringify(c)}`);
+        await clickCenter(cdp, waitSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting' && document.querySelector('${waitSel}')?.getAttribute('aria-pressed') === 'true'`, 'waiting toggled on');
+        for (const c of await checkContrast()) assert.ok(c.cr >= 4.5, `solid warn contrast: ${JSON.stringify(c)}`);
+        await maybeShot(cdp, 'task400_pressed_1440x900');
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+        await waitFrames(cdp, 1);
+        const fcOk = await cdp.eval<boolean>(`(() => {
+          const p = document.querySelector('${waitSel} imp-badge');
+          const ic = p?.querySelector('imp-icon svg');
+          return parseFloat(getComputedStyle(p).outlineWidth) >= 2 && getComputedStyle(ic).stroke === getComputedStyle(p).color;
+        })()`);
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+        assert.equal(fcOk, true, 'forced-colors waiting badge shows outline and matching icon stroke');
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions,waiting'`, 'waiting composes with mentions');
+        assert.deepEqual(await feedIds(), ['msg-main-1', 'msg-u-root-m', 'msg-w-reply-parent', 'msg-w-task']);
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread,waiting'`, 'waiting composes with unread');
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting'`, 'unread clears leaving waiting');
+        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${activePillSel}'))`), true);
+        // Mark all read hides @N and N while keeping waiting === 3 untouched.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
+        await waitFor(cdp, `!document.querySelector('${mentSel}:not([hidden])') && !document.querySelector('${unSel}:not([hidden])') && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '3'`, 'mark_read leaves waiting 3');
+
+        // Solo-channel root (depth 1): waiting chip toggles without opening drawer; 401/auth wipe drops to 0 (stays visible while pressed, hides on unpress).
+        await loadPage('/?seed_show=0');
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '3'`, 'solo root waiting 3');
+        await clickCenter(cdp, waitSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting' && document.querySelector('${waitSel}')?.getAttribute('aria-pressed') === 'true'`, 'solo waiting on');
+        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('.swarm-channel-drawer[open]'))`), false, 'solo waiting never opens drawer');
+        await cdp.eval(`(async () => {
+          const { createImpClient } = await import('@imp/core/host/client.js');
+          const client = createImpClient({
+            fetch: async () => new Response('unauthorized', { status: 401 }),
+          });
+          const api = window.__t6346.swarm.createHttpWaitingApi({ client });
+          window.__t6346.waitingStore.configure({ api });
+          await window.__t6346.waitingStore.refresh('default');
+        })()`);
+        await waitFor(cdp, `document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '0' && document.querySelector('${waitSel}')?.getAttribute('aria-pressed') === 'true'`, '401 wipe drops active waiting chip to 0');
+        await cdp.eval(`document.querySelector('${waitSel}').focus()`);
+        await pressKey('Enter', 'Enter', 13, '\r');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${waitSel}:not([hidden])')`, 'Enter clears and hides 0 waiting chip');
+        assert.equal(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${curSel}')`), true, 'focus returns to solo root trigger');
+
+        assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+        assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+      } finally {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+        await cdp.eval(`['t6346_seed_waiting', 't6346_seed_unread', 't6346_seed_tasks'].forEach((k) => window.sessionStorage.removeItem(k)); document.documentElement.dir = 'ltr';`).catch(() => {});
+      }
+    });
+
+    it('aligns topbar mention, unread & waiting chips into a parallel [icon + count] triad (task-fw-c1689fcbe69ab2ea)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const stripSel = '#pane-chat .swarm-feed-strip';
+      const mentSel = '#pane-topbar [data-part="breadcrumb-mention-badge"]';
+      const unSel = '#pane-topbar [data-part="breadcrumb-badge"]';
+      const waitSel = '#pane-topbar [data-part="breadcrumb-waiting-badge"]';
+      const expectedOrder = [
+        'nav-back', 'breadcrumb-parent', 'breadcrumb-current',
+        'breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge',
+        'reload-ui', 'feedback-trigger',
+      ];
+      const expectedIcons = ['at-sign', 'mail', 'hourglass'] as const;
+
+      try {
+        await setViewport(cdp, 375, 812, true);
+        await loadPage('/');
+        await cdp.eval(`['t6346_seed_waiting', 't6346_seed_unread', 't6346_seed_tasks'].forEach((k) => window.sessionStorage.setItem(k, '1'));`);
+        const triadLog: Record<string, unknown> = {};
+
+        // 1. Co-located single-row triad, identical [icon + count] anatomy & geometry across 5 viewports, LTR/RTL, dark/light, CLS <= 0.01.
+        for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1024, 768, false], [1440, 900, false], [1680, 1822, false]] as const) {
+          await setViewport(cdp, w, h, coarse);
+          await loadPage('/');
+          await waitFor(
+            cdp,
+            `Boolean(document.querySelector('${mentSel}:not([hidden])')) && Boolean(document.querySelector('${unSel}:not([hidden])')) && Boolean(document.querySelector('${waitSel}:not([hidden])'))`,
+            `${w}x${h} all 3 topbar badges visible`,
+          );
+          await waitFrames(cdp, 3);
+          for (const dir of ['ltr', 'rtl'] as const) {
+            await cdp.eval(`document.documentElement.dir = ${JSON.stringify(dir)}`);
+            await waitFrames(cdp, 2);
+            const snap = await cdp.eval<{
+              stripCount: number; sameParent: boolean; inTitle: boolean;
+              topH: number; topOv: number; docOv: number;
+              order: string[]; overlaps: string[]; clipped: string[];
+              btns: Array<{ part: string; w: number; h: number }>;
+              chips: Array<{
+                part: string; tags: string[]; icon: string; missing: boolean; flipRtl: boolean;
+                paths: number; iconW: number; iconH: number; strokeW: number; iconTransform: string;
+                iconBeforeCount: boolean; text: string; aria: string; title: string;
+                pillW: number; pillH: number; pillTop: number; btnW: number; btnH: number;
+                padS: string; padE: string; padB: string; gap: string; fs: number; fw: string; fvn: string;
+                ringInsetOk: boolean;
+              }>;
+              pillGaps: [number, number];
+            }>(`(() => {
+              const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+              const title = document.querySelector('#pane-topbar [data-part="context-title"]');
+              const tr = title.getBoundingClientRect();
+              const rawBtns = [...bar.querySelectorAll('button')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0);
+              const mapped = rawBtns.map((b) => {
+                const r = b.getBoundingClientRect();
+                return {
+                  part: b.dataset.part || b.dataset.action || b.id,
+                  l: r.left, r: r.right, w: r.width, h: r.height,
+                  clipped: Boolean(b.closest('[data-part="context-title"]') && (r.left < tr.left - 0.5 || r.right > tr.right + 0.5)),
+                };
+              });
+              const sorted = [...mapped].sort((a, b) => a.l - b.l);
+              const overlaps = [];
+              for (let i = 1; i < sorted.length; i++) {
+                if (sorted[i].l < sorted[i - 1].r - 0.5) overlaps.push(sorted[i - 1].part + '/' + sorted[i].part);
+              }
+              const els = ['${mentSel}', '${unSel}', '${waitSel}'].map((s) => document.querySelector(s));
+              const isRtl = document.documentElement.dir === 'rtl';
+              const chips = els.map((btn) => {
+                const br = btn.getBoundingClientRect();
+                const pill = btn.querySelector('imp-badge');
+                const pr = pill.getBoundingClientRect();
+                const pcs = getComputedStyle(pill);
+                const ic = pill.children[0];
+                const cnt = pill.children[1];
+                const svg = ic?.tagName === 'IMP-ICON' ? ic.querySelector('svg') : null;
+                const sr = svg?.getBoundingClientRect();
+                const cr = cnt?.getBoundingClientRect();
+                return {
+                  part: btn.dataset.part || '',
+                  tags: [...pill.children].map((c) => c.tagName),
+                  icon: ic?.tagName === 'IMP-ICON' ? (ic.getAttribute('name') || '') : '',
+                  missing: Boolean(ic?.hasAttribute('data-missing')),
+                  flipRtl: Boolean(ic?.hasAttribute('data-flip-rtl')),
+                  paths: svg ? svg.querySelectorAll('path').length : 0,
+                  iconW: sr ? sr.width : 0,
+                  iconH: sr ? sr.height : 0,
+                  strokeW: svg ? (parseFloat(getComputedStyle(svg).strokeWidth) || 0) : 0,
+                  iconTransform: svg ? getComputedStyle(svg).transform : '',
+                  iconBeforeCount: Boolean(sr && cr && (isRtl ? sr.left >= cr.right - 0.5 : sr.right <= cr.left + 0.5)),
+                  text: (btn.textContent || '').trim(),
+                  aria: btn.getAttribute('aria-label') || '',
+                  title: btn.title || '',
+                  pillW: pr.width, pillH: pr.height, pillTop: pr.top,
+                  btnW: br.width, btnH: br.height,
+                  padS: pcs.paddingInlineStart, padE: pcs.paddingInlineEnd,
+                  padB: pcs.paddingBlockStart + '/' + pcs.paddingBlockEnd,
+                  gap: pcs.columnGap,
+                  fs: parseFloat(pcs.fontSize) || 0,
+                  fw: pcs.fontWeight,
+                  fvn: pcs.fontVariantNumeric,
+                  ringInsetOk: pr.left - br.left >= 2.5 && br.right - pr.right >= 2.5,
+                };
+              });
+              const prs = els.map((b) => b.querySelector('imp-badge').getBoundingClientRect()).sort((a, b) => a.left - b.left);
+              return {
+                stripCount: document.querySelectorAll('${stripSel}').length,
+                sameParent: els[0].parentElement === els[1].parentElement && els[1].parentElement === els[2].parentElement,
+                inTitle: els.every((e) => title.contains(e)),
+                topH: bar.getBoundingClientRect().height,
+                topOv: bar.scrollWidth - bar.clientWidth,
+                docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                order: sorted.map((b) => b.part),
+                overlaps,
+                clipped: mapped.filter((b) => b.clipped).map((b) => b.part),
+                btns: mapped.map((b) => ({ part: b.part, w: b.w, h: b.h })),
+                chips,
+                pillGaps: [prs[1].left - prs[0].right, prs[2].left - prs[1].right],
+              };
+            })()`);
+
+            assert.equal(snap.stripCount, 0, `${w}x${h} ${dir} omits in-shell .swarm-feed-strip`);
+            assert.ok(snap.sameParent && snap.inTitle, `${w}x${h} ${dir} all 3 chips share breadcrumb leaf inside context-title`);
+            assert.ok(snap.topOv <= 0 && snap.docOv <= 0 && snap.topH <= 52.5, `${w}x${h} ${dir} overflow/height: ${JSON.stringify(snap)}`);
+            assert.deepEqual(snap.overlaps, [], `${w}x${h} ${dir} overlaps`);
+            assert.deepEqual(snap.clipped, [], `${w}x${h} ${dir} clipped`);
+            assert.deepEqual(snap.order, dir === 'ltr' ? expectedOrder : [...expectedOrder].reverse(), `${w}x${h} ${dir} order`);
+            if (coarse) {
+              for (const b of snap.btns) {
+                assert.ok(b.w + 0.5 >= 44 && b.h + 0.5 >= 44, `${w}x${h} ${dir} ${b.part} hit ${b.w}x${b.h} < 44x44`);
+              }
+            }
+            const [m, u, wt] = snap.chips as [typeof snap.chips[number], typeof snap.chips[number], typeof snap.chips[number]];
+            snap.chips.forEach((c, i) => {
+              assert.deepEqual(c.tags, ['IMP-ICON', 'SPAN'], `${w}x${h} ${dir} ${c.part} anatomy: ${JSON.stringify(c)}`);
+              assert.equal(c.icon, expectedIcons[i], `${w}x${h} ${dir} ${c.part} icon`);
+              assert.ok(!c.missing && !c.flipRtl && c.paths >= 2, `${w}x${h} ${dir} ${c.part} glyph: ${JSON.stringify(c)}`);
+              assert.ok(Math.abs(c.iconW - 12) <= 0.5 && Math.abs(c.iconH - 12) <= 0.5, `${w}x${h} ${dir} ${c.part} 12px icon: ${c.iconW}x${c.iconH}`);
+              assert.equal(c.iconTransform, 'none', `${w}x${h} ${dir} ${c.part} icon stays upright`);
+              assert.equal(c.iconBeforeCount, true, `${w}x${h} ${dir} ${c.part} icon precedes count inline`);
+              assert.match(c.text, /^\d+$/, `${w}x${h} ${dir} ${c.part} numeric textContent`);
+              assert.ok(c.aria.length > 0 && c.title.length > 0, `${w}x${h} ${dir} ${c.part} aria/title`);
+              assert.ok(c.fs >= 11, `${w}x${h} ${dir} ${c.part} font floor ${c.fs}`);
+              assert.ok(c.fvn.includes('tabular-nums'), `${w}x${h} ${dir} ${c.part} tabular-nums`);
+              assert.equal(c.ringInsetOk, true, `${w}x${h} ${dir} ${c.part} 3px pressed/hover ring inset`);
+              assert.ok(Math.abs(c.pillH - m.pillH) <= 0.5 && Math.abs(c.pillTop - m.pillTop) <= 0.5, `${w}x${h} ${dir} uniform pill height/top: ${JSON.stringify(snap.chips)}`);
+              assert.ok(Math.abs(c.pillW - m.pillW) <= 1 && Math.abs(c.btnW - m.btnW) <= 1 && Math.abs(c.btnH - m.btnH) <= 0.5, `${w}x${h} ${dir} uniform 1-digit pill/btn width: ${JSON.stringify(snap.chips)}`);
+              assert.equal(c.padS, m.padS);
+              assert.equal(c.padE, m.padE);
+              assert.equal(c.padB, m.padB);
+              assert.equal(c.gap, m.gap);
+              assert.equal(c.fs, m.fs);
+              assert.equal(c.fw, m.fw);
+              assert.equal(c.strokeW, m.strokeW);
+            });
+            assert.ok(Math.abs(snap.pillGaps[0] - snap.pillGaps[1]) <= 1, `${w}x${h} ${dir} even inter-pill spacing: ${JSON.stringify(snap.pillGaps)}`);
+            assert.ok(m.aria !== u.aria && u.aria !== wt.aria && m.aria !== wt.aria);
+            assert.match(u.aria, /unread.*, filter unread$/);
+            const fv = await auditFocusVisible(cdp, [mentSel, unSel, waitSel]);
+            assert.ok(fv.every((r) => r.ok), `${w}x${h} ${dir} focus-visible: ${JSON.stringify(fv)}`);
+            if (dir === 'ltr') {
+              if (w === 375 || w === 443) {
+                const waitReply = await cdp.eval<{overlaps: string[]; bars: number; waits: number}>(`(() => {
+                  const overlaps = [];
+                  let bars = 0, waits = 0;
+                  for (const art of document.querySelectorAll('#pane-chat article.swarm-entry')) {
+                    const bar = art.querySelector('.swarm-reply-bar');
+                    const pills = [...art.querySelectorAll('.swarm-wait-pill:not([hidden])')];
+                    if (bar) bars++;
+                    waits += pills.length;
+                    if (!bar || !pills.length) continue;
+                    const br = bar.getBoundingClientRect();
+                    for (const p of pills) {
+                      const pr = p.getBoundingClientRect();
+                      if (pr.right > br.left + 0.5 && pr.left < br.right - 0.5 && pr.bottom > br.top + 0.5 && pr.top < br.bottom - 0.5) {
+                        overlaps.push(art.dataset.messageId || 'unknown');
+                      }
+                    }
+                  }
+                  return { overlaps, bars, waits };
+                })()`);
+                assert.deepEqual(waitReply.overlaps, [], `${w}x${h} reply-bar vs waiting-pill overlaps`);
+                assert.ok(waitReply.waits > 0, `${w}x${h} waiting pills mounted`);
+              }
+              triadLog[`${w}x${h}`] = snap.chips.map((c) => `${c.icon}:${c.text}:${Math.round(c.pillW)}x${Math.round(c.pillH)}/${Math.round(c.btnW)}x${Math.round(c.btnH)}:gap=${c.gap}:sw=${c.strokeW}`);
+              if (w === 1680) {
+                for (const [th, sc] of [['terminal-one-dark', 'dark'], ['warm-paper', 'light']] as const) {
+                  await cdp.eval(`(() => { const h = document.documentElement; h.dataset.theme = ${JSON.stringify(th)}; h.dataset.scheme = ${JSON.stringify(sc)}; h.style.colorScheme = ${JSON.stringify(sc)}; })()`);
+                  await waitFrames(cdp, 2);
+                  const rep = await auditLayoutDensity(cdp, {
+                    name: `fw-c1689-chat@1680x1822-${sc}`,
+                    mobile: false,
+                    scopeSelector: '#pane-chat',
+                    scrollerSelector: '#pane-chat imp-feed imp-scroll',
+                    chromeSelectors: ['#pane-topbar', '#pane-bottombar'],
+                    hitOverlapSelectors: ['#pane-topbar .imp-wb-topbar'],
+                    clsMode: sc === 'dark' ? 'total' : 'none',
+                    excludeHitSelector: 'button[data-part="avatar-btn"], button.imp-message-author, a.swarm-agent-ref',
+                  });
+                  assert.equal(rep.ok, true, `1680x1822 ${sc} density: ${JSON.stringify(rep.violations)}`);
+                  assert.ok(rep.snapshot.contentRatio >= 0.75, `1680x1822 ${sc} ratio=${rep.snapshot.contentRatio}`);
+                  if (sc === 'dark') await maybeShot(cdp, 'fw_c1689_1680x1822_terminal_one_dark');
+                }
+              }
+            }
+          }
+          await cdp.eval(`document.documentElement.dir = 'ltr'`);
+        }
+        console.log('task-fw-c1689 triad:', JSON.stringify(triadLog));
+
+        // 2. WCAG AA contrast (unpressed & pressed), forced-colors, hover halo parity, 0ms toggles (with q), and preserveDom SSE update.
+        await setViewport(cdp, 1440, 900, false);
+        await cdp.eval(`(() => { const h = document.documentElement; h.dataset.theme = 'terminal-one-dark'; h.dataset.scheme = 'dark'; h.style.colorScheme = 'dark'; })()`);
+        await waitFrames(cdp, 2);
+        const checkAllContrast = () => cdp!.eval<Array<{ mode: string; part: string; cr: number; strokeMatch: boolean }>>(`(() => {
+          const html = document.documentElement;
+          const prev = [html.dataset.theme, html.dataset.scheme, html.dataset.contrast, html.style.colorScheme];
+          const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+          const lum = (c, base) => {
+            ctx.clearRect(0, 0, 1, 1);
+            if (base) { ctx.fillStyle = base; ctx.fillRect(0, 0, 1, 1); }
+            ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const topbar = document.querySelector('#pane-topbar');
+          const out = [];
+          for (const th of ['default', 'warm-paper', 'terminal', 'terminal-one-dark']) {
+            for (const sc of ['dark', 'light']) {
+              for (const ct of ['normal', 'more']) {
+                html.dataset.theme = th; html.dataset.scheme = sc; html.dataset.contrast = ct; html.style.colorScheme = sc;
+                const bg = getComputedStyle(topbar).backgroundColor;
+                for (const sel of ['${mentSel}', '${unSel}', '${waitSel}']) {
+                  const pill = document.querySelector(sel + ' imp-badge');
+                  const svg = pill.querySelector('imp-icon svg');
+                  const s = getComputedStyle(pill);
+                  const a = lum(s.color, bg), b = lum(s.backgroundColor, bg);
+                  out.push({
+                    mode: th + '/' + sc + '/' + ct,
+                    part: pill.parentElement.dataset.part,
+                    cr: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+                    strokeMatch: getComputedStyle(svg).stroke === s.color,
+                  });
+                }
+              }
+            }
+          }
+          ['theme', 'scheme', 'contrast'].forEach((k, i) => { if (prev[i] === undefined) delete html.dataset[k]; else html.dataset[k] = prev[i]; });
+          html.style.colorScheme = prev[3] ?? '';
+          return out;
+        })()`);
+        for (const c of await checkAllContrast()) {
+          assert.ok(c.cr >= 4.5 && c.strokeMatch, `unpressed contrast/stroke: ${JSON.stringify(c)}`);
+        }
+        // Snapshot DOM refs across live SSE unread + mention bump and toggles.
+        await cdp.eval(`(() => {
+          window.__fwRefs = ['${mentSel}', '${unSel}', '${waitSel}'].map((s) => {
+            const b = document.querySelector(s);
+            const p = b.querySelector('imp-badge');
+            return [b, p, p.children[0], p.children[1], (b.textContent || '').trim()];
+          });
+          const f = document.querySelector('#pane-chat imp-feed');
+          if (f?.scrollerElement) { f.scrollerElement.scrollTop = 0; f.scrollerElement.dispatchEvent(new Event('scroll')); }
+        })()`);
+        await waitFrames(cdp, 2);
+        await cdp.eval(`window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 'fw-c1689-sse', preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-fw-sse-u', tags: ['message', 'channel:main'], body: { author: 'agent:worker1', text: 'Live unread note', reply_to: 'msg-main-1', seq: 950, created_at: Date.now(), channel: 'main' } } },
+            { PutNode: { id: 'msg-fw-sse-m', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Live ping @alex', reply_to: 'msg-main-1', seq: 951, created_at: Date.now() + 1, channel: 'main' } } },
+          ],
+        }, new AbortController().signal)`);
+        await waitFor(
+          cdp,
+          `Number(document.querySelector('${mentSel}')?.textContent) === Number(window.__fwRefs[0][4]) + 1 && Number(document.querySelector('${unSel}')?.textContent) === Number(window.__fwRefs[1][4]) + 1`,
+          'live SSE bumps mention and unread counts',
+        );
+        const preserved = await cdp.eval<boolean>(`['${mentSel}', '${unSel}', '${waitSel}'].every((s, i) => {
+          const b = document.querySelector(s), p = b.querySelector('imp-badge'), r = window.__fwRefs[i];
+          return b === r[0] && p === r[1] && p.children[0] === r[2] && p.children[1] === r[3];
+        })`);
+        assert.equal(preserved, true, 'live SSE preserves button, pill, imp-icon, and count span DOM identity');
+
+        // Verify fine-pointer hover halo rules match both accent and warn, then toggle unread + waiting with q preserved.
+        const hoverParity = await cdp.eval<{ accentShadow: boolean; accentBorder: boolean; warnShadow: boolean }>(`(() => {
+          let accentShadow = false, accentBorder = false, warnShadow = false;
+          const walk = (rules, fine) => {
+            for (const r of rules) {
+              if (fine && r.selectorText?.includes('.imp-wb-breadcrumb-badge-btn') && r.selectorText.includes(':hover')) {
+                if (r.selectorText.includes("data-tone='accent'") || r.selectorText.includes('data-tone="accent"')) {
+                  if (r.style.boxShadow) accentShadow = true;
+                  if (r.style.borderColor) accentBorder = true;
+                }
+                if (r.selectorText.includes("data-tone='warn'") || r.selectorText.includes('data-tone="warn"')) {
+                  if (r.style.boxShadow) warnShadow = true;
+                }
+              }
+              if (r.media) walk(r.cssRules, fine || (r.media.mediaText.includes('hover: hover') && r.media.mediaText.includes('pointer: fine')));
+              else if (r.cssRules?.length) walk(r.cssRules, fine);
+            }
+          };
+          for (const s of document.styleSheets) { try { walk(s.cssRules, false); } catch {} }
+          return { accentShadow, accentBorder, warnShadow };
+        })()`);
+        assert.deepEqual(hoverParity, { accentShadow: true, accentBorder: true, warnShadow: true });
+
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', q: 'alpha' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().q === 'alpha'`, 'q=alpha set');
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && window.__t6346.wb.params.peek().q === 'alpha'`, 'unread toggle keeps q');
+        await clickCenter(cdp, waitSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread,waiting' && window.__t6346.wb.params.peek().q === 'alpha'`, 'waiting composes with unread + q');
+        for (const c of await checkAllContrast()) {
+          assert.ok(c.cr >= 4.5 && c.strokeMatch, `pressed contrast/stroke: ${JSON.stringify(c)}`);
+        }
+        await maybeShot(cdp, 'fw_c1689_1440x900_pressed_dark');
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+        await waitFrames(cdp, 1);
+        const fc = await cdp.eval<Array<{ part: string; pressed: string | null; outlineW: number; strokeMatch: boolean }>>(`
+          ['${mentSel}', '${unSel}', '${waitSel}'].map((s) => {
+            const b = document.querySelector(s), p = b.querySelector('imp-badge'), svg = p.querySelector('imp-icon svg');
+            const ps = getComputedStyle(p);
+            return { part: b.dataset.part, pressed: b.getAttribute('aria-pressed'), outlineW: parseFloat(ps.outlineWidth) || 0, strokeMatch: getComputedStyle(svg).stroke === ps.color };
+          })
+        `);
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+        for (const item of fc) {
+          assert.equal(item.strokeMatch, true, `forced-colors stroke: ${JSON.stringify(item)}`);
+          if (item.pressed === 'true') assert.ok(item.outlineW >= 2, `forced-colors pressed outline: ${JSON.stringify(item)}`);
+        }
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions,waiting' && window.__t6346.wb.params.peek().q === 'alpha'`, 'mentions switches keeping waiting + q');
+
+        // 3. Long channel + 2-digit counts (10 / 12 / 11) at 375x812 & 443x862 LTR/RTL, plus real-DOM opt-in badgeIcon -> plain at equal count.
+        for (const [w, h] of [[375, 812], [443, 862]] as const) {
+          await setViewport(cdp, w, h, true);
+          for (const dir of ['ltr', 'rtl'] as const) {
+            await cdp.eval(`document.documentElement.dir = ${JSON.stringify(dir)}`);
+            const twoDigit = await cdp.eval<{
+              ov: number; topH: number; clipped: string[]; overlaps: string[];
+              minW: number; minH: number; pillWs: number[]; pillHs: number[];
+              plainAfterIconChildren: number; plainAfterIconText: string; unknownIconChildren: number;
+            }>(`(async () => {
+              const { signal } = await import('@imp/core/reactive.js');
+              const { mountWorkbenchTopbar } = await import('@plugin/workbench/index.js');
+              const host = document.createElement('div');
+              host.style.inlineSize = '100%';
+              document.body.appendChild(host);
+              const ac = new AbortController();
+              const rootAct = { onActivate: () => {}, hasPopup: 'dialog', expanded: false, indicator: true, indicatorCount: 2, indicatorMentions: 1 };
+              const crumbs = signal([
+                { label: 'Chat', action: rootAct },
+                {
+                  label: 'imp::flywheel-long-channel',
+                  badge: 22, badgeIcon: 'mail', mentionBadge: 10, waitingBadge: 11,
+                  action: {
+                    onActivate: () => {}, pressed: false, ariaLabel: 'imp::flywheel-long-channel, filter unread',
+                    badgeIcon: 'mail',
+                    mentionBadgeAction: { onActivate: () => {}, pressed: false, ariaLabel: '10 unread mentions, filter mentions' },
+                    badgeAction: { onActivate: () => {}, pressed: true, ariaLabel: '12 other unread (22 total), filter unread' },
+                    waitingBadgeAction: { onActivate: () => {}, pressed: false, ariaLabel: '11 waiting on you, filter waiting on you' },
+                  },
+                },
+              ]);
+              mountWorkbenchTopbar(host, {
+                view: signal('chat'),
+                breadcrumbs: crumbs,
+                slots: signal([]),
+                navigateView: () => {},
+                dispatcher: window.__t6346.wb.dispatcher,
+                signal: ac.signal,
+                feedback: { enabled: signal(true), open: signal(false) },
+              });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const bar = host.querySelector('.imp-wb-topbar');
+              const tr = host.querySelector('[data-part="context-title"]').getBoundingClientRect();
+              const btns = [...bar.querySelectorAll('button')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0).map((b) => {
+                const r = b.getBoundingClientRect();
+                return { part: b.dataset.part || b.id, l: r.left, r: r.right, w: r.width, h: r.height, inTitle: Boolean(b.closest('[data-part="context-title"]')) };
+              }).sort((a, b) => a.l - b.l);
+              const overlaps = [];
+              for (let i = 1; i < btns.length; i++) {
+                if (btns[i].l < btns[i - 1].r - 0.5) overlaps.push(btns[i - 1].part + '/' + btns[i].part);
+              }
+              const pills = ['breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge'].map((p) => host.querySelector('[data-part="' + p + '"] imp-badge').getBoundingClientRect());
+              const res = {
+                ov: bar.scrollWidth - bar.clientWidth,
+                topH: bar.getBoundingClientRect().height,
+                clipped: btns.filter((b) => b.inTitle && (b.l < tr.left - 0.5 || b.r > tr.right + 0.5)).map((b) => b.part + ':' + Math.round(b.w)),
+                overlaps,
+                minW: Math.min(...btns.map((b) => b.w)),
+                minH: Math.min(...btns.map((b) => b.h)),
+                pillWs: pills.map((r) => r.width),
+                pillHs: pills.map((r) => r.height),
+                plainAfterIconChildren: -1,
+                plainAfterIconText: '',
+                unknownIconChildren: -1,
+              };
+              // Transition icon -> plain at unchanged count 12, then unknown badgeIcon.
+              crumbs.value = [
+                { label: 'Chat', action: rootAct },
+                {
+                  label: 'imp::flywheel-long-channel',
+                  badge: 12,
+                  action: {
+                    onActivate: () => {}, pressed: false, ariaLabel: 'items',
+                    badgeAction: { onActivate: () => {}, pressed: false, ariaLabel: '12 items' },
+                  },
+                },
+              ];
+              const uPill = host.querySelector('[data-part="breadcrumb-badge"] imp-badge');
+              res.plainAfterIconChildren = uPill.children.length;
+              res.plainAfterIconText = uPill.textContent || '';
+              crumbs.value = [
+                { label: 'Chat', action: rootAct },
+                { label: 'imp::flywheel-long-channel', badge: 12, badgeIcon: 'no-such-glyph' },
+              ];
+              res.unknownIconChildren = host.querySelector('[data-part="breadcrumb-badge"]').children.length;
+              ac.abort();
+              host.remove();
+              return res;
+            })()`);
+            assert.ok(twoDigit.ov <= 0 && twoDigit.topH <= 52.5, `${w}x${h} ${dir} 2-digit ov/h: ${JSON.stringify(twoDigit)}`);
+            assert.deepEqual(twoDigit.clipped, [], `${w}x${h} ${dir} 2-digit clipped: ${JSON.stringify(twoDigit)}`);
+            assert.deepEqual(twoDigit.overlaps, [], `${w}x${h} ${dir} 2-digit overlaps: ${JSON.stringify(twoDigit)}`);
+            assert.ok(twoDigit.minW + 0.5 >= 44 && twoDigit.minH + 0.5 >= 44, `${w}x${h} ${dir} 2-digit hit: ${JSON.stringify(twoDigit)}`);
+            assert.ok(Math.max(...twoDigit.pillWs) - Math.min(...twoDigit.pillWs) <= 1, `${w}x${h} ${dir} 2-digit uniform widths: ${JSON.stringify(twoDigit.pillWs)}`);
+            assert.ok(Math.max(...twoDigit.pillHs) - Math.min(...twoDigit.pillHs) <= 0.5, `${w}x${h} ${dir} 2-digit uniform heights: ${JSON.stringify(twoDigit.pillHs)}`);
+            assert.equal(twoDigit.plainAfterIconChildren, 0, 'real DOM strips stale imp-icon at unchanged count');
+            assert.equal(twoDigit.plainAfterIconText, '12');
+            assert.equal(twoDigit.unknownIconChildren, 0, 'unknown badgeIcon renders no empty imp-icon');
+          }
+        }
+
+        // 4. Solo-channel root (depth 1) renders the same [at-sign, mail, hourglass] triad, incl. mail 0 while pressed.
+        await cdp.eval(`document.documentElement.dir = 'ltr'`);
+        await setViewport(cdp, 443, 862, true);
+        await loadPage('/?seed_show=0');
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && Boolean(document.querySelector('${waitSel}:not([hidden])'))`, 'solo root triad visible');
+        const soloIcons = await cdp.eval<string[]>(`['${mentSel}', '${unSel}', '${waitSel}'].map((s) => document.querySelector(s + ' imp-badge > imp-icon')?.getAttribute('name') || '')`);
+        assert.deepEqual(soloIcons, ['at-sign', 'mail', 'hourglass']);
+
+        assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+        assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+      } finally {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+        await cdp.eval(`['t6346_seed_waiting', 't6346_seed_unread', 't6346_seed_tasks'].forEach((k) => window.sessionStorage.removeItem(k)); document.documentElement.dir = 'ltr';`).catch(() => {});
       }
     });
   },

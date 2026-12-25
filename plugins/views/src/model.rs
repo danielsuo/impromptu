@@ -9,6 +9,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod overlays;
+pub use overlays::*;
+
 pub const PLUGIN_NAME: &str = "views";
 pub const GROUP_VIEWS: &str = "views";
 pub const GROUP_VIEWS_LIFECYCLE: &str = "views_lifecycle";
@@ -80,8 +83,22 @@ pub const TAG_PREFIX_VIEW_SLUG: &str = "view:slug:";
 pub const TAG_PREFIX_VIEW_COLLECTION: &str = "view:collection:";
 pub const TAG_PREFIX_VIEW_SURFACE: &str = "view:surface:";
 pub const TAG_PREFIX_VIEW_WORKSPACE: &str = "view:workspace:";
+pub const TAG_PREFIX_VIEW_INSTANCE: &str = "view:instance:";
+pub const TAG_PREFIX_VIEW_TARGET: &str = "view:target:";
 pub const TAG_PREFIX_VIEW_ORPHANED: &str = "view_data_orphaned:";
 pub const TAG_PREFIX_STATUS: &str = "status:";
+
+/// Default lease duration for open/subscribed view attachments driving `owns_trigger` auto-sleep.
+pub const DEFAULT_TRIGGER_LEASE_TTL_MS: i64 = 90_000;
+pub const MIN_TRIGGER_LEASE_TTL_MS: i64 = 1_000;
+pub const MAX_TRIGGER_LEASE_TTL_MS: i64 = 3_600_000;
+/// Minimum scheduled ingestion interval (`specs/views.md` 4.3.3).
+pub const MIN_TRIGGER_INTERVAL_MS: u64 = 1_000;
+pub const MAX_TRIGGER_RUNS_PER_DAY: u32 = 86_400;
+pub const MAX_TRIGGER_TOKENS_PER_RUN: u64 = 1_000_000;
+pub const MAX_SELECTION_REFS: usize = 64;
+pub const MAX_ROLLUP_METRICS: usize = 12;
+pub const MAX_ROLLUP_ROWS: usize = 500;
 
 // Canonical deterministic error codes (`specs/views.md` §§4.3, 6.4, 7).
 pub const ERR_TAINT_BLOCKED: &str = "E_TAINT_BLOCKED";
@@ -110,13 +127,24 @@ pub const EVENT_VIEW_INSTANCE_DELETED: &str = "view.instance.deleted";
 pub const EVENT_VIEW_INSTANCE_RESTORED: &str = "view.instance.restored";
 pub const EVENT_VIEW_RECORD_SAVED: &str = "view.record.saved";
 pub const EVENT_VIEW_RECORD_DELETED: &str = "view.record.deleted";
+pub const EVENT_VIEW_ANNOTATION_SAVED: &str = "view.annotation.saved";
+pub const EVENT_VIEW_ANNOTATION_DELETED: &str = "view.annotation.deleted";
+pub const EVENT_VIEW_SAVED_FILTER_SAVED: &str = "view.saved_filter.saved";
+pub const EVENT_VIEW_SAVED_FILTER_DELETED: &str = "view.saved_filter.deleted";
+pub const EVENT_VIEW_ROLLUP_SAVED: &str = "view.rollup.saved";
+pub const EVENT_VIEW_ROLLUP_DELETED: &str = "view.rollup.deleted";
+pub const EVENT_VIEW_TRIGGER_SAVED: &str = "view.trigger.saved";
+pub const EVENT_VIEW_TRIGGER_DELETED: &str = "view.trigger.deleted";
+pub const EVENT_VIEW_TRIGGER_STATE: &str = "view.trigger.state";
+pub const EVENT_VIEW_SELECTION_UPDATED: &str = "view.selection.updated";
 pub const EVENT_VIEW_JOURNAL_RECOVERED: &str = "view.journal.recovered";
 pub const EVENT_BLOCK_CATALOG_UPDATED: &str = "block_catalog.updated";
 
-// Manifest-declared `view_*` tool names (`specs/views.md` §§3.1, 6).
+// Manifest-declared `view_*` tool names (`specs/views.md` 3.1, 6, 9 M3).
 pub const TOOL_VIEW_CLASS_LIST: &str = "view_class_list";
 pub const TOOL_VIEW_CLASS_GET: &str = "view_class_get";
 pub const TOOL_VIEW_CLASS_SAVE: &str = "view_class_save";
+pub const TOOL_VIEW_CLASS_APPROVE_STAGED: &str = "view_class_approve_staged";
 pub const TOOL_VIEW_CLASS_FORK: &str = "view_class_fork";
 pub const TOOL_VIEW_CLASS_REVERT: &str = "view_class_revert";
 pub const TOOL_VIEW_CLASS_DELETE_PLAN: &str = "view_class_delete_plan";
@@ -125,17 +153,32 @@ pub const TOOL_VIEW_CLASS_RESTORE: &str = "view_class_restore";
 pub const TOOL_VIEW_INSTANCE_LIST: &str = "view_instance_list";
 pub const TOOL_VIEW_INSTANCE_CREATE: &str = "view_instance_create";
 pub const TOOL_VIEW_INSTANCE_UPDATE: &str = "view_instance_update";
+pub const TOOL_VIEW_INSTANCE_SELECT: &str = "view_instance_select";
 pub const TOOL_VIEW_INSTANCE_MOVE: &str = "view_instance_move";
 pub const TOOL_VIEW_INSTANCE_DELETE: &str = "view_instance_delete";
 pub const TOOL_VIEW_RECORD_LIST: &str = "view_record_list";
 pub const TOOL_VIEW_RECORD_SAVE: &str = "view_record_save";
 pub const TOOL_VIEW_RECORD_DELETE: &str = "view_record_delete";
+pub const TOOL_VIEW_ANNOTATION_LIST: &str = "view_annotation_list";
+pub const TOOL_VIEW_ANNOTATION_SAVE: &str = "view_annotation_save";
+pub const TOOL_VIEW_ANNOTATION_DELETE: &str = "view_annotation_delete";
+pub const TOOL_VIEW_SAVED_FILTER_LIST: &str = "view_saved_filter_list";
+pub const TOOL_VIEW_SAVED_FILTER_SAVE: &str = "view_saved_filter_save";
+pub const TOOL_VIEW_SAVED_FILTER_DELETE: &str = "view_saved_filter_delete";
+pub const TOOL_VIEW_ROLLUP_LIST: &str = "view_rollup_list";
+pub const TOOL_VIEW_ROLLUP_SAVE: &str = "view_rollup_save";
+pub const TOOL_VIEW_ROLLUP_DELETE: &str = "view_rollup_delete";
+pub const TOOL_VIEW_TRIGGER_LIST: &str = "view_trigger_list";
+pub const TOOL_VIEW_TRIGGER_SAVE: &str = "view_trigger_save";
+pub const TOOL_VIEW_TRIGGER_PRESENCE: &str = "view_trigger_presence";
+pub const TOOL_VIEW_TRIGGER_DELETE: &str = "view_trigger_delete";
 pub const TOOL_VIEW_RECOVER: &str = "view_recover";
 
-// Matching `views/*` JSON-RPC v1 method names (`specs/views.md` §§3.1, 6).
+// Matching `views/*` JSON-RPC v1 method names (`specs/views.md` 3.1, 6, 9 M3).
 pub const METHOD_VIEWS_CLASS_LIST: &str = "views/class_list";
 pub const METHOD_VIEWS_CLASS_GET: &str = "views/class_get";
 pub const METHOD_VIEWS_CLASS_SAVE: &str = "views/class_save";
+pub const METHOD_VIEWS_CLASS_APPROVE_STAGED: &str = "views/class_approve_staged";
 pub const METHOD_VIEWS_CLASS_FORK: &str = "views/class_fork";
 pub const METHOD_VIEWS_CLASS_REVERT: &str = "views/class_revert";
 pub const METHOD_VIEWS_CLASS_DELETE_PLAN: &str = "views/class_delete_plan";
@@ -144,11 +187,25 @@ pub const METHOD_VIEWS_CLASS_RESTORE: &str = "views/class_restore";
 pub const METHOD_VIEWS_INSTANCE_LIST: &str = "views/instance_list";
 pub const METHOD_VIEWS_INSTANCE_CREATE: &str = "views/instance_create";
 pub const METHOD_VIEWS_INSTANCE_UPDATE: &str = "views/instance_update";
+pub const METHOD_VIEWS_INSTANCE_SELECT: &str = "views/instance_select";
 pub const METHOD_VIEWS_INSTANCE_MOVE: &str = "views/instance_move";
 pub const METHOD_VIEWS_INSTANCE_DELETE: &str = "views/instance_delete";
 pub const METHOD_VIEWS_RECORD_LIST: &str = "views/record_list";
 pub const METHOD_VIEWS_RECORD_SAVE: &str = "views/record_save";
 pub const METHOD_VIEWS_RECORD_DELETE: &str = "views/record_delete";
+pub const METHOD_VIEWS_ANNOTATION_LIST: &str = "views/annotation_list";
+pub const METHOD_VIEWS_ANNOTATION_SAVE: &str = "views/annotation_save";
+pub const METHOD_VIEWS_ANNOTATION_DELETE: &str = "views/annotation_delete";
+pub const METHOD_VIEWS_SAVED_FILTER_LIST: &str = "views/saved_filter_list";
+pub const METHOD_VIEWS_SAVED_FILTER_SAVE: &str = "views/saved_filter_save";
+pub const METHOD_VIEWS_SAVED_FILTER_DELETE: &str = "views/saved_filter_delete";
+pub const METHOD_VIEWS_ROLLUP_LIST: &str = "views/rollup_list";
+pub const METHOD_VIEWS_ROLLUP_SAVE: &str = "views/rollup_save";
+pub const METHOD_VIEWS_ROLLUP_DELETE: &str = "views/rollup_delete";
+pub const METHOD_VIEWS_TRIGGER_LIST: &str = "views/trigger_list";
+pub const METHOD_VIEWS_TRIGGER_SAVE: &str = "views/trigger_save";
+pub const METHOD_VIEWS_TRIGGER_PRESENCE: &str = "views/trigger_presence";
+pub const METHOD_VIEWS_TRIGGER_DELETE: &str = "views/trigger_delete";
 pub const METHOD_VIEWS_RECOVER: &str = "views/recover";
 pub const METHOD_VIEWS_VALIDATE: &str = "views/validate";
 
@@ -310,6 +367,11 @@ pub enum ViewParadigm {
     ImpFrameV1,
     #[serde(rename = "imp.markdown@1")]
     ImpMarkdownV1,
+    /// Compiled Ring 1 (`ring1a | ring1b`, `trust = "first-party"`) ES module view projected from
+    /// verified plugin manifests only; fail-closed rejected on all user/repo/Ring 2/3/tainted saves
+    /// (`specs/blocks.md` `OD-5(A)`, `specs/views.md` §5.1).
+    #[serde(rename = "imp.module@1")]
+    ImpModuleV1,
 }
 
 impl ViewParadigm {
@@ -319,7 +381,12 @@ impl ViewParadigm {
             Self::ImpDocV1 => "imp.doc@1",
             Self::ImpFrameV1 => "imp.frame@1",
             Self::ImpMarkdownV1 => "imp.markdown@1",
+            Self::ImpModuleV1 => "imp.module@1",
         }
+    }
+
+    pub const fn is_declarative(self) -> bool {
+        matches!(self, Self::ImpViewV1 | Self::ImpDocV1 | Self::ImpMarkdownV1)
     }
 }
 
@@ -428,8 +495,128 @@ impl SizeSlot {
 #[serde(rename_all = "snake_case")]
 pub enum PageNavMode {
     Primary,
+    Actions,
     #[default]
     None,
+}
+
+impl PageNavMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Actions => "actions",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewPageLayout {
+    #[default]
+    Pane,
+    Split,
+}
+
+impl ViewPageLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pane => "pane",
+            Self::Split => "split",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageSplitSpec {
+    pub ratios: [f64; 2],
+    pub min_sizes_px: [u32; 2],
+    pub persist_key: String,
+    pub allow_swap_float: bool,
+    pub drawer_below_px: u32,
+    pub stack_below_px: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageOfflineSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_tag_tiers: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_table_tiers: Vec<Vec<String>>,
+    pub row_budget_pct: u8,
+    pub edge_budget_pct: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageAliasSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<String>,
+}
+
+/// Typed `[[ui.pages]]` + `[[ui.blocks]]` routing, split, parameter, representation, and offline
+/// metadata carried by server-projected built-in and plugin page `ViewClass`es (`specs/views.md` §5.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageSpec {
+    pub page_id: String,
+    pub nav: PageNavMode,
+    pub nav_order: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_widget: Option<String>,
+    pub default_priority: i32,
+    pub layout: ViewPageLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_widget: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_frame_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<ViewPageSplitSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_defaults: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_params: Vec<String>,
+    #[serde(default)]
+    pub keep_inactive_filters: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwind_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_arg_param: Option<String>,
+    #[serde(default)]
+    pub omnibox: bool,
+    #[serde(default)]
+    pub focus: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_offline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline: Option<ViewPageOfflineSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<ViewPageAliasSpec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -782,6 +969,8 @@ pub struct OwnedDataSpec {
     pub annotations_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_filters_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollups_enabled: Option<bool>,
 }
 
 impl OwnedDataSpec {
@@ -791,6 +980,7 @@ impl OwnedDataSpec {
             || self.markdown_paths.as_ref().is_some_and(|v| !v.is_empty())
             || self.annotations_enabled == Some(true)
             || self.saved_filters_enabled == Some(true)
+            || self.rollups_enabled == Some(true)
     }
 }
 
@@ -1055,6 +1245,8 @@ pub struct ViewClassBody {
     pub data_ownership: DataOwnershipSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub federated_store_badge: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<ViewPageSpec>,
     pub supported_surfaces: Vec<ViewSurface>,
     pub default_size_slot: SizeSlot,
     pub ring: ViewTrustRing,
@@ -1167,6 +1359,10 @@ pub struct ViewInstanceBody {
     pub filter_state: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_bindings: Option<Vec<ParamLinkBinding>>,
+    /// Principal-keyed inter-view selection map (`selection[principal] -> FrameSelectionRef[]`)
+    /// consumed by sibling instances linked via `follows_selection` without cross-user clobbering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<BTreeMap<String, Vec<FrameSelectionRef>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_snapshot: Option<DetachedSnapshot>,
     pub lifecycle: ViewInstanceLifecycle,
@@ -1248,6 +1444,8 @@ pub struct ViewInstanceRecord {
     pub owner: String,
     pub updated_at_ms: i64,
     pub instance: ViewInstanceBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_selection_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1424,6 +1622,8 @@ pub struct ViewClassGetResp {
     pub mirror_state: MirrorSyncState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<ViewRevisionBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_diff: Option<StagedWideningDiff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1704,6 +1904,13 @@ pub struct ViewInstanceUpdateReq {
     pub follows_selection_of: Option<String>,
     #[serde(default)]
     pub clear_follows_selection: Option<bool>,
+    /// When `true` and upgrading a pinned instance to `follow_latest` (or a newer
+    /// `pinned_class_version`), applies the class's declarative `param_migrations` chain first.
+    #[serde(default)]
+    pub apply_migrations: Option<bool>,
+    /// Optional target `class_id` (or slug) for one-click atomic instance rebind.
+    #[serde(default)]
+    pub rebind_class_id: Option<String>,
     #[serde(default)]
     pub expected_version: Option<u64>,
 }
@@ -1860,6 +2067,12 @@ pub struct ViewRecoverResp {
     pub purged_trash_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reconciled_mirror_slugs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slept_trigger_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub woke_trigger_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaped_trigger_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

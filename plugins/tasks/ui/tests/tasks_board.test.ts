@@ -511,10 +511,19 @@ function makeCtx(initParams: Record<string, unknown> = {}) {
     storeId: 'default',
     lastError: null,
   });
+  const scopedListeners = new Set<(ev: { kind: 'delta'; storeId: string; ops: readonly unknown[] }) => void>();
+  const emitTaskDelta = (id = 'task-1', tags: readonly string[] = ['task'], storeId = syncSig.peek().storeId) => {
+    const ev = { kind: 'delta' as const, storeId, ops: [{ op: 'node.put', id, tags }] };
+    for (const fn of [...scopedListeners]) fn(ev);
+  };
   const ctx = {
     paneId: 'pane:tasks',
     params: paramsSig,
     state: { sync: syncSig } as unknown as import('@imp/core/mount').UiState,
+    subscribeScopedDelta: (_f: unknown, fn: (ev: { kind: 'delta'; storeId: string; ops: readonly unknown[] }) => void) => {
+      scopedListeners.add(fn);
+      return () => { scopedListeners.delete(fn); };
+    },
     theme: reactive.signal({
       id: 'dark',
       scheme: 'dark' as const,
@@ -533,7 +542,7 @@ function makeCtx(initParams: Record<string, unknown> = {}) {
       return { ok: true, value: undefined } as never;
     },
   };
-  return { ctx: ctx as unknown as import('@imp/core/widgets').WidgetContext, ac, paramsSig, syncSig, dispatches };
+  return { ctx: ctx as unknown as import('@imp/core/widgets').WidgetContext, ac, paramsSig, syncSig, dispatches, emitTaskDelta };
 }
 
 function mkTask(overrides: Record<string, unknown>): import('../tasks_model.js').TaskRow {
@@ -570,27 +579,29 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(/\.imp-tasks-inline-error\[hidden\]/.test(css), true, 'tasks.css hides [hidden] inline error in @layer widgets');
   });
 
-  it('2. resolves 2-tab Global | Explore default_tab, redirects legacy tabs, and keeps latched tab stable across SSE', async () => {
-    // Legacy auto/attention/pipeline/unknown normalize strictly to global; explicit explore wins.
+  it('2. resolves 3-tab Global | Explore | Pipeline default_tab, redirects legacy tabs, and keeps latched tab stable across SSE', async () => {
+    // Legacy auto/attention/unknown normalize to global; explicit explore and pipeline win.
     assert.equal(tasksMod.resolveInitialTasksTab('', 'auto', null), 'global');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'attention', null), 'global');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'explore', null), 'explore');
     assert.equal(tasksMod.resolveInitialTasksTab('attention', 'explore', null), 'global');
-    assert.equal(tasksMod.resolveInitialTasksTab('pipeline', 'explore', null), 'global');
+    assert.equal(tasksMod.resolveInitialTasksTab('pipeline', 'explore', null), 'pipeline');
+    assert.equal(tasksMod.resolveInitialTasksTab('', 'pipeline', null), 'pipeline');
     assert.equal(tasksMod.resolveInitialTasksTab('unknown', 'explore', null), 'global');
     assert.equal(tasksMod.resolveInitialTasksTab('explore', 'global', null), 'explore');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'global', null, 'ws-1'), 'explore');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'global', null, 'batch:83'), 'global');
     assert.equal(tasksMod.parseTasksBoardParams({ tab: 'attention' }).needsTabRedirect, true);
-    assert.equal(tasksMod.parseTasksBoardParams({ tab: 'pipeline' }).needsTabRedirect, true);
+    assert.equal(tasksMod.parseTasksBoardParams({ tab: 'unknown' }).needsTabRedirect, true);
+    assert.equal(tasksMod.parseTasksBoardParams({ tab: 'pipeline' }).needsTabRedirect, undefined);
     assert.equal(tasksMod.parseTasksBoardParams({ tab: 'explore' }).needsTabRedirect, undefined);
     const exploreSummary = tasksMod.parseTasksSummaryPayload({ preset: 'needs_you', count: 4, default_tab: 'explore' });
     assert.equal(tasksMod.resolveInitialTasksTab('', null, exploreSummary), 'explore');
     assert.equal(tasksMod.resolveInitialTasksTab('global', null, exploreSummary), 'global');
 
-    // Live 0 <-> 1 flip never yanks the user off their latched tab; legacy tab=pipeline redirects via replace.
+    // Live 0 <-> 1 flip never yanks the user off their latched tab; legacy tab=attention redirects via replace.
     const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
-    const { ctx, syncSig, ac } = makeCtx({ tab: 'pipeline' });
+    const { ctx, syncSig, ac } = makeCtx({ tab: 'attention' });
     const navs: Array<{ next: Record<string, unknown>; replace: boolean }> = [];
     let payloadTasks: Record<string, unknown>[] = [];
     const mockClient = {
@@ -1021,7 +1032,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     };
 
     const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
-    const { ctx, paramsSig, syncSig, ac } = makeCtx({ task: 't-1' });
+    const { ctx, paramsSig, syncSig, ac, emitTaskDelta } = makeCtx({ task: 't-1' });
     const handle = tasksMod.mountTasksDetail(hostEl, ctx, { client: mockClient });
     await new Promise((r) => setTimeout(r, 25));
 
@@ -1078,6 +1089,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     t1Version = 2;
     t1Active = 'Updated step';
     syncSig.value = { state: 'live', lastSeq: 3, pendingOps: 0, storeId: 'default', lastError: null };
+    emitTaskDelta('task:t-1');
     await new Promise((r) => setTimeout(r, 240));
     assert.deepEqual(replaceArities, [], 'changed same-task payload must not wipe shell via replaceChildren');
     assert.deepEqual(removedChildren, [body1], 'only prior body is removed; head and footer stay connected');
@@ -1745,7 +1757,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       assert.equal(first['view'], 'tasks');
       const firstTabs = first['tabs'] as { value: string; items: Array<{ id: string; label: string }> };
       assert.equal(firstTabs.value, 'global');
-      assert.deepEqual(firstTabs.items.map((i) => i.id), ['global', 'explore']);
+      assert.deepEqual(firstTabs.items.map((i) => i.id), ['global', 'explore', 'pipeline']);
       const regSig = first['signal'] as AbortSignal;
       assert.ok(regSig instanceof AbortSignal && !regSig.aborted);
       const actions = first['actions'] as Record<string, unknown>[];
@@ -1865,6 +1877,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(byId.get('reason:triage')?.count, 1);
     assert.equal(byId.get('reason:stalled')?.count, 1);
     assert.equal(byId.get('scope:waiting:me')?.count, 1);
+    assert.equal(byId.get('scope:waiting:me')?.icon, 'hourglass');
     assert.equal(byId.get('status:in_progress')?.count, 1);
     assert.equal(byId.get('status:in_progress')?.active, true);
     assert.equal(byId.get('status:in_review')?.count, 1);
@@ -1964,7 +1977,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       },
     };
 
-    const { ctx, paramsSig, syncSig, ac } = makeCtx({ view: 'tasks' });
+    const { ctx, paramsSig, syncSig, ac, emitTaskDelta } = makeCtx({ view: 'tasks' });
     const navCalls: { next: Record<string, unknown>; replace: boolean }[] = [];
     const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
       client: mockClient,
@@ -2034,6 +2047,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       { id: 't-2', title: 'Beta review', status: 'in_review', priority: 2, updated_at: 200 },
     ];
     syncSig.value = { ...syncSig.peek(), lastSeq: 3 };
+    emitTaskDelta('task:t-1');
     await new Promise((r) => setTimeout(r, 200));
     assert.deepEqual(cardIds(), []);
     assert.equal(filterBox.shortcuts.find((s) => s.id === 'status:in_progress')?.count, undefined);
@@ -2294,6 +2308,20 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       opts,
     ) as unknown as FakeElement;
     assert.equal(wExtPrefixed.tagName, 'IMP-BADGE');
+
+    const wMention = tasksMod.createTaskWaitingBadge(
+      currentFakeDoc as unknown as Document,
+      { kind: 'agent', target: 'agent:lead-f-2db5ef', label: 'Waiting on @lead-f-2db5ef review' },
+      opts,
+    ) as unknown as FakeElement;
+    assert.equal(wMention.textContent, 'Waiting on @lead-f-2db5ef review');
+    for (const pill of [wAgent, wHuman, wSelf, wRole, wExt, wExtPrefixed, wMention]) {
+      const ic = pill.children[0];
+      assert.equal(ic?.tagName, 'IMP-ICON', 'waiting badge starts with imp-icon');
+      assert.equal(ic?.getAttribute('name'), 'hourglass', 'waiting badge uses canonical hourglass icon');
+      assert.equal(ic?.getAttribute('aria-hidden'), 'true');
+      assert.notEqual(pill.variant, 'dot', 'waiting badge never uses rotated-diamond dot variant');
+    }
   });
 
   it('14. renders clickable, isolated @agent/@human links in board & detail and preserves DOM across SSE updates', async () => {
@@ -2907,6 +2935,9 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       priority: 2,
       tags: ['task', 'ui', 'waiting:human:alice', 'token:abc'],
     });
+    const { TASK_SEARCH_TAGS } = await import('../tasks_model.ts');
+    assert.equal(TASK_SEARCH_TAGS.find((t) => t.tag === 'waiting:me')?.icon, 'hourglass');
+    assert.equal(TASK_SEARCH_TAGS.find((t) => t.tag === 'waiting')?.icon, 'hourglass');
     const tags1 = tasksMod.collectTaskSearchTags(t1, 'alice');
     for (const want of ['in_progress', 'status:in_progress', 'priority:1', 'attention', 'working', 'waiting', 'waiting:me', 'waiting:human:alice', 'waiting:role:reviewer', 'channel:imp::flywheel', 'ui', 'bug', 'area:ui']) {
       assert.equal(tags1.includes(want), true, `missing expected tag ${want} in ${JSON.stringify(tags1)}`);
@@ -3635,7 +3666,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const actionBtns = (card: FakeElement) =>
       card.querySelector('.imp-tasks-options-row')?.querySelectorAll('imp-button') ?? [];
     const retryBtns = actionBtns(retryCard);
-    assert.deepEqual(retryBtns.map((b) => b.textContent), ['Retry', 'Details', 'Park', 'Defer 4h']);
+    assert.deepEqual(retryBtns.map((b) => b.textContent), ['Retry', 'Unblock', 'Details', 'Park', 'Defer 4h']);
     assert.equal((retryBtns[0] as unknown as { variant: string }).variant, 'primary');
 
     // Live-worker idle card: warn tone, Prior error label, Defer 4h is primary ahead of Retry.
@@ -3647,23 +3678,25 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.ok(liveBox.textContent.includes('Prior error'));
     assert.ok(liveBox.textContent.includes('1/2 steps done'));
     const liveBtns = actionBtns(liveCard);
-    assert.deepEqual(liveBtns.map((b) => b.textContent), ['Defer 4h', 'Details', 'Retry', 'Park']);
+    assert.deepEqual(liveBtns.map((b) => b.textContent), ['Defer 4h', 'Details', 'Unblock', 'Retry', 'Park']);
     assert.equal((liveBtns[0] as unknown as { variant: string }).variant, 'primary');
-    assert.notEqual((liveBtns[2] as unknown as { variant: string }).variant, 'primary');
+    assert.notEqual((liveBtns[3] as unknown as { variant: string }).variant, 'primary');
 
-    // Idle in_review card: ignores stale dispatch error and omits Retry -> todo.
+    // Idle in_review card: ignores stale dispatch error, exposes Unblock lead-nudge, omits Retry -> todo.
     const revStallCard = hostEl.querySelector('[data-task-id="t-st-rev"]')!;
     assert.ok(!revStallCard.textContent.includes('step limit') && !revStallCard.textContent.includes('step cap'));
     assert.deepEqual(
       actionBtns(revStallCard).map((b) => b.textContent),
-      ['Details', 'Defer 4h', 'Park'],
+      ['Details', 'Unblock', 'Defer 4h', 'Park'],
     );
+    assert.equal(revStallCard.querySelector('[data-action="nudge-unblock"]')?.textContent, 'Unblock');
 
-    // Blocked legacy circuit-open card: hides stale active_form, honest missing-error fallback, exposes Unblock.
+    // Blocked legacy circuit-open card: hides stale active_form, keeps Resume (status) + Unblock (nudge) distinct.
     const blkCard = hostEl.querySelector('[data-task-id="t-st-blk"]')!;
     assert.ok(!blkCard.textContent.includes('Stale blocked step should stay hidden'));
     assert.ok(blkCard.textContent.includes('No error message was recorded'));
-    assert.ok(actionBtns(blkCard).some((b) => b.textContent === 'Unblock'));
+    assert.equal(blkCard.querySelector('[data-action="unblock"]')?.textContent, 'Resume');
+    assert.equal(blkCard.querySelector('[data-action="nudge-unblock"]')?.textContent, 'Unblock');
 
     // Legacy conflict-peeled card: shows 3 conflict paths + (+1 more).
     const peelCard = hostEl.querySelector('[data-task-id="t-st-peel"]')!;
@@ -3867,7 +3900,9 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const card = fakeHost.querySelector('[data-triage-id="fw-b-coord"]')!;
     assert.ok(card);
     assert.equal(card.querySelector('[data-part="triage-headline"]')?.textContent, '4 tasks cite blockers without dependency links');
-    assert.ok(card.querySelector('[data-part="triage-eyebrow"]')?.textContent.includes('Coordination Axioms'));
+    assert.equal(card.querySelector('[data-part="triage-eyebrow"]'), null, 'stacked triage eyebrow removed');
+    assert.equal(card.querySelector('.imp-tasks-triage-eyebrow'), null, 'triage eyebrow class removed');
+    assert.ok(card.querySelector('[data-part="triage-source"]')?.textContent.includes('Coordination Axioms'));
     assert.ok(card.querySelector('[data-part="triage-why"]')?.textContent.includes('cannot auto-unblock'));
     assert.ok(card.querySelector('[data-part="triage-caveat"]')?.textContent.includes('100%'));
     assert.ok(card.textContent.includes('Health check') && card.textContent.includes('Non-blocking'));
@@ -4288,7 +4323,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const summary = tasksMod.parseTasksSummaryPayload({ ok: true, preset: 'in_progress', count: 0, default_tab: 'global' });
     const calls: Array<{ url: string; signal?: AbortSignal; resolve: (r: Response) => void }> = [];
     const hostEl = currentFakeDoc.createElement('div');
-    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'global' });
+    const { ctx, ac, syncSig, emitTaskDelta } = makeCtx({ view: 'tasks', tab: 'global' });
     const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
       getSummary: () => summary,
       client: {
@@ -4304,8 +4339,10 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
     // Two SSE bursts past the 160ms debounce while initial GET is still in flight.
     syncSig.value = { ...syncSig.peek(), lastSeq: 2 };
+    emitTaskDelta('task:t-1');
     await new Promise((r) => setTimeout(r, 190));
     syncSig.value = { ...syncSig.peek(), lastSeq: 3 };
+    emitTaskDelta('task:t-1');
     await new Promise((r) => setTimeout(r, 190));
     assert.equal(calls.length, 1, 'must not start overlapping same-scope board GET');
     assert.equal(calls[0]!.signal?.aborted, false, 'must not abort in-flight same-scope board GET');
@@ -4456,7 +4493,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
         const d = ev.detail as { taskId: string; threadId: string | null };
         targetEvents.push({ taskId: d.taskId, threadId: d.threadId });
       });
-      const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', task: 't-m23' });
+      const { ctx, ac, syncSig, emitTaskDelta } = makeCtx({ view: 'tasks', task: 't-m23' });
       const handle = tasksMod.mountTasksDetail(hostEl as unknown as HTMLElement, ctx, {
         client,
         navigate: (next) => navs.push(next),
@@ -4514,6 +4551,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
         { id: 'msg-2', author: 'agent:lead', body: 'Reply from Chat', thread_id: 'msg-1', node_id: null, waiting_on: [], created_at: now + 2000 },
       ];
       syncSig.value = { ...syncSig.peek(), lastSeq: 2 };
+      emitTaskDelta('msg:msg-2', ['message']);
       await new Promise((r) => setTimeout(r, 240));
       assert.equal(replaceCount, 0, 'SSE thread delta must not replace detail shell DOM');
       assert.equal(shellEl.children[0], headBefore);
@@ -4757,6 +4795,8 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
           { kind: 'set_tags', id: `agent:w${i % 5}`, tags: ['busy'], version: i + 3, updated_at: i },
           { kind: 'table_put', row: { table: 'usage_events', pk: `u-${i}`, fields: {} } },
           { kind: 'table_patch', table: 'quota_snapshots', pk: `q-${i}`, fields: {} },
+          { kind: 'emit_event', eventKind: 'table.put', target: `usage_events:u-${i}`, payload: { table: 'usage_events', pk: `u-${i}` } },
+          { kind: 'emit_event', eventKind: 'table.patch', target: `quota_snapshots:q-${i}`, payload: { table: 'quota_snapshots', pk: `q-${i}`, fields: ['used'] } },
           { kind: 'emit_event', eventKind: 'quota.updated', target: 'models' },
         ],
       };
@@ -6204,7 +6244,8 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     doc.body.appendChild(pane);
     const conn = mkConn();
     const nav = { onLine: true, connection: conn };
-    const sync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: false });
+    const sync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', storeEpoch: 1, authRequired: false });
+    const rowMeta = new Map<string, { readonly version: number }>();
     let clock = 100_000;
     let activeId = 't-open';
     let primaryLoading = false;
@@ -6227,6 +6268,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       isPrimaryLoading: () => primaryLoading,
       isBusy: () => busy || primaryLoading,
       isDisabled: () => disabled,
+      getRowMeta: (id) => rowMeta.get(id) ?? null,
       getNavigator: () => nav,
       maxConcurrency: 5, // must clamp to <= 2
       dwellMs: 40,
@@ -6295,9 +6337,9 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(pf.prefetchNow('t-1'), false, 'fresh L1 entry skipped');
     assert.equal(mock.reqs.length, 5);
 
-    // consumePrefetch returns freshPrefetch once at matching seq; serverSeq ahead covers [10..12], rejects regression/advance.
+    // consumePrefetch returns freshPrefetch once at matching seq; serverSeq=12 covers <=12 and rejects >12.
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 11, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
-    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 9, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 13, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 12, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, true);
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, true);
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, undefined);
@@ -6310,12 +6352,13 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     mock.reqs[5]!.resolve(mkRes(null, 304, 'W/"u1:10:alice:0001"'));
     await flushMicro();
     assert.equal(oc.puts, 5, '304 on already-persisted detail skips redundant putPage');
-    // Seq advance also invalidates freshness (t-1 asOfSeq 10 -> stale at 11; t-2 asOfSeq 12 expired by TTL).
-    sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false };
+    // Scoped row version advance invalidates freshness (t-1 v1 -> v2; raw sync.lastSeq is hidden from plugins).
+    rowMeta.set('t-1', { version: 2 });
     assert.equal(pf.prefetchNow('t-1'), true);
     assert.equal(mock.reqs[6]!.inm, 'W/"u1:10:alice:0001"');
     mock.reqs[6]!.resolve(mkRes(null, 304, 'W/"u1:11:alice:0001"'));
     await flushMicro();
+    rowMeta.delete('t-1');
     // Mutation generation invalidates freshness + drops ETag.
     tasksMod.invalidateTasksClientEtags(mock.client);
     assert.equal(pf.prefetchNow('t-1'), true);
@@ -6992,5 +7035,254 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     board.dispose(); ac.abort();
     toastMod.clearToasts(currentFakeDoc as unknown as Document);
     hostEl.remove();
+  });
+
+  it('task-fw-c4040adaa46c3252: Unblock lead-nudge works at 0ms on stalled/blocked cards & detail with cooldown, rollback, offline, and Resume separation', async () => {
+    const toastMod = await import('@imp/components/toast');
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    const activeToasts = () =>
+      (currentFakeDoc.querySelectorAll('imp-toast') as unknown as Array<import('@imp/components/toast').ImpToast>)
+        .filter((t) => !t.dismissed);
+    const now = Date.now();
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    let nudgeEnabled = true;
+    let serverTasks = [
+      mkTask({
+        id: 't-nr', title: 'Quiet review', status: 'in_review', priority: 1, version: 3, updated_at: now - 7_200_000,
+        attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'No task update for 2h while in review (30m threshold)',
+          unblocks_count: 0, since_ms: now - 7_200_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_review', label: 'Quiet in review', sla_ms: 1_800_000 },
+          inline_actions: ['defer', 'park'],
+        },
+      }),
+      mkTask({
+        id: 't-na', title: 'Quiet approved', status: 'approved', priority: 1, version: 2, updated_at: now - 7_200_000,
+        attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'No task update for 2h while approved',
+          unblocks_count: 0, since_ms: now - 7_200_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'approved', label: 'Waiting to land', sla_ms: 1_800_000 },
+          inline_actions: ['defer', 'park'],
+        },
+      }),
+      mkTask({
+        id: 't-nb-ext', title: 'External stall', status: 'blocked', blocked_kind: 'external',
+        blocked_reason: 'Registry down', priority: 1, version: 5, updated_at: now - 600_000,
+        attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'Blocked on an external failure',
+          unblocks_count: 1, since_ms: now - 600_000, stall_kind: 'retry_capped',
+          stall: { stage: 'external', label: 'External failure', cause: 'Registry down' },
+          inline_actions: ['unblock', 'retry', 'park', 'defer'],
+        },
+      }),
+      mkTask({
+        id: 't-nb-row', title: 'Blocked stage row', status: 'blocked', blocked_kind: 'dependency',
+        blocked_reason: 'Waiting on upstream', priority: 2, version: 1, updated_at: now - 120_000,
+        attention: null,
+      }),
+      mkTask({
+        id: 't-nexp', title: 'Expiring cooldown', status: 'todo', priority: 2, version: 4, updated_at: now - 600_000,
+        last_nudged_at_ms: now - 5 * 60 * 1_000 + 150,
+        attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'Stopped after 2 of 2 worker attempts',
+          unblocks_count: 0, since_ms: now - 600_000, stall_kind: 'retry_capped',
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      }),
+    ];
+    const writes: Array<{ method: string; url: string; headers: Record<string, string>; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
+    let listGets = 0;
+    const client = {
+      fetch(url: RequestInfo | URL, init?: RequestInit) {
+        const u = String(url), method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && u.startsWith('/api/tasks/') && !u.startsWith('/api/tasks/summary')) {
+          const id = decodeURIComponent(u.slice('/api/tasks/'.length).split('?')[0]!);
+          const found = serverTasks.find((t) => t.id === id);
+          return Promise.resolve(jsonRes({
+            ok: true, store_id: 'default', task: found, nudge_enabled: nudgeEnabled,
+            ancestors: [], children: [], unblocks: [], relates_to: [], readiness: { ready: false, unblocks_count: 0 },
+            reviews: [], thread_id: null, thread: [], timeline: [],
+          }));
+        }
+        if (method === 'GET') {
+          listGets++;
+          return Promise.resolve(jsonRes({
+            ok: true, store_id: 'default', tasks: serverTasks, total: serverTasks.length,
+            next_cursor_ts: null, next_cursor_id: null, proposals: [],
+            default_defer_ms: 14_400_000, nudge_enabled: nudgeEnabled, dag_epoch: 1,
+          }));
+        }
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+        return new Promise<Response>((resolve) => writes.push({ method, url: u, headers, body, resolve }));
+      },
+    };
+
+    const hostEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostEl);
+    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'global' });
+    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, { client });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // All stalled statuses (in_review, approved, blocked, todo) and blocked stage row render Unblock.
+    const findNudge = (id: string) => hostEl.querySelector(`[data-task-id="${id}"]`)?.querySelector('[data-action="nudge-unblock"]') ?? null;
+    for (const id of ['t-nr', 't-na', 't-nb-ext', 't-nb-row', 't-nexp']) {
+      assert.ok(findNudge(id), `${id} has Unblock`);
+    }
+    const expBtn = findNudge('t-nexp')!;
+    assert.equal(expBtn.textContent, 'Nudged');
+    assert.equal(expBtn.disabled, true);
+
+    // 1. 0ms optimistic nudge on Quiet in review: preserves card/button DOM, blocks double-tap, morphs toast on 200.
+    const nrCard = hostEl.querySelector('[data-task-id="t-nr"]')!;
+    const nrBtn = nrCard.querySelector('[data-action="nudge-unblock"]')!;
+    nrBtn.click();
+    nrBtn.click();
+    assert.equal(hostEl.querySelector('[data-task-id="t-nr"]'), nrCard, 'card preserved at 0ms');
+    assert.equal(nrCard.querySelector('[data-action="nudge-unblock"]'), nrBtn, 'button preserved at 0ms');
+    assert.equal(nrBtn.textContent, 'Nudged');
+    assert.equal(nrBtn.disabled, true);
+    assert.equal(nrBtn.dataset['nudged'], 'true');
+    assert.equal(writes.length, 1, 'double-tap sends only one POST');
+    assert.equal(writes[0]!.method, 'POST');
+    assert.equal(writes[0]!.url, '/api/tasks/t-nr/nudge');
+    assert.ok(typeof writes[0]!.body['client_op_id'] === 'string' && writes[0]!.body['client_op_id'].length > 0);
+    assert.equal(writes[0]!.headers['idempotency-key'], writes[0]!.body['client_op_id']);
+    const t1 = activeToasts().at(-1)!;
+    assert.equal(t1.tone, 'info');
+    const nudgedAt = Date.now();
+    serverTasks = serverTasks.map((t) => t.id === 't-nr' ? { ...t, version: 4, last_nudged_at_ms: nudgedAt } : t);
+    writes[0]!.resolve(jsonRes({ ok: true, nudged: true, cooldown: false, last_nudged_at_ms: nudgedAt, node_version: 4 }));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(t1.tone, 'ok');
+    assert.equal(t1.message, 'Nudged lead to unblock t-nr');
+    const nrBtnAfter = findNudge('t-nr')!;
+    assert.equal(nrBtnAfter.textContent, 'Nudged');
+    assert.equal(nrBtnAfter.disabled, true);
+
+    // 2. 409 rollback -> warn toast + reload; 500 & 404 rollback -> danger toast.
+    const naBtn = findNudge('t-na')!;
+    naBtn.click();
+    assert.equal(naBtn.textContent, 'Nudged');
+    const t409 = activeToasts().at(-1)!;
+    const g0 = listGets;
+    writes.at(-1)!.resolve(jsonRes({ ok: false, error: 'cannot nudge closed task' }, 409));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(naBtn.textContent, 'Unblock');
+    assert.equal(naBtn.disabled, false);
+    assert.equal(t409.tone, 'warn');
+    assert.ok(listGets > g0, '409 reloads list');
+
+    for (const code of [500, 404]) {
+      naBtn.click();
+      const te = activeToasts().at(-1)!;
+      writes.at(-1)!.resolve(jsonRes({ ok: false, error: `err ${code}` }, code));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(naBtn.textContent, 'Unblock', `${code} rolls back label`);
+      assert.equal(naBtn.disabled, false, `${code} re-enables button`);
+      assert.equal(te.tone, 'danger', `${code} shows danger toast`);
+    }
+
+    // 3. Offline fails fast with warn toast and zero writes.
+    syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
+    const wOff = writes.length;
+    naBtn.click();
+    assert.equal(writes.length, wOff);
+    assert.equal(naBtn.textContent, 'Unblock');
+    assert.equal(activeToasts().at(-1)?.tone, 'warn');
+    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+
+    // 4. Direct Resume on external blocked stall still PATCHes status -> in_progress without calling /nudge.
+    const extResume = hostEl.querySelector('[data-task-id="t-nb-ext"]')!.querySelector('[data-action="unblock"]')!;
+    assert.equal(extResume.textContent, 'Resume');
+    extResume.click();
+    assert.equal(writes.at(-1)!.method, 'PATCH');
+    assert.equal(writes.at(-1)!.url, '/api/tasks/t-nb-ext');
+    assert.equal(writes.at(-1)!.body['status'], 'in_progress');
+    writes.at(-1)!.resolve(jsonRes({ ok: false, error: 'keep blocked' }, 500));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 5. Blocked stage row cooldown response settles to neutral toast and stays Nudged; t-nexp auto-expires.
+    const rowBtn = findNudge('t-nb-row')!;
+    rowBtn.click();
+    assert.equal(rowBtn.textContent, 'Nudged');
+    const tCd = activeToasts().at(-1)!;
+    const rowAt = Date.now();
+    serverTasks = serverTasks.map((t) => t.id === 't-nb-row' ? { ...t, last_nudged_at_ms: rowAt } : t);
+    writes.at(-1)!.resolve(jsonRes({ ok: true, nudged: false, cooldown: true, last_nudged_at_ms: rowAt, node_version: 1 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(tCd.tone, 'neutral');
+    assert.equal(tCd.message, 'Lead already nudged recently');
+    assert.equal(rowBtn.textContent, 'Nudged');
+    for (let i = 0; i < 20 && expBtn.textContent !== 'Unblock'; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(expBtn.textContent, 'Unblock', 'cooldown expiry re-enables button in place');
+    assert.equal(expBtn.disabled, false);
+
+    // 6. Detail drawer shows Unblock on non-stalled blocked task and nudges at 0ms -> 200 ok; hides when nudge_enabled=false.
+    serverTasks = serverTasks.map((t) => t.id === 't-nb-row' ? { ...t, last_nudged_at_ms: null } : t);
+    const detEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(detEl);
+    const dCtx = makeCtx({ view: 'tasks', task: 't-nb-row' });
+    const det = tasksMod.mountTasksDetail(detEl as unknown as HTMLElement, dCtx.ctx, { client });
+    await new Promise((r) => setTimeout(r, 25));
+    const findDetNudge = () => detEl.querySelector('.imp-tasks-detail-blocker')?.querySelector('[data-action="nudge-unblock"]') ?? null;
+    const detBtn = findDetNudge()!;
+    assert.ok(detBtn, 'detail blocker card exposes Unblock');
+    detBtn.click();
+    const detBtn0 = findDetNudge()!;
+    assert.equal(detBtn0.textContent, 'Nudged');
+    assert.equal(detBtn0.disabled, true);
+    const tDet = activeToasts().at(-1)!;
+    assert.equal(tDet.tone, 'info');
+    const dAt = Date.now();
+    serverTasks = serverTasks.map((t) => t.id === 't-nb-row' ? { ...t, version: 2, last_nudged_at_ms: dAt } : t);
+    writes.at(-1)!.resolve(jsonRes({ ok: true, nudged: true, cooldown: false, last_nudged_at_ms: dAt, node_version: 2 }));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(tDet.tone, 'ok');
+    assert.equal(findDetNudge()?.textContent, 'Nudged');
+
+    nudgeEnabled = false;
+    await board.refresh();
+    await det.refresh();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(hostEl.querySelectorAll('[data-action="nudge-unblock"]').length, 0, 'board hides Unblock when swarm disabled');
+    assert.equal(detEl.querySelectorAll('[data-action="nudge-unblock"]').length, 0, 'detail hides Unblock when swarm disabled');
+
+    det.dispose(); dCtx.ac.abort(); detEl.remove();
+    board.dispose(); ac.abort();
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    hostEl.remove();
+  });
+
+  it('createTasksSyncTracker catches first storeEpoch undefined -> 1 reset & subscribeTasksScoped aligns domain tags (P1-1/P1-5)', async () => {
+    const { createTasksSyncTracker, subscribeTasksScoped } = await import('../dist/tasks_offline.js');
+    // Unwrapped `state.sync` omits `storeEpoch` at epoch 0, then bumps `undefined -> 1` on first resync.
+    const tr = createTasksSyncTracker({ storeId: 'default', phase: 'live' });
+    tr.markFetchSucceeded(1_000);
+    assert.equal(tr.observe({ storeId: 'default', phase: 'live' }, 1_100).action, 'none');
+    assert.equal(tr.observe({ storeId: 'default', phase: 'live', storeEpoch: 1 }, 1_200).action, 'store_changed');
+    assert.equal(tr.observe({ storeId: 'default', phase: 'live', storeEpoch: 1 }, 1_300).action, 'none');
+    assert.equal(tr.observe({ storeId: 'default', phase: 'live', storeEpoch: 2 }, 1_400).action, 'store_changed');
+
+    let captured: Record<string, unknown> | null = null;
+    const ac = new AbortController();
+    subscribeTasksScoped((f) => { captured = f as Record<string, unknown>; return () => {}; }, [], [], () => {}, ac.signal);
+    assert.ok(captured);
+    const tags = captured!['tags'] as string[];
+    for (const must of ['task', 'task_proposal', 'waiting:', 'attention:', 'approval', 'review', 'decision', 'status:']) {
+      assert.equal(tags.includes(must), true, `missing tasks scoped tag ${must}`);
+    }
+    assert.equal((captured!['tables'] as string[]).includes('tool_access_requests'), true);
+    assert.equal((captured!['eventKinds'] as string[]).includes('task.'), true);
+    ac.abort();
   });
 });

@@ -1455,15 +1455,17 @@ fn ensure_grouped_health_triage_binding(
     store: &Store,
     caller: &Caller,
     item: &SourceItem,
+    triage_mode: &TriageMode,
+    default_executor: Option<&str>,
     now_ms: i64,
     emitted_count: &mut usize,
 ) -> Result<String, String> {
     let bid = binding_node_id(&item.source_name, &item.source_item_id);
     match load_binding_node(store, &bid)? {
         None => {
-            // Fail-closed Human Triage Gate: ALWAYS Manual -> TriageState::Pending.
-            let triage = FlywheelTriage::evaluate_initial(&TriageMode::Manual, item, now_ms);
-            let binding = FlywheelBinding::from_source_item(item, triage, None, now_ms);
+            let triage = FlywheelTriage::evaluate_initial(triage_mode, item, now_ms);
+            let binding =
+                FlywheelBinding::from_source_item(item, triage, default_executor, now_ms);
             commit_binding_cas(store, caller, &binding, None, None)?;
             *emitted_count += 1;
         }
@@ -1477,8 +1479,9 @@ fn ensure_grouped_health_triage_binding(
             ) && binding.execution_phase.is_terminal()
                 && binding.metadata.get("health_resolved") == Some(&Value::Bool(true))
             {
-                let triage = FlywheelTriage::evaluate_initial(&TriageMode::Manual, item, now_ms);
-                let reopened = FlywheelBinding::from_source_item(item, triage, None, now_ms);
+                let triage = FlywheelTriage::evaluate_initial(triage_mode, item, now_ms);
+                let reopened =
+                    FlywheelBinding::from_source_item(item, triage, default_executor, now_ms);
                 commit_binding_cas(store, caller, &reopened, Some(bnode.version), None)?;
                 *emitted_count += 1;
             } else if matches!(binding.triage_state, TriageState::Pending { .. })
@@ -1492,6 +1495,9 @@ fn ensure_grouped_health_triage_binding(
                 binding.file_scopes = item.file_scopes.clone();
                 binding.revision_fingerprint = item.revision_fingerprint.clone();
                 binding.metadata = item.metadata.clone();
+                if binding.executor_name.is_none() {
+                    binding.executor_name = default_executor.map(str::to_string);
+                }
                 binding.updated_at_ms = now_ms;
                 commit_binding_cas(store, caller, &binding, Some(bnode.version), None)?;
             }
@@ -1626,8 +1632,8 @@ fn resolve_suite_store_placeholders(
 }
 
 /// Runs matching `[flywheel.health.suites]`, enforces ratchets, updates Store history snapshots,
-/// and reconciles fingerprinted `gate = "triage"` findings into Flywheel's fail-closed human
-/// triage queue (`FlywheelTriage::evaluate_initial(&TriageMode::Manual, ...)`).
+/// and reconciles fingerprinted `gate = "triage"` findings (emitting new or reopened bindings only
+/// when an enabled `kind = "self"` source is active, using its triage mode and executor).
 pub async fn run_health_suites(
     store: &Store,
     caller: &Caller,
@@ -1656,7 +1662,20 @@ pub(super) async fn run_health_suites_with_trigger(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let emit_triage = can_emit_triage_bindings(caller);
+    // Strict source-only intake invariant: automated health finding creation requires an enabled
+    // `kind = "self"` source (routed to a configured executor); closing already-resolved findings
+    // still runs for privileged callers even when `self` intake is omitted/disabled.
+    let can_reconcile_triage = can_emit_triage_bindings(caller);
+    let self_source = config.active_self_source();
+    let self_triage_mode = self_source
+        .map(|s| match s.triage {
+            crate::config::TriageModeKind::Auto => TriageMode::Auto,
+            crate::config::TriageModeKind::Manual
+            | crate::config::TriageModeKind::TrustedOwners => TriageMode::Manual,
+        })
+        .unwrap_or(TriageMode::Manual);
+    let self_executor = self_source.and_then(|s| config.resolve_source_executor(s));
+    let emit_triage = can_reconcile_triage && self_source.is_some();
     let mut cached_promoted_rev: Option<Option<u64>> = None;
     let mut cached_due_ctx: Option<policy::HealthStoreContext> = None;
     let mut post_fix_runs_this_pass = 0usize;
@@ -1904,12 +1923,19 @@ pub(super) async fn run_health_suites_with_trigger(
                                 store,
                                 caller,
                                 &item,
+                                &self_triage_mode,
+                                self_executor,
                                 now_ms,
                                 &mut emitted_count,
                             )?;
                             active_binding_ids.insert(bid.clone());
                             Some(bid)
-                        } else if !emit_triage {
+                        } else if !can_reconcile_triage {
+                            prev_bid
+                        } else if suite.enabled && suite.gate == HealthGateMode::Triage {
+                            if let Some(ref bid) = prev_bid {
+                                active_binding_ids.insert(bid.clone());
+                            }
                             prev_bid
                         } else {
                             None
@@ -1944,18 +1970,25 @@ pub(super) async fn run_health_suites_with_trigger(
                             store,
                             caller,
                             &item,
+                            &self_triage_mode,
+                            self_executor,
                             now_ms,
                             &mut emitted_count,
                         )?;
                         active_binding_ids.insert(bid.clone());
                         next_ratchet_bid = Some(bid);
-                    } else if !emit_triage {
+                    } else if !can_reconcile_triage {
                         next_ratchet_bid = prev_ratchet_bid;
+                    } else if let Some(bid) = prev_ratchet_bid {
+                        if suite.enabled && suite.gate == HealthGateMode::Triage {
+                            active_binding_ids.insert(bid.clone());
+                            next_ratchet_bid = Some(bid);
+                        }
                     }
                 } else if let Some(prev_occ) = prev_ratchet_open_occ {
                     prev.resolved_fingerprints
                         .insert(RATCHET_OCC_KEY.to_string(), prev_occ);
-                    if emit_triage {
+                    if can_reconcile_triage {
                         if let Some(bid) = prev_ratchet_bid {
                             if closed_binding_ids.insert(bid.clone()) {
                                 if let Some((bnode, binding)) = load_binding_node(store, &bid)? {
@@ -1995,8 +2028,10 @@ pub(super) async fn run_health_suites_with_trigger(
                         let rid = normalized_rule_id(suite, &v.gate_id);
                         let (rule_occ, ref rule_bid) = active_rule_state[&rid];
                         let effective_bid = rule_bid.clone().or_else(|| {
-                            // Preserve existing grouped binding_id across non-triage (agent) runs.
-                            (!emit_triage)
+                            // Preserve existing grouped/human binding_id across non-privileged runs
+                            // or active triage suites when automated `self` intake is off.
+                            (!can_reconcile_triage
+                                || (suite.enabled && suite.gate == HealthGateMode::Triage))
                                 .then(|| prev_v.as_ref().and_then(|p| p.binding_id.clone()))
                                 .flatten()
                         });
@@ -2045,7 +2080,7 @@ pub(super) async fn run_health_suites_with_trigger(
                 for (rule_id, (stale_occ, stale_bids)) in prev_error_rules {
                     prev.resolved_fingerprints
                         .insert(rule_occ_key(&rule_id), stale_occ);
-                    if emit_triage {
+                    if can_reconcile_triage {
                         for bid in stale_bids {
                             if !active_binding_ids.contains(&bid)
                                 && closed_binding_ids.insert(bid.clone())
@@ -2074,8 +2109,14 @@ pub(super) async fn run_health_suites_with_trigger(
                 // Reconcile any orphaned, legacy per-file/warning, or demoted (`triage` ->
                 // `advisory`/`blocking`/disabled) health triage bindings for this suite not in
                 // `active_binding_ids`.
-                if emit_triage {
+                if can_reconcile_triage {
                     let suite_source = format!("health:{}", suite.id);
+                    // Preserve any explicit human-materialized warning/finding bindings on open violations.
+                    for ov in &next_open {
+                        if let Some(ref bid) = ov.binding_id {
+                            active_binding_ids.insert(bid.clone());
+                        }
+                    }
                     for (bnode, binding) in load_all_bindings(store)? {
                         if binding.source_name != suite_source
                             || active_binding_ids.contains(&bnode.id)

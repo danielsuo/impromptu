@@ -3310,4 +3310,207 @@ async fn mention_parity_corpus_and_linear_scan_match_across_wake_router_and_repl
     assert_no_after_errors(&st);
 }
 
+#[tokio::test]
+async fn source_view_tag_routes_wakes_and_enforces_commit_before_contract() {
+    use impromptu_store::{CommitOp, NodeQuery, TagPredicate};
+    use impromptu_swarm::{
+        is_valid_source_view, load_node_thread_json, query_conversation, reply_in_store,
+        source_view_from_tags, source_view_tag, validate_source_view, ConversationMessage,
+        ConversationQuery, ReplyReq,
+    };
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&impromptu_swarm::Swarm {
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            deliver_leading_edge: true,
+        },
+        ..impromptu_swarm::Swarm::default()
+    })
+    .unwrap();
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker", &["worker"], None);
+    let alice = human("alice");
+    let worker = agent("worker");
+
+    for ok in ["a", "chat", "tasks", "flywheel", "settings", "drafts", "v_ops", "v_ops-1_a"] {
+        assert!(is_valid_source_view(ok), "expected valid: {ok}");
+        assert_eq!(validate_source_view(ok).unwrap(), ok);
+        assert_eq!(source_view_tag(ok).unwrap(), format!("view:{ok}"));
+    }
+    let max_ok = format!("v_{}", "a".repeat(30));
+    assert!(is_valid_source_view(&max_ok));
+    let too_long = "a".repeat(33);
+    for bad in [
+        "", " ", " chat", "chat ", "Chat", "1chat", "_chat", "-chat", "chat-",
+        "class:foo", "slug:foo", "collection:foo", "surface:page", "workspace:w",
+        "instance:i", "target:t", "view:chat", "view:class:foo", "a/b",
+        "chat?token=1", "chat#x", "chat\n", "chat\0", "https://example.com",
+        "constructor", "prototype", "__proto__", too_long.as_str(),
+    ] {
+        assert!(!is_valid_source_view(bad), "expected invalid: {bad:?}");
+        let err = reply_in_store(
+            &st,
+            &alice,
+            ReplyReq {
+                body: "hello".into(),
+                source_view: Some(bad.into()),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err(), "reply_in_store must reject source_view={bad:?}");
+    }
+
+    // Valid source_view stamps view:<slug> tag only (no body duplication) and wakes @worker cleanly.
+    let before = st.events_since(0, None).unwrap().last().map_or(0, |e| e.seq);
+    let r_vops = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "Check @worker from custom view".into(),
+            source_view: Some("v_ops".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r_vops.message.has_tag("view:v_ops"));
+    assert!(r_vops.message.body.get("source_view").is_none());
+    assert_eq!(r_vops.event.payload["source_view"], "v_ops");
+    assert_eq!(source_view_from_tags(&r_vops.message.tags).as_deref(), Some("v_ops"));
+    assert_eq!(
+        ConversationMessage::from_node(&r_vops.message).unwrap().source_view.as_deref(),
+        Some("v_ops")
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert!(delivered_targets(&evs).contains(&"agent:worker".to_string()), "evs={evs:?}");
+
+    // Non-UI / agent reply without source_view omits view:* and source_view in projection.
+    let r_agent = reply_in_store(
+        &st,
+        &worker,
+        ReplyReq {
+            body: "Agent reply".into(),
+            thread_id: Some(r_vops.message.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!r_agent.message.tags.iter().any(|t| t.starts_with("view:")));
+    let cm_agent = ConversationMessage::from_node(&r_agent.message).unwrap();
+    assert_eq!(cm_agent.source_view, None);
+    assert!(serde_json::to_value(&cm_agent).unwrap().get("source_view").is_none());
+
+    // store_reply tool schema hides source_view so agent store_reply stays 1:1 with plugin.toml,
+    // and calling store_reply without source_view omits view:*.
+    {
+        let mut tctx = impromptu_core::Context::new();
+        let router = impromptu_store::StoreRouter::new(st.clone(), worker.clone());
+        impromptu_swarm::register_swarm_domain_tools(&mut tctx, &router);
+        let reply_fn = tctx.funcs.iter().find(|f| f.name == "store_reply").expect("store_reply");
+        let params = &reply_fn.meta["tool_schema"]["parameters"];
+        assert!(params["properties"].get("body").is_some(), "meta={}", reply_fn.meta);
+        assert!(params["properties"].get("source_view").is_none(), "meta={}", reply_fn.meta);
+    }
+
+    // node_query, query_conversation(tags.all), and load_node_thread_json resolve view:<slug>.
+    let nq = st
+        .node_query(NodeQuery {
+            tags: vec!["message".into(), "view:v_ops".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(nq.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec![r_vops.message.id.as_str()]);
+    let cq = query_conversation(
+        &st,
+        ConversationQuery {
+            tags: TagPredicate { all: vec!["view:v_ops".into()], ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cq.len(), 1);
+    assert_eq!(cq[0].id, r_vops.message.id);
+    assert_eq!(cq[0].source_view.as_deref(), Some("v_ops"));
+
+    let (_, thread_rows) = load_node_thread_json(&st, &r_vops.message, Some(r_vops.message.id.clone()), 20);
+    assert_eq!(thread_rows[0]["source_view"], "v_ops");
+    assert!(thread_rows[1].get("source_view").is_none());
+
+    // Existing Swarm store.commit.before rejects malformed/reserved/duplicate view:* on message/post,
+    // while allowing two-colon view:* tags on non-message nodes (e.g. view_instance).
+    for bad_tag in [
+        "view:class:vc_1", "view:slug:x", "view:collection:c", "view:surface:page",
+        "view:workspace:w", "view:instance:i", "view:target:t", "view:Chat", "VIEW:chat",
+        "view:a/b", "view:ops-", "view:chat ", "view:constructor",
+    ] {
+        let res = st.commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg-bad-view".into()),
+                tags: vec!["message".into(), bad_tag.into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "bad" }),
+            }],
+        );
+        assert!(res.is_err(), "PutNode message must reject {bad_tag:?}");
+        let add_res = st.commit_as(
+            &alice,
+            &[],
+            &[CommitOp::AddTags {
+                id: r_agent.message.id.clone(),
+                tags: vec![bad_tag.into()],
+                actor: "human:alice".into(),
+            }],
+        );
+        assert!(add_res.is_err(), "AddTags on message must reject {bad_tag:?}");
+    }
+    let dup_res = st.commit_as(
+        &alice,
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("msg-dup-view".into()),
+            tags: vec!["message".into(), "view:chat".into(), "view:tasks".into()],
+            owner: "human:alice".into(),
+            body: json!({ "body": "dup" }),
+        }],
+    );
+    assert!(dup_res.is_err(), "multiple view:<slug> tags on one message must fail closed");
+    let dup_add = st.commit_as(
+        &alice,
+        &[],
+        &[CommitOp::AddTags {
+            id: r_vops.message.id.clone(),
+            tags: vec!["view:chat".into()],
+            actor: "human:alice".into(),
+        }],
+    );
+    assert!(dup_add.is_err(), "adding a second view:<slug> tag to a message must fail closed");
+    // Non-message node keeps two-colon view:* tags untouched; adding `message` to it is rejected.
+    st.commit_as(
+        &alice,
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("vi_ok".into()),
+            tags: vec!["view_instance".into(), "view:surface:page".into(), "view:class:vc_1".into()],
+            owner: "human:alice".into(),
+            body: json!({ "class_id": "vc_1" }),
+        }],
+    )
+    .unwrap();
+    let promote_bad = st.commit_as(
+        &alice,
+        &[],
+        &[CommitOp::AddTags {
+            id: "vi_ok".into(),
+            tags: vec!["message".into()],
+            actor: "human:alice".into(),
+        }],
+    );
+    assert!(promote_bad.is_err(), "adding message tag to node with view:class:* must fail closed");
+    assert_no_after_errors(&st);
+}
+
 

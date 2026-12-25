@@ -336,12 +336,14 @@ export class DiffPickerDom {
       if (it.in_attention) top.appendChild(mkBadge(doc, 'Attention', 'accent'));
       top.appendChild(mkBadge(doc, it.state, it.state === 'landed' ? 'ok' : it.state === 'abandoned' ? 'neutral' : 'info', 'outline'));
       if (it.unresolved_count) top.appendChild(mkBadge(doc, `${it.unresolved_count} unresolved`, 'warn'));
-      if (it.stats) top.appendChild(mkDelta(doc, it.stats.added, it.stats.deleted));
       const meta = [
         shortChangeRef(it.change_ref), it.author, it.latest_rev ? `rev ${it.latest_rev}` : '',
         it.updated_at_ms ? formatRelativeTime(it.updated_at_ms, { now: state.nowMs, style: 'short' }) : '',
       ].filter(Boolean).join(' \u00b7 ');
-      a.append(top, el(doc, 'div', 'df-muted df-mono', meta));
+      const sub = el(doc, 'div', 'df-picker-meta');
+      sub.appendChild(el(doc, 'span', 'df-muted df-mono', meta));
+      if (it.stats) sub.appendChild(mkDelta(doc, it.stats.added, it.stats.deleted));
+      a.append(top, sub);
       return a;
     });
     syncChildren(this.list!, rows);

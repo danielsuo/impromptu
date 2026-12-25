@@ -428,6 +428,8 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       deviceScaleFactor: mobile ? 2 : 1,
       mobile,
     });
+    await cdp.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+    await cdp.send('Page.navigate', { url: 'about:blank' });
     await cdp.send('Page.navigate', { url: `${origin}/` });
     for (let i = 0; i < 120; i++) {
       if (await cdp.evalJs<boolean>('Boolean(window.__ready)')) break;
@@ -439,9 +441,10 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     })()`);
   }
 
-  it('1. keeps 99-section / 620-field initial DOM < 1,800, 0px overflow, CLS <= 0.01, and 0 revisit LoAFs across 375x812, 443x862 (4x CPU), and 1440x900', async () => {
+  it('1. starts 99-section / 620-field Settings collapsed with 0 field rows, 0px overflow, CLS <= 0.01, and 0 revisit LoAFs across 375x812, 443x862 (4x CPU), 1024x768, and 1440x900', async () => {
     const viewports = [
       { label: '1440x900-1x', w: 1440, h: 900, mobile: false, cpu: 1 },
+      { label: '1024x768-1x', w: 1024, h: 768, mobile: false, cpu: 1 },
       { label: '443x862-4x', w: 443, h: 862, mobile: true, cpu: 4 },
       { label: '375x812-1x', w: 375, h: 812, mobile: true, cpu: 1 },
     ];
@@ -455,7 +458,15 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           elSync: number;
           elSettled: number;
           allNodes: number;
-          deferredSecs: number;
+          mountedSecs: number;
+          mountedRows: number;
+          l1Heights: number[];
+          l1AllCollapsed: boolean;
+          initialStorageCalls: number;
+          versionCalls: number;
+          verJsLoaded: boolean;
+          setupCalls: number;
+          provJsLoaded: boolean;
           overflow: number;
           cls: number;
           revisitLoafs: number[];
@@ -468,6 +479,9 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           const host = document.getElementById('host');
           const loafs = [];
           let cls = 0;
+          let storageCalls = 0;
+          let versionCalls = 0;
+          let setupCalls = 0;
           const poLoaf = new PerformanceObserver((l) => {
             for (const e of l.getEntries()) loafs.push(e.duration);
           });
@@ -490,8 +504,17 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
               requestRestart: async () => false,
             },
             snapshot: snap, query: q, modifiedOnly: mod, section: sec,
+            versions: {
+              getVersion: async () => { versionCalls++; return { server_version: '0.0.1', ui_version: 'v1', plugins: [] }; },
+            },
+            pluginSetup: {
+              listSetup: async () => { setupCalls++; return { plugins: [] }; },
+              putSecret: async () => ({ ok: true, plugin: 'x', key: 'k' }),
+              verifySetup: async () => ({ ok: true, plugin: 'x', status: 'verified' }),
+              togglePlugin: async () => {},
+            },
             offlineStorage: {
-              loadSnapshot: async () => ({
+              loadSnapshot: async () => (storageCalls++, {
                 stats: {
                   records: { count: 1, bytes: 64 }, pages: { count: 1, bytes: 64 },
                   cachedBlobs: { count: 0, bytes: 0 }, stagedBlobs: { count: 0, bytes: 0 },
@@ -519,7 +542,14 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           while (tw.nextNode()) allNodes++;
           const page = host.querySelector('.imp-wb-settings');
           const overflow = page.scrollWidth - page.clientWidth;
-          const deferredSecs = host.querySelectorAll('.imp-wb-settings-sec[data-lazy="deferred"]').length;
+          const mountedSecs = host.querySelectorAll('.imp-wb-settings-sec[data-section-id]').length;
+          const mountedRows = host.querySelectorAll('.imp-wb-setting-row').length;
+          const l1Btns = [...host.querySelectorAll('.imp-wb-disc-btn[data-level="1"]')].filter((b) => !b.closest('[hidden]'));
+          const l1Heights = l1Btns.map((b) => Math.round(b.getBoundingClientRect().height));
+          const l1AllCollapsed = l1Btns.every((b) => b.getAttribute('aria-expanded') === 'false');
+          const initialStorageCalls = storageCalls;
+          const verJsLoaded = performance.getEntriesByType('resource').some((e) => e.name.includes('versions.js'));
+          const provJsLoaded = performance.getEntriesByType('resource').some((e) => e.name.includes('provider_onboarding.js'));
           const hasRestartBanner = Boolean(host.querySelector('[data-part="restart-banner"]') && !host.querySelector('[data-part="restart-banner"]').hidden);
           const hasOfflineShell = Boolean(host.querySelector('[data-part="offline-shell"]') && !host.querySelector('[data-part="offline-shell"]').hidden);
 
@@ -542,15 +572,28 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           return {
             sections: window.__snap.sections.length,
             fields: window.__snap.sections.reduce((a, s) => a + s.fields.length, 0),
-            elSync, elSettled, allNodes, deferredSecs, overflow,
+            elSync, elSettled, allNodes, mountedSecs, mountedRows, l1Heights, l1AllCollapsed,
+            initialStorageCalls, versionCalls, verJsLoaded, setupCalls, provJsLoaded, overflow,
             cls: +cls.toFixed(4), revisitLoafs, hasRestartBanner, hasOfflineShell, tSync, tRevisit,
           };
         })()`);
         assert.equal(res.sections, 99);
         assert.equal(res.fields, 620);
-        assert.ok(res.elSync < 1800 && res.elSettled < 1800, `${vp.label}: elements < 1,800 (${JSON.stringify(res)})`);
-        assert.ok(res.allNodes < 1800, `${vp.label}: total DOM nodes < 1,800 (got ${res.allNodes})`);
-        assert.equal(res.deferredSecs, 98, `${vp.label}: 98 off-screen sections stay deferred`);
+        assert.ok(res.elSync < 250 && res.elSettled < 250, `${vp.label}: elements < 250 (${JSON.stringify(res)})`);
+        assert.ok(res.allNodes < 350, `${vp.label}: total DOM nodes < 350 (got ${res.allNodes})`);
+        assert.equal(res.mountedSecs, 0, `${vp.label}: 0 L2 section shells mounted while collapsed`);
+        assert.equal(res.mountedRows, 0, `${vp.label}: 0 setting field rows mounted while collapsed`);
+        assert.equal(res.l1Heights.length, 8, `${vp.label}: Versions + Providers + 5 categories + Offline & Storage`);
+        assert.equal(res.l1AllCollapsed, true, `${vp.label}: all L1 headers collapsed`);
+        for (const h of res.l1Heights) {
+          if (vp.mobile) assert.ok(h >= 44 && h <= 48, `${vp.label}: mobile L1 height ${h} in [44, 48]`);
+          else assert.ok(h >= 24 && h <= 40, `${vp.label}: desktop L1 height ${h} <= 40`);
+        }
+        assert.equal(res.initialStorageCalls, 0, `${vp.label}: offline storage deferred while collapsed`);
+        assert.equal(res.versionCalls, 0, `${vp.label}: /api/version deferred while collapsed`);
+        assert.equal(res.verJsLoaded, false, `${vp.label}: versions.js deferred while collapsed`);
+        assert.equal(res.setupCalls, 0, `${vp.label}: provider setup deferred while collapsed`);
+        assert.equal(res.provJsLoaded, false, `${vp.label}: provider_onboarding.js deferred while collapsed`);
         assert.ok(res.overflow <= 0, `${vp.label}: 0px horizontal overflow (got ${res.overflow})`);
         assert.ok(res.cls <= 0.01, `${vp.label}: CLS <= 0.01 (got ${res.cls})`);
         assert.deepEqual(res.revisitLoafs, [], `${vp.label}: 0 revisit LoAFs > 50ms (got ${JSON.stringify(res.revisitLoafs)})`);
@@ -629,9 +672,11 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       await new Promise((r) => setTimeout(r, 80));
     })()`);
 
-    // Paired Devices + Offline/Storage + live logo preview + live theme preview + raw TOML dialog.
+    // Paired Devices + Offline/Storage start collapsed/unmounted, then expand cleanly; live logo/theme + raw TOML.
     const special = await cdp.evalJs<{
       devicesVisible: boolean;
+      deviceRowBefore: boolean;
+      quotaBefore: boolean;
       deviceRow: boolean;
       quotaText: string;
       logoPreviewBg: string | null;
@@ -639,6 +684,12 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       tomlText: string;
     }>(`(async () => {
       const devSec = document.querySelector('[data-part="paired-devices"]');
+      const deviceRowBefore = Boolean(devSec?.querySelector('[data-device-id="dev-1"]'));
+      const quotaBefore = Boolean(document.querySelector('[data-part="offline-storage-quota"]'));
+      for (const k of ['cat:paired-devices', 'cat:offline-storage', 'cat:appearance', 'sec:ui']) {
+        document.querySelector('[data-disc-key="' + k + '"]').click();
+      }
+      await new Promise((r) => setTimeout(r, 40));
       const quotaText = document.querySelector('[data-part="offline-storage-quota"]')?.textContent ?? '';
       const picker = document.querySelector('[data-setting-color="ui.logo_bg"]');
       picker.value = '#1e3a5f';
@@ -662,6 +713,8 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       if (dlg) dlg.close();
       return {
         devicesVisible: Boolean(devSec && !devSec.hidden),
+        deviceRowBefore,
+        quotaBefore,
         deviceRow: Boolean(devSec?.querySelector('[data-device-id="dev-1"]')),
         quotaText,
         logoPreviewBg,
@@ -670,14 +723,26 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       };
     })()`);
     assert.equal(special.devicesVisible, true);
+    assert.equal(special.deviceRowBefore, false);
+    assert.equal(special.quotaBefore, false);
     assert.equal(special.deviceRow, true);
     assert.match(special.quotaText, /2 KiB/);
     assert.equal(special.logoPreviewBg, '#1e3a5f');
     assert.equal(special.themeAfterPick, 'warm-paper');
     assert.match(special.tomlText, /custom-val/);
 
-    // Scroll proximity mounts a deferred lower section via real IntersectionObserver.
-    const scrolled = await cdp.evalJs<{ before: string | undefined; after: string | undefined; rows: number }>(`(async () => {
+    // Scrolling collapsed L2 headers mounts 0 rows; under a broad filter, IO mounts expanded deferred sections.
+    const scrolled = await cdp.evalJs<{ collapsedAfter: string | undefined; before: string | undefined; after: string | undefined; rows: number }>(`(async () => {
+      document.querySelector('[data-disc-key="cat:plugins"]').click();
+      const c40 = document.querySelector('[data-section-id="plugins.sec_40"]');
+      c40.scrollIntoView({ block: 'start', behavior: 'instant' });
+      await new Promise((r) => setTimeout(r, 80));
+      const collapsedAfter = c40.dataset.lazy;
+      document.querySelector('[data-disc-key="cat:plugins"]').click();
+      document.querySelector('.imp-wb-settings').scrollTop = 0;
+      window.__h.q.value = 'f_';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 40));
       const s40 = document.querySelector('[data-section-id="plugins.sec_40"]');
       const before = s40.dataset.lazy;
       s40.scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -685,8 +750,9 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
         if (s40.dataset.lazy === 'mounted') break;
         await new Promise((r) => requestAnimationFrame(r));
       }
-      return { before, after: s40.dataset.lazy, rows: s40.querySelectorAll('.imp-wb-setting-row').length };
+      return { collapsedAfter, before, after: s40.dataset.lazy, rows: s40.querySelectorAll('.imp-wb-setting-row').length };
     })()`);
+    assert.equal(scrolled.collapsedAfter, 'deferred');
     assert.equal(scrolled.before, 'deferred');
     assert.equal(scrolled.after, 'mounted');
     assert.equal(scrolled.rows, 6);
@@ -733,7 +799,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     assert.ok(capture.sectionsDelta <= 2, `99-section container height preserved during capture (delta=${capture.sectionsDelta})`);
     assert.ok(capture.heightDelta <= 32, `scrollHeight (incl. trailing offline-shell) preserved during capture (delta=${capture.heightDelta})`);
 
-    // Keyboard Tab into deferred sec_61 and Shift+Tab back into deferred sec_59.
+    // Keyboard Tab lands on sec_61 header then materializes its deferred panel; Shift+Tab enters deferred sec_59.
     await cdp.evalJs(`(() => {
       window.__h.mounted.materializeSection('plugins.sec_60');
       const s60 = document.querySelector('[data-section-id="plugins.sec_60"]');
@@ -744,6 +810,9 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     assert.equal(await cdp.evalJs<string>(`document.querySelector('[data-section-id="plugins.sec_61"]').dataset.lazy`), 'deferred');
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    assert.equal(await cdp.evalJs<string | null>(`document.activeElement?.getAttribute('data-disc-key') ?? null`), 'sec:plugins.sec_61');
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
     const tabFwd = await cdp.evalJs<{ state: string; inSec: boolean; isFirstKey: boolean }>(`(() => {
       const s61 = document.querySelector('[data-section-id="plugins.sec_61"]');
       const firstKey = s61.querySelector('.imp-wb-setting-key');
@@ -752,8 +821,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     assert.deepEqual(tabFwd, { state: 'mounted', inSec: true, isFirstKey: true });
 
     await cdp.evalJs(`(() => {
-      const s60 = document.querySelector('[data-section-id="plugins.sec_60"]');
-      s60.querySelector('.imp-wb-setting-key').focus({ preventScroll: true });
+      document.querySelector('[data-disc-key="sec:plugins.sec_60"]').focus({ preventScroll: true });
     })()`);
     assert.equal(await cdp.evalJs<string>(`document.querySelector('[data-section-id="plugins.sec_59"]').dataset.lazy`), 'deferred');
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 });
@@ -766,8 +834,9 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     })()`);
     assert.deepEqual(tabBack, { state: 'mounted', inSec: true, isLast: true });
 
-    // Page-search select on deep unmounted field in sec_99 materializes synchronously, focuses, highlights & clears sticky head.
+    // Clearing broad filter restores collapsed Plugins; page-search select on deep sec_99 expands, focuses & clears head.
     const jump = await cdp.evalJs<{
+      pluginsRestoredCollapsed: boolean;
       itemCount: number;
       existedBefore: boolean;
       existedSync: boolean;
@@ -777,6 +846,9 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       inViewport: boolean;
     }>(`(async () => {
       const page = document.querySelector('.imp-wb-settings');
+      window.__h.q.value = '';
+      page.scrollTop = 0;
+      const pluginsRestoredCollapsed = document.querySelector('[data-disc-key="cat:plugins"]').getAttribute('aria-expanded') === 'false';
       const src = window.__mod.findPageSearch(page);
       const items = src.getItems();
       const targetPath = 'plugins.sec_99.f_10';
@@ -802,6 +874,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
       const pr = page.getBoundingClientRect();
       const r = row.getBoundingClientRect();
       return {
+        pluginsRestoredCollapsed,
         itemCount: items.length,
         existedBefore,
         existedSync,
@@ -811,6 +884,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
         inViewport: r.top >= head.bottom - 1 && r.bottom <= pr.bottom + 1,
       };
     })()`);
+    assert.equal(jump.pluginsRestoredCollapsed, true);
     assert.equal(jump.itemCount, 622); // 620 fields + Paired Devices section + 1 device
     assert.equal(jump.existedBefore, false);
     assert.equal(jump.existedSync, true);
@@ -914,6 +988,238 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
     assert.equal(drafts.modCount, 3);
     assert.ok(drafts.clearedNodes < 1800, `cleared filter restores < 1,800 DOM nodes (got ${drafts.clearedNodes})`);
     assert.equal(drafts.confirmOpened, true);
+    assert.deepEqual(pageErrors, []);
+  });
+
+  it('3. verifies hierarchical L1->L2->L3+ disclosure, skeleton CLS, Enter/Space, focus-visible, LTR/RTL, reduced-motion, and dark/light AA across 4 viewports', async () => {
+    await loadFresh(443, 862, true);
+    const boot = await cdp.evalJs<{
+      skelCls: number;
+      skelShown: boolean;
+      rowsAfterL1: number;
+      rowsAfterL2: number;
+      advOpenAfterL2: string | null;
+      childOpenAfterL2: string | null;
+      rowsAfterL3: number;
+      focusFieldOk: boolean;
+      cueWeight: string;
+      minFontPx: number;
+      ltrClosed: string;
+      ltrOpen: string;
+      rtlClosed: string;
+      rtlOpen: string;
+      motionNoneDur: string;
+      minContrast: Record<string, number>;
+      filterRestored: boolean;
+    }>(`(async () => {
+      const { signal, mountWorkbenchSettings } = window.__mod;
+      const host = document.getElementById('host');
+      const data = structuredClone(window.__snap);
+      data.pendingRestartKeys = [];
+      const s86 = data.sections.find((s) => s.id === 'plugins.sec_86');
+      s86.enabledField = {
+        ...s86.fields[0], path: 'plugins.sec_86.enabled', key: 'enabled', title: 'Enabled',
+        control: 'boolean', schema: { type: 'boolean' }, defaultValue: true, effectiveValue: true,
+        advanced: false, modified: false,
+      };
+      data.sections.push({
+        id: 'plugins.sec_86.sub', category: 'plugins', title: 'Nested Sub', order: 90, plugin: s86.plugin,
+        fields: [{
+          ...s86.fields[0], path: 'plugins.sec_86.sub.leaf', key: 'leaf', title: 'Leaf',
+          advanced: false, modified: true, source: 'user', effectiveValue: 'v',
+        }],
+      });
+      const ac = new AbortController();
+      const snap = signal(null);
+      const q = signal(''), mod = signal(false), sec = signal('');
+      let resolveInit;
+      const initialLoad = new Promise((r) => { resolveInit = r; });
+      const mounted = mountWorkbenchSettings(host, {
+        api: {
+          getSettings: async () => data,
+          getRawSettings: async () => ({ file: data.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: data }),
+          requestRestart: async () => false,
+        },
+        initialLoad,
+        snapshot: snap, query: q, modifiedOnly: mod, section: sec,
+        offlineShell: { state: signal({ phase: 'ready', warmedUiVersion: 'v1' }), clearShellCache: async () => {} },
+        setQuery: (v) => { q.value = v; },
+        setModifiedOnly: (v) => { mod.value = v; },
+        setSection: (v) => { sec.value = v; },
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      let skelCls = 0;
+      const po = new PerformanceObserver((l) => {
+        for (const e of l.getEntries()) if (!e.hadRecentInput) skelCls += e.value;
+      });
+      po.observe({ type: 'layout-shift', buffered: false });
+      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const skelShown = host.querySelector('[data-part="loading"]')?.hidden === false;
+      snap.value = data;
+      resolveInit(data);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 80));
+      for (const e of po.takeRecords()) if (!e.hadRecentInput) skelCls += e.value;
+      po.disconnect();
+
+      const btn = (k) => document.querySelector('[data-disc-key="' + k + '"]');
+      btn('cat:plugins').click();
+      const rowsAfterL1 = host.querySelectorAll('.imp-wb-setting-row').length;
+      btn('sec:plugins.sec_86').click();
+      const rowsAfterL2 = host.querySelectorAll('.imp-wb-setting-row').length;
+      const advOpenAfterL2 = btn('grp:plugins.sec_86:advanced')?.getAttribute('aria-expanded') ?? null;
+      const childOpenAfterL2 = btn('sec:plugins.sec_86.sub')?.getAttribute('aria-expanded') ?? null;
+      btn('grp:plugins.sec_86:advanced').click();
+      const rowsAfterL3 = host.querySelectorAll('.imp-wb-setting-row').length;
+
+      // Collapse sub, test focusField clears filter and reveals L3 child leaf, then restore check.
+      q.value = 'ui.theme';
+      const leafRow = mounted.focusField('plugins.sec_86.sub.leaf');
+      const focusFieldOk = Boolean(leafRow && !leafRow.closest('[hidden]') && leafRow.contains(document.activeElement) && q.peek() === '');
+
+      // Filter auto-expands Appearance; clearing restores Appearance collapsed and Plugins/sec_86 open.
+      q.value = 'ui.theme';
+      const appOpenFiltered = btn('cat:appearance').getAttribute('aria-expanded') === 'true';
+      q.value = '';
+      const filterRestored = appOpenFiltered
+        && btn('cat:appearance').getAttribute('aria-expanded') === 'false'
+        && btn('cat:plugins').getAttribute('aria-expanded') === 'true'
+        && btn('sec:plugins.sec_86').getAttribute('aria-expanded') === 'true';
+
+      // Chevron mirroring LTR/RTL + [data-motion="none"] 0s transition.
+      document.documentElement.dataset.motion = 'none';
+      const closedBtn = btn('cat:appearance');
+      const openBtn = btn('cat:plugins');
+      const motionNoneDur = getComputedStyle(closedBtn, '::before').transitionDuration;
+      const ltrClosed = getComputedStyle(closedBtn, '::before').transform;
+      const ltrOpen = getComputedStyle(openBtn, '::before').transform;
+      document.documentElement.dir = 'rtl';
+      const rtlClosed = getComputedStyle(closedBtn, '::before').transform;
+      const rtlOpen = getComputedStyle(openBtn, '::before').transform;
+      document.documentElement.dir = 'ltr';
+      delete document.documentElement.dataset.motion;
+
+      const cueWeight = getComputedStyle(openBtn.querySelector('[data-part="disc-count"]')).fontWeight;
+      const texts = [...host.querySelectorAll('.imp-wb-disc-title, .imp-wb-disc-cue')].filter((e) => !e.closest('[hidden]'));
+      const minFontPx = Math.min(...texts.map((e) => parseFloat(getComputedStyle(e).fontSize)));
+
+      // WCAG AA contrast of L1/L2/L3 disclosure titles & cues in dark + light themes.
+      const cv = document.createElement('canvas'); cv.width = 1; cv.height = 1;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      const lum = (color) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        const lin = (c) => { const s = c / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      };
+      const minContrast = {};
+      const page = host.querySelector('.imp-wb-settings');
+      for (const [label, theme, scheme] of [
+        ['one-dark-dark', 'terminal-one-dark', 'dark'],
+        ['one-dark-light', 'terminal-one-dark', 'light'],
+        ['warm-paper-light', 'warm-paper', 'light'],
+      ]) {
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.scheme = scheme;
+        document.documentElement.style.colorScheme = scheme;
+        await new Promise((r) => requestAnimationFrame(r));
+        const bgL = lum(getComputedStyle(page).backgroundColor);
+        let lo = 21;
+        for (const el of texts) {
+          const fgL = lum(getComputedStyle(el).color);
+          const cr = (Math.max(fgL, bgL) + 0.05) / (Math.min(fgL, bgL) + 0.05);
+          if (cr < lo) lo = cr;
+        }
+        minContrast[label] = +lo.toFixed(2);
+      }
+      window.__h3 = { ac };
+      return {
+        skelCls: +skelCls.toFixed(4), skelShown, rowsAfterL1, rowsAfterL2, advOpenAfterL2, childOpenAfterL2,
+        rowsAfterL3, focusFieldOk, cueWeight, minFontPx,
+        ltrClosed, ltrOpen, rtlClosed, rtlOpen, motionNoneDur, minContrast, filterRestored,
+      };
+    })()`);
+
+    assert.equal(boot.skelShown, true, 'cold skeleton revealed after 120ms gate');
+    assert.ok(boot.skelCls <= 0.01, `quiet->skeleton->snapshot CLS <= 0.01 (got ${boot.skelCls})`);
+    assert.equal(boot.rowsAfterL1, 0);
+    assert.equal(boot.rowsAfterL2, 6); // enabled + 5 non-advanced fields
+    assert.equal(boot.advOpenAfterL2, 'false');
+    assert.equal(boot.childOpenAfterL2, 'false');
+    assert.equal(boot.rowsAfterL3, 7);
+    assert.equal(boot.focusFieldOk, true);
+    assert.equal(boot.filterRestored, true);
+    assert.equal(boot.cueWeight, '400');
+    assert.ok(boot.minFontPx >= 11, `font floor >= 11px (got ${boot.minFontPx})`);
+    assert.notEqual(boot.ltrClosed, boot.rtlClosed, 'collapsed chevron mirrors in RTL');
+    assert.notEqual(boot.ltrOpen, boot.rtlOpen, 'expanded chevron mirrors in RTL');
+    assert.equal(boot.motionNoneDur, '0s');
+    for (const [label, cr] of Object.entries(boot.minContrast)) {
+      assert.ok(cr >= 4.5, `${label} WCAG AA contrast >= 4.5 (got ${cr})`);
+    }
+
+    // prefers-reduced-motion: reduce -> 0s transition.
+    await cdp.send('Emulation.setEmulatedMedia', { media: 'screen', features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    const prmDur = await cdp.evalJs<string>(`getComputedStyle(document.querySelector('[data-disc-key="cat:appearance"]'), '::before').transitionDuration`);
+    await cdp.send('Emulation.setEmulatedMedia', { media: 'screen', features: [] });
+    assert.equal(prmDur, '0s');
+
+    // Keyboard Tab activates unclipped :focus-visible; Enter expands and Space collapses.
+    await cdp.evalJs(`document.querySelector('[data-disc-key="cat:general"]').focus()`);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 });
+    const focusOutline = await cdp.evalJs<{ key: string | null; matches: boolean; style: string; width: string; offset: string }>(`(() => {
+      const b = document.activeElement;
+      const cs = getComputedStyle(b);
+      return { key: b?.getAttribute('data-disc-key') ?? null, matches: Boolean(b?.matches(':focus-visible')), style: cs.outlineStyle, width: cs.outlineWidth, offset: cs.outlineOffset };
+    })()`);
+    assert.deepEqual(focusOutline, { key: 'cat:appearance', matches: true, style: 'solid', width: '2px', offset: '-2px' });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    assert.equal(await cdp.evalJs<string>(`document.querySelector('[data-disc-key="cat:appearance"]').getAttribute('aria-expanded')`), 'true');
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ', windowsVirtualKeyCode: 32 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+    assert.equal(await cdp.evalJs<string>(`document.querySelector('[data-disc-key="cat:appearance"]').getAttribute('aria-expanded')`), 'false');
+    await cdp.evalJs(`Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {})))`);
+
+    // Expanded L1/L2/L3 geometry & 0px overflow in LTR + RTL across 375, 443, 1024, 1440.
+    for (const vp of [
+      { w: 375, h: 812, mobile: true },
+      { w: 443, h: 862, mobile: true },
+      { w: 1024, h: 768, mobile: false },
+      { w: 1440, h: 900, mobile: false },
+    ]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.mobile });
+      await cdp.send('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      for (const dir of ['ltr', 'rtl']) {
+        const g = await cdp.evalJs<{ ov: number; minH: number; maxH: number; minW: number }>(`(async () => {
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          await new Promise((r) => requestAnimationFrame(r));
+          const page = document.querySelector('.imp-wb-settings');
+          const btns = [...page.querySelectorAll('.imp-wb-disc-btn')].filter((b) => !b.closest('[hidden]'));
+          const rects = btns.map((b) => b.getBoundingClientRect());
+          return {
+            ov: page.scrollWidth - page.clientWidth,
+            minH: Math.min(...rects.map((r) => r.height)),
+            maxH: Math.max(...rects.map((r) => r.height)),
+            minW: Math.min(...rects.map((r) => r.width)),
+          };
+        })()`);
+        assert.ok(g.ov <= 0, `${vp.w}x${vp.h} ${dir}: overflow ${g.ov}`);
+        if (vp.mobile) {
+          assert.ok(g.minH >= 44 && g.maxH <= 48 && g.minW >= 44, `${vp.w}x${vp.h} ${dir}: hit ${JSON.stringify(g)}`);
+        } else {
+          assert.ok(g.minH >= 24 && g.maxH <= 40, `${vp.w}x${vp.h} ${dir}: height ${JSON.stringify(g)}`);
+        }
+      }
+    }
+    await cdp.evalJs(`window.__h3.ac.abort()`);
     assert.deepEqual(pageErrors, []);
   });
 });

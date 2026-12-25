@@ -290,8 +290,9 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
     addBtn.size = 'sm';
     addBtn.iconOnly = true;
     addBtn.dataset['action'] = 'add-agent';
-    addBtn.setAttribute('aria-label', 'Add agent');
-    addBtn.title = 'Add agent';
+    addBtn.setAttribute('aria-label', 'New agent');
+    addBtn.setAttribute('aria-haspopup', 'dialog');
+    addBtn.title = 'New agent';
     addBtn.appendChild(makeIconEl(doc, 'plus'));
 
     const tools = doc.createElement('div');

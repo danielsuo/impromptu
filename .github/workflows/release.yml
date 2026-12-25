@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -45,9 +48,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RAW_TAG: ${{ inputs.tag }}
-          RAW_DRAFT: ${{ inputs.draft }}
-          RAW_PRERELEASE: ${{ inputs.prerelease }}
+          RAW_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          RAW_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || 'false' }}
+          RAW_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || 'false' }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -114,6 +117,28 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Verify Cargo.toml version matches release tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "push" ]]; then
+            echo "Skipping strict Cargo.toml tag-equality check for ${EVENT_NAME} (${RELEASE_TAG})."
+            exit 0
+          fi
+          python3 - "${RELEASE_TAG}" <<'PY'
+          import sys, tomllib
+          tag = sys.argv[1]
+          expected = tag.removeprefix("v")
+          with open("Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["workspace"]["package"]["version"]
+          if actual != expected:
+              print(f"Cargo.toml [workspace.package].version ({actual!r}) != release tag {tag!r} ({expected!r})", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified Cargo.toml [workspace.package].version == {actual} (matches {tag}).")
+          PY
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

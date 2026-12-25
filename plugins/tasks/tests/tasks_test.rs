@@ -5490,3 +5490,144 @@ fn bind_discussion_thread_cas_and_shared_thread_resolution() {
         std::slice::from_ref(&act_node),
     ));
 }
+
+#[test]
+fn activity_target_excludes_human_origins_and_nudge_preserves_progress_and_fences() {
+    use impromptu_tasks::query::{
+        format_task_unblock_nudge, resolve_live_activity_target, task_nudge_cooldown_until_ms,
+        TaskNudgeContext, TASK_NUDGE_COOLDOWN_MS,
+    };
+    use impromptu_tasks::{
+        last_progress_ms_of, record_task_nudge_in_store, RecordTaskNudge, EDGE_KIND_REPLIES_TO,
+    };
+
+    let (_eng, store, _backend, _hooks) = open_engine_with_hooks();
+    let human = Caller::human("alice").unwrap();
+    let agent = Caller::agent("lead").unwrap();
+    let put = |caller: &Caller, id: &str, tags: &[&str], body: serde_json::Value| {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap()
+    };
+
+    put(&human, "msg-h", &["message", "channel:main"], json!({ "body": "Hi", "author": "human:alice" }));
+    put(&agent, "msg-h-reply", &["message", "channel:main"], json!({ "body": "On it" }));
+    put_edge(&store, &agent, "msg-h-reply", "msg-h", EDGE_KIND_REPLIES_TO).unwrap();
+    put(&human, "fb-1", &["message", "feedback", "channel:imp::flywheel"], json!({ "body": "Bug" }));
+    put(&agent, "br-1", &["message", "branch"], json!({ "body": "Fork", "isolated": true }));
+    put(&agent, "msg-derived", &["message", "channel:main"], json!({ "body": "Origin" }));
+    put(&agent, "msg-disc", &["message", "channel:main"], json!({ "body": "Discuss" }));
+    put(&agent, "msg-unrelated", &["message", "channel:main"], json!({ "body": "Other" }));
+    put(
+        &agent,
+        "msg-task-root",
+        &["message", "channel:imp::flywheel"],
+        json!({ "body": "[task] t-ok created (todo, P1): Ok", "node_id": "t-ok", "channel": "imp::flywheel" }),
+    );
+
+    // Every unsafe candidate (human root, agent reply to human root, feedback, branch,
+    // derived_from, discussion_thread_id, unrelated fallback thread_id) returns None.
+    for (idx, cand) in ["msg-h", "msg-h-reply", "fb-1", "br-1", "msg-derived", "msg-disc"].iter().enumerate() {
+        let tid = format!("t-bad-{idx}");
+        let t = put(
+            &human,
+            &tid,
+            &["task", "status:blocked"],
+            json!({
+                "title": "Bad",
+                "status": "blocked",
+                "channel": "ops",
+                "activity_thread_id": cand,
+                "discussion_thread_id": "msg-disc",
+                "thread_id": "msg-unrelated",
+            }),
+        );
+        put_edge(&store, &human, &tid, "msg-derived", EDGE_KIND_DERIVED_FROM).unwrap();
+        assert_eq!(resolve_live_activity_target(&store, &t).unwrap(), (None, Some("ops".into())), "cand={cand}");
+    }
+
+    // Task-bound legacy thread_id resolves when activity_thread_id is unset.
+    let t_ok = put(
+        &human,
+        "t-ok",
+        &["task", "status:in_review"],
+        json!({ "title": "Fix ```fence``` and @alice", "status": "in_review", "thread_id": "msg-task-root" }),
+    );
+    assert_eq!(
+        resolve_live_activity_target(&store, &t_ok).unwrap(),
+        (Some("msg-task-root".into()), Some("imp::flywheel".into())),
+    );
+
+    // Recording a nudge on a task lacking body progress keys preserves prev_progress_ms.
+    let t_legacy = put(
+        &human,
+        "t-legacy",
+        &["task", "status:in_review"],
+        json!({ "title": "Legacy", "status": "in_review" }),
+    );
+    let reply = put(&human, "msg-nudge-1", &["message"], json!({ "body": "[unblock]", "node_id": "t-legacy" }));
+    let old_prog = 1_700_000_000_000;
+    let nudged_at = 1_700_003_600_000;
+    let (bound, ver) = record_task_nudge_in_store(
+        &store,
+        &human,
+        &RecordTaskNudge {
+            task_id: &t_legacy.id,
+            live_thread_id: None,
+            reply_msg: &reply,
+            nudged_at_ms: nudged_at,
+            prev_progress_ms: old_prog,
+        },
+    )
+    .unwrap();
+    assert_eq!(bound, "msg-nudge-1");
+    let fresh = store.node_get("t-legacy").unwrap().unwrap();
+    assert_eq!(fresh.version, ver);
+    assert_eq!(last_progress_ms_of(&fresh), old_prog);
+    assert_eq!(resolve_live_activity_target(&store, &fresh).unwrap().0.as_deref(), Some("msg-nudge-1"));
+    assert_eq!(
+        task_nudge_cooldown_until_ms(&fresh, nudged_at + 1_000),
+        Some(nudged_at + TASK_NUDGE_COOLDOWN_MS),
+    );
+    assert_eq!(task_nudge_cooldown_until_ms(&fresh, nudged_at + TASK_NUDGE_COOLDOWN_MS), None);
+    // Far-future timestamp (> 60s skew) does not wedge nudging forever.
+    assert_eq!(task_nudge_cooldown_until_ms(&fresh, nudged_at - 120_000), None);
+
+    // Embedded triple backticks widen the outer fence to 4 backticks.
+    let formatted = format_task_unblock_nudge(&TaskNudgeContext {
+        task: &t_ok,
+        attention: None,
+        blocker: None,
+        change: None,
+        unresolved_deps: &["t-dep-1".into()],
+        waiting_on: &["role:reviewer".into()],
+        unblocks_count: 2,
+        requested_by: "human:alice",
+    });
+    assert!(formatted.contains("````text\n"), "{formatted}");
+    assert!(formatted.contains("unresolved_deps: t-dep-1"), "{formatted}");
+    assert!(formatted.contains("waiting_on: role:reviewer"), "{formatted}");
+    assert!(formatted.contains("unblocks: 2"), "{formatted}");
+}
+
+#[test]
+fn pipeline_default_tab_and_embedded_lazy_chunk_are_registered() {
+    assert_eq!(TaskDefaultTab::Pipeline.normalized(), TaskDefaultTab::Pipeline);
+    let parsed: TaskDefaultTab = serde_json::from_str("\"pipeline\"").unwrap();
+    assert_eq!(parsed, TaskDefaultTab::Pipeline);
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"pipeline\"");
+    let assets = impromptu_tasks::embedded_ui_assets();
+    let chunk = assets
+        .iter()
+        .find(|(path, _)| *path == "ui/dist/tasks_pipeline.js")
+        .expect("ui/dist/tasks_pipeline.js must be embedded in EMBEDDED_UI_ASSETS");
+    assert!(!chunk.1.is_empty());
+}

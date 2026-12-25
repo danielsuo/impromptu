@@ -663,7 +663,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       { name: 'agents-detail', path: '/?view=agents&agent=agent-01', sc: '#agents imp-scroll.swarm-agent-detail', padEl: '#agents .swarm-agent-detail > imp-stack', last: '#agents .swarm-agent-detail > imp-stack > *:not([hidden])', ready: `Boolean(document.querySelector('#agents .swarm-agent-detail:not([hidden]) header:not([hidden])'))`, checkSep: null },
       { name: 'flywheel', path: '/?view=flywheel', sc: '#flywheel .fw-scroll', padEl: '#flywheel .fw-wrap', last: '#flywheel .fw-wrap > *:not([hidden])', ready: `Boolean(document.querySelector('#flywheel .fw-wrap'))`, checkSep: null },
       { name: 'quota', path: '/?view=quota', sc: '#quota imp-models-quota-view', padEl: '#quota imp-models-quota-view', last: '#quota imp-models-quota-view > *:not([hidden]):not(imp-models-quota-drawer)', ready: `Boolean(document.querySelector('#quota imp-models-quota-view'))`, checkSep: null },
-      { name: 'settings', path: '/?view=settings', sc: '#settings .imp-wb-settings', padEl: '#settings .imp-wb-settings-body', last: '#settings .imp-wb-settings-body > *:not([hidden])', ready: `Boolean(document.querySelector('#settings [data-setting-path="ui.theme"]'))`, checkSep: null },
+      { name: 'settings', path: '/?view=settings', sc: '#settings .imp-wb-settings', padEl: '#settings .imp-wb-settings-body', last: '#settings .imp-wb-settings-body > *:not([hidden])', ready: `Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))`, checkSep: null },
     ] as const;
 
     for (const p of panes) {

@@ -275,9 +275,9 @@ export function classifyPairHttpError(status: number, body: unknown): PairErrorC
 export function describePairError(code: PairErrorCode): string {
   switch (code) {
     case 'code_expired':
-      return 'This pairing code has expired (codes last 5 minutes). Run `imp pair` to generate a new one.';
+      return 'This pairing code has expired (codes last 5 minutes). Generate a new one in Settings → Paired Devices on the server.';
     case 'code_burned':
-      return 'This pairing code was burned after too many failed attempts or was already used. Run `imp pair` for a fresh code.';
+      return 'This pairing code was burned after too many failed attempts or was already used. Generate a fresh code in Settings → Paired Devices on the server.';
     case 'code_invalid':
       return 'Pairing code is invalid. Check the 8-character code (or scan a fresh QR code) and try again.';
     case 'rate_limited':

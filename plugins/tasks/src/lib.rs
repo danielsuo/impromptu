@@ -23,6 +23,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/dist/tasks_model.js", include_bytes!("../ui/dist/tasks_model.js")),
     ("ui/dist/tasks_offline.js", include_bytes!("../ui/dist/tasks_offline.js")),
+    ("ui/dist/tasks_pipeline.js", include_bytes!("../ui/dist/tasks_pipeline.js")),
     ("ui/dist/tasks_views.js", include_bytes!("../ui/dist/tasks_views.js")),
     ("ui/dist/tasks_board.js", include_bytes!("../ui/dist/tasks_board.js")),
     ("ui/dist/tasks_detail.js", include_bytes!("../ui/dist/tasks_detail.js")),
@@ -97,8 +98,9 @@ pub use engine::{
     bind_reply_discussion_thread_in_store, bootstrap_legacy_seq_max_in_store, create_task_in_store,
     decide_task_in_store, get_live_task_node_in_store, hydrate_superseded_by_in_store,
     link_task_in_store, node_to_task, now_unix_ms, plan_create_in_store, plan_update_in_store,
-    update_task_in_store, upsert_task_seq_if_higher_op_in_store, TaskEngine, TaskFreshness,
-    TaskUpdatePlan,
+    prepare_task_nudge_in_store, record_task_nudge_in_store, update_task_in_store,
+    upsert_task_seq_if_higher_op_in_store, RecordTaskNudge, TaskEngine, TaskFreshness,
+    TaskNudgeError, TaskNudgePreflight, TaskNudgeReady, TaskUpdatePlan,
 };
 pub use migrate::TaskMigrator;
 pub use organize::{

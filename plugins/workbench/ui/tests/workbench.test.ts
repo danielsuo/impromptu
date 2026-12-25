@@ -49,15 +49,20 @@ if (typeof globalThis.HTMLElement === 'undefined') {
 
 const [
   keyMod,
-  wb,
+  wbIndex,
+  wbOmnibox,
   shellMod,
   feedbackMod,
+  settingsMod,
 ] = await Promise.all([
   import('@imp/core/key'),
   import('../index.ts'),
+  import('../omnibox.ts'),
   import('../shell.ts'),
   import('../feedback.ts'),
+  import('../settings.ts'),
 ]);
+const wb = { ...wbIndex, ...wbOmnibox };
 
 const { createKeyEngine } = keyMod;
 
@@ -369,7 +374,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.targetKey(t42), 'thread:msg-42');
     assert.equal(wb.formatThreadShortId('post-000042'), '42');
     assert.equal(wb.formatThreadShortId('msg-99'), '99');
-    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? > # / @');
+    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
     assert.ok(wb.THREAD_PLACEHOLDER.length <= 32 && !wb.THREAD_PLACEHOLDER.includes('\n'), 'thread placeholder must stay succinct single-line');
 
     // Backing persistence simulating localStorage across F5 reload.
@@ -896,7 +901,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           ],
         },
       ]);
-      const ov = wb.extractShortcutOverrides(snap);
+      const ov = settingsMod.extractShortcutOverrides(snap);
       assert.equal(ov.preset, 'minimal');
       assert.equal(ov.bindings['workbench.view.settings'], 'Mod+,');
       assert.equal(ov.bindings['workbench.view.chat'], 'g c');
@@ -1030,72 +1035,72 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       },
     ];
     const snap = makeSnapshot(sections);
-    assert.equal(wb.countModifiedFields(snap), 1);
-    const modOnly = wb.filterSettingsSections(sections, '', true);
+    assert.equal(settingsMod.countModifiedFields(snap), 1);
+    const modOnly = settingsMod.filterSettingsSections(sections, '', true);
     assert.equal(modOnly.length, 1);
     assert.deepEqual(modOnly[0]?.fields.map((f) => f.path), ['ui.theme']);
-    const byQuery = wb.filterSettingsSections(sections, 'ui.port', false);
+    const byQuery = settingsMod.filterSettingsSections(sections, 'ui.port', false);
     assert.deepEqual(byQuery[0]?.fields.map((f) => f.path), ['ui.port']);
-    assert.deepEqual(wb.extractEnumOptions(sections[0]!.fields[0]!.schema), ['default', 'warm-paper', 'terminal', 'terminal-one-dark']);
-    assert.equal(wb.formatThemeOptionLabel('terminal-one-dark'), 'Terminal One Dark (Atom)');
-    assert.equal(wb.formatThemeOptionLabel('terminal'), 'Terminal (Phosphor)');
-    assert.notEqual(wb.formatThemeOptionLabel('terminal-one-dark'), wb.formatThemeOptionLabel('terminal'));
-    assert.equal(wb.formatThemeOptionLabel('custom-theme'), 'custom-theme');
+    assert.deepEqual(settingsMod.extractEnumOptions(sections[0]!.fields[0]!.schema), ['default', 'warm-paper', 'terminal', 'terminal-one-dark']);
+    assert.equal(settingsMod.formatThemeOptionLabel('terminal-one-dark'), 'Terminal One Dark (Atom)');
+    assert.equal(settingsMod.formatThemeOptionLabel('terminal'), 'Terminal (Phosphor)');
+    assert.notEqual(settingsMod.formatThemeOptionLabel('terminal-one-dark'), settingsMod.formatThemeOptionLabel('terminal'));
+    assert.equal(settingsMod.formatThemeOptionLabel('custom-theme'), 'custom-theme');
 
     // Provenance badges cover user, cli, env, role, bundle_default, and default cleanly.
-    assert.ok(wb.provenanceBadgeSpec(sections[0]!.fields[0]!) !== null);
-    const cliBadge = wb.provenanceBadgeSpec(sections[0]!.fields[1]!);
+    assert.ok(settingsMod.provenanceBadgeSpec(sections[0]!.fields[0]!) !== null);
+    const cliBadge = settingsMod.provenanceBadgeSpec(sections[0]!.fields[1]!);
     assert.ok(cliBadge !== null && /--ui-port|cli/i.test(cliBadge.label));
-    const envBadge = wb.provenanceBadgeSpec(sections[0]!.fields[2]!);
+    const envBadge = settingsMod.provenanceBadgeSpec(sections[0]!.fields[2]!);
     assert.ok(envBadge !== null && /IMP_UI_TOKEN|env/i.test(envBadge.label));
 
     // Per-key sparse `record_map` helpers (preserves sibling `[REDACTED]` secrets & comments).
-    assert.equal(wb.formatSettingLeafPath('models.gemini.headers', 'X-Client'), 'models.gemini.headers.X-Client');
+    assert.equal(settingsMod.formatSettingLeafPath('models.gemini.headers', 'X-Client'), 'models.gemini.headers.X-Client');
     assert.equal(
-      wb.formatSettingLeafPath('ui.shortcuts.bindings', 'workbench.view.settings'),
+      settingsMod.formatSettingLeafPath('ui.shortcuts.bindings', 'workbench.view.settings'),
       'ui.shortcuts.bindings."workbench.view.settings"',
     );
     assert.equal(
-      wb.formatSettingLeafPath('models.entries', 'gemini:"fast"'),
+      settingsMod.formatSettingLeafPath('models.entries', 'gemini:"fast"'),
       'models.entries."gemini:\\"fast\\""',
     );
-    assert.equal(wb.containsRedactedPlaceholder({ Authorization: '[REDACTED]', Accept: 'application/json' }), true);
-    assert.equal(wb.containsRedactedPlaceholder({ nested: [{ ok: 'value' }] }), false);
+    assert.equal(settingsMod.containsRedactedPlaceholder({ Authorization: '[REDACTED]', Accept: 'application/json' }), true);
+    assert.equal(settingsMod.containsRedactedPlaceholder({ nested: [{ ok: 'value' }] }), false);
     assert.deepEqual(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'string' } }, 'hello'),
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'string' } }, 'hello'),
       { ok: true, value: 'hello' },
     );
     assert.equal(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'string' } }, '[REDACTED]').ok,
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'string' } }, '[REDACTED]').ok,
       false,
     );
     assert.deepEqual(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'integer' } }, '42'),
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'integer' } }, '42'),
       { ok: true, value: 42 },
     );
     assert.deepEqual(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'boolean' } }, 'true'),
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'boolean' } }, 'true'),
       { ok: true, value: true },
     );
     assert.deepEqual(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'object' } }, '{"timeout_secs":30}'),
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'object' } }, '{"timeout_secs":30}'),
       { ok: true, value: { timeout_secs: 30 } },
     );
     assert.equal(
-      wb.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'object' } }, '{"api_key":"[REDACTED]"}').ok,
+      settingsMod.parseRecordMapEntryValue({ type: 'object', additionalProperties: { type: 'object' } }, '{"api_key":"[REDACTED]"}').ok,
       false,
     );
 
     // Secret scrubbing strips tokens from text and URLs without false-positive scrubbing of normal words.
     const dirty =
       'Failed in skills_dir/skill_name (sketchbook) with Bearer sk-live-abcdef0123456789, ghp_1234567890ab, AIzaSyA1234567890, and api_key="sk-test-secret-9999"';
-    const clean = wb.scrubSecrets(dirty);
+    const clean = feedbackMod.scrubSecrets(dirty);
     assert.equal(clean.includes('sk-live-abcdef0123456789'), false);
     assert.equal(clean.includes('ghp_1234567890ab'), false);
     assert.equal(clean.includes('AIzaSyA1234567890'), false);
     assert.equal(clean.includes('sk-test-secret-9999'), false);
     assert.equal(clean.includes('skills_dir/skill_name (sketchbook)'), true);
-    const cleanUrl = wb.sanitizeFeedbackUrl('http://127.0.0.1:7700/?view=settings&token=supersecret123&auth_token=xyz');
+    const cleanUrl = feedbackMod.sanitizeFeedbackUrl('http://127.0.0.1:7700/?view=settings&token=supersecret123&auth_token=xyz');
     assert.equal(cleanUrl.includes('supersecret123'), false);
     assert.equal(cleanUrl.includes('xyz'), false);
     assert.ok(cleanUrl.includes('view=settings'));
@@ -1104,7 +1109,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across plugins/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['approvals.ts', 'boot.ts', 'bottombar.ts', 'construct_host.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'offline_cache.ts', 'omnibox.ts', 'pages.ts', 'provider_onboarding.ts', 'settings.ts', 'shell.ts', 'topbar.ts']);
+    assert.deepEqual(tsFiles, ['approvals.ts', 'boot.ts', 'bottombar.ts', 'construct_host.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'provider_onboarding.ts', 'settings.ts', 'shell.ts', 'topbar.ts', 'versions.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {
@@ -1300,9 +1305,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('9. enforces omnibox opt-in gating, layout label/route hygiene, iconful slash aliases & concise single-line placeholders (task-6240 R1, task-6264, task-40, task-311)', () => {
-    assert.equal(wb.OMNI_PLACEHOLDER, 'Message \u00b7 ? > # / @');
+    assert.equal(wb.OMNI_PLACEHOLDER, 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
     assert.ok(wb.OMNI_PLACEHOLDER.length <= 32 && !wb.OMNI_PLACEHOLDER.includes('\n'), 'omni placeholder must stay succinct single-line');
-    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? > # / @');
+    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
     for (const sym of ['?', '>', '#', '/', '@']) {
       assert.ok(wb.OMNI_PLACEHOLDER.includes(sym), `omni placeholder must reveal ${sym}`);
       assert.ok(wb.THREAD_PLACEHOLDER.includes(sym), `thread placeholder must reveal ${sym}`);
@@ -1335,7 +1340,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.ok(shellSrc.includes("id: 'workbench.omnibox.layouts',\n    triggers: ['?'],"), 'layout provider must fold into ? general search only');
     assert.ok(shellSrc.includes("id: 'workbench.omnibox.go',\n    triggers: ['>'],"), 'workbench must register > Go provider');
     assert.ok(shellSrc.includes('pageSearch.tagProvider'), 'workbench must register # Tags provider');
-    assert.ok(omniSrc.includes("const PAGE_TAGS_PROVIDER_ID = 'workbench.omnibox.tags'"), 'omnibox must expose workbench.omnibox.tags');
+    const omniBarSrc = readFileSync(resolve(WB_UI, 'omnibox_bar.ts'), 'utf8');
+    assert.ok(
+      omniBarSrc.includes("const PAGE_TAGS_PROVIDER_ID = 'workbench.omnibox.tags'")
+        && omniSrc.includes('PAGE_TAGS_PROVIDER_ID'),
+      'omnibox must expose workbench.omnibox.tags',
+    );
     assert.equal(shellSrc.includes("triggerLabels: { ':':"), false, 'layout provider must not register legacy : jump label');
     assert.ok(shellSrc.includes("omnibox.element.openBrowse('?')"), 'workbench.omnibox.focus must open ? browse on empty draft');
     assert.ok(shellSrc.includes("'workbench.motion.set'"), 'shell.ts must register workbench.motion.set');
@@ -1368,8 +1378,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     ]) {
       assert.equal(wbRec[removed], undefined, `legacy export ${removed} must be deleted`);
     }
-    assert.equal(wb.FEEDBACK_BUTTON_ID, 'imp-wb-feedback-btn');
-    assert.equal(wb.FEEDBACK_DIALOG_ID, 'workbench-feedback-dialog');
+    assert.equal(feedbackMod.FEEDBACK_BUTTON_ID, 'imp-wb-feedback-btn');
+    assert.equal(feedbackMod.FEEDBACK_DIALOG_ID, 'workbench-feedback-dialog');
 
     const fbCss = readFileSync(resolve(WB_UI, 'feedback.css'), 'utf8');
     assert.equal(fbCss.includes('imp-wb-feedback-fab'), false, 'legacy FAB CSS must be deleted');
@@ -1485,7 +1495,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       },
     });
 
-    const right = root.children[0]!.children[1]!;
+    const right = root.children[0]!.children.find((c) => c.className === 'imp-wb-topbar-right')!;
     // Disabled initially -> feedback omitted from DOM; right cluster stays visible for always-visible reload-ui.
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
@@ -1778,13 +1788,15 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const uiDir = resolve(HERE, '..');
     const repoRoot = resolve(HERE, '../../../..');
     const bottombarSrc = readFileSync(resolve(uiDir, 'bottombar.ts'), 'utf8');
+    const topbarSrc = readFileSync(resolve(uiDir, 'topbar.ts'), 'utf8');
     const shellSrc = readFileSync(resolve(uiDir, 'shell.ts'), 'utf8');
     const agentsCss = readFileSync(resolve(repoRoot, 'plugins/swarm/ui/agents.css'), 'utf8');
     const agentsPetSrc = readFileSync(resolve(repoRoot, 'plugins/swarm/ui/agents_pet.ts'), 'utf8');
     const quotaCss = readFileSync(resolve(repoRoot, 'plugins/models/ui/quota.css'), 'utf8');
     const quotaDrawerSrc = readFileSync(resolve(repoRoot, 'plugins/models/ui/quota_drawer.ts'), 'utf8');
 
-    assert.match(bottombarSrc, /back\.button\.setAttribute\('aria-disabled',\s*canBack \? 'false' : 'true'\)/);
+    assert.match(topbarSrc, /backBtn\.setAttribute\('aria-disabled',\s*canBack \? 'false' : 'true'\)/);
+    assert.doesNotMatch(bottombarSrc, /workbench\.nav\.back|canGoBack|arrow-left/);
     assert.match(shellSrc, /hasDetailRoute/);
     assert.match(shellSrc, /isPageDetailOpen\(pg,\s*p\)/);
     assert.match(shellSrc, /pg\.unwindParams/);
@@ -1900,8 +1912,16 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
     const floatBlock = bottombarCss.slice(open + 1, end);
 
-    // Rail stays in row 2; bottombar overlays row 2 end transparently with pointer-events pass-through.
-    assert.match(floatBlock, /> #pane-rail\s*\{\s*grid-row:\s*2;\s*\}/);
+    // Rail spans full height (rows 1 / 4) across all >=600px tiers with topbar & bottombar docked beside it;
+    // generic <imp-shell> slot defaults stay untouched; bottombar overlays row 2 end transparently at >768px.
+    assert.match(bottombarCss, /#pane-rail\s*\{[^}]*grid-row:\s*1\s*\/\s*4;[^}]*padding-block:\s*var\(--imp-inset-top\)\s+var\(--imp-inset-bottom\);/s);
+    assert.match(
+      bottombarCss,
+      /#shell\[data-widget='workbench\.shell'\]\[data-has-rail-start\]\s*>\s*:is\(#pane-topbar,\s*#pane-bottombar\)\s*\{\s*grid-column:\s*2\s*\/\s*-1;\s*padding-inline-start:\s*0;\s*\}/,
+    );
+    assert.doesNotMatch(floatBlock, /> #pane-rail\s*\{[^}]*grid-row\s*:/s);
+    assert.match(compShellCss, /:scope > \[data-slot='topbar'\]\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;/s);
+    assert.match(compShellCss, /:scope > \[data-slot='rail'\]\s*\{[^}]*grid-row:\s*2;/s);
     assert.match(floatBlock, /> #pane-bottombar\s*\{[^}]*grid-row:\s*2;[^}]*align-self:\s*end;[^}]*z-index:\s*var\(--imp-z-float\);[^}]*background:\s*transparent;[^}]*border-block-start:\s*0;[^}]*pointer-events:\s*none;/s);
     assert.match(floatBlock, /> #pane-bottombar::after\s*\{\s*display:\s*none;\s*\}/);
     assert.match(floatBlock, /> #pane-bottombar > \.imp-wb-bottombar\s*\{[^}]*padding-block:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\);/s);
@@ -1930,7 +1950,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(feedCss, /\.imp-feed-log\s*\{[^}]*padding-block-end:\s*calc\(var\(--imp-space-2\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
     assert.doesNotMatch(shellCss, /\.imp-wb-solo-stream\b/);
     assert.match(shellCss, /\.imp-wb-approval\s*\{[^}]*inset-block-end:\s*calc\(var\(--imp-space-3\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
-    assert.match(feedTs, /this\._ro\.observe\(this\._log!,\s*\{\s*box:\s*'border-box'\s*\}\)/);
+    assert.match(feedTs, /this\._ro\s*=\s*ro;\s*ro\.observe\(this\._scroller!\);\s*ro\.observe\(this\._log!,\s*\{\s*box:\s*'border-box'\s*\}\)/);
     assert.match(compShellCss, /:scope > \[data-slot='drawer'\]\s*\{[^}]*--imp-reserve-bottom:\s*var\(--_shell-drawer-reserve-bottom,\s*0px\);/s);
     assert.match(activityCss, /imp-feed:has\(\+\s*\.swarm-thread-activity:not\(\[hidden\]\)\)\s*\{\s*--imp-reserve-bottom:\s*0px;\s*\}/);
     assert.match(activityCss, /padding:\s*var\(--imp-space-2\)\s+var\(--imp-space-3\)\s+calc\(var\(--imp-space-2\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
@@ -2138,6 +2158,63 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(segBadgeCrumbs[1]!.badgeAction, undefined, 'non-leaf ancestor drops badgeAction');
     assert.equal(segBadgeCrumbs[1]!.mentionBadgeAction, undefined, 'non-leaf ancestor drops mentionBadgeAction');
     assert.equal(segBadgeCrumbs[2]!.mentionBadgeAction, withBadges.mentionBadgeAction, 'leaf forwards mentionBadgeAction');
+
+    // Orthogonal waitingBadgeCount / waitingBadge / waitingBadgeAction (never clamped to badge, task-400).
+    const onWaiting = (): void => {};
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 0, waitingBadgeCount: 4.9 })?.waitingBadgeCount, 4);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 1, waitingBadgeCount: 7 })?.waitingBadgeCount, 7);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, waitingBadgeCount: 2 })?.waitingBadgeCount, 2);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, waitingBadgeCount: 0 })?.waitingBadgeCount, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, waitingBadgeCount: Number.NaN })?.waitingBadgeCount, undefined);
+    const withWait = wb.parseWorkbenchViewAction({
+      onActivate: () => {},
+      waitingBadgeCount: 3,
+      waitingBadgeAction: { onActivate: onWaiting, pressed: true, ariaLabel: ' 3 waiting on you, filter waiting on you ', focusKey: 'badge-w' },
+    })!;
+    assert.deepEqual(withWait.waitingBadgeAction, {
+      onActivate: onWaiting,
+      pressed: true,
+      ariaLabel: '3 waiting on you, filter waiting on you',
+      focusKey: 'badge-w',
+    });
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, waitingBadgeAction: { onActivate: 42 } })?.waitingBadgeAction, undefined);
+    const waitSegCrumbs = crumbsFor(
+      mk({ view: 'chat', channel: '', thread: 't1' }),
+      {
+        chat: {
+          view: 'chat',
+          keys: ['t1'],
+          segments: [
+            { label: 'main', patch: { channel: '', thread: '' }, waitingBadge: 3, waitingBadgeAction: withWait.waitingBadgeAction },
+            { label: 'Thread 1', badge: 1, waitingBadge: 5.7, waitingBadgeAction: withWait.waitingBadgeAction },
+          ],
+        },
+      },
+    );
+    assert.equal(waitSegCrumbs[1]!.waitingBadgeAction, undefined, 'non-leaf ancestor drops waitingBadgeAction');
+    assert.equal(waitSegCrumbs[2]!.waitingBadge, 5, 'waitingBadge is never clamped to badge');
+    assert.equal(waitSegCrumbs[2]!.waitingBadgeAction, withWait.waitingBadgeAction, 'leaf forwards waitingBadgeAction');
+
+    // Optional generic badgeIcon trims strings, drops blank/non-string values, and stays opt-in (task-fw-c1689fcbe69ab2ea).
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 2, badgeIcon: ' mail ' })?.badgeIcon, 'mail');
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeIcon: '   ' })?.badgeIcon, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeIcon: 123 })?.badgeIcon, undefined);
+    assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 2 })?.badgeIcon, undefined);
+    const iconSegCrumbs = crumbsFor(
+      mk({ view: 'chat', channel: '', thread: 't1' }),
+      {
+        chat: {
+          view: 'chat',
+          keys: ['t1'],
+          segments: [
+            { label: 'main', patch: { channel: '', thread: '' }, badge: 2, badgeIcon: '   ' },
+            { label: 'Thread 1', badge: 3, badgeIcon: ' mail ' },
+          ],
+        },
+      },
+    );
+    assert.equal(iconSegCrumbs[1]!.badgeIcon, undefined, 'blank badgeIcon omitted');
+    assert.equal(iconSegCrumbs[2]!.badgeIcon, 'mail', 'segment badgeIcon trimmed and forwarded');
 
     const pluginChCrumbs = crumbsFor(
       mk({ view: 'chat', channel: 'imp::flywheel' }),
@@ -2455,11 +2532,24 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       height: 900,
       thumbUrl: `/imp/api/blobs/${idA}?w=320`,
     });
+    for (const okThumb of [
+      `/api/blobs/${idA}?thumb=1`,
+      `/imp/api/blobs/${idA}?thumb=1&w=320`,
+      `/api/blobs/${idA}?thumb=1&w=640`,
+    ]) {
+      assert.equal(
+        wb.parseRecentAttachment({ id: idA, filename: 'w.png', mime_type: 'image/png', size_bytes: 10, thumb_url: okThumb })?.thumbUrl,
+        okThumb,
+        `expected accepted thumb_url: ${okThumb}`,
+      );
+    }
     for (const badThumb of [
       `https://evil.example/api/blobs/${idA}?w=320`,
       `//evil.example/api/blobs/${idA}?w=320`,
       `/api/blobs/${idB}?w=320`,
       `/api/blobs/${idA}?w=999`,
+      `/api/blobs/${idA}?thumb=1&w=999`,
+      `/api/blobs/${idA}?thumb=2`,
       `/imp/../api/blobs/${idA}?w=320`,
     ]) {
       assert.equal(
@@ -3114,13 +3204,29 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
 
     const bar = root.children[0]!;
-    assert.equal(bar.children.length, 2, 'topbar mounts only breadcrumb nav and right cluster (no brand logo)');
+    assert.equal(bar.children.length, 4, 'topbar mounts Back button, breadcrumb nav, right cluster, and Back tooltip (no brand logo)');
     assert.equal(bar.children.some((c) => c.getAttribute('data-imp-logo-mark') !== null), false);
-    const titleNav = bar.children[0]!;
+    const backBtn = bar.children[0]!;
+    assert.equal(backBtn.tagName, 'BUTTON');
+    assert.equal(backBtn.id, wb.BACK_BUTTON_ID);
+    assert.equal(backBtn.dataset['part'], 'nav-back');
+    assert.equal(backBtn.dataset['action'], 'nav-back');
+    assert.equal(backBtn.dataset['slotId'], undefined, 'Back button must not count as a nav/status slot');
+    assert.equal(backBtn.disabled, true, 'Back defaults to disabled when canGoBack is omitted');
+    assert.equal(backBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(backBtn.getAttribute('aria-label'), 'Back');
+    assert.equal(backBtn.allText().trim(), '', 'Back button must be strictly icon-only');
+    assert.equal(backBtn.children[0]!.name, 'arrow-left');
+    const titleNav = bar.children[1]!;
     assert.equal(titleNav.dataset['part'], 'context-title');
     const crumbList = titleNav.children[0]!;
-    const right = bar.children[1]!;
+    const right = bar.children[2]!;
     assert.equal(right.className, 'imp-wb-topbar-right');
+    const backTip = bar.children[3]!;
+    assert.equal(backTip.tagName, 'IMP-TOOLTIP');
+    assert.equal(backTip.getAttribute('anchor'), wb.BACK_BUTTON_ID);
+    assert.equal(backTip.getAttribute('placement'), 'bottom-start');
+    assert.equal(backTip.getAttribute('text'), 'Back');
     assert.equal(right.children.length, 2, 'status toolbar + single reload button');
     assert.equal(right.children[0]!.dataset['part'], 'top-status', 'status slots sit before rightmost reload button');
 
@@ -3217,7 +3323,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       } as unknown as import('@imp/core/dispatch').Dispatcher,
       signal: ac2.signal,
     });
-    const btn2 = root2.children[0]!.children[1]!.children[1]!;
+    const btn2 = root2.children[0]!.children[2]!.children[1]!;
     assert.equal(btn2.hidden, false);
     btn2.fireClick(0);
     btn2.fireClick(0);
@@ -3239,7 +3345,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onReload: async () => false,
       signal: ac3.signal,
     });
-    const right3 = root3.children[0]!.children[1]!;
+    const right3 = root3.children[0]!.children[2]!;
     const swBtn = right3.children[1]!;
     const relBtn3 = right3.children[2]!;
     assert.equal(swBtn.dataset['action'], 'open-instance-switcher');
@@ -3253,6 +3359,159 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(relBtn3.disabled, false);
     assert.equal(relBtn3.getAttribute('aria-busy'), null);
     ac3.abort();
+
+    // Topbar Back button (task-391): reactive canGoBack, pointer/keyboard dispatch, tooltip dismiss,
+    // breadcrumb DOM preservation, and safe focus rescue that yields to async nav-origin restoration.
+    {
+      const { RTL_FLIP_ICONS } = await import('@imp/components/icon');
+      assert.equal(RTL_FLIP_ICONS.has('arrow-left'), true, 'arrow-left uses imp-icon single RTL flip');
+      const bDoc = new FakeDoc() as FakeDoc & { activeElement: FakeEl | null; body: FakeEl };
+      bDoc.body = bDoc.createElement('body');
+      bDoc.activeElement = bDoc.body;
+      const attachFocus = (el: FakeEl): void => {
+        const f = el as FakeEl & {
+          nodeType?: number; isConnected?: boolean; inert?: boolean; tabIndex?: number;
+          hasAttribute?: (k: string) => boolean; toggleAttribute?: (k: string, force?: boolean) => boolean;
+          focus?: () => void; blur?: () => void;
+          querySelectorAll?: (sel: string) => FakeEl[];
+        };
+        f.nodeType = 1;
+        f.isConnected = true;
+        f.inert = false;
+        f.hasAttribute = (k: string) => el.getAttribute(k) !== null;
+        f.toggleAttribute = (k: string, force?: boolean) => {
+          const next = force ?? el.getAttribute(k) === null;
+          if (next) el.setAttribute(k, '');
+          else el.removeAttribute(k);
+          return next;
+        };
+        Object.defineProperty(f, 'parentElement', { get: () => el.parentNode, configurable: true });
+        f.focus = () => { if (!el.disabled && !el.hidden) bDoc.activeElement = el; };
+        f.blur = () => { if (bDoc.activeElement === el) bDoc.activeElement = bDoc.body; };
+        f.querySelectorAll = (sel: string) => {
+          if (sel !== 'button') return [];
+          const out: FakeEl[] = [];
+          const walk = (n: FakeEl): void => {
+            for (const c of n.children) {
+              if (c.tagName === 'BUTTON') out.push(c);
+              walk(c);
+            }
+          };
+          walk(el);
+          return out;
+        };
+      };
+      const origCreate = bDoc.createElement.bind(bDoc);
+      bDoc.createElement = (tag: string) => {
+        const el = origCreate(tag);
+        attachFocus(el);
+        return el;
+      };
+      const bRoot = bDoc.createElement('div');
+      const canGoBack = signal(false);
+      const crumbs = signal<readonly import('../topbar.ts').BreadcrumbSegment[]>([
+        { label: 'Chat', action: { onActivate: () => {}, hasPopup: 'dialog', expanded: false } },
+        { label: 'main' },
+      ]);
+      const bDispatched: Array<{ id: string; source?: string }> = [];
+      let restoreTarget: FakeEl | null = null;
+      const bAc = new AbortController();
+      wb.mountWorkbenchTopbar(bRoot as unknown as HTMLElement, {
+        view: signal('chat'),
+        canGoBack,
+        breadcrumbs: crumbs,
+        slots: signal([]),
+        navigateView: () => {},
+        dispatcher: {
+          dispatch: async (id: string, _args: unknown, meta?: { source?: string }) => {
+            bDispatched.push({ id, source: meta?.source });
+            canGoBack.value = false;
+            if (restoreTarget) {
+              const t = restoreTarget;
+              queueMicrotask(() => {
+                if (bDoc.activeElement === bDoc.body || bDoc.activeElement === null) {
+                  (t as FakeEl & { focus: () => void }).focus();
+                }
+              });
+            }
+            return { ok: true };
+          },
+        } as unknown as import('@imp/core/dispatch').Dispatcher,
+        signal: bAc.signal,
+      });
+      const bBar = bRoot.children[0]!;
+      const bBtn = bBar.children[0]! as FakeEl & { focus: () => void };
+      const bTitle = bBar.children[1]!;
+      const bRight = bBar.children[2]!;
+      const bTip = bBar.children[3]! as FakeEl & { matches?: (s: string) => boolean; hidePopover?: () => void };
+      const bCrumbBefore = bTitle.children[0]!.children[0]!;
+      const flushMicro = async (): Promise<void> => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      };
+
+      // Disabled at root: click is ignored and tooltip is suppressed.
+      assert.equal(bBtn.disabled, true);
+      assert.equal(bBtn.getAttribute('aria-disabled'), 'true');
+      assert.notEqual(bTip.getAttribute('disabled'), null);
+      bBtn.fireClick(1);
+      assert.deepEqual(bDispatched, []);
+
+      // Enable -> preserves button & breadcrumb identity; click dismisses open tooltip & rescues focus to breadcrumb root button.
+      canGoBack.value = true;
+      assert.equal(bBtn.disabled, false);
+      assert.equal(bBtn.getAttribute('aria-disabled'), 'false');
+      assert.equal(bTip.getAttribute('disabled'), null);
+      assert.equal(bBar.children[0], bBtn);
+      assert.equal(bTitle.children[0]!.children[0], bCrumbBefore);
+      let tipOpen = true;
+      let tipHides = 0;
+      bTip.matches = (s) => s === ':popover-open' && tipOpen;
+      bTip.hidePopover = () => { tipOpen = false; tipHides++; };
+      bTip.setAttribute('open', '');
+      bBtn.focus();
+      bBtn.fireClick(0);
+      assert.equal(bBtn.disabled, true);
+      assert.equal(bBtn.getAttribute('aria-disabled'), 'true');
+      assert.equal(bTip.getAttribute('open'), null);
+      assert.equal(tipHides, 1);
+      assert.notEqual(bDoc.activeElement, bBtn, 'focus leaves disabled Back immediately');
+      await flushMicro();
+      assert.equal(bDoc.activeElement, bCrumbBefore.children[0], 'focus rescues to breadcrumb root button when no origin restores');
+
+      // Yields cleanly when goBack() schedules a 1-microtask origin focus restore.
+      const origin = bDoc.createElement('button');
+      restoreTarget = origin;
+      canGoBack.value = true;
+      bBtn.focus();
+      bBtn.fireClick(1);
+      await flushMicro();
+      assert.equal(bDoc.activeElement, origin, 'focus rescue yields to navigation origin restoration');
+
+      // Depth-1 view without interactive breadcrumb falls back to first enabled topbar button (reload-ui).
+      restoreTarget = null;
+      crumbs.value = [{ label: 'Settings' }];
+      canGoBack.value = true;
+      bBtn.focus();
+      bBtn.fireClick(0);
+      await flushMicro();
+      assert.equal(bDoc.activeElement, bRight.children[1], 'focus rescues to enabled reload button when breadcrumb is static');
+
+      // Does not steal focus when Back was not focused.
+      canGoBack.value = true;
+      (origin as FakeEl & { focus: () => void }).focus();
+      canGoBack.value = false;
+      await flushMicro();
+      assert.equal(bDoc.activeElement, origin);
+
+      assert.deepEqual(bDispatched, [
+        { id: 'workbench.nav.back', source: 'keyboard' },
+        { id: 'workbench.nav.back', source: 'pointer' },
+        { id: 'workbench.nav.back', source: 'keyboard' },
+      ]);
+      bAc.abort();
+    }
 
     // Hot-reload controller clears a server-reported update if server reverts to loadedBuildId,
     // without clearing an independent Service Worker update indicator.
@@ -3726,9 +3985,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
 
     const bar = root.children[0]!;
-    assert.equal(bar.children.length, 2);
-    assert.equal(bar.children[0]!.dataset['part'], 'context-title');
-    const right = bar.children[1]!;
+    assert.equal(bar.children.length, 4);
+    assert.equal(bar.children[0]!.dataset['part'], 'nav-back');
+    assert.equal(bar.children[1]!.dataset['part'], 'context-title');
+    const right = bar.children[2]!;
     assert.equal(right.hidden, false, 'right cluster stays visible for always-visible reload-ui');
     assert.equal(right.children.length, 2, 'view-actions stays detached when empty');
     assert.equal(bar.dataset['hasTabs'], undefined);
@@ -3823,8 +4083,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onChange: (id) => picked.push(id),
     };
     assert.equal(bar.dataset['hasTabs'], 'true');
-    assert.equal(bar.children.length, 3);
-    const tabsEl = bar.children[1]!;
+    assert.equal(bar.children.length, 5);
+    const tabsEl = bar.children[2]!;
     assert.equal(tabsEl.dataset['part'], 'view-tabs');
     assert.equal(tabsEl.children[0]!.getAttribute('aria-selected'), 'false');
     assert.equal(tabsEl.children[1]!.getAttribute('aria-selected'), 'true');
@@ -3878,12 +4138,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
 
     breadcrumbs.value = [{ label: 'Quota' }, { label: 'Slot 1' }];
-    assert.equal(bar.children.length, 2, 'depth>1 detaches inline view-tabs so detail breadcrumb gets full width');
+    assert.equal(bar.children.length, 4, 'depth>1 detaches inline view-tabs so detail breadcrumb gets full width');
     assert.equal(bar.dataset['hasTabs'], undefined);
     assert.equal(tabsEl.hasAttribute('data-fade-start'), false);
     assert.equal(tabsEl.hasAttribute('data-fade-end'), false);
     breadcrumbs.value = [{ label: 'Quota' }];
-    assert.equal(bar.children.length, 3, 'returning to depth=1 restores inline view-tabs');
+    assert.equal(bar.children.length, 5, 'returning to depth=1 restores inline view-tabs');
 
     // Switching views with the same action id isolates DOM nodes and notifies prior onTriggerChange(null).
     view.value = 'agents';
@@ -3909,10 +4169,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(reloadBtn.hidden, false);
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
-    assert.equal(bar.children.length, 2);
+    assert.equal(bar.children.length, 4);
 
     // Leaf & depth-1 root-action breadcrumb unread badge updates in place (preserveDom, 99+ cap, hidden at 0).
-    const crumbList = bar.children[0]!.children[0]!;
+    const crumbList = bar.children[1]!.children[0]!;
     const setCrumbs = (next: readonly import('../topbar.ts').BreadcrumbSegment[]): void => {
       (breadcrumbs as unknown as { value: readonly import('../topbar.ts').BreadcrumbSegment[] }).value = next;
     };
@@ -3939,13 +4199,25 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       { label: 'Chat', action: { ...rootAct, indicator: true, indicatorCount: 3 } },
       { label: 'main', badge: 5, mentionBadge: 2 },
     ]);
+    const assertIconPill = (pill: FakeEl, icon: string, count: string, msg?: string): void => {
+      assert.equal(pill.children.length, 2, msg ?? `${icon} pill uses [icon, count] anatomy`);
+      assert.equal(pill.children[0]!.tagName, 'IMP-ICON', msg);
+      assert.equal(pill.children[0]!.getAttribute('name'), icon, msg);
+      assert.equal(pill.children[0]!.getAttribute('size'), '12', msg);
+      assert.equal(pill.children[0]!.getAttribute('aria-hidden'), 'true', msg);
+      assert.equal(pill.children[1]!.tagName, 'SPAN', msg);
+      assert.equal(pill.children[1]!.textContent, count, msg);
+    };
     const leafMention = leafLi.children[1]!;
     assert.equal(leafMention.dataset['part'], 'breadcrumb-mention-badge');
     assert.equal((leafMention as unknown as { tone: string; variant: string }).tone, 'warn');
     assert.equal((leafMention as unknown as { tone: string; variant: string }).variant, 'solid');
-    assert.equal(leafMention.textContent, '@2');
+    assertIconPill(leafMention, 'at-sign', '2');
+    const leafMentionIcon = leafMention.children[0]!;
+    const leafMentionCount = leafMention.children[1]!;
     assert.equal(leafMention.getAttribute('aria-label'), '2 unread mentions');
     assert.equal(leafLi.children[2], leafBadge, 'unread badge DOM node preserved after mention badge');
+    assert.equal(leafBadge.children.length, 0, 'generic badge without badgeIcon stays plain numeric');
     assert.equal(leafBadge.textContent, '3');
     assert.equal(leafBadge.getAttribute('aria-label'), '3 other unread');
     const rootBtn = crumbList.children[0]!.children[0]!;
@@ -3959,16 +4231,18 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       { label: 'main', badge: 2, mentionBadge: 2 },
     ]);
     assert.equal(leafLi.children[1], leafMention, 'mention badge DOM node preserved');
-    assert.equal(leafMention.textContent, '@2');
+    assert.equal(leafMention.children[0], leafMentionIcon, 'mention icon DOM preserved');
+    assert.equal(leafMention.children[1], leafMentionCount, 'mention count span DOM preserved');
+    assertIconPill(leafMention, 'at-sign', '2');
     assert.equal(leafBadge.hidden, true, 'mention-only hides redundant unread pill');
     assert.equal(rootDot.textContent, '@');
     assert.equal(rootDot.getAttribute('data-kind'), 'mention');
     assert.equal(rootBtn.getAttribute('data-indicator-mentions'), '1');
     assert.notEqual(rootBtn.getAttribute('data-has-mention-indicator'), null);
-    // Standalone thread mentionBadge (when badge is omitted) renders @M without clamping to 0.
+    // Standalone thread mentionBadge (when badge is omitted) renders at-sign + M without clamping to 0.
     setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main', mentionBadge: 1 }]);
     assert.equal(leafMention.hidden, false);
-    assert.equal(leafMention.textContent, '@1');
+    assertIconPill(leafMention, 'at-sign', '1');
     assert.equal(leafMention.getAttribute('aria-label'), '1 unread mention');
     assert.equal(leafBadge.hidden, true);
     assert.equal(rootDot.hidden, true);
@@ -3978,7 +4252,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(rootBtn.getAttribute('data-indicator-mentions'), null);
     setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main' }]);
     assert.equal(leafMention.hidden, true);
-    assert.equal(leafMention.textContent, '');
+    assert.equal(leafMention.children[0], leafMentionIcon, 'hiding mention badge preserves at-sign icon child');
+    assert.equal(leafMentionCount.textContent, '');
     assert.equal(leafMention.getAttribute('aria-label'), null);
     assert.equal(leafBadge.hidden, true);
     assert.equal(leafBadge.textContent, '');
@@ -3990,7 +4265,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(rootBadge.hidden, false);
     setCrumbs([{ label: 'Chat', action: { ...rootAct, badgeCount: 2, mentionBadgeCount: 1 } }]);
     const rootMention = rootLi.children.find((c) => c.dataset['part'] === 'breadcrumb-mention-badge')!;
-    assert.equal(rootMention.textContent, '@1');
+    assertIconPill(rootMention, 'at-sign', '1');
     assert.equal(rootBadge.textContent, '1');
     assert.equal(rootBadge.getAttribute('aria-label'), '1 other unread');
     setCrumbs([{ label: 'Chat', action: rootAct }, { label: 'main' }]);
@@ -4089,7 +4364,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(bMentBtn.getAttribute('data-focus-key'), 'fk-m');
     assert.equal(bMentPill.tagName, 'IMP-BADGE');
     assert.equal(bMentPill.getAttribute('aria-hidden'), 'true');
-    assert.equal(bMentPill.textContent, '@2');
+    assertIconPill(bMentPill, 'at-sign', '2');
     assert.equal((bMentPill as unknown as { tone: string; variant: string }).variant, 'solid');
     assert.equal(bUnBtn.tagName, 'BUTTON');
     assert.equal(bUnBtn.type, 'button');
@@ -4135,7 +4410,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     ]);
     assert.equal(bMentBtn.hidden, false, 'active mention badge stays visible at 0');
     assert.equal(bMentBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(bMentPill.textContent, '@0');
+    assertIconPill(bMentPill, 'at-sign', '0');
     assert.equal(bUnBtn.hidden, true);
     assert.equal(bUnBtn.children[0], bUnPill, 'hiding badge button keeps inner imp-badge');
     assert.equal(bUnPill.textContent, '');
@@ -4194,6 +4469,241 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       { label: 'Thread B', mentionBadge: 2 },
     ]);
     assert.equal(crumbList.children[1]!.children.find((c) => c.dataset['part'] === 'breadcrumb-mention-badge')!.tagName, 'IMP-BADGE');
+
+    // Orthogonal waiting-on breadcrumb badge beside @mention and unread (task-400).
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        waitingBadge: 4,
+        action: {
+          ...mkLeafAct(false, 'wleaf1'),
+          waitingBadgeAction: mkBadgeAct(false, 'w:1', '4 waiting on you, filter waiting on you'),
+        },
+      },
+    ]);
+    const wLeafLi = crumbList.children[1]!;
+    const wLeafBtn = wLeafLi.children[0]!;
+    const wBtn = wLeafLi.children.find((c) => c.dataset['part'] === 'breadcrumb-waiting-badge')!;
+    const wPill = wBtn.children[0]!;
+    const wIcon = wPill.children[0]!;
+    const wCount = wPill.children[1]!;
+    assert.equal(wBtn.tagName, 'BUTTON');
+    assert.equal(wBtn.hidden, false, 'waiting badge renders when unread is 0');
+    assert.equal(wBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(wBtn.getAttribute('aria-label'), '4 waiting on you, filter waiting on you');
+    assert.equal(wBtn.getAttribute('data-focus-key'), 'fk-w');
+    assert.equal((wPill as unknown as { tone: string; variant: string }).tone, 'warn');
+    assert.equal((wPill as unknown as { tone: string; variant: string }).variant, 'soft');
+    assert.equal(wIcon.tagName, 'IMP-ICON');
+    assert.equal(wIcon.getAttribute('name'), 'hourglass');
+    assert.equal(wCount.textContent, '4');
+    // Adding @mention and unread later inserts them BEFORE waiting without clamping or subtracting waiting.
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        badge: 3,
+        mentionBadge: 1,
+        waitingBadge: 105,
+        action: {
+          ...mkLeafAct(false, 'wleaf2'),
+          mentionBadgeAction: mkBadgeAct(false, 'wm:1', '1 unread mention, filter mentions'),
+          badgeAction: mkBadgeAct(false, 'wu:1', '2 other unread (3 total), filter unread'),
+          waitingBadgeAction: mkBadgeAct(true, 'w:2', '105 waiting on you, filter waiting on you'),
+        },
+      },
+    ]);
+    assert.deepEqual(
+      wLeafLi.children.slice(1).map((c) => c.dataset['part']),
+      ['breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge'],
+    );
+    assertIconPill(wLeafLi.children[1]!.children[0]!, 'at-sign', '1');
+    assert.equal(wLeafLi.children[2]!.children[0]!.textContent, '2', 'waiting is never subtracted from unread');
+    assert.equal(wLeafLi.children[3], wBtn, 'waiting button DOM preserved');
+    assert.equal(wPill.children[0], wIcon, 'hourglass icon DOM preserved');
+    assert.equal(wPill.children[1], wCount, 'count span DOM preserved');
+    assert.equal(wCount.textContent, '99+');
+    assert.equal(wBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal((wPill as unknown as { variant: string }).variant, 'solid');
+    wBtn.fireClick();
+    // Last wait resolves while pressed -> stays visible as 0; unpressing hides, preserves icon, and restores focus.
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        action: {
+          ...mkLeafAct(false, 'wleaf3'),
+          waitingBadgeAction: mkBadgeAct(true, 'w:0', '0 waiting on you, filter waiting on you'),
+        },
+      },
+    ]);
+    assert.equal(wBtn.hidden, false);
+    assert.equal(wBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(wCount.textContent, '0');
+    doc.activeElement = wBtn;
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        action: {
+          ...mkLeafAct(false, 'wleaf4'),
+          waitingBadgeAction: mkBadgeAct(false, 'w:off', '0 waiting on you, filter waiting on you'),
+        },
+      },
+    ]);
+    assert.equal(wBtn.hidden, true);
+    assert.equal(wBtn.getAttribute('aria-pressed'), null);
+    assert.equal(wPill.children[0], wIcon, 'hiding waiting badge keeps hourglass icon child');
+    assert.equal(wCount.textContent, '');
+    assert.equal(doc.activeElement, wLeafBtn, 'focus returns to leaf button when focused waiting 0 hides');
+    // Solo-channel depth-1 root shows waitingBadgeCount without badgeCount and hides at depth 2.
+    setCrumbs([{
+      label: 'Chat',
+      action: {
+        ...drawerRoot,
+        waitingBadgeCount: 2,
+        waitingBadgeAction: mkBadgeAct(false, 'rw:1', '2 waiting on you, filter waiting on you'),
+      },
+    }]);
+    const rWaitBtn = crumbList.children[0]!.children.find((c) => c.dataset['part'] === 'breadcrumb-waiting-badge')!;
+    assert.equal(rWaitBtn.hidden, false);
+    assert.equal(rWaitBtn.children[0]!.children[1]!.textContent, '2');
+    rWaitBtn.fireClick();
+    assert.deepEqual(badgeCalls.slice(-2), ['w:2', 'rw:1']);
+    setCrumbs([
+      { label: 'Chat', action: { ...drawerRoot, waitingBadgeCount: 2, waitingBadgeAction: mkBadgeAct(true, 'rw:2', '2 waiting') } },
+      { label: 'Thread C', waitingBadge: 1 },
+    ]);
+    assert.equal(rWaitBtn.hidden, true, 'depth-1 waiting badge hides when expanding to depth 2');
+    const passiveWait = crumbList.children[1]!.children.find((c) => c.dataset['part'] === 'breadcrumb-waiting-badge')!;
+    assert.equal(passiveWait.tagName, 'IMP-BADGE');
+    assert.equal(passiveWait.getAttribute('aria-label'), '1 waiting on you');
+    assert.equal(passiveWait.children[0]!.getAttribute('name'), 'hourglass');
+
+    // Parallel [icon + count] triad & opt-in badgeIcon (preserveDom, 0-pressed, icon swap, icon->plain, unknown icon, task-fw-c1689fcbe69ab2ea).
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        badge: 5,
+        badgeIcon: 'mail',
+        mentionBadge: 2,
+        waitingBadge: 3,
+        action: {
+          ...mkLeafAct(false, 'p1'),
+          badgeIcon: 'mail',
+          mentionBadgeAction: mkBadgeAct(false, 'pm:1', '2 unread mentions, filter mentions'),
+          badgeAction: mkBadgeAct(false, 'pu:1', '3 other unread (5 total), filter unread'),
+          waitingBadgeAction: mkBadgeAct(false, 'pw:1', '3 waiting on you, filter waiting on you'),
+        },
+      },
+    ]);
+    const pLi = crumbList.children[1]!;
+    const pMentBtn = pLi.children.find((c) => c.dataset['part'] === 'breadcrumb-mention-badge')!;
+    const pUnBtn = pLi.children.find((c) => c.dataset['part'] === 'breadcrumb-badge')!;
+    const pWaitBtn = pLi.children.find((c) => c.dataset['part'] === 'breadcrumb-waiting-badge')!;
+    assertIconPill(pMentBtn.children[0]!, 'at-sign', '2');
+    assertIconPill(pUnBtn.children[0]!, 'mail', '3');
+    assertIconPill(pWaitBtn.children[0]!, 'hourglass', '3');
+    const pUnPill = pUnBtn.children[0]!;
+    const pUnIcon = pUnPill.children[0]!;
+    const pUnCount = pUnPill.children[1]!;
+    // Count drop to 0 while pressed retains mail icon via action.badgeIcon with identical DOM nodes.
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        action: {
+          ...mkLeafAct(true, 'p2'),
+          badgeIcon: 'mail',
+          badgeAction: mkBadgeAct(true, 'pu:0', '0 unread, filter unread'),
+        },
+      },
+    ]);
+    assert.equal(pUnBtn.hidden, false);
+    assert.equal(pUnBtn.children[0], pUnPill);
+    assert.equal(pUnPill.children[0], pUnIcon, 'unread icon DOM preserved at pressed 0');
+    assert.equal(pUnPill.children[1], pUnCount, 'unread count span DOM preserved at pressed 0');
+    assertIconPill(pUnPill, 'mail', '0');
+    // Hiding keeps icon child; swapping badgeIcon updates name in place; clearing/unknown icon strips children even at equal count.
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        action: {
+          ...mkLeafAct(false, 'p3'),
+          badgeIcon: 'mail',
+          badgeAction: mkBadgeAct(false, 'pu:off', '0 unread, filter unread'),
+        },
+      },
+    ]);
+    assert.equal(pUnBtn.hidden, true);
+    assert.equal(pUnPill.children[0], pUnIcon);
+    assert.equal(pUnCount.textContent, '');
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        badge: 3,
+        badgeIcon: 'inbox',
+        action: {
+          ...mkLeafAct(false, 'p4'),
+          badgeIcon: 'mail',
+          badgeAction: mkBadgeAct(false, 'pu:3', '3 unread, filter unread'),
+        },
+      },
+    ]);
+    assert.equal(pUnPill.children[0], pUnIcon, 'segment badgeIcon overrides action.badgeIcon in place');
+    assertIconPill(pUnPill, 'inbox', '3');
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        badge: 3,
+        action: {
+          ...mkLeafAct(false, 'p5'),
+          badgeAction: mkBadgeAct(false, 'pu:plain', '3 items'),
+        },
+      },
+    ]);
+    assert.equal(pUnPill.children.length, 0, 'omitting badgeIcon strips stale icon children at unchanged count');
+    assert.equal(pUnPill.textContent, '3');
+    setCrumbs([
+      { label: 'Chat', action: drawerRoot },
+      {
+        label: 'main',
+        badge: 4,
+        badgeIcon: 'not-a-real-icon',
+        action: {
+          ...mkLeafAct(false, 'p6'),
+          badgeAction: mkBadgeAct(false, 'pu:bad', '4 items'),
+        },
+      },
+    ]);
+    assert.equal(pUnPill.children.length, 0, 'unknown badgeIcon falls back to plain numeric without missing glyph');
+    assert.equal(pUnPill.textContent, '4');
+    // Depth-1 solo root honors rootAction.badgeIcon (and rootSeg.badgeIcon fallback); plain-root leaf honors badgeIcon opt-in.
+    setCrumbs([{
+      label: 'Chat',
+      action: {
+        ...drawerRoot,
+        badgeIcon: 'mail',
+        badgeAction: mkBadgeAct(true, 'pru:0', '0 unread, filter unread'),
+      },
+    }]);
+    const prUnBtn = crumbList.children[0]!.children.find((c) => c.dataset['part'] === 'breadcrumb-badge')!;
+    assertIconPill(prUnBtn.children[0]!, 'mail', '0');
+    setCrumbs([{ label: 'Chat', badge: 2, badgeIcon: 'inbox', action: drawerRoot }]);
+    const prPassive = crumbList.children[0]!.children.find((c) => c.dataset['part'] === 'breadcrumb-badge')!;
+    assert.equal(prPassive.tagName, 'IMP-BADGE');
+    assertIconPill(prPassive, 'inbox', '2');
+    setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Open', badge: 6, badgeIcon: 'mail' }]);
+    const plainIconBadge = crumbList.children[1]!.children.find((c) => c.dataset['part'] === 'breadcrumb-badge')!;
+    assertIconPill(plainIconBadge, 'mail', '6');
+    setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Open', badge: 6 }]);
+    assert.equal(plainIconBadge.children.length, 0, 'plain-root badge reverts to plain numeric without badgeIcon');
+    assert.equal(plainIconBadge.textContent, '6');
     ac.abort();
 
     // Sync chip compact-icon review mode + hideReview (mobile thread view) semantics.
@@ -4235,7 +4745,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       },
     });
     const sBar = syncRoot.children[0]!;
-    const sRight = sBar.children[1]!;
+    const sRight = sBar.children[2]!;
     const findChip = () => sRight.children.find((c) => c.dataset['part'] === 'sync-chip') ?? null;
     const chip0 = findChip()!;
     assert.ok(chip0, 'review chip mounted when hideReview=false');
@@ -4454,7 +4964,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const root = doc.createElement('div');
     const rail = doc.createElement('div');
     const view = signal('agents');
-    const canGoBack = signal(false);
     const unreadMention = signal(false);
     const unreadCount = signal(0);
     const unreadMentionCount = signal(0);
@@ -4480,7 +4989,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     );
     const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
       view,
-      canGoBack,
       pages: pagesSig,
       pageUnread,
       pendingRestartCount,
@@ -5270,6 +5778,91 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(wbMod.collectPageEscapeUnwindKeys(notesPg, { view: 'notes', sub: 's-2', tag: 'keep' }), ['sub']);
   });
 
+  it('resolves Escape filter-clearing precedence ladder and collectPageEscapeFilterKeys (task-392)', async () => {
+    const wbMod = await import('../index.ts');
+    const chatPg = TEST_PAGES.byId.get('chat')!;
+    const tasksPg = TEST_PAGES.byId.get('tasks')!;
+    const quotaPg = TEST_PAGES.byId.get('quota')!;
+    const fwPg = TEST_PAGES.byId.get('flywheel')!;
+    const settingsPg = TEST_PAGES.byId.get('settings')!;
+    const diffPg = wbMod.normalizeWorkbenchPageInput({
+      id: 'diff', plugin: 'diff', title: 'Diff', icon: 'code', nav: 'none',
+      mode: 'module', layout: 'pane', widget: 'diff.view',
+      params: ['change', 'rev', 'base', 'tab', 'task', 'section', 'focus', 'scope', 'filter', 'q'],
+      filterParams: ['tab', 'filter', 'q'],
+      unwindParams: ['focus', 'section', 'base', 'rev', 'change'],
+    })!;
+    const viewsPg = wbMod.normalizeWorkbenchPageInput({
+      id: 'views', plugin: 'views', title: 'Views', icon: 'eye', nav: 'primary',
+      mode: 'module', layout: 'split', widget: 'views.catalog', detailWidget: 'views.host', detailParam: 'view_id',
+      params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+      paramDefaults: { status: 'active' },
+      filterParams: ['tab', 'origin', 'status', 'q'],
+      unwindParams: ['section', 'view_id'],
+    })!;
+    const base = {
+      topLayer: 'pane' as const,
+      hasOverlay: false,
+      omniboxPopupOpen: false,
+      pageSearchOpen: false,
+      constructOpen: false,
+      constructFocused: false,
+      constructTarget: null as 'split' | 'tab' | null,
+      nonEmptyEditable: false,
+      page: chatPg,
+      params: { view: 'chat', channel: 'ops', thread: 't-1', filter: 'waiting', q: 'foo' },
+      detailFocused: true,
+      detailFilterActive: true,
+      primaryFilterActive: true,
+    };
+
+    // Strict ladder: overlay -> non-base/pane -> page search -> omnibox popup -> focused/tab construct
+    // -> non-empty non-filter editable blur -> focused detail filter -> detail unwind -> unfocused construct
+    // -> primary filter -> none.
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, hasOverlay: true }), { kind: 'none' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer: 'popover' }), { kind: 'none' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, pageSearchOpen: true, omniboxPopupOpen: true }), { kind: 'close_page_search' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, omniboxPopupOpen: true }), { kind: 'none' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, constructOpen: true, constructTarget: 'tab' }), { kind: 'dismiss_construct' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, constructOpen: true, constructTarget: 'split', constructFocused: true }), { kind: 'dismiss_construct' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, nonEmptyEditable: true }), { kind: 'blur_editable' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction(base), { kind: 'clear_filter', scope: 'detail' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, detailFocused: false }), { kind: 'unwind_detail', keys: ['thread'] });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, detailFilterActive: false }), { kind: 'unwind_detail', keys: ['thread'] });
+    assert.deepEqual(
+      wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat', filter: 'waiting' }, detailFocused: false, detailFilterActive: false, constructOpen: true, constructTarget: 'split' }),
+      { kind: 'dismiss_construct' },
+    );
+    assert.deepEqual(
+      wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat', filter: 'waiting' }, detailFocused: false, detailFilterActive: false, nonEmptyEditable: true }),
+      { kind: 'blur_editable' },
+    );
+    assert.deepEqual(
+      wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat', filter: 'waiting' }, detailFocused: false, detailFilterActive: false }),
+      { kind: 'clear_filter', scope: 'primary' },
+    );
+    // Focused filter input clears its own scope immediately even when non-empty or while detail is open.
+    assert.deepEqual(
+      wbMod.resolveWorkbenchEscapeAction({ ...base, detailFocused: false, detailFilterActive: false, nonEmptyEditable: true, filterInputFocused: true }),
+      { kind: 'clear_filter', scope: 'primary' },
+    );
+    assert.deepEqual(
+      wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat' }, detailFocused: false, detailFilterActive: false, primaryFilterActive: false }),
+      { kind: 'none' },
+    );
+
+    // collectPageEscapeFilterKeys strips only active filter params and preserves navigation/window context.
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(chatPg, { view: 'chat', channel: 'ops', q: 'all', filter: 'waiting' }), ['q', 'filter']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(tasksPg, { view: 'tasks', tab: 'explore', scope: 'all', status: 'all', filter: 'needs_you', q: '#ui' }), ['filter', 'q']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(quotaPg, { view: 'quota', tab: 'models', window: '7d', q: 'pro' }), ['q']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(fwPg, { view: 'flywheel', window: '4d', executor: 'local', source: 'all' }), ['executor']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(settingsPg, { view: 'settings', section: 'ui', q: 'k', modified: '1' }), ['q', 'modified']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(diffPg, { view: 'diff', change: 'cl:1', rev: '2', base: '1', tab: 'files', filter: 'unresolved', q: 'x' }), ['filter', 'q']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workspace: 'ws-1', origin: 'all', status: 'active', q: '' }), []);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workspace: 'ws-1', origin: 'plugin', status: 'all', q: 'foo' }), ['origin', 'status', 'q']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(undefined, { view: 'adhoc', q: 'z', filter: 'f' }), ['q', 'filter']);
+  });
+
   it('reserves shell, topbar, and settings geometry for zero-CLS loading and single-pass reveal', () => {
     const shellCss = readFileSync(resolve(WB_UI, 'shell.css'), 'utf8');
     const shellTs = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
@@ -5289,8 +5882,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.ok(hideIdx > 0 && sizesIdx > hideIdx, 'detailPane.hidden must update before split.sizes');
     assert.match(shellTs, /desktopSplit !== entry\.lastDesktopSplit && entry\.lastVisibleFeedKey === streamKey/);
 
-    // Topbar title keeps stable block-size and inline-start offset across root-action/depth hydration.
-    assert.match(topbarCss, /\.imp-wb-topbar-title\s*\{[^}]*min-block-size:\s*var\(--imp-control-md\);[^}]*margin-inline-start:\s*calc\(0px - var\(--imp-space-2\)\);/s);
+    // Topbar Back and title keep stable block-size and inline-start offset across root-action/depth hydration (0px overlap).
+    assert.match(topbarCss, /\.imp-wb-back-btn\s*\{[^}]*margin-inline-start:\s*calc\(0px - var\(--imp-space-2\)\);/s);
+    assert.match(topbarCss, /\.imp-wb-topbar-title\s*\{[^}]*min-block-size:\s*var\(--imp-control-md\);[^}]*margin-inline-start:\s*calc\(0px - var\(--imp-space-1\)\);/s);
     assert.match(topbarCss, /\.imp-wb-topbar-tab-count\s*\{[^}]*min-inline-size:\s*1ch;[^}]*font-variant-numeric:\s*tabular-nums lining-nums;/s);
 
     // Settings reserves scrollbar gutter, single-line meta row, first category visibility, and opacity-only reveal.
@@ -5326,62 +5920,62 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
 
     // Capability gating (strictly auth.device_tokens).
-    assert.equal(wb.hasDeviceAuthCapability(null), false);
-    assert.equal(wb.hasDeviceAuthCapability({}), false);
-    assert.equal(wb.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1'], auth_modes: ['device_pair'] }), false);
-    assert.equal(wb.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1', 'auth.device_tokens'] }), true);
+    assert.equal(settingsMod.hasDeviceAuthCapability(null), false);
+    assert.equal(settingsMod.hasDeviceAuthCapability({}), false);
+    assert.equal(settingsMod.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1'], auth_modes: ['device_pair'] }), false);
+    assert.equal(settingsMod.hasDeviceAuthCapability({ capabilities: ['ops.dedupe_v1', 'auth.device_tokens'] }), true);
 
     // Scope & caller permissions.
-    assert.equal(wb.primaryDeviceScope(['read_only']), 'read_only');
-    assert.equal(wb.primaryDeviceScope(['read_only', 'owner']), 'owner');
+    assert.equal(settingsMod.primaryDeviceScope(['read_only']), 'read_only');
+    assert.equal(settingsMod.primaryDeviceScope(['read_only', 'owner']), 'owner');
     const ownerSelf = mkDev({ device_id: 'dev_a', current: true, scopes: ['owner'], created_at_ms: 100 });
     const roSelf = mkDev({ device_id: 'dev_ro', current: true, scopes: ['read_only'], created_at_ms: 100 });
     const otherNew = mkDev({ device_id: 'dev_b', created_at_ms: 300 });
     const otherOld = mkDev({ device_id: 'dev_c', created_at_ms: 200 });
     const revoked = mkDev({ device_id: 'dev_r', created_at_ms: 999, revoked_at_ms: 1000, revoke_reason: 'revoked' });
 
-    assert.equal(wb.isReadOnlyDeviceCaller([]), false);
-    assert.equal(wb.isReadOnlyDeviceCaller([otherNew]), false);
-    assert.equal(wb.isReadOnlyDeviceCaller([ownerSelf, otherNew]), false);
-    assert.equal(wb.isReadOnlyDeviceCaller([roSelf, otherNew]), true);
+    assert.equal(settingsMod.isReadOnlyDeviceCaller([]), false);
+    assert.equal(settingsMod.isReadOnlyDeviceCaller([otherNew]), false);
+    assert.equal(settingsMod.isReadOnlyDeviceCaller([ownerSelf, otherNew]), false);
+    assert.equal(settingsMod.isReadOnlyDeviceCaller([roSelf, otherNew]), true);
 
-    assert.equal(wb.canRevokePairedDevice(otherNew, false), true);
-    assert.equal(wb.canRevokePairedDevice(otherNew, true), false);
-    assert.equal(wb.canRevokePairedDevice(roSelf, true), true);
-    assert.equal(wb.canRevokePairedDevice(revoked, false), false);
+    assert.equal(settingsMod.canRevokePairedDevice(otherNew, false), true);
+    assert.equal(settingsMod.canRevokePairedDevice(otherNew, true), false);
+    assert.equal(settingsMod.canRevokePairedDevice(roSelf, true), true);
+    assert.equal(settingsMod.canRevokePairedDevice(revoked, false), false);
 
     assert.deepEqual(
-      wb.sortPairedDevices([revoked, otherOld, otherNew, ownerSelf]).map((d) => d.device_id),
+      settingsMod.sortPairedDevices([revoked, otherOld, otherNew, ownerSelf]).map((d) => d.device_id),
       ['dev_a', 'dev_b', 'dev_c', 'dev_r'],
     );
 
     // Filter matching.
     const labeled = mkDev({ device_id: 'dev_px', label: 'Pixel 9', platform: 'android', scopes: ['read_only'] });
-    assert.equal(wb.matchesPairedDevicesFilter('', false, '', [labeled]), true);
-    assert.equal(wb.matchesPairedDevicesFilter('', true, '', [labeled]), false);
-    assert.equal(wb.matchesPairedDevicesFilter('', false, 'paired-devices', []), true);
-    assert.equal(wb.matchesPairedDevicesFilter('', false, 'devices', []), true);
-    assert.equal(wb.matchesPairedDevicesFilter('', false, 'general', []), true);
-    assert.equal(wb.matchesPairedDevicesFilter('', false, 'models', []), false);
-    assert.equal(wb.matchesPairedDevicesFilter('qr code', false, '', []), true);
-    assert.equal(wb.matchesPairedDevicesFilter('pixel', false, '', [labeled]), true);
-    assert.equal(wb.matchesPairedDevicesFilter('android', false, '', [labeled]), true);
-    assert.equal(wb.matchesPairedDevicesFilter('nonexistent-xyz', false, '', [labeled]), false);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', false, '', [labeled]), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', true, '', [labeled]), false);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', false, 'paired-devices', []), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', false, 'devices', []), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', false, 'general', []), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('', false, 'models', []), false);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('qr code', false, '', []), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('pixel', false, '', [labeled]), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('android', false, '', [labeled]), true);
+    assert.equal(settingsMod.matchesPairedDevicesFilter('nonexistent-xyz', false, '', [labeled]), false);
 
     // Countdown & clock-skew-safe deadline.
-    assert.equal(wb.computePairingDeadlineMs({ expires_in: 300, expires_at_ms: 999 }, 10_000), 310_000);
-    assert.equal(wb.computePairingDeadlineMs({ expires_in: 0, expires_at_ms: 999_999 }, 10_000), 10_000);
-    assert.equal(wb.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: 55_000 }, 10_000), 55_000);
-    assert.equal(wb.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: Number.NaN }, 10_000), 10_000);
-    assert.equal(wb.formatPairingCountdown(-500), '0:00');
-    assert.equal(wb.formatPairingCountdown(1), '0:01');
-    assert.equal(wb.formatPairingCountdown(300_000), '5:00');
-    assert.equal(wb.formatPairingCountdown(3_600_000), '1:00:00');
+    assert.equal(settingsMod.computePairingDeadlineMs({ expires_in: 300, expires_at_ms: 999 }, 10_000), 310_000);
+    assert.equal(settingsMod.computePairingDeadlineMs({ expires_in: 0, expires_at_ms: 999_999 }, 10_000), 10_000);
+    assert.equal(settingsMod.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: 55_000 }, 10_000), 55_000);
+    assert.equal(settingsMod.computePairingDeadlineMs({ expires_in: Number.NaN, expires_at_ms: Number.NaN }, 10_000), 10_000);
+    assert.equal(settingsMod.formatPairingCountdown(-500), '0:00');
+    assert.equal(settingsMod.formatPairingCountdown(1), '0:01');
+    assert.equal(settingsMod.formatPairingCountdown(300_000), '5:00');
+    assert.equal(settingsMod.formatPairingCountdown(3_600_000), '1:00:00');
 
     // ISO/IEC 18004 byte-mode ECC-M QR golden vectors (verified against python-qrcode) & bounds.
     const qrHash = (q: import('../index.ts').QrMatrix) =>
       createHash('sha256').update(Array.from(q.modules).join('')).digest('hex');
-    const qHello = wb.encodeQrMatrix('hello');
+    const qHello = settingsMod.encodeQrMatrix('hello');
     assert.ok(qHello);
     assert.equal(qHello.version, 1);
     assert.equal(qHello.size, 21);
@@ -5390,14 +5984,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
     const pairUri =
       'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net%2Fimp&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2';
-    const qPair = wb.encodeQrMatrix(pairUri);
+    const qPair = settingsMod.encodeQrMatrix(pairUri);
     assert.ok(qPair);
     assert.equal(qPair.version, 8);
     assert.equal(qPair.size, 49);
     assert.equal(qPair.mask, 2);
     assert.equal(qrHash(qPair), '18b02e3b3a816677f66845fa59183d5c4bfa9b6f194bea295566a3ccd50f8790');
 
-    const pathD = wb.qrMatrixToSvgPath(qPair, 4);
+    const pathD = settingsMod.qrMatrixToSvgPath(qPair, 4);
     let pathDark = 0;
     for (const m of pathD.matchAll(/M(\d+) (\d+)h(\d+)v1h-\3z/g)) {
       assert.ok(Number(m[1]) >= 4 && Number(m[2]) >= 4);
@@ -5405,10 +5999,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
     const matrixDark = qPair.modules.reduce((acc, v) => acc + v, 0);
     assert.equal(pathDark, matrixDark);
-    assert.equal(wb.encodeQrMatrix(''), null);
-    assert.equal(wb.encodeQrMatrix('x'.repeat(450))?.version, 16);
-    assert.equal(wb.encodeQrMatrix('x'.repeat(451)), null);
-    assert.equal(wb.encodeQrMatrix('café-日本語')?.version, 2);
+    assert.equal(settingsMod.encodeQrMatrix(''), null);
+    assert.equal(settingsMod.encodeQrMatrix('x'.repeat(450))?.version, 16);
+    assert.equal(settingsMod.encodeQrMatrix('x'.repeat(451)), null);
+    assert.equal(settingsMod.encodeQrMatrix('café-日本語')?.version, 2);
 
     // ImpClient-backed HTTP wrapper (subpath baseUrl, cache: no-store, URI sanitization, encoding, status).
     const calls: Array<{ url: string; method: string; cache: string | undefined; body: string | null }> = [];
@@ -5451,7 +6045,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
     const backend = wb.createHttpWorkbenchBackend(client);
     const hello = await backend.settings.getHello!();
-    assert.equal(wb.hasDeviceAuthCapability(hello), true);
+    assert.equal(settingsMod.hasDeviceAuthCapability(hello), true);
     const listed = await backend.settings.listDevices!();
     assert.equal(listed.length, 1);
     assert.equal(listed[0]?.device_id, 'dev_px');
@@ -5725,7 +6319,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const ac = new AbortController();
       const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap(false));
       let listCalls = 0;
-      wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      settingsMod.mountWorkbenchSettings(root as unknown as HTMLElement, {
         api: {
           getSettings: async () => snap.peek()!,
           getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
@@ -5751,6 +6345,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       snap.value = mkSnap(true);
       await flush();
       assert.equal(sec.hidden, false);
+      assert.equal(byAction(sec, 'toggle-disclosure')!.getAttribute('aria-expanded'), 'false');
+      assert.equal(byPart(sec, 'devices-notice'), undefined);
+      byAction(sec, 'toggle-disclosure')!.click();
       assert.equal(byPart(sec, 'devices-notice')!.hidden, false);
       assert.match(byPart(sec, 'devices-notice')!.title, /Restart required/);
       assert.equal(listCalls, 0);
@@ -5770,7 +6367,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       let inClick = false;
       let syncCalls = 0;
       let failNext = true;
-      wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      settingsMod.mountWorkbenchSettings(root as unknown as HTMLElement, {
         api: {
           getSettings: async () => snap.peek()!,
           getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
@@ -5800,6 +6397,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       });
       await flush();
       const sec = byPart(root, 'offline-shell')!;
+      assert.equal(byAction(sec, 'toggle-disclosure')!.getAttribute('aria-expanded'), 'false');
+      assert.equal(byAction(sec, 'clear-shell-cache'), undefined);
+      byAction(sec, 'toggle-disclosure')!.click();
       const clearBtn = byAction(sec, 'clear-shell-cache')!;
       const notice = byPart(sec, 'offline-shell-notice')!;
       assert.equal(sec.hidden, false);
@@ -5852,7 +6452,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         expires_at_ms: Date.now() + 5_000,
       });
 
-      const mounted = wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      const mounted = settingsMod.mountWorkbenchSettings(root as unknown as HTMLElement, {
         api: {
           getSettings: async () => snap.peek()!,
           getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
@@ -5884,6 +6484,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
       const sec = byPart(root, 'paired-devices')!;
       assert.equal(sec.hidden, false);
+      byAction(sec, 'toggle-disclosure')!.click();
       assert.equal(byPart(sec, 'devices-state')!.hidden, false);
       assert.equal(byPart(sec, 'devices-state')!.kind, 'empty');
       assert.equal(byAction(sec, 'pair-device')!.hidden, true);
@@ -5994,7 +6595,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'active');
 
       serverDevices.push(mkDev({ device_id: 'dev_new', label: 'Tablet', scopes: ['read_only'], created_at_ms: offer2Start + 500 }));
-      t.mock.timers.tick(wb.PAIR_POLL_INTERVAL_MS);
+      t.mock.timers.tick(settingsMod.PAIR_POLL_INTERVAL_MS);
       await flush();
       assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'consumed');
       assert.equal(byPart(dlg, 'pair-code')!.textContent, '');
@@ -6096,7 +6697,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       let listMode: 'err' | 'ro' | 'all_revoked' | 'owner_403' = 'err';
       let startMode: '403' | 'ok' = '403';
 
-      const mounted = wb.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      const mounted = settingsMod.mountWorkbenchSettings(root as unknown as HTMLElement, {
         api: {
           getSettings: async () => snap.peek()!,
           getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
@@ -6146,6 +6747,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       await flush();
       const sec = byPart(root, 'paired-devices')!;
       assert.equal(sec.hidden, false);
+      byAction(sec, 'toggle-disclosure')!.click();
       assert.equal(byPart(sec, 'devices-state')!.kind, 'offline');
 
       // Reconnect -> 500 error card -> Retry loads read_only caller view.
@@ -7012,7 +7614,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const ac = new AbortController();
     const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
       view: signal('chat'),
-      canGoBack: signal(false),
       pages: signal([TEST_PAGES.byId.get('chat')!, wb.SETTINGS_PAGE_DESCRIPTOR]),
       pendingRestartCount: signal(0),
       keyboardOpen: signal(false),
@@ -7340,8 +7941,16 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       hidden = false;
       disabled = false;
       inert = false;
-      tabIndex = 0;
+      _tabIndex = 0;
+      get tabIndex(): number { return this._tabIndex; }
+      set tabIndex(v: number) { this._tabIndex = v; this.attrs.set('tabindex', String(v)); }
       constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 ? (this.parentNode.children[i + 1] ?? null) : null;
+      }
       setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
       getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
       removeAttribute(k: string): void { this.attrs.delete(k); }
@@ -7479,7 +8088,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const ac = new AbortController();
       const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
         view: signal('chat'),
-        canGoBack: signal(false),
         pages: signal<readonly wb.WorkbenchPageDescriptor[]>([
           TEST_PAGES.byId.get('chat')!,
           wb.SETTINGS_PAGE_DESCRIPTOR,
@@ -7504,6 +8112,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         onExpandedChange: (exp) => expandedEvents.push(exp),
       });
 
+      const { hasIcon, RTL_FLIP_ICONS } = await import('@imp/components/icon');
+      assert.equal(hasIcon('menu'), true, 'menu hamburger glyph must be registered');
+      assert.equal(RTL_FLIP_ICONS.has('menu'), false, 'menu hamburger glyph must not flip in RTL');
+
       const nav = mounted.navElement as unknown as FakeEl;
       const toggle = mounted.railToggle as unknown as FakeEl;
       assert.ok(toggle, 'railToggle mounted when railRoot is provided');
@@ -7515,12 +8127,22 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(toggle.getAttribute('aria-label'), 'Collapse navigation');
       assert.equal(nav.dataset['expanded'], 'true');
       assert.equal(rail.dataset['expanded'], 'true');
-      assert.equal(rail.children[0], nav, 'nav precedes rail footer in DOM/Tab order');
-      assert.equal(toggle.parentNode, rail.children[1]);
-
+      const railHeader = rail.children[0]!;
+      assert.equal(railHeader.className, 'imp-wb-rail-header');
+      assert.equal(railHeader.dataset['part'], 'rail-header');
+      assert.equal(railHeader.getAttribute('data-safe-work-rect'), '', 'rail header scopes toggle tooltip safeWorkRect');
+      assert.equal(toggle.parentNode, railHeader, 'toggle lives in top rail header');
+      assert.equal(rail.children[1], nav, 'rail header precedes nav in DOM/Tab order');
       const labelOf = (btn: FakeEl) => btn.children.find((c) => c.dataset['part'] === 'nav-label');
       const chatBtn = nav.children.find((c) => c.dataset['slotId'] === 'chat')!;
-      assert.equal(labelOf(mounted.buttons.back as unknown as FakeEl)?.textContent, 'Back');
+      assert.equal(nav.children[0], chatBtn, 'first view slot (Chat) is first item inside nav below header');
+      assert.equal(nav.children.some((c) => c.dataset['slotId'] === 'back' || c.id === 'imp-wb-btn-back'), false, 'Back must not mount in unified nav');
+      assert.equal(chatBtn.tabIndex, 0, 'roving tabindex starts at the first view slot');
+      assert.equal((mounted.buttons.settings as unknown as FakeEl).tabIndex, -1, 'settings must not capture initial roving tabindex');
+      assert.equal(toggle.children.length, 1, 'hamburger toggle is icon-only');
+      assert.equal(toggle.children[0]!.name, 'menu');
+
+      assert.equal(labelOf(toggle), undefined, 'hamburger toggle carries no inline nav-label');
       assert.equal(labelOf(chatBtn)?.textContent, 'Chat');
       assert.equal(labelOf(mounted.buttons.settings as unknown as FakeEl)?.textContent, 'Settings');
       const tasksBtn = nav.children.find((c) => c.dataset['slotId'] === 'tasks')!;
@@ -7530,33 +8152,48 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const widgetBtn = widgetHost.querySelector('button')!;
       assert.equal(labelOf(widgetBtn)?.textContent, 'Agents', 'mountWidget slot receives aligned nav label');
 
-      // Tooltips suppressed while expanded (popover-internal tooltip untouched).
+      // Duplicate tooltips suppressed on labeled nav items while expanded; icon-only toggle & popover-internal tooltip stay enabled.
       const chatTip = nav.children.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === chatBtn.id)!;
       const tasksTip = nav.children.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === tasksBtn.id)!;
       const widgetTip = widgetHost.children[1]!;
       const innerPopTip = widgetHost.children[2]!.children[0]!;
-      const toggleTip = rail.children[1]!.children.find((c) => c.tagName === 'IMP-TOOLTIP')!;
-      for (const t of [chatTip, tasksTip, widgetTip, toggleTip]) {
+      const toggleTip = railHeader.children.find((c) => c.tagName === 'IMP-TOOLTIP')!;
+      for (const t of [chatTip, tasksTip, widgetTip]) {
         assert.equal(t.getAttribute('placement'), 'end');
         assert.notEqual(t.getAttribute('disabled'), null, 'expanded rail suppresses duplicate tooltips');
       }
+      assert.equal(toggleTip.getAttribute('placement'), 'end');
+      assert.equal(toggleTip.getAttribute('disabled'), null, 'icon-only toggle tooltip stays enabled while expanded');
+      assert.equal(toggleTip.getAttribute('text'), 'Collapse navigation');
       assert.equal(innerPopTip.getAttribute('disabled'), null, 'tooltip inside popover stays enabled');
 
-      // Click & keyboard activation dispatch workbench.nav.toggle_rail.
+      // Click & keyboard activation immediately dismiss any open toggle tooltip and dispatch workbench.nav.toggle_rail.
+      let popOpen = true;
+      let hideCalls = 0;
+      const tipPop = toggleTip as unknown as FakeEl & { matches: (s: string) => boolean; hidePopover: () => void };
+      tipPop.matches = (s) => s === ':popover-open' && popOpen;
+      tipPop.hidePopover = () => { popOpen = false; hideCalls++; };
+      toggleTip.setAttribute('open', '');
       toggle.emit('click', { detail: 1 });
+      assert.equal(toggleTip.getAttribute('open'), null);
+      assert.equal(hideCalls, 1, 'activating toggle hides open tooltip popover immediately');
       toggle.emit('click', { detail: 0 });
       assert.deepEqual(dispatched, [
         { id: 'workbench.nav.toggle_rail', source: 'pointer' },
         { id: 'workbench.nav.toggle_rail', source: 'keyboard' },
       ]);
 
-      // Collapse re-enables end-placed tooltips and updates aria-expanded/label/icon.
+      // Collapse re-enables end-placed nav tooltips, updates aria-expanded/label, keeps menu icon & dismisses open toggle tooltip.
+      popOpen = true;
+      toggleTip.setAttribute('open', '');
       railCollapsed.value = true;
       assert.equal(nav.dataset['expanded'], 'false');
       assert.equal(rail.dataset['expanded'], 'false');
       assert.equal(toggle.getAttribute('aria-expanded'), 'false');
       assert.equal(toggle.getAttribute('aria-label'), 'Expand navigation');
-      assert.equal(toggle.children[0]!.name, 'chevron-right');
+      assert.equal(toggle.children[0]!.name, 'menu');
+      assert.equal(toggleTip.getAttribute('open'), null);
+      assert.equal(hideCalls, 2, 'state change dismisses open toggle tooltip popover immediately');
       for (const t of [chatTip, tasksTip, widgetTip, toggleTip]) {
         assert.equal(t.getAttribute('disabled'), null, 'collapsed rail re-enables end tooltips');
         assert.equal(t.getAttribute('placement'), 'end');
@@ -7577,34 +8214,78 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(nav.parentNode, mounted.element as unknown as FakeEl);
       assert.equal(nav.dataset['expanded'], 'false');
       assert.equal(rail.hidden, true);
+      assert.equal(railHeader.hidden, true);
       assert.equal(toggle.hidden, true);
       assert.equal(toggle.inert, true);
+      assert.notEqual(toggleTip.getAttribute('disabled'), null, 'mobile suppresses hidden toggle tooltip');
       assert.equal(chatTip.getAttribute('placement'), 'top');
       assert.equal(chatTip.getAttribute('disabled'), null);
       assert.equal(doc.activeElement, chatBtn, 'focus on hidden toggle transfers to active nav button');
 
       resizeTo(1440);
-      assert.equal(rail.children[0], nav, 'nav returns ahead of rail footer');
+      assert.equal(rail.children[0], railHeader, 'rail header remains above nav after returning from mobile');
+      assert.equal(rail.children[1], nav, 'nav returns directly below rail header');
       assert.equal(nav.dataset['expanded'], 'false', 'desktop collapsed preference preserved after tablet+phone');
+      assert.equal(railHeader.hidden, false);
       assert.equal(toggle.hidden, false);
       assert.equal(toggle.inert, false);
+      assert.equal(toggleTip.getAttribute('disabled'), null);
+      assert.equal(toggleTip.getAttribute('text'), 'Expand navigation');
       assert.equal(doc.activeElement, chatBtn, 'nav button focus preserved');
       assert.deepEqual(expandedEvents, [true, false, true, false]);
 
-      // Dynamic slot removal keeps settings last and cleans up footer on abort.
+      // Dynamic slot removal keeps settings last and cleans up header on abort; reserved 'back' slot is rejected.
+      slots.value = [{
+        id: 'back',
+        plugin: 'rogue',
+        region: 'bottom-nav',
+        order: 1,
+        icon: 'arrow-left',
+        ariaLabel: 'Back',
+        action: { kind: 'command', commandId: 'workbench.nav.back' },
+      }];
+      assert.equal(nav.children.filter((c) => c.dataset['slotId']).map((c) => c.dataset['slotId']).join(','), 'chat,settings');
       slots.value = [];
-      assert.equal(nav.children.filter((c) => c.dataset['slotId']).map((c) => c.dataset['slotId']).join(','), 'back,chat,settings');
+      assert.equal(nav.children.filter((c) => c.dataset['slotId']).map((c) => c.dataset['slotId']).join(','), 'chat,settings');
       ac.abort();
-      assert.equal(toggle.parentNode?.parentNode, null, 'rail footer detached on abort');
+      assert.equal(toggle.parentNode?.parentNode, null, 'rail header detached on abort');
+
+      // Async page hydration ([settings] -> [chat, settings]) moves initial roving tabindex to first view before user focus.
+      const latePages = signal<readonly wb.WorkbenchPageDescriptor[]>([wb.SETTINGS_PAGE_DESCRIPTOR]);
+      const lateAc = new AbortController();
+      const lateRoot = doc.createElement('div');
+      const lateMounted = wb.mountWorkbenchBottombar(lateRoot as unknown as HTMLElement, {
+        view: signal('settings'),
+        pages: latePages,
+        pendingRestartCount: signal(0),
+        keyboardOpen: signal(false),
+        navigateView: () => {},
+        dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as unknown as Parameters<typeof wb.mountWorkbenchBottombar>[1]['dispatcher'],
+        signal: lateAc.signal,
+      });
+      const lateSettings = lateMounted.buttons.settings as unknown as FakeEl;
+      assert.equal(lateSettings.tabIndex, 0);
+      latePages.value = [TEST_PAGES.byId.get('chat')!, wb.SETTINGS_PAGE_DESCRIPTOR];
+      const lateNav = lateMounted.navElement as unknown as FakeEl;
+      const lateChat = lateNav.children.find((c) => c.dataset['slotId'] === 'chat')!;
+      assert.equal(lateChat.tabIndex, 0, 'late-hydrated first view becomes initial roving tab stop');
+      assert.equal(lateSettings.tabIndex, -1);
+      lateAc.abort();
     } finally {
       if (prevHtmlEl === undefined) delete g['HTMLElement']; else g['HTMLElement'] = prevHtmlEl;
       if (prevHtmlBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevHtmlBtn;
     }
 
-    // Hygiene: bottombar.ts never touches raw browser storage; bottombar.css stays compositor-only & logical.
+    // Hygiene: bottombar.ts never touches raw browser storage; bottombar.css stays compositor-only, logical & footer-free.
     const bottombarSrc = readFileSync(resolve(WB_UI, 'bottombar.ts'), 'utf8');
     const bottombarCss = readFileSync(resolve(WB_UI, 'bottombar.css'), 'utf8');
     assert.equal(/\b(?:localStorage|sessionStorage|indexedDB)\b/.test(bottombarSrc), false, 'bottombar.ts must not touch browser storage');
+    assert.doesNotMatch(bottombarSrc, /rail-footer|railFooter/);
+    assert.doesNotMatch(bottombarCss, /rail-footer/);
+    assert.match(
+      bottombarCss,
+      /\[data-plugins-pending='true'\]:not\(\[data-active-plugin-ready='true'\]\)\s*\.imp-wb-rail-header\s*\{\s*visibility:\s*hidden;\s*\}/,
+    );
     assert.doesNotMatch(bottombarCss, /transition(?:-property)?\s*:[^;]*(?:inline-size|width|grid)/);
     assert.doesNotMatch(bottombarCss, /\b(?:margin|padding|border|inset)-(?:left|right)\b/);
   });
@@ -7713,6 +8394,53 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(out.ok, true);
     assert.equal(postedBody?.['node_id'], 'task-185');
     assert.equal(postedBody?.['thread_id'], 'msg-900');
+    assert.equal('source_view' in (postedBody ?? {}), false);
+
+    // task-393: reply.send outbox + executor + commitReply preserve canonical sourceView and reject malformed slugs.
+    const svEntry = await wb.enqueueReplySend(fakeState as never, {
+      target: boundTask,
+      body: 'Reply from custom view',
+      mentions: [],
+      attachments: [],
+      sourceView: 'v_ops-1',
+    } as never);
+    const svRec = wb.outboxEntryToReplyRecord(svEntry as never) as { sourceView?: string } | null;
+    assert.equal(svRec?.sourceView, 'v_ops-1');
+    const exec = wb.createReplySendExecutor({
+      getLastSeq: () => 7,
+      commit: (r) => backend.commitReply({
+        clientOpId: r.clientOpId,
+        target: r.target,
+        body: r.body,
+        mentions: r.mentions,
+        attachments: r.attachments,
+        ...((r as { sourceView?: string }).sourceView !== undefined
+          ? { sourceView: (r as { sourceView?: string }).sourceView }
+          : {}),
+      } as never),
+    });
+    const execOk = await exec(svEntry as never, new AbortController().signal);
+    assert.equal(execOk.ok, true);
+    assert.equal(postedBody?.['source_view'], 'v_ops-1');
+
+    for (const bad of ['', ' ', 'Settings', 'class:foo', 'view:class:foo', 'a/b', 'settings?t=1', 'ops-', 'constructor']) {
+      await assert.rejects(() => wb.enqueueReplySend(fakeState as never, {
+        target: boundTask, body: 'bad', mentions: [], attachments: [], sourceView: bad,
+      } as never));
+      const badEntry = {
+        ...(svEntry as Record<string, unknown>),
+        action: { kind: 'reply.send', payload: { target: { kind: 'omni' }, body: 'bad', mentions: [], attachments: [], sourceView: bad } },
+      };
+      assert.equal(wb.outboxEntryToReplyRecord(badEntry as never), null);
+      const badExec = await exec(badEntry as never, new AbortController().signal);
+      assert.equal(badExec.ok, false);
+      assert.equal((badExec as { kind?: string }).kind, 'validation');
+      const badCommit = await backend.commitReply({
+        clientOpId: 'op-bad-sv', target: boundTask, body: 'bad', mentions: [], attachments: [], sourceView: bad,
+      } as never);
+      assert.equal(badCommit.ok, false);
+      assert.equal((badCommit as { retryable?: boolean }).retryable, false);
+    }
 
     // dedupeStoreOmniboxProviders drops *.omnibox.store duplicates surfaced by *.omnibox once per query signal.
     let taskQueries = 0;
@@ -7855,5 +8583,293 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 1_500, `adversarial O(n) scan exceeded budget: ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it('filterScopedDeltaOps matches all 10 canonical SyncDeltaOp kinds with tag/event prefix & node: normalization (P1-1)', async () => {
+    const { normalizeScopedDeltaFilter, filterScopedDeltaOps } = await import('../dist/shell.js');
+    type Op = import('@imp/core/state').SyncDeltaOp;
+    const mkPut = (id: string, tags: string[]): Op => ({
+      kind: 'put_node', node: { id, tags, owner: 'human:a', body: {}, version: 1, updated_at: 1 },
+    });
+
+    // 1. All 10 SyncDeltaOp variants + case-insensitive & trailing-`:` tag-namespace + `node:` handle normalization.
+    const tf = normalizeScopedDeltaFilter({
+      prefixes: ['node:task:', 'task-'],
+      excludePrefixes: ['node:agent:'],
+      tags: ['Task', 'task_proposal', 'WAITING:', 'attention:', 'approval', 'review', 'decision'],
+      excludeTags: ['Internal:'],
+      tables: ['tool_access_requests', 'flywheel_triage'],
+      edgeKinds: ['blocks'],
+      eventKinds: ['task.', 'approval.requested'],
+    });
+    const allOps: Op[] = [
+      mkPut('agent:w1', ['actor', 'agent']), // drop (excluded prefix)
+      mkPut('agent:w2', ['task']), // drop (excludePrefixes overrides tags)
+      mkPut('card-1', ['TASK', 'status:todo']), // keep (case-insensitive tag)
+      mkPut('prop-1', ['task_proposal']), // keep (exact tag)
+      mkPut('card-2', ['task', 'internal:secret']), // drop (excludeTags prefix)
+      mkPut('msg-7', ['message', 'Waiting:Human']), // keep (trailing-`:` tag namespace, case-insensitive)
+      { kind: 'patch_node', id: 'task:42', patch: { title: 'x' }, version: 2, updated_at: 2 }, // keep (prefix)
+      { kind: 'patch_node', id: 'agent:w1', patch: { hb: 1 }, version: 2, updated_at: 2 }, // drop (excluded prefix)
+      { kind: 'patch_node', id: 'card-1', patch: { title: 'y' }, version: 3, updated_at: 3 }, // keep (tagless conservative)
+      { kind: 'set_tags', id: 'msg-8', tags: ['message', 'attention:alice'], delta: ['attention:alice'], version: 2, updated_at: 4 }, // keep
+      { kind: 'set_tags', id: 'msg-8', tags: ['message'], delta: ['waiting:human'], version: 3, updated_at: 5 }, // keep (removed delta!)
+      { kind: 'set_tags', id: 'msg-9', tags: ['message'], delta: ['pinned'], version: 2, updated_at: 5 }, // drop
+      { kind: 'delete_node', id: 'card-1', tags: ['task'], version: 4 }, // keep (inline pre-delete tags)
+      { kind: 'delete_node', id: 'note-1', tags: ['note'], version: 2 }, // drop (inline non-matching tags)
+      { kind: 'delete_node', id: 'bare-1', tags: [], version: 2 }, // drop (inline empty tags)
+      { kind: 'delete_node', id: 'legacy-1', version: 2 }, // keep (legacy omitted tags -> conservative)
+      { kind: 'put_edge', edge: { src: 'm1', dst: 'node:task:42', kind: 'about', created_at: 6 } }, // keep (`node:` stripped on dst!)
+      { kind: 'put_edge', edge: { src: 'c1', dst: 'node:c2', kind: 'blocks', created_at: 6 } }, // keep (`edgeKinds`)
+      { kind: 'put_edge', edge: { src: 'm1', dst: 'node:agent:w1', kind: 'about', created_at: 6 } }, // drop (excluded dst)
+      { kind: 'delete_edge', src: 'm1', dst: 'node:task-9', edgeKind: 'about' }, // keep (`node:` stripped on dst!)
+      { kind: 'delete_edge', src: 'c1', dst: 'node:c2' }, // keep (untyped delete with `edgeKinds`)
+      { kind: 'table_put', row: { table: 'tool_access_requests', pk: 'r1', fields: {}, version: 1 } }, // keep
+      { kind: 'table_put', row: { table: 'quota_usage', pk: 'q1', fields: {}, version: 1 } }, // drop
+      { kind: 'table_patch', table: 'flywheel_triage', pk: 'ft1', fields: { state: 'open' }, version: 2 }, // keep
+      { kind: 'table_delete', table: 'tool_access_requests', pk: 'r1' }, // keep
+      { kind: 'table_delete', table: 'other_tbl', pk: 'o1' }, // drop
+      { kind: 'emit_event', eventKind: 'task.assigned', target: 'card-1' }, // keep (prefix eventKind)
+      { kind: 'emit_event', eventKind: 'approval.requested', target: 'req-1' }, // keep (exact eventKind)
+      { kind: 'emit_event', eventKind: 'presence.tick', target: 'agent:w1' }, // drop
+    ];
+    const kept = filterScopedDeltaOps(allOps, tf);
+    assert.deepEqual(
+      kept.map((o) =>
+        o.kind === 'put_node' ? `put:${o.node.id}`
+          : o.kind === 'patch_node' ? `patch:${o.id}`
+          : o.kind === 'set_tags' ? `tags:${o.id}:${o.delta?.[0] ?? ''}`
+          : o.kind === 'delete_node' ? `del:${o.id}`
+          : o.kind === 'put_edge' ? `edge+:${o.edge.dst}:${o.edge.kind}`
+          : o.kind === 'delete_edge' ? `edge-:${o.dst}:${o.edgeKind ?? '*'}`
+          : o.kind === 'table_put' ? `row+:${o.row.table}:${o.row.pk}`
+          : o.kind === 'table_patch' ? `row~:${o.table}:${o.pk}`
+          : o.kind === 'table_delete' ? `row-:${o.table}:${o.pk}`
+          : `ev:${o.eventKind}:${o.target}`),
+      [
+        'put:card-1', 'put:prop-1', 'put:msg-7',
+        'patch:task:42', 'patch:card-1',
+        'tags:msg-8:attention:alice', 'tags:msg-8:waiting:human',
+        'del:card-1', 'del:legacy-1',
+        'edge+:node:task:42:about', 'edge+:node:c2:blocks',
+        'edge-:node:task-9:about', 'edge-:node:c2:*',
+        'row+:tool_access_requests:r1', 'row~:flywheel_triage:ft1', 'row-:tool_access_requests:r1',
+        'ev:task.assigned:card-1', 'ev:approval.requested:req-1',
+      ],
+    );
+    assert.equal(kept.every((o) => typeof o.kind === 'string' && !('op' in o)), true, 'preserves canonical SyncDeltaOp verbatim');
+
+    // 2. Waiting, Views, and Diff caller filters match their real domain events and drop agent heartbeats.
+    const wf = normalizeScopedDeltaFilter({
+      prefixes: ['task:', 'msg:', 'post-'],
+      excludePrefixes: ['presence:', 'heartbeat:'],
+      tags: ['waiting:', 'attention:', 'task', 'task_proposal'],
+      edgeKinds: ['awaits'],
+      eventKinds: ['wait.'],
+    });
+    assert.equal(filterScopedDeltaOps([mkPut('agent:w1', ['actor', 'agent'])], wf).length, 0, 'plain agent heartbeat dropped');
+    assert.equal(filterScopedDeltaOps([mkPut('agent:w1', ['actor', 'agent', 'waiting:human'])], wf).length, 1, 'agent entering waiting:* kept');
+    assert.equal(filterScopedDeltaOps([
+      { kind: 'set_tags', id: 'agent:w1', tags: ['actor', 'agent'], delta: ['waiting:human'], version: 5, updated_at: 9 },
+    ], wf).length, 1, 'agent leaving waiting:* kept');
+
+    const vf = normalizeScopedDeltaFilter({
+      prefixes: ['vc_', 'vi_', 'vrev_', 'vdel_'],
+      excludePrefixes: ['agent:', 'blob:', 'lock-', 'state:'],
+      tags: ['view_class', 'view_instance', 'view_revision', 'view_deletion_journal', 'view:'],
+      tables: ['plugins'],
+      edgeKinds: ['instance_of', 'placed_in'],
+      eventKinds: ['view.', 'block_catalog.updated'],
+    });
+    assert.equal(filterScopedDeltaOps([
+      { kind: 'emit_event', eventKind: 'view.instance.created', target: 'vi_1' },
+      { kind: 'emit_event', eventKind: 'view.class.saved', target: 'swarm.feed' },
+      { kind: 'emit_event', eventKind: 'view.journal.recovered', target: 'vdel_1' },
+      { kind: 'emit_event', eventKind: 'block_catalog.updated', target: 'catalog' },
+      { kind: 'table_patch', table: 'plugins', pk: 'views', fields: { enabled: 1 }, version: 2 },
+      { kind: 'emit_event', eventKind: 'table.put', target: 'plugins:tasks', payload: { table: 'plugins', pk: 'tasks' } },
+      { kind: 'emit_event', eventKind: 'table.patch', target: 'agent:plugin-row', payload: { table: 'plugins', pk: 'swarm', fields: ['enabled'] } },
+      { kind: 'emit_event', eventKind: 'table.put', target: 'quota_snapshots:q1', payload: { table: 'quota_snapshots', pk: 'q1' } },
+      { kind: 'emit_event', eventKind: 'table.patch', target: 'models:m1', payload: { table: 'models', pk: 'm1', fields: ['enabled'] } },
+      mkPut('agent:w1', ['actor', 'agent']),
+    ], vf).length, 7);
+
+    const df = normalizeScopedDeltaFilter({
+      prefixes: ['dcmt-', 'drev:', 'dtour:', 'dprog:'],
+      excludePrefixes: ['agent:'],
+      tags: ['diff_review', 'diff_comment', 'diff_tour', 'diff_progress'],
+      eventKinds: ['diff.'],
+    });
+    assert.equal(filterScopedDeltaOps([
+      { kind: 'emit_event', eventKind: 'diff.comment.resolved', target: 'change-1' },
+      mkPut('dcmt-9', ['diff_comment']),
+      mkPut('agent:w1', ['actor', 'agent']),
+    ], df).length, 2);
+
+    // Unhydrated `table.put` / `table.patch` / `table.deleted` ops converted to `emit_event` when
+    // `shouldHydrate` declines still match `tables` filters (including `agent:`-prefixed targets)
+    // and never leak unsubscribed tables.
+    const utFilter = normalizeScopedDeltaFilter({
+      excludePrefixes: ['agent:'],
+      tables: ['tool_access_requests', 'flywheel_triage', 'models', 'quota_profiles', 'agents', 'plugins'],
+    });
+    assert.deepEqual(
+      filterScopedDeltaOps([
+        { kind: 'emit_event', eventKind: 'table.put', target: 'models:m-1', payload: { table: 'models', pk: 'm-1' } },
+        { kind: 'emit_event', eventKind: 'table.patch', target: 'quota_profiles:qp-1', payload: { table: 'quota_profiles', pk: 'qp-1', fields: ['limit'] } },
+        { kind: 'emit_event', eventKind: 'table.patch', target: 'agent:worker-1', payload: { table: 'agents', pk: 'agent:worker-1', fields: ['status'] } },
+        { kind: 'emit_event', eventKind: 'table.put', target: 'plugins:tasks', payload: { table: 'plugins', pk: 'tasks' } },
+        { kind: 'emit_event', eventKind: 'table.deleted', target: 'flywheel_triage:ft-1', payload: { table: 'flywheel_triage', pk: 'ft-1' } },
+        { kind: 'emit_event', eventKind: 'table.put', target: 'usage_events:u-1', payload: { table: 'usage_events', pk: 'u-1' } },
+        { kind: 'emit_event', eventKind: 'table.put', target: 'models:no-payload' },
+      ], utFilter).map((o) => `${o.kind === 'emit_event' ? `${o.eventKind}:${String(o.payload?.['table'])}` : o.kind}`),
+      [
+        'table.put:models',
+        'table.patch:quota_profiles',
+        'table.patch:agents',
+        'table.put:plugins',
+        'table.deleted:flywheel_triage',
+      ],
+    );
+  });
+
+  it('normalizeStaticShellViewPath rewrites single-segment static-shell alias paths and preserves non-alias paths', async () => {
+    const { normalizeStaticShellViewPath } = await import('../dist/shell.js');
+    assert.equal(normalizeStaticShellViewPath('/guardrails', '', ''), '/?view=guardrails');
+    assert.equal(
+      normalizeStaticShellViewPath('/guardrails', '?layout=mvp&token=tok&view=old&window=24h&focus=slot-a', '#s1'),
+      '/?view=guardrails&window=24h&focus=slot-a#s1',
+    );
+    assert.equal(
+      normalizeStaticShellViewPath('/imp/guardrails', '?window=5m', '', '/imp'),
+      '/imp/?view=guardrails&window=5m',
+    );
+    assert.equal(
+      normalizeStaticShellViewPath('/imp/settings', '', '', '/imp/'),
+      '/imp/?view=settings',
+    );
+    for (const [pn, base] of [
+      ['/', ''],
+      ['/shell.html', ''],
+      ['/index.html', ''],
+      ['/__gallery', ''],
+      ['/offline/deep/link', ''],
+      ['/Guardrails', ''],
+      ['/imp', '/imp'],
+      ['/imp/', '/imp'],
+      ['/imp/shell.html', '/imp'],
+      ['/guardrails', '/imp'],
+    ] as const) {
+      assert.equal(normalizeStaticShellViewPath(pn, '', '', base), null, `expected null for ${pn} (base=${base})`);
+    }
+  });
+
+  it('deltaOpTableName extracts table names for hydrated and unhydrated table delta ops', async () => {
+    const { deltaOpTableName } = await import('../dist/shell.js');
+    assert.equal(deltaOpTableName({ kind: 'table_put', row: { table: 'models', pk: 'm1', fields: {} } }), 'models');
+    assert.equal(deltaOpTableName({ kind: 'table_patch', table: 'quota_profiles', pk: 'p1', fields: {} }), 'quota_profiles');
+    assert.equal(deltaOpTableName({ kind: 'table_delete', table: 'agents', pk: 'a1' }), 'agents');
+    assert.equal(
+      deltaOpTableName({ kind: 'emit_event', eventKind: 'table.put', target: 'models:m2', payload: { table: 'models', pk: 'm2' } }),
+      'models',
+    );
+    assert.equal(
+      deltaOpTableName({ kind: 'emit_event', eventKind: 'table.patch', target: 'plugins:1', payload: { table: 'plugins', pk: 1 } }),
+      'plugins',
+    );
+    assert.equal(
+      deltaOpTableName({ kind: 'emit_event', eventKind: 'table.put', target: 'models', payload: { table: 'models' } }),
+      '',
+    );
+    assert.equal(
+      deltaOpTableName({ kind: 'emit_event', eventKind: 'table.put', target: 'models', payload: { table: 42, pk: 'm2' } }),
+      '',
+    );
+    assert.equal(
+      deltaOpTableName({ kind: 'emit_event', eventKind: 'quota.updated', target: 'quota', payload: { table: 'models', pk: 'm2' } }),
+      '',
+    );
+    assert.equal(deltaOpTableName({ kind: 'delete_node', id: 'n1' }), '');
+  });
+
+  it('M0.4: mergeSettingsSchemaAndValues losslessly reconstructs values, userDefaults, locks, secrets, and parent objects', () => {
+    const schema = {
+      view: 'schema' as const,
+      schemaHash: 'h1',
+      sections: [
+        {
+          id: 'ui',
+          title: 'UI',
+          enabledField: { path: 'plugins.ui.enabled', title: 'Enabled', defaultValue: true },
+          fields: [
+            { path: 'ui.theme', title: 'Theme', defaultValue: 'default' },
+            { path: 'ui.hot_reload', title: 'Hot reload', defaultValue: true },
+            { path: 'ui.port', title: 'Port', defaultValue: 7700 },
+            { path: 'ui.feedback', title: 'Feedback', defaultValue: {} },
+            { path: 'ui.feedback.channel', title: 'Channel', defaultValue: '' },
+            { path: 'ui.feedback.nested', title: 'Nested', defaultValue: { keep: 1 } },
+            { path: 'ui.feedback.nested.y', title: 'Nested Y', defaultValue: 0 },
+            { path: 'ui.feedback.__proto__', title: 'Unsafe', defaultValue: '' },
+            { path: 'gemini.api_key', title: 'Key', secret: true },
+            { path: 'openai.api_key', title: 'Key2', secret: true },
+          ],
+        },
+      ],
+    } as unknown as Parameters<typeof settingsMod.mergeSettingsSchemaAndValues>[0];
+    const nestedInput = { keep: 1 };
+    const values = {
+      view: 'values' as const,
+      schemaHash: 'h1',
+      file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'b1' },
+      pendingRestartKeys: ['ui.port'],
+      allowRestart: true,
+      values: {
+        ui: { theme: 'warm-paper', port: 7711 },
+        'ui.feedback': {
+          ...JSON.parse('{"channel":"feedback","__proto__":{"polluted":1}}'),
+          nested: nestedInput,
+        },
+        'ui.feedback.nested': { y: 42 },
+      },
+      meta: {
+        'ui.port': { source: 'cli' as const, modified: false, locked: true, sourceLabel: '--ui-port', pendingRestart: true },
+        'gemini.api_key': { source: 'user' as const, modified: true, secretState: { configured: true, source: 'user' as const } },
+      },
+      // Ordinals: 0=enabledField, 1=theme, 2=hot_reload, 3=port, 4=ui.feedback (derived parent)
+      userDefaults: [2, 4],
+      unmodeledSections: ['custom_extra'],
+    } as unknown as Parameters<typeof settingsMod.mergeSettingsSchemaAndValues>[1];
+
+    assert.equal(settingsMod.mergeSettingsSchemaAndValues({ ...schema, schemaHash: 'h2' }, values), null);
+    const merged = settingsMod.mergeSettingsSchemaAndValues(schema, values);
+    assert.ok(merged);
+    assert.deepEqual(merged.pendingRestartKeys, ['ui.port']);
+    assert.deepEqual(merged.unmodeledSections, ['custom_extra']);
+    const sec = merged.sections[0]!;
+    assert.equal(sec.enabledField?.effectiveValue, true);
+    assert.equal(sec.enabledField?.source, 'default');
+    const byPath = new Map(sec.fields.map((f) => [f.path, f]));
+    assert.equal(byPath.get('ui.theme')?.effectiveValue, 'warm-paper');
+    assert.equal(byPath.get('ui.theme')?.userValue, 'warm-paper');
+    assert.equal(byPath.get('ui.theme')?.source, 'user');
+    assert.equal(byPath.get('ui.hot_reload')?.effectiveValue, true);
+    assert.equal(byPath.get('ui.hot_reload')?.source, 'user');
+    assert.equal(byPath.get('ui.hot_reload')?.modified, true);
+    assert.equal(byPath.get('ui.port')?.effectiveValue, 7711);
+    assert.equal(byPath.get('ui.port')?.locked, true);
+    assert.equal(byPath.get('ui.port')?.lockReason, 'Set by --ui-port');
+    assert.equal(byPath.get('ui.port')?.pendingRestart, true);
+    assert.equal(byPath.get('ui.port')?.userValue, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(values.values['ui.feedback'], '__proto__'), true);
+    assert.deepEqual(byPath.get('ui.feedback')?.effectiveValue, { channel: 'feedback', nested: { keep: 1, y: 42 } });
+    assert.equal((byPath.get('ui.feedback')?.effectiveValue as Record<string, unknown>)['polluted'], undefined);
+    assert.equal(({} as Record<string, unknown>)['polluted'], undefined);
+    assert.deepEqual(nestedInput, { keep: 1 }, 'intermediate object effectiveValue must not be mutated in place');
+    assert.deepEqual(byPath.get('ui.feedback.nested')?.effectiveValue, { keep: 1 });
+    assert.deepEqual(schema.sections[0]!.fields[5]!.defaultValue, { keep: 1 });
+    assert.deepEqual(byPath.get('gemini.api_key')?.secretState, { configured: true, source: 'user' });
+    assert.equal('effectiveValue' in (byPath.get('gemini.api_key') ?? {}), false);
+    assert.equal('secret' in (byPath.get('gemini.api_key') ?? {}), false);
+    assert.deepEqual(byPath.get('openai.api_key')?.secretState, { configured: false, source: 'none' });
   });
 });

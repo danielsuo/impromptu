@@ -1,4 +1,3 @@
-/* <imp-avatar> — Deterministic OKLCH tonal initials & non-color-shaped presence indicator (ui/SPEC.md §§2.2, 7.3 #30). */
 @layer components {
   @scope (imp-avatar) {
     :scope {
@@ -42,7 +41,6 @@
       --_dot-size: 0.6875rem;
     }
 
-    /* Six perceptually balanced OKLCH semantic tonal slots (AA across all themes, AAA in data-contrast='more'). */
     :scope[data-palette='0'] {
       --_bg: var(--imp-syntax-soft);
       --_fg: var(--imp-on-syntax-soft);
@@ -105,7 +103,6 @@
       pointer-events: auto;
     }
 
-    /* Non-color presence shapes: circle (online), minus-bar square (busy), diamond (idle), hollow ring (offline). */
     .imp-avatar-status {
       position: absolute;
       inset-inline-end: -1px;

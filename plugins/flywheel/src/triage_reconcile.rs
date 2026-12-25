@@ -141,16 +141,14 @@ fn history_point_clean_for_binding(binding: &FlywheelBinding, pt: &Value) -> Opt
         .get("severity")
         .and_then(Value::as_str)
         .is_none_or(|s| s.trim().eq_ignore_ascii_case("error"));
-    if binding_is_error
-        && pt
-            .get("severity_counts")
-            .and_then(|c| c.get("error"))
-            .and_then(Value::as_u64)
-            == Some(0)
-    {
-        return Some(true);
-    }
-    Some(false)
+    Some(
+        binding_is_error
+            && pt
+                .get("severity_counts")
+                .and_then(|c| c.get("error"))
+                .and_then(Value::as_u64)
+                == Some(0),
+    )
 }
 
 fn count_tail_clean_runs_in_history(

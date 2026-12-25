@@ -6,11 +6,13 @@ import { attachDrag } from '../core/gesture';
 import { type FloatAnchor, type FloatGeometry, type PanePin, type SafeRect, clampFloatGeometry } from '../core/layout';
 import { attachPress } from '../core/press';
 import { type ReadonlySignal, effect } from '../core/reactive';
-import { type VisibleResizeObserver, createVisibleResizeObserver, isInInactivePane, syncPaneContainment } from './scroll_helpers';
-
+import { type PaneSlideOptions, type PaneSlideSide, type VisibleResizeObserver, cancelPaneSlide, createVisibleResizeObserver, isInInactivePane, isRtl, runPaneSlide, syncPaneContainment, upgradeProps } from './scroll_helpers';
+export type { PaneSlideOptions, PaneSlideSide };
 export type PanePinMode = 'docked' | 'auto' | 'float' | PanePin;
 export type PaneChrome = 'quiet' | 'none';
 export const SAFE_FLOAT_MARGIN_PX = 8;
+const fmtSlide = (x: number, y: number): string => `translate3d(${x}%, ${y}%, 0)`;
+export const slidePane = (el: HTMLElement, open: boolean, opts?: PaneSlideOptions): boolean => runPaneSlide(el, open, fmtSlide, opts);
 
 const PINS = new Set<string>(['docked', 'auto', 'float', 'none', 'viewport', 'global']);
 const ANCHORS = new Set<string>(['top-start', 'top-center', 'top-end', 'bottom-start', 'bottom-center', 'bottom-end', 'free']);
@@ -54,14 +56,10 @@ export class ImpPane extends HTMLElement {
   get isAnchoredFloat(): boolean { const a = this.anchor, rp = this.getAttribute('pin'); return Boolean(a && a !== 'free') && (this.pin === 'float' || this.pin === 'global' || (this.dataset['slot'] === 'float' && (!rp || (rp !== 'docked' && rp !== 'none')))); }
   get appliedOffset(): readonly [number, number] { return this._appliedOffset; }
 
-  moveBy(inlineDx: number, dy: number): void {
-    if (this.isFreeFloat) { this.offset = [this._appliedOffset[0] + inlineDx, this._appliedOffset[1] + dy]; this._sync(); }
-  }
-
+  moveBy(inlineDx: number, dy: number): void { if (this.isFreeFloat) { this.offset = [this._appliedOffset[0] + inlineDx, this._appliedOffset[1] + dy]; this._sync(); } }
+  slide(open: boolean, opts?: PaneSlideOptions): boolean { return slidePane(this, open, opts); }
   connectedCallback(): void {
-    for (const k of ['widget', 'label', 'pin', 'anchor', 'offset', 'width', 'height', 'minimized', 'chrome'] as const) {
-      if (Object.prototype.hasOwnProperty.call(this, k)) { const s = this as unknown as Record<string, unknown>, v = s[k]; delete s[k]; s[k] = v; }
-    }
+    upgradeProps(this, ['widget', 'label', 'pin', 'anchor', 'offset', 'width', 'height', 'minimized', 'chrome']);
     if (!this.dataset['paneId']) this.dataset['paneId'] = this.id || this._uid;
     if (!this._bar) {
       const bar = document.createElement('div'), grab = document.createElement('button');
@@ -95,7 +93,7 @@ export class ImpPane extends HTMLElement {
     attachPress(this._grab!, { signal: ac.signal, onPress: () => { if (!this.isFreeFloat && !this.isAnchoredFloat && !moved) this._emitPin('float'); moved = false; } });
     this._grab!.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (!this.isFreeFloat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-      const step = ev.shiftKey ? 64 : 16, sgn = this.ownerDocument.defaultView?.getComputedStyle(this).direction === 'rtl' ? -1 : 1;
+      const step = ev.shiftKey ? 64 : 16, sgn = isRtl(this) ? -1 : 1;
       if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') { ev.preventDefault(); this.moveBy((ev.key === 'ArrowRight' ? step : -step) * sgn, 0); }
       else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); this.moveBy(0, ev.key === 'ArrowDown' ? step : -step); }
     }, { signal: ac.signal });
@@ -121,7 +119,7 @@ export class ImpPane extends HTMLElement {
     }, { signal: ac.signal });
   }
 
-  disconnectedCallback(): void { this._ro?.disconnect(); this._ro = null; this._ac?.abort(); this._ac = null; this._drivable = null; }
+  disconnectedCallback(): void { cancelPaneSlide(this); this._ro?.disconnect(); this._ro = null; this._ac?.abort(); this._ac = null; this._drivable = null; }
 
   attributeChangedCallback(name: string, prev: string | null, next: string | null): void {
     if (prev === next) return;
@@ -171,7 +169,7 @@ export class ImpPane extends HTMLElement {
     const m = SAFE_FLOAT_MARGIN_PX, hdr = Math.max(32, Math.ceil(this._bar?.getBoundingClientRect().height || 32));
     const host = (this.offsetParent instanceof HTMLElement ? this.offsetParent : shell) ?? null;
     const hr = host ? host.getBoundingClientRect() : { left: 0, top: 0, right: safe.right, bottom: safe.bottom };
-    const rtl = this.ownerDocument.defaultView?.getComputedStyle(host ?? this).direction === 'rtl';
+    const rtl = isRtl(host ?? this);
     const rawIn = rtl ? hr.right - safe.right : safe.left - hr.left, rawBl = safe.top - hr.top;
     const baseIn = Math.ceil(rawIn), baseBl = Math.ceil(rawBl);
     const effW = Math.max(0, Math.floor(safe.width - (baseIn - rawIn))), effH = Math.max(0, Math.floor(safe.height - (baseBl - rawBl)));

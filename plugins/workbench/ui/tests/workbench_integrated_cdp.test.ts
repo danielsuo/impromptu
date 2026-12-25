@@ -1468,7 +1468,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const top = document.querySelector('[data-widget="workbench.topbar"]');
       const bb = document.querySelector('[data-widget="workbench.bottombar"]');
       const bbBtns = nav ? [...nav.querySelectorAll('button[data-slot-id]')] : [];
-      const backBtn = nav ? nav.querySelector('button[data-slot-id="back"]') : null;
+      const backBtn = top ? top.querySelector('#imp-wb-btn-back') : null;
       const omni = bb.querySelector('imp-omnibox');
       const threadPane = document.querySelector('#pane-chat-detail');
       return {
@@ -1507,8 +1507,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(chromeAudit.petMood, 'attention', 'with 1 error agent + 2 working agents, cat mood must be attention');
     assert.deepEqual(
       chromeAudit.bottomSlots.filter((id) => id !== 'tasks' && id !== 'flywheel' && id !== 'views'),
-      ['back', 'chat', 'agents', 'quota', 'settings'],
-      'unified nav renders back, chat, [tasks, flywheel], agents, [views], quota, settings in navOrder',
+      ['chat', 'agents', 'quota', 'settings'],
+      'unified nav renders chat, [tasks, flywheel], agents, [views], quota, settings in navOrder (no Back slot)',
     );
     assert.equal(chromeAudit.backDisabledAtRoot, true, '← Back disabled at root');
     assert.ok(chromeAudit.backWidthAtRoot >= 28, 'disabled ← Back remains rendered in place (never removed)');
@@ -1535,7 +1535,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: petCenter.x, y: petCenter.y, button: 'left', clickCount: 1 });
     await waitFor(cdp, `new URL(location.href).searchParams.get('view') === 'agents' && document.querySelector('[data-widget="swarm.agents"]')`, 6_000, 'pet click -> Agents');
     const backAfterNav = await evalJs<{ disabled: boolean; width: number }>(cdp, `(() => {
-      const b = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="back"]');
+      const b = document.querySelector('[data-widget="workbench.topbar"] #imp-wb-btn-back');
       return { disabled: Boolean(b.disabled), width: Math.round(b.getBoundingClientRect().width) };
     })()`);
     assert.equal(backAfterNav.disabled, false, '← Back enabled after view navigation');
@@ -1966,7 +1966,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       6_000,
       'Agents model click -> Quota filtered to gemini-2.5-pro',
     );
-    await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('[data-widget="workbench.topbar"] #imp-wb-btn-back').click()`);
     await waitFor(
       cdp,
       `window.__impWorkbench.params.peek().view === 'agents' && window.__impWorkbench.params.peek().status === 'working'`,
@@ -2094,7 +2094,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       5_000,
       'Quota drawer -> ?view=agents&q=model:claude-sonnet-4-6 cross-link',
     );
-    await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('[data-widget="workbench.topbar"] #imp-wb-btn-back').click()`);
     await waitFor(cdp, `window.__impWorkbench.params.peek().view === 'quota'`, 5_000, '← Back returns to Quota');
     // Reset the persisted Agents cross-link filter so later shared-origin Oracles start unfiltered.
     await evalJs(cdp, `window.__impWorkbench.state.local('persisted', 'workbench.view_filters.v1', null).value = null; true`);
@@ -2207,7 +2207,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     chrome.resetErrors();
     await setViewport(cdp, 1440, 900, false);
     await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=settings`);
-    await waitFor(cdp, `document.querySelector('[data-setting-path="ui.theme"]')`, 8_000, 'settings mounted');
+    await waitFor(cdp, `document.querySelector('[data-disc-key="cat:appearance"]')`, 8_000, 'settings mounted');
     await capturePng(cdp, '06-settings-default-light-1440');
 
     // 7a. Secret sentinel NEVER present anywhere in DOM or `/api/settings`!
@@ -2609,10 +2609,14 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(mon.soloArticles, 0, `${opts.label}: fallback solo feed must never flash before swarm.feed mounts`);
       assert.equal(mon.unpinnedPopulatedFrames, 0, `${opts.label}: 0 top-to-bottom scroll jump frames on populated feed`);
       assert.equal(mon.abortedReads, 0, `${opts.label}: 0 aborted /api/read fetches on warm reload`);
-      const edgeReads = mon.fetches.filter(
+      const fullEdgeDumps = mon.fetches.filter(
         (f) => f.url.includes('/api/read') && f.body === '{"Edges":{"src":null,"dst":null,"kind":null}}',
       ).length;
-      assert.equal(edgeReads, 1, `${opts.label}: expected exactly 1 full Edges snapshot read per reload, got ${edgeReads}`);
+      assert.equal(fullEdgeDumps, 0, `${opts.label}: expected 0 full-store Edges dump reads, got ${fullEdgeDumps}`);
+      const scopedEdgeSnaps = mon.fetches.filter(
+        (f) => f.url.includes('/api/read') && f.body.includes('"Snapshot"') && f.body.includes('"Edges"'),
+      ).length;
+      assert.ok(scopedEdgeSnaps <= 2, `${opts.label}: expected <= 2 coalesced scoped Edge Snapshot reads per reload, got ${scopedEdgeSnaps}`);
       const nonZeroChrome = mon.chromeCounts.filter((c) => c > 0);
       assert.equal(
         nonZeroChrome.length,
@@ -2833,15 +2837,17 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const sseHarness = (await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
         source: `(() => {
           delete window.SharedWorker;
-          const counts = { edges: 0, msgNodes: 0, settings: 0, state: 0 };
+          const counts = { edges: 0, fullEdges: 0, msgNodes: 0, liveSnap: 0, settings: 0, state: 0 };
           window.__impSseCounts = counts;
           window.__impFakeEs = null;
           const baseFetch = window.fetch.bind(window);
           window.fetch = (input, init) => {
             const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
             const body = init && typeof init.body === 'string' ? init.body : '';
-            if (url.includes('/api/read') && body === '{"Edges":{"src":null,"dst":null,"kind":null}}') counts.edges++;
+            if (url.includes('/api/read') && body.includes('"Edges":{"src":null,"dst":null')) counts.fullEdges = (counts.fullEdges || 0) + 1;
+            else if (url.includes('/api/read') && body.includes('"Snapshot"') && body.includes('"Edges"')) counts.edges++;
             else if (url.includes('/api/read') && body.includes('"tags":["message"]')) counts.msgNodes++;
+            else if (url.includes('/api/read') && body.includes('ui_construct')) counts.liveSnap++;
             else if (url.includes('/api/settings') && !url.includes('/raw') && (!init || !init.method || init.method === 'GET')) counts.settings++;
             else if (
               url.includes('/api/state')
@@ -2887,15 +2893,17 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         );
         await sleep(80);
         const sseCheck = await evalJs<{
-          boot: { edges: number; msgNodes: number; settings: number; state: number };
-          storeChanged: { edges: number; msgNodes: number; settings: number; state: number };
-          schemaOmittedHead: { edges: number; msgNodes: number; settings: number; state: number };
-          rotate50: { edges: number; msgNodes: number };
-          advance51: { edges: number };
-          repeat51: { edges: number };
-          reconnect2600: { msgNodes: number };
-          laterGapOmitted: { edges: number; msgNodes: number; settings: number; state: number };
-          laterGap2600: { edges: number; msgNodes: number; settings: number; state: number };
+          boot: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          storeChanged: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          schemaOmittedHead: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          rotate50: { edges: number; msgNodes: number; liveSnap: number };
+          advance51: { edges: number; liveSnap: number };
+          repeat51: { edges: number; liveSnap: number };
+          reconnect2600: { msgNodes: number; liveSnap: number };
+          laterGapOmitted: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          laterGap2600: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          fullEdges: number;
+          unboundedEdgeStatus: number;
         }>(cdp, `(async () => {
           const es = () => window.__impFakeEs;
           const c = window.__impSseCounts;
@@ -2903,6 +2911,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           const diff = (a, b) => ({
             edges: b.edges - a.edges,
             msgNodes: b.msgNodes - a.msgNodes,
+            liveSnap: b.liveSnap - a.liveSnap,
             settings: b.settings - a.settings,
             state: b.state - a.state,
           });
@@ -2965,21 +2974,30 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           await settle();
           const laterGap2600 = diff(s0, snap());
 
-          return { boot, storeChanged, schemaOmittedHead, rotate50, advance51, repeat51, reconnect2600, laterGapOmitted, laterGap2600 };
+          const fullEdgesBeforeProbe = c.fullEdges;
+          const probeRes = await fetch('/api/read', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ Edges: { src: null, dst: null, kind: null } }),
+          });
+          return { boot, storeChanged, schemaOmittedHead, rotate50, advance51, repeat51, reconnect2600, laterGapOmitted, laterGap2600, fullEdges: fullEdgesBeforeProbe, unboundedEdgeStatus: probeRes.status };
         })()`);
-        assert.deepEqual(sseCheck.boot, { edges: 1, msgNodes: 1, settings: 0, state: 0 }, 'boot hello+gap_exceeded must coalesce to 1 Edges + 1 Nodes batch and 0 extra settings/state reads');
-        assert.deepEqual(sseCheck.storeChanged, { edges: 1, msgNodes: 1, settings: 1, state: 1 }, 'same-head store_changed must force Edges + Nodes + settings + state refresh');
-        assert.deepEqual(sseCheck.schemaOmittedHead, { edges: 1, msgNodes: 1, settings: 1, state: 1 }, 'omitted-head schema_changed must force Edges + Nodes + settings + state refresh');
-        assert.equal(sseCheck.rotate50.edges, 1, 'store_uid rotation to lower head_seq=50 must force Edges refresh');
-        assert.equal(sseCheck.rotate50.msgNodes, 1, 'store_uid rotation to lower head_seq=50 must trigger Nodes resync');
+        assert.equal(sseCheck.fullEdges, 0, 'SSE resync/reconnect must never issue a full-store Edges dump');
+        assert.equal(sseCheck.unboundedEdgeStatus, 400, 'POST /api/read must reject unbounded {src:null,dst:null} Edges reads');
+        assert.deepEqual(sseCheck.boot, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 0, state: 0 }, 'boot hello+gap_exceeded must coalesce to 1 scoped Edges + 1 bounded Snapshot and 0 msgNodes/settings/state reads');
+        assert.deepEqual(sseCheck.storeChanged, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 1, state: 0 }, 'same-head store_changed must force scoped Edges + bounded Snapshot + settings refresh');
+        assert.deepEqual(sseCheck.schemaOmittedHead, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 1, state: 0 }, 'omitted-head schema_changed must force scoped Edges + bounded Snapshot + settings refresh');
+        assert.equal(sseCheck.rotate50.edges, 1, 'store_uid rotation to lower head_seq=50 must force scoped Edges refresh');
+        assert.equal(sseCheck.rotate50.liveSnap, 1, 'store_uid rotation to lower head_seq=50 must trigger bounded Snapshot resync');
         assert.equal(sseCheck.advance51.edges, 1, 'post-rotation hello(51) must not be blocked by pre-rotation head_seq=2500 watermark');
         assert.equal(sseCheck.repeat51.edges, 0, 'duplicate hello(51) on same store_uid must dedup');
-        assert.equal(sseCheck.reconnect2600.msgNodes, 0, 'internal reconnect hello(2600, maxGap=2000) after delta@2600 must not trigger spurious Nodes resync');
-        assert.deepEqual(sseCheck.laterGapOmitted, { edges: 1, msgNodes: 1, settings: 1, state: 1 }, 'later omitted-head gap_exceeded after internal reconnect must not be swallowed');
-        assert.deepEqual(sseCheck.laterGap2600, { edges: 1, msgNodes: 1, settings: 1, state: 1 }, 'later same-head gap_exceeded after internal reconnect must not be swallowed');
+        assert.equal(sseCheck.repeat51.liveSnap, 0, 'duplicate hello(51) on same store_uid must not resync');
+        assert.equal(sseCheck.reconnect2600.liveSnap, 0, 'internal reconnect hello(2600, maxGap=2000) after delta@2600 must not trigger spurious Snapshot resync');
+        assert.deepEqual(sseCheck.laterGapOmitted, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 1, state: 0 }, 'later omitted-head gap_exceeded after internal reconnect must not be swallowed');
+        assert.deepEqual(sseCheck.laterGap2600, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 1, state: 0 }, 'later same-head gap_exceeded after internal reconnect must not be swallowed');
 
         // 5) Cold unbound boot with server `schema_version = 5 > initSchema = 1`: single trailing
-        //    same-head/same-schema `schema_changed` echo coalesces to 1 Edges + 1 Nodes batch, while a
+        //    same-head/same-schema `schema_changed` echo coalesces to 1 scoped Edges + 1 bounded Snapshot, while a
         //    repeat same-head/same-schema `schema_changed` is NOT swallowed (one-shot guarantee).
         await navigateAndWaitReady(cdp, `${srv.baseUrl}/`);
         await waitFor(
@@ -2990,8 +3008,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         );
         await sleep(80);
         const schemaBootCheck = await evalJs<{
-          coldEcho: { edges: number; msgNodes: number; settings: number; state: number };
-          repeatSameSchema: { edges: number; msgNodes: number; settings: number; state: number };
+          coldEcho: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
+          repeatSameSchema: { edges: number; msgNodes: number; liveSnap: number; settings: number; state: number };
         }>(cdp, `(async () => {
           const es = () => window.__impFakeEs;
           const c = window.__impSseCounts;
@@ -2999,6 +3017,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           const diff = (a, b) => ({
             edges: b.edges - a.edges,
             msgNodes: b.msgNodes - a.msgNodes,
+            liveSnap: b.liveSnap - a.liveSnap,
             settings: b.settings - a.settings,
             state: b.state - a.state,
           });
@@ -3017,8 +3036,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
 
           return { coldEcho, repeatSameSchema };
         })()`);
-        assert.deepEqual(schemaBootCheck.coldEcho, { edges: 1, msgNodes: 1, settings: 0, state: 0 }, 'cold boot schema_version>1 echo must coalesce to 1 Edges + 1 Nodes and 0 extra settings/state reads');
-        assert.deepEqual(schemaBootCheck.repeatSameSchema, { edges: 1, msgNodes: 1, settings: 1, state: 1 }, 'second same-head/same-schema schema_changed must force full refresh (one-shot)');
+        assert.deepEqual(schemaBootCheck.coldEcho, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 0, state: 0 }, 'cold boot schema_version>1 echo must coalesce to 1 scoped Edges + 1 bounded Snapshot and 0 extra settings/state reads');
+        assert.deepEqual(schemaBootCheck.repeatSameSchema, { edges: 1, msgNodes: 0, liveSnap: 1, settings: 1, state: 0 }, 'second same-head/same-schema schema_changed must force full refresh (one-shot)');
       } finally {
         await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: sseHarness.identifier });
       }
@@ -3666,7 +3685,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           Math.abs(m.taHeight - rootMeas.taHeight) <= 2 && Math.abs(m.barHeight - rootMeas.barHeight) <= 2,
           `${vp.width}x${vp.height} ${vp.theme}: thread composer resting height (${m.barHeight}/${m.taHeight}px) must stay single-line matching root chat (${rootMeas.barHeight}/${rootMeas.taHeight}px)`,
         );
-        assert.equal(m.placeholder, 'Reply \u00b7 ? > # / @', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
+        assert.equal(m.placeholder, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
         assert.equal(m.headerHidden, true, `${vp.width}x${vp.height} ${vp.theme}: redundant mobile .swarm-thread-header must be hidden (replaced by topbar breadcrumb)`);
         assert.equal(m.titleText, 'Thread', `${vp.width}x${vp.height} ${vp.theme}: clean 'Thread' breadcrumb without raw #id`);
         assert.doesNotMatch(m.headerText, /#\d+/, `${vp.width}x${vp.height} ${vp.theme}: thread breadcrumb must not leak raw #<digits> node ID`);
@@ -3830,7 +3849,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(desktopOpen.chipHidden, true, 'desktop 1440x900 split view must not render redundant Thread #id chip');
       assert.ok(desktopOpen.taRatio >= 0.7, `desktop textarea ratio must be >=0.7 (got ${desktopOpen.taRatio})`);
       assert.ok(Math.abs(desktopOpen.barHeight - desktopRoot.barHeight) <= 2, 'desktop thread composer must match root single-line height');
-      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 ? > # / @');
+      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
       assert.equal(desktopOpen.titleText, 'Thread');
       assert.doesNotMatch(desktopOpen.headerText, /#\d+/);
       assert.equal(desktopOpen.countText, '1 reply');
@@ -4307,8 +4326,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(m.topbarNavCount, 0, `${label}: topbar must have 0 global nav buttons (found ${m.topbarNavCount})`);
       assert.deepEqual(
         m.btns.map((b) => b.id),
-        ['back', 'chat', 'agents', 'quota', 'settings'],
-        `${label}: expected unified 5-item nav order`,
+        ['chat', 'agents', 'quota', 'settings'],
+        `${label}: expected unified 4-item view nav order`,
       );
 
       // Core invariant: nav items NEVER flank both left and right sides of the omnibox!
@@ -4345,7 +4364,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       if (width < 600) {
         assert.equal(m.railHidden, true, `${label}: phone <600px hides vertical rail`);
         assert.equal(m.navOrientation, 'horizontal', `${label}: phone nav is horizontal`);
-        assert.equal(m.botNavCount, 5, `${label}: phone nav lives in bottombar below omnibox`);
+        assert.equal(m.botNavCount, 4, `${label}: phone nav lives in bottombar below omnibox`);
         for (let i = 0; i < m.btns.length; i++) {
           const b = m.btns[i]!;
           assert.ok(b.top >= m.omniRect.bottom - 1, `${label}: phone btn ${b.id} sits below omnibox`);
@@ -5184,12 +5203,15 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0 ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height } : null;
       };
+      const back = bar.querySelector('#imp-wb-btn-back');
+      const bkr = rOf(back);
       const tr = rOf(title);
       const tbr = rOf(tabs);
       const rr = rOf(reload);
       const fbr = rOf(fb);
       const actionRects = actBtns.map((b) => ({ id: b.dataset.viewActionId || '', ...rOf(b) }));
       const boxes = [
+        ...(bkr ? [{ name: 'back', r: bkr }] : []),
         { name: 'title', r: tr },
         ...(tbr ? [{ name: 'tabs', r: tbr }] : []),
         ...actionRects.map((a) => ({ name: 'action:' + a.id, r: a })),

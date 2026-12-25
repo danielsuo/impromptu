@@ -4,7 +4,8 @@
 
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 import type { ImpClient } from '@imp/core/host/client';
-import type { QueryResult } from '@imp/core/mount';
+import { parseOptionalSourceView } from '@imp/components/omnibox_search';
+import type { ChromeSummarySnapshot, PluginSyncStatus, QueryResult } from '@imp/core/mount';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
 import type { JsonValue, SyncStatus } from '@imp/core/state';
 import type { WidgetRegistry } from '@imp/core/widgets';
@@ -231,13 +232,25 @@ export interface TasksWorkbenchPluginContribution {
 
 const TASK_ID_SLASH_RE = /^task-[a-z0-9][a-z0-9_-]*$/i;
 
-/** Parses `/tasks [global|explore|attention|<focus>]` slash command arguments. */
+/** Parses `/tasks [global|explore|pipeline|attention|<focus>]` slash command arguments. */
 export function parseTasksSlashArgs(raw: string): Record<string, string> {
   const arg = raw.trim();
   if (!arg) return {};
   const lower = arg.toLowerCase();
   if (lower === 'global' || lower === 'attention') return { tab: 'global' };
   if (lower === 'explore') return { tab: 'explore' };
+  if (lower === 'pipeline') return { tab: 'pipeline' };
+  if (lower.startsWith('pipeline ')) {
+    const sub = arg.slice('pipeline '.length).trim();
+    const subLc = sub.toLowerCase();
+    if (subLc === '6h' || subLc === '24h' || subLc === '4d' || subLc === '7d') {
+      return { tab: 'pipeline', window: subLc };
+    }
+    if (subLc.startsWith('lane:') || subLc.startsWith('batch:') || subLc.startsWith('kpi:')) {
+      return { tab: 'pipeline', focus: sub };
+    }
+    return { tab: 'pipeline', stage: subLc };
+  }
   return { focus: arg };
 }
 
@@ -258,7 +271,10 @@ export function unwindTasksPageDetail(
   if (curTask) return { task: '' };
   const curFocus = params['focus'] ?? '';
   if (!curFocus) return null;
-  if (curFocus.startsWith('batch:')) return { focus: '' };
+  const focusLc = curFocus.toLowerCase();
+  if (focusLc.startsWith('batch:') || focusLc.startsWith('lane:') || focusLc.startsWith('kpi:')) {
+    return { focus: '' };
+  }
   const rawDst = (ctx.state.edges?.(curFocus, 'out', 'subtask_of').peek()[0]?.dst ?? '').trim();
   const parentId = rawDst.startsWith('node:') ? rawDst.slice(5).trim() : rawDst;
   const nextFocus = parentId && parentId !== curFocus ? parentId : '';
@@ -267,7 +283,8 @@ export function unwindTasksPageDetail(
 
 export interface TasksWorkbenchHost {
   readonly client?: Pick<ImpClient, 'fetch'>;
-  readonly state?: { readonly sync: ReadonlySignal<SyncStatus> };
+  readonly state?: { readonly sync: ReadonlySignal<SyncStatus | PluginSyncStatus> };
+  readonly chromeSummary?: ReadonlySignal<ChromeSummarySnapshot | null>;
   readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
   readonly document?: Document | null;
   readonly offlineCache?: TasksOfflineCacheLike | null;
@@ -280,7 +297,8 @@ export interface TasksWorkbenchHost {
 
 export interface TasksSummaryWatcherOptions {
   readonly client?: Pick<ImpClient, 'fetch'>;
-  readonly state?: { readonly sync: ReadonlySignal<SyncStatus> };
+  readonly state?: { readonly sync: ReadonlySignal<SyncStatus | PluginSyncStatus> };
+  readonly chromeSummary?: ReadonlySignal<ChromeSummarySnapshot | null>;
   readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
   readonly document?: Document | null;
   readonly minRefreshIntervalMs?: number;
@@ -713,7 +731,7 @@ const clientViewerGetters = new WeakMap<Pick<ImpClient, 'fetch'>, () => string>(
 const watcherEnsureMap = new WeakMap<TasksSummaryWatcher, () => Promise<TasksSummarySnapshot | null>>();
 
 /**
- * Watches the tasks summary endpoint, Store `sync.{lastSeq, storeId}`, and `[plugins.tasks.badge]` settings.
+ * Watches the tasks summary push/endpoint, scoped Store deltas, and `[plugins.tasks.badge]` settings.
  * Degrades cleanly on `404` (pre-M1.4 backend) to `count = 0` with zero console errors,
  * and re-fetches automatically on settings reloads, store switches, Store commits, or opening `Tasks`.
  */
@@ -765,47 +783,23 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
     0,
     opts.minRefreshIntervalMs ?? (hasDeltaFilter ? 1_200 : 0),
   );
-  let endpointMissing = false;
-  let inFlight: AbortController | null = null;
-  let inFlightPromise: Promise<void> | null = null;
-  let inFlightScopeKey: string | null = null;
-  let inFlightScope: TasksCacheScope | null = null;
-  let inFlightSeq = -1;
-  let inFlightMutGen = -1;
-  let pendingRefresh = false;
-  let pendingForceProbe = false;
-  let pendingBypassEtag = false;
-  let pendingWaiters: Array<() => void> = [];
-  let cachedRaw: JsonValue | undefined;
-  let cachedEtag: string | null = null;
-  let cachedScopeKey: string | null = null;
-  let fetchedScopeKey: string | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let timerForceProbe = false;
-  let timerBypassEtag = false;
-  let lastRefreshStartedAt = 0;
-  let hiddenDirty = false;
-  let hiddenForceProbe = false;
-  let hiddenBypassEtag = false;
-  let disposed = false;
-
-  const initSyncSnap = opts.state?.sync.peek() ?? null;
-  const syncTracker = createTasksSyncTracker(initSyncSnap);
-
-  const flushPendingWaiters = (): void => {
-    if (pendingWaiters.length === 0) return;
-    const waiters = pendingWaiters;
-    pendingWaiters = [];
-    for (const resolve of waiters) resolve();
+  let endpointMissing = false, disposed = false, lastRefreshStartedAt = 0;
+  let inFlight: AbortController | null = null, inFlightPromise: Promise<void> | null = null;
+  let inFlightScopeKey: string | null = null, inFlightScope: TasksCacheScope | null = null, inFlightSeq = -1, inFlightMutGen = -1;
+  let pendingRefresh = false, pendingForceProbe = false, pendingBypassEtag = false, pendingWaiters: Array<() => void> = [];
+  let cachedRaw: JsonValue | undefined, cachedEtag: string | null = null, cachedScopeKey: string | null = null, fetchedScopeKey: string | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null, timerForceProbe = false, timerBypassEtag = false;
+  let hiddenDirty = false, hiddenForceProbe = false, hiddenBypassEtag = false;
+  const saveSummary = (sc: TasksCacheScope, cache: TasksOfflineCacheLike | null, raw: JsonValue, etag: string | null, epoch: number, seq: number | null): void => {
+    if (opts.client && cache) void putTasksPage(opts.client, cache, sc, { key: tasksSummaryCacheKey(sc.storeId), scopeKey: 'snap', kind: 'snap', raw, etag, expectedEpoch: epoch, ...(seq !== null ? { asOfSeq: seq } : {}) });
   };
 
-  const clearCachedSummary = (): void => {
-    cachedRaw = undefined; cachedEtag = null; cachedScopeKey = null; fetchedScopeKey = null;
-  };
+  const initSyncSnap = opts.state?.sync.peek() ?? null, syncTracker = createTasksSyncTracker(initSyncSnap);
+  const flushPendingWaiters = (): void => { for (const r of pendingWaiters.splice(0)) r(); };
+  const clearCachedSummary = (): void => { cachedRaw = undefined; cachedEtag = cachedScopeKey = fetchedScopeKey = null; };
   const resetScheduled = (): void => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
-    timerForceProbe = false; timerBypassEtag = false;
-    hiddenDirty = false; hiddenForceProbe = false; hiddenBypassEtag = false;
+    timerForceProbe = timerBypassEtag = hiddenDirty = hiddenForceProbe = hiddenBypassEtag = false;
   };
 
   const seedFromPeek = (scope: TasksCacheScope, cache: TasksOfflineCacheLike | null, storeId?: string): boolean => {
@@ -860,7 +854,7 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       summary.value = null;
     }
     const offline = initSync?.phase === 'offline';
-    const curSeq = initSync?.lastSeq ?? 0;
+    const curSeq = watcherDeltaGen;
     const curMutGen = getTasksMutationGen(client);
     if (inFlight && !inFlight.signal.aborted && inFlightScopeKey === scopeKey && !offline) {
       const wantTrailing = Boolean(rOpts.trailing || rOpts.bypassEtag || pendingRefresh)
@@ -939,20 +933,8 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       }
       const parsed = parseTasksSummaryPayload(res.raw);
       if (parsed) {
-        cachedRaw = res.raw;
-        cachedEtag = res.etag;
-        cachedScopeKey = scopeKey;
-        summary.value = parsed;
-        const curSync = opts.state?.sync.peek();
-        void putTasksPage(client, cache, scope, {
-          key: cacheKey,
-          scopeKey: 'snap',
-          kind: 'snap',
-          raw: res.raw,
-          etag: res.etag,
-          expectedEpoch: startedEpoch,
-          ...(curSync ? { asOfSeq: curSync.lastSeq } : {}),
-        });
+        cachedRaw = res.raw; cachedEtag = res.etag; cachedScopeKey = scopeKey; summary.value = parsed;
+        saveSummary(scope, cache, res.raw, res.etag, startedEpoch, res.serverSeq);
       }
     } catch (err: unknown) {
       if (disposed || reqAc.signal.aborted) return;
@@ -998,13 +980,30 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
   const refresh = (forceProbe = false): Promise<void> =>
     runRefresh(forceProbe, forceProbe ? { trailing: true, bypassEtag: true } : {});
 
-  let stopSeq: (() => void) | null = null;
-  let stopDelta: (() => void) | null = null;
-  let stopSettings: (() => void) | null = null;
-  let stopView: (() => void) | null = null;
+  let watcherDeltaGen = 0, hasChromePush = false;
+  let stopSeq: (() => void) | null = null, stopChrome: (() => void) | null = null, stopDelta: (() => void) | null = null;
+  let stopSettings: (() => void) | null = null, stopView: (() => void) | null = null, bootFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBootFallback = (): void => { if (bootFallbackTimer !== null) { clearTimeout(bootFallbackTimer); bootFallbackTimer = null; } };
+  if (opts.chromeSummary) {
+    stopChrome = effect(() => {
+      const cs = opts.chromeSummary!.value, raw = cs?.tasks as JsonValue | null | undefined;
+      const cur = (opts.state?.sync.peek().storeId ?? '').trim();
+      const parsed = !disposed && raw && !(cur && cs!.storeId && cs!.storeId !== cur) ? parseTasksSummaryPayload(raw) : null;
+      if (!parsed) return;
+      hasChromePush = true; clearBootFallback(); resetScheduled(); endpointMissing = false; summary.value = parsed;
+      const cache = getCache();
+      if (cache && opts.client) saveSummary(getScope(cs!.storeId || cur || undefined, cache), cache, raw!, null, getTasksCacheEpoch(opts.client), cs!.seq);
+    });
+  }
   if (opts.client && opts.pollOnSeq !== false) {
     let firstSyncRun = true;
     const isHidden = (): boolean => visDoc?.visibilityState === 'hidden';
+    const armBootOrRefresh = (fp = false): void => {
+      if (!opts.chromeSummary || opts.state?.sync.peek().phase === 'offline') { if (!hasChromePush) void runRefresh(opts.chromeSummary ? false : fp); return; }
+      if (hasChromePush) return;
+      clearBootFallback();
+      bootFallbackTimer = setTimeout(() => { bootFallbackTimer = null; if (!disposed && !hasChromePush && !isHidden()) void runRefresh(fp); }, 1_500);
+    };
     const scheduleRefresh = (forceProbe = false, respectMinInterval = false, bypassEtag = false): void => {
       if (disposed) return;
       if (isHidden()) {
@@ -1048,33 +1047,37 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
             clearTasksMemoryCache(opts.client, 'auth', getCache());
             return;
           }
-          void runRefresh(false);
+          armBootOrRefresh(false);
           return;
         }
         const decision = syncTracker.observe(sync);
         if (decision.action === 'none') return;
         if (decision.action === 'auth_required') {
+          hasChromePush = false;
+          clearBootFallback();
           clearTasksMemoryCache(opts.client, 'auth', getCache());
           return;
         }
         if (decision.action === 'store_changed') {
+          hasChromePush = false;
           resetScheduled();
           endpointMissing = false;
           clearCachedSummary();
           summary.value = null;
-          void runRefresh(true);
+          armBootOrRefresh(true);
           return;
         }
-        if (hasDeltaFilter && !decision.recoveredLive) return;
-        // Reconnected to live (or raw `lastSeq` fallback when no delta stream is attached).
+        if (hasChromePush || (hasDeltaFilter && !decision.recoveredLive)) return;
+        // Reconnected to live.
         scheduleRefresh(false, !decision.recoveredLive);
       });
     } else {
-      void runRefresh(false);
+      armBootOrRefresh(false);
     }
     if (hasDeltaFilter) {
       stopDelta = opts.subscribeStoreDelta!((ev) => {
-        if (disposed || !isTasksRelevantDelta(ev)) return;
+        if (disposed || hasChromePush || !isTasksRelevantDelta(ev)) return;
+        watcherDeltaGen += 1;
         scheduleRefresh(false, true);
       }, ac.signal);
     }
@@ -1129,6 +1132,7 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
         clearTimeout(timer);
         timer = null;
       }
+      clearBootFallback();
       stopDelta?.();
       stopDelta = null;
     }, { once: true });
@@ -1148,6 +1152,8 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       if (disposed) return;
       disposed = true;
       stopSeq?.();
+      stopChrome?.();
+      clearBootFallback();
       stopSettings?.();
       stopView?.();
       resetScheduled();
@@ -1229,32 +1235,9 @@ export function createTasksNavPlugin(
   wb: TasksWorkbenchHost,
   opts: TasksSummaryWatcherOptions = {},
 ): { readonly watcher: TasksSummaryWatcher; readonly dispose: () => void } {
-  const settingsSnap = opts.settingsSnapshot ?? wb.settingsSnapshot ?? null;
-  const subDelta = opts.subscribeStoreDelta ?? wb.subscribeStoreDelta;
-  const navDoc = opts.document !== undefined ? opts.document : wb.document;
-  const watcherClient = opts.client ?? wb.client;
-  const watcherViewer = opts.getViewerUserName ?? wb.getViewerUserName;
-  const watcherScope = opts.cacheScope ?? wb.cacheScope;
-  const watcher = createTasksSummaryWatcher({
-    ...(watcherClient ? { client: watcherClient } : {}),
-    ...(opts.state ?? wb.state ? { state: opts.state ?? wb.state } : {}),
-    ...(subDelta ? { subscribeStoreDelta: subDelta } : {}),
-    ...(navDoc !== undefined ? { document: navDoc } : {}),
-    ...(opts.minRefreshIntervalMs !== undefined ? { minRefreshIntervalMs: opts.minRefreshIntervalMs } : {}),
-    ...(opts.offlineCache !== undefined || wb.offlineCache !== undefined
-      ? { offlineCache: opts.offlineCache !== undefined ? opts.offlineCache : wb.offlineCache }
-      : {}),
-    ...(watcherScope ? { cacheScope: watcherScope } : {}),
-    ...(watcherViewer ? { getViewerUserName: watcherViewer } : {}),
-    ...(settingsSnap ? { settingsSnapshot: settingsSnap } : {}),
-    ...(opts.view ?? wb.view ? { view: opts.view ?? wb.view } : {}),
-    ...(opts.initialSummary !== undefined ? { initialSummary: opts.initialSummary } : {}),
-    ...(opts.initialPreset !== undefined ? { initialPreset: opts.initialPreset } : {}),
-    ...(opts.initialTone !== undefined ? { initialTone: opts.initialTone } : {}),
-    ...(opts.initialCap !== undefined ? { initialCap: opts.initialCap } : {}),
-    ...(opts.pollOnSeq !== undefined ? { pollOnSeq: opts.pollOnSeq } : {}),
-    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-  });
+  const merged = { ...wb, ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) } as TasksSummaryWatcherOptions;
+  const settingsSnap = merged.settingsSnapshot ?? null, subDelta = merged.subscribeStoreDelta, watcherClient = merged.client;
+  const watcher = createTasksSummaryWatcher(merged);
   latestTasksSummaryWatcherSig.value = { watcher, client: watcherClient ?? null };
   latestTasksSettingsSnapshot = settingsSnap;
   latestTasksSubscribeDelta = subDelta;
@@ -1317,12 +1300,13 @@ const TASK_GO_SLICES: readonly {
   readonly description: string;
   readonly icon: string;
   readonly badge: string;
-  readonly tab: 'global' | 'explore';
+  readonly tab: 'global' | 'explore' | 'pipeline';
   readonly status: string;
   readonly filter: string;
 }[] = Object.freeze([
   { id: 'global', label: 'Global', description: 'Needs You and lifecycle stages', icon: 'check-square', badge: 'View', tab: 'global', status: 'all', filter: '' },
   { id: 'explore', label: 'Explore', description: 'Workstream containers and task DAG', icon: 'folder', badge: 'View', tab: 'explore', status: 'all', filter: '' },
+  { id: 'pipeline', label: 'Pipeline', description: 'Pipeline stages, lanes, items, and trends & dwell', icon: 'activity', badge: 'View', tab: 'pipeline', status: 'all', filter: '' },
   { id: 'needs_you', label: 'Needs You', description: 'Decisions, reviews, triage, and stalled', icon: 'alert-circle', badge: 'Queue', tab: 'global', status: 'all', filter: 'needs_you' },
   { id: 'triage', label: 'Triage', description: 'Pending triage items', icon: 'inbox', badge: 'Queue', tab: 'global', status: 'all', filter: 'reason:triage' },
   { id: 'blocked', label: 'Blocked', description: 'Blocked tasks waiting to resume', icon: 'alert-triangle', badge: 'Queue', tab: 'global', status: 'blocked', filter: '' },
@@ -1447,6 +1431,13 @@ function clipOmniboxTitle(title: string): string {
   return title.length <= 68 ? title : `${title.slice(0, 67)}\u2026`;
 }
 
+const SAFE_TASK_RASTER_MIMES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
 function formatTaskReplyBody(rawBody: string, rawAttachments: unknown): string {
   const lines: string[] = [];
   if (rawBody.length > 0) lines.push(rawBody);
@@ -1455,10 +1446,15 @@ function formatTaskReplyBody(rawBody: string, rawAttachments: unknown): string {
       if (!isRecord(a)) continue;
       const blobId = trimTaskField(a, 'blobId');
       const name = trimTaskField(a, 'name') || blobId;
-      const mime = trimTaskField(a, 'mime');
+      const mime = trimTaskField(a, 'mime').split(';')[0]?.trim().toLowerCase() ?? '';
       if (!blobId) continue;
       const url = `/api/blobs/${encodeURIComponent(blobId)}`;
-      lines.push(mime.startsWith('image/') ? `![${name}](${url})` : `[${name}](${url})`);
+      if (SAFE_TASK_RASTER_MIMES.has(mime)) {
+        const thumbUrl = `${url}?w=640`;
+        lines.push(`[![${name}](${thumbUrl})](${url})`);
+      } else {
+        lines.push(`[${name}](${url})`);
+      }
     }
   }
   return lines.join('\n\n');
@@ -1594,6 +1590,28 @@ export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWi
     const resolveClient = (): Pick<ImpClient, 'fetch'> => resolveTasksClient(host);
     const resolveStoreId = (): string | undefined => host.state?.sync?.peek().storeId;
     host.registerCommand({
+      id: 'tasks.pipeline',
+      title: 'Tasks: Pipeline',
+      description: 'Open Tasks directly on the Pipeline stages, lanes, items, and trends view.',
+      category: 'Tasks',
+      icon: 'activity',
+      door: 'read',
+      capabilities: ['ui.navigate'],
+      run: (args: Readonly<Record<string, unknown>>) => {
+        const win = typeof args['window'] === 'string' ? args['window'].trim().toLowerCase() : '';
+        const stage = typeof args['stage'] === 'string' ? args['stage'].trim().toLowerCase() : '';
+        const focus = typeof args['focus'] === 'string' ? args['focus'].trim() : '';
+        host.navigate?.({
+          view: 'tasks',
+          tab: 'pipeline',
+          ...(win ? { window: win } : {}),
+          ...(stage ? { stage } : {}),
+          ...(focus ? { focus } : {}),
+        });
+        return { tab: 'pipeline' };
+      },
+    }, host.signal);
+    host.registerCommand({
       id: 'tasks.create',
       title: 'Open or create task',
       description: 'Open a task by ID (task-<id>) or quick-create a standalone task and open it in Tasks.',
@@ -1646,6 +1664,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWi
       run: async (args: Readonly<Record<string, unknown>>) => {
         const taskId = typeof args['taskId'] === 'string' ? args['taskId'].trim() : '';
         if (!taskId) throw new Error('taskId is required');
+        const sourceView = parseOptionalSourceView(args['sourceView']);
         const rawBody = typeof args['body'] === 'string' ? args['body'].trim() : '';
         const fullBody = formatTaskReplyBody(rawBody, args['attachments']);
         if (!fullBody) return null;
@@ -1657,7 +1676,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWi
           client: resolveClient(),
           outbox,
           taskId,
-          input: { reply: fullBody, ...(clientOpId ? { client_op_id: clientOpId } : {}) },
+          input: {
+            reply: fullBody,
+            ...(sourceView ? { source_view: sourceView } : {}),
+            ...(clientOpId ? { client_op_id: clientOpId } : {}),
+          },
           ...(storeId !== undefined ? { storeId } : {}),
           ...(host.signal ? { signal: host.signal } : {}),
         });

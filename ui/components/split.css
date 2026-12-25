@@ -17,14 +17,30 @@
       min-inline-size: 0;
       min-block-size: 0;
     }
-    :scope > [data-collapsed],
-    :scope > [data-offscreen] {
+    :scope > :is([data-collapsed], [data-offscreen]):not([data-slide-state='exiting']) {
       overflow: hidden;
       visibility: hidden;
       pointer-events: none;
     }
+    :scope > [data-slide-state='exiting'] {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      inline-size: var(--_slide-sz, 100%);
+      block-size: 100%;
+      z-index: var(--imp-z-float);
+      pointer-events: none;
+      visibility: visible;
+    }
+    :scope > [data-slide-state='exiting'][data-slide-side='start'] { inset-inline: 0 auto; }
+    :scope > [data-slide-state='exiting']:is([data-slide-side='top'], [data-slide-side='bottom']) {
+      inset-inline: 0;
+      inset-block: 0 auto;
+      inline-size: 100%;
+      block-size: var(--_slide-sz, 100%);
+    }
+    :scope > [data-slide-state='exiting'][data-slide-side='bottom'] { inset-block: auto 0; }
 
-    /* Edge-peek overlay: keeps pane in place in DOM (0 reparent), floats over split. */
     :scope > [data-peeking] {
       position: absolute;
       inset-block: 0;
@@ -42,7 +58,6 @@
       border-inline-start: var(--imp-border-width) solid var(--imp-border);
     }
 
-    /* 1px hairline separator with invisible >=12px fine & >=44px coarse hit halo. */
     :scope > [data-part='separator'] {
       position: relative;
       z-index: var(--imp-z-raised);
@@ -71,7 +86,6 @@
       outline-offset: 1px;
     }
 
-    /* 8px collapsed-pane edge-peek trigger strip. */
     :scope > [data-part='peek-edge'] {
       position: absolute;
       inset-block: 0;
@@ -90,7 +104,6 @@
     :scope > [data-part='peek-edge']:hover { background: var(--imp-accent-soft); }
     :scope > [data-part='peek-edge'][hidden] { display: none; }
 
-    /* Compact single-pane zoom exit chip. */
     :scope > [data-part='zoom-chip'] {
       position: absolute;
       inset-block-start: var(--imp-space-2);

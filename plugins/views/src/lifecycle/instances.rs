@@ -56,19 +56,60 @@ impl ViewsEngine {
     ) -> Result<ViewInstanceListResp, ViewsError> {
         let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_QUERY_LIMIT);
         let include_closed = req.include_closed.unwrap_or(false);
-        let nodes = if let Some(ref cid) = req.class_id {
-            let resolved = self
-                .resolve_class_node(cid)?
-                .map(|n| n.id)
-                .unwrap_or_else(|| cid.trim().to_string());
+        let projected = self.projected_catalog();
+        let resolved_filter = req.class_id.as_ref().map(|cid| {
+            let trimmed = cid.trim();
+            if let Some(hit) = projected.find_class_or_user_slug(trimmed) {
+                hit.class.id.clone()
+            } else {
+                self.resolve_class_node(trimmed)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.id)
+                    .unwrap_or_else(|| trimmed.to_string())
+            }
+        });
+        let nodes = if let Some(ref resolved) = resolved_filter {
             let class_tag = format!("{TAG_PREFIX_VIEW_CLASS}{resolved}");
             self.load_all_nodes_with_tags(&[&class_tag, NODE_KIND_VIEW_INSTANCE], &[])?
         } else {
             self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_INSTANCE], &[])?
         };
+        let mut follow_map = self.load_follows_selection_map()?;
         let mut out = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for rec in &projected.instances {
+            if let Some(ref cid) = resolved_filter {
+                if &rec.instance.class_id != cid {
+                    continue;
+                }
+            }
+            if let Some(lc) = req.lifecycle {
+                if rec.instance.lifecycle != lc {
+                    continue;
+                }
+            }
+            if let Some(ref ws) = req.workspace_id {
+                if rec.instance.placement.workspace_id != ws.trim() {
+                    continue;
+                }
+            }
+            if let Some(surf) = req.surface {
+                if rec.instance.surface != surf {
+                    continue;
+                }
+            }
+            seen_ids.insert(rec.instance.id.clone());
+            out.push(rec.clone());
+        }
         for node in &nodes {
-            let rec = instance_record_from_node(node)?;
+            let follow = follow_map
+                .remove(&node.id)
+                .and_then(|s| s.into_iter().next());
+            let rec = instance_record_from_node_with_follow(node, follow)?;
+            if seen_ids.contains(&rec.instance.id) {
+                continue;
+            }
             if let Some(lc) = req.lifecycle {
                 if rec.instance.lifecycle != lc {
                     continue;
@@ -110,30 +151,92 @@ impl ViewsEngine {
         })
     }
 
+    pub(super) fn load_follows_selection_map(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, ViewsError> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for edge in self
+            .store
+            .edge_list_kind(None, None, Some(EDGE_KIND_FOLLOWS_SELECTION))
+            .map_err(ViewsError::Internal)?
+        {
+            if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
+                out.entry(edge.src).or_default().insert(dst);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn load_instance_record(&self, node: &Node) -> Result<ViewInstanceRecord, ViewsError> {
+        let follow = self
+            .store
+            .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_FOLLOWS_SELECTION))
+            .map_err(ViewsError::Internal)?
+            .into_iter()
+            .find_map(|e| match Handle::parse(&e.dst) {
+                Ok(Handle::Node(dst)) => Some(dst),
+                _ => None,
+            });
+        instance_record_from_node_with_follow(node, follow)
+    }
+
     fn validate_link_graph_with(
         &self,
         instance_id: &str,
-        candidate_bindings: &[ParamLinkBinding],
+        candidate_bindings: Option<&[ParamLinkBinding]>,
+        replace_follows: Option<Option<&str>>,
     ) -> Result<(), ViewsError> {
-        if candidate_bindings.is_empty() {
+        if candidate_bindings.is_none_or(|b| b.is_empty())
+            && matches!(replace_follows, None | Some(None))
+        {
             return Ok(());
         }
         let all_nodes = self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_INSTANCE], &[])?;
+        let mut live_ids = BTreeSet::new();
         let mut graph: BTreeMap<String, Vec<ParamLinkBinding>> = BTreeMap::new();
         for n in all_nodes {
-            if n.id == instance_id {
-                continue;
-            }
             if let Ok(inst) = ViewInstanceBody::from_node(&n) {
-                if inst.lifecycle.is_live() {
-                    if let Some(lb) = inst.link_bindings {
-                        graph.insert(inst.id, lb);
+                if !inst.lifecycle.is_live() {
+                    continue;
+                }
+                live_ids.insert(inst.id.clone());
+                if n.id == instance_id {
+                    if candidate_bindings.is_none() {
+                        if let Some(lb) = inst.link_bindings {
+                            graph.insert(inst.id, lb);
+                        }
                     }
+                    continue;
+                }
+                if let Some(lb) = inst.link_bindings {
+                    graph.insert(inst.id, lb);
                 }
             }
         }
-        graph.insert(instance_id.to_string(), candidate_bindings.to_vec());
-        check_param_link_cycles(&graph).map_err(ViewsError::Invalid)
+        live_ids.insert(instance_id.to_string());
+        if let Some(cb) = candidate_bindings {
+            if !cb.is_empty() {
+                graph.insert(instance_id.to_string(), cb.to_vec());
+            }
+        }
+        let mut follows = self.load_follows_selection_map()?;
+        follows.retain(|follower, sources| {
+            if !live_ids.contains(follower) {
+                return false;
+            }
+            sources.retain(|src| live_ids.contains(src));
+            !sources.is_empty()
+        });
+        if let Some(next_follow) = replace_follows {
+            follows.remove(instance_id);
+            if let Some(src) = next_follow {
+                follows
+                    .entry(instance_id.to_string())
+                    .or_default()
+                    .insert(src.to_string());
+            }
+        }
+        check_view_link_cycles(&graph, &follows).map_err(ViewsError::Invalid)
     }
 
     fn ensure_page_slug_available(
@@ -198,10 +301,22 @@ impl ViewsEngine {
         caller: &Caller,
         req: &ViewInstanceCreateReq,
     ) -> Result<ViewInstanceRecord, ViewsError> {
-        let cls_node = self
-            .resolve_class_node(&req.class_id)?
+        let (cls_rec, is_projected) = self
+            .resolve_effective_class(&req.class_id)?
             .ok_or_else(|| ViewsError::NotFound(format!("view_class '{}' not found", req.class_id)))?;
-        let cls = ViewClassBody::from_node(&cls_node).map_err(ViewsError::Internal)?;
+        if is_projected
+            && (cls_rec.class.page.is_some()
+                || cls_rec.class.paradigm == ViewParadigm::ImpModuleV1
+                || cls_rec.class.id == "views.views")
+        {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: compiled {} view_class '{}' cannot be embedded or re-instantiated (open '/?view={}' directly)",
+                cls_rec.class.origin.as_str(),
+                cls_rec.class.id,
+                cls_rec.class.slug
+            )));
+        }
+        let cls = cls_rec.class;
         if !matches!(
             cls.lifecycle,
             ViewClassLifecycle::Active | ViewClassLifecycle::Deprecated
@@ -316,8 +431,12 @@ impl ViewsEngine {
 
         let now_ms = now_unix_ms();
         let instance_id = fresh_id("vi_", now_ms);
-        if let Some(ref lbs) = req.link_bindings {
-            self.validate_link_graph_with(&instance_id, lbs)?;
+        if req.link_bindings.is_some() || req.follows_selection_of.is_some() {
+            self.validate_link_graph_with(
+                &instance_id,
+                req.link_bindings.as_deref(),
+                req.follows_selection_of.as_deref().map(Some),
+            )?;
         }
 
         if let Some(ref follow_id) = req.follows_selection_of {
@@ -351,6 +470,7 @@ impl ViewsEngine {
             param_values,
             filter_state,
             link_bindings: req.link_bindings.clone().filter(|v| !v.is_empty()),
+            selection: None,
             detached_snapshot: None,
             lifecycle: ViewInstanceLifecycle::Active,
             soft_close_expires_ms: None,
@@ -361,16 +481,21 @@ impl ViewsEngine {
             put_edge_op(
                 &caller.principal,
                 &instance_id,
-                &cls.id,
-                EDGE_KIND_INSTANCE_OF,
-            ),
-            put_edge_op(
-                &caller.principal,
-                &instance_id,
                 &inst_body.placement.workspace_id,
                 EDGE_KIND_PLACED_IN,
             ),
         ];
+        // Server-projected prebuilt classes are never persisted as Store `view_class` nodes, so
+        // only link `instance_of` (target-typed to `view_class`) for Store-backed classes;
+        // projected instances remain indexed via `class_id` and `view:class:<id>`.
+        if !is_projected {
+            ops.push(put_edge_op(
+                &caller.principal,
+                &instance_id,
+                &cls.id,
+                EDGE_KIND_INSTANCE_OF,
+            ));
+        }
         if let Some(ref follow_id) = req.follows_selection_of {
             ops.push(put_edge_op(
                 &caller.principal,
@@ -411,7 +536,7 @@ impl ViewsEngine {
             .node_get(&instance_id)
             .map_err(ViewsError::Internal)?
             .ok_or_else(|| ViewsError::Internal(format!("created instance '{instance_id}' missing")))?;
-        instance_record_from_node(&saved)
+        instance_record_from_node_with_follow(&saved, req.follows_selection_of.clone())
     }
 
     pub fn instance_update(
@@ -419,6 +544,12 @@ impl ViewsEngine {
         caller: &Caller,
         req: &ViewInstanceUpdateReq,
     ) -> Result<ViewInstanceRecord, ViewsError> {
+        if self.projected_catalog().find_instance(&req.instance_id).is_some() {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: built-in/plugin page view_instance '{}' cannot be moved or deleted (disable the owning plugin via config.toml instead)",
+                req.instance_id
+            )));
+        }
         let node = self
             .store
             .node_get(&req.instance_id)
@@ -436,9 +567,11 @@ impl ViewsEngine {
             )));
         }
         if inst.detached_snapshot.is_some()
+            && req.rebind_class_id.is_none()
             && (req.param_values.is_some()
                 || req.upgrade_policy.is_some()
-                || req.pinned_class_version.is_some())
+                || req.pinned_class_version.is_some()
+                || req.apply_migrations.unwrap_or(false))
         {
             return Err(ViewsError::Conflict(format!(
                 "view_instance '{}' is a read-only detached snapshot",
@@ -453,43 +586,167 @@ impl ViewsEngine {
             inst.title_override = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
-        let next_policy = req.upgrade_policy.unwrap_or(inst.upgrade_policy);
-        let next_pinned = match next_policy {
-            UpgradePolicy::FollowLatest => None,
-            UpgradePolicy::PinVersion => req.pinned_class_version.or(inst.pinned_class_version),
-        };
-
-        if inst.detached_snapshot.is_none()
-            && (req.param_values.is_some()
-                || req.upgrade_policy.is_some()
-                || req.pinned_class_version.is_some())
-        {
-            let cls_node = self
-                .resolve_class_node(&inst.class_id)?
+        let prev_class_id = inst.class_id.clone();
+        let mut rebound_from_class: Option<String> = None;
+        let mut rebound_to_projected = false;
+        if let Some(ref target_cid) = req.rebind_class_id {
+            let (target_rec, target_proj) = self
+                .resolve_effective_class(target_cid)?
                 .ok_or_else(|| {
-                    ViewsError::NotFound(format!("view_class '{}' not found", inst.class_id))
+                    ViewsError::NotFound(format!("rebind target view_class '{target_cid}' not found"))
                 })?;
-            let cls = ViewClassBody::from_node(&cls_node).map_err(ViewsError::Internal)?;
-            let schema = self.schema_for_instance_version(&cls, next_policy, next_pinned)?;
-            let candidate = req.param_values.as_ref().unwrap_or(&inst.param_values);
+            if target_proj
+                && (target_rec.class.page.is_some()
+                    || target_rec.class.paradigm == ViewParadigm::ImpModuleV1
+                    || target_rec.class.id == "views.views")
+            {
+                return Err(ViewsError::Forbidden(format!(
+                    "{ERR_VIEW_CLASS_BUILTIN}: cannot rebind instance '{}' to compiled view_class '{}'",
+                    inst.id, target_rec.class.id
+                )));
+            }
+            let target_cls = target_rec.class;
+            if !matches!(
+                target_cls.lifecycle,
+                ViewClassLifecycle::Active | ViewClassLifecycle::Deprecated
+            ) {
+                return Err(ViewsError::Conflict(format!(
+                    "cannot rebind instance '{}' to '{}' view_class '{}'",
+                    inst.id,
+                    target_cls.lifecycle.as_str(),
+                    target_cls.id
+                )));
+            }
+            if !target_cls.supported_surfaces.contains(&inst.surface) {
+                return Err(ViewsError::Invalid(format!(
+                    "unsupported_surface: surface '{}' not in rebind target '{}' supported_surfaces",
+                    inst.surface.as_str(),
+                    target_cls.id
+                )));
+            }
+            let next_policy = req.upgrade_policy.unwrap_or(UpgradePolicy::FollowLatest);
+            let next_pinned = match next_policy {
+                UpgradePolicy::FollowLatest => None,
+                UpgradePolicy::PinVersion => req.pinned_class_version,
+            };
+            let schema = self.schema_for_instance_version(&target_cls, next_policy, next_pinned)?;
+            let base_params = req.param_values.as_ref().unwrap_or(&inst.param_values);
+            let candidate = if req.apply_migrations.unwrap_or(false) {
+                let target_ver = next_pinned.unwrap_or(target_cls.lkg_version);
+                let from_ver = inst.pinned_class_version.unwrap_or(1);
+                apply_param_migrations(
+                    base_params,
+                    target_cls.param_migrations.as_deref().unwrap_or(&[]),
+                    from_ver,
+                    target_ver,
+                )
+            } else {
+                base_params.clone()
+            };
             inst.param_values =
-                validate_and_resolve_param_values(&schema, candidate).map_err(ViewsError::Invalid)?;
+                validate_and_resolve_param_values(&schema, &candidate).map_err(ViewsError::Invalid)?;
+            if target_cls.id != prev_class_id {
+                rebound_from_class = Some(prev_class_id.clone());
+                rebound_to_projected = target_proj;
+            }
+            inst.class_id = target_cls.id;
             inst.upgrade_policy = next_policy;
             inst.pinned_class_version = next_pinned;
-            if next_policy == UpgradePolicy::FollowLatest {
-                inst.migration_notice = None;
+            inst.migration_notice = None;
+            inst.detached_snapshot = None;
+        } else {
+            let next_policy = req.upgrade_policy.unwrap_or(inst.upgrade_policy);
+            let next_pinned = match next_policy {
+                UpgradePolicy::FollowLatest => None,
+                UpgradePolicy::PinVersion => req.pinned_class_version.or(inst.pinned_class_version),
+            };
+
+            if inst.detached_snapshot.is_none()
+                && (req.param_values.is_some()
+                    || req.upgrade_policy.is_some()
+                    || req.pinned_class_version.is_some()
+                    || req.apply_migrations.unwrap_or(false))
+            {
+                let (cls_rec, _) = self
+                    .resolve_effective_class(&inst.class_id)?
+                    .ok_or_else(|| {
+                        ViewsError::NotFound(format!("view_class '{}' not found", inst.class_id))
+                    })?;
+                let cls = cls_rec.class;
+                let schema = self.schema_for_instance_version(&cls, next_policy, next_pinned)?;
+                let candidate = if req.apply_migrations.unwrap_or(false) {
+                    let target_ver = next_pinned.unwrap_or(cls.lkg_version);
+                    let from_ver = inst.pinned_class_version.unwrap_or(cls.lkg_version);
+                    let mut migrated = apply_param_migrations(
+                        &inst.param_values,
+                        cls.param_migrations.as_deref().unwrap_or(&[]),
+                        from_ver,
+                        target_ver,
+                    );
+                    if let Some(ref overrides) = req.param_values {
+                        for (k, v) in overrides {
+                            if v.is_null() {
+                                migrated.remove(k);
+                            } else {
+                                migrated.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    migrated
+                } else {
+                    req.param_values.clone().unwrap_or_else(|| inst.param_values.clone())
+                };
+                inst.param_values = validate_and_resolve_param_values(&schema, &candidate)
+                    .map_err(ViewsError::Invalid)?;
+                inst.upgrade_policy = next_policy;
+                inst.pinned_class_version = next_pinned;
+                if next_policy == UpgradePolicy::FollowLatest
+                    || req.upgrade_policy == Some(UpgradePolicy::PinVersion)
+                {
+                    inst.migration_notice = None;
+                }
             }
         }
 
         if let Some(ref fs) = req.filter_state {
+            validate_safe_json_map(fs, "$.filter_state").map_err(ViewsError::Invalid)?;
             inst.filter_state = fs.clone();
         }
+        let follow_change: Option<Option<&str>> = if let Some(ref fid) = req.follows_selection_of {
+            Some(Some(fid.as_str()))
+        } else if req.clear_follows_selection.unwrap_or(false) {
+            Some(None)
+        } else {
+            None
+        };
+        if req.link_bindings.is_some() || follow_change.is_some() {
+            self.validate_link_graph_with(
+                &inst.id,
+                req.link_bindings.as_deref(),
+                follow_change,
+            )?;
+        }
         if let Some(ref lbs) = req.link_bindings {
-            self.validate_link_graph_with(&inst.id, lbs)?;
             inst.link_bindings = (!lbs.is_empty()).then(|| lbs.clone());
         }
 
         let mut ops = vec![typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?];
+        if let Some(ref old_cid) = rebound_from_class {
+            ops.push(del_edge_op(
+                &caller.principal,
+                &inst.id,
+                old_cid,
+                EDGE_KIND_INSTANCE_OF,
+            ));
+            if !rebound_to_projected {
+                ops.push(put_edge_op(
+                    &caller.principal,
+                    &inst.id,
+                    &inst.class_id,
+                    EDGE_KIND_INSTANCE_OF,
+                ));
+            }
+        }
         if req.clear_follows_selection.unwrap_or(false) || req.follows_selection_of.is_some() {
             for edge in self
                 .store
@@ -543,12 +800,156 @@ impl ViewsEngine {
         }];
         commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
 
+        if let Some(ref old_cid) = rebound_from_class {
+            let now_ms = now_unix_ms();
+            let _ = self.reconcile_class_triggers(caller, old_cid, now_ms);
+            let _ = self.reconcile_class_triggers(caller, &inst.class_id, now_ms);
+        }
         let saved = self
             .store
             .node_get(&inst.id)
             .map_err(ViewsError::Internal)?
             .ok_or_else(|| ViewsError::Internal(format!("updated instance '{}' missing", inst.id)))?;
-        instance_record_from_node(&saved)
+        self.load_instance_record(&saved)
+    }
+
+    /// Updates caller-scoped `selection[principal]` on a `ViewInstance` without clobbering other
+    /// principals' active selections (`specs/views.md` 4.3.2, `blocks.md` `OD-4(B)`).
+    pub fn instance_select(
+        &self,
+        caller: &Caller,
+        req: &ViewInstanceSelectReq,
+    ) -> Result<ViewInstanceSelectResp, ViewsError> {
+        if self.projected_catalog().find_instance(&req.instance_id).is_some() {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: built-in/plugin page view_instance '{}' cannot be modified",
+                req.instance_id
+            )));
+        }
+        let node = self
+            .store
+            .node_get(&req.instance_id)
+            .map_err(ViewsError::Internal)?
+            .filter(|n| n.has_tag(NODE_KIND_VIEW_INSTANCE))
+            .ok_or_else(|| {
+                ViewsError::NotFound(format!("view_instance '{}' not found", req.instance_id))
+            })?;
+        let mut inst = ViewInstanceBody::from_node(&node).map_err(ViewsError::Internal)?;
+        ensure_instance_caller_access(caller, &node, &inst)?;
+        if !inst.lifecycle.is_live() {
+            return Err(ViewsError::Conflict(format!(
+                "view_instance '{}' is '{}' and cannot publish selection",
+                inst.id,
+                inst.lifecycle.as_str()
+            )));
+        }
+        if req.selection.len() > MAX_SELECTION_REFS {
+            return Err(ViewsError::Invalid(format!(
+                "limit_out_of_range: selection count ({}) exceeds {MAX_SELECTION_REFS}",
+                req.selection.len()
+            )));
+        }
+        let next_refs: Vec<FrameSelectionRef> = if req.clear.unwrap_or(false) {
+            Vec::new()
+        } else {
+            let mut cleaned = Vec::with_capacity(req.selection.len());
+            for item in &req.selection {
+                let id = item.id.trim();
+                if id.is_empty()
+                    || id.len() > 128
+                    || is_proto_segment(id)
+                    || id.chars().any(char::is_control)
+                {
+                    return Err(ViewsError::Invalid(format!(
+                        "invalid_identifier: selection ref id '{}' is invalid",
+                        item.id
+                    )));
+                }
+                if let Some(ref field) = item.field {
+                    if !is_valid_ident(field) {
+                        return Err(ViewsError::Invalid(format!(
+                            "invalid_identifier: selection ref field '{field}' is invalid"
+                        )));
+                    }
+                }
+                if let Some(ref val) = item.value {
+                    let mut tmp = serde_json::Map::new();
+                    tmp.insert("v".into(), val.clone());
+                    validate_safe_json_map(&tmp, "$.selection.value").map_err(ViewsError::Invalid)?;
+                }
+                cleaned.push(FrameSelectionRef {
+                    id: id.to_string(),
+                    kind: item
+                        .kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+                        .map(str::to_string),
+                    label: item
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                        .map(str::to_string),
+                    field: item.field.clone(),
+                    value: item.value.clone(),
+                });
+            }
+            cleaned
+        };
+
+        let principal = caller.principal.clone();
+        let mut sel_map = inst.selection.take().unwrap_or_default();
+        if next_refs.is_empty() {
+            sel_map.remove(&principal);
+        } else {
+            sel_map.insert(principal.clone(), next_refs.clone());
+        }
+        inst.selection = (!sel_map.is_empty()).then_some(sel_map);
+
+        let dst_handle = Handle::Node(inst.id.clone()).to_string();
+        let follower_instance_ids: Vec<String> = self
+            .store
+            .edge_list_kind(None, Some(&dst_handle), Some(EDGE_KIND_FOLLOWS_SELECTION))
+            .map_err(ViewsError::Internal)?
+            .into_iter()
+            .map(|e| e.src)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let pre = [Precondition::NodeVersion {
+            id: inst.id.clone(),
+            expected: req.expected_version.unwrap_or(node.version),
+        }];
+        let ops = vec![
+            typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?,
+            emit_event_op(
+                &caller.principal,
+                EVENT_VIEW_SELECTION_UPDATED,
+                &inst.id,
+                json!({
+                    "instance_id": inst.id,
+                    "class_id": inst.class_id,
+                    "principal": principal,
+                    "count": next_refs.len(),
+                    "follower_instance_ids": follower_instance_ids,
+                }),
+            ),
+        ];
+        commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+
+        let saved = self
+            .store
+            .node_get(&inst.id)
+            .map_err(ViewsError::Internal)?
+            .ok_or_else(|| ViewsError::Internal(format!("instance '{}' missing", inst.id)))?;
+        Ok(ViewInstanceSelectResp {
+            record: self.load_instance_record(&saved)?,
+            principal,
+            selection: next_refs,
+            follower_instance_ids,
+        })
     }
 
     pub fn instance_move(
@@ -556,6 +957,12 @@ impl ViewsEngine {
         caller: &Caller,
         req: &ViewInstanceMoveReq,
     ) -> Result<ViewInstanceMoveResp, ViewsError> {
+        if self.projected_catalog().find_instance(&req.instance_id).is_some() {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: built-in/plugin page view_instance '{}' cannot be moved or deleted (disable the owning plugin via config.toml instead)",
+                req.instance_id
+            )));
+        }
         let node = self
             .store
             .node_get(&req.instance_id)
@@ -587,9 +994,9 @@ impl ViewsEngine {
         if inst.detached_snapshot.is_none()
             && (next_surface != prev_surface || next_surface == ViewSurface::Page)
         {
-            match self.resolve_class_node(&inst.class_id)? {
-                Some(cls_node) => {
-                    let cls = ViewClassBody::from_node(&cls_node).map_err(ViewsError::Internal)?;
+            match self.resolve_effective_class(&inst.class_id)? {
+                Some((cls_rec, _)) => {
+                    let cls = cls_rec.class;
                     if next_surface == ViewSurface::Page
                         && !matches!(
                             cls.lifecycle,
@@ -749,7 +1156,7 @@ impl ViewsEngine {
             .map_err(ViewsError::Internal)?
             .ok_or_else(|| ViewsError::Internal(format!("moved instance '{}' missing", inst.id)))?;
         Ok(ViewInstanceMoveResp {
-            record: instance_record_from_node(&saved)?,
+            record: self.load_instance_record(&saved)?,
             registered_page_slug,
             deregistered_page_slug,
         })
@@ -764,6 +1171,12 @@ impl ViewsEngine {
         cfg: &ViewsConfig,
         req: &ViewInstanceDeleteReq,
     ) -> Result<ViewInstanceDeleteResp, ViewsError> {
+        if self.projected_catalog().find_instance(&req.instance_id).is_some() {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: built-in/plugin page view_instance '{}' cannot be moved or deleted (disable the owning plugin via config.toml instead)",
+                req.instance_id
+            )));
+        }
         let node = self
             .store
             .node_get(&req.instance_id)
@@ -799,11 +1212,10 @@ impl ViewsEngine {
                     )));
                 }
                 let cls_live = self
-                    .resolve_class_node(&inst.class_id)?
-                    .and_then(|n| ViewClassBody::from_node(&n).ok())
-                    .is_some_and(|c| {
+                    .resolve_effective_class(&inst.class_id)?
+                    .is_some_and(|(rec, _)| {
                         matches!(
-                            c.lifecycle,
+                            rec.class.lifecycle,
                             ViewClassLifecycle::Active | ViewClassLifecycle::Deprecated
                         )
                     });
@@ -821,11 +1233,12 @@ impl ViewsEngine {
             for tid in &trigger_ids {
                 if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
                     if privileged || tn.owner == caller.principal {
-                        ops.push(CommitOp::PatchNode {
-                            id: tid.clone(),
-                            patch: json!({ "enabled": true, "paused_by_view": Value::Null }),
-                            actor: caller.principal.clone(),
-                        });
+                        super::triggers::append_trigger_restore_ops(
+                            &caller.principal,
+                            &tn,
+                            now_ms,
+                            &mut ops,
+                        );
                     }
                 }
             }
@@ -881,11 +1294,13 @@ impl ViewsEngine {
             for tid in &trigger_ids {
                 if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
                     if privileged || tn.owner == caller.principal {
-                        ops.push(CommitOp::PatchNode {
-                            id: tid.clone(),
-                            patch: json!({ "enabled": false, "paused_by_view": inst.id }),
-                            actor: caller.principal.clone(),
-                        });
+                        super::triggers::append_trigger_pause_ops(
+                            &caller.principal,
+                            &tn,
+                            &inst.id,
+                            ViewTriggerSleepReason::SoftClosed,
+                            &mut ops,
+                        );
                         paused_trigger_ids.push(tid.clone());
                     }
                 }
@@ -909,13 +1324,23 @@ impl ViewsEngine {
         }];
         commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
 
+        // Auto-sleep (or wake) any class-level `owns_trigger` cron jobs whose last live instance
+        // just closed/soft-closed (or restored).
+        if let Ok((slept, _woke)) = self.reconcile_class_triggers(caller, &inst.class_id, now_ms) {
+            for tid in slept {
+                if !paused_trigger_ids.contains(&tid) && !reaped_trigger_ids.contains(&tid) {
+                    paused_trigger_ids.push(tid);
+                }
+            }
+        }
+
         let saved = self
             .store
             .node_get(&inst.id)
             .map_err(ViewsError::Internal)?
             .ok_or_else(|| ViewsError::Internal(format!("instance '{}' missing", inst.id)))?;
         Ok(ViewInstanceDeleteResp {
-            record: instance_record_from_node(&saved)?,
+            record: self.load_instance_record(&saved)?,
             paused_trigger_ids,
             reaped_trigger_ids,
             deregistered_page_slug,
@@ -944,6 +1369,16 @@ impl ViewsEngine {
         {
             if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
                 ops.push(del_edge_op(actor, &inst.id, &dst, EDGE_KIND_FOLLOWS_SELECTION));
+            }
+        }
+        let self_handle = Handle::Node(inst.id.clone()).to_string();
+        for edge in self
+            .store
+            .edge_list_kind(None, Some(&self_handle), Some(EDGE_KIND_FOLLOWS_SELECTION))
+            .map_err(ViewsError::Internal)?
+        {
+            if privileged || edge.src == inst.id {
+                ops.push(del_edge_op(actor, &edge.src, &inst.id, EDGE_KIND_FOLLOWS_SELECTION));
             }
         }
         for tid in trigger_ids {

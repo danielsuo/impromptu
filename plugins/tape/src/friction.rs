@@ -797,7 +797,7 @@ fn synthesize_suggestions_and_tips(
         }
     }
 
-    suggestions.sort_by(|a, b| b.confidence.cmp(&a.confidence));
+    suggestions.sort_by_key(|a| std::cmp::Reverse(a.confidence));
     suggestions.truncate(bounds.max_suggestions);
     tips.truncate(bounds.max_tips);
     (suggestions, tips)

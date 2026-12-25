@@ -120,6 +120,8 @@ _TEST_FILE_RE = re.compile(
 _MAX_OTA_HISTORY_DEPTH = 500
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+MAX_VERSION_LEN = 18  # Apple CFBundleShortVersionString limit.
+MAX_PART_DIGITS = 9  # Matches UIBundleManager.swift parseSemver limit.
 _ZERO_SHA_RE = re.compile(r"^0+$")
 _TOML_ARRAY_HDR_RE = re.compile(r"^[ \t]*\[\[.*\]\][ \t]*(?:#.*)?$")
 _TOML_TABLE_HDR_RE = re.compile(r"^[ \t]*\[([^\[\]]+)\][ \t]*(?:#.*)?$")
@@ -148,11 +150,21 @@ class MetadataError(RuntimeError):
 
 
 def parse_semver(raw: str, label: str = "version") -> tuple[int, int, int]:
-  """Parse a strict canonical X.Y.Z semver string."""
+  """Parse a strict canonical X.Y.Z semver string within mobile bounds."""
   match = SEMVER_RE.fullmatch(raw.strip())
   if not match or raw != raw.strip():
     raise MetadataError(
         f"invalid {label} {raw!r}: expected canonical X.Y.Z semver"
+    )
+  if any(len(match.group(i)) > MAX_PART_DIGITS for i in (1, 2, 3)):
+    raise MetadataError(
+        f"invalid {label} {raw!r}: each component must be <= "
+        f"{MAX_PART_DIGITS} digits"
+    )
+  if len(raw) > MAX_VERSION_LEN:
+    raise MetadataError(
+        f"invalid {label} {raw!r}: exceeds {MAX_VERSION_LEN}-char "
+        "CFBundleShortVersionString limit"
     )
   return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
@@ -169,7 +181,8 @@ def compute_next_version(source: str, base: str | None) -> str:
   base_t = parse_semver(base, "base version")
   if src_t > base_t:
     return format_semver(src_t)
-  return format_semver((base_t[0], base_t[1], base_t[2] + 1))
+  candidate = format_semver((base_t[0], base_t[1], base_t[2] + 1))
+  return format_semver(parse_semver(candidate, "next version"))
 
 
 def _split_eol(line: str) -> tuple[str, str]:
@@ -844,6 +857,12 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
   root = pathlib.Path(args.root).resolve()
   if not (root / ".git").exists():
     raise MetadataError(f"--root is not a git repository: {root}")
+  explicit_ver: str | None = args.version if args.version else None
+  explicit_t = (
+      parse_semver(explicit_ver, "--version")
+      if explicit_ver is not None
+      else None
+  )
   source_ver, _ = parse_or_replace_version_file(
       CARGO_TOML_REL, _read_text(root / CARGO_TOML_REL, CARGO_TOML_REL)
   )
@@ -873,11 +892,32 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
       substantive, version_only = diff_trees_substantive(
           root, base_tree, raw_tree, require_lockstep=False
       )
-      if (
-          not substantive
-          and base_ver is not None
-          and parse_semver(source_ver) <= parse_semver(base_ver)
-      ):
+      base_t = (
+          parse_semver(base_ver, "base version")
+          if base_ver is not None
+          else None
+      )
+      if explicit_t is not None and base_t is not None and explicit_t < base_t:
+        raise MetadataError(
+            f"refusing to stamp version {explicit_ver} behind base version "
+            f"{base_ver}"
+        )
+      if explicit_t is not None:
+        # With an externally derived unified version, zero-diff exports stay
+        # noop unless major.minor was manually bumped (so unexported commits
+        # do not churn OSS releases, while X.Y.0 bumps always publish).
+        is_noop = (
+            not substantive
+            and base_t is not None
+            and explicit_t[:2] <= base_t[:2]
+        )
+      else:
+        is_noop = (
+            not substantive
+            and base_t is not None
+            and parse_semver(source_ver) <= base_t
+        )
+      if is_noop:
         for rel in version_only:
           blob = _read_git_blob(root, f"{base_tree}:{rel}")
           if blob is None:
@@ -904,13 +944,27 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
             "version": base_ver,
         }
       else:
-        next_ver = compute_next_version(source_ver, base_ver)
-        if base_ver is None:
-          action = "bootstrap"
-        elif parse_semver(source_ver) > parse_semver(base_ver):
-          action = "preserve"
+        if explicit_ver is not None and explicit_t is not None:
+          if base_t is not None and explicit_t <= base_t:
+            raise MetadataError(
+                f"refusing non-monotonic stamp version {explicit_ver} for "
+                f"changed export (base version is {base_ver})"
+            )
+          next_ver = explicit_ver
+          if base_t is None:
+            action = "bootstrap"
+          elif explicit_t[:2] > base_t[:2]:
+            action = "preserve"
+          else:
+            action = "bump"
         else:
-          action = "bump"
+          next_ver = compute_next_version(source_ver, base_ver)
+          if base_ver is None:
+            action = "bootstrap"
+          elif parse_semver(source_ver) > parse_semver(base_ver):
+            action = "preserve"
+          else:
+            action = "bump"
         stamped = _stamp_files(root, next_ver)
         tree_sha = _write_fresh_tree(root, index_file)
         targets, m_ios, m_android, m_ui, ios_delivery = classify_paths_detail(
@@ -931,7 +985,8 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
             "version": next_ver,
         }
     else:
-      stamped = _stamp_files(root, source_ver)
+      init_ver = explicit_ver if explicit_ver is not None else source_ver
+      stamped = _stamp_files(root, init_ver)
       tree_sha = _write_fresh_tree(root, index_file)
       all_files = _list_tree_files(root, tree_sha)
       targets, m_ios, m_android, m_ui, ios_delivery = classify_paths_detail(
@@ -949,7 +1004,7 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
           "substantive_file_count": len(all_files),
           "tree_sha": tree_sha,
           "ui_bundle_touched": bool(m_ui),
-          "version": source_ver,
+          "version": init_ver,
       }
   finally:
     if tmp_dir is not None:
@@ -1154,6 +1209,15 @@ def build_parser() -> argparse.ArgumentParser:
   )
   p_stamp.add_argument("--root", required=True)
   p_stamp.add_argument("--base-ref", default="HEAD")
+  p_stamp.add_argument(
+      "--version",
+      default="",
+      help=(
+          "Explicit canonical X.Y.Z version to stamp (fails closed on rollback "
+          "or non-monotonic changed export; zero-diff stays noop unless "
+          "major.minor increases)"
+      ),
+  )
   p_stamp.add_argument("--index-file", default="")
   p_stamp.add_argument("--json-out", default="")
   p_stamp.set_defaults(func=cmd_stamp_export)

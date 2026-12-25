@@ -1,6 +1,7 @@
 // Workbench one-tap approval card (textContent-only, no focus theft).
 
 import { formatDuration } from '@imp/core/format';
+import type { ImpClient } from '@imp/core/host/client';
 import { type ReadonlySignal, signal } from '@imp/core/reactive';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
@@ -85,6 +86,7 @@ export interface WorkbenchApprovalsOptions {
   readonly enabled?: boolean;
   readonly getStoreId?: () => string;
   readonly isOffline?: () => boolean;
+  readonly shouldRefreshOnVisible?: () => boolean;
   readonly canOpenTask?: () => boolean;
   readonly onOpenTask?: (taskId: string) => void;
   readonly fetchPending: (opts: { readonly storeId: string; readonly signal: AbortSignal }) => Promise<ApprovalFetchResult>;
@@ -92,11 +94,25 @@ export interface WorkbenchApprovalsOptions {
   readonly notify?: (opts: ToastOptions) => void;
 }
 
+export interface ApprovalRefreshOptions {
+  readonly forceProbe?: boolean;
+  /** Queues one post-settle refresh when an approval mutation arrives during an in-flight GET. */
+  readonly invalidate?: boolean;
+  /** Known requested approval ID; suppresses duplicate refetch if already returned by the active/settled GET. */
+  readonly expectedId?: string;
+  /** Authoritative pending approval count (e.g. `chrome_summary.open_approvals`) for duplicate-refetch suppression. */
+  readonly expectedCount?: number;
+}
+
+export type ApprovalPendingSource =
+  | Pick<ImpClient, 'json'>
+  | ((input: string, init?: RequestInit) => Promise<Response>);
+
 export interface WorkbenchApprovalsController {
   readonly element: HTMLElement;
   readonly items: ReadonlySignal<readonly ToolAccessApprovalItem[]>;
   readonly activeId: ReadonlySignal<string | null>;
-  refresh(opts?: { readonly forceProbe?: boolean }): Promise<void>;
+  refresh(opts?: ApprovalRefreshOptions): Promise<void>;
   handleEvent(kind: string, target?: string, payload?: Readonly<Record<string, unknown>>): void;
   handleNode(node: ApprovalNodeHint): void;
   handleNodeDeleted(id: string): void;
@@ -127,8 +143,17 @@ function netScope(scope: string | null): string | null {
   return scope?.toLowerCase().startsWith('net:') ? scope.slice(4).trim() : null;
 }
 
+function pickStr(r: Readonly<Record<string, unknown>> | undefined, ...keys: string[]): string | null {
+  if (!r) return null;
+  for (const k of keys) {
+    const s = asTrimmed(r[k]);
+    if (s) return s;
+  }
+  return null;
+}
+
 function readKind(r?: Readonly<Record<string, unknown>>): string {
-  return (r ? asTrimmed(r['inbox_kind']) ?? asTrimmed(r['kind']) ?? '' : '').toLowerCase();
+  return (pickStr(r, 'inbox_kind', 'kind') ?? '').toLowerCase();
 }
 
 function withStore(base: string, sep: string, storeId?: string): string {
@@ -184,42 +209,38 @@ export function buildApprovalRespondUrl(id: string, storeId?: string): string {
 }
 
 export function parseToolAccessApprovalItem(raw: unknown): ToolAccessApprovalItem | null {
-  if (!isRecord(raw)) return null;
-  const id = asTrimmed(raw['id']) ?? asTrimmed(raw['inbox_node_id']) ?? asTrimmed(raw['node_id']);
-  if (!id || readKind(raw) !== TOOL_ACCESS_KIND) return null;
-  const status = (asTrimmed(raw['status']) ?? 'pending').toLowerCase();
-  const scope = asTrimmed(raw['scope']);
-  const scopeNet = netScope(scope) ?? '';
-  const action = asTrimmed(raw['action'])?.toLowerCase() ?? (scopeNet ? 'net' : null);
-  const target = asTrimmed(raw['target']);
-  const domain = asTrimmed(raw['domain']) ?? (action === 'net' ? (scopeNet || target) : null);
-  const rawTtl = asFiniteInt(raw['ttl_secs']);
-  const ttlSecs = rawTtl !== null && rawTtl >= 0 ? rawTtl : null;
-  const choices = Array.isArray(raw['choices'])
-    ? raw['choices'].map(asTrimmed).filter((c): c is string => c !== null)
-    : [];
+  if (!isRecord(raw) || readKind(raw) !== TOOL_ACCESS_KIND) return null;
+  const id = pickStr(raw, 'id', 'inbox_node_id', 'node_id');
+  if (!id) return null;
+  const s = (k: string): string | null => asTrimmed(raw[k]);
+  const n = (k: string): number | null => asFiniteInt(raw[k]);
+  const scope = s('scope');
+  const sn = netScope(scope) ?? '';
+  const action = s('action')?.toLowerCase() ?? (sn ? 'net' : null);
+  const target = s('target');
+  const ttl = n('ttl_secs');
   return Object.freeze({
     id,
-    nodeVersion: Math.max(0, asFiniteInt(raw['node_version']) ?? 0),
-    status,
-    agent: asTrimmed(raw['agent']) ?? asTrimmed(raw['principal']) ?? 'agent',
-    tool: asTrimmed(raw['tool']),
+    nodeVersion: Math.max(0, n('node_version') ?? 0),
+    status: (s('status') ?? 'pending').toLowerCase(),
+    agent: pickStr(raw, 'agent', 'principal') ?? 'agent',
+    tool: s('tool'),
     scope,
     action,
     target,
-    domain,
-    command: asTrimmed(raw['command']),
-    reason: asTrimmed(raw['reason']) ?? asTrimmed(raw['prompt']) ?? '',
-    ttlSecs,
-    choices: Object.freeze(choices),
-    decision: asTrimmed(raw['decision']),
-    grantKind: asTrimmed(raw['grant_kind']),
+    domain: s('domain') ?? (action === 'net' ? (sn || target) : null),
+    command: s('command'),
+    reason: pickStr(raw, 'reason', 'prompt') ?? '',
+    ttlSecs: ttl !== null && ttl >= 0 ? ttl : null,
+    choices: Object.freeze(Array.isArray(raw['choices']) ? raw['choices'].map(asTrimmed).filter((c): c is string => c !== null) : []),
+    decision: s('decision'),
+    grantKind: s('grant_kind'),
     oneShot: typeof raw['one_shot'] === 'boolean' ? raw['one_shot'] : null,
-    grantId: asTrimmed(raw['grant_id']),
-    expiresAt: asFiniteInt(raw['expires_at']),
-    taskId: asTrimmed(raw['task_id']),
-    taskTitle: asTrimmed(raw['task_title']),
-    updatedMs: asFiniteInt(raw['updated_ms']) ?? 0,
+    grantId: s('grant_id'),
+    expiresAt: n('expires_at'),
+    taskId: s('task_id'),
+    taskTitle: s('task_title'),
+    updatedMs: n('updated_ms') ?? 0,
   });
 }
 
@@ -240,26 +261,59 @@ export function isRetryableApprovalStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
+function readErrorStatus(err: unknown): number {
+  if (typeof err !== 'object' || err === null || !('status' in err)) return 0;
+  const raw = (err as { readonly status?: unknown }).status;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 0;
+}
+
+interface SharedFlight { readonly ac: AbortController; readonly p: Promise<ApprovalFetchResult>; n: number; }
+const flights = new WeakMap<ApprovalPendingSource, Map<string, SharedFlight>>();
+
+async function runGet(source: ApprovalPendingSource, url: string, signal: AbortSignal): Promise<ApprovalFetchResult> {
+  const init: RequestInit = { method: 'GET', headers: { accept: 'application/json' }, cache: 'no-cache', signal };
+  const pack = (body: unknown, status: number): ApprovalFetchResult =>
+    isRecord(body) && Array.isArray(body['items'])
+      ? { ok: true, status, items: parsePendingApprovalsPayload(body) }
+      : { ok: false, status, items: [] };
+  try {
+    if (typeof source !== 'function') return pack(await source.json<unknown>(url, init), 200);
+    const res = await source(url, init);
+    return res.ok ? pack(await res.json().catch(() => null), res.status) : { ok: false, status: res.status, items: [] };
+  } catch (err: unknown) {
+    return { ok: false, status: signal.aborted || typeof source === 'function' ? 0 : readErrorStatus(err), items: [] };
+  }
+}
+
 export async function fetchPendingApprovalsHttp(
-  fetchImpl: (input: string, init?: RequestInit) => Promise<Response>,
+  source: ApprovalPendingSource,
   opts: { readonly storeId: string; readonly signal: AbortSignal },
 ): Promise<ApprovalFetchResult> {
-  try {
-    const res = await fetchImpl(buildPendingApprovalsUrl(opts.storeId), {
-      method: 'GET',
-      headers: { accept: 'application/json' },
-      cache: 'no-store',
-      signal: opts.signal,
-    });
-    if (!res.ok) return { ok: false, status: res.status, items: [] };
-    const body: unknown = await res.json().catch(() => null);
-    if (!isRecord(body) || !Array.isArray(body['items'])) {
-      return { ok: false, status: res.status, items: [] };
-    }
-    return { ok: true, status: res.status, items: parsePendingApprovalsPayload(body) };
-  } catch {
-    return { ok: false, status: 0, items: [] };
+  const empty: ApprovalFetchResult = { ok: false, status: 0, items: [] };
+  if (opts.signal.aborted) return empty;
+  const url = buildPendingApprovalsUrl(opts.storeId);
+  let byUrl = flights.get(source);
+  if (!byUrl) flights.set(source, (byUrl = new Map()));
+  let f = byUrl.get(url);
+  if (!f || f.ac.signal.aborted) {
+    const ac = new AbortController();
+    const cur: SharedFlight = { ac, n: 0, p: runGet(source, url, ac.signal).finally(() => { if (byUrl!.get(url) === cur) byUrl!.delete(url); }) };
+    byUrl.set(url, (f = cur));
   }
+  f.n += 1;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (r: ApprovalFetchResult, aborted: boolean): void => {
+      if (done) return;
+      done = true;
+      opts.signal.removeEventListener('abort', onAbort);
+      if (--f.n <= 0 && aborted) f.ac.abort();
+      resolve(r);
+    };
+    const onAbort = (): void => finish(empty, true);
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+    void f.p.then((r) => finish(r, false));
+  });
 }
 
 export async function respondApprovalHttp(
@@ -296,14 +350,16 @@ export async function respondApprovalHttp(
   }
 }
 
-export function extractApprovalEventId(
-  target?: string,
-  payload?: Readonly<Record<string, unknown>>,
-): string | null {
-  const raw =
-    (payload ? asTrimmed(payload['inbox_node_id']) ?? asTrimmed(payload['node_id']) ?? asTrimmed(payload['id']) : null) ??
-    asTrimmed(target);
-  return raw ? raw.replace(/^node:/, '') : null;
+export function extractApprovalEventId(target?: string, payload?: Readonly<Record<string, unknown>>): string | null {
+  return (pickStr(payload, 'inbox_node_id', 'node_id', 'id') ?? asTrimmed(target))?.replace(/^node:/, '') ?? null;
+}
+
+function decisionPhrase(d: ApprovalDecision, subj: string, ttl: string, ing: boolean): string {
+  const clean = escapeApprovalText(subj);
+  const s = clean.length > 64 ? `${clean.slice(0, 61)}\u2026` : clean;
+  const end = ing ? '\u2026' : '';
+  const verb = d === 'deny' ? (ing ? 'Denying' : 'Denied') : (ing ? 'Allowing' : 'Allowed');
+  return `${verb} ${s}${d === 'allow_once' ? ' once' : d === 'deny' ? '' : ` for ${ttl}`}${end}`;
 }
 
 export function formatApprovalToast(
@@ -311,11 +367,7 @@ export function formatApprovalToast(
   subject: string,
   ttlLabel: string,
 ): { readonly title: string; readonly tone: 'ok' | 'neutral' } {
-  const clean = escapeApprovalText(subject);
-  const short = clean.length > 64 ? `${clean.slice(0, 61)}\u2026` : clean;
-  if (decision === 'allow_once') return { title: `Allowed ${short} once`, tone: 'ok' };
-  if (decision === 'deny') return { title: `Denied ${short}`, tone: 'neutral' };
-  return { title: `Allowed ${short} for ${ttlLabel}`, tone: 'ok' };
+  return { title: decisionPhrase(decision, subject, ttlLabel, false), tone: decision === 'deny' ? 'neutral' : 'ok' };
 }
 
 function setText(el: Element, next: string): void {
@@ -354,8 +406,13 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
   let submitSeq = 0;
   let fetchInFlight: Promise<void> | null = null;
   let fetchAc: AbortController | null = null;
+  let inflightStoreId: string | null = null;
+  let inflightScope = -1;
+  let inflightForceProbe = false;
   let queuedRefresh = false;
   let queuedForceProbe = false;
+  const inflightExpectedIds = new Set<string>();
+  let inflightExpectedCount = -1;
   let endpointMissing = false;
   let renderedId: string | null = null;
   let domainExpanded = false;
@@ -398,35 +455,29 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     return b;
   };
 
-  const root = doc.createElement('section');
+  const root = mk('section', '', undefined, true);
   root.id = root.className = APPROVAL_CARD_ID;
   root.setAttribute('role', 'region');
   root.setAttribute('aria-live', 'polite');
   root.setAttribute('aria-label', 'Pending access approval');
   root.dataset['ptrBlock'] = '';
-  root.hidden = true;
-
   const head = mk('div', 'head');
   const titleWrap = mk('div', 'title-wrap');
   const headIcon = makeIcon(doc, 'shield-alert');
   headIcon.className = `${APPROVAL_CARD_ID}-icon`;
   const titleEl = mk('h2', 'title');
-  titleEl.id = `${APPROVAL_CARD_ID}-title`;
-  root.setAttribute('aria-labelledby', titleEl.id);
+  root.setAttribute('aria-labelledby', (titleEl.id = `${APPROVAL_CARD_ID}-title`));
   titleWrap.append(headIcon, titleEl);
-
   const pager = mk('div', 'pager', 'pager', true);
   const prevBtn = mkNav('prev', 'Previous approval request', 'chevron-left');
   const countEl = mk('span', 'count', 'queue-count');
   const nextBtn = mkNav('next', 'Next approval request', 'chevron-right');
   pager.append(prevBtn, countEl, nextBtn);
   head.append(titleWrap, pager);
-
   const subjectBtn = mkBtn('domain', 'domain');
   subjectBtn.setAttribute('aria-expanded', 'false');
   const subjectText = mk('span', 'domain-text');
-  subjectBtn.appendChild(subjectText);
-
+  subjectBtn.append(subjectText);
   const meta = mk('div', 'meta');
   const agentEl = mk('span', 'agent', 'agent');
   const metaSep = mk('span', 'sep', undefined, true);
@@ -435,112 +486,68 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
   const taskBtn = mkBtn('task', 'task-link', true);
   const taskText = mk('span', 'task-text', 'task-text', true);
   meta.append(agentEl, metaSep, taskBtn, taskText);
-
   const reasonEl = mk('p', 'reason', 'reason');
   const reasonToggle = mkBtn('more', 'reason-toggle', true);
   const cmdEl = mk('pre', 'cmd', 'command', true);
   const noteEl = mk('p', 'note', 'scope-note', true);
   noteEl.textContent = SHELL_NET_SCOPE_NOTE;
-
   const actions = mk('div', 'actions', 'actions');
-  const makeActionBtn = (
-    decision: ApprovalDecision,
-    variant: 'primary' | 'secondary' | 'danger',
-    label: string,
-  ): ImpButton => {
-    const btn = doc.createElement('imp-button') as ImpButton;
-    btn.variant = variant;
-    btn.size = 'md';
-    btn.dataset['decision'] = decision;
-    btn.textContent = label;
-    btn.addEventListener('imp-action', () => { void submit(decision); }, sig);
-    return btn;
+  const mkAct = (d: ApprovalDecision, v: 'primary' | 'secondary' | 'danger', label: string): ImpButton => {
+    const b = doc.createElement('imp-button') as ImpButton;
+    b.variant = v; b.size = 'md'; b.dataset['decision'] = d; b.textContent = label;
+    b.addEventListener('imp-action', () => { void submit(d); }, sig);
+    return b;
   };
-  const onceBtn = makeActionBtn('allow_once', 'primary', 'Allow once');
-  const sessionBtn = makeActionBtn('allow_session', 'secondary', '');
+  const onceBtn = mkAct('allow_once', 'primary', 'Allow once');
+  const sessionBtn = mkAct('allow_session', 'secondary', '');
   const sessionLabel = doc.createElement('span');
   sessionLabel.textContent = 'Allow 30m';
-  sessionBtn.appendChild(sessionLabel);
-  const denyBtn = makeActionBtn('deny', 'danger', 'Deny');
+  sessionBtn.append(sessionLabel);
+  const denyBtn = mkAct('deny', 'danger', 'Deny');
   actions.append(onceBtn, sessionBtn, denyBtn);
-
   const amendDetails = mk('details', 'amend', 'amend');
   const amendSummary = mk('summary', 'amend-summary');
   amendSummary.textContent = 'Edit domain';
   const amendForm = mk('form', 'amend-form');
   const amendInput = mk('input', 'amend-input', 'amend-input');
-  amendInput.type = 'text';
-  amendInput.autocomplete = 'off';
+  amendInput.type = 'text'; amendInput.autocomplete = 'off';
   amendInput.setAttribute('autocapitalize', 'none');
   amendInput.setAttribute('spellcheck', 'false');
   amendInput.setAttribute('aria-label', 'Amended domain');
-  const amendBtn = makeActionBtn('amend', 'secondary', 'Allow edited');
+  const amendBtn = mkAct('amend', 'secondary', 'Allow edited');
   amendForm.append(amendInput, amendBtn);
   amendDetails.append(amendSummary, amendForm);
-
   root.append(head, subjectBtn, meta, reasonEl, reasonToggle, cmdEl, noteEl, actions, amendDetails);
 
   const hasItem = (id: string): boolean => baseItems.some((it) => it.id === id);
-
-  function currentIndex(): number {
-    const list = itemsSig.peek();
-    if (!list.length) return -1;
-    const aid = activeIdSig.peek();
-    const idx = aid ? list.findIndex((it) => it.id === aid) : -1;
-    return idx >= 0 ? idx : 0;
-  }
-
-  function currentItem(): ToolAccessApprovalItem | null {
-    const idx = currentIndex();
-    return idx >= 0 ? (itemsSig.peek()[idx] ?? null) : null;
-  }
-
-  function projectQueue(preferActiveId?: string | null): void {
+  const currentIndex = (): number => {
+    const l = itemsSig.peek();
+    return l.length ? Math.max(0, l.findIndex((it) => it.id === activeIdSig.peek())) : -1;
+  };
+  const currentItem = (): ToolAccessApprovalItem | null => itemsSig.peek()[currentIndex()] ?? null;
+  function projectQueue(prefer?: string | null): void {
     const prev = itemsSig.peek();
-    const next = inFlightIds.size > 0 ? baseItems.filter((it) => !inFlightIds.has(it.id)) : [...baseItems];
-    const prevId = activeIdSig.peek();
-    const prevIdx = prevId ? prev.findIndex((it) => it.id === prevId) : -1;
-    let nextActive: string | null = null;
-    if (next.length > 0) {
-      nextActive = preferActiveId && next.some((it) => it.id === preferActiveId)
-        ? preferActiveId
-        : prevId && next.some((it) => it.id === prevId)
-          ? prevId
-          : (next[prevIdx >= 0 ? Math.min(prevIdx, next.length - 1) : 0]?.id ?? null);
-    }
-    itemsSig.value = Object.freeze(next);
-    activeIdSig.value = nextActive;
+    const next = inFlightIds.size ? baseItems.filter((it) => !inFlightIds.has(it.id)) : [...baseItems];
+    const pid = activeIdSig.peek();
+    const pi = pid ? prev.findIndex((it) => it.id === pid) : -1;
+    const pick = (id?: string | null): string | null => (id && next.some((it) => it.id === id) ? id : null);
+    if (next.length || prev.length) itemsSig.value = Object.freeze(next);
+    activeIdSig.value = next.length ? (pick(prefer) ?? pick(pid) ?? next[pi >= 0 ? Math.min(pi, next.length - 1) : 0]?.id ?? null) : null;
     render();
   }
-
   function applyQueue(incoming: readonly ToolAccessApprovalItem[]): void {
     const byId = new Map(incoming.map((it) => [it.id, it]));
-    const merged: ToolAccessApprovalItem[] = [];
-    for (const old of baseItems) {
-      const updated = byId.get(old.id);
-      if (updated) {
-        merged.push(updated);
-        byId.delete(old.id);
-      }
-    }
-    for (const fresh of byId.values()) merged.push(fresh);
-    baseItems = merged;
+    const m: ToolAccessApprovalItem[] = [];
+    for (const o of baseItems) { const u = byId.get(o.id); if (u) { m.push(u); byId.delete(o.id); } }
+    baseItems = [...m, ...byId.values()];
     projectQueue();
   }
-
-  function resolveLocal(id: string, sync = false, forceProject = false): void {
+  function resolveLocal(id: string, sync = false, force = false): void {
     resolvedGenById.set(id, ++mutationGen);
-    if (resolvedGenById.size > MAX_RECENTLY_RESOLVED) {
-      const oldest = resolvedGenById.keys().next().value;
-      if (oldest !== undefined) resolvedGenById.delete(oldest);
-    }
+    if (resolvedGenById.size > MAX_RECENTLY_RESOLVED) resolvedGenById.delete(resolvedGenById.keys().next().value!);
     const next = baseItems.filter((it) => it.id !== id);
-    if (next.length !== baseItems.length) {
-      baseItems = next;
-      projectQueue();
-    } else if (forceProject) {
-      projectQueue();
-    }
+    if (next.length !== baseItems.length) { baseItems = next; projectQueue(); }
+    else if (force) projectQueue();
     if (sync) dispatchSync({ kind: 'resolved', id });
   }
 
@@ -582,86 +589,60 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     const list = itemsSig.peek();
     const idx = currentIndex();
     const item = idx >= 0 ? (list[idx] ?? null) : null;
+    const ds = root.dataset;
     if (!item) {
       resetDraft(null, '');
-      delete root.dataset['approvalId'];
-      delete root.dataset['action'];
-      delete root.dataset['busy'];
+      delete ds['approvalId']; delete ds['action']; delete ds['busy'];
       root.hidden = true;
       setModalWatch(false);
       return;
     }
-
     const isNet = isNetApproval(item);
-    const rawSubject = approvalSubject(item);
-    const safeSubject = escapeApprovalText(rawSubject);
-    if (renderedId !== item.id) resetDraft(item.id, rawSubject);
-
+    const rawSubj = approvalSubject(item);
+    const subj = escapeApprovalText(rawSubj);
+    if (renderedId !== item.id) resetDraft(item.id, rawSubj);
     root.hidden = false;
     setModalWatch(true);
-    root.dataset['approvalId'] = item.id;
-    root.dataset['action'] = isNet ? 'net' : (item.action ?? 'tool');
+    ds['approvalId'] = item.id;
+    ds['action'] = isNet ? 'net' : (item.action ?? 'tool');
     const busy = inFlightIds.has(item.id);
-    if (busy) root.dataset['busy'] = 'true';
-    else delete root.dataset['busy'];
-
-    setText(titleEl, isNet ? 'Network access' : 'Tool access');
-
-    const multi = list.length > 1;
-    pager.hidden = !multi;
-    if (multi) {
+    if (busy) ds['busy'] = 'true'; else delete ds['busy'];
+    setText(titleEl, `${isNet ? 'Network' : 'Tool'} access`);
+    if (!(pager.hidden = list.length <= 1)) {
       setText(countEl, `${idx + 1} of ${list.length}`);
       prevBtn.disabled = idx <= 0;
       nextBtn.disabled = idx >= list.length - 1;
     }
-
-    const canExpandDomain = safeSubject.length > DOMAIN_EXPAND_THRESHOLD;
-    const dExp = String(domainExpanded);
-    setText(subjectText, safeSubject);
-    subjectBtn.title = safeSubject;
-    subjectBtn.dataset['expanded'] = dExp;
-    subjectBtn.dataset['expandable'] = String(canExpandDomain);
-    subjectBtn.setAttribute('aria-expanded', dExp);
-    subjectBtn.disabled = !canExpandDomain;
-
+    const canD = subj.length > DOMAIN_EXPAND_THRESHOLD;
+    setText(subjectText, (subjectBtn.title = subj));
+    subjectBtn.setAttribute('aria-expanded', (subjectBtn.dataset['expanded'] = String(domainExpanded)));
+    subjectBtn.dataset['expandable'] = String(canD);
+    subjectBtn.disabled = !canD;
     setText(agentEl, formatApprovalAgent(item.agent));
     if (item.taskId) {
-      const safeId = escapeApprovalText(item.taskId);
-      const label = item.taskTitle ? `${safeId} \u00b7 ${escapeApprovalText(item.taskTitle)}` : safeId;
-      const clickable = Boolean(opts.onOpenTask) && (opts.canOpenTask ? opts.canOpenTask() : true);
-      metaSep.hidden = false;
-      taskBtn.hidden = !clickable;
-      taskText.hidden = clickable;
-      const target = clickable ? taskBtn : taskText;
-      setText(target, label);
-      target.title = clickable ? `Open ${label}` : label;
-      if (clickable) taskBtn.dataset['taskId'] = item.taskId;
-    } else {
-      metaSep.hidden = taskBtn.hidden = taskText.hidden = true;
-    }
-
-    const safeReason = escapeApprovalText(item.reason);
-    const rExp = String(reasonExpanded);
-    reasonEl.hidden = !safeReason;
-    setText(reasonEl, safeReason);
-    reasonEl.dataset['expanded'] = rExp;
-    const canExpandReason = safeReason.length > REASON_EXPAND_THRESHOLD;
-    reasonToggle.hidden = !canExpandReason;
-    if (canExpandReason) {
-      setText(reasonToggle, reasonExpanded ? 'Show less' : 'Show more');
+      const sid = escapeApprovalText(item.taskId);
+      const lbl = item.taskTitle ? `${sid} \u00b7 ${escapeApprovalText(item.taskTitle)}` : sid;
+      const click = Boolean(opts.onOpenTask) && (opts.canOpenTask?.() ?? true);
+      metaSep.hidden = false; taskBtn.hidden = !click; taskText.hidden = click;
+      const tgt = click ? taskBtn : taskText;
+      setText(tgt, lbl);
+      tgt.title = click ? `Open ${lbl}` : lbl;
+      if (click) taskBtn.dataset['taskId'] = item.taskId;
+    } else metaSep.hidden = taskBtn.hidden = taskText.hidden = true;
+    const reason = escapeApprovalText(item.reason);
+    reasonEl.hidden = !reason;
+    setText(reasonEl, reason);
+    const rExp = (reasonEl.dataset['expanded'] = String(reasonExpanded));
+    if (!(reasonToggle.hidden = reason.length <= REASON_EXPAND_THRESHOLD)) {
+      setText(reasonToggle, `Show ${reasonExpanded ? 'less' : 'more'}`);
       reasonToggle.setAttribute('aria-expanded', rExp);
     }
-
-    cmdEl.hidden = !item.command;
-    setText(cmdEl, item.command ? escapeApprovalText(item.command) : '');
-
+    setText(cmdEl, !(cmdEl.hidden = !item.command) && item.command ? escapeApprovalText(item.command) : '');
     noteEl.hidden = !(isNet && item.tool?.toLowerCase() === 'run_shell_command');
-
-    const ttlLabel = formatApprovalTtl(item.ttlSecs, isNet);
-    setText(sessionLabel, `Allow ${ttlLabel}`);
-    sessionBtn.setAttribute('aria-label', `Allow session (${ttlLabel})`);
-    sessionBtn.title = `Allow for session (${ttlLabel})`;
-
+    const ttl = formatApprovalTtl(item.ttlSecs, isNet);
+    setText(sessionLabel, `Allow ${ttl}`);
+    sessionBtn.setAttribute('aria-label', `Allow session (${ttl})`);
+    sessionBtn.title = `Allow for session (${ttl})`;
     const noun = isNet ? 'domain' : 'target';
     amendDetails.hidden = item.choices.length > 0 && !item.choices.includes('amend');
     setText(amendSummary, `Edit ${noun}`);
@@ -699,7 +680,10 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     }
     if (disposed || reqAc.signal.aborted || storeId !== getStoreId()) return;
     if (!res.ok) {
-      if (res.status === 404) endpointMissing = true;
+      if (res.status === 404) {
+        endpointMissing = true;
+        if (queuedForceProbe) queuedRefresh = true;
+      }
       return;
     }
     endpointMissing = false;
@@ -711,14 +695,27 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
       if (rGen <= startedGen) resolvedGenById.delete(id);
     }
     applyQueue(filtered);
+    if (!queuedRefresh && (
+      [...inflightExpectedIds].some((id) => !resolvedGenById.has(id) && !res.items.some((it) => it.id === id)) ||
+      (inflightExpectedCount > 0 && filtered.length + resolvedGenById.size < inflightExpectedCount)
+    )) queuedRefresh = true;
   }
 
-  function refresh(rOpts?: { readonly forceProbe?: boolean }): Promise<void> {
+  function refresh(rOpts?: ApprovalRefreshOptions): Promise<void> {
     if (disposed || !enabled) return Promise.resolve();
     const force = rOpts?.forceProbe === true;
+    const expId = asTrimmed(rOpts?.expectedId);
+    const rc = rOpts?.expectedCount;
+    const expN = typeof rc === 'number' && Number.isSafeInteger(rc) && rc >= 0 ? rc : -1;
+    if (!fetchInFlight && !force && ((expId && hasItem(expId)) || (!expId && expN > 0 && baseItems.length >= expN))) {
+      return Promise.resolve();
+    }
     if (fetchInFlight) {
-      queuedRefresh = true;
-      if (force) queuedForceProbe = true;
+      if (force && !inflightForceProbe) queuedForceProbe = true;
+      if (inflightScope !== scopeGen || inflightStoreId !== getStoreId() || (force && !inflightForceProbe && endpointMissing)) queuedRefresh = true;
+      else if (expId) inflightExpectedIds.add(expId);
+      else if (expN >= 0) inflightExpectedCount = Math.max(inflightExpectedCount, expN);
+      else if (rOpts?.invalidate) queuedRefresh = true;
       return fetchInFlight;
     }
     const job = (async (): Promise<void> => {
@@ -726,136 +723,80 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
       do {
         queuedRefresh = false;
         queuedForceProbe = false;
+        inflightExpectedIds.clear();
+        inflightExpectedCount = -1;
+        inflightForceProbe = nextForce;
+        inflightScope = scopeGen;
+        inflightStoreId = getStoreId();
         await runRefresh(nextForce);
         nextForce = queuedForceProbe;
       } while (queuedRefresh && !disposed);
     })().finally(() => {
-      if (fetchInFlight === job) fetchInFlight = null;
+      inflightExpectedIds.clear();
+      inflightExpectedCount = -1;
+      if (fetchInFlight === job) {
+        fetchInFlight = null;
+        inflightStoreId = null;
+        inflightForceProbe = false;
+      }
     });
     fetchInFlight = job;
     return job;
   }
 
-  async function submitFor(
-    item: ToolAccessApprovalItem,
-    decision: ApprovalDecision,
-    amendedTarget?: string,
-  ): Promise<void> {
+  async function submitFor(item: ToolAccessApprovalItem, decision: ApprovalDecision, amendedTarget?: string): Promise<void> {
     if (disposed || inFlightIds.has(item.id)) return;
     const isNet = isNetApproval(item);
     const cleanAmended = decision === 'amend' ? (amendedTarget ?? '').trim() : undefined;
     if (decision === 'amend' && !cleanAmended) {
-      emitToast({
-        title: `Enter a ${isNet ? 'domain' : 'target'} to allow.`,
-        tone: 'warn',
-        durationMs: 3500,
-      });
+      emitToast({ title: `Enter a ${isNet ? 'domain' : 'target'} to allow.`, tone: 'warn', durationMs: 3500 });
       return;
     }
     if (doc.defaultView?.navigator?.onLine === false) {
-      emitToast({
-        title: 'Unavailable offline',
-        description: 'Reconnect to respond to access requests (E_OFFLINE_ONE_WAY).',
-        tone: 'warn',
-        durationMs: 3000,
-      });
+      emitToast({ title: 'Unavailable offline', description: 'Reconnect to respond to access requests (E_OFFLINE_ONE_WAY).', tone: 'warn', durationMs: 3000 });
       return;
     }
     const token = ++submitSeq;
-    const startedScope = scopeGen;
-    const startedStore = getStoreId();
-    const wasRendered = renderedId === item.id;
-    const savedAmendOpen = wasRendered && amendDetails.open;
-    const savedAmendVal = wasRendered ? amendInput.value : '';
-    const savedDomainExp = wasRendered && domainExpanded;
-    const savedReasonExp = wasRendered && reasonExpanded;
-    const pendSubj = escapeApprovalText(cleanAmended ?? approvalSubject(item));
-    const shortPend = pendSubj.length > 64 ? `${pendSubj.slice(0, 61)}\u2026` : pendSubj;
-    const pendTtl = formatApprovalTtl(item.ttlSecs, isNet);
-    const pendTitle = decision === 'allow_once'
-      ? `Allowing ${shortPend} once\u2026`
-      : decision === 'deny'
-        ? `Denying ${shortPend}\u2026`
-        : `Allowing ${shortPend} for ${pendTtl}\u2026`;
+    const sc = scopeGen;
+    const st = getStoreId();
+    const was = renderedId === item.id;
+    const saved = was ? [amendDetails.open, amendInput.value, domainExpanded, reasonExpanded] as const : null;
     inFlightIds.set(item.id, token);
     projectQueue();
-    const wt = toasts.open(pendTitle);
-    let outcome: ApprovalRespondOutcome;
-    try {
-      outcome = await opts.respond({
-        id: item.id,
-        decision,
-        ...(cleanAmended !== undefined ? { amendedTarget: cleanAmended } : {}),
-        storeId: startedStore,
-        signal: ac.signal,
-      });
-    } catch (err: unknown) {
-      outcome = netErr(err);
-    }
+    const wt = toasts.open(decisionPhrase(decision, cleanAmended ?? approvalSubject(item), formatApprovalTtl(item.ttlSecs, isNet), true));
+    const outcome = await opts.respond({
+      id: item.id, decision, ...(cleanAmended !== undefined ? { amendedTarget: cleanAmended } : {}), storeId: st, signal: ac.signal,
+    }).catch(netErr);
     if (inFlightIds.get(item.id) === token) inFlightIds.delete(item.id);
-    if (disposed || ac.signal.aborted || scopeGen !== startedScope || getStoreId() !== startedStore) {
-      toasts.dismiss(wt);
-      return;
-    }
-
+    if (disposed || ac.signal.aborted || scopeGen !== sc || getStoreId() !== st) { toasts.dismiss(wt); return; }
     if (outcome.ok) {
       resolveLocal(item.id, false, true);
-      const resolvedItem = outcome.item ?? item;
-      const subj = outcome.item
-        ? approvalSubject(outcome.item)
-        : (cleanAmended ?? approvalSubject(item));
-      const ttlLabel = formatApprovalTtl(resolvedItem.ttlSecs ?? item.ttlSecs, isNetApproval(resolvedItem));
-      toasts.settle(wt, { ...formatApprovalToast(decision, subj, ttlLabel), durationMs: 3000 });
+      const ri = outcome.item ?? item;
+      const subj = outcome.item ? approvalSubject(outcome.item) : (cleanAmended ?? approvalSubject(item));
+      toasts.settle(wt, { ...formatApprovalToast(decision, subj, formatApprovalTtl(ri.ttlSecs ?? item.ttlSecs, isNetApproval(ri))), durationMs: 3000 });
       dispatchSync({ kind: 'resolved', id: item.id });
       return;
     }
-
-    if (outcome.status === 401) {
-      toasts.dismiss(wt);
-      reset();
-      return;
-    }
-
+    if (outcome.status === 401) { toasts.dismiss(wt); reset(); return; }
     if (outcome.conflict) {
       resolveLocal(item.id, false, true);
       toasts.settle(wt, { title: 'Already resolved', tone: 'neutral', durationMs: 2500 });
       dispatchSync({ kind: 'resolved', id: item.id });
-      void refresh();
+      void refresh({ invalidate: true });
       return;
     }
-
-    if (resolvedGenById.has(item.id)) {
-      toasts.dismiss(wt);
-      projectQueue();
-      return;
-    }
-    projectQueue(wasRendered ? item.id : null);
-    if (wasRendered && renderedId === item.id) {
-      amendDetails.open = savedAmendOpen;
-      amendInput.value = savedAmendVal;
-      if (savedDomainExp || savedReasonExp) {
-        domainExpanded = savedDomainExp;
-        reasonExpanded = savedReasonExp;
-        render();
-      }
+    if (resolvedGenById.has(item.id)) { toasts.dismiss(wt); projectQueue(); return; }
+    projectQueue(was ? item.id : null);
+    if (saved && renderedId === item.id) {
+      [amendDetails.open, amendInput.value] = saved;
+      if (saved[2] || saved[3]) { [, , domainExpanded, reasonExpanded] = saved; render(); }
     }
     toasts.settle(wt, {
       title: outcome.retryable ? 'Could not send approval' : 'Approval rejected',
       description: escapeApprovalText(outcome.error),
       tone: 'danger',
       durationMs: 5000,
-      ...(outcome.retryable
-        ? {
-            action: {
-              label: 'Retry',
-              onAction: () => {
-                if (scopeGen !== startedScope) return;
-                const latest = baseItems.find((it) => it.id === item.id) ?? item;
-                return submitFor(latest, decision, cleanAmended);
-              },
-            },
-          }
-        : {}),
+      ...(outcome.retryable ? { action: { label: 'Retry', onAction: () => scopeGen === sc ? submitFor(baseItems.find((it) => it.id === item.id) ?? item, decision, cleanAmended) : undefined } } : {}),
     });
   }
 
@@ -865,50 +806,36 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     return submitFor(item, decision, amendedTarget ?? (decision === 'amend' ? amendInput.value : undefined));
   }
 
-  function handleEvent(
-    kind: string,
-    target?: string,
-    payload?: Readonly<Record<string, unknown>>,
-  ): void {
+  function handleEvent(kind: string, target?: string, payload?: Readonly<Record<string, unknown>>): void {
     if (disposed) return;
+    const id = extractApprovalEventId(target, payload);
     if (kind === TOOL_ACCESS_RESOLVED_EVENT) {
-      const id = extractApprovalEventId(target, payload);
       if (id) resolveLocal(id, true);
-      else {
-        dispatchSync({ kind: 'changed' });
-        void refresh();
-      }
-      return;
-    }
-    if (kind === TOOL_ACCESS_REQUESTED_EVENT) {
-      const id = extractApprovalEventId(target, payload);
+      else { dispatchSync({ kind: 'changed' }); void refresh({ invalidate: true }); }
+    } else if (kind === TOOL_ACCESS_REQUESTED_EVENT) {
       if (id) resolvedGenById.delete(id);
       dispatchSync({ kind: 'requested', ...(id ? { id } : {}) });
-      if (enabled) void refresh({ forceProbe: true });
+      if (enabled && !(id && !endpointMissing && hasItem(id))) {
+        void refresh({ forceProbe: true, invalidate: true, ...(id ? { expectedId: id } : {}) });
+      }
     }
   }
 
   function handleNode(node: ApprovalNodeHint): void {
     if (disposed || !node.id) return;
-    const isTracked = hasItem(node.id);
+    const tracked = hasItem(node.id);
     const inInbox = node.tags.includes('inbox');
-    if (!inInbox && !isTracked) return;
-    if (node.deleted || !inInbox) {
-      handleNodeDeleted(node.id);
-      return;
-    }
-    const bodyKind = readKind(node.body);
-    const isKind = bodyKind === TOOL_ACCESS_KIND;
-    if (bodyKind && !isKind && !isTracked) return;
-    const bodyStatus = (node.body ? asTrimmed(node.body['status']) ?? '' : '').toLowerCase();
-    const hasTerminalTag = node.tags.some((t) => t.startsWith('status:') && t !== 'status:pending');
-    if ((bodyStatus && bodyStatus !== 'pending') || hasTerminalTag) {
-      resolveLocal(node.id, isTracked || isKind);
-      return;
-    }
-    if (isKind || isTracked) {
+    if (!inInbox) { if (tracked) resolveLocal(node.id, true); return; }
+    if (node.deleted) { if (tracked) resolveLocal(node.id, true); return; }
+    const bk = readKind(node.body);
+    const isK = bk === TOOL_ACCESS_KIND;
+    if (bk && !isK && !tracked) return;
+    const bs = (node.body ? asTrimmed(node.body['status']) ?? '' : '').toLowerCase();
+    if ((bs && bs !== 'pending') || node.tags.some((t) => t.startsWith('status:') && t !== 'status:pending')) {
+      resolveLocal(node.id, tracked || isK);
+    } else if (isK || tracked) {
       resolvedGenById.delete(node.id);
-      void refresh();
+      void refresh({ invalidate: true, ...(!tracked ? { expectedId: node.id } : {}) });
     }
   }
 
@@ -916,30 +843,17 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     if (!disposed && id && hasItem(id)) resolveLocal(id, true);
   }
 
+  const stopFetch = (): void => { fetchAc?.abort(); fetchAc = null; inFlightIds.clear(); toasts.clear(); };
   function reset(): void {
     if (disposed) return;
-    fetchAc?.abort();
-    fetchAc = null;
-    endpointMissing = false;
-    inFlightIds.clear();
-    resolvedGenById.clear();
-    toasts.clear();
-    scopeGen += 1;
-    mutationGen += 1;
-    applyQueue([]);
+    stopFetch(); endpointMissing = false; resolvedGenById.clear();
+    scopeGen += 1; mutationGen += 1; applyQueue([]);
   }
-
   function dispose(): void {
     if (disposed) return;
-    disposed = true;
-    setModalWatch(false);
-    fetchAc?.abort();
-    fetchAc = null;
-    inFlightIds.clear();
-    toasts.clear();
+    disposed = true; setModalWatch(false); stopFetch();
     opts.signal.removeEventListener('abort', onOuterAbort);
-    ac.abort();
-    root.remove();
+    ac.abort(); root.remove();
   }
 
   prevBtn.addEventListener('click', () => step(-1), sig);
@@ -968,11 +882,16 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
       if (!detail || detail.source === 'workbench') return;
       if (detail.storeId && detail.storeId !== getStoreId()) return;
       if (detail.kind === 'resolved' && detail.id) resolveLocal(detail.id);
-      else void refresh();
+      else if (detail.kind === 'requested' && detail.id) {
+        resolvedGenById.delete(detail.id);
+        void refresh({ invalidate: true, expectedId: detail.id });
+      } else void refresh({ invalidate: true });
     }, sig);
     if (enabled) {
       doc.addEventListener('visibilitychange', () => {
-        if (doc.visibilityState === 'visible') void refresh();
+        if (doc.visibilityState === 'visible' && (opts.shouldRefreshOnVisible?.() ?? true)) {
+          void refresh();
+        }
       }, sig);
     }
   }

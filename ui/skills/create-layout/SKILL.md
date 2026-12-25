@@ -4,10 +4,10 @@ description: >-
   Create and customize Impromptu UI layouts, .layout.json specs, tiled/floating
   panes, @imp/components views, OOP plugin.toml [[ui.blocks]] + <imp-frame>
   iframes, cross-pane selection sync, preserveDom SSE guards, <=768px mobile
-  tab-collapse, and Store-backed multi-store views. Don't use for reusable
-  table/chart/form/detail-pane contracts (ui-widgets), stateful interaction
-  mechanics (ui-interactions), overall aesthetic/a11y briefs (web-ui-design),
-  static CSS craft (ui-craft), or motion curves/springs (ui-animations).
+  tab-collapse, and multi-store views. Skip for table/chart/form/detail-pane
+  contracts (ui-widgets), stateful interactions (ui-interactions),
+  aesthetic/a11y briefs (web-ui-design), static CSS craft (ui-craft), or motion
+  curves/springs (ui-animations).
 tags:
   - ui
   - layout
@@ -19,85 +19,83 @@ tags:
 
 # Creating Impromptu Layouts, Windows, Panes & Widgets
 
-> **Building a view live for a user right now?** Call the **`ui_construct`**
-> tool (`stage="shell"` -> `"skeleton"` -> `"controls"` -> `"live"` with a
-> Tier-2 `view_spec`, or `"error"` if blocked — see
-> `ui/skills/ui-construct/SKILL.md`) FIRST so connected browsers immediately
-> open a live constructing `ui-construct` split pane via server→UI SSE instead
-> of waiting silently.
+> **Building a view live for a user?** Call **`ui_construct`** FIRST
+> (`stage="shell"` -> `"skeleton"` -> `"controls"` -> `"live"` with a Tier-2
+> `view_spec`, or `"error"` if blocked; `ui/skills/ui-construct/SKILL.md`) so
+> connected browsers open a live constructing split pane via server→UI SSE
+> instead of waiting silently.
 
-Impromptu UI composes three clean layers without coupling domain policy into
-`core/` or `ui/`:
+Impromptu UI composes three layers without coupling domain policy into `core/`
+or `ui/`:
 
-1.  **Declarative Layout (`ui/core/layout.ts`, `ui/core/mount.ts`, `*.layout.json`)**:
-    Container-width reflow (`<imp-shell>`, `<imp-split>`, `<imp-pane>`,
-    `<imp-stack>`, `<imp-grid>`) plus Top-Layer overlays (`<imp-dialog>`,
-    `<imp-drawer>`, `<imp-popover>`, `<imp-toast>`).
+1.  **Declarative Layout** (`ui/core/layout.ts`, `ui/core/mount.ts`,
+    `*.layout.json`): Container-width reflow (`<imp-shell>`, `<imp-split>`,
+    `<imp-pane>`, `<imp-stack>`, `<imp-grid>`) plus Top-Layer overlays
+    (`<imp-dialog>`, `<imp-drawer>`, `<imp-popover>`, `<imp-toast>`).
 2.  **Plugin UIs (`plugins/*/ui/` & OOP `plugin.toml` `[[ui.blocks]]`)**:
     First-party `@imp/{theme,core,components}` modules and strict-CSP
     `<imp-frame>` (`/api/frame/{cap}`) iframes (`ui/core/transports/frame.ts`).
-3.  **Userland & Store-Backed Views (`~/.config/impromptu/ui/`, `ui_construct`)**:
-    Declarative layouts and Store-backed `ViewSpec` specs.
+3.  **Userland & Store-Backed Views** (`~/.config/impromptu/ui/`,
+    `ui_construct`): Declarative layouts and Store-backed `ViewSpec` specs.
 
 ## MECE Boundary
 
--   **Use `create-layout`** (this skill): `.layout.json` layouts, Workbench pane
-    composition, OOP `plugin.toml` `[[ui.blocks]]` (and legacy `[[widgets]]`) &
+-   **Use `create-layout`**: `.layout.json` layouts, Workbench pane composition,
+    OOP `plugin.toml` `[[ui.blocks]]` (and legacy `[[widgets]]`) &
     `[[layouts]]`, `<imp-frame>` (`/api/frame`), `@imp/components` wiring,
     `preserveDom`, and `<=768px` mobile tab-collapse.
 -   **Load sibling `ui/skills/` for**:
-    -   End-to-end View Class & View Instance design, dashboard UX, 6-path Store
-        data modeling, `ViewSpec` / `UiDocument` scaffolding & validation, and
-        add/move/edit/fork/delete lifecycle -> **`views`**
-        (`ui/skills/views/SKILL.md`), paired with **`ui-construct`**
-        (`ui/skills/ui-construct/SKILL.md`) for live 4-stage SSE choreography.
-    -   Table rollups, SVG curves, theme-matched `<select>`/trees, split detail
-        panes, and sandboxed `<imp-frame>` (`window.impFrame`) widget contracts
-        -> **`ui-widgets`** (`ui/skills/ui-widgets/SKILL.md`).
-    -   Latched pull-to-refresh, `0ms` optimistic dismiss, keyboard/palette, URL
-        state, scroll/focus retention -> **`ui-interactions`**.
-    -   Aesthetic brief, UI copy, semantic HTML, ARIA/a11y, `Intl.*`, audits ->
+    -   View Class/Instance design, dashboard UX, 6-path Store data modeling,
+        `ViewSpec`/`UiDocument` validation, and lifecycle -> **`views`**
+        (`ui/skills/views/SKILL.md`; pair with **`ui-construct`** for live
+        4-stage SSE).
+    -   Table rollups, SVG curves, `<select>`/trees, split detail panes, and
+        `<imp-frame>` (`window.impFrame`) widget contracts -> **`ui-widgets`**
+        (`ui/skills/ui-widgets/SKILL.md`).
+    -   Latched PTR, `0ms` optimistic dismiss, keyboard/palette, URL state,
+        scroll/focus retention -> **`ui-interactions`**.
+    -   Aesthetic brief, copy, semantic HTML, ARIA/a11y, `Intl.*`, audits ->
         **`web-ui-design`**.
     -   Static spacing (`4px` grid), typography, OKLCH surfaces, radii, icons ->
         **`ui-craft`**.
     -   Frequency gates, `<300ms` caps, springs, `@starting-style`, GPU rules ->
         **`ui-animations`**.
 
---------------------------------------------------------------------------------
-
 ## 1. Core Plumbing Rules
 
--   **Strict TypeScript only**: Author frontend sources in `.ts` under
-    `ui/theme/*.ts`, `ui/core/*.ts`, `ui/components/*.ts`, or `plugins/*/ui/*.ts`
-    with zero `: any` escapes; compile via `./ui/scripts/build_frontend.sh`.
-    Never author plain `.js` frontend files.
--   **Theme-safe tokens**: Style with `ui/theme/tokens.css` variables
+-   **Strict TypeScript only**: Author `.ts` under `ui/theme/*.ts`,
+    `ui/core/*.ts`, `ui/components/*.ts`, or `plugins/*/ui/*.ts` with zero
+    `: any` escapes (never plain `.js`); build via
+    `./ui/scripts/build_frontend.sh`.
+-   **Theme-safe tokens**: Use `ui/theme/tokens.css` variables
     (`--imp-surface-{canvas,low,base,high,highest}`, `--imp-hairline`,
     `--imp-state-{hover,selected}`, `--imp-fg`, `--imp-muted`, `--imp-accent`,
     `--imp-ok`, `--imp-warn`, `--imp-bad`)—never fixed hex light/dark colors.
--   **Declarative `chrome` & `surface`**: Workbench `<imp-pane>` and
-    `*.layout.json` specs accept `chrome: 'pane' | 'window' | 'none'` (default
-    `'pane'` per-pane headers; `'window'` shell bar; `'none'` chromeless
-    planes) and `surface: 'canvas' | 'low' | 'base' | 'high'` with 1px
-    `--imp-hairline` seams.
--   **`preserveDom` SSE guard**: Any pane with inputs, filters, `<select>`s,
-    scroll state, or expanded trees must preserve DOM across Store updates via
-    `@imp/core` signals and keyed element attributes (`data-preserve-dom`)
-    instead of wiping `innerHTML`.
-
--   **Reuse Library Components & Primitives First (`@imp/components` & `@imp/core`)**:
-    Before writing custom HTML, bespoke card wrappers, or inline styles, compose
-    `ui/components/` (`<imp-shell>`, `<imp-split>`, `<imp-pane>`, `<imp-stack>`,
-    `<imp-grid>`, `<imp-scroll>`, `<imp-feed>`, `<imp-message>`, `<imp-composer>`,
-    `<imp-omnibox>`, `<imp-list>`, `<imp-row>`, `<imp-table>`, `<imp-plot>`,
-    `<imp-sparkline>`, `<imp-kpi>`, `<imp-field>`, `<imp-form>`, `<imp-select>`,
-    `<imp-tabs>`, `<imp-menu>`, `<imp-popover>`, `<imp-dialog>`, `<imp-drawer>`,
-    `<imp-toast>`, `<imp-badge>`, `<imp-chip>`, `<imp-state-card>`,
-    `<imp-confirm-gate>`) and `ui/core/motion.ts` (`spring`, `presence`, `glide`).
-    See `ui/skills/ui-widgets/SKILL.md` and `ui/components/README.md` for the full
-    `@imp/components` contract list.
-
---------------------------------------------------------------------------------
+-   **Declarative `chrome` & `surface`**: `<imp-pane>` and `*.layout.json`
+    accept `chrome: 'pane' | 'window' | 'none'` (default `'pane'` headers;
+    `'window'` shell bar; `'none'` chromeless) and
+    `surface: 'canvas' | 'low' | 'base' | 'high'` with 1px `--imp-hairline`
+    seams.
+-   **`preserveDom` SSE guard**: Panes with inputs, filters, `<select>`s, scroll
+    state, or expanded trees must preserve DOM across Store updates via
+    `@imp/core` signals and keyed attributes (`data-preserve-dom`), never wiping
+    `innerHTML`.
+-   **Reuse `@imp/components` & `@imp/core` first**: Before writing custom HTML,
+    card wrappers, or inline styles, compose shipped `ui/components/` primitives
+    and `ui/core/motion.ts` (`spring`, `presence`, `glide`). See
+    `specs/visual-style.md` §7 (canonical Pattern -> Shared Primitive map),
+    `ui/dist/llms.txt`, `ui/dist/custom-elements.json`,
+    `ui/skills/ui-widgets/SKILL.md`, and `ui/components/README.md`.
+-   **Mandatory 2-line UI Generalization Check** (before editing any UI):
+    1.  *Sibling scan*: Grep all `plugins/*/ui/` for every other view sharing
+        the element or interaction.
+    2.  *Abstraction call*: Reuse/extend the owning primitive in
+        `specs/visual-style.md` §7, extract into `ui/components/` or `ui/core/`
+        on the rule of two (`>= 2` views; no speculative 1-caller wrappers or
+        `plugins/<a>/ui` -> `plugins/<b>/ui` imports), or stay local with a
+        1-line domain-unique rationale. Split large migrations into
+        shared-primitive-first plus a queued sibling-adoption slice; graduate
+        `2x`-repeated UI feedback into a shared primitive + verifier check.
 
 ## 2. Plugin UIs (`plugins/*/ui/`) vs. OOP Plugin `[[ui.blocks]]`
 
@@ -106,7 +104,18 @@ Impromptu UI composes three clean layers without coupling domain policy into
 1.  Register via `registerWorkbenchPlugin` (see `plugins/workbench/ui/shell.ts`,
     `plugins/models/ui/index.ts`, `plugins/swarm/ui/index.ts`), composing
     `@imp/theme`, `@imp/core`, and `@imp/components` (`ui/components/`).
-2.  Keep plugin UIs isolated (`plugins/<a>/ui/` never imports `plugins/<b>/ui/`).
+2.  Keep plugin UIs isolated (`plugins/<a>/ui/` never imports
+    `plugins/<b>/ui/`).
+3.  **CRUD creation buttons (`#pane-topbar`)**: Publish primary create actions
+    via `imp-workbench-view-actions` with `role: 'create'` (icon-only `plus`,
+    `ariaLabel`/`title` `'New <entity>'`, default `hasPopup: 'dialog'`, optional
+    `onPointerDown` prefetch, offline `disabled` when non-outbox) so they
+    default immediately inline-start of refresh (left in LTR, right in RTL;
+    user-movable via `workbench.actions.{move_create,reset}`, context menu,
+    long-press, or `Alt+ArrowLeft`/`Alt+ArrowRight`). Hide redundant in-page
+    header `New <x>` / refresh buttons inside `workbench.shell` (no icon+text
+    header CTA), and keep standalone headers ordered `[plus, refresh]`
+    icon-only (`specs/workbench.md`).
 
 ### Out-of-Process Plugin Blocks (`plugin.toml` + `<imp-frame>`)
 
@@ -153,20 +162,34 @@ entry = "ui/dist/ops_board.js"
     frame over `/plugin-assets/<plugin>/<sha16>/ui/*` strictly when
     server-stamped `trust === "first-party"`.
 
---------------------------------------------------------------------------------
-
 ## 3. Cross-Pane Sync & Responsive `<=768px` Collapse
 
--   **Cross-pane synchronization**: Coordinate shared selection/state via `@imp/core`
+-   **Cross-pane sync**: Coordinate shared selection/state via `@imp/core`
     reactive signals (`ui/core/state.ts`, `ui/core/reactive.ts`) and typed
     plugin buses (`plugins/swarm/ui/bus.ts`).
--   **Layout reflow (`ui/core/layout.ts`, `plugins/workbench/ui/layouts/default.layout.json`)**:
-    Container-width reflow across `wide` / `medium` / `compact` tiers without DOM
-    reparenting, `<= 768px` bottombar safe-area strip (`plugins/workbench/ui/bottombar.ts`),
-    and collapsible `0 px`-at-idle thread pane (`plugins/workbench/ui/shell.ts`).
--   **Avoid fixed viewport heights/widths**: Use `min-width: 0` and `height: 100%`.
-
---------------------------------------------------------------------------------
+-   **Layout reflow** (`ui/core/layout.ts`,
+    `plugins/workbench/ui/layouts/default.layout.json`): Container-width reflow
+    across `wide` / `medium` / `compact` tiers without DOM reparenting,
+    `<= 768px` bottombar safe-area strip (`plugins/workbench/ui/bottombar.ts`),
+    and collapsible `0 px`-at-idle thread pane
+    (`plugins/workbench/ui/shell.ts`).
+-   **No fixed viewport sizes**: Use `min-width: 0` and `height: 100%`.
+-   **Component-first pane slide-in/out** (`ui/skills/ui-animations/SKILL.md`
+    §2): Route split detail panes, collapsible rails/outlines, drawers (overlay
+    and `pin="docked"`), sheets, and drill-ins through `<imp-pane>` (`slidePane`
+    / `pane.slide`, `data-slide-side`), `<imp-split>`, `<imp-drawer>`,
+    `<imp-sheet>`, or `<imp-nav-stack>` — `140-180ms` enter / `100-130ms` exit
+    (`zeta = 1.0`, `translate3d` + `opacity` only, never `> 250ms`, no bespoke
+    instant `hidden` toggles or `width`/grid transitions). Desktop/tablet slides
+    inline `start`/`end`; mobile uses horizontal push/pop for hierarchical
+    detail (preserving edge swipe-back) and vertical `<imp-sheet>` (preserving
+    detent drag + keyboard/safe-area clamping). Keep cold mount/deep-links
+    (`withHydrating`), already-open item swaps, splitter drags, tier resizes,
+    and lateral primary tab/view switches at `0ms`; mark exiting panes `inert`
+    + non-hit-testable immediately, guard CSS hides with
+    `:not([data-slide-state='exiting'])`, flip `start`/`end` in `dir="rtl"`, and
+    settle in `0ms` under `prefers-reduced-motion: reduce`,
+    `[data-motion="none"]`, and `--imp-motion-scale: 0`.
 
 ## 4. Declarative Layouts & Verification
 

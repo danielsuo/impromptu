@@ -697,6 +697,7 @@ fn all_six_first_party_ui_manifests_parse_cleanly_and_preserve_sibling_tables() 
                 "workbench.omnibox",
                 "workbench.feedback",
                 "workbench.settings",
+                "workbench.drafts",
             ],
         ),
         ("flywheel", &["flywheel.dashboard"]),

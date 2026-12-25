@@ -1,4 +1,3 @@
-/* swarm.agents — Live 3-column, 2-line agent roster (<imp-list>), CRUD dialogs & Agent Detail (WORKBENCH.md §5.6). */
 @layer widgets {
   @scope (.swarm-agents) {
     :scope {
@@ -65,13 +64,12 @@
 
     .swarm-agent-row {
       gap: var(--imp-space-3);
-      padding: var(--imp-space-2) var(--imp-space-4);
+      padding: 0 var(--imp-space-4);
     }
 
     .swarm-agent-row,
     .swarm-agent-panel imp-row,
     .swarm-agent-detail section > p {
-      min-block-size: var(--imp-touch-min);
       border-radius: 0;
       contain: layout style;
     }
@@ -87,7 +85,6 @@
 
     .swarm-agent-main {
       flex: 1 1 0;
-      gap: var(--imp-space-0h);
     }
 
     .swarm-agent-attrs,
@@ -154,7 +151,7 @@
     }
 
     .swarm-agent-model .imp-select-trigger {
-      min-block-size: var(--imp-control-xs);
+      min-block-size: 0;
       gap: var(--imp-space-1);
       padding: 0 var(--imp-space-1);
       border-color: transparent;
@@ -171,7 +168,8 @@
     .swarm-agent-model-link {
       inline-size: var(--imp-control-xs);
       min-inline-size: 0;
-      min-block-size: var(--imp-control-xs);
+      min-block-size: 0;
+      padding: 0;
     }
 
     .swarm-agent-link {
@@ -206,8 +204,9 @@
     }
 
     .swarm-agent-id,
-    .swarm-agent-work > * {
-      line-height: var(--imp-lh-control);
+    .swarm-agent-work > *,
+    .swarm-agent-detail h2 {
+      line-height: var(--imp-lh-heading);
     }
 
     .swarm-agent-work[data-attention] > * {
@@ -275,7 +274,6 @@
 
     .swarm-agent-detail h2 {
       font-size: var(--imp-fs-lg);
-      line-height: var(--imp-lh-heading);
     }
 
     .swarm-agent-detail :is(header p, section > p, section h3) {
@@ -313,6 +311,14 @@
 
     .swarm-agent-panel imp-row + imp-row {
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
+    @media (any-pointer: coarse) {
+      .swarm-agent-row,
+      .swarm-agent-panel imp-row,
+      .swarm-agent-detail section > p {
+        min-block-size: var(--imp-touch-min);
+      }
     }
 
     @media (max-width: 47.99rem) {

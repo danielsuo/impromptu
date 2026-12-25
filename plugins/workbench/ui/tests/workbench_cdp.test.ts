@@ -497,6 +497,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       shellAttr: string;
       topSlotCount: number;
       topVisibleText: string;
+      topbarBack: { inTopbar: boolean; icon: string; text: string; aria: string; disabled: boolean; slotId: string | null; beforeCrumb: boolean };
       bottomIcons: Array<{ id: string; icon: string; text: string; aria: string; disabled: boolean; x: number; y: number; w: number; h: number }>;
       navInRail: boolean;
       bottombarNavBtns: number;
@@ -544,10 +545,24 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         for (const el of document.querySelectorAll('*')) {
           if (el.shadowRoot) shadowRoots += 1;
         }
+        const topBar = top?.querySelector('.imp-wb-topbar') ?? top;
+        const backEl = document.getElementById('imp-wb-btn-back');
+        const crumbEl = top?.querySelector('nav[aria-label="Breadcrumb"]');
+        const backR = backEl?.getBoundingClientRect();
+        const crumbR = crumbEl?.getBoundingClientRect();
         return {
           shellAttr: document.querySelector('#imp-root')?.dataset.impShell || document.documentElement.dataset.impShell || '',
           topSlotCount: topSlots.length,
           topVisibleText,
+          topbarBack: {
+            inTopbar: Boolean(top && topBar && backEl && top.contains(backEl) && topBar.firstElementChild === backEl),
+            icon: backEl?.querySelector('imp-icon')?.getAttribute('name') || '',
+            text: (backEl?.innerText || '').trim(),
+            aria: backEl?.getAttribute('aria-label') || '',
+            disabled: Boolean(backEl && (backEl.disabled || backEl.getAttribute('aria-disabled') === 'true')),
+            slotId: backEl?.getAttribute('data-slot-id') ?? null,
+            beforeCrumb: Boolean(backR && crumbR && backR.width > 0 && backR.right <= crumbR.left + 0.5),
+          },
           bottomIcons,
           navInRail: Boolean(rail && !rail.hidden && nav && rail.contains(nav)),
           bottombarNavBtns: bot ? bot.querySelectorAll('button[data-slot-id]').length : -1,
@@ -567,18 +582,17 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(desktopAudit.topVisibleText, '', 'top-right status slots must have 0 visible text');
     const slotIds = desktopAudit.bottomIcons.map((b) => b.id);
     assert.equal(slotIds.includes('feedback'), false, 'feedback must NOT appear in unified nav');
-    assert.equal(slotIds[0], 'back');
-    assert.equal(slotIds[1], 'chat');
+    assert.equal(slotIds.includes('back'), false, 'back must NOT appear in unified nav');
+    assert.equal(slotIds[0], 'chat');
     assert.equal(slotIds[slotIds.length - 1], 'settings');
     const builtinPairs = desktopAudit.bottomIcons
-      .filter((b) => ['back', 'chat', 'settings'].includes(b.id))
+      .filter((b) => ['chat', 'settings'].includes(b.id))
       .map((b) => [b.id, b.icon]);
     assert.deepEqual(builtinPairs, [
-      ['back', 'arrow-left'],
       ['chat', 'message-circle'],
       ['settings', 'settings'],
     ]);
-    const expectedBuiltinLabels: Record<string, string> = { back: 'Back', chat: 'Chat', settings: 'Settings' };
+    const expectedBuiltinLabels: Record<string, string> = { chat: 'Chat', settings: 'Settings' };
     for (const b of desktopAudit.bottomIcons) {
       if (b.id in expectedBuiltinLabels) {
         assert.equal(b.text, expectedBuiltinLabels[b.id], `expanded desktop rail button ${b.id} must show its label`);
@@ -587,7 +601,15 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       }
       assert.ok(b.aria.length > 0, `nav button ${b.id} must have non-empty aria-label`);
     }
-    assert.equal(desktopAudit.bottomIcons[0]!.disabled, true, 'Back button must be disabled at root');
+    assert.deepEqual(desktopAudit.topbarBack, {
+      inTopbar: true,
+      icon: 'arrow-left',
+      text: '',
+      aria: 'Back',
+      disabled: true,
+      slotId: null,
+      beforeCrumb: true,
+    }, 'Back button must mount disabled and icon-only at #pane-topbar inline-start before breadcrumb');
     assert.equal(desktopAudit.navInRail, true, 'desktop nav must live in unified left #pane-rail');
     assert.equal(desktopAudit.bottombarNavBtns, 0, 'desktop bottombar must contain zero flanking nav buttons');
     assert.equal(desktopAudit.omniboxPresent, true);
@@ -610,8 +632,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     }>(
       cdp,
       `(async () => {
-        const rects = () => [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')]
-          .map((b) => { const r = b.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+        const rects = () => {
+          const crumb = document.querySelector('#pane-topbar nav[aria-label="Breadcrumb"]').getBoundingClientRect();
+          return [
+            ...[document.getElementById('imp-wb-btn-back'), ...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')]
+              .map((b) => { const r = b.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }),
+            { x: crumb.x, y: crumb.y, w: 0, h: crumb.height },
+          ];
+        };
         const maxDiff = (a, b) => Math.max(...a.flatMap((ra, i) => [
           Math.abs(ra.x - b[i].x), Math.abs(ra.y - b[i].y), Math.abs(ra.w - b[i].w), Math.abs(ra.h - b[i].h),
         ]));
@@ -619,7 +647,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         document.querySelector('button[data-slot-id="settings"]').click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const r1 = rects();
-        const backBtn = document.querySelector('button[data-slot-id="back"]');
+        const backBtn = document.getElementById('imp-wb-btn-back');
         const viewAtSettings = document.querySelector('[data-widget="workbench.shell"]').dataset.view;
         const urlAtSettings = location.search;
         const backDisabledAtSettings = backBtn.disabled || backBtn.getAttribute('aria-disabled') === 'true';
@@ -694,7 +722,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           })()`,
         );
         assert.ok(res.overflow <= 1, `horizontal overflow ${res.overflow}px at ${width}x${height} (${mode})`);
-        assert.ok(res.btnRects.length >= 3, `expected >= 3 nav buttons at ${width}x${height}, got ${res.btnRects.length}`);
+        assert.ok(res.btnRects.length >= 2, `expected >= 2 nav buttons at ${width}x${height}, got ${res.btnRects.length}`);
         const leftOfOmni = res.btnRects.filter((b) => b.x + b.w <= res.omniRect.left + 1).length;
         const rightOfOmni = res.btnRects.filter((b) => b.x >= res.omniRect.right - 1).length;
         assert.equal(
@@ -812,11 +840,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         r.dir = 'rtl';
         const railX = document.getElementById('pane-rail').getBoundingClientRect().x;
         const viewsX = document.getElementById('views').getBoundingClientRect().x;
-        const backX = document.querySelector('button[data-slot-id="back"]').getBoundingClientRect().x;
+        const backX = document.getElementById('imp-wb-btn-back').getBoundingClientRect().x;
+        const crumbRight = document.querySelector('#pane-topbar nav[aria-label="Breadcrumb"]').getBoundingClientRect().right;
         const setX = btn.getBoundingClientRect().x;
         const rtlOverflow = r.scrollWidth - r.clientWidth;
         r.removeAttribute('dir');
-        return { transitionDur, rtlFlipped: railX > viewsX && backX > viewsX && setX > viewsX, rtlOverflow };
+        return { transitionDur, rtlFlipped: railX > viewsX && backX >= crumbRight - 0.5 && backX > viewsX && setX > viewsX, rtlOverflow };
       })()`,
     );
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
@@ -1161,9 +1190,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     }>(
       cdp,
       `(async () => {
-        // Navigate to settings via bottombar click and scroll the lazy ui.shortcuts section into view.
+        // Navigate to settings via bottombar click and expand the lazy ui.shortcuts section.
         document.querySelector('button[data-slot-id="settings"]').click();
         for (let i = 0; i < 60; i++) {
+          for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
           if (document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) break;
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
@@ -1348,7 +1380,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
 
     assert.equal(step1.initialKind, 'omni');
     assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
-    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? > # / @', 'thread composer must use succinct single-line trigger placeholder');
+    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @', 'thread composer must use succinct single-line trigger placeholder');
     assert.equal(step1.preservedAcrossViews, true, 'thread target and draft "B" must persist across Quota/Agents/Settings');
     assert.equal(step1.chipHiddenAcrossViews, true, 'omnibox must NEVER show thread chip across Quota/Agents/Settings');
     assert.ok(step1.maxBarHeightAcrossViews <= 52, `omnibox bar must stay 1-row <=52px across views (got ${step1.maxBarHeightAcrossViews}px)`);
@@ -1595,6 +1627,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       cdp,
       `(async () => {
         for (let i = 0; i < 60; i++) {
+          for (const k of ['cat:appearance', 'sec:ui']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
           if (document.querySelector('[data-setting-path="ui.theme"]')) return true;
           await new Promise((r) => setTimeout(r, 40));
         }
@@ -1869,6 +1904,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       cdp,
       `(async () => {
         for (let i = 0; i < 60; i++) {
+          for (const k of ['cat:models', 'sec:gemini']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
           if (document.querySelector('[data-setting-path="gemini.api_key"]')) break;
           const gemSec = document.querySelector('[data-section-id="gemini"]');
           (gemSec?.querySelector('.imp-wb-settings-chunk') || gemSec)?.scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -3640,6 +3678,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             window.__impWorkbench.params.peek().view === defaultView;
           window.__impWorkbench.navigateView('settings');
           for (let i = 0; i < 60; i++) {
+            for (const k of ['cat:appearance', 'sec:ui']) {
+              document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+            }
             if (document.querySelector('[data-setting-path="ui.theme"]')) break;
             await new Promise((r) => setTimeout(r, 40));
           }
@@ -3706,7 +3747,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       cdp,
       `(async () => {
         for (let i = 0; i < 60; i++) {
-          if (document.querySelector('[data-setting-path="ui.theme"]')) break;
+          if (document.querySelector('[data-disc-key="cat:appearance"]')) break;
           await new Promise((r) => setTimeout(r, 40));
         }
         await new Promise((r) => setTimeout(r, 150));
@@ -3824,6 +3865,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       `(async () => {
         let row = null;
         for (let i = 0; i < 60; i++) {
+          for (const k of ['cat:models', 'sec:gemini', 'grp:gemini:advanced']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
           row = document.querySelector('[data-setting-path="gemini.headers"]');
           if (row && row.querySelector('[aria-label="Remove Authorization"]')) break;
           const gemSec = document.querySelector('[data-section-id="gemini"]');
@@ -3897,6 +3941,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const snap = window.__impWorkbench?.settingsSnapshot.peek();
           const hdrs = snap?.sections.find((s) => s.id === 'gemini')?.fields.find((f) => f.path === 'gemini.headers')?.effectiveValue;
           const liveRestored = Boolean(snap) && !(hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length > 0);
+          for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
           if (liveRestored && document.querySelector('[data-setting-input="ui.shortcuts.preset"]')) break;
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
@@ -4218,9 +4265,18 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     for (const dir of ['ltr', 'rtl'] as const) {
       const land = await measureSafeArea({ w: 844, h: 390, dpr: 3, mobile: true, top: 0, right: 16, bottom: 21, left: 47, dir });
       assert.ok(land.overflow <= 0, `landscape ${dir} overflow ${land.overflow}px`);
-      assert.equal(Math.round(land.topPane.left), 0);
-      assert.equal(Math.round(land.topPane.right), 844, `landscape ${dir} topbar bleeds edge-to-edge 0..844`);
       assert.ok(land.railPane, `landscape ${dir} 844px uses unified start rail`);
+      assert.equal(Math.round(land.railPane.top), 0, `landscape ${dir} rail bleeds to y=0`);
+      assert.equal(
+        Math.round(Math.min(land.railPane.left, land.topPane.left)),
+        0,
+        `landscape ${dir} rail+topbar bleed to physical x=0`,
+      );
+      assert.equal(
+        Math.round(Math.max(land.railPane.right, land.topPane.right)),
+        844,
+        `landscape ${dir} rail+topbar bleed to physical x=844`,
+      );
       assert.equal(
         Math.round(Math.min(land.railPane.left, land.botPane.left)),
         0,
@@ -4237,10 +4293,16 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       assert.equal(land.botPane.bg, 'rgba(0, 0, 0, 0)', `landscape ${dir} >768px floating bottombar strip stays transparent`);
       assert.ok(land.omniBarBottom <= 390 - 21 + 0.5, `landscape ${dir} floating omnibox clears 21px home bar (${land.omniBarBottom})`);
       if (dir === 'ltr') {
+        assert.ok(Math.abs(land.topPane.left - land.railPane.right) <= 0.5, 'landscape ltr topbar starts flush at rail.right');
         assert.equal(land.railPane.padLeft, 47, 'landscape ltr rail absorbs 47px physical left notch');
+        assert.equal(land.topPane.padLeft, 0, 'landscape ltr topbar does not double-pad left notch');
+        assert.equal(land.topPane.padRight, 16, 'landscape ltr topbar absorbs 16px physical right inset');
         assert.equal(land.botPane.padRight, 16, 'landscape ltr bottombar absorbs 16px physical right inset');
       } else {
+        assert.ok(Math.abs(land.topPane.right - land.railPane.left) <= 0.5, 'landscape rtl topbar ends flush at rail.left');
         assert.equal(land.railPane.padRight, 16, 'landscape rtl rail absorbs 16px physical right inset');
+        assert.equal(land.topPane.padRight, 0, 'landscape rtl topbar does not double-pad right inset');
+        assert.equal(land.topPane.padLeft, 47, 'landscape rtl topbar absorbs 47px physical left notch');
         assert.equal(land.botPane.padLeft, 47, 'landscape rtl bottombar absorbs 47px physical left notch');
       }
       assert.equal(land.botPane.padBottom, 21);
@@ -5030,7 +5092,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 
-  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · ? > # / @" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
+  it('Oracle #10 (task-6311, task-394): 4-viewport (360/443/851/1440) unclipped "Message · ? · > · # · / · @" placeholder, 0 thread chips across ?thread=... views, and focus retention on send', async () => {
     const { cdp } = chrome;
     const viewports: Array<{ width: number; height: number; mobile: boolean; path: string }> = [
       { width: 360, height: 800, mobile: true, path: '/?view=quota&thread=msg-42' },
@@ -5072,12 +5134,17 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const inp = om.querySelector('[data-part="input"]');
           const send = om.querySelector('[data-part="send"]');
           const mic = om.querySelector('[data-part="mic"], [data-slot="mic"], [data-slot="action-leading"] button, .imp-s2t-mic');
-          const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d');
-          const is = getComputedStyle(inp);
-          ctx.font = is.fontWeight + ' ' + is.fontSize + ' ' + is.fontFamily;
+          const phEl = om.querySelector('[data-part="placeholder"]');
           const initialPlaceholder = inp.placeholder;
-          const textW = ctx.measureText(initialPlaceholder).width;
+          // Clear any draft persisted by an earlier oracle (e.g. Oracle #3 on thread:msg-42)
+          // so the resting placeholder overlay is visible when measured.
+          if (inp.value) {
+            inp.value = '';
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          const phRange = document.createRange();
+          if (phEl) phRange.selectNodeContents(phEl);
+          const textW = phEl ? phRange.getBoundingClientRect().width : -1;
           const inpW = inp.getBoundingClientRect().width;
           const barH = Math.round(bar.getBoundingClientRect().height);
           const chipCount = document.querySelectorAll('.imp-wb-target-chip, .imp-wb-omni-chip').length;
@@ -5104,7 +5171,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           await raf2();
           const activeAfterCompletion = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
 
-          // Clicking Send with text must blur input (dismiss keyboard) with 0px shift on [Mic] [Send].
+          // Clicking Send with text must keep input focused (keyboard open) with 0px shift on [Mic] [Send].
           inp.focus();
           inp.value = 'hello click send';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5114,7 +5181,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const r1m = mic ? mic.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
           const r1s = send.getBoundingClientRect();
 
-          // Bare Enter sends & blurs on desktop; on mobile it inserts a newline and keeps focus.
+          // Bare Enter sends & keeps focus on desktop; on mobile it inserts a newline and keeps focus.
           inp.focus();
           inp.value = 'hello enter send';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5148,19 +5215,20 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         })()`,
       );
 
-      const expectedPh = (vp.path.startsWith('/?') && !vp.path.includes('view=')) && vp.path.includes('thread=') ? 'Reply \u00b7 ? > # / @' : 'Message \u00b7 ? > # / @';
+      const expectedPh = (vp.path.startsWith('/?') && !vp.path.includes('view=')) && vp.path.includes('thread=') ? 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @' : 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @';
       assert.equal(m.placeholder, expectedPh, `${vp.width}x${vp.height} ${vp.path}: placeholder mismatch`);
-      assert.ok(m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder clipped (${m.textW} > ${m.inpW})`);
+      assert.ok(m.textW > 0 && m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder missing or clipped (${m.textW} vs ${m.inpW})`);
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
       assert.equal(m.chipCount, 0, `${vp.width}x${vp.height} ${vp.path}: 0 thread chips allowed in omnibox`);
-      assert.notEqual(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: clicking Send must blur input`);
+      assert.equal(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: clicking Send must keep input focused`);
       if (vp.mobile) {
         assert.equal(m.enterKeyHint, 'enter', `${vp.width}x${vp.height} ${vp.path}: mobile enterkeyhint must be enter`);
         assert.equal(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must keep focus`);
         assert.equal(m.valueAfterEnter, 'hello enter send\n', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must insert newline`);
       } else {
         assert.equal(m.enterKeyHint, 'send', `${vp.width}x${vp.height} ${vp.path}: desktop enterkeyhint must be send`);
-        assert.notEqual(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must blur input`);
+        assert.equal(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must keep input focused`);
+        assert.equal(m.valueAfterEnter, '', `${vp.width}x${vp.height} ${vp.path}: desktop bare Enter must submit and clear`);
       }
       assert.ok(m.micShiftPx <= 0.5 && m.sendShiftPx <= 0.5, `${vp.width}x${vp.height} ${vp.path}: [Mic]/[Send] shifted on send`);
       assert.equal(m.activeAfterEmptySend, 'input', `${vp.width}x${vp.height} ${vp.path}: empty send must keep focus`);

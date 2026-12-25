@@ -3087,8 +3087,9 @@ pub(crate) fn read_latest_dispatch_ledger(
         let owner = Caller::new(principal).principal;
         let sid = format_state_node_id(&owner, STATE_TASK_DISPATCH_STATE)?;
         let ledger = match store.node_get(&sid)? {
-            Some(n) if !n.deleted && !n.body.is_null() => serde_json::from_value(n.body)
-                .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"))?,
+            Some(n) if !n.deleted && !n.body.is_null() => {
+                crate::task_dispatch::load_dispatch_ledger_from_node(store, &n, &owner)?
+            }
             _ => DispatchLedger::default(),
         };
         return Ok((ledger, owner));
@@ -3109,8 +3110,7 @@ pub(crate) fn read_latest_dispatch_ledger(
     match best {
         Some(n) => {
             let owner = n.owner.clone();
-            let ledger = serde_json::from_value(n.body)
-                .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"))?;
+            let ledger = crate::task_dispatch::load_dispatch_ledger_from_node(store, &n, &owner)?;
             Ok((ledger, owner))
         }
         None => Ok((DispatchLedger::default(), "agent:lead".to_string())),

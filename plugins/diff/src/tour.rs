@@ -297,7 +297,7 @@ pub fn normalize_and_verify_tour(
         // Validate existing `secondary_refs`, `callouts`, and `symbol_links`.
         let mut clean_secondary = Vec::new();
         let mut seen_sec: BTreeSet<HunkSpanRef> = BTreeSet::new();
-        for sref in slice.secondary_refs.into_iter().chain(demoted.into_iter()) {
+        for sref in slice.secondary_refs.into_iter().chain(demoted) {
             let valid = match (&sref.hunk_id, &sref.path) {
                 (Some(hid), _) => {
                     universe.hunks.contains_key(hid)

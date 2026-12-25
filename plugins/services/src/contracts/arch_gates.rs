@@ -1413,7 +1413,10 @@ pub(super) fn check_g8_ui_manifests(
             let ui_entry = tbl.get("entry").and_then(toml::Value::as_str);
             let plugin_dir = root.join(&p.rel_dir);
             for page in pages {
-                if plugin_name == WORKBENCH_PLUGIN && page.id != SETTINGS_PAGE_ID {
+                if plugin_name == WORKBENCH_PLUGIN
+                    && page.id != SETTINGS_PAGE_ID
+                    && page.id != "drafts"
+                {
                     push_g8_error(
                         counts,
                         violations,
@@ -1422,7 +1425,7 @@ pub(super) fn check_g8_ui_manifests(
                             line: None,
                             subject: format!("wb_extra_page:{}", page.id),
                             summary: format!(
-                                "[[ui.pages]] `{}` in {mpath}: workbench may only own `settings`",
+                                "[[ui.pages]] `{}` in {mpath}: workbench may only own `settings` and `drafts`",
                                 page.id
                             ),
                             detail: "Declare non-shell pages in the owning plugin's plugin.toml.",

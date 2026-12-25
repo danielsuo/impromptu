@@ -792,6 +792,101 @@ assert m_ts and m_ts.group(1) == expected, m_ts
 PY
 pass "default OTA manifest URL matches across Signing.xcconfig, Constants.swift, and ui_bundle.ts (no 301 github.io origin)"
 
+# Explicit --version mode for stamp-export (unified versioning + mobile bounds).
+"${PYTHON_BIN}" - "${RELEASE_META}" "${WORK_DIR}/explicit_ver" <<'PY'
+import json, pathlib, subprocess, sys
+
+meta = sys.argv[1]
+repo = pathlib.Path(sys.argv[2])
+repo.mkdir(parents=True)
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+def stamp(ver: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, meta, "stamp-export", "--root", str(repo), "--base-ref", "HEAD", "--version", ver],
+        text=True,
+        capture_output=True,
+    )
+
+def write_source(readme: str, ver: str = "0.0.1") -> None:
+    (repo / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{ver}"\n', encoding="utf-8")
+    (repo / "mobile/rust").mkdir(parents=True, exist_ok=True)
+    (repo / "mobile/rust/Cargo.toml").write_text(f'[workspace.package]\nversion = "{ver}"\n', encoding="utf-8")
+    (repo / "mobile/ios/Config").mkdir(parents=True, exist_ok=True)
+    (repo / "mobile/ios/Config/Signing.xcconfig").write_text(f"MARKETING_VERSION = {ver}\n", encoding="utf-8")
+    (repo / "mobile/ios/Sources/ImpromptuIOSCore").mkdir(parents=True, exist_ok=True)
+    (repo / "mobile/ios/Sources/ImpromptuIOSCore/Constants.swift").write_text(
+        f'public static let defaultAppVersion = "{ver}"\n', encoding="utf-8"
+    )
+    (repo / "mobile/src").mkdir(parents=True, exist_ok=True)
+    (repo / "mobile/src/discovery.ts").write_text(f"export const APP_VERSION = '{ver}';\n", encoding="utf-8")
+    (repo / "mobile/android").mkdir(parents=True, exist_ok=True)
+    (repo / "mobile/android/gradle.properties").write_text(f"VERSION_NAME={ver}\n", encoding="utf-8")
+    (repo / "README.md").write_text(readme, encoding="utf-8")
+
+git("init", "-q", "-b", "main")
+git("config", "user.name", "Test")
+git("config", "user.email", "test@example.com")
+
+# Bootstrap at 0.0.4.
+write_source("r1\n")
+res = stamp("0.0.4")
+assert res.returncode == 0, res.stderr
+d = json.loads(res.stdout)
+assert d["action"] == "bootstrap" and d["version"] == "0.0.4", d
+assert len(d["stamped_files"]) == 6, d
+git("add", "-A")
+git("commit", "-q", "-m", "bootstrap")
+
+# Substantive jump 0.0.4 -> 0.0.1578 (skipping intermediate IDs) across all 6 files.
+write_source("r2\n")
+res = stamp("0.0.1578")
+assert res.returncode == 0, res.stderr
+d = json.loads(res.stdout)
+assert d["action"] == "bump" and d["version"] == "0.0.1578", d
+assert 'version = "0.0.1578"' in (repo / "Cargo.toml").read_text(encoding="utf-8")
+assert "MARKETING_VERSION = 0.0.1578" in (repo / "mobile/ios/Config/Signing.xcconfig").read_text(encoding="utf-8")
+assert "VERSION_NAME=0.0.1578" in (repo / "mobile/android/gradle.properties").read_text(encoding="utf-8")
+assert "APP_VERSION = '0.0.1578'" in (repo / "mobile/src/discovery.ts").read_text(encoding="utf-8")
+assert 'defaultAppVersion = "0.0.1578"' in (
+    repo / "mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
+).read_text(encoding="utf-8")
+git("add", "-A")
+git("commit", "-q", "-m", "jump")
+
+# Zero-diff with higher patch in same major.minor stays noop and restores 0.0.1578.
+write_source("r2\n")
+res = stamp("0.0.1585")
+assert res.returncode == 0, res.stderr
+d = json.loads(res.stdout)
+assert d["action"] == "noop" and d["version"] == "0.0.1578", d
+assert git("status", "--porcelain") == ""
+
+# Rollback fails closed even on zero-diff.
+res = stamp("0.0.1577")
+assert res.returncode != 0 and "behind base version" in res.stderr, res.stderr
+
+# Equal version on substantive diff fails closed.
+write_source("r3\n")
+res = stamp("0.0.1578")
+assert res.returncode != 0 and "non-monotonic" in res.stderr, res.stderr
+
+# Zero-diff manual minor bump (0.0.1578 -> 0.1.0) stamps with action=preserve.
+write_source("r2\n")
+res = stamp("0.1.0")
+assert res.returncode == 0, res.stderr
+d = json.loads(res.stdout)
+assert d["action"] == "preserve" and d["version"] == "0.1.0", d
+
+# Mobile bounds: >9 digits/part and >18 chars rejected.
+for bad in ("0.0.1000000000", "123456.123456.12345", " 0.1.1"):
+    res = stamp(bad)
+    assert res.returncode != 0, f"expected failure for {bad!r}"
+PY
+pass "stamp-export --version: unified jump, zero-diff noop, minor preserve, rollback/equal reject, mobile bounds"
+
 echo "=== [mobile_release_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if (( FAIL_COUNT > 0 )); then
   exit 1

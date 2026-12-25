@@ -61,6 +61,8 @@ import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badg
 import { defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import type { ImpMarkdown } from '@imp/components/markdown';
+import { slidePane } from '@imp/components/pane';
+import { cancelPaneSlide } from '@imp/components/scroll_helpers';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card';
 
 import { parseBlockCapabilityManifest } from './frame_host';
@@ -2137,20 +2139,39 @@ export function createWorkbenchConstructHost(
     noticeEl.hidden = false;
   };
 
-  const renderChrome = (): void => {
+  let paneOpen = false;
+  const constructSide = (target: string | null): 'end' | 'bottom' =>
+    target !== 'tab' && (doc.defaultView?.innerWidth ?? 1280) < 900 ? 'bottom' : 'end';
+
+  const renderChrome = (instant = false): void => {
     if (disposed) return;
     const vis = visibleSessions();
     if (vis.length === 0) {
+      const wasOpen = paneOpen;
+      const prevTarget = root.getAttribute('data-target');
+      const side = constructSide(prevTarget);
+      const skipSlide = instant || prevTarget === 'tab';
+      const prevSz = wasOpen && !skipSlide ? (side === 'bottom' ? root.offsetHeight : root.offsetWidth) : 0;
+      paneOpen = false;
       activeId = null;
-      root.hidden = true;
       root.removeAttribute('data-stage');
-      root.removeAttribute('data-target');
       root.removeAttribute('data-session-id');
       root.removeAttribute('data-tainted');
-      tabsEl.hidden = true;
-      tabsEl.replaceChildren();
-      renderNotice(null);
       opts.container?.removeAttribute('data-construct-mode');
+      const finalize = (): void => {
+        root.hidden = true;
+        root.removeAttribute('data-target');
+        tabsEl.hidden = true;
+        tabsEl.replaceChildren();
+        renderNotice(null);
+      };
+      if (wasOpen) {
+        slidePane(root, false, { side, sizePx: prevSz, instant: skipSlide, signal: opts.signal, onSettled: finalize });
+      } else if (root.dataset['slideState'] === 'exiting') {
+        if (skipSlide) slidePane(root, false, { side, instant: true, onSettled: finalize });
+      } else {
+        finalize();
+      }
       return;
     }
 
@@ -2161,6 +2182,8 @@ export function createWorkbenchConstructHost(
     }
     const snap = active.snapshot;
     const target = effectiveTarget(active);
+    const wasOpen = paneOpen;
+    paneOpen = true;
 
     root.hidden = false;
     root.setAttribute('data-stage', snap.stage);
@@ -2169,6 +2192,11 @@ export function createWorkbenchConstructHost(
     if (snap.tainted) root.setAttribute('data-tainted', 'true');
     else root.removeAttribute('data-tainted');
     opts.container?.setAttribute('data-construct-mode', target);
+    if (!wasOpen || root.dataset['slideState'] === 'exiting') {
+      slidePane(root, true, { side: constructSide(target), instant: instant || target === 'tab', signal: opts.signal });
+    } else if ((instant || target === 'tab') && root.dataset['slideState']) {
+      slidePane(root, true, { side: constructSide(target), instant: true });
+    }
 
     const constructing = snap.stage === 'shell' || snap.stage === 'skeleton' || snap.stage === 'controls';
     progressEl.hidden = !constructing;
@@ -2423,9 +2451,9 @@ export function createWorkbenchConstructHost(
     if (activeId === sessionId) activeId = null;
     renderChrome();
     if (hadFocus) {
-      if (!root.hidden && typeof closeBtn.focus === 'function') {
+      if (paneOpen && typeof closeBtn.focus === 'function') {
         closeBtn.focus({ preventScroll: true });
-      } else if (root.hidden) {
+      } else if (!paneOpen) {
         const prev = lastOutsideFocus;
         lastOutsideFocus = null;
         if (prev && prev.isConnected && !isElementInert(prev) && isElementVisible(prev) && typeof prev.focus === 'function') {
@@ -2517,7 +2545,7 @@ export function createWorkbenchConstructHost(
 
     if (source === 'cache' && parsed.length > 0) hasPersistedNonEmpty = true;
     if (applied > 0 || pruned) {
-      renderChrome();
+      renderChrome(true);
     }
     if (source !== 'cache' && (applied > 0 || pruned || hOpts?.authoritative)) {
       persistSnapshot();
@@ -2534,13 +2562,14 @@ export function createWorkbenchConstructHost(
       dismissed.clear();
       writeDismissedMap(opts.storage, opts.dismissedStorageKey, dismissed);
     }
-    renderChrome();
+    renderChrome(true);
     persistSnapshot();
   };
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    cancelPaneSlide(root);
     for (const rec of sessions.values()) teardownSessionMount(rec);
     sessions.clear();
     activeId = null;

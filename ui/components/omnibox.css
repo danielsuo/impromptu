@@ -1,4 +1,3 @@
-/* <imp-omnibox> — Quiet active-hand bottom prompt & Top-Layer virtualized combobox (ui/SPEC.md §§2.5, 7.2.4, 7.3 #96). */
 @layer components {
   @scope (imp-omnibox) {
     :scope {
@@ -11,8 +10,6 @@
       font-family: var(--imp-font-sans);
     }
 
-    /* Standalone omnibox owns safe-area/VK bottom pad; inside a shell bottombar slot
-       [data-slot='bottombar'] already applies --imp-inset-bottom & --imp-inset-kb once. */
     :scope:not([data-slot='bottombar'], [data-slot='bottombar'] *) {
       padding-block-end: max(var(--imp-inset-bottom, 0px), var(--imp-inset-kb, 0px));
     }
@@ -34,8 +31,7 @@
       position: fixed;
       inset-block-start: min(14dvh, calc(var(--imp-space-16) + var(--imp-reserve-top, 0px)));
       inset-block-end: auto;
-      inset-inline-start: 0;
-      inset-inline-end: 0;
+      inset-inline: 0;
       margin-block: 0;
       margin-inline: auto;
       inline-size: min(36rem, calc(100vi - 2 * var(--imp-space-4)));
@@ -54,7 +50,6 @@
       overflow-x: auto;
       overscroll-behavior-x: contain;
       -webkit-overflow-scrolling: touch;
-      scrollbar-width: none;
     }
 
     :scope:is([mode='search'], [data-page-search]) .imp-omnibox-input::highlight(imp-search-tag),
@@ -67,23 +62,18 @@
       align-self: center;
     }
 
-    :scope:is([mode='modal'], [mode='search']) .imp-omnibox-frame[hidden] {
-      display: none;
-    }
-
     .imp-omnibox-bar {
       --imp-radius-outer: var(--imp-radius-lg);
       --imp-radius-pad: var(--imp-space-1);
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto 1fr;
       align-items: center;
       column-gap: var(--imp-space-1);
-      row-gap: var(--imp-space-0h);
       min-inline-size: 0;
       min-block-size: var(--imp-control-lg);
       padding-block: var(--imp-space-1);
-      padding-inline-start: var(--imp-space-3);
-      padding-inline-end: var(--imp-space-1);
+      padding-inline: var(--imp-space-3) var(--imp-space-1);
       border: var(--imp-border-width) solid var(--imp-border-strong);
       border-radius: var(--imp-radius-lg);
       background-color: var(--imp-surface-2);
@@ -102,17 +92,16 @@
       outline-offset: 2px;
     }
 
-    /* Quiet clearable context-target micro-pill on its own compact row so input never wraps awkwardly. */
     .imp-omnibox-target {
       grid-column: 1 / -1;
+      margin-block-end: var(--imp-space-0h);
       justify-self: start;
       display: inline-flex;
       align-items: center;
       gap: var(--imp-space-1);
       max-inline-size: 100%;
       padding-block: var(--imp-space-0h);
-      padding-inline-start: var(--imp-space-2);
-      padding-inline-end: var(--imp-space-1);
+      padding-inline: var(--imp-space-2) var(--imp-space-1);
       border: 0;
       border-radius: var(--imp-radius-full);
       background-color: var(--imp-surface-3);
@@ -122,7 +111,15 @@
       line-height: 1.25;
     }
 
-    .imp-omnibox-target[hidden] {
+    :scope:is([mode='modal'], [mode='search']) .imp-omnibox-frame[hidden],
+    .imp-omnibox-target[hidden],
+    .imp-omnibox-target-clear[hidden],
+    .imp-omnibox-popup[hidden],
+    .imp-omnibox-filters[hidden],
+    .imp-omnibox-filter-chip[hidden],
+    .imp-omnibox-list[hidden],
+    .imp-omnibox-empty[hidden],
+    .imp-omnibox-input:not([data-empty]:empty) + .imp-omnibox-placeholder {
       display: none;
     }
 
@@ -158,43 +155,40 @@
       inset: -0.5rem;
     }
 
-    .imp-omnibox-target-clear[hidden] {
-      display: none;
-    }
-
-    @media (hover: hover) and (pointer: fine) {
-      .imp-omnibox-target-clear:hover {
-        background-color: var(--imp-state-hover);
-      }
-    }
-
-    .imp-omnibox-target-clear[data-pressed] {
+    .imp-omnibox-target-clear[data-pressed],
+    .imp-omnibox-send[data-pressed]:not(:disabled) {
       transform: scale(var(--imp-scale-press));
       transition-duration: var(--imp-duration-instant);
     }
 
-    .imp-omnibox-target-clear:focus-visible {
+    .imp-omnibox-target-clear:focus-visible,
+    .imp-omnibox-send:focus-visible,
+    .imp-omnibox-filter-chip:focus-visible {
       outline: 2px solid var(--imp-focus-ring);
       outline-offset: 2px;
     }
 
-    .imp-omnibox-input {
-      grid-column: 1;
+    .imp-omnibox-input,
+    .imp-omnibox-placeholder {
+      grid-area: 2 / 1;
       align-self: center;
-      position: relative;
       inline-size: 100%;
       min-inline-size: 0;
-      min-block-size: var(--imp-lh-row);
-      max-block-size: 10.5rem;
+      min-block-size: calc(var(--imp-fs-base) * var(--imp-lh-prose) + 2 * var(--imp-space-1));
       padding-block: var(--imp-space-1);
       padding-inline: 0;
-      border: 0;
-      background: transparent;
-      color: var(--imp-fg);
       font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-base);
       font-weight: var(--imp-fw-regular);
       line-height: var(--imp-lh-prose);
+    }
+
+    .imp-omnibox-input {
+      position: relative;
+      max-block-size: 10.5rem;
+      border: 0;
+      background: transparent;
+      color: var(--imp-fg);
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       overflow-y: hidden;
@@ -208,33 +202,24 @@
       display: none;
     }
 
-    .imp-omnibox-input[data-empty]::before {
-      content: attr(data-placeholder);
+    .imp-omnibox-placeholder {
       color: var(--imp-fg-muted);
       pointer-events: none;
       user-select: none;
-      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-inline-size: 100%;
-      display: block;
+      white-space: nowrap;
     }
 
-    .imp-omnibox-input > p,
-    .imp-omnibox-input > h1,
-    .imp-omnibox-input > h2,
-    .imp-omnibox-input > h3,
-    .imp-omnibox-input > blockquote,
-    .imp-omnibox-input > ul,
-    .imp-omnibox-input > ol,
-    .imp-omnibox-input > pre {
-      margin-block: 0;
-      margin-inline: 0;
+    .imp-omnibox-placeholder-sep {
+      color: color-mix(in oklab, var(--imp-fg-muted) 35%, transparent);
     }
 
-    .imp-omnibox-input > p + p,
-    .imp-omnibox-input > :not(p) + *,
-    .imp-omnibox-input > * + :not(p) {
+    .imp-omnibox-input > :where(p, h1, h2, h3, blockquote, ul, ol, pre) {
+      margin: 0;
+    }
+
+    .imp-omnibox-input > * + * {
       margin-block-start: var(--imp-space-0h);
     }
 
@@ -324,12 +309,10 @@
     }
 
     .imp-omnibox-actions {
-      grid-column: 2;
+      grid-area: 2 / 2;
       align-self: end;
       display: inline-flex;
-      flex-direction: row;
       align-items: center;
-      flex-wrap: nowrap;
       gap: var(--imp-space-1);
       flex: none;
     }
@@ -361,28 +344,24 @@
     }
 
     @media (hover: hover) and (pointer: fine) {
+      .imp-omnibox-target-clear:hover {
+        background-color: var(--imp-state-hover);
+      }
+
       .imp-omnibox-send[data-ready]:not(:disabled):hover {
         background-color: var(--imp-accent-hover);
         border-color: var(--imp-accent-hover);
       }
 
+      .imp-omnibox-filter-chip:hover,
       :scope:is([mode='search'], [data-page-search]) .imp-omnibox-send:not(:disabled):hover {
         background-color: var(--imp-state-hover);
         color: var(--imp-fg);
       }
     }
 
-    .imp-omnibox-send[data-pressed]:not(:disabled) {
-      transform: scale(var(--imp-scale-press));
-      transition-duration: var(--imp-duration-instant);
-    }
-
-    .imp-omnibox-send:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
-    }
-
-    .imp-omnibox-send:disabled {
+    .imp-omnibox-send:disabled,
+    .imp-omnibox-option[aria-disabled='true'] {
       opacity: 0.46;
       cursor: not-allowed;
     }
@@ -414,7 +393,6 @@
       animation: imp-omnibox-spin 720ms linear infinite;
     }
 
-    /* Top-Layer anchored virtualized combobox surface. */
     .imp-omnibox-popup {
       --imp-radius-outer: var(--imp-radius-lg);
       --imp-radius-pad: var(--imp-space-1);
@@ -435,10 +413,6 @@
       transition-property: opacity, transform;
       transition-duration: var(--imp-duration-fast);
       transition-timing-function: var(--imp-ease-standard);
-    }
-
-    .imp-omnibox-popup[hidden] {
-      display: none;
     }
 
     .imp-omnibox-popup[data-state='closed'],
@@ -473,10 +447,6 @@
       scrollbar-width: none;
     }
 
-    .imp-omnibox-filters[hidden] {
-      display: none;
-    }
-
     .imp-omnibox-filter-chip {
       flex: none;
       display: inline-flex;
@@ -496,22 +466,6 @@
       white-space: nowrap;
     }
 
-    .imp-omnibox-filter-chip[hidden] {
-      display: none;
-    }
-
-    @media (hover: hover) and (pointer: fine) {
-      .imp-omnibox-filter-chip:hover {
-        background-color: var(--imp-state-hover);
-        color: var(--imp-fg);
-      }
-    }
-
-    .imp-omnibox-filter-chip:focus-visible {
-      outline: 2px solid var(--imp-focus-ring);
-      outline-offset: 2px;
-    }
-
     .imp-omnibox-filter-chip[data-active] {
       background-color: var(--imp-accent-soft);
       color: var(--imp-on-accent-soft);
@@ -525,10 +479,6 @@
       overflow-x: hidden;
       overscroll-behavior: contain;
       scrollbar-gutter: stable;
-    }
-
-    .imp-omnibox-list[hidden] {
-      display: none;
     }
 
     .imp-omnibox-spacer {
@@ -563,7 +513,7 @@
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
-      min-block-size: var(--imp-touch-min);
+      min-block-size: var(--imp-control-md);
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-2);
       border-radius: var(--imp-radius-concentric);
@@ -582,11 +532,6 @@
       outline-offset: calc(-1 * var(--imp-border-width));
     }
 
-    .imp-omnibox-option[aria-disabled='true'] {
-      opacity: 0.46;
-      cursor: not-allowed;
-    }
-
     .imp-omnibox-option-icon {
       flex: none;
       color: var(--imp-fg-muted);
@@ -601,7 +546,6 @@
     .imp-omnibox-option-main {
       display: flex;
       flex-direction: column;
-      align-items: stretch;
       flex: 1 1 auto;
       gap: 1px;
       min-inline-size: 0;
@@ -679,19 +623,20 @@
     }
 
     .imp-omnibox-empty {
-      padding-block: var(--imp-space-3);
-      padding-inline: var(--imp-space-3);
+      padding: var(--imp-space-3);
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-sm);
       text-align: center;
       text-wrap: balance;
     }
 
-    .imp-omnibox-empty[hidden] {
-      display: none;
-    }
-
     @media (width <= 26rem) {
+      .imp-omnibox-placeholder-sep[data-spaced] {
+        display: inline-block;
+        inline-size: 0.95em;
+        text-align: center;
+      }
+
       .imp-omnibox-filters {
         gap: var(--imp-space-0h);
       }
@@ -708,24 +653,13 @@
         padding-inline-end: var(--imp-space-0h);
       }
 
-      .imp-omnibox-actions {
-        gap: var(--imp-space-1);
-      }
-
-      .imp-omnibox-target-clear {
-        min-inline-size: var(--imp-touch-min);
-        min-block-size: var(--imp-touch-min);
-      }
-
-      .imp-omnibox-filter-chip {
-        min-block-size: var(--imp-touch-min);
-      }
-
+      .imp-omnibox-target-clear,
       .imp-omnibox-send {
         min-inline-size: var(--imp-touch-min);
         min-block-size: var(--imp-touch-min);
       }
 
+      .imp-omnibox-filter-chip,
       .imp-omnibox-option {
         min-block-size: var(--imp-touch-min);
       }
@@ -742,12 +676,12 @@
       }
     }
 
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-omnibox-bar, .imp-omnibox-target-clear, .imp-omnibox-send, .imp-omnibox-popup, .imp-omnibox-spinner) {
+    :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) :scope :is(.imp-omnibox-bar, .imp-omnibox-target-clear, .imp-omnibox-send, .imp-omnibox-popup, .imp-omnibox-spinner) {
       transition-duration: 0ms;
       transform: none;
     }
 
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .imp-omnibox-send[aria-busy='true'] > .imp-omnibox-spinner {
+    :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) :scope .imp-omnibox-send[aria-busy='true'] > .imp-omnibox-spinner {
       animation: none;
     }
 
@@ -796,7 +730,8 @@
       }
 
       .imp-omnibox-send:disabled,
-      .imp-omnibox-option[aria-disabled='true'] {
+      .imp-omnibox-option[aria-disabled='true'],
+      .imp-omnibox-placeholder-sep {
         color: GrayText;
         border-color: GrayText;
       }

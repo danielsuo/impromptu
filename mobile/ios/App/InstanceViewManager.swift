@@ -304,6 +304,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.keyboardDismissMode = .interactive
         wv.isOpaque = false
         wv.backgroundColor = launchSurface
         wv.scrollView.backgroundColor = launchSurface
@@ -1203,19 +1204,28 @@ final class InstanceViewManager {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: env)
             switch outcome {
             case let .stayOnline(session, registry):
+                delegate?.instanceViewManager(self, didUpdateRegistry: registry)
+                guard slots[id] === slot else { return }
                 if let session {
                     await slot.injectSessionCookie(session)
                 }
-                delegate?.instanceViewManager(self, didUpdateRegistry: registry)
+                guard activePairingId == id, slots[id] === slot else { return }
                 slot.emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(max(0, hiddenMs))]))
+                // Also signal online so Zone B reopens SSE even if WKWebView's navigator.onLine
+                // lags transiently right after waking from iOS suspend.
+                slot.emitEvent(kind: "network", payload: .object(["online": .bool(true)]))
             case .stayOffline:
+                guard activePairingId == id, slots[id] === slot else { return }
                 slot.emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(max(0, hiddenMs))]))
             case let .fallback(reason, registry, revoked):
-                deactivateActiveSlot()
+                if activePairingId == id {
+                    deactivateActiveSlot()
+                }
                 delegate?.instanceViewManager(self, didFallback: id, reason: reason, registry: registry, revoked: revoked)
             }
         } catch {
             // Preserve cached UI on transient errors.
+            guard activePairingId == id, slots[id] === slot else { return }
             slot.emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(max(0, hiddenMs))]))
         }
     }
@@ -1232,15 +1242,19 @@ final class InstanceViewManager {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: currentEnvironment())
             switch outcome {
             case let .stayOnline(session, registry):
+                delegate?.instanceViewManager(self, didUpdateRegistry: registry)
+                guard slots[id] === slot else { return }
                 if let session {
                     await slot.injectSessionCookie(session)
                 }
-                delegate?.instanceViewManager(self, didUpdateRegistry: registry)
+                guard activePairingId == id, slots[id] === slot else { return }
                 slot.emitEvent(kind: "network", payload: .object(["online": .bool(true)]))
             case .stayOffline:
                 break
             case let .fallback(reason, registry, revoked):
-                deactivateActiveSlot()
+                if activePairingId == id {
+                    deactivateActiveSlot()
+                }
                 delegate?.instanceViewManager(self, didFallback: id, reason: reason, registry: registry, revoked: revoked)
             }
         } catch {

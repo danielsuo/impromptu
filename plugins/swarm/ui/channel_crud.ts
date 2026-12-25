@@ -1172,9 +1172,11 @@ export interface BindFeedChannelsOpts {
   readonly getFeedUnread?: (channelId: string) => number;
   /** Invoked right after an explicit per-channel or chat-wide Mark as read. */
   readonly onChannelMarkedRead?: (channelId: string, all?: boolean) => void;
-  /** Optional feed filter handle binding the channel breadcrumb and badges to unread/mentions shortcuts. */
+  /** Optional feed filter handle binding the channel breadcrumb and badges to unread/mentions/waiting shortcuts. */
   readonly filter?: {
     readonly shortcutsSig: ReadonlySignal<unknown>;
+    readonly waitingCountSig?: ReadonlySignal<number>;
+    readonly waitingChannelSig?: ReadonlySignal<string>;
     readonly unreadToggle: ChannelUnreadToggle;
   };
 }
@@ -1484,6 +1486,8 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
           list.syncCrumb(null);
         } else {
           void flt?.shortcutsSig.value;
+          void flt?.waitingCountSig?.value;
+          void flt?.waitingChannelSig?.value;
           list.syncCrumb(act, vis);
         }
       }, { signal: sig, owner: ctx.owner });

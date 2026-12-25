@@ -318,7 +318,7 @@ fn parse_tzif_block(bytes: &[u8], off: usize, time_size: usize) -> Option<(u8, P
         type_indices.push(i);
     }
     let mut types = Vec::with_capacity(typecnt);
-    for chunk in ty_bytes.chunks_exact(6) {
+    for chunk in ty_bytes.as_chunks::<6>().0 {
         let utoff = i64::from(i32::from_be_bytes(chunk[..4].try_into().ok()?));
         let isdst = chunk[4] != 0;
         let desig = chunk[5] as usize;
@@ -332,7 +332,7 @@ fn parse_tzif_block(bytes: &[u8], off: usize, time_size: usize) -> Option<(u8, P
 
 fn parse_tzif(bytes: &[u8]) -> Option<ParsedZone> {
     let (ver, v1, end1) = parse_tzif_block(bytes, 0, 4)?;
-    if matches!(ver, b'2' | b'3' | b'4') {
+    if matches!(ver, b'2'..=b'4') {
         let (_, mut v2, end2) = parse_tzif_block(bytes, end1, 8)?;
         if let Some(tail) = bytes.get(end2..) {
             if let Ok(s) = std::str::from_utf8(tail) {

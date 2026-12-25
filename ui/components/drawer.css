@@ -45,7 +45,10 @@
       padding-block-end: var(--imp-space-4);
     }
 
-    :scope > :not(.imp-drawer-edge) {
+    .imp-drawer-head,
+    :scope > [data-slot='header'],
+    :scope > [data-slot='actions'],
+    :scope > [data-slot='footer'] {
       flex-shrink: 0;
     }
 
@@ -78,11 +81,10 @@
     :scope[pin='docked'] {
       position: relative;
       inset: auto;
-      padding-block: var(--imp-space-4);
-      padding-inline: var(--imp-space-4);
+      padding: var(--imp-space-4);
       box-shadow: none;
-      transform: none;
     }
+    :scope[pin='docked'][data-state='open'] { transform: none; }
 
     :scope[hidden] {
       display: none;

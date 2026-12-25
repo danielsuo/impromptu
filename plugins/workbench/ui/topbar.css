@@ -2,6 +2,8 @@
   #pane-topbar {
     background: var(--imp-surface-1);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    min-block-size: calc(var(--imp-control-md) + var(--imp-space-2) + var(--imp-border-width));
+    box-sizing: border-box;
     overflow: visible;
   }
 
@@ -24,12 +26,16 @@
     flex: 1 1 auto;
     min-inline-size: 0;
     min-block-size: var(--imp-control-md);
-    margin-inline-start: calc(0px - var(--imp-space-2));
+    margin-inline-start: calc(0px - var(--imp-space-1));
     overflow: hidden;
   }
 
   .imp-wb-topbar-title[data-depth='1']:not([data-root-action='true']) > .imp-wb-breadcrumb-list {
     padding-inline-start: var(--imp-space-2);
+  }
+
+  .imp-wb-topbar[data-create-placement='start'] .imp-wb-topbar-title {
+    flex: 0 1 auto;
   }
 
   .imp-wb-topbar[data-has-tabs='true'] .imp-wb-topbar-title[data-depth='1'] {
@@ -238,10 +244,15 @@
 
   .imp-wb-breadcrumb-badge {
     flex: 0 0 auto;
+    gap: var(--imp-space-0h);
     font-variant-numeric: tabular-nums lining-nums;
   }
 
-  .imp-wb-breadcrumb-mention:not([hidden]) + .imp-wb-breadcrumb-badge:not([hidden]) {
+  .imp-wb-breadcrumb-badge > imp-icon svg {
+    stroke-width: 1.75;
+  }
+
+  .imp-wb-breadcrumb-badge:not([hidden]) ~ .imp-wb-breadcrumb-badge:not([hidden]) {
     margin-inline-start: calc(0px - var(--imp-space-1));
   }
 
@@ -293,6 +304,7 @@
 
     .imp-wb-breadcrumb-badge-btn[data-tone='accent']:not([aria-pressed='true']):hover > .imp-wb-breadcrumb-badge {
       border-color: var(--imp-accent);
+      box-shadow: 0 0 0 3px color-mix(in oklab, var(--imp-accent) 24%, transparent);
     }
 
     .imp-wb-breadcrumb-badge-btn[data-tone='warn']:not([aria-pressed='true']):hover > .imp-wb-breadcrumb-badge {
@@ -487,24 +499,18 @@
     margin-inline-start: auto;
     margin-inline-end: calc(0px - var(--imp-space-2));
     min-inline-size: 0;
+    min-block-size: var(--imp-control-md);
+  }
+
+  .imp-wb-topbar-right[data-feedback-reserved='true'] {
+    padding-inline-end: calc(var(--imp-control-md) + var(--imp-space-1));
   }
 
   .imp-wb-topbar-right[hidden] {
     display: none;
   }
 
-  .imp-wb-topbar-actions {
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: var(--imp-space-1);
-    flex-shrink: 0;
-  }
-
-  .imp-wb-topbar-actions:empty {
-    display: none;
-  }
-
+  .imp-wb-topbar-actions,
   .imp-wb-topbar-status {
     display: inline-flex;
     align-items: center;
@@ -513,6 +519,7 @@
     flex-shrink: 0;
   }
 
+  .imp-wb-topbar-actions:empty,
   .imp-wb-topbar-status:empty {
     display: none;
   }
@@ -589,11 +596,19 @@
     cursor: default;
   }
 
+  .imp-wb-back-btn,
   .imp-wb-view-action-btn,
   .imp-wb-feedback-btn,
   .imp-wb-reload-btn {
     inline-size: var(--imp-control-md);
     block-size: var(--imp-control-md);
+  }
+
+  .imp-wb-back-btn {
+    min-inline-size: 2rem;
+    min-block-size: 2rem;
+    margin-inline-start: calc(0px - var(--imp-space-2));
+    touch-action: manipulation;
   }
 
   @keyframes imp-wb-spin {
@@ -708,6 +723,11 @@
   }
 
   @media (any-pointer: coarse), (max-width: 768px) {
+    .imp-wb-back-btn {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+
     .imp-wb-topbar-title {
       min-block-size: var(--imp-touch-min);
     }
@@ -723,7 +743,7 @@
     }
 
     .imp-wb-breadcrumb-badge-btn {
-      min-inline-size: calc(var(--imp-space-8) + var(--imp-space-1));
+      min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);
     }
 
@@ -924,7 +944,8 @@
     flex-direction: column;
     gap: var(--imp-space-2);
     overflow-y: auto;
-    overscroll-behavior: contain;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
     -webkit-overflow-scrolling: touch;
     min-block-size: 0;
     max-block-size: min(52dvh, 24rem);
@@ -1127,6 +1148,18 @@
     .imp-wb-topbar-status {
       gap: 0;
     }
+
+    .imp-wb-topbar-right[data-feedback-reserved='true'] {
+      padding-inline-end: var(--imp-control-md);
+    }
+
+    .imp-wb-breadcrumb-leaf:has(> .imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden])) {
+      gap: 0;
+
+      > .imp-wb-breadcrumb-badge-btn > .imp-wb-breadcrumb-badge {
+        padding-inline: var(--imp-space-1);
+      }
+    }
   }
 
   @media (max-width: 420px) {
@@ -1143,13 +1176,47 @@
     }
 
     .imp-wb-breadcrumb-badge-btn {
-      min-inline-size: var(--imp-space-8);
+      padding-inline: 3px;
     }
 
     .imp-wb-breadcrumb-badge-btn > .imp-wb-breadcrumb-badge {
       min-inline-size: var(--imp-space-6);
       padding-inline: var(--imp-space-1);
       font-size: var(--imp-fs-2xs);
+    }
+
+    .imp-wb-topbar:has(.imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden])) {
+      gap: 0;
+
+      .imp-wb-back-btn {
+        margin-inline-start: calc(0px - var(--imp-space-4));
+      }
+
+      .imp-wb-topbar-right {
+        margin-inline-end: calc(0px - var(--imp-space-4));
+      }
+
+      .imp-wb-topbar-title {
+        margin-inline-start: 0;
+      }
+
+      .imp-wb-breadcrumb-trigger {
+        padding-inline: var(--imp-space-1);
+        max-inline-size: calc(var(--imp-touch-min) + var(--imp-space-3));
+      }
+
+      .imp-wb-breadcrumb-trigger[data-has-mention-indicator] {
+        padding-inline-end: calc(max(0.9375rem, calc(var(--imp-fs-2xs) + 3px)) + 2px);
+      }
+
+      .imp-wb-breadcrumb-sep {
+        padding-inline: 0;
+      }
+
+      .imp-wb-breadcrumb-leaf > .imp-wb-breadcrumb-toggle {
+        min-inline-size: min(var(--imp-touch-min), 100%);
+        padding-inline: var(--imp-space-1);
+      }
     }
 
     .imp-wb-topbar[data-has-tabs='true'] .imp-wb-topbar-title[data-depth='1'] > .imp-wb-breadcrumb-list {
@@ -1164,6 +1231,10 @@
       gap: var(--imp-space-0h);
       padding-inline: var(--imp-space-1);
       font-size: var(--imp-fs-2xs);
+    }
+
+    .imp-wb-back-btn {
+      margin-inline-start: calc(0px - var(--imp-space-3));
     }
 
     .imp-wb-topbar-right {

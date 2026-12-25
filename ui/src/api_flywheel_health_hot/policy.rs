@@ -271,6 +271,7 @@ fn load_policy_context(
             tags: vec![HEALTH_SNAPSHOT_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_HEALTH_SNAPSHOTS),
         },
         StoreRead::Nodes {
@@ -278,6 +279,7 @@ fn load_policy_context(
             tags: vec![BINDING_TAG.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_HEALTH_BINDINGS),
         },
         StoreRead::Nodes {
@@ -285,6 +287,7 @@ fn load_policy_context(
             tags: vec!["task".into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(MAX_HEALTH_TASKS),
         },
     ];

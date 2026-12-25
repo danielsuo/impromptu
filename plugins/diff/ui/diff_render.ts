@@ -12,6 +12,7 @@ import type { ImpSheet } from '@imp/components/sheet';
 import type { ImpSplit } from '@imp/components/split';
 import type { ImpTabs, TabsChangeDetail } from '@imp/components/tabs';
 import { formatBytes } from '@imp/core/format';
+import { withHydrating } from '@imp/core/motion';
 import {
   el, ensureDiffComponents, isSafeExternalUrl, mkBadge, mkButton, mkDelta, mkIcon, mkSelect, setAttr, setBoolAttr, setButtonLabel, setHidden, setText, syncChildren, syncDelayedSkeleton, syncDelta, syncSelect,
 } from './diff_dom.js';
@@ -428,6 +429,7 @@ export class ImpDiffPage extends BaseEl {
       setHidden(this.stateHost, true);
       if (this.stateHost.firstChild) syncChildren(this.stateHost, []);
       setHidden(this.changeHost, true);
+      this.panes.syncHiddenFilter(state.route.q, state.route.filter);
       this.picker.sync(this.pickerHost, state, cb);
       return;
     }
@@ -595,16 +597,26 @@ export class ImpDiffPage extends BaseEl {
 
     // Place single shared outline node in desktop dock, tablet drawer, or mobile sheet.
     const outlineTarget = wide ? this.outlineDock : mobile ? this.outlineSheet : this.outlineDrawer;
-    if (this.outlineContent.parentElement !== outlineTarget) moveChild(outlineTarget, this.outlineContent, null);
+    const tierMoved = this.outlineContent.parentElement !== outlineTarget;
+    if (tierMoved) moveChild(outlineTarget, this.outlineContent, null);
     const hideDock = !wide || state.outlineCollapsed;
+    const nextHide = hideDock ? 'true' : 'false';
     // Keep `outlineDock.hidden = false` so <imp-split> retains 2 tracks and preserves saved `sizes`.
     const prevHide = this.split.getAttribute('data-outline-hidden');
-    setAttr(this.split, 'data-outline-hidden', hideDock ? 'true' : 'false');
-    if (wasHidden || prevHide !== (hideDock ? 'true' : 'false')) {
-      this.split.collapsed = hideDock ? [0] : [];
+    const instantDock = wasHidden || prevHide === null || tierMoved;
+    const applyDock = (): void => { this.split.collapsed = hideDock ? [0] : []; };
+    if (hideDock) {
+      if (wasHidden || prevHide !== nextHide) { if (instantDock) withHydrating(applyDock); else applyDock(); }
+      setAttr(this.split, 'data-outline-hidden', nextHide);
+    } else {
+      setAttr(this.split, 'data-outline-hidden', nextHide);
+      if (wasHidden || prevHide !== nextHide) { if (instantDock) withHydrating(applyDock); else applyDock(); }
     }
-    if (this.outlineSheet.open !== (mobile && state.outlineOpen)) this.outlineSheet.open = mobile && state.outlineOpen;
-    if (this.outlineDrawer.open !== (!mobile && !wide && state.outlineOpen)) this.outlineDrawer.open = !mobile && !wide && state.outlineOpen;
+    const syncOutlineOv = (): void => {
+      if (this.outlineSheet.open !== (mobile && state.outlineOpen)) this.outlineSheet.open = mobile && state.outlineOpen;
+      if (this.outlineDrawer.open !== (!mobile && !wide && state.outlineOpen)) this.outlineDrawer.open = !mobile && !wide && state.outlineOpen;
+    };
+    if (wasHidden || tierMoved) withHydrating(syncOutlineOv); else syncOutlineOv();
 
     const filtered = filterFiles(snap.files, {
       filter: state.route.filter, q: state.route.q, reviewed: state.reviewedHashes,
@@ -728,7 +740,7 @@ export class ImpDiffPage extends BaseEl {
         syncChildren(this.stream, [mkStateCard(
           doc, 'empty', isFiltered ? 'No matching files' : 'Empty diff',
           isFiltered ? 'Clear the active filter or query to view all changed files.' : 'This snapshot contains no changed files.',
-          isFiltered ? mkButton(doc, 'Clear filters', { variant: 'outline', action: 'clear-filter', onAction: () => { cb.onFilterChange('all'); cb.onQueryChange(''); } }) : undefined,
+          isFiltered ? mkButton(doc, 'Clear filters', { variant: 'outline', action: 'clear-filter', onAction: () => { cb.onAuthorFilter(''); cb.onFilterChange('all'); cb.onQueryChange(''); } }) : undefined,
         )]);
       } else {
         syncChildren(this.stream, filtered.map((f) => this.panes.syncFileCard(doc, f, state, tIdx, thIdx, this.reviewDom, cb)));
@@ -786,12 +798,16 @@ export class ImpDiffPage extends BaseEl {
     if (this.rosterSheet.open !== state.rosterOpen) this.rosterSheet.open = state.rosterOpen;
 
     const revTarget = mobile ? this.reviewSheet : this.reviewDrawer;
-    if (this.reviewContent.parentElement !== revTarget) moveChild(revTarget, this.reviewContent, null);
+    const revMoved = this.reviewContent.parentElement !== revTarget;
+    if (revMoved) moveChild(revTarget, this.reviewContent, null);
     if (this.reviewDrawer.title !== reviewLbl) this.reviewDrawer.title = reviewLbl;
     if (this.reviewSheet.title !== reviewLbl) this.reviewSheet.title = reviewLbl;
     if (state.reviewDrawerOpen) this.reviewDom.syncReviewDrawer(this.reviewContent, state, thIdx, cb);
-    if (this.reviewDrawer.open !== (!mobile && state.reviewDrawerOpen)) this.reviewDrawer.open = !mobile && state.reviewDrawerOpen;
-    if (this.reviewSheet.open !== (mobile && state.reviewDrawerOpen)) this.reviewSheet.open = mobile && state.reviewDrawerOpen;
+    const syncRevOv = (): void => {
+      if (this.reviewDrawer.open !== (!mobile && state.reviewDrawerOpen)) this.reviewDrawer.open = !mobile && state.reviewDrawerOpen;
+      if (this.reviewSheet.open !== (mobile && state.reviewDrawerOpen)) this.reviewSheet.open = mobile && state.reviewDrawerOpen;
+    };
+    if (wasHidden || revMoved) withHydrating(syncRevOv); else syncRevOv();
 
     this.panes.prune(new Set(snap.files.map((f) => f.path)), new Set(state.tour?.slices.map((s) => s.slice_id) ?? []));
     this.reviewDom.prune(new Set(thIdx.byId.keys()), new Set(state.drafts.map((d) => d.id)));

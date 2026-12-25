@@ -49,9 +49,11 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const [{ signal }, wb] = await Promise.all([
+const [{ signal }, wb, settingsMod, feedbackMod] = await Promise.all([
   import('@imp/core/reactive'),
   import('../index.ts'),
+  import('../settings.ts'),
+  import('../feedback.ts'),
 ]);
 
 function makeField(path: string, key: string, effectiveValue: unknown, control: SettingFieldView['control'] = 'string'): SettingFieldView {
@@ -116,7 +118,7 @@ function makeFeedbackSnapshot(opts: {
 
 function runLiveEffects(snap: SettingsSnapshot, initialHydrate = true, changedPaths?: readonly string[]): boolean[] {
   const seen: boolean[] = [];
-  wb.applyLiveSnapshotEffects(snap, {
+  settingsMod.applyLiveSnapshotEffects(snap, {
     initialHydrate,
     ...(changedPaths ? { changedPaths } : {}),
     applyShortcuts: () => {},
@@ -203,48 +205,48 @@ describe('workbench feedback enablement parity (task-191)', () => {
     // Exact regression: plugins.feedback disabled, script removed, channel configured.
     const channelOnly = makeFeedbackSnapshot({ pluginEnabled: false, channel: 'imp::flywheel', script: null });
     assert.deepEqual(runLiveEffects(channelOnly), [true]);
-    assert.equal(wb.hasConfiguredFeedbackDestination(channelOnly), true);
-    assert.equal(wb.resolveFeedbackEnabled(channelOnly, { pluginEnabled: false, configEnabled: false }), true);
+    assert.equal(settingsMod.hasConfiguredFeedbackDestination(channelOnly), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(channelOnly, { pluginEnabled: false, configEnabled: false }), true);
 
     const paddedChannel = makeFeedbackSnapshot({ pluginEnabled: false, channel: '  main  ', script: '   ' });
     assert.deepEqual(runLiveEffects(paddedChannel), [true]);
-    assert.equal(wb.hasConfiguredFeedbackDestination(paddedChannel), true);
-    assert.equal(wb.resolveFeedbackEnabled(paddedChannel, { pluginEnabled: false }), true);
+    assert.equal(settingsMod.hasConfiguredFeedbackDestination(paddedChannel), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(paddedChannel, { pluginEnabled: false }), true);
 
     const scriptOnly = makeFeedbackSnapshot({ pluginEnabled: false, channel: null, script: '/usr/local/bin/hook' });
     assert.deepEqual(runLiveEffects(scriptOnly), [true]);
-    assert.equal(wb.hasConfiguredFeedbackDestination(scriptOnly), true);
-    assert.equal(wb.resolveFeedbackEnabled(scriptOnly, { pluginEnabled: false }), true);
+    assert.equal(settingsMod.hasConfiguredFeedbackDestination(scriptOnly), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(scriptOnly, { pluginEnabled: false }), true);
 
     for (const empty of [null, '', '   ', '\t\n', 42, true, []]) {
       const off = makeFeedbackSnapshot({ pluginEnabled: false, channel: empty, script: empty });
       assert.deepEqual(runLiveEffects(off), [false], `expected disabled for ${JSON.stringify(empty)}`);
-      assert.equal(wb.hasConfiguredFeedbackDestination(off), false);
-      assert.equal(wb.resolveFeedbackEnabled(off, { pluginEnabled: false, cachedDestination: true }), false);
-      assert.equal(wb.resolveFeedbackEnabled(off, { pluginEnabled: true }), false);
+      assert.equal(settingsMod.hasConfiguredFeedbackDestination(off), false);
+      assert.equal(settingsMod.resolveFeedbackEnabled(off, { pluginEnabled: false, cachedDestination: true }), false);
+      assert.equal(settingsMod.resolveFeedbackEnabled(off, { pluginEnabled: true }), false);
     }
 
     const pluginOnly = makeFeedbackSnapshot({ pluginEnabled: true, channel: null, script: null });
     assert.deepEqual(runLiveEffects(pluginOnly), [true]);
-    assert.equal(wb.hasConfiguredFeedbackDestination(pluginOnly), false);
-    assert.equal(wb.resolveFeedbackEnabled(pluginOnly, { pluginEnabled: true }), true);
-    assert.equal(wb.resolveFeedbackEnabled(pluginOnly, { pluginEnabled: false }), false);
+    assert.equal(settingsMod.hasConfiguredFeedbackDestination(pluginOnly), false);
+    assert.equal(settingsMod.resolveFeedbackEnabled(pluginOnly, { pluginEnabled: true }), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(pluginOnly, { pluginEnabled: false }), false);
 
     // Omitted plugins.feedback.enabled field: standalone hook stays quiet when unconfigured,
     // while resolveFeedbackEnabled honors runtime plugin state and ignores stale cached hints.
     const omittedOff = makeFeedbackSnapshot({ pluginEnabled: 'omit', channel: null, script: null });
     assert.deepEqual(runLiveEffects(omittedOff), []);
-    assert.equal(wb.resolveFeedbackEnabled(omittedOff, { pluginEnabled: false, cachedDestination: true }), false);
-    assert.equal(wb.resolveFeedbackEnabled(omittedOff, { pluginEnabled: true }), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(omittedOff, { pluginEnabled: false, cachedDestination: true }), false);
+    assert.equal(settingsMod.resolveFeedbackEnabled(omittedOff, { pluginEnabled: true }), true);
 
     const omittedChannel = makeFeedbackSnapshot({ pluginEnabled: 'omit', channel: 'imp::flywheel', script: null });
     assert.deepEqual(runLiveEffects(omittedChannel), [true]);
-    assert.equal(wb.resolveFeedbackEnabled(omittedChannel, { pluginEnabled: false }), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(omittedChannel, { pluginEnabled: false }), true);
 
     // Pre-hydration (snapshot === null) uses cached destination hint or runtime plugin state.
-    assert.equal(wb.resolveFeedbackEnabled(null, { pluginEnabled: false, cachedDestination: true }), true);
-    assert.equal(wb.resolveFeedbackEnabled(null, { pluginEnabled: false, cachedDestination: false }), false);
-    assert.equal(wb.resolveFeedbackEnabled(null, { pluginEnabled: true, cachedDestination: false }), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(null, { pluginEnabled: false, cachedDestination: true }), true);
+    assert.equal(settingsMod.resolveFeedbackEnabled(null, { pluginEnabled: false, cachedDestination: false }), false);
+    assert.equal(settingsMod.resolveFeedbackEnabled(null, { pluginEnabled: true, cachedDestination: false }), true);
 
     // Shell must reuse the shared settings helper instead of duplicating a script-only lookup.
     const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
@@ -262,12 +264,12 @@ describe('workbench feedback enablement parity (task-191)', () => {
     let pluginEnabled = false;
     let cachedDestination = false;
     let currentSnap: SettingsSnapshot | null = null;
-    const enabled = signal(wb.resolveFeedbackEnabled(null, { pluginEnabled, cachedDestination }));
+    const enabled = signal(settingsMod.resolveFeedbackEnabled(null, { pluginEnabled, cachedDestination }));
     const ac = new AbortController();
 
     const sync = (snap: SettingsSnapshot | null, configEnabled?: boolean): void => {
-      if (snap) cachedDestination = wb.hasConfiguredFeedbackDestination(snap);
-      enabled.value = wb.resolveFeedbackEnabled(snap, {
+      if (snap) cachedDestination = settingsMod.hasConfiguredFeedbackDestination(snap);
+      enabled.value = settingsMod.resolveFeedbackEnabled(snap, {
         pluginEnabled,
         cachedDestination,
         ...(configEnabled !== undefined ? { configEnabled } : {}),
@@ -291,8 +293,11 @@ describe('workbench feedback enablement parity (task-191)', () => {
       feedback: { enabled, open: signal(false) },
     });
 
-    const right = root.children[0]!.children[1]!;
-    const findFb = (): FakeEl | undefined => right.children.find((c) => c.id === wb.FEEDBACK_BUTTON_ID);
+    const bar = root.children[0]!;
+    assert.equal(bar.children[0]!.id, 'imp-wb-btn-back');
+    assert.equal(bar.children[1]!.dataset['part'], 'context-title');
+    const right = bar.children.find((c) => c.className === 'imp-wb-topbar-right')!;
+    const findFb = (): FakeEl | undefined => right.children.find((c) => c.id === feedbackMod.FEEDBACK_BUTTON_ID);
 
     // Cold boot before /api/settings with feedback plugin disabled and empty cache.
     assert.equal(findFb(), undefined);

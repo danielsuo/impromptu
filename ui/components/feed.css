@@ -1,4 +1,3 @@
-/* <imp-feed> (ui/SPEC.md §§2.5, 7.3 #85). */
 @layer components {
   @scope (imp-feed) {
     :scope {
@@ -52,12 +51,6 @@
       min-inline-size: 0;
       border-radius: var(--imp-radius-md);
       contain: layout style;
-    }
-
-    /* Keep embed heights for IO. */
-    .imp-feed-item:not(:has(imp-frame, [data-part='embed-placeholder'])) {
-      content-visibility: auto;
-      contain-intrinsic-block-size: auto 72px;
     }
 
     .imp-feed-item:focus-visible {

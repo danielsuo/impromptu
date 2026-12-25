@@ -4,7 +4,7 @@
 
 import type { ImpClient } from '@imp/core/host/client.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
-import { createOmniboxVersionedCache } from '@imp/components/omnibox_helpers.js';
+import { createOmniboxVersionedCache, parseOptionalSourceView } from '@imp/components/omnibox_helpers.js';
 import { type ReadonlySignal, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord, OutboxActionExecutor } from '@imp/core/state.js';
 import type { WidgetManifest, WidgetRegistry, WidgetTrust } from '@imp/core/widgets.js';
@@ -38,6 +38,9 @@ import {
 } from './agents_pet.js';
 import { acquireActivityPreviewStore, recordLiveOptimisticSend } from './activity_preview.js';
 import { type AnyUiState, acquireSwarmBus, collectGraphEdges, enqueueSwarmMessage, queryNodes } from './bus.js';
+import type { QueryResult } from '@imp/core/mount.js';
+import { attachSwarmLiveStream, lazyQueryNodes } from './bus.js';
+import { attachReactionStoreDelta } from './reactions.js';
 import { type ChannelsApiClient, channelRecordToNode, createChannelsApiClient, mergeChannelNodes } from './channel_crud.js';
 import { canProbeReadHead, notifyChannelMarkedRead, probeChannelReadHead } from './feed_read.js';
 import { getUnreadMentions } from './mentions.js';
@@ -270,14 +273,10 @@ export function createSwarmOmniboxProvider(
   const includeSet = new Set(includeTags);
   const excludeTags = new Set(cfg.excludeTags?.length ? cfg.excludeTags : DEFAULT_STORE_EXCLUDE_TAGS);
   const excludePrefixes = cfg.excludeTagPrefixes?.length ? cfg.excludeTagPrefixes : DEFAULT_STORE_EXCLUDE_PREFIXES;
-  const nodesSig = queryNodes(state, undefined, opts.signal, includeTags);
-  const pluginChSig = queryNodes(state, undefined, opts.signal, CHANNEL_QUERY_TAGS);
   let storeVer = 0;
-  effect(() => {
-    nodesSig.value;
-    void pluginChSig.value;
-    storeVer += 1;
-  }, { signal: opts.signal });
+  const loader = createLazyOmniboxLoader<OmniboxItem>(
+    state, includeTags, CHANNEL_QUERY_TAGS, MAX_STORE_INDEX_ITEMS, opts.signal, () => { storeVer += 1; },
+  );
 
   const projectNode = (
     node: NodeRecord,
@@ -481,8 +480,8 @@ export function createSwarmOmniboxProvider(
   };
 
   const getCached = createOmniboxVersionedCache<OmniboxItem>(() => {
-    const raw = [...nodesSig.peek().items].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-    const chItems = pluginChSig.peek().items;
+    const raw = [...loader.nodes.peek().items].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    const chItems = loader.channels.peek().items;
     const registered = projectPluginChannels(chItems);
     const registeredById = new Map(registered.map((rc) => [rc.id, rc]));
     const userChannels = projectUserChannels(chItems);
@@ -508,7 +507,7 @@ export function createSwarmOmniboxProvider(
   return {
     id: 'swarm.omnibox.store',
     triggers: ['?'],
-    query: ({ signal }) => (signal.aborted || opts.signal.aborted ? [] : getCached()),
+    query: ({ signal }) => loader.run(signal, getCached),
   };
 }
 
@@ -583,9 +582,10 @@ function attachBackgroundUnreadPublisher(opts: {
     activeTracker = tracker;
     const lastReadSig = state.local<number>('persisted', `${keyPrefix}${FEED_LAST_READ_STORAGE_KEY}`, -1);
     activeLastRead = lastReadSig;
-    const msgQ = queryNodes(state, undefined, sig, ['message', 'post']);
+    const live = bus.liveStreamActive.peek();
+    const msgQ = live ? bus.liveMessages : queryNodes(state, undefined, sig, ['message', 'post']);
     const chQ = queryNodes(state, undefined, sig, CHANNEL_QUERY_TAGS);
-    const taskQ = queryNodes(state, undefined, sig, ['task']);
+    const taskQ = live ? bus.liveTasks : queryNodes(state, undefined, sig, ['task']);
 
     const recompute = (): void => {
       if (sig.aborted || owners.peek() > 0 || !lastSnap) return;
@@ -612,7 +612,7 @@ function attachBackgroundUnreadPublisher(opts: {
       const userChannels = projectUserChannels(chNodes);
       const visible = buildVisibleChannels(registered, userChannels);
       const routedAboutIds = buildRoutedAboutIndex(tq.items, registered, userChannels);
-      const edges = collectGraphEdges(state, mq.items, [], undefined, getEdges);
+      const edges = collectGraphEdges(state, mq.items, [], undefined, getEdges, live ? bus.liveEdges.value : undefined);
       const graph = projectStoreGraph(mq.items, edges, { selfId });
       lastVis = visible;
       lastTruncated = canProbeReadHead(mq);
@@ -694,6 +694,13 @@ function attachBackgroundUnreadPublisher(opts: {
  * (zero cross-plugin imports; `specs/workbench.md` §§1.2, 2.2, 5).
  */
 export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidgetHost): void {
+  const bgDoc = host?.document ?? (typeof document !== 'undefined' ? document : null);
+  if (host?.state && host.signal && host.subscribeStoreDelta && bgDoc) {
+    const wBus = acquireSwarmBus(bgDoc, host.signal);
+    acquireWaitingStore(wBus).attachStoreDelta(host.subscribeStoreDelta, host.signal);
+    attachSwarmLiveStream(wBus, host.subscribeStoreDelta, host.signal, host.client);
+    attachReactionStoreDelta(wBus, host.subscribeStoreDelta, host.signal);
+  }
   registerSwarmWidgets(registry, {
     replace: true,
     ...(host?.signal ? { signal: host.signal } : {}),
@@ -705,11 +712,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
   if (host?.state && host.signal) {
     const state = host.state;
     const signal = host.signal;
-    const bgDoc = host.document ?? (typeof document !== 'undefined' ? document : null);
-    if (host.subscribeStoreDelta && bgDoc) {
-      const wBus = acquireSwarmBus(bgDoc, signal);
-      acquireWaitingStore(wBus).attachStoreDelta(host.subscribeStoreDelta, signal);
-    }
     if (isSwarmOutboxState(state)) {
       const obBus = bgDoc ? acquireSwarmBus(bgDoc, signal) : null;
       if (obBus) {
@@ -802,6 +804,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
           if (!text.trim() && attachments.length === 0) {
             throw new Error('Message text or attachment required');
           }
+          const sourceView = parseOptionalSourceView(args['sourceView']);
           if (!bus) throw new Error('Swarm message bus unavailable');
           const replyTo = typeof args['replyTo'] === 'string' && args['replyTo'].trim() ? args['replyTo'].trim() : null;
           const createdAt = typeof args['createdAt'] === 'number' && Number.isFinite(args['createdAt']) ? args['createdAt'] : Date.now();
@@ -903,6 +906,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
               text,
               replyTo,
               ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
+              ...(sourceView ? { sourceView } : {}),
               createdAt,
               clientOpId,
               author,
@@ -1344,5 +1348,60 @@ export function attachResponsiveChatStage(opts: ResponsiveChatStageOptions): Res
   return {
     layout: () => currentMode ?? 'split',
     sync,
+  };
+}
+
+export function createLazyOmniboxLoader<T>(
+  state: AnyUiState,
+  includeTags: readonly string[],
+  channelTags: readonly string[],
+  limit: number,
+  sig: AbortSignal,
+  invalidate: () => void,
+): {
+  readonly nodes: ReadonlySignal<QueryResult<NodeRecord>>;
+  readonly channels: ReadonlySignal<QueryResult<NodeRecord>>;
+  readonly run: (reqSig: AbortSignal, compute: () => readonly T[]) => readonly T[] | Promise<readonly T[]>;
+} {
+  const nodesLazy = lazyQueryNodes(state, undefined, sig, includeTags, {
+    limit,
+    orderBy: { field: 'updated_at', dir: 'desc' },
+  });
+  const chLazy = lazyQueryNodes(state, undefined, sig, channelTags);
+  let bound = false;
+  const isDone = (q: QueryResult<NodeRecord>): boolean =>
+    q.completeness === 'complete' || q.completeness === 'stale-offline';
+  return {
+    nodes: nodesLazy.query,
+    channels: chLazy.query,
+    run(reqSig, compute) {
+      if (reqSig.aborted || sig.aborted) return [];
+      const ns = nodesLazy.ensure();
+      const cs = chLazy.ensure();
+      if (!bound && !sig.aborted) {
+        bound = true;
+        effect(() => { void ns.value; void cs.value; invalidate(); }, { signal: sig });
+      }
+      if ((isDone(ns.peek()) && isDone(cs.peek())) || ns.peek().items.length > 0 || state.sync?.peek().phase === 'offline') {
+        return compute();
+      }
+      return new Promise<readonly T[]>((resolve) => {
+        const ac = new AbortController();
+        let done = false;
+        const finish = (empty: boolean): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(tm);
+          ac.abort();
+          resolve(empty || reqSig.aborted || sig.aborted ? [] : compute());
+        };
+        const tm = setTimeout(() => finish(false), 1500);
+        reqSig.addEventListener('abort', () => finish(true), { once: true, signal: ac.signal });
+        sig.addEventListener('abort', () => finish(true), { once: true, signal: ac.signal });
+        effect(() => {
+        if (isDone(ns.value) && isDone(cs.value)) finish(false);
+        }, { signal: ac.signal });
+      });
+    },
   };
 }

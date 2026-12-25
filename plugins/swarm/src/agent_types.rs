@@ -1548,13 +1548,28 @@ impl AgentCatalog {
             ..Self::default()
         };
 
-        // 1. Parse canonical `[agents.<id>]`.
+        // 1. Parse canonical native `[agents.<id>]` (`runtime` omitted or `imp`/`exec`/`endpoint`).
+        // Peer `[contracts] agent_runtime = 1` profiles (e.g. `runtime = "acp"` / `"claude"`) are
+        // owned and validated fail-closed by `plugins/agents` (`AgentsConfigSet::from_root_value`),
+        // so skip non-empty non-native string `runtime` discriminators here (empty, null, and
+        // non-string `runtime` values still fall through and fail closed).
         let mut explicit_agents: BTreeSet<AgentTypeId> = BTreeSet::new();
         if let Some(raw_agents) = root.get("agents").filter(|v| !v.is_null()) {
             let agents_obj = raw_agents
                 .as_object()
                 .ok_or_else(|| format!("invalid [agents] in {}: expected table", path.display()))?;
             for (raw_id, raw_cfg) in agents_obj {
+                if raw_cfg
+                    .as_object()
+                    .and_then(|m| m.get("runtime"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|rt| {
+                        let rt = rt.trim();
+                        !rt.is_empty() && !matches!(rt, "imp" | "exec" | "endpoint")
+                    })
+                {
+                    continue;
+                }
                 let id = AgentTypeId::parse(raw_id)
                     .map_err(|e| format!("invalid [agents.{raw_id}] in {}: {e}", path.display()))?;
                 let cfg: AgentTypeConfig = serde_json::from_value(raw_cfg.clone())

@@ -339,6 +339,7 @@ const HARNESS_HTML = `<!doctype html>
           if (String(e.message || '').includes('ResizeObserver')) roErrs.push(String(e.message));
         });
         let detailHandle = null;
+        const scopedSubs = new Set();
         mounted.registerWidget('tasks.detail', (host, wctx) => {
           const subs = new Set();
           let cur = { ...wctx.params.peek() };
@@ -350,6 +351,7 @@ const HARNESS_HTML = `<!doctype html>
             paneId: 'slot:tasks.detail',
             params: { get value() { return cur; }, peek: () => cur, subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); } },
             state: { sync: syncSig },
+            subscribeScopedDelta: (_filter, fn) => { scopedSubs.add(fn); return () => scopedSubs.delete(fn); },
             theme: reactiveMod.signal({ id: 'terminal-one-dark', scheme: 'dark', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false }),
             owner: { id: 'tasks.detail', onError: () => {} },
             signal: wctx.signal,
@@ -365,6 +367,10 @@ const HARNESS_HTML = `<!doctype html>
         window.__tasksScrollTest = {
           roErrs,
           bumpSeq: (n) => { syncSig.value = { state: 'live', lastSeq: n, pendingOps: 0, storeId: 'default', lastError: null }; },
+          emitTaskDelta: (id) => {
+            const ev = { kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id, tags: ['task'], owner: 'human:a', body: {}, version: 2, updated_at: 2 } }] };
+            for (const fn of scopedSubs) fn(ev);
+          },
           refresh: () => detailHandle?.refresh(),
         };
       },
@@ -889,7 +895,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  it('1. verifies 6-slot, 7-slot & 8-slot nav geometry across 4 viewports at 99+ and 0', async () => {
+  it('1. verifies 5-slot, 6-slot & 7-slot nav geometry across 4 viewports at 99+ and 0', async () => {
     assert.ok(cdp);
     const viewports = [
       { w: 375, h: 812, mobile: true, expectMode: 'bottom' },
@@ -898,14 +904,13 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       { w: 1440, h: 900, mobile: false, expectMode: 'rail' },
     ] as const;
 
-    for (const slotCount of [6, 7, 8] as const) {
-      const sevenSlots = slotCount === 7;
-      const hasFlywheel = slotCount >= 7;
-      const hasViews = slotCount === 8;
+    for (const slotCount of [5, 6, 7] as const) {
+      const sevenSlots = slotCount === 6;
+      const hasFlywheel = slotCount >= 6;
+      const hasViews = slotCount === 7;
       await evalJs(cdp, `window.__tasksM21.setSevenSlots(${JSON.stringify(hasFlywheel)})`);
       await evalJs(cdp, `window.__tasksM21.setViewsSlot(${JSON.stringify(hasViews)})`);
       const expectedSlots = [
-        'back',
         'chat',
         'tasks',
         ...(hasFlywheel ? ['flywheel'] : []),
@@ -1183,7 +1188,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     await evalJs(cdp, `new Promise((r) => requestAnimationFrame(r))`);
     const beforeBadge = await evalJs<{ route: string; backDisabled: boolean }>(cdp, `({
       route: location.search,
-      backDisabled: Boolean(document.querySelector('button[data-slot-id="back"]')?.disabled),
+      backDisabled: Boolean(document.querySelector('#imp-wb-btn-back')?.disabled),
     })`);
     assert.equal(beforeBadge.route, '?view=tasks&task=t-1&focus=inbox');
     assert.equal(beforeBadge.backDisabled, false, 'Back enabled on ?view=tasks&focus=inbox&task=t-1');
@@ -1200,16 +1205,16 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     await evalJs(cdp, 'window.__tasksM21.refreshSummary()');
     assert.equal(await evalJs<boolean>(cdp, `Boolean(document.querySelector('[data-slot-id="tasks"] imp-badge')?.hidden)`), true);
 
-    await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('#imp-wb-btn-back').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks&focus=inbox');
-    await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('#imp-wb-btn-back').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks');
 
     // Cold deep-link ?view=tasks&focus=inbox&task=t-1 (empty navStack) also unwinds task -> focus -> root.
     await evalJs(cdp, 'delete window.__tasksM21Ready');
     await cdp.send('Page.navigate', { url: `${origin}/?view=tasks&focus=inbox&task=t-1` });
     for (let i = 0; i < 60; i += 1) {
-      if (await evalJs<boolean>(cdp, 'Boolean(window.__tasksM21Ready && document.querySelector("button[data-slot-id=\\"back\\"]"))').catch(() => false)) break;
+      if (await evalJs<boolean>(cdp, 'Boolean(window.__tasksM21Ready && document.querySelector("#imp-wb-btn-back"))').catch(() => false)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(
@@ -1222,17 +1227,17 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       false,
       'cold deep-link ?view=tasks&task=t-1 does not autofocus an editable input',
     );
-    await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('#imp-wb-btn-back').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks&focus=inbox');
     assert.equal(
       await evalJs<string>(cdp, `document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.targetKind ?? ''`),
       'omni',
       'closing task drawer via Back restores omni target',
     );
-    await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
+    await evalJs(cdp, `document.querySelector('#imp-wb-btn-back').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks');
     assert.equal(
-      await evalJs<boolean>(cdp, `Boolean(document.querySelector('button[data-slot-id="back"]')?.disabled)`),
+      await evalJs<boolean>(cdp, `Boolean(document.querySelector('#imp-wb-btn-back')?.disabled)`),
       true,
       'Back disabled at ?view=tasks root',
     );
@@ -1360,11 +1365,12 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     assert.equal(sameSse.st, 300, 'unchanged SSE keeps scrollTop');
 
     detailVersion = 2;
-    await evalJs(cdp, `window.__tasksScrollTest.bumpSeq(3)`);
+    await evalJs(cdp, `window.__tasksScrollTest.emitTaskDelta('t-tall-1')`);
     for (let i = 0; i < 40; i += 1) {
       if (await evalJs<boolean>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail')?.textContent.includes('Active v2')`)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
+    assert.equal(await evalJs<boolean>(cdp, `Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail')?.textContent.includes('Active v2'))`), true, 'scoped task delta updates detail to Active v2');
     assert.equal(await evalJs<number>(cdp, `Math.round(document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop)`), 300);
 
     // Programmatic split collapse must reflect `collapsed` so navigating to another task clears `inert` and scrolls.

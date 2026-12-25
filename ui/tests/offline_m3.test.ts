@@ -49,6 +49,7 @@ const [
   doorsMod,
   memMod,
   wb,
+  wbSettings,
   swarmOutbox,
   swarmCh,
   swarmAgentCrud,
@@ -61,6 +62,7 @@ const [
   import('@imp/core/doors'),
   import('@imp/core/transports/memory'),
   import('../../plugins/workbench/ui/index.ts'),
+  import('../../plugins/workbench/ui/settings.ts'),
   import('../../plugins/swarm/ui/outbox.ts'),
   import('../../plugins/swarm/ui/channel_crud.ts'),
   import('../../plugins/swarm/ui/agent_crud.ts'),
@@ -416,19 +418,19 @@ describe('Offline M3.1–M3.3 unit tests', () => {
 
     // iOS warm status & SW status formatting.
     assert.match(
-      wb.formatOfflineShellStatus({ phase: 'deferred', warmedUiVersion: 'v1', reason: 'constrained', warmedAtMs: null, assetCount: 0, decodedBytes: 0, skippedOptional: 0 }, false),
+      wbSettings.formatOfflineShellStatus({ phase: 'deferred', warmedUiVersion: 'v1', reason: 'constrained', warmedAtMs: null, assetCount: 0, decodedBytes: 0, skippedOptional: 0 }, false),
       /Low Data Mode/,
     );
     assert.match(
-      wb.formatOfflineShellStatus({ phase: 'failed', warmedUiVersion: 'v1', reason: 'decoded_budget_exceeded', warmedAtMs: null, assetCount: 0, decodedBytes: 0, skippedOptional: 0 }, true),
+      wbSettings.formatOfflineShellStatus({ phase: 'failed', warmedUiVersion: 'v1', reason: 'decoded_budget_exceeded', warmedAtMs: null, assetCount: 0, decodedBytes: 0, skippedOptional: 0 }, true),
       /exceeded cache budget/,
     );
-    assert.match(wb.formatSwShellStatus({ phase: 'ready', uiVersion: 'abc123' }, false), /Ready for offline launch/);
-    assert.match(wb.formatSwShellStatus({ phase: 'skipped', uiVersion: null, reason: 'hot_reload' }, false), /hot reload/);
-    assert.equal(wb.matchesOfflineShellFilter('quota', false, ''), true);
-    assert.equal(wb.matchesOfflineShellFilter('sign out', false, ''), true);
-    assert.equal(wb.matchesOfflineShellFilter('', true, ''), false);
-    assert.equal(wb.matchesOfflineShellFilter('', false, 'models'), false);
+    assert.match(wbSettings.formatSwShellStatus({ phase: 'ready', uiVersion: 'abc123' }, false), /Ready for offline launch/);
+    assert.match(wbSettings.formatSwShellStatus({ phase: 'skipped', uiVersion: null, reason: 'hot_reload' }, false), /hot reload/);
+    assert.equal(wbSettings.matchesOfflineShellFilter('quota', false, ''), true);
+    assert.equal(wbSettings.matchesOfflineShellFilter('sign out', false, ''), true);
+    assert.equal(wbSettings.matchesOfflineShellFilter('', true, ''), false);
+    assert.equal(wbSettings.matchesOfflineShellFilter('', false, 'models'), false);
   });
 
   it('M3.3: IdbStorage.stats(), Clear offline cache, clearDraftsAndStagedBlobs & durable-write persist hook', async () => {

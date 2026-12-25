@@ -16,7 +16,7 @@ use impromptu_agents::wire::{
     ToolCallPhase, TurnFailure, TurnFailureCode, TurnInput, UsageCallOutcome, UsageContextTier,
     UsageCost, UsageCostSource, UsageSourceKind,
 };
-use impromptu_core::redact::{redact_json, redact_secrets};
+use impromptu_core::redact::{is_sensitive_key_name, redact_json, redact_secrets, REDACTED};
 use impromptu_core::rpc::{RpcId, JSONRPC_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -434,10 +434,27 @@ pub struct AcpEnvVariable {
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHttpHeader {
     pub name: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for AcpHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sensitive = self.name.eq_ignore_ascii_case("authorization")
+            || self.name.eq_ignore_ascii_case("proxy-authorization")
+            || is_sensitive_key_name(&self.name);
+        let shown = if sensitive {
+            REDACTED
+        } else {
+            self.value.as_str()
+        };
+        f.debug_struct("AcpHttpHeader")
+            .field("name", &self.name)
+            .field("value", &shown)
+            .finish()
+    }
 }
 
 /// ACP v1 `McpServer` union (`stdio` has no `type` tag; `http` and `sse` carry `"type"`).
@@ -465,9 +482,30 @@ pub fn mcp_mounts_to_acp(
     mounts: &[McpMountSpec],
     mcp_caps: &AcpMcpCapabilities,
 ) -> Result<Vec<AcpMcpServer>, String> {
+    mcp_mounts_to_acp_with_bearer(mounts, mcp_caps, None)
+}
+
+/// Like [`mcp_mounts_to_acp`], attaching an `Authorization: Bearer <token>` header to the single
+/// matching Streamable HTTP mount when `bearer` (`(mount_name, token)`) is supplied.
+pub fn mcp_mounts_to_acp_with_bearer(
+    mounts: &[McpMountSpec],
+    mcp_caps: &AcpMcpCapabilities,
+    bearer: Option<(&str, &str)>,
+) -> Result<Vec<AcpMcpServer>, String> {
     let mut out = Vec::with_capacity(mounts.len());
+    let mut saw_bearer_target = false;
     for mount in mounts {
         let name = mount.name.trim();
+        if let Some((target, _)) = bearer {
+            if name.eq_ignore_ascii_case(target) {
+                if saw_bearer_target {
+                    return Err(format!(
+                        "duplicate MCP mount '{name}' collides with bearer-bound mount '{target}'"
+                    ));
+                }
+                saw_bearer_target = true;
+            }
+        }
         if name.is_empty() {
             return Err("MCP mount name must not be empty".into());
         }
@@ -498,11 +536,22 @@ pub fn mcp_mounts_to_acp(
                         "MCP mount '{name}': invalid HTTP URL scheme (expected http:// or https://)"
                     ));
                 }
+                let mut headers = Vec::new();
+                if mount.has_bearer_auth {
+                    if let Some((target, token)) = bearer {
+                        if target == name {
+                            headers.push(AcpHttpHeader {
+                                name: "Authorization".into(),
+                                value: format!("Bearer {token}"),
+                            });
+                        }
+                    }
+                }
                 out.push(AcpMcpServer::Http {
                     transport_type: "http".into(),
                     name: name.to_string(),
                     url: u.to_string(),
-                    headers: Vec::new(),
+                    headers,
                 });
             }
             McpMountTransport::UnixSocket { .. } => {

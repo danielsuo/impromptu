@@ -183,7 +183,8 @@ export class DiffPanesDom {
         const found = FILTER_FACETS.find((f) => f.id === d.id);
         if (found) cb.onFilterChange(d.active ? found.id : 'all');
       });
-      fb.addEventListener('imp-clear', () => { cb.onQueryChange(''); cb.onFilterChange('all'); });
+      fb.addEventListener('imp-clear', () => { cb.onAuthorFilter(''); cb.onQueryChange(''); cb.onFilterChange('all'); });
+      fb.addEventListener('imp-close', (ev) => { if (this.authorSel?.value) ev.preventDefault(); });
       this.filterBox = fb;
 
       const tools = el(doc, 'div', 'df-outline-tools');
@@ -210,7 +211,9 @@ export class DiffPanesDom {
     setHidden(this.covWrap!, !state.tour);
     syncCoverageMeter(this.covMeter!, this.covLabel!, state);
     setHidden(this.filterBox!, isTour);
-    if (!isTour) {
+    if (isTour) {
+      this.syncHiddenFilter(state.route.q, state.route.filter);
+    } else {
       if (!this.filterBox!.open) this.filterBox!.open = true;
       if (this.filterBox!.value !== state.route.q) this.filterBox!.value = state.route.q;
       const lastSeen = state.progress?.last_seen_rev;
@@ -1075,6 +1078,16 @@ export class DiffPanesDom {
     return ref.root;
   }
 
+  syncHiddenFilter(q: string, filter: string): void {
+    const fb = this.filterBox;
+    if (!fb) return;
+    if (fb.value !== q) fb.value = q;
+    if (filter === 'all' && fb.shortcuts.some((s) => s.active)) {
+      delete fb.dataset['filterSig'];
+      fb.shortcuts = fb.shortcuts.map((s) => (s.active ? { ...s, active: false } : s));
+    }
+  }
+
   clearOutline(): void {
     this.treeRows.clear();
     this.sliceOutlineRows.clear();
@@ -1082,6 +1095,7 @@ export class DiffPanesDom {
     if (this.treeEl?.firstChild) syncChildren(this.treeEl, []);
     if (this.tourList?.firstChild) syncChildren(this.tourList, []);
     if (this.covWrap) setHidden(this.covWrap, true);
+    this.syncHiddenFilter('', 'all');
   }
 
   prune(liveFiles: ReadonlySet<string>, liveSlices: ReadonlySet<string>): void {

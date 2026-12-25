@@ -24,7 +24,7 @@ pub use ui::UiCommand;
 use crate::widgets::UiCliArgs;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use impromptu_core::rpc::validate_schema_definition;
-use impromptu_core::IMP_VERSION;
+use crate::build_version;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -496,7 +496,7 @@ impl Default for EngineCommand {
 #[derive(Parser, Debug, Clone, PartialEq, Eq)]
 #[command(
     name = "imp",
-    version = IMP_VERSION,
+    version = build_version(),
     about = "Impromptu open-source CLI and agent runtime built over core + plugins."
 )]
 pub struct AgentCliWith<C: Subcommand> {

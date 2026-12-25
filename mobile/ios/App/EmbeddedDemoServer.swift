@@ -480,6 +480,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.keyboardDismissMode = .interactive
         wv.allowsBackForwardNavigationGestures = true
         wv.isOpaque = false
         let bg = UIColor(named: "LaunchBackground") ?? .systemBackground

@@ -758,6 +758,7 @@ const HARNESS_HTML = `<!doctype html>
       connectEvents: false,
       loadPlugins: true,
       initialPages: [
+        { id: 'agents', plugin: 'swarm', title: 'Agents', icon: 'bot', nav: 'primary', navOrder: 20, defaultPriority: 40, layout: 'pane', widget: 'swarm.agents', params: ['agent', 'human', 'focus', 'status', 'q'] },
         { id: 'tasks', plugin: 'tasks', title: 'Tasks', icon: 'check-square', nav: 'primary', navOrder: 30, defaultPriority: 20, layout: 'split', widget: 'tasks.board', detailWidget: 'tasks.detail', detailParam: 'task', params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q'] },
       ],
     });
@@ -879,6 +880,7 @@ const OFFLINE_HARNESS_HTML = `<!doctype html>
 
     const calls = [];
     const navs = [];
+    const deltaCbs = new Set();
     const ctxState = {
       netBlocked: mode !== 'live',
       calls,
@@ -892,6 +894,7 @@ const OFFLINE_HARNESS_HTML = `<!doctype html>
       themeMod,
       ctrl: null,
       emitSync: (ev) => emitSync(ev),
+      emitDelta: (ev) => { for (const fn of [...deltaCbs]) fn(ev); },
       emitResume: (hiddenMs = 4000) => { for (const fn of resumeCbs) fn({ hiddenMs }); },
       emitNetwork: (online) => { for (const fn of netCbs) fn(online); },
       setParams: null,
@@ -963,6 +966,7 @@ const OFFLINE_HARNESS_HTML = `<!doctype html>
         subscribe: (fn) => { paramSubs.add(fn); return () => paramSubs.delete(fn); },
       },
       state,
+      subscribeScopedDelta: (_filter, fn) => { deltaCbs.add(fn); return () => deltaCbs.delete(fn); },
       signal: ac.signal,
     });
     if (checkHydrated()) mo.disconnect();
@@ -1068,6 +1072,8 @@ async function trustedClick(cdp: Cdp, findBtnBody: string): Promise<void> {
   const pt = await evalJs<{ x: number; y: number }>(cdp, `
     const el = (() => { ${findBtnBody} })();
     if (!el) throw new Error('trustedClick target missing');
+    const host = el.closest('[data-state="entering"], [data-slide-state="entering"]');
+    if (host) await Promise.allSettled(host.getAnimations().map((a) => a.finished));
     el.scrollIntoView({ block: 'center' });
     const r = el.getBoundingClientRect();
     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
@@ -1139,6 +1145,13 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
   let healthEtag: string | null = null;
   let dashRevOverride: number | null = null;
   let fwGets: Array<{ url: string; inm: string | null; status: number }> = [];
+  let holdDashGet = false;
+  let heldDashGets: Array<() => void> = [];
+  const releaseDashGets = () => {
+    const q = heldDashGets;
+    heldDashGets = [];
+    for (const fn of q) fn();
+  };
   let holdTriagePost = false;
   let releaseTriagePost: (() => void) | null = null;
   let holdControlPost = false;
@@ -1151,6 +1164,8 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
     healthEtag = null;
     dashRevOverride = null;
     fwGets = [];
+    holdDashGet = false;
+    releaseDashGets();
     holdTriagePost = false;
     releaseTriagePost?.();
     releaseTriagePost = null;
@@ -1240,6 +1255,7 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       if (u.pathname === '/api/flywheel/dashboard') {
         const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
         const fullUrl = `${u.pathname}${u.search}`;
+        if (holdDashGet) await new Promise<void>((r) => { heldDashGets.push(r); });
         if (dashDelayMs > 0) await new Promise((r) => setTimeout(r, dashDelayMs));
         if (dashEtag && inm === dashEtag) {
           fwGets.push({ url: fullUrl, inm, status: 304 });
@@ -1667,10 +1683,14 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
             const tr = t.getBoundingClientRect();
             const key = Math.round(tr.top);
             rowMap.set(key, (rowMap.get(key) ?? 0) + 1);
+            const lbl = t.querySelector('.fw-stage-label');
             const cnt = t.querySelector('.fw-stage-count');
             const sub = t.querySelector('.fw-stage-sub');
+            if (lbl && (lbl.scrollWidth > lbl.clientWidth + 1 || lbl.getBoundingClientRect().height < 10)) {
+              clippedKpiTiles.push(t.dataset.stage + ':label');
+            }
             if (cnt && cnt.scrollWidth > cnt.clientWidth + 1) clippedKpiTiles.push(t.dataset.stage + ':count');
-            if (sub && (sub.scrollWidth > sub.clientWidth + 1 || sub.getBoundingClientRect().height < 10)) {
+            if (sub && getComputedStyle(sub).display !== 'none' && (sub.scrollWidth > sub.clientWidth + 1 || sub.getBoundingClientRect().height < 10)) {
               clippedKpiTiles.push(t.dataset.stage + ':sub');
             }
           }
@@ -1749,8 +1769,8 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
         } else {
           assert.equal(audit.band0SingleLine, true, `single-line sticky 48px mobile header at ${w}x${h}`);
           assert.ok(audit.band0Height >= 48 && audit.band0Height <= 60, `48px mobile status strip at ${w}x${h}, got ${audit.band0Height}`);
-          assert.deepEqual(audit.stageRows, [3, 2], `2-row (3+2) mobile pipeline KPI grid at ${w}x${h}`);
-          assert.deepEqual(audit.clippedKpiTiles, [], `zero clipped KPI counts or sub-text at ${w}x${h}`);
+          assert.deepEqual(audit.stageRows, [5], `single-row (1x5) mobile pipeline strip at ${w}x${h}`);
+          assert.deepEqual(audit.clippedKpiTiles, [], `zero clipped pipeline labels, counts, or visible sub-text at ${w}x${h}`);
           assert.equal(audit.autoFixExpanded, false, 'mobile compacts Swarm Auto-Fixing into 1-line summary disclosure');
           assert.equal(audit.suiteCount, 3, 'mobile shows 3 failed/needs-triage/overdue suites inline');
           assert.equal(audit.passingToggleText, 'Passing suites (2)', 'mobile summarizes 2 passing suites in disclosure');
@@ -2165,6 +2185,812 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
     console.log('DENSITY_CDP_RECEIPTS', JSON.stringify(summary));
     assert.deepEqual(cdp!.consoleErrors, []);
     resetNet();
+  });
+
+  it('aligns 5 lanes 1:1 under pipeline stages with always-visible inline actions across viewports/RTL/themes', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    const startVals = new Set(['flex-start', 'start', 'flow-start']);
+    const baseDash = buildDashboard(sim, '6h', 'all', 'all');
+    const richDash = {
+      ...baseDash,
+      summary: {
+        ...(baseDash['summary'] as Record<string, unknown>),
+        workers_active: 3,
+        workers_max: 6,
+        reviewers_active: 1,
+        approved: 1,
+        submitted: 4,
+        live_promoted_rev: 1000000412,
+        promoting_target_tip: 1000000419,
+        cycle_sample_count: 12,
+        median_cycle_ms: 8_160_000,
+        p90_cycle_ms: 25_440_000,
+      },
+      lane_health: {
+        ...(baseDash['lane_health'] as Record<string, unknown>),
+        submit_lane: {
+          state: 'running',
+          paused: false,
+          queued: 1,
+          in_batch: 1,
+          waiting_batch: 0,
+          consecutive_errors: 0,
+          active_prep: { batch_id: '1647', phase: 'verifying' },
+        },
+        promote_lane: {
+          state: 'blocked',
+          paused: false,
+          promoting: 4,
+          live_promoted_rev: 1000000412,
+          target_tip: 1000000419,
+          blocked_culprit_rev: 512,
+          last_error: 'Canary probe timed out',
+        },
+        circuit_breaker: {
+          state: 'closed',
+          label: 'OK',
+          circuit_open: false,
+          external_pause_active: false,
+          parked_count: 0,
+          parked_items: [],
+        },
+        merge_train: {
+          window: '6h',
+          batches_assembled: 14,
+          batches_submitted: 6,
+          batches_promoted: 11,
+          pass_pct: 42.9,
+          tasks_peeled: 2,
+        },
+      },
+    };
+
+    try {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-lane-pill').length === 5`);
+
+      const auditLaneRow = async () => {
+        // Park pointer outside the pipeline band so action visibility is verified strictly at rest.
+        await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+        const canFocus = await evalJs<boolean>(cdp!, `
+          document.activeElement?.blur?.();
+          const p = document.querySelector('imp-flywheel-view [data-band="pipeline"] .fw-lane-pill');
+          return Boolean(p && !p.closest('[inert]'));
+        `);
+        const snap = await evalJs<{
+          count: number;
+          cellOrder: string[];
+          stageOrder: string[];
+          alignDeltas: number[];
+          nestedBtns: number;
+          tops: number[];
+          lefts: number[];
+          rights: number[];
+          widths: number[];
+          heights: number[];
+          actionCmds: string[];
+          cycleActionCount: number;
+          hiddenActions: string[];
+          clippedActions: string[];
+          undersizedActions: string[];
+          barH: number;
+          docOv: number;
+          scOv: number;
+          cardOv: number;
+          barOv: number;
+          jcs: string[];
+          minFs: number;
+          clippedNames: string[];
+          missingAria: string[];
+          dotShapes: string[];
+          tabular: boolean;
+          dangerTone: string;
+          minContrast: number;
+          overlaps: number;
+          hasTrainPill: boolean;
+        }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          const sc = v.querySelector('.fw-scroll');
+          const card = v.querySelector('[data-band="pipeline"]');
+          const bar = card.querySelector('.fw-lane-bar');
+          const stages = [...card.querySelectorAll('.fw-stage-tile')];
+          const cells = [...bar.querySelectorAll('.fw-lane-cell')];
+          const pills = [...bar.querySelectorAll('.fw-lane-pill')];
+          const actBtns = [...bar.querySelectorAll('.fw-lane-btn')];
+          const rects = pills.map((p) => p.getBoundingClientRect());
+          const allBtns = [...bar.querySelectorAll('button')].filter((b) => !b.hidden);
+          const allRects = allBtns.map((b) => b.getBoundingClientRect());
+          const alignDeltas = cells.map((c, i) => {
+            const st = stages[i]?.getBoundingClientRect();
+            if (!st) return 999;
+            const cr = c.getBoundingClientRect();
+            return Number(Math.max(Math.abs(cr.left - st.left), Math.abs(cr.right - st.right)).toFixed(2));
+          });
+          const cvs = document.createElement('canvas');
+          cvs.width = 1; cvs.height = 1;
+          const ctx = cvs.getContext('2d', { willReadFrequently: true });
+          const parseRgb = (s) => {
+            if (!s || s === 'transparent') return null;
+            ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = s; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+            return a === 0 ? null : { r, g, b, a: a / 255 };
+          };
+          const lum = ({ r, g, b }) => {
+            const f = (c) => { const x = c / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const effBg = (node) => {
+            for (let cur = node; cur; cur = cur.parentElement) {
+              const c = parseRgb(getComputedStyle(cur).backgroundColor);
+              if (c && c.a >= 0.95) return c;
+            }
+            return { r: 255, g: 255, b: 255, a: 1 };
+          };
+          const ratio = (node) => {
+            const fg = parseRgb(getComputedStyle(node).color);
+            const bg = effBg(node);
+            const [l1, l2] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+            return (l1 + 0.05) / (l2 + 0.05);
+          };
+          let minFs = Infinity;
+          let minContrast = Infinity;
+          const clippedNames = [];
+          const missingAria = [];
+          for (const p of pills) {
+            const nm = p.querySelector('.fw-lane-name');
+            const vl = p.querySelector('.fw-lane-val');
+            for (const el of [nm, vl]) {
+              minFs = Math.min(minFs, parseFloat(getComputedStyle(el).fontSize));
+              minContrast = Math.min(minContrast, ratio(el));
+            }
+            if (nm.scrollWidth > nm.clientWidth + 1) clippedNames.push(nm.textContent + ':' + nm.scrollWidth + '>' + nm.clientWidth);
+            const al = p.getAttribute('aria-label') ?? '';
+            if (!al.includes(':') || p.getAttribute('aria-haspopup') !== 'dialog') {
+              missingAria.push(p.dataset.lane || p.dataset.kpiExplain || 'unknown');
+            }
+          }
+          const hiddenActions = [];
+          const clippedActions = [];
+          const undersizedActions = [];
+          for (const b of actBtns) {
+            const cs = getComputedStyle(b);
+            const pcs = getComputedStyle(b.parentElement);
+            const r = b.getBoundingClientRect();
+            const cell = b.closest('.fw-lane-cell');
+            const cr = cell?.getBoundingClientRect();
+            const id = b.dataset.laneCmd || b.textContent || 'btn';
+            const hasBorder = (parseFloat(cs.borderTopWidth) >= 1 && parseRgb(cs.borderTopColor) !== null) || cs.boxShadow.includes('inset');
+            const hasBg = parseRgb(cs.backgroundColor) !== null;
+            if (
+              r.width <= 0 || r.height <= 0 ||
+              cs.display === 'none' || cs.visibility !== 'visible' ||
+              pcs.display === 'none' || pcs.visibility !== 'visible' || parseFloat(pcs.opacity) < 0.99 ||
+              (!b.disabled && parseFloat(cs.opacity) < 0.99) ||
+              !hasBorder || !hasBg
+            ) {
+              hiddenActions.push(id + ':op=' + cs.opacity + ',pop=' + pcs.opacity + ',bd=' + hasBorder + ',bg=' + hasBg);
+            }
+            if (b.scrollWidth > b.clientWidth + 1 || (cr && (r.left < cr.left - 0.5 || r.right > cr.right + 0.5))) {
+              clippedActions.push(id + ':' + b.scrollWidth + '>' + b.clientWidth);
+            }
+            if (r.width < 43.5 || r.height < 43.5) {
+              undersizedActions.push(id + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+            }
+            if (!b.getAttribute('aria-label') || !b.title) missingAria.push('act:' + id);
+            minFs = Math.min(minFs, parseFloat(cs.fontSize));
+            if (!b.disabled) minContrast = Math.min(minContrast, ratio(b));
+          }
+          let overlaps = 0;
+          for (let i = 0; i < allRects.length; i++) {
+            for (let j = i + 1; j < allRects.length; j++) {
+              const hx = Math.min(allRects[i].right, allRects[j].right) - Math.max(allRects[i].left, allRects[j].left);
+              const hy = Math.min(allRects[i].bottom, allRects[j].bottom) - Math.max(allRects[i].top, allRects[j].top);
+              if (hx > 0.5 && hy > 0.5) overlaps++;
+            }
+          }
+          const dotShapes = [...bar.querySelectorAll('.fw-lane-dot')].map((d) => {
+            const cs = getComputedStyle(d);
+            const r = d.getBoundingClientRect();
+            return (r.width > 0 && r.height > 0 ? 'v' : '0') + '|' + cs.borderTopLeftRadius + '|' + cs.borderTopWidth + '|' + cs.transform;
+          });
+          return {
+            count: pills.length,
+            cellOrder: cells.map((c) => c.dataset.laneCell + ':' + c.dataset.laneStage),
+            stageOrder: stages.map((s) => s.dataset.stage || ''),
+            alignDeltas,
+            nestedBtns: bar.querySelectorAll('button button').length,
+            tops: rects.map((r) => Math.round(r.top)),
+            lefts: rects.map((r) => r.left),
+            rights: rects.map((r) => r.right),
+            widths: rects.map((r) => r.width),
+            heights: rects.map((r) => r.height),
+            actionCmds: actBtns.map((b) => b.dataset.laneCmd || ''),
+            cycleActionCount: bar.querySelectorAll('[data-lane-cell="cycle"] .fw-lane-btn').length,
+            hiddenActions,
+            clippedActions,
+            undersizedActions,
+            barH: Math.round(bar.getBoundingClientRect().height),
+            docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+            scOv: Math.max(0, sc.scrollWidth - sc.clientWidth),
+            cardOv: Math.max(0, card.scrollWidth - card.clientWidth),
+            barOv: Math.max(0, bar.scrollWidth - bar.clientWidth),
+            jcs: pills.map((p) => getComputedStyle(p).justifyContent),
+            minFs,
+            clippedNames,
+            missingAria,
+            dotShapes,
+            tabular: pills.every((p) => getComputedStyle(p).fontVariantNumeric.includes('tabular-nums')),
+            dangerTone: bar.querySelector('[data-lane="promote"]')?.dataset.tone ?? '',
+            minContrast: Number(minContrast.toFixed(2)),
+            overlaps,
+            hasTrainPill: Boolean(bar.querySelector('[data-lane="train"]')),
+          };
+        `);
+        let focusClipped = '';
+        if (canFocus) {
+          await evalJs(cdp!, `
+            const p = document.querySelector('imp-flywheel-view [data-band="pipeline"] .fw-lane-pill');
+            document.getElementById('__fw-lane-fv')?.remove();
+            const s = document.createElement('span');
+            s.id = '__fw-lane-fv';
+            s.tabIndex = 0;
+            s.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1px;height:1px;opacity:0;pointer-events:none;';
+            p.parentElement.insertBefore(s, p);
+            s.focus({ preventScroll: true });
+          `);
+          for (const sel of ['.fw-lane-pill[data-lane="breaker"]', '.fw-lane-btn[data-lane-cmd="pause_dispatch"]']) {
+            await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+            await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+            const bad = await evalJs<string>(cdp!, `
+              const card = document.querySelector('imp-flywheel-view [data-band="pipeline"]');
+              const el = card.querySelector(${JSON.stringify(sel)});
+              if (!el) return 'missing:' + ${JSON.stringify(sel)};
+              const fcs = getComputedStyle(el);
+              const pr = el.getBoundingClientRect();
+              const cr = card.getBoundingClientRect();
+              const outW = fcs.outlineStyle === 'none' ? 0 : (parseFloat(fcs.outlineWidth) || 0);
+              const outOff = parseFloat(fcs.outlineOffset) || 0;
+              const ext = Math.max(0, outW + outOff);
+              const fv = el.matches(':focus-visible');
+              if (
+                document.activeElement !== el || !fv || outW < 1 ||
+                pr.left - ext < cr.left + 0.5 || pr.right + ext > cr.right - 0.5 || pr.bottom + ext > cr.bottom - 0.5
+              ) {
+                return JSON.stringify({ sel: ${JSON.stringify(sel)}, fv, active: document.activeElement === el, outW, outOff, pr: [pr.left, pr.right, pr.bottom], cr: [cr.left, cr.right, cr.bottom] });
+              }
+              return '';
+            `);
+            if (bad && !focusClipped) focusClipped = bad;
+          }
+          await evalJs(cdp!, `document.getElementById('__fw-lane-fv')?.remove(); document.activeElement?.blur?.();`);
+        }
+        return { ...snap, focusClipped };
+      };
+
+      const matrix: ReadonlyArray<{
+        name: string;
+        w: number;
+        h: number;
+        mobile: boolean;
+        coarse: boolean;
+        drawer?: 'overlay' | 'docked';
+        checkNames?: boolean;
+      }> = [
+        { name: 'm375', w: 375, h: 812, mobile: true, coarse: true, checkNames: true },
+        { name: 'm443', w: 443, h: 862, mobile: true, coarse: true, checkNames: true },
+        { name: 't768', w: 768, h: 1024, mobile: false, coarse: true, checkNames: true },
+        { name: 't1024', w: 1024, h: 768, mobile: false, coarse: false, checkNames: true },
+        { name: 't1024_drawer', w: 1024, h: 768, mobile: false, coarse: false, drawer: 'overlay', checkNames: true },
+        { name: 't1024_docked', w: 1024, h: 768, mobile: false, coarse: false, drawer: 'docked' },
+        { name: 'd1440', w: 1440, h: 900, mobile: false, coarse: false, checkNames: true },
+        { name: 'd1440_docked', w: 1440, h: 900, mobile: false, coarse: false, drawer: 'docked', checkNames: true },
+        { name: 'd1680', w: 1680, h: 1822, mobile: false, coarse: false, checkNames: true },
+      ];
+
+      for (const vp of matrix) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.w,
+          height: vp.h,
+          deviceScaleFactor: vp.mobile ? 2 : 1,
+          mobile: vp.coarse,
+        });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: vp.coarse });
+        for (const dir of ['ltr', 'rtl'] as const) {
+          for (const scheme of (dir === 'ltr' ? ['dark', 'light'] : ['dark']) as ReadonlyArray<'dark' | 'light'>) {
+            const tag = `${vp.name}/${dir}/${scheme}`;
+            await evalJs(cdp!, `
+              document.documentElement.dir = ${JSON.stringify(dir)};
+              document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+              window.__fwCdp.themeMod.setUserPrefs({ colorScheme: ${JSON.stringify(scheme)} });
+              const v = document.querySelector('imp-flywheel-view');
+              v.closeDrawer?.({ emit: false, restoreFocus: false });
+              window.dispatchEvent(new Event('resize'));
+              v.setState({ data: ${JSON.stringify(richDash)}, mobileLayout: ${vp.mobile}, drawerDocked: ${vp.drawer === 'docked' || vp.w >= 1200} });
+              if (${Boolean(vp.drawer)}) {
+                v.openDrawer({ kind: 'lane', id: 'submit' }, v.querySelector('.fw-lane-pill[data-lane="submit"]'), { emit: false });
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            `);
+            const a = await auditLaneRow();
+            assert.equal(a.count, 5, `${tag}: 5 lane pills`);
+            assert.equal(a.hasTrainPill, false, `${tag}: separate Train pill removed`);
+            assert.equal(a.nestedBtns, 0, `${tag}: zero nested <button>s`);
+            assert.deepEqual(
+              a.cellOrder,
+              ['breaker:queued', 'workers:in_flight', 'submit:approved', 'promote:promoting', 'cycle:landed'],
+              `${tag}: 1:1 lane-to-stage order`,
+            );
+            assert.deepEqual(
+              a.actionCmds,
+              ['pause_dispatch', 'open_agents', 'kick_submit', 'pause_submit', 'kick_promote', 'pause_promote', 'override_promote'],
+              `${tag}: always-visible inline engine actions`,
+            );
+            assert.equal(a.cycleActionCount, 0, `${tag}: Cycle stays clean/inspectable`);
+            assert.deepEqual(a.hiddenActions, [], `${tag}: all actions visible with chrome at rest (no hover/tap)`);
+            if (!vp.mobile) {
+              assert.equal(new Set(a.tops).size, 1, `${tag}: all 5 lanes share one row (tops=${a.tops.join(',')})`);
+              assert.equal(a.alignDeltas.length, 5, `${tag}: 5 aligned lane cells`);
+              assert.ok(a.alignDeltas.every((d) => d <= 1), `${tag}: exact 1:1 column x-alignment (${a.alignDeltas.join(',')})`);
+              for (let i = 1; i < 5; i++) {
+                if (dir === 'ltr') {
+                  assert.ok(a.lefts[i]! > a.lefts[i - 1]!, `${tag}: monotonic LTR order`);
+                } else {
+                  assert.ok(a.rights[i]! < a.rights[i - 1]!, `${tag}: mirrored RTL order`);
+                }
+              }
+            } else {
+              for (let i = 1; i < 5; i++) {
+                assert.ok(a.tops[i]! > a.tops[i - 1]!, `${tag}: mobile stacks 5 compact lane rows in phase order`);
+              }
+            }
+            assert.equal(a.docOv, 0, `${tag}: 0px doc overflow`);
+            assert.equal(a.scOv, 0, `${tag}: 0px scroll overflow`);
+            assert.equal(a.cardOv, 0, `${tag}: 0px card overflow`);
+            assert.equal(a.barOv, 0, `${tag}: 0px lane-bar overflow`);
+            assert.equal(a.overlaps, 0, `${tag}: 0px sibling hit-target overlap`);
+            assert.ok(a.jcs.every((jc) => startVals.has(jc)), `${tag}: start-aligned pills (${a.jcs.join(',')})`);
+            assert.ok(a.minFs >= 11, `${tag}: font floor >= 11px, got ${a.minFs}`);
+            assert.equal(a.tabular, true, `${tag}: tabular-nums`);
+            assert.equal(a.dangerTone, 'danger', `${tag}: blocked promote keeps danger tone`);
+            assert.deepEqual(a.missingAria, [], `${tag}: every pill/action has aria-label & title/haspopup`);
+            assert.equal(a.dotShapes.length, 4, `${tag}: 4 status dots`);
+            assert.ok(a.dotShapes.every((s) => s.startsWith('v|')), `${tag}: all status dots visible`);
+            assert.equal(new Set(a.dotShapes).size, 4, `${tag}: distinct non-color dot shapes (${a.dotShapes.join(' ; ')})`);
+            assert.ok(a.minContrast >= 4.5, `${tag}: WCAG AA contrast >= 4.5, got ${a.minContrast}`);
+            assert.equal(a.focusClipped, '', `${tag}: distinct focus stops & unclipped :focus-visible ring`);
+            if (vp.checkNames) {
+              assert.deepEqual(a.clippedNames, [], `${tag}: unclipped lane labels`);
+              assert.deepEqual(a.clippedActions, [], `${tag}: unclipped inline action buttons`);
+            }
+            if (vp.coarse) {
+              for (let i = 0; i < 5; i++) {
+                assert.ok(a.widths[i]! >= 43.5 && a.heights[i]! >= 43.5, `${tag}: pill ${i} >= 44x44 (${a.widths[i]}x${a.heights[i]})`);
+              }
+              assert.deepEqual(a.undersizedActions, [], `${tag}: every inline action >= 44x44`);
+            }
+            if (
+              (dir === 'ltr' && scheme === 'dark' && ['m375', 'm443', 't1024', 'd1440', 'd1440_docked', 'd1680'].includes(vp.name)) ||
+              (dir === 'ltr' && scheme === 'light' && (vp.name === 'd1440' || vp.name === 'm443')) ||
+              (dir === 'rtl' && scheme === 'dark' && vp.name === 'd1440')
+            ) {
+              await evalJs(cdp!, `
+                for (let i = 0; i < 30 && ![...document.querySelectorAll('imp-drawer')].every((d) => d.open || d.hidden); i++) {
+                  await new Promise((r) => setTimeout(r, 20));
+                }
+                document.querySelector('[data-band="pipeline"]')?.scrollIntoView({ block: 'center' });
+              `);
+              await saveShot(cdp!, `fw_lanes_${vp.name}_${dir}_${scheme}`);
+            }
+          }
+        }
+      }
+
+      // Skeleton-to-live height parity + CLS <= 0.01 + density/text-scale + forced-colors + preserveDom.
+      await evalJs(cdp!, `document.documentElement.dir = 'ltr'; window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });`);
+      for (const [w, h, mobile] of [[375, 812, true], [443, 862, true], [1440, 900, false], [1680, 1822, false]] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+        const parity = await evalJs<{ skelH: number; skelTops: number[]; liveH: number; sameNodes: boolean; keptFocus: boolean; cls: number }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          v.closeDrawer?.({ emit: false, restoreFocus: false });
+          v.setState({ data: null, loading: true, loadingVisible: true, mobileLayout: ${mobile} });
+          await new Promise((r) => requestAnimationFrame(r));
+          const sb = v.querySelector('.fw-skel-band2 .fw-lane-bar');
+          const skelH = Math.round(sb.getBoundingClientRect().height);
+          const skelTops = [...sb.querySelectorAll('.fw-skel-lane')].map((s) => Math.round(s.getBoundingClientRect().top));
+          window.__fwShifts = [];
+          v.setState({ data: ${JSON.stringify(richDash)}, loading: false, loadingVisible: false, mobileLayout: ${mobile} });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const lb = v.querySelector('[data-band="pipeline"] .fw-lane-bar');
+          const before = [...lb.querySelectorAll('.fw-lane-pill, .fw-lane-btn')];
+          const liveH = Math.round(lb.getBoundingClientRect().height);
+          const focusBtn = lb.querySelector('.fw-lane-btn[data-lane-cmd="kick_submit"]');
+          focusBtn?.focus({ preventScroll: true });
+          const next = ${JSON.stringify({ ...richDash, now_ms: Number(richDash['now_ms']) + 5_000 })};
+          v.setState({ data: next });
+          const after = [...lb.querySelectorAll('.fw-lane-pill, .fw-lane-btn')];
+          const cls = (window.__fwShifts || [])
+            .filter((e) => !e.hadRecentInput && e.sources.some((s) => s.inFw))
+            .reduce((a, e) => a + e.value, 0);
+          return {
+            skelH, skelTops, liveH,
+            sameNodes: before.length === after.length && before.every((n, i) => n === after[i]),
+            keptFocus: document.activeElement === focusBtn,
+            cls: Number(cls.toFixed(5)),
+          };
+        `);
+        assert.equal(parity.skelTops.length, 5, `${w}: 5 skeleton lanes`);
+        assert.equal(new Set(parity.skelTops).size, mobile ? 5 : 1, `${w}: skeleton lane row count matches live layout`);
+        assert.ok(Math.abs(parity.skelH - parity.liveH) <= 2, `${w}: skeleton/live lane-bar height parity (${parity.skelH} vs ${parity.liveH})`);
+        assert.ok(parity.cls <= 0.01, `${w}: skeleton->live CLS <= 0.01 (got ${parity.cls})`);
+        assert.equal(parity.sameNodes, true, `${w}: lane pill & action button DOM preserved across SSE updates`);
+        assert.equal(parity.keptFocus, true, `${w}: focused lane action button preserved across SSE updates`);
+      }
+
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      for (const [density, scale] of [['0.85', '0.9'], ['1.15', '1.5']] as const) {
+        const sc = await evalJs<{ barOv: number; docOv: number; cardOv: number }>(cdp!, `
+          const r = document.documentElement;
+          r.style.setProperty('--imp-density', ${JSON.stringify(density)});
+          r.style.setProperty('--imp-text-scale', ${JSON.stringify(scale)});
+          document.querySelector('imp-flywheel-view').setState({ mobileLayout: true, data: ${JSON.stringify(richDash)} });
+          await new Promise((res) => requestAnimationFrame(res));
+          const card = document.querySelector('[data-band="pipeline"]');
+          const bar = card.querySelector('.fw-lane-bar');
+          const out = {
+            barOv: Math.max(0, bar.scrollWidth - bar.clientWidth),
+            cardOv: Math.max(0, card.scrollWidth - card.clientWidth),
+            docOv: Math.max(0, r.scrollWidth - r.clientWidth),
+          };
+          r.style.removeProperty('--imp-density');
+          r.style.removeProperty('--imp-text-scale');
+          return out;
+        `);
+        assert.equal(sc.barOv, 0, `scale ${density}/${scale}: 0px bar overflow`);
+        assert.equal(sc.cardOv, 0, `scale ${density}/${scale}: 0px card overflow`);
+        assert.equal(sc.docOv, 0, `scale ${density}/${scale}: 0px doc overflow`);
+      }
+      await cdp!.send('Emulation.setEmulatedMedia', { media: 'screen', features: [{ name: 'forced-colors', value: 'active' }] });
+      const fc = await evalJs<{ dangerStyle: string; okStyle: string; borderW: number; btnBw: number; okDotBg: string; accentDotBg: string; accentDotBw: number; primaryFca: string; primaryBg: string; primaryFg: string }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(r));
+        const d = getComputedStyle(document.querySelector('.fw-lane-pill[data-lane="promote"]'));
+        const o = getComputedStyle(document.querySelector('.fw-lane-pill[data-lane="breaker"]'));
+        const b = getComputedStyle(document.querySelector('.fw-lane-btn[data-lane-cmd="pause_dispatch"]'));
+        const od = getComputedStyle(document.querySelector('.fw-lane-pill[data-lane="breaker"] .fw-lane-dot'));
+        const ad = getComputedStyle(document.querySelector('.fw-lane-pill[data-lane="workers"] .fw-lane-dot'));
+        const v = document.querySelector('imp-flywheel-view');
+        const pausedDash = ${JSON.stringify({
+          ...richDash,
+          lane_health: {
+            ...(richDash['lane_health'] as Record<string, unknown>),
+            submit_lane: {
+              ...((richDash['lane_health'] as Record<string, unknown>)['submit_lane'] as Record<string, unknown>),
+              paused: true,
+              state: 'paused',
+            },
+          },
+        })};
+        v.setState({ data: pausedDash });
+        const pb = getComputedStyle(document.querySelector('.fw-lane-btn[data-lane-cmd="resume_submit"]'));
+        const primary = { primaryFca: pb.forcedColorAdjust, primaryBg: pb.backgroundColor, primaryFg: pb.color };
+        v.setState({ data: ${JSON.stringify(richDash)} });
+        return {
+          dangerStyle: d.borderTopStyle,
+          okStyle: o.borderTopStyle,
+          borderW: parseFloat(d.borderTopWidth),
+          btnBw: parseFloat(b.borderTopWidth),
+          okDotBg: od.backgroundColor,
+          accentDotBg: ad.backgroundColor,
+          accentDotBw: parseFloat(ad.borderTopWidth),
+          ...primary,
+        };
+      `);
+      await cdp!.send('Emulation.setEmulatedMedia', { media: 'screen', features: [] });
+      assert.equal(fc.dangerStyle, 'dashed', 'forced-colors distinguishes danger lane border');
+      assert.equal(fc.okStyle, 'solid');
+      assert.ok(fc.borderW >= 1);
+      assert.ok(fc.btnBw >= 1 && fc.btnBw <= 2, `forced-colors keeps crisp <=2px action border (got ${fc.btnBw})`);
+      assert.notEqual(fc.okDotBg, fc.accentDotBg, 'forced-colors keeps solid ok dot distinct from hollow accent dot');
+      assert.ok(fc.accentDotBw >= 1, 'forced-colors keeps accent dot ring border');
+      assert.equal(fc.primaryFca, 'none', 'forced-colors suppresses Canvas backplate on primary Resume button');
+      assert.notEqual(fc.primaryBg, fc.primaryFg, 'forced-colors keeps primary Resume text distinct from background');
+
+      // Click each of the 5 lanes on mobile (443x862 sheet) and desktop (1440x900 drawer + cycle popover):
+      // prominent brief description, tonal status cue, folded Submit batch history, toggle close & Escape focus restore.
+      const laneExpect: ReadonlyArray<readonly [string, string, RegExp]> = [
+        ['breaker', '.fw-lane-pill[data-lane="breaker"]', /dispatch.*repeated failures\..*Closed \(OK\)/i],
+        ['workers', '.fw-lane-pill[data-lane="workers"]', /workers and reviewers.*3 of 6 workers active.*1 reviewer active/i],
+        ['submit', '.fw-lane-pill[data-lane="submit"]', /Batches, verifies, and lands approved changes\..*#1647.*43% clean \(6\/14\)/],
+        ['promote', '.fw-lane-pill[data-lane="promote"]', /Canary-checks landed changes and rolls them out live\..*@512/],
+        ['cycle', '.fw-cycle-pill[data-kpi-explain="cycle"]', /task creation to landed promotion.*12.*2h 16m.*7h 4m/],
+      ];
+
+      await evalJs(cdp!, `document.querySelector('imp-flywheel-view').setState({ mobileLayout: true, data: ${JSON.stringify(richDash)} });`);
+      for (const [id, sel, re] of laneExpect) {
+        await trustedClick(cdp!, `return document.querySelector(${JSON.stringify(sel)});`);
+        await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open] .fw-pop-def'))`);
+        const info = await evalJs<{ desc: string; idx: number; expanded: string | null; chip: string }>(cdp!, `
+          const body = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+          const def = body.querySelector('.fw-pop-def');
+          return {
+            desc: def?.textContent?.trim() ?? '',
+            idx: [...body.children].indexOf(def),
+            expanded: document.querySelector(${JSON.stringify(sel)})?.getAttribute('aria-expanded'),
+            chip: body.querySelector('.fw-drawer-strip .fw-chip')?.textContent?.trim() ?? '',
+          };
+        `);
+        assert.match(info.desc, re, `mobile ${id}: concise lane description`);
+        assert.ok(info.idx >= 0 && info.idx <= 1, `mobile ${id}: description at top of sheet (idx=${info.idx})`);
+        assert.equal(info.expanded, 'true', `mobile ${id}: aria-expanded=true`);
+        if (id !== 'cycle') assert.ok(info.chip.length > 0, `mobile ${id}: tonal status chip visible`);
+        if (id === 'submit') {
+          await new Promise((r) => setTimeout(r, 250));
+          await saveShot(cdp!, 'fw_lanes_m443_submit_sheet');
+        }
+        await pressKey(cdp!, 'Escape');
+        await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+        assert.equal(
+          await evalJs<boolean>(cdp!, `return document.activeElement?.matches?.(${JSON.stringify(sel)}) ?? false;`),
+          true,
+          `mobile ${id}: Escape restores focus to trigger pill`,
+        );
+      }
+
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await evalJs(cdp!, `
+        window.dispatchEvent(new Event('resize'));
+        document.querySelector('imp-flywheel-view').setState({ mobileLayout: false, drawerDocked: true, data: ${JSON.stringify(richDash)} });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+      for (const [id, sel, re] of laneExpect) {
+        await trustedClick(cdp!, `return document.querySelector(${JSON.stringify(sel)});`);
+        const hostSel = id === 'cycle'
+          ? 'imp-flywheel-view imp-popover[open] .fw-popover-body'
+          : 'imp-flywheel-view imp-drawer[open] .fw-drawer-body';
+        await waitFor(cdp!, `Boolean(document.querySelector(${JSON.stringify(`${hostSel} .fw-pop-def`)}))`);
+        const info = await evalJs<{ desc: string; idx: number; expanded: string | null }>(cdp!, `
+          const body = document.querySelector(${JSON.stringify(hostSel)});
+          const def = body.querySelector('.fw-pop-def');
+          return {
+            desc: def?.textContent?.trim() ?? '',
+            idx: [...body.children].indexOf(def),
+            expanded: document.querySelector(${JSON.stringify(sel)})?.getAttribute('aria-expanded'),
+          };
+        `);
+        assert.match(info.desc, re, `desktop ${id}: concise lane description`);
+        assert.ok(info.idx >= 0 && info.idx <= (id === 'cycle' ? 2 : 1), `desktop ${id}: description near top (idx=${info.idx})`);
+        assert.equal(info.expanded, 'true', `desktop ${id}: aria-expanded=true`);
+        await pressKey(cdp!, 'Escape');
+        await waitFor(cdp!, `!document.querySelector(${JSON.stringify(hostSel)})`);
+        assert.equal(
+          await evalJs<boolean>(cdp!, `return document.activeElement?.matches?.(${JSON.stringify(sel)}) ?? false;`),
+          true,
+          `desktop ${id}: Escape restores focus to trigger pill`,
+        );
+      }
+
+      // Second-click toggle close on docked lane drawer & cycle popover, plus folded Submit batch history.
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-pill[data-lane="submit"]');`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open] [data-lane-section="batch-history"]'))`);
+      const batchText = await evalJs<string>(cdp!, `
+        return document.querySelector('imp-flywheel-view imp-drawer[open] [data-lane-section="batch-history"]')?.textContent ?? '';
+      `);
+      assert.match(batchText, /Batch History \(6h\)[\s\S]*42\.9% \(6 \/ 14\)[\s\S]*2 tasks/);
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-pill[data-lane="submit"]');`);
+      await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+      await trustedClick(cdp!, `return document.querySelector('.fw-cycle-pill');`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-popover[open]'))`);
+      await trustedClick(cdp!, `return document.querySelector('.fw-cycle-pill');`);
+      await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-popover[open]')`);
+
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      await cdp!.send('Emulation.setEmulatedMedia', { media: 'screen', features: [] });
+      await evalJs(cdp!, `
+        const r = document.documentElement;
+        r.dir = 'ltr';
+        r.removeAttribute('data-theme');
+        r.style.removeProperty('--imp-density');
+        r.style.removeProperty('--imp-text-scale');
+      `);
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      resetNet();
+    }
+  });
+
+  it('drives inline lane actions (0ms busy/toast, pause/run, confirm reset, unpark, override focus, offline/read-only, Agents & lane:train)', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    sim.breakerOpen = true;
+    sim.promoteBroken = true;
+    cdp!.consoleErrors.length = 0;
+    try {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&drawer=lane:train` });
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open] [data-lane-section="batch-history"]'))`);
+
+      // Legacy ?drawer=lane:train opens Submit Lane with Batch History surfaced first & Submit pill marked active.
+      const aliasInfo = await evalJs<{ title: string; submitExpanded: string | null; batchIdx: number; kvIdx: number; scrollTop: number }>(cdp!, `
+        const dr = document.querySelector('imp-flywheel-view imp-drawer[open]');
+        const body = dr.querySelector('.fw-drawer-body');
+        const kids = [...body.children];
+        return {
+          title: dr.title,
+          submitExpanded: document.querySelector('.fw-lane-pill[data-lane="submit"]')?.getAttribute('aria-expanded'),
+          batchIdx: kids.findIndex((e) => e.dataset.laneSection === 'batch-history'),
+          kvIdx: kids.findIndex((e) => e.classList.contains('fw-kv-list')),
+          scrollTop: Math.round(body.scrollTop),
+        };
+      `);
+      assert.equal(aliasInfo.title, 'Submit Lane');
+      assert.equal(aliasInfo.submitExpanded, 'true');
+      assert.ok(aliasInfo.batchIdx >= 0 && aliasInfo.batchIdx < aliasInfo.kvIdx, `batch history leads Submit drawer (${aliasInfo.batchIdx} < ${aliasInfo.kvIdx})`);
+      assert.equal(aliasInfo.scrollTop, 0);
+      await pressKey(cdp!, 'Escape');
+      await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+      assert.equal(
+        await evalJs<string>(cdp!, `return new URL(location.href).searchParams.get('drawer') ?? '';`),
+        '',
+        'closing drawer clears legacy ?drawer= param',
+      );
+      assert.equal(
+        await evalJs<boolean>(cdp!, `return document.activeElement?.matches?.('.fw-lane-pill[data-lane="submit"]') ?? false;`),
+        true,
+        'Escape from lane:train restores focus to Submit lane pill',
+      );
+
+      // Snapshot full incident lane bar (Breaker: Pause/Reset…/Unpark, Promote: Run/Pause/Override…).
+      await evalJs(cdp!, `
+        document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+        await new Promise((r) => requestAnimationFrame(r));
+      `);
+      await saveShot(cdp!, 'fw_lanes_d1440_incident_dark');
+
+      // 1. Offline disables all mutating lane buttons with honest title (never hiding them); Agents stays enabled.
+      await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(false);`);
+      await waitFor(cdp!, `document.querySelector('.fw-lane-btn[data-lane-cmd="pause_submit"]')?.disabled === true`);
+      const offState = await evalJs<Array<[string, boolean, string]>>(cdp!, `
+        return [...document.querySelectorAll('.fw-lane-btn')].map((b) => [b.dataset.laneCmd, b.disabled, b.title]);
+      `);
+      assert.equal(offState.length, 9, 'all 9 incident inline buttons remain visible offline');
+      for (const [cmd, dis, title] of offState) {
+        if (cmd === 'open_agents') assert.equal(dis, false);
+        else {
+          assert.equal(dis, true, `${cmd} disabled offline`);
+          assert.equal(title, 'Needs connection', `${cmd} offline title`);
+        }
+      }
+      await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(true);`);
+      await waitFor(cdp!, `document.querySelector('.fw-lane-btn[data-lane-cmd="pause_submit"]')?.disabled === false`);
+
+      // 2. Submit Pause: 0ms optimistic busy + working toast + single-flight + focus restore + disabled Run with resume title.
+      holdControlPost = true;
+      const busySnap = await evalJs<{ label: string; busy: string | null; runDis: boolean; runTitle: string; pillVal: string; toastTone: string; drawerOpen: boolean }>(cdp!, `
+        for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();
+        const btn = document.querySelector('.fw-lane-btn[data-lane-cmd="pause_submit"]');
+        btn.focus({ preventScroll: true });
+        btn.click();
+        btn.click();
+        const run = document.querySelector('.fw-lane-btn[data-lane-cmd="kick_submit"]');
+        const t = [...document.querySelectorAll('imp-toast')].at(-1);
+        window.__fwLaneToast = t;
+        return {
+          label: btn.textContent.trim(),
+          busy: btn.getAttribute('aria-busy'),
+          runDis: run.disabled,
+          runTitle: run.title,
+          pillVal: document.querySelector('.fw-lane-pill[data-lane="submit"] .fw-lane-val').textContent.trim(),
+          toastTone: t?.tone ?? '',
+          drawerOpen: Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]')),
+        };
+      `);
+      assert.equal(busySnap.drawerOpen, false, 'clicking inline action never opens lane drawer');
+      assert.equal(busySnap.label, 'Pausing…');
+      assert.equal(busySnap.busy, 'true');
+      assert.equal(busySnap.runDis, true);
+      assert.match(busySnap.runTitle, /Pausing Submit/i);
+      assert.equal(busySnap.pillVal, 'Paused');
+      assert.equal(busySnap.toastTone, 'info');
+      for (let i = 0; i < 50 && !releaseControlPost; i++) await new Promise((r) => setTimeout(r, 20));
+      (releaseControlPost as () => void)();
+      await waitFor(cdp!, `document.querySelector('.fw-lane-btn[data-lane-cmd="resume_submit"]')?.disabled === false && window.__fwLaneToast?.tone === 'ok'`);
+      assert.equal(sim.posts.filter((p) => p.body['action'] === 'pause_train' && p.body['lane'] === 'submit').length, 1, 'single-flight pause_train');
+      const pausedRun = await evalJs<{ dis: boolean; title: string; focused: boolean }>(cdp!, `
+        const run = document.querySelector('.fw-lane-btn[data-lane-cmd="kick_submit"]');
+        return { dis: run.disabled, title: run.title, focused: document.activeElement?.dataset?.laneSlot === 'submit-toggle' };
+      `);
+      assert.equal(pausedRun.dis, true);
+      assert.match(pausedRun.title, /Resume Submit/i);
+      assert.equal(pausedRun.focused, true, 'focus restored to submit-toggle after busy settles');
+
+      // Resume then Run Submit.
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="resume_submit"]');`);
+      await waitFor(cdp!, `document.querySelector('.fw-lane-btn[data-lane-cmd="kick_submit"]')?.disabled === false`);
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="kick_submit"]');`);
+      for (let i = 0; i < 50 && !sim.posts.some((p) => p.body['action'] === 'kick_train' && p.body['lane'] === 'submit'); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(sim.posts.some((p) => p.body['action'] === 'kick_train' && p.body['lane'] === 'submit'), true);
+
+      // 3. Breaker Reset… rejects synthetic click, opens <imp-confirm-gate> on trusted click, and resets on confirm.
+      const synthReset = await evalJs<boolean>(cdp!, `
+        document.querySelector('.fw-lane-btn[data-lane-cmd="reset_breaker"]').click();
+        return !document.querySelector('imp-confirm-gate[open]');
+      `);
+      assert.equal(synthReset, true, 'synthetic click rejected on inline Reset…');
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="reset_breaker"]');`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-confirm-gate[open]'))`);
+      assert.equal(sim.breakerOpen, true, 'no reset POST before confirm');
+      await acceptConfirmGate(cdp!);
+      await waitFor(cdp!, `!document.querySelector('.fw-lane-btn[data-lane-cmd="reset_breaker"]')`);
+      for (let i = 0; i < 50 && sim.breakerOpen; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(sim.breakerOpen, false);
+
+      // 4. Breaker Unpark (2 parked): trusted inline double-tap arms then unparks and clears button.
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="unpark_parked"]');`);
+      assert.equal(
+        await evalJs<string>(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="unpark_parked"]')?.dataset.armed ?? '';`),
+        'true',
+      );
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="unpark_parked"]');`);
+      await waitFor(cdp!, `!document.querySelector('.fw-lane-btn[data-lane-cmd="unpark_parked"]')`);
+      for (let i = 0; i < 50 && sim.parked.length > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(sim.parked.length, 0);
+
+      // 5. Promote Override… opens Promote drawer focused directly on the required override reason input.
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="override_promote"]');`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-drawer[open] input[data-lane-input="override-reason"]'))`);
+      assert.equal(
+        await evalJs<boolean>(cdp!, `return document.activeElement?.matches?.('input[data-lane-input="override-reason"]') ?? false;`),
+        true,
+        'Override… focuses required override-reason input (not stolen by drawer close/first button)',
+      );
+      await pressKey(cdp!, 'Escape');
+      await pressKey(cdp!, 'Escape');
+      await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+
+      // 6. Workers -> Agents navigates via host navigation dispatch.
+      await trustedClick(cdp!, `return document.querySelector('.fw-lane-btn[data-lane-cmd="open_agents"]');`);
+      await waitFor(cdp!, `new URL(location.href).searchParams.get('view') === 'agents'`);
+
+      // 7. Read-only view (no onControl) + missing worker telemetry ('—', never fake 0).
+      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view .fw-lane-btn[data-lane-cmd="pause_dispatch"]'))`);
+      const ro = await evalJs<{ workersVal: string; btns: Array<[string, boolean, string]> }>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const d = structuredClone(v._data);
+        delete d.summary.workers_active;
+        delete d.summary.workers_max;
+        delete d.summary.reviewers_active;
+        v.setCallbacks({ onNavigate: () => {} });
+        v.setState({ data: d });
+        return {
+          workersVal: v.querySelector('.fw-lane-pill[data-lane="workers"] .fw-lane-val')?.textContent?.trim() ?? '',
+          btns: [...v.querySelectorAll('.fw-lane-btn')].map((b) => [b.dataset.laneCmd, b.disabled, b.title]),
+        };
+      `);
+      assert.equal(ro.workersVal, '—');
+      for (const [cmd, dis, title] of ro.btns) {
+        if (cmd === 'open_agents') assert.equal(dis, false);
+        else {
+          assert.equal(dis, true, `${cmd} disabled in read-only view`);
+          assert.equal(title, 'Read-only view', `${cmd} read-only title`);
+        }
+      }
+
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      await evalJs(cdp!, `document.documentElement.removeAttribute('data-theme');`);
+      resetNet();
+    }
   });
 
   it('executes inline M2.1 control, triage, unbound findings, reopen, DAG preview, undo toast, KPI popovers & lazy Trends (<100ms RAIL)', async () => {
@@ -2661,13 +3487,15 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
     await pressKey(cdp!, 'Escape');
     await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
 
-    // Dark mode check at 1024×768 as well.
+    // Dark mode check at 1024×768 as well (Workers lane + legacy lane:train alias -> Submit batch history).
     await evalJs(cdp!, `
       window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
-      document.querySelector('.fw-lane-pill[data-lane="train"]').click();
+      document.querySelector('.fw-lane-pill[data-lane="workers"]').click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     `);
-    await waitFor(cdp!, `new URL(location.href).searchParams.get('focus') === 'lane:train'`);
+    await waitFor(cdp!, `new URL(location.href).searchParams.get('focus') === 'lane:workers'`);
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=lane:train` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open] [data-lane-section="batch-history"]'))`);
     assert.ok(
       (await evalJs<number>(cdp!, `return document.documentElement.scrollWidth - window.innerWidth;`)) <= 0,
     );
@@ -3288,7 +4116,7 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       'closing mobile sheet restores focus to the suite opener',
     );
 
-    // (3c) kpi:<id> sheet via direct tap on the 2-row (3+2) pipeline KPI card
+    // (3c) kpi:<id> sheet via direct tap on the single-row (1x5) pipeline stage tile
     await evalJs(cdp!, `document.querySelector('.fw-stage-btn[data-stage-select="queued"]').click()`);
     await assertMobileSheet('kpi:queued', 'kpi');
 
@@ -3899,7 +4727,10 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       dashDelayMs = 180;
       healthDelayMs = 180;
       await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=tasks` });
-      await waitFor(cdp!, `Boolean(window.__fwCdp?.mounted?.params?.peek?.().view === 'tasks' && window.__fwCdp?.mounted?.offlineCache && customElements.get('imp-flywheel-view') && !document.querySelector('imp-flywheel-view') && document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]'))`);
+      await waitFor(cdp!, `Boolean(window.__fwCdp?.mounted?.params?.peek?.().view === 'tasks' && window.__fwCdp?.mounted?.offlineCache && !customElements.get('imp-flywheel-view') && !document.querySelector('imp-flywheel-view') && document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]'))`);
+      // Hovering the Flywheel rail item warms its route-owned entry module on intent without mounting or fetching.
+      await evalJs(cdp!, `document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]').dispatchEvent(new PointerEvent('pointerover', { pointerType: 'mouse', bubbles: true }))`);
+      await waitFor(cdp!, `Boolean(customElements.get('imp-flywheel-view') && !document.querySelector('imp-flywheel-view'))`);
 
       const seedDash = buildDashboard(sim, '24h', 'all', 'all');
       const seedHealth = buildHealth(sim);
@@ -4512,6 +5343,529 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
 
     assert.deepEqual(cdp!.consoleErrors, []);
     resetNet();
+  });
+
+  it('keeps 0px layout shift (CLS === 0) and suppresses brief Syncing flashes across Operator Controls, Band 0, glance & queued chip', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    const waitUntil = async (pred: () => boolean, label: string, ms = 6_000) => {
+      const deadline = Date.now() + ms;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const failures: string[] = [];
+
+    try {
+      // 1. Mobile Operator Controls sheet `Dashboard data` row (320/375/443, terminal-one-dark & default, LTR/RTL, scaled).
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view[data-mobile="true"] .fw-attention-row'))`);
+      await evalJs(cdp!, `
+        const lk = document.createElement('link');
+        lk.rel = 'stylesheet';
+        lk.href = '/theme/themes/terminal-one-dark.css';
+        await new Promise((ok, fail) => { lk.onload = ok; lk.onerror = fail; document.head.append(lk); });
+        document.querySelector('button[data-action="controls"]').click();
+      `);
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open][data-sheet-aux="controls"]')?.dataset.state === 'open'`);
+      await evalJs(cdp!, `
+        const sh = document.querySelector('imp-flywheel-view imp-sheet[open]');
+        await Promise.allSettled(sh.getAnimations({ subtree: true }).map((a) => a.finished));
+        await new Promise((r) => setTimeout(r, 80));
+      `);
+
+      for (const [w, h, theme, scheme, dir, scale] of [
+        [443, 862, 'terminal-one-dark', 'dark', 'ltr', '1'],
+        [443, 862, 'terminal-one-dark', 'dark', 'rtl', '1'],
+        [443, 862, 'default', 'light', 'ltr', '1.25'],
+        [375, 812, 'terminal-one-dark', 'dark', 'ltr', '1'],
+        [320, 568, 'terminal-one-dark', 'dark', 'ltr', '1'],
+        [320, 568, 'default', 'light', 'ltr', '1.25'],
+      ] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 2, mobile: true });
+        const res = await evalJs<{
+          diffs: string[];
+          sameNodes: boolean;
+          cls: number;
+          ov: number;
+          syncDesc: string;
+          syncBusy: string | null;
+          syncDisabled: boolean;
+          clippedBtn: boolean;
+        }>(cdp!, `
+          document.documentElement.dir = '${dir}';
+          window.__fwCdp.themeMod.setTheme({ theme: '${theme}' }, { persist: false });
+          window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${scheme}' });
+          document.documentElement.style.setProperty('--imp-text-scale', '${scale}');
+          window.dispatchEvent(new Event('resize'));
+          const v = document.querySelector('imp-flywheel-view');
+          const sh = v.querySelector('imp-sheet[open]');
+          const now = Date.now();
+          v.setState({ revalidating: false, fetchedAtMs: now });
+          await Promise.allSettled(sh.getAnimations({ subtree: true }).map((a) => a.finished));
+          await new Promise((r) => setTimeout(r, 60));
+          const body = sh.querySelector('.fw-drawer-body');
+          body.scrollTop = body.scrollHeight;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const rect = (e) => { const b = e.getBoundingClientRect(); return [b.x, b.y, b.width, b.height]; };
+          const read = () => {
+            const row = body.querySelector('[data-control-group="view"] .fw-ctrl-row');
+            const title = row.querySelector('.fw-ctrl-title');
+            const desc = row.querySelector('.fw-ctrl-desc');
+            const btn = row.querySelector('button[data-control-cmd="refresh"]');
+            const icon = btn.querySelector('imp-icon');
+            const filters = body.querySelector('.fw-ctrl-filters');
+            const chip = filters.querySelector('button');
+            return {
+              nodes: [row, desc, btn, filters, chip],
+              rects: { row: rect(row), title: rect(title), desc: rect(desc), btn: rect(btn), icon: rect(icon), filters: rect(filters), chip: rect(chip) },
+              st: body.scrollTop,
+              sh: body.scrollHeight,
+              descText: desc.textContent ?? '',
+              busy: btn.getAttribute('aria-busy'),
+              disabled: btn.disabled,
+              clipped: btn.scrollWidth > btn.clientWidth + 1,
+            };
+          };
+          window.__fwShifts.length = 0;
+          const a = read();
+          v.setState({ revalidating: true, fetchedAtMs: now });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const b = read();
+          v.setState({ revalidating: false, fetchedAtMs: now - 30_000 });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const c = read();
+          const diffs = [];
+          for (const [tag, cur] of [['sync', b], ['age30s', c]]) {
+            if (cur.st !== a.st) diffs.push(tag + ':scrollTop:' + (cur.st - a.st));
+            if (cur.sh !== a.sh) diffs.push(tag + ':scrollHeight:' + (cur.sh - a.sh));
+            for (const k of Object.keys(a.rects)) {
+              const d = a.rects[k].map((x, i) => Math.round((cur.rects[k][i] - x) * 100) / 100);
+              if (d.some((z) => Math.abs(z) > 0.01)) diffs.push(tag + ':' + k + ':' + JSON.stringify(d));
+            }
+          }
+          const sameNodes = a.nodes.every((n, i) => n === b.nodes[i] && n === c.nodes[i]);
+          const cls = (window.__fwShifts || []).filter((e) => e.sources.some((s) => s.inFw)).reduce((s, e) => s + e.value, 0);
+          const ov = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth, body.scrollWidth - body.clientWidth);
+          return { diffs, sameNodes, cls, ov, syncDesc: b.descText, syncBusy: b.busy, syncDisabled: b.disabled, clippedBtn: b.clipped };
+        `);
+        const tag = `sheet@${w}x${h}/${theme}/${dir}/s${scale}`;
+        if (res.diffs.length) failures.push(`${tag} diffs=${res.diffs.join(';')}`);
+        if (!res.sameNodes) failures.push(`${tag} replaced DOM nodes on refresh toggle`);
+        if (res.cls !== 0) failures.push(`${tag} cls=${res.cls}`);
+        if (res.ov !== 0) failures.push(`${tag} ov=${res.ov}`);
+        if (res.syncDesc !== 'Syncing…') failures.push(`${tag} syncDesc=${res.syncDesc}`);
+        if (res.syncBusy !== 'true' || !res.syncDisabled) failures.push(`${tag} busy=${res.syncBusy} disabled=${res.syncDisabled}`);
+        if (res.clippedBtn) failures.push(`${tag} clipped refresh btn`);
+        if (w === 443 && theme === 'terminal-one-dark' && dir === 'ltr') {
+          await saveShot(cdp!, 'flywheel_sync_sheet_443x862_idle');
+          await evalJs(cdp!, `document.querySelector('imp-flywheel-view').setState({ revalidating: true }); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+          await saveShot(cdp!, 'flywheel_sync_sheet_443x862_syncing');
+          await evalJs(cdp!, `document.querySelector('imp-flywheel-view').setState({ revalidating: false });`);
+        }
+      }
+
+      // 2. Band 0 + first content bands across all breakpoints, LTR & RTL, with/without liveRev, drawer open, window=6h, and queued chip.
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view .fw-sync-chip')?.textContent === 'Live'`);
+      await evalJs(cdp!, `
+        const lk = document.createElement('link');
+        lk.rel = 'stylesheet';
+        lk.href = '/theme/themes/terminal-one-dark.css';
+        await new Promise((ok, fail) => { lk.onload = ok; lk.onerror = fail; document.head.append(lk); });
+      `);
+      const vps = [
+        [320, 568, true, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [375, 812, true, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [443, 862, true, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [443, 862, true, false, 'terminal-one-dark', 'dark', '1.25', '1'],
+        [443, 862, true, false, 'default', 'light', '1.25', '0.9'],
+        [600, 800, true, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [768, 1024, false, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [840, 900, false, false, 'default', 'light', '1', '1'],
+        [900, 900, false, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [1024, 768, false, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [1024, 768, false, true, 'terminal-one-dark', 'dark', '1', '1'],
+        [1120, 800, false, true, 'terminal-one-dark', 'dark', '1', '1'],
+        [1440, 900, false, false, 'terminal-one-dark', 'dark', '1', '1'],
+        [1440, 900, false, false, 'default', 'light', '1', '1'],
+      ] as const;
+      for (const [w, h, mobile, drawer, theme, scheme, scale, density] of vps) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+        for (const dir of ['ltr', 'rtl'] as const) {
+          const res = await evalJs<{ diffs: string[]; cls: number; clsSrc: string[]; ov: number; qRowDelta: number }>(cdp!, `
+            document.documentElement.dir = '${dir}';
+            window.__fwCdp.themeMod.setTheme({ theme: '${theme}' }, { persist: false });
+            window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${scheme}' });
+            document.documentElement.style.setProperty('--imp-text-scale', '${scale}');
+            document.documentElement.style.setProperty('--imp-density', '${density}');
+            window.dispatchEvent(new Event('resize'));
+            const v = document.querySelector('imp-flywheel-view');
+            const orig = v._data;
+            if (${drawer}) {
+              v.setDrawerDocked(true);
+              v.openDrawer({ kind: 'lane', id: 'submit' }, null, { emit: false, focusDrawer: false });
+            } else {
+              v.closeDrawer({ emit: false, restoreFocus: false });
+            }
+            const now = Date.now();
+            v.setState({ data: orig, windowId: '6h', revalidating: false, fromCache: false, offline: false, connectionState: 'live', queuedTriage: [], fetchedAtMs: now });
+            await Promise.allSettled(v.getAnimations({ subtree: true }).map((a) => a.finished));
+            await new Promise((r) => setTimeout(r, 60));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const sels = [
+              '.fw-band0', '.fw-band0-start', '.fw-band0-title', '.fw-verdict-headline',
+              '.fw-band0-meta', '.fw-rev-pill', '.fw-band0-end',
+              '.fw-band0-end [data-window="6h"]', '.fw-band0-end [data-window="24h"]',
+              '.fw-band0-end .fw-mobile-win-btn', '.fw-band0-end [data-action="filters"]',
+              '.fw-band0-end [data-action="controls"]', '.fw-band0-end [data-action="refresh"]',
+              '.fw-main', '[data-band="needs-you"]', '[data-band="pipeline"]',
+            ];
+            const snap = () => Object.fromEntries(sels.map((s) => {
+              const e = v.querySelector(s);
+              if (!e) return [s, null];
+              const b = e.getBoundingClientRect();
+              return [s, [b.x, b.y, b.width, b.height]];
+            }));
+            const mkStates = (d) => [
+              ['syncing', { data: d, revalidating: true, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now }],
+              ['live1', { data: d, revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now }],
+              ['warming', { data: { ...d, warming: true }, revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now }],
+              ['cached5s', { data: d, revalidating: false, fromCache: true, offline: false, connectionState: 'live', fetchedAtMs: now - 5_000 }],
+              ['cachedSync', { data: d, revalidating: true, fromCache: true, offline: false, connectionState: 'live', fetchedAtMs: now - 5_000 }],
+              ['live2', { data: d, revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now }],
+              ['stale', { data: d, revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now - 360_000 }],
+              ['reconn', { data: d, revalidating: false, fromCache: false, connectionState: 'reconnecting', fetchedAtMs: now - 120_000 }],
+              ['offline', { data: d, revalidating: false, fromCache: false, offline: true, connectionState: 'offline', fetchedAtMs: now - 120_000 }],
+              ['offlineNoAge', { data: d, revalidating: false, fromCache: false, offline: true, connectionState: 'offline', fetchedAtMs: null, lastSyncedAtMs: null }],
+              ['live3', { data: d, revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now }],
+            ];
+            const diffs = [];
+            if (${drawer} && v.querySelector('.fw-workspace')?.dataset.drawerOpen !== 'true') {
+              diffs.push('expected data-drawer-open=true');
+            }
+            const allShifts = [];
+            const runSeq = async (prefix, baseData, includeWin) => {
+              v.setState({ data: baseData, windowId: '6h', revalidating: false, fromCache: false, offline: false, connectionState: 'live', fetchedAtMs: now });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              window.__fwShifts.length = 0;
+              const base = snap();
+              const seq = mkStates(baseData);
+              if (includeWin) {
+                seq.push(['win24h', { windowId: '24h' }], ['win6h', { windowId: '6h' }]);
+              }
+              for (const [name, patch] of seq) {
+                v.setState(patch);
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const cur = snap();
+                for (const s of sels) {
+                  if (!base[s] || !cur[s]) continue;
+                  const delta = base[s].map((x, i) => Math.round((cur[s][i] - x) * 100) / 100);
+                  if (delta.some((z) => Math.abs(z) > 0.01)) diffs.push(prefix + name + ':' + s + ':' + JSON.stringify(delta));
+                }
+              }
+              await new Promise((r) => setTimeout(r, 10));
+              for (const e of window.__fwShifts) {
+                if (e.sources.some((s) => s.inFw)) allShifts.push(e);
+              }
+            };
+            await runSeq('', orig, true);
+            const noRev = {
+              ...orig,
+              verdict: { ...orig.verdict, live_promoted_rev: null },
+              summary: { ...orig.summary, live_promoted_rev: null },
+              lane_health: { ...orig.lane_health, promote_lane: { ...orig.lane_health.promote_lane, live_promoted_rev: null, last_promoted_rev: null } },
+            };
+            await runSeq('noRev.', noRev, false);
+            if (getComputedStyle(v.querySelector('.fw-rev-pill')).display !== 'none') {
+              diffs.push('noRev:rev-pill-not-hidden');
+            }
+            // Queued triage chip queued -> inflight keeps attention row height and chip size stable.
+            v.setState({ data: orig, offline: true, queuedTriage: [{ clientOpId: 'op-q', bindingId: 'bind-g10', action: 'defer', status: 'queued' }] });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const qChip = v.querySelector('.fw-queued-chip');
+            const qH = qChip?.closest('.fw-attention-row')?.getBoundingClientRect().height ?? 0;
+            const qW = qChip?.getBoundingClientRect().width ?? 0;
+            v.setState({ queuedTriage: [{ clientOpId: 'op-q', bindingId: 'bind-g10', action: 'defer', status: 'inflight' }] });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const iChip = v.querySelector('.fw-queued-chip');
+            const iH = iChip?.closest('.fw-attention-row')?.getBoundingClientRect().height ?? 0;
+            const iW = iChip?.getBoundingClientRect().width ?? 0;
+            if (qH === 0) diffs.push('queuedChip:missing');
+            if (Math.abs(iW - qW) > 0.01) diffs.push('queuedChipW:' + Math.round((iW - qW) * 100) / 100);
+            v.setState({ offline: false, connectionState: 'live', queuedTriage: [], fetchedAtMs: now });
+            const sc = v.querySelector('.fw-scroll');
+            const ov = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth, sc.scrollWidth - sc.clientWidth);
+            return {
+              diffs,
+              cls: allShifts.reduce((s, e) => s + e.value, 0),
+              clsSrc: [...new Set(allShifts.flatMap((e) => e.sources.filter((s) => s.inFw).map((s) => s.label)))],
+              ov,
+              qRowDelta: Math.round((iH - qH) * 100) / 100,
+            };
+          `);
+          const tag = `band0@${w}x${h}${drawer ? '_dr' : ''}/${theme}/${dir}/s${scale}`;
+          if (res.diffs.length) failures.push(`${tag} diffs=${res.diffs.slice(0, 6).join(';')}`);
+          if (res.cls !== 0) failures.push(`${tag} cls=${res.cls.toFixed(6)}(${res.clsSrc.join(',')})`);
+          if (res.ov !== 0) failures.push(`${tag} ov=${res.ov}`);
+          if (res.qRowDelta !== 0) failures.push(`${tag} queuedRowDelta=${res.qRowDelta}`);
+        }
+      }
+
+      // 3. Forced-colors check + real manual refresh & window=6h switch (fast: 0 Syncing flash; slow: surfaces Syncing with 0px shift).
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      const fcOk = await evalJs<{ liveBorder: string; warnBorder: string; liveShift: number }>(cdp!, `
+        document.documentElement.dir = 'ltr';
+        document.documentElement.style.removeProperty('--imp-text-scale');
+        document.documentElement.style.removeProperty('--imp-density');
+        const v = document.querySelector('imp-flywheel-view');
+        const sc = v.querySelector('.fw-sync-chip');
+        const now = Date.now();
+        v.setState({ offline: false, connectionState: 'live', fetchedAtMs: now });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r1 = sc.getBoundingClientRect();
+        const liveBorder = getComputedStyle(sc).borderTopStyle + ':' + getComputedStyle(sc).borderTopColor;
+        v.setState({ connectionState: 'reconnecting', fetchedAtMs: now - 120_000 });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r2 = sc.getBoundingClientRect();
+        const warnBorder = getComputedStyle(sc).borderTopStyle + ':' + getComputedStyle(sc).borderTopColor;
+        v.setState({ connectionState: 'live', fetchedAtMs: now });
+        return { liveBorder, warnBorder, liveShift: Math.abs(r2.x - r1.x) + Math.abs(r2.y - r1.y) + Math.abs(r2.width - r1.width) + Math.abs(r2.height - r1.height) };
+      `);
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      if (fcOk.liveShift > 0.01) failures.push(`forced-colors syncChip shift=${fcOk.liveShift}`);
+      if (!fcOk.warnBorder.startsWith('solid:') || fcOk.warnBorder === fcOk.liveBorder) {
+        failures.push(`forced-colors border live=${fcOk.liveBorder} warn=${fcOk.warnBorder}`);
+      }
+
+      // Fast manual refresh + window switch (24h -> 6h) must not blink Syncing… or Cached; slow manual refresh surfaces Syncing….
+      dashEtag = '"fw-sync-1"';
+      dashDelayMs = 20;
+      const beforeGets = fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length;
+      await evalJs(cdp!, `
+        // Let the forced-colors -> normal --imp-border-width (1.5px -> 1px) frame settle before measuring refresh CLS.
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => setTimeout(r, 30));
+        const v = document.querySelector('imp-flywheel-view');
+        const sc = v.querySelector('.fw-sync-chip');
+        window.__seenSync = [];
+        window.__syncMo = new MutationObserver(() => window.__seenSync.push(sc.textContent + '|' + (sc.dataset.quiet ?? '')));
+        window.__syncMo.observe(sc, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['data-quiet'] });
+        window.__fwShifts.length = 0;
+        v.querySelector('[data-action="refresh"]').click();
+      `);
+      await waitUntil(() => fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length > beforeGets, 'fast manual refresh GET');
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view [data-action="refresh"]')?.disabled === false`);
+      const fastManual = await evalJs<{ seen: string[]; cls: number; src: string[] }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__syncMo.disconnect();
+        const es = (window.__fwShifts || []).filter((e) => e.sources.some((s) => s.inFw));
+        return {
+          seen: window.__seenSync,
+          cls: es.reduce((s, e) => s + e.value, 0),
+          src: [...new Set(es.flatMap((e) => e.sources.map((s) => s.label)))],
+        };
+      `);
+      if (fastManual.seen.some((s) => s.startsWith('Syncing') || s.startsWith('Cached'))) {
+        failures.push(`fast manual refresh flashed: ${fastManual.seen.join(',')}`);
+      }
+      if (fastManual.cls !== 0) failures.push(`fast manual refresh cls=${fastManual.cls}(${fastManual.src.join(',')})`);
+
+      // Window switch 6h -> 24h -> 6h via real button clicks with 0px shift.
+      dashDelayMs = 0;
+      const winGets0 = fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length;
+      await evalJs(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        window.__winBase = ['.fw-band0', '.fw-band0-start', '.fw-band0-meta', '.fw-rev-pill', '.fw-band0-end', '.fw-main'].map((s) => {
+          const b = v.querySelector(s).getBoundingClientRect();
+          return [s, b.x, b.y, b.width, b.height];
+        });
+        window.__fwShifts.length = 0;
+        v.querySelector('.fw-band0-end [data-window="24h"]').click();
+      `);
+      await waitUntil(() => fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length > winGets0, 'win 24h GET');
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view [data-action="refresh"]')?.disabled === false`);
+      const winGets1 = fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length;
+      await evalJs(cdp!, `document.querySelector('imp-flywheel-view .fw-band0-end [data-window="6h"]').click();`);
+      await waitUntil(() => fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length > winGets1, 'win 6h GET');
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view [data-action="refresh"]')?.disabled === false`);
+      const winRes = await evalJs<{ diffs: string[]; cls: number; src: string[] }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const v = document.querySelector('imp-flywheel-view');
+        const diffs = [];
+        for (const [s, x, y, w, h] of window.__winBase) {
+          const b = v.querySelector(s).getBoundingClientRect();
+          if ([b.x - x, b.y - y, b.width - w, b.height - h].some((d) => Math.abs(d) > 0.01)) {
+            diffs.push(s + ':' + JSON.stringify([b.x - x, b.y - y, b.width - w, b.height - h]));
+          }
+        }
+        const es = (window.__fwShifts || []).filter((e) => e.sources.some((s) => s.inFw));
+        return { diffs, cls: es.reduce((s, e) => s + e.value, 0), src: [...new Set(es.flatMap((e) => e.sources.map((s) => s.label)))] };
+      `);
+      if (winRes.diffs.length) failures.push(`window switch diffs=${winRes.diffs.join(';')}`);
+      if (winRes.cls !== 0) failures.push(`window switch cls=${winRes.cls}(${winRes.src.join(',')})`);
+
+      // Slow held manual refresh: quiet initially (rev dot syncing + tooltip), then surfaces Syncing… after debounce with 0 CLS.
+      holdDashGet = true;
+      await evalJs(cdp!, `
+        window.__fwShifts.length = 0;
+        document.querySelector('imp-flywheel-view [data-action="refresh"]').click();
+      `);
+      await waitUntil(() => heldDashGets.length >= 1, 'held manual refresh GET');
+      const earlySlow = await evalJs<{ text: string; quiet: string | null; revLive: string | null; revTitle: string }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(r));
+        const v = document.querySelector('imp-flywheel-view');
+        const sc = v.querySelector('.fw-sync-chip');
+        const rev = v.querySelector('.fw-rev-pill');
+        return { text: sc.textContent ?? '', quiet: sc.dataset.quiet ?? null, revLive: rev.dataset.live ?? null, revTitle: rev.title };
+      `);
+      if (earlySlow.quiet !== 'true' || earlySlow.revLive !== 'syncing' || !earlySlow.revTitle.includes('Syncing…')) {
+        failures.push(`early slow refresh not quiet-syncing: ${JSON.stringify(earlySlow)}`);
+      }
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view .fw-sync-chip')?.textContent === 'Syncing…' && !document.querySelector('imp-flywheel-view .fw-sync-chip')?.dataset.quiet`, 2_000);
+      holdDashGet = false;
+      releaseDashGets();
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view .fw-sync-chip')?.textContent === 'Live' && document.querySelector('imp-flywheel-view [data-action="refresh"]')?.disabled === false`);
+      const slowCls = await evalJs<number>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return (window.__fwShifts || []).filter((e) => e.sources.some((s) => s.inFw)).reduce((s, e) => s + e.value, 0);
+      `);
+      if (slowCls !== 0) failures.push(`slow manual refresh cls=${slowCls}`);
+
+      // Also verify Workbench topbar sync chip toggle produces 0px shift on visible topbar siblings at 443 & 1440.
+      for (const [tw, th, tm] of [[443, 862, true], [1440, 900, false]] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: tw, height: th, deviceScaleFactor: 1, mobile: tm });
+        const tbDiffs = await evalJs<string[]>(cdp!, `
+          window.dispatchEvent(new Event('resize'));
+          window.__fwCdp.mounted.setOnline(true);
+          await new Promise((r) => setTimeout(r, 40));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const sels = ['.imp-wb-topbar', '.imp-wb-breadcrumb-list', '.imp-wb-reload-btn', '.imp-wb-feedback-btn', 'imp-flywheel-view'];
+          const snap = () => sels.map((s) => { const e = document.querySelector(s); if (!e) return null; const b = e.getBoundingClientRect(); return [s, b.x, b.y, b.width, b.height]; });
+          const a = snap();
+          window.__fwCdp.mounted.setOnline(false);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const b = snap();
+          window.__fwCdp.mounted.setOnline(true);
+          const out = [];
+          for (let i = 0; i < a.length; i++) {
+            if (!a[i] || !b[i]) continue;
+            const d = [1, 2, 3, 4].map((k) => Math.round((b[i][k] - a[i][k]) * 100) / 100);
+            if (d.some((z) => Math.abs(z) > 0.01)) out.push(a[i][0] + ':' + JSON.stringify(d));
+          }
+          return out;
+        `);
+        if (tbDiffs.length) failures.push(`topbar@${tw}x${th} diffs=${tbDiffs.join(';')}`);
+      }
+
+      // 4. Real SSE-triggered revalidation (fast & slow) with mobile Operator Controls sheet open + glance status 0px shift.
+      resetNet();
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/offline-harness?mode=live&inst=cdp-sync-cls&view=flywheel&window=6h` });
+      await waitFor(cdp!, `Boolean(window.__fwOff?.ready && document.querySelector('imp-flywheel-view[data-mobile="true"] .fw-attention-row'))`);
+      await evalJs(cdp!, `document.querySelector('button[data-action="controls"]').click();`);
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open][data-sheet-aux="controls"]')?.dataset.state === 'open'`);
+      await evalJs(cdp!, `
+        const sh = document.querySelector('imp-flywheel-view imp-sheet[open]');
+        await Promise.allSettled(sh.getAnimations({ subtree: true }).map((a) => a.finished));
+        await new Promise((r) => setTimeout(r, 80));
+        const body = sh.querySelector('.fw-drawer-body');
+        body.scrollTop = body.scrollHeight;
+        const row = body.querySelector('[data-control-group="view"] .fw-ctrl-row');
+        const filters = body.querySelector('.fw-ctrl-filters');
+        window.__sseRow = row;
+        window.__sseFiltersY = filters.getBoundingClientRect().y;
+        window.__sseDescs = [];
+        window.__sseMo = new MutationObserver(() => {
+          const d = body.querySelector('[data-control-group="view"] .fw-ctrl-desc');
+          if (d) window.__sseDescs.push(d.textContent ?? '');
+        });
+        window.__sseMo.observe(body, { childList: true, characterData: true, subtree: true });
+      `);
+      // Fast SSE delta (20ms): zero Syncing… flash, same DOM row, 0px filter shift.
+      dashDelayMs = 20;
+      const sseGets0 = fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length;
+      await evalJs(cdp!, `window.__fwOff.emitDelta({ kind: 'delta', storeId: 'default', ops: [{ kind: 'emit_event', eventKind: 'trace.flywheel_triage', target: 'flywheel_binding:b1' }] });`);
+      await waitUntil(() => fwGets.filter((g) => g.url.includes('/api/flywheel/dashboard')).length > sseGets0, 'fast SSE GET');
+      await waitFor(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`);
+      const fastSse = await evalJs<{ descs: string[]; sameRow: boolean; dy: number }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const body = document.querySelector('imp-sheet[open] .fw-drawer-body');
+        return {
+          descs: window.__sseDescs.slice(),
+          sameRow: body.querySelector('[data-control-group="view"] .fw-ctrl-row') === window.__sseRow,
+          dy: Math.round((body.querySelector('.fw-ctrl-filters').getBoundingClientRect().y - window.__sseFiltersY) * 100) / 100,
+        };
+      `);
+      if (fastSse.descs.some((d) => d.includes('Syncing'))) failures.push(`fast SSE flashed in sheet: ${fastSse.descs.join(',')}`);
+      if (!fastSse.sameRow) failures.push('fast SSE replaced sheet row DOM');
+      if (fastSse.dy !== 0) failures.push(`fast SSE shifted filters dy=${fastSse.dy}`);
+
+      // Slow SSE delta (held): surfaces Syncing… in place with 0px shift on filters & same DOM row.
+      dashDelayMs = 0;
+      holdDashGet = true;
+      await evalJs(cdp!, `window.__fwOff.emitDelta({ kind: 'delta', storeId: 'default', ops: [{ kind: 'emit_event', eventKind: 'trace.flywheel_triage', target: 'flywheel_binding:b2' }] });`);
+      await waitUntil(() => heldDashGets.length >= 1, 'slow SSE held GET');
+      await waitFor(cdp!, `document.querySelector('imp-sheet[open] [data-control-group="view"] .fw-ctrl-desc')?.textContent === 'Syncing…'`, 2_000)
+        .catch(() => { failures.push('slow SSE did not surface concise Syncing… in sheet'); });
+      const slowSse = await evalJs<{ sameRow: boolean; dy: number }>(cdp!, `
+        const body = document.querySelector('imp-sheet[open] .fw-drawer-body');
+        return {
+          sameRow: body.querySelector('[data-control-group="view"] .fw-ctrl-row') === window.__sseRow,
+          dy: Math.round((body.querySelector('.fw-ctrl-filters').getBoundingClientRect().y - window.__sseFiltersY) * 100) / 100,
+        };
+      `);
+      holdDashGet = false;
+      releaseDashGets();
+      await waitFor(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`);
+      if (!slowSse.sameRow) failures.push('slow SSE replaced sheet row DOM');
+      if (slowSse.dy !== 0) failures.push(`slow SSE shifted filters dy=${slowSse.dy}`);
+
+      // Glance card .fw-glance-status Live -> Reconnecting -> Offline keeps .fw-glance-title & .fw-glance-metrics at 0px shift.
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+      const glanceDiffs = await evalJs<string[]>(cdp!, `
+        window.__sseMo?.disconnect();
+        const { fwMod } = window.__fwOff;
+        const dash = await (await fetch('/api/flywheel/dashboard?window=6h')).json();
+        dash.verdict = { ...dash.verdict, headline: '3 need you · Shipping 4.4/hr · very long glance headline' };
+        document.getElementById('app').hidden = true;
+        const stage = document.getElementById('glance-stage');
+        stage.hidden = false;
+        stage.style.width = '360px';
+        stage.replaceChildren();
+        const el = document.createElement('imp-flywheel-glance');
+        stage.append(el);
+        const snap = (conn, cachedAtMs) => {
+          el.setSummary(fwMod.projectFlywheelGlanceSummary(dash, { displayMode: 'glance', sizeSlot: 'sm', locked: false, connection: conn, cachedAtMs }), { nowMs: 1700000120000 });
+          return ['.fw-glance-head', '.fw-glance-title', '.fw-glance-metrics'].map((s) => {
+            const b = el.querySelector(s).getBoundingClientRect();
+            return [s, b.x, b.y, b.width, b.height];
+          });
+        };
+        const base = snap('live', null);
+        const diffs = [];
+        for (const [conn, ts] of [['reconnecting', 1700000000000], ['offline', 1700000000000], ['live', null]]) {
+          const cur = snap(conn, ts);
+          for (let i = 0; i < base.length; i++) {
+            const d = [1, 2, 3, 4].map((k) => Math.round((cur[i][k] - base[i][k]) * 100) / 100);
+            if (d.some((z) => Math.abs(z) > 0.01)) diffs.push(conn + ':' + base[i][0] + ':' + JSON.stringify(d));
+          }
+        }
+        return diffs;
+      `);
+      if (glanceDiffs.length) failures.push(`glance diffs=${glanceDiffs.join(';')}`);
+
+      assert.deepEqual(failures, [], `sync layout shift / flash regressions:\n${failures.join('\n')}`);
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => undefined);
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      resetNet();
+    }
   });
 
   it('task-353: applies 0ms optimistic unpark_task control with 500/409 rollback, ok+Undo morph, and imp-triage-sync', async () => {
@@ -5227,8 +6581,820 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       assert.ok(os.padB > 16, `docked drawer padding-block-end wins cascade: ${os.padB}`);
       assert.ok(os.lastBot <= os.bbTop + 1, `docked drawer last child clears bottombar: ${JSON.stringify(os)}`);
       assert.deepEqual(desk['closedSnap'], os.pane, 'closed .fw-scroll remains full-bleed inside pane');
+
+      // 7. Docked drawer wheel/touch + short .fw-drawer-prose vertical chaining, and tablet 1024x640 overlay drawer scroll.
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 520, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      const proseProbe = await evalJs<{ obX: string; obY: string; nonOv: boolean; drSh: number; drCh: number; stBefore: number; pt: { x: number; y: number } }>(cdp!, `
+        window.dispatchEvent(new Event('resize'));
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({
+          taskDetail: {
+            taskId: 'task-6710', loading: false, error: null, title: 'Short prose task',
+            description: 'Concise two-line summary that does not overflow prose cap.', status: 'in_progress', priority: 1,
+            owner: null, parkedReason: null, blockerSummary: null, blockerCategory: null,
+            waitingOnViewer: false, ready: true, unblocksCount: 0,
+            dependsOn: Array.from({ length: 6 }, (_, i) => ({ id: 'task-dep-' + i, title: 'Dependency ' + i, status: 'done', terminal: true })),
+            unblocks: [], proseMissingDeps: [], reviewCount: 0, latestVerdict: null, threadId: null,
+            changeRef: null,
+            timeline: Array.from({ length: 6 }, (_, i) => ({ label: 'Activity event ' + i + ' with extra detail text', ts_ms: Date.now() - i * 60_000 })),
+          },
+        });
+        v.openDrawer({ kind: 'task', id: 'task-6710' }, null, { emit: false });
+        await new Promise((r) => setTimeout(r, 350));
+        const dr = v.querySelector('imp-drawer[open][pin="docked"]');
+        const prose = dr.querySelector('.fw-drawer-prose');
+        prose.scrollIntoView({ block: 'center' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const pcs = getComputedStyle(prose);
+        const pr = prose.getBoundingClientRect();
+        return {
+          obX: pcs.overscrollBehaviorX,
+          obY: pcs.overscrollBehaviorY,
+          nonOv: prose.scrollHeight <= prose.clientHeight,
+          drSh: dr.scrollHeight,
+          drCh: dr.clientHeight,
+          stBefore: dr.scrollTop,
+          pt: { x: Math.round(pr.left + pr.width / 2), y: Math.round(pr.top + pr.height / 2) },
+        };
+      `);
+      assert.equal(proseProbe.obX, 'contain');
+      assert.equal(proseProbe.obY, 'auto', 'desktop .fw-drawer-prose must chain vertical scroll');
+      assert.equal(proseProbe.nonOv, true);
+      assert.ok(proseProbe.drSh > proseProbe.drCh + 40, `docked task drawer must overflow at 520px: ${JSON.stringify(proseProbe)}`);
+      const proseDelta = proseProbe.stBefore + proseProbe.drCh + 40 < proseProbe.drSh ? 200 : -200;
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: proseProbe.pt.x, y: proseProbe.pt.y, deltaX: 0, deltaY: proseDelta });
+      await new Promise((r) => setTimeout(r, 140));
+      const proseWheelSt = await evalJs<number>(cdp!, `return document.querySelector('imp-flywheel-view imp-drawer[open][pin="docked"]').scrollTop;`);
+      assert.ok(
+        proseDelta > 0 ? proseWheelSt > proseProbe.stBefore + 20 : proseWheelSt < proseProbe.stBefore - 20,
+        `wheel over non-overflowing .fw-drawer-prose must scroll docked drawer: ${proseProbe.stBefore} -> ${proseWheelSt} (delta=${proseDelta})`,
+      );
+
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 640, deviceScaleFactor: 1, mobile: false });
+      await evalJs(cdp!, `
+        window.dispatchEvent(new Event('resize'));
+        const v = document.querySelector('imp-flywheel-view');
+        v.openDrawer({ kind: 'suite', id: 'arch-oss' }, null, { emit: false });
+      `);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])[data-state="open"]'))`);
+      const ovGeom = await evalJs<{ ch: number; sh: number; edgeTa: string; pt: { x: number; y: number } }>(cdp!, `
+        await new Promise((r) => setTimeout(r, 300));
+        const dr = document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])');
+        dr.scrollTop = 0;
+        const r = dr.getBoundingClientRect();
+        return {
+          ch: dr.clientHeight,
+          sh: dr.scrollHeight,
+          edgeTa: getComputedStyle(dr.querySelector('.imp-drawer-edge')).touchAction,
+          pt: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height * 0.65) },
+        };
+      `);
+      assert.equal(ovGeom.edgeTa, 'pan-y', 'overlay .fw-detail-drawer edge keeps touch-action: pan-y');
+      assert.ok(ovGeom.sh > ovGeom.ch + 100, `overlay drawer must overflow: ${JSON.stringify(ovGeom)}`);
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: ovGeom.pt.x, y: ovGeom.pt.y, deltaX: 0, deltaY: 240 });
+      await new Promise((r) => setTimeout(r, 140));
+      const ovWheelSt = await evalJs<number>(cdp!, `return document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])').scrollTop;`);
+      assert.ok(ovWheelSt > 40, `wheel must scroll overlay .fw-detail-drawer, got ${ovWheelSt}`);
+      await evalJs(cdp!, `
+        document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])').scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+      await touchDrag(ovGeom.pt.x, ovGeom.pt.y, ovGeom.pt.y - 200, 8, 14);
+      const ovTouch = await evalJs<{ st: number; lastBot: number }>(cdp!, `
+        const dr = document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])');
+        const st = dr.scrollTop;
+        dr.scrollTop = dr.scrollHeight;
+        const lastBot = Math.round(dr.querySelector('.fw-drawer-body').lastElementChild.getBoundingClientRect().bottom);
+        return { st, lastBot };
+      `);
+      assert.ok(ovTouch.st > 40, `touch must scroll overlay .fw-detail-drawer, got ${ovTouch.st}`);
+      assert.ok(ovTouch.lastBot <= 640, `overlay drawer last child reachable at maxScrollTop: ${ovTouch.lastBot}`);
       assert.deepEqual(cdp!.consoleErrors, []);
     } finally {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      resetNet();
+    }
+  });
+
+  it('renders a single-row 1x5 interlocking chevron pipeline with semantic health across mobile/tablet/desktop, LTR/RTL, dark/light/mono, forced-colors, scaling & CLS <= 0.01', async () => {
+    resetNet();
+    sim = createSim('clear');
+    cdp!.consoleErrors.length = 0;
+    const baseDash = buildDashboard(sim, '6h', 'all', 'all');
+    const baseHealth = buildHealth(sim);
+    const sampleDash = {
+      ...baseDash,
+      summary: {
+        ...baseDash.summary,
+        queued: 10,
+        ready: 0,
+        dag_waiting: 10,
+        attention_blocked: 0,
+        stopped: 0,
+        working: 9,
+        in_review: 2,
+        in_flight: 11,
+        approved: 0,
+        approved_in_batch: 0,
+        approved_waiting_batch: 0,
+        submitted: 4,
+        live_promoted_rev: 512,
+        promoting_target_tip: 520,
+        landed_in_window: 12,
+        landed_today: 39,
+        changes_per_hr: 2,
+        closed_no_change_in_window: 0,
+        bottleneck_stage: 'in_review',
+        bottleneck_reason: 'review queue depth',
+      },
+    };
+    const hugeDash = {
+      ...sampleDash,
+      window: '24h',
+      summary: {
+        ...sampleDash.summary,
+        queued: 9_999,
+        ready: 9_999,
+        dag_waiting: 0,
+        in_flight: 1_234,
+        working: 1_000,
+        in_review: 234,
+        approved: 0,
+        submitted: 9_999,
+        landed_in_window: 9_999,
+      },
+    };
+    const incidentDash = {
+      ...sampleDash,
+      window: '24h',
+      summary: {
+        ...sampleDash.summary,
+        queued: 7,
+        ready: 5,
+        dag_waiting: 0,
+        attention_blocked: 2,
+        approved: 3,
+        approved_in_batch: 1,
+        approved_waiting_batch: 2,
+        submitted: 2,
+        landed_in_window: 86,
+        bottleneck_stage: 'in_review',
+        bottleneck_reason: 'review queue depth',
+      },
+      lane_health: {
+        ...baseDash.lane_health,
+        circuit_breaker: { state: 'open', label: 'Open', circuit_open: true, external_pause_active: false, parked_count: 2, parked_items: [] },
+        submit_lane: { state: 'paused', paused: true, pause_reason: 'freeze', queued: 3, consecutive_errors: 0, last_error: null },
+        promote_lane: { state: 'blocked', paused: false, promoting: 2, live_promoted_rev: 512, target_tip: 520, blocked_culprit_rev: 519, last_error: 'Canary probe timed out' },
+      },
+    };
+    const healthyDash = {
+      ...sampleDash,
+      window: '24h',
+      summary: {
+        ...sampleDash.summary,
+        bottleneck_stage: null,
+        bottleneck_reason: null,
+      },
+    };
+
+    try {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(cdp!, `/All clear/i.test(document.querySelector('imp-flywheel-view .fw-verdict-headline')?.textContent ?? '') && Boolean(document.querySelector('imp-flywheel-view [data-band="pipeline"] .fw-stage-tile'))`);
+
+      const inspectPipeline = () =>
+        evalJs<{
+          tag: string;
+          role: string;
+          ids: string[];
+          liTags: string[];
+          topSpread: number;
+          lefts: number[];
+          rights: number[];
+          docOv: number;
+          scOv: number;
+          bandOv: number;
+          gridOv: number;
+          clipped: string[];
+          minFontPx: number;
+          undersized: string[];
+          overlaps: string[];
+          lowContrast: string[];
+          lowSeamContrast: string[];
+          tabularOk: boolean;
+          subDisplays: string[];
+          infoDisplays: string[];
+          ariaLabels: string[];
+          states: Array<{
+            id: string;
+            state: string;
+            tone: string;
+            bn: boolean;
+            sel: boolean;
+            fw: number;
+            tileClip: string;
+            btnClip: string;
+            btnBefore: string;
+            chevClip: string;
+            fillClip: string;
+            chevH: number;
+            chevScaleX: number;
+            chevSkewB: number;
+            fillBg: string;
+            ringBg: string;
+            flagVisible: boolean;
+            reasonText: string;
+            reasonVisible: boolean;
+            dotRadius: number;
+            dotTransform: string;
+          }>;
+          tileH: number;
+          gridH: number;
+          selBgDiff: boolean;
+        }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          const sc = v.querySelector('.fw-scroll');
+          const band = v.querySelector('[data-band="pipeline"]');
+          const grid = band.querySelector('.fw-stage-grid');
+          const tiles = [...grid.querySelectorAll('.fw-stage-tile')];
+          const rects = tiles.map((t) => t.getBoundingClientRect());
+          const tops = rects.map((r) => r.top);
+          const cv = document.createElement('canvas');
+          cv.width = 1; cv.height = 1;
+          const cx = cv.getContext('2d', { willReadFrequently: true });
+          const rgba = (c) => {
+            if (!c || c === 'transparent') return [0, 0, 0, 0];
+            cx.clearRect(0, 0, 1, 1);
+            cx.fillStyle = 'rgba(0,0,0,0)';
+            cx.fillStyle = c;
+            cx.fillRect(0, 0, 1, 1);
+            const d = cx.getImageData(0, 0, 1, 1).data;
+            return [d[0], d[1], d[2], d[3] / 255];
+          };
+          const comp = (fg, bg) => {
+            const a = fg[3];
+            return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+          };
+          const effBg = (el) => {
+            const stack = [];
+            for (let cur = el; cur; cur = cur.parentElement) stack.push(rgba(getComputedStyle(cur).backgroundColor));
+            let acc = [255, 255, 255, 1];
+            for (let i = stack.length - 1; i >= 0; i--) acc = comp(stack[i], acc);
+            return acc;
+          };
+          const lum = (c) => {
+            const ch = (n) => { const s = n / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2]);
+          };
+          const cr = (fg, bg) => {
+            const [l1, l2] = [lum(comp(fg, bg)), lum(bg)].sort((a, b) => b - a);
+            return (l1 + 0.05) / (l2 + 0.05);
+          };
+          const clipped = [];
+          const lowContrast = [];
+          const lowSeamContrast = [];
+          let minFontPx = Infinity;
+          let tabularOk = true;
+          const states = tiles.map((t, i) => {
+            const btn = t.querySelector('.fw-stage-btn');
+            const lbl = t.querySelector('.fw-stage-label');
+            const cnt = t.querySelector('.fw-stage-count');
+            const sub = t.querySelector('.fw-stage-sub');
+            const flag = t.querySelector('.fw-stage-flag');
+            const dot = flag?.querySelector('.fw-lane-dot') ?? null;
+            const reason = flag?.querySelector('.fw-stage-reason') ?? null;
+            if (lbl.scrollWidth > lbl.clientWidth + 1 || lbl.getBoundingClientRect().height < 10) {
+              clipped.push(t.dataset.stage + ':label(' + lbl.scrollWidth + '>' + lbl.clientWidth + ')');
+            }
+            if (cnt.scrollWidth > cnt.clientWidth + 1 || cnt.getBoundingClientRect().height < 10) {
+              clipped.push(t.dataset.stage + ':count(' + cnt.scrollWidth + '>' + cnt.clientWidth + ')');
+            }
+            const cntCs = getComputedStyle(cnt);
+            if (!cntCs.fontVariantNumeric.includes('tabular-nums')) tabularOk = false;
+            const chev = getComputedStyle(t, '::before');
+            const fill = getComputedStyle(t, '::after');
+            const paintedBg = comp(rgba(fill.backgroundColor), effBg(t));
+            for (const el of [lbl, cnt, sub, reason]) {
+              if (!el) continue;
+              const cs = getComputedStyle(el);
+              if (cs.display === 'none') continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              minFontPx = Math.min(minFontPx, parseFloat(cs.fontSize));
+              const ratio = cr(rgba(cs.color), paintedBg);
+              if (ratio < 4.5) lowContrast.push(t.dataset.stage + ':' + el.className + ':' + ratio.toFixed(2));
+            }
+            if (i < tiles.length - 1) {
+              const nextChev = getComputedStyle(tiles[i + 1], '::before');
+              const nextBg = comp(rgba(getComputedStyle(tiles[i + 1], '::after').backgroundColor), effBg(tiles[i + 1]));
+              const zCur = parseInt(chev.zIndex, 10) || 0;
+              const zNext = parseInt(nextChev.zIndex, 10) || 0;
+              const seamColor = rgba((zCur > zNext ? chev : nextChev).backgroundColor);
+              const sr = Math.min(cr(seamColor, paintedBg), cr(seamColor, nextBg));
+              if (sr < 3.0) lowSeamContrast.push(t.dataset.stage + ':seam:' + sr.toFixed(2));
+            }
+            const flagR = flag ? flag.getBoundingClientRect() : null;
+            const flagVisible = Boolean(flag && !flag.hidden && flagR && flagR.width > 0 && flagR.height > 0);
+            const dotCs = dot ? getComputedStyle(dot) : null;
+            if (flagVisible && dotCs) {
+              const dr = cr(rgba(dotCs.backgroundColor), paintedBg);
+              if (dr < 3.0) lowSeamContrast.push(t.dataset.stage + ':dot:' + dr.toFixed(2));
+            }
+            const reasonR = reason ? reason.getBoundingClientRect() : null;
+            const m = /^matrix\\(([^)]+)\\)$/.exec(chev.transform);
+            const chevScaleX = m ? parseFloat(m[1].split(',')[0]) : 1;
+            const chevSkewB = m ? parseFloat(m[1].split(',')[1]) : 0;
+            return {
+              id: t.dataset.stage,
+              state: t.dataset.state ?? '',
+              tone: t.dataset.tone ?? '',
+              bn: t.dataset.bottleneck === 'true',
+              sel: t.dataset.selected === 'true',
+              fw: parseInt(cntCs.fontWeight, 10) || 0,
+              tileClip: getComputedStyle(t).clipPath,
+              btnClip: getComputedStyle(btn).clipPath,
+              btnBefore: getComputedStyle(btn, '::before').content,
+              chevClip: chev.clipPath,
+              fillClip: fill.clipPath,
+              chevH: parseFloat(chev.height) || 0,
+              chevScaleX,
+              chevSkewB,
+              fillBg: paintedBg.map(Math.round).join(','),
+              ringBg: rgba(chev.backgroundColor).map(Math.round).join(','),
+              flagVisible,
+              reasonText: reason?.textContent ?? '',
+              reasonVisible: Boolean(flagVisible && reasonR && reasonR.width > 0 && reasonR.height > 0),
+              dotRadius: dotCs ? parseFloat(dotCs.borderTopLeftRadius) || 0 : 0,
+              dotTransform: dotCs ? dotCs.transform : 'none',
+            };
+          });
+          const btns = [...grid.querySelectorAll('button')].filter((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(b).visibility !== 'hidden';
+          });
+          const undersized = [];
+          for (const b of btns) {
+            const r = b.getBoundingClientRect();
+            if (r.width < 43.5 || r.height < 43.5) undersized.push(b.className + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+          const overlaps = [];
+          for (let i = 0; i < btns.length; i++) {
+            for (let j = i + 1; j < btns.length; j++) {
+              const a = btns[i].getBoundingClientRect(), b = btns[j].getBoundingClientRect();
+              const ow = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const oh = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (ow > 0.5 && oh > 0.5) overlaps.push(btns[i].className + 'x' + btns[j].className + ':' + Math.round(ow) + 'x' + Math.round(oh));
+            }
+          }
+          const selState = states.find((s) => s.sel);
+          return {
+            tag: grid.tagName,
+            role: grid.getAttribute('role') ?? '',
+            ids: tiles.map((t) => t.dataset.stage),
+            liTags: tiles.map((t) => t.tagName),
+            topSpread: Number((Math.max(...tops) - Math.min(...tops)).toFixed(2)),
+            lefts: rects.map((r) => r.left),
+            rights: rects.map((r) => r.right),
+            docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+            scOv: Math.max(0, sc.scrollWidth - sc.clientWidth),
+            bandOv: Math.max(0, band.scrollWidth - band.clientWidth),
+            gridOv: Math.max(0, grid.scrollWidth - grid.clientWidth),
+            clipped,
+            minFontPx,
+            undersized,
+            overlaps,
+            lowContrast,
+            lowSeamContrast,
+            tabularOk,
+            subDisplays: tiles.map((t) => getComputedStyle(t.querySelector('.fw-stage-sub')).display),
+            infoDisplays: tiles.map((t) => getComputedStyle(t.querySelector('.fw-kpi-info-btn')).display),
+            ariaLabels: tiles.map((t) => t.querySelector('.fw-stage-btn').getAttribute('aria-label') ?? ''),
+            states,
+            tileH: Math.round(rects[0].height),
+            gridH: Math.round(grid.getBoundingClientRect().height),
+            selBgDiff: Boolean(selState && selState.fillBg !== states[4].fillBg),
+          };
+        `);
+
+      const matrix: ReadonlyArray<{
+        w: number;
+        h: number;
+        mobile: boolean;
+        coarse: boolean;
+        dir: 'ltr' | 'rtl';
+        scheme: 'dark' | 'light';
+        mono?: boolean;
+        mode?: 'sample' | 'huge' | 'incident' | 'healthy';
+        selected?: 'queued' | 'in_flight' | 'approved';
+        shot?: string;
+      }> = [
+        { w: 443, h: 862, mobile: true, coarse: true, dir: 'ltr', scheme: 'dark', mono: true, shot: 'fw_pipe_443_od_ltr' },
+        { w: 443, h: 862, mobile: true, coarse: true, dir: 'ltr', scheme: 'dark', mode: 'incident', selected: 'approved', shot: 'fw_pipe_443_incident' },
+        { w: 443, h: 862, mobile: true, coarse: true, dir: 'rtl', scheme: 'light', selected: 'queued', shot: 'fw_pipe_443_light_rtl' },
+        { w: 443, h: 862, mobile: true, coarse: true, dir: 'ltr', scheme: 'light', mode: 'huge' },
+        { w: 375, h: 812, mobile: true, coarse: true, dir: 'ltr', scheme: 'dark', mono: true, mode: 'huge', selected: 'queued', shot: 'fw_pipe_375_od_huge' },
+        { w: 375, h: 812, mobile: true, coarse: true, dir: 'rtl', scheme: 'dark' },
+        { w: 375, h: 812, mobile: true, coarse: true, dir: 'ltr', scheme: 'light', mode: 'huge' },
+        { w: 360, h: 800, mobile: true, coarse: true, dir: 'ltr', scheme: 'dark', mono: true, mode: 'huge' },
+        { w: 320, h: 568, mobile: true, coarse: true, dir: 'ltr', scheme: 'dark', mono: true, mode: 'huge', shot: 'fw_pipe_320_od_huge' },
+        { w: 768, h: 1024, mobile: false, coarse: true, dir: 'ltr', scheme: 'dark', mono: true, mode: 'huge', shot: 'fw_pipe_768_od_ltr' },
+        { w: 768, h: 1024, mobile: false, coarse: true, dir: 'rtl', scheme: 'light', selected: 'queued' },
+        { w: 1024, h: 768, mobile: false, coarse: false, dir: 'ltr', scheme: 'dark', mono: true, mode: 'huge' },
+        { w: 1440, h: 900, mobile: false, coarse: false, dir: 'ltr', scheme: 'dark', mono: true, selected: 'approved', shot: 'fw_pipe_1440_od_ltr' },
+        { w: 1440, h: 900, mobile: false, coarse: false, dir: 'ltr', scheme: 'dark', mono: true, mode: 'incident', shot: 'fw_pipe_1440_od_incident' },
+        { w: 1440, h: 900, mobile: false, coarse: false, dir: 'ltr', scheme: 'light', mode: 'incident', shot: 'fw_pipe_1440_light_incident' },
+        { w: 1440, h: 900, mobile: false, coarse: false, dir: 'ltr', scheme: 'light', mode: 'healthy', shot: 'fw_pipe_1440_light_ltr' },
+        { w: 1440, h: 900, mobile: false, coarse: false, dir: 'rtl', scheme: 'dark', selected: 'queued', shot: 'fw_pipe_1440_dark_rtl' },
+        { w: 1680, h: 1822, mobile: false, coarse: false, dir: 'ltr', scheme: 'dark', mono: true, selected: 'approved', shot: 'fw_pipe_1680_od_ltr' },
+        { w: 1680, h: 1822, mobile: false, coarse: false, dir: 'rtl', scheme: 'light', mode: 'incident', selected: 'in_flight' },
+      ];
+
+      for (const c of matrix) {
+        const mode = c.mode ?? 'sample';
+        const dash = mode === 'huge' ? hugeDash : mode === 'incident' ? incidentDash : mode === 'healthy' ? healthyDash : sampleDash;
+        const tag = `${c.w}x${c.h} ${c.dir} ${c.scheme}${c.mono ? ' mono' : ''} ${mode}${c.selected ? ` sel=${c.selected}` : ''}`;
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: c.w, height: c.h, deviceScaleFactor: 2, mobile: c.coarse });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: c.coarse });
+        await evalJs(cdp!, `
+          document.documentElement.setAttribute('dir', '${c.dir}');
+          window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${c.scheme}' });
+          if (${Boolean(c.mono)}) document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+          else document.documentElement.removeAttribute('data-theme');
+          const v = document.querySelector('imp-flywheel-view');
+          v.closeDrawer?.({ emit: false, restoreFocus: false });
+          v.setState({
+            data: ${JSON.stringify(dash)},
+            health: ${JSON.stringify(baseHealth)},
+            stageFilter: ${c.selected ? JSON.stringify(c.selected) : 'null'},
+          });
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        const p = await inspectPipeline();
+        assert.equal(p.tag, 'OL', `${tag}: semantic <ol>`);
+        assert.equal(p.role, 'list', `${tag}: role=list`);
+        assert.deepEqual(p.liTags, ['LI', 'LI', 'LI', 'LI', 'LI'], `${tag}: 5 <li> stages`);
+        assert.deepEqual(p.ids, ['queued', 'in_flight', 'approved', 'promoting', 'landed'], `${tag}: canonical order`);
+        assert.ok(p.topSpread <= 1, `${tag}: single row equal top (spread=${p.topSpread})`);
+        for (let i = 0; i < 5; i++) {
+          const st = p.states[i]!;
+          assert.equal(st.tileClip, 'none', `${tag}: tile ${st.id} unclipped`);
+          assert.equal(st.btnClip, 'none', `${tag}: button ${st.id} unclipped`);
+          assert.equal(st.btnBefore, 'none', `${tag}: no top dot on ${st.id}`);
+          assert.match(st.chevClip, /^polygon\(/, `${tag}: chevron border polygon on ${st.id}`);
+          assert.match(st.fillClip, /^polygon\(/, `${tag}: chevron fill polygon on ${st.id}`);
+          assert.ok(Math.abs(st.chevH - p.tileH) <= 1.5, `${tag}: full-height chevron ${st.id} (${st.chevH} vs ${p.tileH})`);
+          assert.equal(st.chevSkewB, 0, `${tag}: no rotated top arrowhead on ${st.id}`);
+          assert.equal(st.chevScaleX, c.dir === 'rtl' ? -1 : 1, `${tag}: chevron direction ${st.id}`);
+          if (i < 4) {
+            if (c.dir === 'ltr') {
+              assert.ok(p.lefts[i]! < p.lefts[i + 1]! && p.rights[i]! <= p.lefts[i + 1]! + 0.5, `${tag}: LTR order at ${i}`);
+            } else {
+              assert.ok(p.rights[i]! > p.rights[i + 1]! && p.lefts[i]! >= p.rights[i + 1]! - 0.5, `${tag}: RTL order at ${i}`);
+            }
+          }
+        }
+        // First stage flat start, last stage flat end (no trailing point after Landed).
+        assert.match(p.states[0]!.chevClip, /^polygon\(0px 0px, .*, 0px 50%\)$/, `${tag}: flat start on queued`);
+        assert.match(p.states[4]!.chevClip, /^polygon\(0px 0px, (?:100%|calc\(100% - 0px\)) 0px, 100% 50%,/, `${tag}: flat end on landed`);
+        // Semantic problem-only health: healthy stages (incl. Landed) stay calm neutral with zero decorative dot.
+        if (mode === 'healthy') {
+          assert.deepEqual(p.states.map((s) => s.tone), ['neutral', 'neutral', 'neutral', 'neutral', 'neutral'], `${tag}: all neutral`);
+          assert.deepEqual(p.states.map((s) => s.flagVisible), [false, false, false, false, false], `${tag}: zero decorative dots`);
+          assert.equal(new Set(p.states.map((s) => s.fillBg)).size, 1, `${tag}: uniform calm neutral fill`);
+          assert.equal(new Set(p.states.map((s) => s.ringBg)).size, 1, `${tag}: uniform neutral chevron seam`);
+        } else if (mode === 'incident') {
+          assert.deepEqual(p.states.map((s) => s.tone), ['danger', 'warn', 'warn', 'danger', 'neutral'], `${tag}: incident tones`);
+          assert.deepEqual(p.states.map((s) => s.flagVisible), [true, true, true, true, false], `${tag}: flags only on problem stages`);
+          assert.deepEqual(p.states.map((s) => s.reasonText), ['Breaker open', 'Bottleneck', 'Paused', 'Blocked @519', '']);
+          // Non-color shapes: danger = upright square, warn = rotated diamond.
+          assert.ok(p.states[0]!.dotTransform === 'none' && p.states[0]!.dotRadius < 3, `${tag}: danger square queued`);
+          assert.ok(p.states[1]!.dotTransform !== 'none' && p.states[1]!.dotRadius < 3, `${tag}: warn diamond in_flight`);
+          assert.ok(p.states[2]!.dotTransform !== 'none' && p.states[2]!.dotRadius < 3, `${tag}: warn diamond approved`);
+          assert.ok(p.states[3]!.dotTransform === 'none' && p.states[3]!.dotRadius < 3, `${tag}: danger square promoting`);
+          if (!c.selected) {
+            assert.notEqual(p.states[0]!.fillBg, p.states[4]!.fillBg, `${tag}: danger fill distinct from neutral`);
+            assert.notEqual(p.states[1]!.fillBg, p.states[4]!.fillBg, `${tag}: warn fill distinct from neutral`);
+            assert.notEqual(p.states[0]!.fillBg, p.states[1]!.fillBg, `${tag}: danger fill distinct from warn`);
+          }
+          if (c.w >= 1024) {
+            assert.deepEqual(p.states.map((s) => s.reasonVisible), [true, true, true, true, false], `${tag}: inline reasons visible on desktop`);
+          }
+        } else {
+          assert.deepEqual(p.states.map((s) => s.tone), ['neutral', 'warn', 'neutral', 'neutral', 'neutral'], `${tag}: only bottleneck tinted`);
+          assert.deepEqual(p.states.map((s) => s.flagVisible), [false, true, false, false, false], `${tag}: only bottleneck flagged`);
+          assert.equal(p.states[0]!.state, 'active');
+          assert.ok(p.states[0]!.fw >= 600, `${tag}: active count semibold`);
+          assert.equal(p.states[1]!.bn, true);
+          assert.equal(p.states[1]!.reasonText, 'Bottleneck');
+          assert.ok(p.states[1]!.dotTransform !== 'none' && p.states[1]!.dotRadius < 3, `${tag}: bottleneck diamond mark`);
+          assert.equal(p.states[2]!.state, 'idle');
+          assert.equal(p.states[2]!.fw, 400, `${tag}: idle count regular weight`);
+          assert.equal(p.states[3]!.fillBg, p.states[4]!.fillBg, `${tag}: healthy promoting & landed share neutral fill`);
+          assert.match(p.ariaLabels[0]!, mode === 'huge' ? /^Stage 1 of 5, Queued: 9,999 / : /^Stage 1 of 5, Queued: 10 /);
+          assert.match(p.ariaLabels[1]!, /^Stage 2 of 5, In Flight: .*Bottleneck: review queue depth$/);
+          assert.match(p.ariaLabels[3]!, /^Stage 4 of 5, Promoting: /);
+          assert.match(p.ariaLabels[4]!, mode === 'huge' ? /^Stage 5 of 5, Landed \(24h\): 9,999 / : /^Stage 5 of 5, Landed \(6h\): 12 /);
+        }
+        if (c.selected) {
+          const sel = p.states.find((s) => s.id === c.selected)!;
+          assert.equal(sel.sel, true, `${tag}: ${c.selected} selected`);
+          assert.equal(p.selBgDiff, true, `${tag}: selected background distinct`);
+        }
+        assert.equal(p.docOv, 0, `${tag}: 0px doc overflow`);
+        assert.equal(p.scOv, 0, `${tag}: 0px scroll overflow`);
+        assert.equal(p.bandOv, 0, `${tag}: 0px band overflow`);
+        assert.equal(p.gridOv, 0, `${tag}: 0px grid overflow`);
+        assert.deepEqual(p.clipped, [], `${tag}: unclipped labels & counts`);
+        assert.ok(p.minFontPx >= 11, `${tag}: font floor >= 11px (got ${p.minFontPx})`);
+        assert.equal(p.tabularOk, true, `${tag}: tabular-nums counts`);
+        assert.deepEqual(p.overlaps, [], `${tag}: 0px button hit-box overlap`);
+        if (c.coarse) assert.deepEqual(p.undersized, [], `${tag}: >= 44x44px coarse hit targets`);
+        assert.deepEqual(p.lowContrast, [], `${tag}: WCAG AA >= 4.5 text contrast`);
+        assert.deepEqual(p.lowSeamContrast, [], `${tag}: WCAG >= 3.0 chevron seam & status dot contrast`);
+        if (c.mobile) {
+          assert.deepEqual(p.subDisplays, ['none', 'none', 'none', 'none', 'none'], `${tag}: sub tucked on mobile`);
+          assert.deepEqual(p.infoDisplays, ['none', 'none', 'none', 'none', 'none'], `${tag}: info tucked on mobile`);
+          assert.ok(p.tileH <= 56, `${tag}: compact mobile stage height <= 56px (got ${p.tileH})`);
+        } else {
+          assert.ok(p.infoDisplays.every((d) => d !== 'none'), `${tag}: info buttons visible on desktop/tablet`);
+          assert.ok(p.subDisplays.every((d) => d !== 'none'), `${tag}: sub visible on desktop/tablet`);
+        }
+        if (c.shot) await saveShot(cdp!, c.shot);
+      }
+
+      // Desktop stage-filter toggle, clear-stage-filter, unclipped :focus-visible & preserveDom SSE update.
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      const tabFocus = async (sel: string): Promise<void> => {
+        await evalJs(cdp!, `
+          const target = document.querySelector(${JSON.stringify(sel)});
+          document.getElementById('__fw-pipe-fv')?.remove();
+          const s = document.createElement('span');
+          s.id = '__fw-pipe-fv';
+          s.tabIndex = 0;
+          s.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1px;height:1px;opacity:0;pointer-events:none;';
+          target.parentElement.insertBefore(s, target);
+          s.focus({ preventScroll: true });
+        `);
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+        await evalJs(cdp!, `document.getElementById('__fw-pipe-fv')?.remove();`);
+      };
+      await tabFocus('[data-band="pipeline"] .fw-stage-tile[data-stage="queued"] .fw-stage-btn');
+      const deskFlow = await evalJs<Record<string, unknown>>(cdp!, `
+        document.documentElement.setAttribute('dir', 'ltr');
+        document.documentElement.removeAttribute('data-theme');
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(sampleDash)}, stageFilter: null });
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(r));
+        const band = v.querySelector('[data-band="pipeline"]');
+        const qTile = band.querySelector('.fw-stage-tile[data-stage="queued"]');
+        const qBtn = qTile.querySelector('.fw-stage-btn');
+        const beforeRefs = [...band.querySelectorAll('.fw-stage-grid, .fw-stage-tile, .fw-stage-btn, .fw-stage-label, .fw-stage-count, .fw-stage-flag, .fw-stage-sub, .fw-kpi-info-btn')];
+        qBtn.click();
+        const pressedOn = qBtn.getAttribute('aria-pressed');
+        const selOn = qTile.dataset.selected;
+        const chip = v.querySelector('[data-action="clear-stage-filter"]');
+        const chipText = chip.hidden ? '' : chip.textContent;
+        qBtn.focus({ focusVisible: true });
+        v.setState({ data: ${JSON.stringify(hugeDash)} });
+        const afterRefs = [...band.querySelectorAll('.fw-stage-grid, .fw-stage-tile, .fw-stage-btn, .fw-stage-label, .fw-stage-count, .fw-stage-flag, .fw-stage-sub, .fw-kpi-info-btn')];
+        const sameDom = beforeRefs.length === afterRefs.length && beforeRefs.every((n, i) => n === afterRefs[i]);
+        const keptFocus = document.activeElement === qBtn;
+        const updatedCount = qTile.querySelector('.fw-stage-count').textContent;
+        chip.click();
+        const pressedAfterClear = qBtn.getAttribute('aria-pressed');
+        const selAfterClear = qTile.dataset.selected ?? null;
+        qBtn.click();
+        qBtn.click();
+        const pressedAfterToggleOff = qBtn.getAttribute('aria-pressed');
+        const br = band.getBoundingClientRect();
+        const focusClips = [];
+        for (const sel of [
+          '.fw-stage-tile[data-stage="queued"] .fw-stage-btn',
+          '.fw-stage-tile[data-stage="landed"] .fw-stage-btn',
+          '.fw-stage-tile[data-stage="landed"] .fw-kpi-info-btn',
+        ]) {
+          const el = band.querySelector(sel);
+          el.focus({ focusVisible: true });
+          const cs = getComputedStyle(el);
+          const ow = cs.outlineStyle === 'none' ? 0 : parseFloat(cs.outlineWidth);
+          const pad = ow + (parseFloat(cs.outlineOffset) || 0);
+          const r = el.getBoundingClientRect();
+          if (!el.matches(':focus-visible') || ow < 2 || r.left - pad < br.left - 0.5 || r.right + pad > br.right + 0.5 || r.top - pad < br.top - 0.5 || r.bottom + pad > br.bottom + 0.5) {
+            focusClips.push(sel + ':ow=' + ow + ',pad=' + pad);
+          }
+        }
+        v.setState({ data: ${JSON.stringify(incidentDash)} });
+        band.querySelector('.fw-stage-tile[data-stage="promoting"] .fw-kpi-info-btn').click();
+        const pop = [...document.querySelectorAll('imp-popover')].find((p) => p.open);
+        const popNotice = pop?.querySelector('[data-part="kpi-health"]');
+        const popTone = popNotice?.getAttribute('data-tone') ?? '';
+        const popExplains = Boolean(popNotice && /Promote blocked on @519.*Canary probe timed out/.test(popNotice.textContent ?? ''));
+        band.querySelector('.fw-stage-tile[data-stage="landed"] .fw-kpi-info-btn').click();
+        const healthyPop = [...document.querySelectorAll('imp-popover')].find((p) => p.open);
+        const healthyHasNotice = Boolean(healthyPop?.querySelector('[data-part="kpi-health"]'));
+        const healthyRowOk = Boolean(healthyPop && /Stage health.*Healthy/.test(healthyPop.textContent ?? ''));
+        band.querySelector('.fw-stage-tile[data-stage="landed"] .fw-kpi-info-btn').click();
+        return { pressedOn, selOn, chipText, sameDom, keptFocus, updatedCount, pressedAfterClear, selAfterClear, pressedAfterToggleOff, focusClips, popTone, popExplains, healthyHasNotice, healthyRowOk };
+      `);
+      assert.deepEqual(deskFlow, {
+        pressedOn: 'true',
+        selOn: 'true',
+        chipText: 'Stage: Queued ×',
+        sameDom: true,
+        keptFocus: true,
+        updatedCount: '9,999',
+        pressedAfterClear: 'false',
+        selAfterClear: null,
+        pressedAfterToggleOff: 'false',
+        focusClips: [],
+        popTone: 'danger',
+        popExplains: true,
+        healthyHasNotice: false,
+        healthyRowOk: true,
+      });
+
+      // Mobile 443x862: tap opens kpi sheet with breakdown, Filter Pipeline Items selects stage, clear-stage-filter clears.
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      await tabFocus('[data-band="pipeline"] .fw-stage-tile[data-stage="in_flight"] .fw-stage-btn');
+      const mobFlow = await evalJs<Record<string, unknown>>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(sampleDash)}, stageFilter: null });
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const tile = v.querySelector('.fw-stage-tile[data-stage="in_flight"]');
+        const btn = tile.querySelector('.fw-stage-btn');
+        btn.focus({ focusVisible: true });
+        const br = v.querySelector('[data-band="pipeline"]').getBoundingClientRect();
+        const cs = getComputedStyle(btn);
+        const pad = parseFloat(cs.outlineWidth) + (parseFloat(cs.outlineOffset) || 0);
+        const r = btn.getBoundingClientRect();
+        const focusOk = btn.matches(':focus-visible') && parseFloat(cs.outlineWidth) >= 2 && r.top - pad >= br.top - 0.5 && r.bottom + pad <= br.bottom + 0.5;
+        btn.click();
+        await new Promise((r) => requestAnimationFrame(r));
+        const sh = v.querySelector('imp-sheet[open]');
+        const sheetHasBreakdown = Boolean(sh && /In Flight/.test(sh.textContent) && /Working/.test(sh.textContent) && /Bottleneck: review queue depth/.test(sh.textContent));
+        const expanded = btn.getAttribute('aria-expanded');
+        sh.querySelector('[data-kpi-action="filter-items"]').click();
+        await new Promise((r) => requestAnimationFrame(r));
+        const selAfterFilter = tile.dataset.selected;
+        v.querySelector('[data-action="clear-stage-filter"]').click();
+        const selAfterClear = tile.dataset.selected ?? null;
+        return { focusOk, sheetHasBreakdown, expanded, selAfterFilter, selAfterClear };
+      `);
+      assert.deepEqual(mobFlow, {
+        focusOk: true,
+        sheetHasBreakdown: true,
+        expanded: 'true',
+        selAfterFilter: 'true',
+        selAfterClear: null,
+      });
+
+      // forced-colors: active clarity at 443x862 (selected, warn diamond, danger square, neutral chevron).
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      const fc = await evalJs<Record<string, unknown>>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(incidentDash)}, stageFilter: 'queued' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const tiles = [...v.querySelectorAll('[data-band="pipeline"] .fw-stage-tile')];
+        const selFill = getComputedStyle(tiles[0], '::after');
+        const warnFill = getComputedStyle(tiles[1], '::after');
+        const dangerFill = getComputedStyle(tiles[3], '::after');
+        const plainFill = getComputedStyle(tiles[4], '::after');
+        const selDot = tiles[0].querySelector('.fw-lane-dot');
+        const warnDot = tiles[1].querySelector('.fw-lane-dot');
+        const dangerDot = tiles[3].querySelector('.fw-lane-dot');
+        return {
+          maxBorderW: Math.max(...tiles.map((t) => parseFloat(getComputedStyle(t, '::after').borderTopWidth))),
+          selBgDiff: selFill.backgroundColor !== plainFill.backgroundColor,
+          selFgDiff: getComputedStyle(tiles[0].querySelector('.fw-stage-count')).color !== selFill.backgroundColor,
+          selDotDiff: Boolean(selDot && getComputedStyle(selDot).backgroundColor !== selFill.backgroundColor),
+          warnBorder: warnFill.borderTopStyle,
+          dangerBorder: dangerFill.borderTopStyle,
+          warnDiamond: Boolean(warnDot && getComputedStyle(warnDot).transform !== 'none'),
+          dangerSquare: Boolean(dangerDot && getComputedStyle(dangerDot).transform === 'none'),
+          plainFlagHidden: Boolean(tiles[4].querySelector('.fw-stage-flag')?.hidden),
+          chevSeamDiff: getComputedStyle(tiles[1], '::before').backgroundColor !== plainFill.backgroundColor,
+        };
+      `);
+      await saveShot(cdp!, 'fw_pipe_443_forced_colors');
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      assert.ok((fc['maxBorderW'] as number) <= 2, `forced-colors border <= 2px: ${JSON.stringify(fc)}`);
+      assert.equal(fc['selBgDiff'], true, `forced-colors selected bg distinct: ${JSON.stringify(fc)}`);
+      assert.equal(fc['selFgDiff'], true, `forced-colors selected fg readable: ${JSON.stringify(fc)}`);
+      assert.equal(fc['selDotDiff'], true, `forced-colors selected dot readable: ${JSON.stringify(fc)}`);
+      assert.equal(fc['warnBorder'], 'dotted', `forced-colors warn border dotted: ${JSON.stringify(fc)}`);
+      assert.equal(fc['dangerBorder'], 'dashed', `forced-colors danger border dashed: ${JSON.stringify(fc)}`);
+      assert.equal(fc['warnDiamond'], true);
+      assert.equal(fc['dangerSquare'], true);
+      assert.equal(fc['plainFlagHidden'], true);
+      assert.equal(fc['chevSeamDiff'], true, `forced-colors chevron seam visible: ${JSON.stringify(fc)}`);
+
+      // --imp-density & --imp-text-scale: 1x5, 0px overflow, zero colliding labels/counts.
+      for (const [w, h, coarse] of [[443, 862, true], [1440, 900, false]] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: coarse });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: coarse });
+        for (const [density, scale] of [[0.85, 1], [1.15, 1.5], [1, 2]] as const) {
+          const scRes = await evalJs<{ topSpread: number; docOv: number; scOv: number; bandOv: number; collisions: string[] }>(cdp!, `
+            const root = document.documentElement;
+            root.style.setProperty('--imp-density', '${density}');
+            root.style.setProperty('--imp-text-scale', '${scale}');
+            const v = document.querySelector('imp-flywheel-view');
+            v.setState({ data: ${JSON.stringify(hugeDash)}, stageFilter: null });
+            window.dispatchEvent(new Event('resize'));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const band = v.querySelector('[data-band="pipeline"]');
+            const tiles = [...band.querySelectorAll('.fw-stage-tile')];
+            const tops = tiles.map((t) => t.getBoundingClientRect().top);
+            const collisions = [];
+            const boxes = [];
+            for (const t of tiles) {
+              for (const sel of ['.fw-stage-label', '.fw-stage-count']) {
+                const el = t.querySelector(sel);
+                boxes.push({ k: t.dataset.stage + sel, r: el.getBoundingClientRect() });
+              }
+            }
+            for (let i = 0; i < boxes.length; i++) {
+              for (let j = i + 1; j < boxes.length; j++) {
+                const a = boxes[i].r, b = boxes[j].r;
+                if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+                  collisions.push(boxes[i].k + 'x' + boxes[j].k);
+                }
+              }
+            }
+            const sc = v.querySelector('.fw-scroll');
+            const out = {
+              topSpread: Math.max(...tops) - Math.min(...tops),
+              docOv: Math.max(0, root.scrollWidth - root.clientWidth),
+              scOv: Math.max(0, sc.scrollWidth - sc.clientWidth),
+              bandOv: Math.max(0, band.scrollWidth - band.clientWidth),
+              collisions,
+            };
+            root.style.removeProperty('--imp-density');
+            root.style.removeProperty('--imp-text-scale');
+            return out;
+          `);
+          const stag = `${w}x${h} d=${density} t=${scale}`;
+          assert.ok(scRes.topSpread <= 1, `${stag}: stays 1x5`);
+          assert.equal(scRes.docOv, 0, `${stag}: 0px doc overflow`);
+          assert.equal(scRes.scOv, 0, `${stag}: 0px scroll overflow`);
+          assert.equal(scRes.bandOv, 0, `${stag}: 0px band overflow`);
+          assert.deepEqual(scRes.collisions, [], `${stag}: zero label/count collisions`);
+        }
+      }
+
+      // Skeleton-to-live 1x5 height parity & CLS <= 0.01 across 375/443/1440/1680.
+      for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1440, 900, false], [1680, 1822, false]] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: coarse });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: coarse });
+        const parity = await evalJs<{ skelCount: number; skelTopSpread: number; skelH: number; liveH: number; cls: number }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          v.setState({ data: null, loading: true, loadingVisible: true, error: null });
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const sg = v.querySelector('.fw-skel-band2 .fw-stage-grid');
+          const st = [...sg.querySelectorAll('.fw-stage-tile')];
+          const tops = st.map((t) => t.getBoundingClientRect().top);
+          const skelH = sg.getBoundingClientRect().height;
+          window.__fwShifts = [];
+          v.setState({ data: ${JSON.stringify(sampleDash)}, health: ${JSON.stringify(baseHealth)}, loading: false, loadingVisible: false });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const liveH = v.querySelector('[data-band="pipeline"] .fw-stage-grid').getBoundingClientRect().height;
+          const cls = (window.__fwShifts || [])
+            .filter((e) => !e.hadRecentInput && e.sources.some((s) => s.inFw))
+            .reduce((a, e) => a + e.value, 0);
+          return {
+            skelCount: st.length,
+            skelTopSpread: Math.max(...tops) - Math.min(...tops),
+            skelH: Number(skelH.toFixed(1)),
+            liveH: Number(liveH.toFixed(1)),
+            cls: Number(cls.toFixed(5)),
+          };
+        `);
+        assert.equal(parity.skelCount, 5, `${w}x${h}: 5 skeleton stages`);
+        assert.ok(parity.skelTopSpread <= 1, `${w}x${h}: skeleton 1x5 (spread=${parity.skelTopSpread})`);
+        assert.ok(Math.abs(parity.skelH - parity.liveH) <= 2, `${w}x${h}: skeleton/live height parity (${parity.skelH} vs ${parity.liveH})`);
+        assert.ok(parity.cls <= 0.01, `${w}x${h}: skeleton->live CLS <= 0.01 (got ${parity.cls})`);
+      }
+
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      await evalJs(cdp!, `
+        document.documentElement.setAttribute('dir', 'ltr');
+        document.documentElement.removeAttribute('data-theme');
+        document.documentElement.style.removeProperty('--imp-density');
+        document.documentElement.style.removeProperty('--imp-text-scale');
+      `);
       await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       resetNet();

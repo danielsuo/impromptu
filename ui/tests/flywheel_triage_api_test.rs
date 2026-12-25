@@ -1096,6 +1096,11 @@ async fn m1_2_clean_run_auto_resolve_enforces_two_run_hysteresis_audit_and_human
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: vec![impromptu_flywheel::FlywheelSourceConfig {
+            id: "self".into(),
+            kind: Some("self".into()),
+            ..Default::default()
+        }],
         health: HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {
@@ -1442,6 +1447,11 @@ async fn r1_fail_clean_fail_preserves_snooze_and_held_open_pending_and_report_co
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: vec![impromptu_flywheel::FlywheelSourceConfig {
+            id: "self".to_string(),
+            kind: Some("self".to_string()),
+            ..Default::default()
+        }],
         health: HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {

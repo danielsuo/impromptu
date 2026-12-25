@@ -212,6 +212,9 @@ async function startHarness(): Promise<LiveHarness> {
   const waitSettingsReady = async (): Promise<void> => {
     await evalJs(`(async () => {
       for (let i = 0; i < 120; i++) {
+        for (const k of ['cat:appearance', 'sec:ui']) {
+          document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+        }
         const s = document.querySelector('[data-setting-input="ui.theme"]');
         if (s && s.querySelector('button')) return true;
         await new Promise((r) => setTimeout(r, 40));

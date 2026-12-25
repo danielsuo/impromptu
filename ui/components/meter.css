@@ -1,4 +1,3 @@
-/* <imp-meter> — threshold/quota gauge with tabular-nums (ui/SPEC.md §7.3 #40) */
 @layer components {
   @scope (imp-meter) {
     :scope {
@@ -50,6 +49,9 @@
       background: var(--imp-border-strong);
       pointer-events: none;
     }
+    :where([data-imp-aux]) :scope { inline-size: var(--imp-space-12); }
+    :where([data-imp-aux]) :scope [data-part='header'] { display: none; }
+    :where([data-imp-aux]) :scope [data-part='track'] { block-size: var(--imp-space-1); }
     [hidden] { display: none; }
 
     @media (prefers-reduced-motion: reduce) { :root:not([data-motion='full']) :scope [data-part='fill'] { transition-duration: 0ms; } }

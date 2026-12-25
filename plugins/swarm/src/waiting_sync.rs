@@ -630,6 +630,7 @@ pub struct LegacyGoalPatch<'a> {
     pub has_unsupported_fields: bool,
     pub status: Option<LegacyGoalStatus>,
     pub reply: Option<&'a str>,
+    pub source_view: Option<&'a str>,
     pub comment: Option<&'a str>,
     pub deferred_until_ms: Option<i64>,
     pub wait_req: Option<SetWaitingOnReq>,
@@ -671,6 +672,15 @@ pub fn patch_legacy_goal(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| patch.comment.map(str::trim).filter(|s| !s.is_empty()));
+    let source_view = patch
+        .source_view
+        .map(crate::conversation::validate_source_view)
+        .transpose()
+        .map_err(WaitingError::Invalid)?
+        .map(str::to_string);
+    if source_view.is_some() && reply_body.is_none() {
+        return Err(WaitingError::Invalid("source_view requires a non-empty reply".into()));
+    }
     let mut posted_human_reply = false;
     let mut reply_id = None;
     if let Some(text) = reply_body {
@@ -683,6 +693,7 @@ pub fn patch_legacy_goal(
                 body: text.to_string(),
                 thread_id,
                 node_id: Some(goal.id.clone()),
+                source_view,
                 ..Default::default()
             },
         )

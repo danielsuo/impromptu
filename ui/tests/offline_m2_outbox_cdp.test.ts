@@ -68,12 +68,15 @@ import * as memMod from '/core/transports/memory.js';
 import * as reactive from '/core/reactive.js';
 import * as clientMod from '/core/host/client.js';
 import * as widgetsMod from '/core/widgets.js';
-import * as wb from '/workbench/index.js';
+import * as wbIndex from '/workbench/index.js';
+import * as wbOmnibox from '/workbench/omnibox.js';
+import * as wbFeedback from '/workbench/feedback.js';
 import * as swarm from '/swarm/index.js';
 import * as swarmBus from '/swarm/bus.js';
 import * as swarmRx from '/swarm/reactions.js';
 import * as tasks from '/tasks/index.js';
-window.__m2 = { idbMod, stateMod, memMod, reactive, clientMod, widgetsMod, wb, swarm, swarmBus, swarmRx, tasks };
+const wb = { ...wbIndex, ...wbOmnibox };
+window.__m2 = { idbMod, stateMod, memMod, reactive, clientMod, widgetsMod, wb, wbFeedback, swarm, swarmBus, swarmRx, tasks };
 </script></body></html>`;
 
 describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome missing' : false }, () => {
@@ -294,7 +297,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
       detailOfflineTitle: string;
       boardShowsQueued: boolean;
     }>(`(async () => {
-      const { idbMod, stateMod, memMod, reactive, widgetsMod, wb, swarm, swarmBus, swarmRx, tasks } = window.__m2;
+      const { idbMod, stateMod, memMod, reactive, widgetsMod, wb, wbFeedback, swarm, swarmBus, swarmRx, tasks } = window.__m2;
       // Seed legacy impromptu-workbench-v1 + imp-sw-v1 cache.
       await new Promise((ok, no) => {
         const req = indexedDB.open('impromptu-workbench-v1', 1);
@@ -318,7 +321,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
       const cache = wb.createOfflineCache({ idb, isOnline: () => false });
       const storage = wb.createWorkbenchIdbStateStorage({
         idb, indexedDB, caches, offlineCache: cache, storeId: 'default',
-        allowLegacyMigration: true, getActiveViewId: () => 'chat',
+        allowLegacyMigration: true, legacySweepDelayMs: 0, getActiveViewId: () => 'chat',
       });
       const tr = memMod.createMemoryTransport();
       tr.setFaults({ offline: true });
@@ -378,7 +381,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
 
       // Feedback with pinned screenshot.
       const fbDataUrl = 'data:image/png;base64,iVBORw0KGgo=';
-      const fbEntry = await wb.enqueueFeedbackSubmit({
+      const fbEntry = await wbFeedback.enqueueFeedbackSubmit({
         state, cache,
         req: { clientOpId: 'fb-1', title: 'CDP feedback', body: 'ok', images: [{ name: 'vp.png', data_url: fbDataUrl }], context: null },
       });
@@ -457,7 +460,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
       conflicts: Array<{ id: string; status: string; version: number; reason: string }>;
       usesWebLocks: boolean;
     }>(`(async () => {
-      const { idbMod, stateMod, memMod, clientMod, wb, swarm, tasks } = window.__m2;
+      const { idbMod, stateMod, memMod, clientMod, wb, wbFeedback, swarm, tasks } = window.__m2;
       const instanceId = 'inst_cdp_m2';
       const principalHash = wb.computePrincipalHash('alice', false);
       const ac = new AbortController();
@@ -466,7 +469,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
       const cache = wb.createOfflineCache({ idb, client, isOnline: () => true });
       const storage = wb.createWorkbenchIdbStateStorage({
         idb, indexedDB, caches, offlineCache: cache, storeId: 'default',
-        allowLegacyMigration: true, getActiveViewId: () => 'chat',
+        allowLegacyMigration: true, legacySweepDelayMs: 0, getActiveViewId: () => 'chat',
       });
       const base = memMod.createMemoryTransport();
       const tr = {
@@ -498,7 +501,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
         commit: (rec) => backend.commitReply(rec),
         getLastSeq: () => state.sync.peek().lastSeq,
       }), ac.signal);
-      state.registerActionExecutor(wb.ACTION_FEEDBACK_SUBMIT, wb.createFeedbackSubmitExecutor({
+      state.registerActionExecutor(wb.ACTION_FEEDBACK_SUBMIT, wbFeedback.createFeedbackSubmitExecutor({
         submit: (req) => backend.submitFeedback(req),
         getLastSeq: () => state.sync.peek().lastSeq,
       }), ac.signal);

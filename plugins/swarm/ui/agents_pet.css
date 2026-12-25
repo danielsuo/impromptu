@@ -1,4 +1,3 @@
-/* swarm.agents_pet — Passive top-right icon-only 4-mood 20x20 stroke-SVG cat companion (WORKBENCH.md §5.5). */
 @layer widgets {
   @keyframes swarm-cat-bob { 50% { transform: translateY(-1px); } }
   @keyframes swarm-cat-tail { 50% { transform: rotate(6deg); } }
@@ -25,7 +24,6 @@
     }
   }
 
-  /* Shared button + mood/pose/CVD-glyph styling for 20x20 topbar icon and 28x28 popover companion. */
   @scope (.swarm-agents-pet-btn, .swarm-pet-pop-sprite) {
     :scope,
     .swarm-agents-pet-wrap {
@@ -43,6 +41,12 @@
       background: none;
       color: var(--imp-fg-muted);
       flex: 0 0 auto;
+    }
+
+    :scope:where(.swarm-pet-pop-sprite) {
+      inline-size: var(--imp-control-xs);
+      block-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
     }
 
     :scope:hover {
@@ -93,12 +97,11 @@
     }
 
     .swarm-cat-stage-lg {
-      inline-size: 1.75rem;
-      block-size: 1.75rem;
+      inline-size: 1.375rem;
+      block-size: 1.375rem;
     }
 
     .swarm-cat-bob,
-    .swarm-cat-svg,
     .swarm-cat-layer {
       grid-area: 1 / 1;
       display: block;
@@ -139,7 +142,7 @@
 
     .swarm-cat-cue {
       stroke: var(--imp-surface-1);
-      stroke-width: 0.85;
+      stroke-width: .85;
     }
 
     .swarm-cat-cue-dot {
@@ -151,7 +154,7 @@
     }
 
     :scope[data-mood='attention'] .swarm-cat-whiskers {
-      transform: translateY(-0.5px);
+      transform: translateY(-.5px);
     }
 
     /* 120Hz GPU-compositor-only motion on outer HTML/SVG layers (:where keeps specificity below stop rules). */
@@ -203,69 +206,6 @@
         fill: Highlight;
         stroke: Canvas;
       }
-    }
-  }
-
-  @scope (.swarm-pet-pop) {
-    :scope {
-      display: flex;
-      flex-direction: column;
-      gap: var(--imp-space-2);
-      inline-size: min(17.5rem, 86vw);
-      color: var(--imp-fg);
-      font-variant-numeric: tabular-nums lining-nums;
-    }
-
-    .swarm-pet-pop-head {
-      display: flex;
-      align-items: center;
-      gap: var(--imp-space-2);
-      min-inline-size: 0;
-    }
-
-    .swarm-pet-pop-headline,
-    .swarm-pet-pop-id,
-    .swarm-pet-pop-detail {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .swarm-pet-pop-headline {
-      flex: 1 1 auto;
-      min-inline-size: 0;
-      font-size: var(--imp-fs-xs);
-      font-weight: var(--imp-fw-semibold);
-    }
-
-    .swarm-pet-pop-list imp-badge[data-slot='leading'] {
-      flex: 0 0 auto;
-      min-inline-size: calc(var(--imp-space-16) + var(--imp-space-2));
-      justify-content: flex-start;
-    }
-
-    .swarm-pet-pop-row-main {
-      display: flex;
-      flex-direction: column;
-      min-inline-size: 0;
-      overflow: hidden;
-    }
-
-    .swarm-pet-pop-id {
-      font-size: var(--imp-fs-xs);
-      font-weight: var(--imp-fw-medium);
-    }
-
-    .swarm-pet-pop-detail {
-      font-size: var(--imp-fs-2xs);
-      color: var(--imp-fg-muted);
-    }
-
-    .swarm-pet-pop-foot {
-      display: flex;
-      justify-content: flex-end;
-      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
-      padding-block-start: var(--imp-space-1);
     }
   }
 }

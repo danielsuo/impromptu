@@ -116,6 +116,7 @@ import * as dispatchMod from '/core/dispatch.js';
 import * as doorsMod from '/core/doors.js';
 import * as widgetsMod from '/core/widgets.js';
 import * as wb from '/workbench/index.js';
+import * as wbSettings from '/workbench/settings.js';
 import * as swarmOutbox from '/swarm/outbox.js';
 import * as swarmCh from '/swarm/channel_crud.js';
 import * as swarmAgentCrud from '/swarm/agent_crud.js';
@@ -129,7 +130,7 @@ import * as modelsDrawer from '/models/quota_drawer.js';
 import * as s2t from '/speech2text/index.js';
 window.__m3 = {
   idbMod, stateMod, swMod, memMod, reactive, clientMod, dispatchMod, doorsMod, widgetsMod,
-  wb, swarmOutbox, swarmCh, swarmAgentCrud, swarmAgentDetail, swarmAgentLife, swarmMsg,
+  wb, wbSettings, swarmOutbox, swarmCh, swarmAgentCrud, swarmAgentDetail, swarmAgentLife, swarmMsg,
   models, modelsQuota, modelsPill, modelsDrawer, s2t,
 };
 </script></body></html>`;
@@ -883,7 +884,7 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
   it('M3.2 & M3.3: §6.1 offline gating, non-blanking quota cache, uncached settings re-hydrate & Offline & Storage UI', async () => {
     const t = tab!;
     const res = await t.evalJs<Record<string, unknown>>(`(async () => {
-      const { wb, reactive, idbMod, dispatchMod, doorsMod, models, modelsPill, modelsDrawer, s2t, swarmCh, swarmAgentCrud, swarmAgentDetail, swarmAgentLife, widgetsMod, clientMod } = window.__m3;
+      const { wb, wbSettings, reactive, idbMod, dispatchMod, doorsMod, models, modelsPill, modelsDrawer, s2t, swarmCh, swarmAgentCrud, swarmAgentDetail, swarmAgentLife, widgetsMod, clientMod } = window.__m3;
       const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
       const app = document.getElementById('app');
       app.replaceChildren();
@@ -1120,6 +1121,9 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       // Flip offline again -> server field & restart disabled with "Unavailable offline"; ui.theme stays editable.
       handle.setOnline(false);
       await wait(40);
+      for (const k of ['cat:general', 'sec:general']) {
+        wbRoot.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+      }
       const modelCtl = wbRoot.querySelector('[data-setting-path="models.default"] .imp-wb-setting-ctl');
       const themeCtl = wbRoot.querySelector('[data-setting-path="ui.theme"] .imp-wb-setting-ctl');
       const restartBtn = wbRoot.querySelector('[data-action="restart-server"]');
@@ -1143,7 +1147,7 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       const stOff = reactive.signal(true);
       const stAuth = reactive.signal(false);
       const warmState = reactive.signal({ phase: 'deferred', warmedUiVersion: 'ios-v3', reason: 'constrained', warmedAtMs: null, assetCount: 10, decodedBytes: 1024, skippedOptional: 0 });
-      wb.mountWorkbenchSettings(stHost, {
+      wbSettings.mountWorkbenchSettings(stHost, {
         api: {
           getSettings: async () => { throw new Error('offline'); },
           getRawSettings: async () => ({ file: makeSnap().file, toml: '' }),

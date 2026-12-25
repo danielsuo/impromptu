@@ -8,9 +8,8 @@ import { defineIcon } from '@imp/components/icon';
 import { type ImpList, type ListActivateDetail, defineList } from '@imp/components/list';
 import { type ImpMeter, defineMeter } from '@imp/components/meter';
 import { type ImpRow, defineRow } from '@imp/components/row';
-import '@imp/components/popover';
+import { type ImpPopover, resolveAuxOpenKey, resolveAuxPlacement } from '@imp/components/popover';
 import '@imp/components/tooltip';
-import type { ImpPopover } from '@imp/components/popover';
 import type { ImpTooltip } from '@imp/components/tooltip';
 import {
   MISSING_VALUE,
@@ -142,23 +141,30 @@ function statusBadgeTone(b: ProjectedBucket, pill: QuotaPillState): QuotaTone {
   return 'neutral';
 }
 
+function compactMetricLabel(label: string, pair: string | null | undefined): string {
+  if (!pair) return label;
+  const sp = label.lastIndexOf(' ');
+  if (sp <= 0) return label;
+  return pair.endsWith(label.slice(sp)) ? label.slice(0, sp) : label;
+}
+
 function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
   if (usePluginDial(b, pill)) {
     const d = b.dial!;
     if (d.state === 'stale') return d.summaryText.replace(`${MISSING_VALUE} · `, '');
     if (d.state === 'unknown') return 'No usage reported';
     const parts: string[] = [];
-    if (d.label) parts.push(d.label);
+    if (d.label) parts.push(compactMetricLabel(d.label, d.usagePairText));
     if (d.usagePairText) parts.push(d.usagePairText);
     else if (d.state === 'blocked') parts.push(d.summaryText);
-    if (d.window) parts.push(d.window);
+    if (d.window && d.window !== pill.windowLabel) parts.push(d.window);
     return parts.join(' · ') || d.summaryText;
   }
   if (b.constraints.some((c) => c.kind === 'rolling_budget') && b.capProximityPct !== null) {
     const parts: string[] = [];
     if (b.capUsagePairText) parts.push(b.capUsagePairText);
     if (b.resetInMs !== null) parts.push(`resets ${formatShortDuration(b.resetInMs)}`);
-    else if (b.window) parts.push(b.window);
+    else if (b.window && b.window !== pill.windowLabel) parts.push(b.window);
     return parts.join(' · ') || b.reasonText;
   }
   if (b.maxMetric5m !== null && (b.capWindowLabel === null || b.capWindowLabel === '5m')) {
@@ -167,7 +173,7 @@ function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
       m.state === 'blocked'
         ? `${m.label} · ${m.levelText}`
         : m.rawPairText
-          ? `${m.label} · ${m.rawPairText}`
+          ? `${compactMetricLabel(m.label, m.rawPairText)} · ${m.rawPairText}`
           : `${m.label} · ${m.levelText}`;
     if (b.circuitRemainingMs !== null || b.guardrail?.wouldTrigger) {
       return `${b.reasonText} · ${base}`;
@@ -175,7 +181,10 @@ function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
     return base;
   }
   if (b.capMetricLabel && b.capUsagePairText) {
-    return b.capWindowLabel ? `${b.capMetricLabel} · ${b.capUsagePairText} · ${b.capWindowLabel}` : `${b.capMetricLabel} · ${b.capUsagePairText}`;
+    const lbl = compactMetricLabel(b.capMetricLabel, b.capUsagePairText);
+    return b.capWindowLabel && b.capWindowLabel !== pill.windowLabel
+      ? `${lbl} · ${b.capUsagePairText} · ${b.capWindowLabel}`
+      : `${lbl} · ${b.capUsagePairText}`;
   }
   if (b.capUsagePairText) return b.capUsagePairText;
   if (b.hasStale5m) return `Stale · ${b.freshnessText}`;
@@ -231,7 +240,9 @@ export class ImpModelsQuotaPill extends ImpElement {
   #staleRefreshBtn: ImpButton | null = null;
   #listEl: ImpList<ProjectedBucket> | null = null;
   #emptyEl: HTMLParagraphElement | null = null;
+  #metaEl: HTMLSpanElement | null = null;
   #viewAllBtn: ImpButton | null = null;
+  readonly #rowCache = new Map<string, { row: ImpRow; trail: HTMLSpanElement; badge: ImpBadge; meter: ImpMeter | null }>();
 
   get snapshot(): QuotaSnapshot {
     return this.#snapshot;
@@ -265,7 +276,10 @@ export class ImpModelsQuotaPill extends ImpElement {
   }
 
   openPopover(): void {
-    if (this.#popover && this.#trigger && !this.disabled) this.#popover.show(this.#trigger);
+    if (this.#popover && this.#trigger && !this.disabled) {
+      this.#popover.placement = resolveAuxPlacement(this.#trigger);
+      this.#popover.show(this.#trigger);
+    }
   }
 
   closePopover(): void {
@@ -286,6 +300,7 @@ export class ImpModelsQuotaPill extends ImpElement {
     const tooltip = this.#tooltip!;
 
     popover.trigger = 'hover';
+    popover.placement = resolveAuxPlacement(trigger);
     popover.anchor = trigger;
     tooltip.anchor = trigger;
 
@@ -299,8 +314,9 @@ export class ImpModelsQuotaPill extends ImpElement {
       'keydown',
       (ev) => {
         if (this.disabled) return;
-        if (ev.key === 'ArrowDown') {
+        if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key === resolveAuxOpenKey(trigger)) {
           ev.preventDefault();
+          ev.stopPropagation();
           this.openPopover();
           const first =
             popover.querySelector<HTMLElement>('[data-part="pool-row"]') ??
@@ -331,8 +347,10 @@ export class ImpModelsQuotaPill extends ImpElement {
 
     popover.addEventListener(
       'imp-open-change',
-      () => {
+      (ev) => {
+        if (ev.target !== popover) return;
         const isOpen = popover.open;
+        if (isOpen) popover.placement = resolveAuxPlacement(trigger);
         trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
         tooltip.disabled = isOpen || this.disabled;
         this.toggleAttribute('data-open', isOpen);
@@ -419,6 +437,7 @@ export class ImpModelsQuotaPill extends ImpElement {
 
   protected override teardown(): void {
     this.#listSig = '';
+    this.#rowCache.clear();
   }
 
   protected override drivable(): DrivableSpec<JsonObject> {
@@ -554,19 +573,23 @@ export class ImpModelsQuotaPill extends ImpElement {
     tooltip.placement = 'bottom';
 
     const popover = doc.createElement('imp-popover') as ImpPopover;
-    popover.placement = 'bottom-end';
+    popover.placement = resolveAuxPlacement(this);
+    popover.dataset['impAux'] = 'hover';
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-label', 'Model quota summary');
     popover.setAttribute('data-part', 'popover');
 
     const head = doc.createElement('div');
     head.setAttribute('data-part', 'popover-header');
+    head.dataset['aux'] = 'header';
 
     const titleWrap = doc.createElement('div');
     titleWrap.setAttribute('data-part', 'popover-title-wrap');
+    titleWrap.dataset['aux'] = 'title-wrap';
 
     const title = doc.createElement('span');
     title.setAttribute('data-part', 'popover-title');
+    title.dataset['aux'] = 'title';
     title.textContent = 'Quota';
 
     const badge = doc.createElement('imp-badge') as ImpBadge;
@@ -590,45 +613,61 @@ export class ImpModelsQuotaPill extends ImpElement {
 
     const headline = doc.createElement('div');
     headline.setAttribute('data-part', 'popover-headline');
+    headline.dataset['aux'] = 'summary';
     const headlineValue = doc.createElement('span');
     headlineValue.setAttribute('data-part', 'popover-headline-value');
+    headlineValue.dataset['aux'] = 'kpi';
     const headlineSub = doc.createElement('span');
     headlineSub.setAttribute('data-part', 'popover-headline-sub');
+    headlineSub.dataset['aux'] = 'sub';
     headline.append(headlineValue, headlineSub);
 
     const empty = doc.createElement('p');
     empty.setAttribute('data-part', 'popover-empty');
+    empty.dataset['aux'] = 'empty';
     empty.hidden = true;
 
     const list = doc.createElement('imp-list') as ImpList<ProjectedBucket>;
     list.setAttribute('data-part', 'popover-list');
+    list.dataset['aux'] = 'list';
     list.setAttribute('aria-label', 'Model quota pools');
     list.selection = 'none';
-    list.estimateSize = 56;
+    list.estimateSize = 38;
     list.itemKey = (bucket) => bucket.bucketKey;
     list.renderItem = (bucket, _index, state) => {
       const curPill = this.#snapshot.pill;
-      const row = doc.createElement('imp-row') as ImpRow;
-      row.setAttribute('data-list-managed', '');
-      row.setAttribute('data-part', 'pool-row');
-      row.dataset['bucketKey'] = bucket.bucketKey;
-      row.dataset['health'] = bucket.health;
-      row.title = bucket.displayName;
-      row.subtitle = popoverRowSubtitle(bucket, curPill);
-      row.interactive = true;
-      row.disabled = state.disabled;
+      let entry = this.#rowCache.get(bucket.bucketKey);
+      if (!entry) {
+        const row = doc.createElement('imp-row') as ImpRow;
+        row.setAttribute('data-list-managed', '');
+        row.setAttribute('data-part', 'pool-row');
+        row.dataset['bucketKey'] = bucket.bucketKey;
+        row.interactive = true;
 
-      const trail = doc.createElement('span');
-      trail.setAttribute('data-slot', 'trailing');
-      trail.setAttribute('data-part', 'pool-trailing');
+        const trail = doc.createElement('span');
+        trail.setAttribute('data-slot', 'trailing');
+        trail.setAttribute('data-part', 'pool-trailing');
+        trail.dataset['aux'] = 'metric';
+
+        const rowBadge = doc.createElement('imp-badge') as ImpBadge;
+        rowBadge.setAttribute('size', 'sm');
+        trail.append(rowBadge);
+        row.append(trail);
+        entry = { row, trail, badge: rowBadge, meter: null };
+        this.#rowCache.set(bucket.bucketKey, entry);
+      }
+      const { row, trail, badge: rowBadge } = entry;
+      const sub = popoverRowSubtitle(bucket, curPill);
+      if (row.dataset['health'] !== bucket.health) row.dataset['health'] = bucket.health;
+      if (row.title !== bucket.displayName) row.title = bucket.displayName;
+      if (row.subtitle !== sub) row.subtitle = sub;
+      if (row.disabled !== state.disabled) row.disabled = state.disabled;
 
       const rowTone = statusBadgeTone(bucket, curPill);
-      const rowBadge = doc.createElement('imp-badge') as ImpBadge;
-      rowBadge.setAttribute('size', 'sm');
-      rowBadge.setAttribute('tone', rowTone);
-      if (rowTone === 'warn' || rowTone === 'danger') rowBadge.setAttribute('dot', '');
-      rowBadge.textContent = statusBadgeLabel(bucket, curPill);
-      trail.append(rowBadge);
+      const rowLabel = statusBadgeLabel(bucket, curPill);
+      if (rowBadge.getAttribute('tone') !== rowTone) rowBadge.setAttribute('tone', rowTone);
+      rowBadge.toggleAttribute('dot', rowTone === 'warn' || rowTone === 'danger');
+      if (rowBadge.textContent !== rowLabel) rowBadge.textContent = rowLabel;
 
       const plugDial = usePluginDial(bucket, curPill) ? bucket.dial : null;
       const meterPct =
@@ -637,30 +676,48 @@ export class ImpModelsQuotaPill extends ImpElement {
         : bucket.remainingPct !== null && !bucket.windowExpired ? Math.max(0, 100 - bucket.remainingPct)
         : null;
       if (meterPct !== null && !bucket.isUnmetered) {
-        const meter = doc.createElement('imp-meter') as ImpMeter;
-        meter.min = 0;
-        meter.max = 100;
-        meter.value = Math.min(100, Math.max(0, meterPct));
+        let meter = entry.meter;
+        if (!meter) {
+          meter = doc.createElement('imp-meter') as ImpMeter;
+          meter.min = 0;
+          meter.max = 100;
+          meter.setAttribute('data-part', 'pool-meter');
+          trail.append(meter);
+          entry.meter = meter;
+        }
+        const nextVal = Math.min(100, Math.max(0, meterPct));
+        if (meter.value !== nextVal) meter.value = nextVal;
         if (plugDial !== null) {
+          meter.tone = undefined;
           meter.warnAt = plugDial.warnPct;
           meter.dangerAt = plugDial.dangerPct;
         } else if (rowTone === 'danger' || rowTone === 'warn') {
+          meter.warnAt = undefined;
+          meter.dangerAt = undefined;
           meter.tone = rowTone;
         } else {
+          meter.tone = undefined;
           meter.warnAt = DEFAULT_DIAL_WARN_PCT;
           meter.dangerAt = DEFAULT_DIAL_DANGER_PCT;
         }
-        meter.label = `${bucket.displayName} cap proximity`;
-        meter.setAttribute('data-part', 'pool-meter');
-        trail.append(meter);
+        const mLabel = `${bucket.displayName} cap proximity`;
+        if (meter.label !== mLabel) meter.label = mLabel;
+      } else if (entry.meter) {
+        entry.meter.remove();
+        entry.meter = null;
       }
 
-      row.append(trail);
       return row;
     };
 
     const foot = doc.createElement('div');
     foot.setAttribute('data-part', 'popover-footer');
+    foot.dataset['aux'] = 'footer';
+
+    const meta = doc.createElement('span');
+    meta.setAttribute('data-part', 'popover-meta');
+    meta.dataset['aux'] = 'meta';
+    meta.hidden = true;
 
     const staleRefresh = doc.createElement('imp-button') as ImpButton;
     staleRefresh.variant = 'ghost';
@@ -684,7 +741,7 @@ export class ImpModelsQuotaPill extends ImpElement {
     arrow.setAttribute('name', 'arrow-right');
     arrow.setAttribute('size', 'sm');
     viewAll.append(viewLabel, arrow);
-    foot.append(staleRefresh, viewAll);
+    foot.append(meta, staleRefresh, viewAll);
 
     popover.append(head, headline, empty, list, foot);
     this.replaceChildren(trigger, tooltip, popover);
@@ -706,6 +763,7 @@ export class ImpModelsQuotaPill extends ImpElement {
     this.#staleRefreshBtn = staleRefresh;
     this.#emptyEl = empty;
     this.#listEl = list;
+    this.#metaEl = meta;
     this.#viewAllBtn = viewAll;
   }
 
@@ -790,8 +848,15 @@ export class ImpModelsQuotaPill extends ImpElement {
     if (this.#titleEl) {
       this.#titleEl.textContent = pill.windowLabel ? `Quota · ${pill.windowLabel}` : 'Quota';
     }
-    if (this.#headlineValueEl) this.#headlineValueEl.textContent = pill.headlineText;
-    if (this.#headlineSubEl) this.#headlineSubEl.textContent = pill.subheadlineText;
+    if (this.#headlineValueEl) {
+      this.#headlineValueEl.textContent = pill.headlineText;
+      this.#headlineValueEl.title = pill.headlineText;
+      this.#headlineValueEl.dataset['tone'] = pill.tone;
+    }
+    if (this.#headlineSubEl) {
+      this.#headlineSubEl.textContent = pill.subheadlineText;
+      this.#headlineSubEl.title = pill.subheadlineText;
+    }
 
     const markerEl = this.#markerEl!;
     if (pill.marker === 'none') {
@@ -854,11 +919,20 @@ export class ImpModelsQuotaPill extends ImpElement {
       this.#staleRefreshBtn.hidden = !(pill.hasStale || pill.health === 'stale');
     }
 
+    if (this.#metaEl) {
+      const shown = pill.popoverBuckets.length;
+      const showMeta = shown > 0 && pill.totalBuckets > shown;
+      this.#metaEl.hidden = !showMeta;
+      const text = showMeta ? `${shown} of ${pill.totalBuckets}` : '';
+      if (this.#metaEl.textContent !== text) this.#metaEl.textContent = text;
+    }
+
     const list = this.#listEl!;
     const empty = this.#emptyEl!;
     if (pill.popoverBuckets.length === 0) {
       if (this.#listSig !== '') {
         this.#listSig = '';
+        this.#rowCache.clear();
         list.items = [];
       }
       list.hidden = true;
@@ -892,17 +966,11 @@ export class ImpModelsQuotaPill extends ImpElement {
     );
     if (nextSig === this.#listSig) return;
     this.#listSig = nextSig;
-    const active = this.ownerDocument.activeElement;
-    const focusedKey =
-      active instanceof HTMLElement && list.contains(active)
-        ? (active.closest<HTMLElement>('[data-bucket-key]')?.dataset['bucketKey'] ?? null)
-        : null;
-    list.items = [];
-    list.items = pill.popoverBuckets;
-    if (focusedKey) {
-      const nextRow = list.querySelector<HTMLElement>(`imp-row[data-bucket-key="${CSS.escape(focusedKey)}"]`);
-      nextRow?.focus({ preventScroll: true });
+    const keep = new Set(pill.popoverBuckets.map((b) => b.bucketKey));
+    for (const k of this.#rowCache.keys()) {
+      if (!keep.has(k)) this.#rowCache.delete(k);
     }
+    list.items = pill.popoverBuckets;
   }
 }
 

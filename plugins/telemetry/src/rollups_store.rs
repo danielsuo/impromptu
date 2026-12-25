@@ -215,7 +215,7 @@ pub fn latency_stats_from_hist(
         };
         return LatencyStats::Unavailable { reason, avg_ms: None };
     }
-    let avg_ms = if count > 0 { sum / count } else { 0 };
+    let avg_ms = sum.checked_div(count).unwrap_or(0);
     if hist_total == 0 {
         // Historical row predating histogram backfill: avg_ms available, percentiles Unavailable.
         return LatencyStats::Unavailable {

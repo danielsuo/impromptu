@@ -233,7 +233,7 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
         },
       },
     ];
-    for (let i = 1; i <= 24; i++) {
+    for (let i = 1; i <= 36; i++) {
       const id = `worker-${String(i).padStart(2, '0')}`;
       ops.push({
         PutNode: {
@@ -250,7 +250,7 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
     await cdp.send('Page.navigate', { url: `${baseUrl}/?thread=${encodeURIComponent(threadId)}` });
     await waitFor(`Boolean(window.__impWorkbench && document.querySelector('[data-widget="workbench.omnibox"]')?.dataset?.targetKind === 'thread')`, 'chat thread composer ready');
     await ev(`window.__impWorkbench.navigateView('agents');`);
-    await waitFor(`(document.querySelector('#pane-agents .swarm-agents-list')?.items?.length ?? 0) >= 27`, 'roster loaded');
+    await waitFor(`(document.querySelector('#pane-agents .swarm-agents-list')?.items?.length ?? 0) >= 39`, 'roster loaded');
     assert.equal(await ev<string | null>(`return new URL(location.href).searchParams.get('thread');`), null, 'unowned thread param omitted from agents URL');
     const closed = await ev<{ hidden: boolean; inert: boolean; w: number; sepVisible: boolean; mode: string }>(`
       const dp = document.querySelector('#pane-agents-detail');
@@ -377,7 +377,7 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
       'filtering to 0 rows keeps detail pane open',
     );
     await ev(`window.__impWorkbench.setParams({ q: '' }, { history: 'replace' });`);
-    await waitFor(`Boolean(document.querySelector('#pane-agents .swarm-agent-row[data-agent-id="${pickedId}"]')) || (document.querySelector('#pane-agents .swarm-agents-list')?.items?.length ?? 0) >= 27`, 'roster restored');
+    await waitFor(`Boolean(document.querySelector('#pane-agents .swarm-agent-row[data-agent-id="${pickedId}"]')) || (document.querySelector('#pane-agents .swarm-agents-list')?.items?.length ?? 0) >= 39`, 'roster restored');
     await ev(`
       const list = document.querySelector('#pane-agents .swarm-agents-list');
       list.scrollTop = ${scrollBefore};

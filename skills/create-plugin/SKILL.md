@@ -8,13 +8,7 @@ description: >-
   tests/ and verifiers/verify.sh, plus optional TypeScript widget and skill.
   Use after picking a seam; not for live inspection (hacking-impromptu),
   layouts (create-layout), or self-dev (flywheel).
-tags:
-  - impromptu
-  - plugins
-  - scaffold
-  - setup
-  - templates
-  - rpc
+tags: [impromptu, plugins, scaffold, setup, templates, rpc]
 ---
 
 # Creating an Impromptu Plugin
@@ -182,6 +176,13 @@ user_hooks = { type = "string", enum = ["preserve", "isolated"], default = "pres
     `runtime`, `mcp_plugins`, and validated `runtime_config`, emitting
     usage/quota into unified `effective_bucket_key` pools); diff backends
     declare `[contracts] diff_provider = 1`.
+-   **Versioning & updates (`GET /api/version`, Settings)**: top-level
+    `version` is reported automatically. Optionally register `label`,
+    `installed_version`, `available_version`, `status`, `summary`, `channel`,
+    `checked_at_ms`, and public credential-free `https://` `release_url` via
+    `plugin.toml [versioning]`, OOP RPC `"host/plugin_version"` /
+    `plugin.version` notify, or `PluginVersionRegistry` (bounded, scrubbed,
+    zero load-time I/O).
 
 ## 4. Decoupling & Anti-Coupling Checklist
 

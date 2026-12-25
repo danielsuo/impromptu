@@ -3778,8 +3778,12 @@ async fn retry_carries_pending_cl_and_reuses_existing_workspace() {
 
     // Even if pending_cl was temporarily dropped from task.body, ledger still carries it forward.
     let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
-    let ledger: DispatchLedger =
-        serde_json::from_value(store.node_get(&sid).unwrap().unwrap().body).unwrap();
+    let state_node = store.node_get(&sid).unwrap().unwrap();
+    assert!(
+        serde_json::to_vec(&state_node.body).unwrap().len()
+            <= impromptu_swarm::MAX_DISPATCH_STATE_NODE_BYTES
+    );
+    let ledger = dispatcher.load_ledger().unwrap();
     let rec = &ledger.tasks["t-retry"];
     assert_eq!(rec.pending_cl.as_deref(), Some("cl/4501"));
     assert_eq!(rec.prior_workspace_ids, vec![ws1_id]);
@@ -8290,4 +8294,447 @@ async fn task_shepherd_resolves_legacy_goal_id_children_without_retired_step_of_
     let state_pm = resolve_active_pm_for_task_state("task-300", &sf).await.unwrap().unwrap();
     assert_eq!(state_pm, sync_pm);
     assert!(resolve_active_pm_for_task_state("task-302", &sf).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_megabyte_dispatch_ledger_migrates_idempotently_bounds_history_and_caps_header_under_2kib(
+) {
+    use impromptu_swarm::{
+        load_dispatch_parked_tasks, PoolScope, RoleRunReceipt, RoleSlotState, RunOutcome,
+        ScopeDispatchRecord, TaskDispatchRecord, MAX_DISPATCH_STATE_NODE_BYTES,
+        MAX_DISPATCH_TASK_RECORDS, TABLE_TASK_DISPATCH_ENTRIES,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("agent:lead");
+    let sid = format_state_node_id(&lead.principal, STATE_TASK_DISPATCH_STATE).unwrap();
+
+    let mk_receipt = |scope_kind: PoolScope, id: &str, role: &str, ts: i64| RoleRunReceipt {
+        role: role.into(),
+        scope_kind,
+        scope_id: id.into(),
+        scope_title: Some(format!("Completed {id} with full verification receipts")),
+        thread_id: Some(format!("msg-{id}")),
+        seat: 1,
+        principal: format!("agent:{role}-{id}"),
+        round: 1,
+        attempt: 1,
+        resumed: false,
+        resumed_from: None,
+        session_id: Some(format!("sess-{role}-{id}-abcdef0123456789")),
+        tape_path: Some(format!("/var/lib/impromptu/state/{role}-{id}/tapes/session.jsonl")),
+        trace_id: format!("trace-{role}-{id}-0001"),
+        model: Some("provider/flagship-model".into()),
+        started_at_ms: ts,
+        finished_at_ms: Some(ts + 12_000),
+        outcome: RunOutcome::Completed,
+        summary: Some("x".repeat(420)),
+    };
+    let mk_record = |idx: usize| -> TaskDispatchRecord {
+        let tid = format!("task-{idx:04}");
+        let ts = 1_700_000_000_000i64 + (idx as i64) * 1_000;
+        let mut role_slots = BTreeMap::new();
+        let active = idx == 399;
+        let parked = idx == 12 || idx == 77;
+        role_slots.insert(
+            "worker#1".into(),
+            RoleSlotState {
+                role: "worker".into(),
+                seat: 1,
+                principal: format!("agent:worker-{tid}"),
+                active,
+                parked,
+                pending_resume: idx == 398,
+                round: 2,
+                attempt: 1,
+                session_id: Some(format!("sess-worker-{tid}-0123456789abcdef")),
+                tape_path: Some(format!("/var/lib/impromptu/state/worker-{tid}/tape.jsonl")),
+                trace_id: Some(format!("trace-{tid}-w1")),
+                dispatched_at_ms: Some(ts),
+                ..RoleSlotState::default()
+            },
+        );
+        let mut gc_cleaned = BTreeSet::new();
+        gc_cleaned.insert(format!("ws-{tid}-r1"));
+        TaskDispatchRecord {
+            consecutive_failures: u32::from(parked) * 2,
+            canary_failures: 0,
+            dispatch_attempts: 2,
+            last_worker: Some(format!("worker-{tid}")),
+            last_dispatched_ms: Some(ts),
+            next_retry_at_ms: if idx == 50 { Some(ts + 60_000) } else { None },
+            last_error: if parked { Some(format!("failed twice on {tid}: {}", "e".repeat(240))) } else { None },
+            last_workspace_id: Some(format!("ws-{tid}-r2")),
+            last_workspace_path: Some(format!("/tmp/impromptu/workspaces/ws-{tid}-r2")),
+            prior_workspace_ids: vec![format!("ws-{tid}-r1"), format!("ws-{tid}-r2")],
+            gc_cleaned_workspaces: gc_cleaned,
+            collided_workspace_ids: BTreeSet::new(),
+            pending_cl: if active { Some(format!("cl/{idx}")) } else { None },
+            submitted_cl: if !active && !parked { Some(900_000 + idx as u64) } else { None },
+            parked,
+            consumed_circuit_reset_ms: if idx.is_multiple_of(16) || parked { Some(ts - 500) } else { None },
+            last_unpark_epoch: 0,
+            stage_cleaned: false,
+            role_slots,
+            runs: vec![
+                mk_receipt(PoolScope::Task, &tid, "worker", ts),
+                mk_receipt(PoolScope::Task, &tid, "reviewer", ts + 20_000),
+                mk_receipt(PoolScope::Task, &tid, "submitter", ts + 40_000),
+            ],
+        }
+    };
+
+    // 1. Seed a realistic >1.5 MiB legacy v1 `state:agent:lead:swarm.task_dispatch.state`
+    //    (400 tasks + 10 goal_scopes [>10 KiB] + 4 thread_scopes + 3 latest_runs + wakes).
+    let mut legacy = DispatchLedger {
+        global_canary_failures: 1,
+        circuit_open: false,
+        circuit_opened_by_external_pause: false,
+        external_pause_active: false,
+        circuit_reason: None,
+        circuit_opened_at_ms: None,
+        active_boot_token: Some("boot-live-7700-1".into()),
+        last_promotion_rev: Some("rev-1ebc7471a1f8c9be".into()),
+        role_event_cursor: 147_349,
+        ..DispatchLedger::default()
+    };
+    legacy
+        .consumed_circuit_resets
+        .insert("state:human:owner:swarm.task_dispatch.pause".into(), (1_700_000_050_000, 3));
+    legacy
+        .pending_role_wakes
+        .insert("reviewer\ntask\ntask-0399".into(), 147_340);
+    for i in 0..400 {
+        legacy.tasks.insert(format!("task-{i:04}"), mk_record(i));
+    }
+    for g in 0..10 {
+        let gid = format!("goal-{g:03}");
+        legacy.goal_scopes.insert(
+            gid.clone(),
+            ScopeDispatchRecord {
+                role_slots: BTreeMap::new(),
+                runs: vec![
+                    mk_receipt(PoolScope::Goal, &gid, "pm", 1_700_001_000_000 + g * 100),
+                    mk_receipt(PoolScope::Goal, &gid, "pm", 1_700_002_000_000 + g * 100),
+                ],
+                receipt_emitted: true,
+            },
+        );
+    }
+    for t in 0..4 {
+        let th = format!("thread-{t:03}");
+        legacy.thread_scopes.insert(
+            th.clone(),
+            ScopeDispatchRecord {
+                role_slots: BTreeMap::new(),
+                runs: vec![mk_receipt(PoolScope::Thread, &th, "critic", 1_700_003_000_000 + t)],
+                receipt_emitted: false,
+            },
+        );
+    }
+    for role in ["worker", "reviewer", "pm"] {
+        legacy
+            .latest_runs
+            .insert(role.into(), mk_receipt(PoolScope::Task, "task-0399", role, 1_700_004_000_000));
+    }
+
+    let legacy_val = serde_json::to_value(&legacy).unwrap();
+    let legacy_bytes = serde_json::to_vec(&legacy_val).unwrap().len();
+    assert!(
+        legacy_bytes > 1_400_000,
+        "expected >1.4 MB legacy state node fixture, got {legacy_bytes} B"
+    );
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(sid.clone()),
+                tags: vec!["state".into()],
+                body: legacy_val,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let seq_pre_migrate = store.head_seq().unwrap();
+
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    // First read migrates seamlessly with ZERO data loss and shrinks node to <= 2 KiB.
+    let migrated = disp.load_ledger().unwrap();
+    assert_eq!(migrated, legacy, "live v1 -> v2 migration must preserve all 400 tasks & metadata");
+
+    let node_after = store.node_get(&sid).unwrap().unwrap();
+    let header_bytes = serde_json::to_vec(&node_after.body).unwrap().len();
+    assert!(
+        header_bytes <= MAX_DISPATCH_STATE_NODE_BYTES,
+        "expected header <= {MAX_DISPATCH_STATE_NODE_BYTES} B, got {header_bytes} B: {}",
+        node_after.body
+    );
+    assert_eq!(node_after.body["ledger_format"], json!(2));
+    assert_eq!(node_after.body["task_count"], json!(400));
+    assert_eq!(node_after.body["parked_count"], json!(2));
+
+    // Per-task entries must write silently (zero table.* SSE spam).
+    let migrate_events = store.events_since(seq_pre_migrate, Some(500)).unwrap();
+    assert!(
+        migrate_events.iter().all(|e| !e.kind.starts_with("table.")),
+        "expected zero non-silent {TABLE_TASK_DISPATCH_ENTRIES} events, got {migrate_events:?}"
+    );
+
+    // Parked-task projection stays exact for flywheel/UI readers.
+    let parked = load_dispatch_parked_tasks(&store, &node_after);
+    assert_eq!(parked.len(), 2);
+    assert_eq!(parked.get("task-0012").copied().flatten(), legacy.tasks["task-0012"].consumed_circuit_reset_ms);
+    assert_eq!(parked.get("task-0077").copied().flatten(), legacy.tasks["task-0077"].consumed_circuit_reset_ms);
+
+    // Idempotency: repeat `load_ledger()` performs zero writes.
+    let ver_after = node_after.version;
+    let seq_after = store.head_seq().unwrap();
+    assert_eq!(disp.load_ledger().unwrap(), legacy);
+    assert_eq!(store.node_get(&sid).unwrap().unwrap().version, ver_after);
+    assert_eq!(store.head_seq().unwrap(), seq_after);
+
+    // Restart durability: construct a fresh TaskDispatcher over the persisted Store.
+    drop(disp);
+    drop(spawn);
+    let reopened = store;
+    let (spawn2, _b2, _r2, _c2) = build_supervisor(reopened.clone(), &root, false);
+    let disp2 = TaskDispatcher::new(reopened.clone(), spawn2.handle(), cfg).unwrap();
+    assert_eq!(disp2.load_ledger().unwrap(), legacy);
+
+    // 2. Bounded retention & overflow: 1,250 tasks (oldest 5 active/parked/pending/resumable/failing,
+    //    60 parked tasks, 20 circuit resets, 3 KiB multi-byte UTF-8 reason) stay <= 2 KiB header and
+    //    bounded to MAX_DISPATCH_TASK_RECORDS without dropping any protected entry.
+    let mut big = DispatchLedger {
+        global_canary_failures: 3,
+        circuit_open: true,
+        circuit_reason: Some("🔥canary-failure-".repeat(200)),
+        circuit_opened_at_ms: Some(1_700_099_000_000),
+        active_boot_token: Some("boot-2".into()),
+        last_promotion_rev: Some("rev-2".into()),
+        role_event_cursor: 999_999,
+        ..DispatchLedger::default()
+    };
+    for r in 0..20 {
+        big.consumed_circuit_resets.insert(
+            format!("state:agent:lead-{r:02}:swarm.task_dispatch.pause"),
+            (1_700_010_000_000 + r * 1_000, (r + 1) as u64),
+        );
+    }
+    for i in 0..1_250 {
+        let tid = format!("task-{i:04}");
+        let ts = 1_700_000_000_000i64 + (i as i64) * 100;
+        let mut rec = TaskDispatchRecord {
+            dispatch_attempts: 1,
+            last_dispatched_ms: Some(ts),
+            submitted_cl: Some(1_000_000 + i as u64),
+            ..TaskDispatchRecord::default()
+        };
+        match i {
+            0 => {
+                rec.parked = true;
+                rec.submitted_cl = None;
+                rec.consumed_circuit_reset_ms = Some(ts);
+            }
+            1 => {
+                rec.submitted_cl = None;
+                rec.role_slots.insert(
+                    "worker#1".into(),
+                    RoleSlotState {
+                        role: "worker".into(),
+                        seat: 1,
+                        principal: "agent:w1".into(),
+                        active: true,
+                        ..RoleSlotState::default()
+                    },
+                );
+            }
+            2 => {
+                rec.pending_cl = Some("cl/1002".into());
+                rec.submitted_cl = None;
+            }
+            3 => {
+                rec.submitted_cl = None;
+                rec.role_slots.insert(
+                    "worker#1".into(),
+                    RoleSlotState {
+                        role: "worker".into(),
+                        seat: 1,
+                        principal: "agent:w3".into(),
+                        pending_resume: true,
+                        ..RoleSlotState::default()
+                    },
+                );
+            }
+            4 => {
+                rec.consecutive_failures = 1;
+                rec.submitted_cl = None;
+            }
+            100..=159 => {
+                rec.parked = true;
+                rec.submitted_cl = None;
+            }
+            _ => {}
+        }
+        big.tasks.insert(tid, rec);
+    }
+    reopened
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(sid.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&big).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let bounded = disp2.load_ledger().unwrap();
+    let big_node = reopened.node_get(&sid).unwrap().unwrap();
+    let big_header_bytes = serde_json::to_vec(&big_node.body).unwrap().len();
+    assert!(
+        big_header_bytes <= MAX_DISPATCH_STATE_NODE_BYTES,
+        "overflow header must stay <= {MAX_DISPATCH_STATE_NODE_BYTES} B, got {big_header_bytes} B"
+    );
+    assert_eq!(bounded.tasks.len(), MAX_DISPATCH_TASK_RECORDS);
+    for keep in ["task-0000", "task-0001", "task-0002", "task-0003", "task-0004", "task-1249"] {
+        assert!(bounded.tasks.contains_key(keep), "protected/newest {keep} must be retained");
+    }
+    assert!(!bounded.tasks.contains_key("task-0005"), "oldest quiescent task must be evicted");
+    assert_eq!(bounded.circuit_reason, big.circuit_reason);
+    assert_eq!(bounded.consumed_circuit_resets, big.consumed_circuit_resets);
+    assert_eq!(load_dispatch_parked_tasks(&reopened, &big_node).len(), 61);
+
+    // 3. UI/flywheel read-first migration: even before `TaskDispatcher::load_ledger()` runs,
+    //    `load_dispatch_parked_tasks` shrinks a legacy inline `v1` state node in place with zero
+    //    data loss and stays idempotent on repeat reads.
+    reopened
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(sid.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&legacy).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let v1_node = reopened.node_get(&sid).unwrap().unwrap();
+    assert_eq!(load_dispatch_parked_tasks(&reopened, &v1_node).len(), 2);
+    let ui_migrated = reopened.node_get(&sid).unwrap().unwrap();
+    assert!(serde_json::to_vec(&ui_migrated.body).unwrap().len() <= MAX_DISPATCH_STATE_NODE_BYTES);
+    assert_eq!(ui_migrated.body["ledger_format"], json!(2));
+    let ui_ver = ui_migrated.version;
+    assert_eq!(load_dispatch_parked_tasks(&reopened, &ui_migrated).len(), 2);
+    assert_eq!(reopened.node_get(&sid).unwrap().unwrap().version, ui_ver);
+    assert_eq!(disp2.load_ledger().unwrap(), legacy);
+
+    // 4. R2 P1-4 + P2-2 regressions:
+    //    (a) Admin-seeded `state:agent:lead:swarm.task_dispatch.state` (`owner = "store"`, >200 tasks)
+    //        migrates atomically under `"agent:lead"` (zero orphaned `"store"` rows).
+    //    (b) A stale concurrent migrator holding `v1_stale` (version before a live `v2` update to early
+    //        tasks `task-0001` / `task-0050`) never overwrites a single `v2` row in `task_dispatch_entries`.
+    //    (c) `last_unpark_epoch` is preserved on compact `v2` header stubs for flywheel control readers,
+    //        and 0-parked `v2` headers (omitted `parked_count`) fast-path `load_dispatch_parked_tasks`.
+    let mut legacy_admin = DispatchLedger::default();
+    for i in 0..320usize {
+        let mut r = TaskDispatchRecord {
+            dispatch_attempts: 1,
+            ..TaskDispatchRecord::default()
+        };
+        if i == 1 {
+            r.parked = true;
+            r.last_error = Some("v1_park".into());
+            r.consumed_circuit_reset_ms = Some(500);
+            r.last_unpark_epoch = 7;
+        }
+        legacy_admin.tasks.insert(format!("task-{i:04}"), r);
+    }
+    let store_admin = Caller::store();
+    reopened
+        .commit_as(
+            &store_admin,
+            &[],
+            &[
+                CommitOp::DeleteNode { id: sid.clone(), actor: "store".into() },
+                CommitOp::PutNode {
+                    id: Some(sid.clone()),
+                    tags: vec!["state".into()],
+                    owner: "store".into(),
+                    body: serde_json::to_value(&legacy_admin).unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+    let v1_stale = reopened.node_get(&sid).unwrap().unwrap();
+    assert_eq!(v1_stale.owner, "store");
+    // Migrate via `load_dispatch_parked_tasks` -> must attribute rows to `agent:lead`, not `store`.
+    assert_eq!(load_dispatch_parked_tasks(&reopened, &v1_stale).len(), 1);
+    let impromptu_store::StoreReadResult::TableRows(store_rows) = reopened
+        .read(impromptu_store::StoreRead::TableQuery {
+            table: TABLE_TASK_DISPATCH_ENTRIES.into(),
+            query: impromptu_store::TableQuery::new()
+                .filter(impromptu_store::Filter::eq("owner", "store"))
+                .limit(10),
+        })
+        .unwrap()
+    else {
+        panic!("expected TableRows");
+    };
+    assert!(store_rows.is_empty(), "expected 0 orphaned owner='store' rows, got {}", store_rows.len());
+    let after_admin = reopened.node_get(&sid).unwrap().unwrap();
+    assert_eq!(after_admin.owner, "store", "creator owner stays 'store' while v2 rows key on state-node principal 'agent:lead'");
+    assert_eq!(after_admin.body["ledger_format"], json!(2));
+    assert_eq!(after_admin.body["tasks"]["task-0001"]["last_unpark_epoch"], json!(7));
+    assert_eq!(load_dispatch_parked_tasks(&reopened, &after_admin).len(), 1);
+    assert!(serde_json::to_vec(&after_admin.body).unwrap().len() <= MAX_DISPATCH_STATE_NODE_BYTES);
+
+    // Live `v2` writer unparks `task-0001` (keeps `last_unpark_epoch = 9`) and mutates `task-0050` (both < 200).
+    let mut live_v2 = disp2.load_ledger().unwrap();
+    assert_eq!(live_v2.tasks.len(), 320);
+    assert_eq!(live_v2.tasks["task-0001"].last_unpark_epoch, 7);
+    {
+        let t1 = live_v2.tasks.get_mut("task-0001").unwrap();
+        t1.parked = false;
+        t1.last_error = None;
+        t1.last_unpark_epoch = 9;
+        let t50 = live_v2.tasks.get_mut("task-0050").unwrap();
+        t50.dispatch_attempts = 99;
+        t50.last_worker = Some("agent:worker-live".into());
+    }
+    reopened
+        .node_put(
+            &store_admin,
+            NodePutReq {
+                id: Some(sid.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&live_v2).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let _ = disp2.load_ledger().unwrap();
+    let v2_live_node = reopened.node_get(&sid).unwrap().unwrap();
+    assert!(v2_live_node.body.get("parked_count").is_none(), "zero parked_count stays omitted");
+    assert_eq!(v2_live_node.body["tasks"]["task-0001"]["last_unpark_epoch"], json!(9));
+    assert!(load_dispatch_parked_tasks(&reopened, &v2_live_node).is_empty());
+
+    // Now invoke a stale migrator holding the old >200-task `v1_stale` snapshot (old version):
+    // its single atomic CAS fails and MUST NOT clobber `task-0001` or `task-0050` in `task_dispatch_entries`.
+    let _ = load_dispatch_parked_tasks(&reopened, &v1_stale);
+    let post_stale = disp2.load_ledger().unwrap();
+    assert!(!post_stale.tasks["task-0001"].parked, "stale migrator must not re-park task-0001");
+    assert_eq!(post_stale.tasks["task-0001"].last_unpark_epoch, 9);
+    assert_eq!(post_stale.tasks["task-0050"].dispatch_attempts, 99, "stale migrator must not clobber task-0050");
+    assert_eq!(post_stale.tasks["task-0050"].last_worker.as_deref(), Some("agent:worker-live"));
 }

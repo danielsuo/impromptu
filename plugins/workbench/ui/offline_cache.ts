@@ -1,4 +1,4 @@
-// Workbench-owned offline cache orchestration over @imp/core/idb.js (specs/offline.md §3, §4.2, §6.3).
+// Workbench-owned offline cache orchestration over @imp/core/idb.js (specs/offline.md 3, 4.2, 6.3).
 // Lives in plugins/workbench/ui/ so @imp/core stays strictly within its gzip budgets.
 
 import type { ImpClient } from '@imp/core/host/client';
@@ -64,7 +64,7 @@ export const MAX_CACHED_PAGES = 256;
 export const MAX_CACHED_PAGES_BYTES = 16 * 1024 * 1024;
 export const MAX_PAGE_ENTRY_BYTES = 1024 * 1024;
 export const MAX_PAGES_PER_SCOPE = 16;
-export const MAX_SNAP_PAGES = 16;
+export const MAX_SNAP_PAGES = 24;
 
 export const MAX_CACHED_BLOBS = 256;
 export const MAX_CACHED_BLOBS_BYTES = 64 * 1024 * 1024;
@@ -636,7 +636,7 @@ export function redactSettingsForCache<T>(snapshot: T): T {
       f['secret'] === true ||
       f['kind'] === 'secret';
     if (!isSecret) return;
-    for (const prop of ['value', 'effectiveValue', 'effective_value', 'rawValue', 'defaultValue', 'default_value']) {
+    for (const prop of ['value', 'effectiveValue', 'effective_value', 'userValue', 'user_value', 'rawValue', 'raw_value', 'defaultValue', 'default_value']) {
       if (prop in f && f[prop] != null && f[prop] !== '') f[prop] = '[REDACTED]';
     }
   };
@@ -957,6 +957,8 @@ export interface AcquireBlobUrlOptions {
   readonly pinned?: boolean;
   /** Optional element displaying this `blob:` URL for viewport checks & scroll-back restore. */
   readonly element?: BlobUrlElementLike | null;
+  /** Alias for `element` used by inline media callers passing the target `<img>`. */
+  readonly target?: BlobUrlElementLike | null;
   /** Invoked once if this lease's `blob:` URL is revoked before `release()`. */
   readonly onRevoke?: () => void;
 }
@@ -1013,6 +1015,12 @@ export interface StoreFenceInput {
   readonly schemaVersion?: number;
   /** Internal: when true, caller already reset `meta`/`records`/`boot_snapshot` and only needs `pages`/`blobs` wiped. */
   readonly pagesAndBlobsOnly?: boolean;
+  /**
+   * One-shot cold-first-boot schema discovery: re-stamps unpinned pages written by this
+   * instance while `activeSchemaVersion` was unbound, while still wiping any prior-boot
+   * schema-mismatched pages and preserving `outbox`, `drafts`, `local`, and `staged` blobs.
+   */
+  readonly adoptUnboundPages?: boolean;
 }
 
 export interface OfflineCache {
@@ -1285,11 +1293,12 @@ class PageLruIndex {
 
   evict(limits: PageEvictLimits, touchedScopeKey?: string): string[] {
     const out: string[] = [];
-    // 1. Per-scope cap (16 pages) in O(1) for the touched scope (or all scopes after cold seed).
+    // 1. Per-scope cap (16 pages; `snap` uses `maxSnaps`) in O(1) for the touched scope (or all scopes after cold seed).
+    const capFor = (sk: string): number => (sk === 'snap' ? limits.maxSnaps : limits.maxPerScope);
     if (touchedScopeKey !== undefined) {
-      this.evictScope(touchedScopeKey, limits.maxPerScope, out);
+      this.evictScope(touchedScopeKey, capFor(touchedScopeKey), out);
     } else {
-      for (const sk of [...this.scopes.keys()]) this.evictScope(sk, limits.maxPerScope, out);
+      for (const sk of [...this.scopes.keys()]) this.evictScope(sk, capFor(sk), out);
     }
 
     // 2. Retain at most 2 versioned `snap:mvp_plugins:<uiVersion>` manifests (respecting preserveKeys)
@@ -1718,6 +1727,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
   const pageKeyGen = new Map<string, number>();
 
   let epoch = 0;
+  let blobEpoch = 0;
   let disposed = false;
   let localDegraded = false;
   let activeStoreUid: string | null = opts.storeUid ?? null;
@@ -1725,6 +1735,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     opts.schemaVersion !== undefined && Number.isSafeInteger(opts.schemaVersion) && opts.schemaVersion > 0
       ? opts.schemaVersion
       : null;
+  const unboundPageKeys = new Set<string>();
 
   const hasStore = (d: IDBDatabase | null, name: string): d is IDBDatabase =>
     !!d && d.objectStoreNames.contains(name);
@@ -1887,6 +1898,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
 
   const clearRemoteMemorySync = (includePinnedPages: boolean, includeBlobs: boolean): void => {
     epoch++;
+    unboundPageKeys.clear();
     clearL1Pages(includePinnedPages);
     if (includePinnedPages) {
       pageIndex.clear();
@@ -1894,6 +1906,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       pageIndex.removeUnpinned();
     }
     if (includeBlobs) {
+      blobEpoch++;
       inflightBlobs.clear();
       pendingBlobWrites.clear();
       dropBlobKeySet();
@@ -1911,6 +1924,8 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
 
   const clearMemory = (): void => {
     epoch++;
+    blobEpoch++;
+    unboundPageKeys.clear();
     clearL1Pages(true);
     pageIndex.clear();
     pageIndexDb = null;
@@ -2422,18 +2437,19 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     }
     if (pinned === 0 && input.kind === 'snap' && maxSnapPages === 0) return false;
     const storeUid = input.storeUid !== undefined ? input.storeUid : activeStoreUid;
+    const unboundWrite = pinned === 0 && activeSchemaVersion === null && (input.schemaVersion === undefined || input.schemaVersion === 1);
     const schemaVersion = input.schemaVersion ?? activeSchemaVersion ?? 1;
     if (activeStoreUid !== null && storeUid !== null && storeUid !== activeStoreUid) return false;
     if (pinned === 0 && activeSchemaVersion !== null && schemaVersion !== activeSchemaVersion) return false;
 
     const myEpoch = epoch;
     const t = now();
-    const rec: CachedPageRecord = {
+    const resolveRec = (): CachedPageRecord => ({
       key: input.key,
       scopeKey: input.scopeKey,
       kind: input.kind,
-      storeUid,
-      schemaVersion,
+      storeUid: input.storeUid !== undefined ? input.storeUid : (storeUid ?? activeStoreUid),
+      schemaVersion: unboundWrite && activeSchemaVersion !== null ? activeSchemaVersion : schemaVersion,
       asOfSeq: input.asOfSeq ?? 0,
       fetchedAt: t,
       touchedAt: t,
@@ -2441,6 +2457,10 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       ...(pinned === 1 ? { pinned: 1 as const } : {}),
       ...(input.stale ? { stale: true } : {}),
       payload: input.payload,
+    });
+    let rec: CachedPageRecord = resolveRec();
+    const noteCommittedUnbound = (r: CachedPageRecord): void => {
+      if (unboundWrite && activeSchemaVersion === null) unboundPageKeys.add(r.key);
     };
     const limits: PageEvictLimits = {
       maxPages,
@@ -2453,18 +2473,21 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     const d = await openPartitionDb(myEpoch);
     if (disposed || myEpoch !== epoch) return false;
     if (!hasStore(d, 'pages')) {
+      rec = resolveRec();
       pageIndexMemReady = true;
       bumpKeyGen(rec.key);
       pageIndex.upsert(rec);
       const evicted = pageIndex.evict(limits, rec.scopeKey);
       const selfEvicted = evicted.includes(rec.key);
       for (const k of evicted) {
+        unboundPageKeys.delete(k);
         deleteL1Page(k);
         bumpKeyGen(k);
       }
       if (!selfEvicted) {
         setL1Page(rec);
         lastPageTouch.set(rec.key, t);
+        noteCommittedUnbound(rec);
       }
       return true;
     }
@@ -2474,6 +2497,9 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       if (!hasStore(wd, 'pages')) return;
       const seeded = await ensurePageIndex(wd, myEpoch);
       if (!seeded || disposed || myEpoch !== epoch) return;
+      rec = resolveRec();
+      if (activeStoreUid !== null && rec.storeUid !== null && rec.storeUid !== activeStoreUid) return;
+      if (pinned === 0 && activeSchemaVersion !== null && rec.schemaVersion !== activeSchemaVersion) return;
 
       // Snapshot affected entries for exact O(1) rollback if the IDB transaction aborts.
       const prevSelf = pageIndex.get(rec.key);
@@ -2487,6 +2513,9 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       const deleteKeys = selfEvicted
         ? evicted.filter((k) => k !== rec.key || existedInIdb)
         : evicted;
+      const trackUnbound = unboundWrite && activeSchemaVersion === null && !selfEvicted;
+      const hadUnbound = trackUnbound && unboundPageKeys.has(rec.key);
+      if (trackUnbound) unboundPageKeys.add(rec.key);
       try {
         const tx = wd.transaction('pages', 'readwrite');
         const st = tx.objectStore('pages');
@@ -2494,6 +2523,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
         for (const k of deleteKeys) st.delete(k);
         await txP(tx);
       } catch (err) {
+        if (trackUnbound && !hadUnbound) unboundPageKeys.delete(rec.key);
         // Transaction rolled back atomically in IDB; restore exact pre-tx index state.
         if (deleteKeys.length === 0 && !selfEvicted) {
           pageIndex.remove(rec.key);
@@ -2509,12 +2539,17 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       if (disposed || myEpoch !== epoch) return;
       bumpKeyGen(rec.key);
       for (const k of evicted) {
+        unboundPageKeys.delete(k);
         deleteL1Page(k);
         bumpKeyGen(k);
       }
       if (!selfEvicted) {
+        if (unboundWrite && activeSchemaVersion !== null && rec.schemaVersion !== activeSchemaVersion) {
+          rec = { ...rec, schemaVersion: activeSchemaVersion, storeUid: rec.storeUid ?? activeStoreUid };
+        }
         setL1Page(rec);
         lastPageTouch.set(rec.key, t);
+        noteCommittedUnbound(rec);
       }
       committed = true;
     });
@@ -2523,6 +2558,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
 
   const deletePage = async (key: string): Promise<void> => {
     if (!key || PROTO_KEYS.has(key)) return;
+    unboundPageKeys.delete(key);
     deleteL1Page(key);
     pageIndex.remove(key);
     bumpKeyGen(key);
@@ -3402,7 +3438,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     const handle: ActiveBlobLeaseHandle = {
       visible: aOpts?.visible === true,
       pinned: aOpts?.pinned === true,
-      element: aOpts?.element ?? null,
+      element: aOpts?.element ?? aOpts?.target ?? null,
       signal,
       onRevoke: aOpts?.onRevoke,
       onAbort: release,
@@ -3530,9 +3566,119 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     await wipeRemoteStoresBounded(true, true);
   };
 
+  const adoptUnboundSchemaPages = async (
+    nextSchema: number,
+    nextUid: string | null,
+    adoptKeys: ReadonlySet<string>,
+    pagesAndBlobsOnly: boolean,
+  ): Promise<boolean> => {
+    let wipedStale = false;
+    for (const [k, r] of [...l1Pages.entries()]) {
+      if (r.pinned === 1) continue;
+      if (r.schemaVersion === nextSchema) {
+        if (nextUid !== null && r.storeUid === null) {
+          l1Pages.set(k, { ...r, storeUid: nextUid });
+        }
+        continue;
+      }
+      if (adoptKeys.has(k)) {
+        l1Pages.set(k, {
+          ...r,
+          schemaVersion: nextSchema,
+          storeUid: r.storeUid ?? nextUid,
+        });
+        bumpKeyGen(k);
+      } else {
+        deleteL1Page(k);
+        pageIndex.remove(k);
+        bumpKeyGen(k);
+        wipedStale = true;
+      }
+    }
+    for (const [k, entry] of [...pageIndex.entries.entries()]) {
+      if (entry.pinned === 1) continue;
+      if (entry.schemaVersion === nextSchema) {
+        if (nextUid !== null && entry.storeUid === null) {
+          pageIndex.entries.set(k, { ...entry, storeUid: nextUid });
+        }
+        continue;
+      }
+      if (adoptKeys.has(k)) {
+        pageIndex.entries.set(k, {
+          ...entry,
+          schemaVersion: nextSchema,
+          storeUid: entry.storeUid ?? nextUid,
+        });
+      } else {
+        pageIndex.remove(k);
+        bumpKeyGen(k);
+        wipedStale = true;
+      }
+    }
+    if (disposed) return wipedStale;
+    const myEpoch = epoch;
+    const task = idb.runWrite(async (wd) => {
+      if (disposed || myEpoch !== epoch) return;
+      if (!pagesAndBlobsOnly) {
+        const clearNames = (['meta', 'records', 'boot_snapshot'] as const).filter((n) => hasStore(wd, n));
+        if (clearNames.length > 0) {
+          const ctx = wd.transaction([...clearNames], 'readwrite');
+          for (const n of clearNames) ctx.objectStore(n).clear();
+          await txP(ctx);
+        }
+      }
+      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
+      const rows = await scanStoreRecords(wd.transaction('pages', 'readonly').objectStore('pages')).catch(() => []);
+      if (disposed || myEpoch !== epoch) return;
+      const restamp: CachedPageRecord[] = [];
+      const dropKeys: string[] = [];
+      for (const raw of rows) {
+        if (!isValidPageRecord(raw) || raw.pinned === 1) continue;
+        if (nextUid !== null && raw.storeUid !== null && raw.storeUid !== nextUid) {
+          dropKeys.push(raw.key);
+          continue;
+        }
+        if (raw.schemaVersion === nextSchema) {
+          if (nextUid !== null && raw.storeUid === null) {
+            restamp.push({ ...raw, storeUid: nextUid });
+          }
+          continue;
+        }
+        if (adoptKeys.has(raw.key)) {
+          restamp.push({
+            ...raw,
+            schemaVersion: nextSchema,
+            storeUid: raw.storeUid ?? nextUid,
+          });
+        } else {
+          dropKeys.push(raw.key);
+        }
+      }
+      if (restamp.length === 0 && dropKeys.length === 0) return;
+      const tx = wd.transaction('pages', 'readwrite');
+      const ps = tx.objectStore('pages');
+      for (const r of restamp) ps.put(r);
+      for (const k of dropKeys) ps.delete(k);
+      await txP(tx);
+      if (dropKeys.length > 0) {
+        wipedStale = true;
+        if (!disposed && myEpoch === epoch) {
+          for (const k of dropKeys) {
+            deleteL1Page(k);
+            pageIndex.remove(k);
+            bumpKeyGen(k);
+          }
+        }
+      }
+    });
+    await raceTimeout(task, REMOTE_WIPE_TIMEOUT_MS);
+    return wipedStale;
+  };
+
   const syncStoreFence: OfflineCache['syncStoreFence'] = async (fence) => {
     let storeChanged = false;
     let schemaChanged = false;
+    const prevSchema = activeSchemaVersion;
     if (fence.storeUid !== undefined && fence.storeUid !== null) {
       if (activeStoreUid !== null && activeStoreUid !== fence.storeUid) {
         storeChanged = true;
@@ -3548,24 +3694,42 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       }
       activeStoreUid = fence.storeUid;
     }
-    if (
+    const nextSchema =
       fence.schemaVersion !== undefined &&
       Number.isSafeInteger(fence.schemaVersion) &&
       fence.schemaVersion > 0
-    ) {
-      if (activeSchemaVersion !== null && activeSchemaVersion !== fence.schemaVersion) {
+        ? fence.schemaVersion
+        : null;
+    const adoptKeys =
+      !storeChanged
+      && fence.adoptUnboundPages === true
+      && nextSchema !== null
+      && (prevSchema === null || prevSchema === nextSchema)
+        ? new Set(prevSchema === null ? unboundPageKeys : [])
+        : null;
+    if (nextSchema !== null) {
+      unboundPageKeys.clear();
+      if (prevSchema !== null && prevSchema !== nextSchema) {
         schemaChanged = true;
-      } else if (activeSchemaVersion === null) {
+      } else if (prevSchema === null && !adoptKeys) {
         for (const r of l1Pages.values()) {
-          if (r.pinned !== 1 && r.schemaVersion !== fence.schemaVersion) { schemaChanged = true; break; }
+          if (r.pinned !== 1 && r.schemaVersion !== nextSchema) { schemaChanged = true; break; }
         }
         if (!schemaChanged) {
           for (const r of pageIndex.entries.values()) {
-            if (r.pinned !== 1 && r.schemaVersion !== fence.schemaVersion) { schemaChanged = true; break; }
+            if (r.pinned !== 1 && r.schemaVersion !== nextSchema) { schemaChanged = true; break; }
           }
         }
       }
-      activeSchemaVersion = fence.schemaVersion;
+      activeSchemaVersion = nextSchema;
+    }
+    if (adoptKeys && nextSchema !== null) {
+      return adoptUnboundSchemaPages(
+        nextSchema,
+        activeStoreUid,
+        adoptKeys,
+        fence.pagesAndBlobsOnly === true,
+      );
     }
     if (!storeChanged && !schemaChanged) return false;
     clearRemoteMemorySync(false, storeChanged);
@@ -3586,7 +3750,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       return attachLease(blobId, liveFull, aOpts);
     }
     const full = await getBlobInternal(blobId);
-    if (disposed || startEpoch !== epoch || aOpts?.signal?.aborted) {
+    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     return full ? makeLease(blobId, full, aOpts) : null;
@@ -3602,7 +3766,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       }
     }
     if (disposed || aOpts?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const startEpoch = epoch;
+    const startEpoch = blobEpoch;
     const cacheKey = thumbWidth !== undefined ? blobThumbKey(blobId, thumbWidth) : blobId;
     const live = activeUrls.get(cacheKey);
     if (live && !live.revoked) {
@@ -3610,7 +3774,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       return attachLease(cacheKey, live, aOpts);
     }
     const cached = await getBlobInternal(cacheKey);
-    if (disposed || startEpoch !== epoch || aOpts?.signal?.aborted) {
+    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     if (cached) return makeLease(cacheKey, cached, aOpts);
@@ -3618,7 +3782,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     let hasCachedFull = false;
     if (thumbWidth !== undefined) {
       const fullMeta = await getBlobMeta(blobId);
-      if (disposed || startEpoch !== epoch || aOpts?.signal?.aborted) {
+      if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
       hasCachedFull = fullMeta !== null;
@@ -3669,7 +3833,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
           touchedAt: t,
         };
         const shouldPersist = !disposed
-          && startEpoch === epoch
+          && startEpoch === blobEpoch
           && maxBlobs > 0
           && data.size <= maxBlobEntryBytes
           && data.size <= maxBlobsBytes
@@ -3704,18 +3868,28 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     } catch (err) {
       if (
         thumbWidth !== undefined
-        && hasCachedFull
         && !disposed
-        && startEpoch === epoch
+        && startEpoch === blobEpoch
         && !aOpts?.signal?.aborted
-        && (err as { code?: unknown } | null)?.code === 'E_OFFLINE_UNCACHED'
       ) {
-        const fallback = await leaseCachedFullBlob(blobId, startEpoch, aOpts);
-        if (fallback) return fallback;
+        const errBag = err as { readonly code?: unknown; readonly status?: unknown } | null;
+        const st = typeof errBag?.status === 'number' ? errBag.status : 0;
+        const isThumbFallbackStatus = st === 400 || st === 415 || st === 422
+          || st === 500 || st === 501 || st === 502 || st === 503;
+        const isOfflineErr = errBag?.code === 'E_OFFLINE_UNCACHED';
+        if (isThumbFallbackStatus || isOfflineErr) {
+          const fallback = await leaseCachedFullBlob(blobId, startEpoch, aOpts);
+          if (fallback) return fallback;
+          if (isThumbFallbackStatus) {
+            const { thumbWidth: _omitThumb, ...fullOpts } = aOpts ?? {};
+            void _omitThumb;
+            return acquireBlobUrl(blobId, fullOpts);
+          }
+        }
       }
       throw err;
     }
-    if (disposed || startEpoch !== epoch || aOpts?.signal?.aborted) {
+    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     return makeLease(cacheKey, rec, aOpts);
@@ -4298,6 +4472,16 @@ export async function migrateLegacyWorkbenchDb(opts: {
 export type PagehideEventTarget = Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
 export type VisibilityEventTarget = PagehideEventTarget & { readonly visibilityState?: string };
 
+/** Minimum post-load delay (ms) before scheduling the legacy `indexedDB.databases()` sweep on idle. */
+export const LEGACY_IDB_SWEEP_DELAY_MS = 5_000;
+/** `requestIdleCallback` timeout (ms) after {@link LEGACY_IDB_SWEEP_DELAY_MS} elapses. */
+export const LEGACY_IDB_SWEEP_IDLE_TIMEOUT_MS = 2_000;
+
+export interface IdleCallbackTarget {
+  readonly requestIdleCallback?: (cb: () => void, opts?: { readonly timeout?: number }) => number;
+  readonly cancelIdleCallback?: (id: number) => void;
+}
+
 export interface WorkbenchStateStorage extends StateStorage {
   /**
    * Ranks and writes the active-view / active-channel `<= 512 KiB` `boot_snapshot` immediately.
@@ -4305,6 +4489,8 @@ export interface WorkbenchStateStorage extends StateStorage {
    * signature is already flushed or when no checkpoint is available.
    */
   flushBootSnapshot(): Promise<boolean>;
+  /** Runs any pending deferred legacy IDB/cache sweep immediately (idempotent; no-op after dispose). */
+  flushLegacySweep(): Promise<readonly OutboxEntry[]>;
   /** Removes `pagehide` / `visibilitychange` listeners and releases cached checkpoint references. */
   dispose(): void;
 }
@@ -4338,6 +4524,14 @@ export interface WorkbenchIdbAdapterOptions {
    * Defaults to `BOOT_SNAPSHOT_THROTTLE_MS` (`5_000`).
    */
   readonly bootSnapshotThrottleMs?: number;
+  /**
+   * Delay (ms) before running the legacy `indexedDB.databases()` / `caches.keys()` migration and
+   * orphan sweep inside `requestIdleCallback` (falling back to `setTimeout` when absent).
+   * Defaults to `LEGACY_IDB_SWEEP_DELAY_MS` (`5_000`); pass `0` to run inline during `load()`.
+   */
+  readonly legacySweepDelayMs?: number;
+  /** Optional `requestIdleCallback` host override (defaults to `globalThis`; `null` forces `setTimeout`). */
+  readonly idleTarget?: IdleCallbackTarget | null;
 }
 
 const ACTIVE_CHANNEL_LOCAL_KEYS = ['swarm.feed.activeChannel', 'swarm.activeChannel'] as const;
@@ -4549,10 +4743,101 @@ export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions)
     try { visTarget?.removeEventListener('visibilitychange', onVisibilityChange); } catch { /* ignore */ }
     opts.signal?.removeEventListener('abort', dispose);
   };
+  const legacySweepDelayMs =
+    typeof opts.legacySweepDelayMs === 'number' && Number.isFinite(opts.legacySweepDelayMs)
+      ? Math.max(0, Math.trunc(opts.legacySweepDelayMs))
+      : LEGACY_IDB_SWEEP_DELAY_MS;
+  const idleTarget: IdleCallbackTarget | null = opts.idleTarget !== undefined
+    ? opts.idleTarget
+    : (globalThis as unknown as IdleCallbackTarget);
+  let legacySweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let legacySweepIdleId: number | null = null;
+  let legacySweepPromise: Promise<readonly OutboxEntry[]> | null = null;
+  const clearLegacySweepSchedule = (): void => {
+    if (legacySweepTimer !== null) {
+      clearTimeout(legacySweepTimer);
+      legacySweepTimer = null;
+    }
+    if (legacySweepIdleId !== null) {
+      const id = legacySweepIdleId;
+      legacySweepIdleId = null;
+      try { idleTarget?.cancelIdleCallback?.(id); } catch { /* ignore */ }
+    }
+  };
+  const runLegacySweep = (existing?: readonly OutboxEntry[]): Promise<readonly OutboxEntry[]> => {
+    clearLegacySweepSchedule();
+    if (legacySweepPromise) return legacySweepPromise;
+    if (disposed || migratedIdb || (!opts.indexedDB && !opts.caches)) {
+      return Promise.resolve(existing ?? []);
+    }
+    migratedIdb = true;
+    const p = (async (): Promise<readonly OutboxEntry[]> => {
+      let base: readonly OutboxEntry[];
+      if (existing !== undefined) {
+        base = existing;
+      } else {
+        try {
+          base = await idb.loadOutbox();
+        } catch {
+          migratedIdb = false;
+          return [];
+        }
+      }
+      if (disposed) return base;
+      return migrateLegacyWorkbenchDb({
+        idb,
+        indexedDB: opts.indexedDB,
+        ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
+        ...(opts.storeId ? { storeId: opts.storeId } : {}),
+        allowCopy: opts.allowLegacyMigration ?? !opts.authRequired,
+        existingOutbox: base,
+      });
+    })().finally(() => {
+      if (legacySweepPromise === p) legacySweepPromise = null;
+    });
+    legacySweepPromise = p;
+    return p;
+  };
+  const scheduleLegacySweep = (): void => {
+    if (
+      disposed
+      || migratedIdb
+      || legacySweepTimer !== null
+      || legacySweepIdleId !== null
+      || (!opts.indexedDB && !opts.caches)
+    ) {
+      return;
+    }
+    const fire = (): void => {
+      legacySweepIdleId = null;
+      legacySweepTimer = null;
+      if (disposed || migratedIdb) return;
+      void runLegacySweep().catch(() => undefined);
+    };
+    const timer = setTimeout(() => {
+      legacySweepTimer = null;
+      if (disposed || migratedIdb) return;
+      if (idleTarget && typeof idleTarget.requestIdleCallback === 'function') {
+        try {
+          legacySweepIdleId = idleTarget.requestIdleCallback(fire, {
+            timeout: LEGACY_IDB_SWEEP_IDLE_TIMEOUT_MS,
+          });
+          return;
+        } catch {
+          /* fall through to immediate post-delay execution */
+        }
+      }
+      fire();
+    }, legacySweepDelayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    legacySweepTimer = timer;
+  };
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     clearBootSnapTimer();
+    clearLegacySweepSchedule();
     detachListeners();
     latestCheckpoint = null;
     lastBootSnapAt = -1;
@@ -4638,15 +4923,11 @@ export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions)
       }
       let outbox = dump.outbox;
       if (!migratedIdb && (opts.indexedDB || opts.caches)) {
-        migratedIdb = true;
-        outbox = await migrateLegacyWorkbenchDb({
-          idb,
-          indexedDB: opts.indexedDB,
-          ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
-          ...(opts.storeId ? { storeId: opts.storeId } : {}),
-          allowCopy: opts.allowLegacyMigration ?? !opts.authRequired,
-          existingOutbox: dump.outbox,
-        });
+        if (legacySweepDelayMs === 0) {
+          outbox = await runLegacySweep(dump.outbox);
+        } else {
+          scheduleLegacySweep();
+        }
       }
       outbox = canonicalizeOutbox(outbox);
       return outbox === dump.outbox ? dump : { ...dump, outbox };
@@ -4701,6 +4982,7 @@ export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions)
       idb.close();
     },
     flushBootSnapshot,
+    flushLegacySweep: async () => canonicalizeOutbox(await runLegacySweep()),
     dispose,
   };
 }

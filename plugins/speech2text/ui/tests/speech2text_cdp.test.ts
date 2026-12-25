@@ -612,6 +612,10 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         inpH: number;
         inpRight: number;
         placeholder: string;
+        phText: string | null;
+        phRight: number | null;
+        phScrollW: number;
+        phClientW: number;
         hasFmtChrome: boolean;
         hasAttach: boolean;
         attachLeft: number | null;
@@ -635,6 +639,8 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         const icon = mic.querySelector('imp-icon');
         const attach = box.querySelector('.imp-wb-attach-btn');
         const hasAttach = Boolean(attach && !attach.hidden && getComputedStyle(attach).display !== 'none');
+        const phEl = box.querySelector('[data-part="placeholder"]');
+        const phR = phEl ? phEl.getBoundingClientRect() : null;
         return {
           barH: bR.height,
           barW: bR.width,
@@ -642,6 +648,10 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           inpH: iR.height,
           inpRight: iR.right,
           placeholder: inp.placeholder,
+          phText: phEl ? phEl.textContent : null,
+          phRight: phR ? phR.right : null,
+          phScrollW: phEl ? phEl.scrollWidth : -1,
+          phClientW: phEl ? phEl.clientWidth : -1,
           hasFmtChrome: Boolean(box.querySelector('[data-part="fmt-toggle"], [data-part="fmt-bar"]')),
           hasAttach,
           attachLeft: hasAttach ? attach.getBoundingClientRect().left : null,
@@ -694,7 +704,10 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           assert.equal(m.coarse, vp.mobile, `${tag}: pointer media`);
           assert.ok(m.barH <= 52, `${tag}: resting omnibox height must be <= 52px, got ${m.barH}`);
           assert.equal(m.hasFmtChrome, false, `${tag}: zero formatting button/palette`);
-          assert.equal(m.placeholder, 'Message \u00b7 ? > # / @', `${tag}: succinct trigger placeholder`);
+          assert.equal(m.placeholder, 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @', `${tag}: succinct trigger placeholder`);
+          assert.equal(m.phText, m.placeholder, `${tag}: placeholder overlay matches inp.placeholder`);
+          assert.ok(m.phRight !== null && m.phRight <= m.inpRight + 0.5, `${tag}: placeholder overlay stays within input (${m.phRight} <= ${m.inpRight})`);
+          assert.ok(m.phClientW > 0 && m.phScrollW <= m.phClientW, `${tag}: placeholder overlay visible and unclipped (${m.phScrollW} <= ${m.phClientW})`);
           assert.equal(m.placeholder.startsWith('>'), false, `${tag}: zero leading > prompt in placeholder`);
           assert.ok(m.docOverflow <= 1, `${tag}: zero horizontal overflow, got ${m.docOverflow}`);
           // Account for the optional 44px attachment button (+ 4px gap) when rendered left of Mic on mobile.
@@ -891,7 +904,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       await h.evalJs(`document.querySelector('imp-omnibox [data-part="mic"]').click()`);
     }
 
-    // Thread reply mode (?thread=<id>) resting height <= 52px, [Mic] [Send disabled], & 'Reply · ? > # / @' placeholder.
+    // Thread reply mode (?thread=<id>) resting height <= 52px, [Mic] [Send disabled], & 'Reply · ? · > · # · / · @' placeholder.
     await h.cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 443,
       height: 862,
@@ -914,7 +927,9 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     })()`);
     const threadM = await measureOmnibox();
     assert.ok(threadM.barH <= 52, `thread resting omnibox must be <= 52px, got ${threadM.barH}`);
-    assert.equal(threadM.placeholder, 'Reply \u00b7 ? > # / @');
+    assert.equal(threadM.placeholder, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
+    assert.equal(threadM.phText, threadM.placeholder);
+    assert.ok(threadM.phClientW > 0 && threadM.phScrollW <= threadM.phClientW, `thread placeholder overlay visible and unclipped (${threadM.phScrollW} <= ${threadM.phClientW})`);
     assert.notEqual(threadM.mic.display, 'none');
     assert.notEqual(threadM.send.display, 'none');
     assert.equal(threadM.send.disabled, true);

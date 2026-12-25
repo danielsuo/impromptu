@@ -1998,7 +1998,13 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         plugins_parent.join("flywheel/impromptu-flywheel"),
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")))
+            .and_then(|p| {
+                p.ancestors()
+                    .skip(1)
+                    .take(6)
+                    .map(|d| d.join("impromptu-flywheel"))
+                    .find(|c| c.is_file())
+            })
             .unwrap_or_default(),
     ];
     let fw_bin = fw_bin_candidates
@@ -3082,7 +3088,13 @@ enabled = false
         plugins_parent.join("flywheel/impromptu-flywheel"),
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")))
+            .and_then(|p| {
+                p.ancestors()
+                    .skip(1)
+                    .take(6)
+                    .map(|d| d.join("impromptu-flywheel"))
+                    .find(|c| c.is_file())
+            })
             .unwrap_or_default(),
     ];
     let fw_bin = fw_bin_candidates
@@ -3211,6 +3223,152 @@ enabled = false
         http_json(addr, "GET", "/api/flywheel/health?store=secondary", &[], None).await;
     assert_eq!(st_get2_after, 200);
     assert_eq!(get2_after["suites"][0]["last_status"], json!("pass"));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m0_4_settings_view_values_schema_split_and_etag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+    let cfg_path = tmp.path().join("config.toml");
+    let original = concat!(
+        "[ui]\n",
+        "color_scheme = \"dark\"\n",
+        "hot_reload = true\n",
+        "theme = \"warm-paper\"\n",
+        "\n",
+        "[ui.feedback]\n",
+        "channel = \"feedback\"\n",
+        "\n",
+        "[gemini]\n",
+        "api_key = \"sk-view-secret-999\"\n",
+        "\n",
+        "[custom_extra]\n",
+        "k = 1\n",
+    );
+    fs::write(&cfg_path, original).expect("write config.toml");
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([workspace_plugins_dir()])
+        .with_cli_override("ui.port", json!(7711), "--ui-port");
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = Box::pin(start_server(cfg)).await.expect("start server");
+    let addr = srv.addr();
+
+    let etag_of = |headers: &str, label: &str| -> String {
+        headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("missing ETag on {label}:\n{headers}"))
+    };
+
+    // 1. Default and ?view=all return identical full snapshot + ETag.
+    let r_def = raw_http(addr, "GET", "/api/settings", &[], None).await;
+    let r_all = raw_http(addr, "GET", "/api/settings?view=all", &[], None).await;
+    assert_eq!(r_def.status, 200);
+    assert_eq!(r_all.status, 200);
+    assert_eq!(r_def.body(), r_all.body());
+    let et_all = etag_of(&r_def.headers, "default");
+    assert_eq!(et_all, etag_of(&r_all.headers, "view=all"));
+    let full: Value = serde_json::from_str(r_def.body()).expect("full json");
+
+    // 2. ?view=values is compact (< 8 KiB), omits schema/sections, never leaks secrets,
+    //    and preserves overrides, CLI lock metadata, unmodeledSections, and explicit defaults.
+    let r_val = raw_http(addr, "GET", "/api/settings?view=values", &[], None).await;
+    assert_eq!(r_val.status, 200);
+    let val_raw = r_val.body();
+    assert!(
+        val_raw.len() < 8192,
+        "expected ?view=values < 8 KiB, got {} bytes",
+        val_raw.len()
+    );
+    assert!(!val_raw.contains("sk-view-secret"), "secret leaked in ?view=values");
+    let et_val = etag_of(&r_val.headers, "view=values");
+    let val: Value = serde_json::from_str(val_raw).expect("values json");
+    assert_eq!(val["view"], json!("values"));
+    assert!(val.get("sections").is_none(), "values must omit sections");
+    assert_eq!(val["file"]["baseHash"], full["file"]["baseHash"]);
+    assert_eq!(val["values"]["ui"]["color_scheme"], json!("dark"));
+    assert_eq!(val["values"]["ui"]["theme"], json!("warm-paper"));
+    assert_eq!(val["values"]["ui.feedback"]["channel"], json!("feedback"));
+    assert_eq!(val["meta"]["ui.port"]["source"], json!("cli"));
+    assert_eq!(val["meta"]["ui.port"]["locked"], json!(true));
+    assert_eq!(val["meta"]["ui.port"]["sourceLabel"], json!("--ui-port"));
+    assert_eq!(val["meta"]["gemini.api_key"]["secretState"]["configured"], json!(true));
+    assert_eq!(val["unmodeledSections"], json!(["custom_extra"]));
+    assert!(
+        val["userDefaults"].as_array().is_some_and(|a| !a.is_empty()),
+        "explicit-default ui.hot_reload should be tracked in userDefaults: {val}"
+    );
+
+    // 3. ?view=schema carries static catalog + matching schemaHash, zero live values/secrets.
+    let r_sch = raw_http(addr, "GET", "/api/settings?view=schema", &[], None).await;
+    assert_eq!(r_sch.status, 200);
+    let sch_raw = r_sch.body();
+    assert!(!sch_raw.contains("sk-view-secret"), "secret leaked in ?view=schema");
+    assert!(!sch_raw.contains("\"effectiveValue\""), "schema must strip effectiveValue");
+    assert!(!sch_raw.contains("\"userValue\""), "schema must strip userValue");
+    assert!(!sch_raw.contains("\"secretState\""), "schema must strip secretState");
+    let et_sch = etag_of(&r_sch.headers, "view=schema");
+    let sch: Value = serde_json::from_str(sch_raw).expect("schema json");
+    assert_eq!(sch["view"], json!("schema"));
+    assert_eq!(sch["schemaHash"], val["schemaHash"]);
+    assert_eq!(
+        sch["sections"].as_array().unwrap().len(),
+        full["sections"].as_array().unwrap().len()
+    );
+    assert_eq!(find_field(&sch, "gemini.api_key")["secret"], json!(true));
+    assert_ne!(et_all, et_val);
+    assert_ne!(et_all, et_sch);
+    assert_ne!(et_val, et_sch);
+
+    // 4. All three views return 304 on matching If-None-Match; invalid ?view returns 400.
+    for (path, et) in [
+        ("/api/settings", et_all.as_str()),
+        ("/api/settings?view=all", et_all.as_str()),
+        ("/api/settings?view=values", et_val.as_str()),
+        ("/api/settings?view=schema", et_sch.as_str()),
+    ] {
+        let r304 = raw_http(addr, "GET", path, &[("If-None-Match", et)], None).await;
+        assert_eq!(r304.status, 304, "expected 304 for {path}");
+    }
+    let r_head = raw_http(addr, "HEAD", "/api/settings?view=values", &[], None).await;
+    assert_eq!(r_head.status, 200);
+    assert!(r_head.body().is_empty());
+    let r_bad = raw_http(addr, "GET", "/api/settings?view=bogus", &[], None).await;
+    assert_eq!(r_bad.status, 400);
+
+    // 5. PATCH bumps default + values ETags while ?view=schema stays 304!
+    let base_hash = full["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st_p, raw_p, _) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-m04-1",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "ui.color_scheme", "value": "light" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_p, 200, "PATCH failed: {raw_p}");
+    let r_val2 = raw_http(addr, "GET", "/api/settings?view=values", &[("If-None-Match", &et_val)], None).await;
+    assert_eq!(r_val2.status, 200);
+    assert_ne!(etag_of(&r_val2.headers, "view=values after patch"), et_val);
+    let val2: Value = serde_json::from_str(r_val2.body()).expect("values2 json");
+    assert_eq!(val2["values"]["ui"]["color_scheme"], json!("light"));
+    let r_all2 = raw_http(addr, "GET", "/api/settings", &[("If-None-Match", &et_all)], None).await;
+    assert_eq!(r_all2.status, 200);
+    let r_sch2 = raw_http(addr, "GET", "/api/settings?view=schema", &[("If-None-Match", &et_sch)], None).await;
+    assert_eq!(r_sch2.status, 304, "schema ETag must remain 304 across value PATCH");
 
     srv.shutdown().await;
 }

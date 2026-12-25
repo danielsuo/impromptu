@@ -1426,6 +1426,16 @@ impl StoreBackend for SessionScopedBackend {
     fn subscribe_all(&self) -> StoreSubscription {
         self.inner.subscribe_all()
     }
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &crate::pubsub::WatchFilter,
+    ) -> StoreSubscription {
+        self.inner.subscribe_filtered(handles, filter)
+    }
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        self.inner.deleted_node_tags(id)
+    }
     fn path(&self) -> Option<&Path> {
         self.inner.path()
     }

@@ -1,6 +1,6 @@
 // workbench.feedback — Silent pre-dialog secret-masked viewport capture, lazy <imp-canvas-annotator>, and feedback submit.
 import { mintClientOpId } from '@imp/core/dispatch';
-import { getActiveModalRoot, getResponderChain, getTopFocusLayer, hasOpenOverlay, isElementInert, isElementVisible, pushFocusScope } from '@imp/core/focus';
+import { getActiveModalRoot, getResponderChain, getTopFocusLayer, hasOpenOverlay, isElementInert, pushFocusScope } from '@imp/core/focus';
 import { type KeyPlatform, detectPlatform } from '@imp/core/key';
 import { type ReadonlySignal, type Signal, computed, signal } from '@imp/core/reactive';
 import type {
@@ -42,6 +42,29 @@ import {
   blobToBase64DataUrl,
   dataUrlToBlob,
 } from './offline_cache';
+import {
+  FEEDBACK_BUTTON_ID,
+  FEEDBACK_DIALOG_ID,
+  type FeedbackTriggerGuardOptions,
+  attachFeedbackTriggerGuard,
+  holdAutoPopovers,
+  isFeedbackTriggerHit,
+  makeFeedbackBugIcon,
+  queryOpenPopovers,
+} from './topbar';
+
+import { scrubSecrets } from './shell';
+
+export { scrubSecrets };
+export {
+  FEEDBACK_BUTTON_ID,
+  FEEDBACK_DIALOG_ID,
+  type FeedbackTriggerGuardOptions,
+  attachFeedbackTriggerGuard,
+  holdAutoPopovers,
+  isFeedbackTriggerHit,
+  makeFeedbackBugIcon,
+};
 
 export interface FeedbackMaskRect {
   readonly x: number;
@@ -137,10 +160,6 @@ export const MAX_CAPTURE_PNG_BYTES = 4 * 1024 * 1024;
 export const MAX_FEEDBACK_REQUEST_BYTES = 12 * 1024 * 1024;
 export const CAPTURE_TIMEOUT_MS = 250;
 export const FEEDBACK_DRAFT_TTL_MS = 10 * 60 * 1000;
-/** DOM id for the fixed top-right topbar feedback trigger button. */
-export const FEEDBACK_BUTTON_ID = 'imp-wb-feedback-btn';
-/** Canonical DOM id for the active feedback modal dialog. */
-export const FEEDBACK_DIALOG_ID = 'workbench-feedback-dialog';
 /** Minimum (fit-to-stage) zoom multiplier for the feedback screenshot preview. */
 export const FEEDBACK_ZOOM_MIN = 1;
 /** Maximum zoom multiplier for the feedback screenshot preview. */
@@ -290,15 +309,6 @@ const SWATCH_DEFS: readonly SwatchDef[] = [
   { key: 'ok', token: '--imp-ok', name: 'Green', label: 'Green ink' },
 ];
 
-const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g;
-const AUTH_HEADER_RE = /\b(authorization\s*[=:]\s*)(?:(?:Bearer|Basic)\s+)?[^\s,;}\]]+/gi;
-const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const PREFIXED_KEY_RE =
-  /\b(?:(?:sk|pk|rk|ghp|gho|ghs|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{8,})\b/g;
-const URL_CRED_RE = /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi;
-const QUERY_SECRET_RE = /([?&](?:token|auth|auth_token|access_token|api_key|apikey|key|secret|password|sig|signature)=)[^&#\s]*/gi;
-const KV_SECRET_RE =
-  /\b([a-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token))\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi;
 const CSS_VP_UNIT_RE = /(?<![a-z0-9_.-])(-?\d+(?:\.\d+)?)[sdl]?v(w|h|i|b|min|max)\b/gi;
 const XML_FORBIDDEN_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
@@ -401,19 +411,6 @@ function makeIcon(doc: Document, name: FeedbackIconName, className?: string): SV
     svg.append(path);
   }
   return svg;
-}
-
-/** Scrubs credentials, bearer tokens, prefixed API keys, PEM blocks, and secret query/KV values. */
-export function scrubSecrets(raw: string): string {
-  if (!raw) return '';
-  return raw
-    .replace(PEM_BLOCK_RE, '[REDACTED_PRIVATE_KEY]')
-    .replace(URL_CRED_RE, '$1[REDACTED]$2')
-    .replace(QUERY_SECRET_RE, '$1[REDACTED]')
-    .replace(AUTH_HEADER_RE, '$1[REDACTED]')
-    .replace(BEARER_RE, '$1 [REDACTED]')
-    .replace(KV_SECRET_RE, '$1$2[REDACTED]')
-    .replace(PREFIXED_KEY_RE, '[REDACTED]');
 }
 
 export function sanitizeFeedbackUrl(rawUrl: string): string {
@@ -4231,6 +4228,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         preview.className = 'imp-wb-fb-fallback-img';
         preview.alt = 'Captured screenshot preview (unannotated)';
         preview.decoding = 'async';
+        preview.style.aspectRatio = '16 / 10';
         preview.src = dataUrl;
         box.append(preview);
       }
@@ -5002,542 +5000,4 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     restoreFromOutbox,
     clearDraft,
   };
-}
-
-interface HeldAutoPopover {
-  readonly el: HTMLElement;
-  readonly prevAttr: string;
-}
-
-interface AutoPopoverHoldState {
-  count: number;
-  readonly items: HeldAutoPopover[];
-}
-
-const autoPopoverHolds = new WeakMap<Document, AutoPopoverHoldState>();
-const OVERLAY_SURFACE_SELECTORS = [
-  'imp-drawer[open], imp-sheet[open], dialog[open], imp-toast, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
-  ':popover-open',
-] as const;
-const TRIGGER_CLICK_GRACE_MS = 400;
-const SCRIM_MAX_ALPHA = 0.98;
-const SCRIM_EDGE_TOL_PX = 2;
-
-function isElementLike(v: unknown): v is Element {
-  return Boolean(v && typeof v === 'object' && (v as Node).nodeType === 1);
-}
-
-function pointInRect(r: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom' | 'width' | 'height'>, x: number, y: number): boolean {
-  return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-}
-
-function queryOpenPopovers(doc: Document): HTMLElement[] {
-  if (typeof doc.querySelectorAll !== 'function') return [];
-  try {
-    return Array.from(doc.querySelectorAll<HTMLElement>(':popover-open'));
-  } catch {
-    return [];
-  }
-}
-
-function withMutedPopoverFlip(doc: Document, targets: ReadonlySet<HTMLElement>, fn: () => void): void {
-  const host = doc.defaultView ?? doc;
-  const canListen = typeof host.addEventListener === 'function' && typeof host.removeEventListener === 'function';
-  const prevActive = isElementLike(doc.activeElement) ? (doc.activeElement as HTMLElement) : null;
-  const isTargetNode = (t: EventTarget | null): boolean => {
-    if (!isElementLike(t)) return false;
-    for (const el of targets) {
-      if (el === t || (typeof el.contains === 'function' && el.contains(t))) return true;
-    }
-    return false;
-  };
-  const muteToggle = (ev: Event): void => {
-    if (isElementLike(ev.target) && targets.has(ev.target as HTMLElement)) ev.stopImmediatePropagation();
-  };
-  const muteFocus = (ev: Event): void => {
-    if (isTargetNode(ev.target)) ev.stopImmediatePropagation();
-  };
-  if (canListen) {
-    host.addEventListener('beforetoggle', muteToggle, true);
-    host.addEventListener('blur', muteFocus, true);
-    host.addEventListener('focusout', muteFocus, true);
-    host.addEventListener('focus', muteFocus, true);
-    host.addEventListener('focusin', muteFocus, true);
-  }
-  try {
-    fn();
-    if (prevActive && prevActive.isConnected && doc.activeElement !== prevActive && typeof prevActive.focus === 'function') {
-      prevActive.focus({ preventScroll: true });
-    }
-  } finally {
-    if (canListen) {
-      host.removeEventListener('beforetoggle', muteToggle, true);
-      host.removeEventListener('blur', muteFocus, true);
-      host.removeEventListener('focusout', muteFocus, true);
-      host.removeEventListener('focus', muteFocus, true);
-      host.removeEventListener('focusin', muteFocus, true);
-    }
-  }
-}
-
-function isAutoPopoverAttr(raw: string | null): raw is string {
-  if (raw === null) return false;
-  const v = raw.trim().toLowerCase();
-  return v === '' || v === 'auto' || v === 'hint';
-}
-
-/**
- * Reference-counted hold that temporarily switches open native `popover="auto"` / `"hint"`
- * elements to `popover="manual"` so non-cancelable UA light-dismiss (between `pointerup` and
- * `click`) and `dialog.showModal()` do not close them before screenshot capture or while the
- * feedback modal is open. Returns an idempotent release callback that restores original modes.
- */
-export function holdAutoPopovers(doc: Document): () => void {
-  let state = autoPopoverHolds.get(doc);
-  if (!state) {
-    state = { count: 0, items: [] };
-    autoPopoverHolds.set(doc, state);
-  }
-  state.count++;
-
-  const already = new Set(state.items.map((it) => it.el));
-  const fresh = queryOpenPopovers(doc).filter((el) => {
-    if (already.has(el)) return false;
-    if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
-    return isAutoPopoverAttr(el.getAttribute('popover'));
-  });
-  if (fresh.length > 0) {
-    fresh.sort((a, b) => {
-      if (a === b) return 0;
-      if (a.contains(b) || getResponderChain(b).includes(a)) return -1;
-      if (b.contains(a) || getResponderChain(a).includes(b)) return 1;
-      return 0;
-    });
-    const snaps = fresh.map((el) => ({
-      el,
-      prevAttr: el.getAttribute('popover') ?? 'auto',
-      scrollTop: el.scrollTop,
-      scrollLeft: el.scrollLeft,
-    }));
-    const targetSet = new Set(fresh);
-    withMutedPopoverFlip(doc, targetSet, () => {
-      for (const s of snaps) {
-        s.el.setAttribute('popover', 'manual');
-        if (!matchesSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
-          try { s.el.showPopover(); } catch { /* ignore disconnected/unshowable popover */ }
-        }
-        s.el.scrollTop = s.scrollTop;
-        s.el.scrollLeft = s.scrollLeft;
-        state!.items.push({ el: s.el, prevAttr: s.prevAttr });
-      }
-    });
-  }
-
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const cur = autoPopoverHolds.get(doc);
-    if (!cur) return;
-    cur.count--;
-    if (cur.count > 0) return;
-    autoPopoverHolds.delete(doc);
-    if (cur.items.length === 0) return;
-    const snaps = cur.items
-      .filter((it) => it.el.isConnected && it.el.getAttribute('popover') === 'manual')
-      .map((it) => ({
-        ...it,
-        wasOpen: matchesSelectorSafe(it.el, ':popover-open'),
-        scrollTop: it.el.scrollTop,
-        scrollLeft: it.el.scrollLeft,
-      }));
-    if (snaps.length === 0) return;
-    withMutedPopoverFlip(doc, new Set(snaps.map((s) => s.el)), () => {
-      for (const s of snaps) {
-        s.el.setAttribute('popover', s.prevAttr);
-        if (s.wasOpen && !matchesSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
-          try { s.el.showPopover(); } catch { /* ignore disconnected/unshowable popover */ }
-        }
-        s.el.scrollTop = s.scrollTop;
-        s.el.scrollLeft = s.scrollLeft;
-      }
-    });
-  };
-}
-
-function isTranslucentStyle(cs: CSSStyleDeclaration | undefined): boolean {
-  if (!cs) return true;
-  const bgImg = (cs.backgroundImage ?? '').trim();
-  if (bgImg && bgImg !== 'none') return false;
-  const op = Number.parseFloat(cs.opacity || '1');
-  const effOp = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 1;
-  return readCssColorAlpha(cs.backgroundColor ?? '') * effOp < SCRIM_MAX_ALPHA;
-}
-
-function isModalDialogBackdrop(el: Element, x: number, y: number, win: Window | null): boolean {
-  if (el.tagName.toUpperCase() !== 'DIALOG' || !el.hasAttribute('open')) return false;
-  if (!matchesSelectorSafe(el, ':modal')) return false;
-  if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
-  if (pointInRect(el.getBoundingClientRect(), x, y)) return false;
-  const bcs = win?.getComputedStyle?.(el, '::backdrop');
-  return isTranslucentStyle(bcs);
-}
-
-function isOverlayScrim(el: Element, button: HTMLElement, doc: Document, win: Window | null): boolean {
-  if (el === button || el.contains(button) || button.contains(el)) return false;
-  if (
-    el.getAttribute('data-focus-live') === 'scrim' ||
-    el.hasAttribute('data-imp-drawer-scrim') ||
-    el.hasAttribute('data-imp-sheet-scrim') ||
-    el.hasAttribute('data-imp-scrim')
-  ) {
-    return isTranslucentStyle(win?.getComputedStyle?.(el));
-  }
-  const tag = el.tagName.toUpperCase();
-  if (tag !== 'DIV' && tag !== 'SPAN') return false;
-  const role = el.getAttribute('role');
-  if (role && role !== 'presentation' && role !== 'none') return false;
-  if (el.childElementCount > 0 || (el.textContent ?? '').trim().length > 0) return false;
-  const cs = win?.getComputedStyle?.(el);
-  if (!cs || cs.position !== 'fixed' || !isTranslucentStyle(cs)) return false;
-  const vpW = win?.innerWidth || doc.documentElement?.clientWidth || 0;
-  const vpH = win?.innerHeight || doc.documentElement?.clientHeight || 0;
-  if (vpW <= 0 || vpH <= 0) return false;
-  const r = el.getBoundingClientRect();
-  return (
-    r.left <= SCRIM_EDGE_TOL_PX &&
-    r.top <= SCRIM_EDGE_TOL_PX &&
-    r.right >= vpW - SCRIM_EDGE_TOL_PX &&
-    r.bottom >= vpH - SCRIM_EDGE_TOL_PX
-  );
-}
-
-function isCoveredByOverlaySurface(doc: Document, button: HTMLElement, x: number, y: number, win: Window | null): boolean {
-  if (typeof doc.querySelectorAll !== 'function') return false;
-  for (const sel of OVERLAY_SURFACE_SELECTORS) {
-    let list: NodeListOf<Element>;
-    try {
-      list = doc.querySelectorAll(sel);
-    } catch {
-      continue;
-    }
-    for (const el of list) {
-      if (el === button || el.contains(button) || button.contains(el)) continue;
-      if (el.hasAttribute('data-imp-toast-region')) continue;
-      const st = el.getAttribute('data-state');
-      if (st === 'exiting' || st === 'closed') continue;
-      if (!isElementVisible(el)) continue;
-      const cs = win?.getComputedStyle?.(el);
-      if (cs?.pointerEvents === 'none') continue;
-      if (isOverlayScrim(el, button, doc, win)) continue;
-      if (pointInRect(el.getBoundingClientRect(), x, y)) return true;
-    }
-  }
-  return false;
-}
-
-function isDirectTriggerTarget(button: HTMLElement, target: EventTarget | null): boolean {
-  if (!target) return false;
-  if (target === button) return true;
-  return typeof button.contains === 'function' && isElementLike(target) && button.contains(target);
-}
-
-/**
- * Returns true when a pointer event at `(clientX, clientY)` hits the fixed feedback trigger
- * either directly or strictly through translucent overlay scrims, a modal `<dialog>` `::backdrop`,
- * or an inert backdrop (never hijacking clicks on a covering surface such as a `side="end"` drawer,
- * dialog box, popover, menu, or toast).
- */
-export function isFeedbackTriggerHit(
-  button: HTMLElement,
-  target: EventTarget | null,
-  clientX: number,
-  clientY: number,
-  requireInRect = false,
-): boolean {
-  if (button.hidden || (button as HTMLButtonElement).disabled) return false;
-  const direct = isDirectTriggerTarget(button, target);
-  if (direct && !requireInRect) return true;
-  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
-  if (typeof button.getBoundingClientRect !== 'function') return false;
-  if (!pointInRect(button.getBoundingClientRect(), clientX, clientY)) return false;
-  if (isElementLike(button) && !isElementVisible(button)) return false;
-  if (direct) return true;
-
-  if (!isElementLike(target)) return false;
-  const doc = button.ownerDocument;
-  if (!doc) return false;
-  const win = doc.defaultView ?? null;
-  const btnInert = isElementInert(button);
-  const targetIsModalBd = isModalDialogBackdrop(target, clientX, clientY, win);
-  const targetIsScrim = !targetIsModalBd && isOverlayScrim(target, button, doc, win);
-  const targetIsInertAncestor = !targetIsModalBd && !targetIsScrim && btnInert && target.contains(button);
-  if (!targetIsModalBd && !targetIsScrim && !targetIsInertAncestor) return false;
-
-  if (isCoveredByOverlaySurface(doc, button, clientX, clientY, win)) return false;
-
-  if (typeof doc.elementsFromPoint === 'function') {
-    let sawModalBd = targetIsModalBd;
-    for (const el of doc.elementsFromPoint(clientX, clientY)) {
-      if (el === button || button.contains(el)) return true;
-      if (isModalDialogBackdrop(el, clientX, clientY, win)) {
-        sawModalBd = true;
-        continue;
-      }
-      if (isOverlayScrim(el, button, doc, win)) continue;
-      // Browsers omit inert subtrees from `elementsFromPoint`, exposing only non-inert ancestors.
-      if ((btnInert || sawModalBd) && el.contains(button)) continue;
-      return false;
-    }
-    return btnInert || sawModalBd;
-  }
-  return true;
-}
-
-export interface FeedbackTriggerGuardOptions {
-  readonly button: HTMLElement;
-  readonly isActive: () => boolean;
-  readonly onActivate: (source: 'pointer' | 'keyboard') => void | PromiseLike<unknown>;
-  readonly signal: AbortSignal;
-}
-
-/**
- * Installs a `window` capture-phase guard around the fixed feedback trigger so tapping/clicking
- * it (directly or through a translucent drawer/sheet/dialog scrim) neither blurs focused controls,
- * fires outside-dismiss listeners, nor light-dismisses native `popover="auto"` popovers before
- * screenshot capture completes — while keeping the button anchored in place with zero reparenting.
- */
-export function attachFeedbackTriggerGuard(opts: FeedbackTriggerGuardOptions): void {
-  const { button, isActive, onActivate, signal } = opts;
-  if (signal.aborted) return;
-  const doc = button.ownerDocument;
-  const host = doc?.defaultView ?? doc;
-
-  // Always suppress blur on direct button press even in minimal DOMs lacking `window`/`document` events.
-  const preventDirectBlur = (ev: MouseEvent): void => {
-    if (isActive() && !(ev.button > 0)) ev.preventDefault();
-  };
-  button.addEventListener('pointerdown', preventDirectBlur, { signal });
-  button.addEventListener('mousedown', preventDirectBlur, { signal });
-
-  if (!doc || !host || typeof host.addEventListener !== 'function') return;
-
-  interface ArmedPress {
-    readonly pointerId: number;
-    readonly downX: number;
-    readonly downY: number;
-    readonly downTarget: EventTarget | null;
-    readonly direct: boolean;
-    released: boolean;
-    releasedInside: boolean;
-    releaseHold: (() => void) | null;
-    timer: ReturnType<typeof setTimeout> | undefined;
-  }
-
-  let armed: ArmedPress | null = null;
-
-  const disarm = (keepHold = false): (() => void) | null => {
-    if (!armed) return null;
-    const cur = armed;
-    armed = null;
-    if (cur.timer !== undefined) clearTimeout(cur.timer);
-    const hold = cur.releaseHold;
-    cur.releaseHold = null;
-    if (!keepHold) {
-      hold?.();
-      return null;
-    }
-    return hold;
-  };
-
-  const runActivate = (source: 'pointer' | 'keyboard', existingHold: (() => void) | null): void => {
-    const hold = existingHold ?? holdAutoPopovers(doc);
-    let pending: void | PromiseLike<unknown>;
-    try {
-      pending = onActivate(source);
-    } catch (err) {
-      hold();
-      throw err;
-    }
-    if (pending && typeof pending.then === 'function') {
-      void Promise.resolve(pending).then(hold, hold);
-    } else {
-      hold();
-    }
-  };
-
-  const cap = { capture: true, signal } as const;
-
-  host.addEventListener('pointerdown', (raw: Event) => {
-    const ev = raw as PointerEvent;
-    if (ev.isPrimary === false) return;
-    disarm();
-    if (!isActive() || ev.button > 0) return;
-    if (!isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    armed = {
-      pointerId: ev.pointerId,
-      downX: ev.clientX,
-      downY: ev.clientY,
-      downTarget: ev.target,
-      direct: isDirectTriggerTarget(button, ev.target),
-      released: false,
-      releasedInside: false,
-      releaseHold: holdAutoPopovers(doc),
-      timer: undefined,
-    };
-  }, cap);
-
-  host.addEventListener('mousedown', (raw: Event) => {
-    const ev = raw as MouseEvent;
-    if (!isActive() || ev.button > 0) return;
-    const fromArmed = Boolean(armed && (!armed.released || ev.target === armed.downTarget));
-    if (!fromArmed && !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-  }, cap);
-
-  host.addEventListener('touchstart', (raw: Event) => {
-    const ev = raw as TouchEvent;
-    if (!isActive() || !ev.touches || ev.touches.length !== 1) return;
-    const t = ev.touches[0]!;
-    if (!isFeedbackTriggerHit(button, ev.target, t.clientX, t.clientY, false)) return;
-    ev.stopImmediatePropagation();
-  }, { capture: true, passive: true, signal });
-
-  host.addEventListener('pointerup', (raw: Event) => {
-    const ev = raw as PointerEvent;
-    if (!armed || ev.pointerId !== armed.pointerId) return;
-    const syntheticZero =
-      armed.direct &&
-      isDirectTriggerTarget(button, ev.target) &&
-      armed.downX === 0 &&
-      armed.downY === 0 &&
-      ev.clientX === 0 &&
-      ev.clientY === 0;
-    armed.released = true;
-    armed.releasedInside =
-      syntheticZero || isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    if (armed.timer !== undefined) clearTimeout(armed.timer);
-    armed.timer = setTimeout(() => { disarm(); }, TRIGGER_CLICK_GRACE_MS);
-  }, cap);
-
-  host.addEventListener('pointercancel', (raw: Event) => {
-    const ev = raw as PointerEvent;
-    if (!armed || ev.pointerId !== armed.pointerId) return;
-    disarm();
-  }, cap);
-
-  host.addEventListener('click', (raw: Event) => {
-    const ev = raw as MouseEvent;
-    if (armed) {
-      if (
-        armed.released &&
-        ev.detail === 0 &&
-        ev.target !== armed.downTarget &&
-        !isDirectTriggerTarget(button, ev.target)
-      ) {
-        disarm();
-        return;
-      }
-      const wasInside = armed.released
-        ? armed.releasedInside
-        : isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
-      const hold = disarm(wasInside);
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      if (wasInside && isActive()) runActivate('pointer', hold);
-      else hold?.();
-      return;
-    }
-    if (!isActive() || ev.button > 0) return;
-    const direct = isDirectTriggerTarget(button, ev.target);
-    if (!direct && (ev.detail <= 0 || !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true))) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    runActivate(ev.detail === 0 ? 'keyboard' : 'pointer', null);
-  }, cap);
-
-  host.addEventListener('keydown', () => { if (armed) disarm(); }, cap);
-  host.addEventListener('blur', () => { if (armed) disarm(); }, { signal });
-  signal.addEventListener('abort', () => { disarm(); }, { once: true });
-}
-
-/** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
-export function makeFeedbackBugIcon(doc: Document): SVGSVGElement {
-  const svg = doc.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.5');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-  svg.setAttribute('class', 'imp-wb-fb-bug-svg');
-
-  const addPath = (parent: SVGGElement, d: string): void => {
-    const p = doc.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', d);
-    parent.append(p);
-  };
-  const addDot = (parent: SVGGElement, cx: string, cy: string, r: string): void => {
-    const c = doc.createElementNS(SVG_NS, 'circle');
-    c.setAttribute('cx', cx);
-    c.setAttribute('cy', cy);
-    c.setAttribute('r', r);
-    c.setAttribute('fill', 'currentColor');
-    c.setAttribute('stroke', 'none');
-    parent.append(c);
-  };
-
-  const legsA = doc.createElementNS(SVG_NS, 'g');
-  legsA.setAttribute('class', 'imp-bug-legs-a');
-  addPath(legsA, 'M8.1 11.4L4.7 9.6');
-  addPath(legsA, 'M16.5 14.2H20.1');
-  addPath(legsA, 'M8.1 16.9L4.8 19.0');
-
-  const legsB = doc.createElementNS(SVG_NS, 'g');
-  legsB.setAttribute('class', 'imp-bug-legs-b');
-  addPath(legsB, 'M15.9 11.4L19.3 9.6');
-  addPath(legsB, 'M7.5 14.2H3.9');
-  addPath(legsB, 'M15.9 16.9L19.2 19.0');
-
-  const body = doc.createElementNS(SVG_NS, 'g');
-  body.setAttribute('class', 'imp-bug-body');
-
-  const antL = doc.createElementNS(SVG_NS, 'g');
-  antL.setAttribute('class', 'imp-bug-ant-l');
-  addPath(antL, 'M10.2 6.8L8.2 3.8');
-  addDot(antL, '7.9', '3.5', '0.65');
-
-  const antR = doc.createElementNS(SVG_NS, 'g');
-  antR.setAttribute('class', 'imp-bug-ant-r');
-  addPath(antR, 'M13.8 6.8L15.8 3.8');
-  addDot(antR, '16.1', '3.5', '0.65');
-
-  // Cute rounded head sitting atop the segmented carapace.
-  addPath(body, 'M9.1 9.0a2.9 2.9 0 0 1 5.8 0');
-
-  const shell = doc.createElementNS(SVG_NS, 'rect');
-  shell.setAttribute('x', '7.5');
-  shell.setAttribute('y', '8.8');
-  shell.setAttribute('width', '9');
-  shell.setAttribute('height', '11.4');
-  shell.setAttribute('rx', '4.5');
-  body.append(shell);
-
-  addPath(body, 'M7.9 12.1h8.2');
-  addPath(body, 'M12 12.1v8.0');
-  addDot(body, '10.1', '15.0', '0.55');
-  addDot(body, '13.9', '15.0', '0.55');
-  addDot(body, '10.2', '17.5', '0.45');
-  addDot(body, '13.8', '17.5', '0.45');
-
-  body.prepend(antL, antR);
-  svg.append(legsA, legsB, body);
-  return svg;
 }

@@ -1387,6 +1387,7 @@ fn wal_reader_pool_empty_db_read_your_writes_schema_ddl_and_mode_ro() {
                     tags: vec!["task".into()],
                     any_tags: vec![],
                     exclude_tags: vec![],
+                    order_by: None,
                     limit: Some(10),
                 },
                 StoreRead::Edges { src: None, dst: None, kind: None },
@@ -1667,6 +1668,7 @@ fn wal_reader_pool_concurrent_readers_writer_checkpoints_and_multistore_isolatio
                                     tags: vec!["feed".into()],
                                     any_tags: vec![],
                                     exclude_tags: vec![],
+                                    order_by: None,
                                     limit: Some(25),
                                 },
                                 StoreRead::Edges {
@@ -2065,6 +2067,7 @@ fn wal_reader_pool_concurrent_throughput_and_latency_vs_single_mutex_baseline() 
                                 tags: vec!["message".into(), chan.clone()],
                                 any_tags: vec![],
                                 exclude_tags: vec![],
+                                order_by: None,
                                 limit: Some(100),
                             })
                             .unwrap()

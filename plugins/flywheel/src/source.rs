@@ -110,16 +110,28 @@ pub trait FlywheelSource: Send + Sync {
 
 /// Builds a [`FlywheelSource`] adapter from a validated [`FlywheelSourceConfig`].
 pub fn build_source(cfg: &FlywheelSourceConfig) -> Result<Option<Arc<dyn FlywheelSource>>, String> {
+    build_source_with_owner(cfg, None)
+}
+
+/// Builds a [`FlywheelSource`] adapter with an optional local `instance_owner` principal for
+/// owner-scoped `store_channel` feedback triage.
+pub fn build_source_with_owner(
+    cfg: &FlywheelSourceConfig,
+    instance_owner: Option<&str>,
+) -> Result<Option<Arc<dyn FlywheelSource>>, String> {
     if !cfg.enabled {
         return Ok(None);
     }
     let kind = cfg.effective_kind().to_ascii_lowercase();
     match kind.as_str() {
-        "store_channel" => Ok(Some(Arc::new(StoreChannelSource::new(cfg.clone())))),
+        "store_channel" => Ok(Some(Arc::new(StoreChannelSource::with_instance_owner(
+            cfg.clone(),
+            instance_owner,
+        )))),
         "github_issues" => Ok(Some(Arc::new(GithubSource::new(cfg.clone(), false)?))),
         "github_prs" => Ok(Some(Arc::new(GithubSource::new(cfg.clone(), true)?))),
         "command" => Ok(Some(Arc::new(CommandSource::new(cfg.clone())?))),
-        "external" => Ok(None),
+        "self" | "external" => Ok(None),
         other => Err(format!(
             "unsupported flywheel source kind '{other}' for '{}'",
             cfg.id
@@ -133,10 +145,15 @@ pub fn build_source(cfg: &FlywheelSourceConfig) -> Result<Option<Arc<dyn Flywhee
 pub struct StoreChannelSource {
     cfg: FlywheelSourceConfig,
     channel: String,
+    trusted_authors: Vec<String>,
 }
 
 impl StoreChannelSource {
     pub fn new(cfg: FlywheelSourceConfig) -> Self {
+        Self::with_instance_owner(cfg, None)
+    }
+
+    pub fn with_instance_owner(cfg: FlywheelSourceConfig, instance_owner: Option<&str>) -> Self {
         let channel = cfg
             .channel
             .as_deref()
@@ -144,11 +161,16 @@ impl StoreChannelSource {
             .filter(|s| !s.is_empty())
             .unwrap_or(FLYWHEEL_CHANNEL)
             .to_string();
-        Self { cfg, channel }
+        let trusted_authors = cfg.effective_trusted_authors(instance_owner);
+        Self {
+            cfg,
+            channel,
+            trusted_authors,
+        }
     }
 
     fn is_trusted(&self, author: &str) -> bool {
-        author_matches_trusted(author, &self.cfg.trusted_authors)
+        author_matches_trusted(author, &self.trusted_authors)
     }
 }
 
@@ -162,7 +184,13 @@ impl FlywheelSource for StoreChannelSource {
     }
 
     fn triage_mode(&self) -> TriageMode {
-        self.cfg.triage_mode()
+        match self.cfg.triage {
+            crate::config::TriageModeKind::Manual => TriageMode::Manual,
+            crate::config::TriageModeKind::TrustedOwners => TriageMode::TrustedOwners {
+                trusted_authors: self.trusted_authors.clone(),
+            },
+            crate::config::TriageModeKind::Auto => TriageMode::Auto,
+        }
     }
 
     fn default_executor(&self) -> Option<&str> {
@@ -234,7 +262,7 @@ impl FlywheelSource for StoreChannelSource {
                 }
             }
 
-            items.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms));
+            items.sort_by_key(|a| a.created_at_ms);
             Ok(items)
         })
     }
@@ -686,6 +714,8 @@ fn node_to_store_source_item(
     } else if is_human_principal_ci(&node.owner) {
         (node.owner.clone(), is_trusted(&node.owner))
     } else {
+        // Never ingest or auto-accept agent-authored, `store`-authored, or non-human nodes as
+        // trusted feedback; keep `trusted_author = false` unconditionally.
         (node.owner.clone(), false)
     };
     let file_scopes = node

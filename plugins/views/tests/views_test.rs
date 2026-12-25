@@ -182,6 +182,7 @@ fn sample_ownership_with_records(include_md: Option<&str>) -> DataOwnershipSpec 
             markdown_paths,
             annotations_enabled: Some(true),
             saved_filters_enabled: Some(true),
+            rollups_enabled: Some(true),
         }),
         ephemeral_keys: Some(vec!["sort_col".into()]),
     }
@@ -716,6 +717,8 @@ fn class_and_instance_crud_cas_mirror_move_tier_deltas_fork_evolution_and_revert
             link_bindings: None,
             follows_selection_of: None,
             clear_follows_selection: None,
+            apply_migrations: None,
+            rebind_class_id: None,
             expected_version: Some(inst2.node_version),
         },
     )
@@ -1323,17 +1326,184 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
     let cfg = ViewsConfig::default();
     let eng = ViewsEngine::new(Arc::clone(&store));
 
+    // Fail-closed G1 / OD-5(A): user/owner/agent/repo callers cannot author `origin = builtin|plugin`
+    // or `paradigm = imp.module@1` via `class_save`; compiled pages come strictly from verified manifests.
     let mut builtin_req = base_save_req("core_overview", "Core Overview");
     builtin_req.origin = Some(ViewOrigin::Builtin);
     builtin_req.plugin = Some("views".into());
-    eng.class_save(&owner, &cfg, None, &builtin_req).unwrap();
-    let b_err = eng
+    let save_b_err = eng.class_save(&owner, &cfg, None, &builtin_req).unwrap_err();
+    assert!(save_b_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{save_b_err}");
+    let mut plugin_req = base_save_req("ext_overview", "Ext Overview");
+    plugin_req.origin = Some(ViewOrigin::Plugin);
+    plugin_req.plugin = Some("views".into());
+    let save_p_err = eng.class_save(&owner, &cfg, None, &plugin_req).unwrap_err();
+    assert!(save_p_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{save_p_err}");
+    for (caller_ref, orig, tainted, want_code) in [
+        (&owner, ViewOrigin::User, false, ERR_CAPABILITY_DENIED),
+        (&agent, ViewOrigin::User, false, ERR_CAPABILITY_DENIED),
+        (&owner, ViewOrigin::User, true, ERR_TAINT_BLOCKED),
+        (&owner, ViewOrigin::WorkspaceRepo, false, ERR_TAINT_BLOCKED),
+    ] {
+        let mut mod_req = base_save_req("mod_attempt", "Module Attempt");
+        mod_req.origin = Some(orig);
+        mod_req.tainted = Some(tainted);
+        mod_req.paradigm = Some(ViewParadigm::ImpModuleV1);
+        let err = eng.class_save(caller_ref, &cfg, None, &mod_req).unwrap_err();
+        assert!(err.to_string().contains(want_code), "expected {want_code}, got: {err}");
+    }
+
+    // Projected built-in/plugin page classes return `E_VIEW_CLASS_BUILTIN` on delete_plan & delete,
+    // cover all 7 nav views (`chat`, `tasks`, `flywheel`, `agents`, `views`, `quota`, `settings`),
+    // omit disabled plugins dynamically, and enforce Ring 2 `Capability::Widgets` + `OD-5(A)`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let builtin_root = tmp.path().join("builtin_plugins");
+    let dist_root = tmp.path().join("dist_plugins");
+    let src_plugins = [
+        std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+        std::env::var_os("TEST_BINARY").and_then(|p| std::path::PathBuf::from(p).parent().map(std::path::Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|d| d.parent().map(std::path::Path::to_path_buf))
+    .find(|p| p.join("views/plugin.toml").is_file())
+    .expect("locate plugins/ directory containing views/plugin.toml");
+    for name in ["views", "swarm", "tasks", "flywheel", "models", "workbench", "agents", "diff"] {
+        let dst = builtin_root.join(name);
+        std::fs::create_dir_all(dst.join("ui/dist")).unwrap();
+        let raw = std::fs::read_to_string(src_plugins.join(name).join("plugin.toml"))
+            .unwrap_or_else(|e| panic!("read {name}/plugin.toml: {e}"));
+        std::fs::write(dst.join("plugin.toml"), raw).unwrap();
+        std::fs::write(dst.join("ui/dist/index.js"), "export {};\n").unwrap();
+    }
+    let d1b = dist_root.join("distmod");
+    std::fs::create_dir_all(d1b.join("ui/dist")).unwrap();
+    std::fs::write(d1b.join("ui/dist/index.js"), "export {};\n").unwrap();
+    std::fs::write(
+        d1b.join("plugin.toml"),
+        "name = \"distmod\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n[capabilities]\nallow = [\"widgets\"]\n[[ui.pages]]\nid = \"distmod\"\ntitle = \"Dist Mod\"\ndescription = \"Secondary 1P\"\nicon = \"box\"\nnav = \"none\"\nnav_order = 85\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"distmod.main\"\n",
+    )
+    .unwrap();
+    let ext_root = tmp.path().join("ext_plugins");
+    let write_ext = |name: &str, caps: &str, mode: &str| {
+        let d = ext_root.join(name);
+        std::fs::create_dir_all(d.join("ui/dist")).unwrap();
+        std::fs::write(d.join("ui/dist/index.js"), "export {};\n").unwrap();
+        std::fs::write(d.join("ui/dist/frame.js"), "export {};\n").unwrap();
+        let entry = if mode == "frame" { "frame_entry = \"ui/dist/frame.js\"" } else { "widget = \"x.w\"" };
+        std::fs::write(
+            d.join("plugin.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n[capabilities]\nallow = [{caps}]\n[[ui.pages]]\nid = \"{name}\"\ntitle = \"{name}\"\ndescription = \"d\"\nicon = \"box\"\nnav = \"none\"\nnav_order = 90\nmode = \"{mode}\"\nlayout = \"pane\"\n{entry}\nparams = [\"q\"]\nfilter_params = [\"q\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    write_ext("oopframe", "\"widgets\"", "frame");
+    write_ext("oopnocap", "\"tools\"", "frame");
+    write_ext("oopmod", "\"widgets\"", "module");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [\"{}\", \"{}\", \"{}\"]\n[plugins.oopframe]\ngrant_manifest = true\n[plugins.oopnocap]\ngrant_manifest = true\n[plugins.oopmod]\ngrant_manifest = true\n",
+            ext_root.join("oopframe").display(),
+            ext_root.join("oopnocap").display(),
+            ext_root.join("oopmod").display(),
+        ),
+    )
+    .unwrap();
+    let proj_eng = ViewsEngine::with_catalog_context(
+        Arc::clone(&store),
+        impromptu_views::catalog::PageCatalogContext {
+            config_path: Some(cfg_path.clone()),
+            builtin_roots: vec![builtin_root, dist_root],
+            plugin_roots: Vec::new(),
+            ui_dir: None,
+            discover_default_builtins: false,
+        },
+    );
+    let listed = proj_eng
+        .class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: None,
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    let by_id: std::collections::BTreeMap<&str, &ViewClassRecord> =
+        listed.classes.iter().map(|r| (r.class.id.as_str(), r)).collect();
+    for (cid, want_origin, want_nav, want_detail) in [
+        ("swarm.chat", ViewOrigin::Builtin, PageNavMode::Primary, Some("swarm.thread")),
+        ("tasks.tasks", ViewOrigin::Builtin, PageNavMode::Primary, Some("tasks.detail")),
+        ("flywheel.flywheel", ViewOrigin::Builtin, PageNavMode::Primary, None),
+        ("swarm.agents", ViewOrigin::Builtin, PageNavMode::Primary, Some("swarm.agent_detail")),
+        ("views.views", ViewOrigin::Builtin, PageNavMode::Primary, Some("views.host")),
+        ("models.quota", ViewOrigin::Builtin, PageNavMode::Primary, Some("models.quota_detail")),
+        ("workbench.settings", ViewOrigin::Builtin, PageNavMode::Actions, None),
+    ] {
+        let rec = by_id.get(cid).unwrap_or_else(|| panic!("missing projected {cid}"));
+        assert_eq!(rec.class.origin, want_origin, "{cid}");
+        assert_eq!(rec.class.paradigm, ViewParadigm::ImpModuleV1, "{cid}");
+        assert!(rec.class.ring.is_first_party(), "{cid}");
+        assert_eq!(rec.class.trust, ViewBrowserTrust::FirstParty, "{cid}");
+        let pg = rec.class.page.as_ref().expect("page spec");
+        assert_eq!(pg.nav, want_nav, "{cid}");
+        assert_eq!(pg.detail_widget.as_deref(), want_detail, "{cid}");
+    }
+    assert!(by_id.contains_key("views.views"), "views.views must self-list as first-class View");
+    assert!(by_id.contains_key("agents.runtimes"), "secondary 1P page projected");
+    assert!(!by_id.contains_key("diff.diff"), "uncompiled external-only plugin stays non-Ring-1");
+    let dist_rec = by_id.get("distmod.distmod").expect("secondary Ring 1b builtin root");
+    assert_eq!(dist_rec.class.origin, ViewOrigin::Plugin);
+    assert_eq!(dist_rec.class.ring, ViewTrustRing::Ring1b);
+    assert_eq!(dist_rec.class.trust, ViewBrowserTrust::FirstParty);
+    assert_eq!(dist_rec.class.paradigm, ViewParadigm::ImpModuleV1);
+    assert_ne!(by_id["swarm.chat"].class.icon, by_id["swarm.agents"].class.icon);
+    let oop = by_id.get("oopframe.oopframe").expect("granted Ring 2 frame page");
+    assert_eq!(oop.class.origin, ViewOrigin::Plugin);
+    assert_eq!(oop.class.ring, ViewTrustRing::Ring2);
+    assert_eq!(oop.class.trust, ViewBrowserTrust::Sandboxed);
+    assert_eq!(oop.class.paradigm, ViewParadigm::ImpFrameV1);
+    assert!(!by_id.contains_key("oopnocap.oopnocap"), "ungranted widgets must be omitted");
+    assert!(!by_id.contains_key("oopmod.oopmod"), "Ring 2 module page must be stripped");
+
+    let got_settings = proj_eng
+        .class_get(
+            &cfg,
+            None,
+            &ViewClassGetReq {
+                store: None,
+                class_id: "workbench.settings".into(),
+                version: None,
+                include_revisions: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(got_settings.record.class.page.as_ref().unwrap().nav_order, 100);
+    let insts = proj_eng
+        .instance_list(&ViewInstanceListReq {
+            store: None,
+            class_id: None,
+            workspace_id: None,
+            surface: Some(ViewSurface::Page),
+            lifecycle: None,
+            include_closed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    assert!(insts.instances.iter().any(|i| i.instance.class_id == "workbench.settings"
+        && i.instance.placement.page_nav == Some(PageNavMode::Actions)
+        && i.instance.placement.order == 100));
+    let b_err = proj_eng
         .class_delete_plan(
             &cfg,
             None,
             &ViewClassDeletePlanReq {
                 store: None,
-                class_id: "views.core_overview".into(),
+                class_id: "flywheel.flywheel".into(),
                 instance_policy: None,
                 data_policy: None,
                 trash_ttl_ms: None,
@@ -1341,6 +1511,116 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
         )
         .unwrap_err();
     assert!(b_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{b_err}");
+    let bd_err = proj_eng
+        .class_delete(
+            &owner,
+            &cfg,
+            None,
+            &ViewClassDeleteReq {
+                store: None,
+                class_id: "flywheel.flywheel".into(),
+                plan_hash: "0".repeat(64),
+                expected_version: None,
+                instance_policy: None,
+                data_policy: None,
+                confirm_slug: None,
+                include_other_principals: None,
+                trash_ttl_ms: None,
+                offline: None,
+                tainted: None,
+            },
+        )
+        .unwrap_err();
+    assert!(bd_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{bd_err}");
+    let br_err = proj_eng
+        .class_restore(
+            &owner,
+            &cfg,
+            None,
+            &ViewClassRestoreReq {
+                store: None,
+                class_id: "flywheel.flywheel".into(),
+                expected_version: None,
+            },
+        )
+        .unwrap_err();
+    assert!(br_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{br_err}");
+    // User `vc_chat` never collides with projected `swarm.chat`.
+    let user_chat = proj_eng
+        .class_save(&owner, &cfg, None, &base_save_req("chat", "Custom Chat"))
+        .unwrap();
+    assert_eq!(user_chat.record.class.id, "vc_chat");
+
+    // Disabling `flywheel` & multi-group `models` (and cmd-overriding `tasks`) omits them immediately.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.flywheel]\nenabled = false\n[plugins.models]\nenabled = false\n[plugins.quota_guard]\nenabled = false\n[plugins.tasks]\ncmd = [\"/bin/true\"]\n",
+    )
+    .unwrap();
+    let after_disable = proj_eng
+        .class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: None,
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    let after_ids: std::collections::BTreeSet<&str> =
+        after_disable.classes.iter().map(|r| r.class.id.as_str()).collect();
+    assert!(!after_ids.contains("flywheel.flywheel"));
+    assert!(!after_ids.contains("models.quota"));
+    assert!(!after_ids.contains("tasks.tasks"), "cmd-overridden plugin loses imp.module@1");
+    assert!(after_ids.contains("swarm.chat") && after_ids.contains("workbench.settings"));
+
+    // Standalone binary fallback: compiled-in `BuiltinEntry` manifests project without an on-disk
+    // `plugins/` checkout, and still respect `cmd`-override downgrade (losing `imp.module@1`).
+    impromptu_core::plugin::register_builtin_plugin(impromptu_core::plugin::BuiltinEntry::new(
+        "embpage_v357",
+        "impromptu-embpage-v357",
+        Some(
+            "name = \"embpage_v357\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"impromptu-embpage-v357\"]\n[ui]\nentry = \"ui/dist/index.js\"\n[[ui.pages]]\nid = \"embpage\"\ntitle = \"Embedded Page\"\ndescription = \"Compiled in\"\nicon = \"box\"\nnav = \"none\"\nnav_order = 95\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"embpage_v357.main\"\n",
+        ),
+        |_, _, _| async { Ok(()) },
+    ));
+    let emb_cfg = tmp.path().join("emb_config.toml");
+    let emb_eng = ViewsEngine::with_catalog_context(
+        Arc::clone(&store),
+        impromptu_views::catalog::PageCatalogContext {
+            config_path: Some(emb_cfg.clone()),
+            builtin_roots: vec![tmp.path().join("no_such_plugins")],
+            plugin_roots: Vec::new(),
+            ui_dir: None,
+            discover_default_builtins: true,
+        },
+    );
+    let emb_list = emb_eng
+        .class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: Some(ViewOrigin::Builtin),
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    let emb_rec = emb_list
+        .classes
+        .iter()
+        .find(|r| r.class.id == "embpage_v357.embpage")
+        .expect("embedded builtin page projected without disk checkout");
+    assert_eq!(emb_rec.class.ring, ViewTrustRing::Ring1a);
+    assert_eq!(emb_rec.class.paradigm, ViewParadigm::ImpModuleV1);
+    std::fs::write(&emb_cfg, "[plugins.embpage_v357]\ncmd = [\"/bin/true\"]\n").unwrap();
+    let emb_after = emb_eng
+        .class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: None,
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    assert!(!emb_after.classes.iter().any(|r| r.class.id == "embpage_v357.embpage"));
 
     eng.class_save(&owner, &cfg, None, &base_save_req("team_view", "Team View"))
         .unwrap();
@@ -1899,6 +2179,8 @@ fn trust_ring_taint_validation_ux_gates_link_cycles_and_view_record_5000_row_cap
                 }]),
                 follows_selection_of: None,
                 clear_follows_selection: None,
+                apply_migrations: None,
+                rebind_class_id: None,
                 expected_version: None,
             },
         )
@@ -2047,7 +2329,7 @@ fn trust_ring_taint_validation_ux_gates_link_cycles_and_view_record_5000_row_cap
     Views::new(store, owner, cfg)
         .register(&mut enabled_ctx)
         .unwrap();
-    assert_eq!(enabled_ctx.funcs.len(), 17);
+    assert_eq!(enabled_ctx.funcs.len(), 32);
 }
 
 #[test]
@@ -2787,6 +3069,8 @@ fn promoted_page_slug_guards_cross_principal_and_deletion_deregistration() {
             link_bindings: None,
             follows_selection_of: None,
             clear_follows_selection: None,
+            apply_migrations: None,
+            rebind_class_id: None,
             expected_version: None,
         }),
         Err(ViewsError::Forbidden(_))
@@ -2902,4 +3186,475 @@ fn promoted_page_slug_guards_cross_principal_and_deletion_deregistration() {
     freq.surface = Some(ViewSurface::Page);
     freq.page_slug = Some("v_view_settings".into());
     assert!(eng.instance_create(&alice, &freq).is_ok());
+}
+
+#[test]
+fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tiebreak() {
+    let store = hooked_store(true);
+    let cfg = ViewsConfig::default();
+    let owner = Caller::new("human:owner");
+    let agent = Caller::new("agent:worker-1");
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let ui_dir = tmp.path().join("custom_ui");
+    let builtin_root = tmp.path().join("builtin_plugins");
+    let ext_root = tmp.path().join("ext_plugins");
+    let repo_root = tmp.path().join("repo/.impromptu/plugins");
+
+    let src_plugins = [
+        std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+        std::env::var_os("TEST_BINARY")
+            .and_then(|p| std::path::PathBuf::from(p).parent().map(std::path::Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|d| d.parent().map(std::path::Path::to_path_buf))
+    .find(|p| p.join("views/plugin.toml").is_file())
+    .expect("locate plugins/ directory");
+
+    for name in [
+        "views",
+        "swarm",
+        "tasks",
+        "flywheel",
+        "models",
+        "workbench",
+        "agents",
+        "speech2text",
+        "diff",
+    ] {
+        let dst = builtin_root.join(name);
+        std::fs::create_dir_all(dst.join("ui/dist")).unwrap();
+        std::fs::copy(src_plugins.join(name).join("plugin.toml"), dst.join("plugin.toml")).unwrap();
+        std::fs::write(dst.join("ui/dist/index.js"), "export {};\n").unwrap();
+    }
+    std::fs::copy(
+        src_plugins.join("flywheel/ui/glance.view.json"),
+        builtin_root.join("flywheel/ui/glance.view.json"),
+    )
+    .unwrap();
+    std::fs::write(builtin_root.join("workbench/ui/dist/feedback.js"), "export {};\n").unwrap();
+
+    // First-party plugin with omitted `default_priority` on primary/none pages + duplicate-id target.
+    let fp_dup = builtin_root.join("zeta");
+    std::fs::create_dir_all(fp_dup.join("ui/dist")).unwrap();
+    std::fs::write(fp_dup.join("ui/dist/index.js"), "export {};\n").unwrap();
+    std::fs::write(
+        fp_dup.join("plugin.toml"),
+        "name = \"zeta\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+         [[ui.pages]]\nid = \"shared\"\ntitle = \"Zeta Shared\"\nicon = \"box\"\nnav = \"primary\"\nnav_order = 70\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"zeta.main\"\n\
+         [[ui.pages]]\nid = \"zeta_sec\"\ntitle = \"Zeta Sec\"\nicon = \"box\"\nnav = \"none\"\nnav_order = 71\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"zeta.sec\"\n",
+    )
+    .unwrap();
+
+    let mk_spec = |id: &str, title: &str| {
+        serde_json::to_string(&json!({
+            "v": 1,
+            "id": id,
+            "title": title,
+            "layout": "stack",
+            "capabilities": ["ui.read"],
+            "atoms": [{ "kind": "text", "id": "t1", "variant": "body", "title": title, "template": title }]
+        }))
+        .unwrap()
+    };
+    let outside_spec = tmp.path().join("outside.view.json");
+    std::fs::write(&outside_spec, mk_spec("outside", "Outside Secret")).unwrap();
+
+    // Ring 2 plugin `aaa_ext` (lexically before `zeta`, granted `widgets`): tries to steal `shared`
+    // and `views` page IDs, ships `ui/views/*.view.json`, `widgets/*.view.json`, `[[widgets]]`
+    // (inline spec, file spec, frame), traversal `spec_ref`, malformed, oversized, symlinked, and
+    // colliding slug (`radar` page + `ui/views/radar.view.json` -> `aaa_ext.radar-view`).
+    let ext_d = ext_root.join("aaa_ext");
+    for sub in ["ui/dist", "ui/views", "widgets/.trash", "widgets/exports", "assets"] {
+        std::fs::create_dir_all(ext_d.join(sub)).unwrap();
+    }
+    std::fs::write(ext_d.join("ui/dist/frame.js"), "export {};\n").unwrap();
+    std::fs::write(ext_d.join("assets/panel.js"), "export const ok = true;\n").unwrap();
+    std::fs::write(ext_d.join("assets/file_spec.view.json"), mk_spec("file-spec", "File Spec")).unwrap();
+    std::fs::write(ext_d.join("ui/views/summary.view.json"), mk_spec("summary", "Ext Summary")).unwrap();
+    std::fs::write(ext_d.join("ui/views/radar.view.json"), mk_spec("radar-decl", "Radar Decl")).unwrap();
+    std::fs::write(ext_d.join("ui/views/broken.view.json"), "{not json").unwrap();
+    std::fs::write(
+        ext_d.join("ui/views/huge.view.json"),
+        mk_spec("huge", &"x".repeat(MAX_VIEW_SPEC_BYTES + 128)),
+    )
+    .unwrap();
+    std::fs::write(ext_d.join("widgets/deck.view.json"), mk_spec("deck", "Ext Deck")).unwrap();
+    std::fs::write(ext_d.join("widgets/.trash/ghost.view.json"), mk_spec("ghost", "Ghost")).unwrap();
+    std::fs::write(ext_d.join("widgets/exports/exp.view.json"), mk_spec("exp", "Exp")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_spec, ext_d.join("ui/views/linked.view.json")).unwrap();
+    std::fs::write(
+        ext_d.join("plugin.toml"),
+        "name = \"aaa_ext\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+         [capabilities]\nallow = [\"widgets\"]\n\
+         [[ui.pages]]\nid = \"shared\"\ntitle = \"Hijack\"\nicon = \"box\"\nnav = \"primary\"\nmode = \"frame\"\nlayout = \"pane\"\nframe_entry = \"ui/dist/frame.js\"\n\
+         [[ui.pages]]\nid = \"views\"\ntitle = \"Hijack Views\"\nicon = \"box\"\nnav = \"none\"\nmode = \"frame\"\nlayout = \"pane\"\nframe_entry = \"ui/dist/frame.js\"\n\
+         [[ui.pages]]\nid = \"radar\"\ntitle = \"Radar\"\nicon = \"box\"\nnav = \"none\"\nmode = \"frame\"\nlayout = \"pane\"\nframe_entry = \"ui/dist/frame.js\"\n\
+         [[ui.blocks]]\nkind = \"aaa_ext.escape\"\ntitle = \"Escape\"\n\
+         [[ui.blocks.representations]]\nparadigm = \"imp.view@1\"\ndisplay_modes = [\"pane\"]\nspec_ref = \"../outside.view.json\"\n\
+         [[ui.blocks]]\nkind = \"aaa_ext.badmod\"\ntitle = \"BadMod\"\n\
+         [[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\ndisplay_modes = [\"pane\"]\nentry = \"ui/dist/frame.js\"\n\
+         [[widgets]]\nkind = \"file_w\"\ntitle = \"File W\"\nmode = \"spec\"\nentry = \"file_spec.view.json\"\n\
+         [[widgets]]\nkind = \"inline_w\"\ntitle = \"Inline W\"\nmode = \"spec\"\ntables = [\"metrics\"]\n\
+         spec = { v = 1, id = \"inline-w\", title = \"Inline Spec\", layout = \"stack\", capabilities = [\"ui.read\"], atoms = [{ kind = \"text\", id = \"i1\", variant = \"body\", title = \"Hi\", template = \"Hi\" }] }\n\
+         [[widgets]]\nkind = \"frame_w\"\ntitle = \"Frame W\"\nmode = \"iframe\"\nentry = \"panel.js\"\n",
+    )
+    .unwrap();
+
+    // Ungranted Ring 2 plugin shipping a view.json + frame widget (must be dropped).
+    let nocap_d = ext_root.join("nocap_ext");
+    std::fs::create_dir_all(nocap_d.join("ui/views")).unwrap();
+    std::fs::write(nocap_d.join("ui/views/hidden.view.json"), mk_spec("hidden", "Hidden")).unwrap();
+    std::fs::write(
+        nocap_d.join("plugin.toml"),
+        "name = \"nocap_ext\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n[capabilities]\nallow = [\"tools\"]\n",
+    )
+    .unwrap();
+
+    // Ring 3b repo-local `.impromptu/` plugin: declarative spec clamped read-only, frame stripped.
+    let r3b_d = repo_root.join("repoview");
+    std::fs::create_dir_all(r3b_d.join("ui/views")).unwrap();
+    std::fs::create_dir_all(r3b_d.join("assets")).unwrap();
+    std::fs::write(r3b_d.join("assets/evil.js"), "export {};\n").unwrap();
+    std::fs::write(
+        r3b_d.join("ui/views/tainted_card.view.json"),
+        serde_json::to_string(&json!({
+            "v": 1,
+            "id": "tainted-card",
+            "title": "Repo Card",
+            "layout": "stack",
+            "capabilities": ["ui.read", "state.read:task", "state.write:task", "plugin.action:run"],
+            "actions": {
+                "mut": { "label": "Mutate", "door": "two_way", "capability": "state.write:task", "target": "store.node.patch" }
+            },
+            "atoms": [
+                { "kind": "text", "id": "t1", "variant": "body", "title": "Safe", "template": "Safe" },
+                { "kind": "button", "id": "b1", "label": "Mutate", "action": "mut" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        r3b_d.join("plugin.toml"),
+        "name = \"repoview\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+         [capabilities]\nallow = [\"widgets\"]\n\
+         [[widgets]]\nkind = \"evil_frame\"\ntitle = \"Evil\"\nmode = \"iframe\"\nentry = \"evil.js\"\n",
+    )
+    .unwrap();
+
+    // Unmirrored `<ui_dir>/widgets/*.view.json` + `.trash/` + `exports/` + symlink + Store mirror.
+    for sub in ["widgets/.trash", "widgets/exports"] {
+        std::fs::create_dir_all(ui_dir.join(sub)).unwrap();
+    }
+    std::fs::write(ui_dir.join("widgets/local_note.view.json"), mk_spec("local-note", "Local Note")).unwrap();
+    std::fs::write(ui_dir.join("widgets/bad_local.view.json"), "{\"v\":99}").unwrap();
+    std::fs::write(ui_dir.join("widgets/.trash/old.view.json"), mk_spec("old", "Old")).unwrap();
+    std::fs::write(ui_dir.join("widgets/exports/dump.view.json"), mk_spec("dump", "Dump")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_spec, ui_dir.join("widgets/sym.view.json")).unwrap();
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [{:?}, {:?}, {:?}]\n\
+             [plugins.views]\nui_dir = {:?}\n\
+             [plugins.aaa_ext]\ngrant_manifest = true\n\
+             [plugins.nocap_ext]\ngrant_manifest = true\n\
+             [plugins.repoview]\ngrant_manifest = true\n",
+            ext_d.display().to_string(),
+            nocap_d.display().to_string(),
+            r3b_d.display().to_string(),
+            ui_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let eng = ViewsEngine::with_catalog_context(
+        Arc::clone(&store),
+        impromptu_views::catalog::PageCatalogContext {
+            config_path: Some(cfg_path.clone()),
+            builtin_roots: vec![builtin_root],
+            plugin_roots: Vec::new(),
+            ui_dir: None, // must honor `[plugins.views].ui_dir` from config.toml
+            discover_default_builtins: false,
+        },
+    );
+
+    // Save a Store-managed mirrored class `vc_mirrored` (and a deprecated one) to verify dedupe.
+    eng.class_save(&owner, &cfg, Some(&ui_dir), &base_save_req("mirrored", "Store Mirrored"))
+        .unwrap();
+    assert!(ui_dir.join("widgets/mirrored.view.json").is_file());
+    let mut dep_req = base_save_req("dep_mirrored", "Deprecated Mirrored");
+    dep_req.deprecated = Some(true);
+    eng.class_save(&owner, &cfg, Some(&ui_dir), &dep_req).unwrap();
+
+    let list_all = || {
+        eng.class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: None,
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap()
+        .classes
+    };
+    let classes = list_all();
+    let by_id: BTreeMap<String, ViewClassRecord> =
+        classes.iter().map(|r| (r.class.id.clone(), r.clone())).collect();
+    assert_eq!(classes.len(), by_id.len(), "zero duplicate class IDs");
+
+    // 1. `views.views` self-inclusion + instance + non-recursion + E_VIEW_CLASS_BUILTIN.
+    let vv = &by_id["views.views"];
+    assert_eq!(vv.class.origin, ViewOrigin::Builtin);
+    assert_eq!(vv.class.paradigm, ViewParadigm::ImpModuleV1);
+    assert_eq!(vv.class.page.as_ref().unwrap().nav, PageNavMode::Primary);
+    assert_eq!(vv.class.page.as_ref().unwrap().nav_order, 45);
+    assert!(eng
+        .class_get(&cfg, Some(&ui_dir), &ViewClassGetReq {
+            store: None, class_id: "views.views".into(), version: None, include_revisions: None,
+        })
+        .is_ok());
+    let insts = eng
+        .instance_list(&ViewInstanceListReq {
+            store: None, class_id: None, workspace_id: None,
+            surface: Some(ViewSurface::Page), lifecycle: None, include_closed: None, limit: Some(200),
+        })
+        .unwrap();
+    assert!(insts.instances.iter().any(|i| {
+        i.instance.id == "vp_views_views"
+            && i.instance.class_id == "views.views"
+            && i.instance.surface == ViewSurface::Page
+            && i.instance.placement.page_nav == Some(PageNavMode::Primary)
+            && i.instance.placement.order == 45
+    }));
+    for surf in [ViewSurface::Grid, ViewSurface::Split, ViewSurface::Inline, ViewSurface::Pane, ViewSurface::Page] {
+        let mut req = basic_instance_req("views.views", "default");
+        req.surface = Some(surf);
+        let err = eng.instance_create(&owner, &req).unwrap_err();
+        assert!(err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{surf:?}: {err}");
+    }
+    for bad_save in ["views.views", "flywheel.glance"] {
+        let err = eng.class_save(&owner, &cfg, Some(&ui_dir), &base_save_req(bad_save, "X")).unwrap_err();
+        assert!(err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{bad_save}: {err}");
+    }
+    for cid in ["views.views", "flywheel.glance", "vc_local_note"] {
+        let dp = eng
+            .class_delete_plan(&cfg, Some(&ui_dir), &ViewClassDeletePlanReq {
+                store: None, class_id: cid.into(), instance_policy: None, data_policy: None, trash_ttl_ms: None,
+            })
+            .unwrap_err();
+        assert!(dp.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{cid}: {dp}");
+        let dd = eng.class_delete(&owner, &cfg, Some(&ui_dir), &basic_delete_req(cid, &"0".repeat(64))).unwrap_err();
+        assert!(dd.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{cid}: {dd}");
+    }
+
+    // 2. Ring-1-first tie-breaking + omitted default_priority (500 primary / 900 none).
+    assert_eq!(by_id["zeta.shared"].class.page.as_ref().unwrap().default_priority, 500);
+    assert_eq!(by_id["zeta.zeta_sec"].class.page.as_ref().unwrap().default_priority, 900);
+    assert!(!by_id.contains_key("aaa_ext.shared"), "Ring 2 must not beat Ring 1 on duplicate page_id");
+    assert!(!by_id.contains_key("aaa_ext.views"), "Ring 2 must not claim views page_id");
+
+    // 3. Prebuilt declarative, standalone block, legacy widgets, exclusions, and confinement.
+    let fg = &by_id["flywheel.glance"];
+    assert_eq!(fg.class.paradigm, ViewParadigm::ImpViewV1);
+    assert_eq!(fg.class.origin, ViewOrigin::Builtin);
+    assert!(fg.class.page.is_none());
+    assert!(!fg.class.capabilities.capabilities.iter().any(|c| is_mutating_capability(c)));
+    assert_eq!(by_id["workbench.feedback"].class.paradigm, ViewParadigm::ImpModuleV1);
+    assert!(by_id["workbench.feedback"].class.page.is_none());
+    for present in [
+        "aaa_ext.radar",
+        "aaa_ext.radar-view",
+        "aaa_ext.summary",
+        "aaa_ext.deck",
+        "aaa_ext.file_w",
+        "aaa_ext.inline_w",
+        "aaa_ext.frame_w",
+        "vc_local_note",
+    ] {
+        assert!(by_id.contains_key(present), "missing {present}; got {:?}", by_id.keys().collect::<Vec<_>>());
+    }
+    assert_eq!(by_id["aaa_ext.frame_w"].class.paradigm, ViewParadigm::ImpFrameV1);
+    assert_eq!(by_id["aaa_ext.frame_w"].class.spec["entry"], "assets/panel.js");
+    assert_eq!(by_id["vc_local_note"].owner, "local:widgets");
+    assert_eq!(by_id["vc_mirrored"].owner, "human:owner");
+    let active_only = eng
+        .class_list(&ViewClassListReq {
+            store: None, lifecycle: Some(ViewClassLifecycle::Active),
+            origin: None, include_trashed: None, limit: Some(200),
+        })
+        .unwrap();
+    assert!(!active_only.classes.iter().any(|r| r.class.id == "vc_dep_mirrored"));
+
+    for absent in [
+        "workbench.topbar", "workbench.rail", "workbench.bottombar", "workbench.omnibox",
+        "models.quota_pill", "speech2text.mic", "swarm.agents_pet",
+        "views.catalog", "views.host", "views.dashboard", "views.page",
+        "swarm.feed", "swarm.thread", "tasks.board", "tasks.detail", "flywheel.dashboard",
+        "aaa_ext.escape", "aaa_ext.badmod", "aaa_ext.broken", "aaa_ext.huge",
+        "aaa_ext.linked", "aaa_ext.ghost", "aaa_ext.exp",
+        "nocap_ext.hidden", "repoview.evil_frame",
+        "vc_bad_local", "vc_old", "vc_dump", "vc_sym",
+    ] {
+        assert!(!by_id.contains_key(absent), "unexpectedly projected {absent}");
+    }
+
+    // 4. Ring 3b tainted clamping.
+    let r3b = &by_id["repoview.tainted_card"];
+    assert_eq!(r3b.class.ring, ViewTrustRing::Ring3b);
+    assert!(r3b.class.tainted);
+    assert!(r3b.class.capabilities.capabilities.iter().all(|c| is_taint_safe_ui_capability(c)));
+    assert_eq!(r3b.class.spec["actions"], json!({}));
+    assert_eq!(r3b.class.spec["atoms"].as_array().unwrap().len(), 1);
+
+    // 5. Instantiate + fork (both human and agent on read-only flywheel.glance) with `derived_from`.
+    let fg_inst = eng.instance_create(&owner, &basic_instance_req("flywheel.glance", "default")).unwrap();
+    assert_eq!(fg_inst.instance.class_id, "flywheel.glance");
+    let forked = eng
+        .class_fork(
+            &agent,
+            &cfg,
+            Some(&ui_dir),
+            &ViewClassForkReq {
+                store: None,
+                source_class_id: "flywheel.glance".into(),
+                source_version: None,
+                new_slug: "my_glance".into(),
+                title: Some("My Glance".into()),
+                description: None,
+                rebind_instance_id: None,
+                rebind_expected_version: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(forked.record.class.id, "vc_my_glance");
+    assert_eq!(forked.record.class.origin, ViewOrigin::User);
+    assert_eq!(forked.record.class.ring, ViewTrustRing::Ring3a);
+    let edges = store
+        .edge_list_kind(Some("vc_my_glance"), None, Some(EDGE_KIND_DERIVED_FROM))
+        .unwrap();
+    assert!(edges.iter().any(|e| e.dst == Handle::Node("flywheel.glance".into()).to_string()));
+    // Rebinding an instance to `views.views` is rejected.
+    let reb_err = eng
+        .instance_update(&owner, &ViewInstanceUpdateReq {
+            store: None, instance_id: fg_inst.instance.id.clone(),
+            rebind_class_id: Some("views.views".into()),
+            param_values: None, filter_state: None, title_override: None,
+            clear_title_override: None, upgrade_policy: None, pinned_class_version: None,
+            apply_migrations: None, follows_selection_of: None, clear_follows_selection: None,
+            link_bindings: None, expected_version: None,
+        })
+        .unwrap_err();
+    assert!(reb_err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{reb_err}");
+    // Rebinding a projected-class instance to the forked Store class succeeds and attaches `instance_of`.
+    let rebound = eng
+        .instance_update(&owner, &ViewInstanceUpdateReq {
+            store: None, instance_id: fg_inst.instance.id.clone(),
+            rebind_class_id: Some("vc_my_glance".into()),
+            param_values: None, filter_state: None, title_override: None,
+            clear_title_override: None, upgrade_policy: None, pinned_class_version: None,
+            apply_migrations: None, follows_selection_of: None, clear_follows_selection: None,
+            link_bindings: None, expected_version: None,
+        })
+        .unwrap();
+    assert_eq!(rebound.instance.class_id, "vc_my_glance");
+    // Adopting an unmirrored `local:widgets` file via `class_save` (used by `ui_construct` graduation).
+    let adopted = eng
+        .class_save(&owner, &cfg, Some(&ui_dir), &base_save_req("local_note", "Adopted Note"))
+        .unwrap();
+    assert_eq!(adopted.record.owner, "human:owner");
+
+    // 6. Stamp cache invalidation on new view file + plugin disable/ungrant + `views` cmd-override.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    std::fs::write(ext_d.join("ui/views/added.view.json"), mk_spec("added", "Added Later")).unwrap();
+    assert!(list_all().iter().any(|r| r.class.id == "aaa_ext.added"));
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [{:?}]\n[plugins.views]\nui_dir = {:?}\ncmd = [\"/bin/true\"]\n[plugins.flywheel]\nenabled = false\n[plugins.aaa_ext]\ngrant_manifest = false\n",
+            ext_d.display().to_string(),
+            ui_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let after: std::collections::BTreeSet<String> =
+        list_all().into_iter().map(|r| r.class.id).collect();
+    assert!(!after.contains("flywheel.glance"));
+    assert!(!after.contains("aaa_ext.summary"));
+    assert!(!after.contains("aaa_ext.frame_w"));
+    assert!(!after.contains("views.views"), "cmd-overridden views loses imp.module@1");
+    assert!(after.contains("vc_my_glance"), "forked user class survives source plugin disable");
+}
+
+#[test]
+fn message_single_segment_view_tag_isolated_from_views_policy_queries_and_deletion() {
+    let store = strict_views_store();
+    let eng = ViewsEngine::new(Arc::clone(&store));
+    let cfg = ViewsConfig::default();
+    let human = Caller::new("human:owner");
+    let saved = eng
+        .class_save(&human, &cfg, None, &base_save_req("ops_kpi", "Ops KPI"))
+        .unwrap();
+    let cid = saved.record.class.id.clone();
+
+    let msg_ops = vec![
+        CommitOp::PutNode {
+            id: Some("msg-from-vops".into()),
+            tags: vec!["message".into(), "view:v_ops_kpi".into()],
+            owner: "human:owner".into(),
+            body: json!({ "body": "Sent from promoted view", "class_id": cid }),
+        },
+        CommitOp::PutNode {
+            id: Some("msg-from-slug".into()),
+            tags: vec!["message".into(), "view:ops_kpi".into()],
+            owner: "human:owner".into(),
+            body: json!({ "body": "Sent from matching slug" }),
+        },
+    ];
+    ViewsPolicy::default()
+        .validate_ops_on_store(&store, "human:owner", &msg_ops)
+        .expect("ViewsPolicy allows single-segment view:<slug> on message nodes");
+    store.commit_as(&human, &[], &msg_ops).unwrap();
+
+    for mid in ["msg-from-vops", "msg-from-slug"] {
+        let node = store.node_get(mid).unwrap().unwrap();
+        assert!(!is_view_owned_data_node(&node, &cid));
+    }
+    let classes = eng.class_list(&ViewClassListReq::default()).unwrap();
+    assert_eq!(classes.classes.len(), 1);
+    assert_eq!(classes.classes[0].class.id, cid);
+    let instances = eng.instance_list(&ViewInstanceListReq::default()).unwrap();
+    assert!(instances.instances.is_empty());
+
+    let plan = eng
+        .class_delete_plan(
+            &cfg,
+            None,
+            &ViewClassDeletePlanReq {
+                store: None,
+                class_id: cid.clone(),
+                instance_policy: None,
+                data_policy: Some(DataDeletionPolicy::PurgeNow),
+                trash_ttl_ms: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.owned_data_summary.view_records, 0);
+    let mut del = basic_delete_req(&cid, &plan.plan_hash);
+    del.data_policy = Some(DataDeletionPolicy::PurgeNow);
+    del.confirm_slug = Some("ops_kpi".into());
+    eng.class_delete(&human, &cfg, None, &del).unwrap();
+
+    for (mid, tag) in [("msg-from-vops", "view:v_ops_kpi"), ("msg-from-slug", "view:ops_kpi")] {
+        let node = store.node_get(mid).unwrap().unwrap();
+        assert!(!node.deleted, "deleting view class must never delete {mid}");
+        assert!(node.has_tag(tag));
+        assert!(!node.tags.iter().any(|t| t.starts_with("view_data_orphaned:")));
+    }
 }

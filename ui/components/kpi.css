@@ -1,4 +1,3 @@
-/* Cohort-S Component #50: <imp-kpi> — editorial tabular-nums metric card w/ 0-reparent sparkline slot (ui/SPEC.md §7.3 #50). */
 @layer components {
   @scope (imp-kpi) {
     :scope {
@@ -106,7 +105,6 @@
       white-space: nowrap;
     }
 
-    /* 0-reparent sparkline slot stays a direct child of <imp-kpi> */
     :scope > :where([data-slot='sparkline'], [slot='sparkline']) {
       grid-column: 2;
       grid-row: 2;

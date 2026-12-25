@@ -1,10 +1,27 @@
-// Unified baseUrl-aware HTTP/SSE client with single-flight 401 refresh and GET dedup (specs/mobile-native.md 3.2).
+// Unified baseUrl-aware HTTP/SSE client with SharedWorker read coalescing, single-flight 401 refresh, and GET dedup (specs/mobile-native.md 3.2).
 
-export interface EventSourceLike {
-  onopen: ((ev: Event) => void) | null;
-  onerror: ((ev: Event) => void) | null;
-  addEventListener(type: string, fn: (ev: MessageEvent) => void): void;
-  close(): void;
+import {
+  DEFAULT_MAX_CONCURRENT_READS, type EventSourceLike, type ReadCoalescer, type ReadCoalescerOptions,
+  type ReadSnap, type SseClientMsg, type SwPortLike, SCH, abErr, buildReadCoalesceKey, createReadCoalescer, isS, noop,
+  normBase as normalizeBaseUrl, offAb, onAb, openSw, prepR, toResp, try0,
+} from './sse_worker.js';
+
+export { DEFAULT_MAX_CONCURRENT_READS, buildReadCoalesceKey, createReadCoalescer, normalizeBaseUrl };
+export type { EventSourceLike, ReadCoalescer, ReadCoalescerOptions, ReadSnap };
+
+export type ReadWorkerLike = SwPortLike & { readonly port: { postMessage(msg: SseClientMsg): void } };
+
+export interface SharedReadCoalescerOptions extends ReadCoalescerOptions {
+  readonly workerUrl?: string | null;
+  readonly workerName?: string;
+  readonly useSharedWorker?: boolean;
+  readonly createSharedWorker?: (url: string, opts?: { readonly name: string }) => ReadWorkerLike;
+  readonly handshakeMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface SharedReadCoalescer extends ReadCoalescer {
+  readonly mode: 'shared-worker' | 'in-tab';
 }
 
 export type AuthStrategy =
@@ -25,12 +42,18 @@ export interface ImpClientOptions {
   readonly onAuthRequired?: () => void;
   readonly sseRetryMs?: number;
   readonly sseMaxRetryMs?: number;
+  readonly readCoalescer?: ReadCoalescer | false;
+  readonly maxConcurrentReads?: number;
+  readonly workerUrl?: string | null;
+  readonly useSharedWorker?: boolean;
+  readonly createSharedWorker?: (url: string, opts?: { readonly name: string }) => ReadWorkerLike;
 }
 
 export interface ImpClient {
   readonly baseUrl: string;
   readonly instanceId: string;
   readonly authKind?: AuthStrategy['kind'];
+  readonly readMode?: 'shared-worker' | 'in-tab' | 'off';
   resolveUrl(path: string): string;
   isPluginAssetUrl(url: string): boolean;
   fetch(path: string, init?: RequestInit): Promise<Response>;
@@ -49,27 +72,15 @@ export interface FetchEventSourceOptions extends SseOpenOptions {
   readonly maxRetryMs?: number;
 }
 
-const G = globalThis,
-  SCH = /^[a-z][a-z0-9+.-]*:\/\//i,
-  BD = /^(blob|data):/,
-  { max, min } = Math,
-  noop = (): void => {},
-  isS = (v: unknown): v is string => typeof v === 'string',
+const G = globalThis, BD = /^(blob|data):/, { max, min } = Math,
   cxl = (b?: { cancel(): Promise<unknown> } | null): void => { void b?.cancel().catch(noop); },
-  abErr = (): Error => Object.assign(new Error('Aborted'), { name: 'AbortError' }),
   chk = (s?: AbortSignal | null): void => { if (s?.aborted) throw abErr(); },
-  onAb = (s: AbortSignal | null | undefined, f: () => void): void => s?.addEventListener('abort', f, { once: true }),
-  offAb = (s: AbortSignal | null | undefined, f: () => void): void => s?.removeEventListener('abort', f),
   jRes = async (r: Response, fb: string): Promise<unknown> => {
     if (r.ok) return r.json();
     let s = r.status, a = s === 401, o = (await r.json().catch(noop)) as Record<string, unknown> | undefined,
       c = (isS(o?.code) && o.code) || (a ? 'auth_required' : '');
-    throw Object.assign(new Error((isS(o?.error) && o.error) || `${fb} (${s})`), {
-      name: a ? 'AuthRequiredError' : 'ImpHttpError', status: s, ...(c && { code: c }),
-    });
+    throw Object.assign(new Error((isS(o?.error) && o.error) || `${fb} (${s})`), { name: a ? 'AuthRequiredError' : 'ImpHttpError', status: s, ...(c && { code: c }) });
   };
-
-export const normalizeBaseUrl = (s = ''): string => !(s = s.trim().replace(/\/+$/, '')) || SCH.test(s) ? s : '/' + s.replace(/^\/+/, '');
 
 /** `fetch` + `ReadableStream` SSE reader implementing `EventSourceLike` (Bearer + `Last-Event-ID`). */
 export function createFetchEventSource(fx: (init: RequestInit) => Promise<Response>, o: FetchEventSourceOptions = {}): EventSourceLike {
@@ -126,54 +137,111 @@ export function createFetchEventSource(fx: (init: RequestInit) => Promise<Respon
   return es;
 }
 
+/** Cross-tab `SharedWorker` GET/HEAD coalescer + bounded semaphore with graceful in-tab fallback. */
+export function createSharedReadCoalescer(o: SharedReadCoalescerOptions = {}): SharedReadCoalescer {
+  let loc = createReadCoalescer(o), bo = o.baseOrigin ?? '', l = G.location, u = o.workerUrl === null ? '' : (o.workerUrl ?? (o.createSharedWorker ? '/core/host/sse_worker.js' : '')),
+    tid = G.crypto?.randomUUID?.() ?? `r${Math.random()}`, cn: ReturnType<typeof openSw> | undefined,
+    tm: ReturnType<typeof setTimeout> | undefined, ack = 0, x = 0, sq = 0, pf = 0,
+    ps = new Map<string, (s?: ReadSnap, e?: unknown, rt?: 1) => void>();
+  if (!u && o.workerUrl !== null) try0(() => { let w = l && /^https?:$/.test(l.protocol) && !/\bwv\b|Capacitor/i.test(G.navigator?.userAgent ?? '') ? new URL('./sse_worker.js', import.meta.url) : null; if (w?.origin === l?.origin) u = w.href; });
+  let sw = o.useSharedWorker !== !1 && !!u && (!!o.createSharedWorker || (!o.fetch && typeof SharedWorker === 'function')),
+    ph = (on?: 1): void => { G.document && G[on ? 'addEventListener' : 'removeEventListener']?.('pagehide', bye); },
+    drop = (fb?: boolean, e?: Error): void => {
+      if (fb) sw = !1;
+      let a = [...ps.values()]; ps.clear(); ph(); clearTimeout(tm); tm = undefined; cn?.close(!!e); cn = undefined;
+      a.forEach((f) => f(undefined, e, e ? undefined : 1));
+    },
+    bye = (): void => drop(!1, abErr()),
+    run = (url: string, i?: RequestInit, sc?: string, s = i?.signal ?? undefined): Promise<ReadSnap> => {
+      let g = !x && sw && !s?.aborted ? prepR(url, i, bo, sc) : null, f0 = !cn;
+      if (!g) return x ? Promise.reject(abErr()) : loc.run(url, i, sc, s);
+      if (f0) try {
+        cn = openSw(u, o.workerName ?? 'imp-sse-v2', tid, o.createSharedWorker, (d) => {
+          if (d.type === 'rack' || d.type === 'rok' || d.type === 'rerr') {
+            ack = 1; clearTimeout(tm); tm = undefined;
+            if (d.type !== 'rack') { let f = ps.get(d.id); ps.delete(d.id); !ps.size && ph(); f?.(d.type === 'rok' ? d.s : undefined, d.type === 'rerr' ? Object.assign(new Error(d.m), d.n && { name: d.n }) : undefined); }
+          }
+        }, drop);
+        if (pf) { pf = 0; cn.send({ type: 'rfence' }); }
+      } catch { drop(!0); }
+      return !cn ? loc.run(url, i, sc, s) : new Promise((res, rej) => {
+        let id = `${tid}:${++sq}`, fb = (): void => void loc.run(g[1], g[2], sc, s).then(res, rej),
+          ab = (): void => { offAb(s, ab); if (ps.delete(id)) { try0(() => cn?.send({ type: 'rab', id })); if (!ps.size) { ph(); clearTimeout(tm); tm = undefined; } } rej(abErr()); };
+        !ps.size && ph(1);
+        ps.set(id, (v, e, rt) => { offAb(s, ab); rt ? fb() : v ? res(v) : rej(e); });
+        try { cn!.send({ type: 'rget', id, ...(f0 && { tabId: tid }), u: g[1], i: g[2], ...(sc != null && { s: sc }) }); } catch { ps.delete(id); drop(!0); return fb(); }
+        onAb(s, ab);
+        if (!ack && !tm) tm = setTimeout(() => (tm = undefined, !ack && !x && ps.size && drop(!0)), o.handshakeMs ?? 1500);
+      });
+    },
+    dispose = (): void => { if (!x) { x = 1; offAb(o.signal, dispose); bye(); loc.dispose(); } };
+  o.signal?.aborted ? dispose() : onAb(o.signal, dispose);
+  return {
+    get mode() { return sw ? 'shared-worker' : 'in-tab'; }, maxConcurrent: loc.maxConcurrent,
+    get activeCount() { return sw ? ps.size : loc.activeCount; }, run, dispose,
+    fence: () => (loc.fence(), cn ? try0(() => cn!.send({ type: 'rfence' })) : (pf = +(sw && !x))),
+    fetch: (url, i, sc) => run(url, i, sc).then(toResp),
+  };
+}
+
 export function createImpClient(o: ImpClientOptions = {}): ImpClient {
   type Ref = { ok?: boolean; t?: string; e?: unknown };
-  type Fl = { a: AbortController; n: number; p: Promise<unknown> };
-  let base = normalizeBaseUrl(o.baseUrl), auth: AuthStrategy = o.auth ?? { kind: 'cookie' },
+  let base = normalizeBaseUrl(o.baseUrl), iid = (o.instanceId ?? '').trim(), auth: AuthStrategy = o.auth ?? { kind: 'cookie' },
     br = auth.kind === 'bearer', dc: RequestCredentials = br ? 'omit' : 'same-origin',
     hs = SCH.test(base), u0 = hs ? new URL(base) : undefined,
     bo = u0 ? u0.origin : '', bp = u0 ? u0.pathname.replace(/\/+$/, '') : base,
-    inf: Promise<Ref> | undefined, gen = 0, mg = 0, mi = 0, last: Ref = {}, nt = -1,
-    sf = new Map<string, Fl>(),
-    clr = (): void => { mg++; sf.clear(); },
-    mOf = (i?: RequestInit): string => (i?.method ?? 'GET').toUpperCase(),
+    ap = `${bp}/api`, sc0 = `${auth.kind}\0${iid}\0${base}`, wn = iid || bp, lo = G.location?.origin ?? '', mo = hs ? bo : lo,
+    inf: Promise<Ref> | undefined, gen = 0, mi = 0, last: Ref = {}, nt = -1,
+    rc = o.readCoalescer === false ? null : (o.readCoalescer ?? createSharedReadCoalescer({
+      baseOrigin: mo, workerName: 'imp-sse-v2' + (wn && ':' + wn),
+      useSharedWorker: o.useSharedWorker !== false && !(hs && lo && lo !== bo) && !o.fetch && (!hs || !!lo),
+      ...(o.maxConcurrentReads !== undefined && { maxConcurrent: o.maxConcurrentReads }),
+      ...(o.fetch && { fetch: o.fetch }), ...(o.workerUrl !== undefined && { workerUrl: o.workerUrl }),
+      ...(o.createSharedWorker && { createSharedWorker: o.createSharedWorker }),
+    })),
+    jsf = createReadCoalescer({ maxConcurrent: 1 / 0, fetch: (u, ri) => {
+      let f = o.fetch ?? G.fetch;
+      if (typeof f !== 'function') throw new TypeError('fetch is unavailable');
+      return f.call(o.fetch ? undefined : G, u, ri);
+    } }),
+    clr = (): void => { jsf.fence(); rc?.fence?.(); },
     url = (p: string): string => !p ? base || '/' : SCH.test(p) || BD.test(p) ? p : /^[?#]/.test(p) ? (base || '/') + p : `${base}/${p.replace(/^\/+/, '')}`,
     note = (): void => { clr(); if (nt !== gen) { nt = gen; try { o.onAuthRequired?.(); } catch {} } },
-    raw = (u: string, i: RequestInit | undefined, own: boolean, t?: string): Promise<Response> => {
-      let f = o.fetch ?? G.fetch, h: Headers | undefined;
+    raw = (u: string, i: RequestInit | undefined, own: boolean, t?: string, jf?: 1): Promise<Response> => {
+      let h: Headers | undefined, c = !mi && (own && rc && buildReadCoalesceKey(u, { ...i, credentials: i?.credentials ?? dc }, mo, sc0, ap) ? rc : jf && buildReadCoalesceKey(u, { ...i, credentials: i?.credentials ?? dc }, '', sc0) ? jsf : null);
       if (br && own && t) (h = new Headers(i?.headers)).set('authorization', `Bearer ${t}`);
+      let ri: RequestInit = { ...i, ...(h && { headers: h }), credentials: i?.credentials ?? dc };
+      if (c) return c.fetch(u, ri, sc0);
+      let f = o.fetch ?? G.fetch;
       if (typeof f !== 'function') throw new TypeError('fetch is unavailable');
-      return f.call(o.fetch ? undefined : G, u, { ...i, ...(h && { headers: h }), credentials: i?.credentials ?? dc });
+      return f.call(o.fetch ? undefined : G, u, ri);
     },
     go = <T>(p: string, s: AbortSignal | null | undefined, fn: (u: string, own: boolean, g: number, t?: string) => Promise<T>): Promise<T> => {
-      chk(s);
-      let u = url(p), ex = BD.test(p) ? '' : hs ? bo : G.location?.origin || (SCH.test(p) ? '' : 'http://a'), own = false, g = gen, t: string | undefined;
-      try { let z = new URL(u, ex || undefined); own = !!ex && z.origin === ex && (!bp || (z.pathname + '/').startsWith(bp + '/')); } catch {}
+      let u = (chk(s), url(p)), ex = BD.test(p) ? '' : hs ? bo : lo || (SCH.test(p) ? '' : 'http://a'), own = !1, g = gen, t: string | undefined;
+      try0(() => { let z = new URL(u, ex || undefined); own = !!ex && z.origin === ex && (!bp || (z.pathname + '/').startsWith(bp + '/')); });
       return !own || (!inf && !br) ? fn(u, own, g) : (async () => {
         do {
           if (inf) { await inf; chk(s); }
           g = gen;
-          if (auth.kind === 'bearer') { t = (await auth.getAccessToken(false)).trim(); chk(s); }
+          if (auth.kind === 'bearer') { t = (await auth.getAccessToken(!1)).trim(); chk(s); }
         } while (inf || g !== gen);
         return fn(u, own, g, t);
       })();
     },
-    send = (u: string, own: boolean, g: number, t: string | undefined, i?: RequestInit): Promise<Response> =>
-      raw(u, i, own, t).then(async (r) => {
+    send = (u: string, own: boolean, g: number, t: string | undefined, i?: RequestInit, jf?: 1): Promise<Response> =>
+      raw(u, i, own, t, jf).then(async (r) => {
         let s = i?.signal;
         if (r.status !== 401 || !own || s?.aborted) return r;
         if ((auth.kind !== 'bearer' && !auth.refreshSession) || (G.ReadableStream && i?.body instanceof ReadableStream)) return (note(), r);
         let rf = await (inf ?? (gen !== g ? last : (clr(), inf = (async (): Promise<Ref> =>
-          auth.kind === 'bearer' ? { ok: !!(t = (await auth.getAccessToken(true)).trim()), t } : { ok: (await auth.refreshSession?.()) === true }
+          auth.kind === 'bearer' ? { ok: !!(t = (await auth.getAccessToken(!0)).trim()), t } : { ok: (await auth.refreshSession?.()) === !0 }
         )().catch((e: unknown): Ref => br ? {} : { e }).then((v) => (gen++, clr(), inf = undefined, last = v)))));
         if (s?.aborted || 'e' in rf) { cxl(r.body); throw s?.aborted ? abErr() : rf.e; }
         if (!rf.ok) return (note(), r);
-        cxl(r.body);
-        r = await raw(u, i, own, rf.t);
-        return (r.status === 401 && note(), r);
+        cxl(r.body); r = await raw(u, i, own, rf.t); return (r.status === 401 && note(), r);
       }),
     fx = async (p: string, i?: RequestInit): Promise<Response> => {
-      let s = i?.signal, mu = !/^(GET|HEAD)$/.test(mOf(i));
+      let s = i?.signal, mu = !/^(GET|HEAD)$/i.test(i?.method ?? 'GET');
       chk(s);
       if (mu) { mi++; clr(); }
       try { return await go(p, s, (u, own, g, t) => send(u, own, g, t, i)); }
@@ -181,32 +249,19 @@ export function createImpClient(o: ImpClientOptions = {}): ImpClient {
     };
 
   return Object.freeze({
-    baseUrl: base, instanceId: (o.instanceId ?? '').trim(), authKind: auth.kind, resolveUrl: url, fetch: fx,
+    baseUrl: base, instanceId: iid, authKind: auth.kind, resolveUrl: url, fetch: fx,
+    get readMode(): 'shared-worker' | 'in-tab' | 'off' {
+      return !rc ? 'off' : ('mode' in rc && (rc as SharedReadCoalescer).mode === 'shared-worker' ? 'shared-worker' : 'in-tab');
+    },
     isPluginAssetUrl(u: string): boolean {
       let t = '';
       for (let q of hs ? [base, bp] : [base]) if (isS(u) && u.startsWith(q += '/plugin-assets/')) t = u.slice(q.length).split(/[?#]/)[0]!;
       return !!t && !/^\/|\/$|\\|\/\/|%2[ef]|%5c|(^|\/)\.\.?(\/|$)/i.test(t);
     },
     async json<T>(p: string, i?: RequestInit): Promise<T> {
-      let s = i?.signal, ca = i?.cache ?? 'default', m = mOf(i), h = (chk(s), new Headers(i?.headers)), fb = `${m} ${p}`;
+      let s = i?.signal, m = (i?.method ?? 'GET').toUpperCase(), h = (chk(s), new Headers(i?.headers)), fb = `${m} ${p}`, ri: RequestInit = { ...i, headers: h };
       if (!h.has('accept')) h.set('accept', 'application/json');
-      return m !== 'GET' || i?.body != null || /^(no-store|reload)$/.test(ca)
-        ? (await jRes(await fx(p, { ...i, headers: h }), fb)) as T
-        : go(p, s, (u, own, g, t) => {
-            let a: AbortController, m0 = mg,
-              k = JSON.stringify([u, ca, i?.credentials ?? dc, t, i?.mode, i?.redirect, i?.referrer, i?.referrerPolicy, i?.integrity, ...h]),
-              e = sf.get(k) ?? (a = new AbortController(), {
-                a, n: 0,
-                p: send(u, own, g, t, { ...i, headers: h, signal: a.signal }).then((r) => jRes(r, fb)).finally(() => sf.get(k) === e && sf.delete(k)),
-              });
-            if (!e.n++ && !mi && m0 === mg) sf.set(k, e);
-            return new Promise<T>((res, rej) => {
-              let d = 0, fin = (): number => d ? 0 : (offAb(s, ab), d = 1),
-                ab = (): void => { if (fin() && (rej(abErr()), !--e.n)) { sf.get(k) === e && sf.delete(k); e.a.abort(); } };
-              e.p.then((v) => fin() && res((--e.n ? structuredClone(v) : v) as T), (er) => fin() && (e.n--, rej(er)));
-              s?.aborted ? ab() : onAb(s, ab);
-            });
-          });
+      return (await jRes(await (m === 'GET' && i?.body == null ? go(p, s, (u, own, g, t) => send(u, own, g, t, ri, 1)) : fx(p, ri)), fb)) as T;
     },
     openSse(p: string, so?: SseOpenOptions): EventSourceLike {
       let s = so?.signal, u = url(p), es: EventSourceLike, ab: () => void;

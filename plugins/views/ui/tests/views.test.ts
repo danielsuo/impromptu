@@ -222,7 +222,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
 
   it('2. enforces <= 12 KiB gz JS, <= 4 KiB gz CSS, sorted EMBEDDED_UI_ASSETS parity, and strict hygiene', () => {
     const distFiles = readdirSync(resolve(VIEWS_UI, 'dist')).filter((f) => f.endsWith('.js')).sort();
-    assert.equal(distFiles.length, 9);
+    assert.equal(distFiles.length, 10);
     const libRs = readFileSync(resolve(VIEWS_DIR, 'src/lib.rs'), 'utf8');
     const buildFile = readFileSync(resolve(VIEWS_DIR, 'BUILD'), 'utf8');
     for (const f of distFiles) {
@@ -545,6 +545,173 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     ac.abort();
   });
 
+  it('6b. builds agentic view-class requests, guards submit chords/IME, posts /api/reply fail-closed offline, and wipes drafts on auth/scope change', async () => {
+    for (const term of ['layout', 'data model', 'behaviors', 'inputs']) {
+      assert.match(model.VIEW_PROMPT_PLACEHOLDER.toLowerCase(), new RegExp(term), `placeholder mentions ${term}`);
+    }
+    assert.equal(model.buildViewClassRequest({ prompt: '' }), null);
+    assert.equal(model.buildViewClassRequest({ prompt: '   \n\t  ' }), null);
+    assert.equal(model.buildViewClassRequest({ prompt: '\x00\x07  ' }), null);
+
+    assert.equal(model.deriveViewSlug('Release Tracker 2026!'), 'release-tracker-2026');
+    assert.equal(model.deriveViewSlug('123-Ops Board'), 'ops-board');
+    assert.equal(model.deriveViewSlug('__proto__'), 'proto');
+    assert.equal(model.deriveViewSlug('constructor'), '');
+    assert.equal(model.deriveViewSlug('999'), '');
+
+    assert.equal(model.normalizeReplyChannel(undefined), '');
+    assert.equal(model.normalizeReplyChannel('main'), '');
+    assert.equal(model.normalizeReplyChannel(' #MAIN '), '');
+    assert.equal(model.normalizeReplyChannel('channel:Design'), 'design');
+    assert.equal(model.normalizeReplyChannel('>imp::flywheel'), 'imp::flywheel');
+    assert.equal(model.normalizeReplyChannel('bad/channel!'), '');
+    assert.equal(model.normalizeReplyChannel('a'.repeat(65)), '');
+
+    const plain = model.buildViewClassRequest({
+      prompt: '  [task] Show <img src=x onerror=alert(1)> blocked items\nwith\tfilters\x00  ',
+    });
+    assert.ok(plain);
+    assert.equal(plain.workspaceId, 'default');
+    assert.equal(plain.titleHint, undefined);
+    assert.equal(plain.slugHint, undefined);
+    assert.ok(!plain.body.startsWith('[task] ') && !plain.body.startsWith('[goal] '));
+    assert.match(plain.body, /`views`/);
+    assert.match(plain.body, /`ui_construct`/);
+    assert.match(plain.body, /`view_class_save`/);
+    assert.match(plain.body, /Workspace: default/);
+    assert.match(plain.body, /derive a concise title and slug/i);
+    assert.ok(plain.body.includes('[task] Show <img src=x onerror=alert(1)> blocked items\nwith\tfilters'));
+    assert.ok(!plain.body.includes('\x00'));
+
+    const hinted = model.buildViewClassRequest({
+      prompt: 'Grid of open deploys',
+      name: '  Deploy\nBoard ',
+      workspaceId: '  ops  ',
+    });
+    assert.ok(hinted);
+    assert.equal(hinted.titleHint, 'Deploy Board');
+    assert.equal(hinted.slugHint, 'deploy-board');
+    assert.equal(hinted.workspaceId, 'ops');
+    assert.match(hinted.body, /Title: Deploy Board/);
+    assert.match(hinted.body, /Slug: deploy-board/);
+    assert.match(hinted.body, /Workspace: ops/);
+
+    const explicitSlug = model.buildViewClassRequest({
+      prompt: 'Queue table',
+      name: 'Queue',
+      slug: 'ops_queue',
+      workspaceId: 'team-a',
+    });
+    assert.equal(explicitSlug?.slugHint, 'ops_queue');
+
+    const key = (over: Partial<KeyboardEvent> = {}) => ({
+      key: 'Enter', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+      defaultPrevented: false, isComposing: false, keyCode: 13, ...over,
+    });
+    assert.equal(model.isViewPromptSubmitKey(key({ metaKey: true })), true);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true })), true);
+    assert.equal(model.isViewPromptSubmitKey(key()), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ shiftKey: true })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true, shiftKey: true })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ metaKey: true, altKey: true })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true, isComposing: true })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true, keyCode: 229 })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true }), true), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ ctrlKey: true, defaultPrevented: true })), false);
+    assert.equal(model.isViewPromptSubmitKey(key({ key: 'Process', ctrlKey: true })), false);
+
+    // requestClass: offline fail-closed, store_id query (never body.store), idempotency, channel, pending/error.
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    let offline = true;
+    let nextReply: unknown = { ok: true, message: { id: 'msg-1', version: 1 } };
+    const client: ViewsHttpClient = {
+      baseUrl: 'http://127.0.0.1:1',
+      resolveUrl: (u) => u,
+      fetch: async () => { throw new Error('unexpected'); },
+      json: async <T>(url: string, init?: RequestInit): Promise<T> => {
+        calls.push(init ? { url, init } : { url });
+        if (url.includes('/api/views/classes')) return { classes: [], truncated: false } as T;
+        if (url.includes('/api/views/instances')) return { instances: [], truncated: false } as T;
+        return nextReply as T;
+      },
+    };
+    const ac = new AbortController();
+    const vapi = api.createViewsApi(client, () => 'proj-b', () => offline);
+    await assert.rejects(
+      () => vapi.requestClass({ body: plain.body, channel: 'design' }, ac.signal, 'op-req-0'),
+      (e: unknown) => (e as { code?: string }).code === 'E_OFFLINE',
+    );
+    assert.equal(calls.length, 0, 'zero network calls when requesting view class offline');
+
+    offline = false;
+    const okRes = await vapi.requestClass({ body: plain.body, channel: ' #Design ' }, ac.signal, 'op-req-1');
+    assert.equal(okRes.message?.id, 'msg-1');
+    assert.equal(calls[0]!.url, '/api/reply?store_id=proj-b');
+    assert.equal(calls[0]!.init?.method, 'POST');
+    assert.equal((calls[0]!.init?.headers as Record<string, string>)['Idempotency-Key'], 'op-req-1');
+    const sent1 = JSON.parse(String(calls[0]!.init?.body)) as Record<string, unknown>;
+    assert.deepEqual(sent1, { body: plain.body, client_op_id: 'op-req-1', channel: 'design' });
+    assert.equal('store' in sent1, false);
+
+    const defApi = api.createViewsApi(client, () => 'default', () => false);
+    await defApi.requestClass({ body: 'hi', channel: 'main' }, ac.signal, 'op-req-2');
+    assert.equal(calls[1]!.url, '/api/reply');
+    assert.deepEqual(JSON.parse(String(calls[1]!.init?.body)), { body: 'hi', client_op_id: 'op-req-2' });
+
+    await defApi.requestClass({ body: 'from views', source_view: 'views' } as never, ac.signal, 'op-req-2b');
+    assert.deepEqual(JSON.parse(String(calls[2]!.init?.body)), { body: 'from views', client_op_id: 'op-req-2b', source_view: 'views' });
+    await defApi.requestClass({ body: 'from custom', source_view: 'v_ops-1' } as never, ac.signal, 'op-req-2c');
+    assert.deepEqual(JSON.parse(String(calls[3]!.init?.body)), { body: 'from custom', client_op_id: 'op-req-2c', source_view: 'v_ops-1' });
+    const beforeBad = calls.length;
+    for (const bad of ['', ' ', 'Views', 'class:foo', 'view:class:foo', 'a/b', 'views?token=1', 'ops-', 'constructor']) {
+      await assert.rejects(() => defApi.requestClass({ body: 'bad', source_view: bad } as never, ac.signal, 'op-req-bad'));
+    }
+    assert.equal(calls.length, beforeBad, 'invalid source_view rejected before POST /api/reply');
+
+    nextReply = { ok: true, status: 'pending', deduped: true };
+    await assert.rejects(
+      () => defApi.requestClass({ body: 'hi' }, ac.signal, 'op-req-3'),
+      (e: unknown) => (e as { code?: string }).code === 'E_REPLY_PENDING',
+    );
+    nextReply = { ok: false, error: 'rejected' };
+    await assert.rejects(
+      () => defApi.requestClass({ body: 'hi' }, ac.signal, 'op-req-4'),
+      /rejected/,
+    );
+
+    // Hub create draft is scoped and wiped on auth pause and store switch.
+    const syncSig = reactiveMod.signal({
+      phase: 'live' as 'live' | 'paused_auth',
+      storeId: 'store-a',
+      lastSeq: 1,
+      pendingCount: 0,
+      conflictCount: 0,
+      unknownCount: 0,
+      authRequired: false,
+    });
+    const fakeState = {
+      sync: syncSig,
+      local: <T>(_s: string, _k: string, fb: T) => reactiveMod.signal(fb),
+    } as unknown as UiState;
+    const fakeDoc = {
+      visibilityState: 'visible',
+      defaultView: null,
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as Document;
+    const hub = api.acquireViewsHub(fakeDoc, fakeState, { client, offlineCache: null }, ac.signal);
+    await hub.refresh();
+    assert.equal(hub.getCreateDraft(), '');
+    hub.setCreateDraft('Build a release dashboard');
+    assert.equal(hub.getCreateDraft(), 'Build a release dashboard');
+    syncSig.value = { ...syncSig.peek(), storeId: 'store-b' };
+    assert.equal(hub.getCreateDraft(), '', 'draft wiped on store switch');
+    hub.setCreateDraft('Secret store-b draft');
+    syncSig.value = { ...syncSig.peek(), phase: 'paused_auth', authRequired: true };
+    assert.equal(hub.getCreateDraft(), '', 'draft wiped on auth_required even before hydration');
+    ac.abort();
+  });
+
   it('7. filters unrelated SSE deltas, skips no-op persist/patch, and refreshes on view deltas & reconnect', async () => {
     const idbMod = await import('@imp/core/idb');
     assert.ok(idbMod);
@@ -556,10 +723,22 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(isRel({ kind: 'delta', txSeq: 1, lastSeq: 1, ops: [{ kind: 'put_node', node: { id: 'agent:worker-1', tags: ['actor', 'agent', 'views', 'view:ignored'], body: {} } }] }, known), false);
     assert.equal(isRel({ kind: 'delta', txSeq: 2, lastSeq: 2, ops: [{ kind: 'put_node', node: { id: 'task-352', tags: ['task', 'views', 'status:in_progress'], body: {} } }] }, known), false);
     assert.equal(isRel({ kind: 'delta', txSeq: 3, lastSeq: 3, ops: [{ kind: 'delete_node', id: 'state:store:swarm.wake.cursor' }] }, known), false);
-    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'table_put', row: { table: 'plugins', pk: 'tasks', cols: {} } }] }, known), false);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'table_put', row: { table: 'models', pk: 'm1', cols: {} } }] }, known), false);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'table_put', row: { table: 'plugins', pk: 'tasks', cols: {} } }] }, known), true);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'table_patch', table: 'plugins', pk: 'flywheel', fields: { enabled: false } }] }, known), true);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'table_delete', table: 'plugins', pk: 'oopframe' }] }, known), true);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'emit_event', eventKind: 'table.patch', target: 'plugins:oopviews', payload: { table: 'plugins', pk: 'oopviews' } }] }, known), true);
+    assert.equal(isRel({ kind: 'delta', txSeq: 4, lastSeq: 4, ops: [{ kind: 'emit_event', eventKind: 'table.put', target: 'models:m1', payload: { table: 'models', pk: 'm1' } }] }, known), false);
     assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'emit_event', eventKind: 'quota.updated', target: 'q' }] }, known), false);
 
     // Relevant deltas always match.
+    assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'put_node', node: { id: 'msg-1', tags: ['message', 'view:chat'], body: {} } }] }, known), false);
+    assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'put_node', node: { id: 'msg-2', tags: ['message', 'view:v_ops'], body: {} } }] }, known), false);
+    assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'set_tags', id: 'msg-1', tags: ['message', 'view:tasks'], delta: ['view:tasks'], version: 2, updated_at: 2 }] }, known), false);
+    assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'delete_node', id: 'msg-1', tags: ['message', 'view:views'] }] }, known), false);
+    for (const ns of ['class', 'slug', 'collection', 'surface', 'workspace', 'instance', 'target']) {
+      assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'put_node', node: { id: `node-${ns}`, tags: [`view:${ns}:alpha`], body: {} } }] }, known), true);
+    }
     assert.equal(isRel({ kind: 'resync', reason: 'gap_exceeded' }, known), true);
     assert.equal(isRel({ kind: 'delta', txSeq: 6, lastSeq: 6, ops: [{ kind: 'put_node', node: { id: 'models.pulse', tags: ['view_class'], body: {} } }] }, known), true);
     assert.equal(isRel({ kind: 'delta', txSeq: 7, lastSeq: 7, ops: [{ kind: 'delete_node', id: 'tasks.board' }] }, known), true);
@@ -1041,5 +1220,576 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       model.formatPlacementSummary(pageInst.instance, 'wide', { grid: { col_span: 2, row_span: 1 }, order: 2 }),
       /page \(\?view=v_ops, nav=primary\)/,
     );
+  });
+
+  it('11. task-357: models projected [[ui.pages]] views (imp.module@1 / imp.frame@1), sorting, filtering, guards, and safe Open intents', () => {
+    // Authorable editor paradigms never expose Ring-1-only imp.module@1.
+    assert.equal(model.VIEW_PARADIGMS.includes('imp.module@1'), false);
+    assert.equal(model.isDeclarativeParadigm('imp.view@1'), true);
+    assert.equal(model.isDeclarativeParadigm('imp.doc@1'), true);
+    assert.equal(model.isDeclarativeParadigm('imp.markdown@1'), true);
+    assert.equal(model.isDeclarativeParadigm('imp.frame@1'), false);
+    assert.equal(model.isDeclarativeParadigm('imp.module@1'), false);
+
+    const mkPage = (
+      plugin: string,
+      id: string,
+      title: string,
+      nav: 'primary' | 'actions' | 'none',
+      navOrder: number,
+      over: Partial<ViewClassBody> = {},
+    ): ViewClassRecord => ({
+      ...mkClass({
+        id: `${plugin}.${id}`,
+        slug: id,
+        title,
+        origin: 'builtin',
+        plugin,
+        paradigm: 'imp.module@1',
+        ring: 'ring1a',
+        trust: 'first-party',
+        supported_surfaces: ['page', 'pane'],
+        params_schema: { q: { type: 'string', label: 'q', url: true }, status: { type: 'string', label: 'status', default: 'all', url: true } },
+        page: {
+          page_id: id,
+          nav,
+          nav_order: navOrder,
+          default_priority: 100,
+          layout: 'pane',
+          widget: `${plugin}.${id}`,
+          params: ['q', 'status'],
+          param_defaults: { status: 'all' },
+          filter_params: ['q', 'status'],
+        },
+        ...over,
+      }),
+      owner: `plugin:${plugin}`,
+    });
+
+    const settings = mkPage('workbench', 'settings', 'Settings', 'actions', 100);
+    const quota = mkPage('models', 'quota', 'Quota', 'primary', 50);
+    const chat = mkPage('swarm', 'chat', 'Chat', 'primary', 20);
+    const tasks = mkPage('tasks', 'tasks', 'Tasks', 'primary', 30);
+    const flywheel = mkPage('flywheel', 'flywheel', 'Flywheel', 'primary', 35);
+    const agents = mkPage('swarm', 'agents', 'Agents', 'primary', 40);
+    const oopFrame = mkPage('ext', 'radar', 'Radar', 'none', 90, {
+      origin: 'plugin',
+      paradigm: 'imp.frame@1',
+      ring: 'ring2',
+      trust: 'sandboxed',
+    });
+    const declPage = mkPage('ext', 'brief', 'Brief', 'none', 95, {
+      origin: 'plugin',
+      paradigm: 'imp.view@1',
+      ring: 'ring1b',
+      trust: 'first-party',
+    });
+    const userCls = mkClass({ slug: 'chat', title: 'Alpha Custom' });
+    const userFrame = mkClass({ slug: 'custom-frame', title: 'Custom Frame', paradigm: 'imp.frame@1' });
+    const trashedUser = mkClass({ slug: 'old', title: 'Old', lifecycle: 'trashed' });
+
+    const all = [userCls, settings, oopFrame, quota, agents, flywheel, tasks, chat, declPage, userFrame, trashedUser];
+    assert.deepEqual(
+      model.filterClasses(all, { q: '', origin: 'all', status: 'active' }).map((r) => r.class.id),
+      [
+        'swarm.chat', 'tasks.tasks', 'flywheel.flywheel', 'swarm.agents', 'models.quota',
+        'workbench.settings', 'ext.radar', 'ext.brief', 'vc_chat', 'vc_custom-frame',
+      ],
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: '', origin: 'builtin', status: 'active' }).map((r) => r.class.id),
+      ['swarm.chat', 'tasks.tasks', 'flywheel.flywheel', 'swarm.agents', 'models.quota', 'workbench.settings'],
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: '', origin: 'plugin', status: 'active' }).map((r) => r.class.id),
+      ['ext.radar', 'ext.brief'],
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: 'swarm', origin: 'all', status: 'active' }).map((r) => r.class.id),
+      ['swarm.chat', 'swarm.agents'],
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: 'actions', origin: 'all', status: 'active' }).map((r) => r.class.id),
+      ['workbench.settings'],
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: 'built-in', origin: 'all', status: 'active' }).length,
+      6,
+    );
+    assert.deepEqual(
+      model.filterClasses(all, { q: '', origin: 'all', status: 'trashed' }).map((r) => r.class.id),
+      ['vc_old'],
+    );
+
+    // Guards: non-deletable, non-editable, non-instantiable, declarative-only fork for page-backed.
+    for (const rec of [chat, settings, oopFrame]) {
+      assert.equal(model.isPageBackedClass(rec.class), true);
+      assert.equal(model.isClassDeletable(rec.class), false);
+      assert.equal(model.isClassEditable(rec.class), false);
+      assert.equal(model.isClassInstantiable(rec.class), false);
+      assert.equal(model.isClassForkable(rec.class), false);
+    }
+    assert.equal(model.isClassForkable(declPage.class), true);
+    assert.equal(model.isClassDeletable(declPage.class), false);
+    assert.equal(model.isClassForkable(userCls.class), true);
+    assert.equal(model.isClassForkable(userFrame.class), true);
+    assert.equal(model.isClassEditable(userCls.class), true);
+    assert.equal(model.isClassInstantiable(userCls.class), true);
+
+    const projInst: ViewInstanceRecord = {
+      ...mkInstance('vp_workbench_settings', { page_slug: 'settings', page_nav: 'actions', order: 100 }, { class_id: 'workbench.settings', surface: 'page' }),
+      owner: 'plugin:workbench',
+    };
+    assert.equal(model.isProjectedPageInstance(projInst), true);
+    assert.equal(model.isProjectedPageInstance(mkInstance('vi_u'), userCls), false);
+
+    assert.deepEqual(model.describeOriginBadge('builtin'), { label: 'Built-in', tone: 'info' });
+    assert.deepEqual(model.describeOriginBadge('plugin'), { label: 'Plugin', tone: 'accent' });
+    assert.deepEqual(model.describeNavBadge('primary'), { label: 'Primary nav', tone: 'accent' });
+    assert.deepEqual(model.describeNavBadge('actions'), { label: 'Actions nav', tone: 'info' });
+    assert.deepEqual(model.describeNavBadge('none'), { label: 'Secondary page', tone: 'neutral' });
+    assert.equal(model.describeNavBadge(undefined), null);
+
+    // Safe Open view intent: merges defaults + overrides, strips disallowed/view/proto/blank,
+    // and opens self-referential `views.views` while clearing `view_id` & `section` (zero loops).
+    assert.deepEqual(
+      model.buildOpenPageIntent(tasks.class, { status: 'todo', q: '  alpha ', view: 'evil', extra: 'drop', constructor: 'no' }),
+      { view: 'tasks', status: 'todo', q: 'alpha' },
+    );
+    assert.deepEqual(model.buildOpenPageIntent(tasks.class, { q: '   ' }), { view: 'tasks', status: 'all' });
+    const viewsSelf = mkPage('views', 'views', 'Views', 'primary', 45);
+    viewsSelf.class = {
+      ...viewsSelf.class,
+      params_schema: {
+        view_id: { type: 'string' }, tab: { type: 'string' }, section: { type: 'string' },
+        origin: { type: 'string' }, status: { type: 'string', default: 'active' },
+        workspace: { type: 'string' }, q: { type: 'string' },
+      },
+      page: {
+        ...viewsSelf.class.page!,
+        detail_param: 'view_id',
+        params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+        param_defaults: { status: 'active' },
+        filter_params: ['tab', 'origin', 'status', 'q'],
+        unwind_params: ['section', 'view_id'],
+      },
+    };
+    assert.deepEqual(
+      model.configurablePageParams(viewsSelf.class).map(([k]) => k),
+      ['tab', 'origin', 'status', 'workspace', 'q'],
+    );
+    assert.deepEqual(
+      model.buildOpenPageIntent(viewsSelf.class, {
+        view_id: 'views.views', section: 'inspect', tab: 'catalog', origin: 'builtin',
+        workspace: 'ops', q: '  glance ', extra: 'drop',
+      }),
+      { view: 'views', tab: 'catalog', origin: 'builtin', status: 'active', workspace: 'ops', q: 'glance', view_id: null, section: null },
+    );
+    assert.deepEqual(
+      model.buildOpenPageIntent(viewsSelf.class),
+      { view: 'views', status: 'active', tab: null, origin: null, workspace: null, q: null, view_id: null, section: null },
+    );
+    assert.equal(model.isPageBackedClass(viewsSelf.class), true);
+    assert.equal(model.isModuleClass(viewsSelf.class), true);
+    assert.equal(model.isClassInstantiable(viewsSelf.class), false);
+    assert.equal(model.isClassDeletable(viewsSelf.class), false);
+    assert.equal(model.isClassForkable(viewsSelf.class), false);
+
+    // Prebuilt declarative plugin view, standalone module/frame blocks, and unmirrored local:widgets.
+    const fwGlance = mkClass({
+      id: 'flywheel.glance', slug: 'glance', origin: 'builtin', plugin: 'flywheel', ring: 'ring1a',
+      paradigm: 'imp.view@1', supported_surfaces: ['inline', 'glance', 'grid', 'pane', 'split', 'page'],
+    });
+    assert.equal(model.isPageBackedClass(fwGlance.class), false);
+    assert.equal(model.isModuleClass(fwGlance.class), false);
+    assert.equal(model.isClassInstantiable(fwGlance.class), true);
+    assert.equal(model.isClassForkable(fwGlance.class), true);
+    assert.equal(model.isClassEditable(fwGlance.class, 'plugin:flywheel'), false);
+    assert.equal(model.isClassDeletable(fwGlance.class, 'plugin:flywheel'), false);
+    assert.equal(model.buildOpenPageIntent(fwGlance.class), null);
+
+    const modBlk = mkClass({
+      id: 'workbench.feedback', slug: 'feedback', origin: 'builtin', plugin: 'workbench', ring: 'ring1a',
+      paradigm: 'imp.module@1', supported_surfaces: ['pane'],
+    });
+    assert.equal(model.isPageBackedClass(modBlk.class), false);
+    assert.equal(model.isModuleClass(modBlk.class), true);
+    assert.equal(model.isClassInstantiable(modBlk.class), false);
+    assert.equal(model.isClassForkable(modBlk.class), false);
+    assert.equal(model.buildOpenPageIntent(modBlk.class), null);
+
+    const plugFrame = mkClass({
+      id: 'ext.widget', slug: 'widget', origin: 'plugin', plugin: 'ext', ring: 'ring2',
+      paradigm: 'imp.frame@1', supported_surfaces: ['pane', 'grid'],
+    });
+    assert.equal(model.isClassInstantiable(plugFrame.class), true);
+    assert.equal(model.isClassForkable(plugFrame.class), false);
+    assert.equal(model.isClassDeletable(plugFrame.class, 'plugin:ext'), false);
+
+    const localWidget: ViewClassRecord = {
+      ...mkClass({ id: 'vc_local_card', slug: 'local_card', origin: 'user', ring: 'ring3a', paradigm: 'imp.view@1', disk_mirror_path: 'widgets/local_card.view.json' }),
+      owner: 'local:widgets',
+    };
+    assert.equal(model.isClassDeletable(localWidget.class, localWidget.owner), false);
+    assert.equal(model.isClassEditable(localWidget.class, localWidget.owner), false);
+    assert.equal(model.isClassForkable(localWidget.class), true);
+    assert.equal(model.isClassInstantiable(localWidget.class), true);
+    assert.notEqual(
+      model.classRowSig(localWidget, 0, false, false),
+      model.classRowSig({ ...localWidget, owner: 'human:owner' }, 0, false, false),
+    );
+    assert.equal(model.buildOpenPageIntent({ slug: '__proto__', params_schema: {} }), null);
+    assert.equal(model.pageDefaultsStorageKey('tasks.tasks'), 'views:page_defaults:tasks.tasks');
+    assert.notEqual(
+      model.classRowSig(chat, 1, false, false),
+      model.classRowSig({ ...chat, class: { ...chat.class, origin: 'plugin' } }, 1, false, false),
+    );
+  });
+
+  it('11b. parses unified filter tokens, hydrates/dedupes URL params, computes shortcuts, and drops catalog facet selects', () => {
+    const catSrc = readFileSync(resolve(VIEWS_UI, 'views_catalog.ts'), 'utf8');
+    assert.equal(/catalog-origin|catalog-status|catalog-filter-popover|\bmkSelect\b|\bsyncSelect\b|\bmkPopover\b|\bclosePopover\b|\bwatchCompact\b|@imp\/components\/select/.test(catSrc), false, 'views_catalog.ts must not keep facet <imp-select> dropdowns or filter popover');
+    assert.match(catSrc, /imp-filter-box/);
+    assert.match(catSrc, /registerPageSearch/);
+
+    // Form-input <imp-select> controls in dialogs/host/inspector remain intact.
+    const dlgSrc = readFileSync(resolve(VIEWS_UI, 'views_dialogs.ts'), 'utf8');
+    for (const part of ['class-paradigm', 'move-surface', 'delete-instance-policy', 'delete-data-policy']) {
+      assert.match(dlgSrc, new RegExp(part));
+    }
+
+    assert.equal(model.parseViewOrigin('REPO'), 'workspace_repo');
+    assert.equal(model.parseViewOrigin('built-in'), 'builtin');
+    assert.equal(model.parseViewOrigin('workspace_repo'), 'workspace_repo');
+    assert.equal(model.parseViewOrigin('__proto__'), 'all');
+    assert.equal(model.parseViewOrigin('unknown'), 'all');
+    assert.equal(model.parseViewStatus('TRASHED'), 'trashed');
+    assert.equal(model.parseViewStatus('deprecated'), 'deprecated');
+    assert.equal(model.parseViewStatus('all'), 'all');
+    assert.equal(model.parseViewStatus('deleted'), 'active');
+    assert.equal(model.parseViewStatus('constructor'), 'active');
+
+    assert.deepEqual(model.parseViewsFilterQuery(''), { text: '', terms: [] });
+    assert.deepEqual(
+      model.parseViewsFilterQuery('  ORIGIN:repo  IS:Trashed  Alpha   Beta  '),
+      { origin: 'workspace_repo', status: 'trashed', text: 'Alpha Beta', terms: ['alpha', 'beta'] },
+    );
+    assert.deepEqual(
+      model.parseViewsFilterQuery('is:builtin status:deprecated is:plugin status:all'),
+      { origin: 'plugin', status: 'all', text: '', terms: [] },
+    );
+    assert.deepEqual(
+      model.parseViewsFilterQuery('#origin:user #status:trashed note'),
+      { origin: 'user', status: 'trashed', text: 'note', terms: ['note'] },
+    );
+    assert.deepEqual(
+      model.parseViewsFilterQuery('is:user is:active'),
+      { origin: 'user', status: 'active', text: '', terms: [] },
+    );
+    assert.deepEqual(
+      model.parseViewsFilterQuery('foo:bar origin:bogus status:deleted is:all origin: origin:__proto__ is:constructor'),
+      {
+        text: 'foo:bar origin:bogus status:deleted is:all origin: origin:__proto__ is:constructor',
+        terms: ['foo:bar', 'origin:bogus', 'status:deleted', 'is:all', 'origin:', 'origin:__proto__', 'is:constructor'],
+      },
+    );
+
+    // Deep-link hydration & deduplication without lost filters.
+    assert.deepEqual(
+      model.resolveViewsFilterParams({ origin: 'plugin', status: 'trashed', q: 'foo' }),
+      { origin: 'plugin', status: 'trashed', text: 'foo', query: 'origin:plugin status:trashed foo' },
+    );
+    assert.deepEqual(
+      model.resolveViewsFilterParams({ origin: 'plugin', status: 'trashed', q: 'origin:plugin is:trashed foo bar' }),
+      { origin: 'plugin', status: 'trashed', text: 'foo bar', query: 'origin:plugin status:trashed foo bar' },
+    );
+    assert.deepEqual(
+      model.resolveViewsFilterParams({ origin: 'plugin', status: 'trashed', q: 'origin:all status:active foo' }),
+      { origin: 'all', status: 'active', text: 'foo', query: 'foo' },
+    );
+    assert.deepEqual(
+      model.resolveViewsFilterParams({ q: 'origin:repo is:deprecated' }),
+      { origin: 'workspace_repo', status: 'deprecated', text: '', query: 'origin:workspace_repo status:deprecated' },
+    );
+    assert.deepEqual(
+      model.resolveViewsFilterParams({}),
+      { origin: 'all', status: 'active', text: '', query: '' },
+    );
+
+    const sample = [
+      mkClass({ id: 'swarm.chat', slug: 'chat', title: 'Chat Stream', origin: 'builtin', plugin: 'swarm', description: 'Live graph' }),
+      mkClass({ id: 'ext.radar', slug: 'radar', title: 'Radar', origin: 'plugin', plugin: 'ext', description: 'Tracks foo:bar signals' }),
+      mkClass({ id: 'ext.old', slug: 'old-ext', title: 'Old Ext', origin: 'plugin', lifecycle: 'trashed', description: 'Archived foo' }),
+      mkClass({ id: 'vc_user', slug: 'my-notes', title: 'My Notes', origin: 'user', description: 'Daily log' }),
+      mkClass({ id: 'vc_dep', slug: 'legacy', title: 'Legacy Board', origin: 'user', lifecycle: 'deprecated' }),
+      mkClass({ id: 'vc_repo', slug: 'repo-ops', title: 'Repo Ops', origin: 'workspace_repo', tainted: true, ring: 'ring3b' }),
+      mkClass({ id: 'vc_del', slug: 'gone', title: 'Gone', origin: 'user', lifecycle: 'deleted' }),
+    ];
+    const ids = (q: string, origin?: 'all' | ViewClassBody['origin'], status?: 'all' | ViewClassBody['lifecycle']) =>
+      model.filterClasses(sample, { q, ...(origin ? { origin } : {}), ...(status ? { status } : {}) }).map((r) => r.class.id);
+
+    assert.deepEqual(ids(''), ['swarm.chat', 'vc_user', 'ext.radar', 'vc_repo']);
+    assert.deepEqual(ids('status:trashed'), ['ext.old']);
+    assert.deepEqual(ids('is:trashed'), ['ext.old']);
+    assert.deepEqual(ids('status:deprecated'), ['vc_dep']);
+    assert.deepEqual(ids('is:deprecated'), ['vc_dep']);
+    assert.deepEqual(ids('status:all'), ['swarm.chat', 'vc_dep', 'vc_user', 'ext.old', 'ext.radar', 'vc_repo']);
+    assert.deepEqual(ids('origin:builtin swarm graph'), ['swarm.chat']);
+    assert.deepEqual(ids('is:builtin'), ['swarm.chat']);
+    assert.deepEqual(ids('is:plugin'), ['ext.radar']);
+    assert.deepEqual(ids('is:user'), ['vc_user']);
+    assert.deepEqual(ids('origin:repo'), ['vc_repo']);
+    assert.deepEqual(ids('origin:workspace_repo'), ['vc_repo']);
+    assert.deepEqual(ids('origin:all', 'plugin', 'active'), ['swarm.chat', 'vc_user', 'ext.radar', 'vc_repo']);
+    assert.deepEqual(ids('origin:plugin status:trashed foo'), ['ext.old']);
+    assert.deepEqual(ids('foo:bar'), ['ext.radar']);
+    assert.deepEqual(ids('nope:missing'), []);
+    assert.deepEqual(ids('status:deleted'), []);
+    assert.deepEqual(ids('active'), []);
+
+    // Shortcut descriptors: 7 label-only non-default facets, cross-filtered counts, zero active at default.
+    const defSc = model.buildViewsFilterShortcuts(sample, { origin: 'all', status: 'active' });
+    assert.deepEqual(defSc, [
+      { id: 'origin:user', label: 'User', active: false, count: 1 },
+      { id: 'origin:builtin', label: 'Built-in', active: false, count: 1 },
+      { id: 'origin:plugin', label: 'Plugin', active: false, count: 1 },
+      { id: 'origin:workspace_repo', label: 'Repo', active: false, count: 1 },
+      { id: 'status:deprecated', label: 'Deprecated', active: false, count: 1 },
+      { id: 'status:trashed', label: 'Trashed', active: false, count: 1 },
+      { id: 'status:all', label: 'All states', active: false, count: 6 },
+    ]);
+    assert.equal(defSc.some((s) => s.active || 'icon' in s), false);
+
+    const plugTrashSc = model.buildViewsFilterShortcuts(sample, { origin: 'plugin', status: 'trashed' });
+    assert.deepEqual(plugTrashSc.find((s) => s.id === 'origin:plugin'), { id: 'origin:plugin', label: 'Plugin', active: true, count: 1 });
+    assert.deepEqual(plugTrashSc.find((s) => s.id === 'origin:user'), { id: 'origin:user', label: 'User', active: false });
+    assert.deepEqual(plugTrashSc.find((s) => s.id === 'status:trashed'), { id: 'status:trashed', label: 'Trashed', active: true, count: 1 });
+    assert.deepEqual(plugTrashSc.find((s) => s.id === 'status:all'), { id: 'status:all', label: 'All states', active: false, count: 2 });
+
+    const base = { origin: 'plugin' as const, status: 'trashed' as const, text: 'foo' };
+    assert.deepEqual(model.applyViewsFilterShortcut(base, 'origin:builtin', true), { origin: 'builtin', status: 'trashed', text: 'foo' });
+    assert.deepEqual(model.applyViewsFilterShortcut(base, 'origin:plugin', false), { origin: 'all', status: 'trashed', text: 'foo' });
+    assert.deepEqual(model.applyViewsFilterShortcut(base, 'status:trashed', false), { origin: 'plugin', status: 'active', text: 'foo' });
+    assert.deepEqual(model.applyViewsFilterShortcut(base, 'status:deprecated', true), { origin: 'plugin', status: 'deprecated', text: 'foo' });
+    assert.deepEqual(model.applyViewsFilterShortcut(base, 'unknown:x', true), base);
+
+    // Hub catalog fetch always requests include_trashed=true so status:trashed|all resolves immediately.
+    assert.match(readFileSync(resolve(VIEWS_UI, 'views_api.ts'), 'utf8'), /listClasses\(\{\s*includeTrashed:\s*true/);
+  });
+
+  it('12. M3: cycle-checks follows_selection + link_bindings, propagates selection/params, previews migrations, and blocks offline approveStagedClass', async () => {
+    const src: ViewInstanceRecord = {
+      ...mkInstance('vi_src', {}, {
+        param_values: { channel: 'alpha' },
+        filter_state: { status: 'blocked' },
+        selection: {
+          'human:owner': [{ id: 'task-42', field: 'owner', value: 'human:alice' }],
+          'human:bob': [{ id: 'task-99', field: 'owner', value: 'human:bob' }],
+        },
+        link_bindings: [{ source_key: 'channel', target_instance: 'vi_dst', target_param: 'scope_channel' }],
+      }),
+    };
+    const dst: ViewInstanceRecord = {
+      ...mkInstance('vi_dst', {}, {
+        param_values: { scope_channel: 'default', limit: 20 },
+        link_bindings: [{ from_instance: 'vi_src', source_key: 'status', target_param: 'status_filter' }],
+      }),
+      follows_selection_of: 'vi_src',
+    };
+    assert.deepEqual(model.checkLinkCycles([src, dst]), { ok: true });
+    const cycFollow = model.checkLinkCycles([src, dst], 'vi_src', src.instance.link_bindings, 'vi_dst');
+    assert.equal(cycFollow.ok, false);
+    if (!cycFollow.ok) assert.match(cycFollow.error, /E_VIEW_LINK_CYCLE/);
+    const cycParam = model.checkLinkCycles([src, dst], 'vi_dst', [{ source_key: 'limit', target_instance: 'vi_src', target_param: 'x' }]);
+    assert.equal(cycParam.ok, false);
+    if (!cycParam.ok) assert.match(cycParam.error, /E_VIEW_LINK_CYCLE/);
+    const cycSelf = model.checkLinkCycles([src], 'vi_src', [], 'vi_src');
+    assert.equal(cycSelf.ok, false);
+
+    const linkedOwner = model.resolveLinkedInstanceState(dst, [src, dst], 'human:owner');
+    assert.equal(linkedOwner.paramValues['scope_channel'], 'alpha');
+    assert.equal(linkedOwner.paramValues['status_filter'], 'blocked');
+    assert.equal(linkedOwner.filterState['selected_id'], 'task-42');
+    assert.equal(linkedOwner.filterState['owner'], 'human:alice');
+    assert.deepEqual(linkedOwner.linkedFrom, ['vi_src']);
+    const linkedBob = model.resolveLinkedInstanceState(dst, [src, dst], 'human:bob');
+    assert.equal(linkedBob.filterState['selected_id'], 'task-99');
+    assert.equal(linkedBob.filterState['owner'], 'human:bob');
+
+    const migrated = model.previewParamMigrations(
+      { q: 'bugs', tier: 'p0', legacy: 'drop-me' },
+      [
+        { from_version: 1, to_version: 2, op: 'rename', param: 'q', to_param: 'query' },
+        { from_version: 1, to_version: 2, op: 'set_default', param: 'limit', default_value: 50 },
+        { from_version: 1, to_version: 2, op: 'drop', param: 'legacy' },
+        { from_version: 1, to_version: 2, op: 'map_value', param: 'tier', value_map: { p0: 'critical' } },
+      ],
+      1,
+      2,
+    );
+    assert.deepEqual(migrated, { query: 'bugs', limit: 50, tier: 'critical' });
+    assert.deepEqual(
+      model.diffCapabilityManifests({ capabilities: ['ui.read', 'state.read'] }, { capabilities: ['ui.read', 'state.write:tasks'] }),
+      { added: ['state.write:tasks'], removed: ['state.read'] },
+    );
+
+    let calls = 0;
+    const fakeClient: ViewsHttpClient = {
+      baseUrl: 'http://127.0.0.1',
+      resolveUrl: (u) => u,
+      fetch: async () => { calls++; throw new Error('offline must not fetch'); },
+      json: async () => { calls++; throw new Error('offline must not fetch'); },
+    };
+    const offApi = api.createViewsApi(fakeClient, () => 'default', () => true);
+    await assert.rejects(
+      () => offApi.approveStagedClass({ class_id: 'vc_ops', staged_version: 2 }, new AbortController().signal),
+      /E_OFFLINE_ONE_WAY/,
+    );
+    assert.equal(calls, 0);
+    assert.equal(api.isViewsRelevantDelta({
+      kind: 'delta',
+      seq: 5,
+      ops: [{ kind: 'put_edge', edge: { src: 'vc_ops', dst: 'node:cron_trigger:default:sync', kind: 'owns_trigger', actor: 'human:owner', createdAt: 1 } }],
+    } as never), true);
+  });
+
+  it('13. enforces exclusive icon-only or label-only buttons (with aria-label + title), RTL icon flip, and compact CSS', async () => {
+    const dom = await import('../views_dom.ts');
+    interface FakeEl {
+      tagName: string;
+      className: string;
+      textContent: string;
+      dataset: Record<string, string>;
+      attrs: Map<string, string>;
+      children: FakeEl[];
+      setAttribute(k: string, v: string): void;
+      getAttribute(k: string): string | null;
+      hasAttribute(k: string): boolean;
+      removeAttribute(k: string): void;
+      toggleAttribute(k: string, force?: boolean): boolean;
+      appendChild(c: FakeEl): FakeEl;
+      addEventListener(type: string, fn: () => void): void;
+    }
+    const mkFake = (tag: string): FakeEl => {
+      const attrs = new Map<string, string>();
+      const children: FakeEl[] = [];
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        dataset: {},
+        attrs,
+        children,
+        setAttribute: (k, v) => { attrs.set(k, v); },
+        getAttribute: (k) => attrs.get(k) ?? null,
+        hasAttribute: (k) => attrs.has(k),
+        removeAttribute: (k) => { attrs.delete(k); },
+        toggleAttribute: (k, force) => {
+          const on = force ?? !attrs.has(k);
+          if (on) attrs.set(k, ''); else attrs.delete(k);
+          return on;
+        },
+        appendChild: (c) => { children.push(c); return c; },
+        addEventListener: () => {},
+      };
+    };
+    const fakeDoc = {
+      createElement: (tag: string) => mkFake(tag),
+      createElementNS: (_ns: string, tag: string) => mkFake(tag),
+    } as unknown as Document;
+
+    // Icon-only button: sets icon-only, aria-label, default title, and never appends a text label.
+    const ico = dom.mkButton(fakeDoc, '', {
+      icon: 'plus',
+      ariaLabel: 'New view',
+      action: 'new-class',
+      onAction: () => {},
+    } as never) as unknown as FakeEl;
+    assert.equal(ico.hasAttribute('icon-only'), true, 'icon button must set icon-only');
+    assert.equal(ico.getAttribute('aria-label'), 'New view');
+    assert.equal(ico.getAttribute('title'), 'New view', 'icon button must default title to aria-label');
+    assert.deepEqual(ico.children.map((c) => c.tagName), ['SVG']);
+
+    // Even if a non-empty label slips past types at runtime, mkButton never pairs icon + visible label.
+    const forced = dom.mkButton(fakeDoc, 'Open' as never, {
+      icon: 'arrow-right',
+      ariaLabel: 'Open view',
+      title: 'Custom tip',
+      onAction: () => {},
+    } as never) as unknown as FakeEl;
+    assert.equal(forced.hasAttribute('icon-only'), true, 'icon button with stray label stays icon-only');
+    assert.equal(forced.getAttribute('title'), 'Custom tip');
+    assert.deepEqual(forced.children.map((c) => c.tagName), ['SVG'], 'mkButton must never render icon + text span');
+    assert.equal(forced.children[0]?.hasAttribute('data-flip-rtl'), true, 'directional arrow-right must mark data-flip-rtl');
+    assert.equal(ico.children[0]?.hasAttribute('data-flip-rtl'), false, 'symmetric plus must not mark data-flip-rtl');
+
+    // Label-only button: renders strictly a text span with no icon-only attribute or SVG.
+    const lbl = dom.mkButton(fakeDoc, 'Restore', { action: 'restore-class', onAction: () => {} }) as unknown as FakeEl;
+    assert.equal(lbl.hasAttribute('icon-only'), false);
+    assert.deepEqual(lbl.children.map((c) => [c.tagName, c.textContent]), [['SPAN', 'Restore']]);
+
+    // Static scan of every production mkButton(...) call across plugins/views/ui/*.ts.
+    const combos: string[] = [];
+    const missingAria: string[] = [];
+    for (const f of readdirSync(VIEWS_UI).filter((n) => n.endsWith('.ts')).sort()) {
+      const src = readFileSync(resolve(VIEWS_UI, f), 'utf8');
+      for (const m of src.matchAll(/\bmkButton\(\s*doc\s*,\s*([^,]+?)\s*,\s*\{/g)) {
+        const labelExpr = (m[1] ?? '').trim();
+        const start = (m.index ?? 0) + m[0].length;
+        let depth = 1;
+        let i = start;
+        let topOpts = '';
+        while (i < src.length && depth > 0) {
+          const ch = src[i]!;
+          if (ch === '{') depth++;
+          else if (ch === '}') depth--;
+          if (depth === 1 && ch !== '{' && ch !== '}') topOpts += ch;
+          i++;
+        }
+        const hasIcon = /(?:^|,)\s*icon\s*(?::|,)/.test(topOpts);
+        if (!hasIcon) continue;
+        const line = src.slice(0, m.index ?? 0).split('\n').length;
+        if (labelExpr !== "''" && labelExpr !== '""') combos.push(`${f}:${line} (${labelExpr})`);
+        if (!/(?:^|,)\s*ariaLabel\s*(?::|,)/.test(topOpts)) missingAria.push(`${f}:${line}`);
+      }
+    }
+    assert.deepEqual(combos, [], `icon+word mkButton calls forbidden: ${combos.join(', ')}`);
+    assert.deepEqual(missingAria, [], `icon-only mkButton calls missing ariaLabel: ${missingAria.join(', ')}`);
+
+    const css = readFileSync(resolve(VIEWS_UI, 'views.css'), 'utf8');
+    assert.doesNotMatch(css, /min-block-size:\s*180px/, 'dashboard tiles must drop bulky 180px floor');
+    assert.doesNotMatch(css, /\.vw-scroll\s*\{[^}]*overflow-x:\s*clip/, '.vw-scroll must use overflow-x: hidden');
+    if (/background-clip:\s*padding-box/.test(css)) {
+      assert.match(css, /@media\s*\(\s*forced-colors:\s*none\s*\)/, 'padding-box hit rings must gate on forced-colors: none');
+    }
+    assert.match(css, /data-flip-rtl/, 'views.css must mirror directional icons in RTL');
+  });
+
+  it('15. task-392: collects compiled filter_bar select defaults excluding sort and non-param selects', () => {
+    const doc = {
+      schemaVersion: 1,
+      id: 'd-fb',
+      title: 'Filtered',
+      root: {
+        id: 'fb',
+        tag: 'imp-toolbar',
+        children: [
+          { id: 'fb-search', tag: 'imp-filter-box', bind: { scope: 'param', key: 'q', default: '' } },
+          { id: 'fb-filter-0', tag: 'imp-select', bind: { scope: 'param', key: 'status', default: 'all' } },
+          { id: 'fb-filter-1', tag: 'imp-select', bind: { scope: 'param', key: 'owner' } },
+          { id: 'fb-sort', tag: 'imp-select', bind: { scope: 'param', key: 'sort', default: 'newest' } },
+          { id: 'form-filter-0', tag: 'imp-select', bind: { scope: 'form', key: 'role', default: 'worker' } },
+        ],
+      },
+      nodes: [
+        { id: 'fb2-filter-2', tag: 'imp-select', bind: { scope: 'param', key: 'tier', default: 'p1' } },
+      ],
+    } as unknown as UiDocument;
+    const defs = model.collectDocFilterSelectDefaults(doc);
+    assert.deepEqual([...defs.entries()], [
+      ['fb-filter-0', 'all'],
+      ['fb-filter-1', ''],
+      ['fb2-filter-2', 'p1'],
+    ]);
   });
 });

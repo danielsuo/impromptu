@@ -2,6 +2,7 @@
 //! OpenAPI-clean JSON Schemas — zero `"const"` or `"oneOf"`), `views/*` `core::rpc` v1 methods,
 //! and `PluginBuilder`-backed `impromptu-views` OOP server (`specs/views.md` §§3.1, 6, 9 M1).
 
+use crate::catalog::PageCatalogContext;
 use crate::lifecycle::{ViewsEngine, ViewsError};
 use crate::model::*;
 use crate::validate::validate_standalone_payload;
@@ -166,6 +167,25 @@ impl ViewsStoreSlot {
             })
     }
 
+    fn catalog_context(&self, cfg_path: Option<PathBuf>, ui_dir: Option<PathBuf>) -> PageCatalogContext {
+        let split = |key: &str| -> Vec<PathBuf> {
+            self.env_var(key)
+                .map(|raw| {
+                    std::env::split_paths(std::ffi::OsStr::new(&raw))
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut ctx = PageCatalogContext::from_config_and_roots(
+            cfg_path,
+            split("IMP_BUILTIN_PLUGIN_ROOTS"),
+            split("IMP_PLUGIN_ROOTS"),
+        );
+        ctx.ui_dir = ui_dir;
+        ctx
+    }
+
     pub fn is_preconfigured(&self) -> bool {
         lock_or_recover(&self.inner).1.preconfigured
     }
@@ -235,11 +255,14 @@ impl ViewsStoreSlot {
         let next_cfg = ViewsConfig::from_value(raw)?;
         let mut g = lock_or_recover(&self.inner);
         let store_changed = next_cfg.store_id != g.1.config.store_id;
+        let ui_dir_changed = next_cfg.ui_dir != g.1.config.ui_dir;
         g.1.config = next_cfg;
         g.1.lifecycle_enabled = flags.lifecycle_enabled;
-        if store_changed && !g.1.preconfigured {
+        if (store_changed || ui_dir_changed) && !g.1.preconfigured {
             g.0 = None;
-            g.1.recovered_on_open = false;
+            if store_changed {
+                g.1.recovered_on_open = false;
+            }
         }
         Ok(())
     }
@@ -304,7 +327,11 @@ impl ViewsStoreSlot {
         let store = opener
             .open(target)
             .map_err(|e| format!("views store open: {e}"))?;
-        let eng = Arc::new(ViewsEngine::new(Arc::new(store)));
+        let ui_dir = spec.config.ui_dir.clone();
+        let eng = Arc::new(ViewsEngine::with_catalog_context(
+            Arc::new(store),
+            self.catalog_context(spec.cfg_path.clone(), ui_dir),
+        ));
         let active = {
             let mut g = lock_or_recover(&self.inner);
             if let Some(ref existing) = g.0 {
@@ -347,7 +374,14 @@ impl ViewsStoreSlot {
             let store = opener
                 .open(&target)
                 .map_err(|e| format!("views store open '{raw}': {e}"))?;
-            return Ok(Arc::new(ViewsEngine::new(Arc::new(store))));
+            let ui_dir = {
+                let g = lock_or_recover(&self.inner);
+                g.1.config.ui_dir.clone()
+            };
+            return Ok(Arc::new(ViewsEngine::with_catalog_context(
+                Arc::new(store),
+                self.catalog_context(cfg_path, ui_dir),
+            )));
         }
         self.try_get_or_open()?.ok_or_else(|| {
             "views plugin requires a Store target (IMP_STORE_TARGET / host.store_target)".into()
@@ -825,6 +859,162 @@ pub fn build_views_tools(slot: &ViewsStoreSlot) -> Vec<Func> {
         ));
     }
 
+    macro_rules! push_read_tool {
+        ($name:expr, $desc:expr, $req:ty, $call:expr) => {{
+            let s = slot.clone();
+            tools.push(finalize_tool(
+                Func::tool_typed($name, $desc, move |req: $req, _inp: Input| {
+                    let s = s.clone();
+                    run_blocking_tool(move || {
+                        let eng = s.engine_for_store(req.store.as_deref())?;
+                        json_output(&($call)(&eng, &req).map_err(String::from)?)
+                    })
+                }),
+                DoorClass::Read,
+            ));
+        }};
+    }
+
+    macro_rules! push_caller_tool {
+        ($name:expr, $desc:expr, $door:expr, $req:ty, $call:expr) => {{
+            let s = slot.clone();
+            tools.push(finalize_tool(
+                Func::tool_typed($name, $desc, move |req: $req, inp: Input| {
+                    let s = s.clone();
+                    run_blocking_tool(move || {
+                        let eng = s.engine_for_store(req.store.as_deref())?;
+                        let (_, _, fb) = s.current_context();
+                        let caller = resolve_input_caller(&inp, fb)?;
+                        json_output(&($call)(&eng, &caller, &req).map_err(String::from)?)
+                    })
+                }),
+                $door,
+            ));
+        }};
+    }
+
+    {
+        let s = slot.clone();
+        tools.push(finalize_tool(
+            Func::tool_typed(
+                TOOL_VIEW_CLASS_APPROVE_STAGED,
+                "Approve or reject a held staged_version capability-widening View Class revision (one_way, human-gated, fails closed offline).",
+                move |req: ViewClassApproveStagedReq, inp: Input| {
+                    let s = s.clone();
+                    run_blocking_tool(move || {
+                        let eng = s.engine_for_store(req.store.as_deref())?;
+                        let (cfg, ui_dir, fb) = s.current_context();
+                        let caller = resolve_input_caller(&inp, fb)?;
+                        json_output(
+                            &eng.class_approve_staged(&caller, &cfg, ui_dir.as_deref(), &req)
+                                .map_err(String::from)?,
+                        )
+                    })
+                },
+            ),
+            DoorClass::OneWay,
+        ));
+    }
+
+    push_caller_tool!(
+        TOOL_VIEW_INSTANCE_SELECT,
+        "Update caller-scoped selection[principal] on a View Instance for live follows_selection cross-filtering without clobbering other principals.",
+        DoorClass::TwoWay,
+        ViewInstanceSelectReq,
+        ViewsEngine::instance_select
+    );
+
+    push_read_tool!(
+        TOOL_VIEW_ANNOTATION_LIST,
+        "List schema-validated view_annotation overlay nodes owned by a View Class (read-only).",
+        ViewAnnotationListReq,
+        ViewsEngine::annotation_list
+    );
+    push_caller_tool!(
+        TOOL_VIEW_ANNOTATION_SAVE,
+        "Create or CAS-update a view_annotation overlay node linked via owned_by_class and annotates (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewAnnotationSaveReq,
+        ViewsEngine::annotation_save
+    );
+    push_caller_tool!(
+        TOOL_VIEW_ANNOTATION_DELETE,
+        "Delete a view_annotation overlay node owned by a View Class (never touches annotated shared/domain nodes; rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewAnnotationDeleteReq,
+        ViewsEngine::annotation_delete
+    );
+
+    push_read_tool!(
+        TOOL_VIEW_SAVED_FILTER_LIST,
+        "List schema-validated view_saved_filter presets owned by a View Class (read-only).",
+        ViewSavedFilterListReq,
+        ViewsEngine::saved_filter_list
+    );
+    push_caller_tool!(
+        TOOL_VIEW_SAVED_FILTER_SAVE,
+        "Create or CAS-update a schema-validated view_saved_filter preset scoped to a View Class or View Instance (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewSavedFilterSaveReq,
+        ViewsEngine::saved_filter_save
+    );
+    push_caller_tool!(
+        TOOL_VIEW_SAVED_FILTER_DELETE,
+        "Delete a view_saved_filter preset owned by a View Class (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewSavedFilterDeleteReq,
+        ViewsEngine::saved_filter_delete
+    );
+
+    push_read_tool!(
+        TOOL_VIEW_ROLLUP_LIST,
+        "List materialized view_rollup summary nodes owned by a View Class (read-only).",
+        ViewRollupListReq,
+        ViewsEngine::rollup_list
+    );
+    push_caller_tool!(
+        TOOL_VIEW_ROLLUP_SAVE,
+        "Materialize or CAS-update a zero-token view_rollup summary node from a bounded Store query (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewRollupSaveReq,
+        ViewsEngine::rollup_save
+    );
+    push_caller_tool!(
+        TOOL_VIEW_ROLLUP_DELETE,
+        "Delete a view_rollup node owned by a View Class (never touches shared source nodes; rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewRollupDeleteReq,
+        ViewsEngine::rollup_delete
+    );
+
+    push_read_tool!(
+        TOOL_VIEW_TRIGGER_LIST,
+        "List Store-first owns_trigger cron ingestion triggers linked to a View Class or View Instance (read-only).",
+        ViewTriggerListReq,
+        ViewsEngine::trigger_list
+    );
+    push_caller_tool!(
+        TOOL_VIEW_TRIGGER_SAVE,
+        "Create or CAS-update a budgeted Store-first owns_trigger cron ingestion job with idle auto-sleep (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewTriggerSaveReq,
+        ViewsEngine::trigger_save
+    );
+    push_caller_tool!(
+        TOOL_VIEW_TRIGGER_PRESENCE,
+        "Record open/subscribed View Instance attachment presence to wake or idle auto-sleep linked owns_trigger cron jobs.",
+        DoorClass::TwoWay,
+        ViewTriggerPresenceReq,
+        ViewsEngine::trigger_presence
+    );
+    push_caller_tool!(
+        TOOL_VIEW_TRIGGER_DELETE,
+        "Delete and unlink a view-owned owns_trigger cron ingestion job (rejected on Ring 3b/tainted classes).",
+        DoorClass::TwoWay,
+        ViewTriggerDeleteReq,
+        ViewsEngine::trigger_delete
+    );
+
     {
         let s = slot.clone();
         tools.push(finalize_tool(
@@ -874,6 +1064,21 @@ pub fn build_plugin_from_slot(slot: ViewsStoreSlot) -> PluginBuilder {
     let s_rl = slot.clone();
     let s_rs = slot.clone();
     let s_rd = slot.clone();
+    let s_cas = slot.clone();
+    let s_isel = slot.clone();
+    let s_al = slot.clone();
+    let s_as = slot.clone();
+    let s_ad = slot.clone();
+    let s_sfl = slot.clone();
+    let s_sfs = slot.clone();
+    let s_sfd = slot.clone();
+    let s_rul = slot.clone();
+    let s_rus = slot.clone();
+    let s_rud = slot.clone();
+    let s_tl = slot.clone();
+    let s_ts = slot.clone();
+    let s_tp = slot.clone();
+    let s_td = slot.clone();
     let s_rec = slot.clone();
     let s_hello = slot.clone();
     let s_reload = slot;
@@ -1059,6 +1264,186 @@ pub fn build_plugin_from_slot(slot: ViewsStoreSlot) -> PluginBuilder {
                 eng.record_delete(&caller, &req).map_err(views_err_to_rpc)
             })
         })
+        .rpc_method(
+            METHOD_VIEWS_CLASS_APPROVE_STAGED,
+            move |req: ViewClassApproveStagedReq| {
+                let s = s_cas.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (cfg, ui_dir, caller) = s.current_context();
+                    eng.class_approve_staged(&caller, &cfg, ui_dir.as_deref(), &req)
+                        .map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_INSTANCE_SELECT,
+            move |req: ViewInstanceSelectReq| {
+                let s = s_isel.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.instance_select(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_ANNOTATION_LIST,
+            move |req: ViewAnnotationListReq| {
+                let s = s_al.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    eng.annotation_list(&req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_ANNOTATION_SAVE,
+            move |req: ViewAnnotationSaveReq| {
+                let s = s_as.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.annotation_save(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_ANNOTATION_DELETE,
+            move |req: ViewAnnotationDeleteReq| {
+                let s = s_ad.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.annotation_delete(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_SAVED_FILTER_LIST,
+            move |req: ViewSavedFilterListReq| {
+                let s = s_sfl.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    eng.saved_filter_list(&req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_SAVED_FILTER_SAVE,
+            move |req: ViewSavedFilterSaveReq| {
+                let s = s_sfs.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.saved_filter_save(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_SAVED_FILTER_DELETE,
+            move |req: ViewSavedFilterDeleteReq| {
+                let s = s_sfd.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.saved_filter_delete(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(METHOD_VIEWS_ROLLUP_LIST, move |req: ViewRollupListReq| {
+            let s = s_rul.clone();
+            run_blocking_rpc(move || {
+                let eng = s
+                    .engine_for_store(req.store.as_deref())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                eng.rollup_list(&req).map_err(views_err_to_rpc)
+            })
+        })
+        .rpc_method(METHOD_VIEWS_ROLLUP_SAVE, move |req: ViewRollupSaveReq| {
+            let s = s_rus.clone();
+            run_blocking_rpc(move || {
+                let eng = s
+                    .engine_for_store(req.store.as_deref())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (_, _, caller) = s.current_context();
+                eng.rollup_save(&caller, &req).map_err(views_err_to_rpc)
+            })
+        })
+        .rpc_method(
+            METHOD_VIEWS_ROLLUP_DELETE,
+            move |req: ViewRollupDeleteReq| {
+                let s = s_rud.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.rollup_delete(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(METHOD_VIEWS_TRIGGER_LIST, move |req: ViewTriggerListReq| {
+            let s = s_tl.clone();
+            run_blocking_rpc(move || {
+                let eng = s
+                    .engine_for_store(req.store.as_deref())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                eng.trigger_list(&req).map_err(views_err_to_rpc)
+            })
+        })
+        .rpc_method(METHOD_VIEWS_TRIGGER_SAVE, move |req: ViewTriggerSaveReq| {
+            let s = s_ts.clone();
+            run_blocking_rpc(move || {
+                let eng = s
+                    .engine_for_store(req.store.as_deref())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let (_, _, caller) = s.current_context();
+                eng.trigger_save(&caller, &req).map_err(views_err_to_rpc)
+            })
+        })
+        .rpc_method(
+            METHOD_VIEWS_TRIGGER_PRESENCE,
+            move |req: ViewTriggerPresenceReq| {
+                let s = s_tp.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.trigger_presence(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
+        .rpc_method(
+            METHOD_VIEWS_TRIGGER_DELETE,
+            move |req: ViewTriggerDeleteReq| {
+                let s = s_td.clone();
+                run_blocking_rpc(move || {
+                    let eng = s
+                        .engine_for_store(req.store.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (_, _, caller) = s.current_context();
+                    eng.trigger_delete(&caller, &req).map_err(views_err_to_rpc)
+                })
+            },
+        )
         .rpc_method(METHOD_VIEWS_RECOVER, move |req: ViewRecoverReq| {
             let s = s_rec.clone();
             run_blocking_rpc(move || {
@@ -1150,6 +1535,9 @@ pub fn views_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<ViewClassListReq, ViewClassListResp>(METHOD_VIEWS_CLASS_LIST),
         MethodSpec::rpc::<ViewClassGetReq, ViewClassGetResp>(METHOD_VIEWS_CLASS_GET),
         MethodSpec::rpc::<ViewClassSaveReq, ViewClassSaveResp>(METHOD_VIEWS_CLASS_SAVE),
+        MethodSpec::rpc::<ViewClassApproveStagedReq, ViewClassApproveStagedResp>(
+            METHOD_VIEWS_CLASS_APPROVE_STAGED,
+        ),
         MethodSpec::rpc::<ViewClassForkReq, ViewClassForkResp>(METHOD_VIEWS_CLASS_FORK),
         MethodSpec::rpc::<ViewClassRevertReq, ViewClassRevertResp>(METHOD_VIEWS_CLASS_REVERT),
         MethodSpec::rpc::<ViewClassDeletePlanReq, ClassDeletionPlan>(
@@ -1160,6 +1548,9 @@ pub fn views_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<ViewInstanceListReq, ViewInstanceListResp>(METHOD_VIEWS_INSTANCE_LIST),
         MethodSpec::rpc::<ViewInstanceCreateReq, ViewInstanceRecord>(METHOD_VIEWS_INSTANCE_CREATE),
         MethodSpec::rpc::<ViewInstanceUpdateReq, ViewInstanceRecord>(METHOD_VIEWS_INSTANCE_UPDATE),
+        MethodSpec::rpc::<ViewInstanceSelectReq, ViewInstanceSelectResp>(
+            METHOD_VIEWS_INSTANCE_SELECT,
+        ),
         MethodSpec::rpc::<ViewInstanceMoveReq, ViewInstanceMoveResp>(METHOD_VIEWS_INSTANCE_MOVE),
         MethodSpec::rpc::<ViewInstanceDeleteReq, ViewInstanceDeleteResp>(
             METHOD_VIEWS_INSTANCE_DELETE,
@@ -1167,6 +1558,35 @@ pub fn views_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<ViewRecordListReq, ViewRecordListResp>(METHOD_VIEWS_RECORD_LIST),
         MethodSpec::rpc::<ViewRecordSaveReq, ViewRecordSaveResp>(METHOD_VIEWS_RECORD_SAVE),
         MethodSpec::rpc::<ViewRecordDeleteReq, ViewRecordDeleteResp>(METHOD_VIEWS_RECORD_DELETE),
+        MethodSpec::rpc::<ViewAnnotationListReq, ViewAnnotationListResp>(
+            METHOD_VIEWS_ANNOTATION_LIST,
+        ),
+        MethodSpec::rpc::<ViewAnnotationSaveReq, ViewAnnotationSaveResp>(
+            METHOD_VIEWS_ANNOTATION_SAVE,
+        ),
+        MethodSpec::rpc::<ViewAnnotationDeleteReq, ViewAnnotationDeleteResp>(
+            METHOD_VIEWS_ANNOTATION_DELETE,
+        ),
+        MethodSpec::rpc::<ViewSavedFilterListReq, ViewSavedFilterListResp>(
+            METHOD_VIEWS_SAVED_FILTER_LIST,
+        ),
+        MethodSpec::rpc::<ViewSavedFilterSaveReq, ViewSavedFilterSaveResp>(
+            METHOD_VIEWS_SAVED_FILTER_SAVE,
+        ),
+        MethodSpec::rpc::<ViewSavedFilterDeleteReq, ViewSavedFilterDeleteResp>(
+            METHOD_VIEWS_SAVED_FILTER_DELETE,
+        ),
+        MethodSpec::rpc::<ViewRollupListReq, ViewRollupListResp>(METHOD_VIEWS_ROLLUP_LIST),
+        MethodSpec::rpc::<ViewRollupSaveReq, ViewRollupSaveResp>(METHOD_VIEWS_ROLLUP_SAVE),
+        MethodSpec::rpc::<ViewRollupDeleteReq, ViewRollupDeleteResp>(METHOD_VIEWS_ROLLUP_DELETE),
+        MethodSpec::rpc::<ViewTriggerListReq, ViewTriggerListResp>(METHOD_VIEWS_TRIGGER_LIST),
+        MethodSpec::rpc::<ViewTriggerSaveReq, ViewTriggerSaveResp>(METHOD_VIEWS_TRIGGER_SAVE),
+        MethodSpec::rpc::<ViewTriggerPresenceReq, ViewTriggerPresenceResp>(
+            METHOD_VIEWS_TRIGGER_PRESENCE,
+        ),
+        MethodSpec::rpc::<ViewTriggerDeleteReq, ViewTriggerDeleteResp>(
+            METHOD_VIEWS_TRIGGER_DELETE,
+        ),
         MethodSpec::rpc::<ViewRecoverReq, ViewRecoverResp>(METHOD_VIEWS_RECOVER),
         MethodSpec::rpc::<ViewValidateReq, ViewValidationReport>(METHOD_VIEWS_VALIDATE),
     ]);

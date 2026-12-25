@@ -33,6 +33,15 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import {
+  auditFocusVisible,
+  auditForcedColorsPaddingBox,
+  auditLayoutDensity,
+  CLS_OBSERVER_INIT_JS,
+  DENSITY_BUDGETS,
+  resetDensityCls,
+  type DensityCdpEval,
+} from '../../../../ui/tests/density_audit.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -121,7 +130,7 @@ interface StartedServer {
   stop(): Promise<void>;
 }
 
-async function startServer(bin: string, viewsEnabled: boolean): Promise<StartedServer> {
+async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): Promise<StartedServer> {
   const tmp = mkdtempSync(join(resolveTmpParent(), viewsEnabled ? 'imp-vw-on-' : 'imp-vw-off-'));
   const uiDir = join(tmp, 'xdg', 'impromptu', 'ui');
   for (const d of ['home', 'xdg', 'state', 'data']) mkdirSync(join(tmp, d), { recursive: true });
@@ -142,6 +151,7 @@ async function startServer(bin: string, viewsEnabled: boolean): Promise<StartedS
     `enabled = ${viewsEnabled ? 'true' : 'false'}`,
     ...(viewsEnabled ? [`ui_dir = ${JSON.stringify(uiDir)}`] : []),
     '',
+    ...(extraToml ? [extraToml, ''] : []),
   ].join('\n'), { mode: 0o600 });
 
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -205,6 +215,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
   let chr: ChildProcess | null = null;
   let chrTmp = '';
   let cdp!: Cdp;
+  let browserWsUrl = '';
   const requests: Array<{ method: string; pathname: string; url: string }> = [];
   const httpErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -241,6 +252,8 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     const pt = await ev<{ x: number; y: number; hit: string; covered: boolean } | null>(`
       let el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
+      const host = el.closest('[data-state="entering"], [data-slide-state="entering"]');
+      if (host) await Promise.allSettled(host.getAnimations().map((a) => a.finished));
       el.scrollIntoView({ block: 'center', inline: 'center' });
       await new Promise((r) => requestAnimationFrame(r));
       if (!el.isConnected) {
@@ -394,6 +407,8 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       if (!wsUrl) await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
+    const ver = (await (await fetch(`http://127.0.0.1:${cPort}/json/version`)).json()) as { webSocketDebuggerUrl?: string };
+    browserWsUrl = ver.webSocketDebuggerUrl ?? '';
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
     cdp.on('Runtime.exceptionThrown', (p) => pageErrors.push(JSON.stringify(p['exceptionDetails'])));
@@ -641,11 +656,18 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.equal(navSlot.active, 'true');
     assert.equal(navSlot.current, 'page');
     assert.deepEqual(navSlot.activeSlots, ['views']);
-    assert.deepEqual(navSlot.slots, ['back', 'chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings']);
+    assert.deepEqual(navSlot.slots, ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings']);
 
-    // Open New view dialog, verify 2 sources fail MAX_VIEW_SOURCES = 1, then save valid 1-source imp.view@1.
+    // Open New view dialog, expand collapsed Advanced spec form, verify 2 sources fail MAX_VIEW_SOURCES = 1, then save valid 1-source imp.view@1.
     await trustedClick('[data-action="new-class"]');
     await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'editor dialog');
+    assert.equal(
+      await ev<boolean>(`return Boolean(document.querySelector('[data-part="class-advanced"]')?.open);`),
+      false,
+      'Advanced manual spec disclosure starts collapsed',
+    );
+    await trustedClick('[data-action="toggle-advanced"]');
+    await waitFor(`Boolean(document.querySelector('[data-part="class-advanced"]')?.open) && !document.querySelector('[data-action="save-class"]')?.hidden`, 'Advanced expanded');
     await setInputValue('[data-part="class-slug"]', 'task-pulse');
     await setInputValue('[data-part="class-title"]', 'Task Pulse');
     const twoSrc = {
@@ -819,6 +841,19 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await waitFor(`Boolean(document.querySelector('[data-action="edit-class"]')) && (document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('Revisions (1)')`, 'inspect tab settled');
     await trustedClick('[data-action="edit-class"]');
     await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'edit dialog');
+    assert.deepEqual(
+      await ev<{ hasPrompt: boolean; hasAdv: boolean; specVisible: boolean }>(`
+        const dlg = document.querySelector('[data-part="views-editor-dialog"]');
+        const r = dlg?.querySelector('[data-part="class-spec"]')?.getBoundingClientRect();
+        return {
+          hasPrompt: Boolean(dlg?.querySelector('[data-part="class-prompt"]')),
+          hasAdv: Boolean(dlg?.querySelector('[data-part="class-advanced"]')),
+          specVisible: Boolean(r && r.width > 0 && r.height > 0),
+        };
+      `),
+      { hasPrompt: false, hasAdv: false, specVisible: true },
+      'edit mode keeps manual spec fields directly visible without create prompt',
+    );
     const curSpec = await ev<string>(`return document.querySelector('[data-part="class-spec"] textarea')?.value || '';`);
     await setInputValue('[data-part="class-spec"]', curSpec.replace('Declarative Doc Ready', 'Declarative Doc v2'));
     await setInputValue('[data-part="class-summary"]', 'Bump banner copy');
@@ -1052,7 +1087,16 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         viewsLabelVis: boolean;
         viewsActive: string | null;
         viewsCurrent: string | null;
-        roving: { fromAgents: string; fromViews: string; backToViews: string; tabStops: string[] };
+        roving: {
+          fromAgents: string;
+          fromViews: string;
+          fromQuota: string;
+          backToQuota: string;
+          backToViews: string;
+          toAgents: string;
+          openPopovers: number;
+          tabStops: string[];
+        };
       }>(`
         const nav = document.querySelector('[data-widget="workbench.nav"]');
         const nr = nav.getBoundingClientRect();
@@ -1092,15 +1136,20 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         const vertical = nav.dataset.orientation === 'vertical';
         const nextKey = vertical ? 'ArrowDown' : 'ArrowRight';
         const prevKey = vertical ? 'ArrowUp' : 'ArrowLeft';
+        let openPopovers = 0;
         const press = (key) => {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+          openPopovers += nav.querySelectorAll('imp-popover[open]').length;
           return document.activeElement?.dataset?.slotId || '';
         };
         nav.querySelector('button[data-slot-id="agents"]').focus();
         const fromAgents = press(nextKey);
         const tabStops = btns.filter((b) => b.getAttribute('tabindex') === '0').map((b) => b.dataset.slotId || '');
         const fromViews = press(nextKey);
+        const fromQuota = press(nextKey);
+        const backToQuota = press(prevKey);
         const backToViews = press(prevKey);
+        const toAgents = press(prevKey);
         return {
           slots: btns.map((b) => b.dataset.slotId || ''),
           orientation: nav.dataset.orientation || '',
@@ -1112,7 +1161,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
           viewsLabelVis: vlbVis,
           viewsActive: vb?.dataset.active ?? null,
           viewsCurrent: vb?.getAttribute('aria-current') ?? null,
-          roving: { fromAgents, fromViews, backToViews, tabStops },
+          roving: { fromAgents, fromViews, fromQuota, backToQuota, backToViews, toAgents, openPopovers, tabStops },
         };
       `);
       assert.deepEqual(res.slots, opts.expectSlots, `${label}: nav slot order`);
@@ -1131,22 +1180,34 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       }
       assert.deepEqual(
         res.roving,
-        { fromAgents: 'views', fromViews: 'quota', backToViews: 'views', tabStops: ['views'] },
+        {
+          fromAgents: 'views',
+          fromViews: 'quota',
+          fromQuota: 'settings',
+          backToQuota: 'quota',
+          backToViews: 'views',
+          toAgents: 'agents',
+          openPopovers: 0,
+          tabStops: ['views'],
+        },
         `${label}: roving tabindex`,
       );
     };
 
-    const allSlots = ['back', 'chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'] as const;
-    const noBackSlots = ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'] as const;
+    const allSlots = ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'] as const;
     for (const [w, h] of [[375, 812], [443, 862]] as const) {
       await setViewport(w, h, true);
-      await auditNav(`bottom ${w}x${h} (back visible)`, { mobile: true, expectSlots: allSlots });
-      await ev(`document.getElementById('imp-wb-btn-back').hidden = true; await new Promise((r) => requestAnimationFrame(r));`);
-      try {
-        await auditNav(`bottom ${w}x${h} (back hidden)`, { mobile: true, expectSlots: noBackSlots });
-      } finally {
-        await ev(`document.getElementById('imp-wb-btn-back').hidden = false; await new Promise((r) => requestAnimationFrame(r));`);
-      }
+      await auditNav(`bottom ${w}x${h}`, { mobile: true, expectSlots: allSlots });
+      assert.equal(
+        await ev<boolean>(`
+          const b = document.getElementById('imp-wb-btn-back');
+          const tb = document.getElementById('pane-topbar');
+          const crumb = tb?.querySelector('nav[aria-label="Breadcrumb"]');
+          return Boolean(b && tb?.contains(b) && crumb && b.getBoundingClientRect().right <= crumb.getBoundingClientRect().left + 0.5 && !document.querySelector('[data-widget="workbench.nav"] [data-slot-id="back"]'));
+        `),
+        true,
+        `bottom ${w}x${h}: Back lives in #pane-topbar inline-start of breadcrumb, not in nav`,
+      );
       const vk = await ev<{ kbHidden: string | null; display: string; viewsInert: boolean; restored: string | null }>(`
         const r = document.documentElement;
         const nav = document.querySelector('[data-widget="workbench.nav"]');
@@ -1355,6 +1416,414 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     }
   });
 
+  it('8b. agentic New View Class dialog: minimal default form, responsive/a11y/VK fit, keyboard/IME/Escape, offline, 0ms toast + 500/403 draft recovery, /api/reply, and Advanced/edit widening', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+    const shotDir = process.env['IMP_VW_SHOT_DIR']?.trim();
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    const snap = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      const r = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(String(r['data']), 'base64'));
+    };
+
+    // Seed a registered user channel so active-channel routing is exercised end-to-end.
+    await apiJson('POST', '/api/commit', {
+      client_op_id: 'vw-seed-ch-design',
+      preconditions: [],
+      ops: [{
+        PutNode: {
+          id: 'channel:design',
+          tags: ['channel', 'user_channel', 'channel:design'],
+          body: { id: 'design', name: 'design', source: 'user', description: 'Design views', created_at: Date.now() },
+        },
+      }],
+    });
+
+    await setViewport(443, 862, true);
+    await ev(`window.__vwOld8b = 1;`).catch(() => {});
+    await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&workspace=ops` });
+    await waitFor(`!window.__vwOld8b && Boolean(document.querySelector('[data-widget="views.catalog"]')) && (() => { const b = document.querySelector('[data-action="new-class"]'); return Boolean(b && getComputedStyle(b).visibility !== 'hidden' && b.getBoundingClientRect().width > 0); })()`, 'catalog ready for test 8b');
+
+    // Track CLS while opening and inspecting the dialog (after theme settles).
+    await ev(`
+      document.documentElement.dataset.theme = 'terminal-one-dark';
+      document.documentElement.style.colorScheme = 'dark';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.__vwCls8b = 0;
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) if (!e.hadRecentInput) window.__vwCls8b += e.value;
+      }).observe({ type: 'layout-shift', buffered: false });
+    `);
+
+    await trustedClick('[data-action="new-class"]');
+    await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'agentic create dialog open');
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+
+    const init = await ev<{
+      title: string; descHidden: boolean; focused: boolean; placeholder: string;
+      advOpen: boolean; specRectH: number; saveHidden: boolean; createDisabled: boolean;
+      primaryCount: number; iconWordBtns: string[];
+    }>(`
+      const dlg = document.querySelector('[data-part="views-editor-dialog"]');
+      const ta = dlg.querySelector('[data-part="class-prompt"] textarea');
+      const desc = dlg.querySelector('.imp-dialog-desc');
+      const adv = dlg.querySelector('[data-part="class-advanced"]');
+      const spec = dlg.querySelector('[data-part="class-spec"]');
+      const save = dlg.querySelector('[data-action="save-class"]');
+      const req = dlg.querySelector('[data-action="request-class"]');
+      const btns = [...dlg.querySelectorAll('imp-button')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0);
+      const iconWordBtns = btns.filter((b) => {
+        const hasIcon = Boolean(b.querySelector(':scope > svg, [data-slot="leading"], [data-slot="trailing"]'));
+        const hasText = Boolean((b.querySelector('.vw-btn-label')?.textContent || '').trim());
+        return hasIcon && hasText;
+      }).map((b) => b.textContent?.trim() || '');
+      return {
+        title: dlg.querySelector('.imp-dialog-title')?.textContent?.trim() || '',
+        descHidden: !desc || desc.hidden || getComputedStyle(desc).display === 'none',
+        focused: document.activeElement === ta,
+        placeholder: ta?.placeholder || '',
+        advOpen: Boolean(adv?.open),
+        specRectH: spec ? spec.getBoundingClientRect().height : -1,
+        saveHidden: Boolean(save?.hidden),
+        createDisabled: Boolean(req?.hasAttribute('disabled')),
+        primaryCount: btns.filter((b) => b.getAttribute('variant') === 'primary').length,
+        iconWordBtns,
+      };
+    `);
+    assert.equal(init.title, 'New View Class');
+    assert.equal(init.descHidden, true, 'no verbose subtitle in create mode');
+    assert.equal(init.focused, true, 'prompt textarea focused on open');
+    for (const term of ['layout', 'data model', 'behaviors', 'inputs']) {
+      assert.match(init.placeholder.toLowerCase(), new RegExp(term), `placeholder mentions ${term}`);
+    }
+    assert.equal(init.advOpen, false, 'Advanced starts collapsed');
+    assert.equal(init.specRectH, 0, 'manual Spec JSON is collapsed/hidden by default');
+    assert.equal(init.saveHidden, true, 'manual save-class hidden while Advanced collapsed');
+    assert.equal(init.createDisabled, true, 'Create disabled when prompt empty');
+    assert.equal(init.primaryCount, 1, 'single primary submit action');
+    assert.deepEqual(init.iconWordBtns, [], 'zero icon+word buttons in create dialog');
+
+    // Whitespace-only prompt stays disabled and cannot submit.
+    await setInputValue('[data-part="class-prompt"]', '   \n  ');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-action="request-class"]')?.hasAttribute('disabled'));`), true);
+    const replyBeforeBlank = requests.filter((r) => r.pathname === '/api/reply').length;
+    await ev(`document.querySelector('[data-action="request-class"]').dispatchEvent(new CustomEvent('imp-action'));`);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'));`), true);
+    assert.equal(requests.filter((r) => r.pathname === '/api/reply').length, replyBeforeBlank);
+    await setInputValue('[data-part="class-prompt"]', '');
+
+    // Responsive, LTR/RTL, dark/light, WCAG AA, >= 11px font, >= 44px coarse targets, and VK fit.
+    const auditDialog = async (label: string, mobile: boolean, maxBottom?: number): Promise<void> => {
+      const m = await ev<{
+        docOv: number; surfOv: number; surfScrollOv: number; submitBottom: number; vh: number;
+        titleLines: number; small: string[]; tinyFont: string[]; lowContrast: string[];
+      }>(`
+        const dlg = document.querySelector('[data-part="views-editor-dialog"]');
+        const surf = dlg.querySelector('.imp-dialog-surface');
+        const de = document.documentElement;
+        const req = dlg.querySelector('[data-action="request-class"]');
+        const title = dlg.querySelector('.imp-dialog-title');
+        const tcs = getComputedStyle(title);
+        const lh = parseFloat(tcs.lineHeight) || parseFloat(tcs.fontSize) * 1.3;
+        const small = [];
+        if (${mobile}) {
+          for (const el of dlg.querySelectorAll('imp-button, .imp-dialog-close, summary, [data-part="class-prompt"] textarea')) {
+            if (el.hidden || el.closest('[hidden]')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (r.width < 43.5 || r.height < 43.5) small.push((el.dataset.action || el.className || el.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+        }
+        const tinyFont = [];
+        for (const el of dlg.querySelectorAll('.imp-dialog-title, summary, [data-part="class-prompt"] textarea, imp-button .vw-btn-label')) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          const fs = parseFloat(getComputedStyle(el).fontSize);
+          if (fs < 10.9) tinyFont.push(el.tagName + ':' + fs);
+        }
+        const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+        const cx = cv.getContext('2d', { willReadFrequently: true });
+        const lum = (css) => {
+          cx.clearRect(0, 0, 1, 1); cx.fillStyle = css; cx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = cx.getImageData(0, 0, 1, 1).data;
+          const lin = (v) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const cr = (a, b) => { const la = lum(a), lb = lum(b); return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05); };
+        const sbg = getComputedStyle(surf).backgroundColor;
+        const taHost = dlg.querySelector('[data-part="class-prompt"]');
+        const ta = taHost.querySelector('textarea');
+        const tbg = getComputedStyle(taHost).backgroundColor;
+        const sum = dlg.querySelector('summary');
+        const cancel = dlg.querySelector('[data-action="cancel-dialog"]');
+        const cbg = getComputedStyle(cancel).backgroundColor;
+        const pairs = [
+          ['title', tcs.color, sbg],
+          ['summary', getComputedStyle(sum).color, sbg],
+          ['textarea', getComputedStyle(ta).color, tbg],
+          ['placeholder', getComputedStyle(ta, '::placeholder').color, tbg],
+          ['cancel', getComputedStyle(cancel).color, cbg === 'rgba(0, 0, 0, 0)' ? sbg : cbg],
+        ];
+        if (!req.hasAttribute('disabled')) {
+          pairs.push(['create', getComputedStyle(req).color, getComputedStyle(req).backgroundColor]);
+        }
+        const lowContrast = pairs.map(([k, f, b]) => [k, cr(f, b)]).filter(([, v]) => v < 4.5).map(([k, v]) => k + ':' + v.toFixed(2));
+        return {
+          docOv: Math.max(0, de.scrollWidth - de.clientWidth),
+          surfOv: Math.max(0, surf.scrollWidth - surf.clientWidth),
+          surfScrollOv: Math.max(0, surf.scrollHeight - surf.clientHeight),
+          submitBottom: req.getBoundingClientRect().bottom,
+          vh: window.innerHeight,
+          titleLines: Math.round(title.getBoundingClientRect().height / lh),
+          small, tinyFont, lowContrast,
+        };
+      `);
+      assert.equal(m.docOv, 0, `doc overflow at ${label}`);
+      assert.ok(m.surfOv <= 1, `dialog horizontal overflow ${m.surfOv}px at ${label}`);
+      assert.ok(m.surfScrollOv <= 1, `dialog vertical scroll ${m.surfScrollOv}px at ${label}`);
+      assert.ok(m.submitBottom <= (maxBottom ?? m.vh), `submit bottom ${m.submitBottom} > ${maxBottom ?? m.vh} at ${label}`);
+      assert.equal(m.titleLines, 1, `single-line header at ${label}`);
+      assert.deepEqual(m.small, [], `coarse targets < 44px at ${label}`);
+      assert.deepEqual(m.tinyFont, [], `font < 11px at ${label}`);
+      assert.deepEqual(m.lowContrast, [], `WCAG AA contrast failure at ${label}`);
+    };
+
+    await new Promise((r) => setTimeout(r, 200));
+    const cls8b = await ev<number>(`return window.__vwCls8b || 0;`);
+    assert.ok(cls8b <= 0.01, `CLS ${cls8b} > 0.01`);
+    await snap('create-443-dark');
+    for (const [w, h, mobile] of [[443, 862, true], [375, 812, true], [1024, 768, false], [1440, 900, false]] as const) {
+      await setViewport(w, h, mobile);
+      for (const [theme, scheme] of [['terminal-one-dark', 'dark'], ['default', 'light']] as const) {
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await ev(`
+            document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+            document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};
+            document.documentElement.dir = ${JSON.stringify(dir)};
+            await new Promise((r) => requestAnimationFrame(r));
+          `);
+          await auditDialog(`${w}x${h} ${theme}/${scheme} ${dir}`, mobile);
+          if (w === 375 && theme === 'terminal-one-dark' && dir === 'ltr') await snap('create-375-dark');
+          if (w === 1440 && theme === 'default' && dir === 'ltr') await snap('create-1440-light');
+        }
+      }
+      if (mobile) {
+        await ev(`
+          document.documentElement.dir = 'ltr';
+          document.documentElement.dataset.theme = 'terminal-one-dark';
+          document.documentElement.style.colorScheme = 'dark';
+          document.documentElement.style.setProperty('--imp-inset-kb', '320px');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(r));
+        `);
+        if (w === 443) await snap('create-443-dark-kb');
+        await auditDialog(`${w}x${h} kb-320`, true, h - 320);
+        await ev(`document.documentElement.style.removeProperty('--imp-inset-kb'); window.dispatchEvent(new Event('resize'));`);
+      }
+    }
+    // Reset to 1440x900 LTR dark; check Escape dismiss + focus restore.
+    await ev(`
+      document.documentElement.dir = 'ltr';
+      document.documentElement.dataset.theme = 'terminal-one-dark';
+      document.documentElement.style.colorScheme = 'dark';
+    `);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor(`!document.querySelector('[data-part="views-editor-dialog"]')`, 'Escape dismissed dialog');
+    assert.equal(
+      await ev<boolean>(`const b = document.querySelector('[data-action="new-class"]'); return document.activeElement === b || Boolean(b?.contains(document.activeElement));`),
+      true,
+      'Escape restored focus to new-class trigger',
+    );
+
+    // Reopen; verify plain Enter newline, IME Ctrl+Enter guard, enabled Create contrast, and Advanced toggle preservation.
+    await trustedClick('[data-action="new-class"]');
+    await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'dialog reopened');
+    await cdp.send('Input.insertText', { text: 'Line one' });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.insertText', { text: 'Line two' });
+    await ev(`
+      const ta = document.querySelector('[data-part="class-prompt"] textarea');
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true }));
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, keyCode: 229, bubbles: true, cancelable: true }));
+      ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    `);
+    assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), 'Line one\nLine two');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'));`), true);
+    await auditDialog('1440x900 enabled dark', false);
+    await ev(`document.documentElement.dataset.theme = 'default'; document.documentElement.style.colorScheme = 'light'; await new Promise((r) => requestAnimationFrame(r));`);
+    await auditDialog('1440x900 enabled light', false);
+
+    await trustedClick('[data-action="toggle-advanced"]');
+    await waitFor(`Boolean(document.querySelector('[data-part="class-advanced"]')?.open) && !document.querySelector('[data-action="save-class"]')?.hidden`, 'Advanced open with prompt');
+    assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), 'Line one\nLine two');
+    await trustedClick('[data-action="toggle-advanced"]');
+    await waitFor(`!document.querySelector('[data-part="class-advanced"]')?.open && document.querySelector('[data-action="save-class"]')?.hidden`, 'Advanced closed again');
+    assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), 'Line one\nLine two');
+
+    // Offline fail-closed: dialog stays open, prompt preserved, 0 /api/reply POSTs, inline alert + warn toast.
+    const xssPrompt = 'Split board for <img src=x onerror="window.__vwXss=1"> releases with status filter';
+    await setInputValue('[data-part="class-prompt"]', xssPrompt);
+    const replyBeforeOff = requests.filter((r) => r.pathname === '/api/reply').length;
+    allowNetworkErrors = true;
+    try {
+      await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+      await ev(`window.dispatchEvent(new Event('offline'));`);
+      await waitFor(`navigator.onLine === false`, 'browser offline');
+      await trustedClick('[data-action="request-class"]');
+      await waitFor(`!document.querySelector('[data-part="dialog-error"]')?.hidden && /offline/i.test(document.querySelector('[data-part="dialog-error"]')?.textContent || '')`, 'offline inline error');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), xssPrompt);
+      assert.equal(await ev<boolean>(`return [...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && t.tone === 'warn');`), true, 'offline warn toast');
+      assert.equal(requests.filter((r) => r.pathname === '/api/reply').length, replyBeforeOff, '0 /api/reply POSTs offline');
+    } finally {
+      await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      await ev(`window.dispatchEvent(new Event('online'));`);
+      await waitFor(`navigator.onLine === true && window.__impWorkbench?.state.sync.peek().phase !== 'offline'`, 'browser back online');
+      allowNetworkErrors = false;
+    }
+
+    // 0ms close + morphing toast: 500 -> danger + Reopen preserves draft; 403 ReadOnly -> danger + New view preserves draft;
+    // Ctrl+Enter -> real 201 /api/reply with active channel + workspace + title/slug hint + XSS safety.
+    const held: Array<{ id: string; url: string; postData: string; headers: Record<string, string> }> = [];
+    const nextHeld = async () => {
+      for (let i = 0; i < 80 && !held.length; i++) await new Promise((r) => setTimeout(r, 25));
+      const item = held.shift();
+      assert.ok(item, 'expected paused POST /api/reply');
+      return item;
+    };
+    const offFetch = cdp.on('Fetch.requestPaused', (p) => {
+      const req = p['request'] as { url?: string; method?: string; postData?: string; headers?: Record<string, string> } | undefined;
+      if (req?.method === 'POST' && req.url && (req.url.includes('/api/reply') || req.url.includes('/api/views/classes'))) {
+        held.push({ id: String(p['requestId']), url: req.url, postData: req.postData ?? '', headers: req.headers ?? {} });
+      } else {
+        void cdp.send('Fetch.continueRequest', { requestId: p['requestId'] });
+      }
+    });
+    const fulfill = (requestId: string, responseCode: number, body: unknown) =>
+      cdp.send('Fetch.fulfillRequest', {
+        requestId, responseCode,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify(body)).toString('base64'),
+      });
+    const lastToast = `[...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1)`;
+    allowNetworkErrors = true;
+    await cdp.send('Fetch.enable', { patterns: [
+      { urlPattern: '*/api/reply*', requestStage: 'Request' },
+      { urlPattern: '*/api/views/classes', requestStage: 'Request' },
+    ] });
+    try {
+      // Clear offline error/toast, submit -> 0ms close + info toast -> 500 -> danger + Reopen.
+      await ev(`for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();`);
+      const s500 = await ev<{ gone: boolean; tone: string; dur: number }>(`
+        document.querySelector('[data-action="request-class"]').dispatchEvent(new CustomEvent('imp-action'));
+        const t = (window.__vwReqT = ${lastToast});
+        return { gone: !document.querySelector('[data-part="views-editor-dialog"]'), tone: t?.tone ?? '', dur: t?.duration ?? -1 };
+      `);
+      assert.deepEqual(s500, { gone: true, tone: 'info', dur: 0 }, '0ms close + working info toast');
+      const h500 = await nextHeld();
+      await fulfill(h500.id, 500, { ok: false, error: 'reply boom' });
+      await waitFor(`window.__vwReqT?.tone === 'danger' && window.__vwReqT?.action === 'Reopen' && (window.__vwReqT?.description || '').includes('reply boom')`, '500 morphed same toast to danger + Reopen');
+      await trustedClick('imp-toast[tone="danger"] [data-kind="action"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'Reopen restored dialog');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), xssPrompt);
+      assert.match(await ev<string>(`return document.querySelector('[data-part="dialog-error"]')?.textContent || '';`), /reply boom/);
+
+      // 403 ReadOnly device scope -> danger toast; reopening via New view button preserves draft.
+      const s403 = await ev<{ gone: boolean; tone: string }>(`
+        document.querySelector('[data-action="request-class"]').dispatchEvent(new CustomEvent('imp-action'));
+        const t = (window.__vwReq403 = ${lastToast});
+        return { gone: !document.querySelector('[data-part="views-editor-dialog"]'), tone: t?.tone ?? '' };
+      `);
+      assert.deepEqual(s403, { gone: true, tone: 'info' });
+      const h403 = await nextHeld();
+      await fulfill(h403.id, 403, { ok: false, error: 'permission denied: read_only device scope cannot mutate' });
+      await waitFor(`window.__vwReq403?.tone === 'danger' && (window.__vwReq403?.description || '').includes('read_only')`, '403 ReadOnly morphed toast');
+
+      // Switch active channel via Workbench cross-page scope preservation, then reopen via New view.
+      await ev(`window.__impWorkbench.setParams({ view: 'views', channel: 'design', workspace: 'ops' });`);
+      await waitFor(`window.__impWorkbench.params.peek().channel === 'design' && !document.querySelector('[data-action="new-class"]')?.hasAttribute('disabled')`, 'channel=design active');
+      await trustedClick('[data-action="new-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'reopened via new-class');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), xssPrompt, 'draft preserved after 403');
+
+      // Add optional Title hint inside Advanced, focus prompt, and submit via Ctrl+Enter -> real server 201.
+      await trustedClick('[data-action="toggle-advanced"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="class-advanced"]')?.open)`, 'Advanced open for title hint');
+      await setInputValue('[data-part="class-title"]', 'Release Board');
+      await ev(`document.querySelector('[data-part="class-prompt"] textarea').focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13 });
+      await waitFor(`!document.querySelector('[data-part="views-editor-dialog"]') && (${lastToast})?.tone === 'info'`, 'Ctrl+Enter closed dialog + opened info toast');
+      await ev(`window.__vwReqOk = ${lastToast};`);
+      const hOk = await nextHeld();
+      assert.ok(hOk.url.includes('/api/reply'), `expected /api/reply, got ${hOk.url}`);
+      const okPayload = JSON.parse(hOk.postData) as Record<string, unknown>;
+      assert.equal(okPayload['channel'], 'design');
+      assert.equal(typeof okPayload['client_op_id'], 'string');
+      await cdp.send('Fetch.continueRequest', { requestId: hOk.id });
+      await waitFor(`window.__vwReqOk?.tone === 'ok' && (window.__vwReqOk?.message || '').includes('View request sent')`, '201 morphed same toast to ok');
+      assert.equal(await ev<unknown>(`return window.__vwXss ?? null;`), null, 'zero XSS execution');
+      assert.equal(await ev<number>(`return document.querySelectorAll('img[src="x"]').length;`), 0, 'zero injected img');
+
+      // Verify persisted message node in Store.
+      const readRes = await apiJson('POST', '/api/read', { Nodes: { tags: ['message', 'channel:design'], any_tags: [], exclude_tags: [], limit: 20 } });
+      const msgs = ((readRes['Nodes'] ?? readRes['nodes'] ?? readRes['items']) as Array<{ body?: { body?: string; channel?: string }; tags?: string[] }>) ?? [];
+      const found = msgs.find((n) => (n.body?.body ?? '').includes(xssPrompt));
+      assert.ok(found, 'agentic request persisted in Store channel:design');
+      assert.match(found.body?.body ?? '', /Workspace: ops/);
+      assert.match(found.body?.body ?? '', /Title: Release Board/);
+      assert.match(found.body?.body ?? '', /Slug: release-board/);
+      assert.match(found.body?.body ?? '', /ui_construct/);
+      assert.match(found.body?.body ?? '', /view_class_save/);
+
+      // Draft cleared after success; Advanced manual save still surfaces widening <imp-confirm-gate>.
+      await trustedClick('[data-action="new-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'fresh dialog after success');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), '', 'draft cleared after send');
+      await trustedClick('[data-action="toggle-advanced"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="class-advanced"]')?.open) && !document.querySelector('[data-action="save-class"]')?.hidden`, 'Advanced open for widening check');
+      await setInputValue('[data-part="class-slug"]', 'widen-check');
+      await setInputValue('[data-part="class-title"]', 'Widen Check');
+      await trustedClick('[data-action="save-class"]');
+      const hSave = await nextHeld();
+      assert.ok(hSave.url.includes('/api/views/classes'));
+      await fulfill(hSave.id, 200, {
+        created: false,
+        staged_for_approval: true,
+        widened_capabilities: ['state.write:tasks'],
+        record: {
+          node_version: 2, owner: 'human:owner', updated_at: Date.now(),
+          class: {
+            id: 'vc_widen-check', slug: 'widen-check', title: 'Widen Check', description: '', icon: 'eye',
+            origin: 'user', paradigm: 'imp.view@1', class_version: 1, lkg_version: 1, staged_version: 2,
+            spec: { v: 1, atoms: [] }, spec_sha256: 'b'.repeat(64), params_schema: {},
+            capabilities: { capabilities: ['ui.read'] }, granted_manifest: { capabilities: ['ui.read'] },
+            data_ownership: { shared_reads: [] }, supported_surfaces: ['grid'], default_size_slot: 'md',
+            ring: 'ring3a', trust: 'sandboxed', tainted: false, lifecycle: 'active',
+          },
+        },
+      });
+      await waitFor(`(() => { const g = document.querySelector('[data-part="widening-confirm-gate"]'); return Boolean(g && !g.hidden && g.open && (g.textContent || '').includes('state.write:tasks')); })()`, 'widening confirm-gate surfaced');
+      await trustedClick('[data-part="widening-confirm-gate"] [data-part="cancel"]');
+      await waitFor(`!document.querySelector('[data-part="views-editor-dialog"]')`, 'widening gate cancel closed dialog');
+    } finally {
+      offFetch();
+      while (held.length) await cdp.send('Fetch.continueRequest', { requestId: held.shift()!.id }).catch(() => {});
+      await cdp.send('Fetch.disable').catch(() => {});
+      allowNetworkErrors = false;
+      await ev(`document.documentElement.style.colorScheme = ''; document.documentElement.dir = 'ltr'; document.documentElement.dataset.theme = 'default';`).catch(() => {});
+    }
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero test 8b page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero test 8b console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero test 8b HTTP >= 400 errors');
+  });
+
   it('9. M2b: auto-graduates live ui_construct (SSE, mirror, taint, reload) and promotes/demotes/deletes /?view=v_<slug>', async () => {
     const pBefore = pageErrors.length;
     const cBefore = consoleErrors.length;
@@ -1510,7 +1979,17 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.equal(m0.pageIds.includes('v_live-ops'), false);
     assert.equal((await getMvp(m0.etag)).status, 304);
 
-    await trustedClick('[data-wb-view="views"] [data-action="host-promote-page"]');
+    const clickHostAction = async (scope: string, action: string): Promise<void> => {
+      const moreSel = `${scope} [data-action="host-more"]`;
+      const popSel = `${scope} [data-part="host-more-popover"]`;
+      const folded = await ev<boolean>(`const m = document.querySelector(${JSON.stringify(moreSel)}); return Boolean(m && !m.hidden && !document.querySelector(${JSON.stringify(`${popSel}[open]`)}));`);
+      if (folded) {
+        await trustedClick(moreSel);
+        await waitFor(`Boolean(document.querySelector(${JSON.stringify(`${popSel}[open] [data-action="${action}"]`)}))`, `${action} in host-more popover`);
+      }
+      await trustedClick(`${scope} [data-action="${action}"]`);
+    };
+    await clickHostAction('[data-wb-view="views"]', 'host-promote-page');
     await waitFor(`Boolean(document.querySelector('[data-wb-view="views"] [data-action="host-open-page"]')) && window.__impWorkbench.inspect().pages.includes('v_live-ops')`, 'v_live-ops promoted');
     const m1 = await getMvp(m0.etag);
     assert.equal(m1.status, 200, 'ETag must invalidate on promote');
@@ -1543,17 +2022,18 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.equal(onNone.inPages, true);
     assert.equal(onNone.inSlash || onNone.inGo, true, `expected v_live-ops in omnibox: ${JSON.stringify(onNone)}`);
 
-    await trustedClick('[data-wb-view="views"] [data-action="host-toggle-page-nav"]');
+    await clickHostAction('[data-wb-view="views"]', 'host-toggle-page-nav');
     await waitFor(`Boolean(document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_live-ops"]'))`, 'v_live-ops pinned to primary nav');
+    await waitFor(`window.__impWorkbench.pages.peek().find((p) => p.id === 'v_live-ops')?.nav === 'primary'`, 'v_live-ops page_nav synced to primary');
     const m2 = await getMvp(m1.etag);
     assert.equal(m2.status, 200, 'ETag must invalidate on page_nav toggle');
     assert.equal(m2.pages.find((p) => p['id'] === 'v_live-ops')?.['nav'], 'primary');
 
-    await trustedClick('[data-wb-view="views"] [data-action="host-open-page"]');
+    await clickHostAction('[data-wb-view="views"]', 'host-open-page');
     await waitFor(`new URLSearchParams(location.search).get('view') === 'v_live-ops' && Boolean(document.querySelector('[data-wb-view="v_live-ops"]:not([hidden]) [data-widget-slot="views.page"] [data-state="live"] imp-kpi'))`, 'promoted page mounted live');
 
-    // Reload directly on /?view=v_live-ops and verify inline #imp-mvp-plugins + 3-viewport layout/touch.
-    await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=v_live-ops` });
+    // Reload directly on /?view=v_live-ops (bypassing precached SW app-shell) and verify inline #imp-mvp-plugins + 3-viewport layout/touch.
+    await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor(`Boolean(document.querySelector('[data-wb-view="v_live-ops"]:not([hidden]) [data-widget-slot="views.page"] [data-state="live"] imp-kpi'))`, 'promoted page survived reload');
     const inlineHas = await ev<boolean>(`
       const raw = document.getElementById('imp-mvp-plugins')?.textContent || '{}';
@@ -1687,5 +2167,1437 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.deepEqual(pageErrors.slice(pBefore), [], 'zero M2b page errors');
     assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero M2b console errors');
     assert.deepEqual(httpErrors.slice(hBefore), [], 'zero M2b HTTP >= 400 errors');
+  });
+
+  it('10. task-357: projects all 6 nav & plugin [[ui.pages]] views, enforces OD-5(A)/E_VIEW_CLASS_BUILTIN, filters/inspects/configures/opens across 3 viewports, and omits disabled plugins', async () => {
+    const extTmp = mkdtempSync(join(resolveTmpParent(), 'imp-vw-ext-'));
+    const writeExt = (name: string, caps: string, mode: 'frame' | 'module'): void => {
+      const d = join(extTmp, name);
+      mkdirSync(join(d, 'ui', 'dist'), { recursive: true });
+      writeFileSync(join(d, 'ui', 'dist', 'index.js'), 'export {};\n');
+      writeFileSync(join(d, 'ui', 'dist', 'frame.js'), 'export {};\n');
+      const entry = mode === 'frame' ? 'frame_entry = "ui/dist/frame.js"' : `widget = "${name}.main"`;
+      writeFileSync(join(d, 'plugin.toml'), [
+        `name = "${name}"`,
+        'version = "0.1.0"',
+        'rpc_version = 1',
+        'cmd = ["/bin/true"]',
+        '[capabilities]',
+        `allow = [${caps}]`,
+        '[[ui.pages]]',
+        `id = "${name}"`,
+        `title = "${name.toUpperCase()}"`,
+        `description = "External ${name} page"`,
+        'icon = "box"',
+        'nav = "none"',
+        'nav_order = 90',
+        `mode = "${mode}"`,
+        'layout = "pane"',
+        entry,
+        'params = ["q"]',
+        'filter_params = ["q"]',
+        '',
+      ].join('\n'));
+    };
+    writeExt('oopframe', '"widgets"', 'frame');
+    writeExt('oopnocap', '"tools"', 'frame');
+    writeExt('oopmod', '"widgets"', 'module');
+    const mkDeclSpec = (id: string, title: string): string => JSON.stringify({
+      v: 1, id, title, layout: 'stack', capabilities: ['ui.read'],
+      atoms: [{ kind: 'text', id: 'body', variant: 'body', title, template: `${title} ready` }],
+    });
+    const outsideSpec = join(extTmp, 'outside.view.json');
+    writeFileSync(outsideSpec, mkDeclSpec('outside', 'Outside Secret'));
+    const oopViewsDir = join(extTmp, 'oopviews');
+    for (const sub of ['ui/views', 'widgets/.trash', 'widgets/exports', 'assets']) {
+      mkdirSync(join(oopViewsDir, sub), { recursive: true });
+    }
+    writeFileSync(join(oopViewsDir, 'ui/views/pulse.view.json'), mkDeclSpec('pulse', 'Custom Pulse'));
+    writeFileSync(join(oopViewsDir, 'ui/views/broken.view.json'), '{invalid json');
+    writeFileSync(join(oopViewsDir, 'ui/views/huge.view.json'), mkDeclSpec('huge', 'x'.repeat(33_000)));
+    symlinkSync(outsideSpec, join(oopViewsDir, 'ui/views/linked.view.json'));
+    writeFileSync(join(oopViewsDir, 'widgets/deck.view.json'), mkDeclSpec('deck', 'Custom Deck'));
+    writeFileSync(join(oopViewsDir, 'widgets/.trash/ghost.view.json'), mkDeclSpec('ghost', 'Ghost'));
+    writeFileSync(join(oopViewsDir, 'widgets/exports/exp.view.json'), mkDeclSpec('exp', 'Exp'));
+    writeFileSync(join(oopViewsDir, 'assets/tile.js'), "export const ok = true;\n");
+    writeFileSync(join(oopViewsDir, 'plugin.toml'), [
+      'name = "oopviews"',
+      'version = "0.1.0"',
+      'rpc_version = 1',
+      'cmd = ["/bin/true"]',
+      '[capabilities]',
+      'allow = ["widgets"]',
+      '[[widgets]]',
+      'kind = "tile"',
+      'title = "OOP Tile"',
+      'mode = "iframe"',
+      'entry = "tile.js"',
+      '',
+    ].join('\n'));
+    const extToml = [
+      '[plugins]',
+      `paths = ${JSON.stringify(['oopframe', 'oopnocap', 'oopmod', 'oopviews'].map((n) => join(extTmp, n)))}`,
+      '[plugins.oopframe]',
+      'grant_manifest = true',
+      '[plugins.oopnocap]',
+      'grant_manifest = true',
+      '[plugins.oopmod]',
+      'grant_manifest = true',
+      '[plugins.oopviews]',
+      'grant_manifest = true',
+    ].join('\n');
+
+    const freshSrv = await startServer(SERVER_BIN!, true, extToml);
+    for (const sub of ['widgets/.trash', 'widgets/exports']) {
+      mkdirSync(join(freshSrv.uiDir, sub), { recursive: true });
+    }
+    writeFileSync(join(freshSrv.uiDir, 'widgets/local_brief.view.json'), mkDeclSpec('local-brief', 'Local Brief'));
+    writeFileSync(join(freshSrv.uiDir, 'widgets/bad_local.view.json'), '{"v":2}');
+    writeFileSync(join(freshSrv.uiDir, 'widgets/.trash/old.view.json'), mkDeclSpec('old', 'Old'));
+    writeFileSync(join(freshSrv.uiDir, 'widgets/exports/dump.view.json'), mkDeclSpec('dump', 'Dump'));
+    symlinkSync(outsideSpec, join(freshSrv.uiDir, 'widgets/sym.view.json'));
+    const disSrv = await startServer(
+      SERVER_BIN!,
+      true,
+      '[plugins.flywheel]\nenabled = false\n\n[plugins.models]\nenabled = false\n\n[plugins.quota_guard]\nenabled = false',
+    );
+    try {
+      // 1. Fresh-workspace HTTP catalog + instances + Ring 2 OOP + non-recursion.
+      const clsRes = await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/classes?limit=200');
+      assert.equal(clsRes.status, 200, clsRes.text);
+      const clsList = (JSON.parse(clsRes.text)['classes'] as Array<{ class: Record<string, unknown>; owner: string }>);
+      const byId = new Map(clsList.map((r) => [String(r.class['id']), r.class]));
+      const expectedSix: ReadonlyArray<readonly [string, string, number, string | undefined]> = [
+        ['swarm.chat', 'primary', 20, 'swarm.thread'],
+        ['tasks.tasks', 'primary', 30, 'tasks.detail'],
+        ['flywheel.flywheel', 'primary', 35, undefined],
+        ['swarm.agents', 'primary', 40, 'swarm.agent_detail'],
+        ['views.views', 'primary', 45, 'views.host'],
+        ['models.quota', 'primary', 50, 'models.quota_detail'],
+        ['workbench.settings', 'actions', 100, undefined],
+      ];
+      for (const [cid, nav, order, detail] of expectedSix) {
+        const c = byId.get(cid);
+        assert.ok(c, `missing projected ${cid}; got ${[...byId.keys()].join(',')}`);
+        assert.equal(c['origin'], 'builtin', cid);
+        assert.equal(c['paradigm'], 'imp.module@1', cid);
+        assert.equal(c['ring'], 'ring1a', cid);
+        assert.equal(c['trust'], 'first-party', cid);
+        const pg = c['page'] as Record<string, unknown>;
+        assert.equal(pg['nav'], nav, cid);
+        assert.equal(pg['nav_order'], order, cid);
+        assert.equal(pg['detail_widget'], detail, cid);
+      }
+      assert.notEqual(byId.get('swarm.chat')!['icon'], byId.get('swarm.agents')!['icon']);
+      assert.equal(byId.has('views.views'), true, 'views.views included as first-class View');
+      assert.equal(byId.has('agents.runtimes'), true, 'secondary 1P runtimes page projected');
+      const oop = byId.get('oopframe.oopframe');
+      assert.ok(oop, `missing granted Ring 2 oopframe; got ${[...byId.keys()].join(',')}`);
+      assert.equal(oop['origin'], 'plugin');
+      assert.equal(oop['ring'], 'ring2');
+      assert.equal(oop['trust'], 'sandboxed');
+      assert.equal(oop['paradigm'], 'imp.frame@1');
+      assert.equal(byId.has('oopnocap.oopnocap'), false, 'ungranted Ring 2 frame omitted');
+      assert.equal(byId.has('oopmod.oopmod'), false, 'Ring 2 imp.module@1 stripped');
+      assert.equal(byId.has('diff.diff'), true, 'compiled diff.diff page projected');
+      assert.equal(byId.get('flywheel.glance')?.['paradigm'], 'imp.view@1', 'flywheel glance.view.json projected');
+      assert.equal(byId.get('oopviews.pulse')?.['paradigm'], 'imp.view@1', 'custom plugin ui/views/*.view.json projected');
+      assert.equal(byId.get('oopviews.deck')?.['paradigm'], 'imp.view@1', 'custom plugin widgets/*.view.json projected');
+      assert.equal(byId.get('oopviews.tile')?.['paradigm'], 'imp.frame@1', 'custom plugin frame widget projected');
+      assert.equal(byId.get('vc_local_brief')?.['paradigm'], 'imp.view@1', 'unmirrored <ui_dir>/widgets/*.view.json projected');
+      assert.equal(clsList.find((r) => r.class['id'] === 'vc_local_brief')?.owner, 'local:widgets');
+      for (const skipped of [
+        'workbench.topbar', 'workbench.rail', 'workbench.bottombar', 'workbench.omnibox',
+        'models.quota_pill', 'speech2text.mic', 'swarm.agents_pet',
+        'views.catalog', 'views.host', 'views.dashboard', 'views.page',
+        'oopviews.broken', 'oopviews.huge', 'oopviews.linked', 'oopviews.ghost', 'oopviews.exp',
+        'vc_bad_local', 'vc_old', 'vc_dump', 'vc_sym',
+      ]) {
+        assert.equal(byId.has(skipped), false, `${skipped} must be omitted`);
+      }
+      const getViewsSelf = await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/classes/views.views');
+      assert.equal(getViewsSelf.status, 200, getViewsSelf.text);
+      const tileRender = await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/render?class_id=oopviews.tile');
+      assert.equal(tileRender.status, 200, tileRender.text);
+      assert.match(String(JSON.parse(tileRender.text)['src_module']), /export const ok = true/);
+
+      const getSettings = await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/classes/workbench.settings?include_revisions=true');
+      assert.equal(getSettings.status, 200, getSettings.text);
+      assert.equal(JSON.parse(getSettings.text)['active_version'], 1);
+
+      const instRes = await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/instances?surface=page&limit=200');
+      assert.equal(instRes.status, 200, instRes.text);
+      const insts = (JSON.parse(instRes.text)['instances'] as Array<{ instance: Record<string, unknown> }>).map((r) => r.instance);
+      for (const [cid, nav, order] of expectedSix) {
+        const inst = insts.find((i) => i['class_id'] === cid);
+        assert.ok(inst, `missing projected page instance for ${cid}`);
+        assert.equal(inst['surface'], 'page');
+        const pl = inst['placement'] as Record<string, unknown>;
+        assert.equal(pl['page_nav'], nav, cid);
+        assert.equal(pl['order'], order, cid);
+      }
+
+      // 2. E_VIEW_CLASS_BUILTIN + strict G1 / OD-5(A) rejection on POST /api/views/classes.
+      for (const [method, path, body, code] of [
+        ['GET', '/api/views/classes/flywheel.flywheel/delete-plan', undefined, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/flywheel.flywheel/delete', { plan_hash: '0'.repeat(64) }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/flywheel.flywheel/revert', {}, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/flywheel.flywheel/restore', {}, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/flywheel.flywheel/fork', { new_slug: 'fw-copy' }, 'E_CAPABILITY_DENIED'],
+        ['POST', '/api/views/instances', { class_id: 'flywheel.flywheel', workspace_id: 'default' }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/instances/vp_flywheel_flywheel/delete', {}, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes', { slug: 'bad-mod', title: 'Bad', paradigm: 'imp.module@1', spec: {} }, 'E_CAPABILITY_DENIED'],
+        ['POST', '/api/views/classes', { slug: 'bad-taint', title: 'Bad', paradigm: 'imp.module@1', tainted: true, spec: {} }, 'E_TAINT_BLOCKED'],
+        ['POST', '/api/views/classes', { slug: 'bad-repo', title: 'Bad', origin: 'workspace_repo', paradigm: 'imp.module@1', spec: {} }, 'E_TAINT_BLOCKED'],
+        ['POST', '/api/views/classes', { slug: 'bad-bi', title: 'Bad', origin: 'builtin', plugin: 'views', paradigm: 'imp.markdown@1', spec: { content: 'x' } }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes', { slug: 'bad-pl', title: 'Bad', origin: 'plugin', plugin: 'views', paradigm: 'imp.markdown@1', spec: { content: 'x' } }, 'E_VIEW_CLASS_BUILTIN'],
+        ['GET', '/api/views/classes/views.views/delete-plan', undefined, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/views.views/delete', { plan_hash: '0'.repeat(64) }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes', { slug: 'views.views', title: 'Overwrite', paradigm: 'imp.markdown@1', spec: { content: 'x' } }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/instances', { class_id: 'views.views', workspace_id: 'default', surface: 'grid' }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/instances', { class_id: 'views.views', workspace_id: 'default', surface: 'split' }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/instances', { class_id: 'views.views', workspace_id: 'default', surface: 'inline' }, 'E_VIEW_CLASS_BUILTIN'],
+        ['GET', '/api/views/classes/flywheel.glance/delete-plan', undefined, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes/flywheel.glance/delete', { plan_hash: '0'.repeat(64) }, 'E_VIEW_CLASS_BUILTIN'],
+        ['POST', '/api/views/classes', { slug: 'flywheel.glance', title: 'Overwrite', paradigm: 'imp.markdown@1', spec: { content: 'x' } }, 'E_VIEW_CLASS_BUILTIN'],
+        ['GET', '/api/views/classes/vc_local_brief/delete-plan', undefined, 'E_VIEW_CLASS_BUILTIN'],
+      ] as const) {
+        const r = await apiRaw(freshSrv.baseUrl, method, path, body);
+        assert.equal(r.status, 403, `${method} ${path} expected 403, got ${r.status}: ${r.text}`);
+        assert.match(r.text, new RegExp(code), `${method} ${path}: ${r.text}`);
+      }
+
+      // 3. Disabled plugins omitted cleanly (flywheel + models).
+      const disCls = JSON.parse((await apiRaw(disSrv.baseUrl, 'GET', '/api/views/classes?limit=200')).text)['classes'] as Array<{ class: Record<string, unknown> }>;
+      const disIds = new Set(disCls.map((r) => String(r.class['id'])));
+      assert.equal(disIds.has('flywheel.flywheel'), false, 'disabled flywheel omitted');
+      assert.equal(disIds.has('flywheel.glance'), false, 'disabled flywheel.glance omitted');
+      assert.equal(disIds.has('models.quota'), false, 'disabled models/quota omitted');
+      for (const keep of ['swarm.chat', 'tasks.tasks', 'swarm.agents', 'views.views', 'workbench.settings']) {
+        assert.equal(disIds.has(keep), true, `enabled ${keep} retained`);
+      }
+      assert.equal((await apiRaw(disSrv.baseUrl, 'GET', '/api/views/classes/flywheel.flywheel')).status, 404);
+      assert.equal((await apiRaw(disSrv.baseUrl, 'GET', '/api/views/classes/flywheel.glance')).status, 404);
+      const disInsts = JSON.parse((await apiRaw(disSrv.baseUrl, 'GET', '/api/views/instances?limit=200')).text)['instances'] as Array<{ instance: Record<string, unknown> }>;
+      assert.equal(disInsts.some((r) => r.instance['id'] === 'vp_flywheel_flywheel' || r.instance['id'] === 'vp_models_quota'), false);
+
+      // 4. Fresh-workspace UI: list, filter, inspect, configure (with toast), and open across 1440/443/375.
+      const pBefore = pageErrors.length;
+      const cBefore = consoleErrors.length;
+      const hBefore = httpErrors.length;
+      const assertNoOverflow = async (label: string): Promise<void> => {
+        const ov = await ev<number>(`
+          await new Promise((r) => requestAnimationFrame(r));
+          return document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        `);
+        assert.ok(ov <= 0, `horizontal overflow ${ov}px at ${label}`);
+      };
+
+      await setViewport(1440, 900, false);
+      await cdp.send('Page.navigate', { url: `${freshSrv.baseUrl}/?view=views` });
+      await waitFor(`Boolean(document.querySelector('[data-class-id="workbench.settings"]'))`, 'fresh catalog lists workbench.settings');
+      const rowAudit = await ev<Record<string, { text: string; delHidden: boolean; addHidden: boolean; openHidden: boolean }>>(`
+        const out = {};
+        for (const r of document.querySelectorAll('[data-part="catalog-list"] [data-class-id]')) {
+          out[r.dataset.classId] = {
+            text: r.textContent || '',
+            delHidden: Boolean(r.querySelector('[data-action="delete-class"]')?.hidden ?? true),
+            addHidden: Boolean(r.querySelector('[data-action="add-instance"]')?.hidden ?? true),
+            openHidden: Boolean(r.querySelector('[data-action="open-view"]')?.hidden ?? true),
+          };
+        }
+        return out;
+      `);
+      for (const [cid, nav] of expectedSix) {
+        const info = rowAudit[cid];
+        assert.ok(info, `row missing for ${cid}`);
+        assert.match(info.text, /Built-in/);
+        assert.doesNotMatch(info.text, /imp\.module@1/, `${cid} paradigm belongs in detail inspector`);
+        assert.match(info.text, nav === 'actions' ? /Actions nav/ : /Primary nav/);
+        assert.equal(info.delHidden, true, `${cid} delete button must be hidden`);
+        assert.equal(info.addHidden, true, `${cid} add button must be hidden`);
+        assert.equal(info.openHidden, false, `${cid} open button must be visible`);
+      }
+      assert.ok(rowAudit['oopframe.oopframe'], 'oopframe row visible');
+      assert.match(rowAudit['oopframe.oopframe']!.text, /Plugin/);
+      assert.doesNotMatch(rowAudit['oopframe.oopframe']!.text, /imp\.frame@1/, 'oopframe paradigm belongs in detail inspector');
+      assert.equal(rowAudit['oopframe.oopframe']!.delHidden, true);
+      assert.equal('views.views' in rowAudit, true, 'views.views renders in catalog');
+      assert.equal(rowAudit['flywheel.glance']?.addHidden, false, 'flywheel.glance instantiable');
+      assert.equal(rowAudit['flywheel.glance']?.delHidden, true, 'flywheel.glance immutable');
+      assert.equal(rowAudit['flywheel.glance']?.openHidden, true, 'flywheel.glance not page-backed');
+      assert.equal(rowAudit['vc_local_brief']?.delHidden, true, 'unmirrored local widget hides delete');
+      assert.ok(rowAudit['oopviews.pulse'] && rowAudit['oopviews.deck'], 'custom plugin views render');
+      await assertNoOverflow('fresh catalog 1440x900');
+
+      // Unified filter bar: zero facet dropdowns; origin, status, and search tokens filter cleanly.
+      assert.equal(await ev<number>(`return document.querySelectorAll('.vw-filter-bar imp-select').length;`), 0, 'zero imp-select in .vw-filter-bar');
+      await setInputValue('[data-part="catalog-search"]', 'origin:plugin');
+      await waitFor(`(() => { const ids = [...document.querySelectorAll('[data-part="catalog-list"] [data-class-id]')].map((e) => e.dataset.classId); return ids.includes('oopframe.oopframe') && !ids.includes('swarm.chat'); })()`, 'origin=plugin filter');
+      await setInputValue('[data-part="catalog-search"]', 'origin:builtin');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="swarm.chat"]')) && !document.querySelector('[data-class-id="oopframe.oopframe"]')`, 'origin=builtin filter');
+      await setInputValue('[data-part="catalog-search"]', 'status:trashed');
+      await waitFor(`document.querySelectorAll('[data-part="catalog-list"] [data-class-id]').length === 0`, 'status=trashed empty');
+      await trustedClick('[data-action="clear-filters"]');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="swarm.chat"]'))`, 'status=active restored');
+      await setInputValue('[data-part="catalog-search"]', 'swarm');
+      await waitFor(`(() => { const ids = [...document.querySelectorAll('[data-part="catalog-list"] [data-class-id]')].map((e) => e.dataset.classId); return ids.length === 2 && ids.includes('swarm.chat') && ids.includes('swarm.agents'); })()`, 'search=swarm');
+      await setInputValue('[data-part="catalog-search"]', '');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="workbench.settings"]'))`, 'search cleared');
+
+      // Inspect swarm.chat: non-recursive summary card + full metadata + no delete/edit/fork.
+      await trustedClick('[data-class-id="swarm.chat"] [data-action="select-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="page-view-card"]'))`, 'swarm.chat page-view-card');
+      assert.equal(
+        await ev<number>(`return document.querySelectorAll('[data-part="view-surface"] [data-widget="views.catalog"], [data-part="view-surface"] iframe').length;`),
+        0,
+        'zero recursive shell-in-shell mounts',
+      );
+      await clickTab('[data-part="host-tabs"]', 'Inspect');
+      await waitFor(`(document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('swarm.thread')`, 'swarm.chat inspect details');
+      const insp = await ev<{ text: string; hasDel: boolean; hasEdit: boolean; hasFork: boolean }>(`
+        const p = document.querySelector('[data-part="host-inspect"]');
+        return {
+          text: p?.textContent || '',
+          hasDel: Boolean(p?.querySelector('[data-action="delete-class"]')),
+          hasEdit: Boolean(p?.querySelector('[data-action="edit-class"]')),
+          hasFork: Boolean(p?.querySelector('[data-action="fork-class"]')),
+        };
+      `);
+      for (const needle of ['swarm.chat', 'imp.module@1', 'ring1a (first-party)', 'swarm.thread', 'Capabilities', 'Shared reads', 'E_VIEW_CLASS_BUILTIN']) {
+        assert.ok(insp.text.includes(needle), `inspect missing ${needle}`);
+      }
+      assert.equal(insp.hasDel, false);
+      assert.equal(insp.hasEdit, false);
+      assert.equal(insp.hasFork, false);
+      await assertNoOverflow('inspect 1440x900');
+      await trustedClick('[data-class-id="oopframe.oopframe"] [data-action="select-class"]');
+      await clickTab('[data-part="host-tabs"]', 'Inspect');
+      await waitFor(`(document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('imp.frame@1')`, 'oopframe inspect shows imp.frame@1');
+
+      // Self-referential views.views: non-recursive summary/inspect/configure (tab/origin/status/workspace/q) + Undo + loop-free Open view.
+      await trustedClick('[data-class-id="views.views"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'views.views' && (document.querySelector('[data-part="page-view-card"]')?.textContent || '').includes('views.catalog')`, 'views.views page-view-card');
+      assert.equal(
+        await ev<number>(`return document.querySelectorAll('[data-part="view-surface"] [data-widget="views.catalog"], [data-part="view-surface"] [data-part="catalog-list"], [data-part="view-surface"] iframe').length;`),
+        0,
+        'zero nested views.catalog mounts inside views.host',
+      );
+      await clickTab('[data-part="host-tabs"]', 'Inspect');
+      await waitFor(`(document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('views.host')`, 'views.views inspect details');
+      const vvInsp = await ev<{ text: string; hasDel: boolean; hasEdit: boolean; hasFork: boolean }>(`
+        const p = document.querySelector('[data-part="host-inspect"]');
+        return {
+          text: p?.textContent || '',
+          hasDel: Boolean(p?.querySelector('[data-action="delete-class"]')),
+          hasEdit: Boolean(p?.querySelector('[data-action="edit-class"]')),
+          hasFork: Boolean(p?.querySelector('[data-action="fork-class"]')),
+        };
+      `);
+      assert.ok(vvInsp.text.includes('E_VIEW_CLASS_BUILTIN'));
+      assert.equal(vvInsp.hasDel || vvInsp.hasEdit || vvInsp.hasFork, false);
+      await clickTab('[data-part="host-tabs"]', 'Configure');
+      await waitFor(`Boolean(document.querySelector('[data-part="page-config-form"] [data-part="param-workspace"]'))`, 'views.views config form');
+      const vvParams = await ev<string[]>(`return [...document.querySelectorAll('[data-part="page-config-form"] [data-part^="param-"]')].map((e) => e.dataset.part.slice(6)).sort();`);
+      assert.deepEqual(vvParams, ['origin', 'q', 'status', 'tab', 'workspace']);
+      await setInputValue('[data-part="page-config-form"] [data-part="param-origin"]', 'builtin');
+      await setInputValue('[data-part="page-config-form"] [data-part="param-q"]', 'glance');
+      await trustedClick('[data-action="save-page-defaults"]');
+      await waitFor(`[...document.querySelectorAll('imp-toast')].some((t) => (t.textContent || '').includes('Saved Views defaults') && t.hasAttribute('undo'))`, 'save Views defaults toast with Undo');
+      await clickTab('[data-part="host-tabs"]', 'Preview');
+      await waitFor(`(() => { const t = document.querySelector('[data-part="page-view-card"]')?.textContent || ''; return t.includes('origin=builtin') && t.includes('q=glance') && !t.includes('view_id='); })()`, 'views.views preview route reflects defaults without view_id');
+      await trustedClick('[data-action="surface-open-view"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('view') === 'views' && !p.has('view_id') && !p.has('section') && p.get('origin') === 'builtin' && p.get('q') === 'glance'; })()`, 'views.views Open view applies defaults and clears view_id');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="flywheel.glance"]')) && !document.querySelector('[data-class-id="swarm.chat"]')`, 'catalog filtered by views.views defaults');
+
+      // Prebuilt declarative flywheel.glance: live preview, 1-click Fork, and Instantiate (Add to dashboard).
+      await trustedClick('[data-class-id="flywheel.glance"] [data-action="select-class"]');
+      await waitFor(`(document.querySelector('[data-part="view-surface"]')?.textContent || '').includes('Awaiting snapshot')`, 'flywheel.glance live preview');
+      await clickTab('[data-part="host-tabs"]', 'Inspect');
+      await waitFor(`(document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('flywheel.glance')`, 'flywheel.glance inspect');
+      assert.equal(await ev<boolean>(`const p = document.querySelector('[data-part="host-inspect"]'); return Boolean(p?.querySelector('[data-action="fork-class"]')) && !p?.querySelector('[data-action="delete-class"]') && !p?.querySelector('[data-action="edit-class"]');`), true);
+      await clickTab('[data-part="host-tabs"]', 'Preview');
+      await trustedClick('[data-action="host-fork-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-fork-dialog"] [data-part="fork-slug"]'))`, 'fork dialog open');
+      await setInputValue('[data-part="views-fork-dialog"] [data-part="fork-slug"]', 'fw-glance-copy');
+      await trustedClick('[data-action="confirm-fork"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'vc_fw-glance-copy'`, 'forked to vc_fw-glance-copy');
+      const forkGet = JSON.parse((await apiRaw(freshSrv.baseUrl, 'GET', '/api/views/classes/vc_fw-glance-copy')).text);
+      assert.equal(forkGet['record']['class']['origin'], 'user');
+      assert.equal(forkGet['record']['class']['ring'], 'ring3a');
+      await trustedClick('[data-class-id="flywheel.glance"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'flywheel.glance' && Boolean(document.querySelector('[data-action="host-add-instance"]'))`, 're-select flywheel.glance');
+      await trustedClick('[data-action="host-add-instance"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('tab') === 'dashboard' && (p.get('view_id') || '').startsWith('vi_'); })()`, 'flywheel.glance instantiated on dashboard');
+
+      // Live plugin disable/enable via /api/plugins/{name}/toggle revalidates catalog over SSE.
+      await trustedClick('[data-widget="views.host"] [data-action="close-detail"]');
+      await waitFor(`!new URLSearchParams(location.search).has('view_id')`, 'dashboard detail closed');
+      await clickTab('[data-part="catalog-tabs"]', 'Catalog');
+      await waitFor(`new URLSearchParams(location.search).get('tab') === 'catalog' && Boolean(document.querySelector('[data-part="catalog-search"]'))`, 'back on catalog tab');
+      await setInputValue('[data-part="catalog-search"]', '');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="oopviews.pulse"]'))`, 'oopviews.pulse visible before toggle');
+      assert.equal((await apiRaw(freshSrv.baseUrl, 'POST', '/api/plugins/oopviews/toggle', { enabled: false })).status, 200);
+      await waitFor(`!document.querySelector('[data-class-id="oopviews.pulse"]')`, 'oopviews.pulse dropped live on disable');
+      assert.equal((await apiRaw(freshSrv.baseUrl, 'POST', '/api/plugins/oopviews/toggle', { enabled: true })).status, 200);
+      await waitFor(`Boolean(document.querySelector('[data-class-id="oopviews.pulse"]'))`, 'oopviews.pulse restored live on enable');
+
+      // Configure tasks.tasks URL/filter defaults -> toast + updated Preview route -> 1-tap Open view.
+      await trustedClick('[data-class-id="tasks.tasks"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'tasks.tasks'`, 'tasks.tasks selected');
+      await clickTab('[data-part="host-tabs"]', 'Configure');
+      await waitFor(`Boolean(document.querySelector('[data-part="page-config-form"] [data-part="param-status"]'))`, 'tasks page config form');
+      await setInputValue('[data-part="page-config-form"] [data-part="param-status"]', 'todo');
+      await setInputValue('[data-part="page-config-form"] [data-part="param-q"]', 'alpha');
+      await trustedClick('[data-action="save-page-defaults"]');
+      await waitFor(`[...document.querySelectorAll('imp-toast')].some((t) => (t.textContent || '').includes('Saved Tasks defaults'))`, 'save defaults toast');
+      await clickTab('[data-part="host-tabs"]', 'Preview');
+      await waitFor(`(() => { const t = document.querySelector('[data-part="page-view-card"]')?.textContent || ''; return t.includes('status=todo') && t.includes('q=alpha'); })()`, 'preview route reflects saved defaults');
+      await trustedClick('[data-action="surface-open-view"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('view') === 'tasks' && p.get('status') === 'todo' && p.get('q') === 'alpha'; })()`, 'opened tasks with configured params');
+
+      // Mobile/compact viewports (443x862 and 375x812): list all 6, inspect/open, 0px overflow.
+      for (const [w, h, targetCid, targetView] of [
+        [443, 862, 'flywheel.flywheel', 'flywheel'],
+        [375, 812, 'workbench.settings', 'settings'],
+      ] as const) {
+        await setViewport(w, h, true);
+        await cdp.send('Page.navigate', { url: `${freshSrv.baseUrl}/?view=views` });
+        await waitFor(`Boolean(document.querySelector('[data-class-id="${targetCid}"]'))`, `catalog ${w}x${h}`);
+        const count = await ev<number>(`return ${JSON.stringify(expectedSix.map(([id]) => id))}.filter((id) => document.querySelector('[data-class-id="' + id + '"]')).length;`);
+        assert.equal(count, expectedSix.length, `all ${expectedSix.length} nav views listed at ${w}x${h}`);
+        await assertNoOverflow(`catalog ${w}x${h}`);
+        await trustedClick(`[data-class-id="${targetCid}"] [data-action="select-class"]`);
+        await waitFor(`Boolean(document.querySelector('[data-part="page-view-card"]'))`, `host ${targetCid} ${w}x${h}`);
+        await assertNoOverflow(`host ${targetCid} ${w}x${h}`);
+        await trustedClick('[data-action="surface-open-view"]');
+        await waitFor(`new URLSearchParams(location.search).get('view') === '${targetView}'`, `opened ${targetView} at ${w}x${h}`);
+      }
+
+      assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-357 page errors');
+      assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-357 console errors');
+      assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-357 HTTP >= 400 errors');
+    } finally {
+      await Promise.all([freshSrv.stop(), disSrv.stop()]);
+      rmSync(extTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('10b. unifies catalog filtering into a single-row <imp-filter-box> + omnibox ? shortcuts (tokens, deep links, SSE, a11y)', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+
+    // Seed isolated classes covering user/repo, active/deprecated/trashed, and literal foo:bar text.
+    const fbSrv = await startServer(SERVER_BIN!, true);
+    const fbApi = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
+      const r = await apiRaw(fbSrv.baseUrl, method, path, body);
+      assert.ok(r.status >= 200 && r.status < 300, `${method} ${path} -> ${r.status}: ${r.text}`);
+      return r.json ?? {};
+    };
+    try {
+      await fbApi('POST', '/api/views/classes', {
+        slug: 'fb-alpha', title: 'Alpha Beacon', description: 'Tracks foo:bar metrics',
+        paradigm: 'imp.markdown@1', spec: { content: 'Alpha' },
+      });
+      await fbApi('POST', '/api/views/classes', {
+        slug: 'fb-dep', title: 'Deprecated Digest', deprecated: true,
+        paradigm: 'imp.markdown@1', spec: { content: 'Old' },
+      });
+      await fbApi('POST', '/api/views/classes', {
+        slug: 'fb-repo', title: 'Repo Radar', origin: 'workspace_repo', tainted: true,
+        paradigm: 'imp.markdown@1', spec: { content: 'Repo' },
+      });
+      await fbApi('POST', '/api/views/classes', {
+        slug: 'fb-trash', title: 'Trashed Note', description: 'Archived foo entry',
+        paradigm: 'imp.markdown@1', spec: { content: 'Trash' },
+      });
+      const plan = await fbApi('GET', '/api/views/classes/vc_fb-trash/delete-plan?instance_policy=block_if_active&data_policy=trash_then_purge');
+      await fbApi('POST', '/api/views/classes/vc_fb-trash/delete', {
+        plan_hash: plan['plan_hash'], instance_policy: 'block_if_active', data_policy: 'trash_then_purge',
+      });
+
+      const listIds = () => ev<string[]>(`return [...document.querySelectorAll('[data-part="catalog-list"] [data-class-id]')].map((e) => e.dataset.classId);`);
+      await setViewport(443, 862, true);
+      await cdp.send('Page.navigate', { url: `${fbSrv.baseUrl}/?view=views` });
+      await waitFor(`Boolean(document.querySelector('[data-class-id="vc_fb-alpha"]'))`, 'catalog loaded');
+
+      // Default view shows only active classes (hides deprecated & trashed); trashed is already loaded in hub state.
+      const initIds = await listIds();
+      assert.ok(initIds.includes('vc_fb-alpha') && initIds.includes('vc_fb-repo') && initIds.includes('swarm.chat'));
+      assert.ok(!initIds.includes('vc_fb-dep') && !initIds.includes('vc_fb-trash'));
+
+      // Zero <imp-select> dropdowns in .vw-filter-bar, <imp-filter-box> mounted, no spurious active-filter pill.
+      const chrome = await ev<{ selects: number; tag: string; open: boolean; pill: boolean; hasOrigin: boolean; hasStatus: boolean; hasPopover: boolean }>(`
+        const fb = document.querySelector('[data-part="catalog-search"]');
+        return {
+          selects: document.querySelectorAll('.vw-filter-bar imp-select, .vw-filter-bar select').length,
+          tag: fb?.tagName || '',
+          open: Boolean(fb?.open && !fb?.hidden),
+          pill: Boolean(document.querySelector('[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="views"]')),
+          hasOrigin: Boolean(document.querySelector('[data-part="catalog-origin"]')),
+          hasStatus: Boolean(document.querySelector('[data-part="catalog-status"]')),
+          hasPopover: Boolean(document.querySelector('[data-part="catalog-filter-popover"]')),
+        };
+      `);
+      assert.deepEqual(chrome, { selects: 0, tag: 'IMP-FILTER-BOX', open: true, pill: false, hasOrigin: false, hasStatus: false, hasPopover: false });
+
+      // Single-row compact layout, 0px overflow, >= 44px coarse targets, >= 11px font floor, LTR/RTL, dark/light.
+      for (const [w, h, mobile] of [[375, 812, true], [443, 862, true], [1024, 768, false], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          for (const theme of ['terminal-one-dark', 'warm-paper'] as const) {
+            await ev(`
+              document.documentElement.dir = ${JSON.stringify(dir)};
+              document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            `);
+            const m = await ev<{
+              barH: number; rowH: number; btnH: number; btnW: number; sameLine: boolean;
+              docOv: number; barOv: number; scVis: boolean; inpH: number; minFs: number;
+              fg: string; bg: string;
+            }>(`
+              const bar = document.querySelector('.vw-filter-bar');
+              const inp = bar.querySelector('imp-input');
+              const sc = bar.querySelector('[data-part="shortcuts"]');
+              const btn = bar.querySelector('[data-action="toggle-filter-shortcuts"]');
+              const ctrl = bar.querySelector('imp-input [data-part="control"]');
+              const br = bar.getBoundingClientRect();
+              const rr = inp.getBoundingClientRect();
+              const tr = btn.getBoundingClientRect();
+              const cr = ctrl.getBoundingClientRect();
+              const ccs = getComputedStyle(ctrl);
+              const ics = getComputedStyle(inp);
+              return {
+                barH: br.height, rowH: rr.height, btnH: tr.height, btnW: tr.width,
+                sameLine: Math.abs((rr.top + rr.height / 2) - (tr.top + tr.height / 2)) <= 4 && br.height <= Math.max(rr.height, tr.height) + 2,
+                docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+                barOv: Math.max(0, bar.scrollWidth - bar.clientWidth),
+                scVis: Boolean(sc && getComputedStyle(sc).display !== 'none'),
+                inpH: cr.height,
+                minFs: parseFloat(ccs.fontSize),
+                fg: ccs.color, bg: ics.backgroundColor,
+              };
+            `);
+            const tag = `${w}x${h} ${dir} ${theme}`;
+            assert.equal(m.sameLine, true, `single-row filter bar at ${tag}: ${JSON.stringify(m)}`);
+            assert.equal(m.scVis, false, `shortcuts collapsed at rest at ${tag}`);
+            assert.equal(m.docOv, 0, `0px doc overflow at ${tag}`);
+            assert.ok(m.barOv <= 1, `0px filter bar overflow at ${tag}: ${m.barOv}`);
+            assert.ok(m.minFs >= 11, `font floor >= 11px at ${tag}: ${m.minFs}`);
+            assert.ok(m.fg && m.bg && m.fg !== m.bg, `distinct fg/bg at ${tag}`);
+            if (mobile) {
+              assert.ok(m.inpH >= 43.5 && m.btnH >= 43.5 && m.btnW >= 43.5, `>= 44px touch targets at ${tag}: ${JSON.stringify(m)}`);
+            }
+          }
+        }
+      }
+      await ev(`document.documentElement.dir = 'ltr'; document.documentElement.dataset.theme = 'terminal-one-dark';`);
+      await setViewport(443, 862, true);
+
+      // Optional screenshot capture for visual inspection when IMP_VIEWS_SHOT_DIR is set.
+      const shotDir = process.env['IMP_VIEWS_SHOT_DIR']?.trim();
+      if (shotDir) {
+        mkdirSync(shotDir, { recursive: true });
+        const png = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(shotDir, 'views_filter_443x862.png'), Buffer.from(String(png['data']), 'base64'));
+      }
+
+      // Structured tokens + aliases + multi-word free text + unknown foo:bar + URL sync.
+      await setInputValue('[data-part="catalog-search"]', 'is:trashed');
+      await waitFor(`new URLSearchParams(location.search).get('status') === 'trashed' && !new URLSearchParams(location.search).get('q')`, 'is:trashed URL sync');
+      assert.deepEqual(await listIds(), ['vc_fb-trash']);
+
+      await setInputValue('[data-part="catalog-search"]', 'status:deprecated');
+      await waitFor(`new URLSearchParams(location.search).get('status') === 'deprecated'`, 'status:deprecated URL sync');
+      assert.deepEqual(await listIds(), ['vc_fb-dep']);
+
+      await setInputValue('[data-part="catalog-search"]', 'status:all');
+      await waitFor(`new URLSearchParams(location.search).get('status') === 'all'`, 'status:all URL sync');
+      const allIds = await listIds();
+      assert.ok(allIds.includes('vc_fb-alpha') && allIds.includes('vc_fb-dep') && allIds.includes('vc_fb-trash'));
+
+      await setInputValue('[data-part="catalog-search"]', 'ORIGIN:repo');
+      await waitFor(`new URLSearchParams(location.search).get('origin') === 'workspace_repo' && !new URLSearchParams(location.search).get('status')`, 'origin:repo URL sync');
+      assert.deepEqual(await listIds(), ['vc_fb-repo']);
+
+      await setInputValue('[data-part="catalog-search"]', 'origin:user alpha foo:bar');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('origin') === 'user' && p.get('q') === 'alpha foo:bar'; })()`, 'multi-word + unknown token URL sync');
+      assert.deepEqual(await listIds(), ['vc_fb-alpha']);
+
+      // Clearable input (x) button resets both text and facet filters in one tap (and meets >= 44px on mobile).
+      const clrRect = await ev<{ w: number; h: number }>(`
+        const r = document.querySelector('[data-part="catalog-search"] [data-part="clear"]').getBoundingClientRect();
+        return { w: r.width, h: r.height };
+      `);
+      assert.ok(clrRect.w >= 43.5 && clrRect.h >= 43.5, `clear button >= 44px: ${JSON.stringify(clrRect)}`);
+      await trustedClick('[data-part="catalog-search"] [data-part="clear"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); return !p.get('origin') && !p.get('status') && !p.get('q'); })()`, 'clear button resets URL');
+      assert.ok((await listIds()).includes('swarm.chat'));
+
+      // Deep-link hydration without lost filters or duplicate tokens + filtered-empty Clear filter CTA.
+      await cdp.send('Page.navigate', { url: `${fbSrv.baseUrl}/?view=views&origin=plugin&status=trashed&q=origin:plugin%20foo` });
+      await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'deep-link filtered empty');
+      const hydrated = await ev<{ val: string; cta: string; pill: string }>(`
+        return {
+          val: document.querySelector('[data-part="catalog-search"] input')?.value || '',
+          cta: (document.querySelector('[data-action="clear-filters"]')?.textContent || '').trim(),
+          pill: (document.querySelector('[data-part="active-filter"][data-scope-id="views"] .imp-wb-active-filter-label')?.textContent || '').trim(),
+        };
+      `);
+      assert.equal(hydrated.val, 'origin:plugin status:trashed foo');
+      assert.equal(hydrated.cta, 'Clear filter');
+      assert.equal(hydrated.pill, 'foo \u00b7 Plugin \u00b7 Trashed');
+      await trustedClick('[data-action="clear-filters"]');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="vc_fb-alpha"]')) && !new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q')`, 'Clear filter resets all');
+
+      // On-demand <imp-filter-box> shortcut chips (touch targets, font floor, toggle, Escape clear + collapse).
+      await trustedClick('[data-action="toggle-filter-shortcuts"]');
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'true'`, 'shortcuts expanded');
+      const chipAudit = await ev<{ ids: string[]; small: string[]; tinyFs: number[]; docOv: number }>(`
+        const chips = [...document.querySelectorAll('[data-part="catalog-search"] [data-part="shortcut"]')];
+        const small = [];
+        const tinyFs = [];
+        for (const c of chips) {
+          const b = c.querySelector('.imp-chip-btn') || c;
+          const r = b.getBoundingClientRect();
+          if (r.width < 43.5 || r.height < 43.5) small.push(c.dataset.shortcutId + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          const fs = parseFloat(getComputedStyle(b).fontSize);
+          if (fs < 11) tinyFs.push(fs);
+        }
+        return {
+          ids: chips.map((c) => c.dataset.shortcutId || ''),
+          small, tinyFs,
+          docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        };
+      `);
+      assert.deepEqual(chipAudit.ids, ['origin:user', 'origin:builtin', 'origin:plugin', 'origin:workspace_repo', 'status:deprecated', 'status:trashed', 'status:all']);
+      assert.deepEqual(chipAudit.small, [], 'shortcut chips >= 44px on mobile');
+      assert.deepEqual(chipAudit.tinyFs, [], 'shortcut chips >= 11px font');
+      assert.equal(chipAudit.docOv, 0, '0px overflow with shortcuts expanded');
+      if (shotDir) {
+        const png = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(shotDir, 'views_filter_443x862_open.png'), Buffer.from(String(png['data']), 'base64'));
+      }
+      await trustedClick('[data-part="catalog-search"] [data-shortcut-id="status:trashed"] .imp-chip-btn');
+      await waitFor(`new URLSearchParams(location.search).get('status') === 'trashed'`, 'shortcut chip sets status=trashed');
+      assert.deepEqual(await listIds(), ['vc_fb-trash']);
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="catalog-search"] input')?.value || '';`), 'status:trashed');
+      assert.equal(await ev<string>(`return getComputedStyle(document.querySelector('[data-part="catalog-search"]'), '::after').content;`), 'none', 'active dot stays scoped to toggle button');
+
+      // First Escape clears filter; second Escape collapses shortcuts while keeping <imp-filter-box> open.
+      await ev(`document.querySelector('[data-part="catalog-search"] input')?.focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(`!new URLSearchParams(location.search).get('status') && document.querySelector('[data-part="catalog-search"] input')?.value === ''`, 'first Escape clears');
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'false'`, 'second Escape collapses shortcuts');
+      assert.equal(await ev<boolean>(`const fb = document.querySelector('[data-part="catalog-search"]'); return Boolean(fb?.open && !fb?.hidden);`), true);
+
+      // Workbench omnibox `?` page search exposes the same facet shortcuts & clears cleanly.
+      await trustedClick('#workbench-omnibox [data-part="input"]');
+      await cdp.send('Input.insertText', { text: '?' });
+      await waitFor(`Boolean(document.querySelector('#workbench-omnibox[data-page-search][data-search-view="views"] [data-part="page-filters"] [data-shortcut-id="status:deprecated"]'))`, 'omnibox ? surfaces Views shortcuts');
+      await ev(`document.querySelector('#workbench-omnibox[data-page-search] [data-shortcut-id="status:deprecated"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });`);
+      await trustedClick('#workbench-omnibox[data-page-search] [data-shortcut-id="status:deprecated"]');
+      await waitFor(`!document.querySelector('#workbench-omnibox[data-page-search]') && new URLSearchParams(location.search).get('status') === 'deprecated'`, 'omnibox ? shortcut applies status=deprecated');
+      assert.deepEqual(await listIds(), ['vc_fb-dep']);
+      await trustedClick('[data-part="active-filters"] [data-action="clear-active-filter"][data-scope-id="views"]');
+      await waitFor(`!new URLSearchParams(location.search).get('status') && Boolean(document.querySelector('[data-class-id="vc_fb-alpha"]'))`, 'omnibox pill clears filter');
+
+      // preserveDom keeps raw alias/trailing-space value, focus, caret selection, and CLS <= 0.01 across SSE + URL echo.
+      await ev(`
+        const inp = document.querySelector('[data-part="catalog-search"] input');
+        inp.focus();
+        inp.value = 'origin:repo ';
+        inp.setSelectionRange(3, 7);
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      `);
+      await waitFor(`new URLSearchParams(location.search).get('origin') === 'workspace_repo'`, 'debounced URL echo');
+      await ev(`
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__vwCls = 0;
+        window.__vwPo = new PerformanceObserver((l) => {
+          for (const e of l.getEntries()) if (!e.hadRecentInput) window.__vwCls += e.value;
+        });
+        window.__vwPo.observe({ type: 'layout-shift', buffered: false });
+      `);
+      await fbApi('POST', '/api/views/classes', {
+        slug: 'fb-repo-sse', title: 'Repo SSE', origin: 'workspace_repo', tainted: true,
+        paradigm: 'imp.markdown@1', spec: { content: 'Live' },
+      });
+      await waitFor(`Boolean(document.querySelector('[data-class-id="vc_fb-repo-sse"]'))`, 'SSE repo class visible');
+      const sseState = await ev<{ focused: boolean; val: string; start: number | null; end: number | null; cls: number }>(`
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const inp = document.querySelector('[data-part="catalog-search"] input');
+        const out = { focused: document.activeElement === inp, val: inp.value, start: inp.selectionStart, end: inp.selectionEnd };
+        inp.blur();
+        await new Promise((r) => requestAnimationFrame(r));
+        inp.focus();
+        await new Promise((r) => requestAnimationFrame(r));
+        window.__vwPo?.disconnect();
+        return { ...out, cls: window.__vwCls };
+      `);
+      assert.equal(sseState.focused, true);
+      assert.equal(sseState.val, 'origin:repo ');
+      assert.equal(sseState.start, 3);
+      assert.equal(sseState.end, 7);
+      assert.ok(sseState.cls <= 0.01, `CLS <= 0.01 across SSE: ${sseState.cls}`);
+
+      assert.deepEqual(pageErrors.slice(pBefore), [], 'zero filter-bar page errors');
+      assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero filter-bar console errors');
+      assert.deepEqual(httpErrors.slice(hBefore), [], 'zero filter-bar HTTP >= 400 errors');
+    } finally {
+      await fbSrv.stop();
+    }
+  });
+
+  it('11. M3: cross-view selection + cycle rejection, overlays + class-delete cleanup, owns_trigger auto-sleep & reap, LKG pin + migration, staged widening confirm-gate, offline E_OFFLINE_ONE_WAY, and responsive viewports', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+
+    // Seed shared task node (must remain untouched on class deletion).
+    const sharedTask = await apiJson('POST', '/api/tasks', {
+      title: 'Shared M3 task',
+      status: 'todo',
+      priority: 1,
+      allow_unbound: true,
+    });
+    const sharedId = String(((sharedTask['task'] as Record<string, unknown> | undefined)?.['id']) ?? sharedTask['id']);
+    assert.ok(sharedId.length > 0, 'seeded shared task id');
+
+    // Create M3 View Class with params, overlays enabled, and shared_reads on `task`.
+    const m3Spec = {
+      schemaVersion: 1,
+      id: 'm3-hub',
+      title: 'M3 Hub',
+      params: { status_filter: { default: 'all' }, selected_id: { default: '' } },
+      capabilities: { capabilities: ['ui.read', 'state.read'], reads: ['*'] },
+      root: {
+        id: 'root', tag: 'imp-stack', props: { direction: 'column', gap: '2' },
+        children: [{ id: 'info', tag: 'imp-callout', props: { tone: 'info', title: 'M3 Hub' } }],
+      },
+    };
+    const clsSave = await apiJson('POST', '/api/views/classes', {
+      slug: 'm3-hub',
+      title: 'M3 Hub',
+      paradigm: 'imp.doc@1',
+      spec: m3Spec,
+      params_schema: {
+        status_filter: { type: 'string', default: 'all', enum: ['all', 'open', 'blocked'] },
+        legacy_mode: { type: 'string', required: true },
+      },
+      capabilities: { capabilities: ['ui.read', 'state.read'], reads: ['*'] },
+      data_ownership: {
+        shared_reads: [{ kind: 'nodes', tags: ['task'] }],
+        owned_data: { annotations_enabled: true, saved_filters_enabled: true },
+      },
+    });
+    const clsRec = clsSave['record'] as Record<string, unknown>;
+    assert.ok(clsRec);
+
+    // Create source + follower sibling dashboard instances + verify live selection & param link + cycle rejection.
+    const srcInst = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_m3-hub', workspace_id: 'default', surface: 'grid', title_override: 'M3 Source',
+      param_values: { status_filter: 'blocked', legacy_mode: 'fast' },
+    });
+    const srcId = String((srcInst['instance'] as Record<string, unknown>)['id']);
+    const dstInst = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_m3-hub', workspace_id: 'default', surface: 'grid', title_override: 'M3 Follower',
+      param_values: { status_filter: 'all', legacy_mode: 'custom' },
+      follows_selection_of: srcId,
+      link_bindings: [{ from_instance: srcId, source_key: 'status_filter', target_param: 'status_filter' }],
+    });
+    const dstId = String((dstInst['instance'] as Record<string, unknown>)['id']);
+    assert.equal(dstInst['follows_selection_of'], srcId);
+
+    const cycRes = await apiRaw(srv.baseUrl, 'POST', `/api/views/instances/${encodeURIComponent(srcId)}`, {
+      follows_selection_of: dstId,
+    });
+    assert.equal(cycRes.status, 400, `expected 400 cycle: ${cycRes.status} ${cycRes.text}`);
+    assert.match(cycRes.text, /E_VIEW_LINK_CYCLE/);
+
+    const selRes = await apiJson('POST', `/api/views/instances/${encodeURIComponent(srcId)}/select`, {
+      selection: [{ id: sharedId, field: 'status_filter', value: 'blocked' }],
+    });
+    assert.deepEqual(selRes['follower_instance_ids'], [dstId]);
+
+    const openViews = async (query: string): Promise<void> => {
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/${query}` });
+    };
+
+    await openViews('?view=views&tab=dashboard');
+    await waitFor(
+      `document.querySelector('[data-instance-id=${JSON.stringify(dstId)}] [data-part="view-surface"]')?.getAttribute('data-active-selection') === ${JSON.stringify(sharedId)}`,
+      'follower tile reflects cross-filtered selection',
+    );
+    assert.equal(
+      await ev<string | null>(`return document.querySelector('[data-instance-id=${JSON.stringify(dstId)}] [data-part="view-surface"]')?.getAttribute('data-linked-from') ?? null;`),
+      srcId,
+    );
+
+    // Overlays: annotation + saved filter + rollup (ETag 304 on list).
+    const annSave = await apiJson('POST', '/api/views/annotations', {
+      class_id: 'vc_m3-hub', instance_id: srcId, target_id: sharedId, note: 'Track closely', starred: true,
+    });
+    assert.equal(annSave['created'], true);
+    const annGet = await apiRaw(srv.baseUrl, 'GET', '/api/views/annotations?class_id=vc_m3-hub');
+    assert.equal(annGet.status, 200);
+    const annEtag = annGet.headers.get('etag') ?? '';
+    assert.ok(annEtag.startsWith('W/'));
+    assert.equal((await apiRaw(srv.baseUrl, 'GET', '/api/views/annotations?class_id=vc_m3-hub', undefined, { 'if-none-match': annEtag })).status, 304);
+
+    const sfSave = await apiJson('POST', '/api/views/saved-filters', {
+      class_id: 'vc_m3-hub', instance_id: srcId, name: 'Blocked only', filters: { status_filter: 'blocked' },
+    });
+    assert.equal(sfSave['created'], true);
+    const rolSave = await apiJson('POST', '/api/views/rollups', {
+      class_id: 'vc_m3-hub', name: 'tasks_by_status', grain: 'status',
+      source_query: { tags: ['task'], group_by: 'status', limit: 100, metrics: [{ id: 'n', agg: 'count' }] },
+    });
+    assert.equal(rolSave['created'], true);
+
+    // owns_trigger: starts auto-sleeping (0 attachments), wakes on presence=true, sleeps on presence=false.
+    const trgSave = await apiJson('POST', '/api/views/triggers', {
+      class_id: 'vc_m3-hub', name: 'm3-sync', every_secs: 120, cmd: 'echo sync',
+      budget: { min_interval_ms: 60_000, max_runs_per_day: 24, max_tokens_per_run: 0 },
+      source_uri: 'https://example.invalid/feed',
+    });
+    const trgItem = trgSave['item'] as Record<string, unknown>;
+    const trgId = String(trgItem['trigger_id']);
+    assert.equal(trgItem['sleeping'], true);
+    assert.equal(trgItem['sleep_reason'], 'idle_no_attachments');
+    const wake = await apiJson('POST', '/api/views/triggers/presence', { instance_id: srcId, client_id: 'cdp_tab_1', subscribed: true });
+    assert.deepEqual(wake['woke_trigger_ids'], [trgId]);
+    const sleep = await apiJson('POST', '/api/views/triggers/presence', { instance_id: srcId, client_id: 'cdp_tab_1', subscribed: false });
+    assert.deepEqual(sleep['slept_trigger_ids'], [trgId]);
+
+    // Tainted class trigger rejection (E_TAINT_BLOCKED).
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'm3-tainted', title: 'M3 Tainted', paradigm: 'imp.markdown@1', tainted: true,
+      spec: { title: 'Tainted', content: 'Read only' },
+    });
+    const taintTrg = await apiRaw(srv.baseUrl, 'POST', '/api/views/triggers', {
+      class_id: 'vc_m3-tainted', name: 'bad-sync', every_secs: 120, cmd: 'echo no',
+      budget: { min_interval_ms: 60_000, max_runs_per_day: 10, max_tokens_per_run: 0 },
+    });
+    assert.equal(taintTrg.status, 403);
+    assert.match(taintTrg.text, /E_TAINT_BLOCKED/);
+
+    // Breaking class update v2 with map_value + rename: srcInst migrates ('fast'->'turbo'), dstInst ('custom') LKG-pins to v1.
+    const v2Save = await apiJson('POST', '/api/views/classes', {
+      slug: 'm3-hub', title: 'M3 Hub', paradigm: 'imp.doc@1', spec: m3Spec,
+      params_schema: {
+        status_filter: { type: 'string', default: 'all', enum: ['all', 'open', 'blocked'] },
+        exec_mode: { type: 'string', required: true, enum: ['turbo', 'safe'] },
+      },
+      param_migrations: [
+        { from_version: 1, to_version: 2, op: 'rename', param: 'legacy_mode', to_param: 'exec_mode' },
+        { from_version: 1, to_version: 2, op: 'map_value', param: 'exec_mode', value_map: { fast: 'turbo' } },
+      ],
+      capabilities: { capabilities: ['ui.read', 'state.read'], reads: ['*'] },
+      data_ownership: {
+        shared_reads: [{ kind: 'nodes', tags: ['task'] }],
+        owned_data: { annotations_enabled: true, saved_filters_enabled: true },
+      },
+    });
+    assert.deepEqual(v2Save['migrated_instance_ids'], [srcId]);
+    assert.deepEqual(v2Save['lkg_pinned_instance_ids'], [dstId]);
+
+    // Open LKG-pinned dstInst -> see migration banner -> one-click upgrade to v2.
+    await openViews(`?view=views&view_id=${encodeURIComponent(dstId)}`);
+    await waitFor(`Boolean(document.querySelector('[data-part="migration-banner"] [data-action="upgrade-instance-lkg"]'))`, 'LKG migration banner visible');
+    await trustedClick(`[data-part="migration-banner"] [data-action="upgrade-instance-lkg"]`);
+    await waitFor(
+      `document.querySelector('[data-widget="views.host"] [data-part="view-surface"]')?.getAttribute('data-effective-version') === '2' && !document.querySelector('[data-part="migration-banner"]')`,
+      'one-click LKG upgrade promoted instance to v2',
+    );
+    let dstUpgraded = false;
+    for (let i = 0; i < 40 && !dstUpgraded; i++) {
+      const list = (await apiJson('GET', '/api/views/instances?class_id=vc_m3-hub'))['instances'] as Array<{ instance: Record<string, unknown> }>;
+      const found = list.find((r) => r.instance['id'] === dstId)?.instance;
+      if (found?.['upgrade_policy'] === 'follow_latest' && (found['param_values'] as Record<string, unknown>)?.['exec_mode'] === 'turbo') {
+        dstUpgraded = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(dstUpgraded, true, 'one-click LKG upgrade persisted to Store');
+
+    // Capability-widening v3 -> held in staged_version=3 (LKG stays v2); offline E_OFFLINE_ONE_WAY; trusted <imp-confirm-gate> approves v3.
+    const v3Save = await apiJson('POST', '/api/views/classes', {
+      slug: 'm3-hub', title: 'M3 Hub', paradigm: 'imp.doc@1',
+      spec: { ...m3Spec, capabilities: { capabilities: ['ui.read', 'state.read', 'state.write:tasks'], reads: ['*'], writes: ['tasks'] } },
+      params_schema: {
+        status_filter: { type: 'string', default: 'all', enum: ['all', 'open', 'blocked'] },
+        exec_mode: { type: 'string', required: true, enum: ['turbo', 'safe'] },
+      },
+      capabilities: { capabilities: ['ui.read', 'state.read', 'state.write:tasks'], reads: ['*'], writes: ['tasks'] },
+      data_ownership: {
+        shared_reads: [{ kind: 'nodes', tags: ['task'] }],
+        owned_data: { annotations_enabled: true, saved_filters_enabled: true },
+      },
+    });
+    assert.equal(v3Save['staged_for_approval'], true);
+    assert.equal(((v3Save['record'] as Record<string, unknown>)['class'] as Record<string, unknown>)['lkg_version'], 2);
+
+    await openViews(`?view=views&view_id=${encodeURIComponent(srcId)}&section=inspect`);
+    await waitFor(`Boolean(document.querySelector('[data-part="staged-widening-banner"] [data-action="open-staged-gate"]'))`, 'staged widening banner visible');
+    await waitFor(
+      `Boolean(document.querySelector('[data-part="annotations-list"]')) && Boolean(document.querySelector('[data-part="saved-filters-list"]')) && Boolean(document.querySelector('[data-part="rollups-list"]')) && Boolean(document.querySelector('[data-part="triggers-list"]'))`,
+      'overlays & triggers rendered in inspector',
+    );
+
+    // Offline approve_staged fails closed with 403 E_OFFLINE_ONE_WAY.
+    const offApprove = await apiRaw(srv.baseUrl, 'POST', '/api/views/classes/vc_m3-hub/approve-staged', { staged_version: 3, offline: true });
+    assert.equal(offApprove.status, 403, `expected 403 E_OFFLINE_ONE_WAY: ${offApprove.status} ${offApprove.text}`);
+    assert.match(offApprove.text, /E_OFFLINE_ONE_WAY/);
+
+    await trustedClick(`[data-part="staged-widening-banner"] [data-action="open-staged-gate"]`);
+    await waitFor(`(() => { const g = document.querySelector('[data-part="staged-widening-gate"]'); return Boolean(g && !g.hidden && g.open && !g.guarded); })()`, 'staged confirm gate armed');
+    await trustedClick(`[data-part="staged-widening-gate"] [data-part="confirm"]`);
+    await waitFor(`!document.querySelector('[data-part="staged-widening-banner"]')`, 'staged v3 approved via confirm-gate');
+    const afterApprove = await apiJson('GET', '/api/views/classes/vc_m3-hub');
+    assert.equal(((afterApprove['record'] as Record<string, unknown>)['class'] as Record<string, unknown>)['lkg_version'], 3);
+
+    // Responsive check at 375x812, 443x862, 1440x900 with zero horizontal overflow.
+    for (const [w, h] of [[375, 812], [443, 862], [1440, 900]] as const) {
+      await setViewport(w, h, w < 600);
+      const overflow = await ev<number>(`return Math.max(0, document.documentElement.scrollWidth - window.innerWidth);`);
+      assert.equal(overflow, 0, `0px overflow at ${w}x${h}`);
+    }
+
+    // Class delete cascades instances, purges all 3 overlay kinds, reaps owns_trigger, leaves shared_reads intact.
+    const delPlan = await apiJson('GET', '/api/views/classes/vc_m3-hub/delete-plan?instance_policy=cascade_remove&data_policy=purge_now');
+    assert.deepEqual(delPlan['owned_triggers'], [trgId]);
+    const sum = delPlan['owned_data_summary'] as Record<string, unknown>;
+    assert.equal(sum['view_annotations'], 1);
+    assert.equal(sum['view_saved_filters'], 1);
+    assert.equal(sum['view_rollups'], 1);
+    const delResp = await apiJson('POST', '/api/views/classes/vc_m3-hub/delete', {
+      plan_hash: delPlan['plan_hash'], instance_policy: 'cascade_remove', data_policy: 'purge_now', confirm_slug: 'm3-hub',
+    });
+    assert.deepEqual(delResp['reaped_trigger_ids'], [trgId]);
+    assert.equal((delResp['purged_owned_node_ids'] as unknown[]).length, 3);
+    assert.equal((delResp['shared_reads_untouched'] as unknown[]).length, 1);
+    const trgAfter = await apiJson('GET', '/api/views/triggers?class_id=vc_m3-hub');
+    assert.deepEqual(trgAfter['triggers'], []);
+    const sharedStill = await apiRaw(srv.baseUrl, 'GET', `/api/tasks/${encodeURIComponent(sharedId)}`);
+    assert.equal(sharedStill.status, 200, 'shared_reads task untouched by class deletion');
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero M3 page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero M3 console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero M3 HTTP >= 400 errors');
+  });
+
+  it('12. enforces high-density layout, single-row chrome, filter shortcuts, zero icon+word buttons, and a11y (375/443/1024/1440)', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+    const shellChrome = ['#pane-topbar', '#pane-bottombar', '#pane-omnibox', '.imp-wb-omnibox-dock'] as const;
+    const densityEval: DensityCdpEval = {
+      send: (m, p) => cdp.send(m, p),
+      async eval<T>(expression: string): Promise<T> {
+        const out = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+        const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+        if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'eval error');
+        return (out['result'] as { value?: T } | undefined)?.value as T;
+      },
+    };
+
+    // Seed compact-audit classes (2-revision user class with empty overlays, tainted class, trashed class, 1 tile).
+    const userDesc = 'Detailed operational summary reserved for the inspector pane.';
+    const u1 = await apiJson('POST', '/api/views/classes', {
+      slug: 'dense-user', title: 'Dense User', description: userDesc, paradigm: 'imp.markdown@1',
+      spec: { title: 'Dense User', content: 'v1 body', empty_label: 'Empty' },
+      data_ownership: { shared_reads: [{ kind: 'nodes', tags: ['task'] }], owned_data: { annotations_enabled: true, saved_filters_enabled: true } },
+    });
+    const u1Ver = ((u1['record'] as Record<string, unknown>)['node_version']) as number;
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'dense-user', title: 'Dense User', description: userDesc, paradigm: 'imp.markdown@1',
+      spec: { title: 'Dense User', content: 'v2 body', empty_label: 'Empty' },
+      summary: 'Second rev', expected_version: u1Ver,
+      data_ownership: { shared_reads: [{ kind: 'nodes', tags: ['task'] }], owned_data: { annotations_enabled: true, saved_filters_enabled: true } },
+    });
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'dense-taint', title: 'Dense Taint', description: 'Untrusted note', paradigm: 'imp.markdown@1',
+      tainted: true, spec: { title: 'Dense Taint', content: 'Read only', empty_label: 'Empty' },
+    });
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'dense-trash', title: 'Dense Trash', description: 'To be trashed', paradigm: 'imp.markdown@1',
+      spec: { title: 'Dense Trash', content: 'Archived', empty_label: 'Empty' },
+    });
+    const trPlan = await apiJson('GET', '/api/views/classes/vc_dense-trash/delete-plan?instance_policy=block_if_active&data_policy=trash_then_purge');
+    await apiJson('POST', '/api/views/classes/vc_dense-trash/delete', {
+      plan_hash: trPlan['plan_hash'], instance_policy: 'block_if_active', data_policy: 'trash_then_purge',
+    });
+    const dInst = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_dense-user', workspace_id: 'default', surface: 'grid', title_override: 'Dense Tile',
+    });
+    const dInstId = String((dInst['instance'] as Record<string, unknown>)['id']);
+
+    const assertNoIconWordButtons = async (label: string): Promise<void> => {
+      const bad = await ev<{ combos: string[]; missingMeta: string[] }>(`
+        const combos = [], missingMeta = [];
+        const sel = ':is(.vw-root, .vw-dialog) :is(imp-button, button:not(.vw-row-main):not([role="combobox"]))';
+        for (const b of document.querySelectorAll(sel)) {
+          if (b.closest('[data-part="view-surface"] .vw-doc-mount')) continue;
+          const icons = [...b.querySelectorAll('svg, imp-icon')].filter((ic) => {
+            if (ic.closest('[data-part="overlay"]')) return false;
+            for (let p = ic; p && p !== b; p = p.parentElement) if (p.hasAttribute('hidden')) return false;
+            return true;
+          });
+          const text = [...b.childNodes]
+            .filter((n) => !(n instanceof Element && (n.matches('[data-part="overlay"], svg, imp-icon') || n.hasAttribute('hidden'))))
+            .map((n) => (n.textContent || '').trim())
+            .join(' ')
+            .trim();
+          const id = b.dataset?.action || b.dataset?.part || b.className || b.tagName;
+          if (icons.length > 0 && text.length > 0) combos.push(id + ':' + JSON.stringify(text));
+          if (b.tagName === 'IMP-BUTTON' && (b.hasAttribute('icon-only') || (icons.length > 0 && !text))) {
+            const al = (b.getAttribute('aria-label') || '').trim();
+            const ti = (b.getAttribute('title') || '').trim();
+            if (!al || !ti) missingMeta.push(id + '(aria=' + JSON.stringify(al) + ',title=' + JSON.stringify(ti) + ')');
+          }
+        }
+        return { combos, missingMeta };
+      `);
+      assert.deepEqual(bad.combos, [], `icon+word buttons at ${label}`);
+      assert.deepEqual(bad.missingMeta, [], `icon-only buttons missing aria-label/title at ${label}`);
+    };
+
+    const assertSingleRow = async (selector: string, label: string): Promise<void> => {
+      const res = await ev<{ found: boolean; wrap: string; spread: number; ov: number; h: number }>(`
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { found: false, wrap: '', spread: 0, ov: 0, h: 0 };
+        const cs = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const kids = [...el.children].filter((c) => {
+          if (c.hasAttribute('hidden') || c.hasAttribute('popover')) return false;
+          const kcs = getComputedStyle(c);
+          if (kcs.display === 'none' || kcs.position === 'fixed' || kcs.position === 'absolute') return false;
+          const kr = c.getBoundingClientRect();
+          return kr.width > 0 && kr.height > 0;
+        });
+        const ys = kids.map((c) => { const kr = c.getBoundingClientRect(); return kr.top + kr.height / 2; });
+        const spread = ys.length > 1 ? Math.max(...ys) - Math.min(...ys) : 0;
+        return { found: true, wrap: cs.flexWrap, spread: Math.round(spread * 10) / 10, ov: el.scrollWidth - el.clientWidth, h: Math.round(r.height) };
+      `);
+      assert.equal(res.found, true, `missing ${selector} at ${label}`);
+      assert.equal(res.wrap, 'nowrap', `${selector} must be nowrap at ${label}`);
+      assert.ok(res.spread <= 4, `${selector} wrapped (spread=${res.spread}px, h=${res.h}px) at ${label}`);
+      assert.ok(res.ov <= 1, `${selector} overflow ${res.ov}px at ${label}`);
+    };
+
+    const pressEscape = async (): Promise<void> => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    };
+
+    const clsInj = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_OBSERVER_INIT_JS });
+    const clsInjId = clsInj['identifier'];
+    const receipts: string[] = [];
+    try {
+      // Dismiss any leftover ui_construct split sessions from earlier tests before measuring viewport density.
+      await ev(`while (window.__impWorkbench?.constructions?.dismissActive?.()) {}`).catch(() => {});
+      // 1. Catalog across 375/443/1024/1440, dark/light, LTR/RTL.
+      const vps = [
+        [375, 812, true, 8],
+        [443, 862, true, 9],
+        [1024, 768, false, 10],
+        [1440, 900, false, 10],
+      ] as const;
+      for (const [w, h, mobile, minAf] of vps) {
+        await setViewport(w, h, mobile);
+        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
+        await waitFor(`Boolean(document.querySelector('[data-class-id="vc_dense-user"]') && document.querySelector('[data-class-id="swarm.chat"]'))`, `catalog ${w}x${h}`);
+        await ev(`
+          const r = document.documentElement;
+          r.dataset.theme = 'terminal-one-dark';
+          r.dataset.scheme = 'dark';
+          r.style.colorScheme = 'dark';
+          r.dataset.contrast = 'normal';
+          r.dir = 'ltr';
+          await new Promise((res) => setTimeout(res, 120));
+        `);
+        await resetDensityCls(densityEval);
+        await ev(`await new Promise((res) => setTimeout(res, 120));`);
+        const rep = await auditLayoutDensity(densityEval, {
+          name: `views@${w}x${h}-dark-ltr`,
+          mobile,
+          scopeSelector: '[data-widget="views.catalog"]',
+          scrollerSelector: '.vw-catalog .vw-scroll',
+          chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+          hitOverlapSelectors: ['.vw-catalog .vw-header', '.vw-filter-bar'],
+          clsMode: 'total',
+          checkKickers: true,
+          rowGroups: [{
+            label: 'catalog-row',
+            selector: '.vw-catalog .vw-row',
+            maxHeightPx: mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
+            minAboveFold: minAf,
+            checkHitOverlap: true,
+          }],
+        });
+        const rg = rep.snapshot.rowGroups[0];
+        receipts.push(`${w}x${h}: ratio=${rep.snapshot.contentRatio.toFixed(3)} row=${rg?.minHeight}..${rg?.maxHeight}px af=${rg?.aboveFold}/${rg?.totalVisible} cls=${rep.snapshot.clsTotal}`);
+        assert.equal(rep.ok, true, `density violations at ${w}x${h}: ${rep.violations.map((v) => v.message).join(' | ')}`);
+        await assertSingleRow('.vw-catalog .vw-header', `${w}x${h}`);
+        await assertSingleRow('.vw-filter-bar', `${w}x${h}`);
+        await assertSingleRow('.vw-search > [data-part="row"]', `${w}x${h}`);
+        await assertNoIconWordButtons(`catalog ${w}x${h}`);
+
+        const chrome = await ev<{ banH: number; empH: number; indOk: boolean; maxBadges: number; hasSlugOrDesc: boolean; userHasDesc: boolean; taintBadge: string }>(`
+          const ban = document.querySelector('.vw-catalog .vw-banners');
+          const emp = document.querySelector('.vw-catalog .vw-empty-slot');
+          const tl = document.querySelector('[data-part="catalog-tabs"] [role="tablist"]');
+          const ind = document.querySelector('[data-part="catalog-tabs"] [data-part="indicator"]');
+          const tlr = tl?.getBoundingClientRect(), ir = ind?.getBoundingClientRect();
+          const indOk = Boolean(tlr && ir && ir.height > 0 && ir.bottom <= tlr.bottom + 0.5 && ir.top >= tlr.top);
+          const maxBadges = Math.max(0, ...[...document.querySelectorAll('.vw-catalog .vw-row')].map((r) => r.querySelectorAll('imp-badge').length));
+          const hasSlugOrDesc = Boolean(document.querySelector('.vw-catalog .vw-row-slug, .vw-catalog .vw-row-desc'));
+          const userHasDesc = (document.querySelector('[data-class-id="vc_dense-user"]')?.textContent || '').includes(${JSON.stringify(userDesc)});
+          const taintBadge = (document.querySelector('[data-class-id="vc_dense-taint"] imp-badge')?.textContent || '').trim();
+          return {
+            banH: ban ? ban.getBoundingClientRect().height : 0,
+            empH: emp ? emp.getBoundingClientRect().height : 0,
+            indOk, maxBadges, hasSlugOrDesc, userHasDesc, taintBadge,
+          };
+        `);
+        assert.equal(chrome.banH, 0, `hidden banners 0px at ${w}x${h}`);
+        assert.equal(chrome.empH, 0, `hidden empty slot 0px at ${w}x${h}`);
+        assert.equal(chrome.indOk, true, `tab indicator unclipped at ${w}x${h}`);
+        assert.ok(chrome.maxBadges <= 1, `at most 1 badge per row at ${w}x${h}, got ${chrome.maxBadges}`);
+        assert.equal(chrome.hasSlugOrDesc, false, 'slug/description removed from catalog rows');
+        assert.equal(chrome.userHasDesc, false, 'user description moved out of catalog row');
+        assert.equal(chrome.taintBadge, 'tainted', 'tainted exception badge retained');
+
+        // Light scheme + RTL pass (WCAG AA, 0px overflow, mirrored directional arrow).
+        await ev(`
+          const r = document.documentElement;
+          r.dataset.scheme = 'light';
+          r.style.colorScheme = 'light';
+          r.dir = 'rtl';
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        `);
+        const rtlLight = await auditLayoutDensity(densityEval, {
+          name: `views@${w}x${h}-light-rtl`,
+          mobile,
+          scopeSelector: '[data-widget="views.catalog"]',
+          scrollerSelector: '.vw-catalog .vw-scroll',
+          chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+          clsMode: 'none',
+          rowGroups: [{
+            label: 'catalog-row',
+            selector: '.vw-catalog .vw-row',
+            maxHeightPx: mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
+            checkHitOverlap: true,
+          }],
+        });
+        assert.equal(rtlLight.ok, true, `light/RTL violations at ${w}x${h}: ${rtlLight.violations.map((v) => v.message).join(' | ')}`);
+        const flipped = await ev<string>(`
+          const svg = document.querySelector('[data-class-id="swarm.chat"] [data-action="open-view"] svg[data-flip-rtl]');
+          return svg ? getComputedStyle(svg).transform : '';
+        `);
+        assert.match(flipped, /^matrix\(-1,/, `open-view arrow must mirror in RTL at ${w}x${h}`);
+      }
+
+      // 2. Mobile 443x862 filter shortcuts, two-stage Escape, trashed row, filtered-empty, omnibox ?, offline banner, focus-visible, forced-colors.
+      await setViewport(443, 862, true);
+      await ev(`
+        const r = document.documentElement;
+        r.dataset.scheme = 'dark'; r.style.colorScheme = 'dark'; r.dir = 'ltr';
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      `);
+      await waitFor(`(() => { const b = document.querySelector('[data-action="toggle-filter-shortcuts"]'); return Boolean(b && !b.hidden); })()`, 'filter shortcuts button visible');
+      await trustedClick('[data-action="toggle-filter-shortcuts"]');
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'true'`, 'filter shortcuts open');
+      await trustedClick('[data-part="catalog-search"] [data-shortcut-id="origin:user"] .imp-chip-btn');
+      await waitFor(`(() => { const b = document.querySelector('[data-action="toggle-filter-shortcuts"]'); return b?.getAttribute('aria-expanded') === 'true' && b?.dataset.active === 'true'; })()`, 'shortcuts stay open & filter active');
+      assert.match(await ev<string>(`return document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-label') || '';`), /1 active/);
+      await assertNoIconWordButtons('filter shortcuts 443x862');
+
+      // Two-stage Escape from shortcut chip: clears active filter first, then collapses shortcuts & restores focus.
+      await ev(`document.querySelector('[data-part="catalog-search"] [data-shortcut-id="origin:user"] .imp-chip-btn')?.focus();`);
+      await pressEscape();
+      await waitFor(`(() => { const b = document.querySelector('[data-action="toggle-filter-shortcuts"]'); return !b?.dataset.active && b?.getAttribute('aria-expanded') === 'true'; })()`, 'Escape cleared filter only');
+      await pressEscape();
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'false'`, 'second Escape collapsed shortcuts');
+      assert.equal(await ev<boolean>(`return document.activeElement === document.querySelector('[data-action="toggle-filter-shortcuts"]');`), true, 'Escape from chips restores focus to toggle');
+
+      // Trashed state + Restore button density + Clear all button.
+      await trustedClick('[data-action="toggle-filter-shortcuts"]');
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'true'`, 'filter shortcuts reopened');
+      await trustedClick('[data-part="catalog-search"] [data-shortcut-id="status:trashed"] .imp-chip-btn');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="vc_dense-trash"] [data-action="restore-class"]:not([hidden])'))`, 'trashed row visible');
+      const trashH = await ev<number>(`return document.querySelector('[data-class-id="vc_dense-trash"]').getBoundingClientRect().height;`);
+      assert.ok(trashH <= DENSITY_BUDGETS.mobileRowMaxPx, `trashed row ${trashH}px > 56px`);
+      await assertNoIconWordButtons('trashed 443x862');
+      await trustedClick('[data-part="catalog-search"] [data-part="clear-all"]');
+      await waitFor(`!document.querySelector('[data-action="toggle-filter-shortcuts"]')?.dataset.active && Boolean(document.querySelector('[data-class-id="swarm.chat"]'))`, 'filters reset');
+      await pressEscape();
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'false'`, 'shortcuts collapsed after clear');
+
+      // Resize to 1440x900 keeps unified single-row filter bar with zero facet selects or popover.
+      await setViewport(1440, 900, false);
+      await waitFor(`!document.querySelector('[data-part="catalog-filter-popover"]') && !document.querySelector('.vw-filter-bar imp-select') && Boolean(document.querySelector('[data-action="toggle-filter-shortcuts"]:not([hidden])'))`, 'unified filter bar on 1440');
+      await assertSingleRow('.vw-search > [data-part="row"]', '1440x900 resized');
+
+      // Filtered-empty + Clear filter + omnibox ? page-search source.
+      await setViewport(443, 862, true);
+      await setInputValue('[data-part="catalog-search"]', 'zzz-no-match-view');
+      await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'filtered-empty Clear filter');
+      await assertNoIconWordButtons('filtered-empty 443x862');
+      await trustedClick('[data-action="clear-filters"]');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="swarm.chat"]'))`, 'cleared filtered-empty');
+      const hasPageSearch = await ev<boolean>(`
+        const root = document.querySelector('section.vw-catalog[data-widget="views.catalog"]');
+        if (!root?.hasAttribute('data-imp-page-search') && !root?.querySelector('[data-imp-page-search]')) return false;
+        const box = window.__impWorkbench?.omnibox?.element;
+        const prov = (box?.providers || []).find((p) => p.id === 'workbench.page-search');
+        if (!prov) return false;
+        const items = await prov.query({ trigger: '?', query: 'Dense User', target: null, signal: new AbortController().signal });
+        box?.dispatchEvent(new CustomEvent('imp-close'));
+        return Array.isArray(items) && items.some((it) => JSON.stringify(it).includes('Dense User'));
+      `);
+      assert.equal(hasPageSearch, true, 'views.catalog must register omnibox ? page search');
+
+      // Offline banner lives inside .vw-scroll and keeps >= 65% content ratio.
+      await ev(`window.dispatchEvent(new Event('offline'));`);
+      await waitFor(`Boolean(document.querySelector('.vw-catalog .vw-scroll [data-part="offline-banner"]:not([hidden])'))`, 'offline banner in scroller');
+      const offRep = await auditLayoutDensity(densityEval, {
+        name: 'views@443-offline', mobile: true, scopeSelector: '[data-widget="views.catalog"]',
+        scrollerSelector: '.vw-catalog .vw-scroll', chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'], clsMode: 'none',
+      });
+      assert.equal(offRep.ok, true, `offline violations: ${offRep.violations.map((v) => v.message).join(' | ')}`);
+      await ev(`window.dispatchEvent(new Event('online'));`);
+      await waitFor(`Boolean(document.querySelector('.vw-catalog .vw-banners')?.hidden)`, 'offline banner cleared');
+
+      // Unclipped :focus-visible & forced-colors cleanliness at 443x862.
+      const focusSamples = await auditFocusVisible(densityEval, [
+        '[data-part="catalog-tabs"] [role="tab"]',
+        '[data-action="refresh-views"]',
+        '[data-action="new-class"]',
+        '[data-action="toggle-filter-shortcuts"]',
+        '[data-class-id="swarm.chat"] [data-action="select-class"]',
+        '[data-class-id="swarm.chat"] [data-action="open-view"]',
+        '[data-class-id="vc_dense-user"] [data-action="add-instance"]',
+        '[data-class-id="vc_dense-user"] [data-action="delete-class"]',
+      ]);
+      assert.deepEqual(focusSamples.filter((s) => !s.ok), [], 'all catalog focus rings unclipped');
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      try {
+        await ev(`await new Promise((r) => requestAnimationFrame(r));`);
+        const fc = await auditForcedColorsPaddingBox(densityEval, '[data-widget="views.catalog"]', 'imp-button');
+        assert.deepEqual(fc.filter((s) => !s.ok), [], 'forced-colors padding-box clean');
+      } finally {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      }
+
+      // 3. Scaling across --imp-density (0.82..1.15) and --imp-text-scale (0.85..2.0).
+      for (const [w, h, mobile] of [[443, 862, true], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        for (const [density, textScale] of [[0.82, 0.85], [1.15, 1.0], [1.15, 1.5], [1.0, 2.0]] as const) {
+          await ev(`
+            const r = document.documentElement;
+            r.style.setProperty('--imp-density', '${density}');
+            r.style.setProperty('--imp-text-scale', '${textScale}');
+            document.querySelector('#shell')?.measure?.();
+            await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          `);
+          const sRep = await auditLayoutDensity(densityEval, {
+            name: `views@${w}(d=${density},t=${textScale})`, mobile,
+            scopeSelector: '[data-widget="views.catalog"]',
+            scrollerSelector: '.vw-catalog .vw-scroll',
+            chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+            clsMode: 'none',
+            rowGroups: [{
+              label: 'catalog-row', selector: '.vw-catalog .vw-row',
+              maxHeightPx: mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
+              checkHitOverlap: true,
+            }],
+          });
+          assert.equal(sRep.ok, true, `scale violations: ${sRep.violations.map((v) => v.message).join(' | ')}`);
+        }
+      }
+      await ev(`
+        const r = document.documentElement;
+        r.style.removeProperty('--imp-density');
+        r.style.removeProperty('--imp-text-scale');
+        document.querySelector('#shell')?.measure?.();
+      `);
+
+      // 4. Dashboard + Host (Preview/Configure/Inspect) + promoted overflow popover + all 4 dialogs.
+      await setViewport(375, 812, true);
+      await waitFor(`Boolean(document.querySelector('[data-action="toggle-filter-shortcuts"]:not([hidden])'))`, 'filter btn at 375');
+      await trustedClick('[data-action="toggle-filter-shortcuts"]');
+      await waitFor(`document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'true'`, 'shortcuts open before tab switch');
+      await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
+      await waitFor(`Boolean(document.querySelector('.vw-tile[data-instance-id="${dInstId}"]')) && document.querySelector('[data-action="toggle-filter-shortcuts"]')?.getAttribute('aria-expanded') === 'false'`, 'dashboard open & filter shortcuts collapsed');
+      for (const [w, h, mobile] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        await assertSingleRow('.vw-dashboard .vw-toolbar', `dash ${w}x${h}`);
+        await assertSingleRow(`.vw-tile[data-instance-id="${dInstId}"] .vw-tile-head`, `tile ${w}x${h}`);
+        await assertNoIconWordButtons(`dash ${w}x${h}`);
+        const dRep = await auditLayoutDensity(densityEval, {
+          name: `dash@${w}x${h}`, mobile,
+          scopeSelector: '[data-widget="views.catalog"]',
+          scrollerSelector: '.vw-catalog .vw-scroll',
+          chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+          hitOverlapSelectors: ['.vw-dashboard .vw-toolbar', `.vw-tile[data-instance-id="${dInstId}"] .vw-tile-head`],
+          clsMode: 'none',
+        });
+        assert.equal(dRep.ok, true, `dash violations at ${w}x${h}: ${dRep.violations.map((v) => v.message).join(' | ')}`);
+      }
+
+      // Open move dialog at 375x812.
+      await setViewport(375, 812, true);
+      await trustedClick(`.vw-tile[data-instance-id="${dInstId}"] [data-action="move-resize"]`);
+      await waitFor(`Boolean(document.querySelector('[data-part="views-move-dialog"][open]'))`, 'move dialog');
+      await assertNoIconWordButtons('move dialog 375');
+      await pressEscape();
+      await waitFor(`!document.querySelector('[data-part="views-move-dialog"]')`, 'move dialog closed');
+
+      // Host detail pane on dense-user instance (Preview, Configure, Inspect) + host-more-popover.
+      await trustedClick(`.vw-tile[data-instance-id="${dInstId}"] [data-action="open-tile"]`);
+      await waitFor(`Boolean(document.querySelector('[data-widget="views.host"] [data-state="live"]'))`, 'host live');
+      for (const [w, h, mobile] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        await assertSingleRow('.vw-host .vw-header', `host ${w}x${h}`);
+        await assertNoIconWordButtons(`host preview ${w}x${h}`);
+        const hRep = await auditLayoutDensity(densityEval, {
+          name: `host@${w}x${h}`, mobile,
+          scopeSelector: '[data-widget="views.host"]',
+          scrollerSelector: '.vw-host .vw-scroll',
+          chromeSelectors: [...shellChrome, '.vw-host .vw-header', '.vw-host > imp-tabs'],
+          hitOverlapSelectors: ['.vw-host .vw-header'],
+          clsMode: 'none',
+        });
+        assert.equal(hRep.ok, true, `host violations at ${w}x${h}: ${hRep.violations.map((v) => v.message).join(' | ')}`);
+      }
+      await setViewport(375, 812, true);
+      await waitFor(`Boolean(document.querySelector('.vw-host [data-action="host-more"]:not([hidden])'))`, 'host-more btn at 375');
+      await trustedClick('.vw-host [data-action="host-more"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="host-more-popover"][open] [data-action="host-promote-page"]'))`, 'host-more popover open');
+      await assertNoIconWordButtons('host-more popover 375');
+      await pressEscape();
+      await waitFor(`!document.querySelector('[data-part="host-more-popover"][open]')`, 'host-more closed');
+
+      await clickTab('[data-part="host-tabs"]', 'Configure');
+      await waitFor(`Boolean(document.querySelector('details[data-part="linking-controls"]'))`, 'linking details');
+      assert.equal(await ev<boolean>(`return document.querySelector('details[data-part="linking-controls"]').open;`), false, 'idle linking collapsed');
+      await assertNoIconWordButtons('host configure 375');
+
+      await clickTab('[data-part="host-tabs"]', 'Inspect');
+      await waitFor(`Boolean(document.querySelector('details[data-part="revisions-details"]')) && Boolean(document.querySelector('details[data-part="saved-filters-details"]')) && Boolean(document.querySelector('details[data-part="annotations-details"]'))`, 'inspect disclosures');
+      const inspState = await ev<{ hasDesc: boolean; revOpen: boolean; sfOpen: boolean; annOpen: boolean; ov: number }>(`
+        const p = document.querySelector('[data-part="host-inspect"]');
+        return {
+          hasDesc: (p?.textContent || '').includes(${JSON.stringify(userDesc)}),
+          revOpen: Boolean(p?.querySelector('details[data-part="revisions-details"]')?.open),
+          sfOpen: Boolean(p?.querySelector('details[data-part="saved-filters-details"]')?.open),
+          annOpen: Boolean(p?.querySelector('details[data-part="annotations-details"]')?.open),
+          ov: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      `);
+      assert.deepEqual(inspState, { hasDesc: true, revOpen: false, sfOpen: false, annOpen: false, ov: 0 });
+      await assertNoIconWordButtons('host inspect 375');
+
+      // Editor, fork, and delete dialogs at 375x812.
+      for (const [act, part] of [
+        ['.vw-host [data-action="edit-class"]', 'views-editor-dialog'],
+        ['.vw-host [data-action="fork-class"]', 'views-fork-dialog'],
+        ['.vw-host [data-action="delete-class"]', 'views-delete-dialog'],
+      ] as const) {
+        await trustedClick(act);
+        await waitFor(`Boolean(document.querySelector('[data-part="${part}"][open]'))`, part);
+        await assertNoIconWordButtons(`${part} 375`);
+        assert.equal(await ev<number>(`return document.documentElement.scrollWidth - document.documentElement.clientWidth;`), 0, `${part} 0px overflow`);
+        await pressEscape();
+        await waitFor(`!document.querySelector('[data-part="${part}"]')`, `${part} closed`);
+      }
+
+      // Empty overlays-inspector takes 0px on dense-taint; page-backed Inspect omits duplicate inspect-open-view.
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&view_id=vc_dense-taint&section=inspect` });
+      await waitFor(`Boolean(document.querySelector('[data-part="overlays-inspector"]'))`, 'dense-taint inspect');
+      await ev(`await new Promise((r) => setTimeout(r, 150));`);
+      assert.equal(await ev<number>(`return document.querySelector('[data-part="overlays-inspector"]').getBoundingClientRect().height;`), 0, 'empty overlays-inspector 0px');
+      assert.equal(await ev<boolean>(`return document.querySelector('[data-part="overlays-inspector"]').hidden;`), true, 'empty overlays-inspector hidden');
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&view_id=swarm.chat&section=inspect` });
+      await waitFor(`(document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('swarm.chat')`, 'swarm.chat inspect');
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-action="inspect-open-view"]'));`), false, 'no duplicate inspect-open-view');
+      await clickTab('[data-part="host-tabs"]', 'Configure');
+      await waitFor(`Boolean(document.querySelector('[data-part="page-config-form"]'))`, 'page config form');
+      await assertNoIconWordButtons('page config 375');
+
+      // 5. Cold loading, empty, and error catalog states (browser-level Fetch covers SharedWorker-coalesced GETs).
+      let mode: 'empty' | 'error' = 'empty';
+      let holdEmpty = true;
+      let held: Array<() => void> = [];
+      const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+      const bCdp = browserWsUrl ? await openCdp(browserWsUrl) : null;
+      const fCdp = bCdp ?? cdp;
+      allowNetworkErrors = true;
+      const offFetch = fCdp.on('Fetch.requestPaused', (p) => {
+        const requestId = String(p['requestId']);
+        const url = String((p['request'] as Record<string, unknown> | undefined)?.['url'] ?? '');
+        const isCls = url.includes('/api/views/classes');
+        const reply = () => {
+          if (mode === 'error' && isCls) {
+            void fCdp.send('Fetch.fulfillRequest', {
+              requestId, responseCode: 500,
+              responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+              body: b64(JSON.stringify({ error: 'boom' })),
+            }).catch(() => {});
+          } else {
+            void fCdp.send('Fetch.fulfillRequest', {
+              requestId, responseCode: 200,
+              responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+              body: b64(JSON.stringify(isCls ? { classes: [] } : { instances: [] })),
+            }).catch(() => {});
+          }
+        };
+        if (mode === 'empty' && holdEmpty && isCls) held.push(reply);
+        else reply();
+      });
+      try {
+        await ev(`await globalThis[Symbol.for('imp.offlineCache.v1')]?.deletePage?.('snap:views_catalog');`);
+        await fCdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/views/classes*' }, { urlPattern: '*/api/views/instances*' }] });
+        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
+        await waitFor(`Boolean(document.querySelector('.vw-catalog .vw-empty-slot imp-skeleton'))`, 'cold loading skeleton');
+        holdEmpty = false;
+        for (const fn of held) fn();
+        held = [];
+        await waitFor(`Boolean(document.querySelector('[data-action="empty-new-class"]'))`, 'empty state card');
+        await assertNoIconWordButtons('empty catalog 375');
+
+        mode = 'error';
+        await ev(`await globalThis[Symbol.for('imp.offlineCache.v1')]?.deletePage?.('snap:views_catalog');`);
+        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
+        await waitFor(`Boolean(document.querySelector('[data-action="retry-catalog"]'))`, 'error state card');
+        await assertNoIconWordButtons('error catalog 375');
+      } finally {
+        for (const fn of held) fn();
+        offFetch();
+        await fCdp.send('Fetch.disable').catch(() => {});
+        bCdp?.close();
+        allowNetworkErrors = false;
+      }
+
+      console.log('VIEWS_DENSITY_RECEIPTS:\n  ' + receipts.join('\n  '));
+    } finally {
+      if (clsInjId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clsInjId }).catch(() => {});
+      await ev(`
+        const r = document.documentElement;
+        r.dataset.theme = 'default'; r.dataset.contrast = 'normal'; r.dir = 'ltr';
+        r.style.removeProperty('--imp-density'); r.style.removeProperty('--imp-text-scale');
+      `).catch(() => {});
+    }
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero density-test page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero density-test console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero density-test HTTP >= 400 errors');
   });
 });

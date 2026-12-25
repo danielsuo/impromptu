@@ -56,7 +56,7 @@
       will-change: transform;
     }
 
-    :scope > [data-part='view'][data-nav-state='under'] {
+    :scope > [data-part='view']:is([data-nav-state='under'], [data-nav-state='exiting']) {
       pointer-events: none;
     }
 

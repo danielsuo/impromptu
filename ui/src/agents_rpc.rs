@@ -20,11 +20,12 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use impromptu_core::config::load_config_json;
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::redact_secrets;
 use impromptu_services::plugin_host::{PluginHost, PluginRunState};
-use impromptu_services::plugin_setup::{evaluate_plugin_setup, PluginSetupReport, SetupApiError};
+use impromptu_services::plugin_setup::{
+    evaluate_plugin_setup, load_merged_config_root, PluginSetupReport, SetupApiError,
+};
 use impromptu_services::settings::{
     CONTRACT_AGENT_RUNTIME, SETTINGS_GROUP_AGENT_RUNTIMES, SETTINGS_GROUP_AGENT_RUNTIMES_TITLE,
 };
@@ -381,12 +382,12 @@ async fn sync_runtimes(state: &AppState, force: bool) -> Option<Value> {
     if !force && lock_or_recover(&state.agents.last_synced).as_ref() == Some(&sync_key) {
         return None;
     }
-    let config_root = state
-        .cfg
-        .config_path
-        .as_deref()
-        .filter(|p| p.is_file())
-        .and_then(|p| load_config_json(p).ok());
+    let cfg_path = state.cfg.config_path.as_deref().filter(|p| p.is_file());
+    let user_overlay = crate::plugins::bundle_default_user_overlay(cfg_path);
+    let config_root = load_merged_config_root(cfg_path, user_overlay.as_deref())
+        .ok()
+        .flatten()
+        .map(Value::Object);
     let res = call_agents(
         state,
         METHOD_SYNC_RUNTIMES,
@@ -946,10 +947,7 @@ async fn handle_get_events(
     if let Err(e) = require_session(&state, &id).await {
         return err_resp(e);
     }
-    let after_seq = q
-        .get("after_seq")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let after_seq = resolve_after_seq(&q, &headers);
     stream_agent_events(&state, Some(id), after_seq).await
 }
 
@@ -967,11 +965,24 @@ async fn handle_get_all_events(
         .get("session_id")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let after_seq = q
+    let after_seq = resolve_after_seq(&q, &headers);
+    Box::pin(stream_agent_events(&state, sid, after_seq)).await
+}
+
+/// Resolves the SSE resume watermark as `max(after_seq, Last-Event-ID)` so `EventSource`
+/// auto-reconnects (which resend the original `?after_seq=` URL plus `Last-Event-ID`) do not
+/// replay from 0 and truncate past the 500-event replay cap.
+fn resolve_after_seq(q: &HashMap<String, String>, headers: &HeaderMap) -> u64 {
+    let query_seq = q
         .get("after_seq")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    stream_agent_events(&state, sid, after_seq).await
+    let header_seq = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    query_seq.max(header_seq)
 }
 
 async fn stream_agent_events(
@@ -1414,5 +1425,27 @@ async fn handle_get_quota(
             ok_json(StatusCode::OK, res)
         }
         Err(e) => err_resp(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_after_seq_takes_max_of_query_and_last_event_id() {
+        let mut q = HashMap::new();
+        let mut headers = HeaderMap::new();
+        assert_eq!(resolve_after_seq(&q, &headers), 0);
+
+        q.insert("after_seq".into(), "0".into());
+        headers.insert("last-event-id", " 612 ".parse().unwrap());
+        assert_eq!(resolve_after_seq(&q, &headers), 612);
+
+        q.insert("after_seq".into(), "700".into());
+        assert_eq!(resolve_after_seq(&q, &headers), 700);
+
+        headers.insert("last-event-id", "not-a-seq".parse().unwrap());
+        assert_eq!(resolve_after_seq(&q, &headers), 700);
     }
 }

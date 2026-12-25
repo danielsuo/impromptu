@@ -5,953 +5,295 @@ export const MAX_PAGES_PER_PLUGIN = 8;
 export const MAX_ALIASES_PER_PAGE = 8;
 export const MAX_PARAMS_PER_PAGE = 16;
 export const SETTINGS_PAGE_ID = 'settings';
+export const DRAFTS_PAGE_ID = 'drafts';
 export const SETTINGS_FALLBACK_PRIORITY = 1000;
-const WORKBENCH_PLUGIN = 'workbench';
-const PAGE_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
-const ICON_SLUG_RE = /^[a-z][a-z0-9-]{0,31}$/;
-const PARAM_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
-const PERSIST_KEY_RE = /^[a-z][a-z0-9._-]{0,63}$/;
-const TABLE_IDENT_RE = /^[a-z][a-z0-9_]{0,63}$/;
-const WIDGET_SEG_RE = /^[a-z][a-z0-9_-]{0,62}$/;
-const PLUGIN_IDENT_RE = /^[a-z][a-z0-9_-]{0,63}$/;
-const RESERVED_PARAM_KEYS = new Set(['view', 'layout', 'token']);
-export const SHELL_RESERVED_PAGE_IDS = new Set([
-    'settings',
-    'default',
-    'omnibox',
-    'feedback',
-    'back',
-    'thread',
-    'empty',
-]);
-export const SHELL_RESERVED_SLASH_TRIGGERS = new Set([
-    'back',
-    'settings',
-    'feedback',
-    'theme',
-    'focus',
-    'contrast',
-    'density',
-    'motion',
-    'layout',
-    'swap',
-    'float',
-    'refresh',
-    'reload',
-]);
-export const SETTINGS_PAGE_DESCRIPTOR = Object.freeze({
-    id: SETTINGS_PAGE_ID,
-    plugin: WORKBENCH_PLUGIN,
-    title: 'Settings',
-    description: 'Open rolled-up core & plugin Settings.',
-    icon: 'settings',
-    ariaLabel: 'Settings',
-    nav: 'actions',
-    navOrder: 100,
-    defaultPriority: SETTINGS_FALLBACK_PRIORITY,
-    mode: 'module',
-    layout: 'pane',
-    widget: 'workbench.settings',
-    params: Object.freeze(['section', 'q', 'modified']),
-    paramDefaults: Object.freeze({}),
-    filterParams: Object.freeze(['q', 'modified']),
-    keepInactiveFilters: false,
-    unwindParams: Object.freeze(['section']),
-    aliases: Object.freeze([]),
-    slash: 'settings',
-    slashArgParam: 'section',
-    omnibox: true,
-    focus: true,
-    search: Object.freeze({
-        enabled: true,
-        label: 'Settings',
-        placeholder: 'Search settings, keys, values\u2026',
-        icon: 'settings',
-    }),
-    pluginOmniboxEnabled: true,
-    builtin: true,
-});
-const EMPTY_RECORD = Object.freeze({});
-const DEFAULT_SPLIT_RATIOS = Object.freeze([0.6, 0.4]);
-const DEFAULT_SPLIT_MIN_SIZES = Object.freeze([340, 300]);
-const DEFAULT_DRAWER_BELOW_PX = 1120;
-const DEFAULT_STACK_BELOW_PX = 768;
-function isRec(v) {
-    return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-function hasControlChars(s) {
-    for (let i = 0; i < s.length; i++) {
-        const code = s.charCodeAt(i);
-        if (code <= 0x1f || (code >= 0x7f && code <= 0x9f))
-            return true;
-    }
-    return false;
-}
-function cleanSingleLine(raw, maxChars) {
-    if (typeof raw !== 'string' || hasControlChars(raw))
-        return null;
-    const trimmed = raw.trim();
-    const len = [...trimmed].length;
-    return len >= 1 && len <= maxChars ? trimmed : null;
-}
-function cleanParamValue(raw) {
-    if (typeof raw !== 'string' || hasControlChars(raw))
-        return null;
-    return [...raw].length <= 64 ? raw : null;
-}
-export function isValidPageId(raw) {
-    return typeof raw === 'string' && raw.length <= MAX_PAGE_ID_LEN && PAGE_ID_RE.test(raw);
-}
-export function isValidPageParamKey(raw) {
-    return typeof raw === 'string' && PARAM_KEY_RE.test(raw) && !RESERVED_PARAM_KEYS.has(raw);
-}
-export function isReservedPageIdForPlugin(plugin, id) {
-    if (plugin === WORKBENCH_PLUGIN && id === SETTINGS_PAGE_ID)
-        return false;
-    return SHELL_RESERVED_PAGE_IDS.has(id);
-}
-export function isReservedSlashForPlugin(plugin, slash) {
-    if (plugin === WORKBENCH_PLUGIN && slash === SETTINGS_PAGE_ID)
-        return false;
-    return SHELL_RESERVED_SLASH_TRIGGERS.has(slash);
-}
-function isOwnedWidgetKind(plugin, raw) {
-    if (typeof raw !== 'string')
-        return false;
-    const dot = raw.indexOf('.');
-    if (dot <= 0 || raw.indexOf('.', dot + 1) >= 0)
-        return false;
-    const prefix = raw.slice(0, dot);
-    const seg = raw.slice(dot + 1);
-    if (!WIDGET_SEG_RE.test(prefix) || !WIDGET_SEG_RE.test(seg))
-        return false;
-    const norm = plugin.replace(/-/g, '_');
-    return prefix === plugin || prefix === norm;
-}
-function isConfinedPluginFrameUrl(plugin, raw, client) {
-    if (typeof raw !== 'string' || !raw || hasControlChars(raw) || raw.includes('?') || raw.includes('#') || raw.includes('\\')) {
-        return false;
-    }
-    if (client && !client.isPluginAssetUrl(raw))
-        return false;
-    let pathname = raw;
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
-        if (!client)
-            return false;
-        try {
-            pathname = new URL(raw).pathname;
-        }
-        catch {
-            return false;
-        }
-    }
-    else if (!raw.startsWith('/') || raw.startsWith('//')) {
-        return false;
-    }
-    const marker = `/plugin-assets/${plugin}/`;
-    const idx = pathname.indexOf(marker);
-    if (idx < 0)
-        return false;
-    pathname = pathname.slice(idx + marker.length);
-    const slash = pathname.indexOf('/');
-    if (slash !== 16 || !/^[0-9a-f]{16}$/.test(pathname.slice(0, 16)))
-        return false;
-    const rel = pathname.slice(17);
-    if (!rel.startsWith('ui/dist/'))
-        return false;
-    const tail = rel.slice('ui/dist/'.length);
-    if (!tail || (!tail.endsWith('.js') && !tail.endsWith('.mjs')))
-        return false;
-    const segs = tail.split('/');
-    if (segs.some((s) => !s || s.startsWith('.') || !/^[A-Za-z0-9._-]+$/.test(s)))
-        return false;
-    const last = segs[segs.length - 1];
-    const stem = last.endsWith('.mjs') ? last.slice(0, -4) : last.slice(0, -3);
-    return stem.length > 0;
-}
-export function parseWorkbenchPageDescriptor(raw, opts) {
-    if (!isRec(raw))
-        return null;
-    const plugin = opts.plugin.trim();
-    if (!PLUGIN_IDENT_RE.test(plugin))
-        return null;
-    const id = raw['id'];
-    if (!isValidPageId(id) || isReservedPageIdForPlugin(plugin, id))
-        return null;
-    const title = cleanSingleLine(raw['title'], 48);
-    if (!title)
-        return null;
-    const description = raw['description'] === undefined
-        ? `Open ${title}.`
-        : cleanSingleLine(raw['description'], 160);
-    if (!description)
-        return null;
-    const icon = raw['icon'];
-    if (typeof icon !== 'string' || !ICON_SLUG_RE.test(icon))
-        return null;
-    const ariaLabel = raw['ariaLabel'] === undefined
-        ? title
-        : cleanSingleLine(raw['ariaLabel'], 64);
-    if (!ariaLabel)
-        return null;
-    const rawNav = raw['nav'] ?? 'primary';
-    if (rawNav !== 'primary' && rawNav !== 'actions' && rawNav !== 'none')
-        return null;
-    const nav = rawNav;
-    const rawNavOrder = raw['navOrder'] ?? 50;
-    if (typeof rawNavOrder !== 'number' || !Number.isInteger(rawNavOrder) || rawNavOrder < 0 || rawNavOrder > 999) {
-        return null;
-    }
-    const isWbSettings = plugin === WORKBENCH_PLUGIN && id === SETTINGS_PAGE_ID;
-    const fallbackPrio = isWbSettings ? SETTINGS_FALLBACK_PRIORITY : nav === 'primary' ? 500 : 900;
-    const rawPrio = raw['defaultPriority'] ?? fallbackPrio;
-    if (typeof rawPrio !== 'number' || !Number.isInteger(rawPrio) || rawPrio < 0 || rawPrio > SETTINGS_FALLBACK_PRIORITY) {
-        return null;
-    }
-    if (rawPrio === SETTINGS_FALLBACK_PRIORITY && !isWbSettings)
-        return null;
-    const rawMode = raw['mode'] ?? 'module';
-    if (rawMode !== 'module' && rawMode !== 'frame')
-        return null;
-    const mode = rawMode;
-    const rawLayout = raw['layout'] ?? 'pane';
-    if (rawLayout !== 'pane' && rawLayout !== 'split')
-        return null;
-    const layout = rawLayout;
-    let navWidget;
-    if (raw['navWidget'] !== undefined) {
-        if (mode !== 'module' || !isOwnedWidgetKind(plugin, raw['navWidget']))
-            return null;
-        navWidget = raw['navWidget'];
-    }
-    let widget;
-    let detailWidget;
-    let frameUrl;
-    let detailFrameUrl;
-    if (mode === 'module') {
-        if (opts.hasEntryUrl === false)
-            return null;
-        if (raw['frameUrl'] !== undefined || raw['detailFrameUrl'] !== undefined)
-            return null;
-        if (!isOwnedWidgetKind(plugin, raw['widget']))
-            return null;
-        widget = raw['widget'];
-        if (layout === 'split') {
-            if (!isOwnedWidgetKind(plugin, raw['detailWidget']))
-                return null;
-            detailWidget = raw['detailWidget'];
-        }
-        else if (raw['detailWidget'] !== undefined) {
-            return null;
-        }
-    }
-    else {
-        if (raw['widget'] !== undefined || raw['detailWidget'] !== undefined)
-            return null;
-        if (!isConfinedPluginFrameUrl(plugin, raw['frameUrl'], opts.client))
-            return null;
-        frameUrl = raw['frameUrl'];
-        if (layout === 'split') {
-            if (!isConfinedPluginFrameUrl(plugin, raw['detailFrameUrl'], opts.client))
-                return null;
-            detailFrameUrl = raw['detailFrameUrl'];
-        }
-        else if (raw['detailFrameUrl'] !== undefined) {
-            return null;
-        }
-    }
-    const rawParams = raw['params'] ?? [];
-    if (!Array.isArray(rawParams) || rawParams.length > MAX_PARAMS_PER_PAGE)
-        return null;
-    const params = [];
-    const paramSet = new Set();
-    for (const p of rawParams) {
-        if (!isValidPageParamKey(p) || paramSet.has(p))
-            return null;
-        paramSet.add(p);
-        params.push(p);
-    }
-    let detailTitle;
-    let detailParam;
-    let split;
-    if (layout === 'split') {
-        const dp = raw['detailParam'];
-        if (typeof dp !== 'string' || !paramSet.has(dp))
-            return null;
-        detailParam = dp;
-        const dt = raw['detailTitle'] === undefined ? title : cleanSingleLine(raw['detailTitle'], 48);
-        if (!dt)
-            return null;
-        detailTitle = dt;
-        const rawSplit = raw['split'];
-        if (rawSplit !== undefined && !isRec(rawSplit))
-            return null;
-        const rawRatios = rawSplit?.['ratios'];
-        let ratios = DEFAULT_SPLIT_RATIOS;
-        if (rawRatios !== undefined) {
-            if (!Array.isArray(rawRatios) || rawRatios.length !== 2)
-                return null;
-            const r0 = rawRatios[0];
-            const r1 = rawRatios[1];
-            if (typeof r0 !== 'number' || typeof r1 !== 'number' ||
-                !Number.isFinite(r0) || !Number.isFinite(r1) ||
-                r0 < 0.2 || r0 > 0.8 || r1 < 0.2 || r1 > 0.8 ||
-                Math.abs(r0 + r1 - 1) > 0.001) {
-                return null;
-            }
-            ratios = Object.freeze([r0, r1]);
-        }
-        const rawMin = rawSplit?.['minSizesPx'];
-        let minSizesPx = DEFAULT_SPLIT_MIN_SIZES;
-        if (rawMin !== undefined) {
-            if (!Array.isArray(rawMin) || rawMin.length !== 2)
-                return null;
-            const m0 = rawMin[0];
-            const m1 = rawMin[1];
-            if (typeof m0 !== 'number' || typeof m1 !== 'number' ||
-                !Number.isInteger(m0) || !Number.isInteger(m1) ||
-                m0 < 200 || m0 > 960 || m1 < 200 || m1 > 960) {
-                return null;
-            }
-            minSizesPx = Object.freeze([m0, m1]);
-        }
-        const persistKey = rawSplit?.['persistKey'] ?? `page.${id}.split`;
-        if (typeof persistKey !== 'string' || !PERSIST_KEY_RE.test(persistKey))
-            return null;
-        const allowSwapFloat = rawSplit?.['allowSwapFloat'] ?? false;
-        if (typeof allowSwapFloat !== 'boolean')
-            return null;
-        const drawerBelowPx = rawSplit?.['drawerBelowPx'] ?? DEFAULT_DRAWER_BELOW_PX;
-        const stackBelowPx = rawSplit?.['stackBelowPx'] ?? DEFAULT_STACK_BELOW_PX;
-        if (typeof drawerBelowPx !== 'number' || typeof stackBelowPx !== 'number' ||
-            !Number.isInteger(drawerBelowPx) || !Number.isInteger(stackBelowPx) ||
-            stackBelowPx <= 0 || stackBelowPx >= drawerBelowPx) {
-            return null;
-        }
-        split = Object.freeze({
-            ratios,
-            minSizesPx,
-            persistKey,
-            allowSwapFloat,
-            drawerBelowPx,
-            stackBelowPx,
-        });
-    }
-    else if (raw['detailParam'] !== undefined || raw['detailTitle'] !== undefined || raw['split'] !== undefined) {
-        return null;
-    }
-    const paramDefaults = {};
-    if (raw['paramDefaults'] !== undefined) {
-        if (!isRec(raw['paramDefaults']))
-            return null;
-        for (const [k, v] of Object.entries(raw['paramDefaults'])) {
-            if (!paramSet.has(k))
-                return null;
-            const cv = cleanParamValue(v);
-            if (cv === null)
-                return null;
-            if (cv !== '')
-                paramDefaults[k] = cv;
-        }
-    }
-    let scopeParam;
-    if (raw['scopeParam'] !== undefined) {
-        if (typeof raw['scopeParam'] !== 'string' || !paramSet.has(raw['scopeParam']))
-            return null;
-        scopeParam = raw['scopeParam'];
-    }
-    const rawFilterParams = raw['filterParams'] ?? [];
-    if (!Array.isArray(rawFilterParams))
-        return null;
-    const filterParams = [];
-    const filterSet = new Set();
-    for (const fp of rawFilterParams) {
-        if (typeof fp !== 'string' || !paramSet.has(fp) || filterSet.has(fp))
-            return null;
-        filterSet.add(fp);
-        filterParams.push(fp);
-    }
-    const keepInactiveFilters = raw['keepInactiveFilters'] ?? true;
-    if (typeof keepInactiveFilters !== 'boolean')
-        return null;
-    const rawUnwind = raw['unwindParams'] ?? [];
-    if (!Array.isArray(rawUnwind))
-        return null;
-    const unwindParams = [];
-    const unwindSet = new Set();
-    if (detailParam) {
-        unwindSet.add(detailParam);
-        unwindParams.push(detailParam);
-    }
-    for (const up of rawUnwind) {
-        if (typeof up !== 'string' || !paramSet.has(up))
-            return null;
-        if (!unwindSet.has(up)) {
-            unwindSet.add(up);
-            unwindParams.push(up);
-        }
-    }
-    let slash;
-    if (raw['slash'] === undefined) {
-        if (opts.allowDefaults && !isReservedSlashForPlugin(plugin, id)) {
-            slash = id;
-        }
-    }
-    else if (raw['slash'] === '') {
-        slash = undefined;
-    }
-    else if (isValidPageId(raw['slash'])) {
-        if (isReservedSlashForPlugin(plugin, raw['slash'])) {
-            opts.onWarn?.(`[impromptu-ui] warning: plugin '${plugin}' page '${id}' reserved slash '/${raw['slash']}' dropped`);
-        }
-        else {
-            slash = raw['slash'];
-        }
-    }
-    else {
-        return null;
-    }
-    let slashArgParam;
-    if (raw['slashArgParam'] !== undefined) {
-        if (typeof raw['slashArgParam'] !== 'string' || !paramSet.has(raw['slashArgParam']))
-            return null;
-        if (slash !== undefined)
-            slashArgParam = raw['slashArgParam'];
-    }
-    const omnibox = raw['omnibox'] ?? true;
-    const focus = raw['focus'] ?? true;
-    if (typeof omnibox !== 'boolean' || typeof focus !== 'boolean')
-        return null;
-    const rawAliases = raw['aliases'] ?? [];
-    if (!Array.isArray(rawAliases) || rawAliases.length > MAX_ALIASES_PER_PAGE)
-        return null;
-    const aliases = [];
-    const aliasIds = new Set();
-    for (const item of rawAliases) {
-        if (!isRec(item))
-            return null;
-        const aid = item['id'];
-        if (!isValidPageId(aid) || isReservedPageIdForPlugin(plugin, aid) || aid === id || aliasIds.has(aid)) {
-            return null;
-        }
-        aliasIds.add(aid);
-        const aparams = {};
-        if (item['params'] !== undefined) {
-            if (!isRec(item['params']))
-                return null;
-            for (const [k, v] of Object.entries(item['params'])) {
-                if (!paramSet.has(k))
-                    return null;
-                const cv = cleanParamValue(v);
-                if (cv === null)
-                    return null;
-                aparams[k] = cv;
-            }
-        }
-        const rawATitle = item['title'];
-        const atitle = rawATitle === undefined ? undefined : cleanSingleLine(rawATitle, 48);
-        if (rawATitle !== undefined && atitle === null)
-            return null;
-        const rawADesc = item['description'];
-        const adesc = rawADesc === undefined ? undefined : cleanSingleLine(rawADesc, 160);
-        if (rawADesc !== undefined && adesc === null)
-            return null;
-        let aicon;
-        if (item['icon'] !== undefined) {
-            if (typeof item['icon'] !== 'string' || !ICON_SLUG_RE.test(item['icon']))
-                return null;
-            aicon = item['icon'];
-        }
-        let aslash;
-        if (item['slash'] !== undefined && item['slash'] !== '') {
-            if (!isValidPageId(item['slash']))
-                return null;
-            if (isReservedSlashForPlugin(plugin, item['slash'])) {
-                opts.onWarn?.(`[impromptu-ui] warning: plugin '${plugin}' alias '${aid}' reserved slash '/${item['slash']}' dropped`);
-            }
-            else {
-                aslash = item['slash'];
-            }
-        }
-        let aslashArg;
-        if (item['slashArgParam'] !== undefined) {
-            if (typeof item['slashArgParam'] !== 'string' || !paramSet.has(item['slashArgParam']))
-                return null;
-            if (aslash !== undefined)
-                aslashArg = item['slashArgParam'];
-        }
-        const aomni = item['omnibox'] ?? true;
-        if (typeof aomni !== 'boolean')
-            return null;
-        aliases.push(Object.freeze({
-            id: aid,
-            params: Object.freeze(aparams),
-            ...(typeof atitle === 'string' ? { title: atitle } : {}),
-            ...(typeof adesc === 'string' ? { description: adesc } : {}),
-            ...(aicon !== undefined ? { icon: aicon } : {}),
-            ...(aslash !== undefined ? { slash: aslash } : {}),
-            ...(aslashArg !== undefined ? { slashArgParam: aslashArg } : {}),
-            omnibox: aomni,
-        }));
-    }
-    const rawSearch = raw['search'];
-    if (rawSearch !== undefined && !isRec(rawSearch))
-        return null;
-    const searchEnabled = rawSearch?.['enabled'] ?? true;
-    if (typeof searchEnabled !== 'boolean')
-        return null;
-    const searchLabel = rawSearch?.['label'] === undefined ? title : cleanSingleLine(rawSearch['label'], 48);
-    if (!searchLabel)
-        return null;
-    const searchPlaceholder = rawSearch?.['placeholder'] === undefined
-        ? `Search ${searchLabel}\u2026`
-        : cleanSingleLine(rawSearch['placeholder'], 160);
-    if (!searchPlaceholder)
-        return null;
-    const searchIcon = rawSearch?.['icon'] ?? icon;
-    if (typeof searchIcon !== 'string' || !ICON_SLUG_RE.test(searchIcon))
-        return null;
-    let detailLabel;
-    let detailPlaceholder;
-    let detailActionId;
-    if (layout === 'split') {
-        if (rawSearch?.['detailLabel'] !== undefined) {
-            const dl = cleanSingleLine(rawSearch['detailLabel'], 48);
-            if (!dl)
-                return null;
-            detailLabel = dl;
-        }
-        else if (detailTitle) {
-            detailLabel = detailTitle;
-        }
-        if (rawSearch?.['detailPlaceholder'] !== undefined) {
-            const dp = cleanSingleLine(rawSearch['detailPlaceholder'], 160);
-            if (!dp)
-                return null;
-            detailPlaceholder = dp;
-        }
-        else if (detailLabel) {
-            detailPlaceholder = `Search ${detailLabel}\u2026`;
-        }
-        if (rawSearch?.['detailActionId'] !== undefined) {
-            if (!isValidPageId(rawSearch['detailActionId']))
-                return null;
-            detailActionId = rawSearch['detailActionId'];
-        }
-    }
-    else if (rawSearch?.['detailLabel'] !== undefined ||
-        rawSearch?.['detailPlaceholder'] !== undefined ||
-        rawSearch?.['detailActionId'] !== undefined) {
-        return null;
-    }
-    const search = Object.freeze({
-        enabled: searchEnabled,
-        label: searchLabel,
-        placeholder: searchPlaceholder,
-        icon: searchIcon,
-        ...(detailLabel !== undefined ? { detailLabel } : {}),
-        ...(detailPlaceholder !== undefined ? { detailPlaceholder } : {}),
-        ...(detailActionId !== undefined ? { detailActionId } : {}),
-    });
-    let offline;
-    if (raw['offline'] !== undefined) {
-        if (!isRec(raw['offline']))
-            return null;
-        const rawOff = raw['offline'];
-        const rawNodeTiers = rawOff['nodeTagTiers'] ?? [];
-        const rawRowTiers = rawOff['rowTableTiers'] ?? [];
-        if (!Array.isArray(rawNodeTiers) || rawNodeTiers.length > 6 ||
-            !Array.isArray(rawRowTiers) || rawRowTiers.length > 4) {
-            return null;
-        }
-        const nodeTagTiers = [];
-        for (const tier of rawNodeTiers) {
-            if (!Array.isArray(tier) || tier.length === 0 || tier.length > 8)
-                return null;
-            const tags = [];
-            for (const tag of tier) {
-                const ct = cleanSingleLine(tag, 64);
-                if (!ct)
-                    return null;
-                tags.push(ct);
-            }
-            nodeTagTiers.push(Object.freeze(tags));
-        }
-        const rowTableTiers = [];
-        for (const tier of rawRowTiers) {
-            if (!Array.isArray(tier) || tier.length === 0 || tier.length > 8)
-                return null;
-            const tables = [];
-            for (const tb of tier) {
-                if (typeof tb !== 'string' || !TABLE_IDENT_RE.test(tb))
-                    return null;
-                tables.push(tb);
-            }
-            rowTableTiers.push(Object.freeze(tables));
-        }
-        const rowBudgetPct = rawOff['rowBudgetPct'] ?? 25;
-        const edgeBudgetPct = rawOff['edgeBudgetPct'] ?? 15;
-        if (typeof rowBudgetPct !== 'number' || typeof edgeBudgetPct !== 'number' ||
-            !Number.isInteger(rowBudgetPct) || !Number.isInteger(edgeBudgetPct) ||
-            rowBudgetPct < 0 || rowBudgetPct > 90 ||
-            edgeBudgetPct < 0 || edgeBudgetPct > 50 ||
-            rowBudgetPct + edgeBudgetPct > 95) {
-            return null;
-        }
-        offline = Object.freeze({
-            ...(nodeTagTiers.length > 0 ? { nodeTagTiers: Object.freeze(nodeTagTiers) } : {}),
-            ...(rowTableTiers.length > 0 ? { rowTableTiers: Object.freeze(rowTableTiers) } : {}),
-            rowBudgetPct,
-            edgeBudgetPct,
-        });
-    }
-    return Object.freeze({
-        id,
-        plugin,
-        title,
-        description,
-        icon,
-        ariaLabel,
-        nav,
-        navOrder: rawNavOrder,
-        ...(navWidget !== undefined ? { navWidget } : {}),
-        defaultPriority: rawPrio,
-        mode,
-        layout,
-        ...(widget !== undefined ? { widget } : {}),
-        ...(detailWidget !== undefined ? { detailWidget } : {}),
-        ...(frameUrl !== undefined ? { frameUrl } : {}),
-        ...(detailFrameUrl !== undefined ? { detailFrameUrl } : {}),
-        ...(detailTitle !== undefined ? { detailTitle } : {}),
-        ...(detailParam !== undefined ? { detailParam } : {}),
-        ...(split !== undefined ? { split } : {}),
-        params: Object.freeze(params),
-        paramDefaults: Object.freeze(paramDefaults),
-        ...(scopeParam !== undefined ? { scopeParam } : {}),
-        filterParams: Object.freeze(filterParams),
-        keepInactiveFilters,
-        unwindParams: Object.freeze(unwindParams),
-        aliases: Object.freeze(aliases),
-        ...(slash !== undefined ? { slash } : {}),
-        ...(slashArgParam !== undefined ? { slashArgParam } : {}),
-        omnibox,
-        focus,
-        search,
-        ...(offline !== undefined ? { offline } : {}),
-        pluginOmniboxEnabled: opts.pluginOmniboxEnabled ?? true,
-        ...(opts.builtin !== undefined ? { builtin: opts.builtin } : {}),
-    });
-}
-export function normalizeWorkbenchPageInput(input, onWarn) {
-    const inferredPlugin = input.plugin ??
-        (input.id === SETTINGS_PAGE_ID
-            ? WORKBENCH_PLUGIN
-            : typeof input.widget === 'string' && input.widget.includes('.')
-                ? input.widget.slice(0, input.widget.indexOf('.'))
-                : input.id);
-    return parseWorkbenchPageDescriptor(input, {
-        plugin: inferredPlugin,
-        allowDefaults: true,
-        ...(input.pluginOmniboxEnabled !== undefined ? { pluginOmniboxEnabled: input.pluginOmniboxEnabled } : {}),
-        ...(input.builtin !== undefined ? { builtin: input.builtin } : {}),
-        ...(onWarn ? { onWarn } : {}),
-    });
-}
-export function serializeWorkbenchPageForCache(page) {
-    const out = {
-        id: page.id,
-        title: page.title,
-        description: page.description,
-        icon: page.icon,
-        ariaLabel: page.ariaLabel,
-        nav: page.nav,
-        navOrder: page.navOrder,
-        defaultPriority: page.defaultPriority,
-        mode: page.mode,
-        layout: page.layout,
-        keepInactiveFilters: page.keepInactiveFilters,
-        omnibox: page.omnibox,
-        focus: page.focus,
-        search: {
-            enabled: page.search.enabled,
-            label: page.search.label,
-            placeholder: page.search.placeholder,
-            icon: page.search.icon,
-            ...(page.search.detailLabel !== undefined ? { detailLabel: page.search.detailLabel } : {}),
-            ...(page.search.detailPlaceholder !== undefined ? { detailPlaceholder: page.search.detailPlaceholder } : {}),
-            ...(page.search.detailActionId !== undefined ? { detailActionId: page.search.detailActionId } : {}),
-        },
-    };
-    if (page.navWidget !== undefined)
-        out['navWidget'] = page.navWidget;
-    if (page.widget !== undefined)
-        out['widget'] = page.widget;
-    if (page.detailWidget !== undefined)
-        out['detailWidget'] = page.detailWidget;
-    if (page.frameUrl !== undefined)
-        out['frameUrl'] = page.frameUrl;
-    if (page.detailFrameUrl !== undefined)
-        out['detailFrameUrl'] = page.detailFrameUrl;
-    if (page.detailTitle !== undefined)
-        out['detailTitle'] = page.detailTitle;
-    if (page.detailParam !== undefined)
-        out['detailParam'] = page.detailParam;
-    if (page.split !== undefined) {
-        out['split'] = {
-            ratios: [page.split.ratios[0], page.split.ratios[1]],
-            minSizesPx: [page.split.minSizesPx[0], page.split.minSizesPx[1]],
-            persistKey: page.split.persistKey,
-            allowSwapFloat: page.split.allowSwapFloat,
-            drawerBelowPx: page.split.drawerBelowPx,
-            stackBelowPx: page.split.stackBelowPx,
-        };
-    }
-    if (page.params.length > 0)
-        out['params'] = [...page.params];
-    if (Object.keys(page.paramDefaults).length > 0)
-        out['paramDefaults'] = { ...page.paramDefaults };
-    if (page.scopeParam !== undefined)
-        out['scopeParam'] = page.scopeParam;
-    if (page.filterParams.length > 0)
-        out['filterParams'] = [...page.filterParams];
-    if (page.unwindParams.length > 0)
-        out['unwindParams'] = [...page.unwindParams];
-    if (page.aliases.length > 0) {
-        out['aliases'] = page.aliases.map((a) => ({
-            id: a.id,
-            ...(Object.keys(a.params).length > 0 ? { params: { ...a.params } } : {}),
-            ...(a.title !== undefined ? { title: a.title } : {}),
-            ...(a.description !== undefined ? { description: a.description } : {}),
-            ...(a.icon !== undefined ? { icon: a.icon } : {}),
-            ...(a.slash !== undefined ? { slash: a.slash } : {}),
-            ...(a.slashArgParam !== undefined ? { slashArgParam: a.slashArgParam } : {}),
-            omnibox: a.omnibox,
-        }));
-    }
-    if (page.slash !== undefined)
-        out['slash'] = page.slash;
-    else
-        out['slash'] = '';
-    if (page.slashArgParam !== undefined)
-        out['slashArgParam'] = page.slashArgParam;
-    if (page.offline !== undefined) {
-        out['offline'] = {
-            ...(page.offline.nodeTagTiers && page.offline.nodeTagTiers.length > 0
-                ? { nodeTagTiers: page.offline.nodeTagTiers.map((t) => [...t]) }
-                : {}),
-            ...(page.offline.rowTableTiers && page.offline.rowTableTiers.length > 0
-                ? { rowTableTiers: page.offline.rowTableTiers.map((t) => [...t]) }
-                : {}),
-            rowBudgetPct: page.offline.rowBudgetPct ?? 25,
-            edgeBudgetPct: page.offline.edgeBudgetPct ?? 15,
-        };
-    }
-    return out;
-}
-function pagePrecedenceRank(p) {
-    if (p.plugin === WORKBENCH_PLUGIN)
-        return 0;
-    if (p.builtin !== false)
-        return 1;
-    return 2;
-}
-export function resolveWorkbenchPages(candidates, onWarn) {
-    const indexed = candidates.map((page, idx) => ({ page, idx }));
-    indexed.sort((a, b) => {
-        const ra = pagePrecedenceRank(a.page);
-        const rb = pagePrecedenceRank(b.page);
-        if (ra !== rb)
-            return ra - rb;
-        const pc = a.page.plugin.localeCompare(b.page.plugin);
-        if (pc !== 0)
-            return pc;
-        return a.idx - b.idx;
-    });
-    const perPluginCount = new Map();
-    const idOwners = new Map();
-    const pass1 = [];
-    for (const { page } of indexed) {
-        const count = perPluginCount.get(page.plugin) ?? 0;
-        if (count >= MAX_PAGES_PER_PLUGIN) {
-            onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' exceeds ${MAX_PAGES_PER_PLUGIN} [[ui.pages]]; dropping '${page.id}'`);
-            continue;
-        }
-        const owner = idOwners.get(page.id);
-        if (owner !== undefined) {
-            onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] id '${page.id}' ignored (owned by '${owner}')`);
-            continue;
-        }
-        perPluginCount.set(page.plugin, count + 1);
-        idOwners.set(page.id, page.plugin);
-        pass1.push(page);
-    }
-    const pass2 = pass1.map((page) => {
-        if (page.aliases.length === 0)
-            return page;
-        let changed = false;
-        const kept = [];
-        for (const alias of page.aliases) {
-            const owner = idOwners.get(alias.id);
-            if (owner !== undefined) {
-                changed = true;
-                onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] id '${alias.id}' on page '${page.id}' ignored (owned by '${owner}')`);
-                continue;
-            }
-            idOwners.set(alias.id, page.plugin);
-            kept.push(alias);
-        }
-        return changed ? Object.freeze({ ...page, aliases: Object.freeze(kept) }) : page;
-    });
-    const slashOwners = new Map();
-    const pass3Primary = pass2.map((page) => {
-        if (page.slash === undefined)
-            return page;
-        const owner = slashOwners.get(page.slash);
-        if (owner !== undefined) {
-            onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] slash '/${page.slash}' on page '${page.id}' ignored (owned by '${owner}')`);
-            const { slash: _s, slashArgParam: _a, ...rest } = page;
-            return Object.freeze(rest);
-        }
-        slashOwners.set(page.slash, page.plugin);
-        return page;
-    });
-    const resolved = pass3Primary.map((page) => {
-        if (page.aliases.length === 0)
-            return page;
-        let changed = false;
-        const aliases = page.aliases.map((alias) => {
-            if (alias.slash === undefined)
-                return alias;
-            const owner = slashOwners.get(alias.slash);
-            if (owner !== undefined) {
-                changed = true;
-                onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] slash '/${alias.slash}' on alias '${alias.id}' ignored (owned by '${owner}')`);
-                const { slash: _s, slashArgParam: _a, ...rest } = alias;
-                return Object.freeze(rest);
-            }
-            slashOwners.set(alias.slash, page.plugin);
-            return alias;
-        });
-        return changed ? Object.freeze({ ...page, aliases: Object.freeze(aliases) }) : page;
-    });
-    return Object.freeze(resolved);
-}
-export function buildWorkbenchPageRegistry(pages, onWarn) {
-    const resolved = resolveWorkbenchPages(pages, onWarn);
-    const byId = new Map();
-    const aliasById = new Map();
-    const byWidgetKind = new Map();
-    const managedParams = new Set();
-    const primaryNav = [];
-    const actionNav = [];
-    for (const page of resolved) {
-        byId.set(page.id, page);
-        for (const alias of page.aliases) {
-            aliasById.set(alias.id, Object.freeze({ page, alias }));
-        }
-        if (page.widget)
-            byWidgetKind.set(page.widget, page);
-        if (page.detailWidget)
-            byWidgetKind.set(page.detailWidget, page);
-        for (const p of page.params)
-            managedParams.add(p);
-        if (page.nav === 'primary')
-            primaryNav.push(page);
-        else if (page.nav === 'actions')
-            actionNav.push(page);
-    }
-    const byNavOrder = (a, b) => a.navOrder - b.navOrder || a.id.localeCompare(b.id);
-    primaryNav.sort(byNavOrder);
-    actionNav.sort(byNavOrder);
-    const primaryNavPages = Object.freeze(primaryNav);
-    const actionNavPages = Object.freeze(actionNav);
-    const orderedNavPages = Object.freeze([...primaryNavPages, ...actionNavPages]);
-    return Object.freeze({
-        pages: resolved,
-        byId,
-        aliasById,
-        primaryNavPages,
-        actionNavPages,
-        orderedNavPages,
-        byWidgetKind,
-        managedParams,
-    });
-}
-function compareAscii(a, b) {
-    return a < b ? -1 : a > b ? 1 : 0;
-}
-function compareDefaultPriority(a, b) {
-    return (a.defaultPriority - b.defaultPriority
-        || a.navOrder - b.navOrder
-        || compareAscii(a.id, b.id)
-        || compareAscii(a.plugin, b.plugin));
-}
-export function resolveActiveRoutePage(pagesOrRegistry, requestedView = '', configuredDefault = '') {
-    const reg = Array.isArray(pagesOrRegistry)
-        ? buildWorkbenchPageRegistry(pagesOrRegistry)
-        : pagesOrRegistry;
-    const req = requestedView.trim().toLowerCase();
-    if (req) {
-        const direct = reg.byId.get(req);
-        if (direct)
-            return direct;
-        const aliased = reg.aliasById.get(req);
-        if (aliased)
-            return aliased.page;
-    }
-    const defId = resolveDefaultPage(reg, configuredDefault).pageId;
-    return defId ? reg.byId.get(defId) : undefined;
-}
-export function resolveDefaultPage(pagesOrRegistry, configuredDefault = '') {
-    const reg = Array.isArray(pagesOrRegistry)
-        ? buildWorkbenchPageRegistry(pagesOrRegistry)
-        : pagesOrRegistry;
-    const cfg = configuredDefault.trim();
-    if (cfg) {
-        const direct = reg.byId.get(cfg);
-        if (direct)
-            return { pageId: direct.id, aliasParams: EMPTY_RECORD };
-        const aliased = reg.aliasById.get(cfg);
-        if (aliased)
-            return { pageId: aliased.page.id, aliasParams: aliased.alias.params };
-    }
-    if (reg.pages.length === 0)
-        return { pageId: '', aliasParams: EMPTY_RECORD };
-    let best = reg.pages[0];
-    for (let i = 1; i < reg.pages.length; i++) {
-        const cand = reg.pages[i];
-        if (compareDefaultPriority(cand, best) < 0)
-            best = cand;
-    }
-    return { pageId: best.id, aliasParams: EMPTY_RECORD };
-}
-export function resolveDefaultPageId(pagesOrRegistry, configuredDefault = '') {
-    return resolveDefaultPage(pagesOrRegistry, configuredDefault).pageId;
-}
-export function pageParamDefault(page, key) {
-    return page?.paramDefaults[key] ?? '';
-}
-export function isPageDetailOpen(page, params) {
-    if (!page || page.layout !== 'split' || !page.detailParam)
-        return false;
-    const val = params[page.detailParam] ?? '';
-    return val !== '' && val !== pageParamDefault(page, page.detailParam);
-}
-export function resolvePageSearchScope(opts) {
-    const { page } = opts;
-    if (!page || page.layout !== 'split' || !page.detailParam || opts.detailHidden)
-        return 'page';
-    if (!isPageDetailOpen(page, opts.params))
-        return 'page';
-    const stackBelow = page.split?.stackBelowPx ?? DEFAULT_STACK_BELOW_PX;
-    return opts.viewportWidth < stackBelow || opts.detailFocused || opts.detailTargeted ? 'detail' : 'page';
-}
-export function pagePrimaryPaneId(page) {
-    return page.layout === 'split' ? `pane-${page.id}` : page.id;
-}
-export function pageDetailPaneId(page) {
-    return `pane-${page.id}-detail`;
-}
-export function hasOnlySettingsPage(registry) {
-    return registry.pages.length > 0 && registry.pages.every((p) => p.id === SETTINGS_PAGE_ID);
-}
+const WORKBENCH_PLUGIN='workbench';
+const PAGE_ID_RE=/^[a-z][a-z0-9_-]{0,31}$/;
+const ICON_SLUG_RE=/^[a-z][a-z0-9-]{0,31}$/;
+const PARAM_KEY_RE=/^[a-z][a-z0-9_]{0,31}$/;
+const PERSIST_KEY_RE=/^[a-z][a-z0-9._-]{0,63}$/;
+const TABLE_IDENT_RE=/^[a-z][a-z0-9_]{0,63}$/;
+const WIDGET_SEG_RE=/^[a-z][a-z0-9_-]{0,62}$/;
+const PLUGIN_IDENT_RE=/^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_PARAM_KEYS=new Set(['view','layout','token']);
+export const SHELL_RESERVED_PAGE_IDS = new Set(['settings','default','omnibox','feedback','back','thread','empty',]);
+export const SHELL_RESERVED_SLASH_TRIGGERS = new Set(['back','settings','feedback','theme','focus','contrast','density','motion','layout','swap','float','refresh','reload',]);
+export const SETTINGS_PAGE_DESCRIPTOR = Object.freeze({id: SETTINGS_PAGE_ID,plugin: WORKBENCH_PLUGIN,title: 'Settings',description: 'Open rolled-up core & plugin Settings.',icon: 'settings',ariaLabel: 'Settings',nav: 'actions',navOrder: 100,defaultPriority: SETTINGS_FALLBACK_PRIORITY,mode: 'module',layout: 'pane',widget: 'workbench.settings',params: Object.freeze(['section','q','modified']),paramDefaults: Object.freeze({}),filterParams: Object.freeze(['q','modified']),keepInactiveFilters: false,unwindParams: Object.freeze(['section']),aliases: Object.freeze([]),slash: 'settings',slashArgParam: 'section',omnibox: true,focus: true,search: Object.freeze({enabled: true,label: 'Settings',placeholder: 'Search settings, keys, values\u2026',icon: 'settings',}),pluginOmniboxEnabled: true,builtin: true,});
+export const DRAFTS_PAGE_DESCRIPTOR = Object.freeze({id: DRAFTS_PAGE_ID,plugin: WORKBENCH_PLUGIN,title: 'Drafts',description: 'Browse, resume, or discard unsent Omnibox drafts.',icon: 'edit',ariaLabel: 'Drafts',nav: 'none',navOrder: 110,defaultPriority: 999,mode: 'module',layout: 'pane',widget: 'workbench.drafts',params: Object.freeze(['q']),paramDefaults: Object.freeze({}),filterParams: Object.freeze(['q']),keepInactiveFilters: false,unwindParams: Object.freeze([]),aliases: Object.freeze([]),slash: 'drafts',slashArgParam: 'q',omnibox: true,focus: true,search: Object.freeze({enabled: true,label: 'Drafts',placeholder: 'Search drafts\u2026',icon: 'edit',}),pluginOmniboxEnabled: true,builtin: true,});
+const EMPTY_RECORD=Object.freeze({});
+const DEFAULT_SPLIT_RATIOS=Object.freeze([0.6,0.4]);
+const DEFAULT_SPLIT_MIN_SIZES=Object.freeze([340,300]);
+const DEFAULT_DRAWER_BELOW_PX=1120;
+const DEFAULT_STACK_BELOW_PX=768;
+function isRec(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
+function hasControlChars(s){for(let i=0;i<s.length;i++){const code=s.charCodeAt(i);if(code<=0x1f||(code>=0x7f&&code<=0x9f))
+return true;}
+return false;}
+function cleanSingleLine(raw,maxChars){if(typeof raw!=='string'||hasControlChars(raw))
+return null;const trimmed=raw.trim();const len=[...trimmed].length;return len>=1&&len<=maxChars?trimmed:null;}
+function cleanParamValue(raw){if(typeof raw!=='string'||hasControlChars(raw))
+return null;return[...raw].length<=64?raw:null;}
+export function isValidPageId(raw){return typeof raw==='string'&&raw.length<=MAX_PAGE_ID_LEN&&PAGE_ID_RE.test(raw);}
+export function isValidPageParamKey(raw){return typeof raw==='string'&&PARAM_KEY_RE.test(raw)&&!RESERVED_PARAM_KEYS.has(raw);}
+export function isReservedPageIdForPlugin(plugin,id){if(plugin===WORKBENCH_PLUGIN&&id===SETTINGS_PAGE_ID)
+return false;return SHELL_RESERVED_PAGE_IDS.has(id);}
+export function isReservedSlashForPlugin(plugin,slash){if(plugin===WORKBENCH_PLUGIN&&slash===SETTINGS_PAGE_ID)
+return false;return SHELL_RESERVED_SLASH_TRIGGERS.has(slash);}
+function isOwnedWidgetKind(plugin,raw){if(typeof raw!=='string')
+return false;const dot=raw.indexOf('.');if(dot<=0||raw.indexOf('.',dot+1)>=0)
+return false;const prefix=raw.slice(0,dot);const seg=raw.slice(dot+1);if(!WIDGET_SEG_RE.test(prefix)||!WIDGET_SEG_RE.test(seg))
+return false;const norm=plugin.replace(/-/g,'_');return prefix===plugin||prefix===norm;}
+function isConfinedPluginFrameUrl(plugin,raw,client){if(typeof raw!=='string'||!raw||hasControlChars(raw)||raw.includes('?')||raw.includes('#')||raw.includes('\\')){return false;}
+if(client&&!client.isPluginAssetUrl(raw))
+return false;let pathname=raw;if(raw.startsWith('http://')||raw.startsWith('https://')){if(!client)
+return false;try{pathname=new URL(raw).pathname;}catch{return false;}}else if(!raw.startsWith('/')||raw.startsWith('//')){return false;}
+const marker=`/plugin-assets/${plugin}/`;const idx=pathname.indexOf(marker);if(idx<0)
+return false;pathname=pathname.slice(idx+marker.length);const slash=pathname.indexOf('/');if(slash!==16||!/^[0-9a-f]{16}$/.test(pathname.slice(0,16)))
+return false;const rel=pathname.slice(17);if(!rel.startsWith('ui/dist/'))
+return false;const tail=rel.slice('ui/dist/'.length);if(!tail||(!tail.endsWith('.js')&&!tail.endsWith('.mjs')))
+return false;const segs=tail.split('/');if(segs.some((s)=>!s||s.startsWith('.')||!/^[A-Za-z0-9._-]+$/.test(s)))
+return false;const last=segs[segs.length-1];const stem=last.endsWith('.mjs')?last.slice(0,-4):last.slice(0,-3);return stem.length>0;}
+export function parseWorkbenchPageDescriptor(raw,opts){if(!isRec(raw))
+return null;const plugin=opts.plugin.trim();if(!PLUGIN_IDENT_RE.test(plugin))
+return null;const id=raw['id'];if(!isValidPageId(id)||isReservedPageIdForPlugin(plugin,id))
+return null;const title=cleanSingleLine(raw['title'],48);if(!title)
+return null;const description=raw['description']===undefined?`Open ${title}.`:cleanSingleLine(raw['description'],160);if(!description)
+return null;const icon=raw['icon'];if(typeof icon!=='string'||!ICON_SLUG_RE.test(icon))
+return null;const ariaLabel=raw['ariaLabel']===undefined?title:cleanSingleLine(raw['ariaLabel'],64);if(!ariaLabel)
+return null;const rawNav=raw['nav']??'primary';if(rawNav!=='primary'&&rawNav!=='actions'&&rawNav!=='none')
+return null;const nav=rawNav;const rawNavOrder=raw['navOrder']??50;if(typeof rawNavOrder!=='number'||!Number.isInteger(rawNavOrder)||rawNavOrder<0||rawNavOrder>999){return null;}
+const isWbSettings=plugin===WORKBENCH_PLUGIN&&id===SETTINGS_PAGE_ID;const fallbackPrio=isWbSettings?SETTINGS_FALLBACK_PRIORITY:nav==='primary'?500:900;const rawPrio=raw['defaultPriority']??fallbackPrio;if(typeof rawPrio!=='number'||!Number.isInteger(rawPrio)||rawPrio<0||rawPrio>SETTINGS_FALLBACK_PRIORITY){return null;}
+if(rawPrio===SETTINGS_FALLBACK_PRIORITY&&!isWbSettings)
+return null;const rawMode=raw['mode']??'module';if(rawMode!=='module'&&rawMode!=='frame')
+return null;const mode=rawMode;const rawLayout=raw['layout']??'pane';if(rawLayout!=='pane'&&rawLayout!=='split')
+return null;const layout=rawLayout;let navWidget;if(raw['navWidget']!==undefined){if(mode!=='module'||!isOwnedWidgetKind(plugin,raw['navWidget']))
+return null;navWidget=raw['navWidget'];}
+let widget;let detailWidget;let frameUrl;let detailFrameUrl;if(mode==='module'){if(opts.hasEntryUrl===false)
+return null;if(raw['frameUrl']!==undefined||raw['detailFrameUrl']!==undefined)
+return null;if(!isOwnedWidgetKind(plugin,raw['widget']))
+return null;widget=raw['widget'];if(layout==='split'){if(!isOwnedWidgetKind(plugin,raw['detailWidget']))
+return null;detailWidget=raw['detailWidget'];}else if(raw['detailWidget']!==undefined){return null;}}else{if(raw['widget']!==undefined||raw['detailWidget']!==undefined)
+return null;if(!isConfinedPluginFrameUrl(plugin,raw['frameUrl'],opts.client))
+return null;frameUrl=raw['frameUrl'];if(layout==='split'){if(!isConfinedPluginFrameUrl(plugin,raw['detailFrameUrl'],opts.client))
+return null;detailFrameUrl=raw['detailFrameUrl'];}else if(raw['detailFrameUrl']!==undefined){return null;}}
+const rawParams=raw['params']??[];if(!Array.isArray(rawParams)||rawParams.length>MAX_PARAMS_PER_PAGE)
+return null;const params=[];const paramSet=new Set();for(const p of rawParams){if(!isValidPageParamKey(p)||paramSet.has(p))
+return null;paramSet.add(p);params.push(p);}
+let detailTitle;let detailParam;let split;if(layout==='split'){const dp=raw['detailParam'];if(typeof dp!=='string'||!paramSet.has(dp))
+return null;detailParam=dp;const dt=raw['detailTitle']===undefined?title:cleanSingleLine(raw['detailTitle'],48);if(!dt)
+return null;detailTitle=dt;const rawSplit=raw['split'];if(rawSplit!==undefined&&!isRec(rawSplit))
+return null;const rawRatios=rawSplit?.['ratios'];let ratios=DEFAULT_SPLIT_RATIOS;if(rawRatios!==undefined){if(!Array.isArray(rawRatios)||rawRatios.length!==2)
+return null;const r0=rawRatios[0];const r1=rawRatios[1];if(typeof r0!=='number'||typeof r1!=='number'||!Number.isFinite(r0)||!Number.isFinite(r1)||r0<0.2||r0>0.8||r1<0.2||r1>0.8||Math.abs(r0+r1-1)>0.001){return null;}
+ratios=Object.freeze([r0,r1]);}
+const rawMin=rawSplit?.['minSizesPx'];let minSizesPx=DEFAULT_SPLIT_MIN_SIZES;if(rawMin!==undefined){if(!Array.isArray(rawMin)||rawMin.length!==2)
+return null;const m0=rawMin[0];const m1=rawMin[1];if(typeof m0!=='number'||typeof m1!=='number'||!Number.isInteger(m0)||!Number.isInteger(m1)||m0<200||m0>960||m1<200||m1>960){return null;}
+minSizesPx=Object.freeze([m0,m1]);}
+const persistKey=rawSplit?.['persistKey']??`page.${id}.split`;if(typeof persistKey!=='string'||!PERSIST_KEY_RE.test(persistKey))
+return null;const allowSwapFloat=rawSplit?.['allowSwapFloat']??false;if(typeof allowSwapFloat!=='boolean')
+return null;const drawerBelowPx=rawSplit?.['drawerBelowPx']??DEFAULT_DRAWER_BELOW_PX;const stackBelowPx=rawSplit?.['stackBelowPx']??DEFAULT_STACK_BELOW_PX;if(typeof drawerBelowPx!=='number'||typeof stackBelowPx!=='number'||!Number.isInteger(drawerBelowPx)||!Number.isInteger(stackBelowPx)||stackBelowPx<=0||stackBelowPx>=drawerBelowPx){return null;}
+split=Object.freeze({ratios,minSizesPx,persistKey,allowSwapFloat,drawerBelowPx,stackBelowPx,});}else if(raw['detailParam']!==undefined||raw['detailTitle']!==undefined||raw['split']!==undefined){return null;}
+const paramDefaults={};if(raw['paramDefaults']!==undefined){if(!isRec(raw['paramDefaults']))
+return null;for(const[k,v]of Object.entries(raw['paramDefaults'])){if(!paramSet.has(k))
+return null;const cv=cleanParamValue(v);if(cv===null)
+return null;if(cv!=='')
+paramDefaults[k]=cv;}}
+let scopeParam;if(raw['scopeParam']!==undefined){if(typeof raw['scopeParam']!=='string'||!paramSet.has(raw['scopeParam']))
+return null;scopeParam=raw['scopeParam'];}
+const rawFilterParams=raw['filterParams']??[];if(!Array.isArray(rawFilterParams))
+return null;const filterParams=[];const filterSet=new Set();for(const fp of rawFilterParams){if(typeof fp!=='string'||!paramSet.has(fp)||filterSet.has(fp))
+return null;filterSet.add(fp);filterParams.push(fp);}
+const keepInactiveFilters=raw['keepInactiveFilters']??true;if(typeof keepInactiveFilters!=='boolean')
+return null;const rawUnwind=raw['unwindParams']??[];if(!Array.isArray(rawUnwind))
+return null;const unwindParams=[];const unwindSet=new Set();if(detailParam){unwindSet.add(detailParam);unwindParams.push(detailParam);}
+for(const up of rawUnwind){if(typeof up!=='string'||!paramSet.has(up))
+return null;if(!unwindSet.has(up)){unwindSet.add(up);unwindParams.push(up);}}
+let slash;if(raw['slash']===undefined){if(opts.allowDefaults&&!isReservedSlashForPlugin(plugin,id)){slash=id;}}else if(raw['slash']===''){slash=undefined;}else if(isValidPageId(raw['slash'])){if(isReservedSlashForPlugin(plugin,raw['slash'])){opts.onWarn?.(`[impromptu-ui] warning: plugin '${plugin}' page '${id}' reserved slash '/${raw['slash']}' dropped`);}else{slash=raw['slash'];}}else{return null;}
+let slashArgParam;if(raw['slashArgParam']!==undefined){if(typeof raw['slashArgParam']!=='string'||!paramSet.has(raw['slashArgParam']))
+return null;if(slash!==undefined)
+slashArgParam=raw['slashArgParam'];}
+const omnibox=raw['omnibox']??true;const focus=raw['focus']??true;if(typeof omnibox!=='boolean'||typeof focus!=='boolean')
+return null;const rawAliases=raw['aliases']??[];if(!Array.isArray(rawAliases)||rawAliases.length>MAX_ALIASES_PER_PAGE)
+return null;const aliases=[];const aliasIds=new Set();for(const item of rawAliases){if(!isRec(item))
+return null;const aid=item['id'];if(!isValidPageId(aid)||isReservedPageIdForPlugin(plugin,aid)||aid===id||aliasIds.has(aid)){return null;}
+aliasIds.add(aid);const aparams={};if(item['params']!==undefined){if(!isRec(item['params']))
+return null;for(const[k,v]of Object.entries(item['params'])){if(!paramSet.has(k))
+return null;const cv=cleanParamValue(v);if(cv===null)
+return null;aparams[k]=cv;}}
+const rawATitle=item['title'];const atitle=rawATitle===undefined?undefined:cleanSingleLine(rawATitle,48);if(rawATitle!==undefined&&atitle===null)
+return null;const rawADesc=item['description'];const adesc=rawADesc===undefined?undefined:cleanSingleLine(rawADesc,160);if(rawADesc!==undefined&&adesc===null)
+return null;let aicon;if(item['icon']!==undefined){if(typeof item['icon']!=='string'||!ICON_SLUG_RE.test(item['icon']))
+return null;aicon=item['icon'];}
+let aslash;if(item['slash']!==undefined&&item['slash']!==''){if(!isValidPageId(item['slash']))
+return null;if(isReservedSlashForPlugin(plugin,item['slash'])){opts.onWarn?.(`[impromptu-ui] warning: plugin '${plugin}' alias '${aid}' reserved slash '/${item['slash']}' dropped`);}else{aslash=item['slash'];}}
+let aslashArg;if(item['slashArgParam']!==undefined){if(typeof item['slashArgParam']!=='string'||!paramSet.has(item['slashArgParam']))
+return null;if(aslash!==undefined)
+aslashArg=item['slashArgParam'];}
+const aomni=item['omnibox']??true;if(typeof aomni!=='boolean')
+return null;aliases.push(Object.freeze({id: aid,params: Object.freeze(aparams),...(typeof atitle==='string'?{title: atitle}:{}),...(typeof adesc==='string'?{description: adesc}:{}),...(aicon!==undefined?{icon: aicon}:{}),...(aslash!==undefined?{slash: aslash}:{}),...(aslashArg!==undefined?{slashArgParam: aslashArg}:{}),omnibox: aomni,}));}
+const rawSearch=raw['search'];if(rawSearch!==undefined&&!isRec(rawSearch))
+return null;const searchEnabled=rawSearch?.['enabled']??true;if(typeof searchEnabled!=='boolean')
+return null;const searchLabel=rawSearch?.['label']===undefined?title:cleanSingleLine(rawSearch['label'],48);if(!searchLabel)
+return null;const searchPlaceholder=rawSearch?.['placeholder']===undefined?`Search ${searchLabel}\u2026`:cleanSingleLine(rawSearch['placeholder'],160);if(!searchPlaceholder)
+return null;const searchIcon=rawSearch?.['icon']??icon;if(typeof searchIcon!=='string'||!ICON_SLUG_RE.test(searchIcon))
+return null;let detailLabel;let detailPlaceholder;let detailActionId;if(layout==='split'){if(rawSearch?.['detailLabel']!==undefined){const dl=cleanSingleLine(rawSearch['detailLabel'],48);if(!dl)
+return null;detailLabel=dl;}else if(detailTitle){detailLabel=detailTitle;}
+if(rawSearch?.['detailPlaceholder']!==undefined){const dp=cleanSingleLine(rawSearch['detailPlaceholder'],160);if(!dp)
+return null;detailPlaceholder=dp;}else if(detailLabel){detailPlaceholder=`Search ${detailLabel}\u2026`;}
+if(rawSearch?.['detailActionId']!==undefined){if(!isValidPageId(rawSearch['detailActionId']))
+return null;detailActionId=rawSearch['detailActionId'];}}else if(rawSearch?.['detailLabel']!==undefined||rawSearch?.['detailPlaceholder']!==undefined||rawSearch?.['detailActionId']!==undefined){return null;}
+const search=Object.freeze({enabled: searchEnabled,label: searchLabel,placeholder: searchPlaceholder,icon: searchIcon,...(detailLabel!==undefined?{detailLabel}:{}),...(detailPlaceholder!==undefined?{detailPlaceholder}:{}),...(detailActionId!==undefined?{detailActionId}:{}),});let offline;if(raw['offline']!==undefined){if(!isRec(raw['offline']))
+return null;const rawOff=raw['offline'];const rawNodeTiers=rawOff['nodeTagTiers']??[];const rawRowTiers=rawOff['rowTableTiers']??[];if(!Array.isArray(rawNodeTiers)||rawNodeTiers.length>6||!Array.isArray(rawRowTiers)||rawRowTiers.length>4){return null;}
+const nodeTagTiers=[];for(const tier of rawNodeTiers){if(!Array.isArray(tier)||tier.length===0||tier.length>8)
+return null;const tags=[];for(const tag of tier){const ct=cleanSingleLine(tag,64);if(!ct)
+return null;tags.push(ct);}
+nodeTagTiers.push(Object.freeze(tags));}
+const rowTableTiers=[];for(const tier of rawRowTiers){if(!Array.isArray(tier)||tier.length===0||tier.length>8)
+return null;const tables=[];for(const tb of tier){if(typeof tb!=='string'||!TABLE_IDENT_RE.test(tb))
+return null;tables.push(tb);}
+rowTableTiers.push(Object.freeze(tables));}
+const rowBudgetPct=rawOff['rowBudgetPct']??25;const edgeBudgetPct=rawOff['edgeBudgetPct']??15;if(typeof rowBudgetPct!=='number'||typeof edgeBudgetPct!=='number'||!Number.isInteger(rowBudgetPct)||!Number.isInteger(edgeBudgetPct)||rowBudgetPct<0||rowBudgetPct>90||edgeBudgetPct<0||edgeBudgetPct>50||rowBudgetPct+edgeBudgetPct>95){return null;}
+offline=Object.freeze({...(nodeTagTiers.length>0?{nodeTagTiers: Object.freeze(nodeTagTiers)}:{}),...(rowTableTiers.length>0?{rowTableTiers: Object.freeze(rowTableTiers)}:{}),rowBudgetPct,edgeBudgetPct,});}
+return Object.freeze({id,plugin,title,description,icon,ariaLabel,nav,navOrder: rawNavOrder,...(navWidget!==undefined?{navWidget}:{}),defaultPriority: rawPrio,mode,layout,...(widget!==undefined?{widget}:{}),...(detailWidget!==undefined?{detailWidget}:{}),...(frameUrl!==undefined?{frameUrl}:{}),...(detailFrameUrl!==undefined?{detailFrameUrl}:{}),...(detailTitle!==undefined?{detailTitle}:{}),...(detailParam!==undefined?{detailParam}:{}),...(split!==undefined?{split}:{}),params: Object.freeze(params),paramDefaults: Object.freeze(paramDefaults),...(scopeParam!==undefined?{scopeParam}:{}),filterParams: Object.freeze(filterParams),keepInactiveFilters,unwindParams: Object.freeze(unwindParams),aliases: Object.freeze(aliases),...(slash!==undefined?{slash}:{}),...(slashArgParam!==undefined?{slashArgParam}:{}),omnibox,focus,search,...(offline!==undefined?{offline}:{}),pluginOmniboxEnabled: opts.pluginOmniboxEnabled??true,...(opts.builtin!==undefined?{builtin: opts.builtin}:{}),});}
+export function normalizeWorkbenchPageInput(input,onWarn){const inferredPlugin=input.plugin??(input.id===SETTINGS_PAGE_ID?WORKBENCH_PLUGIN:typeof input.widget==='string'&&input.widget.includes('.')?input.widget.slice(0,input.widget.indexOf('.')):input.id);return parseWorkbenchPageDescriptor(input,{plugin: inferredPlugin,allowDefaults: true,...(input.pluginOmniboxEnabled!==undefined?{pluginOmniboxEnabled: input.pluginOmniboxEnabled}:{}),...(input.builtin!==undefined?{builtin: input.builtin}:{}),...(onWarn?{onWarn}:{}),});}
+export function serializeWorkbenchPageForCache(page){const out={id: page.id,title: page.title,description: page.description,icon: page.icon,ariaLabel: page.ariaLabel,nav: page.nav,navOrder: page.navOrder,defaultPriority: page.defaultPriority,mode: page.mode,layout: page.layout,keepInactiveFilters: page.keepInactiveFilters,omnibox: page.omnibox,focus: page.focus,search: {enabled: page.search.enabled,label: page.search.label,placeholder: page.search.placeholder,icon: page.search.icon,...(page.search.detailLabel!==undefined?{detailLabel: page.search.detailLabel}:{}),...(page.search.detailPlaceholder!==undefined?{detailPlaceholder: page.search.detailPlaceholder}:{}),...(page.search.detailActionId!==undefined?{detailActionId: page.search.detailActionId}:{}),},};if(page.navWidget!==undefined)
+out['navWidget']=page.navWidget;if(page.widget!==undefined)
+out['widget']=page.widget;if(page.detailWidget!==undefined)
+out['detailWidget']=page.detailWidget;if(page.frameUrl!==undefined)
+out['frameUrl']=page.frameUrl;if(page.detailFrameUrl!==undefined)
+out['detailFrameUrl']=page.detailFrameUrl;if(page.detailTitle!==undefined)
+out['detailTitle']=page.detailTitle;if(page.detailParam!==undefined)
+out['detailParam']=page.detailParam;if(page.split!==undefined){out['split']={ratios: [page.split.ratios[0],page.split.ratios[1]],minSizesPx: [page.split.minSizesPx[0],page.split.minSizesPx[1]],persistKey: page.split.persistKey,allowSwapFloat: page.split.allowSwapFloat,drawerBelowPx: page.split.drawerBelowPx,stackBelowPx: page.split.stackBelowPx,};}
+if(page.params.length>0)
+out['params']=[...page.params];if(Object.keys(page.paramDefaults).length>0)
+out['paramDefaults']={...page.paramDefaults};if(page.scopeParam!==undefined)
+out['scopeParam']=page.scopeParam;if(page.filterParams.length>0)
+out['filterParams']=[...page.filterParams];if(page.unwindParams.length>0)
+out['unwindParams']=[...page.unwindParams];if(page.aliases.length>0){out['aliases']=page.aliases.map((a)=>({id: a.id,...(Object.keys(a.params).length>0?{params: {...a.params}}:{}),...(a.title!==undefined?{title: a.title}:{}),...(a.description!==undefined?{description: a.description}:{}),...(a.icon!==undefined?{icon: a.icon}:{}),...(a.slash!==undefined?{slash: a.slash}:{}),...(a.slashArgParam!==undefined?{slashArgParam: a.slashArgParam}:{}),omnibox: a.omnibox,}));}
+if(page.slash!==undefined)
+out['slash']=page.slash;else out['slash']='';if(page.slashArgParam!==undefined)
+out['slashArgParam']=page.slashArgParam;if(page.offline!==undefined){out['offline']={...(page.offline.nodeTagTiers&&page.offline.nodeTagTiers.length>0?{nodeTagTiers: page.offline.nodeTagTiers.map((t)=>[...t])}:{}),...(page.offline.rowTableTiers&&page.offline.rowTableTiers.length>0?{rowTableTiers: page.offline.rowTableTiers.map((t)=>[...t])}:{}),rowBudgetPct: page.offline.rowBudgetPct??25,edgeBudgetPct: page.offline.edgeBudgetPct??15,};}
+return out;}
+function pagePrecedenceRank(p){if(p.plugin===WORKBENCH_PLUGIN)
+return 0;if(p.builtin!==false)
+return 1;return 2;}
+export function resolveWorkbenchPages(candidates,onWarn){const indexed=candidates.map((page,idx)=>({page,idx}));indexed.sort((a,b)=>{const ra=pagePrecedenceRank(a.page);const rb=pagePrecedenceRank(b.page);if(ra!==rb)
+return ra-rb;const pc=a.page.plugin.localeCompare(b.page.plugin);if(pc!==0)
+return pc;return a.idx-b.idx;});const perPluginCount=new Map();const idOwners=new Map();const pass1=[];for(const{page}of indexed){const count=perPluginCount.get(page.plugin)??0;if(count>=MAX_PAGES_PER_PLUGIN){onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' exceeds ${MAX_PAGES_PER_PLUGIN} [[ui.pages]]; dropping '${page.id}'`);continue;}
+const owner=idOwners.get(page.id);if(owner!==undefined){onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] id '${page.id}' ignored (owned by '${owner}')`);continue;}
+perPluginCount.set(page.plugin,count+1);idOwners.set(page.id,page.plugin);pass1.push(page);}
+const pass2=pass1.map((page)=>{if(page.aliases.length===0)
+return page;let changed=false;const kept=[];for(const alias of page.aliases){const owner=idOwners.get(alias.id);if(owner!==undefined){changed=true;onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] id '${alias.id}' on page '${page.id}' ignored (owned by '${owner}')`);continue;}
+idOwners.set(alias.id,page.plugin);kept.push(alias);}
+return changed?Object.freeze({...page,aliases: Object.freeze(kept)}):page;});const slashOwners=new Map();const pass3Primary=pass2.map((page)=>{if(page.slash===undefined)
+return page;const owner=slashOwners.get(page.slash);if(owner!==undefined){onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] slash '/${page.slash}' on page '${page.id}' ignored (owned by '${owner}')`);const{slash: _s,slashArgParam: _a,...rest}=page;return Object.freeze(rest);}
+slashOwners.set(page.slash,page.plugin);return page;});const resolved=pass3Primary.map((page)=>{if(page.aliases.length===0)
+return page;let changed=false;const aliases=page.aliases.map((alias)=>{if(alias.slash===undefined)
+return alias;const owner=slashOwners.get(alias.slash);if(owner!==undefined){changed=true;onWarn?.(`[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] slash '/${alias.slash}' on alias '${alias.id}' ignored (owned by '${owner}')`);const{slash: _s,slashArgParam: _a,...rest}=alias;return Object.freeze(rest);}
+slashOwners.set(alias.slash,page.plugin);return alias;});return changed?Object.freeze({...page,aliases: Object.freeze(aliases)}):page;});return Object.freeze(resolved);}
+export function buildWorkbenchPageRegistry(pages,onWarn){const resolved=resolveWorkbenchPages(pages,onWarn);const byId=new Map();const aliasById=new Map();const byWidgetKind=new Map();const managedParams=new Set();const primaryNav=[];const actionNav=[];for(const page of resolved){byId.set(page.id,page);for(const alias of page.aliases){aliasById.set(alias.id,Object.freeze({page,alias}));}
+if(page.widget)
+byWidgetKind.set(page.widget,page);if(page.detailWidget)
+byWidgetKind.set(page.detailWidget,page);for(const p of page.params)
+managedParams.add(p);if(page.nav==='primary')
+primaryNav.push(page);else if(page.nav==='actions')
+actionNav.push(page);}
+const byNavOrder=(a,b)=>a.navOrder-b.navOrder||a.id.localeCompare(b.id);primaryNav.sort(byNavOrder);actionNav.sort(byNavOrder);const primaryNavPages=Object.freeze(primaryNav);const actionNavPages=Object.freeze(actionNav);const orderedNavPages=Object.freeze([...primaryNavPages,...actionNavPages]);return Object.freeze({pages: resolved,byId,aliasById,primaryNavPages,actionNavPages,orderedNavPages,byWidgetKind,managedParams,});}
+function compareAscii(a,b){return a<b?-1:a>b?1:0;}
+function isShellSecondary(p){return p.plugin===WORKBENCH_PLUGIN&&p.id!==SETTINGS_PAGE_ID&&p.nav==='none';}
+function compareDefaultPriority(a,b){return(Number(isShellSecondary(a))-Number(isShellSecondary(b))||a.defaultPriority-b.defaultPriority||a.navOrder-b.navOrder||compareAscii(a.id,b.id)||compareAscii(a.plugin,b.plugin));}
+export function resolveActiveRoutePage(pagesOrRegistry,requestedView='',configuredDefault=''){const reg=Array.isArray(pagesOrRegistry)?buildWorkbenchPageRegistry(pagesOrRegistry):pagesOrRegistry;const req=requestedView.trim().toLowerCase();if(req){const direct=reg.byId.get(req);if(direct)
+return direct;const aliased=reg.aliasById.get(req);if(aliased)
+return aliased.page;}
+const defId=resolveDefaultPage(reg,configuredDefault).pageId;return defId?reg.byId.get(defId):undefined;}
+export function resolveDefaultPage(pagesOrRegistry,configuredDefault=''){const reg=Array.isArray(pagesOrRegistry)?buildWorkbenchPageRegistry(pagesOrRegistry):pagesOrRegistry;const cfg=configuredDefault.trim();if(cfg){const direct=reg.byId.get(cfg);if(direct)
+return{pageId: direct.id,aliasParams: EMPTY_RECORD};const aliased=reg.aliasById.get(cfg);if(aliased)
+return{pageId: aliased.page.id,aliasParams: aliased.alias.params};}
+if(reg.pages.length===0)
+return{pageId: '',aliasParams: EMPTY_RECORD};let best=reg.pages[0];for(let i=1;i<reg.pages.length;i++){const cand=reg.pages[i];if(compareDefaultPriority(cand,best)<0)
+best=cand;}
+return{pageId: best.id,aliasParams: EMPTY_RECORD};}
+export function resolveDefaultPageId(pagesOrRegistry,configuredDefault=''){return resolveDefaultPage(pagesOrRegistry,configuredDefault).pageId;}
+export function pageParamDefault(page,key){return page?.paramDefaults[key]??'';}
+export function isPageDetailOpen(page,params){if(!page||page.layout!=='split'||!page.detailParam)
+return false;const val=params[page.detailParam]??'';return val!==''&&val!==pageParamDefault(page,page.detailParam);}
+export function resolvePageSearchScope(opts){const{page}=opts;if(!page||page.layout!=='split'||!page.detailParam||opts.detailHidden)
+return'page';if(!isPageDetailOpen(page,opts.params))
+return'page';const stackBelow=page.split?.stackBelowPx??DEFAULT_STACK_BELOW_PX;return opts.viewportWidth<stackBelow||opts.detailFocused||opts.detailTargeted?'detail':'page';}
+export function pagePrimaryPaneId(page){return page.layout==='split'?`pane-${page.id}`:page.id;}
+export function pageDetailPaneId(page){return`pane-${page.id}-detail`;}
+export function hasOnlySettingsPage(registry){return registry.pages.length>0&&registry.pages.every((p)=>p.id===SETTINGS_PAGE_ID||isShellSecondary(p));}
+export const MAX_NAV_LAYOUT_ITEMS = 64;
+export const MIN_MOBILE_NAV_SLOT_PX = 44;
+export const MAX_MOBILE_NAV_SLOTS = 8;
+export const NAV_OS_EDGE_GUARD_PX = 20;
+const navRank=(nav)=>(nav==='primary'?0:nav==='actions'?1:2);
+const compareDefaultNav=(a,b)=>navRank(a.nav)-navRank(b.nav)||a.navOrder-b.navOrder||a.id.localeCompare(b.id);
+const isNavigablePageId=(id)=>typeof id==='string'&&PAGE_ID_RE.test(id)&&id!=='constructor'&&id!=='prototype'&&(id===SETTINGS_PAGE_ID||!SHELL_RESERVED_PAGE_IDS.has(id));
+const sameIdList=(a,b)=>a.length===b.length&&a.every((id,i)=>id===b[i]);
+export function normalizeWorkbenchNavLayout(raw){if(!raw||typeof raw!=='object'||Array.isArray(raw))
+return null;const rec=raw;const pinned=[];const pinnedSet=new Set();if(Array.isArray(rec['pinned'])){for(const entry of rec['pinned']){if(!isNavigablePageId(entry)||pinnedSet.has(entry))
+continue;pinnedSet.add(entry);pinned.push(entry);if(pinned.length>=MAX_NAV_LAYOUT_ITEMS)
+break;}}
+const unpinned=[];const unpinnedSet=new Set();if(Array.isArray(rec['unpinned'])){for(const entry of rec['unpinned']){if(!isNavigablePageId(entry)||pinnedSet.has(entry)||unpinnedSet.has(entry))
+continue;unpinnedSet.add(entry);unpinned.push(entry);if(unpinned.length>=MAX_NAV_LAYOUT_ITEMS)
+break;}}
+if(pinned.length===0&&unpinned.length===0)
+return null;return Object.freeze({pinned: Object.freeze(pinned),unpinned: Object.freeze(unpinned)});}
+export function sameWorkbenchNavLayout(a,b){const na=a??null;const nb=b??null;if(na===nb)
+return true;if(!na||!nb)
+return false;return sameIdList(na.pinned,nb.pinned)&&sameIdList(na.unpinned,nb.unpinned);}
+function indexNavItems(items){const byId=new Map();for(const item of items){if(!isNavigablePageId(item.id)||byId.has(item.id))
+continue;byId.set(item.id,item);}
+const sorted=[...byId.values()].sort(compareDefaultNav);const defaults=sorted.filter((item)=>item.nav!=='none');return{byId,sorted,defaults};}
+function findTrailingActionsStart(pinned){let idx=pinned.length;while(idx>0&&pinned[idx-1].nav==='actions')
+idx-=1;return idx;}
+function findDefaultInsertIndex(pinned,defaults,item){if(pinned.length===0)
+return 0;if(item.nav==='none')
+return findTrailingActionsStart(pinned);const defIdx=defaults.findIndex((d)=>d.id===item.id);if(defIdx>=0){for(let i=defIdx-1;i>=0;i-=1){const pred=defaults[i];if(item.nav==='actions'&&pred.nav!=='actions')
+break;const pos=pinned.findIndex((p)=>p.id===pred.id);if(pos>=0)
+return pos+1;}
+for(let i=defIdx+1;i<defaults.length;i+=1){const succ=defaults[i];const pos=pinned.findIndex((p)=>p.id===succ.id);if(pos>=0)
+return pos;}}
+return item.nav==='actions'?pinned.length:findTrailingActionsStart(pinned);}
+function resolvePinnedFromClean(byId,sorted,defaults,pinnedIds,unpinnedIds){if(sorted.length===0)
+return[];const unpinnedSet=new Set(unpinnedIds);const pinned=[];const pinnedSet=new Set();for(const id of pinnedIds){const item=byId.get(id);if(!item||unpinnedSet.has(id)||pinnedSet.has(id))
+continue;pinnedSet.add(id);pinned.push(item);}
+for(const item of defaults){if(pinnedSet.has(item.id)||unpinnedSet.has(item.id))
+continue;const at=findDefaultInsertIndex(pinned,defaults,item);pinned.splice(at,0,item);pinnedSet.add(item.id);}
+if(pinned.length===0){pinned.push(defaults[0]??sorted[0]);}
+return pinned;}
+export function resolveWorkbenchNav(items,layout){const{byId,sorted,defaults}=indexNavItems(items);if(sorted.length===0){return Object.freeze({pinned: Object.freeze([]),unpinned: Object.freeze([]),defaults: Object.freeze([]),customized: false,canUnpin: false,});}
+const clean=layout?normalizeWorkbenchNavLayout(layout):null;const pinned=resolvePinnedFromClean(byId,sorted,defaults,clean?.pinned??[],clean?.unpinned??[]);const pinnedSet=new Set(pinned.map((item)=>item.id));const unpinned=sorted.filter((item)=>!pinnedSet.has(item.id));const defaultPinned=defaults.length>0?defaults:[sorted[0]];const customized=clean!==null&&(pinned.length!==defaultPinned.length||pinned.some((item,i)=>item.id!==defaultPinned[i].id));return Object.freeze({pinned: Object.freeze(pinned),unpinned: Object.freeze(unpinned),defaults: Object.freeze(defaults),customized,canUnpin: pinned.length>1,});}
+function mergeWithAbsentPinned(prevPinned,nextEnabled,enabledIds){const absent=[];let seenEnabled=0;for(const id of prevPinned){if(enabledIds.has(id))
+seenEnabled+=1;else absent.push({id,before: seenEnabled});}
+if(absent.length===0)
+return[...nextEnabled];const out=[...nextEnabled];let inserted=0;for(const entry of absent){const at=Math.min(out.length,entry.before+inserted);out.splice(at,0,entry.id);inserted+=1;}
+return out;}
+export function compactWorkbenchNavLayout(items,layout){const clean=layout?normalizeWorkbenchNavLayout(layout):null;if(!clean)
+return null;const{byId,sorted,defaults}=indexNavItems(items);const nextUnpinned=clean.unpinned.filter((id)=>{const item=byId.get(id);return!item||item.nav!=='none';});const hasAbsentPinned=clean.pinned.some((id)=>!byId.has(id));let nextPinned=clean.pinned;if(!hasAbsentPinned&&clean.pinned.length>0){const withOrder=resolvePinnedFromClean(byId,sorted,defaults,clean.pinned,nextUnpinned).map((x)=>x.id);const withoutOrder=resolvePinnedFromClean(byId,sorted,defaults,[],nextUnpinned).map((x)=>x.id);if(sameIdList(withOrder,withoutOrder))
+nextPinned=[];}
+return normalizeWorkbenchNavLayout({pinned: nextPinned,unpinned: nextUnpinned});}
+export function setWorkbenchNavPinned(items,layout,id,pinned){const clean=layout?normalizeWorkbenchNavLayout(layout):null;const{byId,sorted,defaults}=indexNavItems(items);const target=isNavigablePageId(id)?byId.get(id):undefined;if(!target)
+return{layout: clean,changed: false,reason: 'unknown'};const curPinned=resolvePinnedFromClean(byId,sorted,defaults,clean?.pinned??[],clean?.unpinned??[]);const curIdx=curPinned.findIndex((item)=>item.id===id);const prevUnpinned=clean?.unpinned??[];if(pinned){if(curIdx>=0&&!prevUnpinned.includes(id)){return{layout: clean,changed: false,reason: 'unchanged'};}
+const nextItems=[...curPinned];if(curIdx<0){nextItems.splice(findDefaultInsertIndex(nextItems,defaults,target),0,target);}
+const nextPinned=mergeWithAbsentPinned(clean?.pinned??[],nextItems.map((x)=>x.id),byId);const nextUnpinned=prevUnpinned.filter((entry)=>entry!==id);const next=compactWorkbenchNavLayout(items,{pinned: nextPinned,unpinned: nextUnpinned});return sameWorkbenchNavLayout(clean,next)?{layout: clean,changed: false,reason: 'unchanged'}:{layout: next,changed: true};}
+if(curIdx<0)
+return{layout: clean,changed: false,reason: 'unchanged'};if(curPinned.length<=1)
+return{layout: clean,changed: false,reason: 'last_pinned'};const nextItems=curPinned.filter((item)=>item.id!==id);const nextPinned=mergeWithAbsentPinned(clean?.pinned??[],nextItems.map((x)=>x.id),byId);const nextUnpinned=target.nav!=='none'&&!prevUnpinned.includes(id)?[...prevUnpinned,id]:[...prevUnpinned];const next=compactWorkbenchNavLayout(items,{pinned: nextPinned,unpinned: nextUnpinned});return sameWorkbenchNavLayout(clean,next)?{layout: clean,changed: false,reason: 'unchanged'}:{layout: next,changed: true};}
+export function moveWorkbenchNavItem(items,layout,id,toIndex){const clean=layout?normalizeWorkbenchNavLayout(layout):null;const{byId,sorted,defaults}=indexNavItems(items);if(!isNavigablePageId(id)||!byId.has(id))
+return{layout: clean,changed: false,reason: 'unknown'};const curIds=resolvePinnedFromClean(byId,sorted,defaults,clean?.pinned??[],clean?.unpinned??[]).map((x)=>x.id);const from=curIds.indexOf(id);if(from<0)
+return{layout: clean,changed: false,reason: 'unknown'};const clamped=Number.isFinite(toIndex)?Math.max(0,Math.min(curIds.length-1,Math.trunc(toIndex))):from;if(clamped===from)
+return{layout: clean,changed: false,reason: 'unchanged'};const nextIds=[...curIds];nextIds.splice(from,1);nextIds.splice(clamped,0,id);const nextPinned=mergeWithAbsentPinned(clean?.pinned??[],nextIds,byId);const next=compactWorkbenchNavLayout(items,{pinned: nextPinned,unpinned: clean?.unpinned??[]});return sameWorkbenchNavLayout(clean,next)?{layout: clean,changed: false,reason: 'unchanged'}:{layout: next,changed: true};}
+export function stepWorkbenchNavItem(items,layout,id,delta){const clean=layout?normalizeWorkbenchNavLayout(layout):null;const cur=resolveWorkbenchNav(items,clean);const from=cur.pinned.findIndex((item)=>item.id===id);if(from<0)
+return{layout: clean,changed: false,reason: 'unknown'};return moveWorkbenchNavItem(items,clean,id,from+delta);}
+export function reorderWorkbenchNav(items,layout,order){const clean=layout?normalizeWorkbenchNavLayout(layout):null;const{byId,sorted,defaults}=indexNavItems(items);const curIds=resolvePinnedFromClean(byId,sorted,defaults,clean?.pinned??[],clean?.unpinned??[]).map((x)=>x.id);const curSet=new Set(curIds);const nextIds=[];const seen=new Set();for(const id of order){if(!curSet.has(id)||seen.has(id))
+continue;seen.add(id);nextIds.push(id);}
+for(const id of curIds){if(!seen.has(id))
+nextIds.push(id);}
+if(sameIdList(curIds,nextIds))
+return{layout: clean,changed: false,reason: 'unchanged'};const nextPinned=mergeWithAbsentPinned(clean?.pinned??[],nextIds,byId);const next=compactWorkbenchNavLayout(items,{pinned: nextPinned,unpinned: clean?.unpinned??[]});return sameWorkbenchNavLayout(clean,next)?{layout: clean,changed: false,reason: 'unchanged'}:{layout: next,changed: true};}
+export function resolveMobileNavCapacity(availPx,minSlotPx=MIN_MOBILE_NAV_SLOT_PX){const slot=Number.isFinite(minSlotPx)&&minSlotPx>0?minSlotPx:MIN_MOBILE_NAV_SLOT_PX;if(!Number.isFinite(availPx)||availPx<=0)
+return 2;return Math.max(2,Math.min(MAX_MOBILE_NAV_SLOTS,Math.floor(availPx/slot)));}
+export function splitMobileNavItems(items,capacity,reserveTrailing){const cap=Number.isFinite(capacity)?Math.max(2,Math.floor(capacity)):2;const maxVis=reserveTrailing?cap-1:(items.length<=cap?items.length:cap-1);if(items.length<=maxVis)
+return{visible: items,overflow: []};return{visible: items.slice(0,maxVis),overflow: items.slice(maxVis)};}
+export function isInNavOsEdge(clientX,viewportWidth){return Number.isFinite(clientX)&&Number.isFinite(viewportWidth)&&viewportWidth>NAV_OS_EDGE_GUARD_PX*2&&(clientX<=NAV_OS_EDGE_GUARD_PX||clientX>=viewportWidth-NAV_OS_EDGE_GUARD_PX);}

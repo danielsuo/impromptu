@@ -797,3 +797,350 @@ fn ota_bundle_derive_pubkey_sign_and_verify_dir_roundtrip() {
     .expect("tamper asset");
     assert!(verify_ui_bundle_dir(&ota_dir, Some("0.2.0"), Some(&pub_hex)).is_err());
 }
+
+#[tokio::test]
+async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::sync::{Arc, RwLock};
+
+    let seed_hex = hex::encode([0x42u8; 32]);
+    let pub_hex = derive_ed25519_public_key_hex(&seed_hex).expect("derive pubkey");
+    let app_version = "0.0.1420";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundled_db = tmp.path().join("app_bundle/demo.sqlite");
+    let bundled_ui = tmp.path().join("app_bundle/ui-bundle");
+    let support_dir = tmp.path().join("app_support");
+    seed_demo_store(&bundled_db, None, app_version, "0.0.4-bundled").expect("seed demo");
+
+    let (b_manifest, b_json, b_files) =
+        make_bundle_payload("0.0.4-bundled", "0.0.4", "bundled-004", Some(&seed_hex));
+    write_bundle_to_disk(&bundled_ui, &b_json, &b_files);
+
+    let mut cache = UiBundleCache::open(
+        &support_dir,
+        &bundled_ui,
+        app_version,
+        Some(pub_hex.clone()),
+    )
+    .expect("open cache with large patch version");
+
+    let mut demo = Box::pin(EmbeddedDemoServer::start(EmbeddedDemoConfig {
+        bundled_db_path: bundled_db,
+        app_support_dir: support_dir,
+        app_version: app_version.into(),
+        ui_assets_root: Some(cache.current_link().to_path_buf()),
+        port: 0,
+        auth_token: None,
+    }))
+    .await
+    .expect("start embedded demo");
+    let demo_session = demo.session();
+    let demo_cookie = format!("{}={}", demo_session.cookie_name, demo_session.auth_token);
+
+    // Boot a separate live remote OSS impromptu_ui host with device_auth enabled.
+    let remote_store_dir = tmp.path().join("remote_store");
+    let remote_auth_dir = tmp.path().join("remote_auth");
+    fs::create_dir_all(&remote_store_dir).expect("mkdir remote_store");
+    let remote_db = remote_store_dir.join("store.db");
+    let remote_store = impromptu_store::open_store_path(&remote_db).expect("open remote store");
+    remote_store
+        .commit(
+            &[],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some("task-remote-only".into()),
+                tags: vec!["task".into()],
+                owner: "human:owner".into(),
+                body: json!({ "title": "Remote host task", "status": "todo" }),
+            }],
+        )
+        .expect("seed remote task");
+
+    let remote_tok = "remote-host-operator-token";
+    let mut remote_cfg = impromptu_ui::ServerConfig::new(&remote_db);
+    remote_cfg.port = 0;
+    remote_cfg.auth_token = Some(remote_tok.into());
+    remote_cfg.device_auth = true;
+    remote_cfg.auth_dir = Some(remote_auth_dir);
+    let remote = impromptu_ui::start_server(remote_cfg)
+        .await
+        .expect("start remote host");
+    let remote_base = format!("http://{}", remote.addr());
+
+    let client = reqwest::Client::new();
+
+    // 1. Offline Demo <-> remote host isolation: distinct instance_id, auth_modes, cookies, data.
+    let demo_hello: Value = client
+        .get(format!("{}/api/hello", demo_session.base_url))
+        .send()
+        .await
+        .expect("demo hello")
+        .json()
+        .await
+        .expect("demo hello json");
+    let remote_hello: Value = client
+        .get(format!("{remote_base}/api/hello"))
+        .send()
+        .await
+        .expect("remote hello")
+        .json()
+        .await
+        .expect("remote hello json");
+    assert_ne!(demo_hello["instance_id"], remote_hello["instance_id"]);
+    assert!(!demo_hello["auth_modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "device_pair"));
+    assert!(remote_hello["auth_modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "device_pair"));
+
+    let offer: Value = client
+        .post(format!("{remote_base}/api/auth/pair/start"))
+        .bearer_auth(remote_tok)
+        .json(&json!({ "label": "iPhone", "ttl_secs": 300, "scope": "owner" }))
+        .send()
+        .await
+        .expect("pair start")
+        .error_for_status()
+        .expect("pair start 200")
+        .json()
+        .await
+        .expect("offer json");
+    let pair: Value = client
+        .post(format!("{remote_base}/api/auth/pair/exchange"))
+        .header("Origin", "capacitor://localhost")
+        .json(&json!({
+            "code": offer["qr_code"],
+            "device_label": "iPhone",
+            "platform": "ios",
+            "app_version": app_version,
+        }))
+        .send()
+        .await
+        .expect("pair exchange")
+        .error_for_status()
+        .expect("pair exchange 200")
+        .json()
+        .await
+        .expect("pair json");
+    let sess_resp = client
+        .post(format!("{remote_base}/api/auth/session"))
+        .bearer_auth(pair["access_token"].as_str().unwrap())
+        .send()
+        .await
+        .expect("session")
+        .error_for_status()
+        .expect("session 200");
+    let remote_sc = sess_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("set-cookie")
+        .to_str()
+        .expect("cookie utf8")
+        .to_string();
+    let remote_cookie = remote_sc.split(';').next().unwrap().trim().to_string();
+    assert!(remote_cookie.starts_with("imp_ui_session="));
+
+    // Cross-server cookies fail closed with 401.
+    assert_eq!(
+        client
+            .get(format!("{remote_base}/api/tasks"))
+            .header("Cookie", &demo_cookie)
+            .send()
+            .await
+            .expect("demo cookie on remote")
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/tasks", demo_session.base_url))
+            .header("Cookie", &remote_cookie)
+            .send()
+            .await
+            .expect("remote cookie on demo")
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let demo_tasks = client
+        .get(format!("{}/api/tasks", demo_session.base_url))
+        .header("Cookie", &demo_cookie)
+        .send()
+        .await
+        .expect("demo tasks")
+        .text()
+        .await
+        .expect("demo tasks text");
+    assert!(!demo_tasks.contains("task-remote-only"));
+
+    let remote_tasks = client
+        .get(format!("{remote_base}/api/tasks"))
+        .header("Cookie", &remote_cookie)
+        .send()
+        .await
+        .expect("remote tasks")
+        .text()
+        .await
+        .expect("remote tasks text");
+    assert!(remote_tasks.contains("task-remote-only"));
+
+    // 2. Single-origin HTTP OTA feed (/ui-bundle/{ui-bundle-manifest.json,ui/**,plugins/**})
+    //    served via axum on 127.0.0.1:0: fetch, verify Ed25519 + SHA-256 + numeric semver
+    //    (0.0.1420 > 0.0.4, 0.0.9999 rejected), reject tamper, swap live, rollback & quarantine.
+    type OtaFeed = Arc<RwLock<BTreeMap<String, Vec<u8>>>>;
+    let served: OtaFeed = Arc::new(RwLock::new(BTreeMap::new()));
+    let ota_app = axum::Router::new()
+        .route(
+            "/ui-bundle/{*rest}",
+            get(
+                |State(map): State<OtaFeed>, AxumPath(rest): AxumPath<String>| async move {
+                    let key = rest.trim_start_matches('/');
+                    match map.read().unwrap().get(key).cloned() {
+                        Some(bytes) => (StatusCode::OK, bytes).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&served));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ota");
+    let ota_base = format!("http://{}/ui-bundle", listener.local_addr().unwrap());
+    let ota_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, ota_app).await;
+    });
+
+    let publish_feed = |manifest_json: &str, files: &BTreeMap<String, Vec<u8>>| {
+        let mut guard = served.write().unwrap();
+        guard.clear();
+        guard.insert(
+            UI_BUNDLE_MANIFEST_FILE.to_string(),
+            manifest_json.as_bytes().to_vec(),
+        );
+        for (k, v) in files {
+            guard.insert(k.clone(), v.clone());
+        }
+    };
+    let fetch_feed = || async {
+        let manifest_json = client
+            .get(format!("{ota_base}/{UI_BUNDLE_MANIFEST_FILE}"))
+            .send()
+            .await
+            .expect("fetch manifest")
+            .error_for_status()
+            .expect("manifest 200")
+            .text()
+            .await
+            .expect("manifest text");
+        let parsed: UiBundleManifest =
+            serde_json::from_str(&manifest_json).expect("parse manifest");
+        let mut files = BTreeMap::new();
+        for rel in parsed.files.keys() {
+            assert!(is_allowed_ui_bundle_path(rel), "disallowed path {rel}");
+            let bytes = client
+                .get(format!("{ota_base}/{rel}"))
+                .send()
+                .await
+                .expect("fetch asset")
+                .error_for_status()
+                .expect("asset 200")
+                .bytes()
+                .await
+                .expect("asset bytes");
+            files.insert(rel.clone(), bytes.to_vec());
+        }
+        (manifest_json, files)
+    };
+    let fetch_demo_theme = |hash: String, cookie: String, base: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("{base}/assets/{hash}/ui/theme.css"))
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .expect("get demo theme")
+                .error_for_status()
+                .expect("demo theme 200")
+                .text()
+                .await
+                .expect("demo theme text")
+        }
+    };
+
+    // Future min_app_version (0.0.9999 > 0.0.1420) is rejected fail-closed.
+    let (_, future_json, future_files) =
+        make_bundle_payload("0.0.9999-ota", "0.0.9999", "future-9999", Some(&seed_hex));
+    publish_feed(&future_json, &future_files);
+    let (mj, mf) = fetch_feed().await;
+    assert!(cache.stage_and_activate(&mj, &mf).is_err());
+
+    // Tampered asset served over HTTP is rejected fail-closed; bundled UI keeps serving.
+    let (ota_manifest, ota_json, ota_files) =
+        make_bundle_payload("0.0.1420-ota", "0.0.4", "ota-1420-live", Some(&seed_hex));
+    let mut tampered = ota_files.clone();
+    tampered.insert("ui/dist/theme.css".into(), b"/* mitm */\n".to_vec());
+    publish_feed(&ota_json, &tampered);
+    let (mj, mf) = fetch_feed().await;
+    assert!(cache.stage_and_activate(&mj, &mf).is_err());
+    assert!(fetch_demo_theme(
+        b_manifest.asset_manifest_hash.clone(),
+        demo_cookie.clone(),
+        demo_session.base_url.clone(),
+    )
+    .await
+    .contains("bundled-004"));
+
+    // Valid signed OTA (min_app_version 0.0.4 <= 0.0.1420) activates atomically & serves live.
+    publish_feed(&ota_json, &ota_files);
+    let (mj, mf) = fetch_feed().await;
+    let activated = cache.stage_and_activate(&mj, &mf).expect("activate ota");
+    assert_eq!(activated.ui_version, "0.0.1420-ota");
+    assert!(fetch_demo_theme(
+        ota_manifest.asset_manifest_hash.clone(),
+        demo_cookie.clone(),
+        demo_session.base_url.clone(),
+    )
+    .await
+    .contains("ota-1420-live"));
+
+    // Rollback quarantines 0.0.1420-ota and immediately restores bundled UI.
+    cache
+        .rollback("boot watchdog timeout")
+        .expect("rollback to bundled");
+    assert!(cache.state().quarantined_versions.contains("0.0.1420-ota"));
+    assert!(cache.stage_and_activate(&mj, &mf).is_err());
+    assert!(fetch_demo_theme(
+        b_manifest.asset_manifest_hash.clone(),
+        demo_cookie.clone(),
+        demo_session.base_url.clone(),
+    )
+    .await
+    .contains("bundled-004"));
+
+    // Resetting offline Demo leaves the remote host completely untouched.
+    Box::pin(demo.reset()).await.expect("reset demo");
+    let remote_after = client
+        .get(format!("{remote_base}/api/tasks"))
+        .header("Cookie", &remote_cookie)
+        .send()
+        .await
+        .expect("remote tasks after reset")
+        .text()
+        .await
+        .expect("remote tasks after reset text");
+    assert!(remote_after.contains("task-remote-only"));
+
+    ota_task.abort();
+    demo.shutdown().await;
+    remote.shutdown().await;
+}

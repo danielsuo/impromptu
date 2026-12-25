@@ -16,6 +16,7 @@ import {
   formatSwarmPartitionKey,
   getSharedOfflineCache,
   isSwarmAuthBlocked,
+  WAITING_SCOPED_FILTER,
   isWaitingRelevantDelta,
   registerSwarmWipeHook,
   resolveSwarmPartition,
@@ -147,7 +148,7 @@ export interface WaitingStore {
   }): Promise<boolean>;
   watch(opts: {
     readonly doc: Document;
-    readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'>;
+    readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'> & { readonly subscribeScopedDelta?: WidgetContext['subscribeScopedDelta'] };
     readonly nodeQueries: readonly NodeItemsSig[];
     readonly getStoreId?: (() => string) | undefined;
   }): void;
@@ -183,10 +184,21 @@ const EMPTY_STATE: WaitingStoreState = frz({
 
 const nodeWaits = new WeakMap<object, readonly WaitTargetView[]>();
 const busStores = new WeakMap<object, WaitingStore>();
+export interface WaitPillActionOptions {
+  readonly onActivate: (rw: RolledWait, messageId?: string) => void;
+  readonly getLabel?: ((rw: RolledWait, messageId?: string) => string) | undefined;
+}
+
+export type ThreadWaitTarget =
+  | { readonly kind: 'message'; readonly messageId: string }
+  | { readonly kind: 'task'; readonly taskId: string };
+
 const pillMeta = new WeakMap<HTMLElement, {
   rw: RolledWait;
   onClear: (rw: RolledWait) => void;
   linkOpts: AgentLinkOptions | undefined;
+  onActivate: WaitPillActionOptions['onActivate'] | undefined;
+  messageId: string | undefined;
 }>();
 
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !isArr(v);
@@ -267,6 +279,7 @@ const sameEntry = (a: ActiveWaitNode | undefined, b: ActiveWaitNode): boolean =>
 );
 
 export function isWaitingOnViewer(target: WaitTargetView, selfId?: string): boolean {
+  if (target.kind === 'role') return low(target.id) === 'human';
   if (target.kind !== 'human') return false;
   const tid = normalizeUserHandle(target.id);
   if (!tid) return false;
@@ -372,7 +385,7 @@ const dropKeys = (set: ReadonlySet<string>, keys: readonly string[]): ReadonlySe
 export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore {
   const state = signal<WaitingStoreState>(EMPTY_STATE);
   let client = init.client, api = init.api, autoSync = init.autoSync, getSid = init.getStoreId;
-  let fastMs = init.fastDebounceMs ?? 50, seqMs = init.seqDebounceMs ?? 800;
+  let fastMs = init.fastDebounceMs ?? 50;
   let minMs = init.minIntervalMs, lastFetchAt = 0, deltaSubs = 0;
   const deltaVersion = signal(0);
   let disabled = false, storeKey = '', epoch = 0, snapSeq = 0, gen = 0, rerun = false, due = 0, watchers = 0, dirty = false, seeded = false, dueRerun = false;
@@ -600,27 +613,37 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       || (typeof globalThis.fetch === 'function' && Boolean(doc.querySelector?.('meta[name="imp-asset-manifest"]'))));
     const sidOf = (s?: string): string => paneSid?.().trim() || getSid?.().trim() || s?.trim() || 'default';
     watchers++;
-    let live = false, offline = false, lastTag: string | null = null, lastSeq = -1, lastDelta = -1, lastCache: object | null = null;
-    const clr = (dv: number): void => { reset(); live = offline = false; lastTag = null; lastSeq = -1; lastDelta = dv; };
+    let live = false, offline = false, lastTag: string | null = null, lastEpoch = -1, lastDelta = -1, lastCache: object | null = null;
+    const clr = (dv: number): void => { reset(); live = offline = false; lastTag = null; lastDelta = dv; };
     registerSwarmWipeHook(() => clr(deltaVersion.peek()), () => curPart, sig);
+    const waitAgents = new Map<string, string>();
+    const trackedOf = (): ReadonlySet<string> | ReadonlyMap<string, unknown> => {
+      const c = state.peek();
+      return c.overrides.size ? new Set([...c.byNode.keys(), ...c.overrides.keys()]) : c.byNode;
+    };
+    const localUnsub = !deltaSubs && ctx.subscribeScopedDelta?.(
+      WAITING_SCOPED_FILTER,
+      (ev) => { if (!deltaSubs && !disabled && isWaitingRelevantDelta(ev, trackedOf(), waitAgents)) deltaVersion.value = deltaVersion.peek() + 1; },
+      sig,
+    );
     doc.addEventListener?.('visibilitychange', () => {
       if (doc.visibilityState === 'hidden' || !dirty || !canSync()) return;
       dirty = false;
       const s = ctx.state.sync?.peek();
       if ((s?.phase ?? 'live') === 'live' && !isSwarmAuthBlocked(s)) schedule(0, sidOf(s?.storeId), false, true);
     }, { signal: sig });
-    sig.addEventListener('abort', () => { if ((watchers = Math.max(0, watchers - 1)) === 0) reset(); }, { once: true });
+    sig.addEventListener('abort', () => { if (localUnsub) localUnsub(); if ((watchers = Math.max(0, watchers - 1)) === 0) reset(); }, { once: true });
 
     effect(() => {
-      const s = ctx.state.sync?.value, sid = sidOf(s?.storeId), seq = s?.lastSeq ?? 0, on = canSync();
-      const dVer = deltaVersion.value, filtered = deltaSubs > 0;
+      const s = ctx.state.sync?.value, sid = sidOf(s?.storeId), ep = s?.storeEpoch ?? 0, on = canSync();
+      const dVer = deltaVersion.value, filtered = deltaSubs > 0 || Boolean(localUnsub);
       const tag = on && !filtered ? tagDigest(nodeQueries) : '';
       const c = api ? null : getSharedOfflineCache();
       const part = api?.getPartition?.(sid) ?? resolveSwarmPartition(c, sid);
       const pkey = formatSwarmPartitionKey(part);
-      if (isSwarmAuthBlocked(s)) { curPart = part; storeKey = pkey; lastCache = c; clr(dVer); return; }
-      if ((storeKey && (storeKey !== pkey || (lastCache !== null && c !== lastCache))) || (lastSeq > 0 && seq < lastSeq)) clr(dVer);
-      curPart = part; storeKey = pkey; lastCache = c;
+      if (isSwarmAuthBlocked(s)) { curPart = part; storeKey = pkey; lastCache = c; lastEpoch = ep; clr(dVer); return; }
+      if ((storeKey && (storeKey !== pkey || (lastCache !== null && c !== lastCache))) || (lastEpoch >= 0 && ep !== lastEpoch)) clr(dVer);
+      lastEpoch = ep; curPart = part; storeKey = pkey; lastCache = c;
       if (!on || disabled) return;
       if (!state.peek().snapshotLoaded) {
         const warm = apiOf().peekActive?.(sid);
@@ -629,20 +652,18 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if ((s?.phase ?? 'live') !== 'live') { if (live) offline = true; live = false; return; }
       const req = (ms: number, rm = false, qa = rm): void => { if (doc.visibilityState === 'hidden') dirty = true; else schedule(ms, sid, rm, qa); };
       if (!live) {
-        const need = !state.peek().snapshotLoaded || seeded || offline || (!filtered && seq > snapSeq) || (filtered && dVer !== lastDelta && lastDelta >= 0);
-        live = true; offline = false; lastTag = tag; lastSeq = seq; lastDelta = dVer;
+        const need = !state.peek().snapshotLoaded || seeded || offline || (filtered && dVer !== lastDelta && lastDelta >= 0);
+        live = true; offline = false; lastTag = tag; lastDelta = dVer;
         if (need) req(0, false, false);
         return;
       }
       if (filtered) {
-        lastSeq = Math.max(lastSeq, seq);
         if (dVer !== lastDelta) { lastDelta = dVer; req(fastMs, true); }
         return;
       }
       const changed = lastTag !== null && tag !== lastTag;
       lastTag = tag;
-      if (changed) { lastSeq = Math.max(lastSeq, seq); req(fastMs, true); }
-      else if (seq > lastSeq) { lastSeq = seq; if (seq > snapSeq) req(seqMs, true); }
+      if (changed) req(fastMs, true);
     }, { signal: sig, owner: ctx.owner });
   };
 
@@ -654,7 +675,6 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (c.autoSync !== undefined) autoSync = c.autoSync;
       if (c.getStoreId) getSid = c.getStoreId;
       if (c.fastDebounceMs !== undefined) fastMs = c.fastDebounceMs;
-      if (c.seqDebounceMs !== undefined) seqMs = c.seqDebounceMs;
       if (c.minIntervalMs !== undefined) minMs = c.minIntervalMs;
     },
     attachStoreDelta,
@@ -864,40 +884,116 @@ function mkHumanLink(doc: Document, id: string, pill: HTMLElement): HTMLAnchorEl
   return a;
 }
 
+/** Resolves where activating a `Waiting on you` pill inside an open thread should navigate. */
+export function resolveThreadWaitTarget(
+  rw: Pick<RolledWait, 'sources'>,
+  opts: {
+    readonly rootId: string;
+    readonly messagesById: ReadonlyMap<string, { readonly seq?: number | null; readonly createdAt?: number | null }>;
+    readonly rowMessageId?: string | undefined;
+    readonly getNodeKind?: ((id: string) => ActiveWaitNodeKind | undefined) | undefined;
+  },
+): ThreadWaitTarget | null {
+  const { rootId, messagesById, rowMessageId, getNodeKind } = opts;
+  const ids = Array.from(new Set(rw.sources.map((s) => s.nodeId))).filter(Boolean);
+  const msgIds = ids.filter((id) => messagesById.has(id) || getNodeKind?.(id) === 'message');
+  if (msgIds.length) {
+    if (rowMessageId && msgIds.includes(rowMessageId)) return { kind: 'message', messageId: rowMessageId };
+    const rank = (id: string): readonly [number, number, number] => {
+      const m = messagesById.get(id);
+      return [m ? 1 : 0, isFin(m?.seq) ? m.seq : -1, isFin(m?.createdAt) ? m.createdAt : -1];
+    };
+    let best = msgIds[0]!, br = rank(best);
+    for (let i = 1; i < msgIds.length; i++) {
+      const cur = msgIds[i]!, cr = rank(cur);
+      const d = (cr[0] - br[0]) || (cr[1] - br[1]) || (cr[2] - br[2]) || cmp(cur, best);
+      if (d > 0) { best = cur; br = cr; }
+    }
+    return { kind: 'message', messageId: best };
+  }
+  if (ids.length && ids.every((id) => getNodeKind?.(id) === 'task')) {
+    return { kind: 'task', taskId: ids[0]! };
+  }
+  const fb = rowMessageId || rootId;
+  return fb ? { kind: 'message', messageId: fb } : null;
+}
+
+function mkIcon(doc: Document, name: string, size: string, cls = ''): ImpIcon {
+  const ic = doc.createElement('imp-icon') as ImpIcon;
+  if (cls) ic.className = cls;
+  ic.setAttribute('name', name);
+  ic.setAttribute('size', size);
+  ic.setAttribute('aria-hidden', 'true');
+  return ic;
+}
+
+function mkActBtn(doc: Document, pill: HTMLElement): HTMLButtonElement {
+  const act = mk(doc, 'button', 'swarm-wait-action');
+  act.type = 'button';
+  act.dataset['part'] = 'waiting-action';
+  act.dataset['action'] = 'open-waiting';
+  isolate(act);
+  act.addEventListener('keydown', stopKey);
+  act.addEventListener('click', (ev) => { stop(ev); const m = pillMeta.get(pill); m?.onActivate?.(m.rw, m.messageId); });
+  return act;
+}
+
 function mkPill(doc: Document): HTMLElement {
   const pill = mk(doc, 'span', 'swarm-wait-pill');
   pill.dataset['part'] = 'waiting-pill';
-  const dot = mk(doc, 'span', 'swarm-prov-dot');
-  dot.setAttribute('aria-hidden', 'true');
   const btn = mk(doc, 'button', 'swarm-wait-clear');
   btn.type = 'button';
   btn.dataset['part'] = 'waiting-clear';
   btn.dataset['action'] = 'clear-waiting';
-  const ic = doc.createElement('imp-icon') as ImpIcon;
-  ic.setAttribute('name', 'x');
-  ic.setAttribute('size', 'sm');
-  ic.setAttribute('aria-hidden', 'true');
-  btn.appendChild(ic);
+  btn.appendChild(mkIcon(doc, 'x', 'sm'));
   isolate(btn);
   btn.addEventListener('keydown', stopKey);
   btn.addEventListener('click', (ev) => { stop(ev); const m = pillMeta.get(pill); m?.onClear(m.rw); });
-  pill.append(dot, mk(doc, 'span', 'swarm-prov-label swarm-wait-label'), btn);
+  pill.append(mkIcon(doc, 'hourglass', '12', 'swarm-wait-icon'), mk(doc, 'span', 'swarm-prov-label swarm-wait-label'), btn);
   return pill;
 }
 
-function patchPill(pill: HTMLElement, rw: RolledWait, onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions): boolean {
-  pillMeta.set(pill, { rw, onClear, linkOpts });
-  const lbl = pill.children[1] as HTMLElement, btn = pill.children[2] as HTMLButtonElement;
+function patchPill(
+  pill: HTMLElement, rw: RolledWait, onClear: (rw: RolledWait) => void,
+  linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions, messageId?: string,
+): boolean {
+  const onActivate = rw.isMe ? actOpts?.onActivate : undefined;
+  const wantBtn = Boolean(onActivate);
+  pillMeta.set(pill, { rw, onClear, linkOpts, onActivate, messageId });
+  const isBtn = pill.children[0]?.tagName === 'BUTTON';
+  const btn = pill.children[isBtn ? 1 : 2] as HTMLButtonElement;
+  const icon = (isBtn ? pill.children[0]!.children[0] : pill.children[0]) as HTMLElement;
+  const lbl = (isBtn ? pill.children[0]!.children[1] : pill.children[1]) as HTMLElement;
+  let c = false;
+  let actBtn: HTMLButtonElement | null = isBtn ? (pill.children[0] as HTMLButtonElement) : null;
+  if (wantBtn !== isBtn) {
+    if (wantBtn) {
+      actBtn = mkActBtn(pill.ownerDocument, pill);
+      actBtn.append(icon, lbl);
+      pill.insertBefore(actBtn, btn);
+    } else {
+      pill.insertBefore(icon, btn);
+      pill.insertBefore(lbl, btn);
+      actBtn?.remove();
+      actBtn = null;
+    }
+    c = true;
+  }
   const { kind, id } = rw.target, text = formatWaitingLabel(rw);
   const tone = rw.isMe || kind === 'human' ? 'warn' : kind === 'external' ? 'neutral' : 'info';
   const clr = `Clear w${text.slice(1)}`;
   const linkH = !rw.isMe && kind === 'human' && Boolean(linkOpts?.onOpenHuman || linkOpts?.onOpenProfile);
   const sig = `${rw.isMe ? 'me' : kind}:${id}:${linkH ? 1 : 0}`;
-  let c = setData(pill, 'waitKey', rw.key);
+  c = setData(pill, 'waitKey', rw.key) || c;
   c = setData(pill, 'waitKind', kind) || c;
   c = setData(pill, 'tone', tone) || c;
-  c = setData(pill, 'bucket', tone === 'warn' ? 'needs_decision' : '') || c;
-  c = setAttr(pill, 'title', kind === 'external' ? `Waiting on external:${id}` : text) || c;
+  c = setData(pill, 'clickable', wantBtn ? 'true' : '') || c;
+  c = setAttr(pill, 'title', wantBtn ? '' : (kind === 'external' ? `Waiting on external:${id}` : text)) || c;
+  if (actBtn) {
+    const actLbl = actOpts?.getLabel?.(rw, messageId) || text;
+    c = setAttr(actBtn, 'aria-label', actLbl) || c;
+    c = setAttr(actBtn, 'title', actLbl) || c;
+  }
   c = setAttr(btn, 'aria-label', clr) || c;
   c = setAttr(btn, 'title', clr) || c;
   if (lbl.dataset['sig'] !== sig) {
@@ -914,14 +1010,17 @@ function patchPill(pill: HTMLElement, rw: RolledWait, onClear: (rw: RolledWait) 
   return c;
 }
 
-function reconcile(slot: HTMLElement, waits: readonly RolledWait[], onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions): boolean {
+function reconcile(
+  slot: HTMLElement, waits: readonly RolledWait[], onClear: (rw: RolledWait) => void,
+  linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions, messageId?: string,
+): boolean {
   const byKey = new Map<string, HTMLElement>();
   for (const ch of Array.from(slot.children) as HTMLElement[]) if (ch.dataset['waitKey']) byKey.set(ch.dataset['waitKey'], ch);
   let c = false;
   const want = waits.map((rw) => {
     let p = byKey.get(rw.key);
     if (!p) { p = mkPill(slot.ownerDocument); c = true; }
-    if (patchPill(p, rw, onClear, linkOpts)) c = true;
+    if (patchPill(p, rw, onClear, linkOpts, actOpts, messageId)) c = true;
     return p;
   });
   const keep = new Set(want);
@@ -940,6 +1039,7 @@ function reconcile(slot: HTMLElement, waits: readonly RolledWait[], onClear: (rw
 export function applyEntryWaiting(
   article: HTMLElement, waits: readonly RolledWait[] | null | undefined,
   onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions,
+  actOpts?: WaitPillActionOptions, messageId = article.dataset['messageId'],
 ): boolean {
   const list = article.dataset['status'] === 'failed' || !waits?.length ? null : waits;
   let slot = article.querySelector<HTMLElement>(':scope > .swarm-entry-waiting');
@@ -956,19 +1056,19 @@ export function applyEntryWaiting(
     article.appendChild(slot);
     c = true;
   }
-  c = reconcile(slot, list, onClear, linkOpts) || c;
+  c = reconcile(slot, list, onClear, linkOpts, actOpts, messageId) || c;
   return setData(article, 'hasWaiting', 'true') || c;
 }
 
 export function syncMountedWaiting(
   container: ParentNode, prev: ReadonlyMap<string, readonly RolledWait[]>, next: ReadonlyMap<string, readonly RolledWait[]>,
-  onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions,
+  onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions,
 ): boolean {
   if (!prev.size && !next.size) return false;
   let c = false;
   const visit = (id: string, list: readonly RolledWait[] | null): void => {
     const art = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${id.replace(/["\\]/g, '\\$&')}"]`);
-    if (art && applyEntryWaiting(art, list, onClear, linkOpts)) c = true;
+    if (art && applyEntryWaiting(art, list, onClear, linkOpts, actOpts, id)) c = true;
   };
   for (const [id, list] of next) visit(id, list);
   for (const id of prev.keys()) if (!next.has(id)) visit(id, null);
@@ -984,6 +1084,8 @@ export interface PaneWaitingOptions {
   readonly getEdges?: (() => readonly EdgeRecord[]) | undefined;
   readonly client?: ImpClient | undefined;
   readonly getStoreId?: (() => string) | undefined;
+  readonly onActivateWait?: WaitPillActionOptions['onActivate'] | undefined;
+  readonly getWaitActionLabel?: WaitPillActionOptions['getLabel'] | undefined;
 }
 
 interface ProvLike {
@@ -996,18 +1098,23 @@ function makePane(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefin
   const store = acquireWaitingStore(opts.bus);
   store.configure({ client: opts.client, getStoreId: opts.getStoreId });
   let latest: ReadonlyMap<string, readonly RolledWait[]> = EMPTY_MAP;
+  const actOpts: WaitPillActionOptions | undefined = opts.onActivateWait
+    ? { onActivate: opts.onActivateWait, getLabel: opts.getWaitActionLabel }
+    : undefined;
   const onClear = (rw: RolledWait): void => {
     const sid = opts.getStoreId?.().trim() || opts.ctx.state.sync?.peek().storeId?.trim() || '';
     void store.clearSources(rw.sources, { reason: 'cleared', doc: opts.doc, ...(sid ? { storeId: sid } : {}) });
   };
   return {
     onClear,
-    applyRow: (a: HTMLElement, id: string): boolean => applyEntryWaiting(a, latest.get(id) ?? null, onClear, linkOpts),
+    actOpts,
+    getNodeKind: (id: string): ActiveWaitNodeKind | undefined => store.state.peek().byNode.get(id)?.kind,
+    applyRow: (a: HTMLElement, id: string): boolean => applyEntryWaiting(a, latest.get(id) ?? null, onClear, linkOpts, actOpts, id),
     sync: (next: ReadonlyMap<string, readonly RolledWait[]>): boolean => {
       const prev = latest; latest = next;
-      return syncMountedWaiting(opts.feed, prev, next, onClear, linkOpts);
+      return syncMountedWaiting(opts.feed, prev, next, onClear, linkOpts, actOpts);
     },
-    resync: (): boolean => (latest.size ? syncMountedWaiting(opts.feed, latest, latest, onClear, linkOpts) : false),
+    resync: (): boolean => (latest.size ? syncMountedWaiting(opts.feed, latest, latest, onClear, linkOpts, actOpts) : false),
     watch: (msgQ: NodeItemsSig, taskQ: NodeItemsSig): void =>
       store.watch({ doc: opts.doc, ctx: opts.ctx, nodeQueries: [msgQ, taskQ, goalQ], getStoreId: opts.getStoreId }),
     project: (
@@ -1067,7 +1174,7 @@ export function bindThreadWaiting(
   barEl.appendChild(slot);
   const syncBar = (waits: readonly RolledWait[]): boolean => {
     const has = waits.length > 0;
-    let c = reconcile(slot, waits, pane.onClear, linkOpts);
+    let c = reconcile(slot, waits, pane.onClear, linkOpts, pane.actOpts);
     if (slot.hidden === has) { slot.hidden = !has; c = true; }
     setData(barEl, 'hasWaiting', has ? 'true' : '');
     const hide = !has && barEl.dataset['hasProv'] !== 'true';
@@ -1080,7 +1187,7 @@ export function bindThreadWaiting(
     return pane.sync(EMPTY_MAP) || c;
   };
   return {
-    applyRow: pane.applyRow, resync: pane.resync, clear,
+    applyRow: pane.applyRow, resync: pane.resync, clear, getNodeKind: pane.getNodeKind,
     start(
       taskQ: NodeItemsSig,
       viewModel: ReadonlySignal<{

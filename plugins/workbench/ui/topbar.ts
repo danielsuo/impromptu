@@ -1,6 +1,9 @@
-// workbench.topbar — Passive eyes-top strip: calm breadcrumb caption, <=2 icon-only status slots, always-visible refresh icon, and fixed feedback trigger.
+// workbench.topbar — Top strip: inline-start Back button, calm breadcrumb caption, <=2 icon-only status slots, always-visible refresh icon, and fixed feedback trigger.
 import type { Dispatcher } from '@imp/core/dispatch';
+import type { Placement } from '@imp/core/floating';
+import { getResponderChain, isElementInert, isElementVisible } from '@imp/core/focus';
 import { MISSING_VALUE, formatRelativeTime } from '@imp/core/format';
+import { attachLongPress } from '@imp/core/gesture';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive';
 import type {
   CancelQueuedOptions,
@@ -15,16 +18,572 @@ import type {
   OutboxEntry,
   SyncStatus,
 } from '@imp/core/state';
+import type { ImpMenu, MenuItem } from '@imp/components/menu';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
-import { type ImpIcon, defineIcon } from '@imp/components/icon';
-import '@imp/components/popover';
-import type { ImpPopover } from '@imp/components/popover';
+import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
+import { type ImpPopover, WHICH_KEY_DELAY_MS, isCoarseOnlyTouch, resolveAuxOpenKey } from '@imp/components/popover';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
-import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, attachFeedbackTriggerGuard, makeFeedbackBugIcon } from './feedback';
 import { ACTION_BLOB_UPLOAD, ACTION_FEEDBACK_SUBMIT, ACTION_REPLY_SEND, UNAVAILABLE_OFFLINE } from './offline_cache';
+
+/** DOM id for the fixed inline-start topbar Back button. */
+export const BACK_BUTTON_ID = 'imp-wb-btn-back';
+/** DOM id for the fixed top-right topbar feedback trigger button. */
+export const FEEDBACK_BUTTON_ID = 'imp-wb-feedback-btn';
+/** Canonical DOM id for the active feedback modal dialog. */
+export const FEEDBACK_DIALOG_ID = 'workbench-feedback-dialog';
+
+const TOPBAR_SVG_NS = 'http://www.w3.org/2000/svg';
+
+interface HeldAutoPopover {
+  readonly el: HTMLElement;
+  readonly prevAttr: string;
+}
+
+interface AutoPopoverHoldState {
+  count: number;
+  readonly items: HeldAutoPopover[];
+}
+
+const autoPopoverHolds = new WeakMap<Document, AutoPopoverHoldState>();
+const FEEDBACK_OVERLAY_SURFACE_SELECTORS = [
+  'imp-drawer[open], imp-sheet[open], dialog[open], imp-toast, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+  ':popover-open',
+] as const;
+const FEEDBACK_TRIGGER_CLICK_GRACE_MS = 400;
+const FEEDBACK_SCRIM_MAX_ALPHA = 0.98;
+const FEEDBACK_SCRIM_EDGE_TOL_PX = 2;
+
+function isTriggerElementLike(v: unknown): v is Element {
+  return Boolean(v && typeof v === 'object' && (v as Node).nodeType === 1);
+}
+
+function pointInTriggerRect(
+  r: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom' | 'width' | 'height'>,
+  x: number,
+  y: number,
+): boolean {
+  return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+function matchesTriggerSelectorSafe(el: Element, selector: string): boolean {
+  if (typeof el.matches !== 'function') return false;
+  try {
+    return el.matches(selector);
+  } catch {
+    return false;
+  }
+}
+
+function readTriggerCssColorAlpha(color: string): number {
+  const c = color.trim().toLowerCase();
+  if (!c || c === 'transparent') return 0;
+  const match =
+    /\/\s*([0-9]*\.?[0-9]+)(%?)\s*\)$/.exec(c) ??
+    /^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([0-9]*\.?[0-9]+)(%?)\s*\)$/.exec(c);
+  if (!match) return 1;
+  const raw = Number.parseFloat(match[1] ?? '');
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(0, Math.min(1, match[2] === '%' ? raw / 100 : raw));
+}
+
+export function queryOpenPopovers(doc: Document): HTMLElement[] {
+  if (typeof doc.querySelectorAll !== 'function') return [];
+  try {
+    return Array.from(doc.querySelectorAll<HTMLElement>(':popover-open'));
+  } catch {
+    return [];
+  }
+}
+
+function withMutedPopoverFlip(doc: Document, targets: ReadonlySet<HTMLElement>, fn: () => void): void {
+  const host = doc.defaultView ?? doc;
+  const canListen = typeof host.addEventListener === 'function' && typeof host.removeEventListener === 'function';
+  const prevActive = isTriggerElementLike(doc.activeElement) ? (doc.activeElement as HTMLElement) : null;
+  const isTargetNode = (t: EventTarget | null): boolean => {
+    if (!isTriggerElementLike(t)) return false;
+    for (const el of targets) {
+      if (el === t || (typeof el.contains === 'function' && el.contains(t))) return true;
+    }
+    return false;
+  };
+  const muteToggle = (ev: Event): void => {
+    if (isTriggerElementLike(ev.target) && targets.has(ev.target as HTMLElement)) ev.stopImmediatePropagation();
+  };
+  const muteFocus = (ev: Event): void => {
+    if (isTargetNode(ev.target)) ev.stopImmediatePropagation();
+  };
+  if (canListen) {
+    host.addEventListener('beforetoggle', muteToggle, true);
+    host.addEventListener('blur', muteFocus, true);
+    host.addEventListener('focusout', muteFocus, true);
+    host.addEventListener('focus', muteFocus, true);
+    host.addEventListener('focusin', muteFocus, true);
+  }
+  try {
+    fn();
+    if (prevActive && prevActive.isConnected && doc.activeElement !== prevActive && typeof prevActive.focus === 'function') {
+      prevActive.focus({ preventScroll: true });
+    }
+  } finally {
+    if (canListen) {
+      host.removeEventListener('beforetoggle', muteToggle, true);
+      host.removeEventListener('blur', muteFocus, true);
+      host.removeEventListener('focusout', muteFocus, true);
+      host.removeEventListener('focus', muteFocus, true);
+      host.removeEventListener('focusin', muteFocus, true);
+    }
+  }
+}
+
+function isAutoPopoverAttr(raw: string | null): raw is string {
+  if (raw === null) return false;
+  const v = raw.trim().toLowerCase();
+  return v === '' || v === 'auto' || v === 'hint';
+}
+
+/** Reference-counted hold switching open auto/hint popovers to manual across feedback capture/modal open. */
+export function holdAutoPopovers(doc: Document): () => void {
+  let state = autoPopoverHolds.get(doc);
+  if (!state) {
+    state = { count: 0, items: [] };
+    autoPopoverHolds.set(doc, state);
+  }
+  state.count++;
+
+  const already = new Set(state.items.map((it) => it.el));
+  const fresh = queryOpenPopovers(doc).filter((el) => {
+    if (already.has(el)) return false;
+    if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
+    return isAutoPopoverAttr(el.getAttribute('popover'));
+  });
+  if (fresh.length > 0) {
+    fresh.sort((a, b) => {
+      if (a === b) return 0;
+      if (a.contains(b) || getResponderChain(b).includes(a)) return -1;
+      if (b.contains(a) || getResponderChain(a).includes(b)) return 1;
+      return 0;
+    });
+    const snaps = fresh.map((el) => ({
+      el,
+      prevAttr: el.getAttribute('popover') ?? 'auto',
+      scrollTop: el.scrollTop,
+      scrollLeft: el.scrollLeft,
+    }));
+    withMutedPopoverFlip(doc, new Set(fresh), () => {
+      for (const s of snaps) {
+        s.el.setAttribute('popover', 'manual');
+        if (!matchesTriggerSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
+          try { s.el.showPopover(); } catch { /* ignore disconnected popover */ }
+        }
+        s.el.scrollTop = s.scrollTop;
+        s.el.scrollLeft = s.scrollLeft;
+        state!.items.push({ el: s.el, prevAttr: s.prevAttr });
+      }
+    });
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const cur = autoPopoverHolds.get(doc);
+    if (!cur) return;
+    cur.count--;
+    if (cur.count > 0) return;
+    autoPopoverHolds.delete(doc);
+    if (cur.items.length === 0) return;
+    const snaps = cur.items
+      .filter((it) => it.el.isConnected && it.el.getAttribute('popover') === 'manual')
+      .map((it) => ({
+        ...it,
+        wasOpen: matchesTriggerSelectorSafe(it.el, ':popover-open'),
+        scrollTop: it.el.scrollTop,
+        scrollLeft: it.el.scrollLeft,
+      }));
+    if (snaps.length === 0) return;
+    withMutedPopoverFlip(doc, new Set(snaps.map((s) => s.el)), () => {
+      for (const s of snaps) {
+        s.el.setAttribute('popover', s.prevAttr);
+        if (s.wasOpen && !matchesTriggerSelectorSafe(s.el, ':popover-open') && typeof s.el.showPopover === 'function') {
+          try { s.el.showPopover(); } catch { /* ignore disconnected popover */ }
+        }
+        s.el.scrollTop = s.scrollTop;
+        s.el.scrollLeft = s.scrollLeft;
+      }
+    });
+  };
+}
+
+function isTranslucentTriggerStyle(cs: CSSStyleDeclaration | undefined): boolean {
+  if (!cs) return true;
+  const bgImg = (cs.backgroundImage ?? '').trim();
+  if (bgImg && bgImg !== 'none') return false;
+  const op = Number.parseFloat(cs.opacity || '1');
+  const effOp = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 1;
+  return readTriggerCssColorAlpha(cs.backgroundColor ?? '') * effOp < FEEDBACK_SCRIM_MAX_ALPHA;
+}
+
+function isModalDialogBackdrop(el: Element, x: number, y: number, win: Window | null): boolean {
+  if (el.tagName.toUpperCase() !== 'DIALOG' || !el.hasAttribute('open')) return false;
+  if (!matchesTriggerSelectorSafe(el, ':modal')) return false;
+  if (typeof el.closest === 'function' && el.closest('[data-widget="workbench.feedback"]')) return false;
+  if (pointInTriggerRect(el.getBoundingClientRect(), x, y)) return false;
+  return isTranslucentTriggerStyle(win?.getComputedStyle?.(el, '::backdrop'));
+}
+
+function isOverlayScrim(el: Element, button: HTMLElement, doc: Document, win: Window | null): boolean {
+  if (el === button || el.contains(button) || button.contains(el)) return false;
+  if (
+    el.getAttribute('data-focus-live') === 'scrim' ||
+    el.hasAttribute('data-imp-drawer-scrim') ||
+    el.hasAttribute('data-imp-sheet-scrim') ||
+    el.hasAttribute('data-imp-scrim')
+  ) {
+    return isTranslucentTriggerStyle(win?.getComputedStyle?.(el));
+  }
+  const tag = el.tagName.toUpperCase();
+  if (tag !== 'DIV' && tag !== 'SPAN') return false;
+  const role = el.getAttribute('role');
+  if (role && role !== 'presentation' && role !== 'none') return false;
+  if (el.childElementCount > 0 || (el.textContent ?? '').trim().length > 0) return false;
+  const cs = win?.getComputedStyle?.(el);
+  if (!cs || cs.position !== 'fixed' || !isTranslucentTriggerStyle(cs)) return false;
+  const vpW = win?.innerWidth || doc.documentElement?.clientWidth || 0;
+  const vpH = win?.innerHeight || doc.documentElement?.clientHeight || 0;
+  if (vpW <= 0 || vpH <= 0) return false;
+  const r = el.getBoundingClientRect();
+  return (
+    r.left <= FEEDBACK_SCRIM_EDGE_TOL_PX &&
+    r.top <= FEEDBACK_SCRIM_EDGE_TOL_PX &&
+    r.right >= vpW - FEEDBACK_SCRIM_EDGE_TOL_PX &&
+    r.bottom >= vpH - FEEDBACK_SCRIM_EDGE_TOL_PX
+  );
+}
+
+function isCoveredByOverlaySurface(doc: Document, button: HTMLElement, x: number, y: number, win: Window | null): boolean {
+  if (typeof doc.querySelectorAll !== 'function') return false;
+  for (const sel of FEEDBACK_OVERLAY_SURFACE_SELECTORS) {
+    let list: NodeListOf<Element>;
+    try {
+      list = doc.querySelectorAll(sel);
+    } catch {
+      continue;
+    }
+    for (const el of list) {
+      if (el === button || el.contains(button) || button.contains(el)) continue;
+      if (el.hasAttribute('data-imp-toast-region')) continue;
+      const st = el.getAttribute('data-state');
+      if (st === 'exiting' || st === 'closed') continue;
+      if (!isElementVisible(el)) continue;
+      const cs = win?.getComputedStyle?.(el);
+      if (cs?.pointerEvents === 'none') continue;
+      if (isOverlayScrim(el, button, doc, win)) continue;
+      if (pointInTriggerRect(el.getBoundingClientRect(), x, y)) return true;
+    }
+  }
+  return false;
+}
+
+function isDirectTriggerTarget(button: HTMLElement, target: EventTarget | null): boolean {
+  if (!target) return false;
+  if (target === button) return true;
+  return typeof button.contains === 'function' && isTriggerElementLike(target) && button.contains(target);
+}
+
+/** Returns true when `(clientX, clientY)` hits the fixed feedback trigger directly or only through a translucent scrim. */
+export function isFeedbackTriggerHit(
+  button: HTMLElement,
+  target: EventTarget | null,
+  clientX: number,
+  clientY: number,
+  requireInRect = false,
+): boolean {
+  if (button.hidden || (button as HTMLButtonElement).disabled) return false;
+  const direct = isDirectTriggerTarget(button, target);
+  if (direct && !requireInRect) return true;
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  if (typeof button.getBoundingClientRect !== 'function') return false;
+  if (!pointInTriggerRect(button.getBoundingClientRect(), clientX, clientY)) return false;
+  if (isTriggerElementLike(button) && !isElementVisible(button)) return false;
+  if (direct) return true;
+
+  if (!isTriggerElementLike(target)) return false;
+  const doc = button.ownerDocument;
+  if (!doc) return false;
+  const win = doc.defaultView ?? null;
+  const btnInert = isElementInert(button);
+  const targetIsModalBd = isModalDialogBackdrop(target, clientX, clientY, win);
+  const targetIsScrim = !targetIsModalBd && isOverlayScrim(target, button, doc, win);
+  const targetIsInertAncestor = !targetIsModalBd && !targetIsScrim && btnInert && target.contains(button);
+  if (!targetIsModalBd && !targetIsScrim && !targetIsInertAncestor) return false;
+
+  if (isCoveredByOverlaySurface(doc, button, clientX, clientY, win)) return false;
+
+  if (typeof doc.elementsFromPoint === 'function') {
+    let sawModalBd = targetIsModalBd;
+    for (const el of doc.elementsFromPoint(clientX, clientY)) {
+      if (el === button || button.contains(el)) return true;
+      if (isModalDialogBackdrop(el, clientX, clientY, win)) {
+        sawModalBd = true;
+        continue;
+      }
+      if (isOverlayScrim(el, button, doc, win)) continue;
+      if ((btnInert || sawModalBd) && el.contains(button)) continue;
+      return false;
+    }
+    return btnInert || sawModalBd;
+  }
+  return true;
+}
+
+export interface FeedbackTriggerGuardOptions {
+  readonly button: HTMLElement;
+  readonly isActive: () => boolean;
+  readonly onActivate: (source: 'pointer' | 'keyboard') => void | PromiseLike<unknown>;
+  readonly onPointerDown?: () => void;
+  readonly signal: AbortSignal;
+}
+
+/** Capture-phase guard around the fixed feedback trigger preserving focus and open overlays before capture. */
+export function attachFeedbackTriggerGuard(opts: FeedbackTriggerGuardOptions): void {
+  const { button, isActive, onActivate, onPointerDown, signal } = opts;
+  if (signal.aborted) return;
+  const doc = button.ownerDocument;
+  const host = doc?.defaultView ?? doc;
+
+  const preventDirectBlur = (ev: MouseEvent): void => {
+    if (isActive() && !(ev.button > 0)) {
+      if (ev.type === 'pointerdown' && (ev as PointerEvent).isPrimary !== false) onPointerDown?.();
+      ev.preventDefault();
+    }
+  };
+  button.addEventListener('pointerdown', preventDirectBlur, { signal });
+  button.addEventListener('mousedown', preventDirectBlur, { signal });
+
+  if (!doc || !host || typeof host.addEventListener !== 'function') return;
+
+  interface ArmedPress {
+    readonly pointerId: number;
+    readonly downX: number;
+    readonly downY: number;
+    readonly downTarget: EventTarget | null;
+    readonly direct: boolean;
+    released: boolean;
+    releasedInside: boolean;
+    releaseHold: (() => void) | null;
+    timer: ReturnType<typeof setTimeout> | undefined;
+  }
+
+  let armed: ArmedPress | null = null;
+
+  const disarm = (keepHold = false): (() => void) | null => {
+    if (!armed) return null;
+    const cur = armed;
+    armed = null;
+    if (cur.timer !== undefined) clearTimeout(cur.timer);
+    const hold = cur.releaseHold;
+    cur.releaseHold = null;
+    if (!keepHold) {
+      hold?.();
+      return null;
+    }
+    return hold;
+  };
+
+  const runActivate = (source: 'pointer' | 'keyboard', existingHold: (() => void) | null): void => {
+    const hold = existingHold ?? holdAutoPopovers(doc);
+    let pending: void | PromiseLike<unknown>;
+    try {
+      pending = onActivate(source);
+    } catch (err) {
+      hold();
+      throw err;
+    }
+    if (pending && typeof pending.then === 'function') {
+      void Promise.resolve(pending).then(hold, hold);
+    } else {
+      hold();
+    }
+  };
+
+  const cap = { capture: true, signal } as const;
+
+  host.addEventListener('pointerdown', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (ev.isPrimary === false) return;
+    disarm();
+    if (!isActive() || ev.button > 0) return;
+    if (!isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
+    onPointerDown?.();
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    armed = {
+      pointerId: ev.pointerId,
+      downX: ev.clientX,
+      downY: ev.clientY,
+      downTarget: ev.target,
+      direct: isDirectTriggerTarget(button, ev.target),
+      released: false,
+      releasedInside: false,
+      releaseHold: holdAutoPopovers(doc),
+      timer: undefined,
+    };
+  }, cap);
+
+  host.addEventListener('mousedown', (raw: Event) => {
+    const ev = raw as MouseEvent;
+    if (!isActive() || ev.button > 0) return;
+    const fromArmed = Boolean(armed && (!armed.released || ev.target === armed.downTarget));
+    if (!fromArmed && !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, false)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  }, cap);
+
+  host.addEventListener('touchstart', (raw: Event) => {
+    const ev = raw as TouchEvent;
+    if (!isActive() || !ev.touches || ev.touches.length !== 1) return;
+    const t = ev.touches[0]!;
+    if (!isFeedbackTriggerHit(button, ev.target, t.clientX, t.clientY, false)) return;
+    ev.stopImmediatePropagation();
+  }, { capture: true, passive: true, signal });
+
+  host.addEventListener('pointerup', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (!armed || ev.pointerId !== armed.pointerId) return;
+    const syntheticZero =
+      armed.direct &&
+      isDirectTriggerTarget(button, ev.target) &&
+      armed.downX === 0 &&
+      armed.downY === 0 &&
+      ev.clientX === 0 &&
+      ev.clientY === 0;
+    armed.released = true;
+    armed.releasedInside =
+      syntheticZero || isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (armed.timer !== undefined) clearTimeout(armed.timer);
+    armed.timer = setTimeout(() => { disarm(); }, FEEDBACK_TRIGGER_CLICK_GRACE_MS);
+  }, cap);
+
+  host.addEventListener('pointercancel', (raw: Event) => {
+    const ev = raw as PointerEvent;
+    if (!armed || ev.pointerId !== armed.pointerId) return;
+    disarm();
+  }, cap);
+
+  host.addEventListener('click', (raw: Event) => {
+    const ev = raw as MouseEvent;
+    if (armed) {
+      if (
+        armed.released &&
+        ev.detail === 0 &&
+        ev.target !== armed.downTarget &&
+        !isDirectTriggerTarget(button, ev.target)
+      ) {
+        disarm();
+        return;
+      }
+      const wasInside = armed.released
+        ? armed.releasedInside
+        : isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true);
+      const hold = disarm(wasInside);
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (wasInside && isActive()) runActivate('pointer', hold);
+      else hold?.();
+      return;
+    }
+    if (!isActive() || ev.button > 0) return;
+    const direct = isDirectTriggerTarget(button, ev.target);
+    if (!direct && (ev.detail <= 0 || !isFeedbackTriggerHit(button, ev.target, ev.clientX, ev.clientY, true))) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    runActivate(ev.detail === 0 ? 'keyboard' : 'pointer', null);
+  }, cap);
+
+  host.addEventListener('keydown', () => { if (armed) disarm(); }, cap);
+  host.addEventListener('blur', () => { if (armed) disarm(); }, { signal });
+  signal.addEventListener('abort', () => { disarm(); }, { once: true });
+}
+
+/** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
+export function makeFeedbackBugIcon(doc: Document): SVGSVGElement {
+  const svg = doc.createElementNS(TOPBAR_SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('class', 'imp-wb-fb-bug-svg');
+
+  const addPath = (parent: SVGGElement, d: string): void => {
+    const p = doc.createElementNS(TOPBAR_SVG_NS, 'path');
+    p.setAttribute('d', d);
+    parent.append(p);
+  };
+  const addDot = (parent: SVGGElement, cx: string, cy: string, r: string): void => {
+    const c = doc.createElementNS(TOPBAR_SVG_NS, 'circle');
+    c.setAttribute('cx', cx);
+    c.setAttribute('cy', cy);
+    c.setAttribute('r', r);
+    c.setAttribute('fill', 'currentColor');
+    c.setAttribute('stroke', 'none');
+    parent.append(c);
+  };
+
+  const legsA = doc.createElementNS(TOPBAR_SVG_NS, 'g');
+  legsA.setAttribute('class', 'imp-bug-legs-a');
+  addPath(legsA, 'M8.1 11.4L4.7 9.6');
+  addPath(legsA, 'M16.5 14.2H20.1');
+  addPath(legsA, 'M8.1 16.9L4.8 19.0');
+
+  const legsB = doc.createElementNS(TOPBAR_SVG_NS, 'g');
+  legsB.setAttribute('class', 'imp-bug-legs-b');
+  addPath(legsB, 'M15.9 11.4L19.3 9.6');
+  addPath(legsB, 'M7.5 14.2H3.9');
+  addPath(legsB, 'M15.9 16.9L19.2 19.0');
+
+  const body = doc.createElementNS(TOPBAR_SVG_NS, 'g');
+  body.setAttribute('class', 'imp-bug-body');
+
+  const antL = doc.createElementNS(TOPBAR_SVG_NS, 'g');
+  antL.setAttribute('class', 'imp-bug-ant-l');
+  addPath(antL, 'M10.2 6.8L8.2 3.8');
+  addDot(antL, '7.9', '3.5', '0.65');
+
+  const antR = doc.createElementNS(TOPBAR_SVG_NS, 'g');
+  antR.setAttribute('class', 'imp-bug-ant-r');
+  addPath(antR, 'M13.8 6.8L15.8 3.8');
+  addDot(antR, '16.1', '3.5', '0.65');
+
+  addPath(body, 'M9.1 9.0a2.9 2.9 0 0 1 5.8 0');
+
+  const shell = doc.createElementNS(TOPBAR_SVG_NS, 'rect');
+  shell.setAttribute('x', '7.5');
+  shell.setAttribute('y', '8.8');
+  shell.setAttribute('width', '9');
+  shell.setAttribute('height', '11.4');
+  shell.setAttribute('rx', '4.5');
+  body.append(shell);
+
+  addPath(body, 'M7.9 12.1h8.2');
+  addPath(body, 'M12 12.1v8.0');
+  addDot(body, '10.1', '15.0', '0.55');
+  addDot(body, '13.9', '15.0', '0.55');
+  addDot(body, '10.2', '17.5', '0.45');
+  addDot(body, '13.8', '17.5', '0.45');
+
+  body.prepend(antL, antR);
+  svg.append(legsA, legsB, body);
+  return svg;
+}
 
 export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
 
@@ -109,12 +668,18 @@ export interface BreadcrumbAction {
   readonly indicatorMentions?: number;
   /** Optional unread count pill rendered beside the root trigger when it is the sole breadcrumb (depth 1). */
   readonly badgeCount?: number;
+  /** Optional registered `<imp-icon>` name rendered before the paired count pill (plain numeric when omitted). */
+  readonly badgeIcon?: string;
   /** Optional direct unread mention count pill paired with `badgeCount` at depth 1. */
   readonly mentionBadgeCount?: number;
+  /** Optional orthogonal waiting-on-viewer count pill at depth 1 (never clamped to `badgeCount`). */
+  readonly waitingBadgeCount?: number;
   /** Optional toggle action bound to the paired unread count pill (stays visible as `0` while `pressed`). */
   readonly badgeAction?: BreadcrumbBadgeAction;
-  /** Optional toggle action bound to the paired mention count pill (stays visible as `@0` while `pressed`). */
+  /** Optional toggle action bound to the paired mention count pill (stays visible as `0` with `at-sign` while `pressed`). */
   readonly mentionBadgeAction?: BreadcrumbBadgeAction;
+  /** Optional toggle action bound to the waiting count pill (stays visible as `0` while `pressed`). */
+  readonly waitingBadgeAction?: BreadcrumbBadgeAction;
   readonly focusKey?: string;
   /** Optional callback receiving the live mounted trigger `<button>` (or `null` when detached). */
   readonly onTriggerChange?: (trigger: HTMLButtonElement | null) => void;
@@ -126,16 +691,53 @@ export interface BreadcrumbSegment {
   readonly title?: string;
   readonly meta?: string;
   readonly badge?: number;
+  readonly badgeIcon?: string;
   readonly mentionBadge?: number;
+  readonly waitingBadge?: number;
   readonly badgeAction?: BreadcrumbBadgeAction;
   readonly mentionBadgeAction?: BreadcrumbBadgeAction;
+  readonly waitingBadgeAction?: BreadcrumbBadgeAction;
   readonly onActivate?: () => void;
   readonly action?: BreadcrumbAction;
 }
 
-/** Generic plugin-supplied icon-only page action rendered inline in `#pane-topbar` left of status/reload/feedback. */
+/** Canonical semantic role for standardized `#pane-topbar` page actions. */
+export type TopbarViewActionRole = 'create' | 'refresh';
+
+/** User-selectable placement for a page's primary `role: 'create'` action in `#pane-topbar`. */
+export type TopbarCreatePlacement = 'start' | 'before-refresh' | 'after-refresh';
+
+/** Default placement for every CRUD page's primary creation action (inline-start of refresh). */
+export const DEFAULT_CREATE_PLACEMENT: TopbarCreatePlacement = 'before-refresh';
+
+/** Ordered `role: 'create'` placements from inline-start to inline-end. */
+export const TOPBAR_CREATE_PLACEMENTS: readonly TopbarCreatePlacement[] = Object.freeze([
+  'start',
+  'before-refresh',
+  'after-refresh',
+]);
+
+/** Sparse per-view user customization for `#pane-topbar` page action placement and order. */
+export interface TopbarActionLayout {
+  readonly createPlacement?: TopbarCreatePlacement;
+  readonly order?: readonly string[];
+}
+
+/** Reactive wiring for per-view user-movable `#pane-topbar` page actions. */
+export interface WorkbenchTopbarActionLayoutOptions {
+  readonly layout: ReadonlySignal<TopbarActionLayout | null>;
+  readonly onChange: (viewId: string, next: TopbarActionLayout | null, reason: 'move' | 'reset') => void;
+}
+
+/** Imperative handle returned by `mountWorkbenchTopbar`. */
+export interface MountedWorkbenchTopbar {
+  openActionMenu(actionId?: string): boolean;
+}
+
+/** Generic plugin-supplied icon-only page action rendered inline in `#pane-topbar`. */
 export interface TopbarViewAction {
   readonly id: string;
+  readonly role?: TopbarViewActionRole;
   readonly icon: string;
   readonly ariaLabel: string;
   readonly title?: string;
@@ -150,6 +752,8 @@ export interface TopbarViewAction {
   readonly controls?: string;
   readonly indicator?: boolean;
   readonly onActivate: (trigger: HTMLButtonElement) => void;
+  /** Optional primary-pointerdown hook (e.g. lazy dialog chunk prefetch before click). */
+  readonly onPointerDown?: (trigger: HTMLButtonElement) => void;
   /** Optional callback receiving the live mounted trigger `<button>` (or `null` when detached). */
   readonly onTriggerChange?: (trigger: HTMLButtonElement | null) => void;
 }
@@ -174,11 +778,14 @@ let topbarActionSeq = 0;
 /** Optional reactive wiring for the fixed top-right feedback icon button. */
 export interface WorkbenchTopbarFeedbackOptions {
   readonly enabled: ReadonlySignal<boolean>;
+  /** Reserves the trailing feedback button width while initial settings hydrate (prevents reload-btn CLS). */
+  readonly reserveSlot?: ReadonlySignal<boolean>;
   readonly open: ReadonlySignal<boolean>;
   readonly opening?: ReadonlySignal<boolean>;
   readonly queuedCount?: ReadonlySignal<number>;
   readonly chord?: ReadonlySignal<string>;
   readonly onOpen?: (trigger: HTMLButtonElement, source: 'pointer' | 'keyboard') => void | Promise<unknown>;
+  readonly onPointerDown?: () => void;
 }
 
 export const SYNC_QUEUE_POPOVER_ID = 'imp-wb-sync-queue';
@@ -228,6 +835,7 @@ export interface WorkbenchTopbarSyncOptions {
 
 export interface WorkbenchTopbarOptions {
   readonly view: ReadonlySignal<string>;
+  readonly canGoBack?: ReadonlySignal<boolean>;
   readonly getViewTitle?: (viewId: string) => string | undefined;
   readonly breadcrumbs?: ReadonlySignal<readonly BreadcrumbSegment[]>;
   readonly viewActions?: ReadonlySignal<readonly TopbarViewAction[]>;
@@ -241,10 +849,196 @@ export interface WorkbenchTopbarOptions {
   readonly onOpenSwitcher?: () => void;
   readonly sync?: WorkbenchTopbarSyncOptions;
   readonly feedback?: WorkbenchTopbarFeedbackOptions;
+  readonly actionLayout?: WorkbenchTopbarActionLayoutOptions;
 }
 
 const isJsonRecord = (v: unknown): v is JsonObject =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const MAX_ACTION_ORDER_LEN = 32;
+const MAX_ACTION_ID_LEN = 64;
+
+const isCreateViewAction = (a: Pick<TopbarViewAction, 'role'>): boolean => a.role === 'create';
+const isRefreshViewAction = (a: Pick<TopbarViewAction, 'id' | 'icon' | 'role'>): boolean =>
+  a.role === 'refresh' || a.icon === 'refresh-cw' || a.id === 'refresh';
+const sameIds = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((id, i) => id === b[i]);
+
+/** Type guard for supported `role: 'create'` topbar placements. */
+export function isTopbarCreatePlacement(raw: unknown): raw is TopbarCreatePlacement {
+  return raw === 'start' || raw === 'before-refresh' || raw === 'after-refresh';
+}
+
+/** Normalizes an untrusted per-view action layout, returning `null` for the default layout. */
+export function normalizeTopbarActionLayout(raw: unknown): TopbarActionLayout | null {
+  if (!isJsonRecord(raw)) return null;
+  const rawCp = raw['createPlacement'];
+  const createPlacement = rawCp === 'start' || rawCp === 'after-refresh' ? rawCp : undefined;
+  let order: string[] | undefined;
+  if (Array.isArray(raw['order'])) {
+    const seen = new Set<string>();
+    for (const item of raw['order']) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim();
+      if (!id || id.length > MAX_ACTION_ID_LEN || seen.has(id)) continue;
+      seen.add(id);
+      if (seen.size >= MAX_ACTION_ORDER_LEN) break;
+    }
+    if (seen.size > 0) order = [...seen];
+  }
+  if (!createPlacement && !order) return null;
+  return Object.freeze({
+    ...(createPlacement ? { createPlacement } : {}),
+    ...(order ? { order: Object.freeze(order) } : {}),
+  });
+}
+
+/** Structural equality for normalized or optional per-view action layouts. */
+export function sameTopbarActionLayout(
+  a: TopbarActionLayout | null | undefined,
+  b: TopbarActionLayout | null | undefined,
+): boolean {
+  const cpA = a?.createPlacement ?? DEFAULT_CREATE_PLACEMENT;
+  const cpB = b?.createPlacement ?? DEFAULT_CREATE_PLACEMENT;
+  return cpA === cpB && sameIds(a?.order ?? [], b?.order ?? []);
+}
+
+/**
+ * Orders `#pane-topbar` actions canonically: `[...other, ...create, ...refresh]` by default
+ * (placing `role: 'create'` immediately inline-start of refresh), preserving un-roled lists
+ * and applying optional user `createPlacement` / `order` overrides.
+ */
+export function orderTopbarViewActions(
+  list: readonly TopbarViewAction[],
+  layout?: TopbarActionLayout | null,
+): readonly TopbarViewAction[] {
+  if (list.length <= 1) return list;
+  const placement = layout?.createPlacement ?? DEFAULT_CREATE_PLACEMENT;
+  const hasRole = list.some((a) => a.role === 'create' || a.role === 'refresh');
+  const groupByPlacement = (src: readonly TopbarViewAction[]): TopbarViewAction[] => {
+    const others: TopbarViewAction[] = [];
+    const creates: TopbarViewAction[] = [];
+    const refreshes: TopbarViewAction[] = [];
+    for (const a of src) {
+      if (isCreateViewAction(a)) creates.push(a);
+      else if (isRefreshViewAction(a)) refreshes.push(a);
+      else others.push(a);
+    }
+    if (placement === 'start') return [...creates, ...others, ...refreshes];
+    if (placement === 'after-refresh') return [...others, ...refreshes, ...creates];
+    return [...others, ...creates, ...refreshes];
+  };
+  let out = hasRole ? groupByPlacement(list) : [...list];
+  if (layout?.order && layout.order.length > 0) {
+    const byId = new Map<string, TopbarViewAction>();
+    for (const a of out) if (!byId.has(a.id)) byId.set(a.id, a);
+    const used = new Set<string>();
+    const ranked: TopbarViewAction[] = [];
+    for (const id of layout.order) {
+      const hit = byId.get(id);
+      if (hit && !used.has(id)) { used.add(id); ranked.push(hit); }
+    }
+    for (const a of out) if (!used.has(a.id)) { used.add(a.id); ranked.push(a); }
+    if (hasRole && placement !== DEFAULT_CREATE_PLACEMENT) {
+      const creates = ranked.filter(isCreateViewAction);
+      const rest = ranked.filter((a) => !isCreateViewAction(a));
+      out = placement === 'start' ? [...creates, ...rest] : [...rest, ...creates];
+    } else {
+      out = ranked;
+    }
+  }
+  return out.length === list.length && out.every((a, i) => a === list[i]) ? list : Object.freeze(out);
+}
+
+function keptSiblingOrder(
+  ordered: readonly TopbarViewAction[],
+  def: readonly TopbarViewAction[],
+  omit: (a: TopbarViewAction) => boolean,
+): readonly string[] | undefined {
+  const curIds = ordered.filter((a) => !omit(a)).map((a) => a.id);
+  const defIds = def.filter((a) => !omit(a)).map((a) => a.id);
+  return sameIds(curIds, defIds) ? undefined : curIds;
+}
+
+/** Sets `createPlacement` while preserving any custom non-create sibling action order. */
+export function setTopbarCreatePlacement(
+  list: readonly TopbarViewAction[],
+  current: TopbarActionLayout | null | undefined,
+  placement: TopbarCreatePlacement,
+): TopbarActionLayout | null {
+  const cur = normalizeTopbarActionLayout(current);
+  const ordered = orderTopbarViewActions(list, cur);
+  const kept = cur?.order
+    ? keptSiblingOrder(ordered, orderTopbarViewActions(list, null), isCreateViewAction)
+    : undefined;
+  let order = kept;
+  if (kept && placement === DEFAULT_CREATE_PLACEMENT) {
+    const creates = ordered.filter(isCreateViewAction).map((a) => a.id);
+    const ri = kept.findIndex((id) => {
+      const a = ordered.find((x) => x.id === id);
+      return a ? isRefreshViewAction(a) : false;
+    });
+    const ins = ri >= 0 ? ri : kept.length;
+    order = [...kept.slice(0, ins), ...creates, ...kept.slice(ins)];
+  }
+  return normalizeTopbarActionLayout({
+    createPlacement: placement,
+    ...(order ? { order } : {}),
+  });
+}
+
+/** Steps an action one logical inline slot (`-1` start, `+1` end), returning `null` at default. */
+export function stepTopbarActionLayout(
+  list: readonly TopbarViewAction[],
+  current: TopbarActionLayout | null | undefined,
+  actionId: string,
+  delta: -1 | 1,
+): TopbarActionLayout | null {
+  const cur = normalizeTopbarActionLayout(current);
+  const target = list.find((a) => a.id === actionId);
+  if (!target) return cur;
+  const def = orderTopbarViewActions(list, null);
+  const defIds = def.map((a) => a.id);
+  const ordered = orderTopbarViewActions(list, cur);
+  const placement = cur?.createPlacement ?? DEFAULT_CREATE_PLACEMENT;
+  const toOrder = (ids: readonly string[], cp?: TopbarCreatePlacement): TopbarActionLayout | null => {
+    if ((!cp || cp === DEFAULT_CREATE_PLACEMENT) && sameIds(ids, defIds)) return null;
+    return normalizeTopbarActionLayout({ ...(cp ? { createPlacement: cp } : {}), order: ids });
+  };
+  if (isCreateViewAction(target)) {
+    const rest = ordered.filter((a) => a.id !== actionId);
+    if (placement === 'start') {
+      return delta < 0 ? cur : toOrder([actionId, ...rest.map((a) => a.id)]);
+    }
+    if (placement === 'after-refresh') {
+      if (delta > 0) return cur;
+      const ri = rest.findIndex(isRefreshViewAction);
+      const ins = ri >= 0 ? ri : rest.length;
+      const rIds = rest.map((a) => a.id);
+      return toOrder([...rIds.slice(0, ins), actionId, ...rIds.slice(ins)]);
+    }
+    const idx = ordered.findIndex((a) => a.id === actionId);
+    const nextIdx = idx + delta;
+    const kept = keptSiblingOrder(ordered, def, (a) => a.id === actionId);
+    const withCp = (cp: TopbarCreatePlacement): TopbarActionLayout | null =>
+      normalizeTopbarActionLayout({ createPlacement: cp, ...(kept ? { order: kept } : {}) });
+    if (nextIdx < 0) return withCp('start');
+    if (nextIdx >= ordered.length) return withCp('after-refresh');
+    const ids = ordered.map((a) => a.id);
+    [ids[idx], ids[nextIdx]] = [ids[nextIdx]!, ids[idx]!];
+    if (delta > 0) {
+      const after = withCp('after-refresh');
+      if (sameIds(ids, orderTopbarViewActions(list, after).map((a) => a.id))) return after;
+    }
+    return toOrder(ids);
+  }
+  const idx = ordered.findIndex((a) => a.id === actionId);
+  const nextIdx = idx + delta;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= ordered.length) return cur;
+  const ids = ordered.map((a) => a.id);
+  [ids[idx], ids[nextIdx]] = [ids[nextIdx]!, ids[idx]!];
+  return toOrder(ids, cur?.createPlacement);
+}
 
 /** Formats the quiet shell-owned `#pane-topbar` sync chip (`null` when healthy/hidden; `specs/offline.md` §4.3). */
 export function formatSyncChipState(sync: SyncStatus, nowMs = Date.now()): SyncChipView | null {
@@ -1230,7 +2024,7 @@ export function attachBarRoving(
   container: HTMLElement,
   getButtons: () => readonly HTMLButtonElement[],
   signal: AbortSignal,
-): () => void {
+): (preferred?: HTMLButtonElement) => void {
   const syncTabStops = (preferred?: HTMLButtonElement): void => {
     const buttons = getButtons();
     const enabled = buttons.filter((b) => !b.disabled && !b.hidden && !b.inert);
@@ -1281,16 +2075,221 @@ export function attachBarRoving(
     }
   }, { signal });
 
-  return () => syncTabStops();
+  return (preferred?: HTMLButtonElement) => syncTabStops(preferred);
 }
 
-export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOptions): void {
+export interface SlotAuxPopoverHandle {
+  isOpen(): boolean;
+  close(restoreFocus?: boolean): void;
+  setPlacement(placement: Placement): void;
+  dispose(): void;
+}
+
+const AUX_FOCUS_SEL =
+  'imp-row:not([disabled]),a[href],button:not([disabled]),imp-button:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+/** Immediately hides an `<imp-tooltip>` and clears any open popover state. */
+export function dismissTooltipNow(tip: Element): void {
+  const pop = tip as Element & { hide?: () => void; hidePopover?: () => void; matches?: (sel: string) => boolean };
+  if (typeof pop.hide === 'function') pop.hide();
+  if (tip.getAttribute('open') !== null) tip.removeAttribute('open');
+  if (typeof pop.hidePopover === 'function' && typeof pop.matches === 'function') {
+    try {
+      if (pop.matches(':popover-open')) pop.hidePopover();
+    } catch {
+      /* ignore detached/non-popover element */
+    }
+  }
+}
+
+/** Toggles an `<imp-tooltip>`'s `disabled` attribute, dismissing it immediately when suppressed. */
+export function setTooltipSuppressed(tip: Element, suppressed: boolean): void {
+  if (suppressed) {
+    if (tip.getAttribute('disabled') === null) tip.setAttribute('disabled', '');
+    dismissTooltipNow(tip);
+  } else if (tip.getAttribute('disabled') !== null) {
+    tip.removeAttribute('disabled');
+  }
+}
+
+/** Keeps at most one non-nested `<imp-popover>` open inside a chrome bar or nav rail. */
+export function attachExclusivePopovers(container: HTMLElement, signal: AbortSignal): void {
+  container.addEventListener('imp-open-change', (ev) => {
+    const target = ev.target as Element | null;
+    const detail = (ev as CustomEvent<{ open?: boolean }>).detail;
+    if (!target || target.tagName !== 'IMP-POPOVER' || !detail?.open) return;
+    for (const other of container.querySelectorAll('imp-popover[open], imp-tooltip[open]')) {
+      if (other === target || other.contains(target) || target.contains(other)) continue;
+      const p = other as ImpPopover;
+      if (typeof p.hide === 'function') p.hide();
+      else p.open = false;
+    }
+  }, { signal });
+}
+
+/** Wires a chrome/nav slot's `renderPopover` onto a lazy `[data-imp-aux="hover"]` `<imp-popover>`. */
+export function attachSlotAuxPopover(opts: {
+  readonly container: HTMLElement;
+  readonly button: HTMLButtonElement;
+  readonly label: string;
+  readonly render: NonNullable<ChromeSlotContribution['renderPopover']>;
+  readonly getPlacement: () => Placement;
+  readonly signal: AbortSignal;
+  readonly onOpenChange?: (open: boolean) => void;
+}): SlotAuxPopoverHandle {
+  const { container, button, label, render, getPlacement, signal, onOpenChange } = opts;
+  const doc = button.ownerDocument;
+  let pop: ImpPopover | null = null;
+  let popAc: AbortController | null = null;
+  let firstHoverT: ReturnType<typeof setTimeout> | undefined;
+  const clearFirst = (): void => {
+    if (firstHoverT !== undefined) {
+      clearTimeout(firstHoverT);
+      firstHoverT = undefined;
+    }
+  };
+  const close = (restoreFocus = false): void => {
+    clearFirst();
+    const wasOpen = Boolean(pop?.open);
+    if (pop) {
+      if (typeof pop.hide === 'function') pop.hide();
+      else pop.open = false;
+    }
+    popAc?.abort();
+    popAc = null;
+    button.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && wasOpen) button.focus({ preventScroll: true });
+  };
+  const ensurePop = (): ImpPopover => {
+    if (pop) return pop;
+    const p = doc.createElement('imp-popover') as ImpPopover;
+    p.dataset['impAux'] = 'hover';
+    p.dataset['hoverDelay'] = String(WHICH_KEY_DELAY_MS);
+    p.trigger = 'hover';
+    p.placement = getPlacement();
+    p.setAttribute('role', 'dialog');
+    p.setAttribute('aria-label', `${label} summary`);
+    p.anchor = button;
+    p.addEventListener('imp-open-change', (ev) => {
+      if (ev.target !== p) return;
+      if (p.open) {
+        if (button.disabled) {
+          close(false);
+          return;
+        }
+        p.placement = getPlacement();
+        popAc?.abort();
+        popAc = new AbortController();
+        const body = doc.createElement('div');
+        render(body, { close: () => close(true), signal: popAc.signal });
+        if (body.querySelector(':scope > [data-aux], :scope > [data-imp-aux]')) {
+          body.dataset['impAux'] = '';
+        } else {
+          body.dataset['aux'] = 'body';
+        }
+        p.replaceChildren(body);
+        button.setAttribute('aria-expanded', 'true');
+        onOpenChange?.(true);
+        p.updatePosition?.();
+      } else {
+        popAc?.abort();
+        popAc = null;
+        button.setAttribute('aria-expanded', 'false');
+        onOpenChange?.(false);
+      }
+    }, { signal });
+    p.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close(true);
+      }
+    }, { signal });
+    container.append(p);
+    pop = p;
+    return p;
+  };
+
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-expanded', 'false');
+  button.addEventListener('pointerenter', (ev) => {
+    if (pop) { pop.disabled = button.disabled; return; }
+    if (button.disabled || ev.pointerType === 'touch' || isCoarseOnlyTouch(doc)) return;
+    clearFirst();
+    const p = ensurePop();
+    firstHoverT = setTimeout(() => {
+      firstHoverT = undefined;
+      if (!signal.aborted && !button.disabled && !isElementInert(button) && !isCoarseOnlyTouch(doc)) p.show(button);
+    }, WHICH_KEY_DELAY_MS);
+  }, { signal });
+  button.addEventListener('pointerleave', clearFirst, { signal });
+  button.addEventListener('pointerdown', clearFirst, { passive: true, signal });
+  button.addEventListener('keydown', (ev) => {
+    if (!button.disabled && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key === resolveAuxOpenKey(button)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearFirst();
+      const p = ensurePop();
+      p.disabled = false;
+      p.placement = getPlacement();
+      p.show(button);
+      p.querySelector<HTMLElement>(AUX_FOCUS_SEL)?.focus({ preventScroll: true });
+    } else if (ev.key === 'Escape' && pop?.open) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close(true);
+    }
+  }, { signal });
+  signal.addEventListener('abort', clearFirst, { once: true });
+
+  return {
+    isOpen: () => Boolean(pop?.open),
+    close,
+    setPlacement: (placement) => { if (pop) pop.setAttribute('placement', placement); },
+    dispose: () => {
+      close(false);
+      pop?.remove();
+      pop = null;
+    },
+  };
+}
+
+export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOptions): MountedWorkbenchTopbar {
   defineIcon();
 
   const doc = root.ownerDocument;
   const bar = doc.createElement('div');
   bar.className = 'imp-wb-topbar';
   bar.dataset['widget'] = 'workbench.topbar';
+
+  const backBtn = doc.createElement('button');
+  backBtn.type = 'button';
+  backBtn.id = BACK_BUTTON_ID;
+  backBtn.className = 'imp-wb-icon-btn imp-wb-back-btn';
+  backBtn.dataset['part'] = 'nav-back';
+  backBtn.dataset['action'] = 'nav-back';
+  backBtn.dataset['icon'] = 'arrow-left';
+  backBtn.dataset['active'] = 'false';
+  backBtn.setAttribute('aria-label', 'Back');
+
+  const backIcon = doc.createElement('imp-icon') as ImpIcon;
+  backIcon.name = 'arrow-left';
+  backIcon.size = 'md';
+  backIcon.setAttribute('aria-hidden', 'true');
+  backBtn.append(backIcon);
+
+  const backTip = doc.createElement('imp-tooltip') as ImpTooltip;
+  backTip.setAttribute('anchor', BACK_BUTTON_ID);
+  backTip.setAttribute('placement', 'bottom-start');
+  backTip.setAttribute('text', 'Back');
+
+  backBtn.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    if (backBtn.disabled || backBtn.hidden) return;
+    dismissTooltipNow(backTip);
+    const source: 'pointer' | 'keyboard' = ev.detail === 0 ? 'keyboard' : 'pointer';
+    void opts.dispatcher.dispatch('workbench.nav.back', undefined, { source, target: backBtn });
+  }, { signal: opts.signal });
 
   const titleEl = doc.createElement('nav');
   titleEl.className = 'imp-wb-topbar-title';
@@ -1375,6 +2374,12 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   actionsEl.setAttribute('role', 'toolbar');
   actionsEl.setAttribute('aria-label', 'Page actions');
 
+  const createSlotEl = doc.createElement('div');
+  createSlotEl.className = 'imp-wb-topbar-actions';
+  createSlotEl.dataset['part'] = 'view-actions-create';
+  createSlotEl.setAttribute('role', 'toolbar');
+  createSlotEl.setAttribute('aria-label', 'Create actions');
+
   const tabsEl = doc.createElement('div');
   tabsEl.className = 'imp-wb-topbar-tabs';
   tabsEl.dataset['part'] = 'view-tabs';
@@ -1448,6 +2453,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       button: btn,
       isActive: isFeedbackActive,
       onActivate: activateFeedback,
+      ...(fbOpts?.onPointerDown ? { onPointerDown: fbOpts.onPointerDown } : {}),
       signal: opts.signal,
     });
     btn.addEventListener('click', (ev) => {
@@ -1463,8 +2469,44 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
 
   if (switcherBtn) rightEl.append(statusEl, switcherBtn, reloadBtn);
   else rightEl.append(statusEl, reloadBtn);
-  bar.append(titleEl, rightEl);
+  bar.append(backBtn, titleEl, rightEl, backTip);
   root.replaceChildren(bar);
+
+  const findBackFocusFallback = (): HTMLButtonElement | null => {
+    for (const group of [titleEl, createSlotEl, tabsEl, rightEl]) {
+      if (group.parentNode !== bar || typeof group.querySelectorAll !== 'function') continue;
+      for (const btn of group.querySelectorAll<HTMLButtonElement>('button')) {
+        if (btn === backBtn || btn.disabled || btn.hidden || btn.inert) continue;
+        if (typeof btn.tabIndex === 'number' && btn.tabIndex < 0) continue;
+        if (isElementInert(btn) || !isElementVisible(btn)) continue;
+        return btn;
+      }
+    }
+    return null;
+  };
+
+  let backFocusRescueSeq = 0;
+  const stopBack = effect(() => {
+    const canBack = Boolean(opts.canGoBack?.value);
+    const hadFocus = !canBack && doc.activeElement === backBtn;
+    if (hadFocus && typeof backBtn.blur === 'function') backBtn.blur();
+    // Back stays mounted in the exact same inline-start slot when disabled (0px breadcrumb shift).
+    backBtn.disabled = !canBack;
+    backBtn.setAttribute('aria-disabled', canBack ? 'false' : 'true');
+    setTooltipSuppressed(backTip, !canBack);
+    const seq = ++backFocusRescueSeq;
+    if (!hadFocus) return;
+    // Defer two microtasks so goBack()'s 1-microtask origin focus restore runs first when present.
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (opts.signal.aborted || seq !== backFocusRescueSeq || !backBtn.disabled) return;
+        const ae = doc.activeElement;
+        if (ae && ae !== backBtn && ae !== doc.body && ae !== doc.documentElement) return;
+        const fallback = findBackFocusFallback();
+        if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
+      });
+    });
+  });
 
   interface MountedTopSlotEntry {
     readonly id: string;
@@ -1478,6 +2520,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     () => mounted.map((m) => m.getButton()).filter((b): b is HTMLButtonElement => b !== null),
     opts.signal,
   );
+  attachExclusivePopovers(statusEl, opts.signal);
 
   const clearMounted = (): void => {
     for (const m of mounted) m.dispose();
@@ -1554,37 +2597,22 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     tip.setAttribute('placement', 'bottom-end');
     tip.setAttribute('text', slot.ariaLabel);
 
-    let pop: ImpPopover | null = null;
-    let popAc: AbortController | null = null;
-    const closePop = (): void => {
-      if (pop && pop.open) {
-        pop.open = false;
-        btn.focus();
-      }
-      popAc?.abort();
-      popAc = null;
-    };
-    const openPop = (): void => {
-      if (!slot.renderPopover || btn.disabled) return;
-      if (!pop) {
-        pop = doc.createElement('imp-popover') as ImpPopover;
-        pop.trigger = 'manual';
-        pop.placement = 'bottom-end';
-        pop.anchor = btn;
-        statusEl.append(pop);
-      }
-      popAc?.abort();
-      popAc = new AbortController();
-      const body = doc.createElement('div');
-      slot.renderPopover(body, { close: closePop, signal: popAc.signal });
-      pop.replaceChildren(body);
-      pop.show(btn);
-    };
+    const auxPop = slot.renderPopover
+      ? attachSlotAuxPopover({
+          container: statusEl,
+          button: btn,
+          label: slot.ariaLabel,
+          render: slot.renderPopover,
+          getPlacement: () => 'bottom-end',
+          signal: slotAc.signal,
+          onOpenChange: (open) => { tip.disabled = open || btn.disabled; },
+        })
+      : null;
 
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
       tip.removeAttribute('open');
-      if (pop?.open) pop.open = false;
+      auxPop?.close(false);
       if (slot.action.kind === 'view') {
         opts.navigateView(slot.action.viewId);
       } else {
@@ -1592,22 +2620,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       }
     }, { signal: slotAc.signal });
 
-    if (slot.renderPopover) {
-      btn.setAttribute('aria-haspopup', 'dialog');
-      btn.addEventListener('keydown', (ev) => {
-        if (ev.key === 'ArrowDown' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
-          ev.preventDefault();
-          openPop();
-        }
-      }, { signal: slotAc.signal });
-    }
-
     let spriteEl: SVGSVGElement | null = null;
     const stopSlot = effect(() => {
       const ind = slot.indicator?.value ?? null;
       const isDisabled = slot.disabled?.value ?? false;
       const isActive = slot.action.kind === 'view' && opts.view.value === slot.action.viewId;
       btn.disabled = isDisabled;
+      if (isDisabled) auxPop?.close(false);
       btn.dataset['active'] = isActive ? 'true' : 'false';
       if (isActive) btn.setAttribute('aria-current', 'page');
       else btn.removeAttribute('aria-current');
@@ -1648,9 +2667,8 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       getButton: () => btn,
       dispose() {
         stopSlot();
-        popAc?.abort();
+        auxPop?.dispose();
         slotAc.abort();
-        pop?.remove();
         tip.remove();
         btn.remove();
       },
@@ -1829,6 +2847,34 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     }
   };
 
+  const setCrumbPillText = (pill: HTMLElement | undefined, text: string, iconName?: string): void => {
+    if (!pill) return;
+    if (iconName && hasIcon(iconName)) {
+      let ic = pill.children[0] as HTMLElement | undefined;
+      let cnt = pill.children[1] as HTMLElement | undefined;
+      if (!ic || ic.tagName !== 'IMP-ICON' || !cnt) {
+        if (!text) {
+          if (pill.children.length > 0) pill.replaceChildren();
+          if (pill.textContent !== '') pill.textContent = '';
+          return;
+        }
+        defineIcon();
+        ic = doc.createElement('imp-icon') as ImpIcon;
+        ic.setAttribute('name', iconName);
+        ic.setAttribute('size', '12');
+        ic.setAttribute('aria-hidden', 'true');
+        cnt = doc.createElement('span');
+        pill.replaceChildren(ic, cnt);
+      } else if (ic.getAttribute('name') !== iconName) {
+        ic.setAttribute('name', iconName);
+      }
+      if (cnt.textContent !== text) cnt.textContent = text;
+      return;
+    }
+    if (pill.children.length > 0) pill.replaceChildren();
+    if (pill.textContent !== text) pill.textContent = text;
+  };
+
   const applyCrumbBadge = (
     li: HTMLElement,
     existing: HTMLElement | null,
@@ -1840,19 +2886,19 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     text: string,
     aria: string,
     action?: BreadcrumbBadgeAction,
+    iconName?: string,
   ): HTMLElement | null => {
     if (!text) {
       if (existing) {
         if (existing.tagName === 'BUTTON') {
           badgeActionByBtn.delete(existing as HTMLButtonElement);
           if (doc.activeElement === existing) focusCrumbFallback(li);
-          const pill = existing.children[0] as ImpBadge | undefined;
-          if (pill && pill.textContent !== '') pill.textContent = '';
+          setCrumbPillText(existing.children[0] as ImpBadge | undefined, '', iconName);
           syncAttr(existing, 'aria-pressed', undefined);
           syncAttr(existing, 'data-focus-key', undefined);
           if (existing.title) existing.title = '';
-        } else if (existing.textContent !== '') {
-          existing.textContent = '';
+        } else {
+          setCrumbPillText(existing, '', iconName);
         }
         if (!existing.hidden) existing.hidden = true;
         existing.removeAttribute('aria-label');
@@ -1905,7 +2951,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     const pill = (wantBtn ? host.children[0] : host) as ImpBadge;
     if (pill.tone !== tone) pill.tone = tone;
     if (pill.variant !== variant) pill.variant = variant;
-    if (pill.textContent !== text) pill.textContent = text;
+    setCrumbPillText(pill, text, iconName);
     const wantAria = action?.ariaLabel || aria;
     if (host.getAttribute('aria-label') !== wantAria) host.setAttribute('aria-label', wantAria);
     if (wantBtn && action) {
@@ -1925,37 +2971,51 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     rawMentions?: number,
     badgeAction?: BreadcrumbBadgeAction,
     mentionBadgeAction?: BreadcrumbBadgeAction,
+    rawWaiting?: number,
+    waitingBadgeAction?: BreadcrumbBadgeAction,
+    badgeIcon?: string,
   ): void => {
     if (!li) return;
     const total = floorPos(rawCount);
     const rawM = floorPos(rawMentions);
     const mentions = rawCount === undefined ? rawM : Math.min(rawM, total);
     const other = rawCount === undefined ? 0 : total - mentions;
+    const waiting = floorPos(rawWaiting);
     let mentionBadge: HTMLElement | null = null;
     let badge: HTMLElement | null = null;
+    let waitingBadge: HTMLElement | null = null;
     let beforeEl: Element | null = null;
     for (let i = 0; i < li.children.length; i++) {
       const ch = li.children[i] as HTMLElement;
       const part = ch.dataset?.['part'];
       if (part === 'breadcrumb-mention-badge') mentionBadge = ch;
       else if (part === 'breadcrumb-badge') badge = ch;
+      else if (part === 'breadcrumb-waiting-badge') waitingBadge = ch;
       else if (!beforeEl && (part === 'breadcrumb-meta' || ch.className === 'imp-wb-breadcrumb-sep')) beforeEl = ch;
     }
     const mPressed = mentionBadgeAction?.pressed === true;
-    const mText = mentions > 0 ? `@${formatNavBadgeCount(mentions)}` : (mPressed ? '@0' : '');
+    const mText = mentions > 0 ? formatNavBadgeCount(mentions) : (mPressed ? '0' : '');
     const mAria = `${mentions} unread ${mentions === 1 ? 'mention' : 'mentions'}`;
     applyCrumbBadge(
-      li, mentionBadge, badge ?? beforeEl,
+      li, mentionBadge, badge ?? waitingBadge ?? beforeEl,
       'breadcrumb-mention-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-mention',
-      'warn', 'solid', mText, mAria, mentionBadgeAction,
+      'warn', 'solid', mText, mAria, mentionBadgeAction, 'at-sign',
     );
     const uPressed = badgeAction?.pressed === true;
     const uText = other > 0 ? formatNavBadgeCount(other) : (uPressed ? '0' : '');
     const uAria = `${other}${mentions > 0 ? ' other' : ''} unread`;
     applyCrumbBadge(
-      li, badge, beforeEl,
+      li, badge, waitingBadge ?? beforeEl,
       'breadcrumb-badge', 'imp-wb-breadcrumb-badge',
-      'accent', uPressed ? 'solid' : 'soft', uText, uAria, badgeAction,
+      'accent', uPressed ? 'solid' : 'soft', uText, uAria, badgeAction, badgeIcon,
+    );
+    const wPressed = waitingBadgeAction?.pressed === true;
+    const wText = waiting > 0 ? formatNavBadgeCount(waiting) : (wPressed ? '0' : '');
+    const wAria = `${waiting} waiting on you`;
+    applyCrumbBadge(
+      li, waitingBadge, beforeEl,
+      'breadcrumb-waiting-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-waiting',
+      'warn', wPressed ? 'solid' : 'soft', wText, wAria, waitingBadgeAction, 'hourglass',
     );
   };
 
@@ -1975,6 +3035,21 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     syncAttr(btn, 'data-focus-key', act.focusKey);
     const wantTitle = (act.title || seg.title || seg.label).trim();
     if (btn.title !== wantTitle) btn.title = wantTitle;
+  };
+
+  const syncLeafCrumb = (leafSeg: BreadcrumbSegment): void => {
+    const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
+    syncLeafAction(leafLi, leafSeg);
+    syncCrumbBadge(
+      leafLi,
+      leafSeg.badge,
+      leafSeg.mentionBadge,
+      leafSeg.badgeAction ?? leafSeg.action?.badgeAction,
+      leafSeg.mentionBadgeAction ?? leafSeg.action?.mentionBadgeAction,
+      leafSeg.waitingBadge,
+      leafSeg.waitingBadgeAction ?? leafSeg.action?.waitingBadgeAction,
+      leafSeg.badgeIcon ?? leafSeg.action?.badgeIcon,
+    );
   };
 
   const renderBreadcrumbs = (rawSegments: readonly BreadcrumbSegment[], fallbackTitle: string): void => {
@@ -2053,19 +3128,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
           rootAction.mentionBadgeCount ?? rootSeg.mentionBadge,
           rootAction.badgeAction ?? rootSeg.badgeAction,
           rootAction.mentionBadgeAction ?? rootSeg.mentionBadgeAction,
+          rootAction.waitingBadgeCount ?? rootSeg.waitingBadge,
+          rootAction.waitingBadgeAction ?? rootSeg.waitingBadgeAction,
+          rootAction.badgeIcon ?? rootSeg.badgeIcon,
         );
       } else {
         syncCrumbBadge(li, 0, 0);
-        const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
-        const leafSeg = list[list.length - 1]!;
-        syncLeafAction(leafLi, leafSeg);
-        syncCrumbBadge(
-          leafLi,
-          leafSeg.badge,
-          leafSeg.mentionBadge,
-          leafSeg.badgeAction ?? leafSeg.action?.badgeAction,
-          leafSeg.mentionBadgeAction ?? leafSeg.action?.mentionBadgeAction,
-        );
+        syncLeafCrumb(list[list.length - 1]!);
       }
       if (titleEl.dataset['rootAction'] !== 'true') titleEl.dataset['rootAction'] = 'true';
       notifyRootTrigger(rootAction.onTriggerChange, btn);
@@ -2080,16 +3149,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       titleEl.dataset['depth'] = String(list.length);
       crumbListEl.replaceChildren(...buildCrumbNodes(list, 0));
     }
-    const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
-    const leafSeg = list[list.length - 1]!;
-    syncLeafAction(leafLi, leafSeg);
-    syncCrumbBadge(
-      leafLi,
-      leafSeg.badge,
-      leafSeg.mentionBadge,
-      leafSeg.badgeAction ?? leafSeg.action?.badgeAction,
-      leafSeg.mentionBadgeAction ?? leafSeg.action?.mentionBadgeAction,
-    );
+    syncLeafCrumb(list[list.length - 1]!);
     notifyRootTrigger(undefined, null);
   };
 
@@ -2098,26 +3158,190 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     readonly btn: HTMLButtonElement;
     readonly icon: ImpIcon;
     readonly pip: HTMLSpanElement;
+    readonly ac: AbortController;
     spec: TopbarViewAction;
     lastCb: ((trigger: HTMLButtonElement | null) => void) | undefined;
     lastEl: HTMLButtonElement | null;
   }
 
+  const layoutOpts = opts.actionLayout;
   let mountedActions: MountedViewActionEntry[] = [];
+  let mainActions: MountedViewActionEntry[] = [];
+  let slotActions: MountedViewActionEntry[] = [];
+  let currentRawActions: readonly TopbarViewAction[] = [];
+  let currentLayout: TopbarActionLayout | null = null;
   let currentHasUpdate = false;
+  let actionsAnchor: HTMLElement | null = null;
+  let createSlotMode: 'none' | 'start' | 'after-refresh' = 'none';
+  let actionMenu: ImpMenu | null = null;
+  let actionMenuSeq = 0;
+  let syncBtn: HTMLButtonElement | null = null;
+
+  const isBarRtl = (): boolean =>
+    doc.documentElement?.dir === 'rtl' ||
+    doc.defaultView?.getComputedStyle?.(bar).direction === 'rtl';
+
+  const closeActionMenu = (): void => {
+    actionMenuSeq += 1;
+    const m = actionMenu;
+    if (!m) return;
+    actionMenu = null;
+    if (m.open && typeof m.hide === 'function') m.hide();
+    m.remove();
+  };
+
+  const openActionMenuFor = (entry: MountedViewActionEntry, pt?: { readonly x: number; readonly y: number }): boolean => {
+    if (!layoutOpts || opts.signal.aborted || !doc.body) return false;
+    const cur = layoutOpts.layout.peek();
+    const list = currentRawActions;
+    if (!isCreateViewAction(entry.spec) && list.length < 2 && cur === null) return false;
+    closeActionMenu();
+    const seq = actionMenuSeq;
+    const viewId = opts.view.peek();
+    const spec = entry.spec;
+    const rect = typeof entry.btn.getBoundingClientRect === 'function' ? entry.btn.getBoundingClientRect() : null;
+    const rtl = isBarRtl();
+    const x = pt && (pt.x !== 0 || pt.y !== 0) ? pt.x : rect ? (rtl ? rect.left : rect.right) : 0;
+    const y = pt && (pt.x !== 0 || pt.y !== 0) ? pt.y : rect ? rect.bottom : 0;
+    void import('@imp/components/menu').then(() => {
+      if (opts.signal.aborted || seq !== actionMenuSeq || opts.view.peek() !== viewId) return;
+      const latest = layoutOpts.layout.peek();
+      const latestList = currentRawActions;
+      const prevL = stepTopbarActionLayout(latestList, latest, spec.id, -1);
+      const nextL = stepTopbarActionLayout(latestList, latest, spec.id, 1);
+      const apply = (next: TopbarActionLayout | null, reason: 'move' | 'reset'): void => {
+        layoutOpts.onChange(viewId, next, reason);
+      };
+      const items: MenuItem[] = [
+        { id: 'move-prev', label: rtl ? 'Move right' : 'Move left', disabled: sameTopbarActionLayout(latest, prevL), onSelect: () => apply(prevL, 'move') },
+        { id: 'move-next', label: rtl ? 'Move left' : 'Move right', disabled: sameTopbarActionLayout(latest, nextL), onSelect: () => apply(nextL, 'move') },
+      ];
+      if (isCreateViewAction(spec)) {
+        const cp = latest?.createPlacement ?? DEFAULT_CREATE_PLACEMENT;
+        items.push(
+          { kind: 'separator' },
+          { kind: 'radio', id: 'place:start', group: 'place', label: 'Beside title', checked: cp === 'start' },
+          { kind: 'radio', id: 'place:before-refresh', group: 'place', label: 'Before refresh (default)', checked: cp === DEFAULT_CREATE_PLACEMENT && !latest?.order?.length },
+          { kind: 'radio', id: 'place:after-refresh', group: 'place', label: 'After refresh', checked: cp === 'after-refresh' },
+        );
+      }
+      items.push(
+        { kind: 'separator' },
+        { id: 'reset', label: 'Reset to default', disabled: latest === null, onSelect: () => apply(null, 'reset') },
+      );
+      const menu = doc.createElement('imp-menu') as ImpMenu;
+      menu.dataset['part'] = 'view-action-menu';
+      menu.setAttribute('aria-label', 'Action placement');
+      menu.placement = 'bottom-end';
+      if (rtl) menu.setAttribute('dir', 'rtl');
+      menu.addEventListener('imp-change', (ev) => {
+        const id = (ev as CustomEvent<{ id?: string }>).detail?.id ?? '';
+        if (!id.startsWith('place:')) return;
+        const p = id.slice(6);
+        if (!isTopbarCreatePlacement(p)) return;
+        const next = setTopbarCreatePlacement(latestList, latest, p);
+        apply(next, p === DEFAULT_CREATE_PLACEMENT && next === null ? 'reset' : 'move');
+      }, { signal: opts.signal });
+      menu.addEventListener('imp-close', () => {
+        if (actionMenu === menu) actionMenu = null;
+        menu.remove();
+      }, { once: true, signal: opts.signal });
+      doc.body.appendChild(menu);
+      menu.items = items;
+      actionMenu = menu;
+      // Use showAt (no anchor binding) so the trigger keeps its own aria-haspopup (e.g. "dialog").
+      menu.showAt(x, y);
+    }).catch(() => undefined);
+    return true;
+  };
+
   const syncReloadVisibility = (): void => {
-    const hasViewRefresh = mountedActions.some(
-      (entry) => entry.spec.icon === 'refresh-cw' || entry.spec.id === 'refresh',
-    );
+    const hasViewRefresh = mountedActions.some((entry) => isRefreshViewAction(entry.spec));
     // Avoid rendering two adjacent `refresh-cw` icons (view-local refresh + shell reload-ui)
     // when the active view owns its refresh action and no UI update is waiting to reload.
     reloadBtn.hidden = hasViewRefresh && !currentHasUpdate;
   };
   const syncActionsRoving = attachBarRoving(
     actionsEl,
-    () => mountedActions.map((m) => m.btn),
+    () => mainActions.map((m) => m.btn),
     opts.signal,
   );
+  const syncCreateSlotRoving = attachBarRoving(
+    createSlotEl,
+    () => slotActions.map((m) => m.btn),
+    opts.signal,
+  );
+  const placeSyncChip = (btn: HTMLButtonElement): void => {
+    const anchor = actionsEl.parentNode === rightEl && actionsAnchor === statusEl ? actionsEl : statusEl;
+    if (btn.parentNode !== rightEl || btn.nextSibling !== anchor) {
+      rightEl.insertBefore(btn, anchor);
+    }
+  };
+  const sameEntries = (a: readonly MountedViewActionEntry[], b: readonly MountedViewActionEntry[]): boolean =>
+    a.length === b.length && a.every((e, i) => e === b[i]);
+
+  const placeMountedActions = (): void => {
+    syncReloadVisibility();
+    const hasCreate = mountedActions.some((e) => isCreateViewAction(e.spec));
+    const placement = hasCreate ? (currentLayout?.createPlacement ?? DEFAULT_CREATE_PLACEMENT) : DEFAULT_CREATE_PLACEMENT;
+    if (placement === DEFAULT_CREATE_PLACEMENT) delete bar.dataset['createPlacement'];
+    else bar.dataset['createPlacement'] = placement;
+
+    const wantSlot: 'none' | 'start' | 'after-refresh' =
+      placement === 'start'
+        ? 'start'
+        : placement === 'after-refresh' && !reloadBtn.hidden
+          ? 'after-refresh'
+          : 'none';
+    const nextMain = wantSlot === 'none' ? mountedActions : mountedActions.filter((e) => !isCreateViewAction(e.spec));
+    const nextSlot = wantSlot === 'none' ? [] : mountedActions.filter((e) => isCreateViewAction(e.spec));
+    const prevFocus = doc.activeElement;
+
+    if (!sameEntries(mainActions, nextMain)) {
+      mainActions = nextMain;
+      actionsEl.replaceChildren(...nextMain.map((e) => e.btn));
+    }
+    if (!sameEntries(slotActions, nextSlot)) {
+      slotActions = nextSlot;
+      createSlotEl.replaceChildren(...nextSlot.map((e) => e.btn));
+    }
+
+    if (nextMain.length > 0) {
+      // Keep CRUD create immediately inline-start of reload-ui when top-status/switcher is visible,
+      // while preserving ['view-actions', 'top-status', 'reload-ui', ...] when empty or non-CRUD.
+      const wantAnchor = hasCreate && (mounted.length > 0 || switcherBtn !== null) ? reloadBtn : statusEl;
+      if (actionsEl.parentNode !== rightEl || actionsAnchor !== wantAnchor) {
+        rightEl.insertBefore(actionsEl, wantAnchor);
+        actionsAnchor = wantAnchor;
+      }
+    } else if (actionsEl.parentNode === rightEl) {
+      actionsEl.remove();
+      actionsAnchor = null;
+    }
+
+    if (nextSlot.length > 0 && wantSlot !== 'none') {
+      if (wantSlot === 'start') {
+        if (createSlotEl.parentNode !== bar || createSlotMode !== 'start') {
+          bar.insertBefore(createSlotEl, tabsEl.parentNode === bar ? tabsEl : rightEl);
+          createSlotMode = 'start';
+        }
+      } else if (createSlotEl.parentNode !== rightEl || createSlotMode !== 'after-refresh') {
+        const fbRef = feedbackMounted && feedbackBtn?.parentNode === rightEl ? feedbackBtn : null;
+        rightEl.insertBefore(createSlotEl, fbRef);
+        createSlotMode = 'after-refresh';
+      }
+    } else if (createSlotEl.parentNode) {
+      createSlotEl.remove();
+      createSlotMode = 'none';
+    }
+
+    if (syncBtn && syncBtn.parentNode === rightEl) placeSyncChip(syncBtn);
+    syncActionsRoving();
+    if (nextSlot.length > 0) syncCreateSlotRoving();
+    if (prevFocus && mountedActions.some((e) => e.btn === prevFocus) && doc.activeElement !== prevFocus) {
+      (prevFocus as HTMLElement).focus({ preventScroll: true });
+    }
+  };
 
   const notifyActionTrigger = (
     entry: MountedViewActionEntry,
@@ -2136,26 +3360,42 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   };
 
   const clearMountedActions = (): void => {
+    closeActionMenu();
     for (const entry of mountedActions) {
+      entry.ac.abort();
       notifyActionTrigger(entry, undefined, null);
       entry.btn.remove();
     }
     mountedActions = [];
+    mainActions = [];
+    slotActions = [];
+    currentRawActions = [];
     if (actionsEl.parentNode === rightEl) actionsEl.remove();
+    if (createSlotEl.parentNode) createSlotEl.remove();
+    actionsAnchor = null;
+    createSlotMode = 'none';
+    delete bar.dataset['createPlacement'];
     syncReloadVisibility();
   };
 
-  const renderViewActions = (viewId: string, list: readonly TopbarViewAction[]): void => {
+  const renderViewActions = (
+    viewId: string,
+    list: readonly TopbarViewAction[],
+    layout: TopbarActionLayout | null,
+  ): void => {
+    currentLayout = layout;
     if (list.length === 0) {
-      if (mountedActions.length > 0 || actionsEl.parentNode === rightEl) clearMountedActions();
+      if (mountedActions.length > 0 || actionsEl.parentNode === rightEl || createSlotEl.parentNode) clearMountedActions();
       return;
     }
+    currentRawActions = list;
+    const ordered = orderTopbarViewActions(list, layout);
     const prevByKey = new Map<string, MountedViewActionEntry>();
     for (const entry of mountedActions) prevByKey.set(entry.key, entry);
     const nextEntries: MountedViewActionEntry[] = [];
     const seenKeys = new Set<string>();
 
-    for (const spec of list) {
+    for (const spec of ordered) {
       const key = `${viewId}\0${spec.id}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
@@ -2173,20 +3413,58 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
         pip.setAttribute('aria-hidden', 'true');
         pip.hidden = true;
         btn.append(icon, pip);
+        const entryAc = new AbortController();
+        let suppressClickUntil = 0;
         const created: MountedViewActionEntry = {
           key,
           btn,
           icon,
           pip,
+          ac: entryAc,
           spec,
           lastCb: undefined,
           lastEl: null,
         };
+        btn.addEventListener('pointerdown', (ev: PointerEvent) => {
+          suppressClickUntil = 0;
+          if (ev.button !== 0 || btn.disabled || btn.hidden || created.spec.disabled) return;
+          created.spec.onPointerDown?.(btn);
+        }, { passive: true, signal: entryAc.signal });
         btn.addEventListener('click', (ev) => {
           ev.preventDefault();
+          if (suppressClickUntil > 0 && Date.now() < suppressClickUntil) {
+            suppressClickUntil = 0;
+            return;
+          }
           if (btn.disabled || btn.hidden || created.spec.disabled || created.spec.loading) return;
           created.spec.onActivate(btn);
-        }, { signal: opts.signal });
+        }, { signal: entryAc.signal });
+        if (layoutOpts) {
+          btn.addEventListener('keydown', (ev: KeyboardEvent) => {
+            if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+            if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+            const delta: -1 | 1 = (ev.key === 'ArrowRight') !== isBarRtl() ? 1 : -1;
+            const cur = layoutOpts.layout.peek();
+            const next = stepTopbarActionLayout(currentRawActions, cur, created.spec.id, delta);
+            if (sameTopbarActionLayout(cur, next)) return;
+            ev.preventDefault();
+            layoutOpts.onChange(opts.view.peek(), next, 'move');
+          }, { signal: entryAc.signal });
+          btn.addEventListener('contextmenu', (ev: MouseEvent) => {
+            if (openActionMenuFor(created, { x: ev.clientX, y: ev.clientY })) ev.preventDefault();
+          }, { signal: entryAc.signal });
+          if (typeof doc.addEventListener === 'function') {
+            attachLongPress(btn, {
+              signal: entryAc.signal,
+              onLongPress: (lp) => {
+                if (lp.pointerType === 'mouse') return;
+                if (openActionMenuFor(created, { x: lp.clientX, y: lp.clientY })) {
+                  suppressClickUntil = Date.now() + 500;
+                }
+              },
+            });
+          }
+        }
         entry = created;
       } else {
         prevByKey.delete(key);
@@ -2196,6 +3474,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       const { btn, icon, pip } = entry;
       if (icon.name !== spec.icon) icon.name = spec.icon;
       btn.dataset['viewActionId'] = spec.id;
+      syncAttr(btn, 'data-action-role', spec.role);
       syncAttr(btn, 'data-action', spec.action);
       syncAttr(btn, 'data-part', spec.part);
       const label = spec.ariaLabel.trim() || spec.id;
@@ -2230,22 +3509,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     }
 
     for (const stale of prevByKey.values()) {
+      stale.ac.abort();
       notifyActionTrigger(stale, undefined, null);
       stale.btn.remove();
     }
 
-    const orderChanged =
-      nextEntries.length !== mountedActions.length
-      || nextEntries.some((e, i) => mountedActions[i] !== e);
     mountedActions = nextEntries;
-    syncReloadVisibility();
-    if (orderChanged) {
-      actionsEl.replaceChildren(...nextEntries.map((e) => e.btn));
-    }
-    if (actionsEl.parentNode !== rightEl) {
-      rightEl.insertBefore(actionsEl, statusEl);
-    }
-    syncActionsRoving();
+    placeMountedActions();
     for (const entry of nextEntries) {
       notifyActionTrigger(entry, entry.spec.onTriggerChange, entry.btn);
     }
@@ -2469,11 +3739,19 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     renderBreadcrumbs(rawSegments, fallback);
   });
 
+  let lastActionsViewId = '';
   const stopViewActions = opts.viewActions
     ? effect(() => {
         const v = opts.view.value;
         const list = opts.viewActions!.value;
-        untrack(() => renderViewActions(v, list));
+        const layout = layoutOpts ? layoutOpts.layout.value : null;
+        untrack(() => {
+          if (v !== lastActionsViewId) {
+            lastActionsViewId = v;
+            closeActionMenu();
+          }
+          renderViewActions(v, list, layout);
+        });
       })
     : null;
 
@@ -2499,7 +3777,11 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     } else {
       delete reloadBtn.dataset['updateReady'];
     }
-    syncReloadVisibility();
+    if (mountedActions.length > 0 && currentLayout?.createPlacement === 'after-refresh') {
+      placeMountedActions();
+    } else {
+      syncReloadVisibility();
+    }
   });
 
   // Fixed trailing feedback trigger: stays anchored rightmost immediately after reloadBtn,
@@ -2507,6 +3789,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   const stopFeedback = fbOpts
     ? effect(() => {
         const enabled = fbOpts.enabled.value;
+        const reserve = Boolean(fbOpts.reserveSlot?.value);
         const isOpen = fbOpts.open.value;
         const isOpening = Boolean(fbOpts.opening?.value);
         const queued = fbOpts.queuedCount?.value ?? 0;
@@ -2516,8 +3799,11 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
             feedbackBtn.remove();
             feedbackMounted = false;
           }
+          if (reserve) rightEl.dataset['feedbackReserved'] = 'true';
+          else delete rightEl.dataset['feedbackReserved'];
           return;
         }
+        delete rightEl.dataset['feedbackReserved'];
         const btn = ensureFeedbackButton();
         const ariaLabel = queued > 0 ? `Send feedback (${queued} queued)` : 'Send feedback';
         btn.setAttribute('aria-label', ariaLabel);
@@ -2544,7 +3830,6 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   // Kept outside [data-part="top-status"] so MAX_TOP_STATUS_SLOTS stays reserved for plugins, and
   // detached when healthy so #pane-topbar keeps zero extra chrome or DOM children.
   const syncOpts = opts.sync;
-  let syncBtn: HTMLButtonElement | null = null;
   let syncIcon: ImpIcon | null = null;
   let syncFullEl: HTMLSpanElement | null = null;
   let syncCompactEl: HTMLSpanElement | null = null;
@@ -2707,10 +3992,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
           syncBadgeEl.hidden = !bTxt;
           if (syncBadgeEl.textContent !== bTxt) syncBadgeEl.textContent = bTxt;
         }
-        const anchor = actionsEl.parentNode === rightEl ? actionsEl : statusEl;
-        if (btn.parentNode !== rightEl || btn.nextSibling !== anchor) {
-          rightEl.insertBefore(btn, anchor);
-        }
+        placeSyncChip(btn);
       })
     : null;
 
@@ -2719,11 +4001,14 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     untrack(() => {
       clearMounted();
       mounted = next.map(buildSlot);
+      if (mountedActions.length > 0) placeMountedActions();
       syncRoving();
     });
   });
 
   opts.signal.addEventListener('abort', () => {
+    stopBack();
+    dismissTooltipNow(backTip);
     stopTitle();
     stopViewActions?.();
     stopViewTabs?.();
@@ -2743,4 +4028,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     clearMountedTabs();
     clearMounted();
   }, { once: true });
+
+  return {
+    openActionMenu(actionId?: string): boolean {
+      const target = actionId
+        ? mountedActions.find((e) => e.spec.id === actionId)
+        : mountedActions.find((e) => isCreateViewAction(e.spec)) ?? mountedActions[0];
+      return target ? openActionMenuFor(target) : false;
+    },
+  };
 }

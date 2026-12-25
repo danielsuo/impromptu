@@ -29,6 +29,8 @@
       padding-block-end: max(var(--imp-inset-kb, 0px), var(--imp-inset-bottom, 0px));
     }
 
+    .swarm-wait-list { display: contents; }
+
     .imp-message-footer,
     :scope[hidden],
     :scope [hidden] {
@@ -122,15 +124,6 @@
       overflow: hidden;
     }
 
-    .swarm-chat-feed-slot,
-    .swarm-chat-nav-stack {
-      flex: 1 1 auto;
-      inline-size: 100%;
-      block-size: 100%;
-      min-inline-size: 0;
-      min-block-size: 0;
-    }
-
     .swarm-chat-thread-slot {
       flex: 0 0 auto;
       block-size: 100%;
@@ -138,12 +131,18 @@
       min-block-size: 0;
     }
 
-    :scope [hidden] {
-      display: none;
+    .swarm-chat-feed-slot,
+    .swarm-chat-nav-stack,
+    :scope[data-layout]:not([data-layout='split']) .swarm-chat-thread-slot {
+      flex: 1 1 auto;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
     }
 
-    :scope[data-layout]:not([data-layout='split']) .swarm-chat-thread-slot {
-      inline-size: 100%;
+    :scope [hidden] {
+      display: none;
     }
   }
 }

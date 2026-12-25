@@ -3,8 +3,9 @@ use super::types::{
     HookInspectEntry, InspectSummary, MethodInspectEntry, PluginInspectEntry, PluginInspectInput,
     RuntimeInspection, TableInspectEntry, ToolInspectEntry,
 };
+use crate::auto_update::build_version;
 use crate::contracts::check_plugin_contracts_with_producers;
-use impromptu_core::{matches_event_pattern, Func, IMP_VERSION};
+use impromptu_core::{matches_event_pattern, Func};
 use impromptu_core::plugin::exec::is_store_backend_plugin;
 use impromptu_core::plugin::is_reserved_core_table;
 use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
@@ -476,7 +477,7 @@ pub fn build_runtime_inspection(
     };
 
     RuntimeInspection {
-        imp_version: IMP_VERSION.into(),
+        imp_version: build_version().into(),
         rpc_version: CORE_PLUGIN_RPC_VERSION,
         live,
         summary,

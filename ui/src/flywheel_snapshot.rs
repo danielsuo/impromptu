@@ -274,6 +274,7 @@ fn infer_store_task_source(
     node: &Node,
     feedback_channel: &str,
     binding_source: Option<&str>,
+    include_all_tasks: bool,
 ) -> (String, String) {
     if let Some(src) = binding_source.filter(|s| !s.is_empty()) {
         return (src.to_ascii_lowercase(), title_case_id(src));
@@ -300,8 +301,11 @@ fn infer_store_task_source(
         .body
         .get("channel")
         .and_then(Value::as_str)
+        .or_else(|| include_all_tasks.then(|| node.tag_value("channel:")).flatten())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(feedback_channel);
-    (ch.trim().to_ascii_lowercase(), ch.to_string())
+    (ch.to_ascii_lowercase(), ch.to_string())
 }
 
 const MAX_EXACT_F64_INT: f64 = (1_i64 << 53) as f64;
@@ -505,6 +509,18 @@ pub(super) fn assemble_base_snapshot(
     warming: bool,
     now_ms: i64,
 ) -> FlywheelBaseSnapshot {
+    assemble_base_snapshot_scoped(cfg, nodes, event_index, generation, warming, now_ms, false)
+}
+
+pub(super) fn assemble_base_snapshot_scoped(
+    cfg: &ParsedFlywheelConfig,
+    nodes: &CachedStoreNodes,
+    event_index: &EventTimelineIndex,
+    generation: u64,
+    warming: bool,
+    now_ms: i64,
+    include_all_tasks: bool,
+) -> FlywheelBaseSnapshot {
     let mut bound_task_ids = HashSet::new();
     let mut binding_by_task: HashMap<String, (String, String, Option<String>)> = HashMap::new();
     let mut bindings = Vec::with_capacity(nodes.bindings.len());
@@ -554,12 +570,15 @@ pub(super) fn assemble_base_snapshot(
     }
 
     let mut executor_meta: BTreeMap<String, ExecutorMeta> = BTreeMap::new();
-    for ce in &cfg.executors {
+    for ce in cfg.executors.iter().filter(|e| e.enabled) {
         executor_meta.insert(
             ce.id.clone(),
             ExecutorMeta {
                 label: ce.label.clone(),
                 kind: ce.kind.clone(),
+                enabled: ce.enabled,
+                stack_layer: ce.stack_layer.clone(),
+                shadowed_layers: ce.shadowed_layers.clone(),
                 available: true,
                 is_local_store: true,
                 updated_at_ms: Some(now_ms),
@@ -567,10 +586,21 @@ pub(super) fn assemble_base_snapshot(
             },
         );
     }
-    let mut source_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut source_meta: BTreeMap<String, SourceMeta> = BTreeMap::new();
     let mut source_channels = HashSet::new();
-    for cs in &cfg.sources {
-        source_meta.insert(cs.id.clone(), (cs.label.clone(), cs.kind.clone()));
+    for cs in cfg.sources.iter().filter(|s| s.enabled) {
+        source_meta.insert(
+            cs.id.clone(),
+            SourceMeta {
+                label: cs.label.clone(),
+                kind: cs.kind.clone(),
+                triage: cs.triage.clone(),
+                executor: cs.executor.clone(),
+                enabled: cs.enabled,
+                stack_layer: cs.stack_layer.clone(),
+                shadowed_layers: cs.shadowed_layers.clone(),
+            },
+        );
         if let Some(ref ch) = cs.channel {
             if !is_generic_channel(ch) {
                 source_channels.insert(ch.clone());
@@ -581,7 +611,8 @@ pub(super) fn assemble_base_snapshot(
     let default_store_exec_id = cfg
         .executors
         .iter()
-        .find(|e| e.kind == DEFAULT_LOCAL_EXECUTOR_ID || e.id == DEFAULT_LOCAL_EXECUTOR_ID)
+        .find(|e| e.enabled && (e.kind == DEFAULT_LOCAL_EXECUTOR_ID || e.id == DEFAULT_LOCAL_EXECUTOR_ID))
+        .or_else(|| cfg.executors.iter().find(|e| e.enabled))
         .map(|e| e.id.clone())
         .unwrap_or_else(|| DEFAULT_LOCAL_EXECUTOR_ID.to_string());
     let default_store_exec_label = executor_meta
@@ -602,14 +633,18 @@ pub(super) fn assemble_base_snapshot(
 
     for node in nodes.tasks.values() {
         if node.deleted
-            || !task_is_in_flywheel_scope(
-                node,
-                &cfg.feedback_channel,
-                &fb_ch_tag,
-                fb_dedicated,
-                &source_channels,
-                &bound_task_ids,
-            )
+            || (include_all_tasks
+                && (impromptu_tasks::has_tag(&node.tags, impromptu_tasks::TAG_SUPERSEDED)
+                    || super::is_task_container_cached(node, &nodes.task_children, &nodes.tasks)))
+            || (!include_all_tasks
+                && !task_is_in_flywheel_scope(
+                    node,
+                    &cfg.feedback_channel,
+                    &fb_ch_tag,
+                    fb_dedicated,
+                    &source_channels,
+                    &bound_task_ids,
+                ))
         {
             continue;
         }
@@ -636,17 +671,32 @@ pub(super) fn assemble_base_snapshot(
         executor_meta.entry(exec_id.clone()).or_insert_with(|| ExecutorMeta {
             label: exec_label.clone(),
             kind: "store".to_string(),
+            enabled: true,
+            stack_layer: None,
+            shadowed_layers: Vec::new(),
             available: true,
             is_local_store: true,
             updated_at_ms: Some(now_ms),
             lane_health: None,
         });
 
-        let (src_id, src_label) =
-            infer_store_task_source(node, &cfg.feedback_channel, binding.map(|b| b.1.as_str()));
+        let (src_id, src_label) = infer_store_task_source(
+            node,
+            &cfg.feedback_channel,
+            binding.map(|b| b.1.as_str()),
+            include_all_tasks,
+        );
         source_meta
             .entry(src_id.clone())
-            .or_insert_with(|| (src_label.clone(), "store".to_string()));
+            .or_insert_with(|| SourceMeta {
+                label: src_label.clone(),
+                kind: "store".to_string(),
+                triage: "manual".to_string(),
+                executor: exec_id.clone(),
+                enabled: true,
+                stack_layer: None,
+                shadowed_layers: Vec::new(),
+            });
 
         let status_raw = node
             .tag_value("status:")
@@ -779,7 +829,8 @@ pub(super) fn assemble_base_snapshot(
                 .is_some_and(|dn| !task_node_is_terminal(dn))
         });
         let dispatch_parked = final_stage.is_active()
-            && super::is_task_actively_dispatch_parked(node, &nodes.state.dispatch_parked_ids);
+            && (super::is_task_actively_dispatch_parked(node, &nodes.state.dispatch_parked_ids)
+                || (include_all_tasks && super::is_task_explicitly_parked(node, status_raw)));
         let queued_bucket = (final_stage == PipelineStage::Queued).then(|| {
             classify_store_queued_bucket(
                 node,
@@ -830,7 +881,11 @@ pub(super) fn assemble_base_snapshot(
             blocks_count,
             batch_tier,
             change_ref,
-            url: Some(format!("/?view=tasks&task={}", node.id)),
+            url: Some(if include_all_tasks {
+                format!("/?view=tasks&tab=pipeline&task={}", node.id)
+            } else {
+                format!("/?view=tasks&task={}", node.id)
+            }),
             dedup_key: binding.and_then(|b| b.2.clone()),
             blocker,
             transitions,
@@ -869,11 +924,17 @@ pub(super) fn assemble_base_snapshot(
             .unwrap_or("external")
             .to_ascii_lowercase();
         let snap_updated_ms = snap.updated_at_ms.unwrap_or(snode.updated_at);
+        let prior_prov = executor_meta
+            .get(&exec_id)
+            .map(|m| (m.enabled, m.stack_layer.clone(), m.shadowed_layers.clone()));
         executor_meta.insert(
             exec_id.clone(),
             ExecutorMeta {
                 label: exec_label.clone(),
                 kind: exec_kind,
+                enabled: prior_prov.as_ref().is_none_or(|p| p.0),
+                stack_layer: prior_prov.as_ref().and_then(|p| p.1.clone()),
+                shadowed_layers: prior_prov.map(|p| p.2).unwrap_or_default(),
                 available: true,
                 is_local_store: false,
                 updated_at_ms: Some(snap_updated_ms),
@@ -901,7 +962,15 @@ pub(super) fn assemble_base_snapshot(
                 .unwrap_or("external")
                 .to_ascii_lowercase();
             snap_source_labels.insert(sid.clone(), slabel.clone());
-            source_meta.entry(sid).or_insert((slabel, skind));
+            source_meta.entry(sid).or_insert_with(|| SourceMeta {
+                label: slabel,
+                kind: skind,
+                triage: "manual".to_string(),
+                executor: exec_id.clone(),
+                enabled: true,
+                stack_layer: None,
+                shadowed_layers: Vec::new(),
+            });
         }
 
         for si in snap.items {
@@ -922,11 +991,19 @@ pub(super) fn assemble_base_snapshot(
             let src_label = snap_source_labels
                 .get(&src_id)
                 .cloned()
-                .or_else(|| source_meta.get(&src_id).map(|m| m.0.clone()))
+                .or_else(|| source_meta.get(&src_id).map(|m| m.label.clone()))
                 .unwrap_or_else(|| title_case_id(&src_id));
             source_meta
                 .entry(src_id.clone())
-                .or_insert_with(|| (src_label.clone(), "external".to_string()));
+                .or_insert_with(|| SourceMeta {
+                    label: src_label.clone(),
+                    kind: "external".to_string(),
+                    triage: "manual".to_string(),
+                    executor: exec_id.clone(),
+                    enabled: true,
+                    stack_layer: None,
+                    shadowed_layers: Vec::new(),
+                });
 
             let updated_ms = if si.updated_at_ms > 0 { si.updated_at_ms } else { snap_updated_ms };
             let created_ms = if si.created_ms > 0 { si.created_ms } else { updated_ms };
@@ -1068,6 +1145,8 @@ pub(super) fn assemble_base_snapshot(
         executor_meta,
         executor_capacity,
         source_meta,
+        configured_executors: cfg.executors.clone(),
+        configured_sources: cfg.sources.clone(),
         items,
         bindings,
         triage_floors: nodes.triage_floors,
@@ -1553,5 +1632,199 @@ pub(super) fn assemble_health_json(
         "triage_counts": triage_counts,
         "suites": suites,
     })
+}
+
+#[cfg(test)]
+mod stack_config_tests {
+    use super::*;
+    use crate::api_flywheel_hot::{project_dashboard_json, FlywheelWindow};
+
+    fn build_dashboard_json(
+        cfg_path: Option<&Path>,
+        store: &Store,
+        store_path: &Path,
+        window: FlywheelWindow,
+        now_ms: i64,
+    ) -> Result<Value, String> {
+        let snap = refresh_flywheel_snapshot_sync(cfg_path, store, store_path, now_ms)?;
+        Ok(project_dashboard_json(&snap, window, None, None, now_ms))
+    }
+
+    #[test]
+    fn flywheel_dashboard_merges_stack_layers_projects_provenance_and_invalidates_on_layer_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stack_fw.db");
+        let store = impromptu_store::in_memory_store();
+        let base_dir = dir.path().join("base");
+        let org_dir = dir.path().join("org");
+        let user_dir = dir.path().join("user");
+        for d in [&base_dir, &org_dir, &user_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            base_dir.join("config.toml"),
+            concat!(
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"impromptu\"\nlabel = \"Impromptu\"\nkind = \"impromptu\"\n",
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"retired_exec\"\nlabel = \"Retired\"\nkind = \"external\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"feedback\"\nlabel = \"Feedback\"\nkind = \"store_channel\"\nchannel = \"imp::flywheel\"\ntriage = \"trusted_owners\"\nexecutor = \"impromptu\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"retired_src\"\nlabel = \"Retired Src\"\nkind = \"external\"\ntriage = \"manual\"\nexecutor = \"retired_exec\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            org_dir.join("config.toml"),
+            concat!(
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"org_exec\"\nlabel = \"Org Exec\"\nkind = \"external\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"org_issues\"\nlabel = \"Org Issues\"\nkind = \"github_issues\"\nrepo = \"example-org/service\"\ntriage = \"auto\"\nexecutor = \"impromptu\"\n",
+            ),
+        )
+        .unwrap();
+        let user_cfg = user_dir.join("config.toml");
+        std::fs::write(
+            &user_cfg,
+            concat!(
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"retired_exec\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"retired_src\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"org_issues\"\ntriage = \"manual\"\nexecutor = \"org_exec\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"self\"\nlabel = \"Self\"\nkind = \"self\"\n",
+            ),
+        )
+        .unwrap();
+        let root_cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &root_cfg,
+            format!(
+                "[[stack]]\nlabel = \"base\"\npath = {:?}\n[[stack]]\nlabel = \"org\"\npath = {:?}\n[[stack]]\nlabel = \"user\"\npath = {:?}\n",
+                base_dir.display().to_string(),
+                org_dir.display().to_string(),
+                user_dir.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let now = 1_798_220_000_000i64;
+        let d1 =
+            build_dashboard_json(Some(&root_cfg), &store, &db, FlywheelWindow::H6, now).unwrap();
+        let active_execs: Vec<&str> = d1["executors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(active_execs, vec!["impromptu", "org_exec"]);
+        let active_srcs: Vec<&str> = d1["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(active_srcs, vec!["feedback", "org_issues", "self"]);
+
+        let cfg_srcs = d1["configured_sources"].as_array().unwrap();
+        assert_eq!(cfg_srcs.len(), 4);
+        let find_src = |id: &str| cfg_srcs.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(
+            find_src("feedback"),
+            &json!({
+                "id": "feedback",
+                "label": "Feedback",
+                "kind": "store_channel",
+                "triage": "trusted_owners",
+                "executor": "impromptu",
+                "enabled": true,
+                "stack_layer": "base",
+                "shadowed_layers": [],
+            })
+        );
+        assert_eq!(
+            find_src("retired_src"),
+            &json!({
+                "id": "retired_src",
+                "label": "Retired Src",
+                "kind": "external",
+                "triage": "manual",
+                "executor": "retired_exec",
+                "enabled": false,
+                "stack_layer": "user",
+                "shadowed_layers": ["base"],
+            })
+        );
+        assert_eq!(
+            find_src("org_issues"),
+            &json!({
+                "id": "org_issues",
+                "label": "Org Issues",
+                "kind": "github_issues",
+                "triage": "manual",
+                "executor": "org_exec",
+                "enabled": true,
+                "stack_layer": "user",
+                "shadowed_layers": ["org"],
+            })
+        );
+        assert_eq!(find_src("self")["triage"], "manual");
+        assert_eq!(find_src("self")["executor"], "impromptu");
+        assert_eq!(find_src("self")["stack_layer"], "user");
+
+        let cfg_execs = d1["configured_executors"].as_array().unwrap();
+        let retired_ex = cfg_execs.iter().find(|e| e["id"] == "retired_exec").unwrap();
+        assert_eq!(retired_ex["enabled"], false);
+        assert_eq!(retired_ex["stack_layer"], "user");
+        assert_eq!(retired_ex["shadowed_layers"], json!(["base"]));
+
+        // Mutating only `user/config.toml` (root `config.toml` untouched) invalidates
+        // `load_cached_config` and refreshes projected sources/provenance.
+        std::fs::write(
+            &user_cfg,
+            concat!(
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"retired_exec\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"retired_src\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"self\"\nkind = \"self\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"user_cmd\"\nlabel = \"User Cmd\"\nkind = \"command\"\ntriage = \"manual\"\nexecutor = \"impromptu\"\n",
+            ),
+        )
+        .unwrap();
+        let d2 = build_dashboard_json(Some(&root_cfg), &store, &db, FlywheelWindow::H6, now + 5_000)
+            .unwrap();
+        let active_srcs2: Vec<&str> = d2["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(active_srcs2, vec!["feedback", "org_issues", "user_cmd"]);
+        let org2 = d2["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "org_issues")
+            .unwrap();
+        assert_eq!(org2["triage"], "auto");
+        assert_eq!(org2["executor"], "impromptu");
+        assert_eq!(org2["stack_layer"], "org");
+        assert_eq!(org2["shadowed_layers"], json!([]));
+        let self2 = d2["configured_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "self")
+            .unwrap();
+        assert_eq!(self2["enabled"], false);
+        assert_eq!(self2["kind"], "self");
+    }
 }
 

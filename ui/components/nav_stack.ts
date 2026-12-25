@@ -2,9 +2,11 @@
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
 import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus';
 import { APP_EDGE_BACK_MAX_PX, OS_EDGE_GUARD_PX, attachDrag } from '../core/gesture';
-import { type SpringController, isReducedMotion, spring } from '../core/motion';
+import { type SpringController, isHydrating, isReducedMotion, spring } from '../core/motion';
 import { emitEvent, moveChild } from './element';
 import { shouldSuppressAutoFocus } from './omnibox_helpers';
+import { PANE_ENTER_MS, PANE_EXIT_MS, isInHorizontalScroller, isRtl, upgradeProps } from './scroll_helpers';
+export { isInHorizontalScroller };
 
 export const IMP_NAV_STACK_TAG = 'imp-nav-stack' as const;
 export type NavPopReason = 'swipe' | 'escape' | 'close-watcher' | 'popstate' | 'command' | 'programmatic';
@@ -18,11 +20,9 @@ const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) as 
 const DEF_EDGE = 24, COMMIT_RATIO = 0.3, MIN_COMMIT = 56, COMMIT_VEL = 0.55;
 const UPGRADE = ['stack', 'onPop', 'edgeWidth', 'keepAlive', 'history'] as const;
 const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-const NO_SWIPE = 'input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,iframe,imp-frame,[data-no-edge-swipe]';
 const SHEETS = 'imp-drawer[open]:not([pin="docked"]),imp-sheet[open]';
 const inertMap = new WeakMap<HTMLElement, { n: number; wasInert: boolean; wasAria: string | null }>();
 const clampEdge = (n: number): number => (Number.isFinite(n) ? Math.min(APP_EDGE_BACK_MAX_PX, Math.max(OS_EDGE_GUARD_PX, Math.round(n))) : DEF_EDGE);
-const isRtl = (el: HTMLElement): boolean => (el.ownerDocument.defaultView?.getComputedStyle(el).direction ?? el.closest('[dir]')?.getAttribute('dir')) === 'rtl';
 
 function setRefInert(el: HTMLElement, on: boolean, owned: Set<HTMLElement>): void {
   if (on === owned.has(el)) return;
@@ -35,19 +35,6 @@ function setRefInert(el: HTMLElement, on: boolean, owned: Set<HTMLElement>): voi
   inertMap.delete(el);
   if (!c.wasInert) { el.inert = false; el.removeAttribute('inert'); }
   if (c.wasAria !== null) el.setAttribute('aria-hidden', c.wasAria); else el.removeAttribute('aria-hidden');
-}
-/** Returns `true` when `target` lies inside a horizontally scrollable descendant, frame, or drag control of `host`. */
-export function isInHorizontalScroller(host: HTMLElement, target: EventTarget | null): boolean {
-  if (!target || typeof target !== 'object' || (target as Partial<Element>).nodeType !== 1) return false;
-  const el0 = target as Element;
-  const hit = typeof el0.closest === 'function' ? el0.closest(NO_SWIPE) : null;
-  if (hit && hit !== host && (typeof host.contains !== 'function' || host.contains(hit))) return true;
-  const win = host.ownerDocument?.defaultView;
-  for (let el: Element | null = el0; el && el !== host; el = el.parentElement) {
-    const ox = el.scrollWidth > el.clientWidth + 1 && win ? win.getComputedStyle(el).overflowX : '';
-    if (ox === 'auto' || ox === 'scroll') return true;
-  }
-  return false;
 }
 const yieldsEsc = (doc: Document, ae: Element | null): boolean => Boolean(doc.querySelector('imp-tooltip[open],imp-omnibox [data-part="popup"]:not([hidden]):not([data-state="exiting"]),imp-composer [data-part="popup"]:not([hidden]):not([data-state="exiting"])') || (ae instanceof HTMLElement && ((ae instanceof HTMLTextAreaElement && ae.value.length > 0) || (ae.dataset['part'] === 'input' && Boolean((ae.closest('imp-omnibox') as { value?: string } | null)?.value))) && ae.closest('imp-omnibox')) || (ae instanceof HTMLInputElement && (ae.dataset['part'] === 'editor' || (!ae.readOnly && ae.value.length > 0 && ae.closest('imp-input[clearable],imp-input[type="search"]')))));
 const liveSheets = (doc: Document): HTMLElement[] => [...doc.querySelectorAll<HTMLElement>(SHEETS)].filter((s) => !isElementInert(s));
@@ -78,7 +65,7 @@ export class ImpNavStack extends BaseEl {
   readonly #views = new Map<string, HTMLElement>(); readonly #decl = new WeakSet<HTMLElement>();
   readonly #saved = new Map<string, { opener: HTMLElement | null; scrolls: ScrollSnap }>(); readonly #inert = new Set<HTMLElement>();
   #ac: AbortController | null = null; #cwAc: AbortController | null = null; #cwTimer: ReturnType<typeof setTimeout> | undefined; #escTimer: ReturnType<typeof setTimeout> | undefined;
-  #drv: DrivableHandle | null = null; #anim: SpringController | null = null; #exiting: HTMLElement | null = null; #ver = 0; #swiping = false; #inPop = false; #escLock = false; #cwSkip = false; #deferCw = false;
+  #drv: DrivableHandle | null = null; #anim: SpringController | null = null; #animEl: HTMLElement | null = null; #exiting: HTMLElement | null = null; #ver = 0; #swiping = false; #inPop = false; #escLock = false; #cwSkip = false; #deferCw = false;
 
   get stack(): readonly NavStackEntry[] { return this.#stack; }
   set stack(v: readonly NavStackEntry[]) {
@@ -98,8 +85,7 @@ export class ImpNavStack extends BaseEl {
   get activeId(): string | null { return this.#stack[this.#stack.length - 1]?.id ?? null; }
 
   connectedCallback(): void {
-    const bag = this as unknown as Record<string, unknown>;
-    for (const k of UPGRADE) if (Object.prototype.hasOwnProperty.call(this, k)) { const v = bag[k]; delete bag[k]; bag[k] = v; }
+    upgradeProps(this, UPGRADE);
     if (this.#ac && !this.#ac.signal.aborted) return;
     const ac = (this.#ac = new AbortController()), doc = this.ownerDocument;
     if (!this.hasAttribute('role')) this.setAttribute('role', 'region');
@@ -153,25 +139,25 @@ export class ImpNavStack extends BaseEl {
       if ((this.#onPop && this.#onPop(d) === false) || (emitEvent(this, 'imp-pop', d, { cancelable: true }).defaultPrevented && this.#ver === ver)) { if (topEl) this.#snap(topEl, fromPx); return false; }
       if (this.#ver === ver) this.stack = this.#stack.slice(0, -1);
     } finally { this.#inPop = false; this.#deferCw = false; }
-    if (fromPx > 0 && topEl && this.#exiting === topEl) this.#animate(topEl, fromPx, this.#w(), () => this.#endExit(topEl), vel);
+    if (fromPx > 0 && topEl && this.#exiting === topEl) this.#animate(topEl, fromPx, this.#w(), () => this.#endExit(topEl), vel, PANE_EXIT_MS);
     return true;
   }
   #w(): number { return Math.max(1, this.clientWidth || Math.round(this.getBoundingClientRect().width) || 320); }
   #place(el: HTMLElement, px: number): void { el.style.transform = Math.abs(px) < 0.5 ? '' : `translate3d(${isRtl(this) ? -px : px}px, 0, 0)`; }
-  #stopAnim(): void { this.#anim?.stop(); this.#anim = null; if (this.#exiting) this.#endExit(this.#exiting); }
+  #stopAnim(): void { this.#anim?.stop(); this.#anim = null; this.#animEl = null; if (this.#exiting) this.#endExit(this.#exiting); }
   #endExit(el: HTMLElement): void {
     if (this.#exiting === el) this.#exiting = null;
     el.style.transform = ''; delete el.dataset['navState'];
     if (this.#stack.some((s) => this.#views.get(s.id) === el)) return;
     if (this.#decl.has(el)) { el.hidden = true; setRefInert(el, true, this.#inert); } else { setRefInert(el, false, this.#inert); el.remove(); }
   }
-  #animate(el: HTMLElement, from: number, to: number, done?: () => void, vel = 0): void {
-    this.#anim?.stop(); this.#anim = null;
-    if (isReducedMotion(this) || Math.abs(from - to) < 0.5) { this.#place(el, to); done?.(); return; }
-    this.#place(el, from);
+  #animate(el: HTMLElement, from: number, to: number, done?: () => void, vel = 0, dur = PANE_ENTER_MS): void {
+    this.#anim?.stop(); this.#anim = null; this.#animEl = null;
+    if (isHydrating() || isReducedMotion(this) || Math.abs(from - to) < 0.5) { this.#place(el, to); done?.(); return; }
+    this.#place(el, from); this.#animEl = el;
     const sgn = isRtl(this) ? -1 : 1, fx = [{ element: el, transform: (v: number) => `translate3d(${Math.round(sgn * v * 100) / 100}px, 0, 0)` }];
-    const ctrl = (this.#anim = spring(from, { preset: 'spatial', root: this, effects: fx, ...(this.#ac ? { signal: this.#ac.signal } : {}), onUpdate: (v) => { if (this.#anim === ctrl) this.#place(el, v); } }));
-    void ctrl.retarget(to, vel ? { velocity: vel } : undefined).then(() => { if (this.#anim === ctrl) { this.#anim = null; this.#place(el, to); done?.(); } });
+    const ctrl = (this.#anim = spring(from, { preset: 'snappy', root: this, effects: fx, ...(this.#ac ? { signal: this.#ac.signal } : {}), onUpdate: (v) => { if (this.#anim === ctrl) this.#place(el, v); } }));
+    void ctrl.retarget(to, { durationMs: dur, ...(vel ? { velocity: vel } : {}) }).then(() => { if (this.#anim === ctrl) { this.#anim = null; this.#animEl = null; this.#place(el, to); done?.(); } });
   }
   #snap(el: HTMLElement, from: number): void { this.#animate(el, from, 0, () => { const u = this.#stack.length > 1 ? this.#views.get(this.#stack[this.#stack.length - 2]!.id) : undefined; if (u && !this.keepAlive) u.hidden = true; }); }
   #onDrag(phase: 'start' | 'move' | 'end' | 'cancel', inlineDx: number, vx: number): void {
@@ -220,7 +206,7 @@ export class ImpNavStack extends BaseEl {
   }
 
   #sync(animate: boolean): void {
-    this.#stopAnim();
+    const midEl = this.#animEl, midPx = this.#anim?.value.peek() ?? null, midVel = this.#anim?.velocity() ?? 0; this.#stopAnim();
     const doc = this.ownerDocument, prev = this.#prevIds, next = this.#stack.map((s) => s.id), prevTop = prev[prev.length - 1], nextTop = next[next.length - 1];
     const pushed = animate && prev.length > 0 && next.length > prev.length && nextTop !== prevTop;
     const popped = animate && prev.length > next.length && prevTop !== undefined && !next.includes(prevTop);
@@ -239,9 +225,9 @@ export class ImpNavStack extends BaseEl {
     for (const [id, el] of [...this.#views]) {
       if (live.has(id)) continue;
       this.#saved.delete(id); if (!this.#decl.has(el)) this.#views.delete(id);
-      if (popped && id === prevTop && !isReducedMotion(this)) {
+      if (popped && id === prevTop && !isHydrating() && !isReducedMotion(this)) {
         this.#exiting = el; el.dataset['navState'] = 'exiting'; el.style.zIndex = String(this.#stack.length + 2);
-        setRefInert(el, true, this.#inert); this.#animate(el, 0, this.#w(), () => this.#endExit(el));
+        setRefInert(el, true, this.#inert); this.#animate(el, el === midEl && midPx !== null ? midPx : 0, this.#w(), () => this.#endExit(el), el === midEl ? midVel : 0, PANE_EXIT_MS);
       } else this.#endExit(el);
     }
     for (const ch of [...this.children]) if (ch instanceof HTMLElement && ch !== this.#exiting && ch.hasAttribute('data-view') && !live.has(ch.getAttribute('data-view') ?? '')) {
@@ -249,7 +235,7 @@ export class ImpNavStack extends BaseEl {
     }
     this.dataset['depth'] = String(this.#stack.length); this.#prevIds = next; this.#armCw();
     const topEl = nextTop ? this.#views.get(nextTop) : undefined;
-    if (topEl && pushed) { this.#animate(topEl, this.#w(), 0); focusInto(topEl); }
+    if (topEl && pushed) { this.#animate(topEl, topEl === midEl && midPx !== null ? midPx : this.#w(), 0, undefined, topEl === midEl ? midVel : 0); focusInto(topEl); }
     else if (topEl && popped) {
       const sv = nextTop ? this.#saved.get(nextTop) : undefined;
       for (const [el, t, l] of sv?.scrolls ?? []) if (el.isConnected) { if (el.scrollTop !== t) el.scrollTop = t; if (el.scrollLeft !== l) el.scrollLeft = l; }

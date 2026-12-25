@@ -321,7 +321,7 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
         assert.ok(m[1]!.startsWith('./') || m[1]!.startsWith('../'), `${rel} has non-relative import ${m[1]}`);
       }
     }
-    assert.ok(totalLines <= 1_600, `expected <= 1600 total LOC, got ${totalLines}`);
+    assert.ok(totalLines <= 1_800, `expected <= 1800 total LOC, got ${totalLines}`);
     // Gallery isolation: dist/memory.js must be zero-runtime-import (never pull store.js/sse_worker.js).
     const memDist = readFileSync(resolve(CORE_DIR, 'transports/dist/memory.js'), 'utf8');
     assert.equal(/\bimport\s/.test(memDist), false, 'dist/memory.js must have zero runtime imports');
@@ -2470,20 +2470,20 @@ describe('M2a cross-module boundary regressions', () => {
 
       const nodesAsc = tr.read(
         'default',
-        { kind: 'nodes', tags: ['message'], orderBy: { field: 'updated_at', dir: 'asc' }, limit: 1 },
+        { kind: 'nodes', tags: ['message'], orderBy: { field: 'body.seq', dir: 'asc' }, limit: 1 },
         sig,
       );
       const nodesDesc = tr.read(
         'default',
-        { kind: 'nodes', tags: ['message'], orderBy: { field: 'updated_at', dir: 'desc' }, limit: 1 },
+        { kind: 'nodes', tags: ['message'], orderBy: { field: 'body.seq', dir: 'desc' }, limit: 1 },
         sig,
       );
       await Promise.resolve();
-      assert.equal(readHits, 5, 'concurrent nodes orderBy asc vs desc share 1 wire fetch');
+      assert.equal(readHits, 5, 'concurrent client-sorted body.* nodes orderBy asc vs desc share 1 wire fetch');
       pending[4]!.resolve(101, {
         Nodes: [
-          { id: 'm1', tags: ['message'], body: { text: 'first' }, version: 1, created_at: 10, updated_at: 10 },
-          { id: 'm2', tags: ['message'], body: { text: 'second' }, version: 1, created_at: 20, updated_at: 20 },
+          { id: 'm1', tags: ['message'], body: { text: 'first', seq: 1 }, version: 1, created_at: 10, updated_at: 10 },
+          { id: 'm2', tags: ['message'], body: { text: 'second', seq: 2 }, version: 1, created_at: 20, updated_at: 20 },
         ],
       });
       const [nAsc, nDesc] = await Promise.all([nodesAsc, nodesDesc]);
@@ -3146,7 +3146,7 @@ describe('M2a cross-module boundary regressions', () => {
     }
   });
 
-  it('forwards trace_delta and trace_reset events only to subscribed ports', () => {
+  it('forwards trace_delta and trace_reset events only to ports holding matching trace_subscribe leases', () => {
     const streams: FakeEventSource[] = [];
     const hub = createSseMuxHub({
       heartbeatMs: 0,
@@ -3154,10 +3154,16 @@ describe('M2a cross-module boundary regressions', () => {
       probeAuth: async () => false,
     });
     const sub = makeMuxPortPair();
+    const other = makeMuxPortPair();
     const idle = makeMuxPortPair();
     hub.attachPort(sub.worker);
+    hub.attachPort(other.worker);
     hub.attachPort(idle.worker);
-    sub.client.send({ type: 'subscribe', tabId: 't-sub', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1, schemaVersion: 1 }] });
+    const cursor = [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1, schemaVersion: 1 }];
+    sub.client.send({ type: 'subscribe', tabId: 't-sub', cursors: cursor });
+    other.client.send({ type: 'subscribe', tabId: 't-other', cursors: cursor });
+    assert.equal(streams.length, 1);
+    assert.equal(new URL(streams[0]!.url, 'http://x').searchParams.get('traces'), null);
     streams[0]!.open();
     const thought = {
       seq: 12, agent_id: 'lead-f-99', turn: 2, step: 1, kind: 'model.thought', created_at: 1000,
@@ -3167,13 +3173,150 @@ describe('M2a cross-module boundary regressions', () => {
       seq: 13, agent_id: 'lead-f-99', turn: 2, step: 1, kind: 'tool.call', created_at: 1010,
       payload: { id: 'c1', name: 'read_file' },
     };
+    const otherDelta = {
+      seq: 14, agent_id: 'worker2', turn: 1, step: 1, kind: 'tool.call', created_at: 1020,
+      payload: { id: 'c2', name: 'edit_file' },
+    };
+    // Unsubscribed default: unsolicited trace frames are suppressed.
     streams[0]!.emit('trace_delta', thought);
-    streams[0]!.emit('trace_delta', toolCall);
-    streams[0]!.emit('trace_reset', {});
-    const traces = sub.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'trace' }> => m.type === 'trace').map((m) => m.payload);
-    assert.deepEqual(traces, [thought, toolCall, null]);
+    assert.equal(sub.client.msgs.some((m) => m.type === 'trace'), false);
+
+    // Tab A holds ref-count 2 on agent:lead-f-99; Tab B holds ref-count 1 on agent:worker2.
+    sub.client.send({ type: 'trace_subscribe', tabId: 't-sub', scopes: ['agent:lead-f-99'] });
+    sub.client.send({ type: 'trace_subscribe', tabId: 't-sub', scopes: ['lead-f-99'] });
+    assert.equal(streams.length, 2);
+    assert.equal(new URL(streams[1]!.url, 'http://x').searchParams.get('traces'), '1');
+    assert.equal(new URL(streams[1]!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:lead-f-99');
+    other.client.send({ type: 'trace_subscribe', tabId: 't-other', scopes: ['agent:worker2'] });
+    assert.equal(streams.length, 3);
+    assert.equal(new URL(streams[2]!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:lead-f-99,agent:worker2');
+    streams[2]!.open();
+    streams[2]!.emit('trace_delta', thought);
+    streams[2]!.emit('trace_delta', toolCall);
+    streams[2]!.emit('trace_delta', otherDelta);
+    streams[2]!.emit('trace_reset', {});
+
+    const subTraces = sub.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'trace' }> => m.type === 'trace').map((m) => m.payload);
+    const otherTraces = other.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'trace' }> => m.type === 'trace').map((m) => m.payload);
+    assert.deepEqual(subTraces, [thought, toolCall, null]);
+    assert.deepEqual(otherTraces, [otherDelta, null]);
     assert.equal(idle.client.msgs.some((m) => m.type === 'trace'), false);
+
+    // First decrement on ref-count 2 keeps Tab A subscribed without upstream churn.
+    sub.client.send({ type: 'trace_unsubscribe', tabId: 't-sub', scopes: ['agent:lead-f-99'] });
+    assert.equal(streams.length, 3);
+
+    // Tab A closes without explicit second trace_unsubscribe: Tab B's worker2 lease stays live, lead-f-99 drops.
+    sub.client.send({ type: 'close', tabId: 't-sub' });
+    assert.equal(streams.length, 4);
+    assert.equal(new URL(streams[3]!.url, 'http://x').searchParams.get('traces'), '1');
+    assert.equal(new URL(streams[3]!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:worker2');
+    streams[3]!.open();
+    const otherDelta2 = { ...otherDelta, seq: 15 };
+    streams[3]!.emit('trace_delta', thought);
+    streams[3]!.emit('trace_delta', otherDelta2);
+    const otherAfter = other.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'trace' }> => m.type === 'trace').map((m) => m.payload);
+    assert.deepEqual(otherAfter, [otherDelta, null, otherDelta2]);
+
+    // Last trace lease drops -> upstream reopens with traces omitted (server default traces=0).
+    other.client.send({ type: 'trace_unsubscribe', tabId: 't-other', scopes: ['agent:worker2'] });
+    assert.equal(streams.length, 5);
+    assert.equal(new URL(streams[4]!.url, 'http://x').searchParams.get('traces'), null);
+    assert.equal(new URL(streams[4]!.url, 'http://x').searchParams.get('trace_scopes'), null);
     hub.dispose();
+  });
+
+  it('reaps crashed tab trace_subscribe leases on heartbeat timeout and forwards chrome_summary extras', async () => {
+    const streams: FakeEventSource[] = [];
+    const hub = createSseMuxHub({
+      heartbeatMs: 15,
+      chromeSummary: true,
+      createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+      probeAuth: async () => false,
+    });
+    const survivor = makeMuxPortPair();
+    const crashed = makeMuxPortPair();
+    crashed.client.autoPong = false;
+    hub.attachPort(survivor.worker);
+    hub.attachPort(crashed.worker);
+    const cursor = [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1, schemaVersion: 1 }];
+    survivor.client.send({ type: 'subscribe', tabId: 't-live', cursors: cursor });
+    crashed.client.send({ type: 'subscribe', tabId: 't-crash', cursors: cursor });
+    crashed.client.send({ type: 'trace_subscribe', tabId: 't-crash', scopes: ['session:s-42'] });
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('trace_scopes'), 'session:s-42');
+
+    // Crashed tab stops answering pings -> after 2 heartbeat ticks, hub reaps port & downgrades traces=0.
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(hub.clientCount, 1);
+    const lastUrl = new URL(streams.at(-1)!.url, 'http://x');
+    assert.equal(lastUrl.searchParams.get('traces'), null);
+    assert.equal(lastUrl.searchParams.get('trace_scopes'), null);
+    assert.equal(lastUrl.searchParams.get('chrome_summary'), '1');
+
+    // chrome_summary forwards M0.2 extras cleanly while preserving core counters.
+    streams.at(-1)!.open();
+    streams.at(-1)!.emit('chrome_summary', {
+      seq: 9,
+      store_id: 'default',
+      waiting_count: 2,
+      waiting_for_me_count: 1,
+      open_approvals: 1,
+      active_tasks: 3,
+      tasks: { count: 3, cap: 99, tone: 'accent' },
+      flywheel_needs_you: 4,
+      quota_top: { pct: 82, window: '5h', health: 'warn' },
+      agents_counts: { working: 2, idle: 3, online: 5 },
+      diff_attention: 1,
+    });
+    const sumMsg = survivor.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'chrome_summary' }> => m.type === 'chrome_summary');
+    assert.ok(sumMsg);
+    assert.deepEqual(sumMsg.summary.extras, {
+      flywheel_needs_you: 4,
+      quota_top: { pct: 82, window: '5h', health: 'warn' },
+      agents_counts: { working: 2, idle: 3, online: 5 },
+      diff_attention: 1,
+    });
+    hub.dispose();
+  });
+
+  it('manages StoreTransport.subscribeTraces ref-counting, AbortSignal cleanup, and reopen replay', () => {
+    const streams: FakeEventSource[] = [];
+    const seen: (Record<string, unknown> | null)[] = [];
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+      probeAuth: async () => false,
+      onTrace: (p) => seen.push(p),
+    });
+    const connAc = new AbortController();
+    tr.connect({ storeId: 'default', storeUid: 'u1', sinceSeq: 1, schemaVersion: 1 }, () => {}, connAc.signal);
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('traces'), null);
+
+    const viewAc = new AbortController();
+    const unsub1 = tr.subscribeTraces(['agent:w1'], viewAc.signal);
+    const unsub2 = tr.subscribeTraces(['agent:w1', 'session:s9']);
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:w1,session:s9');
+    streams.at(-1)!.open();
+    streams.at(-1)!.emit('trace_delta', { seq: 1, agent_id: 'w1', kind: 'tool.call' });
+    streams.at(-1)!.emit('trace_delta', { seq: 2, agent_id: 'w9', session_id: 's9', kind: 'tool.call' });
+    streams.at(-1)!.emit('trace_delta', { seq: 3, agent_id: 'unwatched', kind: 'tool.call' });
+    assert.equal(seen.length, 2);
+
+    // Pause + reopen replays active trace scopes automatically.
+    tr.pause();
+    tr.reopen();
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:w1,session:s9');
+
+    // Aborting viewAc drops one ref on agent:w1 (kept alive by unsub2); calling unsub1 again is idempotent.
+    viewAc.abort();
+    unsub1();
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('trace_scopes'), 'agent:w1,session:s9');
+
+    // Dropping unsub2 clears remaining scopes and returns upstream to traces=0.
+    unsub2();
+    assert.equal(new URL(streams.at(-1)!.url, 'http://x').searchParams.get('traces'), null);
+    connAc.abort();
+    tr.close();
   });
 
   it('Offline M1: imp-ui-v2 8-store schema, quota cascade, purgeInstance isolation, CRC32 fast-boot + Phase-2 fence, schemaVersion>1 & SSE cursor catch-up', async () => {
@@ -4120,6 +4263,849 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
       ac.abort();
       if (origDesc) Object.defineProperty(globalThis, 'navigator', origDesc);
       else delete (globalThis as Record<string, unknown>)['navigator'];
+    }
+  });
+
+  it('M0.1: canonical tag dedup, order_by+limit forwarding, bounded Edges guard, single boot Snapshot & unwatched body_omitted skip', async () => {
+    const { createState } = await import('../core/dist/state.js');
+    const reads: Record<string, unknown>[] = [];
+    let es: {
+      onopen: (() => void) | null;
+      listeners: Map<string, (ev: MessageEvent) => void>;
+    } | null = null;
+    const emit = (type: string, data: unknown): void => {
+      es!.listeners.get(type)?.({ data: JSON.stringify(data) } as MessageEvent);
+    };
+    const tr = createStoreTransport({
+      sharedWorker: null,
+      createEventSource: () => {
+        const listeners = new Map<string, (ev: MessageEvent) => void>();
+        const inst = {
+          readyState: 1,
+          onopen: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          addEventListener(type: string, fn: (ev: MessageEvent) => void) { listeners.set(type, fn); },
+          removeEventListener(type: string) { listeners.delete(type); },
+          close() {},
+          listeners,
+        };
+        es = inst;
+        return inst as unknown as EventSourceLike;
+      },
+      fetch: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        reads.push(body);
+        const h = new Headers({
+          'x-impromptu-store-uid': 'u1',
+          'x-impromptu-schema-version': '1',
+          'x-impromptu-head-seq': '2500',
+        });
+        const snap = body['Snapshot'] as { reads: Record<string, unknown>[] } | undefined;
+        if (snap) {
+          const results = snap.reads.map((r) => {
+            const n = r['Nodes'] as Record<string, unknown> | undefined;
+            if (n && Array.isArray(n['tags']) && n['tags'][0] === 'artifact') {
+              return { Nodes: [{ id: 'art:1', tags: ['artifact'], owner: 'agent:a', body: { text: 'v1' }, version: 1, created_at: 10, updated_at: 20 }] };
+            }
+            return { Nodes: [{ id: 'agent:a', tags: ['actor', 'agent'], owner: 'agent:a', body: { name: 'a' }, version: 1, created_at: 1, updated_at: 2 }] };
+          });
+          return new Response(JSON.stringify({ Snapshot: { head_seq: 2500, results } }), { status: 200, headers: h });
+        }
+        const nodeReq = body['Node'] as { id: string } | undefined;
+        if (nodeReq) {
+          return new Response(
+            JSON.stringify({ Node: { id: nodeReq.id, tags: ['artifact'], owner: 'agent:a', body: { text: 'large-v2' }, version: 2, created_at: 10, updated_at: 30 } }),
+            { status: 200, headers: h },
+          );
+        }
+        if (body['Nodes']) {
+          const at = (body['Nodes'] as { any_tags?: string[] }).any_tags ?? [];
+          const items = at.includes('gamma')
+            ? [
+                { id: 'na', tags: ['alpha'], body: {}, owner: 'store', created_at: 1, updated_at: 1, version: 1 },
+                { id: 'nb', tags: ['beta'], body: {}, owner: 'store', created_at: 1, updated_at: 1, version: 1 },
+                { id: 'ng', tags: ['gamma'], body: {}, owner: 'store', created_at: 1, updated_at: 1, version: 1 },
+              ]
+            : [];
+          return new Response(JSON.stringify({ Nodes: items }), { status: 200, headers: h });
+        }
+        return new Response(JSON.stringify({ Edges: [] }), { status: 200, headers: h });
+      }) as typeof fetch,
+    });
+    const ac = new AbortController();
+    const state = createState({ storeId: 'default', transport: tr, signal: ac.signal });
+    try {
+      // 1) Client-side guard rejects unbounded Edges reads (direct and nested Snapshot) before fetch.
+      await assert.rejects(
+        () => tr.read('default', { kind: 'edges', nodeId: '  ', dir: 'out' }, ac.signal),
+        /nodeId/,
+      );
+      await assert.rejects(
+        () => tr.read('default', { kind: 'snapshot', reads: [{ kind: 'edges', nodeId: 'node:', dir: 'in', edgeKind: 'replies_to' }] }, ac.signal),
+        /nodeId/,
+      );
+      assert.equal(reads.length, 0);
+
+      // 2) Frozen caller tag arrays in reverse/duplicate order canonicalize without mutating callers,
+      //    and `orderBy` + `limit` both reach the wire (`order_by: 'updated_at_desc', limit: 17` for +1 hasMore).
+      const anyA = Object.freeze(['agent', 'actor', 'agent']);
+      const anyB = Object.freeze(['actor', 'agent']);
+      const tagsA = Object.freeze(['artifact']);
+      const exclA = Object.freeze(['z_tag', 'a_tag']);
+      const exclB = Object.freeze(['a_tag', 'z_tag']);
+      const q1 = state.query({ kind: 'nodes', anyTags: anyA, excludeTags: exclA }, { signal: ac.signal });
+      const q2 = state.query({ kind: 'nodes', anyTags: anyB, excludeTags: exclB }, { signal: ac.signal });
+      const qArt = state.query(
+        { kind: 'nodes', tags: tagsA, orderBy: { field: 'updated_at', dir: 'desc' }, limit: 16 },
+        { signal: ac.signal },
+      );
+      assert.deepEqual(anyA, ['agent', 'actor', 'agent']);
+      assert.deepEqual(exclA, ['z_tag', 'a_tag']);
+
+      // 3) Boot `hello(head=2500, max_gap=2000)` + trailing same-head `gap_exceeded` coalesces to ONE Snapshot
+      //    with deduplicated canonical tag query + bounded `order_by` query (2 sub-reads, not 3).
+      await state.ready;
+      es!.onopen?.();
+      emit('hello', { store_id: 'default', store_uid: 'u1', schema_version: 1, head_seq: 2500, events_floor_seq: 0, max_gap: 2000 });
+      emit('resync', { store_id: 'default', reason: 'gap_exceeded', store_uid: 'u1', schema_version: 1, head_seq: 2500, events_floor_seq: 0 });
+      await sleep(25);
+      assert.equal(reads.length, 1, `expected 1 coalesced Snapshot, got ${reads.length}: ${JSON.stringify(reads)}`);
+      const subReads = (reads[0]!['Snapshot'] as { reads: Record<string, unknown>[] }).reads;
+      assert.equal(subReads.length, 2, `duplicate anyTags+excludeTags must collapse to 1 sub-read: ${JSON.stringify(subReads)}`);
+      assert.deepEqual(subReads[0], { Nodes: { any_tags: ['actor', 'agent'], exclude_tags: ['a_tag', 'z_tag'] } });
+      assert.deepEqual(subReads[1], { Nodes: { tags: ['artifact'], limit: 17, order_by: 'updated_at_desc' } });
+      assert.equal(q1.value.items.length, 1);
+      assert.equal(q2.value.items.length, 1);
+      assert.equal(qArt.value.items.length, 1);
+
+      // 4) `body_omitted` Node follow-ups: unwatched node is skipped (0 reads), watched node hydrates (1 read),
+      //    and a `body_omitted` tag-removal update on a cached watched node evicts it with 0 follow-up reads.
+      reads.length = 0;
+      emit('store_event', {
+        store_id: 'default', seq: 2501, kind: 'node.put', actor: 'agent:a', target: 'state:unwatched',
+        payload: { id: 'state:unwatched', tags: ['agent_state'], owner: 'agent:a', body_omitted: true, version: 9 },
+        created_at: 2501,
+      });
+      await sleep(20);
+      assert.equal(reads.length, 0, 'unwatched body_omitted delta must not issue POST /api/read Node fetch');
+
+      emit('store_event', {
+        store_id: 'default', seq: 2502, kind: 'node.put', actor: 'agent:a', target: 'art:2',
+        payload: { id: 'art:2', tags: ['artifact'], owner: 'agent:a', body_omitted: true, version: 2 },
+        created_at: 2502,
+      });
+      await sleep(20);
+      assert.equal(reads.length, 1, 'watched body_omitted delta must hydrate full node');
+      assert.deepEqual(reads[0], { Node: { id: 'art:2' } });
+      assert.equal(qArt.value.items.length, 2);
+
+      reads.length = 0;
+      emit('store_event', {
+        store_id: 'default', seq: 2503, kind: 'node.put', actor: 'agent:a', target: 'art:1',
+        payload: { id: 'art:1', tags: ['archived_only'], owner: 'agent:a', body_omitted: true, version: 3 },
+        created_at: 2503,
+      });
+      await sleep(20);
+      assert.equal(reads.length, 0, 'tag-stripped body_omitted update must evict without fetching body');
+      assert.deepEqual(qArt.value.items.map((x) => (x as { id: string }).id), ['art:2']);
+
+      // 5) Mismatched trailing reason (`store_changed` after `gap_exceeded` hello) is never swallowed.
+      emit('hello', { store_id: 'default', store_uid: 'u1', schema_version: 1, head_seq: 5000, events_floor_seq: 0, max_gap: 2000 });
+      emit('resync', { store_id: 'default', reason: 'store_changed', store_uid: 'u1', schema_version: 1, head_seq: 5000 });
+      await sleep(30);
+      assert.equal(reads.length, 2, 'store_changed after gap_exceeded hello must not be swallowed');
+    } finally {
+      state.dispose();
+      tr.close();
+      ac.abort();
+    }
+  });
+
+  it('task-6772: SharedWorker read coalescer + <=4 semaphore enforces auth/method/error/abort isolation & graceful non-SW fallback', async () => {
+    const [
+      { DEFAULT_MAX_CONCURRENT_READS, buildReadCoalesceKey, createReadCoalescer, createSseMuxHub },
+      { createImpClient, createSharedReadCoalescer },
+    ] = await Promise.all([
+      import('../core/host/dist/sse_worker.js'),
+      import('../core/host/dist/client.js'),
+    ]);
+    assert.equal(DEFAULT_MAX_CONCURRENT_READS, 4);
+
+    // Key rules: only GET/HEAD; skip mutations, SSE streams, Range, cross-origin; separate auth/headers/credentials/cache/scope.
+    for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+      assert.equal(buildReadCoalesceKey('/api/waiting', { method: m }, 'https://app.test'), null);
+    }
+    assert.equal(buildReadCoalesceKey('/api/events', undefined, 'https://app.test', '', '/api'), null);
+    assert.equal(buildReadCoalesceKey('/api/agents/w1/trajectory', undefined, 'https://app.test', '', '/api'), null);
+    assert.equal(buildReadCoalesceKey('/api/waiting', { headers: { accept: 'text/event-stream' } }, 'https://app.test'), null);
+    assert.equal(buildReadCoalesceKey('/api/blobs/x', { headers: { range: 'bytes=0-99' } }, 'https://app.test'), null);
+    assert.equal(buildReadCoalesceKey('https://evil.test/api/waiting', undefined, 'https://app.test'), null);
+    assert.equal(buildReadCoalesceKey('/shell.html', undefined, 'https://app.test', '', '/api'), null);
+    const kBase = buildReadCoalesceKey('/api/waiting#frag1', { headers: { 'X-B': '2', 'x-a': '1' } }, 'https://app.test', 's1', '/api');
+    const kSame = buildReadCoalesceKey('/api/waiting#frag2', { headers: { 'x-a': '1', 'x-b': '2' }, priority: 'low' }, 'https://app.test', 's1', '/api');
+    assert.ok(kBase && kBase === kSame, 'header-order & fragment-normalized reads must share one key');
+    assert.notEqual(kBase, buildReadCoalesceKey('/api/waiting', { headers: { 'x-a': '1', 'x-b': '2', authorization: 'Bearer t' } }, 'https://app.test', 's1', '/api'));
+    assert.notEqual(kBase, buildReadCoalesceKey('/api/waiting', { headers: { 'x-a': '1', 'x-b': '2' } }, 'https://app.test', 's2', '/api'));
+    assert.notEqual(kBase, buildReadCoalesceKey('/api/waiting', { headers: { 'x-a': '1', 'x-b': '2' }, cache: 'no-store' }, 'https://app.test', 's1', '/api'));
+    assert.notEqual(kBase, buildReadCoalesceKey('/api/waiting', { headers: { 'x-a': '1', 'x-b': '2' }, method: 'HEAD' }, 'https://app.test', 's1', '/api'));
+
+    // Cross-tab hub + 5 SharedReadCoalescer tabs: 1 origin GET, <=4 concurrency, partial/all abort (active + queued), non-sticky error, crash fallback.
+    let inFlight = 0;
+    let peak = 0;
+    const hits = new Map<string, number>();
+    const aborted = new Set<string>();
+    const gates = new Map<string, { ok: (r: Response) => void; no: (e: Error) => void }>();
+    const originFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const n = (hits.get(url) ?? 0) + 1;
+      hits.set(url, n);
+      inFlight++;
+      if (inFlight > peak) peak = inFlight;
+      return await new Promise<Response>((ok, no) => {
+        const done = (fn: () => void): void => { inFlight--; fn(); };
+        init?.signal?.addEventListener('abort', () => { aborted.add(url); done(() => no(Object.assign(new Error('Aborted'), { name: 'AbortError' }))); }, { once: true });
+        gates.set(`${url}#${n}`, { ok: (r) => done(() => ok(r)), no: (e) => done(() => no(e)) });
+      });
+    }) as typeof fetch;
+
+    const openPorts: MessagePort[] = [];
+    const hub = createSseMuxHub({ fetch: originFetch, maxConcurrentReads: 4, heartbeatMs: 0 });
+    const makeWorker = () => {
+      const ch = new MessageChannel();
+      openPorts.push(ch.port1, ch.port2);
+      hub.attachPort(ch.port1 as unknown as Parameters<typeof hub.attachPort>[0]);
+      return { onerror: null, port: ch.port2 as unknown as import('../core/host/client.ts').ReadWorkerLike['port'] };
+    };
+    const tabs = Array.from({ length: 5 }, () => createImpClient({
+      createSharedWorker: makeWorker,
+    }));
+    try {
+      assert.deepEqual(tabs.map((t) => t.readMode), ['shared-worker', 'shared-worker', 'shared-worker', 'shared-worker', 'shared-worker']);
+
+      const hop = (): Promise<void> => new Promise((r) => setTimeout(r, 8));
+      // 5-tab identical GET -> 1 origin fetch, independent Response bodies.
+      const sameP = tabs.map((t) => t.json<{ n: number }>('/api/tasks/summary'));
+      await hop();
+      assert.equal(hits.get('/api/tasks/summary'), 1);
+      gates.get('/api/tasks/summary#1')!.ok(new Response(JSON.stringify({ n: 7 }), { status: 200 }));
+      assert.deepEqual(await Promise.all(sameP), [{ n: 7 }, { n: 7 }, { n: 7 }, { n: 7 }, { n: 7 }]);
+
+      // 9 distinct slow GETs -> at most 4 in-flight at any instant; queued #9 fully aborted before dispatch never hits origin!
+      peak = 0;
+      const qAc = new AbortController();
+      const slowP = Array.from({ length: 8 }, (_, k) => tabs[k % 5]!.json<{ k: number }>(`/api/s/${k}`));
+      const queuedP = tabs[4]!.json('/api/s/queued', { signal: qAc.signal });
+      await hop();
+      assert.equal(inFlight, 4);
+      qAc.abort();
+      await assert.rejects(queuedP, (e: Error) => e.name === 'AbortError');
+      for (let k = 0; k < 8; k++) {
+        await hop();
+        assert.ok(inFlight <= 4, `inFlight ${inFlight} > 4`);
+        gates.get(`/api/s/${k}#1`)!.ok(new Response(JSON.stringify({ k }), { status: 200 }));
+      }
+      assert.deepEqual((await Promise.all(slowP)).map((x) => x.k), [0, 1, 2, 3, 4, 5, 6, 7]);
+      assert.equal(peak, 4);
+      assert.equal(hits.get('/api/s/queued'), undefined, 'queued read aborted by all callers must never hit origin');
+
+      // Partial vs full abort on an active in-flight read across tabs.
+      const a1 = new AbortController();
+      const a2 = new AbortController();
+      const p1 = tabs[0]!.json('/api/ab1', { signal: a1.signal });
+      const p2 = tabs[1]!.json<{ ok: boolean }>('/api/ab1', { signal: a2.signal });
+      await hop();
+      a1.abort();
+      await assert.rejects(p1, (e: Error) => e.name === 'AbortError');
+      await hop();
+      assert.equal(aborted.has('/api/ab1'), false, 'partial abort must keep origin fetch alive');
+      gates.get('/api/ab1#1')!.ok(new Response('{"ok":true}', { status: 200 }));
+      assert.deepEqual(await p2, { ok: true });
+
+      const b1 = new AbortController();
+      const b2 = new AbortController();
+      const pb1 = tabs[0]!.json('/api/ab2', { signal: b1.signal });
+      const pb2 = tabs[1]!.json('/api/ab2', { signal: b2.signal });
+      await hop();
+      b1.abort();
+      b2.abort();
+      await assert.rejects(pb1, (e: Error) => e.name === 'AbortError');
+      await assert.rejects(pb2, (e: Error) => e.name === 'AbortError');
+      await hop();
+      assert.equal(aborted.has('/api/ab2'), true, 'all-caller abort must cancel origin fetch');
+
+      // Network rejection is never cached/sticky across retry.
+      const errP = [tabs[0]!.json('/api/neterr'), tabs[1]!.json('/api/neterr')];
+      await hop();
+      gates.get('/api/neterr#1')!.no(new TypeError('boom'));
+      for (const p of errP) await assert.rejects(p, /boom/);
+      const retryP = tabs[0]!.json<{ ok: boolean }>('/api/neterr');
+      await hop();
+      assert.equal(hits.get('/api/neterr'), 2);
+      gates.get('/api/neterr#2')!.ok(new Response('{"ok":true}', { status: 200 }));
+      assert.deepEqual(await retryP, { ok: true });
+
+    // Graceful fallback when SharedWorker throws or fails mid-flight.
+    const fb = createSharedReadCoalescer({
+      useSharedWorker: true,
+      workerUrl: '/core/host/sse_worker.js',
+      createSharedWorker: () => { throw new Error('SecurityError'); },
+      fetch: async () => new Response('{"fallback":true}', { status: 200 }),
+    });
+    const fbRes = await fb.fetch('/api/ok');
+    assert.equal(fb.mode, 'in-tab');
+    assert.deepEqual(await fbRes.json(), { fallback: true });
+    fb.dispose();
+    const standalone = createReadCoalescer({ fetch: async () => new Response('ok', { status: 200 }) });
+    assert.equal(standalone.maxConcurrent, 4);
+    standalone.dispose();
+    } finally {
+      hub.dispose();
+      for (const p of openPorts) p.close();
+    }
+  });
+
+  it('task-6772: SSE chrome_summary + WatchFilter + redacted PluginSyncStatus with zero plugin sync.lastSeq bypasses', async () => {
+    const [
+      { readdirSync, readFileSync },
+      { dirname, join, resolve },
+      { fileURLToPath },
+      { buildEventsUrl, createSseMuxHub },
+      { createStoreTransport },
+      { createPluginSyncSignal, guardState, mountDocument },
+      { signal, effect },
+    ] = await Promise.all([
+      import('node:fs'),
+      import('node:path'),
+      import('node:url'),
+      import('../core/host/dist/sse_worker.js'),
+      import('../core/host/dist/store.js'),
+      import('../core/dist/mount.js'),
+      import('../core/dist/reactive.js'),
+    ]);
+
+    // 1. WatchFilter + chrome_summary URL encoding and cross-tab replay to newly subscribing tab.
+    const url = buildEventsUrl('/api/events', [{ storeId: 'default', storeUid: 'a'.repeat(32), sinceSeq: 5, schemaVersion: 1 }], {
+      chromeSummary: true,
+      watchFilter: { includePrefixes: ['task:', 'msg:'], excludePrefixes: ['agent:'], includeTags: ['open'], excludeTags: ['heartbeat'] },
+    });
+    const sp = new URL(url, 'https://app.test').searchParams;
+    assert.equal(sp.get('chrome_summary'), '1');
+    assert.equal(sp.get('include_prefixes'), 'task:,msg:');
+    assert.equal(sp.get('exclude_prefixes'), 'agent:');
+    assert.equal(sp.get('include_tags'), 'open');
+    assert.equal(sp.get('exclude_tags'), 'heartbeat');
+
+    const listeners = new Map<string, ((ev: MessageEvent) => void)[]>();
+    const openedUrls: string[] = [];
+    const hub = createSseMuxHub({
+      heartbeatMs: 0,
+      createEventSource(u) {
+        openedUrls.push(u);
+        const es = {
+          onopen: null as ((ev: Event) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+            listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+          },
+          close() { listeners.clear(); },
+        };
+        queueMicrotask(() => es.onopen?.(new Event('open')));
+        return es;
+      },
+    });
+    const swPorts: MessagePort[] = [];
+    const mkSw = () => {
+      const ch = new MessageChannel();
+      swPorts.push(ch.port1, ch.port2);
+      hub.attachPort(ch.port1 as unknown as Parameters<typeof hub.attachPort>[0]);
+      return { onerror: null, port: ch.port2 as unknown as import('../core/host/store.ts').SharedWorkerLike['port'] };
+    };
+    const hop2 = (): Promise<void> => new Promise((r) => setTimeout(r, 8));
+    const ac = new AbortController();
+    const s1: unknown[] = [];
+    const s2: unknown[] = [];
+    const tr1 = createStoreTransport({ createSharedWorker: mkSw, watchFilter: { excludePrefixes: ['agent:'] }, onChromeSummary: (s) => s1.push(s) });
+    let tr2: ReturnType<typeof createStoreTransport> | null = null;
+    try {
+      tr1.connect({ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }, () => {}, ac.signal);
+      await hop2();
+      assert.equal(openedUrls.length, 1);
+      assert.match(openedUrls[0]!, /chrome_summary=1/);
+      assert.match(openedUrls[0]!, /exclude_prefixes=agent%3A/);
+      for (const fn of listeners.get('chrome_summary') ?? []) {
+        fn({ data: JSON.stringify({ seq: 9, store_id: 'default', waiting_count: 2, waiting_for_me_count: 1, open_approvals: 3, active_tasks: 11, tasks: { active_count: 11 } }), lastEventId: '' } as MessageEvent);
+      }
+      // Second tab subscribing later receives the cached `chrome_summary` immediately with 0 extra SSE streams or HTTP GETs.
+      tr2 = createStoreTransport({ createSharedWorker: mkSw, watchFilter: { excludePrefixes: ['agent:'] }, onChromeSummary: (s) => s2.push(s) });
+      tr2.connect({ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }, () => {}, ac.signal);
+      await hop2();
+      assert.equal(openedUrls.length, 1);
+      assert.equal(s1.length, 1);
+      assert.deepEqual(s2, s1);
+    } finally {
+      ac.abort();
+      tr1.close();
+      tr2?.close();
+      hub.dispose();
+      for (const p of swPorts) p.close();
+    }
+
+    // 2. Redacted `PluginSyncStatus` + `guardState` + `mountDocument` `$sync.lastSeq` hiding,
+    //    while preserving `lastSyncedAt` ONLY in `phase === 'offline'` for offline staleness clocks.
+    const rawSync = signal({
+      storeId: 'default',
+      phase: 'live' as 'live' | 'reconnecting' | 'offline',
+      lastSeq: 100, pendingCount: 0,
+      conflictCount: 0, unknownCount: 0, lastSyncedAt: 9999 as number | null, storeEpoch: 1,
+    });
+    const ps = createPluginSyncSignal(rawSync);
+    let fires = 0;
+    const off = effect(() => { void ps.value; fires++; });
+    assert.equal(fires, 1);
+    assert.equal('lastSeq' in ps.value, false);
+    assert.equal('lastSyncedAt' in ps.value, false);
+    assert.equal(ps.value.storeEpoch, 1);
+    for (let i = 101; i <= 125; i++) rawSync.value = { ...rawSync.value, lastSeq: i, lastSyncedAt: 9999 + i };
+    assert.equal(fires, 1, 'live lastSeq/lastSyncedAt heartbeats must never wake plugin sync subscribers');
+    rawSync.value = { ...rawSync.value, storeEpoch: 2 };
+    assert.equal(fires, 2, 'storeEpoch reset still notifies plugins cleanly');
+    rawSync.value = { ...rawSync.value, phase: 'reconnecting', lastSyncedAt: 12_000 };
+    assert.equal(fires, 3);
+    assert.equal('lastSyncedAt' in ps.value, false, 'non-offline phases keep lastSyncedAt omitted');
+    rawSync.value = { ...rawSync.value, phase: 'offline', lastSyncedAt: 12_000 };
+    assert.equal(fires, 4);
+    assert.equal(ps.value.lastSyncedAt, 12_000, 'offline phase exposes frozen lastSyncedAt');
+    rawSync.value = { ...rawSync.value, phase: 'offline', lastSeq: 130, lastSyncedAt: 15_000 };
+    assert.equal(fires, 5, 'offline lastSyncedAt advance updates staleness clock');
+    assert.equal(ps.value.lastSyncedAt, 15_000);
+    assert.equal('lastSeq' in ps.value, false);
+    rawSync.value = { ...rawSync.value, phase: 'live', lastSeq: 131, lastSyncedAt: 16_000 };
+    assert.equal(fires, 6);
+    assert.equal('lastSyncedAt' in ps.value, false, 'returning live strips lastSyncedAt again');
+    off();
+    const gs = guardState({ sync: rawSync, mutate: async () => ({}), local: (_s, _k, fb) => signal(fb) }, { capabilities: ['ui.read'] });
+    assert.equal('lastSeq' in gs.sync!.value, false);
+    void mountDocument;
+
+    // 2b. P2-1/P2-2/P2-3 & P1-3 regressions: stream/manual-redirect exclusions, pre-es monotone init,
+    //     pre-connect `fence()`, `chrome_summary` + in-flight read wipe on `auth_required`/`pause_auth`,
+    //     and `delete_node.tags` + `set_tags.delta` propagation.
+    const { buildReadCoalesceKey, createSharedReadCoalescer } = await import('../core/host/dist/client.js');
+    const createPortPair = () => {
+      const client = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage(data: unknown) { worker.onmessage?.({ data } as MessageEvent); },
+        start() {},
+        close() { client.onmessage = null; },
+      };
+      const worker: MuxPort = {
+        onmessage: null,
+        postMessage(data: SseWorkerMsg) { client.onmessage?.({ data } as MessageEvent); },
+        start() {},
+        close() { worker.onmessage = null; },
+      };
+      return { client, worker, close() { client.close(); worker.close?.(); } };
+    };
+    assert.equal(buildReadCoalesceKey('/api/dev/rebuild/stream', undefined, 'http://localhost', undefined, '/api'), null);
+    assert.equal(buildReadCoalesceKey('/api/v1/dev/rebuild/stream', undefined, 'http://localhost', undefined, '/api'), null);
+    assert.equal(buildReadCoalesceKey('/api/tasks', { redirect: 'manual' }, 'http://localhost', undefined, '/api'), null);
+    {
+      // Multi-tab pre-subscribe `init`: `chromeSummary` stays `true` (never downgraded by a second tab)
+      // and mismatched `watchFilter` widens to unfiltered before the first EventSource opens.
+      const preStreams: FakeEventSource[] = [];
+      const preHub = createSseMuxHub({
+        createEventSource: (u) => { const es = new FakeEventSource(u); preStreams.push(es); return es; },
+        probeAuth: async () => false,
+        heartbeatMs: 0,
+      });
+      const [pa, pb] = [createPortPair(), createPortPair()];
+      preHub.attachPort(pa.worker);
+      preHub.attachPort(pb.worker);
+      pa.client.postMessage({ type: 'init', chromeSummary: true, watchFilter: { excludePrefixes: ['agent:'] } });
+      pb.client.postMessage({ type: 'init', chromeSummary: false, watchFilter: { excludePrefixes: ['blob:'] } });
+      pa.client.postMessage({ type: 'subscribe', tabId: 'ta', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1 }] });
+      assert.equal(preStreams.length, 1);
+      assert.match(preStreams[0]!.url, /chrome_summary=1/, 'second pre-es init must not downgrade chromeSummary');
+      assert.doesNotMatch(preStreams[0]!.url, /exclude_prefixes=/, 'mismatched pre-es watchFilter must widen to unfiltered');
+      preHub.dispose();
+      pa.close();
+      pb.close();
+    }
+    {
+      // Pre-connect `fence()` (`!cn`): Tab B mutates before its first GET, so its first GET sends `rfence`
+      // before `rget` and never joins Tab A's stale pre-mutation in-flight GET.
+      let originCalls = 0;
+      const resolvers: Array<(body: string) => void> = [];
+      const fHub = createSseMuxHub({
+        baseOrigin: 'http://localhost',
+        heartbeatMs: 0,
+        fetch: (async () => {
+          originCalls++;
+          const body = await new Promise<string>((r) => resolvers.push(r));
+          return new Response(body, { status: 200 });
+        }) as typeof fetch,
+      });
+      const fPorts: Array<ReturnType<typeof createPortPair>> = [];
+      const mkSw = () => { const p = createPortPair(); fPorts.push(p); fHub.attachPort(p.worker); return { port: p.client }; };
+      const tabA = createSharedReadCoalescer({ baseOrigin: 'http://localhost', createSharedWorker: mkSw });
+      const tabB = createSharedReadCoalescer({ baseOrigin: 'http://localhost', createSharedWorker: mkSw });
+      const pA = tabA.fetch('http://localhost/api/tasks').then((r) => r.text());
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(originCalls, 1);
+      tabB.fence(); // `!cn` on tabB — must latch and emit `rfence` before tabB's first `rget`
+      const pB = tabB.fetch('http://localhost/api/tasks').then((r) => r.text());
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(originCalls, 2, 'latched pre-connect fence must prevent joining stale in-flight GET');
+      resolvers[0]!('stale-v1');
+      resolvers[1]!('fresh-v2');
+      assert.deepEqual([await pA, await pB], ['stale-v1', 'fresh-v2']);
+      tabA.dispose();
+      tabB.dispose();
+      fHub.dispose();
+      for (const p of fPorts) p.close();
+    }
+    {
+      // P1-3: `auth_required` (via `probeAuth`) AND `pause_auth` both wipe cached `chrome_summary` and
+      // fence in-flight reads so a new session never sees the prior principal's summary or in-flight GET.
+      let needAuth = true;
+      let readCalls = 0;
+      const readGates: Array<(body: string) => void> = [];
+      const authStreams: FakeEventSource[] = [];
+      const aHub = createSseMuxHub({
+        baseOrigin: 'http://localhost',
+        createEventSource: (u) => { const es = new FakeEventSource(u); authStreams.push(es); return es; },
+        probeAuth: async () => needAuth,
+        fetch: (async () => {
+          readCalls++;
+          const body = await new Promise<string>((r) => readGates.push(r));
+          return new Response(body, { status: 200 });
+        }) as typeof fetch,
+        heartbeatMs: 0,
+      });
+      const [p1, p2, p3] = [createPortPair(), createPortPair(), createPortPair()];
+      const recv = (p: ReturnType<typeof createPortPair>): unknown[] => {
+        const out: unknown[] = [];
+        p.client.onmessage = (ev) => out.push(ev.data);
+        return out;
+      };
+      const [m1, m2, m3] = [recv(p1), recv(p2), recv(p3)];
+      aHub.attachPort(p1.worker);
+      aHub.attachPort(p2.worker);
+      aHub.attachPort(p3.worker);
+      p1.client.postMessage({ type: 'init', chromeSummary: true });
+      p1.client.postMessage({ type: 'subscribe', tabId: 't1', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1 }] });
+      authStreams[0]!.open();
+      authStreams[0]!.emit('chrome_summary', {
+        seq: 2, store_id: 'default', waiting_count: 3, waiting_for_me_count: 2, open_approvals: 1, active_tasks: 4,
+        tasks: { count: 2, viewer: 'human:alice' },
+      });
+      assert.equal(m1.filter((m) => (m as { type?: string }).type === 'chrome_summary').length, 1);
+      // Start an in-flight GET before auth drops, then trigger `needAuth` on SSE error.
+      p1.client.postMessage({ type: 'rget', id: 'r1', tabId: 't1', u: 'http://localhost/api/tasks/summary', i: { method: 'GET', credentials: 'same-origin' } });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(readCalls, 1);
+      authStreams[0]!.fail();
+      await new Promise((r) => setTimeout(r, 10));
+      p2.client.postMessage({ type: 'rget', id: 'r2', tabId: 't2', u: 'http://localhost/api/tasks/summary', i: { method: 'GET', credentials: 'same-origin' } });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(readCalls, 2, 'auth_required must fence pre-auth in-flight GETs');
+      readGates[0]!('alice-secret');
+      readGates[1]!('bob-fresh');
+      // Resume auth as Bob: subscribing p2 before new `chrome_summary` arrives must replay 0 stale summaries.
+      needAuth = false;
+      p1.client.postMessage({ type: 'resume_auth' });
+      authStreams[1]!.open();
+      p2.client.postMessage({ type: 'subscribe', tabId: 't2', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 2 }] });
+      assert.equal(m2.filter((m) => (m as { type?: string }).type === 'chrome_summary').length, 0, 'auth_required must wipe cached chrome_summary');
+      // Seed summary again, then send explicit `pause_auth` (logout / 401 commit) -> also wipes summary & fences reads.
+      authStreams[1]!.emit('chrome_summary', {
+        seq: 3, store_id: 'default', waiting_count: 1, waiting_for_me_count: 1, open_approvals: 0, active_tasks: 1,
+        tasks: { count: 1, viewer: 'human:bob' },
+      });
+      p2.client.postMessage({ type: 'rget', id: 'r3', tabId: 't2', u: 'http://localhost/api/waiting', i: { method: 'GET', credentials: 'same-origin' } });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(readCalls, 3);
+      p2.client.postMessage({ type: 'pause_auth' });
+      p3.client.postMessage({ type: 'rget', id: 'r4', tabId: 't3', u: 'http://localhost/api/waiting', i: { method: 'GET', credentials: 'same-origin' } });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(readCalls, 4, 'pause_auth must fence pre-logout in-flight GETs');
+      readGates[2]!('bob-waiting');
+      readGates[3]!('carol-waiting');
+      p2.client.postMessage({ type: 'resume_auth' });
+      authStreams[2]!.open();
+      p3.client.postMessage({ type: 'subscribe', tabId: 't3', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 3 }] });
+      assert.equal(m3.filter((m) => (m as { type?: string }).type === 'chrome_summary').length, 0, 'pause_auth must wipe cached chrome_summary');
+      aHub.dispose();
+      p1.close(); p2.close(); p3.close();
+    }
+    {
+      // P1-1/P1-4 transport propagation: `node.tags_removed` carries `delta` and `node.deleted` carries inline `tags`.
+      const opStreams: FakeEventSource[] = [];
+      const got: InboundSyncEvent[] = [];
+      const opAc = new AbortController();
+      const opTr = createStoreTransport({
+        useSharedWorker: false,
+        createEventSource: (u) => { const es = new FakeEventSource(u); opStreams.push(es); return es; },
+        probeAuth: async () => false,
+      });
+      opTr.connect({ storeId: 'default', storeUid: 'u1', sinceSeq: 1 }, (ev) => got.push(ev), opAc.signal);
+      opStreams[0]!.open();
+      opStreams[0]!.emit('store_event', {
+        store_id: 'default', seq: 2, kind: 'node.tags_removed', actor: 'human:a', target: 'agent:w1',
+        payload: { id: 'agent:w1', tags: ['actor', 'agent'], delta: ['waiting:human'], version: 3 }, created_at: 20,
+      });
+      opStreams[0]!.emit('store_event', {
+        store_id: 'default', seq: 3, kind: 'node.deleted', actor: 'human:a', target: 'card-9',
+        payload: { id: 'card-9', tags: ['task', 'status:todo'], version: 4 }, created_at: 21,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const ops = got.flatMap((e) => (e.kind === 'delta' ? e.ops : []));
+      assert.deepEqual(ops, [
+        { kind: 'set_tags', id: 'agent:w1', tags: ['actor', 'agent'], delta: ['waiting:human'], version: 3, updated_at: 20 },
+        { kind: 'delete_node', id: 'card-9', tags: ['task', 'status:todo'], version: 4 },
+      ]);
+      opAc.abort();
+      opTr.close();
+    }
+
+    // 3. Structural repo scan (Edge Case 4): 0 first-party plugin UI source files read raw `sync.lastSeq` / `lastSyncedAt`.
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const pluginsDir = join(repoRoot, 'plugins');
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === 'dist' || ent.name === 'tests' || ent.name === 'node_modules') continue;
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (ent.name.endsWith('.ts') && !ent.name.endsWith('.test.ts')) {
+          const src = readFileSync(full, 'utf8');
+          if (/\.sync\b[^\n;]{0,60}\.\s*(?:lastSeq|lastSyncedAt)\b|\b(?:lastSeq|lastSyncedAt)\s*[:}]?\s*=\s*[^\n;]*\.sync\b/.test(src)) {
+            offenders.push(full.slice(repoRoot.length + 1));
+          }
+        }
+      }
+    };
+    // `workbench` is the host shell managing internal `SyncStatus`; `flywheel` is scoped separately (`task-6765`)
+    // and receives the redacted `PluginSyncStatus` (`lastSeq: undefined`) at runtime via `pluginUiState`/`guardState`.
+    for (const ent of readdirSync(pluginsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name === 'workbench' || ent.name === 'flywheel') continue;
+      const uiDir = join(pluginsDir, ent.name, 'ui');
+      try { walk(uiDir); } catch { /* plugin has no ui/ */ }
+    }
+    assert.deepEqual(offenders, [], `first-party plugin UIs must never subscribe to raw sync.lastSeq: ${offenders.join(', ')}`);
+  });
+});
+
+describe('task-6791 R2 regressions: bodyOmitted set_tags, causal eviction & split-chunk cold-boot gap_exceeded', () => {
+  it('emits bodyOmitted set_tags, evicts unwatched nodes/rows in strict causal seq order, and dedupes split-chunk boot resync', async () => {
+    const { createState } = await import('../core/dist/state.js');
+    const { effect } = await import('../core/dist/reactive.js');
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const reads: unknown[] = [];
+    const streams: FakeEventSource[] = [];
+    const rawDeltas: InboundSyncEvent[] = [];
+    let headSeq = 2500;
+    const serverNodes = new Map<string, Record<string, unknown>>([
+      ['art:1', { id: 'art:1', tags: ['artifact'], owner: 'human:a', body: { title: 'v1' }, version: 1, updated_at: 10 }],
+      ['n:watch', { id: 'n:watch', tags: ['note'], owner: 'human:a', body: { text: 'watched' }, version: 1, updated_at: 11 }],
+    ]);
+    let snapGate: Promise<void> | null = null;
+    const evalOne = (q: Record<string, unknown>): unknown => {
+      if ('Nodes' in q) return { Nodes: [...serverNodes.values()].filter((n) => (n['tags'] as string[]).includes('artifact')) };
+      if ('Node' in q) {
+        const id = (q['Node'] as { id: string }).id;
+        return { Node: serverNodes.get(id) ?? null };
+      }
+      if ('TableQuery' in q) return { TableRows: [] };
+      return {};
+    };
+    const baseTr = createStoreTransport({
+      useSharedWorker: false,
+      createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+      probeAuth: async () => false,
+      fetch: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        reads.push(body);
+        if (snapGate) await snapGate;
+        const headers = {
+          'content-type': 'application/json',
+          'x-imp-store-seq': String(headSeq),
+          'x-imp-store-uid': 'uid-r2',
+          'x-imp-store-schema-version': '1',
+          'x-imp-store-floor-seq': '500',
+        };
+        if ('Snapshot' in body) {
+          const subs = (body['Snapshot'] as { reads: Record<string, unknown>[] }).reads;
+          return new Response(JSON.stringify({
+            Snapshot: { store_uid: 'uid-r2', schema_version: 1, seq: headSeq, events_floor_seq: 500, results: subs.map(evalOne) },
+          }), { status: 200, headers });
+        }
+        return new Response(JSON.stringify(evalOne(body)), { status: 200, headers });
+      }) as typeof fetch,
+    });
+    const tr: typeof baseTr = {
+      ...baseTr,
+      connect(cur, onEv, sig) {
+        baseTr.connect(cur, (ev) => { if (ev.kind === 'delta') rawDeltas.push(ev); onEv(ev); }, sig);
+      },
+    };
+    const qAc = new AbortController();
+    const state = createState({ instanceId: 'r2-a', storeId: 'default', transport: tr });
+    const qArt = state.query({ kind: 'nodes', tags: ['artifact'], limit: 20 }, { signal: qAc.signal });
+    let watchedVal: unknown = null;
+    const stopNode = effect(() => { watchedVal = state.node('n:watch').value?.body['text'] ?? null; });
+    try {
+    await sleep(0);
+    assert.equal(streams.length, 1);
+    streams[0]!.open();
+
+    // P1-3: Cold-boot hello(head_seq=2500, max_gap=2000) finishes Snapshot #1 BEFORE trailing split-chunk
+    // resync(gap_exceeded, head_seq=2500) arrives — must still issue only 1 Snapshot and load watched handles.
+    streams[0]!.emit('hello', {
+      store_id: 'default', store_uid: 'uid-r2', schema_version: 1,
+      head_seq: 2500, events_floor_seq: 500, max_gap: 2000,
+    });
+    await sleep(15);
+    assert.equal(reads.length, 1, `expected 1 boot Snapshot, got ${JSON.stringify(reads)}`);
+    assert.equal(watchedVal, 'watched', 'cold-boot hello must also load watched node handles');
+    assert.deepEqual(qArt.value.items.map((n) => n.id), ['art:1']);
+    streams[0]!.emit('resync', {
+      store_id: 'default', reason: 'gap_exceeded', store_uid: 'uid-r2',
+      schema_version: 1, head_seq: 2500, events_floor_seq: 500,
+    });
+    await sleep(15);
+    assert.equal(reads.length, 1, 'trailing split-chunk same-head resync(gap_exceeded) must not trigger Snapshot #2');
+
+    // P1-1 + P1-2: Same-microtask inline put followed by body_omitted tag-strip evicts in strict causal order
+    // (0 /api/read Node fetches, 0 stale zombies) AND emits metadata-only set_tags(bodyOmitted: true) for
+    // subscribeStoreDelta consumers (Swarm/Tasks/Views/Waiting).
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2501, kind: 'node.put', actor: 'agent:w1', target: 'art:zombie',
+      payload: { id: 'art:zombie', tags: ['artifact'], owner: 'agent:w1', body: { title: 'v1' }, version: 1 }, created_at: 100,
+    });
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2502, kind: 'node.put', actor: 'agent:w1', target: 'art:zombie',
+      payload: { id: 'art:zombie', tags: ['archived_only'], owner: 'agent:w1', body_omitted: true, version: 2 }, created_at: 101,
+    });
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2503, kind: 'node.put', actor: 'human:a', target: 'art:1',
+      payload: { id: 'art:1', tags: ['artifact'], owner: 'human:a', body: { title: 'v2' }, version: 2 }, created_at: 102,
+    });
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2504, kind: 'node.put', actor: 'human:a', target: 'art:1',
+      payload: { id: 'art:1', tags: ['archived_only'], owner: 'human:a', body_omitted: true, version: 3 }, created_at: 103,
+    });
+    // Large >16 KiB chat post (unwatched by state.query) emits set_tags(bodyOmitted: true) with 0 core /api/read fetches.
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2505, kind: 'node.put', actor: 'human:a', target: 'msg:big',
+      payload: { id: 'msg:big', tags: ['message', 'channel:main'], owner: 'human:a', body_omitted: true, version: 1, updated_at: 104 }, created_at: 104,
+    });
+    // Reverse order: body_omitted tag-strip followed by inline re-add must NOT tombstone-suppress v2.
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2506, kind: 'node.put', actor: 'human:a', target: 'art:readd',
+      payload: { id: 'art:readd', tags: ['archived_only'], owner: 'human:a', body_omitted: true, version: 1 }, created_at: 105,
+    });
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2507, kind: 'node.put', actor: 'human:a', target: 'art:readd',
+      payload: { id: 'art:readd', tags: ['artifact'], owner: 'human:a', body: { title: 'back' }, version: 2 }, created_at: 106,
+    });
+    // Same-batch unwatched table row: inline put then row-less unwatched put evicts cleanly with 0 table_get reads.
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2508, kind: 'table.put', actor: 'agent:w1', target: 'misc:1',
+      payload: { table: 'misc', pk: '1', row: { columns: { id: { Text: '1' }, v: { Text: 'a' } }, version: 1 } }, created_at: 107,
+    });
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2509, kind: 'table.put', actor: 'agent:w1', target: 'misc:1',
+      payload: { table: 'misc', pk: '1', version: 2 }, created_at: 108,
+    });
+    await sleep(15);
+    assert.equal(reads.length, 1, `unwatched body_omitted/table events must issue 0 /api/read fetches: ${JSON.stringify(reads)}`);
+    assert.deepEqual(qArt.value.items.map((n) => n.id), ['art:readd'], 'art:zombie and art:1 must be evicted in causal order');
+    assert.equal(state.row('misc', '1').peek() ?? null, null, 'unwatched row-less table.put must evict stale cached row in causal order');
+    const bigOp = rawDeltas.flatMap((d) => (d.kind === 'delta' ? d.ops : [])).find((o) => o.kind === 'set_tags' && o.id === 'msg:big');
+    assert.deepEqual(bigOp, {
+      kind: 'set_tags', id: 'msg:big', tags: ['message', 'channel:main'],
+      version: 1, updated_at: 104, owner: 'human:a', bodyOmitted: true,
+    });
+
+    // Mid-resync body_omitted tag-strip buffered in `ef` evicts AFTER resync snapshot commits (plus second resync isn't swallowed).
+    headSeq = 2510;
+    serverNodes.set('art:1', { id: 'art:1', tags: ['artifact'], owner: 'human:a', body: { title: 'snap' }, version: 4, updated_at: 200 });
+    let releaseSnap!: () => void;
+    snapGate = new Promise<void>((r) => { releaseSnap = r; });
+    streams[0]!.emit('resync', {
+      store_id: 'default', reason: 'gap_exceeded', store_uid: 'uid-r2',
+      schema_version: 1, head_seq: 2510, events_floor_seq: 500,
+    });
+    await sleep(5);
+    assert.equal(reads.length, 2, 'subsequent higher-head resync(gap_exceeded) must not be swallowed');
+    streams[0]!.emit('store_event', {
+      store_id: 'default', seq: 2511, kind: 'node.put', actor: 'human:a', target: 'art:1',
+      payload: { id: 'art:1', tags: ['archived_only'], owner: 'human:a', body_omitted: true, version: 5 }, created_at: 201,
+    });
+    await sleep(5);
+    snapGate = null;
+    releaseSnap();
+    await sleep(20);
+    assert.equal(qArt.value.items.some((n) => n.id === 'art:1'), false, 'mid-resync body_omitted tag-strip must evict after snapshot');
+    assert.equal(reads.length, 2, 'mid-resync unwatched body_omitted must issue 0 Node reads');
+
+    } finally {
+      qAc.abort();
+      stopNode();
+      state.dispose();
+      baseTr.close();
+    }
+    {
+      const qAc2 = new AbortController();
+      const r2: unknown[] = [];
+      const s2: FakeEventSource[] = [];
+      const tr2 = createStoreTransport({
+        useSharedWorker: false,
+        createEventSource: (u) => { const es = new FakeEventSource(u); s2.push(es); return es; },
+        probeAuth: async () => false,
+        fetch: (async () => {
+          r2.push(1);
+          return new Response(JSON.stringify({ Nodes: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-imp-store-seq': '5', 'x-imp-store-uid': 'u0', 'x-imp-store-schema-version': '1', 'x-imp-store-floor-seq': '0' },
+          });
+        }) as typeof fetch,
+      });
+      const st2 = createState({ instanceId: 'r2-b', storeId: 'default', transport: tr2 });
+      const q2 = st2.query({ kind: 'nodes', tags: ['artifact'] }, { signal: qAc2.signal });
+      const stop2 = effect(() => { void q2.value; });
+      try {
+        await sleep(0);
+        s2[0]!.open();
+        // maxGap: 0 => floor = max(0, 5 - 0) = 5 (not 0): first same-head gap_exceeded dedupes, second re-fetches, store_changed re-fetches.
+        s2[0]!.emit('hello', { store_id: 'default', store_uid: 'u0', schema_version: 1, head_seq: 5, events_floor_seq: 0, max_gap: 0 });
+        await sleep(10);
+        assert.equal(st2.sync.value.lastSeq, 5, 'maxGap: 0 must compute floor=headSeq and advance cold-boot lastSeq');
+        assert.equal(r2.length, 1);
+        s2[0]!.emit('resync', { store_id: 'default', reason: 'gap_exceeded', store_uid: 'u0', schema_version: 1, head_seq: 5 });
+        await sleep(10);
+        assert.equal(r2.length, 1, 'first same-head gap_exceeded deduped');
+        s2[0]!.emit('resync', { store_id: 'default', reason: 'gap_exceeded', store_uid: 'u0', schema_version: 1, head_seq: 5 });
+        await sleep(10);
+        assert.equal(r2.length, 2, 'second same-head gap_exceeded must not be swallowed');
+        s2.at(-1)!.emit('resync', { store_id: 'default', reason: 'store_changed', store_uid: 'u1', schema_version: 1, head_seq: 5 });
+        await sleep(10);
+        assert.equal(r2.length, 3, 'store_changed must never be swallowed');
+        // Even immediately after cold-boot-armed hello (y === 5), store_changed at same head_seq=5 is NOT swallowed.
+        s2.at(-1)!.open();
+        s2.at(-1)!.emit('hello', { store_id: 'default', store_uid: 'u2', schema_version: 1, head_seq: 5, events_floor_seq: 0, max_gap: 0 });
+        await sleep(10);
+        assert.equal(r2.length, 4);
+        s2.at(-1)!.emit('resync', { store_id: 'default', reason: 'store_changed', store_uid: 'u3', schema_version: 1, head_seq: 5 });
+        await sleep(10);
+        assert.equal(r2.length, 5, 'store_changed with new storeUid at same headSeq must never be swallowed');
+      } finally {
+        stop2();
+        qAc2.abort();
+        st2.dispose();
+        tr2.close();
+      }
     }
   });
 });

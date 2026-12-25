@@ -2,9 +2,9 @@
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';
-import { type SpringController, isReducedMotion, presence, spring } from '../core/motion';
+import { type SpringController, isHydrating, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
-import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers';
+import { OVERLAY_ESC_SEQ, PANE_ENTER_MS, PANE_EXIT_MS, attachKeyboardScrollAnchor, createBoolSignal, isRtl, readVisualViewportInsets, setOverlayScrollLock, upgradeProps } from './scroll_helpers';
 
 export type DrawerSide = 'start' | 'end';
 export type DrawerSize = 'sm' | 'md' | 'lg';
@@ -12,17 +12,7 @@ export type DrawerPin = 'none' | 'docked';
 export type DrawerCloseReason = 'escape' | 'backdrop' | 'swipe' | 'close-button' | 'programmatic';
 export interface DrawerCloseOptions { readonly restoreFocus?: boolean; }
 
-type LockMap = WeakMap<Document, { n: number; ov: string }>;
 let seq = 0;
-const [LOCK, ESEQ] = [Symbol.for('imp.overlay.scrollLock'), Symbol.for('imp.overlay.escSeq')];
-const setLock = (d: Document, on: boolean): void => {
-  const m = (((globalThis as Record<symbol, LockMap | undefined>)[LOCK]) ??= new WeakMap()); const c = m.get(d); const h = d.documentElement;
-  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow }); h.style.overflow = 'hidden'; }
-  else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
-};
-const isRtl = (el: HTMLElement): boolean => (el.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? el.ownerDocument.defaultView?.getComputedStyle?.(el).direction) === 'rtl';
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 
 export class ImpDrawer extends HTMLElement {
   static readonly observedAttributes = ['open', 'side', 'modal', 'size', 'width', 'pin', 'title', 'dismissible', 'loading'] as const;
@@ -32,7 +22,7 @@ export class ImpDrawer extends HTMLElement {
   private _scopeAc: AbortController | null = null; private _drv: DrivableHandle | null = null;
   private _title = ''; private _w = 320; private _epoch = 0;
   private _locked = false; private _settled = true; private _sync = false; private _restoreFocus = true;
-  private readonly _sig = mkSig();
+  private readonly _sig = createBoolSignal();
 
   get open(): boolean { return this.hasAttribute('open'); }
   set open(v: boolean) { this._setOpen(Boolean(v), 'programmatic', false); }
@@ -55,11 +45,11 @@ export class ImpDrawer extends HTMLElement {
   get dragHandle(): HTMLElement | null { return this._edge; }
 
   connectedCallback(): void {
-    upgrade(this, ['side', 'pin', 'modal', 'size', 'width', 'title', 'dismissible', 'loading', 'open']);
+    upgradeProps(this, ['side', 'pin', 'modal', 'size', 'width', 'title', 'dismissible', 'loading', 'open']);
     if (this.hasAttribute('title')) { this._title = this.getAttribute('title') ?? ''; this.removeAttribute('title'); }
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this._buildChrome(ac.signal);
-    this._sp = spring(0, { preset: 'spatial', root: this, signal: ac.signal, onUpdate: (v) => this._applyX(v), effects: () => {
+    this._sp = spring(0, { preset: 'snappy', root: this, signal: ac.signal, onUpdate: (v) => this._applyX(v), effects: () => {
       const dir = (this.side === 'end' ? 1 : -1) * (isRtl(this) ? -1 : 1), fx = { element: this as HTMLElement, transform: (v: number) => `translate3d(${Math.round(dir * v * 100) / 100}px, 0, 0)` };
       return this._scrim?.isConnected ? [fx, { element: this._scrim, opacity: (v: number) => 1 - v / Math.max(1, this._w) }] : [fx];
     } });
@@ -72,14 +62,14 @@ export class ImpDrawer extends HTMLElement {
         { id: 'drawer.close', title: 'Close drawer', description: 'Closes drawer', door: 'two-way', capabilities: ['ui.navigate'], run: () => { this.close(); return { value: false, undo: () => this.show() }; } },
       ],
     }, { signal: ac.signal });
-    if (this.open) this._activate();
+    if (this.open) this._activate(true);
   }
 
   connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
-    delete this.dataset['impEsc']; this._epoch++; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
+    delete this.dataset['impEsc']; this._epoch++; this._settled = true; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
     this._scrim?.remove(); this._scrim = null;
-    if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+    if (this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
   }
   attributeChangedCallback(n: string, o: string | null, v: string | null): void {
     if (o === v || !this._ac || this._sync) return;
@@ -104,7 +94,7 @@ export class ImpDrawer extends HTMLElement {
   private _buildChrome(sig: AbortSignal): void {
     if (!this._edge) {
       const doc = this.ownerDocument;
-      this._edge = doc.createElement('div'); this._edge.className = 'imp-drawer-edge'; this._edge.setAttribute('data-imp-chrome', ''); this._edge.setAttribute('aria-hidden', 'true');
+      this._edge = doc.createElement('div'); this._edge.className = 'imp-drawer-edge'; this._edge.style.touchAction = 'pan-y'; this._edge.setAttribute('data-imp-chrome', ''); this._edge.setAttribute('aria-hidden', 'true');
       const head = doc.createElement('div'); head.className = 'imp-drawer-head'; head.setAttribute('data-imp-chrome', '');
       this._titleEl = doc.createElement('h2'); this._titleEl.className = 'imp-drawer-title'; this._titleEl.id = `imp-drw-t-${++seq}`;
       this._closeBtn = doc.createElement('button'); this._closeBtn.type = 'button'; this._closeBtn.className = 'imp-drawer-close'; this._closeBtn.setAttribute('aria-label', 'Close'); this._closeBtn.textContent = '×';
@@ -122,8 +112,8 @@ export class ImpDrawer extends HTMLElement {
       if (p < 0) p = -rubberBand(-p, this._w); else if (!this.dismissible) p = rubberBand(p, this._w);
       if (f.phase === 'move') { this._applyX(p); return; }
       this._sp.set(p);
-      if (f.phase === 'cancel' || !this.dismissible) { void this._sp.retarget(0); return; }
-      if (projectSnap(p, vel, [0, this._w]) === this._w) this.close('swipe', vel); else void this._sp.retarget(0, { velocity: vel });
+      if (f.phase === 'cancel' || !this.dismissible) { void this._sp.retarget(0, { durationMs: PANE_ENTER_MS }); return; }
+      if (projectSnap(p, vel, [0, this._w]) === this._w) this.close('swipe', vel); else void this._sp.retarget(0, { velocity: vel, durationMs: PANE_ENTER_MS });
     } });
     this._syncChrome();
   }
@@ -157,10 +147,11 @@ export class ImpDrawer extends HTMLElement {
     if (ins.top > 0 || ins.bottom > 0) { st.setProperty('--_drw-vv-top', `${ins.top}px`); st.setProperty('--_drw-vv-bottom', `${ins.bottom}px`); st.setProperty('--_drw-vv-h', `${ins.height}px`); }
     else for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h']) st.removeProperty(k);
   }
-  private _activate(): void {
+  private _skipSlide(): boolean { return isHydrating() || isReducedMotion(this) || (this.pin === 'docked' && Boolean(this.closest('imp-pane[data-slide-side]'))); }
+  private _activate(instant = false): void {
     const [tok, wasOpen, mod] = [++this._epoch, Boolean(this._scopeAc), this.modal];
     this._scopeAc?.abort(); const sc = (this._scopeAc = new AbortController());
-    if (mod && !this._locked) { setLock(this.ownerDocument, true); this._locked = true; } else if (!mod && this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+    if (mod && !this._locked) { setOverlayScrollLock(this.ownerDocument, true); this._locked = true; } else if (!mod && this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
     if (mod) {
       if (!this._scrim) { this._scrim = this.ownerDocument.createElement('div'); this._scrim.className = 'imp-drawer-scrim'; this._scrim.setAttribute('data-imp-drawer-scrim', ''); this._scrim.setAttribute('data-focus-live', 'scrim'); this._scrim.setAttribute('aria-hidden', 'true'); }
       this._scrim.style.pointerEvents = '';
@@ -174,11 +165,11 @@ export class ImpDrawer extends HTMLElement {
     for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
     attachKeyboardScrollAnchor(this, { signal: sc.signal });
     this._w = Math.max(180, this.offsetWidth || (this.size === 'sm' ? 256 : this.size === 'lg' ? 448 : 320));
-    if (isReducedMotion(this) || this.pin === 'docked' || wasOpen) { this._sp?.set(0); this._sig.set(true); }
-    else { if (mid) this.dataset['state'] = 'entering'; else this._sp?.set(this._w); this._sig.set(true); void this._sp?.retarget(0).then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
+    if (instant || wasOpen || this._skipSlide()) { this._sp?.set(0); this._sig.set(true); this.dataset['state'] = 'open'; }
+    else { if (!mid) this._sp?.set(this._w); this._sig.set(true); this.dataset['state'] = 'entering'; void this._sp?.retarget(0, { durationMs: PANE_ENTER_MS }).then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
     // Ensure inline pointerEvents is always cleared after `presence()` transitions to open.
     this.style.pointerEvents = '';
-    if (this.pin !== 'docked' && this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
+    if (this.pin !== 'docked' && this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[OVERLAY_ESC_SEQ] = (g[OVERLAY_ESC_SEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
     this._restoreFocus = true;
     const host = this;
     if (this.pin !== 'docked') pushFocusScope(this, { layer: 'drawer', trap: mod, modal: mod, initialFocus: () => this.querySelector<HTMLElement>('[autofocus], [data-initial-focus]'), get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
@@ -197,10 +188,10 @@ export class ImpDrawer extends HTMLElement {
       if (tok !== this._epoch || this.open) return;
       this._settled = true; this._sig.set(false); this.hidden = true; this.dataset['state'] = 'closed';
       for (const k of ['--_drw-vv-top', '--_drw-vv-bottom', '--_drw-vv-h']) this.style.removeProperty(k); this.removeAttribute('data-kb-open');
-      this._scrim?.remove(); if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+      this._scrim?.remove(); if (this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
     };
-    if (isReducedMotion(this) || this.pin === 'docked' || !this._sp) { this._sp?.set(this._w); done(); }
-    else void this._sp.retarget(this._w, vel !== undefined ? { velocity: vel } : undefined).then(done);
+    if (!this._sp || this._skipSlide()) { this._sp?.set(this._w); done(); }
+    else void this._sp.retarget(this._w, { durationMs: PANE_EXIT_MS, ...(vel !== undefined ? { velocity: vel } : {}) }).then(done);
   }
 }
 if (typeof customElements !== 'undefined' && !customElements.get('imp-drawer')) customElements.define('imp-drawer', ImpDrawer);

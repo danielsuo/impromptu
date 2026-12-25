@@ -857,6 +857,25 @@ describe('ui/core/state.ts', () => {
       assert.match(ids[i]!, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
       if (i > 0) assert.ok(ids[i]! > ids[i - 1]!);
     }
+    // Non-secure cleartext LAN HTTP origins (e.g. http://192.168.1.10:7700) omit
+    // crypto.randomUUID while keeping crypto.getRandomValues.
+    const prevCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const realCrypto = globalThis.crypto;
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: { getRandomValues: <T extends ArrayBufferView>(buf: T): T => realCrypto.getRandomValues(buf) },
+    });
+    try {
+      const a = mintUuidV7(Date.now());
+      const b = mintUuidV7(Date.now());
+      assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert.match(b, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert.ok(b > a);
+      const lanState = createState({ transport: makeServer() });
+      lanState.dispose();
+    } finally {
+      if (prevCrypto) Object.defineProperty(globalThis, 'crypto', prevCrypto);
+    }
     assert.deepEqual(
       normalizeTags(['  Foo Bar ', '_internal', '.meta', 'scope:agent-1', 'channel:imp::demo', 'a:::b', 'x:', ':y', 'http://bad', '', 'x'.repeat(129), 'foo-bar']),
       ['.meta', '_internal', 'channel:imp::demo', 'foo-bar', 'scope:agent-1'],

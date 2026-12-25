@@ -45,6 +45,7 @@ const MAX_SINGLEFLIGHT_ATTEMPTS: usize = 4;
 pub(crate) enum TasksEndpoint {
     List,
     Summary,
+    ChromeSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -661,6 +662,10 @@ impl TasksReadCache {
             let _ = tx.send(Some(msg));
         });
         FlightJoin::Joined { is_leader: true, rx }
+    }
+
+    pub(crate) fn peek_watched_node_ids(&self, key: &TasksCacheKey) -> BTreeSet<String> {
+        self.peek(key).map(|s| s.watched_node_ids).unwrap_or_default()
     }
 
     pub(crate) async fn get_or_build_scoped<V, F, Fut>(

@@ -339,6 +339,7 @@
   }
 
   /* !important overrides inline `--imp-motion-scale` written by `theme.ts` when `data-motion` is toggled directly. */
+  [data-motion='none'],
   html:is([data-motion='reduce'], [data-motion='reduced']) {
     --imp-motion-scale: 0 !important;
     --imp-scale-press: 1;

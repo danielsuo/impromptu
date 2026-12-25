@@ -1,4 +1,3 @@
-/* Flagship Exemplar #1: <imp-button> — zero-shift 9-state Light-DOM button (ui/SPEC.md §§2.5, 7.1, 7.3 #1). */
 @layer components {
   @scope (imp-button) {
     :scope {
@@ -48,7 +47,6 @@
       transition-timing-function: var(--imp-ease-spring);
     }
 
-    /* 0-reparent data-slot placement */
     :scope > [data-slot='leading'] { order: -1; }
     :scope > [data-slot='trailing'] { order: 1; }
     :scope > :where([data-slot='leading'], [data-slot='trailing']) {
@@ -58,7 +56,6 @@
       flex: 0 0 auto;
     }
 
-    /* Size scale */
     :scope[size='sm'] {
       --_btn-h: var(--imp-control-sm);
       --_btn-icon: var(--imp-icon-sm);
@@ -83,14 +80,12 @@
       padding-inline: var(--imp-space-0);
     }
 
-    /* Semantic tone bindings for secondary / soft */
     :scope[tone='accent'] { --_btn-bg: var(--imp-accent-soft); --_btn-fg: var(--imp-on-accent-soft); }
     :scope[tone='ok'] { --_btn-bg: var(--imp-ok-soft); --_btn-fg: var(--imp-on-ok-soft); }
     :scope[tone='warn'] { --_btn-bg: var(--imp-warn-soft); --_btn-fg: var(--imp-on-warn-soft); }
     :scope[tone='danger'] { --_btn-bg: var(--imp-danger-soft); --_btn-fg: var(--imp-on-danger-soft); }
     :scope[tone='info'] { --_btn-bg: var(--imp-info-soft); --_btn-fg: var(--imp-on-info-soft); }
 
-    /* Variants */
     :scope[variant='primary'] {
       --_btn-bg: var(--imp-accent);
       --_btn-fg: var(--imp-accent-fg);
@@ -127,7 +122,6 @@
       --_btn-shadow: none;
     }
 
-    /* Selected / Invalid / Hover / Press / Focus / Loading / Copied / Disabled */
     :scope[aria-pressed='true']:not([variant='primary']):not([variant='danger']) {
       --_btn-bg: var(--imp-state-selected);
       --_btn-bd: var(--imp-accent);
@@ -162,7 +156,6 @@
       flex: 0 0 auto;
     }
 
-    /* Centered spinner + copy-checkmark overlay preserving 0px width/height */
     [data-part='overlay'] {
       position: absolute;
       inset-block: var(--imp-space-0);

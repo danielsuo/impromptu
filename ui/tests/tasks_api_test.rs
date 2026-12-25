@@ -2394,3 +2394,801 @@ async fn tasks_m23_lazy_discussion_shared_scoping_deleted_origin_and_three_part_
     let q_node = store.node_get("msg-q-paired").unwrap().unwrap();
     assert!(impromptu_swarm::collect_waiting_tags(&q_node.tags).is_empty());
 }
+
+#[tokio::test]
+async fn tasks_patch_reply_source_view_validation_idempotency_and_legacy_goal() {
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_source_view.db",
+        |s, _| {
+            let human = impromptu_store::human_caller();
+            s.commit_as(
+                &human,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("goal-sv".into()),
+                    tags: vec!["goal".into(), "status:in_progress".into()],
+                    owner: "human:owner".into(),
+                    body: json!({ "title": "Legacy goal", "status": "in_progress" }),
+                }],
+            )
+            .unwrap();
+        },
+        |c| c,
+    )
+    .await;
+
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks",
+        &[],
+        Some(&json!({ "id": "t-sv", "title": "Source view task", "status": "in_progress" })),
+        201,
+    )
+    .await;
+
+    // source_view without reply and malformed/reserved source_view fail closed with 400.
+    http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sv",
+        &[],
+        Some(&json!({ "title": "Renamed", "source_view": "tasks" })),
+        400,
+    )
+    .await;
+    for bad in ["", " ", "Tasks", "class:foo", "view:class:foo", "tasks/1", "tasks?x=1", "tasks-"] {
+        http_json(
+            u.addr,
+            "PATCH",
+            "/api/tasks/t-sv",
+            &[],
+            Some(&json!({ "reply": "hi", "source_view": bad })),
+            400,
+        )
+        .await;
+    }
+
+    // Valid task reply with source_view stamps view:<slug> and participates in idempotency hash.
+    let r1 = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sv",
+        &[],
+        Some(&json!({ "reply": "Looks good", "source_view": "tasks", "client_op_id": "tsv-1" })),
+        200,
+    )
+    .await;
+    let rid1 = r1["reply_id"].as_str().unwrap();
+    let msg1 = store.node_get(rid1).unwrap().unwrap();
+    assert!(msg1.has_tag("view:tasks"));
+    assert!(msg1.body.get("source_view").is_none());
+    let r1_dup = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sv",
+        &[],
+        Some(&json!({ "reply": "Looks good", "source_view": "tasks", "client_op_id": "tsv-1" })),
+        200,
+    )
+    .await;
+    assert_eq!(r1_dup["reply_id"], rid1);
+    http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sv",
+        &[],
+        Some(&json!({ "reply": "Looks good", "source_view": "v_ops", "client_op_id": "tsv-1" })),
+        409,
+    )
+    .await;
+
+    // Reply without source_view omits view:*.
+    let r2 = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sv",
+        &[],
+        Some(&json!({ "reply": "Plain reply" })),
+        200,
+    )
+    .await;
+    let msg2 = store.node_get(r2["reply_id"].as_str().unwrap()).unwrap().unwrap();
+    assert!(!msg2.tags.iter().any(|t| t.starts_with("view:")));
+
+    // Legacy goal reply also carries view:<slug>.
+    let rg = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/goal-sv",
+        &[],
+        Some(&json!({ "reply": "Goal note", "source_view": "v_ops" })),
+        200,
+    )
+    .await;
+    let gmsg = store.node_get(rg["reply_id"].as_str().unwrap()).unwrap().unwrap();
+    assert!(gmsg.has_tag("view:v_ops"));
+}
+
+#[tokio::test]
+async fn tasks_pipeline_api_etag_304_flywheel_disabled_controls_and_authz() {
+    use impromptu_ui::device_auth::{
+        DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.tasks]
+enabled = true
+default_tab = "pipeline"
+
+[plugins.flywheel]
+enabled = false
+
+[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:owner"]
+
+[plugins.rbac.tenancy.members]
+"human:ops" = "admin"
+"human:alice" = "member"
+"human:bob" = "guest"
+"#,
+    )
+    .unwrap();
+
+    let (_tmp_b, db_b, store_b) = open_store("tasks_pipeline_b.db");
+    let owner = Caller::new("human:owner");
+    store_b
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("task-b-only".into()),
+                tags: vec!["task".into(), "status:todo".into(), "channel:general".into()],
+                body: json!({ "title": "Secondary store task", "status": "todo", "priority": 2 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let cfg_path_cfg = cfg_path.clone();
+    let auth_dir_cfg = auth_dir.clone();
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_pipeline_a.db",
+        |s, _| {
+            let h = Caller::new("human:owner");
+            let put = |id: &str, tags: &[&str], body: Value| {
+                s.node_put(
+                    &h,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                        body,
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            };
+            // Canonical containers (`task:container` + `body.rollup` with `subtask_of` child,
+            // childless `task:container` + `body.rollup`, and a live `subtask_of` parent created
+            // via `TaskEngine::create` without `task:container`), non-flywheel leaf tasks across
+            // stages, mixed ledger + explicit parked tasks (across sources), user-stopped tasks,
+            // and non-parked dependency/external/owner-blocked tasks.
+            put(
+                "task-epic",
+                &[
+                    "task",
+                    impromptu_tasks::TAG_TASK_CONTAINER,
+                    "status:in_progress",
+                    "channel:product",
+                ],
+                json!({
+                    "title": "Canonical epic container",
+                    "status": "in_progress",
+                    "channel": "product",
+                    "rollup": { "total": 1, "todo": 1, "done": 0, "in_progress": 0, "blocked": 0 },
+                }),
+            );
+            put(
+                "task-rollup-only",
+                &[
+                    "task",
+                    impromptu_tasks::TAG_TASK_CONTAINER,
+                    "status:in_progress",
+                    "channel:product",
+                ],
+                json!({
+                    "title": "Childless canonical container",
+                    "status": "in_progress",
+                    "channel": "product",
+                    "rollup": { "total": 0, "todo": 0, "done": 0, "in_progress": 0, "blocked": 0 },
+                }),
+            );
+            let eng = TaskEngine::new(Arc::new(s.clone()));
+            eng.create(
+                &h,
+                TaskCreateReq {
+                    id: Some("task-q1".into()),
+                    title: "Plain queued task".into(),
+                    parent_id: Some("task-epic".into()),
+                    channel: Some("product".into()),
+                    priority: Some(1),
+                    allow_unbound: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(impromptu_tasks::is_container_node(
+                &s.node_get("task-epic").unwrap().unwrap()
+            ));
+            put(
+                "task-parent-edge",
+                &["task", "status:in_progress", "parked", "channel:product"],
+                json!({
+                    "title": "Edge-only parent container",
+                    "status": "in_progress",
+                    "channel": "product",
+                    "parked": true,
+                    "parked_reason": "container hold",
+                }),
+            );
+            put(
+                "task-w1",
+                &["task", "status:in_progress", "channel:product", "priority:1"],
+                json!({ "title": "Plain working task", "status": "in_progress", "channel": "product", "priority": 1 }),
+            );
+            s.edge_put_kind(
+                &h,
+                "task-w1",
+                &impromptu_store::Handle::Node("task-parent-edge".into()),
+                impromptu_tasks::EDGE_KIND_SUBTASK_OF,
+            )
+            .unwrap();
+            put(
+                "task-r1",
+                &["task", "status:in_review", "channel:product", "priority:2"],
+                json!({ "title": "Plain review task", "status": "in_review", "channel": "product", "priority": 2 }),
+            );
+            put(
+                "task-a1",
+                &["task", "status:approved", "channel:product", "priority:1"],
+                json!({ "title": "Plain approved task", "status": "approved", "channel": "product", "priority": 1, "pending_change": "pr/42" }),
+            );
+            put(
+                "task-d1",
+                &["task", "status:done", "channel:product", "priority:2"],
+                json!({ "title": "Plain landed task", "status": "done", "channel": "product", "priority": 2, "submitted_change": "pr/40" }),
+            );
+            put(
+                "task-pk-canary",
+                &["task", "status:blocked", "parked", "circuit-open", "channel:product"],
+                json!({ "title": "Canary parked", "status": "blocked", "channel": "product", "parked": true, "parked_stage": "canary", "parked_reason": "canary flake" }),
+            );
+            for i in 1..=4 {
+                put(
+                    &format!("task-pk-{i}"),
+                    &["task", "status:blocked", "parked", "channel:product"],
+                    json!({ "title": format!("Parked {i}"), "status": "blocked", "channel": "product", "parked": true, "blocked_kind": "parked", "parked_reason": "retry cap" }),
+                );
+            }
+            // Ledger-only parked task (no `parked` tag/body field) + explicit parked in `ops`.
+            put(
+                "task-pk-ledger",
+                &["task", "status:blocked", "channel:product"],
+                json!({ "title": "Ledger-only parked", "status": "blocked", "channel": "product" }),
+            );
+            put(
+                "task-pk-ops",
+                &["task", "status:blocked", "parked", "channel:ops"],
+                json!({ "title": "Ops parked", "status": "blocked", "channel": "ops", "source": "ops", "parked": true, "blocked_kind": "parked", "parked_reason": "ops hold" }),
+            );
+            // User-stopped tasks (must land in `summary.stopped`, never in `parked_items`/`parked_count`).
+            put(
+                "task-stop-stage",
+                &["task", "status:blocked", "parked", "channel:product"],
+                json!({ "title": "Operator stopped worker", "status": "blocked", "channel": "product", "parked_stage": "stopped", "parked_reason": "hold for migration" }),
+            );
+            put(
+                "task-stop-tag",
+                &["task", "status:blocked", "user-stopped", "channel:quiet"],
+                json!({ "title": "User-stopped tag", "status": "blocked", "channel": "quiet", "source": "quiet", "stopped": true }),
+            );
+            // Non-parked blocked tasks (dependency, external, owner): never in `parked_items`,
+            // and `unpark_task` must reject with `409 not_parked`.
+            put(
+                "task-blk-dep",
+                &["task", "status:blocked", "channel:product"],
+                json!({ "title": "Dependency blocked", "status": "blocked", "channel": "product", "blocked_kind": "dependency", "blocked_reason": "waiting on task-q1" }),
+            );
+            s.edge_put_kind(
+                &h,
+                "task-blk-dep",
+                &impromptu_store::Handle::Node("task-q1".into()),
+                impromptu_tasks::EDGE_KIND_DEPENDS_ON,
+            )
+            .unwrap();
+            put(
+                "task-blk-ext",
+                &["task", "status:blocked", "channel:product"],
+                json!({ "title": "External blocked", "status": "blocked", "channel": "product", "blocked_kind": "external", "blocked_reason": "waiting on upstream API" }),
+            );
+            put(
+                "task-blk-owner",
+                &["task", "status:blocked", "channel:product"],
+                json!({ "title": "Owner blocked", "status": "blocked", "channel": "product", "blocked_kind": "owner", "blocked_reason": "needs owner ruling" }),
+            );
+            // Dispatch ledger contains `task-pk-ledger` (ledger-only), `task-pk-1` (overlaps
+            // explicit `parked` — must deduplicate), `task-stop-stage` (stopped — excluded), and
+            // `task-parent-edge` (container — excluded).
+            put(
+                "state:human:owner:swarm.task_dispatch.state",
+                &["state"],
+                json!({
+                    "circuit_open": false,
+                    "tasks": {
+                        "task-pk-ledger": { "parked": true, "consumed_circuit_reset_ms": 1_000 },
+                        "task-pk-1": { "parked": true },
+                        "task-stop-stage": { "parked": true },
+                        "task-parent-edge": { "parked": true },
+                    },
+                }),
+            );
+            upsert_agent(s, "worker-live", "worker", Some("task-w1"), None, None);
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_path_cfg.clone());
+            c.auth_token = Some("pipe-secret".into());
+            c.device_auth = true;
+            c.auth_dir = Some(auth_dir_cfg.clone());
+            c.with_store("store_b", &db_b)
+        },
+    )
+    .await;
+
+    let owner_hdrs = [
+        ("Authorization", "Bearer pipe-secret"),
+        ("x-impromptu-principal", "human:owner"),
+    ];
+    let alice_hdrs = [
+        ("Authorization", "Bearer pipe-secret"),
+        ("x-impromptu-principal", "human:alice"),
+    ];
+
+    // 1. default_tab = "pipeline" surfaces on /api/tasks/summary.
+    let sum = http_json(u.addr, "GET", "/api/tasks/summary", &owner_hdrs, None, 200).await;
+    assert_eq!(sum["default_tab"], "pipeline");
+
+    let find_hdr = |raw: &str, name: &str| -> Option<String> {
+        raw.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    };
+
+    // 2. GET /api/tasks/pipeline with flywheel disabled: 200, non-flywheel tasks, honest nulls.
+    let r1 = raw_http(u.addr, "GET", "/api/tasks/pipeline?window=24h", &owner_hdrs, None).await;
+    assert_eq!(r1.status, 200, "{}", r1.body());
+    let etag1 = find_hdr(&r1.headers, "etag").expect("etag header");
+    assert!(etag1.starts_with("W/\""), "expected weak etag, got {etag1}");
+    let vary = find_hdr(&r1.headers, "vary").unwrap_or_default();
+    assert!(vary.to_ascii_lowercase().contains("cookie"), "Vary missing Cookie: {vary}");
+    let cc = find_hdr(&r1.headers, "cache-control").unwrap_or_default();
+    assert!(cc.contains("private"), "Cache-Control not private: {cc}");
+
+    let p1: Value = serde_json::from_slice(&r1.bytes).unwrap();
+    assert_eq!(p1["store_id"], "default");
+    assert_eq!(p1["control_endpoint"], "/api/tasks/pipeline/control");
+    assert_eq!(p1["capabilities"]["flywheel_enabled"], false);
+    assert_eq!(p1["capabilities"]["flywheel_running"], false);
+    assert_eq!(p1["capabilities"]["train_control"], false);
+    assert_eq!(p1["capabilities"]["dispatch_control"], true);
+    assert_eq!(p1["capabilities"]["swarm_enabled"], true);
+    assert!(p1.get("triage_counts").is_none());
+    assert!(p1.get("auto_fixing").is_none());
+    assert_eq!(p1["summary"]["workers_max"], Value::Null);
+    assert_eq!(p1["summary"]["approved_in_batch"], Value::Null);
+    assert_eq!(p1["summary"]["live_promoted_rev"], Value::Null);
+    assert_eq!(p1["lane_health"]["merge_train"], Value::Null);
+    assert_eq!(p1["lane_health"]["submit_lane"]["configured"], false);
+    assert_eq!(p1["lane_health"]["submit_lane"]["state"], "unconfigured");
+    assert_eq!(p1["lane_health"]["submit_lane"]["in_batch"], Value::Null);
+    assert_eq!(p1["lane_health"]["submit_lane"]["active"], Value::Null);
+    assert_eq!(p1["lane_health"]["submit_lane"]["consecutive_errors"], Value::Null);
+    assert_eq!(p1["lane_health"]["promote_lane"]["configured"], false);
+    assert_eq!(p1["lane_health"]["promote_lane"]["state"], "unconfigured");
+    assert_eq!(p1["lane_health"]["circuit_breaker"]["configured"], true);
+    // Exact deduplicated union of ledger + explicit parked leaf tasks (7 total: canary, pk-1..4,
+    // pk-ledger, pk-ops), excluding user-stopped tasks, non-parked blocked tasks, and containers.
+    let mut parked_ids: Vec<&str> = p1["lane_health"]["circuit_breaker"]["parked_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["task_id"].as_str())
+        .collect();
+    parked_ids.sort_unstable();
+    assert_eq!(
+        parked_ids,
+        vec![
+            "task-pk-1",
+            "task-pk-2",
+            "task-pk-3",
+            "task-pk-4",
+            "task-pk-canary",
+            "task-pk-ledger",
+            "task-pk-ops",
+        ]
+    );
+    assert_eq!(p1["lane_health"]["circuit_breaker"]["parked_count"], 7);
+    assert_eq!(p1["summary"]["stopped"], 2);
+    assert_eq!(p1["summary"]["dag_waiting"], 1);
+    assert!(p1["summary"]["workers_active"].as_u64().unwrap() >= 1);
+    assert_eq!(p1["summary"]["working"], 1);
+    assert_eq!(p1["summary"]["in_review"], 1);
+    assert_eq!(p1["summary"]["approved"], 1);
+    let ids: Vec<&str> = p1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"task-q1") && ids.contains(&"task-w1") && ids.contains(&"task-a1"), "{ids:?}");
+    assert!(!ids.contains(&"task-epic"), "canonical container must be excluded: {ids:?}");
+    assert!(!ids.contains(&"task-rollup-only"), "childless task:container must be excluded: {ids:?}");
+    assert!(!ids.contains(&"task-parent-edge"), "subtask_of parent container must be excluded: {ids:?}");
+    assert!(!ids.contains(&"task-b-only"), "secondary store leaked: {ids:?}");
+    let q_item = p1["items"].as_array().unwrap().iter().find(|i| i["id"] == "task-q1").unwrap();
+    assert_eq!(q_item["url"], "/?view=tasks&tab=pipeline&task=task-q1");
+
+    // 2b. `?source=` filter scopes `circuit_breaker.parked_items` and `parked_count` (and a source
+    //     with only a user-stopped task stays `closed` with 0 parked).
+    let p_prod = http_json(u.addr, "GET", "/api/tasks/pipeline?window=24h&source=main", &owner_hdrs, None, 200).await;
+    assert_eq!(p_prod["lane_health"]["circuit_breaker"]["parked_count"], 6);
+    assert!(p_prod["lane_health"]["circuit_breaker"]["parked_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|it| it["task_id"] != "task-pk-ops"));
+    let p_ops = http_json(u.addr, "GET", "/api/tasks/pipeline?window=24h&source=ops", &owner_hdrs, None, 200).await;
+    assert_eq!(p_ops["lane_health"]["circuit_breaker"]["parked_count"], 1);
+    assert_eq!(p_ops["lane_health"]["circuit_breaker"]["parked_items"][0]["task_id"], "task-pk-ops");
+    let p_quiet = http_json(u.addr, "GET", "/api/tasks/pipeline?window=24h&source=quiet", &owner_hdrs, None, 200).await;
+    assert_eq!(p_quiet["summary"]["stopped"], 1);
+    assert_eq!(p_quiet["lane_health"]["circuit_breaker"]["parked_count"], 0);
+    assert_eq!(p_quiet["lane_health"]["circuit_breaker"]["state"], "closed");
+    assert_eq!(p_quiet["lane_health"]["circuit_breaker"]["parked_items"].as_array().unwrap().len(), 0);
+
+    // 3. Conditional 304 (even after wall-clock advances) + viewer/store-scoped ETag.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let r_304 = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/pipeline?window=24h",
+        &[
+            ("Authorization", "Bearer pipe-secret"),
+            ("x-impromptu-principal", "human:owner"),
+            ("If-None-Match", &etag1),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_304.status, 304, "expected 304, got {}", r_304.status);
+    assert!(r_304.bytes.is_empty());
+
+    let r_alice = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/pipeline?window=24h",
+        &[
+            ("Authorization", "Bearer pipe-secret"),
+            ("x-impromptu-principal", "human:alice"),
+            ("If-None-Match", &etag1),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_alice.status, 200, "viewer-scoped ETag must not 304 across principals");
+    assert_ne!(find_hdr(&r_alice.headers, "etag").as_deref(), Some(etag1.as_str()));
+    let p_alice: Value = serde_json::from_slice(&r_alice.bytes).unwrap();
+    assert_eq!(p_alice["capabilities"]["dispatch_control"], false);
+
+    let r_b = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/pipeline?window=24h&store_id=store_b",
+        &[
+            ("Authorization", "Bearer pipe-secret"),
+            ("x-impromptu-principal", "human:owner"),
+            ("If-None-Match", &etag1),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_b.status, 200);
+    assert_ne!(find_hdr(&r_b.headers, "etag").as_deref(), Some(etag1.as_str()));
+    let p_b: Value = serde_json::from_slice(&r_b.bytes).unwrap();
+    assert_eq!(p_b["store_id"], "store_b");
+    assert_eq!(p_b["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p_b["items"][0]["id"], "task-b-only");
+
+    // 4. All 4 windows + invalid window & conflicting store params.
+    for w in ["6h", "24h", "4d", "7d"] {
+        let pw = http_json(u.addr, "GET", &format!("/api/tasks/pipeline?window={w}"), &owner_hdrs, None, 200).await;
+        assert_eq!(pw["window"], w);
+        assert!(pw["pressure_series"]["buckets"].is_array());
+        assert!(pw["throughput_series"]["buckets"].is_array());
+    }
+    http_json(u.addr, "GET", "/api/tasks/pipeline?window=99d", &owner_hdrs, None, 400).await;
+    http_json(u.addr, "GET", "/api/tasks/pipeline?store_id=default&store=store_b", &owner_hdrs, None, 400).await;
+
+    // 5. Fail-closed 403 authz matrix on POST /api/tasks/pipeline/control.
+    let pause_body = json!({ "action": "pause_dispatch", "reason": "maintenance" });
+    for denied in ["agent:worker-1", "agent:lead", "store", "human:alice", "human:bob", "human"] {
+        let hdrs = [("Authorization", "Bearer pipe-secret"), ("x-impromptu-principal", denied)];
+        http_json(u.addr, "POST", "/api/tasks/pipeline/control", &hdrs, Some(&pause_body), 403).await;
+    }
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", "Bearer pipe-secret"), ("x-impromptu-principal", "role:lead")],
+        Some(&pause_body),
+        400,
+    )
+    .await;
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", "Bearer pipe-secret")],
+        Some(&pause_body),
+        403,
+    )
+    .await;
+    for (k, v) in [("x-impromptu-provenance", "untrusted"), ("x-impromptu-tainted", "1")] {
+        let hdrs = [
+            ("Authorization", "Bearer pipe-secret"),
+            ("x-impromptu-principal", "human:owner"),
+            (k, v),
+        ];
+        http_json(u.addr, "POST", "/api/tasks/pipeline/control", &hdrs, Some(&pause_body), 403).await;
+    }
+    let hello: Value = serde_json::from_str(raw_http(u.addr, "GET", "/api/hello", &[], None).await.body()).unwrap();
+    let inst = hello["instance_id"].as_str().unwrap().to_string();
+    let pair_store = DeviceAuthStore::open(&auth_dir).unwrap();
+    let mint = |principal: &str, scope: DeviceScope| {
+        pair_store
+            .start_pairing(PairStartInput {
+                principal: principal.into(),
+                scope,
+                label: Some("pipe-test".into()),
+                ttl_secs: DEFAULT_PAIR_TTL_SECS,
+                base_url: None,
+                instance_id: inst.clone(),
+            })
+            .unwrap()
+            .qr_code
+    };
+    let ex_ro = http_json(u.addr, "POST", "/api/auth/pair/exchange", &[], Some(&json!({ "code": mint("human:owner", DeviceScope::ReadOnly), "platform": "ios" })), 200).await;
+    let ex_mem = http_json(u.addr, "POST", "/api/auth/pair/exchange", &[], Some(&json!({ "code": mint("human:alice", DeviceScope::Owner), "platform": "ios" })), 200).await;
+    let ex_ops = http_json(u.addr, "POST", "/api/auth/pair/exchange", &[], Some(&json!({ "code": mint("human:ops", DeviceScope::Owner), "platform": "ios" })), 200).await;
+    let ro_b = format!("Bearer {}", ex_ro["access_token"].as_str().unwrap());
+    let mem_b = format!("Bearer {}", ex_mem["access_token"].as_str().unwrap());
+    let ops_b = format!("Bearer {}", ex_ops["access_token"].as_str().unwrap());
+    http_json(u.addr, "POST", "/api/tasks/pipeline/control", &[("Authorization", &ro_b)], Some(&pause_body), 403).await;
+    http_json(u.addr, "POST", "/api/tasks/pipeline/control", &[("Authorization", &mem_b)], Some(&pause_body), 403).await;
+    let _ = alice_hdrs;
+
+    // 6. Train actions return 409 train_unconfigured when flywheel is disabled (never 404/503).
+    let train_err = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "kick_train", "lane": "submit" })),
+        409,
+    )
+    .await;
+    assert_eq!(train_err["code"], "train_unconfigured");
+
+    // 7. Local dispatch pause (with idempotency + mismatch), RYW ETag bust, reset_breaker, unpark/repark/unpark_all.
+    let paused = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", &ops_b)],
+        Some(&json!({ "action": "pause_dispatch", "reason": "hold", "client_op_id": "op-pipe-pause-1" })),
+        200,
+    )
+    .await;
+    assert_eq!(paused["ok"], true);
+    assert_eq!(paused["receipt"]["actor"], "human:ops");
+    assert_eq!(paused["receipt"]["undo"]["endpoint"], "/api/tasks/pipeline/control");
+    let replay = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", &ops_b)],
+        Some(&json!({ "action": "pause_dispatch", "reason": "hold", "client_op_id": "op-pipe-pause-1" })),
+        200,
+    )
+    .await;
+    assert_eq!(replay["receipt"]["store_seq"], paused["receipt"]["store_seq"]);
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", &ops_b)],
+        Some(&json!({ "action": "resume_dispatch", "client_op_id": "op-pipe-pause-1" })),
+        409,
+    )
+    .await;
+
+    let r_after = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/pipeline?window=24h",
+        &[
+            ("Authorization", "Bearer pipe-secret"),
+            ("x-impromptu-principal", "human:owner"),
+            ("If-None-Match", &etag1),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_after.status, 200, "mutation must invalidate ETag");
+    let p_after: Value = serde_json::from_slice(&r_after.bytes).unwrap();
+    assert_eq!(p_after["lane_health"]["circuit_breaker"]["external_pause_active"], true);
+
+    let reset = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "reset_breaker", "unpark_canary_tasks": true, "confirmed": true })),
+        200,
+    )
+    .await;
+    assert_eq!(reset["receipt"]["door"], "one_way");
+    assert_eq!(reset["detail"]["unparked_canary_task_ids"], json!(["task-pk-canary"]));
+
+    // unpark_all > 3 requires confirmed: true.
+    let four = json!(["task-pk-1", "task-pk-2", "task-pk-3", "task-pk-4"]);
+    let need_conf = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "unpark_all", "task_ids": four })),
+        400,
+    )
+    .await;
+    assert_eq!(need_conf["code"], "confirmation_required");
+    let unparked = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "unpark_all", "task_ids": four, "confirmed": true })),
+        200,
+    )
+    .await;
+    assert_eq!(unparked["detail"]["unparked_count"], 4);
+    assert_eq!(unparked["receipt"]["door"], "one_way");
+
+    // repark_task rejects terminal task, succeeds on active task, then unpark_task checks CAS.
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "repark_task", "task_id": "task-d1" })),
+        409,
+    )
+    .await;
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "repark_task", "task_id": "task-pk-1", "reason": "undo test" })),
+        200,
+    )
+    .await;
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "unpark_task", "task_id": "task-pk-1", "expected_version": 999 })),
+        409,
+    )
+    .await;
+    let up1 = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({ "action": "unpark_task", "task_id": "task-pk-1" })),
+        200,
+    )
+    .await;
+    assert_eq!(up1["receipt"]["undo"]["action"], "repark_task");
+    assert_eq!(store.node_get("task-pk-1").unwrap().unwrap().body["status"], "todo");
+
+    // Non-parked blocked tasks (dependency/external/owner) and containers reject unpark with 409
+    // and remain untouched in `unpark_all`, while ledger-only parked tasks unpark cleanly.
+    for (bid, bkind) in [
+        ("task-blk-dep", "dependency"),
+        ("task-blk-ext", "external"),
+        ("task-blk-owner", "owner"),
+    ] {
+        let err = http_json(
+            u.addr,
+            "POST",
+            "/api/tasks/pipeline/control",
+            &owner_hdrs,
+            Some(&json!({ "action": "unpark_task", "task_id": bid })),
+            409,
+        )
+        .await;
+        assert_eq!(err["code"], "not_parked", "{bid}: {err}");
+        let n = store.node_get(bid).unwrap().unwrap();
+        assert_eq!(n.body["status"], "blocked");
+        assert_eq!(n.body["blocked_kind"], bkind);
+    }
+    for cid in ["task-epic", "task-rollup-only", "task-parent-edge"] {
+        let err = http_json(
+            u.addr,
+            "POST",
+            "/api/tasks/pipeline/control",
+            &owner_hdrs,
+            Some(&json!({ "action": "unpark_task", "task_id": cid })),
+            409,
+        )
+        .await;
+        assert_eq!(err["code"], "container_task", "{cid}: {err}");
+    }
+    let mixed_unpark = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &owner_hdrs,
+        Some(&json!({
+            "action": "unpark_all",
+            "task_ids": ["task-pk-ledger", "task-blk-dep", "task-parent-edge"],
+        })),
+        200,
+    )
+    .await;
+    assert_eq!(mixed_unpark["detail"]["unparked_task_ids"], json!(["task-pk-ledger"]));
+    let dep_after = store.node_get("task-blk-dep").unwrap().unwrap();
+    assert_eq!(dep_after.body["status"], "blocked");
+    assert_eq!(dep_after.body["blocked_kind"], "dependency");
+    assert_eq!(dep_after.body["blocked_reason"], "waiting on task-q1");
+    assert_eq!(store.node_get("task-pk-ledger").unwrap().unwrap().body["status"], "todo");
+    let p_final = http_json(u.addr, "GET", "/api/tasks/pipeline?window=24h", &owner_hdrs, None, 200).await;
+    assert_eq!(p_final["lane_health"]["circuit_breaker"]["parked_count"], 1);
+    assert_eq!(p_final["lane_health"]["circuit_breaker"]["parked_items"][0]["task_id"], "task-pk-ops");
+
+    u.end().await;
+
+    // 8. Disabled tasks plugin returns 404 on /api/tasks/pipeline{,/control}.
+    let cfg_dis = tmp.path().join("disabled.toml");
+    std::fs::write(&cfg_dis, "[plugins.tasks]\nenabled = false\n").unwrap();
+    let (u_dis, _, _) = Ui::start_seeded("tasks_pipe_dis.db", |_, _| {}, move |mut c| {
+        c.config_path = Some(cfg_dis.clone());
+        c
+    })
+    .await;
+    http_json(u_dis.addr, "GET", "/api/tasks/pipeline", &[], None, 404).await;
+    http_json(u_dis.addr, "POST", "/api/tasks/pipeline/control", &[], Some(&json!({ "action": "pause_dispatch" })), 404).await;
+    u_dis.end().await;
+}

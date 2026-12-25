@@ -1,4 +1,3 @@
-/* <imp-shell> — 100dvh chromeless-first workspace root with optional slots & safeWorkRect (ui/SPEC.md §§6.2, 6.4, 7.3 #71) */
 @layer components {
   @scope (imp-shell) {
     :scope {
@@ -29,10 +28,6 @@
     }
     :scope[hidden] { display: none; }
 
-    /* Default/main slot: full-bleed with zero dead rails/gutters when chrome slots are omitted;
-       clears notched-landscape inline safe areas when no docked rail absorbs that edge, and scopes
-       --imp-reserve-bottom to only the unabsorbed local overlap (e.g. bottom-anchored float or
-       chromeless chin) so descendants never double-pad a docked grid-row-3 bottombar. */
     :scope > :not([data-slot]):not([data-part]),
     :scope > [data-slot='main'] {
       grid-row: 2;
@@ -69,11 +64,11 @@
       grid-row: 3;
       grid-column: 1 / -1;
       min-inline-size: 0;
-      padding-block-end: var(--imp-inset-bottom);
+      padding-block-end: max(0px, calc(var(--imp-inset-bottom) - var(--imp-inset-kb, 0px)));
       padding-inline: var(--_inset-s) var(--_inset-e);
       z-index: var(--imp-z-chrome);
     }
-    /* Subpixel/dynamic-URL-bar/gesture-chin bleed skirt below the bottom bar (clipped by shell/root). */
+
     :scope > [data-slot='bottombar']::after {
       content: '';
       position: absolute;
@@ -82,8 +77,9 @@
       block-size: max(120px, 25lvb);
       background: inherit;
       pointer-events: none;
+      z-index: -1;
     }
-    /* Virtual-keyboard bottom-icon-row awareness: drop bottom safe-area pad when VK covers the chin. */
+
     :scope[data-kb-open] > [data-slot='bottombar'],
     :scope > [data-slot='bottombar']:has([data-kb-open='true']) { padding-block-end: 0; }
     :scope[data-kb-open] > [data-slot='bottombar']::after,
@@ -103,7 +99,6 @@
       inset-inline-end: 0;
     }
 
-    /* Anchored & free-floating overlay panes stacked cleanly inside --imp-z-float. */
     :scope > [data-slot='float'] {
       position: absolute;
       z-index: var(--imp-z-float);
@@ -130,7 +125,6 @@
       inline-size: var(--_float-w, fit-content);
     }
 
-    /* First-Tab skip-to-main link: visually hidden until keyboard focus. */
     :scope > [data-part='skip-link'] {
       position: absolute;
       inset-block-start: calc(var(--imp-inset-top) + var(--imp-space-2));
@@ -165,7 +159,6 @@
       outline-offset: 2px;
     }
 
-    /* Hidden zero-size probe measuring OS env(safe-area-inset-*). */
     :scope > [data-part='inset-probe'] {
       position: absolute;
       inset-block-start: 0;

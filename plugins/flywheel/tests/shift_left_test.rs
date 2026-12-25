@@ -33,6 +33,26 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::BufReader;
 
+fn self_sources(triage: TriageModeKind) -> Vec<impromptu_flywheel::FlywheelSourceConfig> {
+    vec![impromptu_flywheel::FlywheelSourceConfig {
+        id: "self".into(),
+        kind: Some("self".into()),
+        triage,
+        ..Default::default()
+    }]
+}
+
+fn self_enabled_config() -> FlywheelConfig {
+    FlywheelConfig {
+        sources: self_sources(TriageModeKind::Manual),
+        shift_left: ShiftLeftConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn hooked_store(cfg: FlywheelConfig) -> Store {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let mut ctx = Context::new();
@@ -109,7 +129,7 @@ fn close_binding_and_task(store: &Store, binding_id: &str) {
 
 #[tokio::test]
 async fn sub_threshold_and_shift_left_false_stay_silent_then_propose_once_idempotently() {
-    let cfg = FlywheelConfig::default();
+    let cfg = self_enabled_config();
     let store = hooked_store(cfg.clone());
     let sub = ShiftLeftSubscriber::new(cfg.clone());
     let store_caller = Caller::store();
@@ -219,6 +239,7 @@ async fn sub_threshold_and_shift_left_false_stay_silent_then_propose_once_idempo
 #[tokio::test]
 async fn rolling_window_expiry_and_cooldown_gate_reproposals() {
     let cfg = FlywheelConfig {
+        sources: self_sources(TriageModeKind::Auto),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -362,7 +383,7 @@ async fn rolling_window_expiry_and_cooldown_gate_reproposals() {
 
 #[tokio::test]
 async fn incident_escape_signals_propose_verifiers_and_ignore_non_incidents() {
-    let cfg = FlywheelConfig::default();
+    let cfg = self_enabled_config();
     let store = hooked_store(cfg.clone());
     let sub = ShiftLeftSubscriber::new(cfg.clone());
     let store_caller = Caller::store();
@@ -557,11 +578,15 @@ async fn incident_escape_signals_propose_verifiers_and_ignore_non_incidents() {
 
 #[tokio::test]
 async fn oop_plugin_event_handle_and_shift_left_status_rpc_round_trip() {
-    let cfg = FlywheelConfig::default();
+    let cfg = self_enabled_config();
     let store = hooked_store(cfg.clone());
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("config.toml");
-    std::fs::write(&cfg_path, "[flywheel]\nenabled = true\n[flywheel.shift_left]\nenabled = true\n").unwrap();
+    std::fs::write(
+        &cfg_path,
+        "[flywheel]\nenabled = true\n[[flywheel.sources]]\nid = \"self\"\nkind = \"self\"\n[flywheel.shift_left]\nenabled = true\n",
+    )
+    .unwrap();
 
     let (cw, sr) = tokio::io::duplex(64 * 1024);
     let (sw, cr) = tokio::io::duplex(64 * 1024);
@@ -715,6 +740,7 @@ async fn oop_plugin_event_handle_and_shift_left_status_rpc_round_trip() {
 #[tokio::test]
 async fn defect_recorded_plus_shift_left_same_review_id_does_not_double_count_min_3() {
     let cfg = FlywheelConfig {
+        sources: self_sources(TriageModeKind::Auto),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 3,
@@ -879,6 +905,7 @@ async fn defect_recorded_plus_shift_left_same_review_id_does_not_double_count_mi
 #[tokio::test]
 async fn p0_human_feedback_tasks_cluster_by_scope_and_file_scopes() {
     let cfg = FlywheelConfig {
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -1035,6 +1062,7 @@ impl PromoteRunner for RollbackPromoteRunner {
 async fn promote_train_rollbacks_emit_trace_events_consumed_by_shift_left() {
     let mut cfg = FlywheelConfig {
         scope_channels: vec!["imp::flywheel".into()],
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -1222,6 +1250,7 @@ impl PromoteRunner for ScriptedCanaryRunner {
 async fn promote_train_distinct_binary_test_failures_do_not_collide_until_same_target_repeats() {
     let mut cfg = FlywheelConfig {
         scope_channels: vec!["imp::flywheel".into()],
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -1508,6 +1537,7 @@ fn classify_promote_failure_handles_targets_statuses_truncation_and_gates() {
 #[tokio::test]
 async fn rollback_fingerprint_precedence_rejects_bare_tier_and_classifies_legacy_events() {
     let cfg = FlywheelConfig {
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -1722,6 +1752,7 @@ async fn classify_promote_failure_attributes_health_probe_http_and_separates_fro
 
     // Distinct probe/stage failures do not collide; repeating the same 404 proposes once.
     let cfg = FlywheelConfig {
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,
@@ -2846,6 +2877,7 @@ fn classify_promote_failure_attributes_coordination_axiom_doctor_gates() {
 async fn promote_train_deferred_culprit_tail_probes_dedup_until_new_culprit() {
     let mut cfg = FlywheelConfig {
         scope_channels: vec!["imp::flywheel".into()],
+        sources: self_sources(TriageModeKind::Manual),
         shift_left: ShiftLeftConfig {
             enabled: true,
             min_occurrences: 2,

@@ -1283,7 +1283,7 @@ fn mean_opt(vals: impl Iterator<Item = f64>) -> Option<f64> {
         sum += v;
         n += 1;
     }
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 fn pct_delta(base: Option<f64>, cand: Option<f64>) -> Option<f64> {

@@ -4368,11 +4368,6 @@
               "description": "Direct child with data-slot=\"empty\" (0-reparent)."
             }
           ],
-          "cssParts": [
-            {
-              "name": "embed-placeholder"
-            }
-          ],
           "custom": {
             "stylesheet": "ui/components/feed.css",
             "cssLayer": "components",
@@ -9530,6 +9525,31 @@
                   "text": "void"
                 }
               }
+            },
+            {
+              "kind": "method",
+              "name": "slide",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "open",
+                  "type": {
+                    "text": "boolean"
+                  }
+                },
+                {
+                  "name": "opts",
+                  "type": {
+                    "text": "PaneSlideOptions"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
             }
           ],
           "events": [
@@ -9632,6 +9652,14 @@
           "name": "definePane",
           "declaration": {
             "name": "definePane",
+            "module": "ui/components/pane.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "slidePane",
+          "declaration": {
+            "name": "slidePane",
             "module": "ui/components/pane.js"
           }
         },
@@ -10106,7 +10134,7 @@
       "declarations": [
         {
           "kind": "class",
-          "description": "<imp-popover> — Top-Layer anchored popover, hover safe-triangle & which-key chord HUD.",
+          "description": "<imp-popover> — Top-Layer anchored popover, hover safe-triangle, aux placement & which-key chord HUD.",
           "name": "ImpPopover",
           "superclass": {
             "name": "HTMLElement"
@@ -10334,7 +10362,7 @@
           "custom": {
             "stylesheet": "ui/components/popover.css",
             "cssLayer": "components",
-            "cssScope": "@scope (imp-popover)",
+            "cssScope": "@scope (imp-popover); @scope (imp-popover[data-imp-aux], [data-imp-aux])",
             "drivable": {
               "registered": true,
               "kind": "popover",
@@ -10386,6 +10414,38 @@
           "name": "WHICH_KEY_DELAY_MS",
           "declaration": {
             "name": "WHICH_KEY_DELAY_MS",
+            "module": "ui/components/popover.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "clampPopoverSafeRect",
+          "declaration": {
+            "name": "clampPopoverSafeRect",
+            "module": "ui/components/popover.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "isCoarseOnlyTouch",
+          "declaration": {
+            "name": "isCoarseOnlyTouch",
+            "module": "ui/components/popover.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveAuxOpenKey",
+          "declaration": {
+            "name": "resolveAuxOpenKey",
+            "module": "ui/components/popover.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveAuxPlacement",
+          "declaration": {
+            "name": "resolveAuxPlacement",
             "module": "ui/components/popover.js"
           }
         },

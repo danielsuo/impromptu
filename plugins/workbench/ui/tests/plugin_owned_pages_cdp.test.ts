@@ -1042,7 +1042,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         assert.ok(snap.slashItems.some((i) => i.id === `slash:${alias}`), `full stack missing /${alias}`);
         assert.ok(snap.layoutItems.some((i) => i.id === `layout:models:${alias}`), `full stack missing layout:models:${alias}`);
       }
-      const fullNav = ['back', 'chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings'];
+      const fullNav = ['chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings'];
       assert.deepEqual(snap.navSlots, fullNav);
       assert.ok(snap.navWidgets.includes('swarm.agents_pet'), 'swarm.agents_pet mounted in nav');
       assert.ok(snap.navWidgets.includes('models.quota_pill'), 'models.quota_pill mounted in nav');
@@ -1175,7 +1175,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       const snap = await inspectSurface();
       assert.equal(snap.view, 'tasks');
       assert.equal(snap.search, '');
-      assert.deepEqual(snap.navSlots, ['back', 'tasks', 'flywheel', ...viewsSlot, 'quota', 'settings']);
+      assert.deepEqual(snap.navSlots, ['tasks', 'flywheel', ...viewsSlot, 'quota', 'settings']);
       assertPluginAbsent(snap, {
         plugin: 'swarm',
         pages: ['chat', 'agents'],
@@ -1194,7 +1194,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assert.equal(snap.hasMentionProvider, false);
 
       // 3-viewport audit + captures on swarm-disabled config.
-      await auditViewports('swarm_disabled', ['back', 'tasks', 'flywheel', ...viewsSlot, 'quota', 'settings'], { capture: true });
+      await auditViewports('swarm_disabled', ['tasks', 'flywheel', ...viewsSlot, 'quota', 'settings'], { capture: true });
 
       // Command-mode omnibox: attach/send hidden, bare prose queries instead of sending swarm.message.send,
       // /commands, /focus, and ? search all operate cleanly with 0 errors/toasts/outbox entries.
@@ -1307,17 +1307,17 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
     }[] = [
       {
         exp: { plugin: 'tasks', pages: ['tasks'], slashes: ['tasks'], commandPrefix: 'tasks.' },
-        expectedNav: (vs) => ['back', 'chat', 'flywheel', 'agents', ...vs, 'quota', 'settings'],
+        expectedNav: (vs) => ['chat', 'flywheel', 'agents', ...vs, 'quota', 'settings'],
         staleUrls: ['/?view=tasks&task=t1', '/?view=tasks&task=t1&tab=global&filter=needs_you'],
       },
       {
         exp: { plugin: 'flywheel', pages: ['flywheel'], slashes: ['flywheel'], commandPrefix: 'flywheel.' },
-        expectedNav: (vs) => ['back', 'chat', 'tasks', 'agents', ...vs, 'quota', 'settings'],
+        expectedNav: (vs) => ['chat', 'tasks', 'agents', ...vs, 'quota', 'settings'],
         staleUrls: ['/?view=flywheel', '/?view=flywheel&window=24h&scope=core&executor=local'],
       },
       {
         exp: { plugin: 'views', pages: ['views'], slashes: ['views'], commandPrefix: 'views.' },
-        expectedNav: () => ['back', 'chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings'],
+        expectedNav: () => ['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings'],
         staleUrls: ['/?view=views', '/?view=views&tab=dashboard&section=inspect&status=trashed'],
       },
       {
@@ -1330,7 +1330,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
           navWidgets: ['models.quota_pill'],
           commandPrefix: 'models.',
         },
-        expectedNav: (vs) => ['back', 'chat', 'tasks', 'flywheel', 'agents', ...vs, 'settings'],
+        expectedNav: (vs) => ['chat', 'tasks', 'flywheel', 'agents', ...vs, 'settings'],
         staleUrls: [
           '/?view=quota&tab=slots&window=7d',
           '/?view=guardrails&focus=slot-a&window=24h',
@@ -1401,13 +1401,13 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       const snap = await inspectSurface();
       assert.equal(snap.view, 'settings');
       assert.equal(snap.search, '');
-      assert.deepEqual(snap.pages, ['settings']);
-      assert.deepEqual(snap.domViews, ['settings']);
-      assert.deepEqual(snap.domPaneIds, ['settings']);
-      assert.deepEqual(snap.navSlots, ['back', 'settings']);
+      assert.deepEqual(snap.pages, ['settings', 'drafts']);
+      assert.deepEqual(snap.domViews, ['drafts', 'settings']);
+      assert.deepEqual(snap.domPaneIds, ['drafts', 'settings']);
+      assert.deepEqual(snap.navSlots, ['settings']);
       assert.deepEqual(snap.navWidgets, []);
-      assert.deepEqual(snap.viewCommands, ['workbench.view.settings']);
-      assert.deepEqual(snap.focusTargets, ['settings', 'omnibox']);
+      assert.deepEqual(snap.viewCommands, ['workbench.view.drafts', 'workbench.view.settings']);
+      assert.deepEqual(snap.focusTargets, ['settings', 'drafts', 'omnibox']);
       assert.equal(snap.composerMode, 'commands');
       assert.equal(snap.bareQuery, true);
       assert.equal(snap.hasMentionProvider, false);
@@ -1432,7 +1432,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       );
 
       // 3-viewport audit + captures on workbench-only config.
-      await auditViewports('workbench_only', ['back', 'settings'], { capture: true, checkEmptyNotice: true });
+      await auditViewports('workbench_only', ['settings'], { capture: true, checkEmptyNotice: true });
 
       // Clicking "Manage plugins" in the empty-workspace notice jumps to section=plugins.
       await setVp(1440, 900, false);
@@ -1460,7 +1460,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       );
       const withFb = await inspectSurface();
       assert.equal(withFb.feedbackVisible, true);
-      assert.deepEqual(withFb.navSlots, ['back', 'settings']);
+      assert.deepEqual(withFb.navSlots, ['settings']);
       assert.equal(withFb.emptyNoticeVisible, true);
 
       assertNoErrors('workbench-only');
@@ -1515,7 +1515,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       const viewsSlot = await optionalViewsSlot(srv);
       const afterOff = await inspectSurface();
       assert.equal(afterOff.view, 'settings');
-      assert.deepEqual(afterOff.navSlots, ['back', 'chat', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
+      assert.deepEqual(afterOff.navSlots, ['chat', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
       assertPluginAbsent(afterOff, {
         plugin: 'tasks',
         pages: ['tasks'],
@@ -1569,7 +1569,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         20_000,
       );
       const afterOn = await inspectSurface();
-      assert.deepEqual(afterOn.navSlots, ['back', 'chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
+      assert.deepEqual(afterOn.navSlots, ['chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
       assert.ok(afterOn.viewCommands.includes('workbench.view.tasks'));
       assert.ok(afterOn.slashItems.some((i) => i.id === 'slash:tasks'));
       assert.ok(afterOn.focusTargets.includes('tasks'));
@@ -1653,7 +1653,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         };
       `);
       assert.equal(warm.ok, true, `SW + snap:mvp_plugins did not finish warming: ${warm.diag}`);
-      assert.deepEqual(warm.cachedPages, ['agents', 'chat', 'flywheel', 'settings', 'tasks']);
+      assert.deepEqual(warm.cachedPages, ['agents', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
 
       // Go fully offline and cold-boot /?view=tasks from cached /shell.html + snap:mvp_plugins:<ver>.
       await setOffline(true);
@@ -1666,8 +1666,8 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         const offSnap = await inspectSurface();
         assert.equal(offSnap.isStaticShell, true, 'offline boot must serve cached static /shell.html');
         assert.equal(offSnap.inlinePages, null, 'static /shell.html carries no inline #imp-mvp-plugins');
-        assert.deepEqual([...offSnap.pages].sort(), ['agents', 'chat', 'flywheel', 'settings', 'tasks']);
-        assert.deepEqual(offSnap.navSlots, ['back', 'chat', 'tasks', 'flywheel', 'agents', 'settings']);
+        assert.deepEqual([...offSnap.pages].sort(), ['agents', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
+        assert.deepEqual(offSnap.navSlots, ['chat', 'tasks', 'flywheel', 'agents', 'settings']);
         assert.equal(offSnap.view, 'tasks');
         assertPluginAbsent(offSnap, {
           plugin: 'models',
@@ -1688,7 +1688,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         assert.equal(fallbackSnap.isStaticShell, true);
         assert.equal(fallbackSnap.view, 'chat');
         assert.equal(fallbackSnap.search, '');
-        assert.deepEqual([...fallbackSnap.pages].sort(), ['agents', 'chat', 'flywheel', 'settings', 'tasks']);
+        assert.deepEqual([...fallbackSnap.pages].sort(), ['agents', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
         assertNoErrors('cold-offline');
       } finally {
         await setOffline(false);
@@ -1934,7 +1934,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
 
       const viewsSlot = mvp.enabled.some((e) => e.name === 'views') ? ['views'] : [];
       const snap = await inspectSurface();
-      const expectedNav = ['back', 'chat', 'notes', 'tasks', 'flywheel', 'agents', 'atlas', ...viewsSlot, 'quota', 'settings'];
+      const expectedNav = ['chat', 'notes', 'tasks', 'flywheel', 'agents', 'atlas', ...viewsSlot, 'quota', 'settings'];
       assert.deepEqual(snap.navSlots, expectedNav, 'OOP pages inserted at declared nav_order (25 and 45, lexical tie-break)');
       assert.equal(snap.navIcons['notes'], 'file');
       assert.equal(snap.navIcons['atlas'], 'target');
@@ -2157,7 +2157,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       const afterDisable = await inspectSurface();
       assert.equal(afterDisable.view, 'chat');
       assert.equal(afterDisable.search, '');
-      assert.deepEqual(afterDisable.navSlots, ['back', 'chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
+      assert.deepEqual(afterDisable.navSlots, ['chat', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
       assertPluginAbsent(afterDisable, {
         plugin: 'oop_notes',
         pages: ['notes', 'atlas', 'notes_mod'],
@@ -2300,7 +2300,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
           disposerRemoved: hadSecond && !wb.inspect().pages.includes('scratch2'),
         };
       `);
-      assert.deepEqual(customRes.navOrder, ['back', 'chat', 'tasks', 'scratch', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
+      assert.deepEqual(customRes.navOrder, ['chat', 'tasks', 'scratch', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']);
       assert.equal(customRes.icon, 'code');
       assert.equal(customRes.hasCmd, true);
       assert.equal(customRes.mountedText, 'Scratch pad ready');

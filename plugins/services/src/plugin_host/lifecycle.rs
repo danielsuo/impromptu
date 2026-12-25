@@ -126,8 +126,10 @@ impl PluginHost {
             }
         }
         if !removed.is_empty() {
-            let next_gen = self.0.status_tx.borrow().wrapping_add(1);
-            let _ = self.0.status_tx.send(next_gen);
+            for st in &removed {
+                self.versions().clear_runtime(&st.name);
+            }
+            self.bump_status_gen();
             for mut st in removed {
                 if st.state != PluginRunState::Stopped {
                     st.state = PluginRunState::Stopped;
@@ -253,6 +255,7 @@ impl PluginHost {
         name: &str,
     ) -> Option<(ActivePlugin, Arc<dyn EmitSink>)> {
         let act = self.take_and_cancel_active(name)?;
+        self.versions().clear_runtime(name);
         let restarts = lock_or_recover(&self.0.state)
             .backoff
             .get(name)
@@ -287,6 +290,7 @@ impl PluginHost {
             emit_sink.as_ref(),
         )
         .await;
+        self.versions().clear_runtime(name);
 
         if let Some(st) = final_status {
             self.publish_status(st);
@@ -395,7 +399,28 @@ impl PluginHost {
                     let _ =
                         crate::plugin_setup::sync_plugin_setup_inbox(st.as_ref(), &report, &caller);
                 }
-                if report.state != crate::plugin_setup::PluginSetupState::Ready {
+                // A plugin whose only auth check is `[setup.auth] probe_rpc` (no `probe_cmd`)
+                // cannot be verified before it spawns when the host probe has no pre-spawn RPC
+                // callback; allow it to start (keeping the Inbox diagnostic synced) so its RPC
+                // probe and CLI-managed OAuth sessions (e.g. `agy acp --login`) can run, provided
+                // no unrelated required secret is missing.
+                let defer_rpc_auth = report.state
+                    == crate::plugin_setup::PluginSetupState::NeedsAuth
+                    && !setup_rt.probe.has_rpc_auth_probe()
+                    && spec
+                        .setup
+                        .as_ref()
+                        .and_then(|s| s.auth.as_ref())
+                        .is_some_and(|auth| {
+                            auth.probe_rpc.is_some()
+                                && auth.probe_cmd.is_empty()
+                                && !report.secrets.iter().any(|s| {
+                                    !s.optional
+                                        && !s.present
+                                        && !auth.satisfies_secrets.iter().any(|k| k == &s.key)
+                                })
+                        });
+                if report.state != crate::plugin_setup::PluginSetupState::Ready && !defer_rpc_auth {
                     let msg = format!("[setup:{}] {}", report.state.as_str(), report.summary);
                     self.publish_status(PluginRuntimeStatus::error(
                         &name,

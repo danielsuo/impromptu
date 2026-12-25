@@ -9,8 +9,7 @@ import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badg
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { defineIcon } from '@imp/components/icon.js';
 import { type ImpList, type ListActivateDetail, defineList } from '@imp/components/list.js';
-import '@imp/components/popover.js';
-import type { ImpPopover } from '@imp/components/popover.js';
+import { type ImpPopover, resolveAuxOpenKey, resolveAuxPlacement } from '@imp/components/popover.js';
 import { type ImpRow, defineRow } from '@imp/components/row.js';
 import {
   type AgentState,
@@ -24,6 +23,7 @@ import {
   resolveViewerHandle,
 } from './graph.js';
 import { type ProfileResolveContext, collectProfileContext, createAgentLink, setMentionText } from './tokens.js';
+import { lazyQueryNodes } from './bus.js';
 import {
   acquireSwarmBus,
   attachControlTooltip,
@@ -37,8 +37,9 @@ import {
 export const SWARM_AGENTS_PET_KIND = 'swarm.agents_pet' as const;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const HOVER_OPEN_MS = 220;
-const HOVER_CLOSE_MS = 160;
 const PAT_DURATION_MS = 420;
+const QUIET_LABEL_OFF = 'Quiet motion: pause companion animation (does not pause agents)';
+const QUIET_LABEL_ON = 'Quiet motion on: resume companion animation (does not pause agents)';
 
 export const SWARM_AGENTS_PET_PARAMS_SCHEMA: JsonSchema = Object.freeze({
   type: 'object',
@@ -217,11 +218,9 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       sig.addEventListener('abort', () => win.clearInterval(iv), { once: true });
     }
     let holdTimer: ReturnType<typeof setTimeout> | null = null;
-    let hoverTimer: ReturnType<typeof setTimeout> | null = null;
     let patTimer: ReturnType<typeof setTimeout> | null = null;
     const clearAllTimers = (): void => {
       if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
-      if (hoverTimer !== null) { clearTimeout(hoverTimer); hoverTimer = null; }
       if (patTimer !== null) { clearTimeout(patTimer); patTimer = null; }
     };
     sig.addEventListener('abort', clearAllTimers, { once: true });
@@ -277,18 +276,24 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
 
     const tip = attachControlTooltip(doc, host, btn, 'Agents: none active');
 
-    // Hover-intent / ArrowDown compact breakdown <imp-popover> (<= 300px) over <imp-list>/<imp-row> (WORKBENCH.md §5.5).
+    // Hover-intent / aux-arrow compact breakdown <imp-popover> on shared [data-imp-aux="hover"] surface.
     const popover = doc.createElement('imp-popover') as ImpPopover;
     popover.className = 'swarm-agents-pet-popover';
-    popover.trigger = 'manual';
-    popover.placement = 'bottom-end';
+    popover.dataset['impAux'] = 'hover';
+    popover.dataset['hoverDelay'] = String(HOVER_OPEN_MS);
+    popover.trigger = 'hover';
+    popover.placement = resolveAuxPlacement(root);
+    popover.setAttribute('role', 'dialog');
+    popover.setAttribute('aria-label', 'Agents summary');
     popover.anchor = btn;
 
     const popCard = doc.createElement('div');
     popCard.className = 'swarm-pet-pop';
+    popCard.dataset['impAux'] = '';
 
     const popHead = doc.createElement('div');
     popHead.className = 'swarm-pet-pop-head';
+    popHead.dataset['aux'] = 'header';
 
     const spriteBtn = doc.createElement('button');
     spriteBtn.type = 'button';
@@ -301,6 +306,7 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       className: 'swarm-pet-pop-headline',
       textContent: 'All quiet',
     });
+    headlineEl.dataset['aux'] = 'title';
 
     const quietBtn = doc.createElement('imp-button') as ImpButton;
     quietBtn.className = 'swarm-pet-quiet-btn';
@@ -308,66 +314,103 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
     quietBtn.size = 'sm';
     quietBtn.iconOnly = true;
     quietBtn.dataset['action'] = 'toggle-quiet';
-    quietBtn.setAttribute('aria-label', 'Quiet motion');
+    quietBtn.setAttribute('aria-label', QUIET_LABEL_OFF);
     quietBtn.setAttribute('aria-pressed', 'false');
     quietBtn.appendChild(makeIconEl(doc, 'moon'));
 
     popHead.append(spriteBtn, headlineEl, quietBtn);
 
+    const emptyEl = Object.assign(doc.createElement('p'), {
+      className: 'swarm-pet-pop-empty',
+      textContent: 'No active agents.',
+    });
+    emptyEl.dataset['aux'] = 'empty';
+    emptyEl.hidden = true;
+
+    const openAgent = (handle: string): void => {
+      setPopoverOpen(false);
+      navigateSwarm(doc, bus, ctx, { view: 'agents', agent: handle, human: '', focus: '' });
+    };
+    const openHuman = (human: string): void => {
+      setPopoverOpen(false);
+      navigateSwarm(doc, bus, ctx, { view: 'agents', agent: '', human, focus: '' });
+    };
+    const rowCache = new Map<string, { row: ImpRow; badge: ImpBadge; sub: HTMLSpanElement; detail: string }>();
+    sig.addEventListener('abort', () => rowCache.clear(), { once: true });
+
     const priorityList = doc.createElement('imp-list') as ImpList<ClassifiedAgent>;
     priorityList.className = 'swarm-pet-pop-list';
+    priorityList.dataset['aux'] = 'list';
     priorityList.selection = 'none';
+    priorityList.estimateSize = 38;
     priorityList.setAttribute('aria-label', 'Priority agents');
     priorityList.itemKey = (a) => a.id;
     priorityList.renderItem = (a) => {
-      const row = doc.createElement('imp-row') as ImpRow;
-      row.className = 'swarm-pet-pop-row';
-      row.dataset['agentId'] = a.id;
-      row.dataset['state'] = a.state;
-      row.interactive = true;
+      let entry = rowCache.get(a.id);
+      if (!entry) {
+        const row = doc.createElement('imp-row') as ImpRow;
+        row.className = 'swarm-pet-pop-row';
+        row.dataset['agentId'] = a.id;
+        row.interactive = true;
 
-      const dot = doc.createElement('imp-badge') as ImpBadge;
-      dot.dataset['slot'] = 'leading';
-      dot.variant = 'dot';
-      dot.size = 'sm';
-      dot.tone = STATE_BADGE_TONE[a.state];
-      dot.textContent = a.stateLabel;
+        const body = doc.createElement('div');
+        body.className = 'swarm-pet-pop-row-main';
+        body.dataset['aux'] = 'main';
+        const idEl = createAgentLink(doc, a.id, {
+          className: 'swarm-pet-pop-id',
+          onOpenAgent: openAgent,
+          signal: sig,
+        });
+        idEl.dataset['aux'] = 'title';
+        const sub = Object.assign(doc.createElement('span'), { className: 'swarm-pet-pop-detail' });
+        sub.dataset['aux'] = 'sub';
+        body.append(idEl, sub);
 
-      const body = doc.createElement('div');
-      body.className = 'swarm-pet-pop-row-main';
-      const openAgent = (handle: string): void => {
-        setPopoverOpen(false);
-        navigateSwarm(doc, bus, ctx, { view: 'agents', agent: handle, human: '', focus: '' });
-      };
-      const openHuman = (human: string): void => {
-        setPopoverOpen(false);
-        navigateSwarm(doc, bus, ctx, { view: 'agents', agent: '', human, focus: '' });
-      };
-      const idEl = createAgentLink(doc, a.id, {
-        className: 'swarm-pet-pop-id',
-        onOpenAgent: openAgent,
-        signal: sig,
-      });
+        const badge = doc.createElement('imp-badge') as ImpBadge;
+        badge.dataset['slot'] = 'trailing';
+        badge.variant = 'dot';
+        badge.size = 'sm';
+
+        row.append(body, badge);
+        entry = { row, badge, sub, detail: '' };
+        rowCache.set(a.id, entry);
+      }
+      if (entry.row.dataset['state'] !== a.state) entry.row.dataset['state'] = a.state;
+      const tone = STATE_BADGE_TONE[a.state];
+      if (entry.badge.tone !== tone) entry.badge.tone = tone;
+      if (entry.badge.textContent !== a.stateLabel) entry.badge.textContent = a.stateLabel;
       const detail = a.attentionReason || a.activeForm || a.activitySummary || a.role || a.stateLabel;
-      const subEl = Object.assign(doc.createElement('span'), { className: 'swarm-pet-pop-detail' });
-      setMentionText(subEl, detail, { onOpenAgent: openAgent, onOpenHuman: openHuman, getProfileContext: () => latestProfileCtx, signal: sig });
-      body.append(idEl, subEl);
-
-      row.append(dot, body);
-      return row;
+      if (entry.detail !== detail) {
+        entry.detail = detail;
+        entry.sub.title = detail;
+        setMentionText(entry.sub, detail, { onOpenAgent: openAgent, onOpenHuman: openHuman, getProfileContext: () => latestProfileCtx, signal: sig });
+      }
+      return entry.row;
     };
 
     const popFoot = doc.createElement('div');
     popFoot.className = 'swarm-pet-pop-foot';
+    popFoot.dataset['aux'] = 'footer';
+    const metaEl = doc.createElement('span');
+    metaEl.className = 'swarm-pet-pop-meta';
+    metaEl.dataset['aux'] = 'meta';
+    metaEl.hidden = true;
     const openAllBtn = doc.createElement('imp-button') as ImpButton;
     openAllBtn.variant = 'ghost';
     openAllBtn.size = 'sm';
     openAllBtn.dataset['action'] = 'open-agents';
-    openAllBtn.textContent = 'View all agents';
-    popFoot.appendChild(openAllBtn);
+    openAllBtn.setAttribute('aria-label', 'View all agents');
+    const openAllArrow = makeIconEl(doc, 'arrow-right');
+    openAllArrow.setAttribute('size', 'sm');
+    openAllBtn.append(Object.assign(doc.createElement('span'), { textContent: 'View all' }), openAllArrow);
+    popFoot.append(metaEl, openAllBtn);
 
-    popCard.append(popHead, priorityList, popFoot);
+    popCard.append(popHead, emptyEl, priorityList, popFoot);
     popover.appendChild(popCard);
+    // Keep inside <imp-popover> (outside the header row) so expanded-rail tooltip suppression
+    // skips it, hovering the tooltip stays inside the popover, and header geometry stays fixed.
+    const quietTip = attachControlTooltip(doc, popover, quietBtn, QUIET_LABEL_OFF);
+    quietTip.placement = 'top-end';
     host.appendChild(popover);
     root.replaceChildren(host);
 
@@ -389,53 +432,62 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       const items = latestMood?.priorityAgents ?? [];
       const empty = items.length === 0;
       if (priorityList.hidden !== empty) priorityList.hidden = empty;
-      if (!popover.open || empty || renderedPriority === items) return;
+      if (emptyEl.hidden !== !empty) emptyEl.hidden = !empty;
+      const online = latestMood?.counts.online ?? items.length;
+      const showMeta = !empty && online > items.length;
+      if (metaEl.hidden !== !showMeta) metaEl.hidden = !showMeta;
+      const metaText = showMeta ? `${items.length} of ${online}` : '';
+      if (metaEl.textContent !== metaText) metaEl.textContent = metaText;
+      if (empty) {
+        if (renderedPriority !== null) {
+          renderedPriority = null;
+          rowCache.clear();
+          priorityList.items = [];
+        }
+        return;
+      }
+      if (!popover.open || renderedPriority === items) return;
       renderedPriority = items;
+      const keep = new Set(items.map((a) => a.id));
+      for (const k of rowCache.keys()) if (!keep.has(k)) rowCache.delete(k);
       priorityList.items = items;
     };
 
     const setPopoverOpen = (open: boolean): void => {
-      if (hoverTimer !== null) { clearTimeout(hoverTimer); hoverTimer = null; }
       if (open) {
+        popover.placement = resolveAuxPlacement(btn);
         if (!popover.open) popover.show(btn);
         syncPriorityList();
         btn.setAttribute('aria-expanded', 'true');
       } else {
-        if (popover.open) popover.hide();
+        quietTip.hide();
+        popover.hide();
         btn.setAttribute('aria-expanded', 'false');
       }
     };
 
-    const scheduleHover = (open: boolean): void => {
-      if (hoverTimer !== null) clearTimeout(hoverTimer);
-      hoverTimer = setTimeout(() => {
-        hoverTimer = null;
-        setPopoverOpen(open);
-      }, open ? HOVER_OPEN_MS : HOVER_CLOSE_MS);
-    };
-
-    popover.addEventListener('imp-open-change', () => {
-      if (popover.open) syncPriorityList();
+    let ensurePopoverMessages: () => void = () => {};
+    popover.addEventListener('imp-open-change', (e: Event) => {
+      if (e.target !== popover) return;
+      const isOpen = popover.open;
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      tip.disabled = isOpen || btn.disabled;
+      if (isOpen) {
+        ensurePopoverMessages();
+        popover.placement = resolveAuxPlacement(btn);
+        syncPriorityList();
+        popover.updatePosition?.();
+      } else {
+        quietTip.hide();
+      }
     }, { signal: sig });
-    popover.addEventListener('imp-close', () => {
+    popover.addEventListener('imp-close', (e: Event) => {
+      if (e.target !== popover) return;
+      quietTip.hide();
       btn.setAttribute('aria-expanded', 'false');
     }, { signal: sig });
 
-    // Hover-intent for fine pointers (no speech bubbles or unprompted popups).
-    btn.addEventListener('pointerenter', (e: PointerEvent) => {
-      if (e.pointerType === 'mouse') scheduleHover(true);
-    }, { signal: sig });
-    btn.addEventListener('pointerleave', (e: PointerEvent) => {
-      if (e.pointerType === 'mouse') scheduleHover(false);
-    }, { signal: sig });
-    popover.addEventListener('pointerenter', (e: PointerEvent) => {
-      if (e.pointerType === 'mouse' && hoverTimer !== null) { clearTimeout(hoverTimer); hoverTimer = null; }
-    }, { signal: sig });
-    popover.addEventListener('pointerleave', (e: PointerEvent) => {
-      if (e.pointerType === 'mouse') scheduleHover(false);
-    }, { signal: sig });
-
-    // Click navigates to ?view=agents; ArrowDown opens popover; Escape closes popover & restores button focus.
+    // Click navigates to ?view=agents; aux arrow (ArrowDown or rail inline arrow) opens popover; Escape closes & restores focus.
     const goToAgents = (attentionOnly = false): void => {
       setPopoverOpen(false);
       navigateSwarm(doc, bus, ctx, {
@@ -448,21 +500,31 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
 
     btn.addEventListener('click', () => { goToAgents(false); }, { signal: sig });
     btn.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (e.key === 'ArrowDown') {
+      if (!btn.disabled && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === resolveAuxOpenKey(btn)) {
         e.preventDefault();
+        e.stopPropagation();
         setPopoverOpen(true);
         spriteBtn.focus({ preventScroll: true });
-      } else if (e.key === 'Escape' && popover.open) {
+      } else if (e.key === 'Escape' && !e.defaultPrevented && popover.open) {
         e.preventDefault();
-        setPopoverOpen(false);
+        e.stopPropagation();
+        if (quietTip.open) {
+          quietTip.hide();
+        } else {
+          setPopoverOpen(false);
+        }
       }
     }, { signal: sig });
     popover.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
         e.stopPropagation();
-        setPopoverOpen(false);
-        btn.focus({ preventScroll: true });
+        if (quietTip.open) {
+          quietTip.hide();
+        } else {
+          setPopoverOpen(false);
+          btn.focus({ preventScroll: true });
+        }
       }
     }, { signal: sig });
 
@@ -470,7 +532,7 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
     openAllBtn.addEventListener('click', () => {
       goToAgents(latestMood?.mood === 'attention');
     }, { signal: sig });
-    quietBtn.addEventListener('click', () => {
+    quietBtn.addEventListener('imp-action', () => {
       void ctx.dispatch('swarm.agents_pet.quiet');
     }, { signal: sig });
     priorityList.addEventListener('imp-activate', (e: Event) => {
@@ -493,7 +555,14 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
     });
 
     const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
-    const msgQuery = queryNodes(ctx.state, ['message'], sig);
+    // Derive pet mood directly from `actorsQuery` + live stream deltas (zero boot message/edge dump);
+    // lazily fetch a bounded recent-message slice only when the summary popover is opened.
+    const msgLazy = lazyQueryNodes(ctx.state, undefined, sig, ['message', 'post'], {
+      limit: 50,
+      orderBy: { field: 'updated_at', dir: 'desc' },
+      fallback: bus.liveMessages,
+    });
+    ensurePopoverMessages = () => { msgLazy.ensure(); };
     // Track only the offline snapshot clock so unrelated live `lastSeq` bumps do not re-project.
     const offlineSyncedAtSig = computed<number | null>(() => {
       const s = ctx.state.sync?.value;
@@ -502,7 +571,6 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
         : null;
     });
     const selfIdSig = computed(() => {
-      void msgQuery.value;
       void nowSig.value;
       const raw = paramsSig.value['selfId'];
       return typeof raw === 'string' && raw.trim()
@@ -515,8 +583,9 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       { equals: (a, b) => a.length === b.length && a.every((n, i) => n.id === b[i]!.id) },
     );
     const graphSig = computed(() => {
-      const mq = msgQuery.value;
-      const edges = collectGraphEdges(ctx.state, mq.items, actorIdsSig.value, undefined, mountOpts.getEdges);
+      const mq = msgLazy.query.value;
+      const liveEdges = bus.liveStreamActive.value ? bus.liveEdges.value : undefined;
+      const edges = collectGraphEdges(ctx.state, mq.items, actorIdsSig.value, undefined, mountOpts.getEdges, liveEdges);
       const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges, { selfId: selfIdSig.value }) : null;
       return { edges, graph };
     });
@@ -596,7 +665,11 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       if (r.glyph) spriteBtn.dataset['glyph'] = r.glyph; else delete spriteBtn.dataset['glyph'];
 
       if (headlineEl.textContent !== r.headline) headlineEl.textContent = r.headline;
-      quietBtn.setAttribute('aria-pressed', vm.quietSetting ? 'true' : 'false');
+      const quietPressed = vm.quietSetting ? 'true' : 'false';
+      const quietLabel = vm.quietSetting ? QUIET_LABEL_ON : QUIET_LABEL_OFF;
+      if (quietBtn.getAttribute('aria-pressed') !== quietPressed) quietBtn.setAttribute('aria-pressed', quietPressed);
+      if (quietBtn.getAttribute('aria-label') !== quietLabel) quietBtn.setAttribute('aria-label', quietLabel);
+      if (quietTip.text !== quietLabel) quietTip.text = quietLabel;
       syncPriorityList();
 
       // Schedule a single exact timer to expire the 1,500ms working->idle hysteresis hold (zero polling).

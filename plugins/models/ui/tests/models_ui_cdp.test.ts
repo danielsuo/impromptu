@@ -5671,4 +5671,457 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       await cdp.send('Emulation.clearDeviceMetricsOverride');
     }
   });
+
+  it('task-fw-92d5572678062c64: centers visible quota dial readout (<=1px) standalone & in-shell across viewports, LTR/RTL, density/text-scale with 0px shift & CLS=0', async () => {
+    const shotDir = process.env['QUOTA_SCREENSHOT_DIR'];
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    cdp.consoleErrors.length = 0;
+    cdp.pageErrors.length = 0;
+    try {
+      await cdp.eval<void>(`
+        const { modelsUi, setTheme, setUserPrefs } = globalThis.__test;
+        modelsUi.defineModelsQuotaPill();
+        const hrefs = [
+          '/ui/theme/themes/terminal-one-dark.css',
+          '/plugins/workbench/ui/shell.css',
+          '/plugins/workbench/ui/topbar.css',
+          '/plugins/workbench/ui/bottombar.css',
+        ];
+        const links = await Promise.all(hrefs.map((href) => new Promise((res, rej) => {
+          const l = document.createElement('link');
+          l.rel = 'stylesheet';
+          l.href = href;
+          l.dataset.dialCenterTest = '1';
+          l.addEventListener('load', () => res(l), { once: true });
+          l.addEventListener('error', () => rej(new Error('failed to load ' + href)), { once: true });
+          document.head.append(l);
+        })));
+
+        const root = document.createElement('div');
+        root.id = 'dial-center-harness';
+        root.style.cssText = 'position:fixed;inset:0;z-index:9999;background:var(--imp-bg);color:var(--imp-fg);display:flex;flex-direction:column;gap:12px;padding:8px;box-sizing:border-box;';
+        document.body.append(root);
+
+        const mkBtn = (id, label) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'imp-wb-icon-btn';
+          b.dataset.slotId = id;
+          b.setAttribute('aria-label', label);
+          const wrap = document.createElement('span');
+          wrap.className = 'imp-wb-icon-wrap';
+          const ic = document.createElement('imp-icon');
+          ic.name = 'eye';
+          ic.size = 'md';
+          wrap.append(ic);
+          const lbl = document.createElement('span');
+          lbl.className = 'imp-wb-nav-label';
+          lbl.dataset.part = 'nav-label';
+          lbl.textContent = label;
+          b.append(wrap, lbl);
+          return b;
+        };
+
+        const mkSlotPill = (nav) => {
+          const host = document.createElement('div');
+          host.className = 'imp-wb-slot-host';
+          host.dataset.slotHost = 'quota';
+          host.dataset.plugin = 'models';
+          host.dataset.navPage = 'true';
+          host.dataset.navWidget = 'models.quota_pill';
+          host.dataset.active = 'true';
+          const pill = document.createElement('imp-models-quota-pill');
+          pill.dataset.widget = 'models.quota_pill';
+          nav.append(host);
+          host.append(pill);
+          const btn = pill.triggerElement;
+          btn.dataset.slotId = 'quota';
+          btn.dataset.plugin = 'models';
+          btn.dataset.navWidget = 'models.quota_pill';
+          btn.dataset.active = 'true';
+          btn.setAttribute('aria-current', 'page');
+          const lbl = document.createElement('span');
+          lbl.className = 'imp-wb-nav-label';
+          lbl.dataset.part = 'nav-label';
+          lbl.setAttribute('aria-hidden', 'true');
+          lbl.textContent = 'Quota';
+          btn.append(lbl);
+          return { host, pill, btn };
+        };
+
+        // Standalone pill
+        const standaloneWrap = document.createElement('div');
+        standaloneWrap.style.cssText = 'display:flex;align-items:center;gap:8px;';
+        const standalonePill = document.createElement('imp-models-quota-pill');
+        root.append(standaloneWrap);
+        standaloneWrap.append(standalonePill);
+
+        // Horizontal mobile #pane-bottombar (8 items matching mobile nav density)
+        const paneBottom = document.createElement('div');
+        paneBottom.id = 'pane-bottombar';
+        paneBottom.dataset.slot = 'bottombar';
+        const wbBottom = document.createElement('div');
+        wbBottom.className = 'imp-wb-bottombar';
+        wbBottom.dataset.navMode = 'bottom';
+        const hNav = document.createElement('nav');
+        hNav.className = 'imp-wb-nav';
+        hNav.dataset.orientation = 'horizontal';
+        hNav.dataset.widget = 'workbench.nav';
+        wbBottom.append(hNav);
+        paneBottom.append(wbBottom);
+        root.append(paneBottom);
+        const hPrev = mkBtn('views', 'Views');
+        hNav.append(mkBtn('chat', 'Chat'), mkBtn('tasks', 'Tasks'), mkBtn('flywheel', 'Flywheel'), mkBtn('agents', 'Agents'), hPrev);
+        const hSlot = mkSlotPill(hNav);
+        const hNext = mkBtn('settings', 'Settings');
+        hNav.append(hNext, mkBtn('customize', 'Customize'));
+
+        // Vertical #pane-rail (toggled between collapsed and expanded)
+        const paneRail = document.createElement('aside');
+        paneRail.id = 'pane-rail';
+        paneRail.dataset.slot = 'rail';
+        paneRail.dataset.expanded = 'false';
+        paneRail.style.cssText = 'align-self:flex-start;block-size:240px;';
+        const vNav = document.createElement('nav');
+        vNav.className = 'imp-wb-nav';
+        vNav.dataset.orientation = 'vertical';
+        vNav.dataset.expanded = 'false';
+        vNav.dataset.widget = 'workbench.nav';
+        paneRail.append(vNav);
+        root.append(paneRail);
+        const vPrev = mkBtn('views', 'Views');
+        vNav.append(vPrev);
+        const vSlot = mkSlotPill(vNav);
+        const vNext = mkBtn('settings', 'Settings');
+        vNav.append(vNext);
+
+        const NOW = 1_800_000_000_000;
+        const MIN = 60_000;
+        const setReadout = (pill, pct) => {
+          if (pct === null) {
+            pill.setData({}, NOW);
+            return;
+          }
+          const usage = pct * 10;
+          pill.setData({
+            profiles: [{
+              bucket_key: 'slot:center',
+              display_name: 'Center Slot',
+              provider: 'router',
+              updated_ms: NOW - MIN,
+              meta: {
+                poolKind: 'slot',
+                metrics5m: [{
+                  id: 'input_tps',
+                  label: 'Input tok/s',
+                  usage,
+                  level: 1000,
+                  unit: 'tok/s',
+                  pool: 4000,
+                  shareLimit: 0.25,
+                  shareUsage: (pct / 100) * 0.25,
+                  tsMs: NOW - MIN,
+                }],
+              },
+            }],
+          }, NOW);
+        };
+
+        const r2 = (n) => Math.round(n * 100) / 100;
+        const textRect = (el) => {
+          const rng = document.createRange();
+          rng.selectNodeContents(el);
+          return rng.getBoundingClientRect();
+        };
+        const measure = (pill) => {
+          const stage = pill.querySelector('[data-part="dial-stage"]');
+          const svg = pill.querySelector('[data-part="dial"]');
+          const pct = pill.querySelector('[data-part="dial-pct"]');
+          const num = pill.querySelector('[data-part="dial-pct-num"]');
+          const sym = pill.querySelector('[data-part="dial-pct-sym"]');
+          const st = stage.getBoundingClientRect();
+          const sv = svg.getBoundingClientRect();
+          const pr = pct.getBoundingClientRect();
+          const nr = num.getBoundingClientRect();
+          const symHidden = sym.hidden || getComputedStyle(sym).display === 'none';
+          const sr = symHidden ? null : sym.getBoundingClientRect();
+          const tnr = textRect(num);
+          const tsr = symHidden ? null : textRect(sym);
+          const uL = sr ? Math.min(nr.left, sr.left) : nr.left;
+          const uR = sr ? Math.max(nr.right, sr.right) : nr.right;
+          const uT = sr ? Math.min(nr.top, sr.top) : nr.top;
+          const uB = sr ? Math.max(nr.bottom, sr.bottom) : nr.bottom;
+          const tL = tsr ? Math.min(tnr.left, tsr.left) : tnr.left;
+          const tR = tsr ? Math.max(tnr.right, tsr.right) : tnr.right;
+          const tT = tsr ? Math.min(tnr.top, tsr.top) : tnr.top;
+          const tB = tsr ? Math.max(tnr.bottom, tsr.bottom) : tnr.bottom;
+          const scx = st.left + st.width / 2;
+          const scy = st.top + st.height / 2;
+          // 32px viewBox, r=14, stroke-width=2.1 -> inner clear diameter 25.9px (25.8px guard).
+          const innerW = sv.width * (25.8 / 32);
+          const pcs = getComputedStyle(pct);
+          return {
+            text: pct.textContent.trim(),
+            symHidden,
+            stageW: r2(st.width),
+            stageH: r2(st.height),
+            innerW: r2(innerW),
+            pctW: r2(pr.width),
+            spanW: r2(uR - uL),
+            spanDx: r2((uL + uR) / 2 - scx),
+            spanDy: r2((uT + uB) / 2 - scy),
+            txtW: r2(tR - tL),
+            txtDx: r2((tL + tR) / 2 - scx),
+            txtDy: r2((tT + tB) / 2 - scy),
+            svgDx: r2((sv.left + sv.width / 2) - scx),
+            svgDy: r2((sv.top + sv.height / 2) - scy),
+            symAfterNum: tsr ? tsr.left >= tnr.right - 0.05 : true,
+            tabular: pcs.fontVariantNumeric.includes('tabular-nums'),
+            fontSizePx: r2(parseFloat(pcs.fontSize) || 0),
+          };
+        };
+
+        setTheme('terminal-one-dark');
+        setUserPrefs({ scheme: 'dark', contrast: 'normal' });
+        document.documentElement.dataset.theme = 'terminal-one-dark';
+        document.documentElement.dataset.scheme = 'dark';
+        document.documentElement.style.colorScheme = 'dark';
+
+        globalThis.__dialCenter = {
+          links, root, standalonePill, paneBottom, hSlot, hPrev, hNext,
+          paneRail, vNav, vSlot, vPrev, vNext, setReadout, measure,
+        };
+      `);
+
+      const cases: ReadonlyArray<readonly [number | null, string]> = [
+        [null, '—'],
+        [0, '0%'],
+        [0.2, '<1%'],
+        [5, '5%'],
+        [9, '9%'],
+        [10, '10%'],
+        [99, '99%'],
+        [100, '100%'],
+      ];
+      const viewports = [
+        { width: 375, height: 812, mobile: true, modes: ['standalone', 'bottombar'] },
+        { width: 443, height: 862, mobile: true, modes: ['standalone', 'bottombar'] },
+        { width: 1024, height: 768, mobile: false, modes: ['standalone', 'rail-collapsed', 'rail-expanded'] },
+        { width: 1440, height: 900, mobile: false, modes: ['standalone', 'rail-collapsed', 'rail-expanded'] },
+      ] as const;
+
+      interface DialRow {
+        tag: string;
+        expected: string;
+        text: string;
+        symHidden: boolean;
+        stageW: number;
+        stageH: number;
+        innerW: number;
+        pctW: number;
+        spanW: number;
+        spanDx: number;
+        spanDy: number;
+        txtW: number;
+        txtDx: number;
+        txtDy: number;
+        svgDx: number;
+        svgDy: number;
+        symAfterNum: boolean;
+        tabular: boolean;
+        fontSizePx: number;
+      }
+      interface ShiftRow {
+        tag: string;
+        maxShiftPx: number;
+        cls: number;
+        sources: string[];
+      }
+
+      const failures: string[] = [];
+      const checkRow = (r: DialRow, expectFont11 = false): void => {
+        if (r.text !== r.expected) failures.push(`${r.tag}: text=${r.text} expected=${r.expected}`);
+        if (r.symHidden !== (r.expected === '—')) failures.push(`${r.tag}: symHidden=${r.symHidden}`);
+        if (Math.abs(r.spanDx) > 1 || Math.abs(r.spanDy) > 1) failures.push(`${r.tag}: span=(${r.spanDx},${r.spanDy})`);
+        if (Math.abs(r.txtDx) > 1 || Math.abs(r.txtDy) > 1) failures.push(`${r.tag}: txt=(${r.txtDx},${r.txtDy})`);
+        if (Math.abs(r.svgDx) > 0.5 || Math.abs(r.svgDy) > 0.5) failures.push(`${r.tag}: svg=(${r.svgDx},${r.svgDy})`);
+        if (r.spanW > r.innerW || r.txtW > r.innerW || r.pctW > r.innerW) {
+          failures.push(`${r.tag}: overflow spanW=${r.spanW} txtW=${r.txtW} pctW=${r.pctW} > innerW=${r.innerW}`);
+        }
+        if (!r.symAfterNum) failures.push(`${r.tag}: bidi scrambled (sym not after num)`);
+        if (!r.tabular) failures.push(`${r.tag}: missing tabular-nums`);
+        if (expectFont11 && Math.abs(r.fontSizePx - 11) > 0.05) failures.push(`${r.tag}: fontSizePx=${r.fontSizePx}`);
+      };
+
+      for (const vp of viewports) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: vp.mobile,
+        });
+        await cdp.send('Emulation.setTouchEmulationEnabled', {
+          enabled: vp.mobile, ...(vp.mobile ? { maxTouchPoints: 5 } : {}),
+        });
+        const res = await cdp.eval<{ rows: DialRow[]; shifts: ShiftRow[] }>(`
+          const ctx = globalThis.__dialCenter;
+          const cases = ${JSON.stringify(cases)};
+          const modes = ${JSON.stringify(vp.modes)};
+          const vpLabel = '${vp.width}x${vp.height}';
+          const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const rectOf = (el) => {
+            const r = el.getBoundingClientRect();
+            return [r.left, r.top, r.width, r.height];
+          };
+          const rows = [];
+          const shifts = [];
+          ctx.paneBottom.hidden = !modes.includes('bottombar');
+          ctx.paneRail.hidden = !modes.some((m) => m.startsWith('rail-'));
+          for (const dir of ['ltr', 'rtl']) {
+            if (dir === 'rtl') document.documentElement.setAttribute('dir', 'rtl');
+            else document.documentElement.removeAttribute('dir');
+            for (const mode of modes) {
+              const expanded = mode === 'rail-expanded';
+              ctx.paneRail.dataset.expanded = expanded ? 'true' : 'false';
+              ctx.vNav.dataset.expanded = expanded ? 'true' : 'false';
+              const target = mode === 'standalone'
+                ? { pill: ctx.standalonePill, refs: [ctx.standalonePill.triggerElement, ctx.standalonePill.querySelector('[data-part="dial-stage"]')] }
+                : mode === 'bottombar'
+                  ? { pill: ctx.hSlot.pill, refs: [ctx.hSlot.host, ctx.hSlot.btn, ctx.hSlot.pill.querySelector('[data-part="dial-stage"]'), ctx.hPrev, ctx.hNext] }
+                  : { pill: ctx.vSlot.pill, refs: [ctx.vSlot.host, ctx.vSlot.btn, ctx.vSlot.pill.querySelector('[data-part="dial-stage"]'), ctx.vPrev, ctx.vNext] };
+              ctx.setReadout(target.pill, 0);
+              await raf2();
+              await new Promise((r) => setTimeout(r, 20));
+              const baseRects = target.refs.map(rectOf);
+              let maxShiftPx = 0;
+              let cls = 0;
+              const sources = [];
+              const po = new PerformanceObserver((list) => {
+                for (const e of list.getEntries()) {
+                  if (!e.hadRecentInput) {
+                    cls += e.value;
+                    for (const s of e.sources || []) {
+                      sources.push(s.node?.getAttribute?.('data-part') || s.node?.nodeName || 'unknown');
+                    }
+                  }
+                }
+              });
+              po.observe({ type: 'layout-shift', buffered: false });
+              for (const [pct, expected] of cases) {
+                ctx.setReadout(target.pill, pct);
+                await raf2();
+                rows.push({ tag: vpLabel + ' ' + dir + ' ' + mode + ' ' + expected, expected, ...ctx.measure(target.pill) });
+                target.refs.forEach((el, i) => {
+                  const cur = rectOf(el);
+                  for (let k = 0; k < 4; k++) maxShiftPx = Math.max(maxShiftPx, Math.abs(cur[k] - baseRects[i][k]));
+                });
+              }
+              for (const pct of [0, 10, 100, 0]) {
+                ctx.setReadout(target.pill, pct);
+                await raf2();
+                target.refs.forEach((el, i) => {
+                  const cur = rectOf(el);
+                  for (let k = 0; k < 4; k++) maxShiftPx = Math.max(maxShiftPx, Math.abs(cur[k] - baseRects[i][k]));
+                });
+              }
+              await new Promise((r) => setTimeout(r, 20));
+              for (const e of po.takeRecords()) {
+                if (!e.hadRecentInput) cls += e.value;
+              }
+              po.disconnect();
+              shifts.push({ tag: vpLabel + ' ' + dir + ' ' + mode, maxShiftPx: Math.round(maxShiftPx * 1000) / 1000, cls, sources });
+            }
+          }
+          document.documentElement.removeAttribute('dir');
+          return { rows, shifts };
+        `);
+        for (const r of res.rows) checkRow(r, true);
+        for (const s of res.shifts) {
+          if (s.maxShiftPx !== 0) failures.push(`${s.tag}: maxShiftPx=${s.maxShiftPx}`);
+          if (s.cls !== 0) failures.push(`${s.tag}: cls=${s.cls} sources=${s.sources.join(',')}`);
+        }
+      }
+
+      // Density & text-scale presets + default light theme at 443x862 (LTR & RTL).
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      const scaleRows = await cdp.eval<DialRow[]>(`
+        const ctx = globalThis.__dialCenter;
+        const { setTheme, setUserPrefs } = globalThis.__test;
+        const cases = ${JSON.stringify(cases)};
+        const presets = [
+          { d: 0.8, ts: 1, theme: 'terminal-one-dark', scheme: 'dark' },
+          { d: 0.85, ts: 0.85, theme: 'terminal-one-dark', scheme: 'dark' },
+          { d: 0.85, ts: 1, theme: 'terminal-one-dark', scheme: 'dark' },
+          { d: 1, ts: 1.5, theme: 'terminal-one-dark', scheme: 'dark' },
+          { d: 1, ts: 2, theme: 'terminal-one-dark', scheme: 'dark' },
+          { d: 1.15, ts: 1, theme: 'default', scheme: 'light' },
+          { d: 1.15, ts: 1.5, theme: 'default', scheme: 'light' },
+          { d: 1.25, ts: 2, theme: 'terminal-one-dark', scheme: 'dark' },
+        ];
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        ctx.paneBottom.hidden = false;
+        ctx.paneRail.hidden = true;
+        const out = [];
+        for (const p of presets) {
+          setTheme(p.theme);
+          setUserPrefs({ scheme: p.scheme, contrast: 'normal' });
+          document.documentElement.dataset.theme = p.theme;
+          document.documentElement.dataset.scheme = p.scheme;
+          document.documentElement.style.colorScheme = p.scheme;
+          document.documentElement.style.setProperty('--imp-density', String(p.d));
+          document.documentElement.style.setProperty('--imp-text-scale', String(p.ts));
+          for (const dir of ['ltr', 'rtl']) {
+            if (dir === 'rtl') document.documentElement.setAttribute('dir', 'rtl');
+            else document.documentElement.removeAttribute('dir');
+            for (const [pct, expected] of cases) {
+              ctx.setReadout(ctx.hSlot.pill, pct);
+              await raf2();
+              out.push({ tag: 'd=' + p.d + ' ts=' + p.ts + ' ' + p.theme + ' ' + dir + ' ' + expected, expected, ...ctx.measure(ctx.hSlot.pill) });
+            }
+          }
+        }
+        return out;
+      `);
+      for (const r of scaleRows) checkRow(r, false);
+
+      if (shotDir) {
+        await cdp.eval(`
+          const ctx = globalThis.__dialCenter;
+          document.documentElement.removeAttribute('dir');
+          document.documentElement.style.removeProperty('--imp-density');
+          document.documentElement.style.removeProperty('--imp-text-scale');
+          document.documentElement.dataset.theme = 'terminal-one-dark';
+          document.documentElement.dataset.scheme = 'dark';
+          document.documentElement.style.colorScheme = 'dark';
+          ctx.setReadout(ctx.standalonePill, 0);
+          ctx.setReadout(ctx.hSlot.pill, 0);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        const s = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+        writeFileSync(join(shotDir, 'dial_center_443x862.png'), Buffer.from(s.data, 'base64'));
+      }
+
+      assert.deepEqual(failures, [], `dial centering failures (${failures.length}):\n${failures.slice(0, 30).join('\n')}`);
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
+      await cdp.eval(`
+        const ctx = globalThis.__dialCenter;
+        const { setTheme, setUserPrefs } = globalThis.__test;
+        if (ctx) {
+          ctx.root.remove();
+          for (const l of ctx.links) l.remove();
+          delete globalThis.__dialCenter;
+        }
+        document.documentElement.removeAttribute('dir');
+        document.documentElement.style.removeProperty('--imp-density');
+        document.documentElement.style.removeProperty('--imp-text-scale');
+        document.documentElement.style.colorScheme = '';
+        setTheme('default');
+        setUserPrefs({ scheme: 'light', contrast: 'normal' });
+        document.documentElement.dataset.theme = 'default';
+        document.documentElement.dataset.scheme = 'light';
+      `).catch(() => {});
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
+  });
 });

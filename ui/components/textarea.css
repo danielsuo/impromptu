@@ -1,4 +1,3 @@
-/* Cohort-S Component #8: <imp-textarea> — auto-growing Light-DOM multiline text input (ui/SPEC.md §§2.5, 7.1, 7.3 #8). */
 @layer components {
   @scope (imp-textarea) {
     :scope {
@@ -47,7 +46,8 @@
       resize: none;
       overflow-x: hidden;
       overflow-y: hidden;
-      overscroll-behavior: contain;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
       -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
       outline: none;

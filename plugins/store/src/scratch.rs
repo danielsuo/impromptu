@@ -210,6 +210,7 @@ pub(crate) fn simulate_scratch_on_backend(
             tags: Vec::new(),
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(cap),
         })? {
             StoreReadResult::Nodes(ns) => ns,
@@ -315,6 +316,7 @@ fn compute_diff(scratch: &Store, before: &BeforeSnapshot<'_>) -> Result<ScratchD
         tags: Vec::new(),
         any_tags: Vec::new(),
         exclude_tags: Vec::new(),
+        order_by: None,
         limit: Some(before.cap),
     })? {
         StoreReadResult::Nodes(ns) => ns,

@@ -67,7 +67,7 @@ use crate::api_tags::{
 };
 use crate::api_tasks::{
     handle_get_task, handle_get_tasks, handle_get_tasks_summary, handle_patch_task,
-    handle_post_task, handle_post_task_decide, handle_post_task_link,
+    handle_post_task, handle_post_task_decide, handle_post_task_link, handle_post_task_nudge,
     handle_post_task_proposal_resolve, handle_post_tasks_organize,
 };
 use crate::auth::{handle_get_auth_status, handle_post_auth_login, handle_post_auth_logout};
@@ -86,6 +86,7 @@ use impromptu_swarm::{
     actor_get, actor_patch_spec, actor_to_ui_json, agent_list, collect_registered_agent_types,
     default_ui_order_for_type, list_active_waits, plan_waiting_tag_ops_async, reply_in_store,
     require_canonical_write_edge_kind, set_waiting_on_typed, steer_in_store,
+    validate_message_view_before_commit_async, validate_message_view_tags, validate_source_view,
     validate_waiting_before_commit_async, validate_waiting_tags, Actor, AgentTypeId,
     ConversationMessage, ReplyReq, SetWaitingOnReq, SteerReq, WaitingError,
     DEFAULT_AGENT_TYPE_UI_ORDER, EDGE_KIND_ABOUT, EDGE_KIND_REPLIES_TO, EVENT_KIND_STEER,
@@ -383,8 +384,8 @@ fn execute_snapshot_with_telemetry_fallback(
             let mut snap = store.read_snapshot(primary_reads.clone())?;
             for ((idx, rd), mut res) in primary_indices
                 .into_iter()
-                .zip(primary_reads.into_iter())
-                .zip(snap.results.into_iter())
+                .zip(primary_reads)
+                .zip(snap.results)
             {
                 if let StoreRead::TableGet { ref table, .. } | StoreRead::TableQuery { ref table, .. } = rd {
                     if is_telemetry_sibling_table(table) && is_empty_table_result(&res) {
@@ -427,6 +428,7 @@ async fn handle_post_read(
     let sid = extract_and_strip_store_id(&q, &mut val)?;
     let req: StoreRead =
         serde_json::from_value(val).map_err(|e| ApiErr::bad(format!("invalid read JSON: {e}")))?;
+    req.validate_bounded_edges().map_err(ApiErr::bad)?;
     let target = resolve_target_store(&s, sid.as_deref())?;
     let (meta, result) = blocking(move || match req {
         StoreRead::Snapshot { reads } => {
@@ -585,6 +587,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/inbox/{id}/respond", post(handle_post_inbox_respond))
         .route("/api/tasks", get(handle_get_tasks).post(handle_post_task))
         .route("/api/tasks/summary", get(handle_get_tasks_summary))
+        .merge(crate::tasks_pipeline::tasks_pipeline_routes())
         .route("/api/tasks/organize", post(handle_post_tasks_organize))
         .route(
             "/api/tasks/proposals/{id}/resolve",
@@ -593,6 +596,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/tasks/{id}", get(handle_get_task).patch(handle_patch_task))
         .route("/api/tasks/{id}/link", post(handle_post_task_link))
         .route("/api/tasks/{id}/decide", post(handle_post_task_decide))
+        .route("/api/tasks/{id}/nudge", post(handle_post_task_nudge))
         .route("/api/friction", get(handle_get_friction))
         .route("/api/friction/dismiss", post(handle_post_friction_dismiss))
         .route(
@@ -758,6 +762,7 @@ async fn handle_post_node_route(
     let existed = eid.as_deref().and_then(|nid| store.node_get(nid).ok().flatten()).is_some();
     let id = eid.unwrap_or_else(|| next_node_id(now_epoch_ms()));
     validate_waiting_tags(&req.tags).map_err(ApiErr::bad)?;
+    validate_message_view_tags(&req.tags).map_err(ApiErr::bad)?;
     let tags = normalize_tags(&req.tags).map_err(ApiErr::bad)?;
     let pre =
         req.expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
@@ -1042,6 +1047,9 @@ async fn handle_post_reply_route(
         return Err(ApiErr::bad(
             "store parameter is not supported on /api/reply; switch stores via POST /api/store",
         ));
+    }
+    if let Some(ref sv) = req.source_view {
+        validate_source_view(sv).map_err(ApiErr::bad)?;
     }
     let sid = extract_store_id_param(&q, None)?;
     let boot_id = s.boot_id.clone();
@@ -1945,6 +1953,7 @@ async fn handle_post_commit(
     }
     let sf = Some(target.store.scoped_state_fn(&rbac_caller));
     validate_waiting_before_commit_async(&rbac_caller, &ops, &sf).await.map_err(ApiErr::bad)?;
+    validate_message_view_before_commit_async(&ops, &sf).await.map_err(ApiErr::bad)?;
     rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &sf)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;

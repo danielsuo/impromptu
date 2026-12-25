@@ -96,11 +96,13 @@ const U = undefined, N = null, K = Object.keys, H = Object.hasOwn, A = Array.isA
   },
   stepAt = (e: Entity | undefined, t: string, n: OpBag, r: number) => step(e, t, n, Math.max((e as NodeRecord)?.updated_at ?? 0, r)),
   mintUuidV7 = (r = Date.now()): string => {
-    let e = Math.max(0, Math.trunc(r)), t = crypto.randomUUID();
-    if (e > lMs) { lMs = e; lSq = parseInt(t.slice(15, 18), 16); }
+    const e = Math.max(0, Math.trunc(r));
+    const b = crypto.getRandomValues(new Uint16Array(5));
+    const p = (x: number, k = 4) => x.toString(16).padStart(k, '0');
+    if (e > lMs) { lMs = e; lSq = b[0]! & 0xfff; }
     else if (!(lSq = (lSq + 1) & 0xfff)) lMs++;
-    let n = lMs.toString(16).padStart(12, '0');
-    return `${n.slice(0, 8)}-${n.slice(8)}-7${lSq.toString(16).padStart(3, '0')}${t.slice(18)}`;
+    const n = p(lMs, 12);
+    return `${n.slice(0, 8)}-${n.slice(8)}-7${p(lSq, 3)}-${p((b[1]! & 0x3fff) | 0x8000)}-${p(b[2]!)}${p(b[3]!)}${p(b[4]!)}`;
   },
   sqlLike = (s: string, t: string): boolean => {
     let n = 0, e = 0, r = -1, a = 0;

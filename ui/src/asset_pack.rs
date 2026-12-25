@@ -433,6 +433,8 @@ impl AssetManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiVersionResponse {
     pub build_id: String,
+    pub server_version: String,
+    pub server_update: Option<impromptu_services::auto_update::ServerUpdateSummary>,
     pub ui_version: String,
     pub ui_build_id: String,
     pub css_build_id: String,
@@ -440,6 +442,8 @@ pub struct ApiVersionResponse {
     pub asset_manifest_hash: String,
     pub schema_version: u64,
     pub min_client_schema: u64,
+    pub read_only: bool,
+    pub plugins: Vec<impromptu_services::auto_update::PluginVersionReport>,
 }
 
 static EMBEDDED_MANIFEST: OnceLock<AssetManifest> = OnceLock::new();
@@ -587,7 +591,7 @@ pub(crate) fn load_asset_manifest(frontend_dir: Option<&Path>) -> Result<AssetMa
 pub(crate) fn build_id_for_manifest(asset_manifest_hash: &str) -> String {
     match option_env!("IMP_BUILD_ID") {
         Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
-        _ => format!("{}-{asset_manifest_hash}", env!("CARGO_PKG_VERSION")),
+        _ => format!("{}-{asset_manifest_hash}", crate::upgrade::build_version()),
     }
 }
 
@@ -1124,33 +1128,69 @@ pub(crate) fn read_service_worker(
     })
 }
 
-/// `GET /api/version` — returns `{ build_id, ui_version, ui_build_id, css_build_id, hot_reload_watching, asset_manifest_hash, schema_version, min_client_schema }`
-/// with `Cache-Control: no-store`.
+/// `GET /api/version` — returns server, UI, schema, and bounded plugin version/update metadata
+/// with `Cache-Control: no-store`, `Vary: Cookie, Authorization`, and zero outbound probes.
 pub(crate) async fn handle_get_version(
     State(s): State<AppState>,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
-    run_json_for_store(&s, q.get("store_id").map(String::as_str), |cfg, target| {
-        let meta = target.store.sync_meta()?;
-        let overlay = cfg.ui_asset_overlay();
-        let manifest = load_asset_manifest_for_overlay(&overlay)?;
-        let fp = crate::hot_reload::compute_ui_build_fingerprint(cfg);
-        let build_id = build_id_for_manifest(&manifest.asset_manifest_hash);
-        Ok((
-            StatusCode::OK,
-            ApiVersionResponse {
-                build_id,
-                ui_version: fp.ui_build_id.clone(),
-                ui_build_id: fp.ui_build_id,
-                css_build_id: fp.css_build_id,
-                hot_reload_watching: cfg.hot_reload,
-                asset_manifest_hash: manifest.asset_manifest_hash.clone(),
-                schema_version: meta.schema_version,
-                min_client_schema: MIN_CLIENT_SCHEMA_VERSION,
-            },
-        ))
-    })
-    .await
+    let read_only = matches!(
+        auth.as_ref().map(|e| &e.0),
+        Some(crate::auth::AuthContext::Device(d))
+            if !d.has_scope(crate::device_auth::DeviceScope::Owner)
+    );
+    let server_update = s.effective_checker.as_ref().map(|_| {
+        let st = crate::upgrade::normalize_update_status(
+            s.cfg.allow_remote,
+            s.cfg.upgrade.allow_remote,
+            s.update_status.borrow().clone(),
+        );
+        impromptu_services::auto_update::summarize_server_update(&st, !read_only)
+    });
+    let active_store_id = s.active.borrow().store_id.clone();
+    let versions = s.plugin_host.versions().clone();
+    let mut resp = run_json_for_store(
+        &s,
+        q.get("store_id").map(String::as_str),
+        move |cfg, target| {
+            let meta = target.store.sync_meta()?;
+            let overlay = cfg.ui_asset_overlay();
+            let manifest = load_asset_manifest_for_overlay(&overlay)?;
+            let fp = crate::hot_reload::compute_ui_build_fingerprint(cfg);
+            let build_id = build_id_for_manifest(&manifest.asset_manifest_hash);
+            let registered = if target.store_id == active_store_id {
+                versions.snapshot()
+            } else {
+                versions.host_snapshot()
+            };
+            let plugins =
+                crate::plugin_graph::collect_plugin_version_reports(&target.store, cfg, &registered);
+            Ok((
+                StatusCode::OK,
+                ApiVersionResponse {
+                    build_id,
+                    server_version: crate::upgrade::build_version().to_string(),
+                    server_update,
+                    ui_version: fp.ui_build_id.clone(),
+                    ui_build_id: fp.ui_build_id,
+                    css_build_id: fp.css_build_id,
+                    hot_reload_watching: cfg.hot_reload,
+                    asset_manifest_hash: manifest.asset_manifest_hash.clone(),
+                    schema_version: meta.schema_version,
+                    min_client_schema: MIN_CLIENT_SCHEMA_VERSION,
+                    read_only,
+                    plugins,
+                },
+            ))
+        },
+    )
+    .await?;
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    Ok(resp)
 }
 
 pub(crate) struct ShellRenderArgs<'a> {
@@ -1172,6 +1212,8 @@ pub(crate) struct ShellRenderArgs<'a> {
     pub(crate) viewer_user: &'a str,
     pub(crate) viewer_from_header: bool,
     pub(crate) base_path: &'a str,
+    pub(crate) requested_view: Option<&'a str>,
+    pub(crate) configured_default_view: Option<&'a str>,
 }
 
 pub(crate) struct StaticShellRenderArgs<'a> {
@@ -1398,6 +1440,8 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         viewer_user,
         viewer_from_header,
         base_path,
+        requested_view,
+        configured_default_view,
     } = args;
     if manifest.asset_url("ui/theme.css").is_none() {
         return Err("manifest missing ui/theme.css".into());
@@ -1452,11 +1496,26 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
     let shell_name = shell_plugin
         .filter(|b| b.is_first_party())
         .map(|b| b.name.as_str());
+    // Link only the shell plugin, the active route's 1P plugin (zero-FOUC deep-links like
+    // `/?view=tasks`), and pure CSS-only 1P plugins without a JS `entry_url`; inactive Ring 1
+    // plugins attach their stylesheets lazily via `ensurePluginStyles` alongside `import(entryUrl)`.
+    let active_css_plugin = resolve_active_route_preload_plugin(
+        enabled_plugins,
+        requested_view,
+        configured_default_view,
+    )
+    .and_then(|idx| enabled_plugins.get(idx))
+    .filter(|b| b.is_first_party() && Some(b.name.as_str()) != shell_name)
+    .map(|b| b.name.as_str());
     for bundle in enabled_plugins {
         if !bundle.is_first_party() || Some(bundle.name.as_str()) == shell_name {
             continue;
         }
-        append_plugin_css(&mut head_links, bundle);
+        let is_active = active_css_plugin == Some(bundle.name.as_str());
+        let is_css_only = bundle.entry_url.is_none() && bundle.boot_url.is_none();
+        if is_active || is_css_only {
+            append_plugin_css(&mut head_links, bundle);
+        }
     }
     // Flatten multi-hop ES module waterfalls into one parallel fetch wave (excluding lazy assets).
     for href in modulepreloads {
@@ -2851,6 +2910,8 @@ pub(crate) async fn handle_shell(
         viewer_user: &viewer_user,
         viewer_from_header,
         base_path: &s.cfg.base_path,
+        requested_view: requested_view.as_deref(),
+        configured_default_view: shell_assets.default_view.as_deref(),
     })
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
@@ -4951,6 +5012,407 @@ impl MvpPluginBundle {
     pub(crate) const fn is_first_party(&self) -> bool {
         self.provenance.is_first_party()
     }
+
+    pub(crate) const fn trust_ring(&self) -> impromptu_services::blocks::TrustRing {
+        self.provenance.ring
+    }
+
+    pub(crate) const fn browser_trust(&self) -> impromptu_services::blocks::BrowserTrust {
+        self.provenance.trust
+    }
+
+    pub(crate) const fn is_tainted(&self) -> bool {
+        self.provenance.tainted
+    }
+
+    pub(crate) const fn widgets_granted(&self) -> bool {
+        self.provenance.widgets_granted
+    }
+
+    pub(crate) fn read_tree_asset_utf8(&self, rel: &str, max_bytes: usize) -> Option<String> {
+        let asset = self.tree.as_deref()?.get_asset(rel)?;
+        if asset.raw.len() > max_bytes {
+            return None;
+        }
+        std::str::from_utf8(&asset.raw).ok().map(str::to_string)
+    }
+
+    pub(crate) fn has_tree_key(&self, rel: &str) -> bool {
+        self.tree
+            .as_deref()
+            .is_some_and(|t| t.keys.binary_search_by(|k| k.as_str().cmp(rel)).is_ok())
+    }
+
+    pub(crate) fn view_json_tree_keys(&self) -> Vec<String> {
+        let Some(t) = self.tree.as_deref() else {
+            return Vec::new();
+        };
+        t.keys
+            .iter()
+            .filter(|k| {
+                k.strip_prefix("ui/views/")
+                    .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".view.json"))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Discovered prebuilt view carrier for an enabled plugin (wraps its cached `MvpPluginBundle` plus
+/// any confined `widgets/*.view.json` and inline `mode = "spec"` `[[widgets]]` not in `ui/`).
+#[derive(Clone)]
+pub(crate) struct DiscoveredPluginViewsSource {
+    pub bundle: MvpPluginBundle,
+    pub extra_view_files: Vec<(String, String)>,
+    pub inline_spec_widgets: Vec<impromptu_core::plugin::WidgetDecl>,
+    pub legacy_widget_kinds: BTreeSet<String>,
+}
+
+const MAX_DISCOVERED_VIEW_FILES: usize = 64;
+
+fn collect_tree_widget_view_specs(tree: &CachedPluginTree, label: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for k in &tree.keys {
+        if !k
+            .strip_prefix("widgets/")
+            .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".view.json"))
+        {
+            continue;
+        }
+        if out.len() >= MAX_DISCOVERED_VIEW_FILES {
+            break;
+        }
+        if let Some(asset) = tree.get_asset(k) {
+            if asset.raw.len() > crate::surface_verify::MAX_VIEW_SPEC_BYTES {
+                eprintln!(
+                    "[impromptu-ui] warning: skipping '{k}' in {label}: {} B exceeds {} B limit",
+                    asset.raw.len(),
+                    crate::surface_verify::MAX_VIEW_SPEC_BYTES
+                );
+                continue;
+            }
+            match std::str::from_utf8(&asset.raw) {
+                Ok(s) => out.push((k.clone(), s.to_string())),
+                Err(_) => eprintln!("[impromptu-ui] warning: skipping '{k}' in {label}: invalid UTF-8"),
+            }
+        }
+    }
+    out
+}
+
+fn load_cached_plugin_widgets_views(plugin_dir: &Path, plugin: &str) -> Vec<(String, String)> {
+    const WIDGETS_SUBDIR: &[(&str, bool)] = &[("widgets", true)];
+    static DISK_PLUGIN_WIDGETS: OnceLock<DiskPluginTreeCache> = OnceLock::new();
+    let Some(tree) = load_cached_asset_tree_disk(&DISK_PLUGIN_WIDGETS, plugin_dir, WIDGETS_SUBDIR)
+    else {
+        return Vec::new();
+    };
+    collect_tree_widget_view_specs(&tree, plugin)
+}
+
+fn collect_embedded_widget_view_specs(pack: &EmbeddedPluginAssetPack) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = pack
+        .assets
+        .iter()
+        .filter(|(rel, bytes)| {
+            rel.strip_prefix("widgets/")
+                .is_some_and(|r| !r.contains('/') && is_clean_segment(r) && r.ends_with(".view.json"))
+                && bytes.len() <= crate::surface_verify::MAX_VIEW_SPEC_BYTES
+        })
+        .filter_map(|(rel, bytes)| {
+            std::str::from_utf8(bytes).ok().map(|s| ((*rel).to_string(), s.to_string()))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.truncate(MAX_DISCOVERED_VIEW_FILES);
+    out
+}
+
+fn extract_legacy_widget_meta(
+    plugin: &str,
+    widgets: Vec<impromptu_core::plugin::WidgetDecl>,
+    widgets_granted: bool,
+) -> (Vec<impromptu_core::plugin::WidgetDecl>, BTreeSet<String>) {
+    if !widgets_granted || widgets.is_empty() {
+        return (Vec::new(), BTreeSet::new());
+    }
+    let prefix = impromptu_services::blocks::plugin_block_prefix(plugin);
+    let mut kinds = BTreeSet::new();
+    let mut inline = Vec::new();
+    for w in widgets {
+        let rk = w.kind.trim();
+        if !rk.is_empty() {
+            let full = if rk.contains('.') {
+                rk.to_string()
+            } else {
+                format!("{prefix}.{}", rk.to_ascii_lowercase())
+            };
+            kinds.insert(full);
+        }
+        if w.infer_mode() == impromptu_core::plugin::WidgetMode::Spec
+            && w.entry.as_deref().is_none_or(|s| s.trim().is_empty())
+            && w.spec.is_some()
+        {
+            inline.push(w);
+        }
+    }
+    (inline, kinds)
+}
+
+fn empty_view_only_bundle(
+    name: String,
+    provenance: mvp_blocks::PluginProvenance,
+    tree: Option<Arc<CachedPluginTree>>,
+) -> MvpPluginBundle {
+    let tree_sha16 = tree
+        .as_deref()
+        .map_or_else(|| mvp_blocks::manifest_sha16(&name), |t| t.tree_sha16.clone());
+    MvpPluginBundle {
+        name,
+        tree_sha16,
+        provenance,
+        boot_url: None,
+        entry_url: None,
+        layout_url: None,
+        style_urls: Vec::new(),
+        style_bundle_url: None,
+        omnibox: MvpPluginOmniboxManifest::default(),
+        layouts: Vec::new(),
+        pages: Vec::new(),
+        blocks: Vec::new(),
+        tree,
+        esm_pack: None,
+    }
+}
+
+/// Loads stamp-cached direct `widgets/<slug>.view.json` files under `ui_dir` (ignoring `.trash/`,
+/// `exports/`, subdirectories, dotfiles, symlinks, and files `> 32 KiB`).
+pub(crate) fn load_cached_user_widget_view_specs(ui_dir: &Path) -> (String, Vec<(String, String)>) {
+    let Some(tree) = load_cached_user_tree_disk(ui_dir) else {
+        return (String::new(), Vec::new());
+    };
+    let out = collect_tree_widget_view_specs(&tree, "ui_dir");
+    (tree.tree_sha16.clone(), out)
+}
+
+/// Discovers enabled, provenance-filtered plugin bundles plus prebuilt-view-only plugins (cached
+/// by `read_cache`, manifest stamps, and `CachedPluginTree` — zero per-request directory walk).
+pub(crate) fn discover_enabled_plugin_bundles_for_views(
+    store: &impromptu_store::Store,
+    store_path: &Path,
+    read_cache: &crate::services::UiReadCache,
+    cfg: &crate::ServerConfig,
+    overlay: &UiAssetOverlay,
+) -> Result<Vec<DiscoveredPluginViewsSource>, String> {
+    let lookup = PluginAssetLookup {
+        store,
+        store_path,
+        read_cache,
+        cfg_path: cfg.config_path.as_deref(),
+        plugin_roots: &cfg.plugin_roots,
+        builtin_roots: &cfg.builtin_plugin_roots,
+        embedded_packs: &cfg.embedded_plugin_assets,
+        overlay,
+    };
+    let (bundles, _, _) = discover_mvp_plugin_bundles(&lookup)?;
+    let reg = lookup.registry()?;
+    let cfg_snap = mvp_blocks::ConfigPolicySnapshot::load(lookup.cfg_path)?;
+    let verify_ctx = mvp_blocks::DiskVerifyContext {
+        builtin_roots: lookup.builtin_roots,
+        cfg_path: lookup.cfg_path,
+        store_path: lookup.store_path,
+        disabled: &reg.disabled,
+        cfg_snap: &cfg_snap,
+    };
+    struct DiskViewMeta {
+        dir: PathBuf,
+        prov: mvp_blocks::PluginProvenance,
+        inline: Vec<impromptu_core::plugin::WidgetDecl>,
+        legacy_kinds: BTreeSet<String>,
+    }
+    let mut dirs_by_name: HashMap<String, DiskViewMeta> = HashMap::new();
+    let mut overlay_rejected = BTreeSet::new();
+    for rec in &reg.records {
+        let name = rec.record.name.as_str();
+        if !rec.record.enabled
+            || rec.record.removed
+            || reg.disabled.contains(name)
+            || rec.record.path.is_empty()
+            || dirs_by_name.contains_key(name)
+            || !is_valid_plugin_ident(name)
+        {
+            continue;
+        }
+        let has_emb = lookup.embedded_packs.iter().any(|p| p.plugin == name);
+        let Some(pdir) = record_plugin_dir(&rec.record.path) else {
+            continue;
+        };
+        let eff_dir = if overlay.root.is_some() {
+            match overlay.overlay_plugin_dir_checked(name) {
+                OverlayDir::Rejected => {
+                    overlay_rejected.insert(name.to_string());
+                    continue;
+                }
+                OverlayDir::Present(ov_dir) => ov_dir,
+                OverlayDir::Absent => {
+                    if mvp_blocks::should_isolate_embedded_from_disk(
+                        true,
+                        has_emb,
+                        name,
+                        Some(&pdir),
+                        lookup.cfg_path,
+                        lookup.store_path,
+                        &cfg_snap,
+                    ) {
+                        continue;
+                    }
+                    pdir.clone()
+                }
+            }
+        } else {
+            pdir.clone()
+        };
+        if let Some(v) =
+            mvp_blocks::verify_disk_plugin_dir(&pdir, name, &rec.record.source, has_emb, &verify_ctx)
+        {
+            let (inline, legacy_kinds) =
+                extract_legacy_widget_meta(name, v.spec.widgets, v.provenance.widgets_granted);
+            dirs_by_name.insert(
+                name.to_string(),
+                DiskViewMeta { dir: eff_dir, prov: v.provenance, inline, legacy_kinds },
+            );
+        }
+    }
+    let emb_widget_meta = |pack: &EmbeddedPluginAssetPack, granted: bool| {
+        if !granted {
+            return (Vec::new(), BTreeSet::new());
+        }
+        let widgets = mvp_blocks::embedded_pack_raw_toml(pack)
+            .and_then(|raw| {
+                impromptu_core::plugin::parse_plugin_manifest_str(
+                    pack.plugin,
+                    Path::new(""),
+                    raw,
+                    None,
+                )
+                .ok()
+            })
+            .map(|(s, _)| s.widgets)
+            .unwrap_or_default();
+        extract_legacy_widget_meta(pack.plugin, widgets, granted)
+    };
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<DiscoveredPluginViewsSource> = Vec::with_capacity(bundles.len());
+    for bundle in bundles {
+        seen.insert(bundle.name.clone());
+        let allowed = bundle.is_first_party() || bundle.widgets_granted();
+        let (extra_view_files, inline_spec_widgets, legacy_widget_kinds) =
+            if let Some(dm) = dirs_by_name.get(&bundle.name) {
+                let files = if allowed {
+                    load_cached_plugin_widgets_views(&dm.dir, &bundle.name)
+                } else {
+                    Vec::new()
+                };
+                let (inl, lk) = if bundle.widgets_granted() {
+                    (dm.inline.clone(), dm.legacy_kinds.clone())
+                } else {
+                    (Vec::new(), BTreeSet::new())
+                };
+                (files, inl, lk)
+            } else if let Some(pack) = lookup.embedded_packs.iter().find(|p| p.plugin == bundle.name)
+            {
+                let files = if !allowed {
+                    Vec::new()
+                } else if let OverlayDir::Present(ov_dir) =
+                    overlay.overlay_plugin_dir_checked(&bundle.name)
+                {
+                    load_cached_plugin_widgets_views(&ov_dir, &bundle.name)
+                } else {
+                    collect_embedded_widget_view_specs(pack)
+                };
+                let (inl, lk) = emb_widget_meta(pack, bundle.widgets_granted());
+                (files, inl, lk)
+            } else {
+                (Vec::new(), Vec::new(), BTreeSet::new())
+            };
+        out.push(DiscoveredPluginViewsSource {
+            bundle,
+            extra_view_files,
+            inline_spec_widgets,
+            legacy_widget_kinds,
+        });
+    }
+    let tree_has_ui_views = |tree: Option<&CachedPluginTree>| {
+        tree.is_some_and(|t| {
+            t.keys.iter().any(|k| {
+                k.strip_prefix("ui/views/")
+                    .is_some_and(|r| !r.contains('/') && r.ends_with(".view.json"))
+            })
+        })
+    };
+    // Also surface enabled plugins that ship only `ui/views/*.view.json`, `widgets/*.view.json`,
+    // or inline `mode = "spec"` `[[widgets]]` without a main-frame JS entry or `[[ui.pages]]`.
+    for (name, dm) in dirs_by_name {
+        if seen.contains(&name) || (!dm.prov.is_first_party() && !dm.prov.widgets_granted) {
+            continue;
+        }
+        let tree = load_cached_plugin_tree_disk(&dm.dir);
+        let extra_view_files = load_cached_plugin_widgets_views(&dm.dir, &name);
+        if !tree_has_ui_views(tree.as_deref())
+            && extra_view_files.is_empty()
+            && dm.inline.is_empty()
+        {
+            continue;
+        }
+        seen.insert(name.clone());
+        out.push(DiscoveredPluginViewsSource {
+            bundle: empty_view_only_bundle(name, dm.prov, tree),
+            extra_view_files,
+            inline_spec_widgets: dm.inline,
+            legacy_widget_kinds: dm.legacy_kinds,
+        });
+    }
+    for pack in lookup.embedded_packs {
+        let name = pack.plugin;
+        if seen.contains(name)
+            || overlay_rejected.contains(name)
+            || reg.disabled.contains(name)
+            || !is_valid_plugin_ident(name)
+        {
+            continue;
+        }
+        let fb_toml = fallback_manifest_for_embedded_pack(pack, &reg.records, &verify_ctx);
+        let prov = mvp_blocks::derive_embedded_provenance(pack, fb_toml.as_deref(), &cfg_snap);
+        if !prov.is_first_party() && !prov.widgets_granted {
+            continue;
+        }
+        let (tree, extra_view_files) = match overlay.overlay_plugin_dir_checked(name) {
+            OverlayDir::Rejected => continue,
+            OverlayDir::Present(ov_dir) => (
+                load_cached_plugin_tree_disk(&ov_dir),
+                load_cached_plugin_widgets_views(&ov_dir, name),
+            ),
+            OverlayDir::Absent => (
+                load_cached_plugin_tree_embedded(pack),
+                collect_embedded_widget_view_specs(pack),
+            ),
+        };
+        let (inline_spec_widgets, legacy_widget_kinds) = emb_widget_meta(pack, prov.widgets_granted);
+        if !tree_has_ui_views(tree.as_deref())
+            && extra_view_files.is_empty()
+            && inline_spec_widgets.is_empty()
+        {
+            continue;
+        }
+        out.push(DiscoveredPluginViewsSource {
+            bundle: empty_view_only_bundle(name.to_string(), prov, tree),
+            extra_view_files,
+            inline_spec_widgets,
+            legacy_widget_kinds,
+        });
+    }
+    out.sort_by(|a, b| a.bundle.name.cmp(&b.bundle.name));
+    Ok(out)
 }
 
 struct PluginAssetLookup<'a> {
@@ -5520,13 +5982,20 @@ fn resolve_active_route_preload_plugin(
                 .enumerate()
                 .flat_map(|(idx, b)| b.pages.iter().map(move |p| (idx, b, p)))
                 .min_by(|(_, ba, pa), (_, bb, pb)| {
+                    let sec = |b: &MvpPluginBundle, p: &crate::mvp_pages::MvpPluginPageDecl| {
+                        b.name == "workbench"
+                            && p.id != "settings"
+                            && p.nav == impromptu_services::contracts::arch_pages::MvpPageNav::None
+                    };
                     (
+                        sec(ba, pa),
                         pa.default_priority,
                         pa.nav_order,
                         pa.id.as_str(),
                         ba.name.as_str(),
                     )
                         .cmp(&(
+                            sec(bb, pb),
                             pb.default_priority,
                             pb.nav_order,
                             pb.id.as_str(),
@@ -5791,7 +6260,7 @@ fn build_omnibox_and_layouts(
     };
     let mut layouts = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    for item in root_layouts.into_iter().chain(ui_layouts.into_iter()) {
+    for item in root_layouts.into_iter().chain(ui_layouts) {
         let Some(id) = clean_opt_str(item.id).or_else(|| clean_opt_str(item.name)) else {
             continue;
         };
@@ -7533,7 +8002,7 @@ icon = "eye"
             ("flywheel", include_str!("../../plugins/flywheel/plugin.toml"), &["flywheel"]),
             ("diff", include_str!("../../plugins/diff/plugin.toml"), &["diff"]),
             ("models", include_str!("../../plugins/models/plugin.toml"), &["quota"]),
-            ("workbench", include_str!("../../plugins/workbench/plugin.toml"), &["settings"]),
+            ("workbench", include_str!("../../plugins/workbench/plugin.toml"), &["settings", "drafts"]),
             ("speech2text", include_str!("../../plugins/speech2text/plugin.toml"), &[]),
         ];
         for &(plugin, raw, expected_ids) in first_party {
@@ -7589,6 +8058,9 @@ icon = "eye"
         assert_eq!(wb.pages[0].nav, MvpPageNav::Actions);
         assert_eq!(wb.pages[0].nav_order, 100);
         assert_eq!(wb.pages[0].default_priority, 1000);
+        assert_eq!(wb.pages[1].nav, MvpPageNav::None);
+        assert_eq!(wb.pages[1].default_priority, 999);
+        assert_eq!(wb.pages[1].widget.as_deref(), Some("workbench.drafts"));
 
         let diff_raw = include_str!("../../plugins/diff/plugin.toml");
         let diff = parse_mvp_plugin_toml_meta_checked("diff", diff_raw).unwrap();
@@ -8024,8 +8496,9 @@ slash = "work"
         let by_name: HashMap<&str, &MvpPluginBundle> =
             bundles.iter().map(|b| (b.name.as_str(), b)).collect();
 
-        assert_eq!(by_name["workbench"].pages.len(), 1);
+        assert_eq!(by_name["workbench"].pages.len(), 2);
         assert_eq!(by_name["workbench"].pages[0].id, "settings");
+        assert_eq!(by_name["workbench"].pages[1].id, "drafts");
 
         assert_eq!(by_name["zeta"].pages.len(), 1);
         assert_eq!(by_name["zeta"].pages[0].id, "tasks");

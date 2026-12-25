@@ -1,5 +1,6 @@
 // Shared mobile virtual-keyboard scroll-anchoring, inactive-pane containment & pauseable ResizeObserver helpers.
-import { isEditableElement } from '../core/focus';
+import { getActiveModalRoot, isEditableElement } from '../core/focus';
+import { type SpringController, isHydrating, isReducedMotion, spring } from '../core/motion';
 import type { VirtualRange, Virtualizer } from '../core/virtual';
 
 export const KB_INSET_THRESHOLD_PX = 80;
@@ -73,10 +74,7 @@ interface DocTouchTracker {
 }
 const touchTrackers = new WeakMap<Document, DocTouchTracker>();
 
-/**
- * Shares one passive document-level touch tracker across all anchored scrollers so individual
- * `<imp-scroll>` elements without `onRefresh` attach zero `touch*` listeners of their own.
- */
+// Shared passive document touch tracker for anchored scrollers.
 function acquireTouchTracker(doc: Document | null | undefined, win: Window | null): { readonly isScrolling: (el: HTMLElement) => boolean; readonly release: () => void } | null {
   if (!doc || typeof doc.addEventListener !== 'function') return null;
   let tr = touchTrackers.get(doc);
@@ -137,7 +135,6 @@ const parsePx = (v: string): number => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
-/** Returns true on compact (<= 768px) or coarse-pointer viewports where a soft keyboard can appear. */
 export function isMobileKeyboardViewport(win: Window | null | undefined): boolean {
   if (!win) return false;
   const w = win.innerWidth || win.document?.documentElement?.clientWidth || 0;
@@ -149,14 +146,13 @@ export function isMobileKeyboardViewport(win: Window | null | undefined): boolea
   }
 }
 
-/** Returns true when `el` is an editable control or embedded frame that can summon a soft keyboard. */
 export function isKeyboardFocusTarget(el: Element | null | undefined): boolean {
   if (!el) return false;
   if (isEditableElement(el)) return true;
   return el.tagName === 'IFRAME';
 }
 
-/** Reads deduplicated visual-viewport / `--imp-inset-kb` insets without jittering on address-bar micro-resizes. */
+/** Reads deduplicated visual-viewport / `--imp-inset-kb` insets. */
 export function readVisualViewportInsets(
   doc: Document,
   win: Window | null | undefined,
@@ -188,11 +184,7 @@ export function readVisualViewportInsets(
   };
 }
 
-/**
- * Pure bottom-edge scroll-anchor state machine for mobile virtual-keyboard rise, resize, and dismiss.
- * Preserves pre-clamp remainders and recovers browser-clamped `scrollTop` when a container grows back,
- * so open -> resize -> dismiss round-trips return to the exact prior offset unless the user scrolls.
- */
+/** Bottom-edge scroll-anchor state machine for mobile virtual-keyboard resize. */
 export class KeyboardScrollAnchor {
   private _lastCh = 0;
   private _lastCw = 0;
@@ -216,21 +208,10 @@ export class KeyboardScrollAnchor {
   }
 
   reset(): void {
-    this._lastCh = 0;
-    this._lastCw = 0;
-    this._lastVw = 0;
-    this._lastVh = 0;
-    this._lastTop = 0;
-    this._hidden = false;
-    this._kbShrink = 0;
-    this._deficit = 0;
-    this._wasKbActive = false;
-    this._openedWithKb = false;
-    this._pendingTop = null;
-    this._lastTarget = null;
+    this._lastCh = this._lastCw = this._lastVw = this._lastVh = this._lastTop = this._kbShrink = this._deficit = 0;
+    this._hidden = this._wasKbActive = this._openedWithKb = false;
+    this._pendingTop = this._lastTarget = null;
   }
-
-  /** Marks the scroller hidden without reading layout so the next visible sample re-baselines cleanly. */
   markHidden(): void {
     this._hidden = true;
     this._lastTarget = null;
@@ -243,7 +224,6 @@ export class KeyboardScrollAnchor {
     if (resetDeficit) this._deficit = 0;
   }
 
-  /** Accounts for subpixel DOM rounding right after writing the target returned by `step()`. */
   commitApplied(actualTop: number): void {
     if (this._lastTarget !== null) {
       const diff = this._lastTarget - actualTop;
@@ -254,7 +234,6 @@ export class KeyboardScrollAnchor {
     this._pendingTop = actualTop;
   }
 
-  /** Processes a scroll event at `scrollTop`; returns true if it matches our programmatic adjustment. */
   onScroll(scrollTop: number): boolean {
     if (this._pendingTop !== null && Math.abs(scrollTop - this._pendingTop) <= SCROLL_EPS_PX) {
       this._pendingTop = null;
@@ -269,10 +248,6 @@ export class KeyboardScrollAnchor {
     return false;
   }
 
-  /**
-   * Advances the anchor with a fresh geometry sample.
-   * Returns the new `scrollTop` to apply, or `null` when no scroll write is needed.
-   */
   step(
     s: KeyboardScrollSample,
     clampTarget?: (candidate: number, currentTop: number, maxTop: number) => number,
@@ -287,22 +262,11 @@ export class KeyboardScrollAnchor {
       s.keyboardInset >= KB_INSET_THRESHOLD_PX ||
       (s.keyboardInset > 0 && (s.editableFocused || this._wasKbActive || this._kbShrink > DELTA_EPS_PX));
     const activeNow = explicitKb || (s.mobile && s.editableFocused);
-
-    if (this._lastCh <= 0 || this._hidden) {
-      this._hidden = false;
-      this._kbShrink = 0;
-      this._deficit = 0;
-      this._openedWithKb = explicitKb;
-      this._pendingTop = null;
-      this._record(s, s.scrollTop, explicitKb);
-      return null;
-    }
-
     const cwChanged = this._lastCw > 0 && s.clientWidth > 0 && Math.abs(s.clientWidth - this._lastCw) > WIDTH_EPS_PX;
     const vwChanged = this._lastVw > 0 && s.viewportWidth > 0 && Math.abs(s.viewportWidth - this._lastVw) > WIDTH_EPS_PX;
-    if (cwChanged || vwChanged) {
-      this._kbShrink = 0;
-      this._deficit = 0;
+    if (this._lastCh <= 0 || this._hidden || cwChanged || vwChanged) {
+      this._hidden = false;
+      this._kbShrink = this._deficit = 0;
       this._openedWithKb = explicitKb;
       this._pendingTop = null;
       this._record(s, s.scrollTop, explicitKb);
@@ -429,15 +393,10 @@ function keepFocusedEditableVisible(
   return Math.max(0, Math.min(maxTop, next));
 }
 
-/** Triggers an immediate synchronous keyboard scroll-anchor pass on `el` if one is attached. */
 export function syncKeyboardScroll(el: HTMLElement | null | undefined): boolean {
   return el ? (syncRegistry.get(el)?.() ?? false) : false;
 }
-
-/**
- * Attaches mobile virtual-keyboard bottom-edge scroll anchoring to any vertical scroll container.
- * Cleans up all `ResizeObserver`, `visualViewport`, `window`, and element listeners on abort/dispose.
- */
+/** Attaches mobile virtual-keyboard bottom-edge scroll anchoring to `el`. */
 export function attachKeyboardScrollAnchor(
   el: HTMLElement,
   opts: KeyboardScrollAnchorOptions = {},
@@ -582,6 +541,136 @@ export function attachKeyboardScrollAnchor(
   };
 }
 
+export const KB_DISMISS_SLOP_PX = 16;
+export const KB_DISMISS_EDGE_PX = 20;
+const KB_DISMISS_COMPOSER_SEL = 'imp-omnibox,imp-composer';
+const KB_DISMISS_EXCLUDE_SEL = [
+  'imp-omnibox', 'imp-composer', '[data-slot="bottombar"]', '[popover]',
+  '[data-part="popup"]', '[data-part="attachments"]', '[data-part="attach-picker"]', '[data-part="attach-tray"]',
+  'dialog', 'imp-dialog', 'imp-confirm-gate', 'imp-popover', 'imp-menu', 'imp-sheet',
+  'imp-drawer:not([pin="docked"])', '[role="dialog"]', '[role="alertdialog"]', '[role="menu"]',
+  '[aria-modal="true"]', '[data-overlay]:not([data-overlay="false"])', '[data-kb-keep-open]', '[data-imp-preserve-overlays]',
+].join(',');
+const kbDismissDocs = new WeakMap<Document, number>();
+
+export interface KeyboardScrollDismissOptions {
+  readonly signal?: AbortSignal;
+  readonly onDismiss?: (el: HTMLElement) => void;
+}
+
+/** True while an active mobile touch gesture is armed to dismiss (or just dismissed) a focused composer keyboard. */
+export function isKeyboardDismissActive(doc: Document | null | undefined): boolean {
+  return Boolean(doc && (kbDismissDocs.get(doc) ?? 0) > 0);
+}
+
+/** Passively blurs a focused omnibox/composer once on deliberate mobile downward touch drag or downward scroll. */
+export function attachKeyboardScrollDismiss(
+  host: HTMLElement,
+  opts: KeyboardScrollDismissOptions = {},
+): () => void {
+  const doc = host.ownerDocument;
+  const win = doc?.defaultView ?? null;
+  if (!doc || !win || opts.signal?.aborted) return () => {};
+  const ac = new AbortController();
+  opts.signal?.addEventListener('abort', () => ac.abort(), { once: true, signal: ac.signal });
+  let gestureAc: AbortController | null = null;
+  let armed = false;
+  const clear = (): void => {
+    if (armed) {
+      armed = false;
+      const next = (kbDismissDocs.get(doc) ?? 1) - 1;
+      if (next > 0) kbDismissDocs.set(doc, next);
+      else kbDismissDocs.delete(doc);
+    }
+    if (gestureAc) { const g = gestureAc; gestureAc = null; g.abort(); }
+  };
+  ac.signal.addEventListener('abort', clear, { once: true });
+
+  host.addEventListener('touchstart', (ev: TouchEvent) => {
+    clear();
+    const t0 = ev.touches[0];
+    if (ac.signal.aborted || host.inert || ev.touches.length !== 1 || !t0 || !isMobileKeyboardViewport(win)) return;
+    const ae = doc.activeElement as HTMLElement | null;
+    if (!ae || !isEditableElement(ae) || !ae.closest?.(KB_DISMISS_COMPOSER_SEL) || !host.contains(ae) || typeof ae.blur !== 'function') return;
+    if (getActiveModalRoot(doc)) return;
+    const raw = ev.target as { nodeType?: number; parentElement?: Element | null } | null;
+    const targetEl = raw?.nodeType === 1 ? (raw as unknown as Element) : (raw?.parentElement ?? null);
+    if (!targetEl || !host.contains(targetEl) || isEditableElement(targetEl) || targetEl.closest?.(KB_DISMISS_EXCLUDE_SEL)) return;
+    const vw = win.visualViewport?.width || win.innerWidth || 0;
+    const vh = win.innerHeight || 0;
+    if (
+      (vw > KB_DISMISS_EDGE_PX * 2 && (t0.clientX <= KB_DISMISS_EDGE_PX || t0.clientX >= vw - KB_DISMISS_EDGE_PX)) ||
+      (vh > KB_DISMISS_EDGE_PX * 2 && (t0.clientY <= KB_DISMISS_EDGE_PX || t0.clientY >= vh - KB_DISMISS_EDGE_PX))
+    ) return;
+
+    const scrollers = new Map<HTMLElement, number>();
+    const gcs = typeof win.getComputedStyle === 'function' ? win.getComputedStyle.bind(win) : null;
+    for (let cur: Element | null = targetEl; cur && host.contains(cur); cur = cur.parentElement) {
+      const el = cur as HTMLElement;
+      if (el.clientHeight > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - SCROLL_EPS_PX) {
+        const oy = gcs ? gcs(el).overflowY : '';
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') scrollers.set(el, el.scrollTop);
+      }
+      if (cur === host) break;
+    }
+
+    armed = true;
+    kbDismissDocs.set(doc, (kbDismissDocs.get(doc) ?? 0) + 1);
+    const gac = (gestureAc = new AbortController());
+    const id = t0.identifier, sx = t0.clientX, sy = t0.clientY;
+    let axis: 'none' | 'v' | 'done' = 'none';
+    let sawUp = false;
+    const dismiss = (): void => {
+      if (axis === 'done') return;
+      axis = 'done';
+      if (doc.activeElement === ae) {
+        ae.blur();
+        opts.onDismiss?.(ae);
+      }
+    };
+    const copt = { passive: true, capture: true, signal: gac.signal } as const;
+    const bopt = { passive: true, signal: gac.signal } as const;
+    doc.addEventListener('touchmove', (mv: TouchEvent) => {
+      if (axis === 'done') return;
+      const t = mv.touches[0];
+      if (mv.touches.length !== 1 || !t || t.identifier !== id) { axis = 'done'; return; }
+      const dx = t.clientX - sx, dy = t.clientY - sy;
+      const ax = Math.abs(dx), ay = Math.abs(dy);
+      if (axis === 'none') {
+        if (ax < KB_DISMISS_SLOP_PX && ay < KB_DISMISS_SLOP_PX) return;
+        if (ay <= ax) { axis = 'done'; return; }
+        axis = 'v';
+      }
+      if (dy >= KB_DISMISS_SLOP_PX) { dismiss(); return; }
+      if (dy <= -KB_DISMISS_SLOP_PX) {
+        sawUp = true;
+        for (const [el, baseTop] of scrollers) {
+          if (el.scrollTop > baseTop + SCROLL_EPS_PX) { dismiss(); return; }
+        }
+      }
+    }, copt);
+    if (scrollers.size > 0) {
+      host.addEventListener('scroll', (sev: Event) => {
+        if (axis === 'done') return;
+        const el = sev.target as HTMLElement | null;
+        if (!el || !scrollers.has(el)) return;
+        const baseTop = scrollers.get(el)!;
+        if (axis === 'none') scrollers.set(el, el.scrollTop);
+        else if (sawUp && el.scrollTop > baseTop + SCROLL_EPS_PX) dismiss();
+      }, copt);
+    }
+    const clearSoon = (): void => { queueMicrotask(() => { if (gestureAc === gac) clear(); }); };
+    doc.addEventListener('touchend', clearSoon, copt);
+    doc.addEventListener('touchcancel', clearSoon, copt);
+    doc.addEventListener('touchend', clear, bopt);
+    doc.addEventListener('touchcancel', clear, bopt);
+    win.addEventListener?.('blur', clear, bopt);
+    doc.addEventListener('visibilitychange', () => { if (doc.hidden) clear(); }, bopt);
+  }, { passive: true, capture: true, signal: ac.signal });
+
+  return () => { ac.abort(); };
+}
+
 const INACTIVE_ATTRS = ['hidden', 'data-pane-inactive', 'data-detail-hidden'];
 
 interface VisSub {
@@ -595,10 +684,7 @@ interface DocVisTracker {
 const visTrackers = new WeakMap<Document, DocVisTracker>();
 const paneA11y = new WeakMap<HTMLElement, { readonly ownedInert: boolean; readonly prevAria: string | null }>();
 
-/**
- * Returns true when `el` itself carries an inactive-pane attribute (zero layout reads).
- * `<imp-split data-detail-hidden="true">` is excluded because its primary pane remains visible.
- */
+/** True when `el` is marked inactive (`<imp-split data-detail-hidden>` stays active). */
 export function isSelfInactivePane(el: Element | null | undefined): boolean {
   if (!el) return false;
   if ((el as HTMLElement).hidden || el.hasAttribute?.('hidden')) return true;
@@ -672,13 +758,9 @@ function subscribeVis(host: Element, sync: () => void): () => void {
   };
 }
 
-/**
- * Synchronously toggles `inert` and `aria-hidden="true"` on an inactive `<imp-pane>` (blurring any
- * focused descendant first and preserving caller-owned attributes), then flushes visibility
- * subscribers inside `el` in ancestor-before-descendant order.
- */
+/** Syncs `inert` and `aria-hidden` on an inactive or exiting pane and flushes visibility subscribers. */
 export function syncPaneContainment(el: HTMLElement): boolean {
-  const inactive = isSelfInactivePane(el);
+  const inactive = isSelfInactivePane(el) || el.getAttribute?.('data-slide-state') === 'exiting';
   if (inactive) {
     if (!paneA11y.has(el)) {
       paneA11y.set(el, {
@@ -733,11 +815,7 @@ function isZeroEntry(e: ResizeObserverEntry, contentOnly = false): boolean {
   return Boolean(bb && (bb.inlineSize <= 0 || bb.blockSize <= 0));
 }
 
-/**
- * Wraps `ResizeObserver` so targets disconnect while `host` sits inside an inactive pane and
- * short-circuit (keeping only `probe` observed) while `probe` is 0-sized, re-observing cleanly on
- * reveal via one shared ref-counted document `MutationObserver`.
- */
+/** Pauseable `ResizeObserver` that detaches while `host` is inactive or `probe` is 0-sized. */
 export function createVisibleResizeObserver(
   host: Element,
   onResize: (entries: readonly ResizeObserverEntry[]) => void,
@@ -865,11 +943,7 @@ export interface VisibleListVirtualizerHandle {
   disconnect(): void;
 }
 
-/**
- * Pauseable vertical virtualizer binding for `<imp-list>` replacing `Virtualizer.attach()`'s
- * always-on `ResizeObserver` while preserving mounted rows, item measurements, and scroll offset
- * across inactive/hidden/0-sized transitions.
- */
+/** Pauseable vertical virtualizer binding for `<imp-list>`. */
 export function attachVisibleListVirtualizer(
   el: HTMLElement,
   virt: Virtualizer,
@@ -1124,10 +1198,7 @@ function snapNode(node: Node, out: string[]): void {
   out.push(')');
 }
 
-/**
- * Keeps a scrollable detail/sheet body stable across background refreshes without forcing
- * `*_render.ts` callers to touch `scrollTop` or timers directly.
- */
+/** Keeps a scrollable detail/sheet body stable across background refreshes. */
 export function createStableScrollBody(opts: StableScrollBodyOptions): StableScrollBodyHandle {
   const { body, getScroller } = opts;
   const deferMaxMs = opts.deferMaxMs ?? STABLE_TOUCH_DEFER_MAX_MS;
@@ -1258,4 +1329,142 @@ export function createStableScrollBody(opts: StableScrollBodyOptions): StableScr
       if (body !== sc && body.scrollTop !== 0) body.scrollTop = 0;
     },
   };
+}
+
+/** Shared critically-damped pane/overlay slide timings (ms; scaled by `--imp-motion-scale`). */
+export const PANE_ENTER_MS = 175;
+export const PANE_EXIT_MS = 125;
+export type PaneSlideSide = 'start' | 'end' | 'top' | 'bottom';
+export interface PaneSlideOptions {
+  readonly side?: PaneSlideSide;
+  readonly sizePx?: number;
+  readonly instant?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onSettled?: () => void;
+}
+export const OVERLAY_ESC_SEQ = Symbol.for('imp.overlay.escSeq');
+type LockMap = WeakMap<Document, { n: number; ov: string }>;
+const OVERLAY_LOCK = Symbol.for('imp.overlay.scrollLock');
+const NO_SWIPE = 'input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,iframe,imp-frame,[data-no-edge-swipe]';
+
+export function setOverlayScrollLock(d: Document, on: boolean): void {
+  const m = (((globalThis as Record<symbol, LockMap | undefined>)[OVERLAY_LOCK]) ??= new WeakMap());
+  const c = m.get(d), h = d.documentElement;
+  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow }); h.style.overflow = 'hidden'; }
+  else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
+}
+export function isRtl(el: HTMLElement): boolean {
+  const d = el.closest?.('[dir]')?.getAttribute('dir')?.toLowerCase();
+  return d === 'rtl' || (d !== 'ltr' && el.ownerDocument?.defaultView?.getComputedStyle?.(el).direction === 'rtl');
+}
+export function createBoolSignal() {
+  let v = false; const s = new Set<(b: boolean) => void>();
+  return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } };
+}
+export function upgradeProps(el: object, ks: readonly string[]): void {
+  const r = el as Record<string, unknown>;
+  for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; }
+}
+/** Returns `true` when `target` lies inside a horizontally scrollable descendant, frame, or drag control of `host`. */
+export function isInHorizontalScroller(host: HTMLElement, target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object' || (target as Partial<Element>).nodeType !== 1) return false;
+  const el0 = target as Element;
+  const hit = typeof el0.closest === 'function' ? el0.closest(NO_SWIPE) : null;
+  if (hit && hit !== host && (typeof host.contains !== 'function' || host.contains(hit))) return true;
+  const win = host.ownerDocument?.defaultView;
+  for (let el: Element | null = el0; el && el !== host; el = el.parentElement) {
+    const ox = el.scrollWidth > el.clientWidth + 1 && win ? win.getComputedStyle(el).overflowX : '';
+    if (ox === 'auto' || ox === 'scroll') return true;
+  }
+  return false;
+}
+
+interface SlideRec {
+  sp: SpringController; open: boolean; side: PaneSlideSide; prevSide: string | undefined;
+  gc: string; gr: string; hadGrid: boolean; tok: number;
+  onSettled: (() => void) | undefined; off: (() => void) | null;
+}
+const slides = new WeakMap<HTMLElement, SlideRec>();
+const syncA11y = (el: HTMLElement): void => { if (typeof el.setAttribute === 'function') syncPaneContainment(el); };
+const restoreGrid = (el: HTMLElement, r: SlideRec): void => {
+  const st = el.style;
+  if (!st) return;
+  st.removeProperty('--_slide-sz');
+  if (r.hadGrid) { if (!st.gridColumn) st.gridColumn = r.gc; if (!st.gridRow) st.gridRow = r.gr; r.hadGrid = false; }
+};
+const clearSlide = (el: HTMLElement, r: SlideRec): void => {
+  slides.delete(el); r.tok++; r.off?.(); r.off = null;
+  delete el.dataset['slideState'];
+  if (r.prevSide === undefined) delete el.dataset['slideSide']; else el.dataset['slideSide'] = r.prevSide;
+  restoreGrid(el, r);
+};
+
+/** Cancels any in-flight pane slide; optionally invokes its deferred `onSettled` callback first. */
+export function cancelPaneSlide(el: HTMLElement, settle = false): void {
+  const r = slides.get(el);
+  if (!r) return;
+  const cb = settle ? r.onSettled : undefined;
+  clearSlide(el, r); r.sp.stop(); cb?.(); syncA11y(el);
+}
+
+/** Shared interruptible pane slide lifecycle; caller supplies the compositor transform formatter. */
+export function runPaneSlide(
+  el: HTMLElement, open: boolean, fmt: (xPct: number, yPct: number) => string, opts?: PaneSlideOptions,
+): boolean {
+  const st = el.style, sig = opts?.signal, side: PaneSlideSide = opts?.side ?? (el.dataset['slideSide'] as PaneSlideSide | undefined) ?? 'end';
+  const skip = Boolean(opts?.instant || sig?.aborted || !el.isConnected || !st || typeof el.animate !== 'function' || isHydrating() || isReducedMotion(el));
+  let r = slides.get(el);
+  const bindSig = (rec: SlideRec): void => {
+    rec.off?.(); rec.off = null;
+    if (!sig) return;
+    const fn = (): void => cancelPaneSlide(el, false);
+    sig.addEventListener('abort', fn, { once: true });
+    rec.off = () => sig.removeEventListener('abort', fn);
+  };
+  if (r && !skip && r.open === open && r.side === side) {
+    if (opts?.onSettled) r.onSettled = opts.onSettled;
+    if (sig) bindSig(r);
+    return true;
+  }
+  const vert = side === 'top' || side === 'bottom';
+  const tgt = open ? 0 : 100;
+  const atTarget = Boolean(r && Math.abs(r.sp.value.peek() - tgt) <= 0.01 && Math.abs(r.sp.velocity()) <= 0.001);
+  const sz = open || skip || atTarget ? 0 : (opts?.sizePx ?? (vert ? el.offsetHeight : el.offsetWidth));
+  if (skip || atTarget || (!open && !(sz > 0))) {
+    if (r) { clearSlide(el, r); r.sp.stop(); }
+    opts?.onSettled?.(); syncA11y(el);
+    return false;
+  }
+  if (!r) {
+    const rec: SlideRec = {
+      sp: null as unknown as SpringController, open, side, prevSide: el.dataset['slideSide'],
+      gc: '', gr: '', hadGrid: false, tok: 0, onSettled: opts?.onSettled, off: null,
+    };
+    rec.sp = spring(open ? 100 : 0, {
+      preset: 'snappy', root: el,
+      effects: () => {
+        const s = rec.side, vAxis = s === 'top' || s === 'bottom';
+        const sgn = vAxis ? (s === 'bottom' ? 1 : -1) : (s === 'end' ? 1 : -1) * (isRtl(el) ? -1 : 1);
+        return [{ element: el, transform: (v) => { const n = Math.round(v * 100) / 100, d = n ? sgn * n : 0; return fmt(vAxis ? 0 : d, vAxis ? d : 0); } }];
+      },
+    });
+    slides.set(el, (r = rec));
+  }
+  const rec = r, tok = ++rec.tok;
+  rec.open = open; rec.side = side; rec.onSettled = opts?.onSettled;
+  el.dataset['slideSide'] = side;
+  el.dataset['slideState'] = open ? 'entering' : 'exiting';
+  if (open) restoreGrid(el, rec);
+  else {
+    if (!rec.hadGrid) { rec.gc = st.gridColumn; rec.gr = st.gridRow; rec.hadGrid = true; }
+    st.gridColumn = st.gridRow = '';
+    st.setProperty('--_slide-sz', `${Math.round(sz)}px`);
+  }
+  syncA11y(el); bindSig(rec);
+  const done = (): void => {
+    if (slides.get(el) !== rec || rec.tok !== tok) return;
+    const cb = rec.onSettled; clearSlide(el, rec); cb?.(); syncA11y(el);
+  };
+  void rec.sp.retarget(tgt, { durationMs: open ? PANE_ENTER_MS : PANE_EXIT_MS }).then(done);
+  return true;
 }

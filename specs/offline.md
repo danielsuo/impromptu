@@ -53,18 +53,33 @@ duplicate Workbench-only persistence:
     owns all authenticated data so iOS `WKWebView` (no SW) shares one path.
 
 **Bundle-budget constraint:** `verifiers/doctor.sh` enforces
-`CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module,
-`CORE_TOTAL_BUDGET_GZ = 114 KiB` total (excluding `sw.js`, `plot_math.js`, and
-`transports/memory.js`; raised from `108 KiB` in M2.1 alongside the
-`ui/core/state_ops.ts` helper split, leaving `~2 KiB` headroom for M3.3
-`IdbStorage.stats()`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
-`SHELL_BOOT_MAX_GZ`. Both `ui/core/dist/state.js` (`12,095 B` of `12,288 B` at
-audit; `idb.js` is `6,086 B`) and cumulative `@imp/core` (`110,467 B` of
-`110,592 B` at audit) sit right at their ceilings with near-zero headroom. Keep
-new `ui/core/` code minimal, place non-core page/blob orchestration in plugin
-helpers, and trim or explicitly re-budget `ui/SPEC.md` and `verifiers/doctor.sh`
-(e.g., splitting outbox/cache helpers into a sibling module) before growing
-`state.ts` or `@imp/core`.
+`CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module (including
+`ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 114 KiB` for the
+main-thread `@imp/core` bundle (excluding `host/sse_worker.js`, `sw.js`,
+`plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 118 KiB`
+total across all 28 modules (raised from `108 KiB` to `114 KiB` in M2.1
+alongside the `ui/core/state_ops.ts` helper split and to `118 KiB` for the
+dedicated `SharedWorker` read-fetch coalescer, SSE `chrome_summary` delta
+channel, and redacted plugin `sync`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
+`SHELL_BOOT_MAX_GZ`. `verifiers/perf_ratchet.sh` adds zero-tolerance static
+guards on lazy `settings`/`feedback` splitting and zero full-store `Edges`
+dumps, while `ui/tests/s2a_state_perf.test.ts` and
+`plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts` enforce
+10k-node hydration (`<= 15 ms`), single-delta (`<= 3 ms`), and
+`encodeBootSnapshot` (`<= 10 ms`) budgets, viewer-scoped private `ETag`/`304` +
+`Vary: Cookie`, auth-fenced `bfcache` `GET /` (`private, max-age=0,
+must-revalidate`), active `/sw.js` `navigationPreload` with `0` `/api/*` cache
+entries and per-client `ui_version` pinning, `<= 100 ms` sign-out/`401`/
+`BroadcastChannel` wipes, `outbox`/`drafts`/`staged`-blob preservation across
+`schemaVersion` bumps and `QuotaExceededError`, 4-way cold/empty/filtered-empty/
+cached UI states, and Ring 2/3 `<imp-frame>` isolation. Both
+`ui/core/dist/state.js` (`12,095 B` of `12,288 B` at audit; `idb.js` is
+`6,086 B`) and cumulative `@imp/core` (`110,467 B` of `110,592 B` at audit) sit
+right at their ceilings with near-zero headroom. Keep new `ui/core/` code
+minimal, place non-core page/blob orchestration in plugin helpers, and trim or
+explicitly re-budget `ui/SPEC.md` and `verifiers/doctor.sh` (e.g., splitting
+outbox/cache helpers into a sibling module) before growing `state.ts` or
+`@imp/core`.
 
 ## 2. Baseline Audit & Gaps
 
@@ -458,7 +473,9 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
         `https://appassets.androidplatform.net`);
     3.  `hot_reload_watching` is true (`imp-hot-reload="1"`), unless the caller
         explicitly opts into `ui_version`-pinned hot-reload rollover via
-        `allowHotReload: true` (native Zone A origins stay strictly skipped).
+        `allowHotReload: true` — enabled by `plugins/workbench/ui/shell.ts`
+        (`ensureSwAndPrecache`) on safe web origins for atomic build-id rollover
+        while keeping native Zone A origins strictly skipped.
 -   **Path & response rules:** Strip `<base_path>` before matching `DENY_RE`
     (`api`, `auth`, `widget_frame`, `healthz`, `readyz`, `sw.js`, `.well-known`;
     retired `widget_frame` stays deny-listed fail-closed for older servers per
@@ -500,7 +517,10 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
     it sends a targeted `VERSION_MISS`
     (`{ uiVersion, url, activeVersion, stagedVersion }`, deduplicated per
     `(clientId, uiVersion)`) to that client (`onVersionMiss`) so the shell can
-    perform a single clean reload with zero mixed-version ESM imports.
+    perform a loop-guarded single clean reload per `uiVersion` (transient
+    `_imp_vmiss` URL + in-memory guard, zero `localStorage`, preserving
+    IndexedDB `outbox`, `drafts`, and staged `blobs`) with zero mixed-version
+    ESM imports.
 -   **0-RTT navigation, `navigationPreload` & auth safety:**
     -   On `activate`, enable `registration.navigationPreload` (when supported)
         in parallel with `clients.claim()` + `sweep()` so cold/miss navigations
@@ -797,7 +817,13 @@ export interface CachedBlobRecord {
     -   `schema_changed`: fetch fresh snapshots first; once received, call
         `clearRemoteCache()` (clearing `meta`, `boot_snapshot`, `records`, and
         non-pinned `pages`, keeping `outbox`, `drafts`, `local`, and `blobs`),
-        adopt the new `schemaVersion`, and write the new snapshot.
+        adopt the new `schemaVersion`, and write the new snapshot. On a
+        brand-new cold boot with no prior SSR or persisted `schemaVersion`,
+        first-`hello` discovery passes `adoptUnboundPages: true` to
+        `syncStoreFence` to clear `meta`/`records`/`boot_snapshot` and
+        re-stamp fresh same-boot unpinned pages (still dropping any prior-boot
+        mismatched pages and preserving `outbox`, `drafts`, `local`, and
+        `staged` blobs); genuine cross-boot bumps wipe all unpinned pages.
     -   `store_changed`: call `clearRemoteCache()` (including unpinned `blobs`),
         adopt the new `storeUid`, and move all unacked `outbox` entries to
         `conflict` (`reason: 'store_changed'`) so unsent work is preserved for
@@ -822,14 +848,21 @@ Canonical keys inside `pages` (where `<cur>` is `head` or
     (`GET /api/threads/branches`).
 -   Tasks ([`tasks.md`](tasks.md) §7.4):
     `tasks:list:<enc(filterKey)>:l<limit>:c<cur>` and `tasks:detail:<enc(id)>`.
--   Auxiliary redacted snapshots (`kind: 'snap'`, max 16 entries, evicted last
+-   Auxiliary redacted snapshots (`kind: 'snap'`, max 24 entries, evicted last
     within `pages`): `snap:mvp_plugins` and `snap:mvp_plugins:<uiVersion>`
     (`pinned: 1`, retaining at most 2 versioned entries — live and warmed/staged
     — so an incomplete upgrade never overwrites the prior warmed manifest),
     `snap:settings` (server-redacted `GET /api/settings`; defensively strip any
-    `secret`-control value to `"[REDACTED]"`; **never** cache
-    `/api/settings/raw`), `snap:themes`, `snap:channels`, `snap:role_pools`,
-    `snap:models_catalog`, and `snap:tasks_summary`.
+    `secret`-control value, including `userValue`, to `"[REDACTED]"`; **never**
+    cache `/api/settings/raw`), `snap:settings_aux` (allowlist-sanitized
+    `GET /api/plugins/setup` provider-readiness overview with zero raw secrets,
+    diagnostics, or vault paths, plus non-sensitive Paired Devices summary with
+    zero pairing codes/tokens), `snap:themes`, `snap:channels`,
+    `snap:role_pools`, `snap:models_catalog`, `snap:tasks_summary`, and
+    `snap:edges` (bounded `v: 2` LRU of at most `256` scopes and `512` incident
+    edges hydrated on demand via microtask-coalesced `<= 64`-read
+    `StoreRead::Snapshot` batches with `seq`-fenced live SSE and pending-outbox
+    delta replay; never a full-store `Edges` dump).
 
 **Synchronous L1 mirror & O(1) LRU index (`plugins/workbench/ui/offline_cache.ts`):**
 Each `createOfflineCache` handle maintains a synchronous in-memory L1 page
@@ -874,6 +907,16 @@ after an offline reload. Never cache `404` or `5xx` responses as offline hits
     `createOfflineCache` when `maxBlobsBytes` is omitted; `outbox`, `drafts`,
     and `staged` blobs are never evicted). On miss while offline, reject with
     `E_OFFLINE_UNCACHED`.
+-   Inline thumbnails: `acquireBlobUrl(blobId, { thumbWidth: 320 | 640 })`
+    fetches `GET /api/blobs/{id}?w=320|640` and caches safe inline raster
+    bytes under `thumb:<tier>:<sha256>` (`pinned: 0`), never overwriting or
+    masquerading as full-res `blobs[id]` on `getBlob`, send, download, or zoom.
+    It falls back to cached full-res bytes for `staged` blobs or when offline
+    (`E_OFFLINE_UNCACHED`), and to cached or fetched full-res bytes on HTTP
+    `422` (rejected/non-raster thumbnail, keeping SVG non-inline). Thumbnails
+    share the `pinned === 0` blob LRU cap, accept `element` or `target` for
+    viewport revocation, and revoke/wipe in `<= 100 ms` on memory warning,
+    store switch, `401`/sign-out, and `BroadcastChannel` purge.
 -   Memory warnings: on native iOS
     `UIApplication.didReceiveMemoryWarningNotification` ->
     `window.ImpHost.lifecycle.onMemoryWarning` ->
@@ -973,13 +1016,15 @@ suppressed during the `2_000 ms` `reconnectMaskMs` window:
     `paused_auth` check with `sync.authRequired` and pause `QUOTA_BG_POLL_MS`
     while `phase !== 'live'`. Local tab, window, and `?q=` filtering work
     offline; only a zero-row uncached store renders the offline card.
--   **Settings (`workbench.settings`):** Render cached redacted `snap:settings`
-    and `snap:themes`; local section navigation, `?q=` filter, and `Modified`
-    toggle work offline. Device-local theme/density/layout preferences remain
-    editable offline; server `config.toml` fields are disabled offline (§6.1).
-    If `snap:settings` was never cached, show `<imp-state-card kind="offline">`
-    for server sections while **always** rendering **Offline & Storage** and
-    (when `auth_required`) **Sign out**.
+-   **Settings (`workbench.settings`):** Hydrate cached redacted
+    `snap:settings`, `snap:settings_aux` (Providers + Paired Devices summaries),
+    and `snap:themes` synchronously via `peekPage` (with async IDB fallback and
+    silent background `ETag`/`304` SWR); local section navigation, `?q=` filter,
+    and `Modified` toggle work offline. Device-local theme/density/layout
+    preferences remain editable offline; server `config.toml` fields are
+    disabled offline (§6.1). If `snap:settings` was never cached, show
+    `<imp-state-card kind="offline">` for server sections while **always**
+    rendering **Offline & Storage** and (when `auth_required`) **Sign out**.
 
 ## 5. Unified Durable Causal Write Queue (Outbox)
 
@@ -1051,12 +1096,21 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     unacked (even across reloads, resolved from `state.outbox`, not only
     in-memory `bus.pendingSends`).
 -   **Drafts:** Persisted in the `drafts` object store (not `outbox`), keyed by
-    `omni`, `channel:<id>`, `thread:<id>`, and `feedback:active` (10 min TTL).
-    Synced across tabs via the `BroadcastChannel`
-    `imp-wb-v2:<instanceId>:<principalHash>:<storeId>:drafts`. Any staged
+    `omni`, `channel:<id>`, `omni:<scope>:<value>`, `thread:<id>`, `task:<id>`,
+    and `feedback:active` (10 min TTL). Omnibox draft records optionally carry a
+    backwards-compatible sanitized `origin` (`view`, allowlisted page `params`,
+    `chipDismissedToOmni`, and generic `viewLabel`/`contextLabel`/`targetLabel`;
+    never `view=drafts`), surfaced in the lazy `workbench.drafts` view
+    (`/?view=drafts`, excluding `feedback:active`, transient `/`/`>`/`?`/`#`
+    command text, and untouched prefills). Synced across tabs via the
+    `BroadcastChannel`
+    `imp-wb-v2:<instanceId>:<principalHash>:<storeId>:drafts`; in-memory
+    `DraftStore` state clears synchronously on sign-out, 401/purge, and store
+    switch (leaving partitioned IDB intact on recoverable 401). Any staged
     attachment in a draft holds `draft:<key>` in `blobs.pinRefs`; sending
     atomically transfers the pin to `op:<clientOpId>` and clears the draft;
-    removing/discarding drops the pin.
+    removing/discarding drops the pin (for `/?view=drafts` reversible `Discard`,
+    only once the `Undo` toast finalizes without undo).
 -   **Staged blob attachments:** On device file pick/paste/drop while offline
     (or on retryable upload failure), enforce `size <= limits.max_blob_bytes`
     (`2 MiB`) and the `64` / `32 MiB` staged cap, compute exact SHA-256 hex

@@ -1,10 +1,11 @@
 use impromptu_services::auto_update::{
     acquire_head_sync_lock, acquire_head_sync_lock_async, acquire_head_sync_lock_status_async,
-    atomic_swap_binaries, build_oss_pipeline, extract_busy_agents_from_state, load_upgrade_config,
-    rollback_binaries, run_command_streaming_with_stdin, AutoUpdateRunner, AutoreloadConfig,
-    Autoreloader, CommandDetector, DetectorConfig, DirWatchDetector, GitRepoDetector,
-    LockAcquireError, PrecompiledBinaryUpdater, UpdateCandidate, UpdateDetector, UpdateFuture,
-    UpdateOutcome, Updater, UpdaterConfig, UpgradeConfig, MAX_CMD_CAPTURE_BYTES,
+    atomic_swap_binaries, build_detector, build_oss_pipeline, extract_busy_agents_from_state,
+    load_upgrade_config, rollback_binaries, run_command_streaming_with_stdin, AutoUpdateRunner,
+    AutoreloadConfig, Autoreloader, CommandDetector, DetectorConfig, DirWatchDetector,
+    GitHubReleaseDetector, GitRepoDetector, LockAcquireError, PrecompiledBinaryUpdater,
+    UpdateCandidate, UpdateDetector, UpdateFuture, UpdateOutcome, Updater, UpdaterConfig,
+    UpgradeConfig, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, MAX_CMD_CAPTURE_BYTES,
 };
 use serde_json::json;
 use std::fs;
@@ -473,4 +474,186 @@ async fn async_flock_and_bounded_process_group_runner_work() {
     .expect("stale/dead PID lock file without flock must be reclaimed immediately");
     let new_holder = std::fs::read_to_string(&typed_lock).unwrap();
     assert!(new_holder.contains("gate-reclaimer"), "{new_holder}");
+}
+
+#[test]
+fn github_release_detector_semver_filtering_and_scrubbing() {
+    let eval = |payload: serde_json::Value, cur: &str| {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        GitHubReleaseDetector::evaluate_release_json(&bytes, DEFAULT_GITHUB_RELEASE_REPO, cur)
+    };
+
+    // Numeric semver ordering (not lexicographic): 0.0.10 > 0.0.9, 0.1.0 > 0.0.9999, 1.0.0 > 0.99.99.
+    for (cur, tag, expected) in [
+        ("0.0.9", "v0.0.10", Some("0.0.10")),
+        ("0.0.10", "v0.0.9", None),
+        ("0.0.10", "v0.0.10", None),
+        ("0.0.1578", "v0.0.1580", Some("0.0.1580")),
+        ("0.0.9999", "v0.1.0", Some("0.1.0")),
+        ("0.99.99", "v1.0.0", Some("1.0.0")),
+    ] {
+        let res = eval(
+            json!({
+                "tag_name": tag,
+                "name": format!("Impromptu {tag}"),
+                "draft": false,
+                "prerelease": false,
+                "html_url": format!("https://github.com/danielsuo/impromptu/releases/tag/{tag}"),
+            }),
+            cur,
+        )
+        .unwrap();
+        assert_eq!(
+            res.as_ref().map(|c| c.target_rev.as_str()),
+            expected,
+            "cur={cur} tag={tag}"
+        );
+        if let Some(cand) = res {
+            assert_eq!(cand.source, "github");
+            assert_eq!(cand.current_rev.as_deref(), Some(cur));
+            assert_eq!(cand.summary.as_deref(), Some(format!("Impromptu {tag}").as_str()));
+            assert_eq!(cand.metadata["repo"], DEFAULT_GITHUB_RELEASE_REPO);
+            assert_eq!(cand.metadata["tag_name"], tag);
+            assert_eq!(
+                cand.metadata["release_url"],
+                format!("https://github.com/danielsuo/impromptu/releases/tag/{tag}")
+            );
+        }
+    }
+
+    // Drafts, prereleases, mobile-v*, and non-canonical tags are ignored cleanly.
+    assert_eq!(
+        eval(json!({"tag_name": "v9.0.0", "draft": true, "prerelease": false}), "0.0.1").unwrap(),
+        None
+    );
+    assert_eq!(
+        eval(json!({"tag_name": "v9.0.0", "draft": false, "prerelease": true}), "0.0.1").unwrap(),
+        None
+    );
+    for ignored_tag in [
+        "mobile-v9.0.0",
+        "ios-v9.0.0",
+        "v9.0.0-rc.1",
+        "v9.0.0+build.1",
+        "v0.0.09",
+        "0.0.10",
+        "v1.2",
+        "v1.2.3.4",
+        "v 0.0.10",
+        "v1234567890.0.0",
+        "v123456.123456.12345",
+        "",
+    ] {
+        assert_eq!(
+            eval(json!({"tag_name": ignored_tag}), "0.0.1").unwrap(),
+            None,
+            "expected ignored tag: {ignored_tag:?}"
+        );
+    }
+
+    // Redundant release titles collapse to None; insecure html_url is dropped; secrets scrubbed.
+    for redundant in ["", "   ", "v0.0.2", "0.0.2"] {
+        let cand = eval(json!({"tag_name": "v0.0.2", "name": redundant}), "0.0.1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cand.summary, None, "name={redundant:?}");
+    }
+    let scrubbed = eval(
+        json!({
+            "tag_name": "v0.0.2",
+            "name": "Fix via https://alice@example.com/r key=sk-test-1234567890abcdef",
+            "html_url": "http://insecure.example.com/r",
+        }),
+        "0.0.1",
+    )
+    .unwrap()
+    .unwrap();
+    let sum = scrubbed.summary.unwrap();
+    assert!(!sum.contains("alice@") && !sum.contains("sk-test-1234567890abcdef"), "{sum}");
+    assert!(scrubbed.metadata["release_url"].is_null());
+
+    // Malformed JSON and non-canonical current_version fail closed.
+    assert!(
+        GitHubReleaseDetector::evaluate_release_json(b"{not-json", DEFAULT_GITHUB_RELEASE_REPO, "0.0.1")
+            .is_err()
+    );
+    assert!(eval(json!({"tag_name": "v0.0.2"}), "not-semver").is_err());
+
+    // Direct parse_canonical_semver / set_build_version boundary checks (non-canonical ignored).
+    use impromptu_services::auto_update::{build_version, parse_canonical_semver, set_build_version};
+    assert_eq!(parse_canonical_semver(" 0.0.1582 \n"), Some("0.0.1582"));
+    assert_eq!(parse_canonical_semver("123456.12345.12345"), Some("123456.12345.12345"));
+    for bad in ["", "v0.0.1", "0.0.01", "0.1", "0.1.2.3", "0.1.2-rc.1", "1234567890.0.0", "123456.123456.12345"] {
+        assert_eq!(parse_canonical_semver(bad), None, "bad={bad:?}");
+    }
+    let before = build_version();
+    set_build_version(None);
+    set_build_version(Some(""));
+    set_build_version(Some("v9.9.9-invalid"));
+    assert_eq!(build_version(), before);
+}
+
+#[test]
+fn github_release_detector_endpoint_and_config_validation() {
+    let def = GitHubReleaseDetector::new(DEFAULT_GITHUB_RELEASE_REPO).unwrap();
+    assert_eq!(
+        def.endpoint_url(),
+        Some("https://api.github.com/repos/danielsuo/impromptu/releases/latest")
+    );
+    assert_eq!(def.kind(), "github_release");
+    assert_eq!(def.channel(), "github");
+    assert_eq!(
+        GitHubReleaseDetector::with_api_base("acme/my.repo", "https://ghe.example.com/api/v3/")
+            .unwrap()
+            .endpoint_url(),
+        Some("https://ghe.example.com/api/v3/repos/acme/my.repo/releases/latest")
+    );
+    assert!(GitHubReleaseDetector::with_api_base("acme/repo", "http://127.0.0.1:18080").is_ok());
+
+    for bad_repo in ["", "acme", "acme/", "/repo", "a/b/c", "../repo", "acme/..", "acme/r?x=1"] {
+        assert!(
+            GitHubReleaseDetector::new(bad_repo).is_err(),
+            "expected invalid repo: {bad_repo:?}"
+        );
+    }
+    for bad_base in [
+        "",
+        "http://api.github.com",
+        "https://user:pass@api.github.com",
+        "https://api.github.com?foo=1",
+        "https://api.github.com#frag",
+        "https://127.0.0.1:8443",
+        "https://169.254.169.254",
+        "http://127.0.0.1:0",
+        "ftp://api.github.com",
+    ] {
+        assert!(
+            GitHubReleaseDetector::with_api_base(DEFAULT_GITHUB_RELEASE_REPO, bad_base).is_err(),
+            "expected invalid api_base: {bad_base:?}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ok_cfg = tmp.path().join("ok.toml");
+    fs::write(&ok_cfg, "[upgrade.detector]\nkind = \"github_release\"\n").unwrap();
+    let parsed = load_upgrade_config(Some(&ok_cfg)).unwrap();
+    assert_eq!(
+        parsed.detector,
+        Some(DetectorConfig::GithubRelease {
+            repo: DEFAULT_GITHUB_RELEASE_REPO.into(),
+            api_base: DEFAULT_GITHUB_API_BASE.into(),
+            poll_secs: 600,
+        })
+    );
+    let built = build_detector(&parsed).unwrap();
+    assert_eq!(built.channel(), "github");
+    assert!(built.current_version().is_some());
+
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(
+        &bad_cfg,
+        "[upgrade.detector]\nkind = \"timer\"\n[upgrade.detector.inner]\nkind = \"github_release\"\napi_base = \"http://example.com\"\n",
+    )
+    .unwrap();
+    assert!(load_upgrade_config(Some(&bad_cfg)).is_err());
 }

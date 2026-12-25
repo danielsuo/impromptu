@@ -5,7 +5,13 @@
 
 mod deletion;
 mod instances;
+mod overlays;
+mod projected;
+mod triggers;
 
+pub(crate) use projected::{validate_projected_page_class, ProjectedPageValidationInput};
+
+use crate::catalog::{load_projected_page_catalog, PageCatalogContext, ProjectedPageCatalog};
 use crate::disk_mirror::{
     check_spec_mirror, confined_file_len, export_rel_dir_for_slug, mirror_rel_path_for_slug,
     move_files_to_trash, purge_confined_files, purge_trash_dir, restore_files_from_trash,
@@ -17,12 +23,13 @@ use crate::schema::{
     VIEWS_OWNED_DATA_NODE_KINDS,
 };
 use crate::validate::{
-    apply_param_migrations, canonical_json_bytes, canonical_spec_sha256, check_param_link_cycles,
-    clamp_tainted_manifest, freeze_read_only_snapshot, is_mutating_capability,
+    apply_param_migrations, canonical_json_bytes, canonical_spec_sha256, check_view_link_cycles,
+    clamp_tainted_manifest, freeze_read_only_snapshot, is_mutating_capability, is_proto_segment,
     is_read_only_view_capability, is_valid_ident, is_valid_plugin_ident,
     validate_and_resolve_param_values, validate_capability_manifest, validate_data_ownership,
-    validate_params_schema, validate_placement, validate_record_data, validate_slug,
-    validate_spec_for_paradigm, Collector,
+    validate_param_migrations, validate_params_schema, validate_placement, validate_record_data,
+    validate_rollup_source_query, validate_safe_json_map, validate_slug,
+    validate_spec_for_paradigm, validate_trigger_budget, Collector,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_store::{
@@ -219,13 +226,17 @@ fn class_record_from_node(node: &Node) -> Result<ViewClassRecord, ViewsError> {
     })
 }
 
-fn instance_record_from_node(node: &Node) -> Result<ViewInstanceRecord, ViewsError> {
+fn instance_record_from_node_with_follow(
+    node: &Node,
+    follows_selection_of: Option<String>,
+) -> Result<ViewInstanceRecord, ViewsError> {
     let instance = ViewInstanceBody::from_node(node).map_err(ViewsError::Internal)?;
     Ok(ViewInstanceRecord {
         node_version: node.version,
         owner: node.owner.clone(),
         updated_at_ms: node.updated_at,
         instance,
+        follows_selection_of,
     })
 }
 
@@ -241,19 +252,12 @@ fn record_item_from_node(node: &Node) -> Result<ViewRecordItem, ViewsError> {
 fn resolve_server_ring(
     origin: ViewOrigin,
     tainted_req: bool,
-    privileged: bool,
 ) -> Result<(ViewTrustRing, ViewBrowserTrust, bool), ViewsError> {
     match origin {
-        ViewOrigin::Builtin | ViewOrigin::Plugin => {
-            if !privileged {
-                return Err(ViewsError::Forbidden(format!(
-                    "permission denied: non-human caller cannot register '{}' ViewClass",
-                    origin.as_str()
-                )));
-            }
-            let ring = ViewTrustRing::Ring1a;
-            Ok((ring, ring.required_browser_trust(), tainted_req))
-        }
+        ViewOrigin::Builtin | ViewOrigin::Plugin => Err(ViewsError::Forbidden(format!(
+            "{ERR_VIEW_CLASS_BUILTIN}: permission denied: origin '{}' is reserved for server-discovered plugin manifests and cannot be saved via view_class_save",
+            origin.as_str()
+        ))),
         ViewOrigin::WorkspaceRepo => {
             let ring = ViewTrustRing::Ring3b;
             Ok((ring, ring.required_browser_trust(), true))
@@ -285,6 +289,7 @@ struct SpecActionProfile {
     has_one_way_actions: bool,
     mutating_caps: BTreeSet<String>,
     write_scopes: BTreeSet<String>,
+    external_sources: BTreeSet<String>,
 }
 
 fn record_command_profile(cmd: &Value, out: &mut SpecActionProfile) {
@@ -367,6 +372,25 @@ fn spec_action_profile(spec: &Value) -> SpecActionProfile {
         }
         _ => {}
     }
+    if let Some(sources) = spec.get("sources").and_then(Value::as_object) {
+        for src in sources.values() {
+            if let Some(rpc) = src.get("rpc").and_then(Value::as_object) {
+                if let Some(ep) = rpc.get("endpoint").and_then(Value::as_str).map(str::trim) {
+                    if !ep.is_empty() {
+                        out.external_sources.insert(format!("rpc:{ep}"));
+                    }
+                } else if let (Some(p), Some(k), Some(a)) = (
+                    rpc.get("plugin").and_then(Value::as_str).map(str::trim),
+                    rpc.get("kind").and_then(Value::as_str).map(str::trim),
+                    rpc.get("action").and_then(Value::as_str).map(str::trim),
+                ) {
+                    if !p.is_empty() && !a.is_empty() {
+                        out.external_sources.insert(format!("rpc:{p}.{k}.{a}"));
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -435,7 +459,92 @@ fn compute_widened_capabilities(input: WideningInput<'_>) -> Vec<String> {
     if input.next_profile.has_one_way_actions && !input.prev_profile.has_one_way_actions {
         widened.insert("door:one_way".into());
     }
+    for ext in &input.next_profile.external_sources {
+        if !input.prev_profile.external_sources.contains(ext) {
+            widened.insert(format!("source:{ext}"));
+        }
+    }
     widened.into_iter().collect()
+}
+
+fn merge_param_migrations(
+    prior: Option<&[ParamMigration]>,
+    incoming: Option<&[ParamMigration]>,
+) -> Option<Vec<ParamMigration>> {
+    let mut merged: Vec<ParamMigration> = Vec::new();
+    let incoming_pairs: BTreeSet<(u32, u32)> = incoming
+        .unwrap_or(&[])
+        .iter()
+        .map(|m| (m.from_version, m.to_version))
+        .collect();
+    for m in prior.unwrap_or(&[]) {
+        if !incoming_pairs.contains(&(m.from_version, m.to_version)) {
+            merged.push(m.clone());
+        }
+    }
+    for m in incoming.unwrap_or(&[]) {
+        merged.push(m.clone());
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+fn build_staged_widening_diff(
+    cls: &ViewClassBody,
+    revs: &[ViewRevisionBody],
+) -> Option<StagedWideningDiff> {
+    let staged_ver = cls.staged_version?;
+    let rev = revs.iter().find(|r| r.version == staged_ver && r.staged)?;
+    let prev_profile = spec_action_profile(&cls.spec);
+    let next_profile = spec_action_profile(&rev.spec);
+    let widened = compute_widened_capabilities(WideningInput {
+        declared: &rev.capabilities,
+        granted: &cls.granted_manifest,
+        prev_paradigm: Some(cls.paradigm),
+        next_paradigm: rev.paradigm,
+        prev_profile: &prev_profile,
+        next_profile: &next_profile,
+    });
+    let added_sources: Vec<String> = next_profile
+        .external_sources
+        .difference(&prev_profile.external_sources)
+        .cloned()
+        .collect();
+    let confirm = ConfirmSpec {
+        title: format!("Approve v{staged_ver} capability widening for '{}'", cls.title),
+        summary: format!(
+            "v{} -> v{staged_ver} adds: {}",
+            cls.lkg_version,
+            if widened.is_empty() {
+                "staged revision".to_string()
+            } else {
+                widened.join(", ")
+            }
+        ),
+        blast_radius: format!(
+            "Advances live class '{}' from LKG v{} to v{staged_ver} and grants {} new capability item(s) to follow_latest instances.",
+            cls.id,
+            cls.lkg_version,
+            widened.len()
+        ),
+        confirm_label: format!("Approve v{staged_ver}"),
+        cancel_label: Some("Keep LKG".into()),
+        tone: Some("danger".into()),
+        require_match: None,
+    };
+    Some(StagedWideningDiff {
+        staged_version: staged_ver,
+        base_version: cls.lkg_version,
+        prev_paradigm: cls.paradigm,
+        staged_paradigm: rev.paradigm,
+        before_capabilities: cls.granted_manifest.clone(),
+        after_capabilities: rev.capabilities.clone(),
+        widened_capabilities: widened,
+        added_sources,
+        summary: rev.summary.clone(),
+        created_by: rev.created_by.clone(),
+        created_at_ms: rev.created_at_ms,
+        confirm,
+    })
 }
 
 struct ClassValidationInput<'a> {
@@ -641,14 +750,20 @@ fn should_mirror_class(cfg: &ViewsConfig, cls: &ViewClassBody) -> bool {
 pub struct ViewsEngine {
     store: Arc<Store>,
     record_write_lock: Mutex<()>,
+    catalog_ctx: PageCatalogContext,
 }
 
 impl ViewsEngine {
     pub fn new(store: Arc<Store>) -> Self {
+        Self::with_catalog_context(store, PageCatalogContext::default())
+    }
+
+    pub fn with_catalog_context(store: Arc<Store>, catalog_ctx: PageCatalogContext) -> Self {
         let _ = register_views_schemas_on_store(&store);
         Self {
             store,
             record_write_lock: Mutex::new(()),
+            catalog_ctx,
         }
     }
 
@@ -838,9 +953,39 @@ impl ViewsEngine {
         let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_QUERY_LIMIT);
         let include_trashed = req.include_trashed.unwrap_or(false);
         let nodes = self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_CLASS], &[])?;
-        let mut records = Vec::new();
+        let mut store_ids = BTreeSet::new();
+        let mut store_recs = Vec::new();
         for node in &nodes {
             let rec = class_record_from_node(node)?;
+            if rec.class.lifecycle != ViewClassLifecycle::Deleted {
+                store_ids.insert(rec.class.id.clone());
+            }
+            store_recs.push(rec);
+        }
+        let mut records = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for rec in &self.projected_catalog().classes {
+            // Deduplicate unmirrored `<ui_dir>/widgets/<slug>.view.json` (`vc_<slug>`) against Store classes.
+            if rec.class.id.starts_with("vc_") && store_ids.contains(&rec.class.id) {
+                continue;
+            }
+            if let Some(lc) = req.lifecycle {
+                if rec.class.lifecycle != lc {
+                    continue;
+                }
+            }
+            if let Some(orig) = req.origin {
+                if rec.class.origin != orig {
+                    continue;
+                }
+            }
+            seen_ids.insert(rec.class.id.clone());
+            records.push(rec.clone());
+        }
+        for rec in store_recs {
+            if seen_ids.contains(&rec.class.id) {
+                continue;
+            }
             if let Some(lc) = req.lifecycle {
                 if rec.class.lifecycle != lc {
                     continue;
@@ -871,6 +1016,35 @@ impl ViewsEngine {
         ui_dir: Option<&Path>,
         req: &ViewClassGetReq,
     ) -> Result<ViewClassGetResp, ViewsError> {
+        let projected_hit = self.find_unshadowed_projected(ui_dir, &req.class_id)?;
+        if let Some(projected) = projected_hit {
+            let target_ver = req.version.unwrap_or(projected.class.lkg_version);
+            if target_ver != projected.class.lkg_version {
+                return Err(ViewsError::NotFound(format!(
+                    "view_class '{}' revision v{target_ver} not found",
+                    projected.class.id
+                )));
+            }
+            let mirror_state = if projected.class.disk_mirror_path.is_some() {
+                MirrorSyncState::InSync
+            } else {
+                MirrorSyncState::Disabled
+            };
+            let (active_spec, active_spec_sha256, active_version) = (
+                projected.class.spec.clone(),
+                projected.class.spec_sha256.clone(),
+                projected.class.lkg_version,
+            );
+            return Ok(ViewClassGetResp {
+                record: projected,
+                active_spec,
+                active_spec_sha256,
+                active_version,
+                mirror_state,
+                revisions: Vec::new(),
+                staged_diff: None,
+            });
+        }
         let node = self
             .resolve_class_node(&req.class_id)?
             .ok_or_else(|| ViewsError::NotFound(format!("view_class '{}' not found", req.class_id)))?;
@@ -912,6 +1086,8 @@ impl ViewsEngine {
             _ => MirrorSyncState::Disabled,
         };
 
+        let staged_diff = build_staged_widening_diff(&record.class, &all_revs);
+
         Ok(ViewClassGetResp {
             record,
             active_spec,
@@ -923,6 +1099,7 @@ impl ViewsEngine {
             } else {
                 Vec::new()
             },
+            staged_diff,
         })
     }
 
@@ -933,6 +1110,17 @@ impl ViewsEngine {
         ui_dir: Option<&Path>,
         req: &ViewClassSaveReq,
     ) -> Result<ViewClassSaveResp, ViewsError> {
+        let raw_slug = req.slug.trim();
+        if raw_slug.contains('.')
+            && self
+                .projected_catalog_with_ui_dir(ui_dir)
+                .find_class(raw_slug)
+                .is_some()
+        {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: permission denied: prebuilt view_class '{raw_slug}' is immutable (use view_class_fork to create an editable copy)"
+            )));
+        }
         validate_slug(&req.slug).map_err(ViewsError::Invalid)?;
         let title = req.title.trim();
         if title.is_empty() {
@@ -949,10 +1137,20 @@ impl ViewsEngine {
             }
             None => None,
         };
-        if requested_origin.is_compiled_builtin() && plugin.is_none() {
-            return Err(ViewsError::Invalid(format!(
-                "missing_field: origin '{}' requires 'plugin'",
+        if requested_origin.is_compiled_builtin() {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: permission denied: origin '{}' is reserved for server-discovered plugin manifests and cannot be saved via view_class_save",
                 requested_origin.as_str()
+            )));
+        }
+        if req.paradigm == Some(ViewParadigm::ImpModuleV1) {
+            let code = if req.tainted.unwrap_or(false) || requested_origin == ViewOrigin::WorkspaceRepo {
+                ERR_TAINT_BLOCKED
+            } else {
+                ERR_CAPABILITY_DENIED
+            };
+            return Err(ViewsError::Forbidden(format!(
+                "{code}: permission denied: paradigm 'imp.module@1' is strictly reserved for server-discovered compiled Ring 1 (ring1a/ring1b, first-party) plugin manifests (OD-5(A))"
             )));
         }
 
@@ -962,8 +1160,30 @@ impl ViewsEngine {
             .as_ref()
             .map(|n| ViewClassBody::from_node(n).map_err(ViewsError::Internal))
             .transpose()?;
+        // Reject overwriting any projected compiled `builtin`/`plugin` class, while allowing
+        // `origin = "user"` saves (including `ui_construct` live graduation, which persists
+        // `<ui_dir>/widgets/<slug>.view.json` before calling `views/class_save`) to adopt an
+        // unmirrored `local:widgets` `vc_<slug>` file into a Store-managed ViewClass.
+        if existing_class
+            .as_ref()
+            .is_none_or(|c| c.lifecycle == ViewClassLifecycle::Deleted)
+            && self
+                .projected_catalog_with_ui_dir(ui_dir)
+                .find_class(&class_id)
+                .is_some_and(|p| p.class.origin.is_compiled_builtin())
+        {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: permission denied: prebuilt view_class '{class_id}' is immutable (use view_class_fork to create an editable copy)"
+            )));
+        }
 
         if let Some(ref prev) = existing_class {
+            if prev.origin.is_compiled_builtin() || prev.paradigm == ViewParadigm::ImpModuleV1 {
+                return Err(ViewsError::Forbidden(format!(
+                    "{ERR_VIEW_CLASS_BUILTIN}: permission denied: compiled '{}' view_class '{class_id}' is immutable",
+                    prev.origin.as_str()
+                )));
+            }
             if matches!(
                 prev.lifecycle,
                 ViewClassLifecycle::Trashed | ViewClassLifecycle::Deleted
@@ -1001,7 +1221,7 @@ impl ViewsEngine {
             };
             (prev.ring, prev.trust, eff_tainted)
         } else {
-            resolve_server_ring(effective_origin, req.tainted.unwrap_or(false), privileged)?
+            resolve_server_ring(effective_origin, req.tainted.unwrap_or(false))?
         };
 
         let paradigm = req
@@ -1043,6 +1263,13 @@ impl ViewsEngine {
             .clone()
             .or_else(|| existing_class.as_ref().map(|c| c.params_schema.clone()))
             .unwrap_or_default();
+        if let Some(ref migs) = req.param_migrations {
+            let mut mcol = Collector::default();
+            validate_param_migrations(migs, "$.param_migrations", &mut mcol);
+            if let Some(summary) = mcol.first_error_summary() {
+                return Err(ViewsError::Invalid(summary));
+            }
+        }
         let validated = validate_class_payload(ClassValidationInput {
             origin: effective_origin,
             ring,
@@ -1165,6 +1392,12 @@ impl ViewsEngine {
             .or_else(|| existing_class.as_ref().map(|c| c.default_size_slot))
             .unwrap_or(SizeSlot::Md);
 
+        let merged_migrations = merge_param_migrations(
+            existing_class
+                .as_ref()
+                .and_then(|c| c.param_migrations.as_deref()),
+            req.param_migrations.as_deref(),
+        );
         let now_ms = now_unix_ms();
         let mut class_body = if let (true, Some(prev)) = (staged_for_approval, existing_class.as_ref()) {
             ViewClassBody {
@@ -1189,6 +1422,7 @@ impl ViewsEngine {
                 granted_manifest,
                 data_ownership: prev.data_ownership.clone(),
                 federated_store_badge: req.federated_store_badge.or(prev.federated_store_badge),
+                page: None,
                 supported_surfaces: prev.supported_surfaces.clone(),
                 default_size_slot,
                 ring,
@@ -1217,11 +1451,12 @@ impl ViewsEngine {
                 spec_sha256: candidate_sha.clone(),
                 disk_mirror_path: None,
                 params_schema: params_schema.clone(),
-                param_migrations: req.param_migrations.clone(),
+                param_migrations: merged_migrations.clone(),
                 capabilities: declared_caps.clone(),
                 granted_manifest,
                 data_ownership: data_ownership.clone(),
                 federated_store_badge: req.federated_store_badge,
+                page: None,
                 supported_surfaces,
                 default_size_slot,
                 ring,
@@ -1291,7 +1526,7 @@ impl ViewsEngine {
         let mut lkg_pinned_instance_ids = Vec::new();
         let mut pinned_versions = BTreeSet::new();
         if let (false, Some(prev)) = (staged_for_approval, existing_class.as_ref()) {
-            let migrations = req.param_migrations.as_deref().unwrap_or(&[]);
+            let migrations = merged_migrations.as_deref().unwrap_or(&[]);
             for inst_node in self.load_class_instances(&class_id)? {
                 let mut inst = ViewInstanceBody::from_node(&inst_node).map_err(ViewsError::Internal)?;
                 if !inst.lifecycle.is_live() {
@@ -1458,54 +1693,62 @@ impl ViewsEngine {
         req: &ViewClassForkReq,
     ) -> Result<ViewClassForkResp, ViewsError> {
         validate_slug(&req.new_slug).map_err(ViewsError::Invalid)?;
-        let src_node = self
-            .resolve_class_node(&req.source_class_id)?
-            .ok_or_else(|| {
-                ViewsError::NotFound(format!("source view_class '{}' not found", req.source_class_id))
-            })?;
-        let src_cls = ViewClassBody::from_node(&src_node).map_err(ViewsError::Internal)?;
+        let (src_cls, from_projected) = match self.find_unshadowed_projected(ui_dir, &req.source_class_id)? {
+            Some(proj) if !proj.class.paradigm.is_declarative() => {
+                return Err(ViewsError::Forbidden(format!(
+                    "{ERR_CAPABILITY_DENIED}: compiled '{}' view_class '{}' cannot be forked as a user ViewClass until declarative spec support lands",
+                    proj.class.paradigm.as_str(),
+                    proj.class.id
+                )));
+            }
+            Some(proj) => (proj.class, true),
+            None => {
+                let n = self.resolve_class_node(&req.source_class_id)?.ok_or_else(|| {
+                    ViewsError::NotFound(format!("source view_class '{}' not found", req.source_class_id))
+                })?;
+                (ViewClassBody::from_node(&n).map_err(ViewsError::Internal)?, false)
+            }
+        };
         if src_cls.lifecycle == ViewClassLifecycle::Deleted {
-            return Err(ViewsError::Conflict(format!(
-                "cannot fork deleted view_class '{}'",
-                src_cls.id
-            )));
+            return Err(ViewsError::Conflict(format!("cannot fork deleted view_class '{}'", src_cls.id)));
         }
         let target_id = class_id_for(ViewOrigin::User, None, &req.new_slug);
-        if self.store.node_get(&target_id).map_err(ViewsError::Internal)?.is_some() {
-            return Err(ViewsError::Conflict(format!(
-                "view_class '{target_id}' already exists"
-            )));
+        if self.store.node_get(&target_id).map_err(ViewsError::Internal)?.is_some()
+            || self.projected_catalog_with_ui_dir(ui_dir).find_class(&target_id).is_some()
+        {
+            return Err(ViewsError::Conflict(format!("view_class '{target_id}' already exists")));
         }
 
-        let (spec, params_schema, capabilities, mut data_ownership, paradigm) =
-            if let Some(sv) = req.source_version {
-                let rev_nodes = self.load_revisions(&src_cls.id)?;
-                let rev = rev_nodes
+        let (spec, params_schema, mut capabilities, mut data_ownership, paradigm) = match req.source_version {
+            Some(sv) if !from_projected => {
+                let rev = self
+                    .load_revisions(&src_cls.id)?
                     .iter()
                     .filter_map(|n| ViewRevisionBody::from_node(n).ok())
                     .find(|r| r.version == sv)
-                    .ok_or_else(|| {
-                        ViewsError::NotFound(format!(
-                            "source view_class '{}' revision v{sv} not found",
-                            src_cls.id
-                        ))
-                    })?;
-                (
-                    rev.spec,
-                    rev.params_schema,
-                    rev.capabilities,
-                    rev.data_ownership,
-                    rev.paradigm,
-                )
-            } else {
-                (
-                    src_cls.spec.clone(),
-                    src_cls.params_schema.clone(),
-                    src_cls.granted_manifest.clone(),
-                    src_cls.data_ownership.clone(),
-                    src_cls.paradigm,
-                )
-            };
+                    .ok_or_else(|| ViewsError::NotFound(format!("source view_class '{}' revision v{sv} not found", src_cls.id)))?;
+                (rev.spec, rev.params_schema, rev.capabilities, rev.data_ownership, rev.paradigm)
+            }
+            Some(sv) if sv != src_cls.lkg_version => {
+                return Err(ViewsError::NotFound(format!("source view_class '{}' revision v{sv} not found", src_cls.id)));
+            }
+            _ => (
+                src_cls.spec.clone(),
+                src_cls.params_schema.clone(),
+                src_cls.granted_manifest.clone(),
+                src_cls.data_ownership.clone(),
+                src_cls.paradigm,
+            ),
+        };
+        if from_projected {
+            capabilities.capabilities.retain(|c| !matches!(c.as_str(), "agent.spawn" | "shell" | "plugin.action") && !c.ends_with(":*"));
+            if src_cls.tainted {
+                capabilities = clamp_tainted_manifest(&capabilities, true);
+            }
+            if capabilities.capabilities.is_empty() {
+                capabilities.capabilities.push("ui.read".into());
+            }
+        }
         // Strip builtin-only `owned_tables` and demote source-owned `markdown_paths` to
         // `shared_reads` so deleting a fork can never trash or purge the source class's files.
         if let Some(ref mut od) = data_ownership.owned_data {
@@ -1650,6 +1893,11 @@ impl ViewsEngine {
 
         commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
 
+        if rebound_id.is_some() {
+            let now_ms = now_unix_ms();
+            let _ = self.reconcile_class_triggers(caller, &src_cls.id, now_ms);
+            let _ = self.reconcile_class_triggers(caller, &save_resp.record.class.id, now_ms);
+        }
         let rebound_instance = match rebound_id {
             Some(iid) => {
                 let inode = self
@@ -1657,7 +1905,7 @@ impl ViewsEngine {
                     .node_get(&iid)
                     .map_err(ViewsError::Internal)?
                     .ok_or_else(|| ViewsError::Internal(format!("rebound instance '{iid}' missing")))?;
-                Some(instance_record_from_node(&inode)?)
+                Some(self.load_instance_record(&inode)?)
             }
             None => None,
         };
@@ -1674,6 +1922,13 @@ impl ViewsEngine {
         ui_dir: Option<&Path>,
         req: &ViewClassRevertReq,
     ) -> Result<ViewClassRevertResp, ViewsError> {
+        if let Some(proj) = self.find_unshadowed_projected(ui_dir, &req.class_id)? {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: compiled {} view_class '{}' cannot be reverted",
+                proj.class.origin.as_str(),
+                proj.class.id
+            )));
+        }
         let node = self
             .resolve_class_node(&req.class_id)?
             .ok_or_else(|| ViewsError::NotFound(format!("view_class '{}' not found", req.class_id)))?;
@@ -1841,4 +2096,292 @@ impl ViewsEngine {
         })
     }
 
+    /// Promotes (or rejects) a held `staged_version` capability-widening revision after explicit
+    /// human `<imp-confirm-gate>` approval (`specs/views.md` 6.3, `DoorClass::OneWay`).
+    pub fn class_approve_staged(
+        &self,
+        caller: &Caller,
+        cfg: &ViewsConfig,
+        ui_dir: Option<&Path>,
+        req: &ViewClassApproveStagedReq,
+    ) -> Result<ViewClassApproveStagedResp, ViewsError> {
+        if req.offline.unwrap_or(false) {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_OFFLINE_ONE_WAY}: staged capability widening approval cannot execute while offline"
+            )));
+        }
+        if !is_privileged_caller(caller) {
+            return Err(ViewsError::Forbidden(
+                "permission denied: staged capability widening approval requires a human caller"
+                    .into(),
+            ));
+        }
+        if let Some(proj) = self.find_unshadowed_projected(ui_dir, &req.class_id)? {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: compiled {} view_class '{}' has no staged revisions",
+                proj.class.origin.as_str(),
+                proj.class.id
+            )));
+        }
+        let node = self
+            .resolve_class_node(&req.class_id)?
+            .ok_or_else(|| ViewsError::NotFound(format!("view_class '{}' not found", req.class_id)))?;
+        let cls = ViewClassBody::from_node(&node).map_err(ViewsError::Internal)?;
+        if !matches!(
+            cls.lifecycle,
+            ViewClassLifecycle::Active | ViewClassLifecycle::Deprecated
+        ) {
+            return Err(ViewsError::Conflict(format!(
+                "view_class '{}' is '{}' and cannot promote staged revisions",
+                cls.id,
+                cls.lifecycle.as_str()
+            )));
+        }
+        if cls.tainted || cls.ring == ViewTrustRing::Ring3b {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_TAINT_BLOCKED}: tainted / Ring 3b view_class '{}' cannot approve capability widening",
+                cls.id
+            )));
+        }
+        let held_ver = cls.staged_version.ok_or_else(|| {
+            ViewsError::Conflict(format!(
+                "view_class '{}' has no held staged_version to review",
+                cls.id
+            ))
+        })?;
+        if held_ver != req.staged_version {
+            return Err(ViewsError::Conflict(format!(
+                "{ERR_PLAN_STALE}: view_class '{}' staged_version is v{held_ver}, not v{}",
+                cls.id, req.staged_version
+            )));
+        }
+
+        let rev_nodes = self.load_revisions(&cls.id)?;
+        let (staged_node, mut staged_rev) = rev_nodes
+            .into_iter()
+            .filter_map(|n| {
+                let r = ViewRevisionBody::from_node(&n).ok()?;
+                (r.version == held_ver && r.staged).then_some((n, r))
+            })
+            .next()
+            .ok_or_else(|| {
+                ViewsError::NotFound(format!(
+                    "view_class '{}' staged revision v{held_ver} not found",
+                    cls.id
+                ))
+            })?;
+
+        let expected_v = req.expected_version.unwrap_or(node.version);
+        if req.reject.unwrap_or(false) {
+            let mut next_cls = cls.clone();
+            next_cls.staged_version = None;
+            next_cls.capabilities = cls.granted_manifest.clone();
+            let pre = [Precondition::NodeVersion {
+                id: cls.id.clone(),
+                expected: expected_v,
+            }];
+            let ops = vec![
+                typed_put_op(&node.owner, cls.id.clone(), &next_cls, &[])?,
+                emit_event_op(
+                    &caller.principal,
+                    EVENT_VIEW_CLASS_SAVED,
+                    &cls.id,
+                    json!({
+                        "class_id": cls.id,
+                        "slug": cls.slug,
+                        "class_version": next_cls.class_version,
+                        "lkg_version": next_cls.lkg_version,
+                        "staged": false,
+                        "rejected_staged_version": held_ver,
+                    }),
+                ),
+            ];
+            commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+            let saved = self
+                .store
+                .node_get(&cls.id)
+                .map_err(ViewsError::Internal)?
+                .ok_or_else(|| ViewsError::Internal(format!("view_class '{}' missing", cls.id)))?;
+            return Ok(ViewClassApproveStagedResp {
+                record: class_record_from_node(&saved)?,
+                approved: false,
+                rejected: true,
+                applied_version: cls.lkg_version,
+                widened_capabilities: Vec::new(),
+                migrated_instance_ids: Vec::new(),
+                lkg_pinned_instance_ids: Vec::new(),
+            });
+        }
+
+        if let Some(ref migs) = staged_rev.param_migrations {
+            let mut mcol = Collector::default();
+            validate_param_migrations(migs, "$.param_migrations", &mut mcol);
+            if let Some(summary) = mcol.first_error_summary() {
+                return Err(ViewsError::Invalid(summary));
+            }
+        }
+        let validated = validate_class_payload(ClassValidationInput {
+            origin: cls.origin,
+            ring: cls.ring,
+            base_tainted: cls.tainted,
+            paradigm: staged_rev.paradigm,
+            supported_surfaces: &cls.supported_surfaces,
+            spec: &staged_rev.spec,
+            capabilities: &staged_rev.capabilities,
+            data_ownership: &staged_rev.data_ownership,
+            params_schema: &staged_rev.params_schema,
+            federated_store_badge: cls.federated_store_badge,
+        })?;
+        if validated.tainted {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_TAINT_BLOCKED}: staged revision v{held_ver} introduces tainted content and cannot widen capabilities"
+            )));
+        }
+        let computed_sha = canonical_spec_sha256(&staged_rev.spec);
+        if computed_sha != staged_rev.spec_sha256 {
+            return Err(ViewsError::Invalid(format!(
+                "integrity_mismatch: staged revision v{held_ver} spec_sha256 mismatch"
+            )));
+        }
+        let prev_profile = spec_action_profile(&cls.spec);
+        let widened = compute_widened_capabilities(WideningInput {
+            declared: &validated.capabilities,
+            granted: &cls.granted_manifest,
+            prev_paradigm: Some(cls.paradigm),
+            next_paradigm: staged_rev.paradigm,
+            prev_profile: &prev_profile,
+            next_profile: &validated.profile,
+        });
+        let merged_migrations = merge_param_migrations(
+            cls.param_migrations.as_deref(),
+            staged_rev.param_migrations.as_deref(),
+        );
+
+        let mut next_cls = cls.clone();
+        next_cls.paradigm = staged_rev.paradigm;
+        next_cls.prev_version = Some(cls.lkg_version);
+        next_cls.lkg_version = held_ver;
+        next_cls.staged_version = None;
+        next_cls.spec = staged_rev.spec.clone();
+        next_cls.spec_sha256 = computed_sha;
+        next_cls.params_schema = staged_rev.params_schema.clone();
+        next_cls.param_migrations = merged_migrations.clone();
+        next_cls.capabilities = validated.capabilities.clone();
+        next_cls.granted_manifest = validated.capabilities;
+        next_cls.data_ownership = staged_rev.data_ownership.clone();
+        if ui_dir.is_some() && should_mirror_class(cfg, &next_cls) {
+            next_cls.disk_mirror_path =
+                Some(mirror_rel_path_for_slug(&next_cls.slug).map_err(ViewsError::Invalid)?);
+        }
+        staged_rev.staged = false;
+
+        let mut pre = vec![
+            Precondition::NodeVersion {
+                id: cls.id.clone(),
+                expected: expected_v,
+            },
+            Precondition::NodeVersion {
+                id: staged_node.id.clone(),
+                expected: staged_node.version,
+            },
+        ];
+        let mut ops = vec![
+            typed_put_op(&node.owner, cls.id.clone(), &next_cls, &[])?,
+            typed_put_op(&staged_node.owner, staged_node.id, &staged_rev, &[])?,
+        ];
+
+        let mut migrated_instance_ids = Vec::new();
+        let mut lkg_pinned_instance_ids = Vec::new();
+        let migrations = merged_migrations.as_deref().unwrap_or(&[]);
+        for inst_node in self.load_class_instances(&cls.id)? {
+            let mut inst = ViewInstanceBody::from_node(&inst_node).map_err(ViewsError::Internal)?;
+            if !inst.lifecycle.is_live()
+                || inst.detached_snapshot.is_some()
+                || inst.upgrade_policy == UpgradePolicy::PinVersion
+            {
+                continue;
+            }
+            let candidate =
+                apply_param_migrations(&inst.param_values, migrations, cls.lkg_version, held_ver);
+            match validate_and_resolve_param_values(&next_cls.params_schema, &candidate) {
+                Ok(resolved) => {
+                    if resolved != inst.param_values {
+                        inst.param_values = resolved;
+                        inst.migration_notice = None;
+                        pre.push(Precondition::NodeVersion {
+                            id: inst_node.id.clone(),
+                            expected: inst_node.version,
+                        });
+                        ops.push(typed_put_op(
+                            &inst_node.owner,
+                            inst_node.id.clone(),
+                            &inst,
+                            &[],
+                        )?);
+                        migrated_instance_ids.push(inst_node.id);
+                    }
+                }
+                Err(_) => {
+                    inst.upgrade_policy = UpgradePolicy::PinVersion;
+                    inst.pinned_class_version = Some(cls.lkg_version);
+                    inst.migration_notice = Some(format!(
+                        "Class updated to v{held_ver}: parameter changes needed"
+                    ));
+                    pre.push(Precondition::NodeVersion {
+                        id: inst_node.id.clone(),
+                        expected: inst_node.version,
+                    });
+                    ops.push(typed_put_op(
+                        &inst_node.owner,
+                        inst_node.id.clone(),
+                        &inst,
+                        &[],
+                    )?);
+                    lkg_pinned_instance_ids.push(inst_node.id);
+                }
+            }
+        }
+
+        ops.push(emit_event_op(
+            &caller.principal,
+            EVENT_VIEW_CLASS_SAVED,
+            &cls.id,
+            json!({
+                "class_id": cls.id,
+                "slug": next_cls.slug,
+                "class_version": next_cls.class_version,
+                "lkg_version": next_cls.lkg_version,
+                "staged": false,
+                "approved_staged_version": held_ver,
+                "spec_sha256": next_cls.spec_sha256,
+            }),
+        ));
+        ops.push(emit_event_op(
+            &caller.principal,
+            EVENT_BLOCK_CATALOG_UPDATED,
+            &cls.id,
+            json!({ "plugin": PLUGIN_NAME, "class_id": cls.id, "action": "approve_staged" }),
+        ));
+
+        commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+
+        if let Some(dir) = ui_dir.filter(|_| should_mirror_class(cfg, &next_cls)) {
+            write_spec_mirror(dir, &next_cls.slug, &next_cls.spec, &next_cls.spec_sha256)
+                .map_err(ViewsError::Invalid)?;
+        }
+        let saved = self
+            .store
+            .node_get(&cls.id)
+            .map_err(ViewsError::Internal)?
+            .ok_or_else(|| ViewsError::Internal(format!("view_class '{}' missing", cls.id)))?;
+        Ok(ViewClassApproveStagedResp {
+            record: class_record_from_node(&saved)?,
+            approved: true,
+            rejected: false,
+            applied_version: held_ver,
+            widened_capabilities: widened,
+            migrated_instance_ids,
+            lkg_pinned_instance_ids,
+        })
+    }
 }

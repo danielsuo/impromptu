@@ -273,11 +273,9 @@ impl TurnRuntime {
                         });
                     }
                 }
-                "completed" | "ok" => {
-                    if st.retry_policy.is_some() {
-                        st.err_guard.reset();
-                        guard_updated = true;
-                    }
+                "completed" | "ok" if st.retry_policy.is_some() => {
+                    st.err_guard.reset();
+                    guard_updated = true;
                 }
                 _ => {}
             }

@@ -120,7 +120,7 @@ export function isInOsEdgeGuard(x: number, vw: number): boolean {
 
 /** Static CSS `touch-action` policy for a gesture role and axis (`ui/SPEC.md` §3.1.1). */
 export function touchActionForRole(r: GestureRole, a: GestureAxis = 'both'): 'none' | 'pan-x' | 'pan-y' | 'manipulation' {
-  return r === 'splitter' || r === 'pan-zoom' || r === 'sortable' ? 'none' : (r === 'ptr' || r === 'sheet') && a === 'x' ? 'pan-x' : 'pan-y';
+  return r === 'splitter' || r === 'pan-zoom' || r === 'sortable' ? 'none' : r === 'ptr' && a === 'x' ? 'pan-x' : 'pan-y';
 }
 
 /** Rubber-band damping (Apple UIScrollView asymptotic curve, `c = 0.55`): strictly bounded by `dimension`. */
@@ -190,7 +190,7 @@ export function attachDrag(el: HTMLElement, o: DragOptions): void {
     n = e.pointerId; r = v = !1; ea = d; k = q;
     w = x = c = e.clientX; y = z = l = e.clientY; m = e.timeStamp; s = a = 0; eo = j; ei = p;
     let ee = d === 'touch' ? 10 : 4;
-    if (d === 'touch' && es && p) {
+    if (d === 'touch' && es && i !== 'x' && p) {
       dis(); let e = h = new AbortController(), t = { passive: !0, signal: e.signal };
       on(el, 'touchmove', (a) => {
         let e = a as TouchEvent;

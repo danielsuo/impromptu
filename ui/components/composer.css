@@ -1,4 +1,3 @@
-/* <imp-composer> — Calm multi-line authoring control with chips & Top-Layer combobox (ui/SPEC.md §7.3 #64). */
 @layer components {
   @scope (imp-composer) {
     :scope {
@@ -243,7 +242,6 @@
       outline-offset: 2px;
     }
 
-    /* Top-Layer anchored @ / / suggestion combobox popup. */
     .imp-composer-popup {
       position: fixed;
       inset: auto;
@@ -335,7 +333,7 @@
       }
     }
 
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-composer-box, .imp-composer-icon-btn, .imp-composer-chip-rm, .imp-composer-send, .imp-composer-popup) {
+    :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) :scope :is(.imp-composer-box, .imp-composer-icon-btn, .imp-composer-chip-rm, .imp-composer-send, .imp-composer-popup) {
       transition-duration: 0ms;
       transform: none;
     }

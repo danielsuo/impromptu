@@ -1,14 +1,13 @@
 ---
 name: ui-widgets
 description: >-
-  Reusable widget-type patterns and data/DOM contracts for Impromptu panes:
-  reconciled tables (scoped rollups, explicit units, tabular-nums, sort/filter
-  cues), multi-segment SVG charts (ResizeObserver rAF guard, reset splits),
-  forms/theme-matched selects/collapsible trees (preserveDom), and split
-  synchronized detail panes. Don't use for .layout.json/[[widgets]] plumbing
-  (create-layout), stateful interaction loops (ui-interactions), overall
-  aesthetic/a11y briefs (web-ui-design), static CSS craft (ui-craft), or motion
-  curves/springs (ui-animations).
+  Reusable widget patterns and data/DOM contracts for Impromptu panes:
+  reconciled tables (rollups, units, tabular-nums, sort/filter cues),
+  multi-segment SVG charts (ResizeObserver rAF guard, reset splits),
+  forms/<imp-select>/collapsible trees (preserveDom), and synced split detail
+  panes. Skip for Views/ViewSpec lifecycle (views), .layout.json/[[widgets]]
+  (create-layout), interaction loops (ui-interactions), visual/a11y briefs
+  (web-ui-design), static CSS (ui-craft), or motion (ui-animations).
 tags:
   - ui-widgets
   - tables
@@ -21,144 +20,162 @@ tags:
 
 # UI Widgets: Tables, Charts, Forms, Trees & Detail Panes
 
-Reusable widget-type blueprints distilled from Impromptu's operational views.
-Each archetype pairs strict data honesty with zero-flicker DOM patching and
-theme/responsive resilience. For exact auto-generated v2 `<imp-*>` Light-DOM
-element contracts (attributes/properties, typed `imp-*` events, slots, CSS
-layers, and WebMCP drivable commands), consult `GET /llms.txt` and
-`GET /custom-elements.json` (`ui/dist/{llms.txt,custom-elements.json}`, CEM
-`2.1.0`).
+Reusable widget blueprints pairing data honesty, zero-flicker DOM patching, and
+theme/responsive resilience. For exact generated v2 `<imp-*>` Light-DOM
+contracts (attributes/properties, typed `imp-*` events, slots, CSS layers,
+WebMCP commands), read `GET /llms.txt` and `GET /custom-elements.json`
+(`ui/dist/{llms.txt,custom-elements.json}`, CEM `2.1.0`).
 
 ## MECE Boundary
 
--   **Use `ui-widgets`** (this skill + `references/`): Domain-agnostic widget
-    archetype contracts—how to structure **Tables**, **SVG Charts**,
-    **Forms/Selects/Trees**, and **Synchronized Detail Panes** inside a pane or
-    widget.
+-   **Use `ui-widgets`** (this skill + `references/`): Domain-agnostic contracts
+    for **Tables**, **SVG Charts**, **Forms/Selects/Trees**, and **Synchronized
+    Detail Panes**.
 -   **Don't use `ui-widgets` for**:
-    -   Declarative View Class & View Instance design, dashboard encoding/UX,
-        Store data modeling, `ViewSpec` / `UiDocument` scaffolding & validation,
-        or class/instance add/move/edit/fork/delete lifecycle -> **`views`**
-        (`ui/skills/views/SKILL.md`; pair with **`ui-construct`** for live SSE
-        build choreography).
-    -   `.layout.json` layouts, Workbench panes, OOP `plugin.toml`
-        `[[ui.blocks]]` / `[[widgets]]`, `<imp-frame>` (`/api/frame`),
-        cross-pane selection sync, or `<=768px` tab collapse ->
-        **`create-layout`**.
-    -   Stateful interaction mechanics (latched pull-to-refresh, `0ms`
-        optimistic dismiss, command palette, URL state, scroll-anchor/drag
-        retention) -> **`ui-interactions`**.
-    -   Top-level visual brief, copy, ARIA/a11y floor, `Intl.*`, audits ->
-        **`web-ui-design`**.
-    -   Static `4px` spacing, type scales, OKLCH elevation, radii, static icons
-        -> **`ui-craft`**.
+    -   View Class/Instance design, dashboard UX, Store modeling,
+        `ViewSpec`/`UiDocument` scaffolding/validation, or lifecycle ->
+        **`views`** (`ui/skills/views/SKILL.md`; pair with **`ui-construct`**
+        for live SSE build choreography).
+    -   `.layout.json`, Workbench panes, OOP `plugin.toml`
+        `[[ui.blocks]]`/`[[widgets]]`, `<imp-frame>` (`/api/frame`), cross-pane
+        selection sync, `<=768px` tab collapse -> **`create-layout`**.
+    -   Interaction loops (latched PTR, `0ms` optimistic dismiss, command
+        palette, URL state, scroll-anchor/drag retention) ->
+        **`ui-interactions`**.
+    -   Visual brief, copy, ARIA/a11y, `Intl.*`, audits -> **`web-ui-design`**.
+    -   Static `4px` spacing, type, OKLCH, radii, icons -> **`ui-craft`**.
     -   Frequency gates, `<300ms` caps, springs, `@starting-style`, GPU rules ->
         **`ui-animations`**.
 
---------------------------------------------------------------------------------
-
 ## Reference Routing
 
-Load the specific reference guide under `ui/skills/ui-widgets/references/` for
-full checklists, DOM contracts, and TypeScript patterns:
+Load guides under `ui/skills/ui-widgets/references/` for full checklists and TS
+patterns:
 
-Widget Archetype             | Reference Guide                                                  | Key Invariants
----------------------------- | ---------------------------------------------------------------- | --------------
-**Data & Rollup Tables**     | [`references/tables.md`](references/tables.md)                   | `Σ(variants) == rollup`, canonical `Mine 1h` / `All 1h` labels, explicit units (`reqs`, `tok`, `/m`), `tabular-nums`, `— (shared pool)` / `— (no telemetry)` honesty, sort-by-visible-column, active row highlight + `[data-mobs-out-of-filter]` reset cue
-**Time-Series & SVG Charts** | [`references/charts-and-svg.md`](references/charts-and-svg.md)   | `splitDropThreshold` + null-gap multi-segment curves, singleton & latest dot markers, fixed Y denominators (`%`), `ResizeObserver` + `rAF` hysteresis guard, empty/zero-height baseline guards, `<=100` groups / `<300ms` caps
-**Forms, Selects & Trees**   | [`references/forms-and-trees.md`](references/forms-and-trees.md) | Theme-matched `<imp-select>` (`@imp/components/select`, zero raw `<select>`), native HTML controls, recursive collapsible trees with `searchExpandOverrides`, `preserveDom` SSE guard, zero overlapping floating pills
-**Split Detail Panes**       | [`references/detail-panes.md`](references/detail-panes.md)       | Split oversized monoliths into synchronized panes (`Overview & Config`, `Usage`, `Actions/Switch`), canonical `COMPANION_PREFS` + popup tab fallback, single-source data reads, progressive disclosure (`<details>`)
-
---------------------------------------------------------------------------------
+-   **Data & Rollup Tables** ([`references/tables.md`](references/tables.md)):
+    `Σ(variants) == rollup`, canonical `Mine 1h` / `All 1h` labels, explicit
+    units (`reqs`, `tok`, `/m`), `tabular-nums`, honest "— (shared pool)" /
+    "— (no telemetry)" cells, sort-by-visible-column, active row highlight, and
+    `[data-mobs-out-of-filter]` reset cue.
+-   **Time-Series & SVG Charts**
+    ([`references/charts-and-svg.md`](references/charts-and-svg.md)):
+    `splitDropThreshold` + null-gap multi-segment curves, singleton & latest dot
+    markers, fixed `%` Y denominators, `ResizeObserver` + `rAF` hysteresis
+    guard, empty/zero-height baseline guards, `<=100` groups / `<300ms` caps.
+-   **Forms, Selects & Trees**
+    ([`references/forms-and-trees.md`](references/forms-and-trees.md)):
+    theme-matched `<imp-select>` (`@imp/components/select`, zero raw
+    `<select>`), native HTML controls, recursive collapsible trees with
+    `searchExpandOverrides`, `preserveDom` SSE guard, no overlapping floating
+    pills.
+-   **Split Detail Panes**
+    ([`references/detail-panes.md`](references/detail-panes.md)): split
+    monoliths into synced panes (`Overview & Config`, `Usage`,
+    `Actions/Switch`), canonical `COMPANION_PREFS` + popup tab fallback,
+    single-source reads, progressive disclosure (`<details>`).
 
 ## Universal Widget Rules
 
-1.  **Store-first data ingress (no polling/DOM-wipe flicker)**: Ingest and
-    persist external/connector data into `Store` first (`Nodes` or plugin
-    `[[tables]]`), and drive widgets reactively from `@imp/core` Store/SSE
-    subscriptions (or `ViewSpec` `sources` with `read: { Nodes: ... }`, or
-    `window.impFrame.onSync` in `<imp-frame>`). Never build ephemeral
-    client-side polling loops that repopulate data and wipe DOM on every tick.
-    2.  **Zero-flicker reconciliation**: Deduplicate unchanged source snapshots
-    before re-rendering, and patch existing DOM nodes cleanly via `@imp/core`
-    reactive signals (`ui/core/reactive.ts`, `ui/core/state.ts`) rather than
-    wiping containers on every SSE `store_changed` tick.
+1.  **Store-first data ingress**: Persist external/connector data into `Store`
+    first (`Nodes` or plugin `[[tables]]`), and drive widgets reactively from
+    `@imp/core` Store/SSE subscriptions, `ViewSpec` `sources`
+    (`read: { Nodes: ... }`), or `window.impFrame.onSync` in `<imp-frame>`.
+    Never run ephemeral client polling loops that wipe DOM each tick.
+2.  **Zero-flicker reconciliation**: Deduplicate unchanged snapshots before
+    rendering; patch existing DOM via `@imp/core` reactive signals
+    (`ui/core/reactive.ts`, `ui/core/state.ts`) instead of wiping containers on
+    every SSE `store_changed` tick.
 3.  **Data honesty over fake zeros**: Distinguish `0` observed events from
-    missing instrumentation (`— (untracked)`), shared-pool rollups
-    (`— (shared pool)`), or unconfigured telemetry (`— (no telemetry)`). Never
-    divide a longer window (e.g., `1h / 15`) to fabricate a shorter window
-    (`15m`).
-4.  **Single-source reads**: Derive summary KPIs, table rows, chart series, and
-    detail inspectors from one normalized snapshot or API payload per render
-    cycle. Never re-parse raw JSON blobs inconsistently in child widgets.
-5.  **Container-query & mobile safety**: Give widget roots `min-width: 0` and
-    `container-type: inline-size` where needed so narrow splits (`<=520px`) and
-    mobile viewports (`<=768px`) degrade cleanly into stacked cards without
-    horizontal page overflow.
-6.  **Reuse `ViewSpec` & Library Components First (`views` / `ui-construct` /
-    `@imp/components` / `I().ui()`)**: Prefer declarative `ViewSpec` or
-    `UiDocument` (`ui/skills/views/SKILL.md`, `ui/skills/ui-construct/SKILL.md`:
-    `feed`, `list`, `table`, `board`, `kv`,
+    missing instrumentation ("— (untracked)"), shared-pool rollups
+    ("— (shared pool)"), or unconfigured telemetry ("— (no telemetry)"). Never
+    divide a longer window (e.g., `1h / 15`) to fabricate `15m`.
+4.  **Single-source reads**: Derive KPIs, table rows, chart series, and detail
+    inspectors from one normalized snapshot or API payload per render cycle;
+    never re-parse raw JSON inconsistently in child widgets.
+5.  **Container-query, mobile & high-density budgets** (`specs/visual-style.md`
+    §4.2): Set `min-width: 0` and `container-type: inline-size` on widget roots
+    where needed so narrow splits (`<=520px`) and mobile (`<=768px`) degrade to
+    compact hairline rows (never stacked/nested cards or 3-4 metadata lines)
+    with `0px` horizontal overflow:
+    -   Repeating list/suite/table rows: 1 line (`<= 40px`) desktop
+        (`1440x900`), max 2 lines (`<= 56px`) mobile (`375x812`, `443x862`);
+        details on demand (inline disclosure, `<imp-drawer>`, `<imp-sheet>`);
+        `<= 1` compact trailing action on mobile (`<= 2` `row_actions` in
+        `ViewSpec`); matching skeleton/reserve heights (`CLS <= 0.01`).
+    -   Single-row pinned top/section/drawer chrome (hide redundant mobile
+        quick-filter bars on `<= 6` unfiltered items) leaves `>= 65%` mobile and
+        `>= 75%` desktop height for content; collapse passing, idle, and
+        secondary sections by default.
+    -   **Standard CRUD creation button**: Hoist a CRUD page's primary create
+        action into `#pane-topbar` via `imp-workbench-view-actions`
+        (`role: 'create'`, icon-only `plus`, `ariaLabel`/`title`
+        `'New <entity>'`, `hasPopup`, optional `onPointerDown` prefetch, offline
+        `disabled` when server-gated). It defaults immediately inline-start of
+        the single visible refresh button (left in LTR, right in RTL) and stays
+        user-movable with `0 ms` reset + `Undo` (`specs/workbench.md`). Never
+        leave a redundant in-page header `New <x>` icon+text CTA or duplicate
+        refresh inside `workbench.shell`; keep standalone fallback headers
+        icon-only `[plus, refresh]` and preserve empty-state CTAs.
+    -   Read-only badges/chips stay `20-24px` (`<= 24px`, no `size="lg"` in
+        rows); text stays `>= 11px` (`--imp-fs-2xs`). Gate `--imp-touch-min` to
+        `@media (any-pointer: coarse)` and hit `>= 44x44px` via whole-row tap,
+        `::after` hit-slop, or `forced-colors: none`-gated transparent-border
+        `padding-box` (no overlapping hit boxes, unclipped `:focus-visible`),
+        never inflated row padding. Scale proportionally with numeric
+        `--imp-density` and `--imp-text-scale`.
+6.  **Reuse `ViewSpec` & `@imp/components` first**: Prefer declarative
+    `ViewSpec` or `UiDocument` (`ui/skills/views/SKILL.md`,
+    `ui/skills/ui-construct/SKILL.md`: `feed`, `list`, `table`, `board`, `kv`,
     `sparkline`, `chart`, `filter_bar`, `metric_chip`, `text`, `button`,
-    `confirm_gate`; saved automatically to
-    `~/.config/impromptu/ui/widgets/<id>.view.json` when live, with
-    `~/.config/impromptu/ui/{widgets,components,layouts}` auto-discovered).
-    When building Tier-3/1P widgets, **never** hand-roll bespoke message feeds,
-    text-box composers, tables, kanban boards, filter bars, or modal wrappers
-    when an `@imp/components` primitive exists (see full contract table in
-    `ui/components/README.md` and `create-layout/SKILL.md`):
-    -   **Message / activity feeds**: `<imp-feed>` (`ui/components/feed.ts`),
-        `<imp-message>` (`ui/components/message.ts`,
-        `ui/components/message_helpers.ts`), `<imp-markdown>`
-        (`ui/components/markdown.ts`), `<imp-code-block>`
-        (`ui/components/code_block.ts`), lazy `<imp-diff-view>`
-        (`ui/components/diff_view.ts`, `diff_view.css`), `<imp-list>`
-        (`list.ts`), `<imp-row>`
-        (`row.ts`), incremental-disclosure row helpers
-        (`ui/components/row_helpers.ts` + `ui/components/row.css`).
-    -   **Composers & inputs**: `<imp-omnibox>` (`omnibox.ts`,
-        `omnibox_helpers.ts`, `omnibox_markdown.ts`, `omnibox_search.ts`),
-        `<imp-composer>`
-        (`composer.ts`), v2.0 Light-DOM forms on `element.ts` (`button.ts`,
+    `confirm_gate`; auto-saved when live to
+    `~/.config/impromptu/ui/widgets/<id>.view.json`, with
+    `~/.config/impromptu/ui/{widgets,components,layouts}` auto-discovered). For
+    Tier-3/1P widgets, run the 2-line UI Generalization Check and **never**
+    hand-roll DOM/CSS/helpers owned by `@imp/components` or `@imp/core`. See the
+    canonical Pattern -> Shared Primitive map (with `ViewSpec` counterparts) in
+    `specs/visual-style.md` §7, `ui/components/README.md`, and
+    `ui/skills/create-layout/SKILL.md`. Shipped `ui/components/` modules (plus
+    `ui/core/plot_math.ts`, `ui/core/format.ts`, `ui/core/motion.ts`):
+    -   *Feeds & content*: `feed.ts`, `message.ts`, `message_helpers.ts`,
+        `markdown.ts`, `code_block.ts`, `diff_view.ts` (lazy), `list.ts`,
+        `row.ts`, `row_helpers.ts`.
+    -   *Inputs & embeds*: `element.ts`, `omnibox.ts`, `omnibox_helpers.ts`,
+        `omnibox_markdown.ts`, `omnibox_search.ts`, `composer.ts`, `button.ts`,
         `input.ts`, `textarea.ts`, `checkbox.ts`, `switch.ts`, `field.ts`,
-        `filter_box.ts`, `form.ts`), `<imp-tabs>` (`tabs.ts`), `<imp-toolbar>`
-        (`toolbar.ts`),
-        `<imp-frame>` (`frame.ts`, `frame.css`), `<imp-canvas-annotator>`
-        (`canvas_annotator.ts`, `canvas_annotator.css`).
-    -   **Layout & workspace shell**: `<imp-shell>` (`shell.ts`),
-        `<imp-split>` (`split.ts`), `<imp-pane>` (`pane.ts`),
-        `<imp-stack>` (`stack.ts`), `<imp-grid>` (`grid.ts`),
-        `<imp-scroll>` (`scroll.ts`, `scroll_helpers.ts`), `<imp-toolbar>`
-        (`toolbar.ts`), `<imp-statusbar>` (`statusbar.ts`), `<imp-section>`
-        (`section.ts`), `<imp-nav-stack>` (`nav_stack.ts`).
-    -   **Tables & charts**: `<imp-table>` (`table.ts`),
-        `<imp-plot>` (`plot.ts` + `ui/core/plot_math.ts`),
-        `<imp-sparkline>` (`sparkline.ts`), `<imp-kpi>` (`kpi.ts`).
-    -   **Status, detail & doors**: `<imp-meter>` (`meter.ts`),
-        `<imp-progress>` (`progress.ts`), `<imp-spinner>` (`spinner.ts`),
-        `<imp-skeleton>` (`skeleton.ts`), `<imp-badge>` (`badge.ts`),
-        `<imp-chip>` (`chip.ts`), `<imp-icon>` (`icon.ts`), `<imp-avatar>`
-        (`avatar.ts`), `<imp-kbd>` (`kbd.ts`), `<imp-callout>` (`callout.ts`),
-        `<imp-state-card>` (`state_card.ts`), `<imp-error-boundary>`
-        (`error_boundary.ts`), `<imp-confirm-gate>` (`confirm_gate.ts`),
-        Top-Layer overlays `<imp-select>` (`select.ts`), `<imp-menu>`
-        (`menu.ts`), `<imp-popover>` (`popover.ts`), `<imp-tooltip>`
-        (`tooltip.ts`), `<imp-dialog>` (`dialog.ts`), `<imp-sheet>`
-        (`sheet.ts`), `<imp-drawer>` (`drawer.ts`), `<imp-toast>` (`toast.ts`),
-        formatting helpers (`ui/core/format.ts`), and `@imp/core` motion
-        (`ui/core/motion.ts`).
-7.  **Incremental-disclosure rows (`@imp/components/row_helpers.js`)**: For
-    compact, scannable rows that can both expand inline and navigate, attach
-    `attachRowDisclosure` (and `createDisclosureBody` for keyed structured
-    drawers) to `<imp-row data-disclosure>` (styled in
-    `ui/components/row.css`) rather than nesting buttons inside clickable rows
-    or writing bespoke per-widget accordions. Keep the toggle
-    (`<button aria-expanded aria-controls>`), canonical open target
-    (`<a href>`, gated on live route/plugin availability), and `presence()`
-    `role="region"` panel as non-overlapping siblings (`>= 44px` coarse-pointer
-    hit targets, `Enter`/`Space`, text selection preserved via
-    `hasActiveTextSelection`). Omit empty fields, omit the toggle/panel when no
-    extra detail exists, omit the link/cue when unlinked or disabled, and keep
-    expanded keys/DOM/focus stable across SSE ticks with `createDisclosureState`
-    (`prune` on removal, `reset` on entity switch) +
+        `filter_box.ts`, `form.ts`, `tabs.ts`, `frame.ts`,
+        `canvas_annotator.ts`.
+    -   *Layout & shell*: `shell.ts`, `split.ts`, `pane.ts`, `stack.ts`,
+        `grid.ts`, `scroll.ts`, `scroll_helpers.ts`, `toolbar.ts`,
+        `statusbar.ts`, `section.ts`, `nav_stack.ts`.
+    -   *Tables & charts*: `table.ts`, `plot.ts`, `sparkline.ts`, `kpi.ts`.
+    -   *Status, doors & Top-Layer overlays*: `meter.ts`, `progress.ts`,
+        `spinner.ts`, `skeleton.ts`, `badge.ts`, `chip.ts`, `icon.ts`,
+        `avatar.ts`, `kbd.ts`, `callout.ts`, `state_card.ts`,
+        `error_boundary.ts`, `confirm_gate.ts`, `select.ts`, `menu.ts`,
+        `popover.ts`, `tooltip.ts`, `dialog.ts`, `sheet.ts`, `drawer.ts`,
+        `toast.ts`.
+7.  **Incremental-disclosure rows (`@imp/components/row_helpers.js`)**: For rows
+    that both expand inline and navigate, attach `attachRowDisclosure` (and
+    `createDisclosureBody` for keyed structured drawers) to
+    `<imp-row data-disclosure>` (`ui/components/row.css`) instead of nesting
+    buttons in clickable rows or writing bespoke accordions. Keep the toggle
+    (`<button aria-expanded aria-controls>`), canonical open target (`<a href>`,
+    gated on live route/plugin availability), and `presence()` `role="region"`
+    panel as non-overlapping siblings (`>= 44px` coarse hit targets,
+    `Enter`/`Space`, selection kept via `hasActiveTextSelection`). Omit empty
+    fields, toggle/panel when no extra detail exists, and link/cue when unlinked
+    or disabled. Keep expanded keys/DOM/focus stable across SSE ticks with
+    `createDisclosureState` (`prune` on removal, `reset` on entity switch) +
     `reconcileDisclosureChildren`.
+8.  **Component-first pane slide-in/out**: Host detail panes, outlines, drawers,
+    and sheets in `<imp-pane>` (`slidePane`/`pane.slide`), `<imp-split>`,
+    `<imp-drawer>` (overlay and `pin="docked"`; skips double-slide inside
+    `imp-pane[data-slide-side]`), `<imp-sheet>`, or `<imp-nav-stack>` for
+    compositor-only (`translate3d` + `opacity`), RTL-logical `start`/`end`
+    slides (`140-180ms` enter, `100-130ms` exit, `zeta = 1.0`; desktop/tablet
+    inline, mobile horizontal push/pop drill-ins, vertical bottom sheets). Never
+    add bespoke instant `hidden` toggles, duplicate child enter `@keyframes`, or
+    transitions `> 250ms`. Settle in `0ms` on mount/deep-link (`withHydrating`),
+    open item-to-item swaps, drag resize, lateral tab/view switches,
+    `prefers-reduced-motion: reduce`, `[data-motion="none"]`, and
+    `--imp-motion-scale: 0` (matrix: `ui/skills/ui-animations/SKILL.md` §2).

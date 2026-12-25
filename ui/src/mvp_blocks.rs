@@ -454,6 +454,48 @@ pub(super) struct DiskVerifyContext<'a> {
     pub cfg_snap: &'a ConfigPolicySnapshot,
 }
 
+#[derive(Default, Deserialize)]
+struct TomlDeclaredWidgets {
+    #[serde(default)]
+    widgets: Vec<impromptu_core::plugin::WidgetDecl>,
+}
+
+/// Drops targetless `<slug>.view` entries synthesized by `core`'s colocated pane scan from
+/// `widgets/<slug>.view.json` when a plugin also declares `[[widgets]]`, so declarative
+/// `imp.view@1` specs (projected separately by the Views catalog) never poison
+/// `adapt_legacy_widgets` while explicit invalid `[[widgets]]` entries stay rejected.
+fn strip_colocated_view_spec_stubs(
+    plugin_dir: &Path,
+    raw_toml: &str,
+    widgets: &mut Vec<impromptu_core::plugin::WidgetDecl>,
+) {
+    if !widgets.iter().any(|w| !w.has_target() && w.kind.ends_with(".view")) {
+        return;
+    }
+    let declared: BTreeSet<String> =
+        match impromptu_core::config::parse_toml_str::<TomlDeclaredWidgets>(raw_toml) {
+            Ok(parsed) => parsed
+                .widgets
+                .into_iter()
+                .map(|w| w.kind.trim().to_string())
+                .collect(),
+            Err(_) => return,
+        };
+    let widgets_dir = plugin_dir.join("widgets");
+    widgets.retain(|w| {
+        if w.has_target() || declared.contains(w.kind.trim()) {
+            return true;
+        }
+        let Some(stem) = w.kind.strip_suffix(".view") else {
+            return true;
+        };
+        if stem.is_empty() || stem.contains(['/', '\\', '\0']) {
+            return true;
+        }
+        std::fs::symlink_metadata(widgets_dir.join(format!("{stem}.view.json"))).is_err()
+    });
+}
+
 pub(super) fn verify_disk_plugin_dir(
     plugin_dir: &Path,
     plugin: &str,
@@ -502,12 +544,13 @@ pub(super) fn verify_disk_plugin_dir(
     );
     let default_grant = ring.is_first_party_plugin();
     let policy = ctx.cfg_snap.policy_for(plugin, default_grant);
-    let spec =
+    let mut spec =
         plugin_spec_from_manifest_toml(plugin, &raw_toml, plugin_dir.to_path_buf(), &policy)
             .ok()?;
     if spec.name != plugin || ctx.disabled.contains(&spec.name) {
         return None;
     }
+    strip_colocated_view_spec_stubs(plugin_dir, &raw_toml, &mut spec.widgets);
     let manifest_cmd_overridden = impromptu_core::plugin::lookup_builtin_plugin(plugin)
         .is_some_and(|entry| !spec.cmd.is_empty() && !entry.matches_cmd(&spec.cmd));
     let effective_ring =
@@ -799,7 +842,7 @@ pub(super) fn resolve_overlay_manifest_meta(
                 .file_name()
                 .and_then(OsStr::to_str)
                 .unwrap_or(plugin);
-            let (declared, _) = impromptu_core::plugin::parse_plugin_manifest_str(
+            let (mut declared, _) = impromptu_core::plugin::parse_plugin_manifest_str(
                 fallback_name,
                 overlay_dir,
                 &raw,
@@ -809,6 +852,7 @@ pub(super) fn resolve_overlay_manifest_meta(
             if declared.name != plugin || disabled.contains(&declared.name) {
                 return None;
             }
+            strip_colocated_view_spec_stubs(overlay_dir, &raw, &mut declared.widgets);
             let source = manifest_path.display().to_string();
             Some(build_manifest_meta(
                 plugin,

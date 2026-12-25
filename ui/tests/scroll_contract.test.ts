@@ -1,58 +1,85 @@
 /**
- * Static & pure-Node scrollability contract suite (discovered by `verifiers/test.sh`).
+ * Static & pure-Node scrollability contract suite (enforced by `verifiers/doctor.sh`
+ * and discovered by `verifiers/test.sh`).
  *
  * Prevents the recurring structural scroll bugs across `ui/` and `plugins/<name>/ui/`:
  *  1. Plugin stylesheets sitting in `@layer components` instead of `@layer widgets`
  *     (losing equal-specificity overrides to `@scope (imp-*)` proximity 0).
  *  2. Scrollable rules pairing `min-block-size: 100%` / `min-height: 100%` with
  *     `max-block-size` / `max-height` (CSS `min-*` beats `max-*` and defeats the cap).
- *  3. New vertical scrollers pairing `overflow-x: clip` with `overflow-y: auto|scroll`
- *     instead of `overflow-x: hidden` (matching `<imp-scroll>`).
- *  4. `<imp-sheet>` sub-max detent scrollport reservation (`--_sheet-rest`, decoupled
- *     from `--_sheet-y`) and non-intercepting `.imp-sheet-pill`.
- *  5. `attachDrag` ignoring bubbling child `lostpointercapture` (touch implicit-capture
- *     handoff) while still cancelling on self `lostpointercapture`.
- *  6. `createStableScrollBody` no-op skip, revision-token swap, insert-before-remove
+ *  3. Scrollers pairing `overflow-*: clip` with `overflow-*: auto|scroll` on the
+ *     cross axis (or in shorthand) instead of `hidden` (zero legacy exceptions).
+ *  4. Horizontal-only scrollers and nested inline sub-scrollers trapping vertical
+ *     scroll chaining via `overscroll-behavior(-y): contain` (or `touch-action: pan-x`
+ *     on plugin horizontal scrollers) instead of `overscroll-behavior-x: contain;
+ *     overscroll-behavior-y: auto`.
+ *  5. `<imp-sheet>` sub-max detent scrollport reservation (`--_sheet-rest`, decoupled
+ *     from `--_sheet-y`), non-intercepting `.imp-sheet-pill`, and `<imp-sheet>` /
+ *     `<imp-drawer>` scoping `flex-shrink: 0` strictly to chrome/header/actions/footer.
+ *  6. `attachDrag` ignoring bubbling child `lostpointercapture` while cancelling on
+ *     self, keeping `touch-action: pan-y` on horizontal `role: 'sheet'` drags (and
+ *     `.imp-drawer-edge`), and skipping downward vertical `touchmove` on `axis: 'x'`.
+ *  7. `createStableScrollBody` no-op skip, revision-token swap, insert-before-remove
  *     `scrollTop` preservation, key/reset scroll-to-top, and passive mid-touch deferral.
  */
 
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
-const UI_DIR = resolve(TEST_DIR, '..');
-const REPO_DIR = resolve(UI_DIR, '..');
+const ROOT_OVERRIDE = process.env['IMP_SCROLL_CONTRACT_ROOT']?.trim();
+const REPO_DIR = ROOT_OVERRIDE ? resolve(ROOT_OVERRIDE) : resolve(TEST_DIR, '..', '..');
+const UI_DIR = join(REPO_DIR, 'ui');
 const PLUGINS_DIR = join(REPO_DIR, 'plugins');
 const SKIP_DIRS = new Set(['dist', 'tests', '__tests__', 'gallery', 'node_modules', 'target']);
 
-// Frozen legacy scrollers pairing overflow-x: clip with overflow-y: auto|scroll.
-// Do not add entries; use overflow-x: hidden matching <imp-scroll>.
-const LEGACY_MIXED_CLIP_SCROLLERS = new Set([
-  'plugins/agents/ui/agents.css::.ag-scroll',
-  'plugins/diff/ui/diff.css::.df-picker-scroll, .df-outline-scroll, .df-scroll',
-  'plugins/tasks/ui/tasks.css::.imp-tasks-scroll',
-  'plugins/tasks/ui/tasks.css::.imp-tasks-approval-cmd',
-  'plugins/tasks/ui/tasks.css::.imp-tasks-triage-evidence',
-  'plugins/views/ui/views.css::.vw-scroll',
-  "plugins/workbench/ui/bottombar.css::.imp-wb-nav[data-orientation='vertical']",
-  'plugins/workbench/ui/settings.css::.imp-wb-settings',
-  'plugins/workbench/ui/shell.css::.imp-wb-approval',
-  'plugins/workbench/ui/shell.css::.imp-wb-approval-cmd',
-  'plugins/workbench/ui/shell.css::.imp-wb-construct-body',
-]);
+// Nested inline/capped sub-scrollers mounted inside a scrolling ancestor; they must
+// chain vertical overscroll (`-x: contain; -y: auto`) so non-overflowing boxes never
+// swallow wheel/touch scroll in Chromium while still satisfying INV-SCROLL-01.
+const NESTED_VERTICAL_CHAIN_SCROLLERS: ReadonlyArray<readonly [string, string]> = [
+  ['ui/components/row.css', ":scope[data-disclosure] [data-part='disclosure-prose']"],
+  ['ui/components/textarea.css', "[data-part='control']"],
+  ['plugins/agents/ui/agents.css', '.ag-preview'],
+  ['plugins/agents/ui/agents.css', '.ag-tape'],
+  ['plugins/diff/ui/diff.css', '.df-sym-list'],
+  ['plugins/diff/ui/diff.css', '.df-fix-code'],
+  ['plugins/flywheel/ui/flywheel.css', 'imp-flywheel-view imp-plot.fw-plot > .tw'],
+  ['plugins/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
+  ['plugins/tasks/ui/tasks.css', '.imp-tasks-blocker-pre'],
+  ['plugins/tasks/ui/tasks.css', '.imp-tasks-approval-cmd'],
+  ['plugins/tasks/ui/tasks.css', '.imp-tasks-triage-evidence'],
+  ['plugins/views/ui/views.css', '.vw-code'],
+  ['plugins/workbench/ui/settings.css', '.imp-wb-pair-uri'],
+  ['plugins/workbench/ui/shell.css', '.imp-wb-approval-cmd'],
+  ['plugins/workbench/ui/shell.css', '.imp-wb-construct-tabs'],
+  ['plugins/workbench/ui/topbar.css', '.imp-wb-sync-list'],
+];
+
+function entryKind(dir: string, ent: { name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }): 'dir' | 'file' | 'other' {
+  if (ent.isDirectory()) return 'dir';
+  if (ent.isFile()) return 'file';
+  if (!ent.isSymbolicLink()) return 'other';
+  try {
+    const st = statSync(join(dir, ent.name));
+    return st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';
+  } catch {
+    return 'other';
+  }
+}
 
 function walkCss(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   const visit = (cur: string): void => {
     for (const ent of readdirSync(cur, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
+      const kind = entryKind(cur, ent);
+      if (kind === 'dir') {
         if (!SKIP_DIRS.has(ent.name)) visit(join(cur, ent.name));
-      } else if (ent.isFile() && ent.name.endsWith('.css')) {
+      } else if (kind === 'file' && ent.name.endsWith('.css')) {
         out.push(join(cur, ent.name));
       }
     }
@@ -85,13 +112,32 @@ function topLevelHeaders(css: string): string[] {
 }
 
 function leafRules(css: string): Array<{ selector: string; body: string }> {
+  const safe = css.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (m) => m.replace(/[{};]/g, ' '));
+  const stack: string[] = [];
+  const decls: string[][] = [];
   const out: Array<{ selector: string; body: string }> = [];
-  for (const m of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
-    const selector = (m[1] ?? '').trim().replace(/\s+/g, ' ');
-    const body = (m[2] ?? '').trim();
-    if (selector && !selector.startsWith('@') && body.includes(':')) {
-      out.push({ selector, body });
+  let pos = 0;
+  for (const m of safe.matchAll(/[{}]/g)) {
+    const idx = m.index ?? 0;
+    const chunk = safe.slice(pos, idx);
+    if (m[0] === '{') {
+      const semi = chunk.lastIndexOf(';');
+      let hdr = chunk;
+      if (semi !== -1 && decls.length > 0) {
+        decls[decls.length - 1]!.push(chunk.slice(0, semi + 1));
+        hdr = chunk.slice(semi + 1);
+      }
+      stack.push(hdr.trim().replace(/\s+/g, ' '));
+      decls.push([]);
+    } else if (decls.length > 0) {
+      decls[decls.length - 1]!.push(chunk);
+      const body = decls.pop()!.join(' ').trim();
+      const selector = stack.pop()!;
+      if (selector && !selector.startsWith('@') && body.includes(':')) {
+        out.push({ selector, body });
+      }
     }
+    pos = idx + 1;
   }
   return out;
 }
@@ -272,7 +318,7 @@ describe('UI scrollability & overlay cascade contracts', () => {
 
   it('keeps every plugin stylesheet in @layer widgets and forbids self-defeating scroller bounds', () => {
     const pluginCss = readdirSync(PLUGINS_DIR, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
+      .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
       .flatMap((d) => walkCss(join(PLUGINS_DIR, d.name, 'ui')))
       .sort();
     const compCss = walkCss(join(UI_DIR, 'components'));
@@ -288,31 +334,73 @@ describe('UI scrollability & overlay cascade contracts', () => {
     assert.deepEqual(badLayers, [], 'plugin CSS must live in @layer widgets so @scope (imp-*) proximity 0 cannot override it');
 
     const minBeatsMax: string[] = [];
-    const newMixedClip: string[] = [];
+    const mixedClip: string[] = [];
+    const horizTraps: string[] = [];
+    const horizPanXOnly: string[] = [];
+    const rulesByFile = new Map<string, Array<{ selector: string; body: string }>>();
     for (const abs of [...compCss, ...pluginCss]) {
       const r = rel(abs);
-      for (const rule of leafRules(stripCssComments(readFileSync(abs, 'utf8')))) {
-        if (!/overflow(?:-y|-block)?\s*:\s*[^;]*\b(?:auto|scroll)\b/.test(rule.body)) continue;
+      const rules = leafRules(stripCssComments(readFileSync(abs, 'utf8')));
+      rulesByFile.set(r, rules);
+      for (const rule of rules) {
         const key = `${r}::${rule.selector}`;
-        if (
-          /min-(?:block-size|height)\s*:\s*100%\b/.test(rule.body) &&
-          /max-(?:block-size|height)\s*:/.test(rule.body)
-        ) {
-          minBeatsMax.push(key);
+        const hasYScroll = /(?:^|[;\s])overflow(?:-y|-block)\s*:\s*(?:auto|scroll)\b/.test(rule.body);
+        const hasXScroll = /(?:^|[;\s])overflow(?:-x|-inline)\s*:\s*(?:auto|scroll)\b/.test(rule.body);
+        const hasShortScroll = /(?:^|[;\s])overflow\s*:\s*[^;]*\b(?:auto|scroll)\b/.test(rule.body);
+        const hasShortMixedClip = /(?:^|[;\s])overflow\s*:\s*(?:clip\s+(?:auto|scroll)|(?:auto|scroll)\s+clip)\b/.test(rule.body);
+        if (hasYScroll || hasShortScroll) {
+          if (
+            /(?:^|[;\s])min-(?:block-size|height)\s*:\s*100%(?!\w)/.test(rule.body) &&
+            /(?:^|[;\s])max-(?:block-size|height)\s*:/.test(rule.body)
+          ) {
+            minBeatsMax.push(key);
+          }
         }
-        if (/overflow(?:-x|-inline)\s*:\s*clip\b/.test(rule.body) && !LEGACY_MIXED_CLIP_SCROLLERS.has(key)) {
-          newMixedClip.push(key);
+        if (
+          hasShortMixedClip ||
+          ((hasYScroll || hasShortScroll) && /(?:^|[;\s])overflow(?:-x|-inline)\s*:\s*clip\b/.test(rule.body)) ||
+          ((hasXScroll || hasShortScroll) && /(?:^|[;\s])overflow(?:-y|-block)\s*:\s*clip\b/.test(rule.body))
+        ) {
+          mixedClip.push(key);
+        }
+        if (hasXScroll && !hasYScroll && !hasShortScroll) {
+          const trapsY =
+            /(?:^|[;\s])overscroll-behavior(?:-y|-block)\s*:\s*contain\b/.test(rule.body) ||
+            (/(?:^|[;\s])overscroll-behavior\s*:\s*contain(?:\s+contain)?\s*(?:;|$)/.test(rule.body) &&
+              !/(?:^|[;\s])overscroll-behavior(?:-y|-block)\s*:\s*auto\b/.test(rule.body));
+          if (trapsY) horizTraps.push(key);
+          if (r.startsWith('plugins/') && /(?:^|[;\s])touch-action\s*:\s*pan-x\s*(?:;|$)/.test(rule.body)) {
+            horizPanXOnly.push(key);
+          }
         }
       }
     }
     assert.deepEqual(minBeatsMax, [], 'scrollable rules must not pair min-block-size: 100% with max-block-size');
-    assert.deepEqual(newMixedClip, [], 'new vertical scrollers must use overflow-x: hidden instead of overflow-x: clip');
+    assert.deepEqual(mixedClip, [], 'scrollers must use overflow-*: hidden instead of pairing clip with auto|scroll');
+    assert.deepEqual(horizTraps, [], 'horizontal-only scrollers must use overscroll-behavior-x: contain without trapping vertical scroll');
+    assert.deepEqual(horizPanXOnly, [], 'plugin horizontal scrollers must use touch-action: pan-x pan-y so vertical touch scrolling chains');
+
+    const nestedTraps: string[] = [];
+    for (const [file, selector] of NESTED_VERTICAL_CHAIN_SCROLLERS) {
+      const rule = (rulesByFile.get(file) ?? []).find((x) => x.selector === selector);
+      if (!rule) {
+        nestedTraps.push(`${file}::${selector} (missing)`);
+        continue;
+      }
+      const hasObXContain = /(?:^|[;\s])overscroll-behavior-x\s*:\s*contain\b/.test(rule.body);
+      const hasObYAuto = /(?:^|[;\s])overscroll-behavior-y\s*:\s*auto\b/.test(rule.body);
+      const hasObYContain = /(?:^|[;\s])overscroll-behavior(?:-y|-block)?\s*:\s*contain\b/.test(rule.body);
+      if (!hasObXContain || !hasObYAuto || hasObYContain) {
+        nestedTraps.push(`${file}::${selector}`);
+      }
+    }
+    assert.deepEqual(nestedTraps, [], 'nested sub-scrollers must set overscroll-behavior-x: contain; overscroll-behavior-y: auto');
 
     const fwCss = stripCssComments(readFileSync(join(PLUGINS_DIR, 'flywheel', 'ui', 'flywheel.css'), 'utf8'));
     assert.doesNotMatch(fwCss, /(?:^|,)\s*imp-select\s+\.imp-select-trigger\b/m, 'flywheel.css must scope imp-select overrides to imp-flywheel-view');
   });
 
-  it('reserves <imp-sheet> sub-max detent offset via --_sheet-rest decoupled from --_sheet-y', () => {
+  it('reserves <imp-sheet> sub-max detent offset and scopes <imp-sheet>/<imp-drawer> flex-shrink & edge touch-action', () => {
     const sheetCss = stripCssComments(readFileSync(join(UI_DIR, 'components', 'sheet.css'), 'utf8'));
     for (const prop of ['border-block-end', 'border-block-start', 'border-inline-start', 'border-inline-end']) {
       assert.match(sheetCss, new RegExp(`${prop}\\s*:\\s*var\\(--_sheet-rest,\\s*0px\\)\\s+solid\\s+transparent`));
@@ -320,10 +408,48 @@ describe('UI scrollability & overlay cascade contracts', () => {
     assert.doesNotMatch(sheetCss, /(?:border|padding|block-size|inline-size)[^;]*--_sheet-[xy]\b/);
     const pill = leafRules(sheetCss).find((r) => r.selector === '.imp-sheet-pill');
     assert.ok(pill && /pointer-events\s*:\s*none\b/.test(pill.body), '.imp-sheet-pill must set pointer-events: none');
+
+    const drawerCss = stripCssComments(readFileSync(join(UI_DIR, 'components', 'drawer.css'), 'utf8'));
+    for (const [name, css] of [['sheet.css', sheetCss], ['drawer.css', drawerCss]] as const) {
+      for (const rule of leafRules(css)) {
+        if (!/(?:^|[;\s])flex-shrink\s*:\s*0\b/.test(rule.body)) continue;
+        assert.doesNotMatch(
+          rule.selector,
+          /(?:^|,)\s*:scope\s*>\s*(?:\*|:not\([^)]*\))\s*(?:,|$)/,
+          `${name} must not apply blanket flex-shrink: 0 to slotted body children (${rule.selector})`,
+        );
+      }
+    }
+    const drawerRules = leafRules(drawerCss);
+    const drawerShrink = drawerRules.find((r) => /(?:^|[;\s])flex-shrink\s*:\s*0\b/.test(r.body));
+    assert.ok(drawerShrink, 'drawer.css must keep flex-shrink: 0 on chrome/header/actions/footer');
+    for (const part of ['.imp-drawer-head', ":scope > [data-slot='header']", ":scope > [data-slot='actions']", ":scope > [data-slot='footer']"]) {
+      assert.ok(drawerShrink.selector.includes(part), `drawer.css flex-shrink: 0 rule must include ${part}`);
+    }
+    const drawerEdge = drawerRules.find((r) => r.selector === '.imp-drawer-edge');
+    assert.ok(drawerEdge && /(?:^|[;\s])touch-action\s*:\s*pan-y\b/.test(drawerEdge.body), '.imp-drawer-edge CSS must set touch-action: pan-y');
+    const drawerTs = readFileSync(join(UI_DIR, 'components', 'drawer.ts'), 'utf8');
+    assert.match(drawerTs, /this\._edge\.style\.touchAction\s*=\s*'pan-y'/, 'drawer.ts must pin .imp-drawer-edge touchAction to pan-y');
+    const diffCss = stripCssComments(readFileSync(join(PLUGINS_DIR, 'diff', 'ui', 'diff.css'), 'utf8'));
+    const dfBody = leafRules(diffCss).find((r) => r.selector.includes('.df-drawer-body'));
+    assert.ok(dfBody && /(?:^|[;\s])flex\s*:\s*1\s+1\s+(?:auto|0%?)\b/.test(dfBody.body), '.df-drawer-body must declare flex: 1 1 auto|0%');
   });
 
-  it('ignores bubbling child lostpointercapture in attachDrag while cancelling on self', async () => {
-    const { attachDrag } = await import('../core/dist/gesture.js');
+  it('ignores bubbling child lostpointercapture and preserves pan-y on horizontal sheet attachDrag', async () => {
+    const { attachDrag, touchActionForRole } = (await import(pathToFileURL(join(UI_DIR, 'core', 'dist', 'gesture.js')).href)) as {
+      attachDrag: (
+        el: HTMLElement,
+        opts: {
+          signal: AbortSignal;
+          role: 'sheet' | 'ptr';
+          axis: 'x' | 'y' | 'both';
+          onFrame: (f: { phase: string }) => void;
+        },
+      ) => void;
+      touchActionForRole: (role: 'sheet' | 'ptr', axis?: 'x' | 'y' | 'both') => string;
+    };
+    assert.equal(touchActionForRole('sheet', 'x'), 'pan-y', 'horizontal sheet/drawer drag must allow vertical pan-y');
+    assert.equal(touchActionForRole('ptr', 'x'), 'pan-x', 'horizontal PTR retains pan-x');
     const doc = new FakeDomDoc();
     const handle = doc.createElement('button');
     const pill = doc.createElement('span');
@@ -352,11 +478,35 @@ describe('UI scrollability & overlay cascade contracts', () => {
     doc.defaultView.emit('pointermove', { target: handle, pointerId: 2, pointerType: 'touch', clientX: 200, clientY: 370, timeStamp: 116 });
     handle.emit('lostpointercapture', { target: handle, pointerId: 2, pointerType: 'touch' });
     assert.deepEqual(phases, ['start', 'cancel']);
+
+    // Horizontal sheet drag (drawer edge / channel drawer) keeps pan-y and never cancels downward vertical touchmove.
+    const edge = doc.createElement('div');
+    const edgePhases: string[] = [];
+    attachDrag(edge as unknown as HTMLElement, {
+      signal: ac.signal,
+      role: 'sheet',
+      axis: 'x',
+      onFrame: (f) => edgePhases.push(f.phase),
+    });
+    assert.equal(edge.style['touchAction'], 'pan-y', 'attachDrag(sheet, x) must not overwrite touchAction with pan-x');
+    let prevented = false;
+    edge.emit('pointerdown', { target: edge, pointerId: 3, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 200, timeStamp: 200 });
+    edge.emit('touchmove', { touches: [{ clientX: 300, clientY: 240 }], cancelable: true, preventDefault: () => { prevented = true; } });
+    doc.defaultView.emit('pointermove', { target: edge, pointerId: 3, pointerType: 'touch', clientX: 300, clientY: 240, timeStamp: 216 });
+    doc.defaultView.emit('pointerup', { target: edge, pointerId: 3, pointerType: 'touch', clientX: 300, clientY: 240, timeStamp: 232 });
+    assert.equal(prevented, false, 'axis: x sheet drag must not preventDefault downward vertical touchmove');
+    assert.deepEqual(edgePhases, [], 'vertical drag on axis: x sheet edge must not start horizontal drag');
+
+    edge.emit('pointerdown', { target: edge, pointerId: 4, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 200, timeStamp: 300 });
+    doc.defaultView.emit('pointermove', { target: edge, pointerId: 4, pointerType: 'touch', clientX: 260, clientY: 200, timeStamp: 316 });
+    doc.defaultView.emit('pointermove', { target: edge, pointerId: 4, pointerType: 'touch', clientX: 160, clientY: 200, timeStamp: 332 });
+    doc.defaultView.emit('pointerup', { target: edge, pointerId: 4, pointerType: 'touch', clientX: 160, clientY: 200, timeStamp: 348 });
+    assert.deepEqual(edgePhases, ['start', 'move', 'end']);
     ac.abort();
   });
 
   it('createStableScrollBody skips identical renders, preserves scrollTop, resets on key change, and defers mid-touch', async () => {
-    const mod = (await import('../components/dist/scroll_helpers.js')) as Record<string, unknown>;
+    const mod = (await import(pathToFileURL(join(UI_DIR, 'components', 'dist', 'scroll_helpers.js')).href)) as Record<string, unknown>;
     assert.equal(typeof mod['createStableScrollBody'], 'function', 'scroll_helpers must export createStableScrollBody');
     type StableHandle = {
       bind(signal: AbortSignal): void;

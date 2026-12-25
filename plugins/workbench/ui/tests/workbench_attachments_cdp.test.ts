@@ -270,8 +270,10 @@ ${wbCss}
 <body>
   <div id="app"></div>
   <script type="module">
-    import * as wbMod from '/repo/plugins/workbench/ui/dist/index.js';
+    import * as wbIndex from '/repo/plugins/workbench/ui/dist/index.js';
+    import * as wbOmnibox from '/repo/plugins/workbench/ui/dist/omnibox.js';
     import { mountSpeech2Text } from '/repo/plugins/speech2text/ui/dist/index.js';
+    const wbMod = { ...wbIndex, ...wbOmnibox };
     const { mountWorkbench, createMemoryUrlDriver } = wbMod;
 
     const connParam = new URLSearchParams(location.search).get('conn');

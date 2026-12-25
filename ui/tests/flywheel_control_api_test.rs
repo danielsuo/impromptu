@@ -2572,3 +2572,112 @@ check_cmd = ["true"]
         .await;
     }
 }
+
+#[tokio::test]
+async fn tasks_pipeline_relays_live_flywheel_train_controls_and_rewrites_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.tasks]
+enabled = true
+
+[plugins.flywheel]
+enabled = true
+
+[[plugins.flywheel.executors]]
+id = "impromptu"
+label = "Impromptu"
+kind = "impromptu"
+"#,
+    )
+    .unwrap();
+
+    let (u, _db, _store) = Ui::start_seeded(
+        "tasks_pipeline_live_fw.db",
+        |s, _| {
+            let now_ms = epoch_now_ms();
+            let owner = Caller::new("human:owner");
+            s.node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("state:human:owner:flywheel.promote_train.state".into()),
+                    tags: vec!["state".into(), "flywheel".into()],
+                    body: json!({
+                        "last_promoted_rev": 1000,
+                        "blocked_culprit_cl": 1005,
+                        "blocked_batch_tip": 1007,
+                        "last_error": "canary failed at @1005",
+                        "updated_at_ms": now_ms - 5_000,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("task-live-1".into()),
+                    tags: vec!["task".into(), "status:approved".into(), "channel:general".into()],
+                    body: json!({ "title": "Non-flywheel approved", "status": "approved", "priority": 1 }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            with_flywheel_plugin(tmp.path(), cfg)
+        },
+    )
+    .await;
+
+    let hdrs = [("x-impromptu-principal", "human:owner")];
+    let snap = http_call(u.addr, "GET", "/api/tasks/pipeline?window=24h", &hdrs, None, 200).await;
+    assert_eq!(snap["capabilities"]["flywheel_enabled"], true);
+    assert_eq!(snap["capabilities"]["train_control"], true);
+    assert_eq!(snap["lane_health"]["submit_lane"]["configured"], true);
+    assert_eq!(snap["lane_health"]["promote_lane"]["configured"], true);
+    assert_eq!(snap["lane_health"]["promote_lane"]["blocked_culprit_rev"], 1005);
+    assert!(snap["lane_health"]["merge_train"].is_object());
+
+    let paused = http_call(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &hdrs,
+        Some(&json!({ "action": "pause_train", "lane": "submit", "reason": "check", "client_op_id": "tp-fw-pause" })),
+        200,
+    )
+    .await;
+    assert_valid_receipt(&paused, "two_way", "human:owner");
+    assert_eq!(paused["receipt"]["undo"]["endpoint"], "/api/tasks/pipeline/control");
+
+    let snap2 = http_call(u.addr, "GET", "/api/tasks/pipeline?window=24h", &hdrs, None, 200).await;
+    assert_eq!(snap2["lane_health"]["submit_lane"]["paused"], true);
+
+    let undo_payload = paused["receipt"]["undo"]["payload"].clone();
+    http_call(u.addr, "POST", "/api/tasks/pipeline/control", &hdrs, Some(&undo_payload), 200).await;
+
+    let ov = http_call(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &hdrs,
+        Some(&json!({
+            "action": "kick_train",
+            "lane": "promote",
+            "override_culprit_rev": 1005,
+            "reason": "verified transient flake",
+            "confirmed": true,
+            "client_op_id": "tp-fw-ov",
+        })),
+        200,
+    )
+    .await;
+    assert_valid_receipt(&ov, "one_way", "human:owner");
+    let snap3 = http_call(u.addr, "GET", "/api/tasks/pipeline?window=24h", &hdrs, None, 200).await;
+    assert_eq!(snap3["lane_health"]["promote_lane"]["blocked_culprit_rev"], Value::Null);
+    u.end().await;
+}

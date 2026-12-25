@@ -1,4 +1,3 @@
-/* <imp-callout> — Quiet tinted notice banner w/ start accent bar, icon, actions slot & dismiss (ui/SPEC.md §7.3 #37). */
 @layer components {
   @scope (imp-callout) {
     :scope {

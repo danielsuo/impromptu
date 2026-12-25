@@ -1,4 +1,3 @@
-/* swarm reactions — Inline chips, desktop hover row action bar, quick bar & emoji picker. */
 @layer widgets {
   @scope (.swarm-entry) to (imp-frame) {
     :scope {
@@ -23,7 +22,7 @@
     }
 
     .imp-message-time {
-      flex: 0 0 auto;
+      flex: none;
     }
 
     .swarm-reactions {
@@ -46,7 +45,7 @@
     }
 
     .swarm-rx-compact-time {
-      flex: 0 0 auto;
+      flex: none;
       font-size: var(--imp-fs-2xs);
       color: var(--imp-fg-subtle);
       font-variant-numeric: tabular-nums lining-nums;
@@ -84,18 +83,18 @@
 
     .swarm-rx-chip[data-pending] {
       border-color: var(--imp-border-subtle);
-      opacity: 0.82;
+      opacity: .82;
     }
 
     .swarm-rx-glyph {
       font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
-      font-size: 0.8125rem;
+      font-size: .8125rem;
       line-height: 1;
     }
 
     .swarm-rx-img {
-      inline-size: 0.875rem;
-      block-size: 0.875rem;
+      inline-size: .875rem;
+      block-size: .875rem;
       object-fit: contain;
     }
 
@@ -110,7 +109,6 @@
       line-height: 1;
     }
 
-    /* Extensible zero-reflow hover/focus toolbar; hidden on touch/coarse devices. */
     .swarm-row-actions {
       position: absolute;
       grid-column: 2 / 3;
@@ -145,7 +143,7 @@
     }
 
     .swarm-row-actions > :where(button, [role='button']) {
-      flex: 0 0 auto;
+      flex: none;
       inline-size: var(--imp-control-xs);
       block-size: var(--imp-control-xs);
       min-inline-size: 0;
@@ -180,7 +178,6 @@
       }
     }
 
-    /* Direct viewer @mention cues (distinct from calm accent unread/new pills; no one-sided bar). */
     :scope[data-mentions-self] {
       background: color-mix(in oklab, var(--imp-warn) 7%, transparent);
       box-shadow: inset 0 0 0 var(--imp-border-width) color-mix(in oklab, var(--imp-warn) 28%, transparent);
@@ -213,13 +210,20 @@
       font-weight: var(--imp-fw-semibold);
     }
 
+    :scope[data-wait-highlight] {
+      background: var(--imp-warn-soft);
+      outline: 2px solid var(--imp-warn);
+      outline-offset: -2px;
+    }
+
     @media (forced-colors: active) {
       :scope[data-mentions-self] {
         outline: 1px solid Highlight;
         outline-offset: -2px;
       }
 
-      :scope[data-unread-mention] {
+      :scope[data-unread-mention],
+      :scope[data-wait-highlight] {
         outline: 2px solid Highlight;
       }
 
@@ -253,7 +257,7 @@
     }
 
     .swarm-rx-quick {
-      flex: 0 0 auto;
+      flex: none;
       inline-size: 2.25rem;
       block-size: 2.25rem;
       padding: 0;
@@ -305,8 +309,8 @@
     :scope {
       display: flex;
       flex-direction: column;
-      inline-size: min(20.5rem, calc(100dvw - var(--imp-space-4)));
-      block-size: min(22.5rem, calc(100dvh - var(--imp-space-4)));
+      inline-size: min(20.5rem, 100dvw - var(--imp-space-4));
+      block-size: min(22.5rem, 100dvh - var(--imp-space-4));
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);
       box-shadow: var(--imp-shadow-3);
@@ -326,17 +330,17 @@
     }
 
     .swarm-rx-handle {
-      flex: 0 0 auto;
+      flex: none;
       inline-size: 2.25rem;
-      block-size: 0.25rem;
+      block-size: .25rem;
       margin: var(--imp-space-2) auto 0;
       border-radius: var(--imp-radius-full);
       background: var(--imp-border-strong);
-      opacity: 0.45;
+      opacity: .45;
     }
 
     .swarm-rx-picker-head {
-      flex: 0 0 auto;
+      flex: none;
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
@@ -344,7 +348,7 @@
     }
 
     .swarm-rx-search-wrap {
-      flex: 1 1 auto;
+      flex: auto;
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
@@ -364,7 +368,7 @@
     }
 
     .swarm-rx-search {
-      flex: 1 1 auto;
+      flex: auto;
       min-inline-size: 0;
       min-block-size: 0;
       block-size: 2.25rem;
@@ -376,7 +380,7 @@
     }
 
     button {
-      flex: 0 0 auto;
+      flex: none;
       min-inline-size: 0;
       min-block-size: 0;
       padding: 0;
@@ -404,7 +408,7 @@
     }
 
     .swarm-rx-tones {
-      flex: 0 0 auto;
+      flex: none;
       display: flex;
       align-items: center;
       justify-content: flex-end;
@@ -424,7 +428,7 @@
     }
 
     .swarm-rx-tabs {
-      flex: 0 0 auto;
+      flex: none;
       display: flex;
       align-items: center;
       gap: var(--imp-space-0h);
@@ -438,7 +442,7 @@
     .swarm-rx-tab {
       inline-size: 1.75rem;
       block-size: 1.75rem;
-      font-size: 0.9375rem;
+      font-size: .9375rem;
     }
 
     .swarm-rx-tab[aria-selected='true'] {
@@ -448,7 +452,7 @@
 
     .swarm-rx-scroll {
       position: relative;
-      flex: 1 1 auto;
+      flex: auto;
       min-block-size: 0;
       overflow: hidden auto;
       overscroll-behavior: contain;
@@ -503,7 +507,7 @@
     }
 
     .swarm-rx-preview {
-      flex: 0 0 auto;
+      flex: none;
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
@@ -532,7 +536,6 @@
     }
   }
 
-  /* Shared clickable @agent / @human profile links across swarm surfaces (loaded via [ui].stylesheets). */
   @scope (.swarm-agent-ref) {
     :scope {
       border-radius: var(--imp-radius-sm);
@@ -552,6 +555,15 @@
       outline-offset: 1px;
     }
 
+    @media (any-pointer: coarse) {
+      .swarm-agent-id > :scope::before {
+        content: '';
+        position: absolute;
+        inset-block: 0;
+        inline-size: var(--imp-touch-min);
+      }
+    }
+
     @media (hover: hover) and (pointer: fine) {
       :scope:hover {
         text-decoration: underline;
@@ -559,12 +571,6 @@
     }
   }
 
-  /* Compact typed waiting_on pill layout & clear button (shares pill/tone/dot rules in provenance.css). */
-  @scope (.swarm-wait-list) {
-    :scope { display: contents; }
-  }
-
-  /* Keep compact provenance chip height while providing a >= 44px coarse-pointer hit target. */
   @scope (.swarm-prov-pill) {
     @media (any-pointer: coarse) {
       :scope,
@@ -587,36 +593,48 @@
       font-weight: var(--imp-fw-medium);
     }
 
-    .swarm-wait-clear {
+    :scope[data-clickable] { gap: 0; padding-inline-start: 0; }
+
+    button {
       position: relative;
-      flex: none;
-      inline-size: 1.25rem;
-      block-size: 1.25rem;
+      gap: var(--imp-space-1);
       min-inline-size: 0;
-      min-block-size: 0;
+      min-block-size: 1.25rem;
       padding: 0;
       border: 0;
       border-radius: var(--imp-radius-full);
       background: none;
       color: inherit;
+      font: inherit;
     }
 
-    .swarm-wait-clear:focus-visible {
-      outline-offset: 1px;
+    .swarm-wait-action { padding: 0 var(--imp-space-2); }
+
+    .swarm-wait-clear {
+      flex: none;
+      inline-size: 1.25rem;
     }
+
+    button:focus-visible { outline-offset: -2px; }
 
     @media (hover: hover) and (pointer: fine) {
-      .swarm-wait-clear:hover { background: var(--imp-state-hover); }
+      button:hover { background: var(--imp-state-hover); }
+      :scope[data-clickable]:hover { border-color: var(--imp-warn); }
     }
 
     @media (any-pointer: coarse) {
-      :scope { position: relative; }
+      :scope {
+        margin-block: .625rem;
+        margin-inline-end: 1.5rem;
+      }
 
-      .swarm-wait-clear::after {
+      button::after {
         content: '';
         position: absolute;
-        inset: -0.75rem;
+        inset: calc((100% - var(--imp-touch-min)) / 2) 0;
       }
+
+      .swarm-wait-clear::after { inset-inline-end: -1.5rem; }
     }
   }
 }

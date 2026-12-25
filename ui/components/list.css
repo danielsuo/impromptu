@@ -1,4 +1,3 @@
-/* Cohort-S Component #83: <imp-list> — Fenwick-virtualized 1D Light-DOM list (ui/SPEC.md §§5.1, 7.3 #83). */
 @layer components {
   @scope (imp-list) {
     :scope {
@@ -28,6 +27,14 @@
 
     :scope[hidden] {
       display: none;
+    }
+
+    :where([data-imp-aux]) :scope {
+      flex: 1 1 auto;
+      min-block-size: 0;
+      max-block-size: calc(var(--imp-control-lg) * 6);
+      padding: 0;
+      scrollbar-gutter: auto;
     }
 
     :scope > [data-part='spacer-before'],

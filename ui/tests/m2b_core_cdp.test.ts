@@ -22,7 +22,7 @@ const HOST_DIST = resolve(TEST_DIR, '..', 'core', 'host', 'dist');
 const WEBMCP_DIST = resolve(TEST_DIR, '..', 'core', 'webmcp', 'dist');
 const CORE_ALLOW = new Set([
   'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js',
-  'format.js', 'key.js', 'layout.js', 'mount.js', 'widgets.js',
+  'format.js', 'key.js', 'layout.js', 'mount.js', 'reactive.js', 'widgets.js',
 ]);
 const HOST_ALLOW = new Set(['webmcp_server.js']);
 const WEBMCP_ALLOW = new Set(['registry.js', 'browser.js']);

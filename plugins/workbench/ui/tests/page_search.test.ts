@@ -48,11 +48,14 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const [reactive, helpers, wb] = await Promise.all([
+const [reactive, helpers, wbIndex, wbOmnibox, settingsMod] = await Promise.all([
   import('@imp/core/reactive'),
   import('@imp/components/omnibox_helpers'),
   import('../index.ts'),
+  import('../omnibox.ts'),
+  import('../settings.ts'),
 ]);
+const wb = { ...wbIndex, ...wbOmnibox };
 const { signal } = reactive;
 
 type Listener = (ev: Record<string, unknown>) => void;
@@ -519,7 +522,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       current: true,
     };
     const picked: string[] = [];
-    const items = wb.buildSettingsSearchItems(snap, {
+    const items = settingsMod.buildSettingsSearchItems(snap, {
       includePairedDevices: true,
       devices: [device],
       onSelectField: (f) => picked.push(f.path),
@@ -554,7 +557,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.deepEqual(picked, ['ui.theme', 'dev-42']);
 
     // Respects active sub-view section & modifiedOnly filters (strictly items on the current page).
-    const secOnly = wb.buildSettingsSearchItems(snap, { section: 'ui.look', modifiedOnly: true });
+    const secOnly = settingsMod.buildSettingsSearchItems(snap, { section: 'ui.look', modifiedOnly: true });
     assert.deepEqual(secOnly.map((i) => i.id), ['setting:ui.theme']);
   });
 
@@ -744,7 +747,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     const box = doc.createElement('imp-omnibox');
     box.id = 'workbench-omnibox';
     box.mode = 'dock';
-    box.placeholder = 'Message · ? > # / @';
+    box.placeholder = 'Message · ? · > · # · / · @';
     box.setAttribute('aria-label', 'Omnibox');
     wrap.append(box);
     parent.append(wrap);
@@ -821,7 +824,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(box.value, 'draft message');
     assert.equal(box.dataset['searchView'], undefined);
     assert.equal(box.getAttribute('aria-label'), 'Omnibox');
-    assert.equal(box.placeholder, 'Message · ? > # / @');
+    assert.equal(box.placeholder, 'Message · ? · > · # · / · @');
     assert.equal(doc.activeElement, trigger);
     ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'search' });
     assert.equal(ctrl.open.peek(), false, 'trailing click suppressed');
@@ -1373,15 +1376,15 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
         makeField({ path: 'ui.density', key: 'density', title: 'Density', modified: false }),
       ],
     }];
-    const sItems = wb.buildSettingsSearchItems({
+    const sItems = settingsMod.buildSettingsSearchItems({
       file: { path: 'c.toml', exists: true, writable: true, baseHash: 'h', overrideCount: 1 },
       pendingRestartKeys: [], allowRestart: true, unmodeledSections: [], sections: secs,
     });
     assert.deepEqual(sItems[0]!.tags, ['modified', 'appearance', 'section:ui.look']);
     assert.deepEqual(sItems[1]!.tags, ['appearance', 'section:ui.look']);
-    const sFiltered = wb.filterSettingsSections(secs, '#modified theme', false);
+    const sFiltered = settingsMod.filterSettingsSections(secs, '#modified theme', false);
     assert.deepEqual(sFiltered.flatMap((s) => s.fields.map((f) => f.path)), ['ui.theme']);
-    assert.deepEqual(wb.filterSettingsSections(secs, '#modified density', false), []);
+    assert.deepEqual(settingsMod.filterSettingsSections(secs, '#modified density', false), []);
     ac.abort();
   });
 
@@ -1564,6 +1567,119 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     qAc2.abort();
     assert.equal(scopeBar.hidden, true);
     assert.equal(box.dataset['tagView'], undefined);
+    ac.abort();
+  });
+
+  it('13. createWorkbenchPageSearch clears scoped filters on Escape, recovers detached focus & guards Dead IME (task-392)', () => {
+    assert.equal(helpers.isImeComposing({ key: 'Dead', isComposing: false, keyCode: 0 }), true);
+    assert.equal(helpers.isImeComposing({ key: 'Process', isComposing: false, keyCode: 0 }), true);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape' }), true);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape' }, true), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', isComposing: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', keyCode: 229 }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', defaultPrevented: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', shiftKey: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', ctrlKey: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', altKey: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Escape', metaKey: true }), false);
+    assert.equal(helpers.isPlainEscape({ key: 'Dead' }), false);
+
+    const doc = new FakeDoc();
+    const shell = doc.createElement('div');
+    const primaryRoot = doc.createElement('div');
+    const detailRoot = doc.createElement('div');
+    const emptyRoot = doc.createElement('div');
+    const standaloneRoot = doc.createElement('div');
+    const hiddenWrap = doc.createElement('div');
+    hiddenWrap.hidden = true;
+    const clearCalls: string[] = [];
+    const mkFb = (id: string, init: string) => {
+      const fb = doc.createElement('imp-filter-box');
+      let v = init;
+      Object.defineProperties(fb, {
+        value: { get: () => v, set: (n: string) => { v = n; } },
+        active: { get: () => v.trim().length > 0 },
+        shortcuts: { get: () => [] },
+      });
+      Object.assign(fb, {
+        clear: (reason: string) => { clearCalls.push(`${id}:${reason}`); v = ''; return true; },
+        observe: () => () => {},
+      });
+      return fb;
+    };
+    hiddenWrap.append(mkFb('hidden', 'stale'));
+    standaloneRoot.append(hiddenWrap, mkFb('vis1', 'alpha'), mkFb('vis2', '   '));
+    shell.append(primaryRoot, detailRoot, emptyRoot, standaloneRoot);
+    doc.body.append(shell);
+    const { wrap, box } = makeDockOmnibox(doc, shell);
+    const ac = new AbortController();
+
+    const pQ = signal('#unread');
+    const dQ = signal('needle');
+    const inViewClear = doc.createElement('button');
+    detailRoot.append(inViewClear);
+    helpers.registerPageSearch(primaryRoot as unknown as Element, {
+      id: 'test.primary',
+      filterActive: reactive.computed(() => Boolean(pQ.value)),
+      getFilter: () => pQ.peek(),
+      clearFilter: () => { clearCalls.push('primary'); pQ.value = ''; },
+      getItems: () => [],
+    }, ac.signal);
+    helpers.registerPageSearch(detailRoot as unknown as Element, {
+      id: 'test.detail',
+      filterActive: reactive.computed(() => Boolean(dQ.value)),
+      getFilter: () => dQ.peek(),
+      clearFilter: () => { clearCalls.push('detail'); dQ.value = ''; inViewClear.remove(); },
+      getItems: () => [],
+    }, ac.signal);
+
+    const pMeta = { view: 'primary', label: 'Primary', placeholder: 'Search' };
+    const dMeta = { view: 'detail', label: 'Detail', placeholder: 'Search detail' };
+    const ctrl = wb.createWorkbenchPageSearch({
+      omnibox: box as never,
+      shell: shell as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
+      getViewRoot: () => primaryRoot as unknown as HTMLElement,
+      getViewMeta: () => pMeta,
+      getScopes: () => [
+        { id: 'detail', label: 'Detail', root: detailRoot as unknown as HTMLElement, meta: dMeta, filterBox: null },
+        { id: 'primary', label: 'Primary', root: primaryRoot as unknown as HTMLElement, meta: pMeta, filterBox: null },
+      ],
+      routeKey: signal('r1'),
+      signal: ac.signal,
+    });
+
+    assert.equal(ctrl.hasFilterController(emptyRoot as unknown as HTMLElement), false);
+    assert.equal(ctrl.hasActiveFilter(emptyRoot as unknown as HTMLElement), false);
+    assert.equal(ctrl.clearFilter(emptyRoot as unknown as HTMLElement), false);
+    assert.equal(ctrl.hasFilterController(detailRoot as unknown as HTMLElement), true);
+    assert.equal(ctrl.hasActiveFilter(detailRoot as unknown as HTMLElement), true);
+    assert.equal(ctrl.hasActiveFilter(primaryRoot as unknown as HTMLElement), true);
+
+    // Clearing detail removes focused in-view Clear button -> recovers focus to detailRoot, keeps primary filter.
+    inViewClear.focus();
+    assert.equal(ctrl.clearFilter(detailRoot as unknown as HTMLElement, { restoreFocus: true, reason: 'escape' }), true);
+    assert.equal(dQ.peek(), '');
+    assert.equal(pQ.peek(), '#unread');
+    assert.equal(doc.activeElement, detailRoot);
+    assert.equal(ctrl.clearFilter(detailRoot as unknown as HTMLElement), false);
+
+    // Clearing primary while focused on its active-filter pill removes pill & recovers focus to primaryRoot on mobile (no omnibox autofocus).
+    doc.innerWidth = 443;
+    const strip = wrap.querySelector('[data-part="active-filters"]')!;
+    const pill = strip.querySelector('[data-part="active-filter"]')!;
+    const pillClear = pill.children[1]!;
+    pillClear.focus();
+    assert.equal(ctrl.clearFilter(primaryRoot as unknown as HTMLElement, { restoreFocus: true, reason: 'escape' }), true);
+    assert.equal(pQ.peek(), '');
+    assert.equal(strip.hidden, true);
+    assert.equal(doc.activeElement, primaryRoot);
+
+    // Standalone root without PageSearchSource clears visible-ancestor <imp-filter-box>es and skips hidden tab panes.
+    assert.equal(ctrl.hasActiveFilter(standaloneRoot as unknown as HTMLElement), true);
+    assert.equal(ctrl.clearFilter(standaloneRoot as unknown as HTMLElement, { reason: 'escape' }), true);
+    assert.equal(ctrl.hasActiveFilter(standaloneRoot as unknown as HTMLElement), false);
+    assert.deepEqual(clearCalls, ['detail', 'primary', 'vis1:escape', 'vis2:escape']);
     ac.abort();
   });
 });

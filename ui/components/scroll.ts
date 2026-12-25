@@ -5,7 +5,7 @@ import { isInOsEdgeGuard } from '../core/gesture';
 import { getMotionScale, presence } from '../core/motion';
 import { attachPress } from '../core/press';
 import { type ReadonlySignal, type Signal, computed, effect, signal } from '../core/reactive';
-import { type KeyboardScrollAnchorHandle, type VisibleResizeObserver, attachKeyboardScrollAnchor, createVisibleResizeObserver, isInInactivePane } from './scroll_helpers';
+import { type KeyboardScrollAnchorHandle, type VisibleResizeObserver, attachKeyboardScrollAnchor, createVisibleResizeObserver, isInInactivePane, isKeyboardDismissActive } from './scroll_helpers';
 
 export type ScrollAxis = 'y' | 'x' | 'both';
 export type ScrollPin = 'none' | 'bottom';
@@ -283,7 +283,7 @@ export class ImpScroll extends HTMLElement {
   }
 
   private _canPtr(target: EventTarget | null): boolean {
-    if (!this._onRefresh || this.axis === 'x' || this.scrollTop > BOUNDARY_EPS_PX || this.closest(PTR_BLOCK_SEL) || getActiveModalRoot(this.ownerDocument)) return false;
+    if (!this._onRefresh || this.axis === 'x' || this.scrollTop > BOUNDARY_EPS_PX || isKeyboardDismissActive(this.ownerDocument) || this.closest(PTR_BLOCK_SEL) || getActiveModalRoot(this.ownerDocument)) return false;
     const win = this.ownerDocument?.defaultView;
     let el: Element | null = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
     while (el && el !== this && this.contains(el)) {

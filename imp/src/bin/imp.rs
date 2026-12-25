@@ -6,6 +6,7 @@ mod ui_bridge;
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), String> {
     impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    impromptu::set_build_version(option_env!("IMP_BUILD_VERSION"));
     impromptu::register_oss_builtins();
     impromptu::register_self_store_daemon();
     let embedded_packs = impromptu::builtins::oss_embedded_plugin_ui_assets()

@@ -3,15 +3,16 @@
 //! [`ViewsPolicy`] anti-self-escalation & commit validation (`specs/views.md` §§3.1, 5.3, 7.1).
 
 use crate::model::{
-    DeletionJournalPhase, ViewClassBody, ViewClassLifecycle, ViewDeletionJournalBody,
-    ViewInstanceBody, ViewRecordBody, ViewRevisionBody,
-    EDGE_KIND_ANNOTATES, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FOLLOWS_SELECTION,
+    DeletionJournalPhase, ViewAnnotationBody, ViewClassBody, ViewClassLifecycle,
+    ViewDeletionJournalBody, ViewInstanceBody, ViewRecordBody, ViewRevisionBody, ViewRollupBody,
+    ViewSavedFilterBody, EDGE_KIND_ANNOTATES, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FOLLOWS_SELECTION,
     EDGE_KIND_INSTANCE_OF, EDGE_KIND_OWNED_BY_CLASS, EDGE_KIND_OWNS_TRIGGER, EDGE_KIND_PLACED_IN,
     EDGE_KIND_REVISION_OF, NODE_KIND_CRON_TRIGGER, NODE_KIND_VIEW_ANNOTATION, NODE_KIND_VIEW_CLASS,
     NODE_KIND_VIEW_DELETION_JOURNAL, NODE_KIND_VIEW_INSTANCE, NODE_KIND_VIEW_RECORD,
     NODE_KIND_VIEW_REVISION, NODE_KIND_VIEW_ROLLUP, NODE_KIND_VIEW_SAVED_FILTER,
-    TAG_PREFIX_VIEW_CLASS, TAG_PREFIX_VIEW_COLLECTION, TAG_PREFIX_VIEW_SLUG,
-    TAG_PREFIX_VIEW_SURFACE, TAG_PREFIX_VIEW_WORKSPACE,
+    TAG_PREFIX_VIEW_CLASS, TAG_PREFIX_VIEW_COLLECTION, TAG_PREFIX_VIEW_INSTANCE,
+    TAG_PREFIX_VIEW_SLUG, TAG_PREFIX_VIEW_SURFACE, TAG_PREFIX_VIEW_TARGET,
+    TAG_PREFIX_VIEW_WORKSPACE,
 };
 use crate::validate::{is_mutating_capability, PROTECTED_DOMAIN_KINDS};
 use impromptu_store::{
@@ -136,6 +137,7 @@ pub fn view_class_node_schema() -> NodeSchema {
         .with_field_type("granted_manifest", FieldType::Object)
         .with_field_type("data_ownership", FieldType::Object)
         .with_field_type("federated_store_badge", FieldType::Boolean)
+        .with_field_type("page", FieldType::Object)
         .with_field_type("supported_surfaces", FieldType::Array)
         .with_field_type("default_size_slot", FieldType::NonEmptyString)
         .with_field_type("ring", FieldType::NonEmptyString)
@@ -151,7 +153,7 @@ pub fn view_class_node_schema() -> NodeSchema {
             "type": "object",
             "properties": {
                 "origin": { "type": "string", "enum": ["builtin", "plugin", "user", "workspace_repo"] },
-                "paradigm": { "type": "string", "enum": ["imp.view@1", "imp.doc@1", "imp.frame@1", "imp.markdown@1"] },
+                "paradigm": { "type": "string", "enum": ["imp.view@1", "imp.doc@1", "imp.frame@1", "imp.markdown@1", "imp.module@1"] },
                 "class_version": { "type": "integer", "minimum": 1 },
                 "lkg_version": { "type": "integer", "minimum": 1 },
                 "default_size_slot": { "type": "string", "enum": ["sm", "md", "lg"] },
@@ -225,6 +227,7 @@ pub fn view_instance_node_schema() -> NodeSchema {
         .with_field_type("param_values", FieldType::Object)
         .with_field_type("filter_state", FieldType::Object)
         .with_field_type("link_bindings", FieldType::Array)
+        .with_field_type("selection", FieldType::Object)
         .with_field_type("detached_snapshot", FieldType::Object)
         .with_field_type("lifecycle", FieldType::NonEmptyString)
         .with_field_type("soft_close_expires_ms", FieldType::Integer)
@@ -280,45 +283,114 @@ pub fn view_record_node_schema() -> NodeSchema {
 /// Declarative O(1) [`NodeSchema`] for view-owned `view_annotation` overlay nodes.
 pub fn view_annotation_node_schema() -> NodeSchema {
     NodeSchema::new(node_kind(NODE_KIND_VIEW_ANNOTATION))
-        .with_required_fields(["class_id", "target_id", "lifecycle", "updated_at_ms"])
+        .with_required_fields([
+            "id",
+            "class_id",
+            "target_id",
+            "lifecycle",
+            "created_at_ms",
+            "updated_at_ms",
+        ])
+        .with_field_type("id", FieldType::NonEmptyString)
         .with_field_type("class_id", FieldType::NonEmptyString)
+        .with_field_type("instance_id", FieldType::NonEmptyString)
         .with_field_type("target_id", FieldType::NonEmptyString)
         .with_field_type("note", FieldType::String)
         .with_field_type("starred", FieldType::Boolean)
+        .with_field_type("labels", FieldType::Array)
         .with_field_type("lifecycle", FieldType::NonEmptyString)
         .with_field_type("trash_expires_ms", FieldType::Integer)
+        .with_field_type("created_at_ms", FieldType::Integer)
         .with_field_type("updated_at_ms", FieldType::Integer)
+        .with_deny_unknown_fields(true)
         .with_allowed_status_tags(VIEW_OWNED_STATUS_TAGS.iter().copied())
         .with_require_status_tag(true)
+        .with_json_schema(json!({
+            "type": "object",
+            "properties": {
+                "lifecycle": { "type": "string", "enum": ["active", "trashed"] },
+            },
+            "additionalProperties": true,
+        }))
 }
 
 /// Declarative O(1) [`NodeSchema`] for view-owned `view_saved_filter` overlay nodes.
 pub fn view_saved_filter_node_schema() -> NodeSchema {
     NodeSchema::new(node_kind(NODE_KIND_VIEW_SAVED_FILTER))
-        .with_required_fields(["class_id", "name", "filters", "lifecycle", "updated_at_ms"])
+        .with_required_fields([
+            "id",
+            "class_id",
+            "name",
+            "filters",
+            "lifecycle",
+            "created_at_ms",
+            "updated_at_ms",
+        ])
+        .with_field_type("id", FieldType::NonEmptyString)
         .with_field_type("class_id", FieldType::NonEmptyString)
+        .with_field_type("instance_id", FieldType::NonEmptyString)
         .with_field_type("name", FieldType::NonEmptyString)
         .with_field_type("filters", FieldType::Object)
+        .with_field_type("param_values", FieldType::Object)
+        .with_field_type("pinned", FieldType::Boolean)
         .with_field_type("lifecycle", FieldType::NonEmptyString)
         .with_field_type("trash_expires_ms", FieldType::Integer)
+        .with_field_type("created_at_ms", FieldType::Integer)
         .with_field_type("updated_at_ms", FieldType::Integer)
+        .with_deny_unknown_fields(true)
         .with_allowed_status_tags(VIEW_OWNED_STATUS_TAGS.iter().copied())
         .with_require_status_tag(true)
+        .with_json_schema(json!({
+            "type": "object",
+            "properties": {
+                "lifecycle": { "type": "string", "enum": ["active", "trashed"] },
+            },
+            "additionalProperties": true,
+        }))
 }
 
 /// Declarative O(1) [`NodeSchema`] for view-owned `view_rollup` materialized summary nodes.
 pub fn view_rollup_node_schema() -> NodeSchema {
     NodeSchema::new(node_kind(NODE_KIND_VIEW_ROLLUP))
-        .with_required_fields(["class_id", "source_query", "rows", "lifecycle", "updated_at_ms"])
+        .with_required_fields([
+            "id",
+            "class_id",
+            "name",
+            "source_query",
+            "rows",
+            "source_row_count",
+            "as_of_seq",
+            "as_of_ms",
+            "lifecycle",
+            "created_at_ms",
+            "updated_at_ms",
+        ])
+        .with_field_type("id", FieldType::NonEmptyString)
         .with_field_type("class_id", FieldType::NonEmptyString)
+        .with_field_type("instance_id", FieldType::NonEmptyString)
+        .with_field_type("name", FieldType::NonEmptyString)
         .with_field_type("source_query", FieldType::Object)
         .with_field_type("grain", FieldType::NonEmptyString)
         .with_field_type("rows", FieldType::Array)
+        .with_field_type("source_row_count", FieldType::Integer)
+        .with_field_type("as_of_seq", FieldType::Integer)
+        .with_field_type("as_of_ms", FieldType::Integer)
+        .with_field_type("source_uri", FieldType::NonEmptyString)
+        .with_field_type("etag", FieldType::NonEmptyString)
         .with_field_type("lifecycle", FieldType::NonEmptyString)
         .with_field_type("trash_expires_ms", FieldType::Integer)
+        .with_field_type("created_at_ms", FieldType::Integer)
         .with_field_type("updated_at_ms", FieldType::Integer)
+        .with_deny_unknown_fields(true)
         .with_allowed_status_tags(VIEW_OWNED_STATUS_TAGS.iter().copied())
         .with_require_status_tag(true)
+        .with_json_schema(json!({
+            "type": "object",
+            "properties": {
+                "lifecycle": { "type": "string", "enum": ["active", "trashed"] },
+            },
+            "additionalProperties": true,
+        }))
 }
 
 /// Declarative O(1) [`NodeSchema`] for crash-recovery `view_deletion_journal` nodes (§6.4.2).
@@ -428,6 +500,66 @@ impl TypedNode for ViewRecordBody {
     }
 }
 
+impl TypedNode for ViewAnnotationBody {
+    const KIND: &'static str = NODE_KIND_VIEW_ANNOTATION;
+
+    fn schema() -> NodeSchema {
+        view_annotation_node_schema()
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        let mut tags = vec![
+            self.lifecycle.status_tag(),
+            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
+        ];
+        if let Some(ref iid) = self.instance_id {
+            tags.push(format!("{TAG_PREFIX_VIEW_INSTANCE}{iid}"));
+        }
+        if let Ok(t) = normalize_tag(&format!("{TAG_PREFIX_VIEW_TARGET}{}", self.target_id)) {
+            tags.push(t);
+        }
+        tags
+    }
+}
+
+impl TypedNode for ViewSavedFilterBody {
+    const KIND: &'static str = NODE_KIND_VIEW_SAVED_FILTER;
+
+    fn schema() -> NodeSchema {
+        view_saved_filter_node_schema()
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        let mut tags = vec![
+            self.lifecycle.status_tag(),
+            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
+        ];
+        if let Some(ref iid) = self.instance_id {
+            tags.push(format!("{TAG_PREFIX_VIEW_INSTANCE}{iid}"));
+        }
+        tags
+    }
+}
+
+impl TypedNode for ViewRollupBody {
+    const KIND: &'static str = NODE_KIND_VIEW_ROLLUP;
+
+    fn schema() -> NodeSchema {
+        view_rollup_node_schema()
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        let mut tags = vec![
+            self.lifecycle.status_tag(),
+            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
+        ];
+        if let Some(ref iid) = self.instance_id {
+            tags.push(format!("{TAG_PREFIX_VIEW_INSTANCE}{iid}"));
+        }
+        tags
+    }
+}
+
 impl TypedNode for ViewDeletionJournalBody {
     const KIND: &'static str = NODE_KIND_VIEW_DELETION_JOURNAL;
 
@@ -516,9 +648,9 @@ pub fn register_views_graph_schemas(registry: &mut GraphSchemaRegistry) -> Resul
     registry.register_typed_node::<ViewRevisionBody>()?;
     registry.register_typed_node::<ViewInstanceBody>()?;
     registry.register_typed_node::<ViewRecordBody>()?;
-    registry.register_node(view_annotation_node_schema())?;
-    registry.register_node(view_saved_filter_node_schema())?;
-    registry.register_node(view_rollup_node_schema())?;
+    registry.register_typed_node::<ViewAnnotationBody>()?;
+    registry.register_typed_node::<ViewSavedFilterBody>()?;
+    registry.register_typed_node::<ViewRollupBody>()?;
     registry.register_typed_node::<ViewDeletionJournalBody>()?;
     for edge in views_edge_schemas() {
         registry.register_edge(edge)?;
@@ -729,6 +861,18 @@ impl ViewsPolicy {
                 let rec: ViewRecordBody = serde_json::from_value(node.body.clone())
                     .map_err(|e| format!("views_policy: view_record '{id}': {e}"))?;
                 require_status_match(id, &node.tags, &rec.lifecycle.status_tag())?;
+            } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_ANNOTATION) {
+                let ann: ViewAnnotationBody = serde_json::from_value(node.body.clone())
+                    .map_err(|e| format!("views_policy: view_annotation '{id}': {e}"))?;
+                require_status_match(id, &node.tags, &ann.lifecycle.status_tag())?;
+            } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_SAVED_FILTER) {
+                let sf: ViewSavedFilterBody = serde_json::from_value(node.body.clone())
+                    .map_err(|e| format!("views_policy: view_saved_filter '{id}': {e}"))?;
+                require_status_match(id, &node.tags, &sf.lifecycle.status_tag())?;
+            } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_ROLLUP) {
+                let ru: ViewRollupBody = serde_json::from_value(node.body.clone())
+                    .map_err(|e| format!("views_policy: view_rollup '{id}': {e}"))?;
+                require_status_match(id, &node.tags, &ru.lifecycle.status_tag())?;
             } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_DELETION_JOURNAL) {
                 let jrn: ViewDeletionJournalBody = serde_json::from_value(node.body.clone())
                     .map_err(|e| format!("views_policy: view_deletion_journal '{id}': {e}"))?;
@@ -783,6 +927,27 @@ fn check_view_class_transition(
             "views_policy: view_class '{id}' trust '{}' mismatches ring '{}'",
             next.trust.as_str(),
             next.ring.as_str()
+        ));
+    }
+    if next.paradigm == crate::model::ViewParadigm::ImpModuleV1
+        && (!next.ring.is_first_party()
+            || next.trust != crate::model::ViewBrowserTrust::FirstParty
+            || next.tainted
+            || !next.origin.is_compiled_builtin())
+    {
+        return Err(format!(
+            "views_policy: {}: view_class '{id}' cannot use Ring-1-only paradigm 'imp.module@1' (origin='{}', ring='{}', tainted={})",
+            crate::model::ERR_CAPABILITY_DENIED,
+            next.origin.as_str(),
+            next.ring.as_str(),
+            next.tainted
+        ));
+    }
+    if next.origin.is_compiled_builtin() {
+        return Err(format!(
+            "views_policy: {}: view_class '{id}' cannot persist compiled origin '{}' via Store commits",
+            crate::model::ERR_VIEW_CLASS_BUILTIN,
+            next.origin.as_str()
         ));
     }
     if let Some(prev_node) = prior {

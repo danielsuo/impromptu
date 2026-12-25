@@ -587,58 +587,94 @@ function mountHarness(
   return { root, ac, snap, query, modifiedOnly, section, patches, mounted };
 }
 
+const discBtn = (root: FakeEl, key: string): FakeEl | undefined =>
+  findAll(root, (el) => el.dataset['discKey'] === key)[0];
+
+const isHiddenInTree = (el: FakeEl): boolean => {
+  let cur: FakeEl | null = el;
+  while (cur) {
+    if (cur.hidden) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+};
+
 describe('Workbench Settings lazy mounting & containment (task-329)', () => {
-  it('1. keeps initial 99-section / 620+ field DOM < 1,800 nodes without IntersectionObserver and supports explicit materialization', () => {
+  it('1. starts all L1 categories collapsed with 0 field rows, mounts chunked rows on expand, and supports explicit materialization', () => {
     const snap0 = make99Snapshot();
     const doc = new FakeDoc({ width: 1440, withIo: false });
     const { root, ac, mounted } = mountHarness(doc, snap0);
 
     const counts = countAllNodes(root);
-    assert.ok(counts.total < 1800, `expected < 1,800 total DOM nodes, got ${JSON.stringify(counts)}`);
-    assert.ok(counts.elements < 1200, `expected < 1,200 elements, got ${JSON.stringify(counts)}`);
+    assert.ok(counts.total < 300, `expected < 300 initial collapsed DOM nodes, got ${JSON.stringify(counts)}`);
+    assert.ok(counts.elements < 200, `expected < 200 initial elements, got ${JSON.stringify(counts)}`);
 
-    // All 99 section shells exist with estimated intrinsic block sizes, while off-screen rows stay deferred.
-    const shells = findAll(root, (el) => el.classList.contains('imp-wb-settings-sec') && Boolean(el.dataset['sectionId']));
-    assert.equal(shells.length, 99);
-    const deferred = shells.filter((el) => el.dataset['lazy'] === 'deferred');
-    assert.equal(deferred.length, 98);
-    for (const sh of deferred) {
-      assert.match(sh.styleProps.get('--_sec-est') ?? '', /^\d+px$/);
-      assert.equal(sh.getAttribute('tabindex'), '0');
+    // All 5 L1 categories start collapsed; 0 L2 section shells and 0 field rows mount on initial open.
+    const catBtns = findAll(root, (el) => el.dataset['action'] === 'toggle-disclosure' && el.dataset['level'] === '1' && !isHiddenInTree(el));
+    assert.equal(catBtns.length, 5);
+    for (const btn of catBtns) {
+      assert.equal(btn.getAttribute('aria-expanded'), 'false');
+      const panelId = btn.getAttribute('aria-controls');
+      assert.ok(panelId);
+      const panel = findAll(root, (el) => el.id === panelId)[0]!;
+      assert.equal(panel.hidden, true);
     }
-    assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'ui.theme').length, 1);
-    assert.equal(findAll(root, (el) => el.dataset['settingGroup'] === 'ui.logo').length, 1);
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-settings-sec') && Boolean(el.dataset['sectionId'])).length, 0);
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).length, 0);
+    assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'ui.theme').length, 0);
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19').length, 0);
 
-    // Restart banner and countModifiedFields stay exact across the full snapshot.
+    // Restart banner and countModifiedFields stay visible and exact across the full snapshot.
     const restart = findAll(root, (el) => el.dataset['part'] === 'restart-banner')[0]!;
     assert.equal(restart.hidden, false);
-    assert.match(restart.textContent, /plugins\.sec_84\.f_0/);
+    assert.equal(isHiddenInTree(restart), false);
+    assert.match(restart.textContent, /Restart required for: plugins\.sec_84\.f_0/);
     assert.equal(settings.countModifiedFields(snap0), 2);
     const modBtn = findAll(root, (el) => el.dataset['action'] === 'toggle-modified')[0]!;
     assert.equal(modBtn.textContent, 'Modified (2)');
+
+    // Expanding L1 Appearance mounts only its 5 collapsed L2 section headers and 0 field rows.
+    discBtn(root, 'cat:appearance')!.click();
+    assert.equal(discBtn(root, 'cat:appearance')!.getAttribute('aria-expanded'), 'true');
+    const appCat = findAll(root, (el) => el.dataset['category'] === 'appearance')[0]!;
+    const appSecs = findAll(appCat, (el) => el.classList.contains('imp-wb-settings-sec') && Boolean(el.dataset['sectionId']));
+    assert.equal(appSecs.length, 5);
+    assert.ok(appSecs.every((s) => s.dataset['expanded'] === 'false' && s.dataset['lazy'] === 'deferred'));
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).length, 0);
+
+    // Expanding L2 UI mounts its first chunk (including theme + grouped logo) and leaves tail chunk deferred.
+    discBtn(root, 'sec:ui')!.click();
+    assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'ui.theme').length, 1);
+    assert.equal(findAll(root, (el) => el.dataset['settingGroup'] === 'ui.logo').length, 1);
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).length, 10);
 
     // Explicit section materialization distinguishes section `models` from category `models`.
     assert.equal(mounted.materializeSection('models'), true);
     assert.equal(mounted.materializeSection('does-not-exist'), false);
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'models.f_0').length, 1);
+    assert.equal(isHiddenInTree(findAll(root, (el) => el.dataset['settingPath'] === 'models.f_0')[0]!), false);
     const modelSecs = findAll(root, (el) => el.dataset['category'] === 'models')[0]!;
     assert.equal(findAll(modelSecs, (el) => el.dataset['lazy'] === 'deferred').length, 6);
     assert.equal(mounted.materializeCategory('models'), 6);
     assert.equal(findAll(modelSecs, (el) => el.dataset['lazy'] === 'deferred').length, 0);
 
-    // Explicit field materialization mounts only the chunk containing a deep field in a large section.
+    // Explicit field materialization expands ancestors and mounts only the chunk containing a deep field.
     const deepRow = mounted.materializeField('plugins.sec_99.f_19');
     assert.ok(deepRow);
+    assert.equal(isHiddenInTree(deepRow as unknown as FakeEl), false);
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19').length, 1);
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_0').length, 0);
 
-    // Compact viewport mounts an even smaller initial eager row budget while keeping theme + logo.
+    // Compact viewport mounts a smaller first-chunk eager row budget on expand while keeping theme + logo.
     const mobDoc = new FakeDoc({ width: 443, withIo: false });
     const mob = mountHarness(mobDoc, snap0);
+    discBtn(mob.root, 'cat:appearance')!.click();
+    discBtn(mob.root, 'sec:ui')!.click();
     const mobRows = findAll(mob.root, (el) => el.classList.contains('imp-wb-setting-row'));
     const deskDoc2 = new FakeDoc({ width: 1440, withIo: false });
     const desk2 = mountHarness(deskDoc2, snap0);
+    discBtn(desk2.root, 'cat:appearance')!.click();
+    discBtn(desk2.root, 'sec:ui')!.click();
     const deskRows = findAll(desk2.root, (el) => el.classList.contains('imp-wb-setting-row'));
     assert.ok(mobRows.length < deskRows.length, `expected compact (${mobRows.length}) < desktop (${deskRows.length})`);
     assert.equal(findAll(mob.root, (el) => el.dataset['settingGroup'] === 'ui.logo').length, 1);
@@ -662,16 +698,17 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     const secretItem = items.find((i) => i.id === 'setting:plugins.sec_90.f_0')!;
     assert.equal(secretItem.badge, 'Configured');
 
-    // Selecting an unmounted deep field synchronously materializes, highlights, and focuses it.
+    // Selecting an unmounted deep field synchronously expands ancestors, materializes, highlights, and focuses it.
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19').length, 0);
     const deepItem = items.find((i) => i.id === 'setting:plugins.sec_99.f_19')!;
     deepItem.onSelect?.();
     const deepRow = findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19')[0];
     assert.ok(deepRow, 'deep row materialized synchronously on select');
+    assert.equal(isHiddenInTree(deepRow), false);
     assert.equal(deepRow.hasAttribute('data-imp-search-highlight'), true);
     assert.equal(deepRow.contains(doc.activeElement), true);
 
-    // #tag filters and ?q= search across the full snapshot and mount matching rows immediately.
+    // #tag filters and ?q= search across the full snapshot and auto-expand + mount matching rows immediately.
     const cases: ReadonlyArray<readonly [string, string]> = [
       ['#modified', 'plugins.sec_80.f_0'],
       ['#locked', 'plugins.sec_82.f_0'],
@@ -681,12 +718,21 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     ];
     for (const [q, expectedPath] of cases) {
       query.value = q;
-      assert.equal(findAll(root, (el) => el.dataset['settingPath'] === expectedPath).length, 1, `filter ${q} mounts ${expectedPath}`);
+      const hit = findAll(root, (el) => el.dataset['settingPath'] === expectedPath);
+      assert.equal(hit.length, 1, `filter ${q} mounts ${expectedPath}`);
+      assert.equal(isHiddenInTree(hit[0]!), false, `filter ${q} reveals ${expectedPath}`);
     }
 
-    // Broad single-letter query stays lazily bounded (< 1,800 nodes).
+    // Broad query auto-expands matching shells with estimated block sizes while staying lazily bounded (< 1,800 nodes).
     query.value = 'f_';
-    assert.ok(countAllNodes(root).total < 1800, 'broad query stays lazily bounded');
+    const broadCounts = countAllNodes(root);
+    assert.ok(broadCounts.total < 1800, `broad query stays lazily bounded, got ${JSON.stringify(broadCounts)}`);
+    const broadDeferred = findAll(root, (el) => el.classList.contains('imp-wb-settings-sec') && el.dataset['lazy'] === 'deferred');
+    assert.ok(broadDeferred.length >= 90, `expected >= 90 deferred shells, got ${broadDeferred.length}`);
+    for (const sh of broadDeferred) {
+      assert.equal(sh.dataset['expanded'], 'true');
+      assert.match(sh.styleProps.get('--_sec-est') ?? '', /^\d+px$/);
+    }
 
     // Modified toggle and section deep-link filter cleanly.
     query.value = '';
@@ -697,8 +743,12 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     section.value = 'plugins.sec_99';
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19').length, 1);
 
-    // Clearing all filters cleanly restores lazy mounting (< 1,800 nodes).
+    // Clearing all filters restores prior expanded state (plugins/sec_99 only, sec_80 collapsed) and lazy DOM (< 1,800 nodes).
     section.value = '';
+    assert.equal(discBtn(root, 'cat:plugins')!.getAttribute('aria-expanded'), 'true');
+    assert.equal(discBtn(root, 'sec:plugins.sec_99')!.getAttribute('aria-expanded'), 'true');
+    assert.equal(discBtn(root, 'sec:plugins.sec_80')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'cat:appearance')!.getAttribute('aria-expanded'), 'false');
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_99.f_19').length, 0);
     assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.sec_80.f_0').length, 0);
     assert.ok(countAllNodes(root).total < 1800);
@@ -706,10 +756,14 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     ac.abort();
   });
 
-  it('3. preserves dirty drafts, validation errors, and mounted sections across filter/refresh, saves restored drafts, and never caches secret drafts', async () => {
+  it('3. preserves dirty drafts, validation errors, and mounted sections across collapse/filter/refresh, saves restored drafts, and never caches secret drafts', async () => {
     const snap0 = make99Snapshot();
     const doc = new FakeDoc({ width: 1440, withIo: false });
     const { root, ac, snap, query, patches, mounted } = mountHarness(doc, snap0);
+
+    // Expand ui so it consumes the initial eager budget and tracks live snapshot updates.
+    discBtn(root, 'cat:appearance')!.click();
+    discBtn(root, 'sec:ui')!.click();
 
     // Edit a deep string field, a string_list add box, a record_map pair, and trigger a validation error on an integer field.
     assert.equal(mounted.materializeSection('plugins.sec_80'), true);
@@ -802,63 +856,93 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     ac.abort();
   });
 
-  it('4. schedules IntersectionObserver mounts, drops exited targets, supports forward/backward focus materialization, and cleans up on abort', () => {
+  it('4. skips IntersectionObserver inside collapsed sections, observes expanded deferred panels, supports focus materialization, and cleans up on abort', () => {
     FakeIntersectionObserver.instances = [];
     const snap0 = make99Snapshot();
     const doc = new FakeDoc({ width: 1440, withIo: true, withRaf: true });
-    const { root, ac } = mountHarness(doc, snap0);
+    const { root, ac, query } = mountHarness(doc, snap0);
 
+    // Initial collapsed open and expanding L1 (collapsed L2 headers) observe 0 targets.
+    assert.equal(FakeIntersectionObserver.instances.length, 0);
+    discBtn(root, 'cat:plugins')!.click();
+    assert.equal(FakeIntersectionObserver.instances.length, 0);
+
+    // Broad filter auto-expands matching sections and observes only expanded deferred panels.
+    query.value = 'f_';
     assert.equal(FakeIntersectionObserver.instances.length, 1);
     const io = FakeIntersectionObserver.instances[0]!;
     assert.ok(io.observed.size > 0);
     assert.equal(io.opts?.rootMargin, '240px 0px');
 
+    const panelOf = (sec: FakeEl): FakeEl => sec.children.find((c) => c.dataset['part'] === 'disc-panel')!;
     const sec50 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_50')[0]!;
     const sec51 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_51')[0]!;
     const sec52 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_52')[0]!;
+    const sec54 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_54')[0]!;
+    const p50 = panelOf(sec50);
+    const p51 = panelOf(sec51);
+    const p52 = panelOf(sec52);
+    const p54 = panelOf(sec54);
     const rb = { top: 0, bottom: 900, width: 800, height: 900 };
+
+    // Collapsing an auto-expanded deferred section unobserves it and ignores IO intersection.
+    discBtn(root, 'sec:plugins.sec_54')!.click();
+    assert.equal(io.observed.has(p54), false);
+    io.trigger([{ target: p54, isIntersecting: true, boundingClientRect: { top: 100, bottom: 200, width: 800, height: 100 }, rootBounds: rb }]);
+    assert.equal(doc.rafQueue.size, 0);
+    assert.equal(sec54.dataset['lazy'], 'deferred');
 
     // sec50 enters then exits before rAF (fast fling) -> skipped; sec51 stays -> mounted; 0x0 rootBounds ignored.
     io.trigger([
-      { target: sec50, isIntersecting: true, boundingClientRect: { top: 100, bottom: 500, width: 800, height: 400 }, rootBounds: rb },
-      { target: sec51, isIntersecting: true, boundingClientRect: { top: 520, bottom: 920, width: 800, height: 400 }, rootBounds: rb },
-      { target: sec52, isIntersecting: true, boundingClientRect: { top: 0, bottom: 0, width: 0, height: 0 }, rootBounds: { top: 0, bottom: 0, width: 0, height: 0 } },
+      { target: p50, isIntersecting: true, boundingClientRect: { top: 100, bottom: 500, width: 800, height: 400 }, rootBounds: rb },
+      { target: p51, isIntersecting: true, boundingClientRect: { top: 520, bottom: 920, width: 800, height: 400 }, rootBounds: rb },
+      { target: p52, isIntersecting: true, boundingClientRect: { top: 0, bottom: 0, width: 0, height: 0 }, rootBounds: { top: 0, bottom: 0, width: 0, height: 0 } },
     ]);
     io.trigger([
-      { target: sec50, isIntersecting: false, boundingClientRect: { top: -800, bottom: -400, width: 800, height: 400 }, rootBounds: rb },
+      { target: p50, isIntersecting: false, boundingClientRect: { top: -800, bottom: -400, width: 800, height: 400 }, rootBounds: rb },
     ]);
     assert.equal(doc.rafQueue.size, 1);
     doc.flushRaf();
     assert.equal(sec50.dataset['lazy'], 'deferred');
     assert.equal(sec51.dataset['lazy'], 'mounted');
     assert.equal(sec52.dataset['lazy'], 'deferred');
-    assert.equal(io.observed.has(sec51), false);
+    assert.equal(io.observed.has(p51), false);
 
-    // Forward focus into sec52 lands on its first focusable key button.
+    // Collapsing parent category unobserves descendant deferred panels; re-opening re-observes them.
+    discBtn(root, 'cat:plugins')!.click();
+    assert.equal(io.observed.has(p50), false);
+    assert.equal(io.observed.has(p52), false);
+    discBtn(root, 'cat:plugins')!.click();
+    assert.equal(io.observed.has(p50), true);
+    assert.equal(io.observed.has(p52), true);
+    assert.equal(io.observed.has(p54), false);
+
+    // Forward focus into sec52's deferred panel lands on its first focusable key button.
     const sec51Key = findAll(sec51, (el) => el.classList.contains('imp-wb-setting-key'))[0]!;
     sec51Key.focus();
-    sec52.focus();
+    p52.focus();
     assert.equal(sec52.dataset['lazy'], 'mounted');
-    assert.equal(sec52.hasAttribute('tabindex'), false);
+    assert.equal(p52.hasAttribute('tabindex'), false);
     const sec52Keys = findAll(sec52, (el) => el.classList.contains('imp-wb-setting-key'));
     assert.equal(doc.activeElement, sec52Keys[0]);
 
-    // Backward focus (from sec52 into sec50) lands on sec50's last focusable element.
-    sec50.focus();
+    // Backward focus (from sec52 into sec50's deferred panel) lands on sec50's last focusable row element.
+    p50.focus();
     assert.equal(sec50.dataset['lazy'], 'mounted');
-    const sec50Focusables = findAll(sec50, (el) => el.tagName === 'BUTTON');
+    const sec50Focusables = findAll(p50, (el) => el.tagName === 'BUTTON');
     assert.equal(doc.activeElement, sec50Focusables[sec50Focusables.length - 1]);
 
-    // Delegated pointerdown on a deferred shell's child <h3> materializes the section synchronously.
+    // Delegated pointerdown on an expanded deferred panel materializes it synchronously; header does not.
     const sec53 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_53')[0]!;
-    const sec53Title = findAll(sec53, (el) => el.tagName === 'H3')[0]!;
-    sec53Title.dispatchEvent({ type: 'pointerdown', bubbles: true });
+    discBtn(root, 'sec:plugins.sec_53')!.dispatchEvent({ type: 'pointerdown', bubbles: true });
+    assert.equal(sec53.dataset['lazy'], 'deferred');
+    panelOf(sec53).dispatchEvent({ type: 'pointerdown', bubbles: true });
     assert.equal(sec53.dataset['lazy'], 'mounted');
 
     // Abort disconnects IntersectionObserver and cancels pending rAF callbacks.
     const sec60 = findAll(root, (el) => el.dataset['sectionId'] === 'plugins.sec_60')[0]!;
     io.trigger([
-      { target: sec60, isIntersecting: true, boundingClientRect: { top: 100, bottom: 500, width: 800, height: 400 }, rootBounds: rb },
+      { target: panelOf(sec60), isIntersecting: true, boundingClientRect: { top: 100, bottom: 500, width: 800, height: 400 }, rootBounds: rb },
     ]);
     assert.equal(doc.rafQueue.size, 1);
     ac.abort();
@@ -887,6 +971,8 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     const modBtn = () => findAll(root, (el) => el.dataset['action'] === 'toggle-modified')[0]!.textContent;
     const swOf = (p: string) => findAll(root, (el) => el.dataset['settingInput'] === p)[0]!;
     assert.equal(modBtn(), 'Modified (2)');
+    discBtn(root, 'cat:appearance')!.click();
+    discBtn(root, 'sec:ui')!.click();
 
     // 1. Toggle ui.extra_0 (boolean) -> 0ms optimistic modified count & checked state, base snap untouched.
     const sw0 = swOf('ui.extra_0');
@@ -931,6 +1017,462 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     await flush();
     assert.equal(settings.countModifiedFields(snap.peek()!), 3);
     assert.equal(Boolean(swOf('ui.extra_0').checked), true);
+    ac.abort();
+  });
+
+  it('gates cold uncached skeleton behind 120ms, paints cached providers & devices synchronously on expand, and scrubs userValue/pairing codes', async () => {
+    const [ocMod, provMod] = await Promise.all([
+      import('../offline_cache.ts'),
+      import('../provider_onboarding.ts'),
+    ]);
+    const scrubbed = ocMod.redactSettingsForCache({
+      sections: [{
+        id: 'sec',
+        fields: [{ path: 'sec.k', control: 'secret', effectiveValue: 'ev', userValue: 'uv', defaultValue: 'dv' }],
+      }],
+    });
+    assert.equal(scrubbed.sections[0]!.fields[0]!.userValue, '[REDACTED]');
+
+    // Cold uncached mount: 0ms quiet (no Loading settings text, no visible skeleton), reveals after >= 120ms.
+    const coldDoc = new FakeDoc({ width: 443, withIo: false });
+    const coldRoot = coldDoc.createElement('div');
+    coldDoc.body.append(coldRoot);
+    const coldAc = new AbortController();
+    const coldSnap = signal<SettingsSnapshot | null>(null);
+    let resolveLoad!: (s: SettingsSnapshot | null) => void;
+    const initialLoad = new Promise<SettingsSnapshot | null>((r) => { resolveLoad = r; });
+    settings.mountWorkbenchSettings(coldRoot as unknown as HTMLElement, {
+      api: {
+        getSettings: async () => (await initialLoad)!,
+        getRawSettings: async () => ({ file: make99Snapshot().file, toml: '' }),
+        patchSettings: async () => ({ ok: false, status: 500, code: 'E', error: 'e', diagnostics: [] }),
+        requestRestart: async () => false,
+      },
+      snapshot: coldSnap,
+      query: signal(''),
+      modifiedOnly: signal(false),
+      section: signal(''),
+      initialLoad,
+      setQuery: () => {},
+      setModifiedOnly: () => {},
+      onSnapshotCommitted: () => {},
+      signal: coldAc.signal,
+    });
+    const loadingEl = findAll(coldRoot, (el) => el.dataset['part'] === 'loading')[0]!;
+    const pathEl = findAll(coldRoot, (el) => el.classList.contains('imp-wb-settings-path'))[0]!;
+    assert.equal(loadingEl.hidden, true, 'cold skeleton must stay hidden at 0ms');
+    assert.equal(loadingEl.dataset['pending'], '1', 'cold pending window holds offline-shell to prevent CLS');
+    assert.equal(pathEl.textContent, '', 'cold file caption must not flash Loading settings at 0ms');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadingEl.hidden, false, 'cold skeleton appears after >= 120ms');
+    assert.equal(pathEl.textContent, 'Loading settings\u2026');
+    const full = make99Snapshot();
+    coldSnap.value = full;
+    resolveLoad(full);
+    assert.equal(loadingEl.hidden, true);
+    assert.equal(loadingEl.dataset['pending'], undefined);
+    coldAc.abort();
+
+    // Warm cached mount with preloaded providerModule + providerCache + devicesCache:
+    // collapsed L1 headers + cached count cues on frame 0 (0 cards/rows, 0 setup GETs), sync mount on expand.
+    const warmDoc = new FakeDoc({ width: 443, withIo: false });
+    const warmRoot = warmDoc.createElement('div');
+    warmDoc.body.append(warmRoot);
+    const warmAc = new AbortController();
+    const savedDevices: unknown[] = [];
+    const savedProviders: unknown[] = [];
+    const cachedProv = {
+      plugins: [{
+        plugin: 'alpha_prov',
+        enabled: false,
+        default_enabled: false,
+        is_harness_provider: true,
+        has_setup: true,
+        state: 'needs_secret' as const,
+        badge: 'Secret Required',
+        summary: 'Missing ALPHA_KEY.',
+        secrets: [{ key: 'ALPHA_KEY', present: false }],
+        checked_at_ms: 100,
+      }],
+      secret_store: { default_backend: 'vault' as const },
+    };
+    let peekedProv: unknown = cachedProv;
+    let setupCalls = 0;
+    let releaseSetup!: () => void;
+    const setupGate = new Promise<void>((r) => { releaseSetup = r; });
+    const mountOpts = {
+      api: {
+        getSettings: async () => full,
+        getRawSettings: async () => ({ file: full.file, toml: '' }),
+        patchSettings: async () => ({ ok: true as const, changedPaths: [], wrote: false, snapshot: full }),
+        requestRestart: async () => false,
+        getHello: async () => { await setupGate; return { capabilities: ['auth.device_tokens'] }; },
+        listDevices: async () => [{
+          device_id: 'dev-1', label: 'Phone', platform: 'ios', app_version: '1.0',
+          principal: 'human:owner', scopes: ['owner' as const], created_at_ms: 1, last_seen_ms: 2,
+          refresh_expires_at_ms: 3, revoked_at_ms: null, revoke_reason: null, current: true,
+          code: 'PAIR-LEAK', qr_uri: 'impromptu://pair?code=LEAK', token: 'tok-leak',
+        }] as unknown as readonly import('../settings.ts').PairedDeviceSummary[],
+      },
+      snapshot: signal<SettingsSnapshot | null>(full),
+      query: signal(''),
+      modifiedOnly: signal(false),
+      section: signal(''),
+      pluginSetup: {
+        listSetup: async () => {
+          setupCalls++;
+          await setupGate;
+          return { ...cachedProv, plugins: [{ ...cachedProv.plugins[0]!, checked_at_ms: 999 }] };
+        },
+        putSecret: async () => { throw new Error('unused'); },
+        verifySetup: async () => { throw new Error('unused'); },
+        togglePlugin: async () => {},
+      },
+      providerModule: provMod,
+      providerCache: {
+        peek: () => peekedProv,
+        save: (v: unknown) => { savedProviders.push(v); },
+        clear: () => {},
+      },
+      devicesCache: {
+        peek: () => ({
+          enabled: true,
+          devices: [{
+            device_id: 'dev-1', label: 'Phone', platform: 'ios', app_version: '1.0',
+            principal: 'human:owner', scopes: ['owner'], created_at_ms: 1, last_seen_ms: 2,
+            refresh_expires_at_ms: 3, revoked_at_ms: null, revoke_reason: null, current: true,
+          }],
+        }),
+        save: (v: unknown) => { savedDevices.push(v); },
+        clear: () => {},
+      },
+      setQuery: () => {},
+      setModifiedOnly: () => {},
+      onSnapshotCommitted: () => {},
+      signal: warmAc.signal,
+    };
+    const warmMounted = settings.mountWorkbenchSettings(
+      warmRoot as unknown as HTMLElement,
+      mountOpts as unknown as import('../settings.ts').WorkbenchSettingsOptions,
+    );
+    const countCue = (btn: FakeEl) => findAll(btn, (el) => el.dataset['part'] === 'disc-count')[0]?.textContent;
+    const provSec = findAll(warmRoot, (el) => el.dataset['part'] === 'provider-onboarding')[0]!;
+    const provBtn = discBtn(warmRoot, 'cat:providers')!;
+    assert.equal(provSec.hidden, false, 'providers L1 header visible synchronously on frame 0');
+    assert.equal(provBtn.getAttribute('aria-expanded'), 'false', 'providers starts collapsed');
+    assert.equal(countCue(provBtn), '1', 'cached provider count cue shown on frame 0');
+    assert.equal(findAll(provSec, (el) => el.dataset['provider'] === 'alpha_prov').length, 0, '0 provider cards while collapsed');
+    assert.equal(setupCalls, 0, '0 setup GETs while collapsed');
+    const devSec = findAll(warmRoot, (el) => el.dataset['part'] === 'paired-devices')[0]!;
+    const devBtn = discBtn(warmRoot, 'cat:paired-devices')!;
+    assert.equal(devSec.hidden, false, 'cached paired devices L1 header visible synchronously on frame 0');
+    assert.equal(devBtn.getAttribute('aria-expanded'), 'false', 'paired devices starts collapsed');
+    assert.equal(countCue(devBtn), '1', 'cached device count cue shown on frame 0');
+    assert.equal(findAll(devSec, (el) => el.dataset['deviceId'] === 'dev-1').length, 0, '0 device rows while collapsed');
+
+    // Background refreshProviders while collapsed stays deferred and re-syncs cached cues on invalidation.
+    peekedProv = null;
+    await warmMounted.refreshProviders();
+    assert.equal(setupCalls, 0, 'refreshProviders stays deferred while collapsed');
+    assert.equal(countCue(provBtn), undefined, 'invalidated cache clears collapsed provider count cue');
+    peekedProv = cachedProv;
+    await warmMounted.refreshProviders();
+    assert.equal(setupCalls, 0);
+    assert.equal(countCue(provBtn), '1');
+
+    // Expanding mounts cached provider card & device row synchronously (0 loading flash) and starts SWR.
+    provBtn.click();
+    devBtn.click();
+    const cardBefore = findAll(provSec, (el) => el.dataset['provider'] === 'alpha_prov')[0];
+    assert.ok(cardBefore, 'cached provider card mounted synchronously on expand');
+    assert.equal(
+      findAll(provSec, (el) => el.classList.contains('imp-wb-devices-loading')).every((el) => el.hidden),
+      true,
+      '0 Loading providers flash on cached expand',
+    );
+    assert.equal(setupCalls, 1, 'expand triggers single background setup SWR');
+    assert.ok(findAll(devSec, (el) => el.dataset['deviceId'] === 'dev-1')[0]);
+    assert.equal(findAll(devSec, (el) => el.dataset['part'] === 'devices-loading')[0]!.hidden, true);
+
+    // Unchanged SWR (only checked_at_ms changed) preserves the exact provider card DOM node and strips pairing codes.
+    releaseSetup();
+    await flush();
+    const cardAfter = findAll(provSec, (el) => el.dataset['provider'] === 'alpha_prov')[0];
+    assert.equal(cardAfter, cardBefore, 'unchanged SWR must preserve provider card DOM');
+    assert.equal(savedProviders.length, 1);
+    assert.equal(savedDevices.length, 1);
+    const devJson = JSON.stringify(savedDevices[0]);
+    assert.equal(devJson.includes('PAIR-LEAK') || devJson.includes('tok-leak') || devJson.includes('qr_uri'), false);
+
+    // resetRemoteState wipes live provider/device DOM and disclosure count cues.
+    peekedProv = null;
+    warmMounted.resetRemoteState();
+    assert.equal(findAll(provSec, (el) => el.dataset['provider'] === 'alpha_prov').length, 0);
+    assert.equal(countCue(provBtn), undefined);
+    assert.equal(countCue(devBtn), undefined);
+    warmAc.abort();
+  });
+
+  it('7. collapses L1->L2->L3+ hierarchically, defers standalone bodies/fetches, restores collapse after filter, and expands on focusField/banner/diagnostic', async () => {
+    const hierSnap: SettingsSnapshot = {
+      file: { path: 'config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 2 },
+      pendingRestartKeys: ['plugins.alpha.media.audio.codec'],
+      allowRestart: false,
+      unmodeledSections: [],
+      sections: [
+        {
+          id: 'plugins', category: 'general', title: 'Plugin Host', order: 15,
+          fields: [makeField('plugins.dir', 'string')],
+        },
+        {
+          id: 'plugins.guard', category: 'general', title: 'Guard Policy', order: 20, plugin: 'guard',
+          fields: [makeField('plugins.guard.mode', 'string')],
+        },
+        {
+          id: 'plugins.guard.auto', category: 'general', title: 'Guard Auto', order: 21, plugin: 'guard',
+          fields: [makeField('plugins.guard.auto.limit', 'integer')],
+        },
+        {
+          id: 'dev', category: 'general', title: 'Developer', order: 25,
+          fields: [
+            makeField('dev.a', 'boolean', { advanced: true }),
+            makeField('dev.b', 'string', { advanced: true }),
+          ],
+        },
+        {
+          id: 'plugins.alpha', category: 'plugins', title: 'Alpha', order: 10, plugin: 'alpha',
+          description: 'Alpha plugin controls.',
+          enabledField: makeField('plugins.alpha.enabled', 'boolean', { title: 'Enabled', defaultValue: true, effectiveValue: true }),
+          fields: [
+            makeField('plugins.alpha.name', 'string', { modified: true, source: 'user', effectiveValue: 'custom' }),
+            makeField('plugins.alpha.tls.cert', 'string', { key: 'tls.cert' }),
+            makeField('plugins.alpha.tls.key_path', 'string', { key: 'tls.key_path' }),
+            makeField('plugins.alpha.solo.flag', 'boolean', { key: 'solo.flag' }),
+            makeField('plugins.alpha.debug_cmd', 'string', { advanced: true }),
+          ],
+        },
+        {
+          id: 'plugins.alpha.media.audio', category: 'plugins', title: 'Alpha Audio', order: 11, plugin: 'alpha',
+          fields: [makeField('plugins.alpha.media.audio.codec', 'string', { modified: true, source: 'user', reload: 'restart', pendingRestart: true, effectiveValue: 'opus' })],
+        },
+        {
+          id: 'plugins.alpha.media', category: 'plugins', title: 'Alpha Media', order: 12, plugin: 'alpha',
+          fields: [makeField('plugins.alpha.media.fps', 'integer')],
+        },
+        {
+          id: 'plugins.beta', category: 'plugins', title: 'Beta', order: 20, plugin: 'beta',
+          enabledField: makeField('plugins.beta.enabled', 'boolean', { title: 'Enabled', defaultValue: false, effectiveValue: false }),
+          fields: [],
+        },
+      ],
+    };
+
+    // Pure tree excludes bare `plugins` host as parent, links out-of-order parents, and rolls up counts.
+    const genTree = settings.buildSettingsSectionTree(hierSnap.sections.filter((s) => s.category === 'general'), false);
+    assert.deepEqual(genTree.map((n) => n.sec.id), ['plugins', 'plugins.guard', 'dev']);
+    assert.deepEqual(genTree[1]!.children.map((n) => n.sec.id), ['plugins.guard.auto']);
+    const plTree = settings.buildSettingsSectionTree(hierSnap.sections.filter((s) => s.category === 'plugins'), false);
+    assert.deepEqual(plTree.map((n) => n.sec.id), ['plugins.alpha', 'plugins.beta']);
+    assert.equal(plTree[0]!.totalFields, 8);
+    assert.equal(plTree[0]!.totalModified, 2);
+    assert.deepEqual(plTree[0]!.children.map((n) => n.sec.id), ['plugins.alpha.media']);
+    assert.deepEqual(plTree[0]!.children[0]!.children.map((n) => n.sec.id), ['plugins.alpha.media.audio']);
+
+    const doc = new FakeDoc({ width: 443, withIo: true, withRaf: true });
+    const root = doc.createElement('div');
+    doc.body.append(root);
+    const ac = new AbortController();
+    const snap = signal<SettingsSnapshot | null>(hierSnap);
+    const query = signal('');
+    const modifiedOnly = signal(false);
+    const section = signal('');
+    let setupCalls = 0;
+    let versionCalls = 0;
+    let storageCalls = 0;
+    const heldPatches: Array<(r: SettingsPatchOutcome) => void> = [];
+    const mounted = settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      api: {
+        getSettings: async () => snap.peek()!,
+        getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+        patchSettings: () => new Promise((resolve) => heldPatches.push(resolve)),
+        requestRestart: async () => false,
+        getHello: async () => ({ capabilities: ['auth.device_tokens'] }),
+        listDevices: async () => [{
+          device_id: 'dev-1', label: 'Phone', platform: 'ios', app_version: '1.0',
+          principal: 'human:owner', scopes: ['owner'], created_at_ms: 1700000000000,
+          last_seen_ms: 1700000010000, refresh_expires_at_ms: 1702000000000,
+          revoked_at_ms: null, revoke_reason: null, current: false,
+        }],
+      },
+      versions: {
+        getVersion: async () => {
+          versionCalls++;
+          return { server_version: '0.0.1', ui_version: 'v1', plugins: [] };
+        },
+      },
+      pluginSetup: {
+        listSetup: async () => { setupCalls++; return { plugins: [] }; },
+        putSecret: async () => ({ ok: true, plugin: 'x', key: 'k', backend: 'vault' }),
+        verifySetup: async () => ({ ok: true, plugin: 'x', status: 'verified', latency_ms: 1, message: 'ok' }),
+        togglePlugin: async () => {},
+      },
+      offlineStorage: {
+        loadSnapshot: async () => {
+          storageCalls++;
+          return {
+            stats: {
+              records: { count: 1, bytes: 64 }, pages: { count: 0, bytes: 0 },
+              cachedBlobs: { count: 0, bytes: 0 }, stagedBlobs: { count: 0, bytes: 0 },
+              outbox: { count: 0, bytes: 0 }, drafts: { count: 0, bytes: 0 },
+            },
+            usageBytes: 1024, quotaBytes: 4096, persisted: true,
+            visibleOutboxCount: 0, lastSyncedAt: Date.now(), storageDegraded: false,
+          };
+        },
+        clearOfflineCache: async () => {},
+        discardQueueAndDrafts: async () => {},
+      },
+      snapshot: snap,
+      query,
+      modifiedOnly,
+      section,
+      setQuery: (v) => { query.value = v; },
+      setModifiedOnly: (v) => { modifiedOnly.value = v; },
+      setSection: (v) => { section.value = v; },
+      onSnapshotCommitted: () => {},
+      signal: ac.signal,
+    });
+    await flush();
+
+    // All standalone L1 sections start collapsed with 0 version/setup/storage calls and 0 child/field DOM.
+    assert.equal(versionCalls, 0);
+    assert.equal(setupCalls, 0);
+    assert.equal(storageCalls, 0);
+    assert.equal(discBtn(root, 'cat:versions')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'versions-updates')[0]!.hidden, false);
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'versions-updates')[0]!.dataset['category'], undefined);
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'version-server').length, 0);
+    await mounted.refreshVersions();
+    assert.equal(versionCalls, 0);
+    await mounted.refreshProviders();
+    assert.equal(setupCalls, 0);
+    assert.equal(discBtn(root, 'cat:providers')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'provider-onboarding')[0]!.hidden, false);
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'provider-onboarding')[0]!.dataset['category'], undefined);
+    assert.equal(discBtn(root, 'cat:paired-devices')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(findAll(root, (el) => el.dataset['deviceId'] === 'dev-1').length, 0);
+    assert.equal(discBtn(root, 'cat:offline-storage')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'offline-storage-quota').length, 0);
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).length, 0);
+
+    // Excluded filters do not trigger version or provider setup fetches.
+    modifiedOnly.value = true;
+    await flush();
+    assert.equal(versionCalls, 0);
+    assert.equal(setupCalls, 0);
+    modifiedOnly.value = false;
+    section.value = 'appearance';
+    await flush();
+    assert.equal(versionCalls, 0);
+    assert.equal(setupCalls, 0);
+    section.value = 'general';
+    await flush();
+    await mounted.refreshVersions();
+    assert.equal(setupCalls, 0);
+    // section=general matches Versions & Updates, Offline & Storage, and Paired Devices; clear restores collapsed.
+    assert.equal(discBtn(root, 'cat:versions')!.getAttribute('aria-expanded'), 'true');
+    assert.ok(versionCalls >= 1);
+    assert.equal(discBtn(root, 'cat:offline-storage')!.getAttribute('aria-expanded'), 'true');
+    assert.ok(storageCalls >= 1);
+    assert.equal(findAll(root, (el) => el.dataset['deviceId'] === 'dev-1').length, 1);
+    section.value = '';
+    assert.equal(discBtn(root, 'cat:versions')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'cat:offline-storage')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'cat:paired-devices')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'cat:general')!.getAttribute('aria-expanded'), 'false');
+
+    // L1 Plugins -> L2 Alpha/Beta headers with On/Off, modified, and rolled-up count cues; 0 L3/rows.
+    const cue = (key: string, part: string) => findAll(discBtn(root, key)!, (el) => el.dataset['part'] === part)[0]?.textContent;
+    assert.equal(cue('cat:plugins', 'disc-count'), '9');
+    assert.equal(cue('cat:plugins', 'disc-mod'), '2 mod');
+    discBtn(root, 'cat:plugins')!.click();
+    assert.equal(cue('sec:plugins.alpha', 'disc-status'), 'On');
+    assert.equal(cue('sec:plugins.alpha', 'disc-mod'), '2 mod');
+    assert.equal(cue('sec:plugins.alpha', 'disc-count'), '8');
+    assert.equal(cue('sec:plugins.beta', 'disc-status'), 'Off');
+    assert.equal(cue('sec:plugins.beta', 'disc-count'), '1');
+    assert.equal(discBtn(root, 'sec:plugins.alpha.media'), undefined);
+    assert.equal(findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).length, 0);
+
+    // L2 Alpha -> direct rows (enabled, name, solo.flag) + collapsed L3 Tls, Advanced, and Alpha Media.
+    discBtn(root, 'sec:plugins.alpha')!.click();
+    assert.deepEqual(
+      findAll(root, (el) => el.classList.contains('imp-wb-setting-row')).map((r) => r.dataset['settingPath']),
+      ['plugins.alpha.enabled', 'plugins.alpha.name', 'plugins.alpha.solo.flag'],
+    );
+    assert.equal(discBtn(root, 'grp:plugins.alpha:key:tls')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'grp:plugins.alpha:advanced')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'sec:plugins.alpha.media')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'sec:plugins.alpha.media.audio'), undefined);
+
+    // Expand L3 Tls + edit draft -> re-collapse L2 Alpha & L1 Plugins preserves draft and returns focus to trigger.
+    discBtn(root, 'grp:plugins.alpha:key:tls')!.click();
+    const certInp = findAll(root, (el) => el.dataset['settingInput'] === 'plugins.alpha.tls.cert')[0]!;
+    certInp.value = '/etc/cert.pem';
+    certInp.dispatchEvent({ type: 'imp-input' });
+    certInp.focus();
+    discBtn(root, 'sec:plugins.alpha')!.click();
+    assert.equal(doc.activeElement, discBtn(root, 'sec:plugins.alpha'));
+    assert.equal(isHiddenInTree(certInp), true);
+    discBtn(root, 'sec:plugins.alpha')!.click();
+    assert.equal(findAll(root, (el) => el.dataset['settingInput'] === 'plugins.alpha.tls.cert')[0]!.value, '/etc/cert.pem');
+
+    // All-advanced section `dev` renders rows directly without a redundant Advanced sub-group.
+    discBtn(root, 'cat:general')!.click();
+    discBtn(root, 'sec:dev')!.click();
+    assert.equal(discBtn(root, 'grp:dev:advanced'), undefined);
+    assert.equal(findAll(root, (el) => el.dataset['settingPath'] === 'dev.a').length, 1);
+
+    // Filter collapse override does not clobber userOpen; clearing restores exact prior set.
+    discBtn(root, 'sec:plugins.alpha')!.click(); // close alpha before filtering
+    query.value = 'debug_cmd';
+    assert.equal(isHiddenInTree(findAll(root, (el) => el.dataset['settingPath'] === 'plugins.alpha.debug_cmd')[0]!), false);
+    discBtn(root, 'cat:plugins')!.click();
+    assert.equal(discBtn(root, 'cat:plugins')!.getAttribute('aria-expanded'), 'false');
+    query.value = '';
+    assert.equal(discBtn(root, 'cat:plugins')!.getAttribute('aria-expanded'), 'true');
+    assert.equal(discBtn(root, 'sec:plugins.alpha')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(discBtn(root, 'sec:dev')!.getAttribute('aria-expanded'), 'true');
+
+    // focusField('missing') is a no-op; restart-banner jump clears active filter, expands L1->L2->L3->L4, and focuses.
+    query.value = 'dev.a';
+    assert.equal(mounted.focusField('does.not.exist'), null);
+    assert.equal(query.peek(), 'dev.a');
+    const jumpBtn = findAll(root, (el) => el.dataset['action'] === 'jump-setting' && el.dataset['jumpPath'] === 'plugins.alpha.media.audio.codec')[0]!;
+    jumpBtn.click();
+    assert.equal(query.peek(), '');
+    const codecRow = findAll(root, (el) => el.dataset['settingPath'] === 'plugins.alpha.media.audio.codec')[0]!;
+    assert.equal(isHiddenInTree(codecRow), false);
+    assert.equal(codecRow.contains(doc.activeElement), true);
+
+    // focusField into collapsed Advanced L3 sub-group opens it; async diagnostic re-expands collapsed section.
+    const advRow = mounted.focusField('plugins.alpha.debug_cmd') as unknown as FakeEl;
+    assert.ok(advRow);
+    assert.equal(isHiddenInTree(advRow), false);
+    const advInp = findAll(advRow, (el) => el.dataset['settingInput'] === 'plugins.alpha.debug_cmd')[0]!;
+    advInp.value = 'bad';
+    advInp.dispatchEvent({ type: 'imp-change' });
+    discBtn(root, 'grp:plugins.alpha:advanced')!.click();
+    discBtn(root, 'sec:plugins.alpha')!.click();
+    heldPatches.shift()!({
+      ok: false, status: 400, code: 'E_INVALID', error: 'bad cmd',
+      diagnostics: [{ path: 'plugins.alpha.debug_cmd', code: 'E_INVALID', message: 'must be executable' }],
+    });
+    await flush();
+    const errRow = findAll(root, (el) => el.dataset['settingPath'] === 'plugins.alpha.debug_cmd')[0]!;
+    assert.equal(isHiddenInTree(errRow), false);
+    assert.match(findAll(errRow, (el) => el.classList.contains('imp-wb-setting-err'))[0]!.textContent, /must be executable/);
+
     ac.abort();
   });
 });

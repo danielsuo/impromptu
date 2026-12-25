@@ -1,0 +1,733 @@
+// Real-server headless CDP suite for desktop & mobile nav bar customization (task-385):
+// desktop pointer drag (expanded & collapsed, tap/hover disambiguation, Escape/pointercancel,
+// post-drop click suppression, non-draggable rail toggle), mobile long-press drag/edit mode
+// (<= 20px OS edge guard, native context menu safety), keyboard Alt+Arrow reorder (LTR & RTL),
+// reduced motion (0 ms), unpin active/built-in/Settings + >= 1 never-stranded guard, add
+// unpinned plugin/promoted views, mobile More overflow (320/375/443, >= 44px, 0px overflow,
+// active/badge rollup), /?view=views pin sync + promoted v_<slug> page_nav consistency,
+// > Customize navigation, Back absent from nav & intact in #pane-topbar, zero-flash reload,
+// shared tier sync, same-scope cross-tab sync, disabled-plugin omission, reset + Undo, and
+// <= 100 ms scope wipe on sign-out/purge.
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const CHROME = findChromeBin();
+const IMP_BIN = [process.env['IMP_BIN'], resolve(REPO_ROOT, 'target/debug/imp'), resolve(REPO_ROOT, 'target/release/imp')]
+  .find((p): p is string => Boolean(p && existsSync(p))) ?? null;
+const REQUIRE = process.env['IMP_REQUIRE_CDP'] === '1';
+const SKIP = !CHROME && !REQUIRE ? 'Chrome unavailable' : !IMP_BIN && !REQUIRE ? 'IMP_BIN unavailable' : false;
+const SHOTS_DIR = process.env['IMP_NAV_SHOTS_DIR']?.trim() || '';
+
+const allocPort = (): Promise<number> => new Promise((res, rej) => {
+  const s = createServer();
+  s.listen(0, '127.0.0.1', () => {
+    const a = s.address();
+    if (!a || typeof a === 'string') { s.close(); rej(new Error('no port')); return; }
+    s.close(() => res(a.port));
+  });
+  s.on('error', rej);
+});
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+interface Cdp {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  on(method: string, fn: (params: Record<string, unknown>) => void): void;
+  close(): void;
+}
+
+async function openCdp(url: string): Promise<Cdp> {
+  const ws = new WebSocket(url);
+  await new Promise<void>((res, rej) => {
+    ws.addEventListener('open', () => res(), { once: true });
+    ws.addEventListener('error', rej, { once: true });
+  });
+  let seq = 0;
+  const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+  const subs = new Map<string, Array<(p: Record<string, unknown>) => void>>();
+  ws.addEventListener('message', (ev) => {
+    const m = JSON.parse(String(ev.data)) as {
+      id?: number; method?: string; params?: Record<string, unknown>;
+      result?: Record<string, unknown>; error?: { message?: string };
+    };
+    if (typeof m.id === 'number') {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (p) { if (m.error) p.rej(new Error(m.error.message ?? 'CDP error')); else p.res(m.result ?? {}); }
+    } else if (m.method) {
+      for (const fn of subs.get(m.method) ?? []) fn(m.params ?? {});
+    }
+  });
+  return {
+    send: (method, params = {}) => new Promise((res, rej) => {
+      const id = ++seq;
+      pending.set(id, { res, rej });
+      ws.send(JSON.stringify({ id, method, params }));
+    }),
+    on: (method, fn) => { subs.set(method, [...(subs.get(method) ?? []), fn]); },
+    close: () => ws.close(),
+  };
+}
+
+const BOOT_PROBE_JS = `(() => {
+  window.__navOrders = [];
+  const t0 = performance.now();
+  const tick = () => {
+    const nav = document.querySelector('[data-widget="workbench.nav"]');
+    if (nav) {
+      const ids = [...nav.querySelectorAll('button[data-slot-id]')].map((b) => b.dataset.slotId || '').join(',');
+      if (ids && window.__navOrders[window.__navOrders.length - 1] !== ids) window.__navOrders.push(ids);
+    }
+    if (performance.now() - t0 < 2000) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+})();`;
+
+const READY_EXPR = `Boolean(
+  window.__impWorkbench
+  && document.getElementById('shell')
+  && !document.getElementById('shell').dataset.pluginsPending
+  && document.querySelector('[data-widget="workbench.nav"] button[data-slot-id]')
+)`;
+
+const DEFAULT_SLOTS = ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'];
+
+describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }, () => {
+  let baseUrl = '';
+  let srvTmp = '';
+  let chrTmp = '';
+  let cPort = 0;
+  let srv: ChildProcess | null = null;
+  let chr: ChildProcess | null = null;
+  let cdp!: Cdp;
+  const errors: string[] = [];
+
+  const evOn = async <T>(client: Cdp, body: string): Promise<T> => {
+    const out = await client.send('Runtime.evaluate', { expression: `(async()=>{${body}})()`, awaitPromise: true, returnByValue: true });
+    const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+    if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'eval error');
+    return (out['result'] as { value?: T } | undefined)?.value as T;
+  };
+  const ev = <T>(body: string): Promise<T> => evOn<T>(cdp, body);
+
+  const waitForOn = async (client: Cdp, expr: string, label: string, ms = 10_000): Promise<void> => {
+    const ok = await evOn<boolean>(client, `
+      const end = Date.now() + ${ms};
+      while (Date.now() < end) { if (${expr}) return true; await new Promise((r) => setTimeout(r, 30)); }
+      return false;
+    `);
+    assert.equal(ok, true, `timed out waiting for: ${label}`);
+  };
+  const waitFor = (expr: string, label: string, ms = 10_000): Promise<void> => waitForOn(cdp, expr, label, ms);
+
+  const apiJson = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
+    return JSON.parse(text) as Record<string, unknown>;
+  };
+
+  const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+  };
+
+  const centerOf = (sel: string): Promise<{ x: number; y: number; w: number; h: number }> =>
+    ev(`
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: r.width, h: r.height };
+    `);
+
+  const clickSel = async (sel: string, button: 'left' | 'right' = 'left'): Promise<void> => {
+    const pt = await centerOf(sel);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button, clickCount: 1 });
+  };
+
+  const pressKey = async (key: string, code: string, vk: number, modifiers = 0): Promise<void> => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, ...(modifiers ? { modifiers } : {}) });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, ...(modifiers ? { modifiers } : {}) });
+  };
+
+  const getSlots = (): Promise<string[]> =>
+    ev(`return [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')].map((b) => b.dataset.slotId || '');`);
+
+  const assertBackInTopbarOnly = async (label: string): Promise<void> => {
+    const res = await ev<{ inTopbar: boolean; inNav: number }>(`
+      const b = document.getElementById('imp-wb-btn-back');
+      const tb = document.getElementById('pane-topbar');
+      return {
+        inTopbar: Boolean(b && tb?.contains(b)),
+        inNav: document.querySelectorAll('#pane-rail #imp-wb-btn-back, #pane-bottombar #imp-wb-btn-back, [data-widget="workbench.nav"] [data-slot-id="back"], [data-widget="workbench.nav"] button[aria-label="Back"]').length,
+      };
+    `);
+    assert.deepEqual(res, { inTopbar: true, inNav: 0 }, `${label}: Back stays in #pane-topbar only`);
+  };
+
+  const shot = async (name: string): Promise<void> => {
+    if (!SHOTS_DIR) return;
+    mkdirSync(SHOTS_DIR, { recursive: true });
+    const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(SHOTS_DIR, name), Buffer.from(String(res['data'] ?? ''), 'base64'));
+  };
+
+  const waitReady = async (): Promise<void> => {
+    await waitFor(READY_EXPR, 'workbench ready');
+    await ev('await window.__impWorkbench.state.ready; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+  };
+
+  const clearToasts = async (): Promise<void> => {
+    await ev(`const { clearToasts } = await import('@imp/components/toast.js'); clearToasts(document);`);
+  };
+
+  before(async () => {
+    assert.ok(CHROME && IMP_BIN);
+    const port = await allocPort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nc-s-'));
+    for (const sub of ['data', 'home', 'xdg', 'state', 'ui']) mkdirSync(join(srvTmp, sub), { recursive: true });
+    const uiDir = join(srvTmp, 'ui');
+    const cfg = join(srvTmp, 'xdg', 'config.toml');
+    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`, { mode: 0o600 });
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
+    Object.assign(env, {
+      HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'xdg'), XDG_STATE_HOME: join(srvTmp, 'state'),
+      IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1',
+    });
+    let log = '';
+    srv = spawn(IMP_BIN, ['ui', '--config', cfg, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
+      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    srv.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      if (srv.exitCode !== null) throw new Error(`server exited ${srv.exitCode}: ${log}`);
+      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+      if (!ready) await sleep(100);
+    }
+    assert.equal(ready, true, `server did not become ready: ${log}`);
+
+    cPort = await allocPort();
+    chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nc-c-'));
+    chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
+    let wsUrl = '';
+    for (let i = 0; i < 120 && !wsUrl; i++) {
+      try {
+        const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+        wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
+      } catch { /* retry */ }
+      if (!wsUrl) await sleep(50);
+    }
+    assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
+    cdp = await openCdp(wsUrl);
+    await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BOOT_PROBE_JS });
+    cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
+    cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
+    cdp.on('Network.responseReceived', (p) => {
+      const r = p['response'] as { status?: number; url?: string } | undefined;
+      if (r && (r.status ?? 0) >= 400) errors.push(`http ${r.status}: ${r.url}`);
+    });
+  });
+
+  after(async () => {
+    cdp?.close();
+    for (const proc of [chr, srv]) {
+      if (proc && proc.exitCode === null) {
+        proc.kill('SIGTERM');
+        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(2000)]);
+        if (proc.exitCode === null) proc.kill('SIGKILL');
+      }
+    }
+    for (const d of [chrTmp, srvTmp]) if (d) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('1. desktop 1440x900 & 1024x768: drag reorder (translate3d, zero click, Escape/cancel, toggle anchored), keyboard reorder, reduced motion, zero-flash reload & Undo', async () => {
+    await setVp(1440, 900, false);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitReady();
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+    await assertBackInTopbarOnly('1440 boot');
+    assert.equal(await ev<boolean>(`return Boolean(document.getElementById('imp-wb-nav-customize'));`), true, 'customize button present');
+
+    // Dragging #imp-wb-rail-toggle never starts a nav drag or reorders.
+    const tg = await centerOf('#imp-wb-rail-toggle');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tg.x, y: tg.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tg.x, y: tg.y + 90, button: 'left', buttons: 1 });
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-dragging');`), null);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tg.x, y: tg.y + 90, button: 'left', clickCount: 1 });
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+
+    // Drag tasks upward past chat, verify compositor translate3d, then cancel with Escape.
+    const chatPt = await centerOf('#imp-wb-nav button[data-slot-id="chat"]');
+    const tasksPt = await centerOf('#imp-wb-nav button[data-slot-id="tasks"]');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tasksPt.x, y: tasksPt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tasksPt.x, y: tasksPt.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tasksPt.x, y: tasksPt.y - 10, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
+    const midDrag = await ev<{ dragging: string | null; tf: string }>(`
+      const nav = document.getElementById('imp-wb-nav');
+      const b = nav.querySelector('button[data-slot-id="tasks"]');
+      return { dragging: nav.getAttribute('data-dragging'), tf: b.style.transform };
+    `);
+    assert.equal(midDrag.dragging, 'true');
+    assert.match(midDrag.tf, /^translate3d\(/);
+    await pressKey('Escape', 'Escape', 27);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
+    await sleep(60);
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'Escape cancels drag without reordering');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'chat', 'cancelled drag does not navigate');
+
+    // Also verify pointercancel restores drag state & order cleanly.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tasksPt.x, y: tasksPt.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
+    await ev(`window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }));`);
+    const afterCancel = await ev<{ dragging: string | null; tf: string }>(`
+      const nav = document.getElementById('imp-wb-nav');
+      return { dragging: nav.getAttribute('data-dragging'), tf: nav.querySelector('button[data-slot-id="tasks"]').style.transform };
+    `);
+    assert.deepEqual(afterCancel, { dragging: null, tf: '' }, 'pointercancel clears drag state');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'pointercancel does not reorder');
+
+    // Drag flywheel to slot 0 (above chat): commits, suppresses click navigation, shows Undo toast.
+    await clearToasts();
+    const fwPt = await centerOf('#imp-wb-nav button[data-slot-id="flywheel"]');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fwPt.x, y: fwPt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fwPt.x, y: fwPt.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fwPt.x, y: fwPt.y - 12, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
+    await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id]')?.dataset.slotId === 'flywheel'`, 'flywheel dropped at 0');
+    const afterDrag = ['flywheel', 'chat', 'tasks', 'agents', 'views', 'quota', 'settings'];
+    assert.deepEqual(await getSlots(), afterDrag);
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'chat', 'post-drop click suppressed');
+    await waitFor(`Boolean(document.querySelector('imp-toast[undo]'))`, 'reorder Undo toast');
+    await shot('nav_1440_reordered.png');
+
+    // Single click still navigates immediately.
+    await clickSel('#imp-wb-nav button[data-slot-id="tasks"]');
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks'`, 'single click navigates to tasks');
+
+    // Reduced motion + collapsed rail at 1024x768: 0 ms drag transition + Alt+ArrowDown keyboard reorder.
+    await setVp(1024, 768, false);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: false });`);
+    await ev(`document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').focus();`);
+    await pressKey('ArrowDown', 'ArrowDown', 40, 1); // Alt+ArrowDown
+    const afterKey = ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings'];
+    assert.deepEqual(await getSlots(), afterKey);
+    assert.equal(await ev<string>(`return document.activeElement?.dataset?.slotId || '';`), 'flywheel', 'focus follows moved slot');
+    const rmDur = await ev<string>(`
+      const b = document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]');
+      return getComputedStyle(b).transitionDuration;
+    `);
+    assert.equal(rmDur, '0s', 'reduced motion keeps 0s transition');
+    // Drag in collapsed rail under reduced motion leaves 0 active animations on drop.
+    const c0 = await centerOf('#imp-wb-nav button[data-slot-id="chat"]');
+    const c1 = await centerOf('#imp-wb-nav button[data-slot-id="flywheel"]');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c1.x, y: c1.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c0.x, y: c0.y - 4, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c0.x, y: c0.y - 4, button: 'left', clickCount: 1 });
+    const rmAnims = await ev<number>(`return document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').getAnimations().length;`);
+    assert.equal(rmAnims, 0, 'reduced motion drop runs 0 animations');
+    assert.deepEqual(await getSlots(), afterDrag);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });`);
+
+    // Zero-flash reload preserves custom order on the very first observed frame.
+    await setVp(1440, 900, false);
+    await sleep(150);
+    await cdp.send('Page.reload');
+    await waitReady();
+    const observed = await ev<string[]>(`return [...(window.__navOrders || [])];`);
+    assert.deepEqual(await getSlots(), afterDrag);
+    assert.equal(observed.includes(DEFAULT_SLOTS.join(',')), false, `must not flash default order: ${JSON.stringify(observed)}`);
+
+    // Reset + Undo round-trip.
+    await clearToasts();
+    await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.reset');`);
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+    await waitFor(`Boolean(document.querySelector('imp-toast[undo]'))`, 'reset Undo toast');
+    await ev(`document.querySelector('imp-toast[undo]').triggerUndo();`);
+    assert.deepEqual(await getSlots(), afterDrag, 'Undo restores custom order after reset');
+    await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.reset');`);
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+  });
+
+  it('2. context menu, > Customize navigation picker, unpin active/Settings, >= 1 guard & add unpinned views', async () => {
+    await setVp(1440, 900, false);
+    await ev(`window.__impWorkbench.navigateView('settings');`);
+    await waitFor(`window.__impWorkbench.view.peek() === 'settings'`, 'on settings');
+
+    // Right-click Settings -> <imp-menu> -> Unpin from nav (active view stays rendered & reachable!).
+    await clickSel('#imp-wb-btn-settings', 'right');
+    await waitFor(`Boolean(document.querySelector('imp-menu[data-part="nav-context-menu"][open]'))`, 'nav context menu open');
+    await clickSel('imp-menu[data-part="nav-context-menu"] [data-item-id="unpin"]');
+    await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="settings"]')`, 'settings unpinned');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'settings', 'active settings stays rendered');
+    assert.equal(await ev<boolean>(`return Boolean(document.getElementById('imp-wb-nav-customize'));`), true, 'customize still reachable');
+
+    // Shift+contextmenu preserves native context menu (not defaultPrevented).
+    const shiftPrevented = await ev<boolean>(`
+      const b = document.querySelector('#imp-wb-nav button[data-slot-id="chat"]');
+      const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, shiftKey: true, clientX: 40, clientY: 80 });
+      b.dispatchEvent(e);
+      return e.defaultPrevented;
+    `);
+    assert.equal(shiftPrevented, false, 'Shift+right-click preserves native context menu');
+
+    // Unpin Views too, then open > Customize navigation from the omnibox.
+    await ev(`window.__impWorkbench.nav.setPinned('views', false);`);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="views"]'));`), false);
+    await ev(`
+      const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+      om.openBrowse('>');
+      const ed = om.querySelector('[contenteditable="true"], textarea, input');
+      if (ed && 'value' in ed) ed.value = '> Customize navigation';
+      else if (ed) ed.textContent = '> Customize navigation';
+      ed?.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    await waitFor(`Boolean(document.querySelector('.imp-omnibox-list [data-item-id="go:workbench.nav.customize"]'))`, '> Customize navigation in omnibox');
+    await clickSel('.imp-omnibox-list [data-item-id="go:workbench.nav.customize"]');
+    await waitFor(`(() => { const p = document.querySelector('[data-part="nav-customize-overlay"][open]'); return Boolean(p && getComputedStyle(p).opacity === '1'); })()`, 'customize popover open & opaque');
+    await shot('nav_1440_customize_popover.png');
+
+    // Pin unpinned diff, runtimes, drafts from the picker.
+    for (const id of ['diff', 'runtimes', 'drafts']) {
+      await clickSel(`[data-part="nav-customize-available"] [data-page-id="${id}"] [data-action="nav-pin"]`);
+      await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="${id}"]'))`, `${id} pinned`);
+    }
+
+    // Unpin down to 1 remaining view -> last unpin button is disabled and setPinned refuses.
+    for (const id of ['tasks', 'flywheel', 'agents', 'quota', 'diff', 'runtimes', 'drafts']) {
+      await ev(`window.__impWorkbench.nav.setPinned(${JSON.stringify(id)}, false, { silent: true });`);
+    }
+    assert.deepEqual(await getSlots(), ['chat']);
+    await waitFor(`Boolean(document.querySelector('[data-part="nav-customize-pinned"] [data-page-id="chat"] [data-action="nav-unpin"]')?.disabled)`, 'last unpin disabled');
+    const lastRes = await ev<{ changed: boolean; reason?: string }>(`return window.__impWorkbench.nav.setPinned('chat', false);`);
+    assert.equal(lastRes.changed, false);
+    assert.equal(lastRes.reason, 'last_pinned');
+
+    // /settings remains reachable via omnibox slash & go providers while unpinned; Reset restores all 7.
+    const settingsReachable = await ev<{ inSlash: boolean; inGo: boolean }>(`
+      const providers = window.__impWorkbench.omnibox.element.providers || [];
+      const ac = new AbortController();
+      const sp = providers.find((p) => p.id === 'workbench.omnibox.slash');
+      const gp = providers.find((p) => p.id === 'workbench.omnibox.go');
+      const si = sp ? await sp.query({ trigger: '/', query: 'settings', target: null, signal: ac.signal }) : [];
+      const gi = gp ? await gp.query({ trigger: '>', query: 'settings', target: null, signal: ac.signal }) : [];
+      return {
+        inSlash: si.some((i) => i.commandId === 'workbench.view.settings'),
+        inGo: gi.some((i) => i.commandId === 'workbench.view.settings'),
+      };
+    `);
+    assert.deepEqual(settingsReachable, { inSlash: true, inGo: true }, 'unpinned Settings stays reachable via / and >');
+    await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-reset"]');
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+    await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-done"]');
+    await waitFor(`!document.querySelector('[data-part="nav-customize-overlay"][open]')`, 'customize popover closed');
+  });
+
+  it('3. mobile 443x862, 375x812 & 320x568: shared tier sync, More overflow + >= 44px + 0px overflow, long-press edit/drag, <= 20px OS edge & RTL', async () => {
+    // Pin 3 extra views so 10 views are pinned (overflows runtimes/drafts/settings on 443 & 375, and +quota/diff on 320).
+    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    for (const id of ['diff', 'runtimes', 'drafts']) {
+      await ev(`window.__impWorkbench.nav.setPinned(${JSON.stringify(id)}, true, { silent: true });`);
+    }
+    await ev(`
+      window.__impWorkbench.navigateView('drafts');
+      document.getElementById('views')?.dispatchEvent(new CustomEvent('imp-workbench-view-unread', {
+        bubbles: true, detail: { view: 'runtimes', count: 5 },
+      }));
+    `);
+    await waitFor(`window.__impWorkbench.view.peek() === 'drafts'`, 'on drafts');
+
+    for (const [w, h, expectVis] of [[443, 862, 7], [375, 812, 7], [320, 568, 5]] as const) {
+      await setVp(w, h, true);
+      await assertBackInTopbarOnly(`mobile ${w}x${h}`);
+      const audit = await ev<{
+        visCount: number; docOv: number; navOv: number; minW: number; minH: number;
+        overflow: string; overflowCount: string; active: string; badgeText: string;
+      }>(`
+        const nav = document.getElementById('imp-wb-nav');
+        const btns = [...nav.querySelectorAll('button[data-slot-id], #imp-wb-nav-customize')];
+        const rects = btns.map((b) => b.getBoundingClientRect());
+        const more = document.getElementById('imp-wb-nav-customize');
+        const bd = more.querySelector('[data-part="count"]');
+        return {
+          visCount: nav.querySelectorAll('button[data-slot-id]').length,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          navOv: nav.scrollWidth - nav.clientWidth,
+          minW: Math.min(...rects.map((r) => r.width)),
+          minH: Math.min(...rects.map((r) => r.height)),
+          overflow: more.dataset.overflow || '',
+          overflowCount: more.dataset.overflowCount || '',
+          active: more.dataset.active || '',
+          badgeText: bd && !bd.hidden ? (bd.textContent || '').trim() : '',
+        };
+      `);
+      assert.equal(audit.visCount, expectVis, `${w}x${h} visible slots`);
+      assert.equal(audit.docOv, 0, `${w}x${h} doc overflow`);
+      assert.ok(audit.navOv <= 0, `${w}x${h} nav overflow`);
+      assert.ok(audit.minW >= 44 && audit.minH >= 44, `${w}x${h} min target ${audit.minW}x${audit.minH}`);
+      assert.equal(audit.overflow, 'true');
+      assert.equal(audit.overflowCount, String(10 - expectVis));
+      assert.equal(audit.active, 'true', `${w}x${h} More active for overflowed drafts`);
+      assert.equal(audit.badgeText, '5', `${w}x${h} More badge shows overflowed unread`);
+    }
+
+    // Open More sheet at 375x812 -> navigate to overflowed runtimes -> reopen -> Customize sheet.
+    await clearToasts();
+    await setVp(375, 812, true);
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-more-overlay"][open][data-state="open"]'))`, 'More sheet open');
+    await shot('nav_375_more_sheet.png');
+    await clickSel('[data-part="nav-more-overlay"] [data-nav-overflow-id="runtimes"]');
+    await waitFor(`window.__impWorkbench.view.peek() === 'runtimes' && !document.querySelector('[data-part="nav-more-overlay"][open]')`, 'navigated to runtimes from More');
+
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-more-overlay"][open][data-state="open"]'))`, 'More sheet reopened');
+    await clickSel('[data-part="nav-more-overlay"] [data-action="open-nav-customize"]');
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, 'Customize sheet open');
+    const stickyFlush = await ev<number>(`
+      const sh = document.querySelector('imp-sheet[data-part="nav-customize-overlay"]');
+      const act = sh.querySelector('.imp-wb-nav-panel-actions');
+      return Math.abs(sh.getBoundingClientRect().bottom - act.getBoundingClientRect().bottom);
+    `);
+    assert.ok(stickyFlush <= 2, `sticky sheet actions must sit flush at bottom (gap=${stickyFlush}px)`);
+    await shot('nav_375_customize_sheet.png');
+    await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-reset"]');
+    await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-done"]');
+    await waitFor(`!document.querySelector('[data-part="nav-customize-overlay"][open]')`, 'Customize sheet closed');
+
+    // Touch long-press inside <= 20px OS edge must NOT enter edit mode.
+    await setVp(443, 862, true);
+    const chatPt = await centerOf('#imp-wb-nav button[data-slot-id="chat"]');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 18, y: chatPt.y, id: 1 }] });
+    await sleep(560);
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-editing');`), null, 'x=18 OS edge ignored');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+
+    // Normal quick tap navigates immediately without entering edit mode.
+    const tasksPt = await centerOf('#imp-wb-nav button[data-slot-id="tasks"]');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: tasksPt.x, y: tasksPt.y, id: 2 }] });
+    await sleep(40);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks'`, 'quick touch tap navigates');
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-editing');`), null);
+
+    // Long-press flywheel -> enters edit mode -> drag to tasks slot in same gesture!
+    const fwPt = await centerOf('#imp-wb-nav button[data-slot-id="flywheel"]');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: fwPt.x, y: fwPt.y, id: 3 }] });
+    await waitFor(`document.getElementById('imp-wb-nav').getAttribute('data-editing') === 'true'`, 'long-press enters edit mode');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: fwPt.x - 14, y: fwPt.y, id: 3 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tasksPt.x - 4, y: tasksPt.y, id: 3 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings']);
+    await waitFor(`(() => { const b = document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]'); return Boolean(b && b.getAnimations().length === 0 && b.style.transform === ''); })()`, 'mobile drop spring settled');
+    const noOverlap = await ev<boolean>(`
+      const c = document.querySelector('#imp-wb-nav button[data-slot-id="chat"]').getBoundingClientRect();
+      const f = document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').getBoundingClientRect();
+      const t = document.querySelector('#imp-wb-nav button[data-slot-id="tasks"]').getBoundingClientRect();
+      return c.right <= f.left + 0.5 && f.right <= t.left + 0.5;
+    `);
+    assert.equal(noOverlap, true, 'settled mobile dropped slot has zero overlap with neighbors');
+    await shot('nav_443_edit_mode.png');
+    await clickSel('[data-part="nav-edit-bar"] [data-action="nav-edit-done"]');
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-editing');`), null);
+
+    // RTL horizontal keyboard reorder (Alt+ArrowLeft moves toward inline-end in RTL) + inline-end Customize + shared desktop sync.
+    await ev(`document.documentElement.dir = 'rtl'; document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').focus();`);
+    const rtlGeo = await ev<{ custLeftOfChat: boolean; ov: number }>(`
+      const c = document.querySelector('#imp-wb-nav button[data-slot-id="chat"]').getBoundingClientRect();
+      const cu = document.getElementById('imp-wb-nav-customize').getBoundingClientRect();
+      return { custLeftOfChat: cu.right < c.left, ov: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+    `);
+    assert.deepEqual(rtlGeo, { custLeftOfChat: true, ov: 0 }, 'RTL places Customize at inline-end with 0px overflow');
+    await pressKey('ArrowLeft', 'ArrowLeft', 37, 1);
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'RTL Alt+ArrowLeft moves flywheel after tasks');
+    await pressKey('ArrowRight', 'ArrowRight', 39, 1);
+    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings']);
+    await ev(`document.documentElement.removeAttribute('dir');`);
+    await setVp(1440, 900, false);
+    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings'], 'shared layout synced to desktop rail');
+    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+  });
+
+  it('4. /?view=views pin sync (built-in, diff/runtimes/drafts, promoted v_<slug> page_nav), cross-tab sync, disabled plugin & <= 100 ms wipe', async () => {
+    await setVp(1440, 900, false);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); window.__impWorkbench.navigateView('views');`);
+    await waitFor(`Boolean(document.querySelector('[data-class-id="diff.diff"] [data-action="toggle-page-nav"]'))`, 'views catalog pin button for diff');
+
+    // Every projected secondary view (diff, runtimes, drafts) exposes Pin to nav.
+    for (const [cid, pid] of [['diff.diff', 'diff'], ['agents.runtimes', 'runtimes'], ['workbench.drafts', 'drafts']] as const) {
+      const btn = await ev<{ exists: boolean; pinned: string | null }>(`
+        const b = document.querySelector(${JSON.stringify(`[data-class-id="${cid}"] [data-action="toggle-page-nav"]:not([hidden])`)});
+        return { exists: Boolean(b), pinned: b?.getAttribute('data-pinned') ?? null };
+      `);
+      assert.deepEqual(btn, { exists: true, pinned: 'false' }, `${cid} unpinned toggle`);
+      await clickSel(`[data-class-id="${cid}"] [data-action="toggle-page-nav"]`);
+      await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="${pid}"]'))`, `${pid} pinned from Views`);
+    }
+    // Unpin built-in quota from Views catalog -> reflected immediately in rail + Undo.
+    await clearToasts();
+    await clickSel('[data-class-id="models.quota"] [data-action="toggle-page-nav"]');
+    await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="quota"]')`, 'quota unpinned from Views');
+    assert.equal(await ev<string | null>(`return document.querySelector('[data-class-id="models.quota"] [data-action="toggle-page-nav"]')?.getAttribute('data-pinned');`), 'false');
+    await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Quota')))`, 'Views unpin Undo toast');
+    await shot('nav_1440_views_sync.png');
+    await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Quota')).triggerUndo();`);
+    await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="quota"]'))`, 'Views unpin Undo restored quota');
+
+    // Projected view detail host also exposes unified Pin to nav / Unpin nav button.
+    await clickSel('[data-class-id="models.quota"] [data-action="select-class"]');
+    await waitFor(`Boolean(document.querySelector('.vw-host [data-action="host-toggle-page-nav"]'))`, 'host-toggle-page-nav on projected quota');
+    assert.equal(
+      await ev<string>(`return (document.querySelector('.vw-host [data-action="host-toggle-page-nav"]')?.textContent || '').trim();`),
+      'Unpin nav',
+    );
+    await ev(`document.querySelector('.vw-host [data-action="close-detail"]')?.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));`);
+
+    // Promoted v_<slug>: pin from nav bar -> syncs server page_nav='primary'; unpin from Views -> syncs page_nav='none'.
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'nav-ops', title: 'Nav Ops', paradigm: 'imp.markdown@1', spec: { title: 'Ops', content: 'Hello' },
+    });
+    const created = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_nav-ops', workspace_id: 'default', surface: 'page', page_slug: 'v_nav-ops', page_nav: 'none',
+    });
+    const instId = String((created['instance'] as Record<string, unknown>)['id']);
+    await ev(`await window.__impWorkbench.refreshPluginManifest();`);
+    await waitFor(`window.__impWorkbench.inspect().pages.includes('v_nav-ops')`, 'v_nav-ops in manifest');
+
+    const pinOk = await ev<boolean>(`
+      const r = window.__impWorkbench.nav.setPinned('v_nav-ops', true);
+      const immediate = Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="v_nav-ops"]'));
+      const settled = r.settled ? await r.settled : true;
+      return immediate && settled;
+    `);
+    assert.equal(pinOk, true, 'v_nav-ops pinned 0ms and settled');
+    const insts1 = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; placement: { page_nav?: string } } }>;
+    assert.equal(insts1.find((x) => x.instance.id === instId)?.instance.placement.page_nav, 'primary', 'nav bar pin synced page_nav=primary');
+
+    await waitFor(`document.querySelector('[data-class-id="vc_nav-ops"] [data-action="toggle-page-nav"]')?.getAttribute('data-pinned') === 'true'`, 'Views shows v_nav-ops pinned');
+    await clickSel('[data-class-id="vc_nav-ops"] [data-action="toggle-page-nav"]');
+    await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="v_nav-ops"]') && window.__impWorkbench.pages.peek().find((p) => p.id === 'v_nav-ops')?.nav === 'none'`, 'v_nav-ops unpinned & synced');
+    const insts2 = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; placement: { page_nav?: string } } }>;
+    assert.equal(insts2.find((x) => x.instance.id === instId)?.instance.placement.page_nav, 'none', 'Views unpin synced page_nav=none');
+
+    // Offline promoted v_<slug> pin fails closed and rolls back the optimistic nav slot.
+    const offRollback = await ev<{ settled: boolean; stillPinned: boolean }>(`
+      window.__impWorkbench.setOnline(false);
+      try {
+        const r = window.__impWorkbench.nav.setPinned('v_nav-ops', true);
+        const settled = r.settled ? await r.settled : true;
+        return { settled, stillPinned: window.__impWorkbench.nav.pinned.peek().includes('v_nav-ops') };
+      } finally {
+        window.__impWorkbench.setOnline(true);
+      }
+    `);
+    assert.deepEqual(offRollback, { settled: false, stillPinned: false }, 'offline promoted pin rolls back');
+
+    // Same-scope cross-tab live sync.
+    const newTab = (await (await fetch(`http://127.0.0.1:${cPort}/json/new?about:blank`, { method: 'PUT' })).json()) as { id: string; webSocketDebuggerUrl: string };
+    const cdp2 = await openCdp(newTab.webSocketDebuggerUrl);
+    try {
+      await Promise.all([cdp2.send('Page.enable'), cdp2.send('Runtime.enable')]);
+      const loaded = new Promise<void>((res) => cdp2.on('Page.loadEventFired', () => res()));
+      await cdp2.send('Page.navigate', { url: `${baseUrl}/` });
+      await Promise.race([loaded, sleep(5000)]);
+      await waitForOn(cdp2, READY_EXPR, 'tab 2 ready');
+      await evOn(cdp2, 'await window.__impWorkbench.state.ready;');
+      await ev(`window.__impWorkbench.nav.move('tasks', 0, { silent: true });`);
+      await waitForOn(cdp2, `document.querySelector('#imp-wb-nav button[data-slot-id]')?.dataset.slotId === 'tasks'`, 'tab 2 synced tasks to slot 0');
+    } finally {
+      cdp2.close();
+      await fetch(`http://127.0.0.1:${cPort}/json/close/${newTab.id}`).catch(() => {});
+      for (let i = 0; i < 20; i += 1) {
+        const tabs = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json().catch(() => [])) as Array<{ id?: string }>;
+        if (!tabs.some((t) => t.id === newTab.id)) break;
+        await sleep(50);
+      }
+      await sleep(50);
+    }
+
+    // Disabled/unregistered plugin page omitted cleanly without clobbering sibling order.
+    const dynCheck = await ev<{ whileOn: boolean; afterOff: boolean; stillInPinned: boolean }>(`
+      const off = window.__impWorkbench.registerPage({ id: 'temp_mod', plugin: 'temp_p', title: 'Temp', icon: 'file', nav: 'primary', navOrder: 25, mode: 'module', layout: 'pane', widget: 'temp_p.main' });
+      window.__impWorkbench.nav.move('temp_mod', 0, { silent: true });
+      const whileOn = Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="temp_mod"]'));
+      off();
+      const afterOff = Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="temp_mod"]'));
+      const stillInPinned = window.__impWorkbench.nav.pinned.peek().includes('temp_mod');
+      return { whileOn, afterOff, stillInPinned };
+    `);
+    assert.deepEqual(dynCheck, { whileOn: true, afterOff: false, stillInPinned: false });
+
+    // Scope wipe via purgeInstance clears in-memory nav layout & boot hint in <= 100 ms; reload restores defaults.
+    const wipe = await ev<{
+      syncMs: number;
+      totalMs: number;
+      layoutNullSync: boolean;
+      hintKeysSync: string[];
+      pinnedSync: string[];
+      layoutNull: boolean;
+      hintKeys: string[];
+      pinned: string[];
+    }>(`
+      const { purgeInstance } = await import('@imp/core/idb.js');
+      const iid = window.__impWorkbench.client.instanceId || document.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content') || 'default';
+      await indexedDB.databases().catch(() => []);
+      const t0 = performance.now();
+      const p = purgeInstance(iid);
+      const syncMs = performance.now() - t0;
+      const layoutNullSync = window.__impWorkbench.nav.layout.peek() === null;
+      const hintKeysSync = Object.keys(localStorage).filter((k) => k.includes(':nav:'));
+      const pinnedSync = [...window.__impWorkbench.nav.pinned.peek()];
+      await p;
+      const totalMs = performance.now() - t0;
+      const hintKeys = Object.keys(localStorage).filter((k) => k.includes(':nav:'));
+      return {
+        syncMs,
+        totalMs,
+        layoutNullSync,
+        hintKeysSync,
+        pinnedSync,
+        layoutNull: window.__impWorkbench.nav.layout.peek() === null,
+        hintKeys,
+        pinned: [...window.__impWorkbench.nav.pinned.peek()],
+      };
+    `);
+    console.log(`NAV_WIPE_RECEIPT: syncMs=${wipe.syncMs.toFixed(2)} totalMs=${wipe.totalMs.toFixed(2)}`);
+    assert.equal(wipe.layoutNullSync, true, 'purgeInstance clears in-memory nav layout synchronously');
+    assert.deepEqual(wipe.hintKeysSync, [], 'purgeInstance clears nav boot hint synchronously');
+    assert.deepEqual(wipe.pinnedSync, DEFAULT_SLOTS, 'purgeInstance resets resolved pinned list synchronously');
+    assert.ok(wipe.syncMs <= 100, `purgeInstance local nav wipe took ${wipe.syncMs}ms > 100ms`);
+    assert.equal(wipe.layoutNull, true, 'purgeInstance keeps in-memory nav layout cleared');
+    assert.deepEqual(wipe.hintKeys, [], 'purgeInstance keeps nav boot hint cleared');
+    assert.deepEqual(wipe.pinned, DEFAULT_SLOTS, 'purgeInstance keeps resolved pinned list reset');
+    await cdp.send('Page.reload');
+    await waitReady();
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'reload after purgeInstance renders default nav slots');
+
+    assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
+  });
+});

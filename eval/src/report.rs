@@ -25,7 +25,7 @@ pub(crate) fn group_by<'a, K: Ord>(
 
 pub(crate) fn avg_opt<I: Iterator<Item = Option<f64>>>(it: I) -> Option<f64> {
     let (s, n) = it.flatten().fold((0.0, 0usize), |(a, c), v| (a + v, c + 1));
-    (n > 0).then(|| s / n as f64)
+    (n > 0).then_some(s / n as f64)
 }
 
 fn mean_tels(rows: &[&EvalRecord]) -> [Option<f64>; 5] {

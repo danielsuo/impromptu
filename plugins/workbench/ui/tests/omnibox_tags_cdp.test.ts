@@ -375,7 +375,7 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     );
 
     // 1. Chat: '#' opens 5-pill bar with Chat tags, zero channels, zero cross-view bleed.
-    assert.equal(await ev<string>('return window.__impWorkbench.omnibox.element.placeholder;'), 'Message \u00b7 ? > # / @');
+    assert.equal(await ev<string>('return window.__impWorkbench.omnibox.element.placeholder;'), 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @');
     await clearAndFocusOmni();
     await typeChars('#');
     const chatTags = await readPopup();

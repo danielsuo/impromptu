@@ -75,6 +75,7 @@ fn nodes_by_tags_read(tags: Vec<String>) -> StoreRead {
         tags,
         any_tags: Vec::new(),
         exclude_tags: Vec::new(),
+        order_by: None,
         limit: None,
     }
 }

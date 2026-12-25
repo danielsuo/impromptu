@@ -56,6 +56,7 @@ import {
   APP_MAX_PROTO,
   APP_MIN_PROTO,
   APP_VERSION,
+  DEVICE_PAIR_DISABLED_HINT,
   IMP_HOST_VERSION,
   normalizeServerUrl,
 } from './discovery.js';
@@ -793,8 +794,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const desc = el(doc, 'p', 'imp-za-sec-desc');
     desc.append(
       doc.createTextNode('Pair with a self-hosted Impromptu server using a QR code or an 8-character code from '),
-      el(doc, 'code', 'imp-za-inline-code', 'imp pair'),
-      doc.createTextNode('.'),
+      el(doc, 'code', 'imp-za-inline-code', 'Settings → Paired Devices'),
+      doc.createTextNode(' in the server web UI.'),
     );
     cat.appendChild(
       sectionHead(
@@ -905,6 +906,12 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       }
       if (compatibility.status !== 'compatible') {
         box.appendChild(callout(doc, 'warning', 'Update needed', compatibility.message, { testId: 'skew-warning' }));
+      } else if (!handshake.auth_modes.includes('device_pair')) {
+        box.appendChild(
+          callout(doc, 'warning', 'Device pairing disabled', DEVICE_PAIR_DISABLED_HINT, {
+            testId: 'device-pair-disabled-warning',
+          }),
+        );
       }
       if (duplicatePairingId) {
         box.appendChild(

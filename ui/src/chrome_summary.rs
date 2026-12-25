@@ -1,0 +1,781 @@
+//! Surgical, event-gated rail-badge extras for SSE `event: chrome_summary` (`M0.2`).
+//!
+//! Keeps `flywheel_needs_you`, `quota_top` (`{pct, window, health}`), `agents_counts`
+//! (`{working, idle, online}`), and `diff_attention` warm on `/api/events` so inactive Ring 1
+//! plugins never need to load JS or issue cold-boot/idle badge GETs, while routine `agent:*`
+//! heartbeats and unrelated Store writes neither touch SQLite nor invalidate `TasksCache`.
+
+use crate::api_flywheel_hot::{project_dashboard_json_with_tz, FlywheelWindow};
+use crate::api_observatory::list_quota_profiles_readonly;
+use crate::flywheel_index::refresh_flywheel_snapshot_sync;
+use crate::plugins::disabled_plugin_names_or_warn_with_stamp;
+use crate::server::ApiErr;
+use crate::services::{telemetry_db_stamp, DbFileStamp};
+use crate::trace_rpc::TraceEntry;
+use crate::ServerConfig;
+use impromptu_models::{QuotaConstraint, QuotaProfile, QUOTA_UPDATED_EVENT};
+use impromptu_services::plugin_bridge::{PluginRecord, PLUGIN_STATUS_EVENT_KIND};
+use impromptu_store::{
+    validate_identifier, NodeQuery, Store, StoreEvent, StoreEventKind, StoreRecord,
+};
+use impromptu_swarm::{
+    activity::META_ACTIVE_TURN, agent_list, classify_actor_lifecycle, eval_actor_liveness,
+    ActorLifecycle, TAG_AGENT, TAG_HUMAN, TAG_OFFLINE,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+const QUOTA_WARN_PCT: u8 = 75;
+const QUOTA_DANGER_PCT: u8 = 90;
+const DIFF_REVIEW_TAG: &str = "diff_review";
+const DIFF_REVIEW_SCAN_LIMIT: usize = 5_000;
+
+/// Compact worst-case quota headline (`{pct, window, health}`) for cold-boot rail badges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ChromeQuotaTop {
+    pub(crate) pct: Option<u8>,
+    pub(crate) window: String,
+    pub(crate) health: &'static str,
+}
+
+/// Compact live agent roster counts (`{working, idle, online}`) for cold-boot rail badges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ChromeAgentsCounts {
+    pub(crate) working: usize,
+    pub(crate) idle: usize,
+    pub(crate) online: usize,
+}
+
+/// Extended rail-badge fields spliced into SSE `event: chrome_summary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ChromeRailExtras {
+    pub(crate) flywheel_needs_you: usize,
+    pub(crate) quota_top: Option<ChromeQuotaTop>,
+    pub(crate) agents_counts: ChromeAgentsCounts,
+    pub(crate) diff_attention: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChromeExtrasDirty {
+    pub(crate) flywheel: bool,
+    pub(crate) quota: bool,
+    pub(crate) agents: bool,
+    pub(crate) diff: bool,
+}
+
+impl ChromeExtrasDirty {
+    pub(crate) const ALL: Self =
+        Self { flywheel: true, quota: true, agents: true, diff: true };
+
+    pub(crate) const fn any(self) -> bool {
+        self.flywheel || self.quota || self.agents || self.diff
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.flywheel |= other.flywheel;
+        self.quota |= other.quota;
+        self.agents |= other.agents;
+        self.diff |= other.diff;
+    }
+}
+
+/// Lightweight immutable snapshot of watched sets used inside `drain_store_cursor` to classify
+/// incoming Store events without recomputing on routine `agent:*` heartbeats.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChromeExtrasWatch {
+    pub(crate) online_agents: BTreeSet<String>,
+    pub(crate) working_agents: BTreeSet<String>,
+    pub(crate) diff_review_ids: BTreeSet<String>,
+}
+
+/// Per-store-cursor rail-extras state with independent dirty flags and next-expiry horizons.
+#[derive(Debug, Clone)]
+pub(crate) struct ChromeExtrasState {
+    pub(crate) dirty: ChromeExtrasDirty,
+    pub(crate) value: ChromeRailExtras,
+    pub(crate) watch: ChromeExtrasWatch,
+    next_flywheel_expiry_ms: Option<i64>,
+    next_quota_expiry_ms: Option<i64>,
+    next_agents_expiry_ms: Option<i64>,
+    last_telemetry_stamp: Option<DbFileStamp>,
+}
+
+impl ChromeExtrasState {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            dirty: if enabled { ChromeExtrasDirty::ALL } else { ChromeExtrasDirty::default() },
+            value: ChromeRailExtras::default(),
+            watch: ChromeExtrasWatch::default(),
+            next_flywheel_expiry_ms: None,
+            next_quota_expiry_ms: None,
+            next_agents_expiry_ms: None,
+            last_telemetry_stamp: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, enabled: bool) {
+        *self = Self::new(enabled);
+    }
+
+    /// Marks time-bounded slices dirty when a defer, quota reset/stale/block, agent liveness
+    /// horizon, or silent sibling `telemetry.db` write crosses `now_ms`.
+    pub(crate) fn poll_expiries(&mut self, store_path: &Path, now_ms: i64) {
+        if self.next_flywheel_expiry_ms.is_some_and(|ts| now_ms >= ts) {
+            self.dirty.flywheel = true;
+        }
+        if self.next_quota_expiry_ms.is_some_and(|ts| now_ms >= ts) {
+            self.dirty.quota = true;
+        }
+        if self.next_agents_expiry_ms.is_some_and(|ts| now_ms >= ts) {
+            self.dirty.agents = true;
+        }
+        if !self.dirty.quota {
+            if let Some(prev) = self.last_telemetry_stamp {
+                let cur = telemetry_db_stamp(store_path);
+                if cur != prev {
+                    self.last_telemetry_stamp = Some(cur);
+                    self.dirty.quota = true;
+                }
+            }
+        }
+    }
+
+    /// Refreshes only the slices marked in `self.dirty` inside one blocking call.
+    pub(crate) fn refresh_dirty_sync(
+        &mut self,
+        cfg: &ServerConfig,
+        store: &Store,
+        store_path: &Path,
+        now_ms: i64,
+    ) {
+        let todo = self.dirty;
+        if !todo.any() {
+            return;
+        }
+        self.dirty = ChromeExtrasDirty::default();
+        let (disabled, _) =
+            disabled_plugin_names_or_warn_with_stamp(store, cfg.config_path.as_deref());
+        if todo.flywheel {
+            let (count, exp) =
+                compute_flywheel_needs_you(cfg, store, store_path, &disabled, now_ms);
+            self.value.flywheel_needs_you = count;
+            self.next_flywheel_expiry_ms = exp;
+        }
+        if todo.quota {
+            self.last_telemetry_stamp = Some(telemetry_db_stamp(store_path));
+            let (top, exp) = compute_quota_top(store, &disabled, now_ms);
+            self.value.quota_top = top;
+            self.next_quota_expiry_ms = exp;
+        }
+        if todo.agents {
+            let (counts, online, working, exp) =
+                compute_agents_counts(cfg, store, &disabled, now_ms);
+            self.value.agents_counts = counts;
+            self.watch.online_agents = online;
+            self.watch.working_agents = working;
+            self.next_agents_expiry_ms = exp;
+        }
+        if todo.diff {
+            let (count, ids) = compute_diff_attention(store, &disabled);
+            self.value.diff_attention = count;
+            self.watch.diff_review_ids = ids;
+        }
+    }
+}
+
+fn event_node_id(ev: &StoreEvent) -> &str {
+    let raw = ev
+        .payload
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ev.target.as_str());
+    raw.strip_prefix("node:").unwrap_or(raw)
+}
+
+fn payload_list_has_tag(payload: &Value, key: &str, needle: &str) -> bool {
+    payload
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(|t| t == needle))
+}
+
+fn payload_has_tag(payload: &Value, needle: &str) -> bool {
+    payload_list_has_tag(payload, "tags", needle)
+}
+
+fn payload_tag_mut_has(payload: &Value, needle: &str) -> bool {
+    payload_list_has_tag(payload, "tags", needle) || payload_list_has_tag(payload, "delta", needle)
+}
+
+fn is_flywheel_node_id(id: &str) -> bool {
+    id.starts_with("flywheel")
+        || id.starts_with("state:flywheel:")
+        || id.contains("merge_train")
+        || id.contains("promote_train")
+        || id.contains("task_dispatch")
+}
+
+fn agent_put_changes_counts(ev: &StoreEvent, id: &str, watch: &ChromeExtrasWatch) -> bool {
+    if ev.payload.get("body_omitted").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let has_tags = ev.payload.get("tags").and_then(Value::as_array).is_some();
+    if has_tags && payload_has_tag(&ev.payload, TAG_HUMAN) && !payload_has_tag(&ev.payload, TAG_AGENT)
+    {
+        return watch.online_agents.contains(id);
+    }
+    let Some(body) = ev.payload.get("body").and_then(Value::as_object) else {
+        return true;
+    };
+    let meta = body.get("meta").and_then(Value::as_object);
+    let retired = payload_has_tag(&ev.payload, "retired")
+        || meta.and_then(|m| m.get("retired")).and_then(Value::as_bool) == Some(true)
+        || meta
+            .and_then(|m| m.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("retired"));
+    let offline = retired
+        || payload_has_tag(&ev.payload, TAG_OFFLINE)
+        || body.get("offline").and_then(Value::as_bool) == Some(true);
+    let has_work = body
+        .get("working_on")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let active_turn = !offline
+        && meta.and_then(|m| m.get(META_ACTIVE_TURN)).and_then(Value::as_bool) == Some(true);
+    let now_online = !offline;
+    let now_working = now_online && (has_work || active_turn);
+    let was_online = watch.online_agents.contains(id);
+    let was_working = watch.working_agents.contains(id);
+    now_online != was_online || now_working != was_working
+}
+
+/// Classifies which rail-extra slices (if any) a Store event can affect.
+/// Routine heartbeats from already-online agents whose working state is unchanged return all-false.
+pub(crate) fn classify_chrome_extras_event(
+    ev: &StoreEvent,
+    tasks_hit: bool,
+    need: ChromeExtrasDirty,
+    watch: &ChromeExtrasWatch,
+) -> ChromeExtrasDirty {
+    let mut out = ChromeExtrasDirty::default();
+    if !need.any() {
+        return out;
+    }
+    if tasks_hit && need.flywheel {
+        out.flywheel = true;
+    }
+    let kind = ev.kind.as_str();
+    if kind == StoreEventKind::TablePut.as_str()
+        || kind == StoreEventKind::TablePatch.as_str()
+        || kind == StoreEventKind::TableDeleted.as_str()
+    {
+        match ev.payload.get("table").and_then(Value::as_str) {
+            None | Some("") => out.merge(need),
+            Some(t) if t == PluginRecord::SCHEMA.name => out.merge(need),
+            Some("quota_profiles" | "quota_snapshots") if need.quota => out.quota = true,
+            Some("task_dispatch_entries") if need.flywheel => out.flywheel = true,
+            _ => {}
+        }
+        return out;
+    }
+    if kind == QUOTA_UPDATED_EVENT || kind == "usage.synced" {
+        out.quota |= need.quota;
+        return out;
+    }
+    if kind == PLUGIN_STATUS_EVENT_KIND {
+        out.merge(need);
+        return out;
+    }
+    if kind == StoreEventKind::NodePut.as_str() {
+        let id = event_node_id(ev);
+        if need.flywheel && is_flywheel_node_id(id) {
+            out.flywheel = true;
+        }
+        if need.agents
+            && (id.starts_with("agent:")
+                || watch.online_agents.contains(id)
+                || payload_has_tag(&ev.payload, TAG_AGENT))
+            && agent_put_changes_counts(ev, id, watch)
+        {
+            out.agents = true;
+        }
+        if need.diff
+            && (id.starts_with("diff:review:")
+                || watch.diff_review_ids.contains(id)
+                || payload_has_tag(&ev.payload, DIFF_REVIEW_TAG))
+        {
+            out.diff = true;
+        }
+        return out;
+    }
+    if kind == StoreEventKind::NodeTagsAdded.as_str()
+        || kind == StoreEventKind::NodeTagsRemoved.as_str()
+    {
+        let id = event_node_id(ev);
+        if need.flywheel && (id.is_empty() || is_flywheel_node_id(id)) {
+            out.flywheel = true;
+        }
+        if need.agents
+            && (id.is_empty()
+                || id.starts_with("agent:")
+                || watch.online_agents.contains(id)
+                || payload_tag_mut_has(&ev.payload, TAG_AGENT))
+        {
+            out.agents = true;
+        }
+        if need.diff
+            && (id.is_empty()
+                || id.starts_with("diff:review:")
+                || watch.diff_review_ids.contains(id)
+                || payload_tag_mut_has(&ev.payload, DIFF_REVIEW_TAG))
+        {
+            out.diff = true;
+        }
+        return out;
+    }
+    if kind == StoreEventKind::NodeDeleted.as_str() {
+        let id = event_node_id(ev);
+        if need.flywheel && (id.is_empty() || is_flywheel_node_id(id)) {
+            out.flywheel = true;
+        }
+        if need.agents && (watch.online_agents.contains(id) || id.is_empty()) {
+            out.agents = true;
+        }
+        if need.diff
+            && (id.starts_with("diff:review:")
+                || watch.diff_review_ids.contains(id)
+                || id.is_empty())
+        {
+            out.diff = true;
+        }
+        return out;
+    }
+    if need.flywheel && kind.starts_with("flywheel.") {
+        out.flywheel = true;
+    }
+    out
+}
+
+fn fold_future_min(slot: &mut Option<i64>, candidate: Option<i64>, now_ms: i64) {
+    if let Some(ts) = candidate.filter(|&ts| ts > now_ms) {
+        *slot = Some(slot.map_or(ts, |cur| cur.min(ts)));
+    }
+}
+
+fn compute_flywheel_needs_you(
+    cfg: &ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    disabled: &BTreeSet<String>,
+    now_ms: i64,
+) -> (usize, Option<i64>) {
+    if disabled.contains("flywheel") {
+        return (0, None);
+    }
+    let Ok(snap) =
+        refresh_flywheel_snapshot_sync(cfg.config_path.as_deref(), store, store_path, now_ms)
+    else {
+        return (0, None);
+    };
+    let next_exp = snap.next_defer_expiry_ms.filter(|&ts| ts > now_ms);
+    let dash = project_dashboard_json_with_tz(&snap, FlywheelWindow::H24, None, None, 0, now_ms);
+    let count = dash
+        .pointer("/verdict/needs_you_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
+    (count, next_exp)
+}
+
+pub(crate) fn format_quota_window_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    if ms < 60_000 {
+        return format!("{}s", ((ms as f64) / 1_000.0).round().max(1.0) as i64);
+    }
+    if ms < 3_600_000 {
+        return format!("{}m", ((ms as f64) / 60_000.0).round().max(1.0) as i64);
+    }
+    if ms < 86_400_000 || ms % 86_400_000 != 0 {
+        let hrs = (ms as f64) / 3_600_000.0;
+        let rounded = hrs.round();
+        if (hrs - rounded).abs() < 1e-9 {
+            return format!("{}h", rounded as i64);
+        }
+        return format!("{hrs:.1}h");
+    }
+    format!("{}d", ((ms as f64) / 86_400_000.0).round().max(1.0) as i64)
+}
+
+fn constraint_window_label(c: &QuotaConstraint) -> String {
+    if let Some(ms) = c.window_ms().filter(|&ms| ms > 0) {
+        return format_quota_window_ms(ms);
+    }
+    match c {
+        QuotaConstraint::CreditBalance { .. } => "balance".to_string(),
+        QuotaConstraint::ProvisionedCapacity { .. } | QuotaConstraint::LocalCapacity { .. } => {
+            "live".to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+fn profile_window_for(profile: &QuotaProfile, constraint_id: &str) -> String {
+    profile
+        .constraints
+        .iter()
+        .find(|c| c.constraint_id() == constraint_id)
+        .map(constraint_window_label)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .primary_rolling_budget()
+                .map(constraint_window_label)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile
+                .constraints
+                .iter()
+                .map(constraint_window_label)
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+fn fraction_to_pct(used: f64) -> u8 {
+    if !used.is_finite() {
+        return 0;
+    }
+    (used.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Projects one `QuotaProfile` to `(health_rank, ChromeQuotaTop)` mirroring `HEALTH_RANK` in
+/// `plugins/models/ui/quota_schema.ts` (`blocked < exhausted < danger < warn < stale < ok < unmetered`).
+fn evaluate_quota_profile(p: &QuotaProfile, now_ms: i64) -> Option<(u8, ChromeQuotaTop)> {
+    if p.active_block_until_ms(now_ms).is_some() {
+        let win = profile_window_for(p, "");
+        return Some((0, ChromeQuotaTop { pct: Some(100), window: win, health: "blocked" }));
+    }
+    if p.is_purely_unmetered() {
+        return Some((
+            6,
+            ChromeQuotaTop { pct: None, window: String::new(), health: "unmetered" },
+        ));
+    }
+    let pressure = p.headline_pressure_at(now_ms);
+    if p.is_stale_at(now_ms) {
+        let (pct, window) = match pressure {
+            Some(ref pr) => {
+                (Some(fraction_to_pct(pr.used_fraction)), profile_window_for(p, &pr.constraint_id))
+            }
+            None => (None, profile_window_for(p, "")),
+        };
+        return Some((4, ChromeQuotaTop { pct, window, health: "stale" }));
+    }
+    if let Some(pr) = pressure {
+        let pct = fraction_to_pct(pr.used_fraction);
+        let window = profile_window_for(p, &pr.constraint_id);
+        let (rank, norm_pct, health) = if pr.blocked || pr.remaining_fraction <= 0.0 || pct >= 100 {
+            (1, Some(100), "exhausted")
+        } else if pct >= QUOTA_DANGER_PCT {
+            (2, Some(pct), "danger")
+        } else if pct >= QUOTA_WARN_PCT {
+            (3, Some(pct), "warn")
+        } else {
+            (5, Some(pct), "ok")
+        };
+        return Some((rank, ChromeQuotaTop { pct: norm_pct, window, health }));
+    }
+    if p.reported_errors_429().unwrap_or(0) > 0 {
+        return Some((
+            3,
+            ChromeQuotaTop { pct: None, window: profile_window_for(p, ""), health: "warn" },
+        ));
+    }
+    None
+}
+
+fn compute_quota_top(
+    store: &Store,
+    disabled: &BTreeSet<String>,
+    now_ms: i64,
+) -> (Option<ChromeQuotaTop>, Option<i64>) {
+    if disabled.contains("models") {
+        return (None, None);
+    }
+    let Ok(rows) = list_quota_profiles_readonly(store) else {
+        return (None, None);
+    };
+    let mut next_exp: Option<i64> = None;
+    let mut best: Option<(u8, i16, &str, ChromeQuotaTop)> = None;
+    for row in &rows {
+        let p = &row.record;
+        fold_future_min(&mut next_exp, p.active_block_until_ms(now_ms), now_ms);
+        if p.updated_ms > 0 && !p.is_purely_unmetered() {
+            let stale_at = p
+                .updated_ms
+                .saturating_add(p.effective_stale_after_ms())
+                .saturating_add(1);
+            fold_future_min(&mut next_exp, Some(stale_at), now_ms);
+        }
+        for c in &p.constraints {
+            fold_future_min(&mut next_exp, c.reset_at_ms(), now_ms);
+        }
+        let Some((rank, top)) = evaluate_quota_profile(p, now_ms) else {
+            continue;
+        };
+        let pct_ord = top.pct.map_or(-1_i16, i16::from);
+        let replace = match &best {
+            None => true,
+            Some((br, bp, bk, _)) => {
+                rank < *br
+                    || (rank == *br && pct_ord > *bp)
+                    || (rank == *br && pct_ord == *bp && p.bucket_key.as_str() < *bk)
+            }
+        };
+        if replace {
+            best = Some((rank, pct_ord, p.bucket_key.as_str(), top));
+        }
+    }
+    (best.map(|(_, _, _, top)| top), next_exp)
+}
+
+fn compute_agents_counts(
+    cfg: &ServerConfig,
+    store: &Store,
+    disabled: &BTreeSet<String>,
+    now_ms: i64,
+) -> (ChromeAgentsCounts, BTreeSet<String>, BTreeSet<String>, Option<i64>) {
+    if disabled.contains("swarm") {
+        return (ChromeAgentsCounts::default(), BTreeSet::new(), BTreeSet::new(), None);
+    }
+    let Ok(rows) = agent_list(store, None, None) else {
+        return (ChromeAgentsCounts::default(), BTreeSet::new(), BTreeSet::new(), None);
+    };
+    let mut counts = ChromeAgentsCounts::default();
+    let mut online_ids = BTreeSet::new();
+    let mut working_ids = BTreeSet::new();
+    let mut next_exp: Option<i64> = None;
+    let stale_horizon_ms = cfg
+        .stale_after_secs
+        .saturating_add(1)
+        .saturating_mul(1_000)
+        .min(i64::MAX as u64) as i64;
+    for actor in &rows {
+        if actor.is_human() && !actor.tags.iter().any(|t| t == TAG_AGENT) {
+            continue;
+        }
+        let (online, _, _) = eval_actor_liveness(actor, cfg.stale_after_secs, now_ms);
+        let retired = classify_actor_lifecycle(actor, cfg.stale_after_secs, now_ms)
+            == ActorLifecycle::EphemeralRetired;
+        if !online || retired {
+            continue;
+        }
+        counts.online += 1;
+        online_ids.insert(actor.id.clone());
+        if actor.working_on.is_some() || actor.is_turn_active() {
+            counts.working += 1;
+            working_ids.insert(actor.id.clone());
+        } else {
+            counts.idle += 1;
+        }
+        let last_ms = actor.heartbeat_ms.unwrap_or(actor.updated_at);
+        if last_ms > 0 {
+            fold_future_min(&mut next_exp, Some(last_ms.saturating_add(stale_horizon_ms)), now_ms);
+        }
+    }
+    (counts, online_ids, working_ids, next_exp)
+}
+
+fn diff_review_in_attention(body: &Value) -> bool {
+    let Some(review) = body.get("review").and_then(Value::as_object) else {
+        return false;
+    };
+    if matches!(
+        review.get("state").and_then(Value::as_str),
+        Some("landed" | "abandoned")
+    ) {
+        return false;
+    }
+    let has_set = review
+        .get("attention_set")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_set {
+        return true;
+    }
+    review.get("participants").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .any(|p| p.get("in_attention").and_then(Value::as_bool) == Some(true))
+    })
+}
+
+fn compute_diff_attention(
+    store: &Store,
+    disabled: &BTreeSet<String>,
+) -> (usize, BTreeSet<String>) {
+    if disabled.contains("diff") {
+        return (0, BTreeSet::new());
+    }
+    let Ok(nodes) = store.node_query(NodeQuery {
+        tags: vec![DIFF_REVIEW_TAG.to_string()],
+        limit: Some(DIFF_REVIEW_SCAN_LIMIT),
+        ..Default::default()
+    }) else {
+        return (0, BTreeSet::new());
+    };
+    let mut change_keys = BTreeSet::new();
+    let mut watched_ids = BTreeSet::new();
+    for node in nodes {
+        if diff_review_in_attention(&node.body) {
+            let key = node
+                .body
+                .get("change_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(node.id.as_str())
+                .to_string();
+            change_keys.insert(key);
+            watched_ids.insert(node.id);
+        }
+    }
+    (change_keys.len(), watched_ids)
+}
+
+/// Splices serialized `ChromeRailExtras` fields (and `seq`) onto a cached base `chrome_summary`
+/// JSON object without reparsing the cached tasks summary envelope.
+pub(crate) fn splice_chrome_summary_frame(
+    seq: u64,
+    base_json: &[u8],
+    extras: &ChromeRailExtras,
+) -> Option<(String, String)> {
+    let base = std::str::from_utf8(base_json).ok()?;
+    let base_inner = base.strip_prefix('{')?.strip_suffix('}')?;
+    let extras_json = serde_json::to_string(extras).ok()?;
+    let extras_inner = extras_json.strip_prefix('{')?.strip_suffix('}')?;
+    let dedup = match (base_inner.is_empty(), extras_inner.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => extras_inner.to_string(),
+        (false, true) => base_inner.to_string(),
+        (false, false) => format!("{base_inner},{extras_inner}"),
+    };
+    let framed = if dedup.is_empty() {
+        format!("{{\"seq\":{seq}}}")
+    } else {
+        format!("{{\"seq\":{seq},{dedup}}}")
+    };
+    Some((dedup, framed))
+}
+
+const MAX_TRACE_SCOPES: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+struct TraceScopeSet {
+    wildcard: bool,
+    agents: BTreeSet<String>,
+    sessions: BTreeSet<String>,
+}
+
+/// Demand-gated SSE `trace_scopes=` filter (`*`, `agent:<id>`, `session:<id>`) for `/api/events`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SseTraceFilter {
+    agent: Option<String>,
+    scopes: Option<TraceScopeSet>,
+}
+
+fn trace_entry_session_id(entry: &TraceEntry) -> Option<&str> {
+    if let Some(sid) = entry
+        .payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sid);
+    }
+    entry
+        .agent_id
+        .strip_prefix("session:")
+        .filter(|s| !s.is_empty())
+}
+
+impl SseTraceFilter {
+    pub(crate) fn matches(&self, entry: &TraceEntry) -> bool {
+        let bare = entry
+            .agent_id
+            .strip_prefix("agent:")
+            .unwrap_or(&entry.agent_id);
+        if self.agent.as_deref().is_some_and(|a| a != bare) {
+            return false;
+        }
+        let Some(ref sc) = self.scopes else {
+            return true;
+        };
+        if sc.wildcard {
+            return true;
+        }
+        (!entry.agent_id.starts_with("session:") && sc.agents.contains(bare))
+            || trace_entry_session_id(entry).is_some_and(|sid| sc.sessions.contains(sid))
+    }
+}
+
+pub(crate) fn parse_sse_trace_filter(
+    q: &HashMap<String, String>,
+) -> Result<Option<SseTraceFilter>, ApiErr> {
+    let agent = q
+        .get("agent")
+        .map(|v| {
+            let t = v.trim();
+            t.strip_prefix("agent:").unwrap_or(t).trim()
+        })
+        .filter(|v| !v.is_empty())
+        .map(|v| validate_identifier("principal", v))
+        .transpose()?;
+    let scopes = match q.get("trace_scopes") {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            let mut set = TraceScopeSet::default();
+            let mut count = 0usize;
+            for part in raw.split(',') {
+                count += 1;
+                if count > MAX_TRACE_SCOPES {
+                    return Err(ApiErr::bad(format!(
+                        "trace_scopes exceeds maximum of {MAX_TRACE_SCOPES}"
+                    )));
+                }
+                let tok = part.trim();
+                if tok.is_empty() {
+                    return Err(ApiErr::bad("invalid empty scope in trace_scopes"));
+                }
+                if tok == "*" {
+                    set.wildcard = true;
+                } else if let Some(sid) = tok.strip_prefix("session:") {
+                    set.sessions.insert(validate_identifier("session", sid.trim())?);
+                } else if let Some(aid) = tok.strip_prefix("agent:") {
+                    set.agents.insert(validate_identifier("principal", aid.trim())?);
+                } else if tok.contains(':') {
+                    return Err(ApiErr::bad(format!("invalid trace scope '{tok}'")));
+                } else {
+                    set.agents.insert(validate_identifier("principal", tok)?);
+                }
+            }
+            Some(set)
+        }
+    };
+    let emit_traces = match q.get("traces").map(|s| s.trim()) {
+        None | Some("") | Some("0" | "false" | "FALSE") => false,
+        Some("1" | "true" | "TRUE") => true,
+        Some(other) => {
+            return Err(ApiErr::bad(format!("invalid traces '{other}'")));
+        }
+    };
+    Ok(emit_traces.then_some(SseTraceFilter { agent, scopes }))
+}

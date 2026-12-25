@@ -37,9 +37,10 @@ struct Cli {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), String> {
     impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    impromptu_ui::upgrade::set_build_version(option_env!("IMP_UI_BUILD_VERSION"));
     if impromptu_core::plugin::maybe_handle_build_info_flag(
         env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
+        impromptu_ui::upgrade::build_version(),
     ) {
         return Ok(());
     }

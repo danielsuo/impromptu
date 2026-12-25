@@ -2,6 +2,10 @@
 # Stage 2: Automated unit/integration tests, fail-closed headless Chrome CDP UI suites, & CLI contracts
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
+# Strip ambient IMP_UI_ASSETS_ROOT from parent daemon/agent shells so Cargo
+# tests neither load stale live assets nor shadow per-test frontend_dir
+# fixtures; Node UI/CDP suites explicitly bind IMP_UI_ASSETS_ROOT="${ROOT}".
+unset IMP_UI_ASSETS_ROOT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -469,18 +473,22 @@ run_ui_invariant_gate() {
   fi
   if [[ -f "${ROOT}/ui/tests/invariants.test.ts" ]]; then
     echo "  ▶ Running UI static invariants (ui/tests/invariants.test.ts)"
-    (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts)
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/invariants.test.ts)
+  fi
+  if [[ -f "${ROOT}/ui/tests/s2a_state_perf.test.ts" ]]; then
+    echo "  ▶ Running 10k-node state/IDB/boot-snapshot perf gate (ui/tests/s2a_state_perf.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/s2a_state_perf.test.ts)
   fi
   if [[ -x "${SCRIPT_DIR}/doctor.sh" ]]; then
     echo "  ▶ Running UI doctor gate (verifiers/doctor.sh --ui-only --skip-build-fe --strict)"
-    NODE_BIN="${node_bin}" "${SCRIPT_DIR}/doctor.sh" --root "${ROOT}" --ui-only --skip-build-fe --strict
+    IMP_UI_ASSETS_ROOT="${ROOT}" NODE_BIN="${node_bin}" "${SCRIPT_DIR}/doctor.sh" --root "${ROOT}" --ui-only --skip-build-fe --strict
   fi
   if [[ -n "${changed_list}" && -f "${ROOT}/ui/tests/invariants_cdp.test.ts" ]]; then
     local pat=""
     pat="$(select_ui_cdp_invariant_pattern "${changed_list}")"
     if [[ -n "${pat}" ]]; then
       echo "  ▶ Running targeted UI CDP invariants (${pat})"
-      (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings --test-name-pattern="${pat}" ui/tests/invariants_cdp.test.ts)
+      (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings --test-name-pattern="${pat}" ui/tests/invariants_cdp.test.ts)
     fi
   fi
 }
@@ -507,7 +515,7 @@ run_node_ui_suites() {
   echo "  ▶ Running ${#ts_tests[@]} Node UI test file(s) with IMP_REQUIRE_CDP=${IMP_REQUIRE_CDP:-0}"
   local f
   for f in "${ts_tests[@]}"; do
-    (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings "${f}")
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings "${f}")
   done
 }
 
@@ -592,6 +600,15 @@ run_feature_ui_cdp_suite() {
           while IFS= read -r tf; do
             feat_ts+=("${tf#${ROOT}/}")
           done < <(find "${ROOT}/${plug_dir}" -maxdepth 2 -name "*.test.ts" | sort)
+        fi
+        if [[ "${cf}" != */tests/* && ( "${cf}" == *.ts || "${cf}" == *.js ) ]]; then
+          feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
+          feat_ts+=("plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
+        fi
+      elif [[ "${cf}" == ui/core/* || "${cf}" == ui/src/* ]]; then
+        if [[ "${cf}" != *.md && "${cf}" != *.css ]]; then
+          feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
+          feat_ts+=("plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
         fi
       elif [[ "${cf}" == ui/tests/*.test.ts ]]; then
         feat_ts+=("${cf}")
@@ -967,7 +984,7 @@ fi
 
 AUDIT_SH="${ROOT}/verifiers/pre_push_audit.sh"
 if [[ -x "${AUDIT_SH}" ]]; then
-  "${AUDIT_SH}" --root "${ROOT}" --skip-tests
+  IMP_UI_ASSETS_ROOT="${ROOT}" "${AUDIT_SH}" --root "${ROOT}" --skip-tests
 fi
 
 check_tmp_orphans "${TMP_BEFORE_SNAP}" /tmp

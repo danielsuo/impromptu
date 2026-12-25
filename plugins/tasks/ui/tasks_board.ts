@@ -22,7 +22,7 @@ import {
   createFilterBoxDisclosure,
   defineFilterBox,
 } from '@imp/components/filter_box';
-import { isImeComposing, registerPageSearch, requestPageSearch } from '@imp/components/omnibox_helpers';
+import { isImeComposing, recoverFilterFocus, registerPageSearch, requestPageSearch } from '@imp/components/omnibox_helpers';
 import { type ImpSelect, type SelectOption } from '@imp/components/select';
 import type { ImpStateCard } from '@imp/components/state_card';
 import type { ToastOptions } from '@imp/components/toast';
@@ -35,41 +35,46 @@ import {
 import {
   TASKS_DETAIL_MANIFEST,
   TASK_PRIORITY_OPTIONS,
-  type TaskActKind,
   type TaskMarkdownOptions,
   type TaskMutMeta,
   type TasksDetailHandle,
   type TasksUiHost,
+  NUDGE_ACTION,
   appendTaskStallActions,
   blockerTone,
-  buildTaskAct,
   bumpTasksMutationEpoch,
   canClearTaskStall,
   collectTaskProbeHandles,
   createBadgeEl,
   createBtnEl,
+  createNudgeBtn,
+  createReloadQueue,
+  createReloadTimer,
+  createRouteLink,
+  createSkeletonGate,
   createTaskMarkdownTitleEl,
   createTaskPrincipalBadge,
   createTaskResolutionBadge,
   createTaskStoreOverlayReader,
   createTaskWaitingBadge,
-  createTasksSkeletonEl,
   createTasksWidgetEnv,
   decisionOptionVariant,
   deferOnOpenSelect,
   deferTask,
   ensureTasksComponents,
+  fillSkeletonSlot,
   flushTaskMarkdown,
   formatRelativeAge,
   hasMountedDetailWidget,
   hasTasksBlockingOverlay,
   isQueuedTaskRes,
-  mkTaskEl,
   mountTasksDetail,
   mountedDetailCount,
   navigateTaskProfile,
+  nudgeTask,
   postTaskJson,
   priorityTone,
+  readNudgeRes,
   renderTaskDecisionPacket,
   renderTaskStallBox,
   resolveTaskProposal,
@@ -80,6 +85,7 @@ import {
   statusLabel,
   statusTone,
   submitTaskDecisionOrUnblock,
+  syncNudgeBtn,
   taskProfileContextSig,
   taskRmWait,
   tasksMutationEpoch,
@@ -122,9 +128,12 @@ import {
   hasNarrowingTaskFilter,
   hasTaskBlockMarkdown,
   isBatchFocus,
+  isPipelineDrawerFocus,
   needsTerminalTaskFetch,
   normalizeAttentionReason,
   normalizeDefaultTabSetting,
+  normalizePipelineStageParam,
+  normalizePipelineWindow,
   normalizeTaskInlineMarkdown,
   normalizeTaskMarkdown,
   escapeTaskApprovalText,
@@ -150,6 +159,7 @@ import {
   serializeTaskFilterTokens,
   splitTaskMentionSpans,
   startOfLocalDayMs,
+  taskNudgeCooldownUntil,
   unresolvedPrereqsOf,
   viewerWaitTargetsOf,
 } from './tasks_model.js';
@@ -187,7 +197,6 @@ import {
   shouldExpandTodoByDefault,
 } from './tasks_views.js';
 import {
-  TASKS_LOADING_DELAY_MS,
   TASKS_PREFETCH_IDLE_TOP_N,
   TaskApiError,
   acquireTasksCacheLease,
@@ -208,6 +217,7 @@ import {
   isTaskNetworkError,
   isTasksOutboxState,
   isTasksSyncAuthRequired,
+  subscribeTasksScoped,
   outboxStatusBadge,
   peekTasksOutbox,
   peekTasksPage,
@@ -229,8 +239,8 @@ import {
 export const TASKS_BOARD_WIDGET = 'tasks.board' as const;
 const MOBILE_TASK_BP_PX = 768;
 const DONE_PAGE_LIMIT = 50;
-const EST_STAGE_ROW_PX = 76;
-const EST_NEEDS_YOU_ROW_PX = 132;
+const EST_STAGE_ROW_PX = 56;
+const EST_NEEDS_YOU_ROW_PX = 112;
 const EST_BATCH_GROUP_PX = 48;
 const EST_WORKSTREAM_ROW_PX = 84;
 const EST_DAG_NODE_PX = 48;
@@ -240,6 +250,7 @@ const SEG_STATUS_ORDER = ['done', 'approved', 'in_review', 'in_progress', 'todo'
 const TASKS_TAB_ITEMS = Object.freeze([
   Object.freeze({ id: 'global', label: 'Global' }),
   Object.freeze({ id: 'explore', label: 'Explore' }),
+  Object.freeze({ id: 'pipeline', label: 'Pipeline' }),
 ]);
 
 export const TASKS_BOARD_MANIFEST: WidgetManifest = Object.freeze({
@@ -251,11 +262,7 @@ export const TASKS_BOARD_MANIFEST: WidgetManifest = Object.freeze({
   mode: 'module',
   slot: 'view:tasks',
   order: 30,
-  capabilities: Object.freeze({
-    capabilities: Object.freeze(['ui.read', 'ui.navigate', 'state.read', 'state.write'] as const),
-    reads: Object.freeze(['tasks:*', 'sync:*']),
-    writes: Object.freeze(['tasks:*']),
-  }),
+  capabilities: TASKS_DETAIL_MANIFEST.capabilities,
 });
 
 export interface TasksBoardHost extends TasksUiHost {
@@ -315,7 +322,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
     isVisible: () => !bar.hidden,
   });
   const handleTabChange = (id: string): void => {
-    if (id === 'global' || id === 'explore') opts.onTabChange?.(id);
+    if (id === 'global' || id === 'explore' || id === 'pipeline') opts.onTabChange?.(id);
   };
   const dispatch = (sigKey: string, detail: Record<string, unknown>): void => {
     if (sig.aborted || sigKey === lastSig) return;
@@ -360,6 +367,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
         actions: [
           {
             id: 'new-task',
+            role: 'create',
             icon: 'plus',
             action: 'new-task',
             ariaLabel: 'New task',
@@ -524,10 +532,7 @@ export function mountTasksBoard(
   const doc = root.ownerDocument;
   const ac = new AbortController();
   const sig = AbortSignal.any([ctx.signal, ac.signal]);
-  const { client, outboxState, syncSig, getCache, getStoreId, isOffline, getViewer, getScope, updateTask, patchTaskApi: patchTask, toasts: boardToasts, warnOffline, readMutErr, settleMutErr } = createTasksWidgetEnv(ctx, host, sig, doc);
-  const hasOb = Boolean(outboxState);
-  const mkEl = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string, part?: string) => mkTaskEl(doc, tag, cls, text, part);
-  const act = (k: TaskActKind, id: string, o?: Parameters<typeof buildTaskAct>[3]): TaskMutMeta => buildTaskAct(k, id, hasOb, o);
+  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: boardMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi: patchTask, toasts: boardToasts, warnOffline, readMutErr, settleMutErr, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
 
   // Per-tab filter persistence backed strictly by `ctx.state.local('persisted', ...)` (zero raw Web Storage).
   const persistedFilters: Signal<JsonValue> = typeof ctx.state.local === 'function'
@@ -648,14 +653,15 @@ export function mountTasksBoard(
   let nextApprovalCardCache = new Map<string, CachedApprovalCard>();
   let listMergeTrain: MergeTrainSummary | null = null;
   let listDefaultDeferMs: number | null = null;
+  let listNudgeEnabled = true;
+  const nudgeAtById = new Map<string, number>();
+  let nudgeTimer: ReturnType<typeof setTimeout> | null = null;
   let serverWorkstreams: readonly WorkstreamView[] | undefined;
   let serverCompletedWsCount: number | undefined;
   let totalTasks: number | null = null;
   let nextCursorTs: number | null = null;
   let nextCursorId: string | null = null;
   let loading = true;
-  let skeletonReady = false;
-  let skeletonTimer: ReturnType<typeof setTimeout> | null = null;
   let hasLoadedData = false;
   let loadedModeKey = '';
   let loadedPageKey = '';
@@ -724,26 +730,17 @@ export function mountTasksBoard(
   let reqPromise: Promise<void> | null = null;
   let reqScopeKey: string | null = null;
   let reqSeq = -1;
+  let boardDeltaGen = 0;
   let reqMutGen = -1;
-  let pendingReload = false;
-  let pendingBypassEtag = false;
-  let pendingReloadWaiters: Array<() => void> = [];
-  const flushPendingReloadWaiters = (): void => {
-    if (pendingReloadWaiters.length === 0) return;
-    const waiters = pendingReloadWaiters;
-    pendingReloadWaiters = [];
-    for (const resolve of waiters) resolve();
-  };
+  const reloadQ = createReloadQueue();
   const cancelActiveLoad = (): void => {
-    pendingReload = false; pendingBypassEtag = false;
-    flushPendingReloadWaiters();
+    reloadQ.clear();
     const prev = reqAc;
     if (prev) { reqAc = null; reqPromise = null; reqScopeKey = null; prev.abort(); }
   };
   const syncTracker = createTasksSyncTracker(initSyncSnap);
   let lastScopeKey = initScope.key;
-  let seqTimer: ReturnType<typeof setTimeout> | null = null;
-  let hiddenBoardDirty = false;
+  const reloadT = createReloadTimer(doc, sig, 160, boardMinIntervalMs, true, () => true, () => { void load(false, { trailing: true }); });
   const notifyOwnMutation = (): void => {
     lastEpoch = tasksMutationEpoch.peek() + 1;
     bumpTasksMutationEpoch(host);
@@ -839,6 +836,9 @@ export function mountTasksBoard(
     return Number.isFinite(v) && v >= 60_000 ? v : DEFAULT_TASK_DEFER_MS;
   };
   const fetchModeKey = (tab: TaskTab, r: TasksBoardRouteParams): string => {
+    if (tab === 'pipeline') {
+      return `pipeline:${normalizePipelineWindow(r.window)}:${r.scope}`;
+    }
     if (tab === 'explore') {
       const comp = parseTaskFilterTokens(r.filter).completed ? '1' : '0';
       const arch = wantsArchived(r.status, r.q) ? '1' : '0';
@@ -913,8 +913,9 @@ export function mountTasksBoard(
   const soloTabBtns: Record<TaskTab, HTMLButtonElement> = {
     global: doc.createElement('button'),
     explore: doc.createElement('button'),
+    pipeline: doc.createElement('button'),
   };
-  for (const [id, label, keyHint] of [['global', 'Global', '1'], ['explore', 'Explore', '2']] as const) {
+  for (const [id, label, keyHint] of [['global', 'Global', '1'], ['explore', 'Explore', '2'], ['pipeline', 'Pipeline', '3']] as const) {
     const btn = soloTabBtns[id];
     btn.type = 'button';
     btn.className = 'imp-tasks-solo-tab';
@@ -1085,7 +1086,7 @@ export function mountTasksBoard(
       virtHost.setPinned(null, null);
     }
   };
-  const isPrimaryBoardLoading = (): boolean => loading || reqAc !== null || pendingReload;
+  const isPrimaryBoardLoading = (): boolean => loading || reqAc !== null || reloadQ.isPending();
   const isPrefetchBusy = (): boolean =>
     isPrimaryBoardLoading()
     || doneLoading
@@ -1174,11 +1175,14 @@ export function mountTasksBoard(
     wrap.append(lbl, inputEl);
     return wrap;
   };
-  const titleInput = doc.createElement('input');
-  titleInput.type = 'text';
-  titleInput.required = true;
-  titleInput.className = 'imp-tasks-input';
-  titleInput.placeholder = 'Task title…';
+  const mkTextInput = (placeholder: string, required = false): HTMLInputElement => {
+    const el = mkEl('input', 'imp-tasks-input');
+    el.type = 'text';
+    el.placeholder = placeholder;
+    if (required) el.required = true;
+    return el;
+  };
+  const titleInput = mkTextInput('Task title…', true);
   const summaryInput = mkEl('textarea', 'imp-tasks-textarea');
   summaryInput.rows = 3;
   summaryInput.placeholder = 'Optional summary or acceptance context…';
@@ -1188,18 +1192,9 @@ export function mountTasksBoard(
   prioInput.placeholder = 'P2';
   prioInput.options = TASK_PRIORITY_OPTIONS;
   prioInput.value = '2';
-  const areaInput = doc.createElement('input');
-  areaInput.type = 'text';
-  areaInput.className = 'imp-tasks-input';
-  areaInput.placeholder = 'e.g. ui, store, tasks';
-  const parentInput = doc.createElement('input');
-  parentInput.type = 'text';
-  parentInput.className = 'imp-tasks-input';
-  parentInput.placeholder = 'Optional parent task ID';
-  const dependsInput = doc.createElement('input');
-  dependsInput.type = 'text';
-  dependsInput.className = 'imp-tasks-input';
-  dependsInput.placeholder = 'Optional comma-separated prerequisite IDs';
+  const areaInput = mkTextInput('e.g. ui, store, tasks');
+  const parentInput = mkTextInput('Optional parent task ID');
+  const dependsInput = mkTextInput('Optional comma-separated prerequisite IDs');
   createForm.noValidate = true;
 
   const createError = mkEl('div', 'imp-tasks-inline-error');
@@ -1469,7 +1464,12 @@ export function mountTasksBoard(
     saveTabFilter(latchedTab, filterOfRoute(route));
     const saved = tab === latchedTab ? filterOfRoute(route) : loadTabFilter(tab);
     const prevMode = fetchModeKey(latchedTab, route);
-    const dropFocus = Boolean(route.focus) && ((tab === 'global' && !isBatchFocus(route.focus)) || (tab === 'explore' && isBatchFocus(route.focus)));
+    const dropFocus = Boolean(route.focus) && (
+      (tab === 'global' && !isBatchFocus(route.focus))
+      || (tab === 'explore' && isPipelineDrawerFocus(route.focus))
+      || (tab === 'pipeline' && !isPipelineDrawerFocus(route.focus))
+    );
+    const dropPipelineParams = latchedTab === 'pipeline' && tab !== 'pipeline';
     userPickedTab = true;
     tabLatched = true;
     latchedTab = tab;
@@ -1480,7 +1480,17 @@ export function mountTasksBoard(
     if (saved.filter !== route.filter) patch.filter = saved.filter;
     if (saved.q !== route.q) patch.q = saved.q;
     if (dropFocus) patch.focus = '';
-    route = { ...route, tab, ...saved, ...(dropFocus ? { focus: '' } : {}) };
+    if (dropPipelineParams) {
+      if (route.stage) patch.stage = '';
+      if (route.section) patch.section = '';
+    }
+    const { stage: _st, section: _sec, ...restRoute } = route;
+    route = {
+      ...(dropPipelineParams ? restRoute : route),
+      tab,
+      ...saved,
+      ...(dropFocus ? { focus: '' } : {}),
+    };
     if (filterBox.value !== route.q) {
       lastSyncedQ = route.q;
       filterBox.value = route.q;
@@ -1565,6 +1575,8 @@ export function mountTasksBoard(
     return (ny ?? contentEl).querySelector<HTMLElement>(`[data-nav-key="${escAttr(itemKey)}"]`);
   }
 
+  const getNudgeUntil = (id: string, now = Date.now()): number | null => taskNudgeCooldownUntil(nudgeAtById.get(id), now);
+
   function syncCardBusy(card: HTMLElement, itemKey: string): void {
     const active = inFlightBoardActions.get(itemKey)?.action ?? null;
     const busy = active !== null;
@@ -1573,8 +1585,15 @@ export function mountTasksBoard(
     } else if (card.dataset['busy'] !== undefined) {
       delete card.dataset['busy'];
     }
+    const tid = card.dataset['taskId'];
     for (const btn of card.querySelectorAll<ImpButton>('imp-button[data-board-action]')) {
-      const isSelf = busy && btn.dataset['boardAction'] === active;
+      const ba = btn.dataset['boardAction'];
+      if (ba === NUDGE_ACTION) {
+        if (btn.loading) btn.loading = false;
+        syncNudgeBtn(btn, tid ? getNudgeUntil(tid) : null, busy);
+        continue;
+      }
+      const isSelf = busy && ba === active;
       if (Boolean(btn.loading) !== isSelf) btn.loading = isSelf;
       const wantDisabled = busy && !isSelf;
       if (Boolean(btn.disabled) !== wantDisabled) btn.disabled = wantDisabled;
@@ -1585,8 +1604,32 @@ export function mountTasksBoard(
   }
 
   function syncCardBusyByKey(itemKey: string): void {
-    const card = findNeedsYouCard(itemKey);
-    if (card) syncCardBusy(card, itemKey);
+    for (const card of contentEl.querySelectorAll<HTMLElement>(`[data-nav-key="${escAttr(itemKey)}"]`)) {
+      syncCardBusy(card, itemKey);
+    }
+  }
+
+  function syncNudgeBtns(): void {
+    const now = Date.now();
+    for (const btn of contentEl.querySelectorAll<ImpButton>(`imp-button[data-action="${NUDGE_ACTION}"]`)) {
+      const card = btn.closest<HTMLElement>('[data-task-id]');
+      const tid = card?.dataset['taskId'];
+      if (tid) syncNudgeBtn(btn, getNudgeUntil(tid, now), inFlightBoardActions.has(card.dataset['navKey'] ?? ''), now);
+    }
+  }
+
+  function armNudgeTimer(): void {
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    if (nudgeAtById.size === 0 || sig.aborted) return;
+    const now = Date.now();
+    let next = Infinity;
+    for (const at of nudgeAtById.values()) {
+      const u = taskNudgeCooldownUntil(at, now);
+      if (u !== null && u < next) next = u;
+    }
+    if (next < Infinity) {
+      nudgeTimer = setTimeout(() => { nudgeTimer = null; if (!sig.aborted) { syncNudgeBtns(); armNudgeTimer(); } }, Math.max(50, next - now + 25));
+    }
   }
 
   function syncCardDecidePanel(card: HTMLElement, itemKey: string): boolean {
@@ -1747,21 +1790,20 @@ export function mountTasksBoard(
       if (opts.clearDraft) replyDrafts.delete(itemKey);
       if (opts.closeDecide) openDecideKeys.delete(itemKey);
       const card = findNeedsYouCard(itemKey);
-      if (card) {
-        if (opts.closeDecide) { syncCardDecidePanel(card, itemKey); virtHost.remeasure(); }
-        syncCardBusy(card, itemKey);
-      }
+      if (card && opts.closeDecide) { syncCardDecidePanel(card, itemKey); virtHost.remeasure(); }
+      syncCardBusyByKey(itemKey);
       const queued = isQueuedTaskRes(res);
       opt?.commit(res, queued);
       if (!queued) opts.onSuccessLocal?.(res);
       if (opts.done) {
-        boardToasts.settle(wt, { title: queued ? `${opts.done} (queued)` : opts.done, ...(opts.desc ? { description: opts.desc } : {}), tone: opts.tone ?? 'ok', durationMs: 3000 });
+        const cd = actionId === NUDGE_ACTION && readNudgeRes(res).cooldown;
+        boardToasts.settle(wt, { title: cd ? 'Lead already nudged recently' : (queued ? `${opts.done} (queued)` : opts.done), ...(opts.desc ? { description: opts.desc } : {}), tone: cd ? 'neutral' : (opts.tone ?? 'ok'), durationMs: 3000 });
       } else boardToasts.dismiss(wt);
       await finishMut();
     } catch (err: unknown) {
       const info = readMutErr(err, wt, clearOwn);
       if (!info) return;
-      if (info.status === 404 && opt) {
+      if (info.status === 404 && opt && actionId !== NUDGE_ACTION) {
         opt.commit(undefined, false);
         boardToasts.settle(wt, { title: 'Already resolved', description: info.safe, tone: 'neutral', durationMs: 3500 });
         void reloadFresh();
@@ -1775,6 +1817,22 @@ export function mountTasksBoard(
       else scheduleIdlePrefetch();
     }
   }
+
+  const runBoardNudge = (itemKey: string, taskId: string): void => {
+    if (!listNudgeEnabled || getNudgeUntil(taskId) !== null) return;
+    let at = Date.now();
+    const m = act('nudge', taskId, { patch: (r, v = r.version) => ({ ...r, version: v, last_nudged_at_ms: at }) });
+    void runBoardMutation(itemKey, NUDGE_ACTION, async () => {
+      const res = await nudgeTask(client, taskId, getStoreId(), sig);
+      at = readNudgeRes(res).at ?? at;
+      return res;
+    }, { ...m, onOptimistic: (tk) => beginOptimisticTaskPatch(itemKey, taskId, tk, m.patch!) });
+  };
+  const makeBoardNudgeBtn = (itemKey: string, taskId: string): ImpButton => {
+    const b = createNudgeBtn(doc, () => runBoardNudge(itemKey, taskId));
+    b.dataset['boardAction'] = NUDGE_ACTION;
+    return b;
+  };
 
   function markApprovalResolved(id: string): void {
     resolvedApprovalGen.set(id, ++approvalMutationGen);
@@ -2044,7 +2102,7 @@ export function mountTasksBoard(
       entry.reason === 'triage' ? t.tags : null, t.waiting_on, Boolean(entry.sinceMs > 0),
       t.review, t.change, entry.unresolvedPrereqs, askIsBlock, entry.attention.stall_kind ?? '',
       blocker?.category ?? '', blocker?.label ?? '', useBlockerPrompt, showBlockerLine,
-      stallDiag, deferLabel,
+      stallDiag, deferLabel, listNudgeEnabled,
       viewer ?? '', currentProfileSig, pendingById.get(t.id) ?? '',
     ];
     const cached = cardCache.get(cacheId);
@@ -2081,20 +2139,14 @@ export function mountTasksBoard(
 
     const top = mkEl('div', 'imp-tasks-card-top');
     const titleWrap = mkEl('div', 'imp-tasks-card-title-wrap');
-    const eyebrow = mkEl('div', 'imp-tasks-card-eyebrow');
     if (entry.parentTitle) {
       const crumb = mkEl('span', 'imp-tasks-card-parent');
       crumb.title = entry.parentTitle;
-      setTaskInlineMarkdown(crumb, normalizeTaskInlineMarkdown(entry.parentTitle), mdOpts);
-      const sep = mkEl('span', 'imp-tasks-card-sep');
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '/';
-      eyebrow.append(crumb, sep);
+      setTaskInlineMarkdown(crumb, `${normalizeTaskInlineMarkdown(entry.parentTitle)} / `, mdOpts);
+      titleWrap.append(crumb);
     }
-    const idSpan = mkEl('span', 'imp-tasks-card-id', t.id);
-    eyebrow.append(idSpan);
     titleWrap.append(
-      eyebrow,
+      mkEl('span', 'imp-tasks-card-id', t.id),
       createTaskMarkdownTitleEl(doc, t.title, 'imp-tasks-card-title-btn', () => openTaskDrawer(t.id, entry.key), mdOpts),
     );
 
@@ -2213,6 +2265,7 @@ export function mountTasksBoard(
         deferLabel, deferDuration: deferDur, disabled: false,
         onRetry: () => runAct('retry', () => updateTask(t.id, buildTaskRetryUpdate(t.version)), act('retry', t.id, { clear: clearStall }), { closeDecide: true }, clearStall),
         onUnblock: () => runAct('unblock', () => updateTask(t.id, buildTaskUnblockUpdate(t.version)), act('unblock', t.id, { clear: clearStall }), { closeDecide: true }, clearStall),
+        onNudge: listNudgeEnabled ? () => runBoardNudge(itemKey, t.id) : undefined,
         onPark: () => runAct('park', () => patchTask(t, { status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] }), act('park', t.id, { clear: true }), { closeDecide: true }),
         onDefer: runDefer,
         onInspect: () => openTaskDrawer(t.id, itemKey),
@@ -2231,7 +2284,7 @@ export function mountTasksBoard(
             variant: decCard ? decisionOptionVariant(decCard, optIdx) : 'primary',
             className: 'imp-tasks-md-btn', markdown: true,
             ...(isRec ? { title: 'Recommended option' } : {}),
-            onClick: () => runAct(`option:${optIdx}`, () => submitTaskDecisionOrUnblock(client, t, optText, getStoreId(), sig, outboxState), act('decide', t.id, { waits: viewerWaits }), { closeDecide: true }),
+            onClick: () => { const sv = getSourceView(); runAct(`option:${optIdx}`, () => submitTaskDecisionOrUnblock(client, t, optText, getStoreId(), sig, outboxState, sv), act('decide', t.id, { waits: viewerWaits }), { closeDecide: true }); },
           });
           if (isRec) optBtn.dataset['recommended'] = 'true';
           row.append(optBtn);
@@ -2259,6 +2312,7 @@ export function mountTasksBoard(
           }),
         );
       }
+      if (t.status === 'blocked' && listNudgeEnabled) row.append(makeBoardNudgeBtn(itemKey, t.id));
       row.append(makeBoardActionBtn(itemKey, 'defer', deferLabel, { variant: 'ghost', title: `Snooze from Needs You for ${deferDur}`, onClick: runDefer }));
     }
     actions.append(row);
@@ -2271,10 +2325,13 @@ export function mountTasksBoard(
           itemKey,
           isRev ? 'Request changes note…' : 'Write decision reply…',
           isRev ? 'Request changes' : 'Send',
-          (val) => runAct('reply',
-            () => isRev ? patchTask(t, { verdict: 'changes', reply: val }) : submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState),
-            act(isRev ? 'changes' : 'reply', t.id, { waits: viewerWaits }),
-            { closeDecide: true, clearDraft: true }),
+          (val) => {
+            const sv = getSourceView();
+            runAct('reply',
+              () => isRev ? patchTask(t, { verdict: 'changes', reply: val, ...(sv ? { source_view: sv } : {}) }) : submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState, sv),
+              act(isRev ? 'changes' : 'reply', t.id, { waits: viewerWaits }),
+              { closeDecide: true, clearDraft: true });
+          },
         );
       });
     }
@@ -2583,22 +2640,21 @@ export function mountTasksBoard(
     } else if (tc?.re_triage_reason) {
       meta.append(createBadgeEl(doc, escapeTaskApprovalText(formatTriageLabel(tc.re_triage_reason)), 'info', 'outline'));
     }
-    metaRow.append(meta);
+    const srcParts: string[] = [sourceLabel];
+    if (ruleLabel && ruleLabel.toLowerCase() !== sourceLabel.toLowerCase()) srcParts.push(ruleLabel);
+    if (ruleId && ruleId.length <= 14 && ruleId.toLowerCase() !== ruleLabel.toLowerCase()) srcParts.push(ruleId);
+    if (!isAutomated && tr.author && tr.author.trim() !== tr.source.trim()) {
+      srcParts.push(`by ${escapeTaskApprovalText(tr.author.trim())}`);
+    }
+    metaRow.append(meta, mkEl('span', 'imp-tasks-triage-text', srcParts.join(' \u00b7 '), 'triage-source'));
     const ageEl = mkAge(metaRow, tr.updated_at, 'imp-tasks-age imp-tasks-triage-age');
     card.append(metaRow);
 
-    // 2. Eyebrow + headline + compact summary ("What is this?")
-    const eyebrowParts: string[] = [sourceLabel];
-    if (ruleLabel && ruleLabel.toLowerCase() !== sourceLabel.toLowerCase()) eyebrowParts.push(ruleLabel);
-    if (ruleId && ruleId.length <= 14 && ruleId.toLowerCase() !== ruleLabel.toLowerCase()) eyebrowParts.push(ruleId);
-    if (!isAutomated && tr.author && tr.author.trim() !== tr.source.trim()) {
-      eyebrowParts.push(`by ${escapeTaskApprovalText(tr.author.trim())}`);
-    }
+    // 2. Headline + compact summary ("What is this?")
     const headWrap = mkEl('div', 'imp-tasks-triage-head');
-    const eyebrow = mkEl('div', 'imp-tasks-triage-eyebrow', eyebrowParts.join(' \u00b7 '), 'triage-eyebrow');
     const title = mkEl('div', 'imp-tasks-triage-headline', undefined, 'triage-headline');
     setTriageText(title, headline);
-    headWrap.append(eyebrow, title);
+    headWrap.append(title);
     if (summary) {
       const sumEl = mkEl('p', 'imp-tasks-triage-summary', undefined, 'triage-summary');
       setTriageText(sumEl, summary);
@@ -3129,6 +3185,8 @@ export function mountTasksBoard(
     const ageTs = stage === 'done' ? completedMs(t) : item.stageAgeMs;
     const waits = (t.waiting_on ?? []).slice(0, 2);
     const cacheId = `s:${stage}:${t.id}`;
+    const navKey = `task:${t.id}`;
+    const showNudge = stage === 'blocked' && (t.status === 'blocked' || item.attention?.reason === 'stalled') && listNudgeEnabled;
     const cardKey: readonly unknown[] = [
       stage, t.id, t.title, t.status, t.resolution, t.superseded_by, t.priority, t.blocked_kind, t.tags,
       primary, reviewer, t.review, t.change, item.batchId, item.batchPhase, item.batchTier,
@@ -3136,7 +3194,7 @@ export function mountTasksBoard(
       showTrail ? item.ancestorTrail : null, item.unresolvedPrereqs,
       waits, item.attention?.reason ?? null, stage === 'blocked' ? formatBlockedReasonChip(item) : '', Boolean(subText),
       blocker?.category ?? '', blocker?.label ?? '',
-      Boolean(ageTs > 0), currentProfileSig, pendingById.get(t.id) ?? '',
+      Boolean(ageTs > 0), showNudge, currentProfileSig, pendingById.get(t.id) ?? '',
     ];
     const cached = cardCache.get(cacheId);
     if (cached && sameTaskValue(cached.key, cardKey)) {
@@ -3146,11 +3204,11 @@ export function mountTasksBoard(
       }
       if (cached.subEl && subText) setTaskInlineMarkdown(cached.subEl, subText, mdOpts);
       syncAge(cached.ageEl, ageTs);
+      if (showNudge) syncCardBusy(cached.el, navKey);
       saveCardCache(cacheId, cached);
       return cached.el;
     }
 
-    const navKey = `task:${t.id}`;
     const card = mkEl('article', 'imp-tasks-card');
     card.dataset['taskId'] = t.id;
     card.dataset['navKey'] = navKey;
@@ -3261,6 +3319,13 @@ export function mountTasksBoard(
         depsRow.append(makePrereqChip(p, stage === 'todo' ? 'after' : 'depends on'));
       }
       card.append(depsRow);
+    }
+
+    if (showNudge) {
+      const row = mkEl('div', 'imp-tasks-options-row');
+      row.append(makeBoardNudgeBtn(navKey, t.id));
+      card.append(row);
+      syncCardBusy(card, navKey);
     }
 
     saveCardCache(cacheId, { key: cardKey, el: card, subEl, blockerEl, ageEl });
@@ -3936,16 +4001,7 @@ export function mountTasksBoard(
       const pills = mkEl('div', 'imp-tasks-badges');
       if (ws.kind === 'thread' && ws.origin_thread) {
         const ch = ws.origin_thread.channel ?? 'main';
-        const thLink = mkEl('a', 'imp-tasks-ext-link');
-        thLink.setAttribute('href', `/?view=chat&channel=${encodeURIComponent(ch)}&thread=${encodeURIComponent(ws.origin_thread.id)}`);
-        thLink.textContent = `#${ch}`;
-        thLink.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-          ev.preventDefault();
-          navigateRoute({ view: 'chat', channel: ch, thread: ws.origin_thread!.id });
-        });
-        pills.append(thLink);
+        pills.append(createRouteLink(doc, `#${ch}`, { view: 'chat', channel: ch, thread: ws.origin_thread.id }, (p) => navigateRoute(p), undefined, true));
       } else {
         const kindLabel = ws.kind === 'container' ? 'Goal' : ws.kind === 'chain' ? 'Chain' : 'Standalone';
         pills.append(createBadgeEl(doc, kindLabel, ws.kind === 'container' ? 'info' : 'neutral', 'outline'));
@@ -4127,16 +4183,7 @@ export function mountTasksBoard(
           for (const o of dag.originLinks.slice(0, 2)) {
             if (o.exists && !o.deleted && (o.thread_id || o.channel)) {
               const ch = o.channel ?? 'main';
-              const th = o.thread_id ?? o.id;
-              const a = mkEl('a', 'imp-tasks-ext-link');
-              a.setAttribute('href', `/?view=chat&channel=${encodeURIComponent(ch)}&thread=${encodeURIComponent(th)}`);
-              a.textContent = `from #${ch}`;
-              a.addEventListener('click', (ev) => {
-                if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-                ev.preventDefault();
-                navigateRoute({ view: 'chat', channel: ch, thread: th });
-              });
-              foot.append(a);
+              foot.append(createRouteLink(doc, `from #${ch}`, { view: 'chat', channel: ch, thread: o.thread_id ?? o.id }, (p) => navigateRoute(p)));
             }
           }
           if (foot.childNodes.length > 0) bodyKids.push(foot);
@@ -4224,7 +4271,7 @@ export function mountTasksBoard(
       ...(serverCompletedWsCount !== undefined ? { completedWorkstreamCount: serverCompletedWsCount } : {}),
       stageCounts: s?.stageCounts ?? null,
     });
-    for (const id of ['global', 'explore'] as const) {
+    for (const id of ['global', 'explore', 'pipeline'] as const) {
       const want = latchedTab === id ? 'true' : 'false';
       if (soloTabBtns[id].getAttribute('aria-selected') !== want) {
         soloTabBtns[id].setAttribute('aria-selected', want);
@@ -4242,7 +4289,9 @@ export function mountTasksBoard(
         filterBox.shortcuts = nextShortcuts;
       }
     });
-    const nextActive = hasActiveTaskViewFilter(state);
+    const nextActive = latchedTab === 'pipeline'
+      ? Boolean(route.stage || route.scope || route.q.trim())
+      : hasActiveTaskViewFilter(state);
     const nextHasTask = Boolean(route.task);
     batch(() => {
       if (hasFilterSig.peek() !== nextActive) hasFilterSig.value = nextActive;
@@ -4251,50 +4300,15 @@ export function mountTasksBoard(
     });
   }
 
-  function fillBoardLoadingSlot(slot: HTMLElement, ready: boolean): void {
-    slot.dataset['state'] = ready ? 'skeleton' : 'quiet';
-    if (!ready) {
-      if (slot.childNodes.length > 0) slot.replaceChildren();
-      return;
-    }
-    if (slot.childNodes.length === 0) {
-      slot.append(
-        createTasksSkeletonEl(doc, 'rect', { slot: 'head' }),
-        createTasksSkeletonEl(doc, 'rect', { slot: 'row' }),
-        createTasksSkeletonEl(doc, 'rect', { slot: 'row' }),
-        createTasksSkeletonEl(doc, 'rect', { slot: 'row' }),
-      );
-    }
-  }
-
-  function clearSkeletonTimer(): void {
-    if (skeletonTimer !== null) {
-      clearTimeout(skeletonTimer);
-      skeletonTimer = null;
-    }
-    skeletonReady = false;
-  }
-
-  function syncSkeletonTimer(active: boolean): void {
-    if (!active) {
-      clearSkeletonTimer();
-      return;
-    }
-    if (skeletonReady || skeletonTimer !== null || sig.aborted) return;
-    skeletonTimer = setTimeout(() => {
-      skeletonTimer = null;
-      if (sig.aborted || !loading) return;
-      skeletonReady = true;
-      const slot = contentEl.querySelector<HTMLElement>('.imp-tasks-loading-slot');
-      if (slot) {
-        shell.dataset['loadState'] = 'skeleton';
-        fillBoardLoadingSlot(slot, true);
-      }
-    }, TASKS_LOADING_DELAY_MS);
-  }
+  const fillBoardLoadingSlot = (slot: HTMLElement, ready: boolean): void =>
+    fillSkeletonSlot(doc, slot, ready, ['head', 'row', 'row', 'row']);
+  const skel = createSkeletonGate(sig, () => loading, () => {
+    const slot = contentEl.querySelector<HTMLElement>('.imp-tasks-loading-slot');
+    if (slot) { shell.dataset['loadState'] = 'skeleton'; fillBoardLoadingSlot(slot, true); }
+  });
 
   function syncProfileContext(viewer: string | undefined): void {
-    const seqPart = hasStoreOverlay ? (syncSig?.peek().lastSeq ?? 0) : 0;
+    const seqPart = hasStoreOverlay ? (syncSig?.peek().storeEpoch ?? 0) : 0;
     const profileCacheKey = `${dataRev?.tasksRev ?? 0}:${dataRev?.doneRev ?? 0}:${dataRev?.proposalsRev ?? 0}:${overlayGen}:${seqPart}:${viewer ?? ''}`;
     if (!hasPassiveStoreOverlay && profileCacheKey === lastProfileCacheKey) return;
     lastProfileCacheKey = profileCacheKey;
@@ -4356,7 +4370,7 @@ export function mountTasksBoard(
     const showLoading = loading && ((!hasLoadedData && !hasItems) || (waitingTerminal && !isOffline()) || waitingExplore);
     const preState = resolveTasksLoadState({
       waitingUncached: showLoading,
-      skeletonReady,
+      skeletonReady: skel.ready(),
       offlineUncached,
       hasError: errorMsg !== null,
       hasLoadedData,
@@ -4364,7 +4378,7 @@ export function mountTasksBoard(
     });
     const showOffline = preState === 'offline';
     const showErrorOnly = preState === 'error';
-    syncSkeletonTimer(showLoading);
+    skel.sync(showLoading);
     if (showLoading) {
       if (shell.getAttribute('aria-busy') !== 'true') shell.setAttribute('aria-busy', 'true');
     } else if (shell.hasAttribute('aria-busy')) {
@@ -4388,6 +4402,7 @@ export function mountTasksBoard(
       sortedSetKey(expandedTriageIds),
       sortedSetKey(inFlightTriageTokens),
       String(deferMs),
+      listNudgeEnabled ? '1' : '0',
       sortedSetKey(inFlightApprovalIds),
       achievedOpen ? '1' : '0',
       doneLoading ? '1' : '0',
@@ -4403,13 +4418,14 @@ export function mountTasksBoard(
       if (showLoading) {
         if (shell.dataset['loadState'] !== preState) shell.dataset['loadState'] = preState;
         const slot = contentEl.querySelector<HTMLElement>('.imp-tasks-loading-slot');
-        if (slot) fillBoardLoadingSlot(slot, skeletonReady);
+        if (slot) fillBoardLoadingSlot(slot, skel.ready());
       }
       syncSelectionAndCursor();
       for (const [el, ts] of ageMap) {
         const nextAge = formatRelativeAge(ts);
         if (el.textContent !== nextAge) el.textContent = nextAge;
       }
+      syncNudgeBtns();
       return;
     }
 
@@ -4455,7 +4471,7 @@ export function mountTasksBoard(
     if (showLoading) {
       const slot = mkEl('div', 'imp-tasks-loading-slot', undefined, 'board-loading');
       slot.setAttribute('aria-hidden', 'true');
-      fillBoardLoadingSlot(slot, skeletonReady);
+      fillBoardLoadingSlot(slot, skel.ready());
       finishNonContent(preState, [slot]);
       return;
     }
@@ -4503,8 +4519,114 @@ export function mountTasksBoard(
     }
   }
 
+  type LazyPipelineCtrl = import('./tasks_pipeline.js').TasksPipelineController;
+  let pipelineCtrl: LazyPipelineCtrl | null = null;
+  let pipelineLoadPromise: Promise<LazyPipelineCtrl | null> | null = null;
+  let pipelineLoadFailed = false;
+  const currentPipelineRoute = (): import('./tasks_pipeline.js').PipelineRouteInput => ({
+    window: normalizePipelineWindow(route.window),
+    stage: normalizePipelineStageParam(route.stage),
+    scope: route.scope,
+    focus: route.focus,
+    q: route.q,
+    task: route.task,
+    section: route.section ?? '',
+  });
+  function ensurePipelineCtrl(autoLoad = true): Promise<LazyPipelineCtrl | null> {
+    if (pipelineCtrl) return Promise.resolve(pipelineCtrl);
+    if (pipelineLoadPromise) return pipelineLoadPromise;
+    pipelineLoadFailed = false;
+    pipelineLoadPromise = import('./tasks_pipeline.js')
+      .then((mod) => {
+        pipelineLoadPromise = null;
+        if (sig.aborted) return null;
+        pipelineCtrl = mod.mountTasksPipeline({
+          doc,
+          container: contentEl,
+          client,
+          signal: sig,
+          getScope: () => getScope(),
+          getOfflineCache: () => getCache(),
+          isOffline: () => isOffline(),
+          isAuthRequired: () => isTasksSyncAuthRequired(syncSig?.peek()),
+          isMobile: () => isMobileSig.peek(),
+          isActive: () => inTasksSig.peek() && latchedTab === 'pipeline',
+          onNavigatePatch: (patch, replace) => {
+            navigatePatch(patch as Partial<Record<keyof TasksBoardRouteParams, string>>, replace ?? true);
+          },
+          onNavigateUrl: (url) => {
+            if (typeof host?.navigate === 'function') {
+              const u = new URL(url, 'http://imp.local');
+              const p: Record<string, string> = {};
+              u.searchParams.forEach((v, k) => { p[k] = v; });
+              host.navigate(p);
+            } else if (win) {
+              win.location.assign(url);
+            }
+          },
+          onOpenTask: (taskId) => {
+            lastLocalOpenedTask = taskId;
+            route = { ...route, tab: 'pipeline', task: taskId };
+            navigatePatch({
+              tab: 'pipeline',
+              task: taskId,
+              ...(route.window ? { window: route.window } : {}),
+              ...(route.stage ? { stage: route.stage } : {}),
+            });
+            renderAll();
+          },
+          onStateChange: (st) => {
+            if (latchedTab === 'pipeline' && shell.dataset['loadState'] !== st) {
+              shell.dataset['loadState'] = st;
+            }
+          },
+          onSearchInvalidate: () => {
+            searchVersion.value += 1;
+          },
+        });
+        if (autoLoad) {
+          pipelineCtrl.syncRoute(currentPipelineRoute(), { reload: true });
+          if (latchedTab === 'pipeline' && inTasksSig.peek()) renderAll();
+        }
+        return pipelineCtrl;
+      })
+      .catch((err: unknown) => {
+        pipelineLoadPromise = null;
+        pipelineLoadFailed = true;
+        if (!sig.aborted && latchedTab === 'pipeline') {
+          errorMsg = err instanceof Error && err.message ? err.message : 'Failed to load pipeline tab.';
+          renderAll();
+        }
+        return null;
+      });
+    return pipelineLoadPromise;
+  }
+
   function renderAll(): void {
     const viewer = getViewer();
+    if (latchedTab === 'pipeline') {
+      pipelineCtrl?.setActive(inTasksSig.peek());
+      pipelineCtrl?.syncMobile(isMobileSig.peek());
+      syncFilterUi(cachedNeedsYou ?? buildNeedsYou([], {}));
+      renderBanner();
+      virtHost.clear();
+      lastBodyKey = '';
+      if (pipelineCtrl) {
+        pipelineCtrl.syncRoute(currentPipelineRoute());
+        reconcileTaskElements(contentEl, [pipelineCtrl.root]);
+        const pst = pipelineCtrl.getLoadState();
+        if (shell.dataset['loadState'] !== pst) shell.dataset['loadState'] = pst;
+      } else {
+        if (shell.dataset['loadState'] !== 'quiet') shell.dataset['loadState'] = 'quiet';
+        reconcileTaskElements(contentEl, []);
+        if (inTasksSig.peek() && !pipelineLoadFailed && !isTasksSyncAuthRequired(syncSig?.peek())) {
+          void ensurePipelineCtrl(true);
+        }
+      }
+      syncInlineDrawer();
+      return;
+    }
+    pipelineCtrl?.setActive(false);
     const nyKey = `${dataRev?.tasksRev ?? 0}:${dataRev?.proposalsRev ?? 0}:${dataRev?.triageRev ?? 0}:${dataRev?.inboxRev ?? 0}:${dataRev?.approvalsRev ?? 0}:${viewer ?? ''}:${Math.floor(Date.now() / 5_000)}`;
     if (!cachedNeedsYou || cachedNeedsYouKey !== nyKey) {
       cachedNeedsYouKey = nyKey;
@@ -4569,6 +4691,11 @@ export function mountTasksBoard(
       ? basePendingApprovals.filter((ap) => !inFlightApprovalIds.has(ap.id))
       : basePendingApprovals;
     pendingById = projected.pendingById;
+    nudgeAtById.clear();
+    for (const r of tasks) {
+      if (typeof r.last_nudged_at_ms === 'number' && r.last_nudged_at_ms > 0) nudgeAtById.set(r.id, r.last_nudged_at_ms);
+    }
+    armNudgeTimer();
     syncDataRevision();
   }
 
@@ -4639,9 +4766,9 @@ export function mountTasksBoard(
     doneTasks = []; doneLoaded = false; doneLoading = false;
     doneNextCursorTs = null; doneNextCursorId = null;
     doneReqAc?.abort(); doneReqAc = null;
-    listMergeTrain = null; listDefaultDeferMs = null;
+    listMergeTrain = null; listDefaultDeferMs = null; listNudgeEnabled = true;
     serverWorkstreams = undefined; serverCompletedWsCount = undefined;
-    lastBodyKey = ''; lastBannerKey = ''; hiddenBoardDirty = false;
+    lastBodyKey = ''; lastBannerKey = '';
     dataRev = null; lastProfileCacheKey = ''; cachedNeedsYou = null; cachedNeedsYouKey = '';
     visibleNeedsYouTaskIds = [];
     prefetcher.cancelAll(true);
@@ -4649,8 +4776,9 @@ export function mountTasksBoard(
     cardCache.clear(); approvalCardCache.clear(); shellCache.clear(); ageMap.clear();
     navEntries = []; navByKey = new Map();
     virtHost.clear();
-    clearSkeletonTimer();
-    if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
+    skel.clear();
+    reloadT.cancel();
+    pipelineCtrl?.resetForScopeChange();
     recomputeTasks();
   }
 
@@ -4678,6 +4806,17 @@ export function mountTasksBoard(
     } else {
       syncTasksCacheScope(client, scope);
     }
+    if (latchedTab === 'pipeline' && !append) {
+      const ctrl = await ensurePipelineCtrl(false);
+      if (ctrl && !sig.aborted && latchedTab === 'pipeline' && !isTasksSyncAuthRequired(syncSig?.peek())) {
+        ctrl.setActive(inTasksSig.peek());
+        ctrl.syncRoute(currentPipelineRoute(), { reload: false });
+        reconcileTaskElements(contentEl, [ctrl.root]);
+        await ctrl.refresh({ force: true, ...(lOpts.bypassEtag ? { bypassEtag: true } : {}) });
+        renderAll();
+      }
+      return;
+    }
     const isExplore = latchedTab === 'explore';
     const includeTerminal = !isExplore && needsTerminalTaskFetch(route.status, route.q, route.filter);
     const includeCompleted = isExplore && parseTaskFilterTokens(route.filter).completed;
@@ -4685,16 +4824,14 @@ export function mountTasksBoard(
     const modeKey = fetchModeKey(latchedTab, route);
     const loadKey = `${scope.key}\0${modeKey}`;
     const offline = initSync?.phase === 'offline';
-    const curSeq = initSync?.lastSeq ?? 0;
+    const curSeq = boardDeltaGen;
     const curMutGen = getTasksMutationGen(client);
     if (!append && !offline && reqAc && !reqAc.signal.aborted && reqScopeKey === loadKey) {
-      const wantTrailing = Boolean(lOpts.trailing || lOpts.bypassEtag || pendingReload)
+      const wantTrailing = Boolean(lOpts.trailing || lOpts.bypassEtag || reloadQ.isPending())
         || curSeq !== reqSeq
         || curMutGen !== reqMutGen;
       if (!wantTrailing && reqPromise) return reqPromise;
-      pendingReload = true;
-      if (lOpts.bypassEtag) pendingBypassEtag = true;
-      return new Promise<void>((resolve) => { pendingReloadWaiters.push(resolve); });
+      return reloadQ.enqueue(lOpts.bypassEtag);
     }
     cancelActiveLoad();
     const myAc = new AbortController();
@@ -4759,6 +4896,7 @@ export function mountTasksBoard(
         }
         listMergeTrain = parsed.merge_train;
         listDefaultDeferMs = parsed.default_defer_ms;
+        listNudgeEnabled = parsed.nudge_enabled !== false;
         serverWorkstreams = isExplore ? parsed.workstreams : undefined;
         if (parsed.completed_workstream_count !== undefined) {
           serverCompletedWsCount = parsed.completed_workstream_count;
@@ -5001,7 +5139,7 @@ export function mountTasksBoard(
         loadedPageEtag = mutatedMidFlight ? null : res.etag;
       }
       if (!mutatedMidFlight) {
-        const asOfSeq = res.serverSeq ?? syncSig?.peek().lastSeq;
+        const asOfSeq = res.serverSeq ?? undefined;
         void putTasksPage(client, cache, scope, {
           key: pageKey,
           scopeKey,
@@ -5035,29 +5173,11 @@ export function mountTasksBoard(
       renderAll();
     } finally {
       if (reqAc === myAc) {
-        reqAc = null;
-        reqPromise = null;
-        reqScopeKey = null;
-        if (pendingReload && !sig.aborted && !myAc.signal.aborted) {
-          const nextBypass = pendingBypassEtag;
-          const waiters = pendingReloadWaiters;
-          pendingReload = false;
-          pendingBypassEtag = false;
-          pendingReloadWaiters = [];
-          void load(false, { bypassEtag: nextBypass }).finally(() => {
-            for (const resolve of waiters) resolve();
-          });
-        } else {
-          pendingReload = false;
-          pendingBypassEtag = false;
-          flushPendingReloadWaiters();
-          if (!sig.aborted && (pendingDeepLinkFocus || pendingDeepLinkTask)) {
-            flushPendingDeepLink();
-          }
-          if (!sig.aborted && !myAc.signal.aborted) {
-            prefetcher.resume();
-            scheduleIdlePrefetch();
-          }
+        reqAc = null; reqPromise = null; reqScopeKey = null;
+        const alive = !sig.aborted && !myAc.signal.aborted;
+        if (!reloadQ.finish(alive, (bp) => load(false, { bypassEtag: bp }))) {
+          if (!sig.aborted && (pendingDeepLinkFocus || pendingDeepLinkTask)) flushPendingDeepLink();
+          if (alive) { prefetcher.resume(); scheduleIdlePrefetch(); }
         }
       }
       resolveReq();
@@ -5367,16 +5487,25 @@ export function mountTasksBoard(
 
   function stepEscape(): boolean {
     if (stepTransientEscape()) return true;
+    if (latchedTab === 'pipeline' && !route.task && pipelineCtrl?.stepEscape()) return true;
     if (route.task) {
       closeTaskDrawer();
       return true;
     }
+    if (latchedTab === 'pipeline' && pipelineCtrl?.stepEscape()) return true;
     if (route.focus) {
       const cur = isBatchFocus(route.focus) ? undefined : tasks.find((t) => t.id === route.focus);
       const parentId = cur?.parent_id && cur.parent_id !== route.focus ? cur.parent_id : '';
       route = { ...route, focus: parentId };
       navigatePatch({ focus: parentId }, true);
       renderAll();
+      return true;
+    }
+    if (shell.dataset['inShell'] !== 'true' && (hasFilterSig.peek() || filterBox.active || filterBox.value.length > 0)) {
+      const prev = doc.activeElement;
+      topbar.dismiss(false);
+      clearAllFilters(false);
+      recoverFilterFocus(doc, prev, shell);
       return true;
     }
     return false;
@@ -5390,6 +5519,7 @@ export function mountTasksBoard(
     onDispatch: ({ command }) => {
       if (command === 'tasks.tab.global') setTab('global');
       else if (command === 'tasks.tab.explore') setTab('explore');
+      else if (command === 'tasks.tab.pipeline') setTab('pipeline');
       else if (command === 'tasks.cursor.next') moveCursor(1);
       else if (command === 'tasks.cursor.prev') moveCursor(-1);
       else if (command === 'tasks.search') openPageSearch();
@@ -5399,6 +5529,7 @@ export function mountTasksBoard(
   keyEngine.register([
     { chord: '1', command: 'tasks.tab.global', when: baseWhen, layer: 'plugin' },
     { chord: '2', command: 'tasks.tab.explore', when: baseWhen, layer: 'plugin' },
+    { chord: '3', command: 'tasks.tab.pipeline', when: baseWhen, layer: 'plugin' },
     { chord: 'j', command: 'tasks.cursor.next', when: baseWhen, layer: 'plugin' },
     { chord: 'k', command: 'tasks.cursor.prev', when: baseWhen, layer: 'plugin' },
     { chord: '/', command: 'tasks.search', when: baseWhen, layer: 'plugin' },
@@ -5408,6 +5539,7 @@ export function mountTasksBoard(
     const cmds = [
       ['tasks.tab.global', 'Tasks: Global', 'Switch to the Global Tasks tab.', () => setTab('global')],
       ['tasks.tab.explore', 'Tasks: Explore', 'Switch to the Explore Tasks tab.', () => setTab('explore')],
+      ['tasks.tab.pipeline', 'Tasks: Pipeline', 'Switch to the Pipeline Tasks tab.', () => setTab('pipeline')],
       ['tasks.search', 'Tasks: Search', 'Open page-scoped Tasks search.', () => openPageSearch()],
       ['tasks.cursor.next', 'Tasks: Next row', 'Move cursor to the next visible Tasks row.', () => moveCursor(1)],
       ['tasks.cursor.prev', 'Tasks: Previous row', 'Move cursor to the previous visible Tasks row.', () => moveCursor(-1)],
@@ -5447,7 +5579,7 @@ export function mountTasksBoard(
     }
     if (hasBlockingOverlay()) return;
 
-    if (ev.key === '1' || ev.key === '2' || ev.key === 'j' || ev.key === 'k' || ev.key === '/') {
+    if (ev.key === '1' || ev.key === '2' || ev.key === '3' || ev.key === 'j' || ev.key === 'k' || ev.key === '/') {
       if (ev.shiftKey && ev.key !== '/') return;
       keyEngine.setContext('view.id', 'tasks');
       keyEngine.handleKeyDown(ev);
@@ -5531,6 +5663,7 @@ export function mountTasksBoard(
     if (!nextInTasks) {
       cancelSearchDebounce();
       prefetcher.cancelAll();
+      pipelineCtrl?.setActive(false);
       virtHost.setActive(false);
       if (shell.dataset['paneHidden'] !== 'true') shell.dataset['paneHidden'] = 'true';
       if (wasInTasks) inTasksSig.value = false;
@@ -5556,7 +5689,10 @@ export function mountTasksBoard(
       const hadExplicitTab = lastExplicitParamTab !== '';
       lastExplicitParamTab = '';
       if (next.focus && next.focus !== prevFocus) {
-        latchedTab = isBatchFocus(next.focus) ? 'global' : 'explore';
+        const flc = next.focus.toLowerCase();
+        latchedTab = (flc.startsWith('lane:') || flc.startsWith('kpi:'))
+          ? 'pipeline'
+          : (isBatchFocus(next.focus) ? 'global' : 'explore');
         tabLatched = true;
       } else if (hadExplicitTab) {
         const s = getEffectiveSummary();
@@ -5605,12 +5741,14 @@ export function mountTasksBoard(
       }
     }
 
+    const tabHasData = latchedTab === 'pipeline' ? Boolean(pipelineCtrl?.getData()) : hasLoadedData;
     const needLoad = scopeChanged
       || prevMode !== fetchModeKey(latchedTab, route)
-      || (!hasLoadedData && !reqAc && !offlineUncached && !errorMsg);
+      || (!tabHasData && !reqAc && !offlineUncached && !errorMsg && !(latchedTab === 'pipeline' && pipelineLoadPromise));
     const sameView = prevTab === latchedTab && next.focus === prevRoute.focus && next.scope === prevRoute.scope
-      && next.status === prevRoute.status && next.filter === prevRoute.filter && next.q === prevRoute.q;
-    const taskOnlyChange = !needLoad && wasInTasks && !scopeChanged && lastBodyKey !== '' && sameView;
+      && next.status === prevRoute.status && next.filter === prevRoute.filter && next.q === prevRoute.q
+      && next.window === prevRoute.window && next.stage === prevRoute.stage && next.section === prevRoute.section;
+    const taskOnlyChange = !needLoad && wasInTasks && !scopeChanged && (lastBodyKey !== '' || latchedTab === 'pipeline') && sameView;
 
     if (!wasInTasks) {
       if (shell.dataset['paneHidden'] !== undefined) delete shell.dataset['paneHidden'];
@@ -5624,6 +5762,7 @@ export function mountTasksBoard(
       if (taskOnlyChange) {
         const nextHasTask = Boolean(route.task);
         if (hasTaskSig.peek() !== nextHasTask) hasTaskSig.value = nextHasTask;
+        if (latchedTab === 'pipeline') pipelineCtrl?.syncRoute(currentPipelineRoute());
         syncSelectionAndCursor();
         flushPendingDeepLink();
         syncInlineDrawer();
@@ -5662,54 +5801,21 @@ export function mountTasksBoard(
       })
     : null;
 
-  const hasDeltaFilter = typeof host?.subscribeStoreDelta === 'function';
-  const boardMinIntervalMs = Math.max(
-    0,
-    host?.minRefreshIntervalMs ?? (hasDeltaFilter ? 1_200 : 0),
-  );
   let firstSyncRun = true;
   let lastSyncPhase = initSyncSnap?.phase;
-  let lastSeqLoadAt = 0;
-  const isBoardHidden = (): boolean => doc.visibilityState === 'hidden';
-  const scheduleBoardReload = (respectMinInterval: boolean): void => {
-    if (sig.aborted) return;
-    if (isBoardHidden()) {
-      hiddenBoardDirty = true;
-      return;
-    }
-    let delay = 160;
-    if (respectMinInterval && boardMinIntervalMs > 0 && lastSeqLoadAt > 0) {
-      const remain = boardMinIntervalMs - (Date.now() - lastSeqLoadAt);
-      if (remain > delay) delay = remain;
-    }
-    if (seqTimer) {
-      if (respectMinInterval) return;
-      clearTimeout(seqTimer);
-    }
-    seqTimer = setTimeout(() => {
-      seqTimer = null;
-      if (isBoardHidden()) {
-        hiddenBoardDirty = true;
-        return;
-      }
-      lastSeqLoadAt = Date.now();
-      hiddenBoardDirty = false;
-      void load(false, { trailing: true });
-    }, delay);
-  };
-  const stopDelta = hasDeltaFilter
-    ? host!.subscribeStoreDelta!((ev) => {
-        if (sig.aborted || !isTasksRelevantDelta(ev)) return;
-        scheduleBoardReload(true);
+  const stopDelta = typeof host?.subscribeStoreDelta === 'function'
+    ? host.subscribeStoreDelta((ev) => {
+        if (!sig.aborted && isTasksRelevantDelta(ev)) { boardDeltaGen += 1; reloadT.schedule(true); }
       }, sig)
-    : null;
+    : subscribeTasksScoped(ctx.subscribeScopedDelta, ['goal:', 'goal-'], ['goal'], () => {
+        if (!sig.aborted) { boardDeltaGen += 1; reloadT.schedule(true); }
+      }, sig);
   if (typeof doc.addEventListener === 'function') {
     doc.addEventListener('visibilitychange', () => {
-      if (sig.aborted || isBoardHidden()) return;
+      if (sig.aborted || reloadT.hidden()) return;
       if (virtHost.hasSections() && inTasksSig.peek()) virtHost.sync(false);
-      if (!hiddenBoardDirty) { scheduleIdlePrefetch(); return; }
-      hiddenBoardDirty = false;
-      scheduleBoardReload(false);
+      if (reloadT.takeDirty()) reloadT.schedule(false);
+      else scheduleIdlePrefetch();
     }, { signal: sig });
   }
   const stopSync = syncSig
@@ -5735,8 +5841,7 @@ export function mountTasksBoard(
           cancelActiveLoad();
           resetBoardState();
           syncTracker.reset(sync);
-          hiddenBoardDirty = false;
-          lastSeqLoadAt = Date.now();
+          reloadT.markLoaded();
           void load(false);
           return;
         }
@@ -5746,7 +5851,7 @@ export function mountTasksBoard(
           return;
         }
         if (decision.recoveredLive) olderOfflineUncached = false;
-        scheduleBoardReload(!decision.recoveredLive);
+        reloadT.schedule(!decision.recoveredLive);
       })
     : null;
 
@@ -5778,11 +5883,7 @@ export function mountTasksBoard(
       } else if (detail.kind === 'requested' && detail.id) {
         resolvedApprovalGen.delete(detail.id);
       }
-      if (seqTimer) clearTimeout(seqTimer);
-      seqTimer = setTimeout(() => {
-        seqTimer = null;
-        void load(false, { trailing: true });
-      }, 60);
+      reloadT.schedule(false, 60);
     }, { signal: sig });
   }
 
@@ -5809,10 +5910,13 @@ export function mountTasksBoard(
     dataRev = null;
     storeReader.dispose();
     if (searchDebounce) clearTimeout(searchDebounce);
-    if (seqTimer) clearTimeout(seqTimer);
-    clearSkeletonTimer();
+    reloadT.cancel();
+    if (nudgeTimer) clearTimeout(nudgeTimer);
+    skel.clear();
     inlineDrawerHandle?.dispose();
     inlineDrawerHandle = null;
+    pipelineCtrl?.dispose();
+    pipelineCtrl = null;
     boardToasts.clear();
     cancelActiveLoad();
     doneReqAc?.abort();
@@ -5828,7 +5932,7 @@ export function mountTasksBoard(
     placeholder: 'Search tasks or #tag\u2026',
     version: searchVersion,
     filterActive: hasFilterSig,
-    getTags: () => TASK_SEARCH_TAGS,
+    getTags: () => (latchedTab === 'pipeline' && pipelineCtrl ? pipelineCtrl.getSearchTags() : TASK_SEARCH_TAGS),
     getFilter: () => route.q,
     applyFilter: (q) => {
       cancelSearchDebounce();
@@ -5838,9 +5942,18 @@ export function mountTasksBoard(
     },
     clearFilter: () => {
       topbar.dismiss(false);
+      if (latchedTab === 'pipeline') {
+        route = { ...route, q: '', scope: '', stage: '' };
+        navigatePatch({ q: '', scope: '', stage: '' }, true);
+        renderAll();
+        return;
+      }
       clearAllFilters(false);
     },
-    getItems: () => {
+    getItems: (query?: string) => {
+      if (latchedTab === 'pipeline') {
+        return pipelineCtrl ? pipelineCtrl.getSearchItems(typeof query === 'string' ? query : '') : [];
+      }
       const viewer = getViewer();
       const entries: Array<{ readonly task: TaskRow; readonly category: string; readonly workstream?: string }> = [];
       let visProposals: TaskProposal[] | undefined;

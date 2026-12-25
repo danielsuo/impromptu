@@ -1518,3 +1518,159 @@ max_turns = 4
         .expect_err("malformed peer entry must still fail closed at boot");
     assert!(err.contains("agents.bad"), "{err}");
 }
+
+#[tokio::test]
+async fn sync_runtimes_defers_unregistered_peer_profiles_without_dropping_healthy_ones() {
+    use impromptu_agents::{
+        plugin_builder_with, SyncRuntimesParams, SyncRuntimesResult, METHOD_AGENTS_SYNC_RUNTIMES,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+
+    let store = Arc::new(in_memory_store());
+    register_agent_schemas_on_store(&store).unwrap();
+    let coord = Arc::new(AgentCoordinator::new(store, Caller::agent("agents").unwrap()).unwrap());
+    coord
+        .register_runtime(Arc::new(SyntheticRuntime::new("acp")))
+        .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let (cli_r, cli_w) = tokio::io::split(client_io);
+    let srv = tokio::spawn({
+        let c = coord.clone();
+        async move { plugin_builder_with(c).serve_io(srv_r, srv_w).await }
+    });
+    let peer = RpcPeer::spawn(tokio::io::BufReader::new(cli_r), cli_w, RpcRegistry::new());
+
+    // `plugin/hello` receives top-level `[agents.<id>]` tables merged with `[plugins.agents]` by
+    // the host; it must accept valid peer/native tables and defer `default_agent = "claude"` while
+    // still rejecting unknown scalar keys and malformed peer tables.
+    peer.call(
+        impromptu_core::plugin::METHOD_PLUGIN_HELLO,
+        json!({
+            "rpc_version": 1,
+            "config": {
+                "default_agent": "claude",
+                "file_checkpoints_enabled": true,
+                "agy": { "runtime": "acp", "display_name": "AGY Builder" },
+                "claude": { "runtime": "claude", "display_name": "Claude Reviewer" },
+                "worker": { "description": "native imp worker" }
+            }
+        }),
+        Some(std::time::Duration::from_secs(5)),
+        None,
+    )
+    .await
+    .expect("plugin/hello must tolerate merged top-level [agents.<id>] tables");
+    assert!(coord.registry().coordinator_config().default_agent.is_none());
+    assert!(peer
+        .call(
+            impromptu_core::plugin::METHOD_CONFIG_RELOAD,
+            json!({ "config": { "surprise": true } }),
+            Some(std::time::Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_err());
+    assert!(peer
+        .call(
+            impromptu_core::plugin::METHOD_CONFIG_RELOAD,
+            json!({ "config": { "bad": { "runtime": "claude", "surprise": true } } }),
+            Some(std::time::Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_err());
+
+    let raw_res = peer
+        .call(
+            METHOD_AGENTS_SYNC_RUNTIMES,
+            serde_json::to_value(SyncRuntimesParams {
+                plugin_ids: Vec::new(),
+                config_root: Some(json!({
+                    "plugins": {
+                        "agents": { "default_agent": "claude" },
+                        "acp": { "enabled": true },
+                        "claude": { "enabled": true }
+                    },
+                    "agents": {
+                        "agy": { "runtime": "acp", "display_name": "AGY Builder" },
+                        "claude": { "runtime": "claude", "display_name": "Claude Reviewer" }
+                    }
+                })),
+            })
+            .unwrap(),
+            Some(std::time::Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("sync_runtimes RPC");
+    let res: SyncRuntimesResult = serde_json::from_value(raw_res).expect("decode SyncRuntimesResult");
+
+    let ids: Vec<&str> = res.profiles.iter().map(|p| p.agent_id.as_str()).collect();
+    assert!(ids.contains(&"agy"), "healthy agy profile must stay active: {ids:?}");
+    assert!(!ids.contains(&"claude"), "unregistered claude profile must be deferred: {ids:?}");
+    assert!(
+        res.coordinator.default_agent.is_none(),
+        "default_agent pointing at deferred profile must be cleared"
+    );
+    assert!(
+        res.warnings.iter().any(|w| w.contains("agents.claude.runtime: deferred")),
+        "expected deferral warning, got {:?}",
+        res.warnings
+    );
+    assert!(
+        res.warnings.iter().any(|w| w.contains("plugins.agents.default_agent: deferred")),
+        "expected default_agent deferral warning, got {:?}",
+        res.warnings
+    );
+
+    // Also defer `default_agent` relying on `auto_register_default_presets` (no explicit
+    // `[agents.claude]` table) when `claude` is in `plugin_ids` but not yet registered.
+    let raw_preset = peer
+        .call(
+            METHOD_AGENTS_SYNC_RUNTIMES,
+            serde_json::to_value(SyncRuntimesParams {
+                plugin_ids: vec!["claude".into()],
+                config_root: Some(json!({
+                    "plugins": {
+                        "agents": { "default_agent": "claude" },
+                        "acp": { "enabled": true },
+                        "claude": { "enabled": true }
+                    },
+                    "agents": {
+                        "agy2": { "runtime": "acp", "display_name": "AGY Builder 2" }
+                    }
+                })),
+            })
+            .unwrap(),
+            Some(std::time::Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("sync_runtimes preset deferral RPC");
+    let preset_res: SyncRuntimesResult =
+        serde_json::from_value(raw_preset).expect("decode preset SyncRuntimesResult");
+    let preset_ids: Vec<&str> = preset_res.profiles.iter().map(|p| p.agent_id.as_str()).collect();
+    assert!(preset_ids.contains(&"agy2"), "healthy agy2 must apply: {preset_ids:?}");
+    assert!(preset_res.coordinator.default_agent.is_none());
+    assert!(
+        preset_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("plugins.agents.default_agent: deferred 'claude'")),
+        "expected preset default_agent deferral warning, got {:?}",
+        preset_res.warnings
+    );
+
+    // Direct `apply_config` stays strictly fail-closed when a runtime is missing.
+    let raw_cfg = AgentsConfigSet::from_toml_str(
+        "[agents.agy]\nruntime = \"acp\"\n[agents.claude]\nruntime = \"claude\"\n",
+    )
+    .unwrap();
+    assert!(coord.apply_config(raw_cfg).is_err());
+
+    peer.close();
+    drop(peer);
+    srv.await.unwrap().unwrap();
+}

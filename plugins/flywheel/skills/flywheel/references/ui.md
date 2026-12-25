@@ -90,6 +90,34 @@ must be updated in the same change when contracts move.
             fake completion, and fail closed offline (`E_OFFLINE_ONE_WAY`).
             Server-computed or secret-gated actions show immediate `0 ms`
             busy/working feedback without faking completion.
+    -   **High-density UI & vertical-budget contract**
+        (`specs/visual-style.md` §4.2, `ui/skills/ui-craft/SKILL.md` §1,
+        `ui/skills/ui-widgets/SKILL.md`):
+        -   *Rows, chrome & badges*: Repeating list/suite/table rows stay 1 line
+            (`<= 40px`) on desktop (`1440x900`) and max 2 lines (`<= 56px`) on
+            mobile (`375x812`/`443x862`) with details on demand (inline
+            disclosure, `<imp-drawer>`, or `<imp-sheet>`; never 3–4 stacked
+            metadata rows, kickers/eyebrows, or nested cards). Single-row pinned
+            top/section/drawer chrome leaves `>= 65%` mobile and `>= 75%`
+            desktop height for primary content; read-only badges/chips stay
+            `20-24px` (`<= 24px`); passing/idle/secondary sections collapse by
+            default; skeleton/reserve heights match row heights (`CLS <= 0.01`).
+        -   *Touch, a11y & scaling*: Meet `>= 44x44px` coarse-pointer hit
+            targets via whole-row tap, `::after` hit-slop, or
+            `forced-colors: none`-gated transparent-border
+            `background-clip: padding-box` (never inflated visual row padding or
+            unconditional desktop `--imp-touch-min` on rows; zero overlapping
+            sibling hit boxes, unclipped `:focus-visible`). Preserve `>= 11px`
+            (`--imp-fs-2xs`), WCAG AA contrast, `0px` horizontal overflow, and
+            proportional scaling with numeric `--imp-density`
+            (`DENSITY_PRESETS` in `ui/theme/theme.ts`: `0.85`/`1`/`1.15`,
+            clamped `0.8..1.25`; never `[data-density]` CSS selectors) and
+            `--imp-text-scale` (`0.85..2.0`).
+        -   *Executable gates*: `verifiers/doctor.sh` (`#10d-density`,
+            `--ui-only`), `ui/skills/views/scripts/validate_view.py`,
+            `ui/tests/density_audit.ts` (+ `ui/tests/density_audit.test.ts`),
+            and `plugins/workbench/ui/tests/layout_density_cdp.test.ts`
+            (`IMP_REQUIRE_CDP=1`).
 
 --------------------------------------------------------------------------------
 

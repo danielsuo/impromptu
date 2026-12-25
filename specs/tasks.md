@@ -16,15 +16,14 @@ that merges split `goal` and `task` nodes into one recursive `task` model over
 contract (solely owned by `plugins/swarm`) while projecting human-only triage
 into four typed `Needs You` buckets (`decision`, `review`, `triage`, `stalled`),
 placing `Tasks` immediately to the right of `Chat` with a calm configurable
-badge, organizing `Tasks` navigation into two non-overlapping tabs
-(`Global | Explore`) paired with a list-detail right drawer and keyboard
-navigation (`1`/`2`, `j`/`k`, `Enter`, `/`, `Escape`) while keeping operational
-`Pipeline` and `Project Health` in `plugins/flywheel`'s standalone `Flywheel`
-view, and growing a hybrid, reversible self-organizing DAG.
+badge, organizing `Tasks` navigation into three non-overlapping tabs
+(`Global | Explore | Pipeline`) paired with a list-detail right drawer and
+keyboard navigation (`1`/`2`/`3`, `j`/`k`, `Enter`, `/`, `Escape`) while
+keeping `Project Health` (suites, triaging, and autofixing) in
+`plugins/flywheel`'s standalone `Flywheel` view, and growing a hybrid,
+reversible self-organizing DAG.
 
-Unlanded config keys, endpoints, and the two-tab `Global | Explore`, list-detail
-right drawer, and keyboard UI/API refinements below are **proposed**; see §2 for
-the verified baseline. All changes keep `0 LOC` in `core/` and `imp/` and obey
+All changes keep `0 LOC` in `core/` and `imp/` and obey
 the five coordination axioms codified in
 [`swarm-and-pm.md`](swarm-and-pm.md#coordination-axioms--structural-contracts)
 (Axiom 1 single-owner typed graph, Axiom 2 pure `O(1)` commit gates, Axiom 3
@@ -81,21 +80,36 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
     `Chat · Tasks · Flywheel · Agents · Quota · Settings` (preceded by the fixed
     `Back` slot) when `plugins/flywheel` is loaded, and omits `Flywheel` cleanly
     (`Chat · Tasks · Agents · Quota · Settings`) when `plugins/flywheel` is
-    absent or disabled. `Pipeline` (how well Impromptu itself — the self-hosting
-    harness and landing automation — is operating: funnel, throughput, lead-time
-    telemetry, merge and promote trains, and canary/last-known-good (LKG)
-    health) and `Project Health` stay in standalone `Flywheel`, not in `Tasks`.
-7.  **Two non-overlapping tabs (`Global | Explore`) + right drawer:** `Tasks`
-    (`plugins/tasks`) owns strictly `Global` (default: *What needs me right now,
+    absent or disabled. `Project Health` (suites, triaging, and autofixing)
+    stays owned by standalone `Flywheel`, while task execution `Pipeline`
+    (stages, 1:1 lanes and controls, pipeline items, and trends and dwell) lives
+    as a first-class tab in `Tasks` owned by `plugins/tasks`.
+7.  **Three non-overlapping tabs (`Global | Explore | Pipeline`) + drawer:**
+    `Tasks` (`plugins/tasks`) owns `Global` (default: *What needs me right now,
     and what is moving?*) — pinning the four typed `Needs You` buckets above
     collapsible split lifecycle stages (compacting `Approved -> Merge Train`
     into an expandable batch/approved pill) and a collapsed-by-default `Done`
-    30m/24h rollup — and `Explore` (*How does all the work relate?*) — grouping
-    by Workstream cards with expandable typed-edge mini-DAGs, facet filters, and
-    page-scoped `/` search — operating at full fidelity without
-    `plugins/flywheel`. Clicking any task opens the list-detail right drawer
-    without losing scroll or filter state, backed by `1` (`Global`), `2`
-    (`Explore`), `j`/`k`, `Enter`, `/`, and `Escape` keyboard navigation.
+    30m/24h rollup — `Explore` (*How does all the work relate?*) — grouping by
+    Workstream cards with expandable typed-edge mini-DAGs, facet filters, and
+    page-scoped `/` search — and `Pipeline` (`/?view=tasks&tab=pipeline`,
+    `tasks.pipeline`, `/tasks pipeline`, and `>` omnibox entry, lazy-loaded via
+    `plugins/tasks/ui/tasks_pipeline.ts` with zero `plugins/flywheel/ui`
+    imports). `Pipeline` fetches `GET /api/tasks/pipeline` (viewer/store-scoped
+    private weak `ETag`/`304`, `Vary: Cookie`, partitioned frame-0 `peekPage`
+    SWR) and dispatches direct-human/owner-gated lane actions via
+    `POST /api/tasks/pipeline/control`, rendering five interlocking RTL-aware
+    stage chevrons (`Queued`, `In Flight`, `Approved`, `Promoting`, `Landed`)
+    with problem-only warn/danger cues, 1:1 column-aligned engine lanes
+    (`Breaker`, `Workers`, `Submit` with folded batch history and `lane:train`
+    compatibility, `Promote` with reason-confirmed culprit override, and `Cycle`
+    under `Landed`), `Pipeline Items` (opening `tasks.detail` via `?task=<id>`
+    while preserving `tab=pipeline`, `window`, and `stage`), and `6h|24h|4d|7d`
+    `Trends & Dwell`. When `plugins/flywheel` is disabled, `Pipeline` stays
+    error-free with live task stages/items/dwell, swarm `Breaker`/`Workers`
+    lanes, and calm unconfigured `Submit`/`Promote` states (never fake `0`s).
+    Clicking any task opens the list-detail right drawer without losing scroll
+    or filter state, backed by `1` (`Global`), `2` (`Explore`), `3`
+    (`Pipeline`), `j`/`k`, `Enter`, `/`, and `Escape` keyboard navigation.
 8.  **Soft grouping, conservative blocking:** Auto-grouping is reversible and
     yields permanently to human overrides. Execution-blocking `depends_on` edges
     are never added silently from heuristic similarity.
@@ -368,7 +382,7 @@ multiple predicates match one item, deterministic precedence is
 | `decision` | `Decision` | Task (leaf or container) or provenance-linked question message carrying viewer `WaitTarget` (`waiting:human:<id>`) that does not match `review` or `triage` (including `blocked_kind == "owner"` scope/trade-off holds, or `blocked_kind == "owner"` when `swarm` is absent); plus `plugins/services` `input_request` (`get_input`), `tool_access_request`, and `elevation_request` nodes carrying viewer `waiting:human:<id>`. | 1-line ask (wait reason / question / `blocked_reason`), **blast radius** (`unblocks N tasks` from exact transitive non-terminal dependents when `N > 0`), `TaskStatus` badge, workstream/parent chip, and wait age. | `Decide` (inline 1-line reply or option/approve/deny clearing viewer `waiting:human:<id>` via `PATCH /api/tasks/{id}` / `POST /api/inbox/{id}/respond`; `one-way` approvals keep `<imp-confirm-gate>`) and `Defer`. |
 | `review` | `Review` | Task carrying viewer `WaitTarget` (`waiting:human:<id>`) with explicit human sign-off intent — `status == "in_review"`, a typed `review_by -> human:<id>` edge, or `wait.opened` reason `"review_requested"` (covering code/PR `pending_change`, spec, and UX deliverables, while an `in_progress` task with an early draft `pending_change` asking a scope question stays in `decision`); plus `plugins/services` `review_request` nodes carrying viewer `waiting:human:<id>`. | 1-line review ask, deliverable chip (spec path, UX surface, or change/PR ref + compact diffstat), blast radius (`unblocks N tasks` when `N > 0`), round, and wait age. | `Approve` (records human sign-off via `task_review` / `POST /api/inbox/{id}/respond` and clears viewer `waiting:human:<id>`), `Decide` (request changes with 1-line note), and `Defer`. |
 | `triage` | `Triage` | Pending `task_proposal` nodes (`group \| depends_on \| merge`); untrusted/external or feedback intake `todo` tasks tagged `triage` (carrying viewer `waiting:human:<id>` when `swarm` is active); plus optional decoupled `tasks.attention` peer intake items (when `plugins/flywheel` is enabled and in scope: pending external issues, PRs, health findings, and `shift_left` recurring-defect proposals from `GET /api/flywheel/triage?status=pending`). | 1-line intake summary, source & trust badge (`issue`, `pr`, `shift-left`, `proposal`, author/trust), target area/scope, priority, and age. | `Accept`, `Reject` (or `Dismiss` for proposals), and `Defer` (routing to `POST /api/tasks/proposals/{id}/resolve`, `PATCH /api/tasks/{id}`, or peer `POST /api/flywheel/triage/{binding_id}`). |
-| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask: (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Defer <dur>` promoted primary when the assigned agent is still running; `Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks). |
+| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask: (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Resume` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Defer <dur>` promoted primary when the assigned agent is still running; `Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks; `Resume` returns a `blocked` task to `in_progress`; when `swarm` is enabled, `Unblock` posts an idempotent, 5-minute-cooldown structured `[unblock]` nudge to `role:lead` via `POST /api/tasks/{id}/nudge` on the task's canonical `activity_thread_id` — never a human-authored origin thread — without resetting `last_progress_ms`, also shown on blocked rows and the task detail drawer). |
 
 <!-- mdformat on -->
 
@@ -690,7 +704,7 @@ and per-agent bundles via `merge_config_leaf_keys`):
 ```toml
 [plugins.tasks]
 enabled = true
-default_tab = "global"        # "global" | "explore"
+default_tab = "global"        # "global" | "explore" | "pipeline"
 override_roles = []           # explicit role tags allowed to pass force = true
 
 [plugins.tasks.badge]
@@ -822,16 +836,14 @@ commands without leaving a dead button, and disabling or omitting
 navigation cleanly to `Chat · Tasks · Agents · Quota · Settings`
 (`maxKeepAlive: 6` when `flywheel` is loaded; 5 active views without it).
 
-**Keep standalone `Flywheel` (`/?view=flywheel` is never retired or
-redirected):** Operational `Pipeline` telemetry (how well Impromptu itself is
-operating — funnel, stage dwell, throughput, lead time, `MergeTrain` and
-`PromoteTrain` execution, conflict-peel hotspots, and canary/LKG promotion
-health) and `Project Health` (repo-generic health suites and monotonic ratchets)
-remain inside `plugins/flywheel`'s standalone `Flywheel` page
-(`flywheel.dashboard`, `/?view=flywheel`, `default_view = "flywheel"`, and
-`/flywheel` / `workbench.view.flywheel`). `Tasks` does **not** absorb a third
-`Pipeline` tab and does **not** redirect `/?view=flywheel` into `/?view=tasks`
-(§6.3, §7.3).
+**Keep standalone `Flywheel` (`/?view=flywheel`) for health, triage &
+autofix:** `Project Health` (repo-generic health suites and monotonic
+ratchets), triaging, and autofixing remain inside `plugins/flywheel`'s
+standalone `Flywheel` page (`flywheel.dashboard`, `/?view=flywheel`,
+`default_view = "flywheel"`, and `/flywheel` / `workbench.view.flywheel`).
+Task execution `Pipeline` (5-stage chevrons, 1:1 lanes and controls, pipeline
+items, and trends and dwell) is owned by `plugins/tasks` as the `Pipeline` tab
+at `/?view=tasks&tab=pipeline` (§6.3, §7.3).
 
 ### 6.2 Responsive Fit & Breakpoint Contract
 
@@ -919,13 +931,16 @@ URL param names required):
 | Param | Values | Applies To | Semantics |
 |---|---|---|---|
 | `view` | `tasks` | All | Activates `Tasks`. |
-| `tab` | `global` (default) \| `explore` | All | Active tab; bare `/?view=tasks` opens `global` (or `explore` when a non-`batch:` `focus` is set and `tab` is omitted). Unknown values (including `tab=pipeline` and legacy `tab=attention`) normalize to `tab=global` via `replace`. |
-| `task` | `<task_id>` | All | Opens/closes the list-detail right drawer (`tasks.detail`) without losing `tab`, scroll, or filters. |
-| `focus` | `<task_id>` or `batch:<id>` | `explore`, `global` | In `Explore`, expands/focuses a workstream or task neighborhood; in `Global`, auto-expands and filters the matching `Approved -> Merge Train` batch (e.g. `focus=batch:83`). |
+| `tab` | `global` (default) \| `explore` \| `pipeline` | All | Active tab; bare `/?view=tasks` opens `global` (or `pipeline` for `lane:*`/`kpi:*` `focus`, or `explore` when a non-`batch:` task `focus` is set and `tab` is omitted). Unknown values and legacy `tab=attention` normalize to `tab=global` via `replace`. |
+| `task` | `<task_id>` | All | Opens/closes the list-detail right drawer (`tasks.detail`) without losing `tab`, `window`, `stage`, scroll, or filters. |
+| `focus` | `<task_id>`, `batch:<id>`, `lane:<id>`, or `kpi:<id>` | All | In `Explore`, expands/focuses a workstream or task neighborhood; in `Global`, auto-expands and filters the matching `Approved -> Merge Train` batch (e.g. `focus=batch:83`); in `Pipeline`, opens the lane/KPI drawer (`lane:train` and `batch:<id>` alias to `Submit` batch history). |
 | `scope` | `all` (default), `<area_or_plugin>` (e.g. `ui`, `swarm`, `store`, `flywheel`, `tasks`, `mobile`, `specs`), `area:<slug>`, or `channel:<name>` | All | Area / Plugin / channel facet slice across stages and workstreams. |
 | `filter` | Comma-separated canonical tokens: `needs_you`, `reason:decision\|review\|triage\|stalled`, `owner:<principal>` (or `owner:me`, `owner:unassigned`), `role:<name>`, `completed` (show completed workstreams in `Explore`), `batch:<id>`, `stage:queued\|in_progress\|in_review\|merge_train\|done` (plus legacy `waiting_on_me` -> `reason:decision,reason:review`) | `global`, `explore` | Typed `Attention Reason`, `Owner / Role`, completed-workstream toggle, and stage/batch filter. |
 | `status` | `all` (default) \| `todo` \| `in_progress` \| `in_review` \| `approved` \| `blocked` \| `done` \| `archived` | `global`, `explore` | Single lifecycle-status filter (expands matching stage, including `todo`, `approved`, or `done`). |
 | `q` | Free-text + structured tokens (`reason:<r>`, `area:<a>`, `owner:<p>`, `role:<r>`, `batch:<n>`, `waiting:me\|@<agent>\|role:<r>\|external:<l>`) | All | Full-depth query synced via `replace: true`. |
+| `window` | `6h` \| `24h` (default) \| `4d` \| `7d` | `pipeline` | Pipeline throughput, cycle, pressure, and dwell window. |
+| `stage` | `queued` \| `in_flight` \| `approved` \| `promoting` \| `landed` | `pipeline` | Active stage-chevron filter (`working`/`in_review` -> `in_flight`, `submitted` -> `promoting`). |
+| `section` | `items` \| `trends` | `pipeline` | Optional band deep-link scroll anchor. |
 
 <!-- mdformat on -->
 
@@ -933,10 +948,9 @@ URL param names required):
 
 -   **Tab normalization & standalone `Flywheel` routing:**
     -   `/?view=tasks&tab=attention` (legacy) and any unknown `tab` value
-        (including `tab=pipeline`) normalize to `/?view=tasks&tab=global` via
-        `replace` (no extra history entry, so browser `Back` never loops),
-        preserving all valid `Tasks` query params (`task`, `focus`, `scope`,
-        `status`, `filter`, `q`).
+        normalize to `/?view=tasks&tab=global` via `replace` (no extra history
+        entry, so browser `Back` never loops), preserving all valid `Tasks`
+        query params (`task`, `focus`, `scope`, `status`, `filter`, `q`).
     -   `/?view=flywheel`, `default_view = "flywheel"`, and `/flywheel`
         (`workbench.view.flywheel` / `flywheel.open`) remain owned by
         `plugins/flywheel` and route directly to standalone `Flywheel` (never
@@ -954,9 +968,10 @@ URL param names required):
     auto-focuses an editable input or opens the virtual keyboard on
     mobile/coarse-pointer viewports (`shouldSuppressAutoFocus`).
 
-## 7. Two Views (`Global | Explore`), Interaction Model & HTTP API
+## 7. Three Views (`Global | Explore | Pipeline`), Interaction Model & HTTP API
 
-`tasks.board` publishes its two-tab switcher (`Global | Explore`) via
+`tasks.board` publishes its three-tab switcher (`Global | Explore | Pipeline`)
+via
 `WORKBENCH_VIEW_ACTIONS_EVENT` (`TopbarViewTabs`), alongside compact upper-right
 `TopbarViewAction` buttons (cleared cleanly when leaving `Tasks`, with zero
 redundant full-width toolbar or duplicate `New task` button in the pane body):
@@ -983,12 +998,13 @@ Both tabs share semantic `--imp-*` tokens, `@imp/components` primitives
 (§7.4), and `0px` horizontal overflow across `320x568`, `375x812`, `443x862`,
 `768x1024`, and `1440x900`.
 
-**Default tab & latch rule:** Explicit valid `param.tab` (`global` | `explore`)
-always wins; legacy `tab=attention` and any unknown `param.tab` (including
-`tab=pipeline`) normalize to `global` via `replace`. When `param.tab` is empty
-and `focus` is a non-`batch:` task ID, open `explore` so focused
-workstream/neighborhood deep links land in context; otherwise open `default_tab`
-(default `global`, mapping legacy `"auto"` and `"attention"` to `global`). Once
+**Default tab & latch rule:** Explicit valid `param.tab` (`global` | `explore`
+| `pipeline`) always wins; legacy `tab=attention` and any unknown `param.tab`
+normalize to `global` via `replace`. When `param.tab` is empty, `lane:*` or
+`kpi:*` `focus` opens `pipeline`, and a non-`batch:` task ID opens `explore` so
+focused workstream/neighborhood deep links land in context; otherwise open
+`default_tab` (default `global`, mapping legacy `"auto"` and `"attention"` to
+`global`). Once
 rendered, latch the active tab for the session so a live `Needs You` or badge
 flip never yanks the user out of the tab they are reading.
 
@@ -998,8 +1014,9 @@ flip never yanks the user out of the tab they are reading.
 
 | Tab (Key) | URL | Question Answered | Primary Axis | Left Outside This Tab |
 |---|---|---|---|---|
-| `Global` (`1`, default) | `/?view=tasks` or `&tab=global` | *What needs me right now, and what is moving?* | 4 typed `Needs You` buckets + split lifecycle stages (compacted `Merge Train` / approved pill & `Done` 30m/24h rollup) | Workstream cards & typed-edge mini-DAGs (`Explore`); self-hosting `Pipeline` & `Project Health` (standalone `Flywheel`, §7.3). |
-| `Explore` (`2`) | `/?view=tasks&tab=explore` | *How does all the work relate?* | Workstream cards (Goal / Epic / Thread) + inline typed-edge dependency chains + facet slices | Inline human-action queue & live stage triage (`Global`); self-hosting `Pipeline` & `Project Health` (standalone `Flywheel`, §7.3). |
+| `Global` (`1`, default) | `/?view=tasks` or `&tab=global` | *What needs me right now, and what is moving?* | 4 typed `Needs You` buckets + split lifecycle stages (compacted `Merge Train` / approved pill & `Done` 30m/24h rollup) | Workstream cards & typed-edge mini-DAGs (`Explore`); execution funnel/lanes/trends (`Pipeline`, §7.3); `Project Health` (standalone `Flywheel`). |
+| `Explore` (`2`) | `/?view=tasks&tab=explore` | *How does all the work relate?* | Workstream cards (Goal / Epic / Thread) + inline typed-edge dependency chains + facet slices | Inline human-action queue & live stage triage (`Global`); execution funnel/lanes/trends (`Pipeline`, §7.3); `Project Health` (standalone `Flywheel`). |
+| `Pipeline` (`3`) | `/?view=tasks&tab=pipeline` | *How are tasks flowing through stages and lanes?* | 5 interlocking RTL-aware stage chevrons, 1:1 lanes (`Breaker`, `Workers`, `Submit`, `Promote`, `Cycle`) + inline controls, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell` | `Needs You` queue (`Global`); workstream DAG (`Explore`); `Project Health` suites, triaging, and autofixing (standalone `Flywheel`). |
 
 <!-- mdformat on -->
 
@@ -1220,11 +1237,14 @@ expandable inline typed-edge mini-DAG (zero 2D force-directed hairball canvas).
         workstream, scrolls and highlights the row, and opens or updates focus
         with `0ms` overhead.
 
-### 7.3 Page & Plugin Boundary — `Pipeline` & `Project Health` in `Flywheel`
+### 7.3 Tab 3 — `Pipeline` & Boundary with Standalone `Flywheel`
 
-`Tasks` has no third `Pipeline` tab and exposes no `/api/tasks/pipeline` route.
-Outcome management and self-hosting harness telemetry have distinct questions,
-data models, and plugin owners:
+`Tasks` owns the `Pipeline` tab (`/?view=tasks&tab=pipeline`, lazy-loaded via
+`plugins/tasks/ui/tasks_pipeline.ts`, `<= 80 KiB` gz, exposed via
+`tasks.pipeline`, `/tasks pipeline`, and the `>` omnibox) backed by
+`GET /api/tasks/pipeline` and `POST /api/tasks/pipeline/control`. Standalone
+`Flywheel` owns `Project Health` (suites and ratchets), triaging, and
+autofixing:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1232,8 +1252,8 @@ data models, and plugin owners:
 
 | Surface | Owning Plugin & Route | What It Answers & Owns | When `plugins/flywheel` Is Not Loaded |
 |---|---|---|---|
-| **`Tasks`** (`Global \| Explore` + list-detail drawer) | `plugins/tasks` — `/?view=tasks` (`tab=global \| explore`, `task=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/{id}`) | *What outcomes need me, what is moving, and how does the work relate?* Owns the 4 typed `Needs You` buckets, split lifecycle stages (including the collapsed expandable batch/approved pill), collapsed `Done` 30m/24h rollup, `Explore` workstream cards + typed-edge mini-DAG + facets, list-detail right drawer, and `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav. | **100% functional.** `merge_train` is `null`, `Needs You` renders "Nothing needs you — N running" (or "… M approved"), `Approved` renders "N approved · awaiting close — expand", and zero `/api/flywheel/*` calls or placeholders exist. |
-| **`Flywheel`** (`Pipeline` & `Project Health`) | `plugins/flywheel` — standalone `/?view=flywheel` (`flywheel.dashboard`, `/flywheel`, `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *How well is Impromptu itself (the self-hosting harness and automation) operating?* Owns operational `Pipeline` flow (stage funnel and dwell, queue pressure, lead-time and throughput telemetry, executor/source flow, `MergeTrain` and `PromoteTrain` batch execution, conflict-peel hotspots, and canary/LKG promotion & circuit-breaker health) plus `Project Health` (repo-generic health suites, monotonic ratchets, and on-demand runs). | **Omitted cleanly.** Zero nav slot, zero DOM pane, zero `/?view=flywheel` or `/flywheel` route/command, and zero empty or disabled stub anywhere in Workbench or `Tasks` ([`workbench.md`](workbench.md) §7.3). |
+| **`Tasks`** (`Global \| Explore \| Pipeline` + list-detail drawer) | `plugins/tasks` — `/?view=tasks` (`tab=global \| explore \| pipeline`, `task=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/pipeline{,/control}`, `/api/tasks/{id}`) | *What outcomes need me, how does work relate, and how are tasks flowing?* Owns the 4 typed `Needs You` buckets, split lifecycle stages, collapsed `Done` 30m/24h rollup, `Explore` workstream cards + mini-DAG + facets, `Pipeline` (5 interlocking RTL-aware chevrons with problem-only `--imp-warn`/`--imp-danger` cues, 1:1 `Breaker`/`Workers`/`Submit`/`Promote`/`Cycle` lanes with always-visible inline actions, folded `Submit` batch history + `lane:train` alias, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell`), list-detail right drawer, and `1`/`2`/`3`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav. | **100% functional.** `merge_train` is `null`, `Pipeline` stays error-free with live task stages/items/dwell, swarm `Breaker`/`Workers` telemetry and local dispatch/unpark controls, and calm unconfigured/disabled `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
+| **`Flywheel`** (`Project Health`, triage & autofix) | `plugins/flywheel` — standalone `/?view=flywheel` (`flywheel.dashboard`, `/flywheel`, `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *Is the project healthy, and what findings need triage or autofix?* Owns `Project Health` (repo-generic health suites, monotonic ratchets, and on-demand runs), triaging, and autofixing, plus backend `MergeTrain`/`PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. | **Omitted cleanly.** Zero nav slot, zero DOM pane, and zero `/?view=flywheel` or `/flywheel` route/command ([`workbench.md`](workbench.md) §7.3). |
 
 <!-- mdformat on -->
 
@@ -1241,14 +1261,13 @@ data models, and plugin owners:
 
 -   **Strict coupling boundary:** `plugins/tasks` carries zero crate dependency
     on `plugins/flywheel`, zero `plugins/tasks/ui -> plugins/flywheel/ui`
-    import, zero `flywheel_*` tag/state read, and zero `tasks.pipeline` widget
-    slot. When both plugins are loaded, cooperation is limited to §9.2's
-    optional `tasks.attention` triage contributor and optional `merge_train`
-    batch summary on `GET /api/tasks/summary`, plus plain URL deep links between
-    `/?view=flywheel` and `/?view=tasks` (e.g. clicking a task or batch in
-    `Flywheel` navigates to `/?view=tasks&task=<id>` or
-    `/?view=tasks&tab=global&status=approved&focus=batch:<id>` without changing
-    either plugin's standalone ownership).
+    import, and zero `flywheel_*` tag/state read. When both plugins are loaded,
+    cooperation is limited to §9.2's optional `tasks.attention` triage
+    contributor, optional `merge_train` batch summary on
+    `GET /api/tasks/summary`, capability-gated train projection and control
+    relay inside `ui/src/tasks_pipeline.rs`, and plain URL deep links between
+    `/?view=flywheel` and `/?view=tasks` (without changing either plugin's
+    standalone ownership).
 
 ### 7.4 Interaction Model: List-Detail Right Drawer, Keyboard & Mobile
 
@@ -1327,7 +1346,7 @@ Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
 
 | Key | Action in `Tasks` | Guard & Focus Behavior |
 |---|---|---|
-| `1` / `2` | Switch directly to `Global` (`1`) or `Explore` (`2`). | Updates `tab` (preserving per-tab saved filters and open `pin="docked"` drawer if any), latches the tab, and keeps `0ms` transition latency. (No `3` tab shortcut — `Tasks` is strictly 2-tab.) |
+| `1` / `2` / `3` | Switch directly to `Global` (`1`), `Explore` (`2`), or `Pipeline` (`3`). | Updates `tab` (preserving per-tab saved filters and open `pin="docked"` drawer if any), latches the tab, and keeps `0ms` transition latency via frame-0 `peekPage` SWR. |
 | `j` / `k` (and `ArrowDown` / `ArrowUp` when list-focused) | Move active cursor to next / previous visible navigable row (`Needs You` rows, expanded stage rows, `Merge Train` / `Todo` / `Done` pills, `Explore` workstream cards & expanded mini-DAG nodes). | Roving active row with crisp `:focus-visible` ring, `scrollIntoView({ block: 'nearest' })`, no wrap bounce; if the right drawer is already docked open, `j`/`k` keeps focus in `pane-tasks` until `Enter`. |
 | `Enter` | Open (or update) the list-detail right drawer (`task=<id>`) for the active task row; on a collapsed `Merge Train` batch pill, `Todo` pill, `Done` counter, or `Explore` workstream card, toggle expansion. | Saves trigger row & scroll offset; restores focus to that exact row when the drawer closes. |
 | `/` | Open and focus the page-scoped `<imp-omnibox mode="search">` overlay (`createWorkbenchPageSearch`). | Consumes the keystroke (`preventDefault` so literal `/` is not inserted); never interferes with global `/` slash commands when already inside the docked chat omnibox. |
@@ -1433,10 +1452,26 @@ Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
         in_train_count, unbatched_count, batches: [{ batch_id, phase, tier?,
         task_ids, count, base_rev?, target_rev?, started_at_ms }] } | null`,
         populated via an optional decoupled train-summary provider in `ui/src`
-        when enabled and `null` otherwise). (No `/api/tasks/pipeline` route —
-        self-hosting `Pipeline` and `Project Health` endpoints stay under
-        `/api/flywheel/*` for standalone `Flywheel` when `plugins/flywheel` is
-        loaded.)
+        when enabled and `null` otherwise).
+    -   `GET /api/tasks/pipeline` (`window=6h|24h|4d|7d`, `executor`, `source`,
+        `tz_offset_min`, `store_id`): viewer/store-scoped private weak `ETag`
+        / `304` (`Cache-Control: private, no-cache`,
+        `Vary: Accept-Encoding, Cookie, Authorization`) projecting all
+        non-container tasks across the 5 stages, 1:1 lanes, `Pipeline Items`,
+        and `Trends & Dwell`, cached client-side under
+        `(instanceId, principalHash, storeId)` with frame-0 `peekPage` SWR and
+        `<= 100 ms` sign-out wipe. When `plugins/flywheel` is disabled, returns
+        `200` with live task/swarm telemetry, `merge_train: null`, and
+        `configured: false` `Submit`/`Promote` lanes (no fake `0`s).
+    -   `POST /api/tasks/pipeline/control`: direct-human, untrusted/taint-free,
+        `DeviceScope::Owner`, RBAC-checked, `client_op_id`-idempotent control
+        router (`pause_dispatch`, `resume_dispatch`, `reset_breaker`,
+        `unpark_task`, `repark_task`, `unpark_all`, `pause_train`,
+        `resume_train`, `kick_train` incl. `override_culprit_rev` + `reason`).
+        Delegates to `flywheel/control` when `flywheel` is live (rewriting
+        `receipt.undo.endpoint` to `/api/tasks/pipeline/control`); otherwise
+        executes dispatch/unpark directly against the Store when `swarm` is
+        enabled and returns `409 train_unconfigured` for train actions.
     -   `GET /api/tasks/{id}` (full drawer payload: task, `attention`, typed
         `edges` with resolved titles/statuses, `change` + diff metadata,
         `review` history, and initial thread/activity slice), `POST /api/tasks`,
@@ -1569,7 +1604,7 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 |---|---|---|
 | `plugins/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved"]` in `plugins/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching an explicit `[swarm.dispatch]` selector (e.g. `channel` / `exec:swarm`), excluding `manual`, `parked`, `circuit-open`, and tasks with open `waiting:human:*`, `waiting:external:*`, or `waiting:*` targeting another principal — so personal `cos` or un-decomposed planning tasks are never grabbed by coding workers. `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
 | `plugins/services` | Zero dependency on `swarm` and zero `"waiting:"` strings. Emits `input.requested` / `input.responded`, `tool_access.requested` / `tool_access.resolved`, `elevation.{requested,approved,dropped,expired,consumed}` (with `inbox_node_id`, plus owner `handles` on pending open), `review.{requested,responded}`, `digest.{created,acknowledged}`, and `task.reviewed`; `plugins/swarm` observes those commit events (plus terminal request transitions) to attach/clear `waiting:human:<id>` and emit paired `wait.opened` / `wait.resolved`, with redundant `src/inbox.rs` wait-tag helpers removed. | Tasks and `swarm` wait queries run normally with zero `get_input` or approval request nodes (and standalone `services` works without `swarm`). |
-| `plugins/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) for `Pipeline` (how well Impromptu itself is operating — funnel, throughput, lead time, `MergeTrain` / `PromoteTrain`, conflict-peel hotspots, canary/LKG health) and `Project Health` suites/ratchets. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` view (`/?view=flywheel`, nav slot, pane, and `/flywheel`) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Global \| Explore` + list-detail drawer) runs at full fidelity, rendering "N approved · awaiting close — expand" and "Nothing needs you — N running" (or "… M approved"). |
+| `plugins/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) for `Project Health` suites/ratchets, triaging, and autofixing, plus backend `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` view (`/?view=flywheel`, nav slot, pane, and `/flywheel`) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Global \| Explore` + list-detail drawer) runs at full fidelity, rendering "N approved · awaiting close — expand" and "Nothing needs you — N running" (or "… M approved"). |
 | Optional `pulse` consumer | Zero `"waiting:"` strings in any `pulse` consumer or `tasks` (the unmounted `plugins/pulse` crate is currently absent from the workspace). `plugins/tasks` registers `pulse.collect.tasks` (pull, `door = "read"`, returning stale active tasks — consulting `swarm`'s optional wait hook to skip normal external waits when loaded — and pending proposals with stable `dedup_key`s) and emits `pulse.signal` (`digest` for stalls/proposals). `plugins/swarm` registers `pulse.collect.waiting` (non-tool pull `Func`, `on = []`, `door = "read"`, returning open `waiting:human:<id>` waits — or an explicit non-external `config.target` — via `WaitTarget` with `urgent` for P0 human waits and `digest` otherwise, skipping `waiting:external:*` and terminal nodes). | `pulse.collect.*` stays idle with zero dangling contract edges and `pulse.signal` is a safe no-op; optional `task_freshness` emits bounded `trace.task_nudge` on `cron.tick`. |
 | `plugins/feedback` | Zero `"waiting:"` strings (matching `plugins/knowledge`). `feedback_promote` creates a leaf `task` with `derived_from -> node:<feedback_id>` (retaining `promotes`/`addresses` and `promoted_task_id` alias during cutover). Agents may attach `waiting:<target>` to feedback nodes via `swarm`'s `set_waiting_on`, and `swarm` auto-clears leftover `waiting:*` on terminal `closed`/`archived`/`cancelled` status. | Feedback promotion simply does not run. |
 | `cos` & custom `AgentTypeId`s | Zero hardcoded `"lead"`/`"worker"`/`"reviewer"` checks in `plugins/tasks` (aligning with `specs/agent-types.md`). `cos` keeps private tasks in its isolated `cos` Store and reads/coordinates shared tasks in `main` via `store`, overriding `[plugins.tasks.badge]` in its own stack layer. | Standard single-Store defaults apply. |
@@ -1586,9 +1621,8 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 cross-plugin `plugins/<a>/ui -> plugins/<b>/ui` imports, and zero hidden peer
 tag, body, or state-key reads inside `plugins/tasks`. When `plugins/flywheel` is
 enabled, it **retains** its own standalone `Flywheel` page (`/?view=flywheel`,
-owning `Pipeline` — operational flow, merge/promote trains, conflict-peel
-hotspots, canary/LKG health, lead-time/throughput telemetry — and
-`Project Health` via `/api/flywheel/*` and `/api/flywheel/health*`) while
+owning `Project Health` suites/ratchets, triaging, and autofixing via
+`/api/flywheel/*` and `/api/flywheel/health*`) while
 optionally contributing: (1) `tasks.attention` items for
 `Global -> Needs You -> Triage` (external issues, PRs, health findings, and
 `shift_left` proposals with inline `Accept` / `Reject` / `Defer` via
@@ -1745,11 +1779,11 @@ filter) remains tracked separately before flipping this spec's overall status to
 | Task in both `Needs You` and a lifecycle stage (or matching `> 1` bucket) | Precedence `decision > review > triage > stalled` assigns at most one bucket; when unfiltered, rendered once in `Needs You` with its explicit `TaskStatus` badge while its stage header keeps the true total (`· K in Needs You`) matching `/api/tasks/summary`; filtering to a single `status` or `filter=stage:*` lists every matching task in its stage. |
 | `approved` leaf inside a partially done container or multi-task batch | Parent rolls up to `in_progress` (§3.5 rule 7), yet `Global` counts the leaf inside `Approved -> Merge Train`'s collapsed batch pill (`batch:<id> · K assembling/verifying`, expandable inline; "N approved · awaiting close — expand" when `flywheel` is absent) and `Explore`'s workstream progress bar keeps `approved` distinct. |
 | Inline `Defer` snooze vs. fresh escalation | Setting `deferred_until_ms > now_ms` suppresses the item from `Needs You` and `needs_you` badge until `now_ms >= deferred_until_ms` or a strictly newer `wait.opened`, `review.requested`, `circuit-open`, or conflict peel arrives. |
-| Legacy `tab=attention`, unknown `tab` (incl. `tab=pipeline`), or `/?view=flywheel` link | In `Tasks`, `tab=attention` and any unknown `tab` (including `tab=pipeline`) normalize via `replace` to `/?view=tasks&tab=global` preserving `task`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops). `/?view=flywheel` and `/flywheel` open standalone `Flywheel` directly when `plugins/flywheel` is loaded (never redirected into `Tasks`) and omit cleanly when `plugins/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
+| Legacy `tab=attention`, unknown `tab`, or `/?view=flywheel` link | In `Tasks`, `tab=attention` and any unknown `tab` normalize via `replace` to `/?view=tasks&tab=global` preserving `task`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops); `tab=pipeline` opens the `Pipeline` tab directly. `/?view=flywheel` and `/flywheel` open standalone `Flywheel` directly when `plugins/flywheel` is loaded and omit cleanly when `plugins/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
 | Remembered per-view filter matches `0` tasks on return | Restores the saved filter and active topbar `filter` indicator via `replace` and renders a calm filtered-empty `<imp-state-card>` with one-tap `Clear filter` (never looking like lost data); explicit clear or sign-out wipes the saved entry. |
 | `Explore` typed-edge aliases, missing `focus`, or cross-workstream blocker | Dual-reads `subtask_of`/`child_of` (and cutover `step_of`) plus `depends_on` and inverted `blocks` without duplicating tasks across workstreams; cross-workstream blockers appear in the critical-path badge and as clickable `↗` stub pills; missing/deleted `focus` shows a calm state with 1-tap return to root. |
-| Drawer open + keyboard `1`/`2`/`j`/`k`/`Enter`/`/`/`Escape` during text input | Opening/closing `tasks.detail` preserves exact `<imp-scroll>` offset, expanded batches/workstreams, and facets; `3` triggers no tab switch; single-key shortcuts are suppressed whenever focus is editable, IME is composing, modifiers are held, or a modal/search overlay is open. |
-| `plugins/flywheel` absent, disabled, or out of scope | Standalone `Flywheel` (`/?view=flywheel`, `Pipeline`, `Project Health`) omits completely with zero nav icon, pane, or `/api/flywheel/*` errors; `Tasks` (`Global \| Explore` + list-detail drawer) operates at full fidelity with `merge_train: null`, neutral `Approved` / empty `Needs You` copy, and out-of-scope `tasks.attention` triage widgets hidden cleanly. |
+| Drawer open + keyboard `1`/`2`/`3`/`j`/`k`/`Enter`/`/`/`Escape` during text input | Opening/closing `tasks.detail` preserves exact `<imp-scroll>` offset, expanded batches/workstreams, and facets; single-key shortcuts (`1`/`2`/`3`, `j`/`k`, `/`) are suppressed whenever focus is editable, IME is composing, modifiers are held, or a modal/search overlay is open. |
+| `plugins/flywheel` absent, disabled, or out of scope | Standalone `Flywheel` (`/?view=flywheel`, `Project Health`, triage, autofix) omits completely with zero nav icon, pane, or `/api/flywheel/*` errors; `Tasks` (`Global \| Explore \| Pipeline` + list-detail drawer) operates cleanly with `merge_train: null`, calm unconfigured `Submit`/`Promote` lanes in `Pipeline`, neutral `Approved` / empty `Needs You` copy, and out-of-scope `tasks.attention` triage widgets hidden cleanly. |
 | Personal / `cos` task in shared `main` Store | Excluded from coding `TaskDispatcher` unless it matches `[swarm.dispatch]`'s explicit selector and lacks `manual`; visible in `Tasks` (`Global \| Explore`), and `cos`-scoped views omit `flywheel` `tasks.attention` items. |
 
 <!-- mdformat on -->
@@ -1802,10 +1836,9 @@ filter) remains tracked separately before flipping this spec's overall status to
 
 ## 12. Non-Goals
 
--   Embedding `Pipeline` (funnel, throughput, lead time, merge/promote trains,
-    canary/LKG health) or `Project Health` inside `Tasks`, exposing
-    `/api/tasks/pipeline`, or retiring/redirecting standalone `/?view=flywheel`
-    (all owned by `plugins/flywheel`, §6.1 & §7.3).
+-   Embedding `Project Health` (suites, ratchets, triaging, and autofixing)
+    inside `Tasks` or retiring standalone `/?view=flywheel` (owned by
+    `plugins/flywheel`, §6.1 & §7.3).
 -   Interactive 2D force-directed graph canvas, Kanban board, Gantt timeline, or
     sprint/OKR ceremony in v1 (future lenses can layer over the same graph).
 -   Surfacing routine autonomous agent/reviewer/merge-train handoffs inside

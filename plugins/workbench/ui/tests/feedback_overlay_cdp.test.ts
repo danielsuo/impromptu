@@ -493,21 +493,27 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
           return oToBlob.call(this, cb, ...a);
         };
         try {
-          // (1) Open with stalled PNG encode: modal opens synchronously before XMLSerializer/toBlob,
-          //     collapsed shotBody stays unmounted, expanding early auto-mounts annotator on resolve.
+          // (1) Open with stalled PNG encode: lazy feedback.js opens modal before XMLSerializer/toBlob
+          //     (and synchronously once warmed on tap #2), collapsed shotBody stays unmounted, expanding early auto-mounts annotator on resolve.
           holdBlob = [];
           document.querySelector('#imp-wb-feedback-btn').click();
-          const d1 = document.querySelector('#workbench-feedback-dialog');
-          const openSync = Boolean(d1?.open && d1.dialogElement?.open);
           const serDuringClick = serCount;
           const toDataDuringClick = toDataCount;
           const elAnimCalls = elAnimCount;
+          let d1 = document.querySelector('#workbench-feedback-dialog');
+          if (!d1) {
+            for (let i = 0; i < 100 && !d1; i++) {
+              await new Promise(r => setTimeout(r, 10));
+              d1 = document.querySelector('#workbench-feedback-dialog');
+            }
+          }
+          const openBeforeCapture = Boolean(d1?.open && d1.dialogElement?.open);
           const shotBodyKidsCollapsed = d1?.querySelector('[data-part="screenshot-body"]')?.childElementCount ?? -1;
           const card1 = d1?.querySelector('[data-part="screenshot-card"]');
           const capturingAttr = card1?.dataset.capturing ?? '';
           const capturingLabel = d1?.querySelector('[data-part="shot-label"]')?.textContent ?? '';
           const removeVisibleWhileCapturing = Boolean(d1 && !d1.querySelector('[data-action="remove-screenshot"]')?.hidden);
-          const openBeforeToBlob = openSync && toBlobCount === 0;
+          const openBeforeToBlob = openBeforeCapture && toBlobCount === 0;
           d1?.querySelector('[data-action="toggle-screenshot"]')?.click();
           for (let i = 0; i < 100 && holdBlob.length === 0; i++) await new Promise(r => setTimeout(r, 20));
           const offscreenToBlobCalls = toBlobCount;
@@ -536,10 +542,11 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
           d1?.querySelector('[data-action="cancel"]')?.click();
           for (let i = 0; i < 80 && document.querySelector('imp-dialog[data-widget="workbench.feedback"]'); i++) await new Promise(r => setTimeout(r, 20));
 
-          // (2) Submit while capture is still in flight -> dismisses immediately, still attaches viewport.png.
+          // (2) Submit while capture is still in flight -> warmed chunk opens synchronously and dismisses immediately, still attaches viewport.png.
           holdBlob = [];
           document.querySelector('#imp-wb-feedback-btn').click();
           const d2 = document.querySelector('#workbench-feedback-dialog');
+          const openSync = Boolean(d2?.open && d2.dialogElement?.open);
           const i2 = d2?.querySelector('imp-input input');
           if (i2) { i2.value = 'fast-submit'; i2.dispatchEvent(new Event('input', { bubbles: true })); }
           d2?.querySelector('[data-action="submit"]')?.click();

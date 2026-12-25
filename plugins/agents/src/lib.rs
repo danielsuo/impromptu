@@ -379,10 +379,53 @@ fn apply_rpc_coordinator_config(
         }
     }
     if saw_layer {
-        let coordinator = serde_json::from_value::<AgentsCoordinatorConfig>(Value::Object(merged))
-            .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?
-            .validated()
-            .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?;
+        // The host merges top-level `[agents.<id>]` profile tables into `config` and
+        // `group_configs.agents.config` alongside `[plugins.agents]` (same plugin name).
+        // `AgentsCoordinatorConfig` has no object-valued fields, so peel off unknown object
+        // entries into a synthetic `[agents]` map and validate peer profiles fail-closed via
+        // `AgentsConfigSet::from_root_value` (while keeping wrong-typed known fields and unknown
+        // scalar/array keys in `merged` so `deny_unknown_fields` still rejects them, and
+        // `[plugins.agents]` itself is validated directly from `config_root` at boot and sync).
+        let schema_val = serde_json::to_value(schemars::schema_for!(AgentsCoordinatorConfig))
+            .map_err(|e| rerr(RpcErrorCode::InternalError, e.to_string()))?;
+        let Some(known_props) = schema_val.get("properties").and_then(Value::as_object) else {
+            return Err(rerr(
+                RpcErrorCode::InternalError,
+                "AgentsCoordinatorConfig schema must expose object properties",
+            ));
+        };
+        let mut agent_tables = serde_json::Map::new();
+        merged.retain(|k, v| {
+            if !known_props.contains_key(k) && v.is_object() {
+                agent_tables.insert(k.clone(), v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !agent_tables.is_empty() {
+            AgentsConfigSet::from_root_value(&serde_json::json!({ "agents": agent_tables }))
+                .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?;
+        }
+        let mut coordinator =
+            serde_json::from_value::<AgentsCoordinatorConfig>(Value::Object(merged))
+                .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?
+                .validated()
+                .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?;
+        // Defer `default_agent` until `agents/sync_runtimes` binds peer runtimes and profiles so
+        // registering runtimes one by one (e.g. `acp` before `claude`) does not fail mid-sync.
+        if let Some(def) = coordinator.default_agent.as_deref() {
+            let no_runtimes = coord.registry().list_runtimes().is_empty();
+            let pending_profile = agent_tables.contains_key(def)
+                && !coord
+                    .registry()
+                    .list_profiles()
+                    .iter()
+                    .any(|p| p.agent_id == def);
+            if no_runtimes || pending_profile {
+                coordinator.default_agent = None;
+            }
+        }
         let mut next = coord.registry().config();
         next.coordinator = coordinator;
         coord
@@ -792,7 +835,36 @@ pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
                 let mut warnings = c.sync_rpc_runtimes(&p.plugin_ids, caller).await;
                 if let Some(root) = p.config_root {
                     match AgentsConfigSet::from_root_value(&root) {
-                        Ok(cfg) => {
+                        Ok(mut cfg) => {
+                            let reg = c.registry();
+                            let mut deferred = Vec::new();
+                            cfg.agents.retain(|aid, prof| {
+                                if !prof.enabled || reg.runtime(&prof.runtime).is_some() {
+                                    true
+                                } else {
+                                    deferred.push((aid.clone(), prof.runtime.clone()));
+                                    false
+                                }
+                            });
+                            for (aid, rid) in &deferred {
+                                warnings.push(format!(
+                                    "agents.{aid}.runtime: deferred because runtime '{rid}' is not currently registered or running"
+                                ));
+                            }
+                            if let Some(def) = cfg.coordinator.default_agent.as_deref() {
+                                let deferred_profile = deferred.iter().any(|(aid, _)| aid == def);
+                                let deferred_preset =
+                                    cfg.coordinator.auto_register_default_presets
+                                        && !cfg.agents.contains_key(def)
+                                        && p.plugin_ids.iter().any(|id| id.trim() == def)
+                                        && reg.runtime(def).is_none();
+                                if deferred_profile || deferred_preset {
+                                    warnings.push(format!(
+                                        "plugins.agents.default_agent: deferred '{def}' until its runtime is registered"
+                                    ));
+                                    cfg.coordinator.default_agent = None;
+                                }
+                            }
                             if let Err(err) = c.apply_config(cfg) {
                                 warnings.push(err.to_string());
                             }
@@ -921,9 +993,11 @@ where
         None => AgentsConfigSet::default(),
     };
     // `from_root_value` already validated peer `[agents.<id>]` shapes and slugs fail-closed;
-    // defer binding them to runtimes until `agents/sync_runtimes` registers enabled peer runtime
-    // plugins and applies `config_root`, since zero runtimes are registered at plugin boot.
+    // defer binding them (and `default_agent`) to runtimes until `agents/sync_runtimes` registers
+    // enabled peer runtime plugins and applies `config_root`, since zero runtimes are registered
+    // at plugin boot and `sync_rpc_runtimes` registers runtimes incrementally.
     cfg.agents.clear();
+    cfg.coordinator.default_agent = None;
     let coord = Arc::new(AgentCoordinator::with_config(
         shared,
         Caller::agent(PLUGIN_NAME)?,

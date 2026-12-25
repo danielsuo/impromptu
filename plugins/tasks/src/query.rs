@@ -9,8 +9,8 @@ use crate::badge::{
     TaskBadgeSummary,
 };
 use crate::blocker::{
-    collect_unresolved_dep_refs, resolve_blocker_for_view, strip_raw_blocker_errors,
-    BlockerWaitRef,
+    collect_unresolved_dep_refs, resolve_blocker_for_node, resolve_blocker_for_view,
+    strip_raw_blocker_errors, BlockerWaitRef, TaskBlocker,
 };
 use crate::config::{
     BadgePreset, BadgeScope, BadgeTone, TaskBadgeConfig, TaskDefaultTab, TasksConfig,
@@ -20,27 +20,39 @@ use crate::projection::{
     build_origin_entry, build_prereq_entry, completed_at_ms_of, count_done_windows,
     deferred_until_ms_of, extract_task_areas, file_scopes_of, is_snoozed, project_workstreams,
     snippet_chars, stage_entered_ms_of, AttentionReason, MergeTrainSummary, NeedsYouCounts,
-    StageCounts, TaskAttention, TaskChangeView, TaskEdgeGraph, TaskEdgesView, TaskReviewView,
-    TaskTriageContext, TaskTriageItem, TaskTriageRelatedTask, WorkstreamView,
+    StageCounts, StallActorState, StallKind, TaskAttention, TaskChangeView, TaskEdgeGraph,
+    TaskEdgesView, TaskReviewView, TaskStallInfo, TaskTriageContext, TaskTriageItem,
+    TaskTriageRelatedTask, WorkstreamView,
 };
 use crate::types::{
     blocked_kind_of, has_open_decision, has_tag, is_container_node, parse_node_handle,
     status_of_node, validate_task_id, BlockedKind, TaskGetResp, TaskListView, TaskReadiness,
-    TaskStatus, EDGE_KIND_DERIVED_FROM, TAG_CIRCUIT_OPEN, TAG_PREFIX_CHANNEL, TAG_SUPERSEDED,
-    TAG_TASK, TAG_TASK_PROPOSAL,
+    TaskStatus, EDGE_KIND_DERIVED_FROM, EDGE_KIND_REPLIES_TO, TAG_BRANCH, TAG_CIRCUIT_OPEN,
+    TAG_MESSAGE, TAG_PREFIX_CHANNEL, TAG_SUPERSEDED, TAG_TASK, TAG_TASK_ACTIVITY,
+    TAG_TASK_PROPOSAL,
 };
+use impromptu_store::backend::{StoreRead, StoreReadResult};
 use impromptu_store::{Caller, CommitOp, Handle, Node, Precondition, Store};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const DEFAULT_TASK_LIST_LIMIT: usize = 100;
 pub const MAX_TASK_LIST_LIMIT: usize = 500;
 pub const MAX_TASK_SNIPPET_CHARS: usize = 240;
+/// Canonical recipient handle woken by `POST /api/tasks/{id}/nudge`.
+pub const TASK_NUDGE_TARGET: &str = "role:lead";
+/// Minimum interval between repeated unblock nudges for the same task (5 minutes).
+pub const TASK_NUDGE_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
+/// Maximum future clock skew tolerated when honoring a stored `last_nudged_at_ms`.
+pub(crate) const TASK_NUDGE_MAX_SKEW_MS: i64 = 60_000;
+const MAX_ACTIVITY_THREAD_HOPS: usize = 8;
+const MAX_NUDGE_FIELD_BYTES: usize = 240;
 
 const PASSTHROUGH_BODY_KEYS: &[&str] = &[
     "created_ms",
     "active_form_at_ms",
+    "last_nudged_at_ms",
     "parked_reason",
     "origin_message_id",
     "origin_thread_id",
@@ -197,6 +209,437 @@ pub fn resolve_live_discussion_target(
         .map(|n| node_channel_name(n).unwrap_or_else(|| "main".to_string()))
         .or_else(|| node_channel_name(task));
     Ok((live_tid, channel))
+}
+
+fn is_human_principal_str(raw: &str) -> bool {
+    raw.trim().to_ascii_lowercase().starts_with("human:")
+}
+
+fn node_belongs_to_task(node: &Node, task_id: &str) -> bool {
+    non_empty_str(&node.body, "task_id") == Some(task_id)
+        || non_empty_str(&node.body, "node_id") == Some(task_id)
+}
+
+fn is_dedicated_task_activity_root(node: &Node, task_id: &str) -> bool {
+    if has_tag(&node.tags, "flywheel_task_root") || has_tag(&node.tags, TAG_TASK_ACTIVITY) {
+        return non_empty_str(&node.body, "task_id")
+            .or_else(|| non_empty_str(&node.body, "node_id"))
+            .is_none_or(|id| id == task_id);
+    }
+    if !node_belongs_to_task(node, task_id) {
+        return false;
+    }
+    if node.body.get("task_activity_root").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let prefix = format!("[task] {task_id} ");
+    node.body
+        .get("text")
+        .or_else(|| node.body.get("body"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim_start().starts_with(&prefix))
+}
+
+fn collect_forbidden_origin_ids(store: &Store, task: &Node) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for key in ["origin_message_id", "origin_thread_id", "source_item_id"] {
+        if let Some(raw) = non_empty_str(&task.body, key) {
+            let clean = parse_node_handle(raw).unwrap_or(raw);
+            out.insert(clean.to_string());
+        }
+    }
+    for edge in store.edge_list_kind(Some(&task.id), None, Some(EDGE_KIND_DERIVED_FROM))? {
+        if let Some(id) = parse_node_handle(&edge.dst) {
+            out.insert(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn activity_parent_ref(node: &Node) -> Option<String> {
+    [
+        EDGE_KIND_REPLIES_TO,
+        crate::migrate::LEGACY_EDGE_REPLY_TO,
+        "replyTo",
+        "parent_id",
+        "parentId",
+        "thread_id",
+        "threadId",
+    ]
+    .iter()
+        .find_map(|k| {
+            let raw = non_empty_str(&node.body, k)?;
+            let clean = parse_node_handle(raw).unwrap_or(raw);
+            (clean != node.id).then(|| clean.to_string())
+        })
+}
+
+/// Validates a candidate activity thread ID and walks to its live root, returning `None`
+/// whenever any hop is missing/deleted, cyclic, an origin/feedback/task/branch node, or a
+/// human-authored non-activity thread.
+pub(crate) fn resolve_safe_activity_root(
+    store: &Store,
+    task: &Node,
+    candidate_id: &str,
+    require_task_bound: bool,
+) -> Result<Option<Node>, String> {
+    let forbidden = collect_forbidden_origin_ids(store, task)?;
+    let discussion_id = non_empty_str(&task.body, "discussion_thread_id")
+        .map(|raw| parse_node_handle(raw).unwrap_or(raw));
+    let mut cur_id = parse_node_handle(candidate_id).unwrap_or(candidate_id).trim().to_string();
+    if cur_id.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = BTreeSet::new();
+    let mut root: Option<Node> = None;
+    for _ in 0..MAX_ACTIVITY_THREAD_HOPS {
+        if forbidden.contains(&cur_id) || !seen.insert(cur_id.clone()) {
+            return Ok(None);
+        }
+        let Some(node) = store.node_get(&cur_id)?.filter(|n| !n.deleted) else {
+            return Ok(None);
+        };
+        if has_tag(&node.tags, "feedback")
+            || has_tag(&node.tags, TAG_TASK)
+            || has_tag(&node.tags, TAG_BRANCH)
+        {
+            return Ok(None);
+        }
+        let parent = match activity_parent_ref(&node) {
+            Some(p) => Some(p),
+            None => store
+                .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_REPLIES_TO))?
+                .into_iter()
+                .find_map(|e| {
+                    parse_node_handle(&e.dst)
+                        .filter(|id| *id != node.id)
+                        .map(str::to_string)
+                }),
+        };
+        match parent {
+            Some(parent) => cur_id = parent,
+            None => {
+                root = Some(node);
+                break;
+            }
+        }
+    }
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    if !has_tag(&root.tags, TAG_MESSAGE) {
+        return Ok(None);
+    }
+    let dedicated = is_dedicated_task_activity_root(&root, &task.id);
+    if discussion_id == Some(root.id.as_str()) && !dedicated {
+        return Ok(None);
+    }
+    let human_authored = is_human_principal_str(&root.owner)
+        || non_empty_str(&root.body, "author").is_some_and(is_human_principal_str);
+    if human_authored && !dedicated {
+        return Ok(None);
+    }
+    if require_task_bound && !dedicated && !node_belongs_to_task(&root, &task.id) {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
+/// Resolves a task's live canonical activity thread root ID and target channel, strictly
+/// excluding origin messages/threads, `derived_from` roots, feedback nodes, isolated branches,
+/// and human-authored non-activity threads. Returns `(None, task_channel)` when a fresh
+/// dedicated activity thread should be created and bound.
+pub fn resolve_live_activity_target(
+    store: &Store,
+    task: &Node,
+) -> Result<(Option<String>, Option<String>), String> {
+    let mut live_root = match task_activity_thread_id(task) {
+        Some(tid) => resolve_safe_activity_root(store, task, &tid, false)?,
+        None => None,
+    };
+    if live_root.is_none() {
+        if let Some(tid) = non_empty_str(&task.body, "thread_id") {
+            live_root = resolve_safe_activity_root(store, task, tid, true)?;
+        }
+    }
+    let live_tid = live_root.as_ref().map(|n| n.id.clone());
+    let channel = live_root
+        .as_ref()
+        .map(|n| node_channel_name(n).unwrap_or_else(|| "main".to_string()))
+        .or_else(|| node_channel_name(task));
+    Ok((live_tid, channel))
+}
+
+/// Returns a task's stored positive `last_nudged_at_ms` timestamp, if present.
+pub fn last_nudged_at_ms_of(node: &Node) -> Option<i64> {
+    node.body.get("last_nudged_at_ms").and_then(Value::as_i64).filter(|&v| v > 0)
+}
+
+/// Returns the active unblock-nudge cooldown deadline (`last + TASK_NUDGE_COOLDOWN_MS`) when
+/// `node` was nudged within the cooldown window (ignoring implausible far-future timestamps).
+pub fn task_nudge_cooldown_until_ms(node: &Node, now_ms: i64) -> Option<i64> {
+    let last = last_nudged_at_ms_of(node)?;
+    if last > now_ms.saturating_add(TASK_NUDGE_MAX_SKEW_MS) {
+        return None;
+    }
+    let until = last.saturating_add(TASK_NUDGE_COOLDOWN_MS);
+    (now_ms < until).then_some(until)
+}
+
+/// Authoritative server-side inputs for formatting an unblock nudge message to `role:lead`.
+pub struct TaskNudgeContext<'a> {
+    pub task: &'a Node,
+    pub attention: Option<&'a TaskAttention>,
+    pub blocker: Option<&'a TaskBlocker>,
+    pub change: Option<&'a TaskChangeView>,
+    pub unresolved_deps: &'a [String],
+    pub waiting_on: &'a [String],
+    pub unblocks_count: usize,
+    pub requested_by: &'a str,
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let (mut best, mut cur) = (0usize, 0usize);
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+fn format_step_progress(task: &Node, status: TaskStatus) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(steps) = task.body.get("steps").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let done = steps
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| {
+                let t = s.trim_start();
+                t.starts_with("[x]") || t.starts_with("[X]")
+            })
+            .count();
+        parts.push(format!("{done}/{} steps done", steps.len()));
+    }
+    if status != TaskStatus::Blocked {
+        if let Some(af) = non_empty_str(&task.body, "active_form") {
+            parts.push(af.to_string());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Formats a structured `[unblock]` nudge message with all task-derived diagnostic fields
+/// enclosed inside a single CommonMark fenced code block so embedded `@` tokens never fire
+/// accidental mentions or break out of field lines.
+pub fn format_task_unblock_nudge(ctx: &TaskNudgeContext<'_>) -> String {
+    let task = ctx.task;
+    let status = status_of_node(task);
+    let prio = task.body.get("priority").and_then(Value::as_u64).unwrap_or(2).min(4);
+    let mut lines = Vec::new();
+    let mut push_field = |key: &str, raw: &str| {
+        if let Some(val) = flatten_single_line_bytes(raw, MAX_NUDGE_FIELD_BYTES) {
+            lines.push(format!("{key}: {val}"));
+        }
+    };
+    push_field("task_id", &task.id);
+    if let Some(title) = non_empty_str(&task.body, "title") {
+        push_field("title", title);
+    }
+    push_field("status", &format!("{} (P{prio})", status.as_str()));
+    if let Some(att) = ctx.attention {
+        if att.reason == AttentionReason::Stalled {
+            let kind = match att.stall_kind {
+                Some(StallKind::RetryCapped) => "retry_capped",
+                Some(StallKind::ConflictPeeled) => "conflict_peeled",
+                Some(StallKind::IdlePastSla) => "idle_past_sla",
+                None => "stalled",
+            };
+            let label = att.stall.as_ref().and_then(|s| s.label.as_deref()).unwrap_or("Stalled");
+            push_field("stall", &format!("{kind} — {label} — {}", att.ask));
+            if let Some(stall) = att.stall.as_ref() {
+                if let Some(ref cause) = stall.cause {
+                    push_field("cause", cause);
+                }
+                if !stall.conflict_files.is_empty() {
+                    let shown = stall.conflict_files.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                    let more = stall.conflict_files.len().saturating_sub(3);
+                    let txt = if more > 0 { format!("{shown} (+{more} more)") } else { shown };
+                    push_field("conflicts", &txt);
+                }
+                if let Some(ref actor) = stall.actor {
+                    let st = match stall.actor_state {
+                        Some(StallActorState::Working) => "working",
+                        Some(StallActorState::Idle) => "idle",
+                        Some(StallActorState::Stale) => "stale",
+                        Some(StallActorState::Offline) => "offline",
+                        None => "unknown",
+                    };
+                    push_field("actor", &format!("{actor} ({st})"));
+                }
+            }
+        } else {
+            push_field("attention", &format!("{} — {}", att.reason.as_str(), att.ask));
+        }
+    }
+    if let Some(bk) = blocked_kind_of(task) {
+        push_field("blocked_kind", bk.as_str());
+    }
+    if let Some(blk) = ctx.blocker {
+        push_field("blocker", &format!("{} — {}", blk.label, blk.summary));
+    }
+    if !ctx.unresolved_deps.is_empty() {
+        push_field("unresolved_deps", &ctx.unresolved_deps.join(", "));
+    }
+    if let Some(prog) = format_step_progress(task, status) {
+        push_field("progress", &prog);
+    }
+    if let Some(ch) = ctx.change {
+        if let Some(ref pc) = ch.pending_change {
+            push_field("pending_change", pc);
+        }
+        if let Some(ref sc) = ch.submitted_change {
+            push_field("submitted_change", sc);
+        }
+    }
+    if ctx.unblocks_count > 0 {
+        push_field("unblocks", &ctx.unblocks_count.to_string());
+    }
+    if !ctx.waiting_on.is_empty() {
+        push_field("waiting_on", &ctx.waiting_on.join(", "));
+    }
+    push_field("requested_by", ctx.requested_by);
+    let block = lines.join("\n");
+    let fence = "`".repeat(max_backtick_run(&block).max(2) + 1);
+    let id_ticks = "`".repeat(max_backtick_run(&task.id) + 1);
+    format!(
+        "[unblock] Please investigate and unblock {id_ticks}{}{id_ticks} (`{}`, P{prio}).\n\n{fence}text\n{block}\n{fence}",
+        task.id,
+        status.as_str(),
+    )
+}
+
+/// Strict request body for `POST /api/tasks/{id}/nudge` (after envelope stripping).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskNudgeReq {
+    pub task_id: String,
+}
+
+/// Synthetic `CommitOp` pair used by host RBAC / channel-ACL pre-flight checks before posting
+/// an unblock nudge (task `last_nudged_at_ms` patch + target-channel message write).
+pub fn plan_task_nudge_rbac_ops(
+    task_id: &str,
+    actor: &str,
+    channel: &str,
+    now_ms: i64,
+) -> [CommitOp; 2] {
+    [
+        CommitOp::PatchNode {
+            id: task_id.to_string(),
+            patch: json!({ "last_nudged_at_ms": now_ms }),
+            actor: actor.to_string(),
+        },
+        CommitOp::PutNode {
+            id: None,
+            tags: vec![TAG_MESSAGE.to_string(), format!("{TAG_PREFIX_CHANNEL}{channel}")],
+            owner: actor.to_string(),
+            body: json!({ "body": "[unblock]", "node_id": task_id, "channel": channel }),
+        },
+    ]
+}
+
+/// Pre-projected inputs for resolving dependency/blocker context and formatting a nudge body.
+pub struct TaskNudgeBodyInput<'a> {
+    pub task: &'a Node,
+    pub graph: &'a TaskEdgeGraph,
+    pub attention: Option<&'a TaskAttention>,
+    pub change: Option<&'a TaskChangeView>,
+    pub wait_refs: &'a [BlockerWaitRef<'a>],
+    pub waiting_on: &'a [String],
+    pub unblocks_count: usize,
+    pub requested_by: &'a str,
+}
+
+/// Snapshots `task`'s prerequisites, resolves its authoritative blocker, and formats the
+/// structured `[unblock]` nudge message.
+pub fn build_task_unblock_nudge_body(
+    store: &Store,
+    inp: &TaskNudgeBodyInput<'_>,
+) -> Result<String, String> {
+    let edges = inp.graph.edges_for(&inp.task.id);
+    let dep_nodes = snapshot_nodes_map(store, &edges.depends_on)?;
+    let dep_refs = collect_unresolved_dep_refs(&edges.depends_on, &dep_nodes);
+    let unresolved_deps: Vec<String> = dep_refs.iter().map(|d| d.id.to_string()).collect();
+    let blocker = resolve_blocker_for_node(inp.task, false, inp.wait_refs, &dep_refs, false);
+    Ok(format_task_unblock_nudge(&TaskNudgeContext {
+        task: inp.task,
+        attention: inp.attention,
+        blocker: blocker.as_ref(),
+        change: inp.change,
+        unresolved_deps: &unresolved_deps,
+        waiting_on: inp.waiting_on,
+        unblocks_count: inp.unblocks_count,
+        requested_by: inp.requested_by,
+    }))
+}
+
+/// Records the earliest strictly-future expiry timestamp (`ts > now_ms`) into `dst`.
+pub fn record_future_expiry(dst: &mut Option<i64>, ts: Option<i64>, now_ms: i64) {
+    if let Some(t) = ts.filter(|&t| t > now_ms) {
+        *dst = Some(dst.map_or(t, |cur| cur.min(t)));
+    }
+}
+
+fn normalize_agent_candidate(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches('@');
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = t.split_once(':') {
+        let bare = rest.trim();
+        return (prefix.eq_ignore_ascii_case("agent") && !bare.is_empty())
+            .then(|| format!("agent:{bare}"));
+    }
+    Some(format!("agent:{t}"))
+}
+
+/// Selects the best candidate `agent:<id>` principal to probe for a stalled task's liveness.
+pub fn stall_actor_candidate(
+    node: &Node,
+    graph: &TaskEdgeGraph,
+    stall: &TaskStallInfo,
+) -> Option<String> {
+    let status = status_of_node(node);
+    let pick_set = |m: &BTreeMap<String, BTreeSet<String>>| {
+        m.get(&node.id)
+            .and_then(|s| s.iter().rev().find_map(|v| normalize_agent_candidate(v)))
+    };
+    match status {
+        TaskStatus::InReview => non_empty_str(&node.body, "dispatched_reviewer")
+            .and_then(normalize_agent_candidate)
+            .or_else(|| pick_set(&graph.review_by))
+            .or_else(|| pick_set(&graph.working_on)),
+        TaskStatus::Approved if stall.stage.as_deref() != Some("dispatch") => {
+            pick_set(&graph.working_on)
+        }
+        _ => {
+            let dispatched = non_empty_str(&node.body, "dispatched_worker")
+                .and_then(normalize_agent_candidate);
+            let active = graph.working_on.get(&node.id).and_then(|s| {
+                if let Some(ref dw) = dispatched {
+                    if s.iter().any(|v| normalize_agent_candidate(v).as_ref() == Some(dw)) {
+                        return Some(dw.clone());
+                    }
+                }
+                s.iter().rev().find_map(|v| normalize_agent_candidate(v))
+            });
+            active.or(dispatched).or_else(|| pick_set(&graph.assigned_to))
+        }
+    }
 }
 
 /// Separates a task's human-facing discussion thread from a distinct `activity_thread_id`
@@ -1487,4 +1930,186 @@ pub fn finalize_triage_items(
         ctx.related_tasks = tasks_out;
     }
     Ok(())
+}
+
+const MAX_TRIAGE_DETAIL_CHARS: usize = 1_200;
+
+fn is_terminal_binding_phase(body: &Value) -> bool {
+    non_empty_str(body, "execution_phase")
+        .is_some_and(|p| p.eq_ignore_ascii_case("landed") || p.eq_ignore_ascii_case("cancelled"))
+}
+
+fn strip_triage_boilerplate(raw: &str) -> String {
+    const HEADERS: &[&str] = &[
+        "Suite:", "Gate:", "Severity:", "Findings:", "Regressions:",
+        "Fingerprint:", "Location:", "Affected findings:",
+    ];
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || HEADERS.iter().any(|h| t.starts_with(h)) {
+            continue;
+        }
+        let t = t.strip_prefix("Detail:").map(str::trim).unwrap_or(t);
+        if !t.is_empty() {
+            lines.push(t);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Parameters for [`read_pending_triage_items`].
+pub struct PendingTriageReadOpts<'a> {
+    pub binding_tag: &'a str,
+    pub limit: usize,
+    pub now_ms: i64,
+}
+
+/// Reads pending and defer-expired peer triage binding nodes for a caller-supplied
+/// `binding_tag`, delegating watch registration, action-path encoding, and URL sanitization to
+/// the host so `plugins/tasks` stays decoupled from sibling triage owners.
+pub fn read_pending_triage_items(
+    store: &Store,
+    opts: PendingTriageReadOpts<'_>,
+    mut on_seen_id: impl FnMut(&str),
+    action_path: impl Fn(&str) -> String,
+    sanitize_url: impl Fn(Option<&str>) -> Option<String>,
+) -> Result<(Vec<TaskTriageItem>, Option<i64>), String> {
+    let cap = opts.limit.clamp(1, 100);
+    let exclude_tags = vec!["phase:landed".to_string(), "phase:cancelled".to_string()];
+    let reads = ["triage:pending", "triage:deferred"]
+        .into_iter()
+        .map(|tag| StoreRead::Nodes {
+            owner: None,
+            tags: vec![opts.binding_tag.to_string(), tag.to_string()],
+            any_tags: Vec::new(),
+            exclude_tags: exclude_tags.clone(),
+            order_by: None,
+            limit: Some(cap),
+        })
+        .collect();
+    let snap = store.read_snapshot(reads)?;
+    let mut nodes = Vec::new();
+    for res in snap.results {
+        let StoreReadResult::Nodes(batch) = res else {
+            return Err("unexpected Snapshot result for triage bindings".into());
+        };
+        nodes.extend(batch);
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut next_expiry_ms = None;
+    for n in nodes {
+        if out.len() >= cap {
+            break;
+        }
+        if n.deleted || !seen.insert(n.id.clone()) || is_terminal_binding_phase(&n.body) {
+            continue;
+        }
+        on_seen_id(&n.id);
+        let b = &n.body;
+        let state = b.pointer("/triage_state/state").and_then(Value::as_str).unwrap_or("pending");
+        let re_triage_reason = if state.eq_ignore_ascii_case("pending") {
+            b.get("triage_state").and_then(|ts| non_empty_str(ts, "re_triage_reason")).map(str::to_string)
+        } else if state.eq_ignore_ascii_case("deferred") {
+            let Some(until) = b.pointer("/triage_state/until_ms").and_then(Value::as_i64) else {
+                continue;
+            };
+            if opts.now_ms < until {
+                record_future_expiry(&mut next_expiry_ms, Some(until), opts.now_ms);
+                continue;
+            }
+            Some("defer_expired".to_string())
+        } else {
+            continue;
+        };
+        let id = non_empty_str(b, "binding_id").unwrap_or(&n.id).to_string();
+        let title = non_empty_str(b, "title").unwrap_or(&id).to_string();
+        let source = non_empty_str(b, "source_name").unwrap_or("external").to_string();
+        let kind = match b.get("item_kind") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Object(o)) => o
+                .get("custom")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&source)
+                .to_string(),
+            _ => source.clone(),
+        };
+        let trusted = b.get("trusted_author").and_then(Value::as_bool).unwrap_or(false);
+        let labels: Vec<String> = b
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let scopes = file_scopes_of(&n);
+        let areas = extract_task_areas(&labels, &scopes);
+        let raw_body = non_empty_str(b, "body").unwrap_or("");
+        let stripped = strip_triage_boilerplate(raw_body);
+        let ask = stripped
+            .lines()
+            .next()
+            .map(|l| {
+                let flat = l.trim_start_matches("- ").split_whitespace().collect::<Vec<_>>().join(" ");
+                snippet_chars(&flat, 200)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| title.clone());
+        let meta = b.get("metadata").unwrap_or(&Value::Null);
+        let mut ctx = meta
+            .get("triage_context")
+            .and_then(|v| serde_json::from_value::<TaskTriageContext>(v.clone()).ok())
+            .unwrap_or_else(|| {
+                let mut related_task_ids = Vec::new();
+                if trusted {
+                    if let Some(arr) = meta.get("sample_task_ids").and_then(Value::as_array) {
+                        for id_s in arr.iter().filter_map(Value::as_str) {
+                            collect_task_refs(id_s, &mut related_task_ids);
+                        }
+                    }
+                    collect_task_refs(&title, &mut related_task_ids);
+                    collect_task_refs(raw_body, &mut related_task_ids);
+                }
+                let is_auto = trusted
+                    && (kind.eq_ignore_ascii_case("health_finding")
+                        || kind.eq_ignore_ascii_case("shift_left_ratchet"));
+                TaskTriageContext {
+                    automated: is_auto,
+                    rule_id: non_empty_str(meta, "gate_id")
+                        .or_else(|| non_empty_str(meta, "rule_id"))
+                        .map(str::to_string),
+                    severity: non_empty_str(meta, "severity").map(str::to_string),
+                    summary: (ask != title).then(|| ask.clone()),
+                    finding_count: meta.get("finding_count").and_then(Value::as_u64).map(|v| v as usize),
+                    occurrence: meta.get("occurrence").and_then(Value::as_u64),
+                    detail: (!stripped.is_empty() && stripped != title)
+                        .then(|| snippet_chars(&stripped, MAX_TRIAGE_DETAIL_CHARS)),
+                    file_scopes: scopes.into_iter().take(12).collect(),
+                    related_task_ids,
+                    last_seen_at: b.get("updated_at_ms").and_then(Value::as_i64).filter(|&t| t > 0),
+                    ..Default::default()
+                }
+            });
+        if ctx.re_triage_reason.is_none() {
+            ctx.re_triage_reason = re_triage_reason;
+        }
+        out.push(TaskTriageItem {
+            action_path: Some(action_path(&id)),
+            expected_revision: non_empty_str(b, "revision_fingerprint").map(str::to_string),
+            id,
+            title,
+            ask,
+            source,
+            kind,
+            author: non_empty_str(b, "author").map(str::to_string),
+            trusted,
+            priority: b.get("priority").and_then(Value::as_i64).unwrap_or(2).clamp(0, 4) as u8,
+            areas,
+            url: sanitize_url(non_empty_str(b, "url")),
+            updated_at: b.get("created_at_ms").and_then(Value::as_i64).unwrap_or(n.updated_at),
+            context: Some(ctx),
+        });
+    }
+    Ok((out, next_expiry_ms))
 }

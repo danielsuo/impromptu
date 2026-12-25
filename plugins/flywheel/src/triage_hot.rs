@@ -207,35 +207,79 @@ pub fn build_triage_list_payload(
         })
         .collect();
 
-    let mut executors = vec![json!({
-        "id": "impromptu",
-        "label": "Impromptu",
-        "kind": "impromptu",
-        "available": true,
-    })];
+    let mut executors: Vec<Value> = Vec::new();
+    let has_explicit_impromptu = config
+        .executors
+        .iter()
+        .any(|e| e.id.trim().eq_ignore_ascii_case("impromptu"));
+    if !has_explicit_impromptu {
+        executors.push(json!({
+            "id": "impromptu",
+            "label": "Impromptu",
+            "kind": "impromptu",
+            "enabled": true,
+            "available": true,
+            "stack_layer": Value::Null,
+            "shadowed_layers": [],
+        }));
+    }
     for ex in &config.executors {
         let id = ex.id.trim();
-        if id.is_empty() || id.eq_ignore_ascii_case("impromptu") || !ex.enabled {
+        if id.is_empty() || !ex.enabled {
             continue;
         }
         executors.push(json!({
             "id": id,
             "label": ex.label.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| title_case_token(id)),
-            "kind": ex.kind.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "external".to_string()),
+            "kind": ex.effective_kind().to_ascii_lowercase(),
+            "enabled": ex.enabled,
             "available": true,
+            "stack_layer": ex.stack_layer,
+            "shadowed_layers": ex.shadowed_layers,
         }));
     }
 
+    let cfg_sources_by_id: BTreeMap<String, &crate::config::FlywheelSourceConfig> = config
+        .sources
+        .iter()
+        .map(|s| (s.id.trim().to_ascii_lowercase(), s))
+        .collect();
     let sources: Vec<Value> = source_labels
         .into_iter()
         .map(|(id, (label, kind))| {
             let p_cnt = pending_by_source.get(&id).copied().unwrap_or(0);
-            json!({
-                "id": id,
-                "label": label,
-                "kind": kind,
-                "pending_count": p_cnt,
-            })
+            if let Some(cs) = cfg_sources_by_id.get(&id) {
+                let eff_exec = cs
+                    .executor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| config.resolve_source_executor(cs))
+                    .unwrap_or(crate::config::DEFAULT_IMPROMPTU_EXECUTOR_ID);
+                json!({
+                    "id": id,
+                    "label": label,
+                    "kind": cs.effective_kind().to_ascii_lowercase(),
+                    "triage": cs.triage.as_str(),
+                    "executor": eff_exec,
+                    "enabled": cs.enabled,
+                    "stack_layer": cs.stack_layer,
+                    "shadowed_layers": cs.shadowed_layers,
+                    "pending_count": p_cnt,
+                })
+            } else {
+                json!({
+                    "id": id,
+                    "label": label,
+                    "kind": kind,
+                    "triage": "manual",
+                    "executor": crate::config::DEFAULT_IMPROMPTU_EXECUTOR_ID,
+                    "enabled": true,
+                    "stack_layer": Value::Null,
+                    "shadowed_layers": [],
+                    "pending_count": p_cnt,
+                })
+            }
         })
         .collect();
 

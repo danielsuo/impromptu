@@ -971,7 +971,7 @@ pub fn compute_metric_agg_f64(agg: MetricAgg, samples: &[f64]) -> Option<f64> {
         }
         MetricAgg::Avg => {
             let (sum, n) = finite().fold((0.0f64, 0usize), |(s, c), v| (s + v, c + 1));
-            (n > 0 && sum.is_finite()).then(|| sum / (n as f64)).filter(|v| v.is_finite()).map(norm_zero)
+            (n > 0 && sum.is_finite()).then_some(sum / (n as f64)).filter(|v| v.is_finite()).map(norm_zero)
         }
         MetricAgg::Min => finite().reduce(f64::min).map(norm_zero),
         MetricAgg::Max => finite().reduce(f64::max).map(norm_zero),
@@ -1281,7 +1281,7 @@ impl<'a> Compiler<'a> {
 
     fn lower_store_read(&self, name: &str, read: &StoreRead, src: &StoreReadFilter) -> Result<Option<UiQuerySpec>, ViewCompileError> {
         match read {
-            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, order_by, limit } => {
                 let (mut out_owner, mut out_tags) = (owner.clone(), clean_tag_vec(tags)?);
                 for c in &src.r#where {
                     match (c.path.trim(), c.op, &c.value) {
@@ -1299,7 +1299,15 @@ impl<'a> Compiler<'a> {
                     tags: out_tags,
                     any_tags: clean_tag_vec(any_tags)?,
                     exclude_tags: clean_tag_vec(exclude_tags)?,
-                    order_by: src.sort.as_ref().and_then(lower_node_order_by),
+                    order_by: src.sort.as_ref().and_then(lower_node_order_by).or_else(|| {
+                        let (field, dir) = match (*order_by)? {
+                            impromptu_store::NodeOrderBy::UpdatedAtDesc => ("updated_at", "desc"),
+                            impromptu_store::NodeOrderBy::UpdatedAtAsc => ("updated_at", "asc"),
+                            impromptu_store::NodeOrderBy::IdAsc => ("id", "asc"),
+                            impromptu_store::NodeOrderBy::IdDesc => ("id", "desc"),
+                        };
+                        Some(NodeOrderBy { field: field.into(), dir: dir.into() })
+                    }),
                     limit: *limit,
                 }))
             }

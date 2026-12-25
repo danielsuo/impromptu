@@ -181,7 +181,7 @@ describe('provider_onboarding pure contracts', () => {
     );
   });
 
-  it('createHttpProviderSetupApi sends no-store requests to setup, secrets, verify, and toggle routes', async () => {
+  it('createHttpProviderSetupApi uses no-cache for setup GET, no-store for explicit refresh and mutations', async () => {
     const calls: Array<{ url: string; method: string; cache?: string; body?: string }> = [];
     const client = createImpClient({
       fetch: async (input, init) => {
@@ -199,17 +199,77 @@ describe('provider_onboarding pure contracts', () => {
     });
     const api = mod.createHttpProviderSetupApi(client);
     await api.listSetup();
+    await (api.listSetup as (s?: AbortSignal, o?: { refresh?: boolean }) => Promise<unknown>)(undefined, { refresh: true });
     await api.putSecret('alpha', { key: 'ALPHA_API_KEY', value: 'al-123' });
     await api.verifySetup('alpha', 'ALPHA_API_KEY');
     await api.verifySetup('alpha');
     await api.togglePlugin('alpha', true);
     assert.deepEqual(calls, [
-      { url: '/api/plugins/setup', method: 'GET', cache: 'no-store' },
+      { url: '/api/plugins/setup', method: 'GET', cache: 'no-cache' },
+      { url: '/api/plugins/setup?refresh=1', method: 'GET', cache: 'no-store' },
       { url: '/api/plugins/alpha/secrets', method: 'PUT', cache: 'no-store', body: '{"key":"ALPHA_API_KEY","value":"al-123"}' },
       { url: '/api/plugins/alpha/setup/verify', method: 'POST', cache: 'no-store', body: '{"secret_key":"ALPHA_API_KEY"}' },
       { url: '/api/plugins/alpha/setup/verify', method: 'POST', cache: 'no-store', body: '{}' },
       { url: '/api/plugins/alpha/toggle', method: 'POST', cache: 'no-store', body: '{"enabled":true}' },
     ]);
+  });
+
+  it('sanitizeProviderSetupForCache strips raw secrets, diagnostics, vault paths, unsafe URLs, and non-providers', () => {
+    const sanitize = (mod as Record<string, unknown>)['sanitizeProviderSetupForCache'] as
+      | ((raw: unknown) => Record<string, unknown> | null)
+      | undefined;
+    assert.equal(typeof sanitize, 'function', 'sanitizeProviderSetupForCache must be exported');
+    const clean = sanitize!({
+      secret_store: { default_backend: 'vault', vault_path: '/private/secrets.vault', issues: ['leak-issue'] },
+      plugins: [
+        {
+          ...makeReport({ plugin: 'alpha', enabled: true }),
+          token: 'raw-top-token',
+          binaries: [{
+            name: 'Alpha CLI',
+            binary: 'alpha',
+            state: 'needs_binary',
+            resolved_path: '/private/bin/alpha',
+            diagnostic: 'stderr leaked sk-secret-diag',
+            docs_url: 'https://user:pass@docs.example.com/bad',
+            install_recipes: [{ id: 'r1', command: 'install-alpha', docs_url: 'https://docs.example.com/ok', extra: 'drop' }],
+          }],
+          auth: {
+            label: 'Alpha Auth',
+            authenticated: false,
+            diagnostic: 'raw-auth-diag-secret',
+            login_cmd: ['alpha', 'login'],
+            docs_url: 'http://insecure.example.com',
+          },
+          secrets: [{
+            key: 'ALPHA_API_KEY',
+            present: true,
+            backend: 'vault',
+            fingerprint: 'sha256:abcd',
+            value: 'raw-secret-val',
+            rawValue: 'raw-secret-val-2',
+            userValue: 'raw-secret-val-3',
+            token: 'raw-secret-tok',
+            help_url: 'https://docs.example.com/keys',
+            validate: { kind: 'http_get', url: 'https://api.example.com/v1', header: 'Authorization: Bearer x' },
+          }],
+        },
+        { plugin: 'plain', enabled: true, has_setup: true, state: 'ready', badge: 'Ready', summary: 'Not a provider' },
+      ],
+    });
+    assert.ok(clean);
+    const json = JSON.stringify(clean);
+    for (const forbidden of [
+      'raw-top-token', 'raw-secret-val', 'raw-secret-tok', 'sk-secret-diag',
+      'raw-auth-diag-secret', '/private/secrets.vault', '/private/bin/alpha',
+      'leak-issue', 'user:pass', 'insecure.example.com', 'Bearer x', 'Not a provider',
+    ]) {
+      assert.equal(json.includes(forbidden), false, `must strip ${forbidden}`);
+    }
+    const list = clean['plugins'] as Array<Record<string, unknown>>;
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!['plugin'], 'alpha');
+    assert.deepEqual(clean['secret_store'], { default_backend: 'vault' });
   });
 
   it('provider_onboarding.ts contains zero hardcoded colors, 100vw, unsafe HTML sinks, or static import from settings.js', () => {

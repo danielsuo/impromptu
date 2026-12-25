@@ -130,6 +130,7 @@ struct PluginHostInner {
     emit_sink: Arc<dyn EmitSink>,
     store_bridge: Option<Arc<dyn PluginStoreBridge>>,
     setup: std::sync::OnceLock<PluginHostSetup>,
+    versions: std::sync::OnceLock<crate::auto_update::PluginVersionRegistry>,
     notify_handlers: Mutex<BTreeMap<String, PluginNotifyHandler>>,
     host_rpc_handlers: Mutex<BTreeMap<String, PluginHostRpcHandler>>,
     reconcile_gate: AsyncMutex<()>,
@@ -175,19 +176,86 @@ impl PluginHost {
         store_bridge: Option<Arc<dyn PluginStoreBridge>>,
     ) -> Self {
         let (status_tx, _) = watch::channel(0u64);
-        Self(Arc::new(PluginHostInner {
+        let host = Self(Arc::new(PluginHostInner {
             config,
             desired,
             emit_sink,
             store_bridge,
             setup: std::sync::OnceLock::new(),
+            versions: std::sync::OnceLock::new(),
             notify_handlers: Mutex::new(BTreeMap::new()),
             host_rpc_handlers: Mutex::new(BTreeMap::new()),
             reconcile_gate: AsyncMutex::new(()),
             state: Mutex::new(HostState::default()),
             wake: Arc::new(Notify::new()),
             status_tx,
-        }))
+        }));
+        host.install_version_handlers();
+        host
+    }
+
+    fn install_version_handlers(&self) {
+        let rpc_inner = Arc::downgrade(&self.0);
+        self.register_host_rpc_handler(
+            crate::auto_update::METHOD_HOST_PLUGIN_VERSION,
+            Arc::new(move |caller_plugin, params| {
+                let inner = rpc_inner.upgrade();
+                Box::pin(async move {
+                    let Some(inner) = inner else {
+                        return Err("plugin host is shutting down".into());
+                    };
+                    let host = PluginHost(inner);
+                    let changed = host
+                        .versions()
+                        .register_runtime_json(&caller_plugin, params)?;
+                    if changed {
+                        host.bump_status_gen();
+                    }
+                    Ok(serde_json::json!({ "ok": true, "changed": changed }))
+                })
+            }),
+        );
+        let notify_inner = Arc::downgrade(&self.0);
+        self.register_notify_handler(
+            crate::auto_update::NOTIFY_PLUGIN_VERSION,
+            Arc::new(move |caller_plugin, params| {
+                let inner = notify_inner.upgrade();
+                Box::pin(async move {
+                    let Some(inner) = inner else {
+                        return;
+                    };
+                    let host = PluginHost(inner);
+                    match host.versions().register_runtime_json(&caller_plugin, params) {
+                        Ok(true) => host.bump_status_gen(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "[plugin:{caller_plugin}] ignored invalid {} payload: {}",
+                                crate::auto_update::NOTIFY_PLUGIN_VERSION,
+                                impromptu_core::redact::redact_secrets(&err)
+                            );
+                        }
+                    }
+                })
+            }),
+        );
+    }
+
+    pub(super) fn bump_status_gen(&self) {
+        let next_gen = self.0.status_tx.borrow().wrapping_add(1);
+        let _ = self.0.status_tx.send(next_gen);
+    }
+
+    /// Attaches a shared [`crate::auto_update::PluginVersionRegistry`] before starting plugins.
+    pub fn attach_versions(&self, registry: crate::auto_update::PluginVersionRegistry) {
+        let _ = self.0.versions.set(registry);
+    }
+
+    /// Returns this host's [`crate::auto_update::PluginVersionRegistry`].
+    pub fn versions(&self) -> &crate::auto_update::PluginVersionRegistry {
+        self.0
+            .versions
+            .get_or_init(crate::auto_update::PluginVersionRegistry::new)
     }
 
     /// Attaches platform-wide `[setup]` readiness evaluation, `SecretStore` scoped per-child
@@ -655,6 +723,13 @@ impl PluginHost {
             .await;
         self.clear_removed_statuses(&live_names);
         self.publish_disabled_and_errors(&disabled_names, &live_names, &load_errors, false);
+        let mut cleared_versions = false;
+        for name in &disabled_names {
+            cleared_versions |= self.versions().clear_runtime(name);
+        }
+        if cleared_versions {
+            self.bump_status_gen();
+        }
         if let Some(setup_rt) = self.0.setup.get() {
             if let Some(ref st) = setup_rt.inbox_store {
                 let caller = setup_rt.caller();
@@ -1047,4 +1122,92 @@ impl PluginHost {
 
 fn merge_dynamic_group_props(manifest: &mut serde_json::Value, dynamic: &serde_json::Value) {
     merge_json_schema_properties(manifest, dynamic);
+}
+
+#[cfg(test)]
+mod version_handler_tests {
+    use super::*;
+    use crate::auto_update::{
+        PluginVersionRegistry, VersionUpdateState, METHOD_HOST_PLUGIN_VERSION,
+        NOTIFY_PLUGIN_VERSION,
+    };
+    use serde_json::json;
+
+    struct EmptySource;
+    impl DesiredPluginSource for EmptySource {
+        fn list_desired(&self) -> Result<Vec<DesiredPluginEntry>, String> {
+            Ok(Vec::new())
+        }
+        fn ensure_tables(&self, _spec: &PluginSpec) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoopSink;
+    impl EmitSink for NoopSink {
+        fn emit_plugin_event(&self, _plugin: &str, _event: Event) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn host_version_rpc_and_notify_bind_caller_and_fail_closed() {
+        let host = PluginHost::new(
+            PluginHostConfig::default(),
+            Arc::new(EmptySource),
+            Arc::new(NoopSink),
+            None,
+        );
+        let shared = PluginVersionRegistry::new();
+        host.attach_versions(shared.clone());
+        let rx = host.subscribe_status();
+        let gen0 = *rx.borrow();
+
+        let rpc = lock_or_recover(&host.0.host_rpc_handlers)
+            .get(METHOD_HOST_PLUGIN_VERSION)
+            .cloned()
+            .expect("host/plugin_version registered");
+        let notify = lock_or_recover(&host.0.notify_handlers)
+            .get(NOTIFY_PLUGIN_VERSION)
+            .cloned()
+            .expect("plugin.version registered");
+
+        // Spoofing another plugin name is rejected fail-closed.
+        assert!(rpc("alpha".into(), json!({ "plugin": "beta", "installed_version": "9.0.0" }))
+            .await
+            .is_err());
+        assert!(shared.snapshot().is_empty());
+
+        let ok = rpc(
+            "alpha".into(),
+            json!({
+                "installed_version": "1.0.0",
+                "available_version": "1.1.0",
+                "status": "update_available",
+                "summary": "Patch at /var/secret/dir"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, json!({ "ok": true, "changed": true }));
+        let gen1 = *rx.borrow();
+        assert_ne!(gen1, gen0);
+        let snap = shared.snapshot();
+        assert_eq!(snap["alpha"].status, VersionUpdateState::UpdateAvailable);
+        assert_eq!(snap["alpha"].summary.as_deref(), Some("Patch at [path]"));
+
+        // Malformed notification leaves prior valid entry untouched and does not bump status.
+        notify("alpha".into(), json!({ "status": "update_available" })).await;
+        assert_eq!(*rx.borrow(), gen1);
+        assert_eq!(shared.snapshot()["alpha"].available_version.as_deref(), Some("1.1.0"));
+
+        // Valid notification updates in place; removing status clears ephemeral runtime entry.
+        notify("alpha".into(), json!({ "installed_version": "1.1.0", "status": "up_to_date" })).await;
+        assert_ne!(*rx.borrow(), gen1);
+        assert_eq!(shared.snapshot()["alpha"].status, VersionUpdateState::UpToDate);
+
+        host.publish_status(PluginRuntimeStatus::stopped("alpha", 1, false));
+        host.clear_removed_statuses(&BTreeSet::new());
+        assert!(!shared.snapshot().contains_key("alpha"));
+    }
 }

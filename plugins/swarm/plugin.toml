@@ -30,6 +30,7 @@ emits = [
 lifecycle_emits = ["wait.opened", "wait.resolved"]
 requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
+reads_tags = ["view:"]
 isolated_edge_kinds = ["forked_from", "claims", "derived_from", "awaits"]
 reads_edges = ["depends_on", "blocks", "leads", "promoted_to", "relates_to", "replies_to", "superseded_by"]
 
@@ -141,6 +142,47 @@ type = "int"
 [[tables.indexes]]
 name = "idx_ui_read_markers_principal"
 columns = ["principal"]
+
+[[tables]]
+name = "task_dispatch_entries"
+primary_key = "id"
+versioned = false
+
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[[tables.columns]]
+name = "owner"
+type = "text"
+
+[[tables.columns]]
+name = "kind"
+type = "text"
+
+[[tables.columns]]
+name = "entry_key"
+type = "text"
+
+[[tables.columns]]
+name = "parked"
+type = "int"
+
+[[tables.columns]]
+name = "record_json"
+type = "text"
+
+[[tables.columns]]
+name = "updated_at"
+type = "int"
+
+[[tables.indexes]]
+name = "idx_task_dispatch_entries_owner"
+columns = ["owner", "kind"]
+
+[[tables.indexes]]
+name = "idx_task_dispatch_entries_parked"
+columns = ["owner", "parked"]
 
 [state_keys]
 read = [
@@ -988,7 +1030,7 @@ cardinality = "singleton"
 [ui.blocks.capabilities]
 capabilities = ["ui.read", "ui.navigate", "ui.select", "ui.clipboard", "state.read", "state.write"]
 reads = ["*"]
-writes = ["message", "replies_to", "mentions", "cites", "about", "message_reactions"]
+writes = ["message", "channel:*", "view:*", "replies_to", "mentions", "cites", "about", "message_reactions"]
 
 [[ui.blocks.representations]]
 paradigm = "imp.module@1"
@@ -1008,7 +1050,7 @@ cardinality = "singleton_per_target"
 [ui.blocks.capabilities]
 capabilities = ["ui.read", "ui.navigate", "ui.clipboard", "state.read", "state.write"]
 reads = ["*"]
-writes = ["message", "replies_to", "mentions", "cites", "about", "message_reactions"]
+writes = ["message", "channel:*", "view:*", "replies_to", "mentions", "cites", "about", "message_reactions"]
 
 [[ui.blocks.representations]]
 paradigm = "imp.module@1"

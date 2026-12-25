@@ -1126,3 +1126,31 @@ as untrusted data (validated, grounded to real inputs, and clamped to
 triage and single-item operations remain human-gated `TwoWay` with `Undo`; and
 high-blast-radius overrides, DAG rewrites, and external-repo mutations require
 explicit verified-human `OneWay` confirmation (§3.1).
+
+### 7.5 Source-Only Intake, `[[stack]]` Layer Merge & Owner Feedback
+
+-   **Strict source-only intake**: Flywheel MUST NOT emit tasks or
+    `flywheel_binding` triage items unless ingested through an enabled
+    `[[plugins.flywheel.sources]]` entry routed to a configured
+    `[[plugins.flywheel.executors]]` entry (`impromptu`, `command`, or
+    `external`), scoped to `scope_channels`, `scope_repos`, and `scope_tags`.
+    Automated health-suite finding intake and recurring `shift_left` proposals
+    (`shift_left.enabled = false` by default; enabled when omitted alongside an
+    active `self` source, or set `false` to opt out) require an opt-in
+    `kind = "self"` source (absent by default; `triage = "manual"` by default,
+    or `auto`).
+    Without an enabled `self` source, health suites still run, persist
+    snapshots, enforce `gate = "blocking"`, and support explicit
+    human-initiated finding fix/triage while emitting `0` unsolicited items.
+-   **ID-keyed `[[stack]]` merge & provenance**: `sources` and `executors`
+    merge bottom-to-top across ordered `[[stack]]` `<layer>/config.toml` and
+    root `config.toml` layers by normalized `id`, leaf-merging matching entries,
+    honoring `enabled = false` tombstones, rejecting intra-layer duplicate
+    `id`s and dangling `source.executor` references, and projecting effective
+    `kind`, `triage`, `executor`, `enabled`, `stack_layer`, and
+    `shadowed_layers`.
+-   **Owner-scoped `store_channel` feedback**: Stock OSS setup uses generic
+    `feedback` (`store_channel`, `triage = "trusted_owners"`) -> `impromptu`
+    with `0` GitHub or `self` sources, auto-accepting the authenticated local
+    owner (`human:owner` and configured/session owner principal) while holding
+    other-human, agent, `store`, and external items fail-closed.

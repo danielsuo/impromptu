@@ -3,10 +3,12 @@
 // SSE-driven `preserveDom` refreshes, draft persistence, keyboard shortcuts, and WebMCP commands.
 
 import type { DiffViewBlameSpan, DiffViewCommentOpenDetail, DiffViewContextExpandDetail, DiffViewMode, DiffViewSelection } from '@imp/components/diff_view';
+import { hasPageSearchHost, recoverFilterFocus, registerPageSearch } from '@imp/components/omnibox_search';
 import { createWorkingToasts } from '@imp/components/toast';
 import { getDefaultImpClient } from '@imp/core/host/client';
 import type { DrivableHandle } from '@imp/core/drivable';
 import { announce } from '@imp/core/focus';
+import { signal } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
 import { type DiffPurgeReason, createDiffApi, createDiffReviewOps, errMsg, isAbort } from './diff_api.js';
 import {
@@ -129,6 +131,16 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
   const imageSteps = new Map<string, number>(), imageShowBefore = new Set<string>();
   const expandedFiles = new Map<string, boolean>(), expandedSlices = new Map<string, boolean>(), collapsedDirs = new Set<string>();
   let flatTree = false, treeScrollTop = 0, authorFilter = '';
+  const hasDiffFilter = (): boolean => route.q.length > 0 || route.filter !== 'all' || authorFilter.length > 0;
+  const searchActive = signal(hasDiffFilter());
+  const searchQuery = signal(route.q);
+  const searchVersion = signal(0);
+  const syncSearchState = (bump = false): void => {
+    const act = hasDiffFilter();
+    if (searchActive.peek() !== act) searchActive.value = act;
+    if (searchQuery.peek() !== route.q) searchQuery.value = route.q;
+    if (bump) searchVersion.value = searchVersion.peek() + 1;
+  };
   let mode: DiffViewMode = modePref.peek() === 'split' ? 'split' : 'unified';
   let wrap = Boolean(wrapPref.peek()), ignoreWhitespace = false, showBlame = false;
   let activePath = '', activeHunkId = '', activeSliceId = '', activeCommentId = '';
@@ -239,7 +251,24 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
     if (!route.change && pendingPickerFocusRef && (focusPickerRow(page, pendingPickerFocusRef) || !pickerLoading)) {
       pendingPickerFocusRef = null;
     }
+    syncSearchState(true);
     drv?.bumpEpoch();
+  };
+
+  const clearDiffFilters = (restoreFocus = false): boolean => {
+    const hadQ = route.q.length > 0, hadF = route.filter !== 'all', hadA = authorFilter.length > 0;
+    if (!hadQ && !hadF && !hadA) return false;
+    const prev = doc.activeElement;
+    const patch: Record<string, unknown> = {};
+    if (hadQ) patch['q'] = '';
+    if (hadF) patch['filter'] = '';
+    route = { ...route, q: '', filter: 'all' };
+    authorFilter = '';
+    syncSearchState();
+    if (hadQ || hadF) navigate(patch, true);
+    flush();
+    if (restoreFocus) recoverFilterFocus(doc, prev, page);
+    return true;
   };
 
   const schedule = (): void => {
@@ -641,9 +670,9 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
       ops.syncReview(canonicalRef, () => { syncingReview = false; schedule(); });
     },
     onAcceptPendingTour: () => { if (pendingTour) { tour = pendingTour; pendingTour = null; loadVisibleFiles(); scheduleNextSlice(); schedule(); } },
-    onFilterChange: (filter) => { route = { ...route, filter }; navigate({ filter: filter === 'all' ? '' : filter }, true); schedule(); },
-    onQueryChange: (q) => { route = { ...route, q }; navigate({ q }, true); schedule(); },
-    onAuthorFilter: (a) => { authorFilter = a; schedule(); },
+    onFilterChange: (filter) => { route = { ...route, filter }; syncSearchState(); navigate({ filter: filter === 'all' ? '' : filter }, true); schedule(); },
+    onQueryChange: (q) => { route = { ...route, q }; syncSearchState(); navigate({ q }, true); schedule(); },
+    onAuthorFilter: (a) => { authorFilter = a; syncSearchState(); schedule(); },
     onToggleFlatTree: () => { flatTree = !flatTree; schedule(); },
     onToggleDir: (k) => { if (collapsedDirs.has(k)) collapsedDirs.delete(k); else collapsedDirs.add(k); schedule(); },
     onTreeScroll: (st) => { treeScrollTop = st; schedule(); },
@@ -822,11 +851,13 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
     isActive: isViewActive,
     hasSnapshot: () => Boolean(route.change && snapshot),
     onPickerKey: (ev) => { if (!route.change) handleListNavKey(ev, page, '.df-picker-row', true); },
-    onEscape: () => {
+    onEscape: (opts) => {
       if (composer) { cb.onComposerCancel(); return true; }
       if (replyOpenId) { cb.onToggleReply(null); return true; }
       if (multiHunkSpans.length || activeSelection) { multiHunkSpans = []; activeSelection = null; schedule(); return true; }
-      return false;
+      if (opts?.nonEmptyEditable) return false;
+      if (opts?.fromShell) return Boolean(route.change) && clearDiffFilters(true);
+      return !hasPageSearchHost(page) && clearDiffFilters(true);
     },
     stepComment,
     expandContext: () => { page.findDiffView(activeTab(), activePath, activeHunkId, activeSliceId)?.expandContext(); },
@@ -852,6 +883,28 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
     },
   });
 
+  registerPageSearch(page, {
+    id: 'diff.view',
+    label: 'Search Diff',
+    placeholder: 'Search files or changes\u2026',
+    emptyText: 'No matches',
+    version: searchVersion,
+    filterActive: searchActive,
+    getFilter: () => searchQuery.value,
+    applyFilter: (q) => cb.onQueryChange(q),
+    clearFilter: () => { clearDiffFilters(false); },
+    getItems: () => route.change && snapshot
+      ? snapshot.files.map((f) => ({
+          id: f.path, label: f.path, category: 'Files', badge: f.status, icon: 'file',
+          onSelect: () => cb.onSelectFile(f.path),
+        }))
+      : (picker?.page.items ?? []).map((it) => ({
+          id: it.change_ref, label: it.title || it.change_ref, description: it.change_ref,
+          category: 'Changes', badge: it.state, icon: 'code',
+          onSelect: () => cb.onOpenChange(it.change_ref),
+        })),
+  }, ctx.signal);
+
   drv = attachDiffDrivable(page, ctx.signal, cb, () => ({
     label: snapshot?.title || 'Diff Mode', change: route.change, tab: activeTab(), mode, wrap, showBlame,
     activePath, activeHunkId, activeSliceId, draftCount: drafts.length,
@@ -864,7 +917,7 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
   const reloadActive = (): void => { if (route.change) void loadSnapshot(); else void loadPicker(false); };
   const life = bindDiffLifecycle(ctx, doc, SSE_DEBOUNCE_MS, {
     getNav: env.getNav, isActive: isViewActive, hasSnapshot: () => Boolean(snapshot),
-    getRoute: () => route, setRoute: (r) => { route = r; },
+    getRoute: () => route, setRoute: (r) => { route = r; if (!r.change) authorFilter = ''; syncSearchState(); },
     syncScope: () => api.syncScope(), needsReload: () => needsReload,
     isAuthRequired: () => authRequired, setAuthRequired: (v) => { authRequired = v; },
     onAuthWipe: () => api.wipe('auth', true), onReload: reloadActive, onMarkReload: () => { needsReload = true; },

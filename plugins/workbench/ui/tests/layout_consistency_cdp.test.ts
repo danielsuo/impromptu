@@ -209,7 +209,7 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
       { name: 'task-detail', path: `/?view=tasks&tab=global&task=${encodeURIComponent(taskId)}`, pane: '#pane-tasks-detail', sc: '#pane-tasks-detail .imp-tasks-detail', content: '#pane-tasks-detail .imp-tasks-detail-head', maxW: 800, split: true, flushTop: true, ready: `Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-title'))` },
       { name: 'flywheel', path: '/?view=flywheel', pane: '#flywheel', sc: '#flywheel .fw-scroll', content: '#flywheel .fw-wrap', maxW: 1200, split: false, flushTop: true, ready: `Boolean(document.querySelector('#flywheel .fw-wrap'))` },
       { name: 'quota', path: '/?view=quota', pane: '#pane-quota', sc: '#pane-quota imp-models-quota-view', content: '#pane-quota [data-part="content"]', maxW: 1168, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-quota imp-models-quota-view'))` },
-      { name: 'settings', path: '/?view=settings', pane: '#settings', sc: '#settings .imp-wb-settings', content: '#settings .imp-wb-settings-body', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#settings [data-setting-path="ui.theme"]'))` },
+      { name: 'settings', path: '/?view=settings', pane: '#settings', sc: '#settings .imp-wb-settings', content: '#settings .imp-wb-settings-body', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))` },
     ] as const;
 
     const vps = [[375, 812, true], [443, 862, true], [1440, 900, false]] as const;

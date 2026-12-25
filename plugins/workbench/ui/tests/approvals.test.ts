@@ -512,6 +512,10 @@ describe('plugins/workbench/ui/approvals', () => {
     await p401;
     assert.deepEqual(ctrl.items.peek(), []);
     assert.equal(toasts.length, countBefore401);
+    // Repeated reset() on an already-empty queue keeps the same signal reference (no effect cycle).
+    const emptyRef = ctrl.items.peek();
+    ctrl.reset();
+    assert.strictEqual(ctrl.items.peek(), emptyRef);
     ctrl.dispose();
   });
 });

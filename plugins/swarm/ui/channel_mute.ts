@@ -680,12 +680,12 @@ export function createScopedLru<V>(opts: {
 
 export type SwarmScopeWipeReason = 'scope' | 'reset' | 'auth' | 'purge' | 'unmount';
 
-/** Watches sync store/auth/seq-reset, viewer, cache partition & purge without churning on `lastSeq` bumps. */
+/** Watches sync store/auth/epoch-reset, viewer, cache partition & purge without churning on store writes. */
 export function watchSwarmCacheScope(opts: {
   readonly sync?: ReadonlySignal<{
     readonly storeId?: string;
     readonly phase?: string;
-    readonly lastSeq?: number;
+    readonly storeEpoch?: number;
     readonly authRequired?: boolean;
   }> | undefined;
   readonly getStoreId: () => string;
@@ -702,7 +702,7 @@ export function watchSwarmCacheScope(opts: {
   let prevKey: string | null = null;
   let prevPart: SwarmCachePartition | null = null;
   let prevCache: object | null = null;
-  let prevSeq = -1;
+  let prevEpoch: number | null = null;
   let prevAuth = false;
   let prevPhase = '';
 
@@ -716,17 +716,17 @@ export function watchSwarmCacheScope(opts: {
     const viewer = opts.getViewer?.() ?? '';
     const part = resolveSwarmPartition(cache, sid, opts.getPartition?.());
     const key = formatSwarmPartitionKey(part, viewer);
-    const seq = typeof s?.lastSeq === 'number' ? s.lastSeq : 0;
+    const ep = typeof s?.storeEpoch === 'number' ? s.storeEpoch : 0;
     const phase = s?.phase ?? 'live';
     const auth = isSwarmAuthBlocked(s);
     const scopeChanged = prevKey !== null && (prevKey !== key || (prevCache !== null && cache !== prevCache));
-    const seqReset = !scopeChanged && prevSeq > 0 && seq < prevSeq;
+    const seqReset = !scopeChanged && prevEpoch !== null && ep !== prevEpoch;
     const becameLive = prevPhase !== '' && prevPhase !== 'live' && phase === 'live' && !auth;
     const oldPart = prevPart;
     prevKey = key;
     prevPart = part;
     prevCache = cache;
-    prevSeq = seq;
+    prevEpoch = ep;
     prevPhase = phase;
     if (auth) {
       if (!prevAuth) {
@@ -1215,16 +1215,27 @@ export type WaitingSubscribeStoreDelta = (
 const WAIT_EDGES: ReadonlySet<string> = new Set(['awaits', 'derived_from', 'about', 'relates_to', 'origin', 'reply_to', 'replies_to']);
 const isWaitTag = (t: string): boolean => t.startsWith('waiting:') || t.startsWith('attention:');
 
+/** Canonical `ScopedDeltaFilter` paired with `isWaitingRelevantDelta` (keeps `agent:*` wait-tag transitions). */
+export const WAITING_SCOPED_FILTER = Object.freeze({
+  prefixes: ['task:', 'task-', 'proposal:', 'goal:', 'goal-', 'triage:', 'inbox:', 'wait:', 'approval:', 'approve:', 'decision:', 'msg:', 'post-'],
+  excludePrefixes: ['presence:', 'wm:', 'read_marker:', 'trace:', 'telemetry:', 'heartbeat:', 'quota:', 'usage:'],
+  tags: ['waiting:', 'attention:', 'inbox', 'input_request', 'task', 'proposal', 'task_proposal', 'goal', 'tool_access_request', 'approval', 'review', 'decision', 'triage', 'flywheel_triage'],
+  edgeKinds: [...WAIT_EDGES],
+  eventKinds: ['wait.'],
+});
+
 /**
  * Returns `true` when a Store delta/resync can change `GET /api/waiting`, ignoring unrelated
  * `agent:*` heartbeats (including unchanged `waiting:`/`attention:` tags when `agentWaitTags` is set).
  */
 export function isWaitingRelevantDelta(
-  ev: WaitingStoreDeltaEvent,
+  ev: Pick<WaitingStoreDeltaEvent, 'kind'> & { readonly ops?: readonly import('@imp/core/state').SyncDeltaOp[] },
   trackedNodeIds?: ReadonlySet<string> | ReadonlyMap<string, unknown>,
   agentWaitTags?: Map<string, string>,
 ): boolean {
   if (ev.kind === 'resync') { agentWaitTags?.clear(); return true; }
+  const ops = ev.ops;
+  if (!ops) return false;
   const has = (id: string): boolean => Boolean(trackedNodeIds?.has(id));
   const checkTags = (id: string, tags: readonly string[]): boolean => {
     if (agentWaitTags && id.startsWith('agent:')) {
@@ -1239,11 +1250,11 @@ export function isWaitingRelevantDelta(
   const edgeHit = (k: string | undefined, src: string, dst: string, allowEmpty: boolean): boolean =>
     (allowEmpty && !k) || k === 'awaits' || (Boolean(k) && WAIT_EDGES.has(k!) && (has(src) || has(dst.replace(/^node:/, ''))));
   let hit = false;
-  for (const op of ev.ops) {
+  for (const op of ops) {
     if (op.kind === 'put_node') { if (checkTags(op.node.id, op.node.tags)) hit = true; }
-    else if (op.kind === 'set_tags') { if (checkTags(op.id, op.tags)) hit = true; }
+    else if (op.kind === 'set_tags') { if (checkTags(op.id, op.tags) || op.delta?.some(isWaitTag)) hit = true; }
     else if (op.kind === 'patch_node') { if (has(op.id) && !(agentWaitTags && op.id.startsWith('agent:'))) hit = true; }
-    else if (op.kind === 'delete_node') { if (agentWaitTags?.delete(op.id) || has(op.id)) hit = true; }
+    else if (op.kind === 'delete_node') { if (agentWaitTags?.delete(op.id) || has(op.id) || op.tags?.some(isWaitTag)) hit = true; }
     else if (op.kind === 'put_edge') { if (edgeHit(op.edge.kind, op.edge.src, op.edge.dst, false)) hit = true; }
     else if (op.kind === 'delete_edge') { if (edgeHit(op.edgeKind, op.src, op.dst, true)) hit = true; }
     else if (op.kind === 'emit_event' && op.eventKind.startsWith('wait.')) hit = true;

@@ -1,4 +1,3 @@
-/* <imp-chip> — Interactive filter/tag chip with 0px 9-state shift & >= 44px coarse targets (ui/SPEC.md §§2.5, 7.3 #32). */
 @layer components {
   @scope (imp-chip) {
     :scope {
@@ -48,10 +47,29 @@
       --_sel-bd: var(--imp-info);
     }
 
+    :scope[data-quiet] {
+      --_fg: var(--imp-fg-muted);
+      --_bd: var(--imp-border);
+    }
+
+    :scope[data-quiet][data-tone]:not([data-tone='neutral']) {
+      --_bg: var(--_sel-bg);
+      --_fg: var(--_sel-fg);
+      --_bd: var(--_sel-bd);
+    }
+
+    :scope[data-quiet][data-tone]:not([data-tone='neutral'], [selected]) {
+      border-style: dashed;
+    }
+
     :scope[selected] {
       background-color: var(--_sel-bg);
       color: var(--_sel-fg);
       border-color: var(--_sel-bd);
+    }
+
+    :scope[data-quiet][selected] {
+      box-shadow: inset 0 0 0 1px var(--_sel-bd);
     }
 
     :scope[invalid] {
@@ -156,6 +174,18 @@
       .imp-chip-remove {
         min-inline-size: var(--imp-touch-min);
         min-block-size: var(--imp-touch-min);
+      }
+
+      :scope[data-quiet][size='sm'] .imp-chip-btn {
+        position: relative;
+        min-block-size: 1.5rem;
+      }
+
+      :scope[data-quiet][size='sm'] .imp-chip-btn::after {
+        content: '';
+        position: absolute;
+        inset-block: min(0px, calc((100% - var(--imp-touch-min)) / 2 - var(--imp-border-width)));
+        inset-inline: 0;
       }
     }
 

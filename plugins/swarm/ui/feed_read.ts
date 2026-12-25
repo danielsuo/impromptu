@@ -592,6 +592,7 @@ export interface FeedReadRenderInput {
   readonly focusKey: string | null;
   readonly usedDivider: ThreadReadCursor | null;
   readonly applyItems: () => void;
+  readonly restoreScroll?: () => boolean;
 }
 
 /** Undoable result of an explicit active-channel `mark_read` (roots and threads). */
@@ -741,6 +742,10 @@ export function attachFeedChannelRead(opts: {
     const sc = feed.scrollerElement;
     return surfVis() && !feed.hidden && Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
   };
+  const reserveTop = (sc: HTMLElement): number => {
+    const pt = Number.parseFloat(doc.defaultView?.getComputedStyle?.(sc).paddingTop ?? '');
+    return Number.isFinite(pt) && pt > 0 ? pt : 0;
+  };
   const reserveBot = (): number => {
     const log = feed.querySelector<HTMLElement>('.imp-feed-log');
     const pb = log ? Number.parseFloat(doc.defaultView?.getComputedStyle?.(log).paddingBottom ?? '') : 0;
@@ -808,11 +813,12 @@ export function attachFeedChannelRead(opts: {
       feed.jumpToLatest();
       if (!firstKey || sc.scrollTop <= 0) return;
       const sr = sc.getBoundingClientRect();
+      const topEdge = sr.top + reserveTop(sc);
       const divAtBot = feed.querySelector<HTMLElement>('.imp-feed-unread');
-      if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= sr.top + DIVIDER_TOP_PAD_PX) return;
+      if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= topEdge + DIVIDER_TOP_PAD_PX) return;
       if (!feed.scrollToItem(firstKey, { align: 'start' })) { feed.jumpToLatest(); return; }
       const div = feed.querySelector<HTMLElement>('.imp-feed-unread');
-      const delta = div && sr.height > 0 ? (div.getBoundingClientRect().top - sr.top) - DIVIDER_TOP_PAD_PX : -DIVIDER_PEEK_PX;
+      const delta = div && sr.height > 0 ? (div.getBoundingClientRect().top - topEdge) - DIVIDER_TOP_PAD_PX : -DIVIDER_PEEK_PX;
       if (delta < -1 && sc.scrollTop > 0) {
         sc.scrollTop = Math.max(0, sc.scrollTop + delta);
         if (feed.pinned.peek() && distBottom(sc) > READ_BOTTOM_PX) {
@@ -895,8 +901,9 @@ export function attachFeedChannelRead(opts: {
       if (maxIdx <= divB.firstUnreadIndex) return;
     }
     const sr = sc.getBoundingClientRect();
+    const topEdge = sr.top + reserveTop(sc);
     const dr = divEl?.getBoundingClientRect() ?? null;
-    if (dr && dr.bottom > sr.top + READ_EDGE_EPS_PX) return;
+    if (dr && dr.bottom > topEdge + READ_EDGE_EPS_PX) return;
     const mounted: MountedRowBounds[] = [];
     for (let i = 0; i < items.length; i++) {
       const el = items[i]!;
@@ -909,7 +916,7 @@ export function attachFeedChannelRead(opts: {
     advanceRead(resolveScrolledReadMessages({
       rows,
       dividerIndex: divB.firstUnreadIndex,
-      viewportTop: sr.top,
+      viewportTop: topEdge,
       viewportBottom: sr.bottom - reserveBot(),
       divider: dr ? { top: dr.top, bottom: dr.bottom } : null,
       mounted,
@@ -1185,6 +1192,9 @@ export function attachFeedChannelRead(opts: {
           pendingPos = false;
           pendingKey = null;
           feed.jumpToLatest();
+        } else if (filterCleared && inp.restoreScroll?.()) {
+          pendingPos = false;
+          pendingKey = null;
         } else if (chChanged || justUnread || filterCleared) {
           positionOnEntry((pendingUnread && !hasFilter ? boundaryOf(liveCur, rows) : null)?.firstUnreadKey ?? null);
         } else if (inp.streamChanged) {

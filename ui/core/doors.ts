@@ -1,5 +1,7 @@
 // Headless action doors, write-once ConfirmGate seal, strict taint clamp & undo (ui/SPEC.md §3.5).
 
+import { type ReadonlySignal, computed } from './reactive';
+
 export type DoorClass = 'read' | 'two-way' | 'one-way';
 export type Capability =
   | 'ui.read' | 'ui.navigate' | 'ui.select' | 'ui.layout' | 'ui.clipboard'
@@ -291,3 +293,18 @@ export function createUndoStack(opts: UndoStackOptions = {}): UndoStack {
 
 export const defaultUndoStack: UndoStack = createUndoStack();
 export const undoAgentBatch = (batchId?: string): Promise<AgentUndoBatch | null> => defaultUndoStack.undoAgentBatch(batchId);
+
+/** Strips global `lastSeq` (and non-offline `lastSyncedAt`) for plugins while projecting resets into `storeEpoch`. */
+export function projectPluginSync<T>(raw: ReadonlySignal<object>): ReadonlySignal<T> {
+  type B = Readonly<Record<string, unknown>>;
+  let c: B | undefined, ps = -1, pe: unknown, se = 0;
+  return computed(() => {
+    const { lastSeq: q, lastSyncedAt: t, ...r } = raw.value as B, nq = typeof q === 'number';
+    if (!c || r.storeId !== c.storeId) { ps = -1; pe = r.storeEpoch; se = 0; }
+    else if (nq && q < ps && r.storeEpoch === pe) se++;
+    if (nq) ps = q;
+    pe = r.storeEpoch;
+    const n: B = { ...r, ...(r.phase === 'offline' && typeof t === 'number' && { lastSyncedAt: t }), storeEpoch: (typeof pe === 'number' ? pe : 0) + se }, k = Object.keys(n);
+    return (c && k.length === Object.keys(c).length && k.every((x) => Object.is(c![x], n[x])) ? c : (c = freeze(n))) as unknown as T;
+  });
+}

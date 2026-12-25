@@ -4,7 +4,7 @@ use crate::backend::{
     apply_json_merge_patch, build_event_with_op_id, build_node, cas_conflict,
     compute_commit_request_hash, decode_commit_outcome, edge_event_payload,
     encode_bounded_commit_outcome, encode_bounded_op_outcome, epoch_now_ms, generate_store_uid,
-    has_create_if_absent_node_pre, id_event_payload, is_before_page_cursor, is_valid_store_uid,
+    has_create_if_absent_node_pre, is_before_page_cursor, is_valid_store_uid, node_deleted_payload,
     next_node_id, node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_edge_kinds, normalize_filter_tags as normalize_tag_filter, normalize_tag,
     normalize_tags, opt_trimmed, resolve_op_status, table_event_payload, table_event_target,
@@ -2069,7 +2069,7 @@ impl SqliteBackend {
                     .map_err(sq("node"))?;
                 stmt.query_row(params![id], row_to_node).optional().map_err(sq("node")).map(R::Node)
             }
-            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, order_by, limit } => {
                 let req_tags = normalize_tag_filter(&tags)?;
                 let any_tags = normalize_tag_filter(&any_tags)?;
                 let excl_tags = normalize_tag_filter(&exclude_tags)?;
@@ -2146,8 +2146,9 @@ impl SqliteBackend {
                         a.len()
                     ));
                 }
+                let ord = order_by.unwrap_or_default().sql_order_clause_aliased();
                 a.push(Sv::Integer(limit.unwrap_or(100).clamp(1, 500) as i64));
-                s.push_str(&format!(" ORDER BY n.updated_at DESC, n.id ASC LIMIT ?{}", a.len()));
+                s.push_str(&format!(" ORDER BY {ord} LIMIT ?{}", a.len()));
                 query_rows(c, &s, a, "nodes", row_to_node).map(R::Nodes)
             }
             StoreRead::TagCounts { prefix } => {
@@ -2318,8 +2319,13 @@ impl SqliteBackend {
         self.check_writable(op)?;
         retry_sqlite_busy(|| f(&lock_or_recover(&self.conn)))
     }
-    fn sub_inner(&self, hs: &[Handle], all: bool) -> StoreSubscription {
-        let sub = self.hub.subscribe(hs, all);
+    fn sub_inner(
+        &self,
+        hs: &[Handle],
+        all: bool,
+        filter: Option<crate::pubsub::WatchFilter>,
+    ) -> StoreSubscription {
+        let sub = self.hub.subscribe_filtered(hs, all, filter);
         if let Some((p, extra_flags)) = self.wal_watch_target.clone() {
             let (h, s, st) = (
                 self.hub.clone(),
@@ -2596,17 +2602,19 @@ fn apply_op(
         }
         CommitOp::DeleteNode { id, actor } => {
             let id = id.trim();
-            if tx
-                .execute(
-                    "UPDATE nodes SET deleted=1,version=version+1,updated_at=?2 WHERE id=?1 AND deleted=0",
+            let raw_tags: Option<String> = tx
+                .query_row(
+                    "UPDATE nodes SET deleted=1,version=version+1,updated_at=?2 WHERE id=?1 AND deleted=0 RETURNING tags",
                     params![id, now],
+                    |row| row.get(0),
                 )
-                .map_err(csq("del node"))?
-                > 0
-            {
+                .optional()
+                .map_err(csq("del node"))?;
+            if let Some(raw) = raw_tags {
+                let tags: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
                 tx.execute("DELETE FROM node_tag_index WHERE node_id=?1", params![id])
                     .map_err(csq("del node_tag_index"))?;
-                let pl = id_event_payload(id, None);
+                let pl = node_deleted_payload(id, None, &tags);
                 stamp(NodeDeleted.as_str(), actor.trim(), id, &pl, r)?;
             }
         }
@@ -3180,10 +3188,36 @@ impl StoreBackend for SqliteBackend {
         })
     }
     fn subscribe(&self, hs: &[Handle]) -> StoreSubscription {
-        self.sub_inner(hs, false)
+        self.sub_inner(hs, false, None)
     }
     fn subscribe_all(&self) -> StoreSubscription {
-        self.sub_inner(&[], true)
+        self.sub_inner(&[], true, None)
+    }
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &crate::pubsub::WatchFilter,
+    ) -> StoreSubscription {
+        self.sub_inner(handles.unwrap_or(&[]), handles.is_none(), Some(filter.clone()))
+    }
+    fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.with_read_conn(|c| {
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT tags FROM nodes WHERE id=?1 AND deleted=1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sq("deleted_node_tags"))?;
+            Ok(raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()))
+        })
+        .ok()
+        .flatten()
     }
     fn isolate_edge_kind(&self, kind: &str) {
         self.hub.isolate_edge_kind(kind);

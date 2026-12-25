@@ -1573,7 +1573,10 @@ Exact `POST /v1/send` request (instance -> relay):
     `attachNativePlatformBridge` cancels any active asset warm and revokes
     off-screen/unpinned `blob:` URLs while preserving visible, pinned, and
     staged blobs and re-acquiring cleanly on scroll-back
-    ([`offline.md`](./offline.md) §4.2).
+    ([`offline.md`](./offline.md) §4.2; guarded on the web/mobile cache path by
+    `plugins/workbench/ui/tests/ios_s8_mobile_cache.test.ts`,
+    `plugins/workbench/ui/tests/s5f_instant_loads.test.ts`, and
+    `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
 -   **Deep-link routing (`instance + channel + thread`):**
     -   *Notification taps:* Carry `{ pairing_id, view, channel, thread }` in
         native `userInfo` / `Intent` extras (never via an untrusted URL string).
@@ -1608,7 +1611,7 @@ Exact `POST /v1/send` request (instance -> relay):
 | **Self-signed / private CA TLS** | Trust OS-installed user CA profiles; optional explicit per-instance SPKI pin in `URLSession` / `WKNavigationDelegate` challenge handler. | Include `<certificates src="user"/>` alongside `system` in `network_security_config.xml`. **Never** call `SslErrorHandler.proceed()` unconditionally (flagged by Play automated checks). | Recommend ACME / Caddy / `tailscale serve` or an OS-installed private CA (`mkcert`, `step-ca`). Fail closed on unexpected certificate changes. |
 | **AI & UGC safety** | Guideline 1.2 (UGC) | AI-Generated Content policy | Keep in-app `POST /api/feedback` reporting visible, **and** expose native Zone A / escape-hatch **"Report content / issue"** (flags locally or submits to the instance / app support link without trusting a hostile server) and **"Disconnect & Revoke"** (wipes partition + Keychain + revokes device & push). State clearly in metadata that AI outputs come from the user's chosen server. |
 | **Privacy & deletion** | Guidelines 5.1.1 / 5.1.2, `PrivacyInfo.xcprivacy` | Data Safety form | Zero analytics/ads/tracking SDKs. No central account; "Disconnect & Revoke" deletes all local data and revokes server tokens. Disclose transient, encrypted push-relay forwarding before enabling push. Request camera (QR), mic (`speech2text`), and notification permissions strictly just-in-time. |
-| **OS ergonomics** | iOS 17.5+, Dynamic Island/home-indicator insets | API 29+, current Play target SDK, edge-to-edge insets, WebView 123+ check | Feed native insets and keyboard height through `PlatformAdapter.insets` into `--imp-inset-{top,right,bottom,left,kb}`. |
+| **OS ergonomics** | iOS 17.5+, Dynamic Island/home-indicator insets | API 29+, current Play target SDK, edge-to-edge insets, WebView 123+ check | Feed native insets and keyboard height through `PlatformAdapter.insets` into `--imp-inset-{top,right,bottom,left,kb}`; configure `WKWebView.scrollView.keyboardDismissMode = .interactive` on iOS Zone A, Zone B, and embedded demo views alongside `keyboardWillChangeFrameNotification` tracking. |
 
 <!-- mdformat on -->
 

@@ -15,7 +15,7 @@ import { defineInput } from '@imp/components/input.js';
 import { type ImpMarkdown, defineMarkdown } from '@imp/components/markdown.js';
 import { type ImpMessage, defineMessage } from '@imp/components/message.js';
 import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
-import { type ImpPopover } from '@imp/components/popover.js';
+import { type ImpPopover, isCoarseOnlyTouch } from '@imp/components/popover.js';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
 import { type ImpTooltip } from '@imp/components/tooltip.js';
 import { showToast } from '@imp/components/toast.js';
@@ -95,7 +95,7 @@ export {
 export * from './bus.js';
 
 export const SWARM_CHAT_WRITES = Object.freeze([
-  'message', 'channel:*', EDGE_REPLIES_TO, EDGE_MENTIONS, EDGE_CITES, EDGE_ABOUT, 'message_reactions',
+  'message', 'channel:*', 'view:*', EDGE_REPLIES_TO, EDGE_MENTIONS, EDGE_CITES, EDGE_ABOUT, 'message_reactions',
 ]);
 
 const KIND_ICON: Readonly<Record<KnowledgeKind, IconName>> = {
@@ -192,8 +192,8 @@ function makeAuxChip(doc: Document, ref: ResolvedAuxRef, labelOverride: string |
     btn.setAttribute('aria-label', `${ref.title}, unavailable in Store`);
     btn.append(makeIconEl(doc, 'alert-circle', 'swarm-aux-icon'), Object.assign(doc.createElement('span'), { className: 'swarm-aux-title', textContent: text }));
     btn.addEventListener('click', (ev) => { ev.stopPropagation(); hooks.onOpenAux(ref, btn); }, { signal: hooks.signal });
-    btn.addEventListener('pointerenter', () => hooks.onHoverAux(ref, btn, true), { signal: hooks.signal });
-    btn.addEventListener('pointerleave', () => hooks.onHoverAux(ref, btn, false), { signal: hooks.signal });
+    btn.addEventListener('pointerenter', (ev) => { if (ev.pointerType !== 'touch') hooks.onHoverAux(ref, btn, true); }, { signal: hooks.signal });
+    btn.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch') hooks.onHoverAux(ref, btn, false); }, { signal: hooks.signal });
     btn.addEventListener('focus', () => hooks.onHoverAux(ref, btn, true), { signal: hooks.signal });
     btn.addEventListener('blur', () => hooks.onHoverAux(ref, btn, false), { signal: hooks.signal });
     return btn;
@@ -213,8 +213,8 @@ function makeAuxChip(doc: Document, ref: ResolvedAuxRef, labelOverride: string |
     Object.assign(doc.createElement('span'), { className: 'swarm-aux-title', textContent: shown }),
   );
   btn.addEventListener('click', (ev) => { ev.stopPropagation(); hooks.onOpenAux(ref, btn); }, { signal: hooks.signal });
-  btn.addEventListener('pointerenter', () => hooks.onHoverAux(ref, btn, true), { signal: hooks.signal });
-  btn.addEventListener('pointerleave', () => hooks.onHoverAux(ref, btn, false), { signal: hooks.signal });
+  btn.addEventListener('pointerenter', (ev) => { if (ev.pointerType !== 'touch') hooks.onHoverAux(ref, btn, true); }, { signal: hooks.signal });
+  btn.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch') hooks.onHoverAux(ref, btn, false); }, { signal: hooks.signal });
   btn.addEventListener('focus', () => hooks.onHoverAux(ref, btn, true), { signal: hooks.signal });
   btn.addEventListener('blur', () => hooks.onHoverAux(ref, btn, false), { signal: hooks.signal });
   return btn;
@@ -762,6 +762,8 @@ function tryPatchMessageRow(
     syncInlineOutboxBar(ownerDoc, prev, b, hooks);
   }
 
+  if (b.sourceView) prev.dataset['sourceView'] = b.sourceView;
+  else delete prev.dataset['sourceView'];
   syncEntryMentionState(prev, nextMeta.mentionsSelf, nextMeta.unreadMention, b.author);
 
   if (bodyTextSame) {
@@ -896,6 +898,7 @@ export function renderStreamRow(
   if (row.isRoot) article.dataset['threadRoot'] = 'true';
   if (msg.pending) article.dataset['pending'] = 'true';
   if (msg.tainted) article.dataset['tainted'] = 'true';
+  if (msg.sourceView) article.dataset['sourceView'] = msg.sourceView;
   if (mentionsSelf) syncEntryMentionState(article, true, unreadMention, msg.author);
   mountedMessageMeta.set(article, meta);
 
@@ -1055,6 +1058,7 @@ export function createAuxOverlayController(
     const p = doc.createElement('imp-popover') as ImpPopover;
     p.className = 'swarm-aux-popover';
     p.trigger = 'manual';
+    p.dataset['passive'] = '';
     p.placement = 'top-start';
     const body = doc.createElement('div');
     body.className = 'swarm-aux-popover-body';
@@ -1133,6 +1137,7 @@ export function createAuxOverlayController(
         hideTimer = setTimeout(() => { if (popover) popover.open = false; }, 150);
         return;
       }
+      if (isCoarseOnlyTouch(doc)) return;
       hoverTimer = setTimeout(() => {
         if (signal.aborted || !anchor.isConnected) return;
         const p = ensurePopover();

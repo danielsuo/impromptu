@@ -3,7 +3,14 @@
 use super::{
     get_live_task_node_in_store, node_to_task, now_unix_ms, parse_handle_or_node, MAX_CAS_RETRIES,
 };
+use crate::badge::load_active_tasks;
 use crate::dag::{compute_container_status, compute_task_readiness, format_commit_err};
+use crate::projection::last_progress_ms_of;
+use crate::query::{
+    last_nudged_at_ms_of, resolve_live_activity_target, resolve_safe_activity_root,
+    task_nudge_cooldown_until_ms, TASK_NUDGE_COOLDOWN_MS, TASK_NUDGE_MAX_SKEW_MS,
+    TASK_NUDGE_TARGET,
+};
 use crate::types::{
     build_dag_epoch_bump, clean_multiline, has_open_decision, has_tag, parse_node_handle,
     read_dag_epoch_state, status_of_node, BlockedKind, DecisionKind, ParentLock, TaskDecideAction,
@@ -11,7 +18,7 @@ use crate::types::{
     TaskStatus, EDGE_KIND_DEPENDS_ON, EDGE_KIND_DERIVED_FROM, EDGE_KIND_RELATES_TO,
     EDGE_KIND_REPLIES_TO, EDGE_KIND_SUBTASK_OF, EVENT_TASK_DECIDED, EVENT_TASK_NEEDS_DECISION,
     EVENT_TASK_UPDATED, MAX_DECISION_HISTORY, MAX_TASK_SUMMARY_CHARS, TAG_MANUAL, TAG_PREFIX_STATUS,
-    TAG_TASK, TASKS_DAG_EPOCH_NODE_ID,
+    TAG_SUPERSEDED, TAG_TASK, TASKS_DAG_EPOCH_NODE_ID,
 };
 use impromptu_store::backend::validate_id;
 use impromptu_store::{
@@ -136,6 +143,262 @@ pub fn bind_reply_discussion_thread_in_store(
         );
     }
     Ok(winner)
+}
+
+const PROGRESS_TIMESTAMP_KEYS: &[&str] =
+    &["updated_at_ms", "active_form_at_ms", "stage_entered_ms", "submitted_at_ms"];
+
+/// Inputs for recording an unblock nudge timestamp and canonical `activity_thread_id`.
+pub struct RecordTaskNudge<'a> {
+    pub task_id: &'a str,
+    pub live_thread_id: Option<&'a str>,
+    pub reply_msg: &'a Node,
+    pub nudged_at_ms: i64,
+    pub prev_progress_ms: i64,
+}
+
+/// CAS-records `body.last_nudged_at_ms` and binds a safe `body.activity_thread_id` after
+/// posting an unblock nudge, preserving `last_progress_ms_of` so nudging never masks stall age.
+/// Returns `(activity_thread_id, updated_task_version)`.
+pub fn record_task_nudge_in_store(
+    store: &Store,
+    caller: &Caller,
+    spec: &RecordTaskNudge<'_>,
+) -> Result<(String, u64), String> {
+    let actor = caller.principal.as_str().to_string();
+    let candidate = validate_id(
+        "activity_thread_id",
+        spec.live_thread_id.unwrap_or(spec.reply_msg.id.as_str()),
+    )?
+    .to_string();
+    let mut reply_ver = spec.reply_msg.version;
+    if spec.live_thread_id.is_none() {
+        // Mark a newly created root before binding so concurrent readers recognize it as a
+        // dedicated activity root rather than a human-authored origin thread.
+        for attempt in 0..MAX_CAS_RETRIES {
+            match store.commit_as(
+                caller,
+                &[Precondition::NodeVersion {
+                    id: spec.reply_msg.id.clone(),
+                    expected: reply_ver,
+                }],
+                &[CommitOp::PatchNode {
+                    id: spec.reply_msg.id.clone(),
+                    patch: json!({
+                        "task_activity_root": true,
+                        "task_id": spec.task_id,
+                        "thread_id": spec.reply_msg.id,
+                    }),
+                    actor: actor.clone(),
+                }],
+            ) {
+                Ok(res) => {
+                    if let Some(n) = res.nodes.iter().find(|n| n.id == spec.reply_msg.id) {
+                        reply_ver = n.version;
+                    }
+                    break;
+                }
+                Err(CommitError::PreconditionFailed(_)) if attempt + 1 < MAX_CAS_RETRIES => {
+                    let Some(fresh) = store.node_get(&spec.reply_msg.id)?.filter(|n| !n.deleted)
+                    else {
+                        break;
+                    };
+                    reply_ver = fresh.version;
+                }
+                Err(e) => return Err(format_commit_err(e)),
+            }
+        }
+    }
+
+    let mut committed: Option<(String, u64)> = None;
+    for attempt in 0..MAX_CAS_RETRIES {
+        let cur = get_live_task_node_in_store(store, spec.task_id)?;
+        let existing_raw = cur
+            .body
+            .get("activity_thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let winner = match existing_raw {
+            Some(ex) if ex == candidate => candidate.clone(),
+            Some(ex) => resolve_safe_activity_root(store, &cur, ex, false)?
+                .map_or_else(|| candidate.clone(), |n| n.id),
+            None => candidate.clone(),
+        };
+        let next_nudged = match last_nudged_at_ms_of(&cur) {
+            Some(prev) if prev <= spec.nudged_at_ms.saturating_add(TASK_NUDGE_MAX_SKEW_MS) => {
+                prev.max(spec.nudged_at_ms)
+            }
+            _ => spec.nudged_at_ms,
+        };
+        let mut patch = serde_json::Map::new();
+        patch.insert("last_nudged_at_ms".into(), json!(next_nudged));
+        if existing_raw != Some(winner.as_str()) {
+            patch.insert("activity_thread_id".into(), json!(winner));
+        }
+        let has_progress_key = PROGRESS_TIMESTAMP_KEYS.iter().any(|k| {
+            cur.body.get(*k).and_then(Value::as_i64).is_some_and(|v| v > 0)
+        });
+        if !has_progress_key && spec.prev_progress_ms > 0 {
+            patch.insert("updated_at_ms".into(), json!(spec.prev_progress_ms));
+        }
+        match store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: cur.id.clone(),
+                expected: cur.version,
+            }],
+            &[CommitOp::PatchNode {
+                id: cur.id.clone(),
+                patch: Value::Object(patch),
+                actor: actor.clone(),
+            }],
+        ) {
+            Ok(res) => {
+                let ver = res
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == cur.id)
+                    .map_or(cur.version + 1, |n| n.version);
+                committed = Some((winner, ver));
+                break;
+            }
+            Err(CommitError::PreconditionFailed(_)) if attempt + 1 < MAX_CAS_RETRIES => continue,
+            Err(e) => return Err(format_commit_err(e)),
+        }
+    }
+    let (winner, ver) =
+        committed.ok_or_else(|| "record_task_nudge exceeded CAS retry budget".to_string())?;
+    if spec.live_thread_id.is_none() && winner != spec.reply_msg.id {
+        let _ = store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: spec.reply_msg.id.clone(),
+                expected: reply_ver,
+            }],
+            &[
+                CommitOp::PatchNode {
+                    id: spec.reply_msg.id.clone(),
+                    patch: json!({ "task_activity_root": null, "thread_id": winner }),
+                    actor: actor.clone(),
+                },
+                CommitOp::PutEdge {
+                    actor,
+                    src: spec.reply_msg.id.clone(),
+                    dst: Handle::Node(winner.clone()),
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                },
+            ],
+        );
+    }
+    Ok((winner, ver))
+}
+
+/// Error returned by [`prepare_task_nudge_in_store`].
+#[derive(Debug, Clone)]
+pub enum TaskNudgeError {
+    Closed(String),
+    Store(String),
+}
+
+/// Validated, non-cooldown unblock-nudge state ready for host message delivery.
+pub struct TaskNudgeReady {
+    store_id: String,
+    task_id: String,
+    now_ms: i64,
+    prev_progress_ms: i64,
+    pub live_thread_id: Option<String>,
+    pub channel: Option<String>,
+    pub active_nodes: Vec<Node>,
+}
+
+impl TaskNudgeReady {
+    /// Records `last_nudged_at_ms` + canonical `activity_thread_id` and formats the HTTP JSON reply.
+    pub fn finish(
+        &self,
+        store: &Store,
+        caller: &Caller,
+        reply_msg: &Node,
+    ) -> Result<Value, String> {
+        let nudged_at_ms = store.now_ms().max(self.now_ms);
+        let (activity_tid, node_version) = record_task_nudge_in_store(
+            store,
+            caller,
+            &RecordTaskNudge {
+                task_id: &self.task_id,
+                live_thread_id: self.live_thread_id.as_deref(),
+                reply_msg,
+                nudged_at_ms,
+                prev_progress_ms: self.prev_progress_ms,
+            },
+        )?;
+        Ok(json!({
+            "ok": true,
+            "store_id": self.store_id,
+            "task_id": self.task_id,
+            "nudged": true,
+            "cooldown": false,
+            "target": TASK_NUDGE_TARGET,
+            "message_id": reply_msg.id,
+            "activity_thread_id": activity_tid,
+            "last_nudged_at_ms": nudged_at_ms,
+            "cooldown_until_ms": nudged_at_ms.saturating_add(TASK_NUDGE_COOLDOWN_MS),
+            "node_version": node_version,
+        }))
+    }
+}
+
+/// Outcome of [`prepare_task_nudge_in_store`].
+pub enum TaskNudgePreflight {
+    Cooldown(Value),
+    Ready(TaskNudgeReady),
+}
+
+/// Rejects terminal/superseded tasks, resolves the safe canonical activity target, enforces the
+/// 5-minute cooldown, and loads active tasks plus `prev_progress_ms` when ready to nudge.
+pub fn prepare_task_nudge_in_store(
+    store: &Store,
+    store_id: &str,
+    task: &Node,
+    now_ms: i64,
+) -> Result<TaskNudgePreflight, TaskNudgeError> {
+    let status = status_of_node(task);
+    if status.is_terminal() || has_tag(&task.tags, TAG_SUPERSEDED) {
+        return Err(TaskNudgeError::Closed(format!(
+            "cannot nudge closed task '{}' (status: {})",
+            task.id,
+            status.as_str()
+        )));
+    }
+    let (live_thread_id, channel) =
+        resolve_live_activity_target(store, task).map_err(TaskNudgeError::Store)?;
+    if let Some(until_ms) = task_nudge_cooldown_until_ms(task, now_ms) {
+        return Ok(TaskNudgePreflight::Cooldown(json!({
+            "ok": true,
+            "store_id": store_id,
+            "task_id": task.id,
+            "nudged": false,
+            "cooldown": true,
+            "target": TASK_NUDGE_TARGET,
+            "activity_thread_id": live_thread_id,
+            "last_nudged_at_ms": last_nudged_at_ms_of(task),
+            "cooldown_until_ms": until_ms,
+            "node_version": task.version,
+        })));
+    }
+    let mut active_nodes = load_active_tasks(store).map_err(TaskNudgeError::Store)?;
+    if !active_nodes.iter().any(|n| n.id == task.id) {
+        active_nodes.push(task.clone());
+    }
+    Ok(TaskNudgePreflight::Ready(TaskNudgeReady {
+        store_id: store_id.to_string(),
+        task_id: task.id.clone(),
+        now_ms,
+        prev_progress_ms: last_progress_ms_of(task),
+        live_thread_id,
+        channel,
+        active_nodes,
+    }))
 }
 
 pub fn link_task_in_store(

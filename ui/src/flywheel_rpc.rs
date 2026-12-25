@@ -1293,6 +1293,45 @@ async fn relay_flywheel_json_post(
     .await
 }
 
+pub(crate) async fn execute_verified_flywheel_control(
+    s: &AppState,
+    mounted: MountedStore,
+    caller: Caller,
+    client_op_id: Option<String>,
+    mut obj: serde_json::Map<String, Value>,
+) -> Result<Response, ApiErr> {
+    obj.remove("store_id");
+    obj.remove("store");
+    obj.remove("caller_principal");
+    obj.remove("store_path");
+    obj.remove("http_envelope");
+    let hash_payload = Value::Object(obj.clone());
+    if let Some(ref op_id) = client_op_id {
+        obj.insert("client_op_id".into(), Value::String(op_id.clone()));
+    }
+    obj.insert("caller_principal".into(), Value::String(caller.principal.clone()));
+    obj.insert(
+        "store_path".into(),
+        Value::String(mounted.store_path.to_string_lossy().into_owned()),
+    );
+    obj.insert("http_envelope".into(), Value::Bool(true));
+    execute_reserved_flywheel_rpc(
+        s,
+        ReservedFlywheelRpc {
+            mounted,
+            caller,
+            client_op_id,
+            hash_payload,
+            method: METHOD_FLYWHEEL_CONTROL,
+            rpc_params: Value::Object(obj),
+            timeout: FLYWHEEL_CONTROL_RPC_TIMEOUT,
+            unwrap_ui_payload: false,
+            invalidate_health: true,
+        },
+    )
+    .await
+}
+
 pub(crate) async fn handle_post_flywheel_control(
     State(s): State<AppState>,
     headers: HeaderMap,

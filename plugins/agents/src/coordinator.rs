@@ -32,9 +32,9 @@ use crate::usage_bridge::{IngestOutcome, ReportContext, UsageBridge};
 use crate::wire::{
     agent_origin, is_false, AgentCapabilities, AgentEvent, AgentEventEnvelope, AgentSessionSpec,
     AgentToolPolicy, AgentUsageEvent, AgentUsageReport, CancelReason, HookPhase,
-    InteractionDecision, InteractionRequest, McpMountSpec, RuntimeUsageSnapshot, SessionCheckpoint,
-    SessionIsolation, SessionOpenMode, SessionStatus, SteerInput, TurnCompletionStatus,
-    TurnFailure, TurnFailureCode, TurnInput,
+    InteractionDecision, InteractionRequest, McpMountSpec, RuntimeUsageSnapshot, SessionBridgeRefs,
+    SessionCheckpoint, SessionIsolation, SessionOpenMode, SessionStatus, SteerInput,
+    TurnCompletionStatus, TurnFailure, TurnFailureCode, TurnInput,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::{redact_json, redact_secrets, REDACTED};
@@ -1427,6 +1427,17 @@ impl AgentCoordinator {
                     && !p.mcp_capabilities.is_empty()
             }
         };
+        if start_mcp {
+            if let Some((_, colliding)) = mcp_mounts.iter().enumerate().find(|(i, m)| {
+                Some(*i) != explicit_impromptu_idx
+                    && m.name.trim().eq_ignore_ascii_case(IMPROMPTU_MCP_MOUNT_NAME)
+            }) {
+                return Err(format!(
+                    "mcp mount '{}' collides with reserved loopback MCP mount '{IMPROMPTU_MCP_MOUNT_NAME}'",
+                    colliding.name
+                ));
+            }
+        }
         let has_hook_listeners = self.inner.bridges.hook_dispatcher.has_listeners();
         let start_hook = match enable_hook_bridge {
             Some(true) => {
@@ -1672,6 +1683,16 @@ impl AgentCoordinator {
             vec![]
         };
 
+        let bridges = (mcp_desc.is_some() || hook_desc.is_some()).then(|| SessionBridgeRefs {
+            mcp_mount_name: mcp_desc.as_ref().map(|d| d.mount.name.clone()),
+            mcp_token_file: mcp_desc
+                .as_ref()
+                .map(|d| d.token_file.to_string_lossy().into_owned()),
+            hook_script_path: hook_desc
+                .as_ref()
+                .map(|d| d.script_path.to_string_lossy().into_owned()),
+        });
+
         let spec = AgentSessionSpec {
             session_id: sid.clone(),
             agent_id: rec.agent_id.clone(),
@@ -1692,6 +1713,7 @@ impl AgentCoordinator {
             spawn_depth: rec.spawn_depth,
             max_stop_continuations,
             runtime_config,
+            bridges,
         };
         lock_or_recover(&self.inner.live).insert(
             sid.clone(),
@@ -2365,10 +2387,16 @@ fn attenuate_mounts(
     mounts: &[McpMountSpec],
 ) -> Result<Vec<McpMountSpec>, String> {
     let allow: BTreeSet<&str> = p.mcp_capabilities.iter().map(String::as_str).collect();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
     mounts
         .iter()
         .map(|m| {
             let name = req_str("mcp_mount.name", &m.name)?;
+            if !seen_names.insert(name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "duplicate mcp mount name '{name}' (case-insensitive)"
+                ));
+            }
             if allow.is_empty() {
                 return Err(format!(
                     "mcp mount '{name}' rejected: agent '{}' allows 0 capabilities",

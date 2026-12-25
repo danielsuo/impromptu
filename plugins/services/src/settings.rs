@@ -1693,13 +1693,12 @@ fn descend_object_schema(schema: &Value, tail: &[String]) -> Option<Value> {
             .and_then(|p| p.get(seg))
         {
             cur = prop;
-        } else if let Some(ap) = obj.get("additionalProperties") {
+        } else {
+            let ap = obj.get("additionalProperties")?;
             if ap == &Value::Bool(false) {
                 return Some(Value::Bool(false));
             }
             cur = ap;
-        } else {
-            return None;
         }
     }
     Some(cur.clone())

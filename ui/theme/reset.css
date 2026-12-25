@@ -128,10 +128,10 @@
     }
   }
 
-  html:is([data-motion='reduce'], [data-motion='reduced']),
-  html:is([data-motion='reduce'], [data-motion='reduced']) *,
-  html:is([data-motion='reduce'], [data-motion='reduced']) *::before,
-  html:is([data-motion='reduce'], [data-motion='reduced']) *::after {
+  html:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']),
+  html:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) *,
+  html:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) *::before,
+  html:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) *::after {
     scroll-behavior: auto !important;
     animation-iteration-count: 1 !important;
   }

@@ -366,7 +366,7 @@ fn agg_capability_cell(
         })
         .sum();
     let tokens_per_passed_task =
-        (passed > 0 && total_tok > 0).then(|| total_tok as f64 / passed as f64);
+        (passed > 0 && total_tok > 0).then_some(total_tok as f64 / passed as f64);
 
     let rev_rows: Vec<&QualityTelemetry> = rows
         .iter()
@@ -724,7 +724,7 @@ fn agg_quality_stats(rows: &[&EnrichedEvalRecord]) -> QualityAggStats {
         p1,
         p2,
         p3,
-        tool_error_rate_pct: (tc_sum > 0).then(|| te_sum as f64 * 100.0 / tc_sum as f64),
+        tool_error_rate_pct: (tc_sum > 0).then_some(te_sum as f64 * 100.0 / tc_sum as f64),
         mean_cas_errors: avg_opt(rows.iter().map(|r| r.record.telemetry.quality.as_ref().map(|q| q.cas_errors as f64))),
         mean_turn_denied: avg_opt(rows.iter().map(|r| r.record.telemetry.quality.as_ref().map(|q| q.turn_denied as f64))),
         mean_retry_loops: avg_opt(rows.iter().map(|r| r.record.telemetry.quality.as_ref().map(|q| q.retry_loops as f64))),
@@ -782,7 +782,7 @@ fn agg_throughput_group(
                 }
             }
         }
-        (w_sum > 0.0).then(|| (p_sum / w_sum) * 100.0)
+        (w_sum > 0.0).then_some((p_sum / w_sum) * 100.0)
     };
     let build_tool_pct = {
         let (mut b_sum, mut t_sum) = (0.0f64, 0.0f64);
@@ -796,7 +796,7 @@ fn agg_throughput_group(
                 }
             }
         }
-        (t_sum > 0.0).then(|| (b_sum / t_sum) * 100.0)
+        (t_sum > 0.0).then_some((b_sum / t_sum) * 100.0)
     };
     let tok = agg_token_efficiency(rows, passed);
     let qual = agg_quality_stats(rows);

@@ -1,11 +1,20 @@
 //! Declarative, leaf-mergeable `[flywheel]` configuration schema with strict boundary validation.
 
-use impromptu_core::stack::merge_config_leaf_keys;
+use impromptu_core::config::try_load_config;
+use impromptu_core::plugin::manifest::resolve_named_plugin_group;
+use impromptu_core::stack::{merge_config_leaf_keys, parse_stack_entries, resolve_bootstrap_stack};
+use impromptu_store::DEFAULT_HUMAN_PRINCIPAL;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashSet;
-use std::path::{Component, Path};
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+pub const SOURCE_KIND_STORE_CHANNEL: &str = "store_channel";
+pub const SOURCE_KIND_SELF: &str = "self";
+pub const DEFAULT_FEEDBACK_SOURCE_ID: &str = "feedback";
+pub const DEFAULT_IMPROMPTU_EXECUTOR_ID: &str = "impromptu";
+pub const ROOT_STACK_LAYER_LABEL: &str = "config";
 
 pub const DEFAULT_REQUIRED_APPROVALS: u32 = 1;
 pub const DEFAULT_STALE_TTL_SECS: u64 = 86_400;
@@ -401,6 +410,16 @@ pub enum TriageModeKind {
     Auto,
 }
 
+impl TriageModeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::TrustedOwners => "trusted_owners",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Typed triage mode policy evaluated on every ingested source item.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -412,6 +431,34 @@ pub enum TriageMode {
         trusted_authors: Vec<String>,
     },
     Auto,
+}
+
+/// Projected `[[plugins.flywheel.executors]]` descriptor with `[[stack]]` layer provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedExecutorSummary {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_layers: Vec<String>,
+}
+
+/// Projected `[[plugins.flywheel.sources]]` descriptor with `[[stack]]` layer provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedSourceSummary {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub triage: TriageModeKind,
+    pub executor: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_layers: Vec<String>,
 }
 
 /// `[[flywheel.executors]]` descriptor for multi-executor dispatch and dashboard aggregation.
@@ -431,6 +478,10 @@ pub struct FlywheelExecutorConfig {
     pub command: Option<Vec<String>>,
     #[serde(default = "default_executor_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(skip)]
+    pub stack_layer: Option<String>,
+    #[serde(skip)]
+    pub shadowed_layers: Vec<String>,
 }
 
 impl Default for FlywheelExecutorConfig {
@@ -443,17 +494,38 @@ impl Default for FlywheelExecutorConfig {
             state_node_id: None,
             command: None,
             timeout_secs: DEFAULT_EXECUTOR_TIMEOUT_SECS,
+            stack_layer: None,
+            shadowed_layers: Vec::new(),
         }
     }
 }
 
 impl FlywheelExecutorConfig {
+    /// Generic stock single-user local Store executor (`impromptu`).
+    pub fn stock_impromptu() -> Self {
+        Self {
+            id: DEFAULT_IMPROMPTU_EXECUTOR_ID.to_string(),
+            label: Some("Impromptu".to_string()),
+            kind: Some(DEFAULT_IMPROMPTU_EXECUTOR_ID.to_string()),
+            ..Self::default()
+        }
+    }
+
     pub fn effective_kind(&self) -> &str {
         self.kind
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("impromptu")
+            .unwrap_or(DEFAULT_IMPROMPTU_EXECUTOR_ID)
+    }
+
+    pub fn display_label(&self) -> String {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.id.trim().to_string())
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -537,6 +609,10 @@ pub struct FlywheelSourceConfig {
     pub blocked_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_patterns: Vec<String>,
+    #[serde(skip)]
+    pub stack_layer: Option<String>,
+    #[serde(skip)]
+    pub shadowed_layers: Vec<String>,
 }
 
 impl Default for FlywheelSourceConfig {
@@ -565,24 +641,139 @@ impl Default for FlywheelSourceConfig {
             allow_unauthenticated_read: None,
             blocked_hosts: Vec::new(),
             blocked_patterns: Vec::new(),
+            stack_layer: None,
+            shadowed_layers: Vec::new(),
         }
     }
 }
 
+/// Normalizes an optional local instance owner identifier (`human:<id>`, `<id>`, or `<id>@domain`)
+/// into a non-generic `human:<id>` principal, rejecting `store`, `agent:*`, system accounts, and
+/// generic placeholders.
+pub fn normalize_instance_owner_principal(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let lowered = trimmed.to_ascii_lowercase();
+    let without_ns = if let Some(h) = lowered.strip_prefix("human:") {
+        h.trim()
+    } else if lowered.contains(':') {
+        return None;
+    } else {
+        lowered.as_str()
+    };
+    let handle = without_ns
+        .trim_start_matches('@')
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if handle.is_empty()
+        || matches!(
+            handle,
+            "owner"
+                | "local"
+                | "store"
+                | "human"
+                | "user"
+                | "anonymous"
+                | "unknown"
+                | "guest"
+                | "nobody"
+                | "root"
+                | "flywheel"
+        )
+        || impromptu_store::backend::validate_id("owner", handle).is_err()
+    {
+        return None;
+    }
+    Some(format!("human:{handle}"))
+}
+
 impl FlywheelSourceConfig {
+    /// Generic stock single-user `feedback` (`store_channel`) source that auto-accepts the local
+    /// instance owner's own feedback and routes to `impromptu` (zero hardcoded personal handles).
+    pub fn stock_feedback() -> Self {
+        Self {
+            id: DEFAULT_FEEDBACK_SOURCE_ID.to_string(),
+            label: Some("Feedback".to_string()),
+            kind: Some(SOURCE_KIND_STORE_CHANNEL.to_string()),
+            channel: Some(crate::channel::FLYWHEEL_CHANNEL.to_string()),
+            triage: TriageModeKind::TrustedOwners,
+            executor: Some(DEFAULT_IMPROMPTU_EXECUTOR_ID.to_string()),
+            public_safe: false,
+            ..Self::default()
+        }
+    }
+
     pub fn effective_kind(&self) -> &str {
         self.kind
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("store_channel")
+            .unwrap_or(SOURCE_KIND_STORE_CHANNEL)
+    }
+
+    pub fn is_self_source(&self) -> bool {
+        self.effective_kind().eq_ignore_ascii_case(SOURCE_KIND_SELF)
+    }
+
+    pub fn display_label(&self) -> String {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.id.trim().to_string())
+    }
+
+    /// Resolves effective trusted owner principals for `store_channel` owner-scoped auto-accept
+    /// (`triage = "trusted_owners"` or `"auto"`).
+    ///
+    /// On `store_channel` sources, omitting `trusted_authors` enables owner-scoped auto-accept for
+    /// `human:owner` plus any configured/authenticated `instance_owner` principal (`[ui].user_name`
+    /// or authenticated local owner identity), with zero hardcoded handles. When `trusted_authors`
+    /// explicitly includes `human:owner`, `instance_owner` is also included; explicit non-owner
+    /// allowlists (e.g. `["alice"]`) are preserved verbatim. Non-`store_channel` sources never
+    /// synthesize implicit trusted authors.
+    pub fn effective_trusted_authors(&self, instance_owner: Option<&str>) -> Vec<String> {
+        let is_store_ch = self
+            .effective_kind()
+            .eq_ignore_ascii_case(SOURCE_KIND_STORE_CHANNEL);
+        if !is_store_ch
+            || !matches!(
+                self.triage,
+                TriageModeKind::TrustedOwners | TriageModeKind::Auto
+            )
+        {
+            return self.trusted_authors.clone();
+        }
+        let mut out = if self.trusted_authors.is_empty() {
+            vec![DEFAULT_HUMAN_PRINCIPAL.to_string()]
+        } else {
+            self.trusted_authors.clone()
+        };
+        let includes_default_owner = out
+            .iter()
+            .any(|a| crate::triage::normalize_author(a) == "owner");
+        if includes_default_owner {
+            if let Some(owner_principal) = normalize_instance_owner_principal(instance_owner) {
+                let norm = crate::triage::normalize_author(&owner_principal);
+                if !out.iter().any(|a| crate::triage::normalize_author(a) == norm) {
+                    out.push(owner_principal);
+                }
+            }
+        }
+        out
     }
 
     pub fn triage_mode(&self) -> TriageMode {
+        self.triage_mode_for_owner(None)
+    }
+
+    pub fn triage_mode_for_owner(&self, instance_owner: Option<&str>) -> TriageMode {
         match self.triage {
             TriageModeKind::Manual => TriageMode::Manual,
             TriageModeKind::TrustedOwners => TriageMode::TrustedOwners {
-                trusted_authors: self.trusted_authors.clone(),
+                trusted_authors: self.effective_trusted_authors(instance_owner),
             },
             TriageModeKind::Auto => TriageMode::Auto,
         }
@@ -592,7 +783,14 @@ impl FlywheelSourceConfig {
         let id = sanitize_slug("flywheel.sources[].id", &self.id)?;
         let kind = self.effective_kind().to_ascii_lowercase();
         match kind.as_str() {
-            "store_channel" | "external" => {}
+            SOURCE_KIND_STORE_CHANNEL | "external" => {}
+            SOURCE_KIND_SELF => {
+                if self.triage == TriageModeKind::TrustedOwners {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}']: kind 'self' supports triage 'manual' or 'auto' (not 'trusted_owners')"
+                    ));
+                }
+            }
             "github_issues" | "github_prs" => {
                 if self
                     .repo
@@ -614,19 +812,23 @@ impl FlywheelSourceConfig {
             }
             other => {
                 return Err(format!(
-                    "invalid flywheel.sources['{id}'].kind '{other}': expected store_channel, github_issues, github_prs, command, or external"
+                    "invalid flywheel.sources['{id}'].kind '{other}': expected store_channel, self, github_issues, github_prs, command, or external"
                 ));
             }
         }
-        if self.triage == TriageModeKind::TrustedOwners
-            && !self
-                .trusted_authors
-                .iter()
-                .any(|a| !crate::triage::normalize_author(a).is_empty())
-        {
-            return Err(format!(
-                "invalid flywheel.sources['{id}']: triage = 'trusted_owners' requires a non-empty trusted_authors list"
-            ));
+        if self.triage == TriageModeKind::TrustedOwners {
+            let allow_implicit_owner =
+                kind == SOURCE_KIND_STORE_CHANNEL && self.trusted_authors.is_empty();
+            if !allow_implicit_owner
+                && !self
+                    .trusted_authors
+                    .iter()
+                    .any(|a| crate::triage::is_valid_trusted_author_entry(a))
+            {
+                return Err(format!(
+                    "invalid flywheel.sources['{id}']: triage = 'trusted_owners' requires a non-empty trusted_authors list"
+                ));
+            }
         }
         if let Some(ref exec) = self.executor {
             sanitize_slug(&format!("flywheel.sources['{id}'].executor"), exec)?;
@@ -890,13 +1092,17 @@ fn default_shift_left_cooldown_ms() -> i64 {
 }
 
 /// `[flywheel.shift_left]` configuration for recurring defect & incident verifier-ratchet proposals.
+///
+/// Opt-in (`enabled = false` by default) and strictly gated on an enabled `kind = "self"` entry in
+/// `[[plugins.flywheel.sources]]` so legacy `[flywheel.shift_left]` sections deserialize cleanly
+/// without emitting unsolicited triage items or tasks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShiftLeftConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
-    /// Fail-closed default (`manual`) routes ratchet proposals into Flywheel's Human Triage Queue;
-    /// `auto` accepts and files the deduped `audit-key:shift-left:<fp>` task immediately.
+    /// Legacy proposal triage field (defaults to `manual`), retained for config compatibility;
+    /// effective intake triage (`manual` or `auto`) is governed by the active `kind = "self"` source.
     #[serde(default)]
     pub triage: TriageModeKind,
     #[serde(default = "default_shift_left_min_occurrences")]
@@ -910,7 +1116,7 @@ pub struct ShiftLeftConfig {
 impl Default for ShiftLeftConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             triage: TriageModeKind::Manual,
             min_occurrences: DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES,
             window_ms: DEFAULT_SHIFT_LEFT_WINDOW_MS,
@@ -972,6 +1178,10 @@ pub struct FlywheelConfig {
     pub executors: Vec<FlywheelExecutorConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<FlywheelSourceConfig>,
+    /// Optional authenticated/configured local instance owner principal (`human:<id>`) resolved
+    /// from config/session context for owner-scoped `store_channel` feedback (never hardcoded).
+    #[serde(skip)]
+    pub instance_owner: Option<String>,
 }
 
 impl Default for FlywheelConfig {
@@ -995,11 +1205,233 @@ impl Default for FlywheelConfig {
             shift_left: ShiftLeftConfig::default(),
             executors: Vec::new(),
             sources: Vec::new(),
+            instance_owner: None,
         }
     }
 }
 
+#[derive(Clone, Debug)]
+struct MergedIdEntry {
+    obj: Map<String, Value>,
+    stack_layer: Option<String>,
+    shadowed_layers: Vec<String>,
+}
+
+fn merge_id_keyed_array(
+    acc: &mut Vec<(String, MergedIdEntry)>,
+    index: &mut HashMap<String, usize>,
+    field: &str,
+    layer_label: Option<&str>,
+    raw_arr: &Value,
+) -> Result<(), String> {
+    let arr = raw_arr.as_array().ok_or_else(|| {
+        match layer_label {
+            Some(lbl) => format!("invalid flywheel.{field} in stack layer '{lbl}': expected an array"),
+            None => format!("invalid flywheel.{field}: expected an array"),
+        }
+    })?;
+    let mut seen_in_layer = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| match layer_label {
+            Some(lbl) => {
+                format!("invalid flywheel.{field}[] in stack layer '{lbl}': expected a table/object")
+            }
+            None => format!("invalid flywheel.{field}[]: expected a table/object"),
+        })?;
+        let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let clean_id = sanitize_slug(&format!("flywheel.{field}[].id"), raw_id)?;
+        let key = clean_id.to_ascii_lowercase();
+        if !seen_in_layer.insert(key.clone()) {
+            return Err(match layer_label {
+                Some(lbl) => format!(
+                    "duplicate flywheel.{field} id '{clean_id}' in stack layer '{lbl}'"
+                ),
+                None => format!("duplicate flywheel.{field} id '{clean_id}'"),
+            });
+        }
+        if let Some(&pos) = index.get(&key) {
+            let entry = &mut acc[pos].1;
+            let mut base_val = Value::Object(std::mem::take(&mut entry.obj));
+            merge_config_leaf_keys(&mut base_val, &Value::Object(obj.clone()));
+            if let Value::Object(next_obj) = base_val {
+                entry.obj = next_obj;
+            }
+            if let Some(lbl) = layer_label.filter(|s| !s.is_empty()) {
+                if let Some(prev) = entry.stack_layer.as_deref() {
+                    if prev != lbl && !entry.shadowed_layers.iter().any(|s| s == prev) {
+                        entry.shadowed_layers.push(prev.to_string());
+                    }
+                }
+                entry.stack_layer = Some(lbl.to_string());
+            }
+        } else {
+            let pos = acc.len();
+            index.insert(key.clone(), pos);
+            acc.push((
+                key,
+                MergedIdEntry {
+                    obj: obj.clone(),
+                    stack_layer: layer_label
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    shadowed_layers: Vec::new(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ordered `(stack_layer_label, config_toml_path)` pairs and watched `config.toml` paths.
+pub type ResolvedStackLayerPaths = (Vec<(String, PathBuf)>, Vec<PathBuf>);
+
+/// Ordered `(optional_stack_layer_label, overlay_json)` slices and optional `[ui].human_user`.
+pub type ExtractedFlywheelLayers = (Vec<(Option<String>, Value)>, Option<String>);
+
+/// Resolves ordered `[[stack]]` entries and watched `config.toml` paths for `cfg_path`
+/// (`[[stack]]` `<layer>/config.toml` bottom -> top, followed by `cfg_path` itself).
+pub fn resolve_stack_layer_config_paths(
+    cfg_path: &Path,
+    env_selector: Option<&str>,
+) -> Result<ResolvedStackLayerPaths, String> {
+    let root = try_load_config::<Value>(cfg_path)
+        .map_err(|e| format!("invalid config in '{}': {e}", cfg_path.display()))?;
+    let declared = parse_stack_entries(&root, cfg_path.parent())?;
+    let entries = if !declared.is_empty()
+        || env_selector.map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        resolve_bootstrap_stack(None, env_selector, None, &declared)?
+    } else {
+        Vec::new()
+    };
+    let root_canon = std::fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
+    let mut layer_files = Vec::new();
+    let mut watch_paths = Vec::with_capacity(entries.len() + 1);
+    for entry in entries {
+        let Some(dir) = entry.path else { continue };
+        let layer_cfg = dir.join("config.toml");
+        if layer_cfg.is_file() {
+            let lc = std::fs::canonicalize(&layer_cfg).unwrap_or_else(|_| layer_cfg.clone());
+            if lc == root_canon {
+                continue;
+            }
+            watch_paths.push(layer_cfg.clone());
+            layer_files.push((entry.label, layer_cfg));
+        } else {
+            watch_paths.push(layer_cfg);
+        }
+    }
+    watch_paths.push(cfg_path.to_path_buf());
+    Ok((layer_files, watch_paths))
+}
+
+/// Extracts ordered `[flywheel]` / `[plugins.flywheel]` overlay objects + updated enabled bit
+/// and optional `[ui].user_name` from a single parsed root `config.toml` object.
+pub fn extract_flywheel_layers_from_root(
+    root: &Value,
+    source_path: &Path,
+    label: &str,
+    scope: &str,
+    role: Option<&str>,
+    store_alias: Option<&str>,
+    inherited_enabled: &mut bool,
+) -> Result<ExtractedFlywheelLayers, String> {
+    let Some(root_obj) = root.as_object() else {
+        if root.is_null() {
+            return Ok((Vec::new(), None));
+        }
+        return Err(format!(
+            "invalid config in '{}': expected a root table/object",
+            source_path.display()
+        ));
+    };
+    let ui_owner = root_obj
+        .get("ui")
+        .and_then(|u| u.get("user_name").or_else(|| u.get("human_user")))
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_instance_owner_principal(Some(s)));
+    let mut out: Vec<(Option<String>, Value)> = Vec::new();
+    let mut legacy_enabled = *inherited_enabled;
+    let mut has_legacy_enabled = false;
+    if let Some(sec) = root_obj.get("flywheel").filter(|v| !v.is_null()) {
+        let sec_obj = sec.as_object().ok_or_else(|| {
+            format!(
+                "invalid [flywheel] config in '{}': expected a table/object",
+                source_path.display()
+            )
+        })?;
+        if let Some(en) = sec_obj.get("enabled") {
+            legacy_enabled = en.as_bool().ok_or_else(|| {
+                format!(
+                    "invalid [flywheel].enabled in '{}': expected boolean",
+                    source_path.display()
+                )
+            })?;
+            has_legacy_enabled = true;
+        }
+        if !sec_obj.is_empty() {
+            out.push((Some(label.to_string()), sec.clone()));
+        }
+    }
+    let has_plugins_mention = has_legacy_enabled
+        || root_obj.contains_key("roles")
+        || root_obj.contains_key("stores")
+        || root_obj
+            .get("plugins")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key("flywheel") || p.contains_key("disabled"));
+    let pf_entry = resolve_named_plugin_group(
+        Some(root_obj),
+        scope,
+        "flywheel",
+        legacy_enabled,
+        role,
+        store_alias,
+    )
+    .map_err(|e| {
+        format!(
+            "invalid [plugins.flywheel] config in '{}': {e}",
+            source_path.display()
+        )
+    })?;
+    if !pf_entry.config.is_null() {
+        let pf_obj = pf_entry.config.as_object().ok_or_else(|| {
+            format!(
+                "invalid [plugins.flywheel] config in '{}': expected a table/object",
+                source_path.display()
+            )
+        })?;
+        if !pf_obj.is_empty() {
+            out.push((Some(label.to_string()), pf_entry.config));
+        }
+    }
+    *inherited_enabled = pf_entry.enabled;
+    if has_plugins_mention {
+        out.push((None, serde_json::json!({ "enabled": pf_entry.enabled })));
+    }
+    Ok((out, ui_owner))
+}
+
 impl FlywheelConfig {
+    /// Generic stock single-user configuration: `feedback` (`store_channel`, owner-scoped
+    /// auto-accept) -> `impromptu` executor, scoped to `imp::flywheel`, with zero GitHub sources
+    /// and zero unsolicited self-generated work.
+    pub fn stock_single_user() -> Self {
+        Self {
+            scope_channels: vec![crate::channel::FLYWHEEL_CHANNEL.to_string()],
+            executors: vec![FlywheelExecutorConfig::stock_impromptu()],
+            sources: vec![FlywheelSourceConfig::stock_feedback()],
+            ..Self::default()
+        }
+    }
+
+    /// Attaches an authenticated/configured local instance owner principal for owner-scoped
+    /// `store_channel` feedback evaluation.
+    pub fn with_instance_owner(mut self, owner: Option<&str>) -> Self {
+        self.instance_owner = normalize_instance_owner_principal(owner);
+        self
+    }
+
     /// Parses a single `[flywheel]` JSON/TOML value over [`Self::default`] via leaf-key merging.
     pub fn from_value(v: &Value) -> Result<Self, String> {
         if v.is_null() {
@@ -1009,23 +1441,260 @@ impl FlywheelConfig {
     }
 
     /// Merges ordered `[flywheel]` config layers (base -> downstream overlay -> user) using
-    /// [`merge_config_leaf_keys`] so overriding one leaf preserves all sibling defaults.
+    /// [`merge_config_leaf_keys`] for scalar/table leaves and normalized-`id` leaf merging for
+    /// `sources` and `executors` (honoring `enabled = false` tombstones and rejecting intra-layer
+    /// duplicate `id`s and dangling `source.executor` references).
     pub fn from_merged_layers(layers: &[&Value]) -> Result<Self, String> {
+        let unlabeled: Vec<(Option<&str>, &Value)> =
+            layers.iter().map(|v| (None, *v)).collect();
+        Self::from_optional_labeled_layers(&unlabeled)
+    }
+
+    /// Merges ordered `(stack_layer_label, layer_value)` `[plugins.flywheel]` overlays bottom ->
+    /// top, recording each resolved source/executor's winning `stack_layer` and `shadowed_layers`.
+    pub fn from_labeled_layers(layers: &[(&str, &Value)]) -> Result<Self, String> {
+        let wrapped: Vec<(Option<&str>, &Value)> =
+            layers.iter().map(|(l, v)| (Some(*l), *v)).collect();
+        Self::from_optional_labeled_layers(&wrapped)
+    }
+
+    pub(crate) fn from_optional_labeled_layers(
+        layers: &[(Option<&str>, &Value)],
+    ) -> Result<Self, String> {
         let mut merged = serde_json::to_value(Self::default())
             .map_err(|e| format!("serialize flywheel defaults: {e}"))?;
-        for layer in layers {
+        let mut exec_acc: Vec<(String, MergedIdEntry)> = Vec::new();
+        let mut exec_idx: HashMap<String, usize> = HashMap::new();
+        let mut src_acc: Vec<(String, MergedIdEntry)> = Vec::new();
+        let mut src_idx: HashMap<String, usize> = HashMap::new();
+        let mut sl_explicit: Option<bool> = None;
+
+        for &(label, layer) in layers {
             if layer.is_null() {
                 continue;
             }
-            if !layer.is_object() {
-                return Err("invalid [flywheel] config: expected a table/object".to_string());
+            let obj = layer
+                .as_object()
+                .ok_or_else(|| "invalid [flywheel] config: expected a table/object".to_string())?;
+            if let Some(sl_en) = obj
+                .get("shift_left")
+                .and_then(Value::as_object)
+                .and_then(|sl| sl.get("enabled"))
+                .and_then(Value::as_bool)
+            {
+                sl_explicit = Some(sl_en);
             }
-            merge_config_leaf_keys(&mut merged, layer);
+            if let Some(raw_execs) = obj.get("executors") {
+                merge_id_keyed_array(&mut exec_acc, &mut exec_idx, "executors", label, raw_execs)?;
+            }
+            if let Some(raw_srcs) = obj.get("sources") {
+                merge_id_keyed_array(&mut src_acc, &mut src_idx, "sources", label, raw_srcs)?;
+            }
+            if obj.contains_key("executors") || obj.contains_key("sources") {
+                let mut rest = obj.clone();
+                rest.remove("executors");
+                rest.remove("sources");
+                merge_config_leaf_keys(&mut merged, &Value::Object(rest));
+            } else {
+                merge_config_leaf_keys(&mut merged, layer);
+            }
         }
-        let cfg: Self = serde_json::from_value(merged)
+        if let Some(m) = merged.as_object_mut() {
+            if !exec_acc.is_empty() {
+                m.insert(
+                    "executors".to_string(),
+                    Value::Array(
+                        exec_acc
+                            .iter()
+                            .map(|(_, e)| Value::Object(e.obj.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            if !src_acc.is_empty() {
+                m.insert(
+                    "sources".to_string(),
+                    Value::Array(
+                        src_acc
+                            .iter()
+                            .map(|(_, s)| Value::Object(s.obj.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        let mut cfg: Self = serde_json::from_value(merged)
             .map_err(|e| format!("invalid [flywheel] config: {e}"))?;
+        for (exec, (_, entry)) in cfg.executors.iter_mut().zip(exec_acc) {
+            exec.stack_layer = entry.stack_layer;
+            exec.shadowed_layers = entry.shadowed_layers;
+        }
+        for (src, (_, entry)) in cfg.sources.iter_mut().zip(src_acc) {
+            src.stack_layer = entry.stack_layer;
+            src.shadowed_layers = entry.shadowed_layers;
+        }
         cfg.validate()?;
+        if sl_explicit.is_none() && cfg.active_self_source().is_some() {
+            cfg.shift_left.enabled = true;
+        }
         Ok(cfg)
+    }
+
+    /// Loads and resolves `[plugins.flywheel]` across `[[stack]]` `<layer>/config.toml` layers
+    /// (bottom -> top) followed by root `cfg_path`, preserving per-source and per-executor
+    /// `stack_layer` / `shadowed_layers` provenance.
+    pub fn from_config_path_with_stack(
+        cfg_path: &Path,
+        env_selector: Option<&str>,
+    ) -> Result<Self, String> {
+        let (stack_files, _) = resolve_stack_layer_config_paths(cfg_path, env_selector)?;
+        let mut layers: Vec<(Option<String>, Value)> = Vec::new();
+        let mut owner: Option<String> = None;
+        let mut inherited_enabled = true;
+        for (label, layer_path) in stack_files {
+            let layer_root = try_load_config::<Value>(&layer_path).map_err(|e| {
+                format!(
+                    "invalid [plugins.flywheel] config in stack layer '{label}' ('{}'): {e}",
+                    layer_path.display()
+                )
+            })?;
+            let (extracted, layer_owner) = extract_flywheel_layers_from_root(
+                &layer_root,
+                &layer_path,
+                &label,
+                "agent",
+                None,
+                None,
+                &mut inherited_enabled,
+            )?;
+            if layer_owner.is_some() {
+                owner = layer_owner;
+            }
+            layers.extend(extracted);
+        }
+        let root = try_load_config::<Value>(cfg_path)
+            .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", cfg_path.display()))?;
+        let (root_layers, root_owner) = extract_flywheel_layers_from_root(
+            &root,
+            cfg_path,
+            ROOT_STACK_LAYER_LABEL,
+            "agent",
+            None,
+            None,
+            &mut inherited_enabled,
+        )?;
+        if root_owner.is_some() {
+            owner = root_owner;
+        }
+        layers.extend(root_layers);
+        layers.push((None, serde_json::json!({ "enabled": inherited_enabled })));
+        let refs: Vec<(Option<&str>, &Value)> =
+            layers.iter().map(|(l, v)| (l.as_deref(), v)).collect();
+        let mut cfg = Self::from_optional_labeled_layers(&refs)?;
+        cfg.instance_owner = owner;
+        Ok(cfg)
+    }
+
+    /// Returns the active opt-in `kind = "self"` source governing automated health-suite triage
+    /// emission and recurring shift-left defect/incident proposals, or `None` when absent/disabled.
+    pub fn active_self_source(&self) -> Option<&FlywheelSourceConfig> {
+        if !self.enabled {
+            return None;
+        }
+        self.sources
+            .iter()
+            .find(|s| s.enabled && s.is_self_source() && self.resolve_source_executor(s).is_some())
+    }
+
+    /// Returns `true` iff recurring shift-left proposal intake is active: requires `enabled`, an
+    /// active `kind = "self"` source routed to an enabled executor, and `shift_left.enabled`
+    /// (automatically enabled during config parsing when an active `self` source is declared and
+    /// `shift_left.enabled` is omitted; stays `false` when explicitly set to `false`).
+    pub fn is_shift_left_intake_enabled(&self) -> bool {
+        self.active_self_source().is_some() && self.shift_left.enabled
+    }
+
+    /// Returns the default enabled executor ID (`"impromptu"` when `self.executors` is empty, else
+    /// the first enabled `impromptu` executor or first enabled executor).
+    pub fn default_enabled_executor(&self) -> Option<&str> {
+        if self.executors.is_empty() {
+            return Some(DEFAULT_IMPROMPTU_EXECUTOR_ID);
+        }
+        self.executors
+            .iter()
+            .find(|e| {
+                e.enabled
+                    && (e.effective_kind().eq_ignore_ascii_case(DEFAULT_IMPROMPTU_EXECUTOR_ID)
+                        || e.id.trim().eq_ignore_ascii_case(DEFAULT_IMPROMPTU_EXECUTOR_ID))
+            })
+            .or_else(|| self.executors.iter().find(|e| e.enabled))
+            .map(|e| e.id.trim())
+    }
+
+    /// Resolves the effective enabled executor ID for `src`, or `None` if no enabled executor
+    /// matches. When `self.executors` is empty, defaults to the built-in `"impromptu"` executor.
+    pub fn resolve_source_executor<'a>(&'a self, src: &'a FlywheelSourceConfig) -> Option<&'a str> {
+        if let Some(explicit) = src
+            .executor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.executors.is_empty() {
+                return explicit
+                    .eq_ignore_ascii_case(DEFAULT_IMPROMPTU_EXECUTOR_ID)
+                    .then_some(DEFAULT_IMPROMPTU_EXECUTOR_ID);
+            }
+            return self
+                .executors
+                .iter()
+                .find(|e| e.enabled && e.id.trim().eq_ignore_ascii_case(explicit))
+                .map(|e| e.id.trim());
+        }
+        self.default_enabled_executor()
+    }
+
+    /// Returns resolved `executors` descriptors including winning and shadowed `[[stack]]` labels.
+    pub fn resolved_executors(&self) -> Vec<ResolvedExecutorSummary> {
+        self.executors
+            .iter()
+            .map(|e| ResolvedExecutorSummary {
+                id: e.id.trim().to_string(),
+                label: e.display_label(),
+                kind: e.effective_kind().to_ascii_lowercase(),
+                enabled: e.enabled,
+                stack_layer: e.stack_layer.clone(),
+                shadowed_layers: e.shadowed_layers.clone(),
+            })
+            .collect()
+    }
+
+    /// Returns resolved `sources` descriptors including effective `kind`, `triage`, `executor`,
+    /// `enabled`, and winning/shadowed `[[stack]]` labels.
+    pub fn resolved_sources(&self) -> Vec<ResolvedSourceSummary> {
+        self.sources
+            .iter()
+            .map(|s| {
+                let exec = s
+                    .executor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| self.resolve_source_executor(s))
+                    .unwrap_or(DEFAULT_IMPROMPTU_EXECUTOR_ID)
+                    .to_string();
+                ResolvedSourceSummary {
+                    id: s.id.trim().to_string(),
+                    label: s.display_label(),
+                    kind: s.effective_kind().to_ascii_lowercase(),
+                    triage: s.triage,
+                    executor: exec,
+                    enabled: s.enabled,
+                    stack_layer: s.stack_layer.clone(),
+                    shadowed_layers: s.shadowed_layers.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Effective `require_dev_gate` boolean: defaults to `true` when `promotion.dev_url` is set,
@@ -1462,11 +2131,11 @@ impl FlywheelConfig {
         for prefix in &self.cleanup.tmp_prefixes {
             validate_tmp_prefix(prefix)?;
         }
-        let mut seen_executors = HashSet::new();
+        let mut seen_executors: HashMap<String, bool> = HashMap::new();
         for exec in &self.executors {
             exec.validate()?;
             let key = exec.id.trim().to_ascii_lowercase();
-            if !seen_executors.insert(key) {
+            if seen_executors.insert(key, exec.enabled).is_some() {
                 return Err(format!("duplicate flywheel.executors id '{}'", exec.id));
             }
         }
@@ -1476,6 +2145,44 @@ impl FlywheelConfig {
             let key = src.id.trim().to_ascii_lowercase();
             if !seen_sources.insert(key) {
                 return Err(format!("duplicate flywheel.sources id '{}'", src.id));
+            }
+            if let Some(exec_ref) = src
+                .executor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let exec_key = exec_ref.to_ascii_lowercase();
+                if !self.executors.is_empty() {
+                    match seen_executors.get(&exec_key).copied() {
+                        None => {
+                            return Err(format!(
+                                "invalid flywheel.sources['{}'].executor '{exec_ref}': unknown executor id (not in flywheel.executors)",
+                                src.id.trim()
+                            ));
+                        }
+                        Some(false) if src.enabled => {
+                            return Err(format!(
+                                "invalid flywheel.sources['{}'].executor '{exec_ref}': referenced executor is disabled",
+                                src.id.trim()
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                } else if src.enabled && exec_key != DEFAULT_IMPROMPTU_EXECUTOR_ID {
+                    return Err(format!(
+                        "invalid flywheel.sources['{}'].executor '{exec_ref}': unknown executor id (declare it in flywheel.executors)",
+                        src.id.trim()
+                    ));
+                }
+            } else if src.enabled
+                && !self.executors.is_empty()
+                && !seen_executors.values().any(|&en| en)
+            {
+                return Err(format!(
+                    "invalid flywheel.sources['{}']: no enabled executor in flywheel.executors",
+                    src.id.trim()
+                ));
             }
         }
         self.media.validate()?;

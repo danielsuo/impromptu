@@ -241,11 +241,13 @@ pub use channel_policy::{
 #[cfg(feature = "store")]
 pub use conversation::{
     branch_lineage, fork_conversation, fork_node, is_chat_message_node, is_diff_review_entity_node,
-    is_excluded_chat_post_node, load_node_thread_json, query_conversation, reply_in_store,
+    is_excluded_chat_post_node, is_valid_source_view, load_node_thread_json, query_conversation,
+    reply_in_store, source_view_from_tags, source_view_tag,
+    validate_message_view_before_commit_async, validate_message_view_tags, validate_source_view,
     BranchHop, BranchLineage, BranchLineageQuery, BranchSummary, ConversationMessage,
     ConversationQuery, ForkOutcome, ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, DIFF_COMMENT_TAG,
-    DIFF_REVIEW_TAG, EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS, MESSAGE_TAG,
-    THREAD_FORKED_EVENT,
+    DIFF_REVIEW_TAG, EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS, MAX_SOURCE_VIEW_LEN,
+    MESSAGE_TAG, THREAD_FORKED_EVENT, VIEW_TAG_PREFIX,
 };
 #[cfg(feature = "store")]
 pub use dedup::{
@@ -442,21 +444,23 @@ pub use store_util::status_of;
 #[cfg(feature = "store")]
 pub use task_dispatch::{
     external_pause_state_ids, extract_task_file_scopes, is_diff_amend_exemption_change,
-    is_task_user_stopped, lock_node_id_for_task, plan_dispatch_cycle, preflight_worker_lifecycle,
-    task_has_hold_pending, task_is_diff_amend_fix, task_is_diff_amend_mode, task_pending_cl,
-    validate_diff_amend_closeout, DispatchLedger,
-    DispatchPauseNotice, DispatchPlan, DispatchSweepReport, PlannedDispatch, StaleWorkerFailure,
-    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkerLifecycleAction,
-    WorkerLifecycleError, WorkerLifecycleOutcome, WorkerLifecyclePreflight,
-    WorkerLifecyclePreflightReq, DEFAULT_LOCK_TTL_MS, DEFAULT_MAX_CONCURRENT_TASKS,
-    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_ORPHAN_REVIEW_REWAKES,
-    DEFAULT_ORPHAN_REVIEW_GRACE_MS, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS,
-    DIFF_MODE_AMEND, EVENT_TASK_CIRCUIT_OPEN, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED,
-    EVENT_TASK_DISPATCH_PAUSE, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED,
-    PARKED_STAGE_CANARY, PARKED_STAGE_STOPPED, RESOLUTION_ALREADY_SHIPPED, RESOLUTION_DUPLICATE,
-    RESOLUTION_SUPERSEDED, STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE, TAG_CIRCUIT_OPEN,
-    TAG_HOLD_PENDING, TAG_PARKED, TAG_STATUS_APPROVED, TAG_STATUS_IN_REVIEW, TASK_DISPATCH_NAME,
-    TERMINAL_DONE_RESOLUTIONS,
+    is_task_user_stopped, load_dispatch_ledger_from_node, load_dispatch_parked_tasks,
+    lock_node_id_for_task, plan_dispatch_cycle, preflight_worker_lifecycle, task_has_hold_pending,
+    task_is_diff_amend_fix, task_is_diff_amend_mode, task_pending_cl,
+    validate_diff_amend_closeout, DispatchLedger, DispatchPauseNotice, DispatchPlan,
+    DispatchSweepReport, PlannedDispatch, StaleWorkerFailure, TaskDispatchConfig,
+    TaskDispatchRecord, TaskDispatcher, WorkerLifecycleAction, WorkerLifecycleError,
+    WorkerLifecycleOutcome, WorkerLifecyclePreflight, WorkerLifecyclePreflightReq,
+    DEFAULT_LOCK_TTL_MS, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, DEFAULT_ORPHAN_REVIEW_GRACE_MS, DEFAULT_POLL_INTERVAL_SECS,
+    DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS, DIFF_MODE_AMEND, EVENT_TASK_CIRCUIT_OPEN,
+    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED, EVENT_TASK_DISPATCH_PAUSE,
+    EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED, MAX_DISPATCH_SCOPE_RECORDS,
+    MAX_DISPATCH_STATE_NODE_BYTES, MAX_DISPATCH_TASK_RECORDS, PARKED_STAGE_CANARY,
+    PARKED_STAGE_STOPPED, RESOLUTION_ALREADY_SHIPPED, RESOLUTION_DUPLICATE, RESOLUTION_SUPERSEDED,
+    STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE, TABLE_TASK_DISPATCH_ENTRIES,
+    TAG_CIRCUIT_OPEN, TAG_HOLD_PENDING, TAG_PARKED, TAG_STATUS_APPROVED, TAG_STATUS_IN_REVIEW,
+    TASK_DISPATCH_NAME, TERMINAL_DONE_RESOLUTIONS,
 };
 #[cfg(feature = "store")]
 pub use tools::{
@@ -652,6 +656,8 @@ impl impromptu_core::Plugin for Swarm {
                             read_markers::validate_read_marker_before_commit(&caller, &ops)
                                 .map_err(|e| e.to_string())?;
                             waiting::validate_waiting_before_commit_async(&caller, &ops, &state)
+                                .await?;
+                            conversation::validate_message_view_before_commit_async(&ops, &state)
                                 .await?;
                             Ok(impromptu_core::Output::default())
                         }

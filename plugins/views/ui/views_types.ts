@@ -1,5 +1,4 @@
-// plugins/views/ui/views_types.ts — Wire contracts matching plugins/views/src/model.rs
-// and the Views UI runtime (specs/views.md M2). Zero runtime code, strict types.
+// Views UI wire contracts (zero runtime JS).
 
 import type { FrameHostBridge, FrameProtocol } from '@imp/components/frame';
 import type { ImpClient } from '@imp/core/host/client';
@@ -11,16 +10,22 @@ import type { InboundSyncEvent, OutboxActionExecutor } from '@imp/core/state';
 export type { FrameProtocol, JsonObject, JsonValue, MountMode, UiDocument, ViewportTier };
 
 export type ViewOrigin = 'builtin' | 'plugin' | 'user' | 'workspace_repo';
-export type ViewParadigm = 'imp.view@1' | 'imp.doc@1' | 'imp.frame@1' | 'imp.markdown@1';
+export type ViewParadigm = 'imp.view@1' | 'imp.doc@1' | 'imp.frame@1' | 'imp.markdown@1' | 'imp.module@1';
 export type ViewTrustRing = 'ring1a' | 'ring1b' | 'ring2' | 'ring3a' | 'ring3b';
 export type ViewBrowserTrust = 'first-party' | 'sandboxed';
 export type ViewSurface = 'inline' | 'split' | 'pane' | 'grid' | 'page' | 'glance';
 export type SizeSlot = 'sm' | 'md' | 'lg';
-export type PageNavMode = 'primary' | 'none';
+export type PageNavMode = 'primary' | 'actions' | 'none';
+export type ViewPageLayout = 'pane' | 'split';
 export type ViewClassLifecycle = 'active' | 'deprecated' | 'trashed' | 'deleted';
 export type ViewInstanceLifecycle = 'constructing' | 'active' | 'soft_closed' | 'closed';
 export type UpgradePolicy = 'follow_latest' | 'pin_version';
 export type ParamType = 'string' | 'number' | 'boolean' | 'string_list';
+export type ParamMigrationOp = 'rename' | 'set_default' | 'drop' | 'map_value';
+export type RollupAgg = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'pct';
+export type ViewRecordLifecycle = 'active' | 'trashed';
+export type ViewTriggerScope = 'class' | 'instance';
+export type ViewTriggerSleepReason = 'idle_no_attachments' | 'soft_closed' | 'class_trashed' | 'manual_pause';
 export type InstanceDeletionPolicy = 'block_if_active' | 'detach_snapshot' | 'cascade_remove';
 export type DataDeletionPolicy = 'retain' | 'export_then_purge' | 'trash_then_purge' | 'purge_now';
 export type WorkspaceScope = 'personal' | 'shared';
@@ -120,6 +125,60 @@ export interface ViewLayoutDelta {
 
 export type ViewPerTierLayoutDeltas = Partial<Readonly<Record<ViewportTier, ViewLayoutDelta>>>;
 
+export interface ViewPageSplitSpec {
+  readonly ratios: readonly [number, number];
+  readonly min_sizes_px: readonly [number, number];
+  readonly persist_key: string;
+  readonly allow_swap_float: boolean;
+  readonly drawer_below_px: number;
+  readonly stack_below_px: number;
+}
+
+export interface ViewPageOfflineSpec {
+  readonly node_tag_tiers?: readonly (readonly string[])[];
+  readonly row_table_tiers?: readonly (readonly string[])[];
+  readonly row_budget_pct: number;
+  readonly edge_budget_pct: number;
+}
+
+export interface ViewPageAliasSpec {
+  readonly id: string;
+  readonly params?: Readonly<Record<string, string>>;
+  readonly title?: string;
+  readonly slash?: string;
+}
+
+export interface ViewPageSpec {
+  readonly page_id: string;
+  readonly nav: PageNavMode;
+  readonly nav_order: number;
+  readonly nav_widget?: string;
+  readonly default_priority: number;
+  readonly layout: ViewPageLayout;
+  readonly widget?: string;
+  readonly detail_widget?: string;
+  readonly detail_title?: string;
+  readonly detail_param?: string;
+  readonly frame_url?: string;
+  readonly detail_frame_url?: string;
+  readonly split?: ViewPageSplitSpec;
+  readonly params?: readonly string[];
+  readonly param_defaults?: Readonly<Record<string, string>>;
+  readonly scope_param?: string;
+  readonly filter_params?: readonly string[];
+  readonly keep_inactive_filters?: boolean;
+  readonly unwind_params?: readonly string[];
+  readonly slash?: string;
+  readonly slash_arg_param?: string;
+  readonly omnibox?: boolean;
+  readonly focus?: boolean;
+  readonly search_placeholder?: string;
+  readonly block_offline?: string;
+  readonly representations?: readonly string[];
+  readonly offline?: ViewPageOfflineSpec;
+  readonly aliases?: readonly ViewPageAliasSpec[];
+}
+
 export interface ViewClassBody {
   readonly id: string;
   readonly slug: string;
@@ -137,11 +196,12 @@ export interface ViewClassBody {
   readonly spec_sha256: string;
   readonly disk_mirror_path?: string;
   readonly params_schema: Readonly<Record<string, ViewParamDef>>;
-  readonly param_migrations?: readonly JsonObject[];
+  readonly param_migrations?: readonly ParamMigration[];
   readonly capabilities: ViewCapabilityManifest;
   readonly granted_manifest: ViewCapabilityManifest;
   readonly data_ownership: DataOwnershipSpec;
   readonly federated_store_badge?: boolean;
+  readonly page?: ViewPageSpec;
   readonly supported_surfaces: readonly ViewSurface[];
   readonly default_size_slot: SizeSlot;
   readonly ring: ViewTrustRing;
@@ -161,7 +221,7 @@ export interface ViewRevisionBody {
   readonly spec: JsonObject;
   readonly spec_sha256: string;
   readonly params_schema: Readonly<Record<string, ViewParamDef>>;
-  readonly param_migrations?: readonly JsonObject[];
+  readonly param_migrations?: readonly ParamMigration[];
   readonly capabilities: ViewCapabilityManifest;
   readonly data_ownership: DataOwnershipSpec;
   readonly staged: boolean;
@@ -182,6 +242,39 @@ export interface ViewPlacement {
   readonly size_slot: SizeSlot;
   readonly pinned: boolean;
   readonly tier_deltas?: ViewPerTierLayoutDeltas;
+}
+
+export interface ParamMigration {
+  readonly from_version: number;
+  readonly to_version: number;
+  readonly op: ParamMigrationOp;
+  readonly param: string;
+  readonly to_param?: string;
+  readonly default_value?: JsonValue;
+  readonly value_map?: Readonly<Record<string, JsonValue>>;
+}
+
+export interface FrameSelectionRef {
+  readonly id: string;
+  readonly kind?: string;
+  readonly label?: string;
+  readonly field?: string;
+  readonly value?: JsonValue;
+}
+
+export interface StagedWideningDiff {
+  readonly staged_version: number;
+  readonly base_version: number;
+  readonly prev_paradigm: ViewParadigm;
+  readonly staged_paradigm: ViewParadigm;
+  readonly before_capabilities: ViewCapabilityManifest;
+  readonly after_capabilities: ViewCapabilityManifest;
+  readonly widened_capabilities: readonly string[];
+  readonly added_sources?: readonly string[];
+  readonly summary?: string;
+  readonly created_by: string;
+  readonly created_at_ms: number;
+  readonly confirm: ViewConfirmSpec;
 }
 
 export interface ParamLinkBinding {
@@ -212,6 +305,7 @@ export interface ViewInstanceBody {
   readonly param_values: JsonObject;
   readonly filter_state: JsonObject;
   readonly link_bindings?: readonly ParamLinkBinding[];
+  readonly selection?: Readonly<Record<string, readonly FrameSelectionRef[]>>;
   readonly detached_snapshot?: DetachedSnapshot;
   readonly lifecycle: ViewInstanceLifecycle;
   readonly soft_close_expires_ms?: number;
@@ -229,6 +323,7 @@ export interface ViewInstanceRecord {
   readonly owner: string;
   readonly updated_at_ms: number;
   readonly instance: ViewInstanceBody;
+  readonly follows_selection_of?: string;
 }
 
 export interface ViewDiagnostic {
@@ -294,7 +389,26 @@ export interface ViewClassGetResp {
   readonly active_spec_sha256: string;
   readonly active_version: number;
   readonly mirror_state: MirrorSyncState;
+  readonly staged_diff?: StagedWideningDiff;
   readonly revisions?: readonly ViewRevisionBody[];
+}
+
+export interface ViewClassApproveStagedReq {
+  readonly class_id: string;
+  readonly staged_version: number;
+  readonly reject?: boolean;
+  readonly offline?: boolean;
+  readonly expected_version?: number;
+}
+
+export interface ViewClassApproveStagedResp {
+  readonly record: ViewClassRecord;
+  readonly approved: boolean;
+  readonly rejected: boolean;
+  readonly applied_version: number;
+  readonly widened_capabilities?: readonly string[];
+  readonly migrated_instance_ids?: readonly string[];
+  readonly lkg_pinned_instance_ids?: readonly string[];
 }
 
 export interface ViewClassSaveReq {
@@ -307,6 +421,7 @@ export interface ViewClassSaveReq {
   readonly paradigm?: ViewParadigm;
   readonly spec: JsonObject;
   readonly params_schema?: Readonly<Record<string, ViewParamDef>>;
+  readonly param_migrations?: readonly ParamMigration[];
   readonly capabilities?: ViewCapabilityManifest;
   readonly data_ownership?: DataOwnershipSpec;
   readonly federated_store_badge?: boolean;
@@ -427,6 +542,8 @@ export interface ViewInstanceCreateReq {
   readonly tier_deltas?: ViewPerTierLayoutDeltas;
   readonly param_values?: JsonObject;
   readonly filter_state?: JsonObject;
+  readonly link_bindings?: readonly ParamLinkBinding[];
+  readonly follows_selection_of?: string;
 }
 
 export interface ViewInstanceUpdateReq {
@@ -437,7 +554,324 @@ export interface ViewInstanceUpdateReq {
   readonly pinned_class_version?: number;
   readonly param_values?: JsonObject;
   readonly filter_state?: JsonObject;
+  readonly link_bindings?: readonly ParamLinkBinding[];
+  readonly follows_selection_of?: string;
+  readonly clear_follows_selection?: boolean;
+  readonly apply_migrations?: boolean;
+  readonly rebind_class_id?: string;
   readonly expected_version?: number;
+}
+
+export interface ViewInstanceSelectReq {
+  readonly instance_id: string;
+  readonly selection?: readonly FrameSelectionRef[];
+  readonly clear?: boolean;
+  readonly expected_version?: number;
+}
+
+export interface ViewInstanceSelectResp {
+  readonly record: ViewInstanceRecord;
+  readonly principal: string;
+  readonly selection: readonly FrameSelectionRef[];
+  readonly follower_instance_ids?: readonly string[];
+}
+
+export interface ViewAnnotationBody {
+  readonly id: string;
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly target_id: string;
+  readonly note?: string;
+  readonly starred?: boolean;
+  readonly labels?: readonly string[];
+  readonly lifecycle: ViewRecordLifecycle;
+  readonly trash_expires_ms?: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface ViewAnnotationItem {
+  readonly node_version: number;
+  readonly owner: string;
+  readonly annotation: ViewAnnotationBody;
+}
+
+export interface ViewAnnotationListReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly target_id?: string;
+  readonly starred_only?: boolean;
+  readonly include_orphaned?: boolean;
+  readonly limit?: number;
+}
+
+export interface ViewAnnotationListResp {
+  readonly annotations: readonly ViewAnnotationItem[];
+  readonly total_class_annotations: number;
+  readonly truncated: boolean;
+}
+
+export interface ViewAnnotationSaveReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly annotation_id?: string;
+  readonly target_id: string;
+  readonly note?: string;
+  readonly starred?: boolean;
+  readonly labels?: readonly string[];
+  readonly expected_version?: number;
+}
+
+export interface ViewAnnotationSaveResp {
+  readonly item: ViewAnnotationItem;
+  readonly created: boolean;
+}
+
+export interface ViewAnnotationDeleteReq {
+  readonly class_id: string;
+  readonly annotation_id: string;
+  readonly expected_version?: number;
+}
+
+export interface ViewAnnotationDeleteResp {
+  readonly annotation_id: string;
+  readonly deleted: boolean;
+}
+
+export interface ViewSavedFilterBody {
+  readonly id: string;
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly name: string;
+  readonly filters: JsonObject;
+  readonly param_values?: JsonObject;
+  readonly pinned?: boolean;
+  readonly lifecycle: ViewRecordLifecycle;
+  readonly trash_expires_ms?: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface ViewSavedFilterItem {
+  readonly node_version: number;
+  readonly owner: string;
+  readonly saved_filter: ViewSavedFilterBody;
+}
+
+export interface ViewSavedFilterListReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly include_orphaned?: boolean;
+  readonly limit?: number;
+}
+
+export interface ViewSavedFilterListResp {
+  readonly saved_filters: readonly ViewSavedFilterItem[];
+  readonly total_class_saved_filters: number;
+  readonly truncated: boolean;
+}
+
+export interface ViewSavedFilterSaveReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly filter_id?: string;
+  readonly name: string;
+  readonly filters: JsonObject;
+  readonly param_values?: JsonObject;
+  readonly pinned?: boolean;
+  readonly expected_version?: number;
+}
+
+export interface ViewSavedFilterSaveResp {
+  readonly item: ViewSavedFilterItem;
+  readonly created: boolean;
+}
+
+export interface ViewSavedFilterDeleteReq {
+  readonly class_id: string;
+  readonly filter_id: string;
+  readonly expected_version?: number;
+}
+
+export interface ViewSavedFilterDeleteResp {
+  readonly filter_id: string;
+  readonly deleted: boolean;
+}
+
+export interface RollupMetricSpec {
+  readonly id: string;
+  readonly agg: RollupAgg;
+  readonly path?: string;
+  readonly match_value?: JsonValue;
+  readonly unit?: string;
+}
+
+export interface RollupSourceQuery {
+  readonly tags: readonly string[];
+  readonly any_tags?: readonly string[];
+  readonly exclude_tags?: readonly string[];
+  readonly owner?: string;
+  readonly group_by?: string;
+  readonly bucket_ms?: number;
+  readonly limit: number;
+  readonly metrics?: readonly RollupMetricSpec[];
+}
+
+export interface ViewRollupBody {
+  readonly id: string;
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly name: string;
+  readonly source_query: RollupSourceQuery;
+  readonly grain?: string;
+  readonly rows: readonly JsonObject[];
+  readonly source_row_count: number;
+  readonly as_of_seq: number;
+  readonly as_of_ms: number;
+  readonly source_uri?: string;
+  readonly etag?: string;
+  readonly lifecycle: ViewRecordLifecycle;
+  readonly trash_expires_ms?: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface ViewRollupItem {
+  readonly node_version: number;
+  readonly owner: string;
+  readonly rollup: ViewRollupBody;
+}
+
+export interface ViewRollupListReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly include_orphaned?: boolean;
+  readonly limit?: number;
+}
+
+export interface ViewRollupListResp {
+  readonly rollups: readonly ViewRollupItem[];
+  readonly total_class_rollups: number;
+  readonly truncated: boolean;
+}
+
+export interface ViewRollupSaveReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly rollup_id?: string;
+  readonly name: string;
+  readonly source_query: RollupSourceQuery;
+  readonly grain?: string;
+  readonly rows?: readonly JsonObject[];
+  readonly source_uri?: string;
+  readonly etag?: string;
+  readonly expected_version?: number;
+}
+
+export interface ViewRollupSaveResp {
+  readonly item: ViewRollupItem;
+  readonly created: boolean;
+}
+
+export interface ViewRollupDeleteReq {
+  readonly class_id: string;
+  readonly rollup_id: string;
+  readonly expected_version?: number;
+}
+
+export interface ViewRollupDeleteResp {
+  readonly rollup_id: string;
+  readonly deleted: boolean;
+}
+
+export interface ViewTriggerBudget {
+  readonly min_interval_ms: number;
+  readonly max_runs_per_day: number;
+  readonly max_tokens_per_run: number;
+}
+
+export interface ViewTriggerItem {
+  readonly trigger_id: string;
+  readonly owner_node_id: string;
+  readonly scope: ViewTriggerScope;
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly name: string;
+  readonly tenant_id: string;
+  readonly status: string;
+  readonly sleeping: boolean;
+  readonly sleep_reason?: ViewTriggerSleepReason;
+  readonly keep_alive_detached: boolean;
+  readonly active_attachments: number;
+  readonly budget: ViewTriggerBudget;
+  readonly every_secs: number;
+  readonly cron?: string;
+  readonly source_uri?: string;
+  readonly etag?: string;
+  readonly as_of_ms?: number;
+  readonly node_version: number;
+  readonly owner: string;
+}
+
+export interface ViewTriggerListReq {
+  readonly class_id?: string;
+  readonly instance_id?: string;
+  readonly limit?: number;
+}
+
+export interface ViewTriggerListResp {
+  readonly triggers: readonly ViewTriggerItem[];
+  readonly truncated: boolean;
+}
+
+export interface ViewTriggerSaveReq {
+  readonly class_id: string;
+  readonly instance_id?: string;
+  readonly name: string;
+  readonly tenant_id?: string;
+  readonly every_secs?: number;
+  readonly cron?: string;
+  readonly prompt?: string;
+  readonly cmd?: string;
+  readonly budget: ViewTriggerBudget;
+  readonly keep_alive_detached?: boolean;
+  readonly paused?: boolean;
+  readonly source_uri?: string;
+  readonly etag?: string;
+  readonly as_of_ms?: number;
+  readonly expected_version?: number;
+}
+
+export interface ViewTriggerSaveResp {
+  readonly item: ViewTriggerItem;
+  readonly created: boolean;
+}
+
+export interface ViewTriggerPresenceReq {
+  readonly instance_id: string;
+  readonly client_id: string;
+  readonly subscribed: boolean;
+  readonly lease_ttl_ms?: number;
+}
+
+export interface ViewTriggerPresenceResp {
+  readonly instance_id: string;
+  readonly class_id: string;
+  readonly woke_trigger_ids: readonly string[];
+  readonly slept_trigger_ids: readonly string[];
+  readonly triggers: readonly ViewTriggerItem[];
+}
+
+export interface ViewTriggerDeleteReq {
+  readonly trigger_id: string;
+  readonly class_id?: string;
+  readonly instance_id?: string;
+  readonly expected_version?: number;
+}
+
+export interface ViewTriggerDeleteResp {
+  readonly trigger_id: string;
+  readonly deleted: boolean;
 }
 
 export interface ViewInstanceMoveReq {
@@ -478,6 +912,21 @@ export interface ViewInstanceDeleteResp {
   readonly paused_trigger_ids: readonly string[];
   readonly reaped_trigger_ids: readonly string[];
   readonly deregistered_page_slug?: string;
+}
+
+export interface ViewClassRequestReq {
+  readonly body: string;
+  readonly channel?: string;
+  readonly source_view?: string;
+}
+
+export interface ViewClassRequestResp {
+  readonly ok?: boolean;
+  readonly status?: string;
+  readonly error?: string;
+  readonly deduped?: boolean;
+  readonly store_id?: string;
+  readonly message?: { readonly id?: string; readonly version?: number };
 }
 
 export interface ViewRenderReq {
@@ -553,6 +1002,23 @@ export interface ViewsOfflineCacheLike {
 
 export type ViewsHttpClient = Pick<ImpClient, 'fetch' | 'json' | 'resolveUrl' | 'baseUrl'>;
 
+export interface ViewsNavPinResult {
+  readonly changed: boolean;
+  readonly pinned: boolean;
+  readonly reason?: 'unchanged' | 'last_pinned' | 'unknown';
+  readonly settled?: Promise<boolean>;
+}
+
+export interface ViewsNavHost {
+  readonly pinned: ReadonlySignal<readonly string[]>;
+  readonly canUnpin: ReadonlySignal<boolean>;
+  setPinned(pageId: string, pinned: boolean, opts?: { readonly silent?: boolean }): ViewsNavPinResult;
+  onPin?(
+    fn: (pageId: string, pinned: boolean, signal: AbortSignal) => Promise<unknown> | void,
+    signal?: AbortSignal,
+  ): () => void;
+}
+
 export interface ViewsWidgetHost {
   readonly client?: ViewsHttpClient;
   readonly signal?: AbortSignal;
@@ -560,12 +1026,15 @@ export interface ViewsWidgetHost {
   readonly view?: ReadonlySignal<string>;
   readonly state?: UiState;
   readonly offlineCache?: ViewsOfflineCacheLike | null;
+  readonly subscribeScopedDelta?: import('@imp/core/widgets').SubscribeScopedDelta;
   readonly frameBridge?: FrameHostBridge;
   readonly subscribeStoreDelta?: ViewsSubscribeStoreDelta;
   readonly getStoreId?: () => string;
+  readonly getChannel?: () => string | undefined;
   readonly getSetting?: (path: string) => unknown;
   readonly getViewerUserName?: () => string;
   readonly navigate?: (params: Record<string, unknown>, opts?: { readonly replace?: boolean }) => void;
   readonly refreshPages?: () => Promise<void>;
+  readonly nav?: ViewsNavHost;
   readonly registerActionExecutor?: (kind: string, fn: OutboxActionExecutor, sig?: AbortSignal) => () => void;
 }

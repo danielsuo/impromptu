@@ -1,4 +1,3 @@
-/* <imp-toolbar> — single-row RTL-aware roving toolbar with overflow popover (ui/SPEC.md §7.2.5, §7.3 #78) */
 @layer components {
   @scope (imp-toolbar) {
     :scope {
@@ -16,7 +15,6 @@
     :scope > :not([data-part='overflow-popover']) { flex: 0 0 auto; white-space: nowrap; }
     :scope > [data-slot='spacer'] { flex: 1 1 auto; min-inline-size: 0; }
 
-    /* Even-distribution mode for 4-icon mobile bottom action bars (>= 44x44px coarse targets). */
     :scope[distribute='even'] {
       display: grid;
       grid-auto-flow: column;

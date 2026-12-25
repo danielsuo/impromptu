@@ -16,6 +16,7 @@ import {
   type PurgeTarget,
   onCrossTabPurge,
 } from '@imp/core/idb';
+import type { PluginSyncStatus } from '@imp/core/mount';
 import type { ReadonlySignal } from '@imp/core/reactive';
 import {
   type CancelQueuedOptions,
@@ -24,7 +25,6 @@ import {
   type MutateInput,
   type OutboxActionExecutor,
   StateError,
-  type SyncStatus,
   type TransportCommitResult,
 } from '@imp/core/state';
 import {
@@ -133,7 +133,14 @@ export interface FlywheelOfflineCacheLike {
 
 /** Minimal structural contract for the unified `@imp/core/state` causal outbox. */
 export interface FlywheelOutboxState {
-  readonly sync: ReadonlySignal<Pick<SyncStatus, 'phase' | 'lastSeq'> & Partial<SyncStatus>>;
+  readonly sync: ReadonlySignal<
+    Pick<PluginSyncStatus, 'phase'> & {
+      readonly storeId?: string;
+      readonly storeEpoch?: number;
+      readonly authRequired?: boolean;
+      readonly lastSyncedAt?: number | null;
+    }
+  >;
   readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
   enqueue(tx: MutateInput): Promise<OutboxEntry>;
   cancelQueued?(clientOpId: string, opts?: CancelQueuedOptions): Promise<CancelQueuedResult>;
@@ -782,9 +789,7 @@ export function registerFlywheelOutboxExecutor(opts: {
       const receipt = isRecord(body['receipt']) ? body['receipt'] : null;
       const rawSeq = receipt?.['store_seq'] ?? body['seq'] ?? body['head_seq'];
       const headSeq =
-        typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq)
-          ? rawSeq
-          : (opts.state?.sync.peek().lastSeq ?? 0);
+        typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : 0;
       const rawDeduped = body['deduped'] ?? body['deduplicated'];
       const deduped = typeof rawDeduped === 'boolean' ? rawDeduped : undefined;
       return {

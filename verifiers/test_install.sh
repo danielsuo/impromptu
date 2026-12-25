@@ -292,7 +292,7 @@ out="$(env -i HOME="${H1}" PATH="${PATH}" TMPDIR="${T1}" \
   "${POSIX_SH}" "${INSTALL_SH}" 2>&1)" || rc=$?
 [[ "${rc}" -ne 0 ]] || fail "missing latest release must fail"
 assert_contains "actionable no-release msg" "no published Impromptu release was found" "${out}"
-assert_contains "mentions manual workflow" "releases are cut manually" "${out}"
+assert_contains "mentions release workflow" "releases are published on vX.Y.Z tags" "${out}"
 
 for bad_ver in "v0.4" "v01.2.3" "v0.4.0;id" "../v0.4.0" "v0.4.0+meta" $'v0.4.0\nv0.4.1'; do
   rc=0
@@ -566,9 +566,19 @@ assert isinstance(doc, dict), "workflow must parse as mapping"
 
 # PyYAML 1.1 parses bare `on` as boolean True.
 triggers = doc.get("on", doc.get(True))
-assert isinstance(triggers, dict) and list(triggers.keys()) == ["workflow_dispatch"], (
-    f"expected exclusively workflow_dispatch trigger, got {triggers!r}"
+assert isinstance(triggers, dict) and set(triggers.keys()) == {"push", "workflow_dispatch"}, (
+    f"expected push + workflow_dispatch triggers, got {triggers!r}"
 )
+assert triggers["push"] == {"tags": ["v[0-9]+.[0-9]+.[0-9]+"]}, (
+    f"expected strict semver push.tags trigger only, got {triggers['push']!r}"
+)
+# GitHub Actions filter-pattern semantics: '+' repeats the preceding [0-9], '.' is literal.
+tag_pat = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+for ok_tag in ("v0.0.1", "v0.0.1577", "v0.1.0", "v1.2.3"):
+    assert tag_pat.fullmatch(ok_tag), ok_tag
+for bad_tag in ("mobile-v0.0.1", "ios-1.0.0", "mobile-ui-latest", "v0.0.1-rc.1", "0.0.1", "v1.2"):
+    assert not tag_pat.fullmatch(bad_tag), bad_tag
+assert "github.ref_name" in str(doc.get("concurrency", {}).get("group", ""))
 inputs = triggers["workflow_dispatch"]["inputs"]
 assert set(inputs.keys()) == {"tag", "draft", "prerelease"}, f"unexpected inputs: {inputs.keys()}"
 assert inputs["tag"]["required"] is True and inputs["tag"]["type"] == "string"
@@ -601,7 +611,7 @@ for jname, job in jobs.items():
             proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
             assert proc.returncode == 0, f"{jname}[{idx}] bash -n failed: {proc.stderr}"
 PY
-  pass "release.yml YAML schema, manual-only trigger, permissions, 4 targets, SHA pins, zero inline \${{}}, bash -n"
+  pass "release.yml YAML schema, vX.Y.Z tag + manual triggers, permissions, 4 targets, SHA pins, zero inline \${{}}, bash -n"
 else
   python3 - "${RELEASE_YML}" <<'PY'
 import pathlib, re, sys

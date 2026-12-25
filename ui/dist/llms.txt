@@ -16,23 +16,23 @@
 
 ## Core Primitives (31 modules in ui/core/)
 - `ui/core/dispatch.js`: createDispatcher, defaultDispatcher (+8)
-- `ui/core/doors.js`: DoorError, can (+18)
+- `ui/core/doors.js`: DoorError, can (+19)
 - `ui/core/drivable.js`: actOnDrivable, attachDrivable (+4)
 - `ui/core/floating.js`: attachFloating, computeFloatingPosition (+1)
 - `ui/core/focus.js`: announce, attachRovingFocus (+25)
 - `ui/core/format.js`: formatBytes, formatCount (+10)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
-- `ui/core/host/client.js`: createFetchEventSource, createImpClient (+2)
+- `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+6)
 - `ui/core/host/platform.js`: createPlatformAdapter, getPlatformAdapter (+1)
-- `ui/core/host/sse_worker.js`: buildEventsUrl, createSseMuxHub (+3)
-- `ui/core/host/store.js`: createStoreTransport, isValidClientOpId (+1)
+- `ui/core/host/sse_worker.js`: abErr, buildEventsUrl (+19)
+- `ui/core/host/store.js`: createStoreTransport, isValidClientOpId
 - `ui/core/host/sw.js`: 
 - `ui/core/host/webmcp_server.js`: attachServerWebMcp, constantTimeEqual (+1)
 - `ui/core/idb.js`: createIdbStorage, createLeaderLock (+13)
 - `ui/core/key.js`: canonicalizeChord, compileWhen (+12)
 - `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets (+24)
 - `ui/core/motion.js`: getMotionScale, glide (+11)
-- `ui/core/mount.js`: MountError, checkCapabilities (+20)
+- `ui/core/mount.js`: MountError, checkCapabilities (+21)
 - `ui/core/plot_math.js`: computeContinuousDomain, computeSeriesStats (+23)
 - `ui/core/press.js`: attachPress
 - `ui/core/queue.js`: createIngestor, createQueue

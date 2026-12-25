@@ -24,7 +24,7 @@ use crate::policy::{
     generate_store_secret, mint_store_auth_token, read_admin_token_env,
     read_admin_token_file, socket_admin_token_path, STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV,
 };
-use crate::pubsub::{PublishHub, StoreSubscription};
+use crate::pubsub::{PublishHub, StoreSubscription, WatchFilter};
 use crate::rpc::{
     rpc_error_to_commit, StoreCloseParams, StoreCloseResult, StoreCommitParams,
     StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
@@ -149,6 +149,7 @@ fn is_socket_connectable(sock: &Path) -> bool {
 enum DriverCmd {
     Open {
         params: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
         hub: Arc<PublishHub>,
         reply: std_mpsc::SyncSender<Result<(StoreOpenResult, CancellationToken), ConnectError>>,
     },
@@ -329,12 +330,23 @@ impl UnixDriverLease {
     /// concurrent last-lease `Drop` (`1 -> 0` -> `driver.cancel_reconnect()`) from handing out a
     /// `reconnect_stop`-cancelled driver.
     fn try_acquire(shared: &Arc<SharedDriverLeases>) -> Option<Self> {
-        shared
-            .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n > 0).then_some(n + 1)
-            })
-            .ok()?;
+        // Explicit CAS loop: `fetch_update` is deprecated in Rust 1.101 while
+        // `try_update` is not yet stabilized in Rust 1.93.
+        let mut cur = shared.active.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return None;
+            }
+            match shared.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         Some(Self {
             shared: Arc::clone(shared),
             stopped: AtomicBool::new(false),
@@ -381,6 +393,7 @@ struct SharedUnixSessionKey {
     read_only: bool,
     poll_ms: Option<u64>,
     config_path: Option<String>,
+    watch_filter: Option<WatchFilter>,
 }
 
 #[derive(Default)]
@@ -429,15 +442,29 @@ fn normalize_unix_target_key(raw: &str) -> String {
     path_str.to_string()
 }
 
+fn normalize_opt_watch_filter(
+    watch_filter: Option<WatchFilter>,
+) -> Result<Option<WatchFilter>, String> {
+    match watch_filter {
+        Some(raw) => {
+            let norm = raw.normalized()?;
+            Ok((!norm.is_empty()).then_some(norm))
+        }
+        None => Ok(None),
+    }
+}
+
 #[cfg(unix)]
 fn open_pooled_unix_checked(
     socket_path: &Path,
     open: StoreOpenParams,
+    watch_filter: Option<WatchFilter>,
 ) -> Result<RpcStoreBackend, ConnectError> {
     let driver_key = SharedUnixDriverKey {
         socket: normalize_unix_pool_path(socket_path),
         auth_token: resolve_unix_client_auth_token(socket_path),
     };
+    let watch_filter = normalize_opt_watch_filter(watch_filter).map_err(ConnectError::other)?;
     let session_key = SharedUnixSessionKey {
         driver: driver_key.clone(),
         target: normalize_unix_target_key(&open.target),
@@ -445,6 +472,7 @@ fn open_pooled_unix_checked(
         read_only: open.read_only,
         poll_ms: open.poll_ms,
         config_path: open.config_path.as_deref().map(normalize_unix_target_key),
+        watch_filter: watch_filter.clone(),
     };
     let existing_driver = {
         let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
@@ -465,7 +493,7 @@ fn open_pooled_unix_checked(
     };
 
     if let Some((driver, leases, lease)) = existing_driver {
-        let session = RpcStoreBackend::open_session_on_driver(driver, open)?;
+        let session = RpcStoreBackend::open_session_on_driver(driver, open, watch_filter)?;
         let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
         pool.gc();
         if let Some((sess_w, leases_w)) = pool.sessions.get(&session_key) {
@@ -488,7 +516,7 @@ fn open_pooled_unix_checked(
         });
     }
 
-    let fresh = RpcStoreBackend::connect_unix_checked(socket_path, open)?;
+    let fresh = RpcStoreBackend::connect_unix_checked_filtered(socket_path, open, watch_filter)?;
     let session = fresh.session;
     let (leases, lease) = SharedDriverLeases::new_with_lease(&session.driver);
     let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
@@ -617,7 +645,7 @@ impl RpcStoreBackend {
         open: StoreOpenParams,
     ) -> Result<Self, String> {
         let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
-        Self::connect_stdio_inner(program, args, owned_env, hello_token, open)
+        Self::connect_stdio_inner(program, args, owned_env, hello_token, open, None)
     }
 
     /// Spawns an out-of-process `store` plugin binary with an explicit `HelloParams.auth_token`
@@ -633,7 +661,18 @@ impl RpcStoreBackend {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        Self::connect_stdio_inner(program, args, owned_env, auth_token, open)
+        Self::connect_stdio_inner(program, args, owned_env, auth_token, open, None)
+    }
+
+    fn connect_stdio_filtered(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
+    ) -> Result<Self, String> {
+        let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
+        Self::connect_stdio_inner(program, args, owned_env, hello_token, open, watch_filter)
     }
 
     fn connect_stdio_inner(
@@ -642,6 +681,7 @@ impl RpcStoreBackend {
         env: Vec<(String, String)>,
         auth_token: Option<String>,
         open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Self, String> {
         let program = program.to_path_buf();
         let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -671,7 +711,7 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open).map_err(String::from)
+        Self::open_on_driver(driver, open, watch_filter).map_err(String::from)
     }
 
     /// Connects to a running `impromptu-store --listen <socket_path>` server over a Unix domain
@@ -680,17 +720,18 @@ impl RpcStoreBackend {
     /// auto-reconnects if the peer daemon restarts.
     #[cfg(unix)]
     pub fn connect_unix(socket_path: &Path, open: StoreOpenParams) -> Result<Self, String> {
-        Self::connect_unix_checked(socket_path, open).map_err(String::from)
+        Self::connect_unix_checked_filtered(socket_path, open, None).map_err(String::from)
     }
 
     #[cfg(unix)]
-    fn connect_unix_checked(
+    fn connect_unix_checked_filtered(
         socket_path: &Path,
         open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Self, ConnectError> {
         let tok_sock = socket_path.to_path_buf();
         let auth_fn: AuthTokenFn = Arc::new(move || resolve_unix_client_auth_token(&tok_sock));
-        Self::connect_unix_with_resolver(socket_path, auth_fn, open)
+        Self::connect_unix_with_resolver(socket_path, auth_fn, open, watch_filter)
     }
 
     /// Connects to a running Unix-socket store server with an explicit `HelloParams.auth_token`
@@ -702,7 +743,7 @@ impl RpcStoreBackend {
         open: StoreOpenParams,
     ) -> Result<Self, String> {
         let auth_fn: AuthTokenFn = Arc::new(move || auth_token.clone());
-        Self::connect_unix_with_resolver(socket_path, auth_fn, open).map_err(String::from)
+        Self::connect_unix_with_resolver(socket_path, auth_fn, open, None).map_err(String::from)
     }
 
     #[cfg(unix)]
@@ -710,6 +751,7 @@ impl RpcStoreBackend {
         socket_path: &Path,
         auth_fn: AuthTokenFn,
         open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Self, ConnectError> {
         let sock = socket_path.to_path_buf();
         let make_peer: ReconnectFn = Arc::new(move || {
@@ -732,7 +774,7 @@ impl RpcStoreBackend {
         });
         let init_fn = Arc::clone(&make_peer);
         let driver = spawn_driver_async(move || init_fn(), Some(make_peer), auth_fn)?;
-        Self::open_on_driver(driver, open)
+        Self::open_on_driver(driver, open, watch_filter)
     }
 
     #[cfg(not(unix))]
@@ -741,9 +783,10 @@ impl RpcStoreBackend {
     }
 
     #[cfg(not(unix))]
-    fn connect_unix_checked(
+    fn connect_unix_checked_filtered(
         _socket_path: &Path,
         _open: StoreOpenParams,
+        _watch_filter: Option<WatchFilter>,
     ) -> Result<Self, ConnectError> {
         Err(ConnectError::other("unix socket store client is only supported on unix platforms"))
     }
@@ -796,7 +839,7 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open).map_err(String::from)
+        Self::open_on_driver(driver, open, None).map_err(String::from)
     }
 
     /// Connects in-process over a `tokio::io::duplex` pair to a registered [`BuiltinEntry`]
@@ -804,9 +847,19 @@ impl RpcStoreBackend {
     /// when none is configured) via `InprocLaunch.spec.env` without mutating process `std::env`.
     pub fn connect_in_process_factory(
         entry: BuiltinEntry,
+        spec: PluginSpec,
+        env: &[(&str, &str)],
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        Self::connect_in_process_factory_filtered(entry, spec, env, open, None)
+    }
+
+    fn connect_in_process_factory_filtered(
+        entry: BuiltinEntry,
         mut spec: PluginSpec,
         env: &[(&str, &str)],
         open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Self, String> {
         let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
         for (k, v) in owned_env {
@@ -846,15 +899,15 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open).map_err(String::from)
+        Self::open_on_driver(driver, open, watch_filter).map_err(String::from)
     }
 
     /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
     /// multi-store UI mounts).
     pub fn open_another(&self, open: StoreOpenParams) -> Result<Self, String> {
         let lease = self.fork_lease()?;
-        let session =
-            Self::open_session_on_driver(self.session.driver.clone(), open).map_err(String::from)?;
+        let session = Self::open_session_on_driver(self.session.driver.clone(), open, None)
+            .map_err(String::from)?;
         Ok(Self { session, lease })
     }
 
@@ -890,13 +943,17 @@ impl RpcStoreBackend {
     fn open_session_on_driver(
         driver: Arc<DriverHandle>,
         params: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Arc<RpcStoreSession>, ConnectError> {
+        let watch_filter =
+            normalize_opt_watch_filter(watch_filter).map_err(ConnectError::other)?;
         let hub = Arc::new(PublishHub::default());
         let (reply, rx) = std_mpsc::sync_channel(1);
         driver
             .tx
             .send(DriverCmd::Open {
                 params,
+                watch_filter,
                 hub: hub.clone(),
                 reply,
             })
@@ -918,9 +975,10 @@ impl RpcStoreBackend {
     fn open_on_driver(
         driver: Arc<DriverHandle>,
         params: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<Self, ConnectError> {
         Ok(Self {
-            session: Self::open_session_on_driver(driver, params)?,
+            session: Self::open_session_on_driver(driver, params, watch_filter)?,
             lease: None,
         })
     }
@@ -977,6 +1035,7 @@ pub struct RpcStoreOpener {
     plugin_bins: BTreeMap<String, PathBuf>,
     drivers: Mutex<BTreeMap<String, Weak<DriverHandle>>>,
     isolated_driver: bool,
+    watch_filter: Option<WatchFilter>,
 }
 
 impl RpcStoreOpener {
@@ -1025,6 +1084,14 @@ impl RpcStoreOpener {
     /// process-wide shared Unix-socket pool (e.g. to isolate heavy background reads).
     pub fn with_isolated_driver(mut self) -> Self {
         self.isolated_driver = true;
+        self
+    }
+
+    /// Applies a server-side [`WatchFilter`] to `store/watch` streams opened by this opener so
+    /// excluded commits (e.g. `agent:*` heartbeats) never serialize across UDS. Pooled Unix
+    /// sessions key by canonicalized filter so unfiltered peers on the same socket stay unaffected.
+    pub fn with_watch_filter(mut self, filter: WatchFilter) -> Self {
+        self.watch_filter = Some(filter);
         self
     }
 
@@ -1326,6 +1393,7 @@ impl RpcStoreOpener {
                 }
             }
         };
+        let watch_filter = normalize_opt_watch_filter(self.watch_filter.clone())?;
         let is_sqlite = matches!(kind, StoreBackendKind::Sqlite);
         let explicit_sock = is_sqlite.then(|| self.effective_store_socket()).flatten();
         let discovered_sock = if is_sqlite && explicit_sock.is_none() {
@@ -1340,17 +1408,22 @@ impl RpcStoreOpener {
         if !self.isolated_driver {
             if let Some(sock) = explicit_sock {
                 // Explicitly configured `IMP_STORE_SOCKET` / `with_store_socket` is always strict.
-                let be = open_pooled_unix_checked(&sock, open_params).map_err(String::from)?;
+                let be = open_pooled_unix_checked(&sock, open_params, watch_filter)
+                    .map_err(String::from)?;
                 return Ok(Store::from_backend(Arc::new(be)));
             }
             if let Some(sock) = discovered_sock {
                 // Retry once if a replacement listener is accepting; fall back to local only on
                 // transport disconnect so auth/protocol errors remain fail-closed.
-                match open_pooled_unix_checked(&sock, open_params.clone()) {
+                match open_pooled_unix_checked(&sock, open_params.clone(), watch_filter.clone()) {
                     Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
                     Err(e) if !e.disconnected => return Err(e.message),
                     Err(_) if is_socket_connectable(&sock) => {
-                        match open_pooled_unix_checked(&sock, open_params.clone()) {
+                        match open_pooled_unix_checked(
+                            &sock,
+                            open_params.clone(),
+                            watch_filter.clone(),
+                        ) {
                             Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
                             Err(e2) if !e2.disconnected => return Err(e2.message),
                             Err(_) => {}
@@ -1364,10 +1437,10 @@ impl RpcStoreOpener {
                     .map_err(|_| "store opener mutex poisoned".to_string())?;
                 let local_key = kind.plugin_name().unwrap_or("store").to_string();
                 if let Some(driver) = guard.get(&local_key).and_then(Weak::upgrade) {
-                    let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+                    let be = RpcStoreBackend::open_on_driver(driver, open_params, watch_filter)?;
                     return Ok(Store::from_backend(Arc::new(be)));
                 }
-                let be = self.open_local_backend(&kind, open_params)?;
+                let be = self.open_local_backend(&kind, open_params, watch_filter)?;
                 guard.insert(local_key, Arc::downgrade(&be.session.driver));
                 return Ok(Store::from_backend(Arc::new(be)));
             }
@@ -1380,10 +1453,15 @@ impl RpcStoreOpener {
             // Explicitly configured `IMP_STORE_SOCKET` / `with_store_socket` is always strict.
             let unix_key = format!("unix:{}", sock.display());
             if let Some(driver) = guard.get(&unix_key).and_then(Weak::upgrade) {
-                let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+                let be = RpcStoreBackend::open_on_driver(driver, open_params, watch_filter)?;
                 return Ok(Store::from_backend(Arc::new(be)));
             }
-            let be = RpcStoreBackend::connect_unix(&sock, open_params)?;
+            let be = RpcStoreBackend::connect_unix_checked_filtered(
+                &sock,
+                open_params,
+                watch_filter,
+            )
+            .map_err(String::from)?;
             guard.insert(unix_key, Arc::downgrade(&be.session.driver));
             return Ok(Store::from_backend(Arc::new(be)));
         }
@@ -1394,7 +1472,11 @@ impl RpcStoreOpener {
             // backend only on transport disconnect, keeping auth/protocol errors fail-closed.
             let unix_key = format!("unix:{}", sock.display());
             if let Some(driver) = guard.get(&unix_key).and_then(Weak::upgrade) {
-                match RpcStoreBackend::open_on_driver(driver, open_params.clone()) {
+                match RpcStoreBackend::open_on_driver(
+                    driver,
+                    open_params.clone(),
+                    watch_filter.clone(),
+                ) {
                     Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
                     Err(e) if !e.disconnected => return Err(e.message),
                     Err(_) => {
@@ -1402,14 +1484,22 @@ impl RpcStoreOpener {
                     }
                 }
             }
-            match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
+            match RpcStoreBackend::connect_unix_checked_filtered(
+                &sock,
+                open_params.clone(),
+                watch_filter.clone(),
+            ) {
                 Ok(be) => {
                     guard.insert(unix_key, Arc::downgrade(&be.session.driver));
                     return Ok(Store::from_backend(Arc::new(be)));
                 }
                 Err(e) if !e.disconnected => return Err(e.message),
                 Err(_) if is_socket_connectable(&sock) => {
-                    match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
+                    match RpcStoreBackend::connect_unix_checked_filtered(
+                        &sock,
+                        open_params.clone(),
+                        watch_filter.clone(),
+                    ) {
                         Ok(be) => {
                             guard.insert(unix_key, Arc::downgrade(&be.session.driver));
                             return Ok(Store::from_backend(Arc::new(be)));
@@ -1423,10 +1513,10 @@ impl RpcStoreOpener {
         }
         let local_key = kind.plugin_name().unwrap_or("store").to_string();
         if let Some(driver) = guard.get(&local_key).and_then(Weak::upgrade) {
-            let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+            let be = RpcStoreBackend::open_on_driver(driver, open_params, watch_filter)?;
             return Ok(Store::from_backend(Arc::new(be)));
         }
-        let be = self.open_local_backend(&kind, open_params)?;
+        let be = self.open_local_backend(&kind, open_params, watch_filter)?;
         guard.insert(local_key, Arc::downgrade(&be.session.driver));
         Ok(Store::from_backend(Arc::new(be)))
     }
@@ -1435,6 +1525,7 @@ impl RpcStoreOpener {
         &self,
         kind: &StoreBackendKind,
         open_params: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
     ) -> Result<RpcStoreBackend, String> {
         let mut child_env: Vec<(String, String)> = Vec::new();
         if let Some(cp) = self.cfg_path.as_deref().filter(|p| p.is_file()) {
@@ -1451,13 +1542,25 @@ impl RpcStoreOpener {
         let env_refs: Vec<(&str, &str)> =
             child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         if let Some((entry, spec)) = self.resolve_inproc_builtin(kind) {
-            RpcStoreBackend::connect_in_process_factory(entry, spec, &env_refs, open_params)
+            RpcStoreBackend::connect_in_process_factory_filtered(
+                entry,
+                spec,
+                &env_refs,
+                open_params,
+                watch_filter,
+            )
         } else {
             let (program, args) = self.resolve_plugin_cmd(kind).ok_or_else(|| {
                 format!("no binary configured for store backend '{}'", kind.as_str())
             })?;
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            RpcStoreBackend::connect_stdio(&program, &arg_refs, &env_refs, open_params)
+            RpcStoreBackend::connect_stdio_filtered(
+                &program,
+                &arg_refs,
+                &env_refs,
+                open_params,
+                watch_filter,
+            )
         }
     }
 
@@ -1758,6 +1861,18 @@ impl StoreBackend for RpcStoreBackend {
 
     fn subscribe_all(&self) -> StoreSubscription {
         self.session.hub.subscribe(&[], true)
+    }
+
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &WatchFilter,
+    ) -> StoreSubscription {
+        self.session.hub.subscribe_filtered(
+            handles.unwrap_or(&[]),
+            handles.is_none(),
+            Some(filter.clone()),
+        )
     }
 
     fn path(&self) -> Option<&Path> {
@@ -2076,6 +2191,7 @@ async fn call_store<In: Serialize, Out: DeserializeOwned>(
 
 struct TrackedStore {
     params: StoreOpenParams,
+    watch_filter: Option<WatchFilter>,
     sibling_of: Option<(String, String)>,
     remote_store_id: String,
     hub: Arc<PublishHub>,
@@ -2098,6 +2214,7 @@ struct DriverConn {
 struct WatchTaskArgs {
     peer: RpcPeer,
     remote_store_id: String,
+    filter: Option<WatchFilter>,
     since_seq: Option<u64>,
     poll_ms: Option<u64>,
     hub: Arc<PublishHub>,
@@ -2110,6 +2227,7 @@ fn spawn_watch_task(args: WatchTaskArgs) {
     let WatchTaskArgs {
         peer,
         remote_store_id,
+        filter,
         since_seq,
         poll_ms,
         hub,
@@ -2121,12 +2239,13 @@ fn spawn_watch_task(args: WatchTaskArgs) {
         let wp = StoreWatchParams {
             store_id: remote_store_id,
             handles: None,
+            filter,
             since_seq,
             poll_ms,
         };
         let hub_ev = Arc::clone(&hub);
         let last_seq_ev = Arc::clone(&last_seq);
-        let _ = peer
+        if let Ok(ended) = peer
             .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
                 METHOD_STORE_WATCH,
                 &wp,
@@ -2138,7 +2257,10 @@ fn spawn_watch_task(args: WatchTaskArgs) {
                     Ok(())
                 },
             )
-            .await;
+            .await
+        {
+            last_seq.fetch_max(ended.last_seq, Ordering::AcqRel);
+        }
         if !reconnectable {
             hub.close();
         }
@@ -2148,10 +2270,12 @@ fn spawn_watch_task(args: WatchTaskArgs) {
 async fn open_with_watch(
     peer: &RpcPeer,
     params: StoreOpenParams,
+    watch_filter: Option<WatchFilter>,
     hub: Arc<PublishHub>,
     last_seq: Arc<AtomicU64>,
     reconnectable: bool,
 ) -> Result<(StoreOpenResult, CancellationToken), ConnectError> {
+    let filter = normalize_opt_watch_filter(watch_filter).map_err(ConnectError::other)?;
     let poll_ms = params.poll_ms;
     let opened: StoreOpenResult = call_store(peer, METHOD_STORE_OPEN, &params)
         .await
@@ -2164,6 +2288,7 @@ async fn open_with_watch(
     spawn_watch_task(WatchTaskArgs {
         peer: peer.clone(),
         remote_store_id: opened.store_id.clone(),
+        filter,
         since_seq: Some(opened.head_seq),
         poll_ms,
         hub,
@@ -2302,6 +2427,7 @@ impl DriverConn {
                                     spawn_watch_task(WatchTaskArgs {
                                         peer: new_peer.clone(),
                                         remote_store_id: tracked.remote_store_id.clone(),
+                                        filter: tracked.watch_filter.clone(),
                                         since_seq: since,
                                         poll_ms: tracked.params.poll_ms,
                                         hub: Arc::clone(&tracked.hub),
@@ -2443,7 +2569,7 @@ async fn driver_loop(
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break; };
                 match cmd {
-                    DriverCmd::Open { params, hub, reply } => {
+                    DriverCmd::Open { params, watch_filter, hub, reply } => {
                         let c = Arc::clone(&conn);
                         let p = cur_peer.clone();
                         let last_seq = Arc::new(AtomicU64::new(0));
@@ -2451,8 +2577,17 @@ async fn driver_loop(
                         let hub_w = Arc::clone(&hub);
                         let last_seq_w = Arc::clone(&last_seq);
                         let params_w = params.clone();
+                        let filter_w = watch_filter.clone();
                         tokio::spawn(async move {
-                            let res = open_with_watch(&p, params_w, hub_w, last_seq_w, reconnectable).await;
+                            let res = open_with_watch(
+                                &p,
+                                params_w,
+                                filter_w,
+                                hub_w,
+                                last_seq_w,
+                                reconnectable,
+                            )
+                            .await;
                             let _ = res_tx.send(res);
                         });
                         if let Ok(res) = res_rx.await {
@@ -2462,6 +2597,7 @@ async fn driver_loop(
                                     opened.store_id.clone(),
                                     TrackedStore {
                                         params,
+                                        watch_filter,
                                         sibling_of: None,
                                         remote_store_id: opened.store_id.clone(),
                                         hub,
@@ -2505,6 +2641,7 @@ async fn driver_loop(
                                     spawn_watch_task(WatchTaskArgs {
                                         peer,
                                         remote_store_id: opened.store_id.clone(),
+                                        filter: None,
                                         since_seq: Some(opened.head_seq),
                                         poll_ms: None,
                                         hub: hub_w,
@@ -2526,6 +2663,7 @@ async fn driver_loop(
                                     opened.store_id.clone(),
                                     TrackedStore {
                                         params: StoreOpenParams::default(),
+                                        watch_filter: None,
                                         sibling_of: Some((store_id, filename)),
                                         remote_store_id: opened.store_id.clone(),
                                         hub,

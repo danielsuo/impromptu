@@ -641,3 +641,179 @@ async fn ts_canonical_write_edge_kinds_match_rust_graph_schema_registry() {
         "ui/core/idb.js must export typed putRepliesToEdge emitting canonical 'replies_to'"
     );
 }
+
+#[tokio::test]
+async fn api_reply_feed_commit_node_and_tags_source_view_contract() {
+    let u = Ui::start_cfg("conv_source_view.db", |c| c).await;
+
+    // 1. Valid POST /api/reply with source_view + idempotency replay & mismatch.
+    let r_chat = u
+        .req(
+            "POST",
+            "/api/reply",
+            Some(r#"{"body":"From chat","source_view":"chat","client_op_id":"sv-op-1"}"#),
+            201,
+        )
+        .await;
+    let chat_id = r_chat["message"]["id"].as_str().unwrap().to_string();
+    assert!(r_chat["message"]["tags"].as_array().unwrap().iter().any(|t| t == "view:chat"));
+    assert!(r_chat["message"]["body"].get("source_view").is_none());
+    assert_eq!(r_chat["conversation_message"]["source_view"], "chat");
+
+    let replay = u
+        .req(
+            "POST",
+            "/api/reply",
+            Some(r#"{"body":"From chat","source_view":"chat","client_op_id":"sv-op-1"}"#),
+            200,
+        )
+        .await;
+    assert_eq!(replay["deduped"], true);
+    u.req(
+        "POST",
+        "/api/reply",
+        Some(r#"{"body":"From chat","source_view":"tasks","client_op_id":"sv-op-1"}"#),
+        409,
+    )
+    .await;
+    u.req(
+        "POST",
+        "/api/reply",
+        Some(r#"{"body":"From chat","client_op_id":"sv-op-1"}"#),
+        409,
+    )
+    .await;
+
+    let r_vops = u
+        .req(
+            "POST",
+            "/api/reply",
+            Some(r#"{"body":"From custom","source_view":"v_ops-1"}"#),
+            201,
+        )
+        .await;
+    let vops_id = r_vops["message"]["id"].as_str().unwrap().to_string();
+
+    // Programmatic POST /api/reply without source_view omits view:* and source_view.
+    let r_plain = u.req("POST", "/api/reply", Some(r#"{"body":"No view"}"#), 201).await;
+    let plain_id = r_plain["message"]["id"].as_str().unwrap().to_string();
+    assert!(!r_plain["message"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t.as_str().is_some_and(|s| s.starts_with("view:"))));
+    assert!(r_plain["conversation_message"].get("source_view").is_none());
+
+    // Thread replies from different views.
+    let rep_fw = u
+        .req(
+            "POST",
+            "/api/reply",
+            Some(&json!({ "body": "Reply fw", "thread_id": chat_id, "source_view": "flywheel" }).to_string()),
+            201,
+        )
+        .await;
+    let rep_fw_id = rep_fw["message"]["id"].as_str().unwrap().to_string();
+    let rep_set = u
+        .req(
+            "POST",
+            "/api/reply",
+            Some(&json!({ "body": "Reply settings", "thread_id": chat_id, "source_view": "settings" }).to_string()),
+            201,
+        )
+        .await;
+    let rep_set_id = rep_set["message"]["id"].as_str().unwrap().to_string();
+
+    // 2. Invalid / reserved source_view values fail closed with 400 on /api/reply and /api/feed.
+    for bad in [
+        "", " ", "Chat", "class:foo", "view:class:foo", "surface:page", "a/b",
+        "chat?token=1", "ops-", "constructor", "prototype",
+    ] {
+        u.req(
+            "POST",
+            "/api/reply",
+            Some(&json!({ "body": "bad", "source_view": bad }).to_string()),
+            400,
+        )
+        .await;
+    }
+    for bad_q in ["", "Chat", "class:foo", "view:class:foo", "a%2Fb", "ops-"] {
+        u.req("GET", &format!("/api/feed?channel=main&source_view={bad_q}"), None, 400).await;
+    }
+
+    // 3. /api/feed projects optional source_view and filters channel & thread feeds (bypassing head cache).
+    let feed_all = u.req("GET", "/api/feed?channel=main&limit=20", None, 200).await;
+    let posts = feed_all["posts"].as_array().unwrap();
+    let by_id = |id: &str| posts.iter().find(|p| p["id"] == id).unwrap();
+    assert_eq!(by_id(&chat_id)["source_view"], "chat");
+    assert_eq!(by_id(&vops_id)["source_view"], "v_ops-1");
+    assert!(by_id(&plain_id).get("source_view").is_none());
+
+    let feed_vops = u
+        .req("GET", "/api/feed?channel=main&limit=20&source_view=v_ops-1", None, 200)
+        .await;
+    let vops_ids: Vec<&str> = feed_vops["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(vops_ids, vec![vops_id.as_str()]);
+
+    let th_fw = u
+        .req(
+            "GET",
+            &format!("/api/feed?thread_root_id={chat_id}&limit=1&source_view=flywheel"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(th_fw["root"]["source_view"], "chat");
+    let th_ids: Vec<&str> = th_fw["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(th_ids, vec![rep_fw_id.as_str()]);
+    assert!(!th_ids.contains(&rep_set_id.as_str()));
+
+    // 4. /api/commit, /api/node, and /api/tags/apply reject spoofed/duplicate view:* on message nodes.
+    let bad_commit = json!({
+        "client_op_id": "sv-bad-commit",
+        "ops": [{ "PutNode": { "id": "m-bad-c", "tags": ["message", "view:class:vc_1"], "body": { "body": "x" } } }]
+    });
+    u.req("POST", "/api/commit", Some(&bad_commit.to_string()), 400).await;
+    let ok_commit = json!({
+        "client_op_id": "sv-ok-commit",
+        "ops": [{ "PutNode": { "id": "m-ok-c", "tags": ["message", "view:tasks"], "body": { "body": "ok" } } }]
+    });
+    u.req("POST", "/api/commit", Some(&ok_commit.to_string()), 200).await;
+    u.req(
+        "POST",
+        "/api/node",
+        Some(r#"{"id":"m-bad-n","tags":["message","view:slug:foo"],"body":{"body":"x"}}"#),
+        400,
+    )
+    .await;
+    u.req(
+        "POST",
+        "/api/tags/apply",
+        Some(&json!({ "node_id": plain_id, "add": ["view:class:vc_1"] }).to_string()),
+        400,
+    )
+    .await;
+    u.req(
+        "POST",
+        "/api/tags/apply",
+        Some(&json!({ "node_id": chat_id, "add": ["view:tasks"] }).to_string()),
+        400,
+    )
+    .await;
+    // Non-message node with two-colon view:* remains allowed.
+    let ok_view_node = json!({
+        "client_op_id": "sv-ok-vi",
+        "ops": [{ "PutNode": { "id": "vi_test_1", "tags": ["view_instance", "view:surface:page"], "body": { "class_id": "vc_1" } } }]
+    });
+    u.req("POST", "/api/commit", Some(&ok_view_node.to_string()), 200).await;
+}

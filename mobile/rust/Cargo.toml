@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
 resolver = "2"
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.1600"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -131,4 +131,5 @@ tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 reqwest.workspace = true

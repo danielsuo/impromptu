@@ -486,6 +486,59 @@ pub struct NodePutReq {
     pub expected_version: Option<u64>,
 }
 
+/// Sort order applied before `limit` in [`StoreRead::Nodes`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOrderBy {
+    /// `updated_at DESC, id ASC` (default when `order_by` is omitted).
+    #[default]
+    UpdatedAtDesc,
+    /// `updated_at ASC, id ASC`.
+    UpdatedAtAsc,
+    /// `id ASC`.
+    IdAsc,
+    /// `id DESC`.
+    IdDesc,
+}
+
+impl NodeOrderBy {
+    /// Compares two live nodes with identical tie-breaking across SQLite, Postgres, and in-memory
+    /// backends.
+    #[must_use]
+    pub fn cmp_nodes(self, a: &Node, b: &Node) -> std::cmp::Ordering {
+        match self {
+            Self::UpdatedAtDesc => b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)),
+            Self::UpdatedAtAsc => a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)),
+            Self::IdAsc => a.id.cmp(&b.id),
+            Self::IdDesc => b.id.cmp(&a.id),
+        }
+    }
+
+    /// Returns the static SQL `ORDER BY` clause for a `nodes` table aliased as `n`.
+    #[must_use]
+    pub const fn sql_order_clause_aliased(self) -> &'static str {
+        match self {
+            Self::UpdatedAtDesc => "n.updated_at DESC, n.id ASC",
+            Self::UpdatedAtAsc => "n.updated_at ASC, n.id ASC",
+            Self::IdAsc => "n.id ASC",
+            Self::IdDesc => "n.id DESC",
+        }
+    }
+
+    /// Returns the static SQL `ORDER BY` clause for an unaliased `nodes` table.
+    #[must_use]
+    pub const fn sql_order_clause(self) -> &'static str {
+        match self {
+            Self::UpdatedAtDesc => "updated_at DESC, id ASC",
+            Self::UpdatedAtAsc => "updated_at ASC, id ASC",
+            Self::IdAsc => "id ASC",
+            Self::IdDesc => "id DESC",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NodeQuery {
@@ -1047,6 +1100,8 @@ pub enum StoreRead {
         any_tags: Vec<String>,
         #[serde(default)]
         exclude_tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_by: Option<NodeOrderBy>,
         #[serde(default)]
         limit: Option<usize>,
     },
@@ -1090,6 +1145,32 @@ pub enum StoreRead {
         table: String,
         query: TableQuery,
     },
+}
+
+fn has_bounded_edge_endpoint(v: Option<&str>) -> bool {
+    let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !["node:", "human:", "agent:", "role:"]
+        .iter()
+        .any(|p| s.strip_prefix(p).is_some_and(|rest| rest.trim().is_empty()))
+}
+
+impl StoreRead {
+    /// Rejects full-table `Edges` scans (including nested `Snapshot` sub-reads)
+    /// that omit both `src` and `dst` or supply only an empty handle prefix.
+    pub fn validate_bounded_edges(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Edges { src, dst, .. }
+                if !has_bounded_edge_endpoint(src.as_deref())
+                    && !has_bounded_edge_endpoint(dst.as_deref()) =>
+            {
+                Err("unbounded Edges read rejected: specify a non-empty `src` or `dst`")
+            }
+            Self::Snapshot { reads } => reads.iter().try_for_each(Self::validate_bounded_edges),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1462,6 +1543,13 @@ pub fn id_event_payload(id: &str, version: Option<u64>) -> Value {
     match version {
         Some(v) => json!({ "id": id, "version": v }),
         None => json!({ "id": id }),
+    }
+}
+
+pub fn node_deleted_payload(id: &str, version: Option<u64>, tags: &[String]) -> Value {
+    match version {
+        Some(v) => json!({ "id": id, "version": v, "tags": tags }),
+        None => json!({ "id": id, "tags": tags }),
     }
 }
 
@@ -1918,6 +2006,25 @@ pub trait StoreBackend: Send + Sync {
     }
     fn subscribe(&self, handles: &[Handle]) -> StoreSubscription;
     fn subscribe_all(&self) -> StoreSubscription;
+    /// Subscribes with an optional server-side [`crate::pubsub::WatchFilter`].
+    /// Backends push-filter commits in [`crate::pubsub::PublishHub`] so excluded commits never wake
+    /// watchers or cross RPC boundaries.
+    fn subscribe_filtered(
+        &self,
+        handles: Option<&[Handle]>,
+        filter: &crate::pubsub::WatchFilter,
+    ) -> StoreSubscription {
+        let _ = filter;
+        match handles {
+            Some(hs) => self.subscribe(hs),
+            None => self.subscribe_all(),
+        }
+    }
+    /// Returns soft-deleted node tags when retained by the backend, allowing tag-scoped
+    /// [`crate::pubsub::WatchFilter`] rules to evaluate `node.deleted` events accurately.
+    fn deleted_node_tags(&self, _id: &str) -> Option<Vec<String>> {
+        None
+    }
     /// Marks `kind` as source-isolated for pubsub fanout (edge mutations notify only `node:<src>`,
     /// not `dst`, e.g. branch edges registered by higher-level plugins).
     fn isolate_edge_kind(&self, _kind: &str) {}
@@ -2516,6 +2623,7 @@ pub fn default_active_nodes_page<B: StoreBackend + ?Sized>(
         tags: Vec::new(),
         any_tags: Vec::new(),
         exclude_tags: Vec::new(),
+        order_by: None,
         limit: Some(500),
     })?
     else {

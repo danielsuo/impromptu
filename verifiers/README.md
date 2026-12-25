@@ -84,7 +84,11 @@ subdirectory via `bash verifiers/<stage>.sh`.
 
 3. **Stage 2 — `verifiers/test.sh`** (`TARGET | --fast | --changed-file <path> |
    --ui | --full-ui | --include-quarantined | --require-cdp`):
-   - Isolates `XDG_STATE_HOME` to a temporary directory cleaned up on exit.
+   - Isolates `XDG_STATE_HOME` to a temporary directory cleaned up on exit,
+     unsets inherited `IMP_UI_ASSETS_ROOT` for Cargo tests (preserving per-test
+     `frontend_dir` fixtures), and binds `IMP_UI_ASSETS_ROOT` to the workspace
+     root for Node UI/CDP suites, the UI doctor gate, and Stage 2
+     `pre_push_audit.sh --skip-tests` (covered by `verifiers/test_sh_test.py`).
    - With `--fast` (inner loop), runs only affected crate/UI tests (resolved
      from `TARGET` or changed files via `--changed-file` / `IMP_CHANGED_FILES`
      / `git`, falling back to `doctor.sh --strict` for docs/skills-only diffs or

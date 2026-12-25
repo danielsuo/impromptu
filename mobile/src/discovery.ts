@@ -2,14 +2,17 @@
 // (specs/mobile-native.md §2.4, §3.1, §3.4, §6).
 
 /** Canonical native shell version stamped by `mobile/scripts/release_meta.py`. */
-export const APP_VERSION = '0.0.4';
+export const APP_VERSION = '0.0.1600';
 export const APP_MIN_PROTO = 1;
 export const APP_MAX_PROTO = 1;
 export const IMP_HOST_VERSION = 1;
 export const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 export const MAX_SERVER_URL_LENGTH = 2_048;
 export const TAILSCALE_SERVE_HINT =
-  'Run `tailscale serve --bg 7700` and `imp pair` on your server to expose an HTTPS *.ts.net URL.';
+  'Run `imp setup tailscale` (or `tailscale serve --bg 7700`) on your server to expose an HTTPS *.ts.net URL, then open Settings → Paired Devices to pair.';
+/** User-facing guidance shown when a verified server omits `device_pair` from `auth_modes`. */
+export const DEVICE_PAIR_DISABLED_HINT =
+  'Device pairing is disabled on this server. Set `device_auth = true` under `[ui]` in config.toml (or run `imp setup tailscale`), restart the server, and generate a code in Settings → Paired Devices.';
 
 export type HostKind = 'tailscale_dns' | 'tailscale_cgnat' | 'loopback' | 'lan' | 'public';
 
@@ -141,7 +144,7 @@ export function classifyHost(hostname: string): HostKind {
   if (h.startsWith('[') && h.endsWith(']')) {
     const inner = h.slice(1, -1);
     if (inner === '::1' || inner === '0:0:0:0:0:0:0:1') return 'loopback';
-    if (/^(?:fc|fd)[0-9a-f]{0,2}:/.test(inner) || /^fe[89ab][0-9a-f]:/.test(inner)) return 'lan';
+    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(inner) || /^fe[89ab][0-9a-f]:/.test(inner)) return 'lan';
     return 'public';
   }
   const v4 = parseIpv4(h);

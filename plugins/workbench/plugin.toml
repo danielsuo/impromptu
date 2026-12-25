@@ -186,6 +186,26 @@ display_modes = ["pane", "drawer", "fullscreen"]
 offline = "snapshot"
 entry = "ui/dist/settings.js"
 
+[[ui.blocks]]
+kind = "workbench.drafts"
+title = "Drafts"
+description = "Local-first list of unsent Omnibox drafts with click-to-resume navigation."
+icon = "edit"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate"]
+reads = []
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "interactive"
+entry = "ui/dist/drafts.js"
+
 [ui.omnibox]
 enabled = true
 
@@ -215,6 +235,32 @@ enabled = true
 label = "Settings"
 placeholder = "Search settings, keys, values…"
 icon = "settings"
+
+[[ui.pages]]
+id = "drafts"
+title = "Drafts"
+description = "Browse, resume, or discard unsent Omnibox drafts."
+icon = "edit"
+aria_label = "Drafts"
+nav = "none"
+nav_order = 110
+default_priority = 999
+mode = "module"
+layout = "pane"
+widget = "workbench.drafts"
+params = ["q"]
+filter_params = ["q"]
+keep_inactive_filters = false
+slash = "drafts"
+slash_arg_param = "q"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Drafts"
+placeholder = "Search drafts…"
+icon = "edit"
 
 [[ui.chrome]]
 id = "back"

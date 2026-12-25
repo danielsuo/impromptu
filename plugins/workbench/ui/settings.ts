@@ -2,19 +2,16 @@
 import type { ImpClient } from '@imp/core/host/client';
 import { type DrivableRegistry } from '@imp/core/drivable';
 import { MISSING_VALUE, copyText, formatBytes, formatDate, formatRelativeTime } from '@imp/core/format';
-import { KEYMAP_PRESET_IDS, type KeymapPresetId, canonicalizeChord } from '@imp/core/key';
+import { type KeymapPresetId, canonicalizeChord } from '@imp/core/key';
 import { LOADING_DELAY_MS, tierDurationMs, withHydrating } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive';
 import type { ShellWarmState } from './ios_shell_warm';
 import { type OfflineCacheStats, UNAVAILABLE_OFFLINE } from './offline_cache';
 import {
-  type ColorSchemePref,
-  type ContrastPref,
   DENSITY_PRESETS,
   type DensityPreset,
   type ResolvedTheme,
   getResolvedTheme,
-  onThemeChange,
   setTheme,
   setUserPrefs,
 } from '@imp/theme';
@@ -27,6 +24,7 @@ import '@imp/components/dialog';
 import type { ImpDialog } from '@imp/components/dialog';
 import { type ImpInput, defineInput } from '@imp/components/input';
 import { type ImpKbd, defineKbd } from '@imp/components/kbd';
+import { createDisclosureState, reconcileDisclosureChildren } from '@imp/components/row_helpers';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import '@imp/components/select';
 import type { ImpSelect } from '@imp/components/select';
@@ -36,14 +34,54 @@ import { type ImpSwitch, defineSwitch } from '@imp/components/switch';
 import {
   type PageSearchItem,
   type PageSearchTag,
+  isPlainEscape,
   matchesSearchTags,
   registerPageSearch,
   sanitizeNodeSearchTag,
   splitSearchTagTokens,
 } from '@imp/components/omnibox_helpers';
 import { type ImpToast, createWorkingToasts, toast } from '@imp/components/toast';
-import { revealPageSearchTarget } from './omnibox';
-import type { MountedProviderOnboarding, ProviderSetupApi } from './provider_onboarding';
+import type { RevealPageSearchTargetOptions } from './omnibox';
+import { getLoadedOmniboxModule, loadOmniboxModule } from './omnibox_bar';
+import {
+  SHELL_LOGO_DEFAULT_BG as DEFAULT_LOGO_BG,
+  SHELL_LOGO_DEFAULT_FG as DEFAULT_LOGO_FG,
+  SHELL_LOGO_REV as LOGO_ASSET_REV,
+  applyShellSnapshotEffects,
+  attachShellThemeLogoSync as attachThemeLogoSync,
+  extractShellShortcutOverrides as extractShortcutOverrides,
+  findSettingField,
+  hasConfiguredFeedbackDestination,
+  normalizeShellLogoHex as normalizeLogoHexColor,
+  readShellLogoOverrides,
+  resolveFeedbackEnabled,
+  resolveShellThemeLogo as resolveThemeLogoColors,
+  shellThemeTokenToHex as themeColorTokenToHex,
+  syncShellLogoLinks,
+  writeShellLogoOverrides,
+} from './shell';
+
+export {
+  DEFAULT_LOGO_BG,
+  DEFAULT_LOGO_FG,
+  LOGO_ASSET_REV,
+  attachThemeLogoSync,
+  extractShortcutOverrides,
+  findSettingField,
+  hasConfiguredFeedbackDestination,
+  normalizeLogoHexColor,
+  resolveFeedbackEnabled,
+  resolveThemeLogoColors,
+  themeColorTokenToHex,
+};
+import type {
+  MountedProviderOnboarding,
+  ProviderOnboardingOptions,
+  ProviderSetupApi,
+  ProviderSetupCache,
+  ProviderSetupOverview,
+} from './provider_onboarding';
+import type { MountedVersionsSection, VersionsApi, VersionsModule, WorkbenchVersionsOptions } from './versions';
 
 export type SettingSource = 'default' | 'bundle' | 'user' | 'role' | 'env' | 'cli';
 export type ReloadMode = 'hot' | 'restart';
@@ -121,6 +159,167 @@ export interface SettingsSnapshot {
   readonly allowRestart: boolean;
   readonly sections: readonly SettingsSectionView[];
   readonly unmodeledSections: readonly string[];
+}
+
+/** Sparse per-field provenance/lock/secret metadata emitted by `GET /api/settings?view=values`. */
+export interface SettingsValueMeta {
+  readonly source?: SettingSource;
+  readonly modified?: boolean;
+  readonly sourceLabel?: string;
+  readonly locked?: boolean;
+  readonly lockReason?: string;
+  readonly secretState?: SecretState;
+  readonly pendingRestart?: boolean;
+  readonly userValue?: unknown;
+}
+
+/** Compact live-values payload returned by `GET /api/settings?view=values` (`< 8 KiB`). */
+export interface SettingsValuesResponse {
+  readonly view: 'values';
+  readonly schemaHash: string;
+  readonly file: SettingsFileView;
+  readonly pendingRestartKeys: readonly string[];
+  readonly allowRestart: boolean;
+  /** Two-level map `{ [prefix]: { [leaf]: effectiveValue } }` (path is `prefix ? `${prefix}.${leaf}` : leaf`). */
+  readonly values: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly unmodeledSections?: readonly string[];
+  readonly meta?: Readonly<Record<string, SettingsValueMeta>>;
+  /** `schemaHash`-keyed ordinals of fields with `source === 'user' && modified` matching default (or derived parent). */
+  readonly userDefaults?: readonly number[];
+}
+
+/** Static field-catalog payload returned by `GET /api/settings?view=schema` (zero live values/secrets). */
+export interface SettingsSchemaResponse {
+  readonly view: 'schema';
+  readonly schemaHash: string;
+  readonly sections: readonly SettingsSectionView[];
+}
+
+function revealSearchTargetLazy(
+  target: HTMLElement | null | undefined,
+  opts: RevealPageSearchTargetOptions,
+): void {
+  const loaded = getLoadedOmniboxModule();
+  if (loaded) {
+    loaded.revealPageSearchTarget(target, opts);
+    return;
+  }
+  if (target?.isConnected && !opts.signal?.aborted) {
+    target.setAttribute('data-imp-search-highlight', '');
+    opts.signal?.addEventListener('abort', () => target.removeAttribute('data-imp-search-highlight'), { once: true });
+    const focusEl = opts.focusTarget?.isConnected ? opts.focusTarget : target;
+    focusEl.focus({ preventScroll: true });
+  }
+  void loadOmniboxModule().then((m) => {
+    if (!opts.signal?.aborted) m.revealPageSearchTarget(target, opts);
+  }).catch(() => undefined);
+}
+
+function isPlainSettingsObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Losslessly merges a `GET /api/settings?view=schema` catalog with a matching
+ * `GET /api/settings?view=values` payload into a full {@link SettingsSnapshot}.
+ * Returns `null` when `schemaHash` does not match so callers can fall back to `?view=all`.
+ */
+export function mergeSettingsSchemaAndValues(
+  schema: SettingsSchemaResponse,
+  values: SettingsValuesResponse,
+): SettingsSnapshot | null {
+  if (!schema.schemaHash || schema.schemaHash !== values.schemaHash) return null;
+  const flat = new Map<string, unknown>();
+  if (isPlainSettingsObj(values.values)) {
+    for (const [pref, group] of Object.entries(values.values)) {
+      if (!isPlainSettingsObj(group)) continue;
+      for (const [leaf, val] of Object.entries(group)) {
+        flat.set(pref ? `${pref}.${leaf}` : leaf, val);
+      }
+    }
+  }
+  const metaMap = isPlainSettingsObj(values.meta) ? values.meta : {};
+  const udSet = new Set<number>(Array.isArray(values.userDefaults) ? values.userDefaults : []);
+  const ordered: Array<{ readonly field: Record<string, unknown>; readonly inVals: boolean; readonly hasMetaUv: boolean }> = [];
+  let idx = 0;
+  const hydrateField = (raw: SettingFieldView): SettingFieldView => {
+    const myIdx = idx++;
+    const rec: Record<string, unknown> = { ...(raw as unknown as Record<string, unknown>) };
+    const isSecret = rec['secret'] === true;
+    delete rec['secret'];
+    const path = raw.path;
+    const inVals = flat.has(path);
+    const inUd = udSet.has(myIdx);
+    const m = Object.prototype.hasOwnProperty.call(metaMap, path) ? metaMap[path] : undefined;
+    const source: SettingSource = m?.source ?? (inVals || inUd ? 'user' : 'default');
+    const modified = m?.modified ?? (inVals || inUd);
+    const locked = m?.locked === true;
+    const sourceLabel = m?.sourceLabel;
+    const lockReason = m?.lockReason !== undefined
+      ? (m.lockReason || undefined)
+      : (locked && sourceLabel ? `Set by ${sourceLabel}` : undefined);
+    rec['source'] = source;
+    rec['modified'] = modified;
+    rec['locked'] = locked;
+    rec['pendingRestart'] = m?.pendingRestart === true;
+    if (sourceLabel !== undefined) rec['sourceLabel'] = sourceLabel;
+    if (lockReason !== undefined) rec['lockReason'] = lockReason;
+    const hasMetaUv = Boolean(m && Object.prototype.hasOwnProperty.call(m, 'userValue'));
+    if (isSecret) {
+      rec['secretState'] = m?.secretState ?? { configured: false, source: 'none' };
+      delete rec['effectiveValue'];
+      delete rec['userValue'];
+    } else {
+      const ev = inVals ? flat.get(path) : raw.defaultValue;
+      rec['effectiveValue'] = ev;
+      if (hasMetaUv) {
+        if (m!.userValue !== null && m!.userValue !== undefined) rec['userValue'] = m!.userValue;
+      } else if (source === 'user') {
+        rec['userValue'] = ev;
+      }
+    }
+    ordered.push({ field: rec, inVals, hasMetaUv });
+    return rec as unknown as SettingFieldView;
+  };
+  const sections = schema.sections.map((sec) => ({
+    ...sec,
+    ...(sec.enabledField ? { enabledField: hydrateField(sec.enabledField) } : {}),
+    fields: sec.fields.map(hydrateField),
+  }));
+  // Reconstruct omitted modified parent objects (deepest first) from their modified child fields.
+  const byLenDesc = [...ordered].sort(
+    (a, b) => String(b.field['path']).length - String(a.field['path']).length,
+  );
+  for (const entry of byLenDesc) {
+    const f = entry.field;
+    if (entry.inVals || f['modified'] !== true || f['secretState'] !== undefined) continue;
+    const pref = `${String(f['path'])}.`;
+    const kids = ordered.filter((c) => String(c.field['path']).startsWith(pref));
+    if (kids.length === 0) continue;
+    kids.sort((a, b) => String(a.field['path']).length - String(b.field['path']).length);
+    const base: Record<string, unknown> = {};
+    for (const c of kids) {
+      if (c.field['modified'] !== true || c.field['effectiveValue'] === undefined) continue;
+      const segs = String(c.field['path']).slice(pref.length).split('.');
+      if (segs.some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype')) continue;
+      let cur = base;
+      for (let i = 0; i < segs.length - 1; i++) {
+        const k = segs[i]!;
+        cur[k] = isPlainSettingsObj(cur[k]) ? { ...cur[k] } : {};
+        cur = cur[k] as Record<string, unknown>;
+      }
+      cur[segs[segs.length - 1]!] = c.field['effectiveValue'];
+    }
+    f['effectiveValue'] = base;
+    if (!entry.hasMetaUv && f['source'] === 'user') f['userValue'] = base;
+  }
+  return {
+    file: values.file,
+    pendingRestartKeys: Array.isArray(values.pendingRestartKeys) ? values.pendingRestartKeys : [],
+    allowRestart: Boolean(values.allowRestart),
+    sections,
+    unmodeledSections: Array.isArray(values.unmodeledSections) ? values.unmodeledSections : [],
+  };
 }
 
 export interface RawSettingsResponse {
@@ -261,16 +460,6 @@ export const SETTINGS_CATEGORIES: readonly { readonly id: SettingsCategoryId; re
   { id: 'plugins', title: 'Plugins' },
 ]);
 
-export function findSettingField(snapshot: SettingsSnapshot, path: string): SettingFieldView | null {
-  for (const sec of snapshot.sections) {
-    if (sec.enabledField?.path === path) return sec.enabledField;
-    for (const f of sec.fields) {
-      if (f.path === path) return f;
-    }
-  }
-  return null;
-}
-
 export function countModifiedFields(snapshot: SettingsSnapshot): number {
   let n = 0;
   for (const sec of snapshot.sections) {
@@ -397,48 +586,6 @@ export function filterSettingsSections(
   return out;
 }
 
-/** Extracts active v2 shortcut overrides from `ui.shortcuts` (strict 3 built-ins unless explicitly overridden). */
-export function extractShortcutOverrides(snapshot: SettingsSnapshot): ShortcutOverrides {
-  const bindings: Record<string, string> = Object.create(null) as Record<string, string>;
-  for (const mapPath of ['ui.shortcuts.custom', 'ui.shortcuts.bindings']) {
-    const f = findSettingField(snapshot, mapPath);
-    const val = f?.effectiveValue;
-    if (val && typeof val === 'object' && !Array.isArray(val)) {
-      for (const [cmd, chord] of Object.entries(val as Record<string, unknown>)) {
-        if (typeof chord === 'string' && cmd.trim().length > 0) {
-          bindings[cmd.trim()] = chord.trim();
-        }
-      }
-    }
-  }
-
-  const pickBuiltin = (primary: string, legacy: string): string | undefined => {
-    const pf = findSettingField(snapshot, primary);
-    if (pf && pf.source !== 'default' && pf.source !== 'bundle' && typeof pf.effectiveValue === 'string') {
-      return pf.effectiveValue.trim();
-    }
-    const lf = findSettingField(snapshot, legacy);
-    if (lf && lf.source !== 'default' && lf.source !== 'bundle' && typeof lf.effectiveValue === 'string') {
-      return lf.effectiveValue.trim();
-    }
-    return undefined;
-  };
-
-  const presetField = findSettingField(snapshot, 'ui.shortcuts.preset');
-  const rawPreset = typeof presetField?.effectiveValue === 'string' ? presetField.effectiveValue.trim() : '';
-  const preset = (KEYMAP_PRESET_IDS as readonly string[]).includes(rawPreset)
-    ? (rawPreset as KeymapPresetId)
-    : undefined;
-  const focusOmni = pickBuiltin('ui.shortcuts.focus_omni', 'ui.shortcuts.toggle_omni');
-  const openFeedback = pickBuiltin('ui.shortcuts.open_feedback', 'ui.shortcuts.toggle_feedback');
-  return Object.freeze({
-    ...(preset !== undefined ? { preset } : {}),
-    ...(focusOmni !== undefined ? { focusOmni } : {}),
-    ...(openFeedback !== undefined ? { openFeedback } : {}),
-    bindings: Object.freeze(bindings),
-  });
-}
-
 export function isSchemaNullable(schema: Readonly<Record<string, unknown>>): boolean {
   const t = schema['type'];
   if (Array.isArray(t)) return t.includes('null');
@@ -493,17 +640,8 @@ function applyAppearanceValue(path: AppearanceSettingPath, value: unknown): void
   }
 }
 
-function srgbBytesToHex(r: number, g: number, b: number): string {
-  const byte = (v: number): string => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0');
-  return `#${byte(r)}${byte(g)}${byte(b)}`;
-}
-
-/** Static default Concept B5 · M2 Pure Mono Dark sRGB palette (1:1 with `ui/src/logo.rs`). */
-export const DEFAULT_LOGO_FG = srgbBytesToHex(0xfa, 0xfa, 0xf9);
-export const DEFAULT_LOGO_BG = srgbBytesToHex(0x18, 0x18, 0x1b);
+/** Static default Concept B5 · M2 Pure Mono Dark accent (1:1 with `ui/src/logo.rs`). */
 export const DEFAULT_LOGO_ACCENT = DEFAULT_LOGO_FG;
-/** Cache-busting logo geometry/rasterization revision (1:1 with `LOGO_ASSET_REV` in `ui/src/logo.rs`). */
-export const LOGO_ASSET_REV = 'r3';
 /** Concept B5 Prompt-Cursor `i` stem + top-left monospace flag path on `64x64` (`ui/src/logo.rs`). */
 export const LOGO_GLYPH_BODY_PATH = 'M24 24H36V52H28V30H24Z';
 /** Concept B5 Prompt-Cursor `i` solid block-cursor tittle on `64x64` (`ui/src/logo.rs`). */
@@ -521,14 +659,7 @@ export interface LogoColorOverrides {
   readonly accent?: string | null;
 }
 
-const LOGO_PNG_ICON_PATHS: ReadonlySet<string> = new Set([
-  '/icon-192.png',
-  '/icon-512.png',
-  '/icon-512-maskable.png',
-]);
 const LOGO_SVG_NS = 'http://www.w3.org/2000/svg';
-const LOGO_HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const LOGO_P3_RE = /^color\(\s*display-p3\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:\/\s*[^)]+)?\)$/i;
 const LOGO_CTRL_RE = /[\u0000-\u001f\u007f]/;
 const LOGO_LOW_CONTRAST_RATIO = 3;
 const LOGO_DARK_BG_LUM_MAX = 0.15;
@@ -541,42 +672,6 @@ const LOGO_SETTING_PATHS: ReadonlySet<string> = new Set([
   LOGO_BG_PATH,
   LOGO_ACCENT_PATH,
 ]);
-
-/** Strictly normalizes `#RGB` or `#RRGGBB` (optional surrounding ASCII spaces) to lowercase `#rrggbb`. */
-export function normalizeLogoHexColor(raw: string): string | null {
-  if (typeof raw !== 'string' || LOGO_CTRL_RE.test(raw)) return null;
-  const trimmed = raw.replace(/^ +| +$/g, '');
-  const m = LOGO_HEX_RE.exec(trimmed);
-  if (!m) return null;
-  const d = m[1]!.toLowerCase();
-  return d.length === 3 ? `#${d[0]}${d[0]}${d[1]}${d[1]}${d[2]}${d[2]}` : `#${d}`;
-}
-
-/** Converts an `@imp/theme` resolved token (`#rrggbb` or wide-gamut `color(display-p3 r g b)`) to `#rrggbb`. */
-export function themeColorTokenToHex(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const direct = normalizeLogoHexColor(raw);
-  if (direct) return direct;
-  const p3 = LOGO_P3_RE.exec(raw.trim());
-  if (!p3) return null;
-  const toLin = (c: number): number => {
-    const s = Math.min(1, Math.max(0, c));
-    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  };
-  const toByte = (lin: number): string => {
-    const c = Math.min(1, Math.max(0, lin));
-    const s = c <= 0.0031308 ? 12.92 * c : 1.055 * (c ** (1 / 2.4)) - 0.055;
-    return Math.round(Math.min(1, Math.max(0, s)) * 255).toString(16).padStart(2, '0');
-  };
-  const lr = toLin(Number(p3[1]));
-  const lg = toLin(Number(p3[2]));
-  const lb = toLin(Number(p3[3]));
-  // CIE D65 linear Display-P3 -> linear sRGB matrix (CSS Color 4 §10.2).
-  const sr = 1.2249401 * lr - 0.2249404 * lg;
-  const sg = -0.0420569 * lr + 1.0420571 * lg;
-  const sb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
-  return `#${toByte(sr)}${toByte(sg)}${toByte(sb)}`;
-}
 
 function logoRelativeLuminance(normalizedHex: string): number {
   const lin = (offset: number): number => {
@@ -612,45 +707,6 @@ function setLogoAttr(el: Element, name: string, value: string): void {
   if (el.getAttribute(name) !== value) el.setAttribute(name, value);
 }
 
-function readDocBasePath(d: Document): string {
-  if (typeof d.querySelector !== 'function') return '';
-  const raw = d.querySelector('meta[name="imp-base-path"]')?.getAttribute('content') ?? '';
-  if (!raw || raw === '/' || !raw.startsWith('/') || raw.includes('..')) return '';
-  return raw.endsWith('/') ? raw.slice(0, -1) : raw;
-}
-
-function readDomLogoOverrides(d: Document): LogoColorOverrides {
-  const root = d.documentElement;
-  if (!root || typeof root.getAttribute !== 'function') return {};
-  const fg = root.getAttribute('data-logo-override-fg');
-  const bg = root.getAttribute('data-logo-override-bg');
-  const accent = root.getAttribute('data-logo-override-accent');
-  return {
-    fg: fg ? normalizeLogoHexColor(fg) : null,
-    bg: bg ? normalizeLogoHexColor(bg) : null,
-    accent: accent ? normalizeLogoHexColor(accent) : null,
-  };
-}
-
-function writeDomLogoOverrides(d: Document, overrides: LogoColorOverrides): LogoColorOverrides {
-  const norm: LogoColorOverrides = {
-    fg: overrides.fg ? normalizeLogoHexColor(overrides.fg) : null,
-    bg: overrides.bg ? normalizeLogoHexColor(overrides.bg) : null,
-    accent: overrides.accent ? normalizeLogoHexColor(overrides.accent) : null,
-  };
-  const root = d.documentElement;
-  if (root && typeof root.setAttribute === 'function' && typeof root.removeAttribute === 'function') {
-    const sync = (attr: string, val: string | null | undefined): void => {
-      if (val) setLogoAttr(root, attr, val);
-      else if (root.getAttribute(attr) !== null) root.removeAttribute(attr);
-    };
-    sync('data-logo-override-fg', norm.fg);
-    sync('data-logo-override-bg', norm.bg);
-    sync('data-logo-override-accent', norm.accent);
-  }
-  return norm;
-}
-
 /** Resolves the static PWA/Apple-Touch/ICO palette (M2 Pure Mono Dark + explicit `ui.logo_*` overrides). */
 export function resolveStaticLogoColors(overrides: LogoColorOverrides = {}): LogoColors {
   const fgOvr = overrides.fg ? normalizeLogoHexColor(overrides.fg) : null;
@@ -659,31 +715,6 @@ export function resolveStaticLogoColors(overrides: LogoColorOverrides = {}): Log
   const fg = fgOvr ?? DEFAULT_LOGO_FG;
   const bg = bgOvr ?? DEFAULT_LOGO_BG;
   const accent = accOvr ?? (fgOvr && DEFAULT_LOGO_ACCENT === DEFAULT_LOGO_FG ? fg : DEFAULT_LOGO_ACCENT);
-  return { fg, bg, accent };
-}
-
-/**
- * Resolves the live theme-reactive monochrome SVG tab favicon palette (1:1 with
- * `LogoColorOverrides::resolve_for_theme` in `ui/src/logo.rs`, plus arbitrary custom themes).
- */
-export function resolveThemeLogoColors(
-  theme: Pick<ResolvedTheme, 'id' | 'scheme' | 'contrast' | 'colors'>,
-  overrides: LogoColorOverrides = {},
-): LogoColors {
-  let baseFg: string;
-  let baseBg: string;
-  if (theme.id === 'default' && theme.contrast === 'normal') {
-    baseFg = theme.scheme === 'light' ? DEFAULT_LOGO_BG : DEFAULT_LOGO_FG;
-    baseBg = theme.scheme === 'light' ? DEFAULT_LOGO_FG : DEFAULT_LOGO_BG;
-  } else {
-    const fallbackFg = theme.scheme === 'light' ? DEFAULT_LOGO_BG : DEFAULT_LOGO_FG;
-    const fallbackBg = theme.scheme === 'light' ? DEFAULT_LOGO_FG : DEFAULT_LOGO_BG;
-    baseFg = themeColorTokenToHex(theme.colors['--imp-fg']) ?? fallbackFg;
-    baseBg = themeColorTokenToHex(theme.colors['--imp-bg']) ?? fallbackBg;
-  }
-  const fg = (overrides.fg && normalizeLogoHexColor(overrides.fg)) || baseFg;
-  const bg = (overrides.bg && normalizeLogoHexColor(overrides.bg)) || baseBg;
-  const accent = (overrides.accent && normalizeLogoHexColor(overrides.accent)) || fg;
   return { fg, bg, accent };
 }
 
@@ -756,95 +787,23 @@ function createLogoMarkSvg(doc: Document, sizePx: number): SVGSVGElement {
   return svg;
 }
 
-function syncDocumentLogoLinks(
-  d: Document,
-  live: LogoColors,
-  stat: LogoColors | null,
-  createIfMissing: boolean,
-  paintPreview: boolean,
-): void {
-  const liveKey = logoCacheKey(live.fg, live.bg, live.accent)!;
-  const staticKey = stat ? logoCacheKey(stat.fg, stat.bg, stat.accent)! : null;
-  const prefix = readDocBasePath(d);
-  const liveSvgHref = `${prefix}/favicon.svg?v=${liveKey}`;
-  const iconLinks = d.querySelectorAll('link[rel="icon"]');
-  let sawSvg = false;
-  if (iconLinks.length > 0) {
-    for (const link of iconLinks) {
-      const type = (link.getAttribute('type') ?? '').toLowerCase();
-      const href = link.getAttribute('href') ?? '';
-      const basePath = href.split('?')[0] ?? '';
-      const relPath = prefix && basePath.startsWith(prefix) ? basePath.slice(prefix.length) : basePath;
-      if (type === 'image/x-icon' || relPath === '/favicon.ico' || href.includes('favicon.ico')) {
-        if (staticKey) setLogoAttr(link, 'href', `${prefix}/favicon.ico?v=${staticKey}`);
-      } else if (type === 'image/png' && LOGO_PNG_ICON_PATHS.has(relPath)) {
-        if (staticKey) setLogoAttr(link, 'href', `${basePath}?v=${staticKey}`);
-      } else if (type === 'image/svg+xml' || relPath === '/favicon.svg' || staticKey !== null) {
-        sawSvg = true;
-        setLogoAttr(link, 'type', 'image/svg+xml');
-        setLogoAttr(link, 'sizes', 'any');
-        setLogoAttr(link, 'href', liveSvgHref);
-      }
-    }
-  }
-  if (!sawSvg && createIfMissing && d.head) {
-    const link = d.createElement('link');
-    link.setAttribute('rel', 'icon');
-    link.setAttribute('type', 'image/svg+xml');
-    link.setAttribute('sizes', 'any');
-    link.setAttribute('href', liveSvgHref);
-    d.head.append(link);
-  }
-  if (staticKey) {
-    for (const link of d.querySelectorAll('link[rel="apple-touch-icon"]')) {
-      setLogoAttr(link, 'href', `${prefix}/apple-touch-icon.png?v=${staticKey}`);
-    }
-  }
-  for (const img of d.querySelectorAll('img[data-imp-logo-mark]')) {
-    setLogoAttr(img, 'src', liveSvgHref);
-  }
-  if (paintPreview) {
-    for (const svg of d.querySelectorAll('svg[data-imp-logo-mark]')) {
-      paintLogoMarkSvg(svg, live.fg, live.bg, live.accent);
-    }
-  }
-}
-
 /** Syncs the live SVG tab favicon to the active theme (honoring `ui.logo_*`). */
 export function syncThemeLogoToDocument(
   theme: Pick<ResolvedTheme, 'id' | 'scheme' | 'contrast' | 'colors'> = getResolvedTheme(),
   targetDoc?: Document,
 ): LogoColors {
   const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
-  const overrides = d ? readDomLogoOverrides(d) : {};
-  const live = resolveThemeLogoColors(theme, overrides);
-  if (d) syncDocumentLogoLinks(d, live, null, false, false);
+  const live = resolveThemeLogoColors(theme, d ? readShellLogoOverrides(d) : {});
+  if (d) syncShellLogoLinks(d, live, null, false);
   return live;
-}
-
-/** Subscribes `doc` to live `@imp/theme` changes (immediate sync + abort-safe cleanup). */
-export function attachThemeLogoSync(doc: Document, signal?: AbortSignal): () => void {
-  syncThemeLogoToDocument(getResolvedTheme(), doc);
-  const unsub = onThemeChange((resolved) => {
-    syncThemeLogoToDocument(resolved, doc);
-  });
-  if (signal) {
-    if (signal.aborted) {
-      unsub();
-    } else {
-      signal.addEventListener('abort', unsub, { once: true });
-    }
-  }
-  return unsub;
 }
 
 /** Applies explicit `[ui].logo_{fg,bg,accent}` overrides (`null` = track active theme / M2 static default). */
 export function setLogoColorOverrides(overrides: LogoColorOverrides, targetDoc?: Document): LogoColors {
   const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
-  const norm = d ? writeDomLogoOverrides(d, overrides) : overrides;
+  const norm = d ? writeShellLogoOverrides(d, overrides) : overrides;
   const live = resolveThemeLogoColors(getResolvedTheme(), norm);
-  const stat = resolveStaticLogoColors(norm);
-  if (d) syncDocumentLogoLinks(d, live, stat, true, false);
+  if (d) syncShellLogoLinks(d, live, resolveStaticLogoColors(norm), true);
   return live;
 }
 
@@ -866,7 +825,10 @@ export function applyLogoColorsToDocument(
     (typeof document !== 'undefined' ? document : undefined);
   if (!d) return false;
   const colors: LogoColors = { fg, bg, accent };
-  syncDocumentLogoLinks(d, colors, colors, true, true);
+  syncShellLogoLinks(d, colors, colors, true);
+  for (const svg of d.querySelectorAll('svg[data-imp-logo-mark]')) {
+    paintLogoMarkSvg(svg, fg, bg, accent);
+  }
   return true;
 }
 
@@ -882,61 +844,11 @@ function resolveLogoFieldHex(field: SettingFieldView | null): string | null {
   return null;
 }
 
-function resolveLogoExplicitOverrideHex(field: SettingFieldView | null): string | null {
-  if (!field || (field.source === 'default' && !field.modified && field.userValue == null)) {
-    return null;
-  }
-  if (typeof field.effectiveValue === 'string') {
-    return normalizeLogoHexColor(field.effectiveValue);
-  }
-  if (typeof field.userValue === 'string') {
-    return normalizeLogoHexColor(field.userValue);
-  }
-  return null;
-}
-
-function hasNonEmptyStringSetting(snapshot: SettingsSnapshot, path: string): boolean {
-  const value = findSettingField(snapshot, path)?.effectiveValue;
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-/**
- * Returns true when `[ui.feedback]` configures an explicit delivery destination
- * (`script` or `channel`), matching `UiTomlConfig::feedback_state`.
- */
-export function hasConfiguredFeedbackDestination(snapshot: SettingsSnapshot): boolean {
-  return (
-    hasNonEmptyStringSetting(snapshot, 'ui.feedback.script') ||
-    hasNonEmptyStringSetting(snapshot, 'ui.feedback.channel')
-  );
-}
-
-/**
- * Resolves whether UI feedback is enabled from a `SettingsSnapshot` (or a
- * pre-hydration cached destination hint) and runtime plugin availability.
- */
-export function resolveFeedbackEnabled(
-  snapshot: SettingsSnapshot | null,
-  opts: {
-    readonly pluginEnabled: boolean;
-    readonly configEnabled?: boolean;
-    readonly cachedDestination?: boolean;
-  },
-): boolean {
-  if (!snapshot) {
-    return Boolean(opts.cachedDestination) || ((opts.configEnabled ?? true) && opts.pluginEnabled);
-  }
-  if (hasConfiguredFeedbackDestination(snapshot)) return true;
-  if (opts.configEnabled !== undefined) return opts.configEnabled && opts.pluginEnabled;
-  const fbGroup = findSettingField(snapshot, 'plugins.feedback.enabled');
-  const configOn = typeof fbGroup?.effectiveValue === 'boolean' ? fbGroup.effectiveValue : true;
-  return configOn && opts.pluginEnabled;
-}
-
 /** Applies live hot-reloadable UI & Workbench preferences from a `SettingsSnapshot` in a single frame. */
 export function applyLiveSnapshotEffects(
   snapshot: SettingsSnapshot,
   hooks: {
+    readonly doc?: Document;
     readonly initialHydrate: boolean;
     readonly changedPaths?: readonly string[];
     readonly applyShortcuts: (overrides: ShortcutOverrides) => void;
@@ -946,69 +858,11 @@ export function applyLiveSnapshotEffects(
     readonly setDraftLimit: (limit: number) => void;
   },
 ): void {
-  const touched = new Set(hooks.changedPaths ?? []);
-  const shouldApply = (field: SettingFieldView | null): field is SettingFieldView => {
-    if (!field) return false;
-    if (isAppearanceSettingPath(field.path) && pendingAppearanceTokens.has(field.path)) {
-      return false;
-    }
-    if (touched.has(field.path)) return true;
-    if (!hooks.initialHydrate) return true;
-    return field.source !== 'default' && field.source !== 'bundle';
-  };
-
-  const themeField = findSettingField(snapshot, 'ui.theme');
-  if (shouldApply(themeField) && typeof themeField.effectiveValue === 'string') {
-    try { setTheme({ theme: themeField.effectiveValue }); } catch { /* ignore unknown custom theme */ }
-  }
-
-  const prefs: { colorScheme?: ColorSchemePref; contrast?: ContrastPref; density?: number } = {};
-  const schemeField = findSettingField(snapshot, 'ui.color_scheme');
-  if (shouldApply(schemeField) && (schemeField.effectiveValue === 'system' || schemeField.effectiveValue === 'light' || schemeField.effectiveValue === 'dark')) {
-    prefs.colorScheme = schemeField.effectiveValue;
-  }
-  const contrastField = findSettingField(snapshot, 'ui.contrast');
-  if (shouldApply(contrastField) && (contrastField.effectiveValue === 'system' || contrastField.effectiveValue === 'normal' || contrastField.effectiveValue === 'more')) {
-    prefs.contrast = contrastField.effectiveValue;
-  }
-  const densityField = findSettingField(snapshot, 'ui.density');
-  if (shouldApply(densityField) && (densityField.effectiveValue === 'compact' || densityField.effectiveValue === 'default' || densityField.effectiveValue === 'comfortable')) {
-    prefs.density = DENSITY_PRESETS[densityField.effectiveValue as DensityPreset];
-  }
-  if (prefs.colorScheme !== undefined || prefs.contrast !== undefined || prefs.density !== undefined) {
-    setUserPrefs(prefs);
-  }
-
-  const logoFgField = findSettingField(snapshot, LOGO_FG_PATH);
-  const logoBgField = findSettingField(snapshot, LOGO_BG_PATH);
-  const logoAccentField = findSettingField(snapshot, LOGO_ACCENT_PATH);
-  if (logoFgField || logoBgField || logoAccentField) {
-    setLogoColorOverrides({
-      fg: resolveLogoExplicitOverrideHex(logoFgField),
-      bg: resolveLogoExplicitOverrideHex(logoBgField),
-      accent: resolveLogoExplicitOverrideHex(logoAccentField),
-    });
-  }
-
-  hooks.applyShortcuts(extractShortcutOverrides(snapshot));
-  hooks.setPendingRestart(snapshot.pendingRestartKeys);
-
-  const fbGroup = findSettingField(snapshot, 'plugins.feedback.enabled');
-  const hasDestination = hasConfiguredFeedbackDestination(snapshot);
-  if (fbGroup && typeof fbGroup.effectiveValue === 'boolean') {
-    hooks.setFeedbackEnabled(fbGroup.effectiveValue || hasDestination);
-  } else if (hasDestination) {
-    hooks.setFeedbackEnabled(true);
-  }
-
-  const fbShot = findSettingField(snapshot, 'plugins.workbench.feedback_include_screenshot');
-  if (fbShot && typeof fbShot.effectiveValue === 'boolean') {
-    hooks.setFeedbackIncludeScreenshot(fbShot.effectiveValue);
-  }
-  const draftLimit = findSettingField(snapshot, 'plugins.workbench.draft_limit');
-  if (draftLimit && typeof draftLimit.effectiveValue === 'number' && Number.isFinite(draftLimit.effectiveValue)) {
-    hooks.setDraftLimit(draftLimit.effectiveValue);
-  }
+  applyShellSnapshotEffects(
+    snapshot,
+    hooks,
+    (path) => isAppearanceSettingPath(path) && pendingAppearanceTokens.has(path),
+  );
 }
 
 export const DEVICE_TOKENS_CAPABILITY = 'auth.device_tokens' as const;
@@ -1133,7 +987,48 @@ function parsePairedDevice(raw: unknown): PairedDeviceSummary | null {
   };
 }
 
+export interface PairedDevicesCacheSnapshot {
+  readonly enabled: boolean;
+  readonly devices: readonly PairedDeviceSummary[];
+}
+
+export interface PairedDevicesCache {
+  peek(): unknown;
+  save(snapshot: PairedDevicesCacheSnapshot): void;
+  clear(status?: number): void;
+}
+
+export interface ProviderOnboardingModule {
+  createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi;
+  mountProviderOnboarding(section: HTMLElement, opts: ProviderOnboardingOptions): MountedProviderOnboarding;
+  sanitizeProviderSetupForCache?(raw: unknown): ProviderSetupOverview | null;
+}
+
+/** Allowlist-sanitizes a Paired Devices summary for client caching (zero pairing codes, QR URIs, or tokens). */
+export function sanitizePairedDevicesForCache(raw: unknown): PairedDevicesCacheSnapshot | null {
+  if (!isPlainRecord(raw) || typeof raw['enabled'] !== 'boolean') return null;
+  if (!raw['enabled']) return { enabled: false, devices: [] };
+  if (!Array.isArray(raw['devices'])) return null;
+  const devices: PairedDeviceSummary[] = [];
+  for (const item of raw['devices']) {
+    const parsed = parsePairedDevice(item);
+    if (parsed) devices.push(parsed);
+  }
+  return { enabled: true, devices };
+}
+
 const deviceApiClients = new WeakMap<object, ImpClient>();
+let boundVersionsModule: VersionsModule | null = null;
+
+/** Associates an `ImpClient` with a `getHello` handler for lazy provider setup wiring. */
+export function bindDeviceAuthClient(getHello: WorkbenchDeviceAuthApi['getHello'], client: ImpClient): void {
+  deviceApiClients.set(getHello, client);
+}
+
+/** Registers a co-loaded `versions.js` module so Settings mounts Versions & Updates synchronously on expand. */
+export function bindVersionsModule(mod: VersionsModule): void {
+  boundVersionsModule = mod;
+}
 
 /** Creates typed `/api/hello` and `/api/auth/{devices,pair/start}` callers backed by `ImpClient`. */
 export function createHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthApi {
@@ -1807,6 +1702,8 @@ export function matchesOfflineShellFilter(query: string, modifiedOnly: boolean, 
 
 export interface WorkbenchSettingsApi extends Partial<WorkbenchDeviceAuthApi> {
   getSettings(): Promise<SettingsSnapshot>;
+  getSettingsValues?(): Promise<SettingsValuesResponse | SettingsSnapshot>;
+  getSettingsSchema?(): Promise<SettingsSchemaResponse | SettingsSnapshot>;
   getRawSettings(): Promise<RawSettingsResponse>;
   patchSettings(baseHash: string, ops: readonly SettingsPatchOp[]): Promise<SettingsPatchOutcome>;
   requestRestart(): Promise<boolean>;
@@ -1830,6 +1727,10 @@ export interface WorkbenchSettingsOptions {
   readonly offlineShell?: WorkbenchOfflineShellOptions;
   readonly offlineStorage?: WorkbenchOfflineStorageOptions;
   readonly pluginSetup?: ProviderSetupApi | false;
+  readonly versions?: WorkbenchVersionsOptions | false;
+  readonly providerModule?: ProviderOnboardingModule | null;
+  readonly providerCache?: ProviderSetupCache;
+  readonly devicesCache?: PairedDevicesCache;
   /** Live enabled `[[ui.pages]]` options for `plugins.workbench.default_view` (excluding `""` Automatic). */
   readonly defaultViewOptions?: ReadonlySignal<readonly SettingsDefaultViewOption[]>;
   /** True when zero non-`settings` pages are currently enabled (`specs/workbench.md` §7.3 #2). */
@@ -1845,8 +1746,10 @@ export interface MountedWorkbenchSettings {
   reload(): Promise<void>;
   refreshRawIfOpen(): Promise<void>;
   refreshDevices(opts?: { readonly reprobe?: boolean; readonly silent?: boolean }): Promise<void>;
-  refreshProviders(): Promise<void>;
+  refreshProviders(opts?: { readonly force?: boolean }): Promise<void>;
+  refreshVersions(force?: boolean): Promise<void>;
   refreshOfflineStorage(): Promise<void>;
+  resetRemoteState(): void;
   closePairingDialog(): void;
   /** Synchronously mounts all deferred rows in a currently filtered section (by ID). */
   materializeSection(sectionId: string): boolean;
@@ -1854,7 +1757,237 @@ export interface MountedWorkbenchSettings {
   materializeCategory(categoryId: SettingsCategoryId): number;
   /** Synchronously mounts the deferred section/chunk owning `path` and returns its row element if present. */
   materializeField(path: string): HTMLElement | null;
+  /** Clears hiding filters if needed, expands all ancestors of `path`, and reveals/focuses its row. */
+  focusField(path: string): HTMLElement | null;
 }
+
+/** Compact trailing cues rendered on a Settings disclosure header button. */
+export interface SettingsDisclosureCues {
+  readonly status?: string;
+  readonly statusTone?: 'on' | 'off' | 'warn';
+  readonly modified?: number;
+  readonly count?: number;
+}
+
+/** Options for {@link createSettingsDisclosure}. */
+export interface SettingsDisclosureOptions {
+  readonly host: HTMLElement;
+  readonly key: string;
+  readonly level: 1 | 2 | 3;
+  readonly title: string;
+  readonly onToggle: (nextOpen: boolean) => void;
+  readonly signal?: AbortSignal;
+}
+
+/** Reusable single-row hairline disclosure handle for Settings L1/L2/L3+ sections. */
+export interface SettingsDisclosure {
+  readonly host: HTMLElement;
+  readonly head: HTMLHeadingElement;
+  readonly button: HTMLButtonElement;
+  readonly titleEl: HTMLSpanElement;
+  readonly panel: HTMLDivElement;
+  isOpen(): boolean;
+  setOpen(open: boolean): void;
+  setTitle(title: string): void;
+  setCues(cues: SettingsDisclosureCues): void;
+}
+
+/** Node in a hierarchical Settings section tree with rolled-up field and modified counts. */
+export interface SettingsSectionNode {
+  readonly sec: SettingsSectionView;
+  parentId: string | null;
+  readonly children: SettingsSectionNode[];
+  readonly ownFields: number;
+  readonly ownModified: number;
+  totalFields: number;
+  totalModified: number;
+}
+
+let settingsDiscSeq = 0;
+
+/** Creates a collapsed-by-default single-row hairline disclosure inside `opts.host`. */
+export function createSettingsDisclosure(
+  doc: Document,
+  opts: SettingsDisclosureOptions,
+): SettingsDisclosure {
+  const { host, key, level, title, onToggle, signal: sig } = opts;
+  const lvl = String(level);
+  const head = doc.createElement(level === 1 ? 'h2' : level === 2 ? 'h3' : 'h4');
+  head.className = 'imp-wb-disc-head';
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'imp-wb-disc-btn';
+  button.dataset['action'] = 'toggle-disclosure';
+  button.dataset['discKey'] = key;
+  button.dataset['level'] = lvl;
+  const panel = doc.createElement('div');
+  panel.id = `imp-wb-disc-${++settingsDiscSeq}`;
+  panel.className = 'imp-wb-disc-panel';
+  panel.dataset['part'] = 'disc-panel';
+  panel.dataset['level'] = lvl;
+  panel.hidden = true;
+  button.setAttribute('aria-expanded', 'false');
+  button.setAttribute('aria-controls', panel.id);
+  const titleEl = doc.createElement('span');
+  titleEl.className = 'imp-wb-disc-title';
+  titleEl.textContent = title;
+  button.append(titleEl);
+  head.append(button);
+  host.dataset['expanded'] = 'false';
+  host.dataset['discLevel'] = lvl;
+  host.append(head, panel);
+
+  let open = false;
+  let statusEl: HTMLSpanElement | null = null;
+  let modEl: HTMLSpanElement | null = null;
+  let countEl: HTMLSpanElement | null = null;
+
+  const syncCue = (
+    cur: HTMLSpanElement | null,
+    part: string,
+    text: string | null,
+    before: Node | null,
+  ): HTMLSpanElement | null => {
+    if (text === null) {
+      cur?.remove();
+      return null;
+    }
+    let el = cur;
+    if (!el) {
+      el = doc.createElement('span');
+      el.className = 'imp-wb-disc-cue';
+      el.dataset['part'] = part;
+      button.insertBefore(el, before);
+    }
+    if (el.textContent !== text) el.textContent = text;
+    return el;
+  };
+
+  button.addEventListener('click', () => { onToggle(!open); }, sig ? { signal: sig } : undefined);
+
+  return {
+    host,
+    head,
+    button,
+    titleEl,
+    panel,
+    isOpen: () => open,
+    setOpen(next: boolean): void {
+      if (open === next) return;
+      open = next;
+      if (!next) {
+        if (typeof panel.querySelectorAll === 'function') {
+          for (const sel of Array.from(panel.querySelectorAll<ImpSelect>('imp-select[open]'))) {
+            sel.open = false;
+          }
+        }
+        const active = doc.activeElement;
+        if (active && panel.contains(active)) {
+          button.focus({ preventScroll: true });
+        }
+      }
+      panel.hidden = !next;
+      button.setAttribute('aria-expanded', next ? 'true' : 'false');
+      host.dataset['expanded'] = next ? 'true' : 'false';
+    },
+    setTitle(next: string): void {
+      if (titleEl.textContent !== next) titleEl.textContent = next;
+    },
+    setCues(cues: SettingsDisclosureCues): void {
+      countEl = syncCue(countEl, 'disc-count', cues.count !== undefined ? String(cues.count) : null, null);
+      const mod = cues.modified ?? 0;
+      modEl = syncCue(modEl, 'disc-mod', mod > 0 ? `${mod} mod` : null, countEl);
+      if (modEl) modEl.title = `${mod} modified`;
+      statusEl = syncCue(statusEl, 'disc-status', cues.status || null, modEl ?? countEl);
+      if (statusEl) {
+        if (cues.statusTone) statusEl.dataset['tone'] = cues.statusTone;
+        else delete statusEl.dataset['tone'];
+      }
+    },
+  };
+}
+
+/** Builds a dotted-ID hierarchy for same-category/same-plugin sections (excluding bare `plugins` host). */
+export function buildSettingsSectionTree(
+  sections: readonly SettingsSectionView[],
+  modOnly: boolean,
+): SettingsSectionNode[] {
+  const nodes: SettingsSectionNode[] = [];
+  const byId = new Map<string, SettingsSectionNode>();
+  for (const sec of sections) {
+    const incEn = Boolean(sec.enabledField && (!modOnly || sec.enabledField.modified));
+    let ownModified = incEn && sec.enabledField!.modified ? 1 : 0;
+    for (const f of sec.fields) if (f.modified) ownModified++;
+    const ownFields = sec.fields.length + (incEn ? 1 : 0);
+    const node: SettingsSectionNode = {
+      sec,
+      parentId: null,
+      children: [],
+      ownFields,
+      ownModified,
+      totalFields: ownFields,
+      totalModified: ownModified,
+    };
+    nodes.push(node);
+    byId.set(sec.id, node);
+  }
+  const roots: SettingsSectionNode[] = [];
+  for (const node of nodes) {
+    const { id, category, plugin } = node.sec;
+    let parent: SettingsSectionNode | null = null;
+    let dot = id.lastIndexOf('.');
+    while (dot > 0) {
+      const pfx = id.slice(0, dot);
+      if (pfx !== 'plugins') {
+        const cand = byId.get(pfx);
+        if (cand && cand.sec.category === category && (cand.sec.plugin ?? '') === (plugin ?? '')) {
+          parent = cand;
+          break;
+        }
+      }
+      dot = id.lastIndexOf('.', dot - 1);
+    }
+    if (parent) {
+      node.parentId = parent.sec.id;
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  const rollup = (node: SettingsSectionNode): void => {
+    for (const ch of node.children) {
+      rollup(ch);
+      node.totalFields += ch.totalFields;
+      node.totalModified += ch.totalModified;
+    }
+  };
+  for (const r of roots) rollup(r);
+  return roots;
+}
+
+const VERSIONS_EXPLICIT_SECTIONS = new Set([
+  'versions', 'version', 'updates', 'update', 'about',
+]);
+const PROVIDER_EXPLICIT_SECTIONS = new Set([
+  'providers', 'provider', 'agent-runtimes', 'agent_runtimes', 'onboarding',
+]);
+const VERSIONS_EXCLUDED_SECTIONS = new Set([
+  'appearance', 'ui',
+  ...PROVIDER_EXPLICIT_SECTIONS,
+  PAIRED_DEVICES_SECTION_ID, 'paired_devices', 'devices',
+  OFFLINE_SHELL_SECTION_ID, 'offline', 'storage',
+]);
+const PROVIDER_EXCLUDED_SECTIONS = new Set([
+  ...SETTINGS_CATEGORIES.filter((c) => c.id !== 'plugins' && c.id !== 'models').map((c) => c.id),
+  'ui',
+  ...VERSIONS_EXPLICIT_SECTIONS,
+  PAIRED_DEVICES_SECTION_ID, 'paired_devices', 'devices',
+  OFFLINE_SHELL_SECTION_ID, 'offline', 'storage',
+]);
+const DISC_KEY_DEVICES = 'cat:paired-devices';
+const DISC_KEY_VERSIONS = 'cat:versions';
+const DISC_KEY_PROVIDERS = 'cat:providers';
+const DISC_KEY_OFFLINE = 'cat:offline-storage';
 
 const SETTINGS_COMPACT_BREAKPOINT_PX = 768;
 const SETTINGS_EAGER_ROWS_COMPACT = 6;
@@ -1865,8 +1998,8 @@ const SETTINGS_LAZY_CHUNK_TAIL_MERGE = 3;
 const SETTINGS_LAZY_ROOT_MARGIN_PX = 240;
 const SETTINGS_LAZY_ROOT_MARGIN = `${SETTINGS_LAZY_ROOT_MARGIN_PX}px 0px`;
 const SETTINGS_LAZY_FRAME_BUDGET_MS = 8;
-const SETTINGS_CAT_TITLE_EST_PX = 20;
-const SETTINGS_CAT_GAP_PX = 16;
+const SETTINGS_DISC_ROW_DESKTOP_PX = 34;
+const SETTINGS_DISC_ROW_COMPACT_PX = 44;
 const SETTINGS_SEC_GAP_PX = 4;
 const SETTINGS_FOCUSABLE_SEL =
   ':is(button, input:not([type="hidden"]), textarea, a[href], [tabindex="0"]):not([disabled]):not([aria-disabled="true"]):not([hidden])';
@@ -2299,15 +2432,42 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const restartSlot = doc.createElement('div');
   restartBanner.append(restartSlot);
 
+  const userOpen = createDisclosureState();
+  const filterClosed = createDisclosureState('');
+  const currentFilterKey = (): string => {
+    const q = opts.query.peek().trim();
+    const m = opts.modifiedOnly.peek();
+    const s = opts.section.peek().trim().toLowerCase();
+    return q || m || s ? `${q}\0${m ? 1 : 0}\0${s}` : '';
+  };
+  const syncFilterScope = (): boolean => {
+    const fk = currentFilterKey();
+    filterClosed.reset(fk);
+    return fk.length > 0;
+  };
+  const isDiscOpen = (key: string): boolean =>
+    syncFilterScope() ? !filterClosed.isOpen(key) : userOpen.isOpen(key);
+  const setDiscOpen = (key: string, next: boolean): void => {
+    if (syncFilterScope()) filterClosed.set(key, !next);
+    else userOpen.set(key, next);
+  };
+
   const devicesSection = doc.createElement('section');
   devicesSection.className = 'imp-wb-settings-cat imp-wb-devices';
   devicesSection.dataset['part'] = 'paired-devices';
   devicesSection.dataset['sectionId'] = PAIRED_DEVICES_SECTION_ID;
   devicesSection.hidden = true;
-
-  const devicesCatTitle = doc.createElement('h2');
-  devicesCatTitle.className = 'imp-wb-settings-cat-title';
-  devicesCatTitle.textContent = 'Access';
+  const devicesDisc = createSettingsDisclosure(doc, {
+    host: devicesSection,
+    key: DISC_KEY_DEVICES,
+    level: 1,
+    title: 'Paired Devices',
+    onToggle: (next) => {
+      setDiscOpen(DISC_KEY_DEVICES, next);
+      renderDevices(false);
+    },
+    signal: opts.signal,
+  });
 
   const devicesSec = doc.createElement('div');
   devicesSec.className = 'imp-wb-settings-sec';
@@ -2384,7 +2544,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const ensureDevicesDom = (): void => {
     if (devicesDomAttached) return;
     devicesDomAttached = true;
-    devicesSection.append(devicesCatTitle, devicesSec);
+    devicesDisc.panel.append(devicesSec);
     ensureConfirmGate();
   };
 
@@ -2398,7 +2558,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (loadingSkeletonsReady) return;
     loadingSkeletonsReady = true;
     defineSkeleton();
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < SETTINGS_CATEGORIES.length; i++) {
       const sk = doc.createElement('imp-skeleton');
       sk.setAttribute('variant', 'rect');
       loadingEl.append(sk);
@@ -2409,6 +2569,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   content.className = 'imp-wb-settings-cat';
   content.dataset['part'] = 'sections';
   let loadingSince: number | null = null;
+  let loadingRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadingRevealed = false;
+  let remoteResetGen = 0;
+  const clearLoadingReveal = (): void => {
+    if (loadingRevealTimer !== null) {
+      clearTimeout(loadingRevealTimer);
+      loadingRevealTimer = null;
+    }
+    loadingRevealed = false;
+    delete loadingEl.dataset['pending'];
+  };
   let renderedSnap = false;
 
   const confirmGate = doc.createElement('imp-confirm-gate') as ImpConfirmGate;
@@ -2439,21 +2610,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let offlineShellSection: HTMLElement | null = null;
   let renderOfflineShell: () => void = () => {};
   let refreshOfflineStorage: () => Promise<void> = async () => {};
+  let resetOfflineStorage: () => void = () => {};
+  let offlineDomAttached = false;
   let stopOfflineShell: (() => void) | null = null;
   let stopOfflineStorage: (() => void) | null = null;
-  let offlineInitRaf = 0;
-  let offlineInitTimer: ReturnType<typeof setTimeout> | null = null;
-  const cancelOfflineInit = (): void => {
-    const view = doc.defaultView;
-    if (offlineInitRaf && typeof view?.cancelAnimationFrame === 'function') {
-      view.cancelAnimationFrame(offlineInitRaf);
-    }
-    offlineInitRaf = 0;
-    if (offlineInitTimer !== null) {
-      clearTimeout(offlineInitTimer);
-      offlineInitTimer = null;
-    }
-  };
   if (opts.offlineShell || opts.offlineStorage) {
     const shellOpts = opts.offlineShell;
     const storageOpts = opts.offlineStorage;
@@ -2461,9 +2621,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     secWrap.className = 'imp-wb-settings-cat';
     secWrap.dataset['part'] = 'offline-shell';
     secWrap.dataset['sectionId'] = OFFLINE_SHELL_SECTION_ID;
-    const catTitle = doc.createElement('h2');
-    catTitle.className = 'imp-wb-settings-cat-title';
-    catTitle.textContent = 'Offline & Storage';
+    const offlineDisc = createSettingsDisclosure(doc, {
+      host: secWrap,
+      key: DISC_KEY_OFFLINE,
+      level: 1,
+      title: 'Offline & Storage',
+      onToggle: (next) => {
+        setDiscOpen(DISC_KEY_OFFLINE, next);
+        renderOfflineShell();
+      },
+      signal: opts.signal,
+    });
     const sec = doc.createElement('div');
     sec.className = 'imp-wb-settings-sec';
     const secHead = doc.createElement('div');
@@ -2518,7 +2686,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       meta.dataset['part'] = 'offline-storage-meta';
       quotaEl = doc.createElement('span');
       quotaEl.dataset['part'] = 'offline-storage-quota';
-      quotaEl.textContent = 'Storage: Loading\u2026';
+      quotaEl.textContent = `Storage: ${MISSING_VALUE}`;
       persistBadge = doc.createElement('imp-badge') as ImpBadge;
       persistBadge.size = 'sm';
       persistBadge.variant = 'soft';
@@ -2601,11 +2769,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       sec.append(meta, degradedEl, grid, sActions);
     }
 
-    secWrap.append(catTitle, sec);
     offlineShellSection = secWrap;
 
     let clearing = false;
     let clearError = '';
+    let offlineStorageDirty = true;
     const fmtStat = (s: { readonly count: number; readonly bytes: number }): string =>
       `${s.count} \u00b7 ${formatBytes(s.bytes, { base: 'iec' })}`;
     renderOfflineShell = () => {
@@ -2617,6 +2785,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         opts.modifiedOnly.peek(),
         opts.section.peek(),
       );
+      const open = !secWrap.hidden && isDiscOpen(DISC_KEY_OFFLINE);
+      offlineDisc.setOpen(open);
+      if (!open && !offlineDomAttached) return;
+      if (!offlineDomAttached) {
+        offlineDomAttached = true;
+        offlineDisc.panel.append(sec);
+      }
+      if (open && storageOpts && offlineStorageDirty) {
+        offlineStorageDirty = false;
+        void refreshOfflineStorage();
+      }
       const nextText = shellOpts
         ? formatOfflineShellStatus(shellOpts.state.peek(), off)
         : storageOpts?.swState
@@ -2714,8 +2893,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
 
     if (storageOpts) {
+      resetOfflineStorage = (): void => {
+        storageLoadGen++;
+        storageSnap = null;
+        if (!isDiscOpen(DISC_KEY_OFFLINE)) offlineStorageDirty = true;
+        if (quotaEl) quotaEl.textContent = `Storage: ${MISSING_VALUE}`;
+        if (syncedEl) syncedEl.textContent = 'Last synced: Never';
+        for (const cell of statCells.values()) cell.textContent = MISSING_VALUE;
+      };
       refreshOfflineStorage = async (): Promise<void> => {
-        cancelOfflineInit();
         const g = ++storageLoadGen;
         try {
           const next = await storageOpts.loadSnapshot();
@@ -2816,36 +3002,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         void storageOpts.swState?.value;
         void storageOpts.authRequired?.value;
         void storageOpts.outboxVersion?.value;
-        untrack(() => {
-          if (offlineStorageBooted) {
-            renderOfflineShell();
-            void refreshOfflineStorage();
-            return;
-          }
+        if (!offlineStorageBooted) {
           offlineStorageBooted = true;
-          const deferInitial =
-            opts.snapshot.peek() !== null &&
-            opts.query.peek().trim().length === 0 &&
-            opts.section.peek().trim().length === 0;
-          if (!deferInitial) {
-            void refreshOfflineStorage();
-            return;
-          }
-          const runAfterPaint = (): void => {
-            offlineInitRaf = 0;
-            if (opts.signal.aborted) return;
-            offlineInitTimer = setTimeout(() => {
-              offlineInitTimer = null;
-              if (!opts.signal.aborted) void refreshOfflineStorage();
-            }, 0);
-          };
-          if (opts.signal.aborted) return;
-          const view = doc.defaultView;
-          if (view && typeof view.requestAnimationFrame === 'function') {
-            offlineInitRaf = view.requestAnimationFrame(runAfterPaint);
-          } else {
-            runAfterPaint();
-          }
+          return;
+        }
+        untrack(() => {
+          offlineStorageDirty = true;
+          renderOfflineShell();
         });
       });
     }
@@ -2863,18 +3026,58 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
   }
 
+  const boundClient = opts.api.getHello ? deviceApiClients.get(opts.api.getHello) : undefined;
+  const setupClient = opts.pluginSetup === undefined ? boundClient : undefined;
+  const versionsCfg = opts.versions === false ? null : (opts.versions ?? (boundClient ? {} : null));
+  const hasVersions = Boolean(versionsCfg && (versionsCfg.getVersion || boundClient));
+  const versionsSection = doc.createElement('section');
+  versionsSection.className = 'imp-wb-settings-cat imp-wb-ver';
+  versionsSection.hidden = !hasVersions;
+  versionsSection.dataset['part'] = 'versions-updates';
+  versionsSection.dataset['sectionId'] = 'versions';
+  const versionsDisc = hasVersions
+    ? createSettingsDisclosure(doc, {
+        host: versionsSection,
+        key: DISC_KEY_VERSIONS,
+        level: 1,
+        title: 'Versions & Updates',
+        onToggle: (next) => {
+          setDiscOpen(DISC_KEY_VERSIONS, next);
+          syncVersions();
+        },
+        signal: opts.signal,
+      })
+    : null;
+  let versionsCtrl: MountedVersionsSection | null = null;
+  let versionsLoading: Promise<MountedVersionsSection | null> | null = null;
+
+  const hasProviders = opts.pluginSetup !== false && Boolean(opts.pluginSetup || setupClient);
   const providersSection = doc.createElement('section');
-  providersSection.hidden = true;
+  providersSection.className = 'imp-wb-settings-cat imp-wb-prov';
+  providersSection.hidden = !hasProviders;
   providersSection.dataset['part'] = 'provider-onboarding';
   providersSection.dataset['sectionId'] = 'providers';
+  const providersDisc = hasProviders
+    ? createSettingsDisclosure(doc, {
+        host: providersSection,
+        key: DISC_KEY_PROVIDERS,
+        level: 1,
+        title: 'Providers',
+        onToggle: (next) => {
+          setDiscOpen(DISC_KEY_PROVIDERS, next);
+          syncProviders();
+        },
+        signal: opts.signal,
+      })
+    : null;
   let providersCtrl: MountedProviderOnboarding | null = null;
   let providersLoading: Promise<MountedProviderOnboarding | null> | null = null;
   let inSettingsRender = false;
 
   if (offlineShellSection) {
-    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, providersSection, loadingEl, content, offlineShellSection);
+    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content, offlineShellSection);
   } else {
-    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, providersSection, loadingEl, content);
+    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content);
   }
   page.append(head, body);
   // Keep page display:none across synchronous initial connect + first render so
@@ -3235,16 +3438,22 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     rollbackAppearanceTokens(item.appearanceTokens, cur);
     clearFieldTokens(item.fieldTokens);
     const fallbackKey = item.errorOwnerPath ?? item.ops[0]?.path ?? '';
+    const errKeys: string[] = [];
     if (res.diagnostics.length > 0) {
       for (const d of res.diagnostics) {
         const key = item.errorOwnerPath ?? (d.path || fallbackKey);
-        if (key) fieldErrors.set(key, d.message);
+        if (key) {
+          fieldErrors.set(key, d.message);
+          errKeys.push(key);
+        }
       }
     } else if (fallbackKey) {
       fieldErrors.set(fallbackKey, res.error);
+      errKeys.push(fallbackKey);
     }
     workingToasts.settle(item.workingToast, { title: res.error || 'Unable to update setting', tone: 'danger', durationMs: 4500 });
     render();
+    for (const k of errKeys) ensureFieldMaterialized(k);
     return false;
   };
 
@@ -4391,6 +4600,44 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let selfRevoked = false;
   let devicesReqGen = 0;
   let devicesFetchAc: AbortController | null = null;
+  let devicesLoadingTimer: ReturnType<typeof setTimeout> | null = null;
+  let devicesLoadingShown = false;
+  const clearDevicesLoadingTimer = (): void => {
+    if (devicesLoadingTimer !== null) {
+      clearTimeout(devicesLoadingTimer);
+      devicesLoadingTimer = null;
+    }
+    devicesLoadingShown = false;
+  };
+  const showDevicesLoadingDelayed = (): void => {
+    devicesLoading.hidden = !devicesLoadingShown;
+    if (!devicesLoadingShown && devicesLoadingTimer === null && !opts.signal.aborted) {
+      devicesLoadingTimer = setTimeout(() => {
+        devicesLoadingTimer = null;
+        if (opts.signal.aborted || helloState !== 'enabled' || devicesLoaded) return;
+        if (!devicesBusy && (isOfflineNow() || devicesErrorOffline || devicesError)) return;
+        devicesLoadingShown = true;
+        devicesLoading.hidden = false;
+      }, LOADING_DELAY_MS);
+    }
+  };
+  const persistDevicesCache = (enabled: boolean, list: readonly PairedDeviceSummary[]): void => {
+    if (!opts.devicesCache || opts.signal.aborted) return;
+    const clean = sanitizePairedDevicesForCache({ enabled, devices: list });
+    if (clean) opts.devicesCache.save(clean);
+  };
+  if (hasDeviceApi && opts.devicesCache) {
+    const seeded = sanitizePairedDevicesForCache(opts.devicesCache.peek());
+    if (seeded) {
+      if (seeded.enabled) {
+        helloState = 'enabled';
+        devices = [...seeded.devices];
+        devicesLoaded = true;
+      } else {
+        helloState = 'disabled';
+      }
+    }
+  }
   let lastFilteredCount = -1;
   const revokingIds = new Set<string>();
   const deviceRows = new Map<string, DeviceRowNodes>();
@@ -4791,17 +5038,31 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const renderDevices = (syncEmptyContent = true): void => {
     const prevVisible = !devicesSection.hidden;
     const visible = isDevicesSectionVisible();
-    if (visible) ensureDevicesDom();
     devicesSection.hidden = !visible;
+    devicesDisc.setCues(helloState === 'enabled' && devicesLoaded ? { count: devices.length } : {});
+    const open = visible && isDiscOpen(DISC_KEY_DEVICES);
+    devicesDisc.setOpen(open);
     const offline = isOfflineNow();
     const callerReadOnly = isReadOnlyDeviceCaller(devices);
     const canPair = canStartPairingNow();
 
     syncPairDialogControls();
 
+    if (!open) {
+      clearDevicesLoadingTimer();
+      devicesLoading.hidden = true;
+      if (syncEmptyContent && prevVisible !== visible && lastFilteredCount === 0 && opts.snapshot.peek() !== null) {
+        render();
+      }
+      searchVersion.value = searchVersion.peek() + 1;
+      return;
+    }
+    ensureDevicesDom();
+
     if (helloState !== 'enabled') {
       devicesActions.hidden = true;
       pairDeviceBtn.hidden = true;
+      clearDevicesLoadingTimer();
       devicesLoading.hidden = true;
       devicesList.hidden = true;
       if (helloState === 'disabled' && isDeviceAuthConfigured()) {
@@ -4842,9 +5103,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         devicesList.hidden = true;
         setDevicesNotice(null);
         if (devicesBusy) {
-          devicesLoading.hidden = false;
+          showDevicesLoadingDelayed();
           setDevicesState(null);
         } else if (offline || devicesErrorOffline) {
+          clearDevicesLoadingTimer();
           devicesLoading.hidden = true;
           setDevicesState({
             kind: 'offline',
@@ -4855,6 +5117,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
             pairDisabled: true,
           });
         } else if (devicesError) {
+          clearDevicesLoadingTimer();
           devicesLoading.hidden = true;
           setDevicesState({
             kind: 'error',
@@ -4865,10 +5128,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
             pairDisabled: true,
           });
         } else {
-          devicesLoading.hidden = false;
+          showDevicesLoadingDelayed();
           setDevicesState(null);
         }
       } else {
+        clearDevicesLoadingTimer();
         devicesLoading.hidden = true;
         const sorted = sortPairedDevices(devices);
         const allRevoked = sorted.length > 0 && sorted.every((d) => d.revoked_at_ms !== null);
@@ -4984,6 +5248,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
             devicesLoaded = false;
             devicesError = null;
             devicesErrorOffline = false;
+            persistDevicesCache(false, []);
             closePairingDialog(false);
             return;
           }
@@ -5010,6 +5275,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       devicesLoaded = true;
       devicesError = null;
       devicesErrorOffline = false;
+      persistDevicesCache(true, devices);
       const cur = devices.find((d) => d.current);
       if (cur?.scopes.includes('owner')) pairForbidden = false;
 
@@ -5041,8 +5307,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         devicesLoaded = false;
         devicesError = null;
         devicesErrorOffline = false;
+        persistDevicesCache(false, []);
         closePairingDialog(false);
         return;
+      }
+      if (status === 401 || status === 403) {
+        devices = [];
+        devicesLoaded = false;
+        deviceRows.clear();
+        devicesList.replaceChildren();
+        opts.devicesCache?.clear(status);
+        closePairingDialog(false);
       }
       const off = isOfflineNow() || isNetworkError(err);
       devicesErrorOffline = off;
@@ -5052,7 +5327,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       if (gen === devicesReqGen) {
         devicesFetchAc = null;
         devicesBusy = false;
-        if (!opts.signal.aborted) renderDevices();
+        if (!opts.signal.aborted) {
+          renderDevices();
+          versionsCtrl?.sync();
+        }
       }
     }
   };
@@ -5097,9 +5375,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       );
       if (isSelf) {
         selfRevoked = true;
+        opts.devicesCache?.clear();
+        opts.providerCache?.clear();
         closePairingDialog(false);
         workingToasts.settle(wt, { title: 'Revoked this device', tone: 'warn', durationMs: 2600 });
       } else {
+        persistDevicesCache(true, devices);
         workingToasts.settle(wt, {
           title: res.already_revoked ? 'Device was already revoked' : `Revoked ${device.label}`,
           tone: 'neutral',
@@ -5583,35 +5864,66 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     rowMeta: MountedRowMeta[];
   }
 
+  interface SettingGroupSpec {
+    readonly id: string;
+    readonly key: string;
+    readonly title: string;
+    readonly rows: readonly SettingRowSpec[];
+    readonly count: number;
+    readonly modified: number;
+  }
+
+  interface SectionPartition {
+    readonly direct: readonly SettingRowSpec[];
+    readonly groups: readonly SettingGroupSpec[];
+  }
+
+  interface LazyGroupRecord {
+    readonly id: string;
+    readonly key: string;
+    readonly el: HTMLDivElement;
+    readonly disc: SettingsDisclosure;
+    spec: SettingGroupSpec;
+    initialized: boolean;
+    chunks: LazyChunkRecord[];
+  }
+
   interface LazySectionRecord {
     readonly id: string;
+    readonly key: string;
     readonly category: SettingsCategoryId;
     readonly el: HTMLDivElement;
+    readonly disc: SettingsDisclosure;
+    node: SettingsSectionNode;
     sec: SettingsSectionView;
     snap: SettingsSnapshot;
     modOnly: boolean;
-    rowCount: number;
-    rows: readonly SettingRowSpec[] | null;
+    part: SectionPartition | null;
     estPx: number;
     state: 'deferred' | 'partial' | 'mounted';
-    headEl: HTMLDivElement | null;
-    titleEl: HTMLHeadingElement | null;
     descEl: HTMLParagraphElement | null;
     chunks: LazyChunkRecord[];
+    groups: Map<string, LazyGroupRecord>;
+    childIds: string[];
   }
 
   interface LazyCategoryRecord {
     readonly id: SettingsCategoryId;
+    readonly key: string;
     readonly el: HTMLElement;
-    readonly titleEl: HTMLHeadingElement;
+    readonly disc: SettingsDisclosure;
+    roots: SettingsSectionNode[];
     sectionIds: string[];
+    snap: SettingsSnapshot;
+    modOnly: boolean;
+    childrenMounted: boolean;
     estPx: number;
   }
 
   type ObservedLazyTarget =
     | { readonly kind: 'cat'; readonly cat: LazyCategoryRecord }
     | { readonly kind: 'sec'; readonly rec: LazySectionRecord }
-    | { readonly kind: 'chunk'; readonly rec: LazySectionRecord; readonly chunk: LazyChunkRecord };
+    | { readonly kind: 'chunk'; readonly rec: LazySectionRecord; readonly grp: LazyGroupRecord | null; readonly chunk: LazyChunkRecord };
 
   interface PendingLazyMount {
     readonly target: ObservedLazyTarget;
@@ -5619,8 +5931,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     fromBottom: boolean;
   }
 
+  interface EagerBudget {
+    rem: number;
+  }
+
   const categoryRecords = new Map<SettingsCategoryId, LazyCategoryRecord>();
   const sectionRecords = new Map<string, LazySectionRecord>();
+  const filteredNodes = new Map<string, SettingsSectionNode>();
+  let filteredSnap: SettingsSnapshot | null = null;
+  let filteredModOnly = false;
   const observedTargets = new Map<Element, ObservedLazyTarget>();
   const pendingLazy = new Map<Element, PendingLazyMount>();
   let lazyObserver: IntersectionObserver | null = null;
@@ -5823,9 +6142,106 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     lazyObserver?.unobserve(el);
   };
 
+  const discRowPx = (compact: boolean): number =>
+    compact ? SETTINGS_DISC_ROW_COMPACT_PX : SETTINGS_DISC_ROW_DESKTOP_PX;
+
+  const formatKeyGroupTitle = (pfx: string): string =>
+    pfx.split(/[_-]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(' ') || pfx;
+
+  const makeGroupSpec = (secId: string, id: string, title: string, rows: SettingRowSpec[]): SettingGroupSpec => {
+    let modified = 0;
+    for (const r of rows) {
+      if (r.kind === 'field' && r.field.modified) modified++;
+    }
+    return { id, key: `grp:${secId}:${id}`, title, rows, count: rows.length, modified };
+  };
+
+  const partitionSectionRows = (sec: SettingsSectionView, rows: readonly SettingRowSpec[]): SectionPartition => {
+    const direct: SettingRowSpec[] = [];
+    const nonAdv: SettingRowSpec[] = [];
+    const adv: SettingRowSpec[] = [];
+    const enPath = sec.enabledField?.path;
+    for (const r of rows) {
+      if (r.kind === 'field' && r.field.path === enPath) direct.push(r);
+      else if (r.kind === 'field' && r.field.advanced) adv.push(r);
+      else nonAdv.push(r);
+    }
+    if (direct.length === 0 && nonAdv.length === 0 && adv.length > 0) {
+      nonAdv.push(...adv);
+      adv.length = 0;
+    }
+    const pfxCounts = new Map<string, number>();
+    const pfxOf = (r: SettingRowSpec): string | null => {
+      if (r.kind !== 'field') return null;
+      const dot = r.field.key.indexOf('.');
+      return dot > 0 ? r.field.key.slice(0, dot) : null;
+    };
+    for (const r of nonAdv) {
+      const p = pfxOf(r);
+      if (p) pfxCounts.set(p, (pfxCounts.get(p) ?? 0) + 1);
+    }
+    const buckets = new Map<string, SettingRowSpec[]>();
+    for (const r of nonAdv) {
+      const p = pfxOf(r);
+      if (p && (pfxCounts.get(p) ?? 0) >= 2) {
+        let list = buckets.get(p);
+        if (!list) { list = []; buckets.set(p, list); }
+        list.push(r);
+      } else {
+        direct.push(r);
+      }
+    }
+    const groups: SettingGroupSpec[] = [];
+    if (direct.length === 0 && buckets.size === 1 && adv.length === 0) {
+      for (const list of buckets.values()) direct.push(...list);
+    } else {
+      for (const [p, list] of buckets) {
+        groups.push(makeGroupSpec(sec.id, `key:${p}`, formatKeyGroupTitle(p), list));
+      }
+    }
+    if (adv.length > 0) {
+      groups.push(makeGroupSpec(sec.id, 'advanced', 'Advanced', adv));
+    }
+    return { direct, groups };
+  };
+
+  const sectionCues = (node: SettingsSectionNode): SettingsDisclosureCues => {
+    const ef = node.sec.enabledField;
+    const base: SettingsDisclosureCues = { count: node.totalFields, modified: node.totalModified };
+    if (!ef) return base;
+    const on = Boolean(ef.effectiveValue !== undefined ? ef.effectiveValue : ef.defaultValue);
+    return { ...base, status: on ? 'On' : 'Off', statusTone: on ? 'on' : 'off' };
+  };
+
+  const unobserveGroup = (grp: LazyGroupRecord): void => {
+    for (const ch of grp.chunks) unobserveLazy(ch.placeholder);
+  };
+
   const unobserveSection = (rec: LazySectionRecord): void => {
-    unobserveLazy(rec.el);
+    unobserveLazy(rec.disc.panel);
     for (const ch of rec.chunks) unobserveLazy(ch.placeholder);
+    for (const grp of rec.groups.values()) unobserveGroup(grp);
+  };
+
+  const unobserveSectionTree = (rec: LazySectionRecord): void => {
+    unobserveSection(rec);
+    for (const cid of rec.childIds) {
+      const ch = sectionRecords.get(cid);
+      if (ch) unobserveSectionTree(ch);
+    }
+  };
+
+  const isSectionVisible = (rec: LazySectionRecord): boolean => {
+    if (!rec.disc.isOpen()) return false;
+    const cat = categoryRecords.get(rec.category);
+    if (!cat || !cat.disc.isOpen()) return false;
+    let pid = rec.node.parentId;
+    while (pid) {
+      const p = sectionRecords.get(pid);
+      if (!p || !p.disc.isOpen()) return false;
+      pid = p.node.parentId;
+    }
+    return true;
   };
 
   const syncCategoryLazyState = (cat: LazyCategoryRecord | undefined): void => {
@@ -5833,12 +6249,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     let allDeferred = true;
     let allMounted = true;
     for (const id of cat.sectionIds) {
-      const st = sectionRecords.get(id)?.state;
+      const st = sectionRecords.get(id)?.state ?? 'deferred';
       if (st !== 'deferred') allDeferred = false;
       if (st !== 'mounted') allMounted = false;
     }
     cat.el.dataset['lazy'] = allMounted ? 'mounted' : (allDeferred ? 'deferred' : 'partial');
-    if (allMounted) {
+    if (allMounted || !cat.disc.isOpen()) {
+      delete cat.el.dataset['openDef'];
       delete cat.el.dataset['near'];
       unobserveLazy(cat.el);
     }
@@ -5851,34 +6268,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     syncCategoryLazyState(categoryRecords.get(rec.category));
   };
 
-  const buildSectionHead = (rec: LazySectionRecord): HTMLDivElement => {
-    const secHead = doc.createElement('div');
-    secHead.className = 'imp-wb-settings-sec-head';
-    const secText = doc.createElement('div');
-    const h3 = doc.createElement('h3');
-    h3.className = 'imp-wb-settings-sec-title';
-    h3.textContent = rec.sec.title;
-    secText.append(h3);
-    let descEl: HTMLParagraphElement | null = null;
-    if (rec.sec.description) {
-      descEl = doc.createElement('p');
-      descEl.className = 'imp-wb-settings-sec-desc';
-      descEl.textContent = rec.sec.description;
-      secText.append(descEl);
-    }
-    secHead.append(secText);
-    rec.headEl = secHead;
-    rec.titleEl = h3;
-    rec.descEl = descEl;
-    return secHead;
-  };
-
   const syncSectionHead = (rec: LazySectionRecord): void => {
-    if (rec.titleEl) setTextIfChanged(rec.titleEl, rec.sec.title);
+    rec.disc.setTitle(rec.sec.title);
+    rec.disc.setCues(sectionCues(rec.node));
     if (rec.state === 'deferred') {
       const nextLabel = `${rec.sec.title} settings`;
-      if (rec.el.getAttribute('aria-label') !== nextLabel) {
-        rec.el.setAttribute('aria-label', nextLabel);
+      if (rec.disc.panel.getAttribute('aria-label') !== nextLabel) {
+        rec.disc.panel.setAttribute('aria-label', nextLabel);
       }
       return;
     }
@@ -5886,11 +6282,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (nextDesc) {
       if (rec.descEl) {
         setTextIfChanged(rec.descEl, nextDesc);
-      } else if (rec.headEl) {
+      } else {
         const p = doc.createElement('p');
         p.className = 'imp-wb-settings-sec-desc';
         p.textContent = nextDesc;
-        (rec.headEl.children[0] ?? rec.headEl).append(p);
+        rec.disc.panel.insertBefore(p, rec.disc.panel.children[0] ?? null);
         rec.descEl = p;
       }
     } else if (rec.descEl) {
@@ -5899,28 +6295,25 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
   };
 
-  const ensureSectionRows = (rec: LazySectionRecord): readonly SettingRowSpec[] =>
-    (rec.rows ??= collectSectionRows(rec.sec, rec.modOnly, rec.snap));
+  const ensureSectionPart = (rec: LazySectionRecord): SectionPartition =>
+    (rec.part ??= partitionSectionRows(rec.sec, collectSectionRows(rec.sec, rec.modOnly, rec.snap)));
 
-  const materializeChunk = (rec: LazySectionRecord, chunk: LazyChunkRecord): void => {
-    if (chunk.mounted || opts.signal.aborted) return;
-    const ph = chunk.placeholder;
-    unobserveLazy(ph);
-    chunk.placeholder = null;
-    chunk.mounted = true;
-    const specs = ensureSectionRows(rec).slice(chunk.start, chunk.end);
-    const writable = rec.snap.file.writable;
-    const offline = isOfflineNow();
-    const filePath = rec.snap.file.path;
-    const before = ph && ph.parentNode === rec.el ? ph : null;
-    chunk.rowEls = insertRowsQuietly(rec.el, specs, rec.snap, before);
-    chunk.rowMeta = specs.map((s) => makeRowMeta(s, writable, offline, filePath));
-    ph?.remove();
-    syncSectionLazyState(rec);
+  const estimateNodePx = (
+    node: SettingsSectionNode,
+    snap: SettingsSnapshot,
+    modOnly: boolean,
+    compact: boolean,
+  ): number => {
+    const rowH = discRowPx(compact);
+    if (!isDiscOpen(`sec:${node.sec.id}`)) return rowH;
+    let h = measureSection(node.sec, modOnly, snap, compact, fieldErrors).estPx;
+    for (const ch of node.children) h += estimateNodePx(ch, snap, modOnly, compact);
+    return h;
   };
 
   const createChunkPlaceholder = (
-    rec: LazySectionRecord,
+    rows: readonly SettingRowSpec[],
+    label: string,
     chunk: LazyChunkRecord,
     compact: boolean,
   ): HTMLDivElement => {
@@ -5928,10 +6321,238 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ph.className = 'imp-wb-settings-chunk';
     ph.dataset['lazy'] = 'deferred';
     ph.setAttribute('tabindex', '0');
-    ph.setAttribute('aria-label', `More ${rec.sec.title} settings`);
-    ph.style.setProperty('--_chunk-est', `${estimateChunkBlockSize(ensureSectionRows(rec), chunk.start, chunk.end, compact, fieldErrors)}px`);
+    ph.setAttribute('aria-label', `More ${label} settings`);
+    ph.style.setProperty('--_chunk-est', `${estimateChunkBlockSize(rows, chunk.start, chunk.end, compact, fieldErrors)}px`);
     chunk.placeholder = ph;
     return ph;
+  };
+
+  const buildChunks = (
+    rec: LazySectionRecord,
+    rows: readonly SettingRowSpec[],
+    label: string,
+    firstChunkSize: number,
+    shouldMount: (chunkIdx: number, count: number, start: number, end: number) => boolean,
+    compact: boolean,
+    outChildren: HTMLElement[],
+    hiddenEnums: HTMLElement[],
+    toObserve: Array<readonly [HTMLDivElement, LazyChunkRecord]>,
+  ): LazyChunkRecord[] => {
+    const ranges = sliceChunkRanges(rows.length, firstChunkSize);
+    const chunks: LazyChunkRecord[] = ranges.map(([start, end]) => ({
+      start, end, mounted: false, placeholder: null, rowEls: [], rowMeta: [],
+    }));
+    const writable = rec.snap.file.writable;
+    const offline = isOfflineNow();
+    const filePath = rec.snap.file.path;
+    const hideEnums = !page.hidden;
+    for (let i = 0; i < chunks.length; i++) {
+      const ch = chunks[i]!;
+      if (shouldMount(i, chunks.length, ch.start, ch.end)) {
+        ch.mounted = true;
+        for (let r = ch.start; r < ch.end; r++) {
+          const spec = rows[r]!;
+          const el = buildRowEl(spec, rec.snap);
+          if (hideEnums && spec.kind === 'field' && spec.field.control === 'enum') {
+            el.hidden = true;
+            hiddenEnums.push(el);
+          }
+          ch.rowEls.push(el);
+          ch.rowMeta.push(makeRowMeta(spec, writable, offline, filePath));
+          outChildren.push(el);
+        }
+      } else {
+        const ph = createChunkPlaceholder(rows, label, ch, compact);
+        outChildren.push(ph);
+        toObserve.push([ph, ch]);
+      }
+    }
+    return chunks;
+  };
+
+  const reconcileChunksInPlace = (
+    hostEl: HTMLElement,
+    chunks: readonly LazyChunkRecord[],
+    rows: readonly SettingRowSpec[],
+    snap: SettingsSnapshot,
+    compact: boolean,
+  ): void => {
+    const writable = snap.file.writable;
+    const offline = isOfflineNow();
+    const filePath = snap.file.path;
+    for (const ch of chunks) {
+      if (!ch.mounted) {
+        ch.placeholder?.style.setProperty(
+          '--_chunk-est',
+          `${estimateChunkBlockSize(rows, ch.start, ch.end, compact, fieldErrors)}px`,
+        );
+        continue;
+      }
+      for (let r = ch.start; r < ch.end; r++) {
+        const localIdx = r - ch.start;
+        const spec = rows[r]!;
+        const prevMeta = ch.rowMeta[localIdx];
+        const oldEl = ch.rowEls[localIdx];
+        if (prevMeta && oldEl && sameRowState(prevMeta, spec, writable, offline, filePath)) {
+          ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
+          continue;
+        }
+        const host = oldEl?.parentNode ?? hostEl;
+        const [nextEl] = insertRowsQuietly(host, [spec], snap, oldEl && oldEl.parentNode === host ? oldEl : null);
+        oldEl?.remove();
+        if (nextEl) ch.rowEls[localIdx] = nextEl;
+        ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
+      }
+    }
+  };
+
+  const sameRowKeys = (a: readonly SettingRowSpec[] | null, b: readonly SettingRowSpec[]): boolean =>
+    a !== null && a.length === b.length && a.every((r, i) => rowKey(r) === rowKey(b[i]!));
+
+  const materializeChunk = (rec: LazySectionRecord, grp: LazyGroupRecord | null, chunk: LazyChunkRecord): void => {
+    if (chunk.mounted || opts.signal.aborted) return;
+    const ph = chunk.placeholder;
+    unobserveLazy(ph);
+    chunk.placeholder = null;
+    chunk.mounted = true;
+    const rows = grp ? grp.spec.rows : ensureSectionPart(rec).direct;
+    const specs = rows.slice(chunk.start, chunk.end);
+    const writable = rec.snap.file.writable;
+    const offline = isOfflineNow();
+    const filePath = rec.snap.file.path;
+    const host = grp ? grp.disc.panel : rec.disc.panel;
+    const before = ph && ph.parentNode === host ? ph : null;
+    chunk.rowEls = insertRowsQuietly(host, specs, rec.snap, before);
+    chunk.rowMeta = specs.map((s) => makeRowMeta(s, writable, offline, filePath));
+    ph?.remove();
+    if (!grp) syncSectionLazyState(rec);
+  };
+
+  const initGroupChunks = (
+    rec: LazySectionRecord,
+    grp: LazyGroupRecord,
+    firstChunkSize: number,
+    shouldMount: (chunkIdx: number, count: number, start: number, end: number) => boolean,
+    compact: boolean,
+    visible: boolean,
+  ): void => {
+    unobserveGroup(grp);
+    const children: HTMLElement[] = [];
+    const hiddenEnums: HTMLElement[] = [];
+    const toObserve: Array<readonly [HTMLDivElement, LazyChunkRecord]> = [];
+    withHydrating(() => {
+      grp.chunks = buildChunks(
+        rec, grp.spec.rows, `${rec.sec.title} ${grp.spec.title}`,
+        firstChunkSize, shouldMount, compact, children, hiddenEnums, toObserve,
+      );
+      grp.disc.panel.replaceChildren(...children);
+      for (const el of hiddenEnums) el.hidden = false;
+    });
+    grp.initialized = true;
+    if (visible) {
+      for (const [ph, ch] of toObserve) observeLazy(ph, { kind: 'chunk', rec, grp, chunk: ch });
+    }
+  };
+
+  const syncGroupRecord = (
+    rec: LazySectionRecord,
+    spec: SettingGroupSpec,
+    parentVisible: boolean,
+    budget: EagerBudget,
+    compact: boolean,
+    reconcile: boolean,
+  ): LazyGroupRecord => {
+    let grp = rec.groups.get(spec.id);
+    const isNew = !grp;
+    if (!grp) {
+      const el = doc.createElement('div');
+      el.className = 'imp-wb-settings-grp';
+      el.dataset['groupId'] = spec.id;
+      const disc = createSettingsDisclosure(doc, {
+        host: el,
+        key: spec.key,
+        level: 3,
+        title: spec.title,
+        onToggle: (next) => {
+          setDiscOpen(spec.key, next);
+          const cur = rec.groups.get(spec.id);
+          if (!cur) return;
+          const cmp = isCompactViewport();
+          const b: EagerBudget = { rem: next ? (cmp ? SETTINGS_EAGER_ROWS_COMPACT : SETTINGS_EAGER_ROWS_DESKTOP) : 0 };
+          syncGroupRecord(rec, cur.spec, isSectionVisible(rec), b, cmp, false);
+          if (pendingLazy.size === 0) cancelLazySchedules();
+        },
+        signal: opts.signal,
+      });
+      grp = { id: spec.id, key: spec.key, el, disc, spec, initialized: false, chunks: [] };
+      rec.groups.set(spec.id, grp);
+    }
+    const prevRows = grp.spec.rows;
+    grp.spec = spec;
+    grp.disc.setTitle(spec.title);
+    grp.disc.setCues({ count: spec.count, modified: spec.modified });
+    const open = isDiscOpen(spec.key);
+    const visible = parentVisible && open;
+    grp.disc.setOpen(open);
+    if (grp.initialized && reconcile) {
+      if (sameRowKeys(prevRows, spec.rows)) {
+        reconcileChunksInPlace(grp.disc.panel, grp.chunks, spec.rows, rec.snap, compact);
+      } else {
+        const ranges = grp.chunks.filter((c) => c.mounted).map((c) => [c.start, c.end] as const);
+        const all = grp.chunks.every((c) => c.mounted);
+        initGroupChunks(
+          rec, grp, 0,
+          (_i, _n, s, e) => all || ranges.some(([ms, me]) => s < me && e > ms),
+          compact, visible,
+        );
+      }
+    }
+    if (!visible) {
+      unobserveGroup(grp);
+      return grp;
+    }
+    if (!grp.initialized) {
+      const take = !reconcile || isNew ? Math.min(budget.rem, spec.rows.length) : 0;
+      budget.rem -= take;
+      const mountAll = take >= spec.rows.length;
+      initGroupChunks(
+        rec, grp, mountAll ? 0 : take,
+        (idx) => mountAll || (take > 0 && idx === 0),
+        compact, true,
+      );
+      return grp;
+    }
+    for (const ch of grp.chunks) {
+      if (!ch.mounted && ch.placeholder && !observedTargets.has(ch.placeholder)) {
+        observeLazy(ch.placeholder, { kind: 'chunk', rec, grp, chunk: ch });
+      }
+    }
+    return grp;
+  };
+
+  const syncSectionTail = (
+    rec: LazySectionRecord,
+    part: SectionPartition,
+    visible: boolean,
+    budget: EagerBudget,
+    compact: boolean,
+    reconcile: boolean,
+    out: HTMLElement[],
+  ): void => {
+    const keepGrp = new Set<string>();
+    for (const gs of part.groups) {
+      keepGrp.add(gs.id);
+      out.push(syncGroupRecord(rec, gs, visible, budget, compact, reconcile).el);
+    }
+    for (const [gid, g] of [...rec.groups]) {
+      if (!keepGrp.has(gid)) { unobserveGroup(g); rec.groups.delete(gid); }
+    }
+    const nextChildIds: string[] = [];
+    for (const chNode of rec.node.children) {
+      nextChildIds.push(chNode.sec.id);
+      out.push(syncSectionNode(chNode, rec.snap, rec.modOnly, 3, visible, budget, compact, reconcile).el);
+    }
+    rec.childIds = nextChildIds;
   };
 
   const expandSectionShell = (
@@ -5939,57 +6560,40 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     firstChunkSize: number,
     shouldMount: (chunkIdx: number, count: number, start: number, end: number) => boolean,
     compact: boolean,
+    visible = true,
+    budget: EagerBudget = { rem: 0 },
   ): void => {
-    unobserveSection(rec);
-    rec.el.removeAttribute('tabindex');
-    rec.el.removeAttribute('aria-label');
-    const headEl = buildSectionHead(rec);
-    const rows = ensureSectionRows(rec);
-    const ranges = sliceChunkRanges(rows.length, firstChunkSize);
-    const chunks: LazyChunkRecord[] = ranges.map(([start, end]) => ({
-      start,
-      end,
-      mounted: false,
-      placeholder: null,
-      rowEls: [],
-      rowMeta: [],
-    }));
-    rec.chunks = chunks;
-    const writable = rec.snap.file.writable;
-    const offline = isOfflineNow();
-    const filePath = rec.snap.file.path;
-    const children: HTMLElement[] = [headEl];
+    unobserveLazy(rec.disc.panel);
+    for (const ch of rec.chunks) unobserveLazy(ch.placeholder);
+    rec.disc.panel.removeAttribute('tabindex');
+    rec.disc.panel.removeAttribute('aria-label');
+    const part = ensureSectionPart(rec);
+    const children: HTMLElement[] = [];
+    if (rec.sec.description) {
+      const p = doc.createElement('p');
+      p.className = 'imp-wb-settings-sec-desc';
+      p.textContent = rec.sec.description;
+      rec.descEl = p;
+      children.push(p);
+    } else {
+      rec.descEl = null;
+    }
     const hiddenEnums: HTMLElement[] = [];
-    const hideEnums = !page.hidden;
     const toObserve: Array<readonly [HTMLDivElement, LazyChunkRecord]> = [];
     withHydrating(() => {
-      for (let i = 0; i < chunks.length; i++) {
-        const ch = chunks[i]!;
-        if (shouldMount(i, chunks.length, ch.start, ch.end)) {
-          ch.mounted = true;
-          for (let r = ch.start; r < ch.end; r++) {
-            const spec = rows[r]!;
-            const el = buildRowEl(spec, rec.snap);
-            if (hideEnums && spec.kind === 'field' && spec.field.control === 'enum') {
-              el.hidden = true;
-              hiddenEnums.push(el);
-            }
-            ch.rowEls.push(el);
-            ch.rowMeta.push(makeRowMeta(spec, writable, offline, filePath));
-            children.push(el);
-          }
-        } else {
-          const ph = createChunkPlaceholder(rec, ch, compact);
-          children.push(ph);
-          toObserve.push([ph, ch]);
-        }
-      }
-      rec.el.replaceChildren(...children);
+      rec.chunks = buildChunks(
+        rec, part.direct, rec.sec.title, firstChunkSize, shouldMount,
+        compact, children, hiddenEnums, toObserve,
+      );
+      syncSectionTail(rec, part, visible, budget, compact, true, children);
+      rec.disc.panel.replaceChildren(...children);
       for (const el of hiddenEnums) el.hidden = false;
     });
     syncSectionLazyState(rec);
-    for (const [ph, ch] of toObserve) {
-      observeLazy(ph, { kind: 'chunk', rec, chunk: ch });
+    if (visible) {
+      for (const [ph, ch] of toObserve) {
+        observeLazy(ph, { kind: 'chunk', rec, grp: null, chunk: ch });
+      }
     }
   };
 
@@ -6007,7 +6611,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       if (!pendingLazy.delete(el)) continue;
       if (item.target.kind === 'sec') {
         const rec = item.target.rec;
-        if (rec.state !== 'deferred' || sectionRecords.get(rec.id) !== rec) continue;
+        if (rec.state !== 'deferred' || sectionRecords.get(rec.id) !== rec || !isSectionVisible(rec)) continue;
         expandSectionShell(
           rec,
           0,
@@ -6016,9 +6620,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         );
         mountedAny = true;
       } else if (item.target.kind === 'chunk') {
-        const { rec, chunk } = item.target;
-        if (chunk.mounted || sectionRecords.get(rec.id) !== rec) continue;
-        materializeChunk(rec, chunk);
+        const { rec, grp, chunk } = item.target;
+        if (chunk.mounted || sectionRecords.get(rec.id) !== rec || !isSectionVisible(rec)) continue;
+        if (grp && (!grp.disc.isOpen() || rec.groups.get(grp.id) !== grp)) continue;
+        materializeChunk(rec, grp, chunk);
         mountedAny = true;
       }
     }
@@ -6129,6 +6734,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     lazyObserver?.disconnect();
     categoryRecords.clear();
     sectionRecords.clear();
+    filteredNodes.clear();
+    filteredSnap = null;
     hasRenderedSections = false;
   };
 
@@ -6139,10 +6746,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     while (cur && cur !== content) {
       const target = observedTargets.get(cur as Element);
       if (target) {
-        if (target.kind === 'sec' && target.rec.state === 'deferred') {
+        if (target.kind === 'sec' && target.rec.state === 'deferred' && isSectionVisible(target.rec)) {
           expandSectionShell(target.rec, 0, (idx) => idx === 0, isCompactViewport());
-        } else if (target.kind === 'chunk' && !target.chunk.mounted) {
-          materializeChunk(target.rec, target.chunk);
+        } else if (target.kind === 'chunk' && !target.chunk.mounted && isSectionVisible(target.rec)) {
+          materializeChunk(target.rec, target.grp, target.chunk);
         }
         return;
       }
@@ -6156,7 +6763,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (!el) return;
     const target = observedTargets.get(el);
     if (!target) return;
-    if (target.kind === 'sec' && target.rec.state === 'deferred') {
+    if (target.kind === 'sec' && target.rec.state === 'deferred' && isSectionVisible(target.rec)) {
       const backward = isBackwardFocus(el, ev);
       expandSectionShell(
         target.rec,
@@ -6165,156 +6772,321 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         isCompactViewport(),
       );
       const targetChunk = backward ? target.rec.chunks[target.rec.chunks.length - 1] : target.rec.chunks[0];
-      if (targetChunk) findChunkFocusable(targetChunk.rowEls, backward)?.focus();
-    } else if (target.kind === 'chunk' && !target.chunk.mounted) {
+      const next = (targetChunk ? findChunkFocusable(targetChunk.rowEls, backward) : null)
+        ?? findChunkFocusable([target.rec.disc.panel], backward);
+      next?.focus();
+    } else if (target.kind === 'chunk' && !target.chunk.mounted && isSectionVisible(target.rec)) {
       const backward = isBackwardFocus(el, ev);
-      materializeChunk(target.rec, target.chunk);
+      materializeChunk(target.rec, target.grp, target.chunk);
       findChunkFocusable(target.chunk.rowEls, backward)?.focus();
     }
   }, { signal: opts.signal });
 
-  const createSectionRecord = (
-    sec: SettingsSectionView,
-    snap: SettingsSnapshot,
-    modOnly: boolean,
-    rowCount: number,
-    estPx: number,
-    eagerRows: number,
-    compact: boolean,
-  ): LazySectionRecord => {
-    const secEl = doc.createElement('div');
-    secEl.className = 'imp-wb-settings-sec';
-    secEl.dataset['sectionId'] = sec.id;
-    secEl.style.setProperty('--_sec-est', `${estPx}px`);
-    const rec: LazySectionRecord = {
-      id: sec.id,
-      category: sec.category,
-      el: secEl,
-      sec,
-      snap,
-      modOnly,
-      rowCount,
-      rows: null,
-      estPx,
-      state: 'deferred',
-      headEl: null,
-      titleEl: null,
-      descEl: null,
-      chunks: [],
-    };
-    if (eagerRows > 0 || rowCount === 0) {
-      const mountAll = eagerRows >= rowCount;
-      expandSectionShell(
-        rec,
-        mountAll ? 0 : eagerRows,
-        (idx) => mountAll || idx === 0,
-        compact,
-      );
-      return rec;
+  const hasOpenDeferredInCat = (cat: LazyCategoryRecord): boolean => {
+    for (const id of cat.sectionIds) {
+      const rec = sectionRecords.get(id);
+      if (rec && rec.disc.isOpen() && rec.state !== 'mounted') return true;
     }
-    secEl.dataset['lazy'] = 'deferred';
-    secEl.setAttribute('tabindex', '0');
-    secEl.setAttribute('aria-label', `${sec.title} settings`);
-    const h3 = doc.createElement('h3');
-    h3.className = 'imp-wb-settings-sec-title';
-    h3.textContent = sec.title;
-    secEl.append(h3);
-    rec.titleEl = h3;
-    observeLazy(secEl, { kind: 'sec', rec });
-    return rec;
+    return false;
   };
 
-  const reconcileSectionRecord = (
-    rec: LazySectionRecord,
-    sec: SettingsSectionView,
+  const syncCategoryObserve = (cat: LazyCategoryRecord, compact: boolean): void => {
+    const rowH = discRowPx(compact);
+    let est = rowH;
+    if (cat.disc.isOpen()) {
+      for (const r of cat.roots) {
+        est += sectionRecords.get(r.sec.id)?.estPx ?? rowH;
+      }
+    }
+    if (cat.estPx !== est) {
+      cat.estPx = est;
+      cat.el.style.setProperty('--_cat-est', `${est}px`);
+    }
+    syncCategoryLazyState(cat);
+    const needCatIo = cat.disc.isOpen() && cat.el.dataset['lazy'] !== 'mounted' && hasOpenDeferredInCat(cat);
+    if (needCatIo) {
+      cat.el.dataset['openDef'] = '1';
+      if (!observedTargets.has(cat.el)) observeLazy(cat.el, { kind: 'cat', cat });
+    } else {
+      delete cat.el.dataset['openDef'];
+      delete cat.el.dataset['near'];
+      unobserveLazy(cat.el);
+    }
+  };
+
+  function syncSectionNode(
+    node: SettingsSectionNode,
     snap: SettingsSnapshot,
     modOnly: boolean,
-    rowCount: number,
-    estPx: number,
+    level: 2 | 3,
+    parentVisible: boolean,
+    budget: EagerBudget,
     compact: boolean,
-  ): void => {
-    const prevRows = rec.rows;
+    reconcile: boolean,
+  ): LazySectionRecord {
+    const sec = node.sec;
+    const key = `sec:${sec.id}`;
+    let rec = sectionRecords.get(sec.id);
+    if (rec && (rec.category !== sec.category || rec.el.dataset['discLevel'] !== String(level))) {
+      unobserveSectionTree(rec);
+      rec = undefined;
+    }
+    const isNew = !rec;
+    if (!rec) {
+      const secEl = doc.createElement('div');
+      secEl.className = 'imp-wb-settings-sec';
+      secEl.dataset['sectionId'] = sec.id;
+      secEl.dataset['lazy'] = 'deferred';
+      const disc = createSettingsDisclosure(doc, {
+        host: secEl,
+        key,
+        level,
+        title: sec.title,
+        onToggle: (next) => {
+          setDiscOpen(key, next);
+          const cur = sectionRecords.get(sec.id);
+          if (!cur) return;
+          const cmp = isCompactViewport();
+          const cat = categoryRecords.get(cur.category);
+          const parentOpen = cur.node.parentId
+            ? Boolean(sectionRecords.get(cur.node.parentId) && isSectionVisible(sectionRecords.get(cur.node.parentId)!))
+            : Boolean(cat?.disc.isOpen());
+          const b: EagerBudget = { rem: next ? (cmp ? SETTINGS_EAGER_ROWS_COMPACT : SETTINGS_EAGER_ROWS_DESKTOP) : 0 };
+          syncSectionNode(cur.node, cur.snap, cur.modOnly, level, parentOpen, b, cmp, false);
+          if (cat) syncCategoryObserve(cat, cmp);
+          if (pendingLazy.size === 0) cancelLazySchedules();
+        },
+        signal: opts.signal,
+      });
+      rec = {
+        id: sec.id,
+        key,
+        category: sec.category,
+        el: secEl,
+        disc,
+        node,
+        sec,
+        snap,
+        modOnly,
+        part: null,
+        estPx: 0,
+        state: 'deferred',
+        descEl: null,
+        chunks: [],
+        groups: new Map(),
+        childIds: [],
+      };
+      sectionRecords.set(sec.id, rec);
+    }
+
+    const prevPart = rec.part;
+    rec.node = node;
     rec.sec = sec;
     rec.snap = snap;
     rec.modOnly = modOnly;
-    rec.rowCount = rowCount;
-    rec.rows = null;
+    if (reconcile) rec.part = null;
+
+    const open = isDiscOpen(key);
+    const visible = parentVisible && open;
+    rec.disc.setOpen(open);
+    const estPx = open ? estimateNodePx(node, snap, modOnly, compact) : discRowPx(compact);
     if (rec.estPx !== estPx) {
       rec.estPx = estPx;
       rec.el.style.setProperty('--_sec-est', `${estPx}px`);
     }
     syncSectionHead(rec);
-    if (rec.state === 'deferred') return;
 
-    const rows = ensureSectionRows(rec);
-    const sameKeys =
-      prevRows !== null &&
-      prevRows.length === rows.length &&
-      prevRows.every((r, i) => rowKey(r) === rowKey(rows[i]!));
-    if (!sameKeys) {
-      const wasMounted = rec.state === 'mounted';
-      const mountedRanges = rec.chunks.filter((c) => c.mounted).map((c) => [c.start, c.end] as const);
-      expandSectionShell(
-        rec,
-        0,
-        (_idx, _count, start, end) =>
-          wasMounted || mountedRanges.some(([ms, me]) => start < me && end > ms),
-        compact,
-      );
+    if (rec.state === 'deferred') {
+      if (!visible) {
+        rec.disc.panel.removeAttribute('tabindex');
+        unobserveLazy(rec.disc.panel);
+        return rec;
+      }
+      if ((!reconcile || isNew) && (budget.rem > 0 || node.ownFields === 0)) {
+        const part = ensureSectionPart(rec);
+        const take = Math.min(budget.rem, part.direct.length);
+        budget.rem -= take;
+        const mountAll = take >= part.direct.length;
+        expandSectionShell(
+          rec,
+          mountAll ? 0 : take,
+          (idx) => mountAll || (take > 0 && idx === 0),
+          compact,
+          true,
+          budget,
+        );
+        return rec;
+      }
+      rec.disc.panel.setAttribute('tabindex', '0');
+      if (!observedTargets.has(rec.disc.panel)) {
+        observeLazy(rec.disc.panel, { kind: 'sec', rec });
+      }
+      return rec;
+    }
+
+    const part = ensureSectionPart(rec);
+    if (reconcile) {
+      if (visible) budget.rem = Math.max(0, budget.rem - part.direct.length);
+      if (!sameRowKeys(prevPart?.direct ?? null, part.direct)) {
+        const wasMounted = rec.state === 'mounted';
+        const mountedRanges = rec.chunks.filter((c) => c.mounted).map((c) => [c.start, c.end] as const);
+        expandSectionShell(
+          rec,
+          0,
+          (_idx, _count, start, end) =>
+            wasMounted || mountedRanges.some(([ms, me]) => start < me && end > ms),
+          compact,
+          visible,
+          budget,
+        );
+        return rec;
+      }
+      reconcileChunksInPlace(rec.disc.panel, rec.chunks, part.direct, snap, compact);
+      const desired: HTMLElement[] = [];
+      if (rec.descEl) desired.push(rec.descEl);
+      for (const ch of rec.chunks) {
+        if (ch.mounted) desired.push(...ch.rowEls);
+        else if (ch.placeholder) desired.push(ch.placeholder);
+      }
+      syncSectionTail(rec, part, visible, budget, compact, true, desired);
+      reconcileDisclosureChildren(rec.disc.panel, desired, doc);
+    } else if (visible) {
+      for (const gs of part.groups) syncGroupRecord(rec, gs, true, budget, compact, false);
+      for (const chNode of node.children) {
+        syncSectionNode(chNode, snap, modOnly, 3, true, budget, compact, false);
+      }
+    }
+
+    if (!visible) {
+      unobserveSectionTree(rec);
+      return rec;
+    }
+    for (const ch of rec.chunks) {
+      if (!ch.mounted && ch.placeholder && !observedTargets.has(ch.placeholder)) {
+        observeLazy(ch.placeholder, { kind: 'chunk', rec, grp: null, chunk: ch });
+      }
+    }
+    return rec;
+  }
+
+  const syncCategoryChildren = (
+    cat: LazyCategoryRecord,
+    budget: EagerBudget,
+    compact: boolean,
+    reconcile: boolean,
+  ): void => {
+    const open = isDiscOpen(cat.key);
+    cat.disc.setOpen(open);
+    if (!open && !cat.childrenMounted) {
+      syncCategoryObserve(cat, compact);
       return;
     }
-
-    const writable = snap.file.writable;
-    const offline = isOfflineNow();
-    const filePath = snap.file.path;
-    for (const ch of rec.chunks) {
-      if (!ch.mounted) {
-        ch.placeholder?.style.setProperty(
-          '--_chunk-est',
-          `${estimateChunkBlockSize(rows, ch.start, ch.end, compact, fieldErrors)}px`,
-        );
-        continue;
+    if (!open && !reconcile) {
+      for (const r of cat.roots) {
+        const rec = sectionRecords.get(r.sec.id);
+        if (rec) unobserveSectionTree(rec);
       }
-      for (let r = ch.start; r < ch.end; r++) {
-        const localIdx = r - ch.start;
-        const spec = rows[r]!;
-        const prevMeta = ch.rowMeta[localIdx];
-        const oldEl = ch.rowEls[localIdx];
-        if (prevMeta && oldEl && sameRowState(prevMeta, spec, writable, offline, filePath)) {
-          ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
-          continue;
-        }
-        const host = oldEl?.parentNode ?? rec.el;
-        const [nextEl] = insertRowsQuietly(host, [spec], snap, oldEl && oldEl.parentNode === host ? oldEl : null);
-        oldEl?.remove();
-        if (nextEl) ch.rowEls[localIdx] = nextEl;
-        ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
-      }
+      syncCategoryObserve(cat, compact);
+      return;
     }
+    const desired = cat.roots.map((r) =>
+      syncSectionNode(r, cat.snap, cat.modOnly, 2, open, budget, compact, reconcile).el,
+    );
+    if (!cat.childrenMounted) {
+      cat.childrenMounted = true;
+      cat.disc.panel.replaceChildren(...desired);
+    } else if (reconcile) {
+      reconcileDisclosureChildren(cat.disc.panel, desired, doc);
+    }
+    syncCategoryObserve(cat, compact);
   };
 
-  const syncChildOrder = (parent: HTMLElement, desired: readonly HTMLElement[]): void => {
-    for (let i = 0; i < desired.length; i++) {
-      const want = desired[i]!;
-      const at = parent.children[i] ?? null;
-      if (at !== want) parent.insertBefore(want, at);
+  const createCategoryRecord = (
+    id: SettingsCategoryId,
+    title: string,
+    snap: SettingsSnapshot,
+    modOnly: boolean,
+  ): LazyCategoryRecord => {
+    const catEl = doc.createElement('section');
+    catEl.className = 'imp-wb-settings-cat';
+    catEl.dataset['category'] = id;
+    const key = `cat:${id}`;
+    const disc = createSettingsDisclosure(doc, {
+      host: catEl,
+      key,
+      level: 1,
+      title,
+      onToggle: (next) => {
+        setDiscOpen(key, next);
+        const cur = categoryRecords.get(id);
+        if (!cur) return;
+        const cmp = isCompactViewport();
+        const rem = next && !cur.childrenMounted
+          ? (cmp ? SETTINGS_EAGER_ROWS_COMPACT : SETTINGS_EAGER_ROWS_DESKTOP)
+          : 0;
+        syncCategoryChildren(cur, { rem }, cmp, false);
+        if (pendingLazy.size === 0) cancelLazySchedules();
+      },
+      signal: opts.signal,
+    });
+    return {
+      id, key, el: catEl, disc, roots: [], sectionIds: [],
+      snap, modOnly, childrenMounted: false, estPx: 0,
+    };
+  };
+
+  const openSectionChain = (sectionId: string, compact: boolean): LazySectionRecord | null => {
+    const target = filteredNodes.get(sectionId);
+    if (!target) return null;
+    const cat = categoryRecords.get(target.sec.category);
+    if (!cat) return null;
+    const chain: SettingsSectionNode[] = [];
+    let cur: SettingsSectionNode | undefined = target;
+    while (cur) {
+      chain.push(cur);
+      cur = cur.parentId ? filteredNodes.get(cur.parentId) : undefined;
     }
-    while (parent.children.length > desired.length) {
-      parent.children[parent.children.length - 1]!.remove();
+    chain.reverse();
+    setDiscOpen(cat.key, true);
+    syncCategoryChildren(cat, { rem: 0 }, compact, false);
+    for (let i = 0; i < chain.length - 1; i++) {
+      const anc = chain[i]!;
+      setDiscOpen(`sec:${anc.sec.id}`, true);
+      const rec = syncSectionNode(anc, cat.snap, cat.modOnly, i === 0 ? 2 : 3, true, { rem: 0 }, compact, false);
+      if (rec.state === 'deferred') {
+        expandSectionShell(rec, 0, (idx) => idx === 0, compact, true, { rem: 0 });
+      }
     }
+    setDiscOpen(`sec:${target.sec.id}`, true);
+    const rec = syncSectionNode(
+      target, cat.snap, cat.modOnly, chain.length === 1 ? 2 : 3, true, { rem: 0 }, compact, false,
+    );
+    syncCategoryObserve(cat, compact);
+    return rec;
   };
 
   const materializeSection = (sectionId: string): boolean => {
-    const rec = sectionRecords.get(sectionId);
-    if (!rec || opts.signal.aborted) return false;
-    if (rec.state === 'mounted') return true;
+    if (opts.signal.aborted) return false;
     const compact = isCompactViewport();
+    const rec = openSectionChain(sectionId, compact);
+    if (!rec) return false;
     if (rec.state === 'deferred') {
-      expandSectionShell(rec, 0, () => true, compact);
-      return true;
+      expandSectionShell(rec, 0, () => true, compact, true, { rem: 0 });
+    } else {
+      for (const ch of rec.chunks) {
+        if (!ch.mounted) materializeChunk(rec, null, ch);
+      }
     }
-    for (const ch of rec.chunks) {
-      if (!ch.mounted) materializeChunk(rec, ch);
+    for (const grp of rec.groups.values()) {
+      setDiscOpen(grp.key, true);
+      grp.disc.setOpen(true);
+      if (!grp.initialized) {
+        initGroupChunks(rec, grp, 0, () => true, compact, true);
+      } else {
+        for (const ch of grp.chunks) {
+          if (!ch.mounted) materializeChunk(rec, grp, ch);
+        }
+      }
     }
     return true;
   };
@@ -6325,27 +7097,31 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     let completed = 0;
     for (const id of cat.sectionIds) {
       const rec = sectionRecords.get(id);
-      if (rec && rec.state !== 'mounted' && materializeSection(id)) completed++;
+      const wasDone = rec?.state === 'mounted' &&
+        [...rec.groups.values()].every((g) => g.initialized && g.chunks.every((c) => c.mounted));
+      if (!wasDone && materializeSection(id)) completed++;
     }
     return completed;
   };
 
-  const findSectionForPath = (path: string): LazySectionRecord | null => {
+  const findNodeForPath = (path: string): SettingsSectionNode | null => {
+    const snap = filteredSnap;
+    if (!snap) return null;
     const isLogo = LOGO_SETTING_PATHS.has(path);
-    for (const rec of sectionRecords.values()) {
-      const { sec, modOnly } = rec;
-      if (sec.enabledField && (!modOnly || sec.enabledField.modified) && sec.enabledField.path === path) {
-        return rec;
+    for (const node of filteredNodes.values()) {
+      const { sec } = node;
+      if (sec.enabledField && (!filteredModOnly || sec.enabledField.modified) && sec.enabledField.path === path) {
+        return node;
       }
       for (const f of sec.fields) {
-        if (f.path === path) return rec;
+        if (f.path === path) return node;
         if (
           isLogo &&
           LOGO_SETTING_PATHS.has(f.path) &&
-          findSettingField(rec.snap, LOGO_FG_PATH) &&
-          findSettingField(rec.snap, LOGO_BG_PATH)
+          findSettingField(snap, LOGO_FG_PATH) &&
+          findSettingField(snap, LOGO_BG_PATH)
         ) {
-          return rec;
+          return node;
         }
       }
     }
@@ -6354,24 +7130,45 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   const ensureFieldMaterialized = (path: string): LazySectionRecord | null => {
     if (opts.signal.aborted) return null;
-    const rec = findSectionForPath(path);
+    const node = findNodeForPath(path);
+    if (!node) return null;
+    const compact = isCompactViewport();
+    const rec = openSectionChain(node.sec.id, compact);
     if (!rec) return null;
-    if (rec.state === 'mounted') return rec;
-    const rowIdx = ensureSectionRows(rec).findIndex((r) => r.paths.includes(path));
-    if (rowIdx < 0) return rec;
     const cat = categoryRecords.get(rec.category);
     if (cat) cat.el.dataset['near'] = 'true';
-    if (rec.state === 'deferred') {
-      expandSectionShell(
-        rec,
-        0,
-        (_idx, _count, start, end) => rowIdx >= start && rowIdx < end,
-        isCompactViewport(),
-      );
+    const part = ensureSectionPart(rec);
+    const rowIdx = part.direct.findIndex((r) => r.paths.includes(path));
+    if (rowIdx >= 0) {
+      if (rec.state === 'deferred') {
+        expandSectionShell(rec, 0, (_i, _n, s, e) => rowIdx >= s && rowIdx < e, compact, true, { rem: 0 });
+      } else {
+        const chunk = rec.chunks.find((c) => rowIdx >= c.start && rowIdx < c.end);
+        if (chunk && !chunk.mounted) materializeChunk(rec, null, chunk);
+      }
       return rec;
     }
-    const chunk = rec.chunks.find((c) => rowIdx >= c.start && rowIdx < c.end);
-    if (chunk && !chunk.mounted) materializeChunk(rec, chunk);
+    const gs = part.groups.find((g) => g.rows.some((r) => r.paths.includes(path)));
+    if (!gs) return rec;
+    const gIdx = gs.rows.findIndex((r) => r.paths.includes(path));
+    if (rec.state === 'deferred') {
+      expandSectionShell(rec, 0, () => false, compact, true, { rem: 0 });
+    }
+    const grp = rec.groups.get(gs.id);
+    if (!grp) return rec;
+    setDiscOpen(grp.key, true);
+    grp.disc.setOpen(true);
+    if (!grp.initialized) {
+      initGroupChunks(rec, grp, 0, (_i, _n, s, e) => gIdx >= s && gIdx < e, compact, true);
+    } else {
+      const chunk = grp.chunks.find((c) => gIdx >= c.start && gIdx < c.end);
+      if (chunk && !chunk.mounted) materializeChunk(rec, grp, chunk);
+      for (const ch of grp.chunks) {
+        if (!ch.mounted && ch.placeholder && !observedTargets.has(ch.placeholder)) {
+          observeLazy(ch.placeholder, { kind: 'chunk', rec, grp, chunk: ch });
+        }
+      }
+    }
     return rec;
   };
 
@@ -6386,10 +7183,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
     modBtn.variant = modOnly ? 'secondary' : 'outline';
     modBtn.setAttribute('aria-pressed', modOnly ? 'true' : 'false');
+    syncFilterScope();
     renderDevices(false);
     renderOfflineShell();
     inSettingsRender = true;
-    try { providersCtrl?.sync(); } finally { inSettingsRender = false; }
+    try { syncVersions(); syncProviders(); } finally { inSettingsRender = false; }
 
     const showEmptyWorkspace =
       Boolean(opts.emptyWorkspace?.peek()) && !q && !modOnly && !secFilter;
@@ -6398,18 +7196,45 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (!snap) {
       lastFilteredCount = -1;
       const isOffline = opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline';
-      filePathEl.textContent = isOffline
-        ? 'Offline'
-        : loadError ? 'Unable to load settings' : 'Loading settings\u2026';
+      const showCard = Boolean(loadError) || isOffline;
+      if (showCard) {
+        clearLoadingReveal();
+        loadingSince = null;
+        loadingEl.hidden = true;
+        filePathEl.textContent = isOffline ? 'Offline' : 'Unable to load settings';
+      } else {
+        loadingEl.dataset['pending'] = '1';
+        loadingSince ??= performance.now();
+        const elapsed = performance.now() - loadingSince;
+        if (elapsed >= LOADING_DELAY_MS) loadingRevealed = true;
+        if (loadingRevealed) {
+          ensureLoadingSkeletons();
+          loadingEl.hidden = false;
+          filePathEl.textContent = 'Loading settings\u2026';
+        } else {
+          loadingEl.hidden = true;
+          filePathEl.textContent = '';
+          if (loadingRevealTimer === null && !opts.signal.aborted) {
+            const waitMs = Math.max(0, Math.ceil(LOADING_DELAY_MS - elapsed));
+            loadingRevealTimer = setTimeout(() => {
+              loadingRevealTimer = null;
+              if (opts.signal.aborted) return;
+              if (projectSettingsSnapshot(queuedBaseSnapshot ?? opts.snapshot.peek()) !== null) return;
+              if (loadError || opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline') return;
+              loadingRevealed = true;
+              ensureLoadingSkeletons();
+              loadingEl.hidden = false;
+              filePathEl.textContent = 'Loading settings\u2026';
+            }, waitMs);
+          }
+        }
+      }
       fileOverridesEl.hidden = true;
       conflictBanner.hidden = true;
       restartBanner.hidden = true;
-      const showCard = Boolean(loadError) || isOffline;
-      if (!showCard) ensureLoadingSkeletons();
-      loadingEl.hidden = showCard;
       content.hidden = !showCard;
-      if (!showCard) loadingSince ??= performance.now();
-      else loadingSince = null;
+      if (showCard) content.dataset['empty'] = 'true';
+      else delete content.dataset['empty'];
       delete content.dataset['reveal'];
       clearLazySections();
       invalidatedPaths.clear();
@@ -6437,6 +7262,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return;
     }
 
+    clearLoadingReveal();
     loadingEl.hidden = true;
     content.hidden = false;
     if (!renderedSnap) {
@@ -6451,8 +7277,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         content.addEventListener('transitionend', clear, { once: true, signal: opts.signal });
         content.addEventListener('transitioncancel', clear, { once: true, signal: opts.signal });
       }
-      loadingSince = null;
     }
+    loadingSince = null;
 
     const overrides = snap.file.overrideCount;
     const modCount = countModifiedFields(snap);
@@ -6460,6 +7286,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     filePathEl.textContent = snap.file.path || 'config.toml';
     fileOverridesEl.textContent = `${overrides} ${overrides === 1 ? 'override' : 'overrides'}`;
     fileOverridesEl.hidden = false;
+
+    const makeJumpBtn = (path: string): HTMLButtonElement => {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.className = 'imp-wb-setting-key';
+      b.dataset['action'] = 'jump-setting';
+      b.dataset['jumpPath'] = path;
+      b.textContent = path;
+      b.addEventListener('click', () => { focusField(path); });
+      return b;
+    };
 
     if (conflictState) {
       const cs = conflictState;
@@ -6486,6 +7323,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         }
       });
       act.append(reloadBtn);
+      for (const p of new Set(cs.pendingOps.map((o) => o.path))) {
+        if (findSettingField(snap, p)) act.append(makeJumpBtn(p));
+      }
       conflictSlot.replaceChildren(msg, act);
     } else {
       conflictBanner.hidden = true;
@@ -6496,7 +7336,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       ensureRestartBanner();
       restartBanner.hidden = false;
       const msg = doc.createElement('span');
-      msg.textContent = `Restart required for: ${snap.pendingRestartKeys.join(', ')}`;
+      msg.append(doc.createTextNode('Restart required for: '));
+      snap.pendingRestartKeys.forEach((key, i) => {
+        if (i > 0) msg.append(doc.createTextNode(', '));
+        msg.append(makeJumpBtn(key));
+      });
       restartSlot.replaceChildren(msg);
       if (snap.allowRestart) {
         const act = doc.createElement('div');
@@ -6587,11 +7431,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       clearLazySections();
       invalidatedPaths.clear();
       content.replaceChildren();
-      if (isDevicesSectionVisible() || !providersSection.hidden || (offlineShellSection !== null && !offlineShellSection.hidden)) {
+      if (isDevicesSectionVisible() || !versionsSection.hidden || !providersSection.hidden || (offlineShellSection !== null && !offlineShellSection.hidden)) {
         content.hidden = true;
+        delete content.dataset['empty'];
         return;
       }
       content.hidden = false;
+      content.dataset['empty'] = 'true';
       const empty = doc.createElement('imp-state-card') as ImpStateCard;
       empty.kind = 'empty';
       empty.title = modOnly ? 'No modified settings' : 'No matching settings';
@@ -6612,146 +7458,97 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return;
     }
     content.hidden = false;
+    delete content.dataset['empty'];
 
     const compact = isCompactViewport();
-    const hasActiveFilter = q.trim().length > 0 || modOnly || secFilter.trim().length > 0;
+    const hasActiveFilter = syncFilterScope();
     const reconcile = filtersUnchanged && hasRenderedSections;
     if (!reconcile) clearLazySections();
-    const byCat = new Map<SettingsCategoryId, Array<{
-      readonly sec: SettingsSectionView;
-      readonly rowCount: number;
-      readonly estPx: number;
-    }>>();
-    let totalRows = 0;
+    filteredNodes.clear();
+    filteredSnap = snap;
+    filteredModOnly = modOnly;
+
+    const byCat = new Map<SettingsCategoryId, SettingsSectionView[]>();
     for (const sec of filtered) {
-      const { rowCount, estPx } = measureSection(sec, modOnly, snap, compact, fieldErrors);
-      totalRows += rowCount;
       let bucket = byCat.get(sec.category);
-      if (!bucket) {
-        bucket = [];
-        byCat.set(sec.category, bucket);
+      if (!bucket) { bucket = []; byCat.set(sec.category, bucket); }
+      bucket.push(sec);
+    }
+    const catTrees = new Map<SettingsCategoryId, {
+      readonly roots: SettingsSectionNode[];
+      readonly ids: string[];
+      readonly totalFields: number;
+      readonly totalModified: number;
+    }>();
+    let totalFieldsAll = 0;
+    const indexNode = (n: SettingsSectionNode, ids: string[]): void => {
+      filteredNodes.set(n.sec.id, n);
+      ids.push(n.sec.id);
+      for (const ch of n.children) indexNode(ch, ids);
+    };
+    for (const [cid, secs] of byCat) {
+      const roots = buildSettingsSectionTree(secs, modOnly);
+      const ids: string[] = [];
+      let totalFields = 0;
+      let totalModified = 0;
+      for (const r of roots) {
+        indexNode(r, ids);
+        totalFields += r.totalFields;
+        totalModified += r.totalModified;
       }
-      bucket.push({ sec, rowCount, estPx });
+      totalFieldsAll += totalFields;
+      catTrees.set(cid, { roots, ids, totalFields, totalModified });
     }
 
     const baseEager = compact ? SETTINGS_EAGER_ROWS_COMPACT : SETTINGS_EAGER_ROWS_DESKTOP;
-    let eagerRemaining = hasActiveFilter && totalRows <= SETTINGS_FILTERED_EAGER_MAX_ROWS
-      ? totalRows
-      : baseEager;
+    const budget: EagerBudget = {
+      rem: hasActiveFilter && totalFieldsAll <= SETTINGS_FILTERED_EAGER_MAX_ROWS ? totalFieldsAll : baseEager,
+    };
 
-    if (!reconcile) {
-      const catEls: HTMLElement[] = [];
-      for (const cat of SETTINGS_CATEGORIES) {
-        const items = byCat.get(cat.id);
-        if (!items || items.length === 0) continue;
-        const catEl = doc.createElement('section');
-        catEl.className = 'imp-wb-settings-cat';
-        catEl.dataset['category'] = cat.id;
-
-        const h2 = doc.createElement('h2');
-        h2.className = 'imp-wb-settings-cat-title';
-        h2.textContent = cat.title;
-        catEl.append(h2);
-
-        let catEst = SETTINGS_CAT_TITLE_EST_PX + items.length * SETTINGS_CAT_GAP_PX;
-        const sectionIds: string[] = [];
-        for (const item of items) {
-          catEst += item.estPx;
-          sectionIds.push(item.sec.id);
-          const take = Math.min(eagerRemaining, item.rowCount);
-          eagerRemaining -= take;
-          const rec = createSectionRecord(item.sec, snap, modOnly, item.rowCount, item.estPx, take, compact);
-          sectionRecords.set(rec.id, rec);
-          catEl.append(rec.el);
-        }
-        catEl.style.setProperty('--_cat-est', `${catEst}px`);
-        const catRec: LazyCategoryRecord = { id: cat.id, el: catEl, titleEl: h2, sectionIds, estPx: catEst };
+    const nextCatIds = new Set<SettingsCategoryId>();
+    const desiredCats: HTMLElement[] = [];
+    for (const cat of SETTINGS_CATEGORIES) {
+      const tree = catTrees.get(cat.id);
+      if (!tree) continue;
+      nextCatIds.add(cat.id);
+      let catRec = categoryRecords.get(cat.id);
+      if (!catRec) {
+        catRec = createCategoryRecord(cat.id, cat.title, snap, modOnly);
         categoryRecords.set(cat.id, catRec);
-        syncCategoryLazyState(catRec);
-        if (catEl.dataset['lazy'] !== 'mounted' && catEls.length > 0) {
-          observeLazy(catEl, { kind: 'cat', cat: catRec });
-        }
-        catEls.push(catEl);
       }
+      catRec.roots = tree.roots;
+      catRec.sectionIds = tree.ids;
+      catRec.snap = snap;
+      catRec.modOnly = modOnly;
+      catRec.disc.setCues({ count: tree.totalFields, modified: tree.totalModified });
+      syncCategoryChildren(catRec, budget, compact, reconcile);
+      desiredCats.push(catRec.el);
+    }
+    if (!reconcile) {
       const hideDuringSwap = !page.hidden;
       if (hideDuringSwap) content.hidden = true;
       try {
         withHydrating(() => {
-          content.replaceChildren(...catEls);
+          content.replaceChildren(...desiredCats);
         });
       } finally {
         if (hideDuringSwap) content.hidden = false;
       }
-      hasRenderedSections = true;
-      invalidatedPaths.clear();
-      return;
-    }
-
-    // Same-filter refresh: keep mounted chunks mounted and update only changed/invalidated rows.
-    const nextSecIds = new Set<string>();
-    const nextCatIds = new Set<SettingsCategoryId>();
-    const desiredCats: HTMLElement[] = [];
-    for (const cat of SETTINGS_CATEGORIES) {
-      const items = byCat.get(cat.id);
-      if (!items || items.length === 0) continue;
-      nextCatIds.add(cat.id);
-      let catRec = categoryRecords.get(cat.id);
-      if (!catRec) {
-        const catEl = doc.createElement('section');
-        catEl.className = 'imp-wb-settings-cat';
-        catEl.dataset['category'] = cat.id;
-        const h2 = doc.createElement('h2');
-        h2.className = 'imp-wb-settings-cat-title';
-        h2.textContent = cat.title;
-        catEl.append(h2);
-        catRec = { id: cat.id, el: catEl, titleEl: h2, sectionIds: [], estPx: 0 };
-        categoryRecords.set(cat.id, catRec);
-      }
-      let catEst = SETTINGS_CAT_TITLE_EST_PX + items.length * SETTINGS_CAT_GAP_PX;
-      const sectionIds: string[] = [];
-      const desiredSecs: HTMLElement[] = [catRec.titleEl];
-      for (const item of items) {
-        catEst += item.estPx;
-        nextSecIds.add(item.sec.id);
-        sectionIds.push(item.sec.id);
-        const existing = sectionRecords.get(item.sec.id);
-        const take = Math.min(eagerRemaining, item.rowCount);
-        eagerRemaining -= take;
-        if (existing && existing.category === cat.id) {
-          reconcileSectionRecord(existing, item.sec, snap, modOnly, item.rowCount, item.estPx, compact);
-          desiredSecs.push(existing.el);
-        } else {
-          if (existing) unobserveSection(existing);
-          const rec = createSectionRecord(item.sec, snap, modOnly, item.rowCount, item.estPx, take, compact);
-          sectionRecords.set(rec.id, rec);
-          desiredSecs.push(rec.el);
+    } else {
+      for (const [id, rec] of [...sectionRecords]) {
+        if (!filteredNodes.has(id)) {
+          unobserveSection(rec);
+          sectionRecords.delete(id);
         }
       }
-      catRec.sectionIds = sectionIds;
-      if (catRec.estPx !== catEst) {
-        catRec.estPx = catEst;
-        catRec.el.style.setProperty('--_cat-est', `${catEst}px`);
+      for (const [id, catRec] of [...categoryRecords]) {
+        if (!nextCatIds.has(id)) {
+          unobserveLazy(catRec.el);
+          categoryRecords.delete(id);
+        }
       }
-      syncChildOrder(catRec.el, desiredSecs);
-      syncCategoryLazyState(catRec);
-      if (catRec.el.dataset['lazy'] !== 'mounted' && desiredCats.length > 0 && !observedTargets.has(catRec.el)) {
-        observeLazy(catRec.el, { kind: 'cat', cat: catRec });
-      }
-      desiredCats.push(catRec.el);
+      reconcileDisclosureChildren(content, desiredCats, doc);
     }
-    for (const [id, rec] of [...sectionRecords]) {
-      if (!nextSecIds.has(id)) {
-        unobserveSection(rec);
-        sectionRecords.delete(id);
-      }
-    }
-    for (const [id, catRec] of [...categoryRecords]) {
-      if (!nextCatIds.has(id)) {
-        unobserveLazy(catRec.el);
-        categoryRecords.delete(id);
-      }
-    }
-    syncChildOrder(content, desiredCats);
     hasRenderedSections = true;
     invalidatedPaths.clear();
   };
@@ -6825,6 +7622,20 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     await refreshRawIfOpen();
   };
 
+  const clearSettingsFilters = (): void => {
+    if (filterInput.value !== '') filterInput.value = '';
+    if (opts.query.peek()) opts.setQuery('');
+    if (opts.modifiedOnly.peek()) opts.setModifiedOnly(false);
+  };
+
+  filterInput.addEventListener('keydown', (ev) => {
+    if (!isPlainEscape(ev, Boolean(filterInput.composing))) return;
+    if (!filterInput.value && !opts.query.peek() && !opts.modifiedOnly.peek()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    clearSettingsFilters();
+  }, { capture: true, signal: opts.signal });
+
   filterInput.addEventListener('imp-input', () => {
     opts.setQuery(filterInput.value);
   }, { signal: opts.signal });
@@ -6859,7 +7670,29 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return null;
   };
 
-  const settingsFilterActive = computed(() => opts.query.value.trim().length > 0 || opts.modifiedOnly.value);
+  const focusField = (path: string): HTMLElement | null => {
+    if (opts.signal.aborted || !path) return null;
+    const snap = projectSettingsSnapshot(queuedBaseSnapshot ?? opts.snapshot.peek());
+    if (!snap) return null;
+    const field = findSettingField(snap, path);
+    if (!field) return null;
+    if (!findNodeForPath(path) && currentFilterKey()) {
+      if (opts.query.peek()) opts.setQuery('');
+      if (opts.modifiedOnly.peek()) opts.setModifiedOnly(false);
+      if (opts.section.peek()) opts.setSection?.('');
+    }
+    const row = findSettingRow(path);
+    if (!row) return null;
+    revealSearchTargetLazy(row, {
+      boundary: page,
+      focusTarget: findSettingFocusControl(row),
+      label: field.title || field.path,
+      signal: opts.signal,
+    });
+    return row;
+  };
+
+  const settingsFilterActive = computed(() => opts.query.value.length > 0 || opts.modifiedOnly.value);
   registerPageSearch(page, {
     id: 'workbench.settings',
     label: 'Search Settings',
@@ -6869,10 +7702,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     getTags: () => SETTINGS_SEARCH_TAGS,
     getFilter: () => opts.query.peek(),
     applyFilter: (q) => { opts.setQuery(q); },
-    clearFilter: () => {
-      opts.setQuery('');
-      if (opts.modifiedOnly.peek()) opts.setModifiedOnly(false);
-    },
+    clearFilter: clearSettingsFilters,
     getItems: () => buildSettingsSearchItems(opts.snapshot.peek(), {
       query: opts.query.peek(),
       modifiedOnly: opts.modifiedOnly.peek(),
@@ -6880,24 +7710,22 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       includePairedDevices: isDevicesSectionVisible(),
       devices,
       onSelectField: (field) => {
-        const row = findSettingRow(field.path);
-        revealPageSearchTarget(row, {
-          boundary: page,
-          focusTarget: findSettingFocusControl(row),
-          label: field.title || field.path,
-          signal: opts.signal,
-        });
+        focusField(field.path);
       },
       onSelectDevices: () => {
-        revealPageSearchTarget(devicesSec, {
+        setDiscOpen(DISC_KEY_DEVICES, true);
+        renderDevices(false);
+        revealSearchTargetLazy(devicesSec, {
           boundary: page,
           label: 'Paired Devices',
           signal: opts.signal,
         });
       },
       onSelectDevice: (device) => {
+        setDiscOpen(DISC_KEY_DEVICES, true);
+        renderDevices(false);
         const row = devicesSection.querySelector<HTMLElement>(`[data-device-id="${escAttr(device.device_id)}"]`) ?? devicesSec;
-        revealPageSearchTarget(row, {
+        revealSearchTargetLazy(row, {
           boundary: page,
           label: device.label || device.device_id,
           signal: opts.signal,
@@ -6928,72 +7756,342 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }));
   }
 
-  const setupClient =
-    opts.pluginSetup === undefined && opts.api.getHello ? deviceApiClients.get(opts.api.getHello) : undefined;
+  const setDiscPlaceholder = (disc: SettingsDisclosure, text: string): void => {
+    const p = doc.createElement('p');
+    p.className = 'imp-wb-devices-loading';
+    p.setAttribute('role', 'status');
+    p.textContent = text;
+    disc.panel.replaceChildren(p);
+  };
+  const mountVersionsWith = (mod: VersionsModule): MountedVersionsSection | null => {
+    if (versionsCtrl) return versionsCtrl;
+    if (!versionsCfg || !versionsDisc || opts.signal.aborted) return null;
+    const httpApi = boundClient ? mod.createHttpVersionsApi(boundClient) : null;
+    const getVersion = versionsCfg.getVersion ?? httpApi?.getVersion;
+    if (!getVersion) return null;
+    const checkUpdates = versionsCfg.checkUpdates ?? httpApi?.checkUpdates;
+    const api: VersionsApi = { getVersion, ...(checkUpdates ? { checkUpdates } : {}) };
+    const config: WorkbenchVersionsOptions = {
+      ...versionsCfg,
+      ...(!versionsCfg.swState && opts.offlineStorage?.swState ? { swState: opts.offlineStorage.swState } : {}),
+      ...(!versionsCfg.iosShellState && opts.offlineShell?.state ? { iosShellState: opts.offlineShell.state } : {}),
+    };
+    const prevHidden = versionsSection.hidden;
+    const wasInRender = inSettingsRender;
+    inSettingsRender = true;
+    try {
+      versionsCtrl = mod.mountVersionsSection(versionsSection, {
+        api,
+        config,
+        container: versionsDisc.panel,
+        isExpanded: () => isDiscOpen(DISC_KEY_VERSIONS),
+        onSummaryChange: (s) => {
+          versionsDisc.setCues({
+            ...(s.loaded ? { count: 2 + s.plugins } : {}),
+            ...(s.totalUpdates > 0
+              ? { status: `${s.totalUpdates} update${s.totalUpdates === 1 ? '' : 's'}`, statusTone: 'warn' as const }
+              : {}),
+          });
+        },
+        getFilter: () => ({
+          query: opts.query.peek(),
+          modifiedOnly: opts.modifiedOnly.peek(),
+          section: opts.section.peek(),
+        }),
+        isOffline: isOfflineNow,
+        isReadOnly: () => isReadOnlyDeviceCaller(devices),
+        toasts: workingToasts,
+        onVisibilityChange: () => {
+          versionsDisc.setOpen(!versionsSection.hidden && isDiscOpen(DISC_KEY_VERSIONS));
+          if (!inSettingsRender && lastFilteredCount === 0 && opts.snapshot.peek() !== null) render();
+        },
+        signal: opts.signal,
+      });
+    } finally {
+      inSettingsRender = wasInRender;
+    }
+    versionsDisc.setOpen(!versionsSection.hidden && isDiscOpen(DISC_KEY_VERSIONS));
+    if (!wasInRender && versionsSection.hidden !== prevHidden && lastFilteredCount === 0 && opts.snapshot.peek() !== null) {
+      render();
+    }
+    return versionsCtrl;
+  };
+  const ensureVersions = (): Promise<MountedVersionsSection | null> => {
+    if (versionsCtrl) return Promise.resolve(versionsCtrl);
+    if (!hasVersions || !versionsDisc || opts.signal.aborted) {
+      return Promise.resolve(null);
+    }
+    if (boundVersionsModule) return Promise.resolve(mountVersionsWith(boundVersionsModule));
+    if (!versionsLoading) {
+      versionsLoading = import('./versions.js')
+        .then((mod) => {
+          boundVersionsModule = mod;
+          return mountVersionsWith(mod);
+        })
+        .catch(() => {
+          versionsLoading = null;
+          if (!opts.signal.aborted && !versionsCtrl && versionsDisc.isOpen()) {
+            setDiscPlaceholder(versionsDisc, 'Could not load versions.');
+          }
+          return null;
+        });
+    }
+    return versionsLoading;
+  };
+  function syncVersions(): void {
+    if (!hasVersions || !versionsDisc || opts.signal.aborted) {
+      versionsSection.hidden = true;
+      return;
+    }
+    if (versionsCtrl) {
+      versionsCtrl.sync();
+      versionsDisc.setOpen(!versionsSection.hidden && isDiscOpen(DISC_KEY_VERSIONS));
+      return;
+    }
+    const modOnly = opts.modifiedOnly.peek();
+    const hasQuery = opts.query.peek().trim().length > 0;
+    const secKey = opts.section.peek().trim().toLowerCase();
+    const active = syncFilterScope();
+    if (!active) {
+      versionsSection.hidden = false;
+      const open = isDiscOpen(DISC_KEY_VERSIONS);
+      versionsDisc.setOpen(open);
+      if (open) {
+        if (!boundVersionsModule && !versionsLoading) setDiscPlaceholder(versionsDisc, 'Loading versions\u2026');
+        void ensureVersions();
+      }
+      return;
+    }
+    const explicit =
+      !modOnly && !hasQuery && (VERSIONS_EXPLICIT_SECTIONS.has(secKey) || secKey === 'general' || secKey === 'plugins');
+    const mayMatch = !modOnly && !VERSIONS_EXCLUDED_SECTIONS.has(secKey) && !secKey.startsWith('ui.');
+    versionsSection.hidden = !explicit;
+    const open = explicit && isDiscOpen(DISC_KEY_VERSIONS);
+    versionsDisc.setOpen(open);
+    if (mayMatch) {
+      if (open && !boundVersionsModule && !versionsLoading) setDiscPlaceholder(versionsDisc, 'Loading versions\u2026');
+      void ensureVersions();
+    }
+  }
+  const refreshVersions = async (force?: boolean): Promise<void> => {
+    // Stay deferred until expanded or filter-matched; first mount fetches fresh state.
+    const ctrl = versionsCtrl ?? (versionsLoading ? await versionsLoading : null);
+    if (ctrl && !opts.signal.aborted) await ctrl.refresh(force);
+  };
+  let providersPlaceholderTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearProvidersPlaceholderTimer = (): void => {
+    if (providersPlaceholderTimer !== null) {
+      clearTimeout(providersPlaceholderTimer);
+      providersPlaceholderTimer = null;
+    }
+  };
+  const setProvidersPlaceholder = (text: string): void => {
+    clearProvidersPlaceholderTimer();
+    if (providersDisc && !providersCtrl) setDiscPlaceholder(providersDisc, text);
+  };
+  const scheduleProvidersPlaceholder = (): void => {
+    if (opts.providerModule || providersCtrl || providersPlaceholderTimer !== null || opts.signal.aborted) return;
+    providersPlaceholderTimer = setTimeout(() => {
+      providersPlaceholderTimer = null;
+      if (!opts.signal.aborted && !providersCtrl && providersDisc?.isOpen()) {
+        setDiscPlaceholder(providersDisc, 'Loading providers\u2026');
+      }
+    }, LOADING_DELAY_MS);
+  };
+  const syncCachedProviderCues = (): void => {
+    if (!providersDisc || providersCtrl) return;
+    const sanitize = opts.providerModule?.sanitizeProviderSetupForCache;
+    const cached = !syncFilterScope() && sanitize && opts.providerCache
+      ? sanitize(opts.providerCache.peek())
+      : null;
+    if (!cached) { providersDisc.setCues({}); return; }
+    let enabled = 0;
+    for (const p of cached.plugins) if (p.enabled) enabled++;
+    providersDisc.setCues({
+      count: cached.plugins.length,
+      ...(enabled > 0 ? { status: `${enabled} on`, statusTone: 'on' as const } : {}),
+    });
+  };
+  const mountProvidersWith = (mod: ProviderOnboardingModule): MountedProviderOnboarding | null => {
+    if (providersCtrl) return providersCtrl;
+    if (!hasProviders || !providersDisc || opts.signal.aborted) return null;
+    clearProvidersPlaceholderTimer();
+    const api = opts.pluginSetup || mod.createHttpProviderSetupApi(setupClient!);
+    const prevHidden = providersSection.hidden;
+    const wasInRender = inSettingsRender;
+    inSettingsRender = true;
+    try {
+      providersCtrl = mod.mountProviderOnboarding(providersSection, {
+        api,
+        ...(opts.providerCache ? { cache: opts.providerCache } : {}),
+        container: providersDisc.panel,
+        isExpanded: () => isDiscOpen(DISC_KEY_PROVIDERS),
+        onSummaryChange: (s) => {
+          if (!s.loaded) { providersDisc.setCues({}); return; }
+          providersDisc.setCues({
+            count: syncFilterScope() ? s.matched : s.total,
+            ...(s.enabled > 0 ? { status: `${s.enabled} on`, statusTone: 'on' as const } : {}),
+          });
+        },
+        getFilter: () => ({
+          query: opts.query.peek(),
+          modifiedOnly: opts.modifiedOnly.peek(),
+          section: opts.section.peek(),
+        }),
+        isOffline: isOfflineNow,
+        getMeta: (plugin) => {
+          const snap = opts.snapshot.peek();
+          if (!snap) return null;
+          const sec = snap.sections.find(
+            (s) => s.plugin === plugin || s.id === plugin || s.id === `plugins.${plugin}`,
+          );
+          return sec ? { title: sec.title, ...(sec.description ? { description: sec.description } : {}) } : null;
+        },
+        setEnabled: async (plugin, enabled) => {
+          const path = `plugins.${plugin}.enabled`;
+          let snap = opts.snapshot.peek();
+          if (!snap) {
+            snap = await opts.api.getSettings();
+            if (opts.signal.aborted) return false;
+            if (!opts.snapshot.peek()) opts.snapshot.value = snap;
+          }
+          if (findSettingField(snap, path)) {
+            return commitOps([{ op: 'set', path, value: enabled }]);
+          }
+          await api.togglePlugin(plugin, enabled, opts.signal);
+          return true;
+        },
+        onVisibilityChange: (visible) => {
+          providersDisc.setOpen(visible && isDiscOpen(DISC_KEY_PROVIDERS));
+          if (!inSettingsRender && lastFilteredCount === 0 && opts.snapshot.peek() !== null) render();
+        },
+        signal: opts.signal,
+      });
+    } finally {
+      inSettingsRender = wasInRender;
+    }
+    providersDisc.setOpen(!providersSection.hidden && isDiscOpen(DISC_KEY_PROVIDERS));
+    if (!wasInRender && providersSection.hidden !== prevHidden && lastFilteredCount === 0 && opts.snapshot.peek() !== null) {
+      render();
+    }
+    return providersCtrl;
+  };
   const ensureProviders = (): Promise<MountedProviderOnboarding | null> => {
     if (providersCtrl) return Promise.resolve(providersCtrl);
-    if (opts.pluginSetup === false || (!opts.pluginSetup && !setupClient) || opts.signal.aborted) {
+    if (!hasProviders || !providersDisc || opts.signal.aborted) {
       return Promise.resolve(null);
+    }
+    if (opts.providerModule) {
+      return Promise.resolve(mountProvidersWith(opts.providerModule));
     }
     if (!providersLoading) {
       providersLoading = import('./provider_onboarding.js')
-        .then((mod) => {
-          if (opts.signal.aborted) return null;
-          const api = opts.pluginSetup || mod.createHttpProviderSetupApi(setupClient!);
-          providersCtrl = mod.mountProviderOnboarding(providersSection, {
-            api,
-            getFilter: () => ({
-              query: opts.query.peek(),
-              modifiedOnly: opts.modifiedOnly.peek(),
-              section: opts.section.peek(),
-            }),
-            isOffline: isOfflineNow,
-            getMeta: (plugin) => {
-              const snap = opts.snapshot.peek();
-              if (!snap) return null;
-              const sec = snap.sections.find(
-                (s) => s.plugin === plugin || s.id === plugin || s.id === `plugins.${plugin}`,
-              );
-              return sec ? { title: sec.title, ...(sec.description ? { description: sec.description } : {}) } : null;
-            },
-            setEnabled: async (plugin, enabled) => {
-              const path = `plugins.${plugin}.enabled`;
-              let snap = opts.snapshot.peek();
-              if (!snap) {
-                snap = await opts.api.getSettings();
-                if (opts.signal.aborted) return false;
-                if (!opts.snapshot.peek()) opts.snapshot.value = snap;
-              }
-              if (findSettingField(snap, path)) {
-                return commitOps([{ op: 'set', path, value: enabled }]);
-              }
-              await api.togglePlugin(plugin, enabled, opts.signal);
-              return true;
-            },
-            onVisibilityChange: () => {
-              if (!inSettingsRender && lastFilteredCount === 0 && opts.snapshot.peek() !== null) render();
-            },
-            signal: opts.signal,
-          });
-          return providersCtrl;
-        })
+        .then((mod) => mountProvidersWith(mod))
         .catch(() => {
           providersLoading = null;
+          clearProvidersPlaceholderTimer();
+          if (!opts.signal.aborted && providersDisc.isOpen()) {
+            setProvidersPlaceholder('Could not load providers.');
+          }
           return null;
         });
     }
     return providersLoading;
   };
-  const refreshProviders = async (): Promise<void> => {
-    const ctrl = await ensureProviders();
-    if (ctrl && !opts.signal.aborted) await ctrl.refresh();
+  function syncProviders(): void {
+    if (!hasProviders || !providersDisc || opts.signal.aborted) {
+      providersSection.hidden = true;
+      return;
+    }
+    if (providersCtrl) {
+      providersCtrl.sync();
+      providersDisc.setOpen(!providersSection.hidden && isDiscOpen(DISC_KEY_PROVIDERS));
+      return;
+    }
+    const modOnly = opts.modifiedOnly.peek();
+    const secKey = opts.section.peek().trim().toLowerCase();
+    const active = syncFilterScope();
+    if (!active) {
+      providersSection.hidden = false;
+      const open = isDiscOpen(DISC_KEY_PROVIDERS);
+      providersDisc.setOpen(open);
+      if (open) {
+        if (!providersLoading || providersDisc.panel.children.length === 0) scheduleProvidersPlaceholder();
+        void ensureProviders();
+      } else {
+        clearProvidersPlaceholderTimer();
+        syncCachedProviderCues();
+      }
+      return;
+    }
+    const explicit = !modOnly && PROVIDER_EXPLICIT_SECTIONS.has(secKey);
+    const mayMatch = !modOnly && !PROVIDER_EXCLUDED_SECTIONS.has(secKey) && !secKey.startsWith('ui.');
+    providersSection.hidden = !explicit;
+    const open = explicit && isDiscOpen(DISC_KEY_PROVIDERS);
+    providersDisc.setOpen(open);
+    if (!open) clearProvidersPlaceholderTimer();
+    if (mayMatch) {
+      if (open && (!providersLoading || providersDisc.panel.children.length === 0)) scheduleProvidersPlaceholder();
+      if (!opts.providerModule) providersDisc.setCues({});
+      void ensureProviders();
+    } else {
+      providersDisc.setCues({});
+    }
+  }
+  const refreshProviders = async (rOpts?: { readonly force?: boolean }): Promise<void> => {
+    // Stay deferred until expanded or filter-matched; first mount fetches fresh state.
+    const ctrl = providersCtrl ?? (providersLoading ? await providersLoading : null);
+    if (ctrl && !opts.signal.aborted) {
+      await ctrl.refresh(rOpts);
+    } else if (!opts.signal.aborted) {
+      syncCachedProviderCues();
+    }
+  };
+
+  const resetRemoteState = (): void => {
+    remoteResetGen++;
+    clearLoadingReveal();
+    clearDevicesLoadingTimer();
+    loadingSince = null;
+    renderedSnap = false;
+    loadError = null;
+    conflictState = null;
+    queuedBaseSnapshot = null;
+    pendingFieldOps.clear();
+    clearAllDrafts();
+    devicesReqGen++;
+    devicesFetchAc?.abort();
+    devicesFetchAc = null;
+    helloState = 'unknown';
+    helloError = null;
+    helloOffline = false;
+    devices = [];
+    devicesLoaded = false;
+    devicesBusy = false;
+    devicesError = null;
+    devicesErrorOffline = false;
+    devicesActionError = null;
+    pairForbidden = false;
+    selfRevoked = false;
+    revokingIds.clear();
+    deviceRows.clear();
+    devicesList.replaceChildren();
+    closePairingDialog(false);
+    clearProvidersPlaceholderTimer();
+    if (providersCtrl) providersCtrl.reset();
+    else providersDisc?.setCues({});
+    resetOfflineStorage();
+    if (!opts.signal.aborted) render();
   };
 
   const reload = async (): Promise<void> => {
+    const rGen = remoteResetGen;
     const devicesPromise = hasDeviceApi ? refreshDevices({ reprobe: true }) : null;
+    const versionsPromise = versionsCtrl ? versionsCtrl.refresh() : null;
     const providersPromise = providersCtrl ? providersCtrl.refresh() : null;
     try {
       const snap = await opts.api.getSettings();
+      if (opts.signal.aborted || rGen !== remoteResetGen) return;
       loadError = null;
       conflictState = null;
       clearAllDrafts();
@@ -7004,12 +8102,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       opts.onSnapshotCommitted(snap, []);
       void refreshRawIfOpen();
     } catch (err) {
+      if (opts.signal.aborted || rGen !== remoteResetGen) return;
       loadError = err instanceof Error ? err.message : String(err);
       render();
     }
     if (devicesPromise) await devicesPromise;
+    if (versionsPromise) await versionsPromise;
     if (providersPromise) await providersPromise;
-    await refreshOfflineStorage();
+    if (rGen === remoteResetGen && offlineDomAttached) await refreshOfflineStorage();
   };
 
   let lastOfflineFlag = opts.offline?.peek() === true;
@@ -7049,8 +8149,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           if (next === 'live' && prev !== 'live') {
             if (!opts.snapshot.peek()) {
               void reload();
-            } else if (!selfRevoked) {
-              void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+            } else {
+              if (!selfRevoked) {
+                void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+                void versionsCtrl?.refresh();
+              }
+              void providersCtrl?.refresh();
             }
           }
         });
@@ -7065,8 +8169,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       render();
       if (!opts.snapshot.peek() && !isOfflineNow()) {
         void reload();
-      } else if (!selfRevoked && !isOfflineNow()) {
-        void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+      } else if (!isOfflineNow()) {
+        if (!selfRevoked) {
+          void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+          void versionsCtrl?.refresh();
+        }
+        void providersCtrl?.refresh();
       }
     }, { signal: opts.signal });
   }
@@ -7076,7 +8184,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     stopSyncPhase?.();
     stopOfflineShell?.();
     stopOfflineStorage?.();
-    cancelOfflineInit();
+    clearLoadingReveal();
+    clearDevicesLoadingTimer();
+    clearProvidersPlaceholderTimer();
     clearLazySections();
     lazyObserver = null;
     fieldDrafts.clear();
@@ -7104,8 +8214,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let kickedInitialReload = false;
   if (!opts.snapshot.peek()) {
     if (opts.initialLoad) {
+      const initGen = remoteResetGen;
       void opts.initialLoad.then((snap) => {
-        if (!snap && !opts.snapshot.peek() && !opts.signal.aborted) {
+        if (!snap && !opts.snapshot.peek() && !opts.signal.aborted && initGen === remoteResetGen) {
           void reload();
         }
       });
@@ -7116,19 +8227,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   }
 
   if (hasDeviceApi && !kickedInitialReload && !opts.signal.aborted) {
-    void refreshDevices({ reprobe: true });
+    void refreshDevices({ reprobe: true, silent: devicesLoaded });
   }
-  if (!opts.signal.aborted) void ensureProviders();
 
   return {
     reload,
     refreshRawIfOpen,
     refreshDevices: (rOpts) => refreshDevices(rOpts),
     refreshProviders,
+    refreshVersions,
     refreshOfflineStorage: () => refreshOfflineStorage(),
+    resetRemoteState,
     closePairingDialog: () => closePairingDialog(false),
     materializeSection,
     materializeCategory,
     materializeField: findSettingRow,
+    focusField,
   };
 }

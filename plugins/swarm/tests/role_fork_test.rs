@@ -3056,3 +3056,701 @@ async fn retired_and_deleted_role_fork_resists_late_resurrection_until_host_resp
 
     h.spawn.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn standing_restart_replays_aborted_and_prioritizes_human_post_over_stale_backlog() {
+    use agent_test_common::{reply_calls, reply_text, tc, MockModel};
+    use impromptu_core::{Event, Output};
+    use impromptu_store::open_store_path;
+    use impromptu_swarm::activity::{
+        META_CONSUMED_WAKE_SEQ, META_FORK_CONSUMED_SEQS,
+    };
+    use impromptu_swarm::{
+        watcher_cursor_get, wire_store_agent_lifecycle, StoreWiringOpts,
+    };
+    use impromptu_turn::{ContextTurnExt, Message, Model, ModelReply, StreamChunk, Turn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct BlockingModel {
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl Model for BlockingModel {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut (dyn FnMut(StreamChunk) + Send),
+        ) -> Result<ModelReply, String> {
+            self.started.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.gate.notified()).await;
+            reply_calls(vec![tc("c_abort", "agent_list", json!({}))])
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("store.db");
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = {:?}\nwatch = true\npoll_ms = 15\n",
+            db_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_path(&db_path).unwrap();
+    configure_swarm_store(&store);
+
+    // Seed an active turn interrupted by binary reload: first wake is a stale non-urgent
+    // `task_approved`, followed by a mid-turn `human_post` delivered before abort/restart.
+    let stale_wake = store
+        .emit_event(
+            &Caller::raw("agent:dispatcher"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "task_approved",
+                "urgent": false,
+                "node_id": "task-10",
+                "thread_id": "thread-task-10",
+                "actor": "store",
+                "source_seq": 1,
+                "summary": "task_approved: task-10",
+            })),
+        )
+        .unwrap();
+
+    let human_msg = store
+        .node_put(
+            &Caller::raw("human:alice"),
+            NodePutReq {
+                id: Some("msg-human-1".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({
+                    "body": "Are responses working after reload?",
+                    "author": "human:alice",
+                    "channel": "main",
+                    "created_at": 1_700_000_001_000_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let human_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": human_msg.id,
+                "actor": "human:alice",
+                "source_seq": stale_wake.seq + 1,
+                "summary": "Are responses working after reload?",
+            })),
+        )
+        .unwrap();
+
+    // Generation 1 of standing `lead`: enters first turn, is aborted mid-turn by hot-reload
+    // shutdown before replying — neither `watcher_cursors` nor `consumed_wake_seq` may swallow
+    // the unanswered `human_post`.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut ctx1 = Context::with_model(Arc::new(BlockingModel {
+        started: Arc::clone(&started),
+        gate: Arc::clone(&gate),
+    }));
+    Turn::default().register(&mut ctx1);
+    wire_store_agent_lifecycle(
+        &mut ctx1,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg_path),
+            principal: Some("lead"),
+            role: Some("lead"),
+            register_spec: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gate_shut = Arc::clone(&gate);
+    ctx1.source(move |sink, _| {
+        let started = Arc::clone(&started);
+        let gate_shut = Arc::clone(&gate_shut);
+        async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), started.notified()).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            sink.push(Event::new("shutdown", json!({ "force": false })).with_priority(3));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate_shut.notify_waiters();
+        }
+    });
+    ctx1.run().await.unwrap();
+
+    let cursor_after_abort = watcher_cursor_get(&store, "agent:lead").unwrap().unwrap_or(0);
+    assert!(
+        cursor_after_abort < stale_wake.seq && cursor_after_abort < human_wake.seq,
+        "aborted mid-turn shutdown must not advance watcher cursor past uncommitted wakes: cursor={cursor_after_abort}, stale={}, human={}",
+        stale_wake.seq,
+        human_wake.seq
+    );
+    let lead_after_abort = actor_get(&store, "lead").unwrap().unwrap();
+    assert!(
+        lead_after_abort.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0)
+            < stale_wake.seq,
+        "aborted turn must not advance consumed_wake_seq: {:?}",
+        lead_after_abort.meta
+    );
+    assert!(
+        !lead_after_abort
+            .meta
+            .get(META_FORK_CONSUMED_SEQS)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().filter_map(Value::as_u64).any(|s| s == human_wake.seq)),
+        "aborted turn must not mark unanswered human_post in fork_consumed_seqs: {:?}",
+        lead_after_abort.meta
+    );
+
+    // Also enqueue an already-answered human post (verify idempotency: not re-delivered on boot)
+    // and an urgent human post (verify priority: urgent > human_post > stale task_approved).
+    let answered_msg = store
+        .node_put(
+            &Caller::raw("human:alice"),
+            NodePutReq {
+                id: Some("msg-human-answered".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({
+                    "body": "Already answered before restart",
+                    "author": "human:alice",
+                    "channel": "main",
+                    "created_at": 1_700_000_002_000_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let answered_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": answered_msg.id,
+                "actor": "human:alice",
+                "summary": "Already answered before restart",
+            })),
+        )
+        .unwrap();
+    let prior_reply = store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some("msg-lead-reply-0".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({
+                    "body": "Handled already.",
+                    "author": "agent:lead",
+                    "channel": "main",
+                    "created_at": 1_700_000_003_000_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .edge_put_typed(
+            &Caller::new("lead"),
+            &prior_reply.id,
+            &impromptu_store::Handle::Node(answered_msg.id.clone()),
+            &impromptu_store::EdgeKind::new("replies_to").unwrap(),
+        )
+        .unwrap();
+
+    let urgent_msg = store
+        .node_put(
+            &Caller::raw("human:alice"),
+            NodePutReq {
+                id: Some("msg-human-urgent".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({
+                    "body": "Urgent decision follow-up",
+                    "author": "human:alice",
+                    "channel": "main",
+                    "created_at": 1_700_000_004_000_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let urgent_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": true,
+                "node_id": urgent_msg.id,
+                "actor": "human:alice",
+                "summary": "Urgent decision follow-up",
+            })),
+        )
+        .unwrap();
+
+    // Generation 2 of standing `lead`: must wake on `urgent_wake` then unanswered `human_post`
+    // BEFORE stale `task_approved`, skip `answered_msg`, keep `consumed_wake_seq < stale_wake.seq`
+    // until `stale_wake` completes, and then advance cleanly after all turns complete.
+    let turn_order: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let turn_order_h = Arc::clone(&turn_order);
+    type ConsumedSnapshot = (u64, Vec<u64>);
+    let consumed_after_first: Arc<Mutex<Option<ConsumedSnapshot>>> = Arc::new(Mutex::new(None));
+    let consumed_h = Arc::clone(&consumed_after_first);
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let model_step = Arc::new(AtomicUsize::new(0));
+    let mut ctx2 = Context::with_model(Arc::new(MockModel::dynamic(move |_| {
+        if model_step.fetch_add(1, Ordering::SeqCst) == 1 {
+            reply_calls(vec![tc(
+                "rep1",
+                "store_reply",
+                json!({
+                    "node_id": "msg-human-1",
+                    "body": "Replied right after restart!",
+                    "to": ["human:alice"],
+                }),
+            )])
+        } else {
+            reply_text("done")
+        }
+    })));
+    Turn::default().register(&mut ctx2);
+    wire_store_agent_lifecycle(
+        &mut ctx2,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg_path),
+            principal: Some("lead"),
+            role: Some("lead"),
+            register_spec: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ctx2.on("record-start", ["store.event"], move |inp, _| {
+        if inp.event.payload.get("turn").and_then(Value::as_bool) == Some(true) {
+            if let Some(seq) = inp.event.payload.get("seq").and_then(Value::as_u64) {
+                turn_order_h.lock().unwrap().push(seq);
+            }
+        }
+        async { Ok(Output::default()) }
+    });
+    let st_done = store.clone();
+    let dn_h = Arc::clone(&done_notify);
+    let dc_h = Arc::clone(&done_count);
+    ctx2.func(
+        impromptu_core::Func::on("record-done", ["turn.done"], move |_, _| {
+            let n = dc_h.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let a = actor_get(&st_done, "lead").unwrap().unwrap();
+                let c = a.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
+                let fc: Vec<u64> = a
+                    .meta
+                    .get(META_FORK_CONSUMED_SEQS)
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                *consumed_h.lock().unwrap() = Some((c, fc));
+            }
+            if n >= 3 {
+                dn_h.notify_one();
+            }
+            async { Ok(Output::default()) }
+        })
+        .with_priority(100),
+    );
+    ctx2.source(move |sink, _| {
+        let done_notify = Arc::clone(&done_notify);
+        async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), done_notify.notified()).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            sink.push(Event::new("shutdown", json!({ "force": false })).with_priority(3));
+        }
+    });
+    ctx2.run().await.unwrap();
+
+    let seen = turn_order.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![urgent_wake.seq, human_wake.seq, stale_wake.seq],
+        "restarted lead must prioritize urgent > unanswered human_post > stale task_approved and skip already-answered wake (answered={}): {seen:?}",
+        answered_wake.seq
+    );
+    let (c1, fc1) = consumed_after_first.lock().unwrap().clone().expect("first turn done");
+    assert!(
+        c1 < stale_wake.seq && fc1.contains(&urgent_wake.seq),
+        "out-of-order urgent/human_post turn must not advance consumed_wake_seq past older unacked wake: c1={c1}, fc1={fc1:?}, stale={}",
+        stale_wake.seq
+    );
+    let lead_final = actor_get(&store, "lead").unwrap().unwrap();
+    assert!(
+        lead_final.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0)
+            >= urgent_wake.seq,
+        "consumed_wake_seq must catch up once backlog drains: {:?}",
+        lead_final.meta
+    );
+    assert!(
+        watcher_cursor_get(&store, "agent:lead").unwrap().unwrap_or(0) >= urgent_wake.seq,
+        "watcher cursor must advance past all handled wakes"
+    );
+}
+
+#[tokio::test]
+async fn prefix_fork_single_owner_records_consumed_and_recovers_aborted_fork_across_trunk_restart() {
+    use agent_test_common::{reply_text, MockModel};
+    use impromptu_core::{Event, Output};
+    use impromptu_store::open_store_path;
+    use impromptu_swarm::activity::META_FORK_CONSUMED_SEQS;
+    use impromptu_swarm::{
+        watcher_cursor_get, wire_store_agent_lifecycle, StoreWiringOpts,
+    };
+    use impromptu_turn::{ContextTurnExt, Turn};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("store.db");
+    let state_dir = tmp.path().join("state");
+    let tape = state_dir.join("impromptu/tapes/sess-trunk.jsonl");
+    write_tape(&tape, "sess-trunk:turn-1");
+
+    // Fake fork binary: exits 0 cleanly and sets `last_turn_status = "completed"` unless prompt
+    // contains `ABORT_FORK`, in which case it exits non-zero to simulate reload kill/abort.
+    let bin = tmp.path().join("fake-fork.sh");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\ncase \"$*\" in\n  *ABORT_FORK*) exit 143 ;;\n  *) sleep 0.05; exit 0 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = {:?}\nwatch = true\nwatch_kinds = [\"wake.deliver\"]\npoll_ms = 15\n\n[deploy.lead]\ntype = \"lead\"\nlifecycle = \"standing\"\nmax_forks = 2\n",
+            db_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_path(&db_path).unwrap();
+    configure_swarm_store(&store);
+
+    actor_upsert(
+        &store,
+        &Caller::raw("human:alice"),
+        ActorUpsertReq {
+            id: Some("lead".into()),
+            handles: vec!["role:lead".into()],
+            endpoints: Some(vec!["proc://lead".into()]),
+            meta: Some(json!({
+                META_ACTIVE_TURN: true,
+                META_ACTIVE_THREAD: "thread-a",
+                META_ACTIVE_NODE: "thread-a",
+                "last_committed_turn_id": "sess-trunk:turn-1",
+                "last_committed_session_id": "sess-trunk",
+                "last_committed_tape_path": tape.to_string_lossy(),
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let fork_cfg = RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(2));
+    let h = build_harness(store.clone(), "lead", bin.clone(), state_dir.clone(), fork_cfg.clone());
+
+    // 1. Live prefix-fork completion records `fork_consumed_seqs` on trunk and suppresses any
+    //    duplicate trunk replay even across a trunk restart with an older watcher cursor.
+    put_post(&store, "fb-ok", "human:alice", "Clean up hover overlay modals");
+    let fb_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": "fb-ok",
+                "actor": "human:alice",
+                "source_seq": 10,
+                "summary": "Clean up hover overlay modals",
+            })),
+        )
+        .unwrap();
+    let d1 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:lead", &fb_wake, Some(true), 1_000)
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: fp_ok, .. } = d1 else {
+        panic!("expected Forked, got {d1:?}");
+    };
+    // Mark fork turn completed in Store and wait for clean exit -> `fork_consumed_seqs` updated.
+    let _ = actor_patch_meta(
+        &store,
+        &Caller::new(&fp_ok),
+        &fp_ok,
+        [("last_turn_status".into(), Some(json!("completed")))],
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let lead = actor_get(&store, "lead").unwrap().unwrap();
+        let consumed: Vec<u64> = lead
+            .meta
+            .get(META_FORK_CONSUMED_SEQS)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        if consumed.contains(&fb_wake.seq) && consumed.contains(&10) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fork_consumed_seqs: {:?}", lead.meta);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. While a second fork is still live (orphaned across trunk restart), trunk must NOT
+    //    double-handle its wake; and a third wake whose fork aborted mid-reload + a stale
+    //    non-urgent wake must replay `aborted_human` FIRST and `fb_ok` ZERO times.
+    let live_child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let live_pid = live_child.id();
+    put_post(&store, "fb-live", "human:alice", "Live fork still working");
+    let live_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": "fb-live",
+                "actor": "human:alice",
+                "summary": "Live fork still working",
+            })),
+        )
+        .unwrap();
+    impromptu_swarm::actor_upsert_host_spawn(
+        &store,
+        &Caller::new("lead-f-99"),
+        ActorUpsertReq {
+            id: Some("lead-f-99".into()),
+            tags: vec!["ephemeral".into(), fork_of_tag("lead")],
+            handles: vec!["role:lead".into()],
+            endpoints: Some(vec!["proc://lead-f-99".into()]),
+            meta: Some(json!({
+                "ephemeral": true,
+                "fork_of": "lead",
+                "fork_origin_thread": "fb-live",
+                "fork_wake_seq": live_wake.seq,
+                "active_wake_seq": live_wake.seq,
+                "active_turn": true,
+                "pid": live_pid,
+            })),
+            ..Default::default()
+        },
+        &["role:lead".into()],
+    )
+    .unwrap();
+
+    let stale_bg = store
+        .emit_event(
+            &Caller::raw("agent:dispatcher"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "task_approved",
+                "urgent": false,
+                "node_id": "task-99",
+                "thread_id": "thread-task-99",
+                "actor": "store",
+                "summary": "task_approved: task-99",
+            })),
+        )
+        .unwrap();
+
+    put_post(&store, "msg-fork-aborted", "human:alice", "ABORT_FORK question on main");
+    let aborted_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "actor_kind": "agent",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": "msg-fork-aborted",
+                "actor": "human:alice",
+                "summary": "ABORT_FORK question on main",
+            })),
+        )
+        .unwrap();
+    // Re-mark lead active and fork `aborted_wake`; fake binary exits 143 -> emits `fork_recovery`.
+    let _ = actor_patch_meta(
+        &store,
+        &Caller::new("lead"),
+        "lead",
+        [(META_ACTIVE_TURN.into(), Some(json!(true))), (META_ACTIVE_THREAD.into(), Some(json!("thread-a")))],
+        None,
+    );
+    let d3 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:lead", &aborted_wake, Some(true), 2_000)
+        .await
+        .unwrap();
+    assert!(matches!(d3, WakeForkDecision::Forked { .. }), "expected Forked, got {d3:?}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let recovery_seq = loop {
+        if let Some(rev) = store.events_since(aborted_wake.seq, None).unwrap().into_iter().find(|e| {
+            e.kind == EVENT_WAKE_DELIVER
+                && e.payload.get("source").and_then(Value::as_str) == Some(FORK_RECOVERY_SOURCE)
+                && e.payload.get("node_id").and_then(Value::as_str) == Some("msg-fork-aborted")
+        }) {
+            break rev.seq;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fork_recovery wake");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    h.spawn.shutdown_all().await;
+
+    // Boot a brand-new trunk `lead` process from cursor 0 (simulating trunk restart before cursor
+    // advanced): `fb_wake` (completed fork) is suppressed, `live_wake` (live orphan fork) is
+    // suppressed + held, `aborted_wake` is reclaimed ONCE (no double-replay with `recovery_seq`)
+    // ahead of `stale_bg`, and completing `lead-f-99` advances cursor & `fork_consumed_seqs`.
+    let seen_turns: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = Arc::clone(&seen_turns);
+    let two_done = Arc::new(tokio::sync::Notify::new());
+    let two_done_h = Arc::clone(&two_done);
+    let mut trunk_ctx = Context::with_model(Arc::new(MockModel::dynamic(|_| reply_text("ok"))));
+    Turn::default().register(&mut trunk_ctx);
+    let spawn2 = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: false,
+        default_scheme: PROC_SCHEME.into(),
+        imp_binary: bin,
+        state_dir: Some(state_dir),
+        ..SpawnConfig::default()
+    });
+    let bridge2 =
+        ActorBridge::new(ActorBridgeConfig::new(store.clone(), spawn2.handle())).with_role_fork(fork_cfg);
+    wire_store_agent_lifecycle(
+        &mut trunk_ctx,
+        StoreWiringOpts {
+            cfg_path: Some(&cfg_path),
+            principal: Some("lead"),
+            role: Some("lead"),
+            register_spec: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    spawn2.register(&mut trunk_ctx).unwrap();
+    bridge2.register(&mut trunk_ctx).unwrap();
+    trunk_ctx.on("cap-start", ["store.event"], move |inp, _| {
+        if inp.event.payload.get("turn").and_then(Value::as_bool) == Some(true) {
+            if let Some(seq) = inp.event.payload.get("seq").and_then(Value::as_u64) {
+                seen_h.lock().unwrap().push(seq);
+            }
+        }
+        async { Ok(Output::default()) }
+    });
+    let seen_done = Arc::clone(&seen_turns);
+    trunk_ctx.on("cap-done", ["turn.done"], move |_, _| {
+        if seen_done.lock().unwrap().len() >= 2 {
+            two_done_h.notify_one();
+        }
+        async { Ok(Output::default()) }
+    });
+    let st_mon = store.clone();
+    let live_child = Arc::new(Mutex::new(Some(live_child)));
+    trunk_ctx.source(move |sink, _| {
+        let two_done = Arc::clone(&two_done);
+        let st_mon = st_mon.clone();
+        let live_child = Arc::clone(&live_child);
+        async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), two_done.notified()).await;
+            // While `lead-f-99` is alive, cursor must remain held behind `live_wake.seq`.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let held = watcher_cursor_get(&st_mon, "agent:lead").unwrap().unwrap_or(0);
+            assert!(
+                held < live_wake.seq,
+                "cursor must stay held behind live orphan fork wake {}: held={held}",
+                live_wake.seq
+            );
+            // Simulate `lead-f-99` completing cleanly while restarted trunk is up.
+            let _ = actor_patch_meta(
+                &st_mon,
+                &Caller::new("lead-f-99"),
+                "lead-f-99",
+                [("last_turn_status".into(), Some(json!("completed")))],
+                None,
+            );
+            let _ = impromptu_swarm::retire_fork_actor(&st_mon, None, "lead-f-99", Some("fork_exited"));
+            if let Some(mut child) = live_child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            sink.push(Event::new("shutdown", json!({ "force": false })).with_priority(3));
+        }
+    });
+    trunk_ctx.run().await.unwrap();
+
+    let turns = seen_turns.lock().unwrap().clone();
+    assert_eq!(
+        turns,
+        vec![aborted_wake.seq, stale_bg.seq],
+        "expected only [aborted_wake={}, stale_bg={}] (no fb_wake={}, no live_wake={}, no dup recovery={}): got {turns:?}",
+        aborted_wake.seq,
+        stale_bg.seq,
+        fb_wake.seq,
+        live_wake.seq,
+        recovery_seq
+    );
+    let lead_end = actor_get(&store, "lead").unwrap().unwrap();
+    let fcs: Vec<u64> = lead_end
+        .meta
+        .get(META_FORK_CONSUMED_SEQS)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    assert!(
+        fcs.contains(&fb_wake.seq) && fcs.contains(&live_wake.seq),
+        "expected both completed forks in fork_consumed_seqs: {fcs:?}"
+    );
+    assert!(
+        watcher_cursor_get(&store, "agent:lead").unwrap().unwrap_or(0) >= recovery_seq,
+        "cursor must advance past all wakes after live orphan fork completes"
+    );
+}

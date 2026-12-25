@@ -14429,3 +14429,1232 @@ fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
     assert!(manifest_raw.contains("spec_ref = \"ui/glance.view.json\""));
 }
 
+#[tokio::test]
+async fn promote_train_dirty_receipt_preflight_skips_rollback_dedupes_state_and_auto_recovers_on_clean_receipt()
+{
+    use impromptu_flywheel::promote_train::{
+        DiffRangeResult, PromoteCmdError, PromoteRunner, PromoteStepOutcome, PromoteTrain,
+    };
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct DirtyReceiptPromoteRunner {
+        // 0 = dirty receipt preflight refusal (even if Fatal exit 1), 1 = clean pass,
+        // 2 = genuine post-swap canary failure.
+        mode: AtomicU8,
+        promote_calls: Mutex<Vec<u64>>,
+        rollback_calls: AtomicUsize,
+    }
+    impl PromoteRunner for DirtyReceiptPromoteRunner {
+        fn diff_range<'a>(
+            &'a self,
+            _from_rev: u64,
+            _to_rev: u64,
+            _batch_cls: &'a [u64],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<DiffRangeResult, String>> {
+            Box::pin(async move {
+                Ok(DiffRangeResult {
+                    files: vec![impromptu_flywheel::ui_assets::RepoChangedFile::new(
+                        "plugins/flywheel/src/promote_train.rs",
+                        false,
+                    )],
+                    per_rev: std::collections::BTreeMap::new(),
+                })
+            })
+        }
+        fn verify_docs<'a>(
+            &'a self,
+            _from_rev: u64,
+            _to_rev: u64,
+            _batch_cls: &'a [u64],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<Value, PromoteCmdError>>
+        {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn promote_ui<'a>(
+            &'a self,
+            _from_rev: u64,
+            _to_rev: u64,
+            _min_binary_cl: u64,
+            _batch_cls: &'a [u64],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<Value, PromoteCmdError>>
+        {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn verify_canary_rev<'a>(
+            &'a self,
+            rev: u64,
+            _tier: BatchTier,
+            _min_binary_cl: u64,
+            _tip_task: &'a Node,
+            _batch_cls: &'a [u64],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<Value, PromoteCmdError>>
+        {
+            Box::pin(async move { Ok(json!({ "staged": rev })) })
+        }
+        fn promote_main_rev<'a>(
+            &'a self,
+            rev: u64,
+            _tier: BatchTier,
+            _min_binary_cl: u64,
+            _tip_task: &'a Node,
+            _batch_cls: &'a [u64],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<Value, PromoteCmdError>>
+        {
+            Box::pin(async move {
+                self.promote_calls.lock().unwrap().push(rev);
+                match self.mode.load(Ordering::SeqCst) {
+                    0 => Err(PromoteCmdError::Fatal(
+                        "promote_main exited 1: refusing to promote: dev_verified receipt /state/promoter/dev_verified.json was built from an unsubmitted/dirty pre-submit workspace".into(),
+                    )),
+                    1 => Ok(json!({ "promoted": rev })),
+                    _ => Err(PromoteCmdError::Fatal(
+                        "promote_main exited 1: post-restart /readyz timed out; automatic LKG rollback: restored 1 binary".into(),
+                    )),
+                }
+            })
+        }
+        fn rollback_main<'a>(
+            &'a self,
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.rollback_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    let mut cfg = train_test_cfg();
+    cfg.promotion.max_canary_failures = 2;
+    cfg.promotion.rollback_cmd = Some(vec!["mock-rollback".into()]);
+    let store = store_with_flywheel(cfg.clone());
+    put_flywheel_task(
+        &store,
+        "t-dirty-1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_change": "501", "file_scopes": ["plugins/flywheel/**"] }),
+    );
+    let submit = Arc::new(MockTrainHarness::default());
+    let runner = Arc::new(DirtyReceiptPromoteRunner {
+        mode: AtomicU8::new(0),
+        promote_calls: Mutex::new(Vec::new()),
+        rollback_calls: AtomicUsize::new(0),
+    });
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("agent:lead"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        submit,
+        runner.clone(),
+    );
+
+    // Repeated dirty-receipt rejections never invoke rollback, never mark rev failed or burn
+    // canary_failures/block the task, and do not churn promote_train.state version on identical diagnostic.
+    let out1 = train.run_promote_once().await.unwrap();
+    assert!(matches!(out1, PromoteStepOutcome::TempFail { ref error } if error.contains("unsubmitted/dirty")), "{out1:?}");
+    let (st1, ver1) = train.load_state().unwrap();
+    assert_eq!(runner.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(st1.consecutive_canary_failures, 0);
+    assert!(st1.failed_revs.is_empty(), "{:?}", st1.failed_revs);
+    assert!(st1.last_error.as_deref().unwrap_or("").contains("unsubmitted/dirty"));
+
+    let out2 = train.run_promote_once().await.unwrap();
+    assert!(matches!(out2, PromoteStepOutcome::TempFail { .. }), "{out2:?}");
+    let (st2, ver2) = train.load_state().unwrap();
+    assert_eq!(runner.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(st2.consecutive_canary_failures, 0);
+    assert_eq!(ver2, ver1, "unchanged dirty-receipt diagnostic must not churn state version");
+    assert_eq!(
+        store.node_get("t-dirty-1").unwrap().unwrap().body["status"],
+        json!("approved"),
+        "task must remain approved (not blocked)"
+    );
+
+    // Once a clean post-submit `dev_verified.json` is written for rev 501, it promotes cleanly.
+    runner.mode.store(1, Ordering::SeqCst);
+    let out3 = train.run_promote_once().await.unwrap();
+    assert!(matches!(out3, PromoteStepOutcome::Promoted { target_rev: 501, .. }), "{out3:?}");
+    let (st3, _) = train.load_state().unwrap();
+    assert_eq!(st3.last_promoted_rev, 501);
+    assert!(st3.last_error.is_none());
+    assert_eq!(runner.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.node_get("t-dirty-1").unwrap().unwrap().body["status"], json!("done"));
+
+    // Genuine post-swap canary failure on rev 502 still triggers rollback_main.
+    put_flywheel_task(
+        &store,
+        "t-postswap-2",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_change": "502", "file_scopes": ["plugins/flywheel/**"] }),
+    );
+    runner.mode.store(2, Ordering::SeqCst);
+    let out4 = train.run_promote_once().await.unwrap();
+    assert!(
+        !matches!(out4, PromoteStepOutcome::Promoted { .. } | PromoteStepOutcome::TempFail { .. }),
+        "{out4:?}"
+    );
+    assert_eq!(runner.rollback_calls.load(Ordering::SeqCst), 1);
+
+    // Real subprocess runner exports FLYWHEEL_PROMOTER_ISOLATED=1 to rollback_cmd on genuine
+    // post-swap failures, while skipping rollback_cmd on exit-75 dirty-receipt preflight refusal.
+    let tmp = tempfile::tempdir().unwrap();
+    let env_out = tmp.path().join("rb_env.txt");
+    let mut shell_cfg = cfg;
+    shell_cfg.promotion.diff_range_cmd = None;
+    shell_cfg.promotion.stage_dev_cmd = Some(vec!["/bin/true".into()]);
+    shell_cfg.promotion.promote_main_cmd = Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "echo 'refusing to promote: dev_verified receipt workspace_dirty=true' >&2; exit 75".into(),
+    ]);
+    shell_cfg.promotion.rollback_cmd = Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("printf '%s' \"$FLYWHEEL_PROMOTER_ISOLATED\" > '{}'", env_out.display()),
+    ]);
+    let shell_store = store_with_flywheel(shell_cfg.clone());
+    put_flywheel_task(
+        &shell_store,
+        "t-shell-1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_change": "601", "file_scopes": ["plugins/flywheel/**"] }),
+    );
+    let shell_cfg_lock = Arc::new(std::sync::RwLock::new(shell_cfg));
+    let shell_train =
+        PromoteTrain::new(shell_store, Caller::new("agent:lead"), Arc::clone(&shell_cfg_lock));
+    let pre = shell_train.run_promote_once().await.unwrap();
+    assert!(matches!(pre, PromoteStepOutcome::TempFail { .. }), "{pre:?}");
+    assert!(!env_out.exists(), "rollback_cmd must not run on preflight TempFail");
+    shell_cfg_lock.write().unwrap().promotion.promote_main_cmd = Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "echo 'post-restart /readyz failed' >&2; exit 1".into(),
+    ]);
+    let _ = shell_train.run_promote_once().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&env_out).unwrap(), "1");
+}
+
+#[tokio::test]
+async fn source_only_intake_gates_health_and_shift_left_on_opt_in_self_source() {
+    use impromptu_flywheel::{
+        handle_health_findings_triage, handle_triage_rpc, load_all_bindings, load_health_snapshots,
+        query_shift_left_status, run_health_suites, ExecutionPhase, FlywheelExecutorConfig,
+        FlywheelPipeline, FlywheelSourceConfig, HealthConfig, HealthFindingsTriageReq,
+        HealthGateMode, HealthRunReq, HealthSuiteConfig, HealthSuiteKind, PostFixRecheckScheduler,
+        ShiftLeftConfig, ShiftLeftSubscriber, SyncSourcesReq, TriageAction, TriageModeKind,
+        TriageReq, TriageState, EVENT_REVIEW_DEFECT_RECORDED, EVENT_REVIEW_FAST_TRACK_INVALIDATED,
+        EVENT_REVIEW_SHIFT_LEFT, EVENT_TRACE_FLYWHEEL_PROMOTE_TRAIN, SHIFT_LEFT_SOURCE_NAME,
+    };
+    use impromptu_store::{NodeQuery, StoreEvent};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Default config has zero sources and shift_left disabled; stock single-user has only feedback.
+    let def = FlywheelConfig::default();
+    assert!(def.sources.is_empty());
+    assert!(!def.shift_left.enabled);
+    assert!(def.active_self_source().is_none());
+    assert!(!def.is_shift_left_intake_enabled());
+    let stock = FlywheelConfig::stock_single_user();
+    stock.validate().unwrap();
+    assert_eq!(stock.sources.len(), 1);
+    assert_eq!(stock.sources[0].id, "feedback");
+    assert_eq!(stock.sources[0].effective_kind(), "store_channel");
+    assert_eq!(stock.executors.len(), 1);
+    assert_eq!(stock.executors[0].id, "impromptu");
+    assert!(stock.active_self_source().is_none());
+    assert!(!stock.is_shift_left_intake_enabled());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let write_script = |name: &str, body: &str| -> String {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p.display().to_string()
+    };
+    let ratchet_file = tmp.path().join("ratchet.toml");
+    std::fs::write(&ratchet_file, "schema_version = 1\n[metrics]\ndebt = 1.0\n").unwrap();
+    let triage_cmd = write_script(
+        "triage_suite.sh",
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s' '{\"schema_version\":1,\"suite_id\":\"arch\",\"kind\":\"static\",",
+            "\"status\":\"fail\",\"metrics\":[{\"id\":\"debt\",\"label\":\"Debt\",\"value\":5.0,\"direction\":\"down\"}],",
+            "\"violations\":[{\"gate_id\":\"G1\",\"severity\":\"error\",\"fingerprint\":\"fp-g1\",",
+            "\"path\":\"src/lib.rs\",\"summary\":\"boundary leak\"}]}'\n",
+        ),
+    );
+    let blocking_cmd = write_script(
+        "blocking_suite.sh",
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s' '{\"schema_version\":1,\"suite_id\":\"block\",\"kind\":\"static\",",
+            "\"status\":\"fail\",\"metrics\":[{\"id\":\"debt\",\"label\":\"Debt\",\"value\":3.0,\"direction\":\"down\"}],",
+            "\"violations\":[{\"gate_id\":\"B1\",\"severity\":\"error\",\"fingerprint\":\"fp-b1\",",
+            "\"path\":\"src/main.rs\",\"summary\":\"blocking regression\"}]}'\n",
+        ),
+    );
+    let exec_log = tmp.path().join("exec_dispatched.txt");
+    let custom_exec_cmd = write_script(
+        "custom_exec.sh",
+        &format!(
+            "#!/bin/sh\ncat >> '{}'\nprintf '\\n' >> '{}'\nprintf '%s' '{{\"execution_id\":\"ext-run-1\",\"phase\":\"queued\"}}'\n",
+            exec_log.display(),
+            exec_log.display()
+        ),
+    );
+
+    // 1. Legacy `shift_left.enabled = true, triage = "auto"` + `sources = [feedback]` (no `self`)
+    //    and `self.enabled = false` MUST emit 0 tasks and 0 bindings across health & shift_left.
+    let base_suites = vec![
+        HealthSuiteConfig {
+            id: "arch".into(),
+            kind: HealthSuiteKind::Static,
+            gate: HealthGateMode::Triage,
+            schedule_cron: Some("* * * * *".into()),
+            ratchet_file: Some(ratchet_file.display().to_string()),
+            check_cmd: vec![triage_cmd.clone()],
+            ..Default::default()
+        },
+        HealthSuiteConfig {
+            id: "block".into(),
+            kind: HealthSuiteKind::Static,
+            gate: HealthGateMode::Blocking,
+            schedule_cron: Some("* * * * *".into()),
+            ratchet_file: Some(ratchet_file.display().to_string()),
+            check_cmd: vec![blocking_cmd],
+            ..Default::default()
+        },
+    ];
+    for sources in [
+        vec![FlywheelSourceConfig::stock_feedback()],
+        vec![
+            FlywheelSourceConfig::stock_feedback(),
+            FlywheelSourceConfig {
+                id: "self".into(),
+                kind: Some("self".into()),
+                enabled: false,
+                triage: TriageModeKind::Auto,
+                ..Default::default()
+            },
+        ],
+    ] {
+        let cfg = FlywheelConfig {
+            enabled: true,
+            scope_channels: vec!["imp::flywheel".into()],
+            executors: vec![FlywheelExecutorConfig::stock_impromptu()],
+            sources,
+            shift_left: ShiftLeftConfig {
+                enabled: true,
+                triage: TriageModeKind::Auto,
+                min_occurrences: 2,
+                ..Default::default()
+            },
+            health: HealthConfig {
+                enabled: true,
+                suites: base_suites.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let store = store_with_flywheel(cfg.clone());
+        let owner = impromptu_store::human_caller();
+        let sys = Caller::store();
+        let t0 = 1_798_200_000_000i64;
+
+        let hr = run_health_suites(
+            &store,
+            &owner,
+            &cfg,
+            &HealthRunReq { force: true, ..Default::default() },
+            t0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hr.suites_run, 2);
+        assert_eq!(hr.triage_emitted, 0);
+        assert_eq!(load_health_snapshots(&store).unwrap().len(), 2);
+
+        let pipe = FlywheelPipeline::new(
+            store.clone(),
+            owner.clone(),
+            Arc::new(std::sync::RwLock::new(cfg.clone())),
+        );
+        let sr = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+        assert_eq!((sr.ingested, sr.dispatched, sr.health_triage_emitted), (0, 0, 0));
+
+        let sched = PostFixRecheckScheduler::new(
+            store.clone(),
+            owner.clone(),
+            Arc::new(std::sync::RwLock::new(cfg.clone())),
+        );
+        let rr = sched.run_due(t0 + 120_000).await.unwrap();
+        assert_eq!(rr.triage_emitted, 0);
+
+        let sub = ShiftLeftSubscriber::new(cfg.clone());
+        for seq in 1..=3u64 {
+            for (kind, payload) in [
+                (
+                    EVENT_REVIEW_SHIFT_LEFT,
+                    json!({
+                        "defect_class": "boundary",
+                        "count": 3,
+                        "threshold": 2,
+                        "task_ids": ["t1", "t2", "t3"],
+                        "review_ids": ["r1", "r2", "r3"],
+                        "last_seen_ms": t0 + (seq as i64) * 1000,
+                        "shift_left": true,
+                    }),
+                ),
+                (
+                    EVENT_REVIEW_DEFECT_RECORDED,
+                    json!({
+                        "task_id": format!("td-{seq}"),
+                        "verdict": "changes",
+                        "defect_class": "safety",
+                        "created_ms": t0 + (seq as i64) * 1000,
+                    }),
+                ),
+                (
+                    EVENT_REVIEW_FAST_TRACK_INVALIDATED,
+                    json!({ "task_id": format!("tf-{seq}"), "change_id": format!("c{seq}"), "scope": "ui" }),
+                ),
+                (
+                    EVENT_TRACE_FLYWHEEL_PROMOTE_TRAIN,
+                    json!({ "outcome": "rollback", "tier": "binary", "culprit_class": "test_fail", "revisions": [seq] }),
+                ),
+            ] {
+                let ev = StoreEvent {
+                    seq,
+                    kind: kind.into(),
+                    actor: "agent:reviewer".into(),
+                    target: "node:t1".into(),
+                    payload,
+                    created_at: t0 + (seq as i64) * 1000,
+                    client_op_id: None,
+                };
+                assert!(sub.process_store_event(&store, &sys, &ev, ev.created_at).await.unwrap().is_none());
+            }
+        }
+        assert!(!query_shift_left_status(&store, &cfg, t0 + 5_000).unwrap().enabled);
+        assert!(load_all_bindings(&store).unwrap().is_empty());
+        assert!(store
+            .node_query(NodeQuery { tags: vec!["task".into()], ..Default::default() })
+            .unwrap()
+            .is_empty());
+
+        // Blocking health gate still rejects closing an in-scope code task while `block` fails.
+        put_flywheel_task(
+            &store,
+            "t-gated",
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "submitted_change": "900", "file_scopes": ["src/main.rs"] }),
+        );
+        let cur = store.node_get("t-gated").unwrap().unwrap();
+        let mut done_body = cur.body.clone();
+        done_body["status"] = json!("done");
+        let err = store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("t-gated".into()),
+                    tags: vec!["task".into(), "channel:imp::flywheel".into(), "status:done".into()],
+                    body: done_body,
+                    expected_version: Some(cur.version),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("block"), "expected blocking gate error, got {err}");
+
+        // Explicit human-initiated "Create fix / triage" on a suite finding still works without `self`
+        // and survives a subsequent health run without creating extra unsolicited bindings.
+        let manual_out = handle_health_findings_triage(
+            &store,
+            &owner,
+            false,
+            &cfg,
+            &HealthFindingsTriageReq {
+                suite_id: "arch".into(),
+                action: TriageAction::Accept,
+                fingerprints: vec!["fp-g1".into()],
+                gate_id: Some("G1".into()),
+                executor: None,
+                priority: Some(1),
+                until_ms: None,
+                reason: None,
+                note: Some("explicit human fix".into()),
+                expected_version: None,
+                client_op_id: Some("op-human-fix".into()),
+                caller_principal: None,
+                store_path: None,
+                http_envelope: false,
+            },
+        )
+        .unwrap();
+        assert!(manual_out.created);
+        assert_eq!(manual_out.binding.executor_name.as_deref(), Some("impromptu"));
+        let hr_after = run_health_suites(
+            &store,
+            &owner,
+            &cfg,
+            &HealthRunReq { force: true, ..Default::default() },
+            t0 + 60_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!((hr_after.triage_emitted, hr_after.triage_resolved), (0, 0));
+        assert_eq!(load_all_bindings(&store).unwrap().len(), 1);
+
+        // Post-promote recheck after the explicit human-accepted fix promotes still emits 0
+        // unsolicited triage bindings (even with a persistent ratchet breach).
+        let disp = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+        assert_eq!(disp.dispatched, 1);
+        let fix_tid = load_all_bindings(&store).unwrap()[0]
+            .1
+            .execution_id
+            .clone()
+            .unwrap();
+        let scheduled = sched.notify_tasks_promoted(&[fix_tid], 901, t0 + 70_000);
+        assert_eq!(scheduled, vec!["arch".to_string()]);
+        let post_fix = sched.run_due(t0 + 200_000).await.unwrap();
+        assert_eq!((post_fix.suites_run, post_fix.triage_emitted), (1, 0));
+        assert_eq!(load_all_bindings(&store).unwrap().len(), 1);
+    }
+
+    // 2. Opt-in `kind = "self"` defaults to `triage = "manual"`: creates `Pending` bindings routed
+    //    to `self.executor` (never auto-dispatched even if `shift_left.triage = "auto"`), dedups,
+    //    and dispatches to `custom_cmd` only after human accept.
+    let manual_self_cfg = FlywheelConfig::from_value(&json!({
+        "executors": [
+            { "id": "impromptu", "kind": "impromptu" },
+            { "id": "custom_cmd", "kind": "command", "command": [custom_exec_cmd] },
+        ],
+        "sources": [
+            { "id": "self", "kind": "self", "executor": "custom_cmd" },
+        ],
+        "shift_left": { "triage": "auto", "min_occurrences": 2 },
+        "health": {
+            "enabled": true,
+            "suites": [{
+                "id": "arch",
+                "kind": "static",
+                "gate": "triage",
+                "check_cmd": [triage_cmd],
+            }],
+        },
+    }))
+    .unwrap();
+    assert_eq!(manual_self_cfg.sources[0].triage, TriageModeKind::Manual);
+    assert!(manual_self_cfg.is_shift_left_intake_enabled());
+    let mstore = store_with_flywheel(manual_self_cfg.clone());
+    let owner = impromptu_store::human_caller();
+    let sys = Caller::store();
+    let t0 = 1_798_210_000_000i64;
+    let mhr1 = run_health_suites(
+        &mstore,
+        &owner,
+        &manual_self_cfg,
+        &HealthRunReq { force: true, ..Default::default() },
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mhr1.triage_emitted, 1);
+    let mhr2 = run_health_suites(
+        &mstore,
+        &owner,
+        &manual_self_cfg,
+        &HealthRunReq { force: true, ..Default::default() },
+        t0 + 30_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mhr2.triage_emitted, 0, "repeat health run must dedup");
+
+    let msub = ShiftLeftSubscriber::new(manual_self_cfg.clone());
+    for (seq, tid) in [(1u64, "t-a"), (2u64, "t-b"), (3u64, "t-c")] {
+        let ev = StoreEvent {
+            seq,
+            kind: EVENT_REVIEW_DEFECT_RECORDED.into(),
+            actor: "agent:rev".into(),
+            target: format!("node:{tid}"),
+            payload: json!({
+                "task_id": tid,
+                "verdict": "changes",
+                "defect_class": "correctness",
+                "created_ms": t0 + (seq as i64) * 1000,
+            }),
+            created_at: t0 + (seq as i64) * 1000,
+            client_op_id: None,
+        };
+        let prop = msub.process_store_event(&mstore, &sys, &ev, ev.created_at).await.unwrap();
+        assert_eq!(prop.is_some(), seq == 2);
+        if let Some(p) = prop {
+            assert!(!p.auto_accepted);
+            assert!(p.task_id.is_none());
+        }
+    }
+    let mbindings = load_all_bindings(&mstore).unwrap();
+    assert_eq!(mbindings.len(), 2);
+    for (_, b) in &mbindings {
+        assert!(matches!(b.triage_state, TriageState::Pending { .. }));
+        assert_eq!(b.executor_name.as_deref(), Some("custom_cmd"));
+    }
+    let mpipe = FlywheelPipeline::new(
+        mstore.clone(),
+        owner.clone(),
+        Arc::new(std::sync::RwLock::new(manual_self_cfg.clone())),
+    );
+    let msync = mpipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!(msync.dispatched, 0);
+    assert!(!exec_log.exists());
+    assert!(mstore
+        .node_query(NodeQuery { tags: vec!["task".into()], ..Default::default() })
+        .unwrap()
+        .is_empty());
+
+    // Human accepts the health binding -> dispatches to `custom_cmd` (0 local tasks).
+    let (health_bid, health_rev) = mbindings
+        .iter()
+        .find(|(_, b)| b.source_name == "health:arch")
+        .map(|(_, b)| (b.binding_id.clone(), b.revision_fingerprint.clone()))
+        .unwrap();
+    handle_triage_rpc(
+        &mstore,
+        &owner,
+        false,
+        &manual_self_cfg,
+        &TriageReq {
+            action: TriageAction::Accept,
+            binding_id: Some(health_bid.clone()),
+            source_name: None,
+            source_item_id: None,
+            expected_revision: Some(health_rev),
+            executor: None,
+            reason: None,
+            until_ms: None,
+            status_filter: None,
+            caller_principal: None,
+        },
+    )
+    .unwrap();
+    let msync2 = mpipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!(msync2.dispatched, 1);
+    assert!(std::fs::read_to_string(&exec_log).unwrap().contains(&health_bid));
+
+    // Explicit `shift_left.enabled = false` opts out of shift-left even when `self` is enabled.
+    let sl_opt_out = FlywheelConfig::from_value(&json!({
+        "sources": [{ "id": "self", "kind": "self", "triage": "auto" }],
+        "shift_left": { "enabled": false },
+    }))
+    .unwrap();
+    assert!(sl_opt_out.active_self_source().is_some());
+    assert!(!sl_opt_out.is_shift_left_intake_enabled());
+    // Direct struct literal with default `shift_left.enabled = false` also stays disabled,
+    // and serializing/re-parsing `manual_self_cfg` preserves `shift_left.enabled = true`.
+    let sl_struct_default = FlywheelConfig {
+        sources: vec![FlywheelSourceConfig {
+            id: "self".into(),
+            kind: Some("self".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!sl_struct_default.is_shift_left_intake_enabled());
+    let round_tripped =
+        FlywheelConfig::from_value(&serde_json::to_value(&manual_self_cfg).unwrap()).unwrap();
+    assert!(round_tripped.shift_left.enabled && round_tripped.is_shift_left_intake_enabled());
+
+    // 3. Opt-in `kind = "self"` with `triage = "auto"` auto-accepts and dispatches to its executor.
+    let auto_cfg = FlywheelConfig::from_value(&json!({
+        "executors": [{ "id": "local_imp", "kind": "impromptu" }],
+        "sources": [{ "id": "self", "kind": "self", "triage": "auto", "executor": "local_imp" }],
+        "health": {
+            "enabled": true,
+            "suites": [{
+                "id": "arch",
+                "kind": "static",
+                "gate": "triage",
+                "schedule_cron": "* * * * *",
+                "check_cmd": [triage_cmd],
+            }],
+        },
+    }))
+    .unwrap();
+    let astore = store_with_flywheel(auto_cfg.clone());
+    let apipe = FlywheelPipeline::new(
+        astore.clone(),
+        owner.clone(),
+        Arc::new(std::sync::RwLock::new(auto_cfg.clone())),
+    );
+    let async_rep = apipe
+        .sync_once(&SyncSourcesReq { source_name: Some("self".into()) })
+        .await
+        .unwrap();
+    assert_eq!((async_rep.health_triage_emitted, async_rep.dispatched), (1, 1));
+    let asub = ShiftLeftSubscriber::new(auto_cfg.clone());
+    for (seq, tid) in [(1u64, "ta-1"), (2u64, "ta-2")] {
+        let ev = StoreEvent {
+            seq,
+            kind: EVENT_REVIEW_DEFECT_RECORDED.into(),
+            actor: "agent:rev".into(),
+            target: format!("node:{tid}"),
+            payload: json!({
+                "task_id": tid,
+                "verdict": "changes",
+                "defect_class": "hygiene",
+                "created_ms": t0 + (seq as i64) * 1000,
+            }),
+            created_at: t0 + (seq as i64) * 1000,
+            client_op_id: None,
+        };
+        let p = asub.process_store_event(&astore, &sys, &ev, ev.created_at).await.unwrap();
+        if seq == 2 {
+            let p = p.expect("auto self source must auto-dispatch shift-left proposal");
+            assert!(p.auto_accepted);
+            let tid = p.task_id.expect("auto task created");
+            let tnode = astore.node_get(&tid).unwrap().unwrap();
+            assert_eq!(tnode.body["executor"], "local_imp");
+        }
+    }
+    let abindings = load_all_bindings(&astore).unwrap();
+    assert_eq!(abindings.len(), 2);
+    assert!(abindings.iter().any(|(_, b)| b.source_name == SHIFT_LEFT_SOURCE_NAME
+        && b.execution_phase == ExecutionPhase::Queued
+        && b.executor_name.as_deref() == Some("local_imp")));
+    assert!(abindings.iter().any(|(_, b)| b.source_name == "health:arch"
+        && b.execution_phase == ExecutionPhase::Queued
+        && b.executor_name.as_deref() == Some("local_imp")));
+}
+
+#[tokio::test]
+async fn stack_layers_merge_sources_and_executors_by_id_with_provenance_and_validation() {
+    use impromptu_core::plugin::{CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD};
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_flywheel::{
+        build_triage_list_payload, run_plugin_io_with_store, TriageModeKind,
+        METHOD_FLYWHEEL_TRIAGE,
+    };
+    use impromptu_turn::contract::METHOD_PLUGIN_HELLO;
+    use tokio::io::BufReader;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base");
+    let org_dir = tmp.path().join("org");
+    let user_dir = tmp.path().join("user");
+    for d in [&base_dir, &org_dir, &user_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tok = tmp.path().join("gh.tok");
+    std::fs::write(&tok, "test-token\n").unwrap();
+    let tok_s = tok.display().to_string();
+
+    std::fs::write(
+        base_dir.join("config.toml"),
+        concat!(
+            "[plugins.flywheel]\n",
+            "scope_channels = [\"imp::flywheel\"]\n",
+            "[[plugins.flywheel.executors]]\n",
+            "id = \"impromptu\"\nlabel = \"Impromptu Base\"\nkind = \"impromptu\"\n",
+            "[[plugins.flywheel.executors]]\n",
+            "id = \"legacy_exec\"\nlabel = \"Legacy\"\nkind = \"command\"\ncommand = [\"/bin/true\"]\n",
+            "[[plugins.flywheel.sources]]\n",
+            "id = \"feedback\"\nlabel = \"Feedback\"\nkind = \"store_channel\"\nchannel = \"imp::flywheel\"\ntriage = \"trusted_owners\"\nexecutor = \"impromptu\"\n",
+            "[[plugins.flywheel.sources]]\n",
+            "id = \"legacy_feed\"\nlabel = \"Legacy Feed\"\nkind = \"command\"\ncommand = [\"/bin/true\"]\ntriage = \"manual\"\nexecutor = \"legacy_exec\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        org_dir.join("config.toml"),
+        format!(
+            concat!(
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"org_runner\"\nlabel = \"Org Runner\"\nkind = \"external\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"feedback\"\nlabel = \"Org Feedback\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"org_issues\"\nlabel = \"Org Issues\"\nkind = \"github_issues\"\nrepo = \"example-org/widget\"\ngithub_token_file = {tok:?}\ntriage = \"auto\"\nexecutor = \"impromptu\"\n",
+            ),
+            tok = tok_s
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        user_dir.join("config.toml"),
+        format!(
+            concat!(
+                "[ui]\nuser_name = \"localdev\"\n",
+                "[[plugins.flywheel.executors]]\n",
+                "id = \"legacy_exec\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"legacy_feed\"\nenabled = false\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"org_issues\"\ntriage = \"manual\"\nexecutor = \"org_runner\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"oss_issues\"\nlabel = \"OSS Issues\"\nkind = \"github_issues\"\nrepo = \"example-org/project\"\ngithub_token_file = {tok:?}\ntriage = \"manual\"\nexecutor = \"impromptu\"\n",
+                "[[plugins.flywheel.sources]]\n",
+                "id = \"self\"\nlabel = \"Self Health\"\nkind = \"self\"\nexecutor = \"impromptu\"\n",
+            ),
+            tok = tok_s
+        ),
+    )
+    .unwrap();
+    let root_cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &root_cfg,
+        format!(
+            concat!(
+                "[[stack]]\nlabel = \"base\"\npath = {base:?}\n",
+                "[[stack]]\nlabel = \"org\"\npath = {org:?}\n",
+                "[[stack]]\nlabel = \"user\"\npath = {user:?}\n",
+                "[plugins.flywheel]\nshow_in_chat = false\n",
+            ),
+            base = base_dir.display().to_string(),
+            org = org_dir.display().to_string(),
+            user = user_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let cfg = FlywheelConfig::from_config_path_with_stack(&root_cfg, None).unwrap();
+    assert!(!cfg.show_in_chat);
+    assert_eq!(cfg.instance_owner.as_deref(), Some("human:localdev"));
+    assert!(cfg.active_self_source().is_some());
+
+    let execs = cfg.resolved_executors();
+    assert_eq!(
+        execs.iter().map(|e| (e.id.as_str(), e.kind.as_str(), e.enabled, e.stack_layer.as_deref())).collect::<Vec<_>>(),
+        vec![
+            ("impromptu", "impromptu", true, Some("base")),
+            ("legacy_exec", "command", false, Some("user")),
+            ("org_runner", "external", true, Some("org")),
+        ]
+    );
+    assert_eq!(execs[1].shadowed_layers, vec!["base"]);
+
+    let srcs = cfg.resolved_sources();
+    assert_eq!(
+        srcs.iter()
+            .map(|s| (
+                s.id.as_str(),
+                s.kind.as_str(),
+                s.triage,
+                s.executor.as_str(),
+                s.enabled,
+                s.stack_layer.as_deref(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("feedback", "store_channel", TriageModeKind::TrustedOwners, "impromptu", true, Some("org")),
+            ("legacy_feed", "command", TriageModeKind::Manual, "legacy_exec", false, Some("user")),
+            ("org_issues", "github_issues", TriageModeKind::Manual, "org_runner", true, Some("user")),
+            ("oss_issues", "github_issues", TriageModeKind::Manual, "impromptu", true, Some("user")),
+            ("self", "self", TriageModeKind::Manual, "impromptu", true, Some("user")),
+        ]
+    );
+    assert_eq!(srcs[0].label, "Org Feedback");
+    assert_eq!(srcs[0].shadowed_layers, vec!["base"]);
+    assert_eq!(srcs[1].shadowed_layers, vec!["base"]);
+    assert_eq!(srcs[2].shadowed_layers, vec!["org"]);
+    assert_eq!(cfg.sources[0].channel.as_deref(), Some("imp::flywheel"));
+    assert_eq!(cfg.sources[2].repo.as_deref(), Some("example-org/widget"));
+
+    let store = impromptu_store::in_memory_store();
+    let payload = build_triage_list_payload(&store, &cfg, Some("pending"), None).unwrap();
+    let p_execs: Vec<&str> = payload["executors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(p_execs, vec!["impromptu", "org_runner"]);
+    let fb_proj = payload["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "feedback")
+        .unwrap();
+    assert_eq!(fb_proj["stack_layer"], "org");
+    assert_eq!(fb_proj["shadowed_layers"], json!(["base"]));
+    assert_eq!(fb_proj["triage"], "trusted_owners");
+    assert_eq!(fb_proj["executor"], "impromptu");
+
+    // OOP `hello` + `config/reload` preserve ID-keyed stack merge even when host sends
+    // array-replaced `sources`/`executors` from `core::stack::merge_config_leaf_keys`.
+    let (cw, sr) = tokio::io::duplex(64 * 1024);
+    let (sw, cr) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(run_plugin_io_with_store(
+        BufReader::new(sr),
+        sw,
+        store.clone(),
+        impromptu_store::human_caller(),
+        FlywheelConfig::default(),
+    ));
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    let array_replaced = json!({
+        "sources": [{ "id": "self", "kind": "self", "executor": "impromptu" }],
+        "executors": [{ "id": "legacy_exec", "enabled": false }],
+    });
+    let group_configs = json!({
+        "flywheel": { "enabled": true, "config": array_replaced },
+    });
+    peer.call(
+        METHOD_PLUGIN_HELLO,
+        json!({
+            "rpc_version": CORE_PLUGIN_RPC_VERSION,
+            "agent_id": "ui-plugin-host",
+            "config": array_replaced,
+            "group_configs": group_configs,
+            "host": { "config_path": root_cfg },
+        }),
+        Some(Duration::from_secs(5)),
+        None,
+    )
+    .await
+    .unwrap();
+    let list1: Value = peer
+        .call(
+            METHOD_FLYWHEEL_TRIAGE,
+            json!({ "action": "list", "status_filter": "pending", "detailed": true }),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let ui1 = &list1["ui_payload"];
+    assert_eq!(ui1["sources"].as_array().unwrap().len(), 5, "list1={list1}");
+    assert_eq!(ui1["executors"].as_array().unwrap().len(), 2, "list1={list1}");
+    let legacy_row = ui1["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "legacy_feed")
+        .unwrap();
+    assert_eq!(legacy_row["enabled"], false);
+    assert_eq!(legacy_row["stack_layer"], "user");
+    assert_eq!(legacy_row["shadowed_layers"], json!(["base"]));
+
+    // Hot-reload after editing `user/config.toml` picks up updated layer config & provenance.
+    let updated_user = std::fs::read_to_string(user_dir.join("config.toml"))
+        .unwrap()
+        .replace(
+            "id = \"self\"\nlabel = \"Self Health\"",
+            "id = \"self\"\nlabel = \"Self Auto\"\ntriage = \"auto\"",
+        );
+    std::fs::write(user_dir.join("config.toml"), updated_user).unwrap();
+    peer.call(
+        METHOD_CONFIG_RELOAD,
+        json!({ "config": array_replaced, "group_configs": group_configs }),
+        Some(Duration::from_secs(5)),
+        None,
+    )
+    .await
+    .unwrap();
+    let list2: Value = peer
+        .call(
+            METHOD_FLYWHEEL_TRIAGE,
+            json!({ "action": "list", "status_filter": "pending", "detailed": true }),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let self_row = list2["ui_payload"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "self")
+        .unwrap();
+    assert_eq!(self_row["triage"], "auto");
+    assert_eq!(self_row["stack_layer"], "user");
+    drop(peer);
+    srv.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+
+    // Fail-closed validation: intra-layer duplicate IDs, dangling/disabled executor refs,
+    // all-disabled executors, and invalid `self` triage mode.
+    let dup_src = FlywheelConfig::from_labeled_layers(&[(
+        "user",
+        &json!({ "sources": [{ "id": "fb" }, { "id": "FB" }] }),
+    )])
+    .unwrap_err();
+    assert!(dup_src.contains("duplicate") && dup_src.contains("user"), "{dup_src}");
+
+    let dup_exec = FlywheelConfig::from_labeled_layers(&[(
+        "base",
+        &json!({ "executors": [{ "id": "imp" }, { "id": "IMP" }] }),
+    )])
+    .unwrap_err();
+    assert!(dup_exec.contains("duplicate") && dup_exec.contains("base"), "{dup_exec}");
+
+    let dangling_nonempty = FlywheelConfig::from_labeled_layers(&[
+        ("base", &json!({ "executors": [{ "id": "impromptu", "kind": "impromptu" }] })),
+        ("user", &json!({ "sources": [{ "id": "fb", "executor": "missing_exec" }] })),
+    ])
+    .unwrap_err();
+    assert!(dangling_nonempty.contains("missing_exec"), "{dangling_nonempty}");
+
+    let dangling_empty = FlywheelConfig::from_value(&json!({
+        "sources": [{ "id": "fb", "executor": "missing_exec" }],
+    }))
+    .unwrap_err();
+    assert!(dangling_empty.contains("missing_exec"), "{dangling_empty}");
+
+    let disabled_exec = FlywheelConfig::from_labeled_layers(&[
+        (
+            "base",
+            &json!({
+                "executors": [
+                    { "id": "impromptu", "kind": "impromptu" },
+                    { "id": "alt", "kind": "external" },
+                ],
+                "sources": [{ "id": "fb", "executor": "alt" }],
+            }),
+        ),
+        ("user", &json!({ "executors": [{ "id": "alt", "enabled": false }] })),
+    ])
+    .unwrap_err();
+    assert!(disabled_exec.contains("disabled"), "{disabled_exec}");
+
+    let all_disabled_exec = FlywheelConfig::from_value(&json!({
+        "executors": [{ "id": "impromptu", "kind": "impromptu", "enabled": false }],
+        "sources": [{ "id": "fb", "kind": "store_channel" }],
+    }))
+    .unwrap_err();
+    assert!(all_disabled_exec.contains("no enabled executor"), "{all_disabled_exec}");
+
+    let invalid_self_triage = FlywheelConfig::from_value(&json!({
+        "sources": [{ "id": "self", "kind": "self", "triage": "trusted_owners" }],
+    }))
+    .unwrap_err();
+    assert!(invalid_self_triage.contains("self"), "{invalid_self_triage}");
+
+    let gh_empty_trusted = FlywheelConfig::from_value(&json!({
+        "sources": [{
+            "id": "gh",
+            "kind": "github_issues",
+            "repo": "example-org/project",
+            "triage": "trusted_owners",
+        }],
+    }))
+    .unwrap_err();
+    assert!(gh_empty_trusted.contains("trusted_authors"), "{gh_empty_trusted}");
+}
+
+#[tokio::test]
+async fn owner_scoped_feedback_auto_accepts_only_authenticated_owner_and_scopes_cleanly() {
+    use impromptu_flywheel::{
+        load_all_bindings, ExecutionPhase, FlywheelPipeline, SyncSourcesReq, TriageState,
+    };
+
+    let mut cfg = FlywheelConfig::stock_single_user().with_instance_owner(Some("localdev"));
+    cfg.scope_repos = vec!["impromptu".into()];
+    cfg.validate().unwrap();
+
+    // Non-Impromptu tasks remain strictly out of scope.
+    assert!(!cfg.is_task_in_scope(
+        &["task".into(), "channel:cos".into()],
+        &json!({ "title": "Other channel", "channel": "cos" }),
+    ));
+    assert!(!cfg.is_task_in_scope(
+        &["task".into(), "channel:imp::flywheel".into(), "repo:other-org/other-app".into()],
+        &json!({ "title": "Other repo", "channel": "imp::flywheel" }),
+    ));
+    assert!(cfg.is_task_in_scope(
+        &["task".into(), "channel:imp::flywheel".into()],
+        &json!({ "title": "In-scope feedback task", "channel": "imp::flywheel", "flywheel": true }),
+    ));
+
+    let store = store_with_flywheel(cfg.clone());
+    let owner = impromptu_store::human_caller();
+    let localdev = Caller::human("localdev").unwrap();
+    let stranger = Caller::human("stranger").unwrap();
+    let agent = Caller::agent("worker-1").unwrap();
+    let sys = Caller::store();
+
+    let put_fb = |caller: &Caller, id: &str, ch: &str, body: Value| {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["feedback".into(), "status:open".into(), format!("channel:{ch}")],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // Trusted owner posts (stock `human:owner`, UI-resolved `human:localdev`, and authenticated `human:localdev`).
+    put_fb(&owner, "fb-owner", "imp::flywheel", json!({ "title": "Owner direct", "body": "Fix button" }));
+    put_fb(
+        &owner,
+        "fb-owner-ui",
+        "imp::flywheel",
+        json!({ "title": "Owner UI handle", "body": "Fix header", "author": "human:localdev" }),
+    );
+    put_fb(
+        &localdev,
+        "fb-localdev",
+        "imp::flywheel",
+        json!({ "title": "Owner principal", "body": "Fix modal" }),
+    );
+
+    // Untrusted posts that MUST stay fail-closed (Pending, 0 tasks).
+    put_fb(
+        &agent,
+        "fb-agent-spoof",
+        "imp::flywheel",
+        json!({ "title": "Agent spoof", "body": "Do X", "author": "human:owner" }),
+    );
+    put_fb(
+        &sys,
+        "fb-store-spoof",
+        "imp::flywheel",
+        json!({ "title": "Store spoof", "body": "Do Y", "author": "human:owner" }),
+    );
+    put_fb(
+        &stranger,
+        "fb-other-human",
+        "imp::flywheel",
+        json!({ "title": "Other human", "body": "Do Z", "author": "human:owner" }),
+    );
+    put_fb(
+        &owner,
+        "fb-ui-other",
+        "imp::flywheel",
+        json!({ "title": "UI other human", "body": "Do W", "author": "human:stranger" }),
+    );
+    put_fb(
+        &owner,
+        "fb-anon",
+        "imp::flywheel",
+        json!({ "title": "Anonymous", "body": "Do Q", "author": "anonymous" }),
+    );
+    put_fb(
+        &owner,
+        "fb-ui-agent",
+        "imp::flywheel",
+        json!({ "title": "UI agent", "body": "Do R", "author": "agent:helper" }),
+    );
+    // Out-of-scope channel feedback + unrelated task MUST stay untouched.
+    put_fb(&owner, "fb-cos", "cos", json!({ "title": "Other channel fb", "body": "Ignore" }));
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("task-unrelated".into()),
+                tags: vec!["task".into(), "channel:cos".into(), "status:todo".into()],
+                body: json!({ "title": "Unrelated task", "channel": "cos", "status": "todo" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let pipe = FlywheelPipeline::new(
+        store.clone(),
+        owner.clone(),
+        Arc::new(std::sync::RwLock::new(cfg)),
+    );
+    let rep = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(rep.ingested, 9);
+    assert_eq!(rep.dispatched, 3);
+
+    let by_sid: std::collections::HashMap<String, _> = load_all_bindings(&store)
+        .unwrap()
+        .into_iter()
+        .map(|(_, b)| (b.source_item_id.clone(), b))
+        .collect();
+    assert!(!by_sid.contains_key("fb-cos"));
+    for accepted_id in ["fb-owner", "fb-owner-ui", "fb-localdev"] {
+        let b = &by_sid[accepted_id];
+        assert!(matches!(b.triage_state, TriageState::Accepted { .. }), "{accepted_id}: {b:?}");
+        assert_eq!(b.executor_name.as_deref(), Some("impromptu"));
+        assert_eq!(b.execution_phase, ExecutionPhase::Queued);
+        let tid = b.execution_id.as_deref().unwrap();
+        let tnode = store.node_get(tid).unwrap().unwrap();
+        assert_eq!(tnode.body["executor"], "impromptu");
+        assert_eq!(tnode.body["channel"], "imp::flywheel");
+    }
+    for held_id in [
+        "fb-agent-spoof",
+        "fb-store-spoof",
+        "fb-other-human",
+        "fb-ui-other",
+        "fb-anon",
+        "fb-ui-agent",
+    ] {
+        let b = &by_sid[held_id];
+        assert!(matches!(b.triage_state, TriageState::Pending { .. }), "{held_id}: {b:?}");
+        assert!(b.execution_id.is_none(), "{held_id} must not spawn a task");
+    }
+    assert_eq!(store.node_get("task-unrelated").unwrap().unwrap().version, 1);
+
+    // Even with `triage = "auto"` on `store_channel`, only the authenticated owner auto-accepts;
+    // agent, store, anonymous, and other-human posts stay Pending.
+    let auto_fb_cfg = FlywheelConfig::from_value(&json!({
+        "sources": [{
+            "id": "feedback",
+            "kind": "store_channel",
+            "channel": "imp::flywheel",
+            "triage": "auto",
+        }],
+    }))
+    .unwrap()
+    .with_instance_owner(Some("localdev"));
+    let store2 = store_with_flywheel(auto_fb_cfg.clone());
+    for (caller, id, extra) in [
+        (&agent, "fb-a", json!({ "title": "A", "body": "a" })),
+        (&sys, "fb-s", json!({ "title": "S", "body": "s" })),
+        (&owner, "fb-anon2", json!({ "title": "N", "body": "n", "author": "anonymous" })),
+        (&stranger, "fb-other2", json!({ "title": "O", "body": "o", "author": "human:owner" })),
+        (&localdev, "fb-owner2", json!({ "title": "OK", "body": "owner auto" })),
+    ] {
+        store2
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["feedback".into(), "status:open".into(), "channel:imp::flywheel".into()],
+                    body: extra,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    let pipe2 = FlywheelPipeline::new(
+        store2.clone(),
+        owner,
+        Arc::new(std::sync::RwLock::new(auto_fb_cfg)),
+    );
+    let rep2 = pipe2.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!((rep2.ingested, rep2.dispatched), (5, 1));
+    let auto_by_sid: std::collections::HashMap<String, _> = load_all_bindings(&store2)
+        .unwrap()
+        .into_iter()
+        .map(|(_, b)| (b.source_item_id.clone(), b))
+        .collect();
+    assert!(matches!(auto_by_sid["fb-owner2"].triage_state, TriageState::Accepted { .. }));
+    for held in ["fb-a", "fb-s", "fb-anon2", "fb-other2"] {
+        assert!(matches!(auto_by_sid[held].triage_state, TriageState::Pending { .. }), "{held}");
+    }
+}
+

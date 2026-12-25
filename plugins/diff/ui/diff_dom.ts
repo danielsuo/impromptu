@@ -390,7 +390,7 @@ export function createChromeEmitter(page: HTMLElement, enabled: boolean, signal:
 export interface DiffKeyHandlers {
   readonly isActive: () => boolean;
   readonly hasSnapshot: () => boolean;
-  readonly onEscape: () => boolean;
+  readonly onEscape: (opts?: { readonly nonEmptyEditable?: boolean; readonly fromShell?: boolean }) => boolean;
   readonly onPickerKey?: (ev: KeyboardEvent) => void;
   readonly stepComment: (delta: -1 | 1, unresolvedOnly: boolean) => void;
   readonly expandContext: () => void;
@@ -404,12 +404,17 @@ export interface DiffKeyHandlers {
 export function bindDiffKeys(doc: Document, signal: AbortSignal, cb: DiffCallbacks, h: DiffKeyHandlers): void {
   doc.addEventListener('imp-workbench-escape', (ev) => {
     if (!h.isActive() || ev.defaultPrevented || hasOpenOverlay(doc)) return;
-    if (h.onEscape()) ev.preventDefault();
+    const d = (ev as CustomEvent<{ nonEmptyEditable?: boolean }>).detail;
+    if (h.onEscape({ nonEmptyEditable: Boolean(d?.nonEmptyEditable), fromShell: true })) ev.preventDefault();
   }, { signal });
   doc.addEventListener('keydown', (ev) => {
     if (!h.isActive() || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === 'Escape') {
-      if (!ev.shiftKey && !hasOpenOverlay(doc) && h.onEscape()) ev.preventDefault();
+      if (!ev.shiftKey && !hasOpenOverlay(doc)) {
+        const ae = doc.activeElement;
+        const nonEmptyEditable = isEditableElement(ae) && !ae?.closest?.('imp-filter-box');
+        if (h.onEscape({ nonEmptyEditable, fromShell: false })) ev.preventDefault();
+      }
       return;
     }
     if (isEditableElement(doc.activeElement) || hasOpenOverlay(doc)) return;
@@ -749,7 +754,7 @@ export function createDiffHostEnv(
       const s = ctx.params.peek()['selfId'];
       return (typeof s === 'string' && s.trim()) || host?.getViewerUserName?.() || '';
     },
-    getSeq: () => ctx.state.sync?.peek().lastSeq ?? 0,
+    getSeq: () => 0,
     canPrefetch,
     onPurge,
   };
@@ -820,15 +825,16 @@ export function bindViewport(doc: Document, win: Window | null, signal: AbortSig
   return sync;
 }
 
+const DIFF_ID_PREFIXES = ['dcmt-', 'drev:', 'dtour:', 'dprog:'] as const;
 const DIFF_WATCH_TAGS = new Set(['diff_review', 'diff_comment', 'diff_tour', 'diff_progress']);
 const stripNode = (id: string): string => (id.startsWith('node:') ? id.slice(5) : id);
 const isDiffNodeId = (raw: string, linked: ReadonlySet<string>): boolean => {
   const id = stripNode(raw);
-  return id.startsWith('dcmt-') || id.startsWith('drev:') || id.startsWith('dtour:') || id.startsWith('dprog:') || linked.has(id);
+  return DIFF_ID_PREFIXES.some((p) => id.startsWith(p)) || linked.has(id);
 };
 
 /** Returns true iff a Store sync delta can affect Diff Mode review, comment, progress, tour, or linked-task state. */
-export function isDiffRelevantDelta(ev: DiffStoreDeltaEvent, linkedTaskIds: ReadonlySet<string>): boolean {
+export function isDiffRelevantDelta(ev: DiffStoreDeltaEvent | import('@imp/core/widgets').ScopedDeltaEvent, linkedTaskIds: ReadonlySet<string>): boolean {
   if (ev.kind === 'resync') return true;
   for (const op of ev.ops) {
     switch (op.kind) {
@@ -836,11 +842,13 @@ export function isDiffRelevantDelta(ev: DiffStoreDeltaEvent, linkedTaskIds: Read
         if (isDiffNodeId(op.node.id, linkedTaskIds) || op.node.tags.some((t) => DIFF_WATCH_TAGS.has(t))) return true;
         break;
       case 'set_tags':
-        if (isDiffNodeId(op.id, linkedTaskIds) || op.tags.some((t) => DIFF_WATCH_TAGS.has(t))) return true;
+        if (isDiffNodeId(op.id, linkedTaskIds) || op.tags.some((t) => DIFF_WATCH_TAGS.has(t)) || op.delta?.some((t) => DIFF_WATCH_TAGS.has(t))) return true;
         break;
       case 'patch_node':
-      case 'delete_node':
         if (isDiffNodeId(op.id, linkedTaskIds)) return true;
+        break;
+      case 'delete_node':
+        if (isDiffNodeId(op.id, linkedTaskIds) || op.tags?.some((t) => DIFF_WATCH_TAGS.has(t))) return true;
         break;
       case 'put_edge':
         if (isDiffNodeId(op.edge.src, linkedTaskIds) || isDiffNodeId(op.edge.dst, linkedTaskIds)) return true;
@@ -910,7 +918,18 @@ export function bindDiffLifecycle(
     ? h.subscribeStoreDelta((ev) => {
         if (!ctx.signal.aborted && isDiffRelevantDelta(ev, h.getLinkedTaskIds?.() ?? emptyIds)) queueSse();
       }, ctx.signal)
-    : null;
+    : ctx.subscribeScopedDelta?.(
+        {
+          prefixes: [...DIFF_ID_PREFIXES, 'diff:', 'diff_', 'task:', 'task-'],
+          excludePrefixes: ['agent:', 'blob:', 'lock-', 'state:'],
+          tags: [...DIFF_WATCH_TAGS, 'diff_snapshot', 'diff_reviewed', 'diff:', 'task'],
+          eventKinds: ['diff.'],
+        },
+        (ev) => {
+          if (!ctx.signal.aborted && isDiffRelevantDelta(ev, h.getLinkedTaskIds?.() ?? emptyIds)) queueSse();
+        },
+        ctx.signal,
+      ) ?? null;
   if (stopDelta) {
     doc.addEventListener('visibilitychange', () => { if (hiddenDirty && doc.visibilityState !== 'hidden') queueSse(); }, { signal: ctx.signal });
   }
@@ -927,29 +946,30 @@ export function bindDiffLifecycle(
     if (hiddenDirty) queueSse();
     h.onSameSnapshot(prev, next);
   });
-  let seenSeq = ctx.state.sync?.peek().lastSeq ?? 0;
+  let seenEpoch = ctx.state.sync?.peek().storeEpoch ?? 0;
   let seenOff = ctx.state.sync?.peek().phase === 'offline' || h.getNav()?.onLine === false;
   const stopSync = effect(() => {
     const sync = ctx.state.sync?.value;
-    const seq = sync?.lastSeq ?? 0;
+    const ep = sync?.storeEpoch ?? 0;
     const off = sync?.phase === 'offline' || h.getNav()?.onLine === false;
     const ar = Boolean(sync?.authRequired);
     if (ar !== h.isAuthRequired()) {
-      h.setAuthRequired(ar); seenOff = off; hiddenDirty = false;
+      h.setAuthRequired(ar); seenOff = off; seenEpoch = ep; hiddenDirty = false;
       if (ar) { h.onAuthWipe(); return; }
       h.syncScope();
       if (h.isActive()) h.onReload(); else h.onMarkReload();
       return;
     }
-    if (h.syncScope()) {
-      seenOff = off; seenSeq = seq; hiddenDirty = false;
+    if (h.syncScope() || ep !== seenEpoch) {
+      seenOff = off; seenEpoch = ep; hiddenDirty = false;
       if (!ar && h.isActive()) h.onReload();
       return;
     }
-    if (off !== seenOff) { seenOff = off; h.onOfflineChange(off); }
-    if (!stopDelta && seq > 0 && seq !== seenSeq) {
-      seenSeq = seq;
-      queueSse();
+    if (off !== seenOff) {
+      const wasOff = seenOff;
+      seenOff = off;
+      h.onOfflineChange(off);
+      if (wasOff && !off) queueSse();
     }
   });
   return { cancelSse, stop: (): void => { cancelSse(); stopDelta?.(); unsubParams(); stopSync(); } };

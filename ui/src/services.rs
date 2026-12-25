@@ -923,15 +923,34 @@ pub(crate) struct SettingsCacheSlot {
     pub cached_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsCacheView {
+    All,
+    Values,
+    Schema,
+    Raw,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SettingsCacheKey {
-    pub is_raw: bool,
+    pub view: SettingsCacheView,
     pub user_path: Option<PathBuf>,
     pub bundle_path: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub active_role: Option<String>,
     pub allow_restart: bool,
     pub overrides_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PluginSetupCacheKey {
+    pub store_path: PathBuf,
+    pub store_id: String,
+    pub config_path: Option<PathBuf>,
+    pub user_path: Option<PathBuf>,
+    pub bundle_path: Option<PathBuf>,
+    pub secret_state_dir: PathBuf,
+    pub roots_hash: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -976,7 +995,7 @@ pub(crate) struct SettingsMetaArgs<'a> {
     pub protected_paths: &'a [PathBuf],
     pub host: &'a impromptu_services::plugin_host::PluginHost,
     pub eff: Option<&'a Path>,
-    pub is_raw: bool,
+    pub view: SettingsCacheView,
 }
 
 pub(crate) struct SettingsSlotArgs<'a> {
@@ -1008,7 +1027,7 @@ pub(crate) fn build_settings_cache_key(a: &SettingsMetaArgs<'_>) -> SettingsCach
     )
         .hash(&mut kh);
     SettingsCacheKey {
-        is_raw: a.is_raw,
+        view: a.view,
         user_path: a.user_path.map(Path::to_path_buf),
         bundle_path: a.bundle_path.map(Path::to_path_buf),
         config_path: a.cfg.config_path.clone(),
@@ -1159,6 +1178,213 @@ pub(crate) fn settings_private_etag_response(
     )
 }
 
+const SETTINGS_SCHEMA_STRIP_KEYS: &[&str] = &[
+    "effectiveValue",
+    "userValue",
+    "secretState",
+    "source",
+    "sourceLabel",
+    "lockReason",
+    "locked",
+    "modified",
+    "pendingRestart",
+];
+
+fn ordered_settings_fields(
+    snap: &impromptu_services::settings::SettingsSnapshot,
+) -> Vec<&impromptu_services::settings::SettingFieldView> {
+    snap.sections
+        .iter()
+        .flat_map(|s| s.enabled_field.iter().chain(s.fields.iter()))
+        .collect()
+}
+
+struct Fnv1aWriter(u64);
+
+impl std::io::Write for Fnv1aWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compute_settings_schema_hash(
+    stripped_sections: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let mut w = Fnv1aWriter(0xcbf2_9ce4_8422_2325);
+    serde_json::to_writer(&mut w, stripped_sections)?;
+    Ok(format!("{:016x}", w.0))
+}
+
+fn strip_settings_schema_field(v: &mut serde_json::Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    let is_secret = obj.contains_key("secretState");
+    for k in SETTINGS_SCHEMA_STRIP_KEYS {
+        obj.remove(*k);
+    }
+    if is_secret {
+        obj.insert("secret".into(), serde_json::Value::Bool(true));
+    }
+}
+
+fn strip_settings_schema_sections(
+    snap: &impromptu_services::settings::SettingsSnapshot,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut sections = serde_json::to_value(&snap.sections)?;
+    if let Some(arr) = sections.as_array_mut() {
+        for sec in arr.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            if let Some(ef) = sec.get_mut("enabledField") {
+                strip_settings_schema_field(ef);
+            }
+            if let Some(fs) = sec.get_mut("fields").and_then(serde_json::Value::as_array_mut) {
+                fs.iter_mut().for_each(strip_settings_schema_field);
+            }
+        }
+    }
+    Ok(sections)
+}
+
+/// Projects `GET /api/settings?view=schema` (static catalog + defaults, zero live values/secrets)
+/// so its ETag stays `304` across user value edits.
+pub(crate) fn project_settings_schema(
+    snap: &impromptu_services::settings::SettingsSnapshot,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let sections = strip_settings_schema_sections(snap)?;
+    let schema_hash = compute_settings_schema_hash(&sections)?;
+    Ok(serde_json::json!({
+        "view": "schema",
+        "schemaHash": schema_hash,
+        "sections": sections,
+    }))
+}
+
+fn overlay_modified_setting_children(
+    f: &impromptu_services::settings::SettingFieldView,
+    fields: &[&impromptu_services::settings::SettingFieldView],
+) -> Option<serde_json::Value> {
+    if !matches!(f.effective_value, Some(serde_json::Value::Object(_))) {
+        return None;
+    }
+    let pref = format!("{}.", f.path);
+    let mut kids: Vec<_> = fields.iter().copied().filter(|c| c.path.starts_with(&pref)).collect();
+    if kids.is_empty() {
+        return None;
+    }
+    kids.sort_by_key(|c| c.path.len());
+    let mut base = serde_json::Map::new();
+    for c in kids {
+        if !c.modified {
+            continue;
+        }
+        let Some(ref val) = c.effective_value else { continue };
+        let segs: Vec<String> = c.path[pref.len()..].split('.').map(str::to_string).collect();
+        impromptu_services::settings::insert_segments(&mut base, &segs, val.clone());
+    }
+    Some(serde_json::Value::Object(base))
+}
+
+/// Projects `GET /api/settings?view=values`: compact 2-level prefix-grouped non-default values,
+/// sparse provenance/lock/configured-secret metadata, and `schemaHash`-keyed `userDefaults`
+/// ordinals so merging with `?view=schema` reproduces the full `SettingsSnapshot` losslessly.
+pub(crate) fn project_settings_values(
+    snap: &impromptu_services::settings::SettingsSnapshot,
+) -> Result<serde_json::Value, serde_json::Error> {
+    use impromptu_services::settings::{SecretSource, SettingSource};
+    use serde_json::{json, Map, Value};
+    let schema_hash = compute_settings_schema_hash(&strip_settings_schema_sections(snap)?)?;
+    let fields = ordered_settings_fields(snap);
+    let mut values: std::collections::BTreeMap<String, Map<String, Value>> =
+        std::collections::BTreeMap::new();
+    let mut meta = Map::new();
+    let mut user_defaults = Vec::new();
+    for (idx, f) in fields.iter().enumerate() {
+        let is_sec = f.secret_state.is_some();
+        let ev = f.effective_value.as_ref();
+        let differs = !is_sec && ev.is_some_and(|v| v != &f.default_value);
+        let ov = if !is_sec && f.modified {
+            overlay_modified_setting_children(f, &fields)
+        } else {
+            None
+        };
+        let redundant = ov.as_ref().is_some_and(|o| ev == Some(o));
+        let force_boot = !is_sec
+            && f.source != SettingSource::Default
+            && matches!(
+                f.path.as_str(),
+                "ui.theme" | "ui.color_scheme" | "ui.contrast" | "ui.density"
+            );
+        let in_vals = (differs && !redundant)
+            || (ov.is_some() && !redundant && ev.is_some())
+            || (force_boot && ev.is_some());
+        if let (true, Some(v)) = (in_vals, ev) {
+            let (pref, leaf) = f.path.rsplit_once('.').unwrap_or(("", f.path.as_str()));
+            values.entry(pref.to_string()).or_default().insert(leaf.to_string(), v.clone());
+        }
+        let in_ud = !in_vals && f.source == SettingSource::User && f.modified;
+        if in_ud {
+            user_defaults.push(idx);
+        }
+        let exp_src = if in_vals || in_ud { SettingSource::User } else { SettingSource::Default };
+        let exp_mod = in_vals || in_ud;
+        let mut m = Map::new();
+        if f.source != exp_src {
+            m.insert("source".into(), json!(f.source));
+        }
+        if f.modified != exp_mod {
+            m.insert("modified".into(), json!(f.modified));
+        }
+        if let Some(sl) = &f.source_label {
+            m.insert("sourceLabel".into(), json!(sl));
+        }
+        if f.locked {
+            m.insert("locked".into(), Value::Bool(true));
+        }
+        let exp_lr = f.source_label.as_deref().filter(|_| f.locked).map(|sl| format!("Set by {sl}"));
+        if f.lock_reason != exp_lr {
+            m.insert("lockReason".into(), json!(f.lock_reason.as_deref().unwrap_or("")));
+        }
+        if let Some(ss) = f.secret_state.as_ref().filter(|s| {
+            s.configured || s.source_label.is_some() || s.source != SecretSource::None
+        }) {
+            m.insert("secretState".into(), json!(ss));
+        }
+        if f.pending_restart {
+            m.insert("pendingRestart".into(), Value::Bool(true));
+        }
+        if !is_sec {
+            let exp_uv = if f.source == SettingSource::User { ev } else { None };
+            if f.user_value.as_ref() != exp_uv {
+                m.insert("userValue".into(), f.user_value.clone().unwrap_or(Value::Null));
+            }
+        }
+        if !m.is_empty() {
+            meta.insert(f.path.clone(), Value::Object(m));
+        }
+    }
+    let mut out = Map::new();
+    out.insert("view".into(), Value::String("values".into()));
+    out.insert("schemaHash".into(), Value::String(schema_hash));
+    out.insert("file".into(), json!(snap.file));
+    out.insert("pendingRestartKeys".into(), json!(snap.pending_restart_keys));
+    out.insert("allowRestart".into(), Value::Bool(snap.allow_restart));
+    out.insert("values".into(), json!(values));
+    if !snap.unmodeled_sections.is_empty() {
+        out.insert("unmodeledSections".into(), json!(snap.unmodeled_sections));
+    }
+    if !meta.is_empty() {
+        out.insert("meta".into(), Value::Object(meta));
+    }
+    if !user_defaults.is_empty() {
+        out.insert("userDefaults".into(), json!(user_defaults));
+    }
+    Ok(Value::Object(out))
+}
+
 pub(crate) fn slim_derived_goal_json(
     obj: &mut serde_json::Map<String, Value>,
     blocker: Option<(&str, Value)>,
@@ -1205,6 +1431,9 @@ pub(crate) struct UiReadCache {
     plugin_registry_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
     settings_cache: StdRwLock<HashMap<SettingsCacheKey, Arc<SettingsCacheSlot>>>,
     settings_gen: std::sync::atomic::AtomicU64,
+    plugin_setup_cache: StdRwLock<HashMap<PluginSetupCacheKey, Arc<SettingsCacheSlot>>>,
+    plugin_setup_gen: std::sync::atomic::AtomicU64,
+    plugin_setup_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
     mvp_plugins_cache: StdRwLock<HashMap<MvpPluginsCacheKey, Arc<MvpPluginsCacheSlot>>>,
     mvp_plugins_gen: std::sync::atomic::AtomicU64,
     pub observatory: StdRwLock<HashMap<PathBuf, ObservatoryStoreCache>>,
@@ -1276,6 +1505,9 @@ impl UiReadCache {
             plugin_registry_flight: StdMutex::new(HashMap::new()),
             settings_cache: StdRwLock::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
+            plugin_setup_cache: StdRwLock::new(HashMap::new()),
+            plugin_setup_gen: std::sync::atomic::AtomicU64::new(0),
+            plugin_setup_flight: StdMutex::new(HashMap::new()),
             mvp_plugins_cache: StdRwLock::new(HashMap::new()),
             mvp_plugins_gen: std::sync::atomic::AtomicU64::new(0),
             observatory: StdRwLock::new(HashMap::new()),
@@ -1328,6 +1560,12 @@ impl UiReadCache {
     pub(crate) fn invalidate_settings(&self) {
         self.settings_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         rw_write(&self.settings_cache).clear();
+        self.invalidate_plugin_setup();
+    }
+
+    pub(crate) fn invalidate_plugin_setup(&self) {
+        self.plugin_setup_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        rw_write(&self.plugin_setup_cache).clear();
     }
 
     pub(crate) fn invalidate_mvp_plugins(&self) {
@@ -1339,24 +1577,29 @@ impl UiReadCache {
         self.settings_gen.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn plugin_setup_epoch(&self) -> u64 {
+        self.plugin_setup_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn plugin_setup_flight_lock(&self, store_path: &Path) -> Arc<StdMutex<()>> {
+        let mut g = self.plugin_setup_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 16 && !g.contains_key(store_path) {
+            g.retain(|_, lk| Arc::strong_count(lk) > 1);
+        }
+        Arc::clone(g.entry(store_path.to_path_buf()).or_insert_with(|| Arc::new(StdMutex::new(()))))
+    }
+
     pub(crate) fn mvp_plugins_epoch(&self) -> u64 {
         self.mvp_plugins_gen.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn get_settings_cached(
-        &self,
-        key: &SettingsCacheKey,
+    fn validate_settings_slot(
+        slot: &SettingsCacheSlot,
         cfg_stamp: &crate::tasks_cache::TasksConfigStamp,
         store: (&Store, &Path),
         user_writable: impl FnOnce() -> bool,
         gens: (u64, u64),
     ) -> Option<CachedProjectionHit> {
-        const TTL: Duration = Duration::from_secs(30);
-        let epoch = self.settings_epoch();
-        let slot = rw_read(&self.settings_cache)
-            .get(key)
-            .filter(|s| s.cached_at.elapsed() < TTL)
-            .cloned()?;
         let (store, store_path) = store;
         let (runtime_gen, host_hash) = gens;
         if slot.runtime_gen != runtime_gen
@@ -1375,8 +1618,7 @@ impl UiReadCache {
             &slot.db_stamp,
             slot.store_uid.as_deref(),
             slot.plugins_table_stamp,
-        ) || self.settings_epoch() != epoch
-        {
+        ) {
             return None;
         }
         Some(CachedProjectionHit {
@@ -1384,6 +1626,24 @@ impl UiReadCache {
             store_uid: slot.store_uid.clone().unwrap_or_default(),
             body_digest: slot.body_digest.clone(),
         })
+    }
+
+    pub(crate) fn get_settings_cached(
+        &self,
+        key: &SettingsCacheKey,
+        cfg_stamp: &crate::tasks_cache::TasksConfigStamp,
+        store: (&Store, &Path),
+        user_writable: impl FnOnce() -> bool,
+        gens: (u64, u64),
+    ) -> Option<CachedProjectionHit> {
+        const TTL: Duration = Duration::from_secs(300);
+        let epoch = self.settings_epoch();
+        let slot = rw_read(&self.settings_cache)
+            .get(key)
+            .filter(|s| s.cached_at.elapsed() < TTL)
+            .cloned()?;
+        let hit = Self::validate_settings_slot(&slot, cfg_stamp, store, user_writable, gens)?;
+        (self.settings_epoch() == epoch).then_some(hit)
     }
 
     pub(crate) fn put_settings_cached(
@@ -1394,6 +1654,36 @@ impl UiReadCache {
     ) {
         let mut g = rw_write(&self.settings_cache);
         if self.settings_epoch() != epoch {
+            return;
+        }
+        put_bounded_slot(&mut g, 16, key, Arc::new(slot), |s| s.cached_at);
+    }
+
+    pub(crate) fn get_plugin_setup_cached(
+        &self,
+        key: &PluginSetupCacheKey,
+        cfg_stamp: &crate::tasks_cache::TasksConfigStamp,
+        store: (&Store, &Path),
+        gens: (u64, u64),
+    ) -> Option<CachedProjectionHit> {
+        const TTL: Duration = Duration::from_secs(60);
+        let epoch = self.plugin_setup_epoch();
+        let slot = rw_read(&self.plugin_setup_cache)
+            .get(key)
+            .filter(|s| s.cached_at.elapsed() < TTL)
+            .cloned()?;
+        let hit = Self::validate_settings_slot(&slot, cfg_stamp, store, || false, gens)?;
+        (self.plugin_setup_epoch() == epoch).then_some(hit)
+    }
+
+    pub(crate) fn put_plugin_setup_cached(
+        &self,
+        epoch: u64,
+        key: PluginSetupCacheKey,
+        slot: SettingsCacheSlot,
+    ) {
+        let mut g = rw_write(&self.plugin_setup_cache);
+        if self.plugin_setup_epoch() != epoch {
             return;
         }
         put_bounded_slot(&mut g, 16, key, Arc::new(slot), |s| s.cached_at);
@@ -1649,6 +1939,11 @@ impl UiReadCache {
                 opener
                     .with_store_socket(&sock)
                     .with_isolated_driver()
+                    .with_watch_filter(impromptu_store::WatchFilter {
+                        exclude_prefixes: vec!["agent:".into(), "node:agent:".into()],
+                        exclude_tags: vec!["heartbeat".into()],
+                        ..Default::default()
+                    })
                     .open(&impromptu_store::StoreTarget::Sqlite(store_path.to_path_buf()))
             });
         match opened {
@@ -4170,5 +4465,124 @@ mod read_cache_tests {
             cache.try_get_observatory_swr_at(&store, &db, seq2).0.is_none(),
             "silent quota_profiles write in telemetry.db must hard-invalidate observatory SWR"
         );
+    }
+
+    #[test]
+    fn settings_schema_hash_tracks_metadata_and_retains_non_none_secret_source() {
+        use impromptu_services::settings::{
+            ReloadMode, SecretSource, SecretState, SettingControlKind, SettingDoor,
+            SettingFieldView, SettingOwner, SettingOwnerKind, SettingSource, SettingsCategory,
+            SettingsFileView, SettingsSectionView, SettingsSnapshot,
+        };
+        let owner = SettingOwner {
+            kind: SettingOwnerKind::Core,
+            id: "ui".into(),
+            group_kind: None,
+            scope: None,
+            pinned: None,
+        };
+        let mut snap = SettingsSnapshot {
+            file: SettingsFileView {
+                path: "/tmp/config.toml".into(),
+                exists: true,
+                writable: true,
+                base_hash: "h1".into(),
+                override_count: 0,
+            },
+            pending_restart_keys: vec![],
+            allow_restart: false,
+            sections: vec![SettingsSectionView {
+                id: "ui".into(),
+                category: SettingsCategory::Appearance,
+                title: "Appearance".into(),
+                description: Some("Theme".into()),
+                order: 10,
+                plugin: None,
+                contract_group: None,
+                contract_group_title: None,
+                contracts: BTreeMap::new(),
+                enabled_field: None,
+                fields: vec![
+                    SettingFieldView {
+                        path: "ui.theme".into(),
+                        key: "theme".into(),
+                        title: "Theme".into(),
+                        description: "Preset".into(),
+                        owner: owner.clone(),
+                        control: SettingControlKind::Enum,
+                        schema: serde_json::json!({"type": "string", "enum": ["default", "terminal"]}),
+                        default_value: serde_json::json!("default"),
+                        effective_value: Some(serde_json::json!("default")),
+                        user_value: None,
+                        secret_state: None,
+                        source: SettingSource::Default,
+                        source_label: None,
+                        lock_reason: None,
+                        locked: false,
+                        modified: false,
+                        reload: ReloadMode::Hot,
+                        pending_restart: false,
+                        door: SettingDoor::TwoWay,
+                        advanced: Some(false),
+                    },
+                    SettingFieldView {
+                        path: "ui.token".into(),
+                        key: "token".into(),
+                        title: "Token".into(),
+                        description: "Secret".into(),
+                        owner,
+                        control: SettingControlKind::Secret,
+                        schema: serde_json::json!({"type": "string"}),
+                        default_value: serde_json::json!(""),
+                        effective_value: None,
+                        user_value: None,
+                        secret_state: Some(SecretState {
+                            configured: false,
+                            source: SecretSource::Env,
+                            source_label: None,
+                        }),
+                        source: SettingSource::Default,
+                        source_label: None,
+                        lock_reason: None,
+                        locked: false,
+                        modified: false,
+                        reload: ReloadMode::Hot,
+                        pending_restart: false,
+                        door: SettingDoor::TwoWay,
+                        advanced: None,
+                    },
+                ],
+            }],
+            unmodeled_sections: vec![],
+        };
+        let s0 = project_settings_schema(&snap).unwrap();
+        let v0 = project_settings_values(&snap).unwrap();
+        assert_eq!(s0["schemaHash"], v0["schemaHash"]);
+        assert_eq!(
+            v0["meta"]["ui.token"]["secretState"],
+            serde_json::json!({"configured": false, "source": "env"}),
+            "non-None secret source must be retained even when configured=false"
+        );
+
+        // Live value change keeps schemaHash invariant.
+        snap.sections[0].fields[0].effective_value = Some(serde_json::json!("terminal"));
+        snap.sections[0].fields[0].source = SettingSource::User;
+        snap.sections[0].fields[0].modified = true;
+        assert_eq!(project_settings_values(&snap).unwrap()["schemaHash"], s0["schemaHash"]);
+
+        // Metadata-only changes (title, enum schema, section title) MUST bump schemaHash.
+        snap.sections[0].fields[0].title = "Theme preset".into();
+        let h_title = project_settings_schema(&snap).unwrap()["schemaHash"].clone();
+        assert_ne!(h_title, s0["schemaHash"]);
+        assert_eq!(project_settings_values(&snap).unwrap()["schemaHash"], h_title);
+
+        snap.sections[0].fields[0].schema =
+            serde_json::json!({"type": "string", "enum": ["default", "terminal", "paper"]});
+        let h_enum = project_settings_schema(&snap).unwrap()["schemaHash"].clone();
+        assert_ne!(h_enum, h_title);
+
+        snap.sections[0].title = "Look & Feel".into();
+        let h_sec = project_settings_schema(&snap).unwrap()["schemaHash"].clone();
+        assert_ne!(h_sec, h_enum);
     }
 }

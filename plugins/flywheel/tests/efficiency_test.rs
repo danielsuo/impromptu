@@ -676,6 +676,11 @@ async fn health_report_feeds_flywheel_triage_dedup_and_closed_loop_resolution() 
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: vec![impromptu_flywheel::FlywheelSourceConfig {
+            id: "self".into(),
+            kind: Some("self".into()),
+            ..Default::default()
+        }],
         health: impromptu_flywheel::HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {

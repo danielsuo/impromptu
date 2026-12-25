@@ -3,30 +3,20 @@ import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { resolveSafeWorkRect } from '../core/floating';
 import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';
-import { type SpringController, hapticTick, isReducedMotion, presence, spring } from '../core/motion';
+import { type SpringController, hapticTick, isHydrating, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
-import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers';
+import { OVERLAY_ESC_SEQ, PANE_ENTER_MS, PANE_EXIT_MS, attachKeyboardScrollAnchor, createBoolSignal, isRtl, readVisualViewportInsets, setOverlayScrollLock, upgradeProps } from './scroll_helpers';
 
 export type SheetSide = 'bottom' | 'top' | 'start' | 'end';
 export type SheetCloseReason = 'escape' | 'backdrop' | 'swipe' | 'close-button' | 'programmatic';
 
 const DEFAULTS: readonly number[] = Object.freeze([0.5, 0.92]);
-type LockMap = WeakMap<Document, { n: number; ov: string }>;
 let seq = 0;
-const [LOCK, ESEQ] = [Symbol.for('imp.overlay.scrollLock'), Symbol.for('imp.overlay.escSeq')];
-const setLock = (d: Document, on: boolean): void => {
-  const m = (((globalThis as Record<symbol, LockMap | undefined>)[LOCK]) ??= new WeakMap()); const c = m.get(d); const h = d.documentElement;
-  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow }); h.style.overflow = 'hidden'; }
-  else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
-};
 const norm = (r: readonly number[]): number[] => {
   const c = [...new Set(r.filter(Number.isFinite).map((n) => Math.min(1, Math.max(0.15, Number(n)))))].sort((a, b) => a - b);
   return c.length ? c : [...DEFAULTS];
 };
 const near = (v: number, l: readonly number[]): number => l.reduce((b, d) => (Math.abs(d - v) < Math.abs(b - v) ? d : b), l[0]!);
-const isRtl = (el: HTMLElement): boolean => (el.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? el.ownerDocument.defaultView?.getComputedStyle?.(el).direction) === 'rtl';
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 
 export class ImpSheet extends HTMLElement {
   static readonly observedAttributes = ['open', 'side', 'title', 'dismissible', 'modal', 'active-detent'] as const;
@@ -36,7 +26,7 @@ export class ImpSheet extends HTMLElement {
   private _sp: SpringController | null = null; private _ac: AbortController | null = null; private _scopeAc: AbortController | null = null;
   private _drv: DrivableHandle | null = null; private _ext = 0; private _epoch = 0; private _rTok = 0; private _rest = 0; private _slack = 0;
   private _locked = false; private _settled = true; private _sync = false;
-  private readonly _sig = mkSig();
+  private readonly _sig = createBoolSignal();
 
   get open(): boolean { return this.hasAttribute('open'); }
   set open(v: boolean) { this._setOpen(Boolean(v), 'programmatic', false); }
@@ -55,12 +45,12 @@ export class ImpSheet extends HTMLElement {
   get handleElement(): HTMLButtonElement | null { return this._handle; }
 
   connectedCallback(): void {
-    upgrade(this, ['detents', 'activeDetent', 'side', 'title', 'dismissible', 'modal', 'open']);
+    upgradeProps(this, ['detents', 'activeDetent', 'side', 'title', 'dismissible', 'modal', 'open']);
     if (this.hasAttribute('title')) { this._title = this.getAttribute('title') ?? ''; this.removeAttribute('title'); }
     if (this.hasAttribute('active-detent')) this._active = near(Number(this.getAttribute('active-detent')), this._detents);
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this.setAttribute('role', 'dialog'); this._buildChrome(ac.signal);
-    this._sp = spring(0, { preset: 'spatial', root: this, signal: ac.signal, onUpdate: (v) => this._applyOff(v), effects: () => {
+    this._sp = spring(0, { preset: 'snappy', root: this, signal: ac.signal, onUpdate: (v) => this._applyOff(v), effects: () => {
       const s = this.side, d = (s === 'end' ? 1 : -1) * (isRtl(this) ? -1 : 1), tf = (v: number): string => s === 'bottom' ? `translate3d(0, ${Math.round(v * 100) / 100}px, 0)` : s === 'top' ? `translate3d(0, ${-Math.round(v * 100) / 100}px, 0)` : `translate3d(${Math.round(d * v * 100) / 100}px, 0, 0)`;
       return this._scrim?.isConnected ? [{ element: this, transform: tf }, { element: this._scrim, opacity: (v) => 1 - v / Math.max(1, this._ext) }] : [{ element: this, transform: tf }];
     } });
@@ -76,13 +66,13 @@ export class ImpSheet extends HTMLElement {
           run: (a) => { const prev = this._active; return { value: this.snapTo(Number(a['detent']), true), undo: () => { this.snapTo(prev, true); } }; } },
       ],
     }, { signal: ac.signal });
-    if (this.open) this._activate();
+    if (this.open) this._activate(true);
   }
 
   connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
-    delete this.dataset['impEsc']; this._epoch++; this._rTok++; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
-    this._scrim?.remove(); this._scrim = null; if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+    delete this.dataset['impEsc']; this._epoch++; this._rTok++; this._settled = true; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
+    this._scrim?.remove(); this._scrim = null; if (this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
   }
   attributeChangedCallback(n: string, o: string | null, v: string | null): void {
     if (o === v || !this._ac || this._sync) return;
@@ -110,8 +100,8 @@ export class ImpSheet extends HTMLElement {
   private _offFor(d: number): number { return Math.max(0, Math.round(this._ext - this._span() * d)); }
   private _setRest(v: number): void { if (this._rest !== v) { this._rest = v; this.style.setProperty('--_sheet-rest', `${v}px`); } }
   private _go(tgt: number, anim: boolean, vel?: number): Promise<void> | undefined { const rt = ++this._rTok, nr = Math.max(0, Math.round(tgt - this._slack));
-    if (!anim || isReducedMotion(this) || !this._sp) { this._setRest(nr); this._sp?.set(tgt); return; }
-    if (nr < this._rest) this._setRest(nr); return this._sp.retarget(tgt, vel !== undefined ? { velocity: vel } : undefined).then(() => { if (rt === this._rTok && this.open) this._setRest(nr); }); }
+    if (!anim || isHydrating() || isReducedMotion(this) || !this._sp) { this._setRest(nr); this._sp?.set(tgt); return; }
+    if (nr < this._rest) this._setRest(nr); return this._sp.retarget(tgt, { durationMs: PANE_ENTER_MS, ...(vel !== undefined ? { velocity: vel } : {}) }).then(() => { if (rt === this._rTok && this.open) this._setRest(nr); }); }
 
   private _buildChrome(sig: AbortSignal): void {
     if (!this._handle) {
@@ -185,11 +175,11 @@ export class ImpSheet extends HTMLElement {
     this._drv?.bumpEpoch();
     if (emit) { this.dispatchEvent(new CustomEvent('imp-open-change', { detail: { open: next }, bubbles: true, composed: true })); if (!next) this.dispatchEvent(new CustomEvent('imp-close', { detail: { reason }, bubbles: true, composed: true })); }
   }
-  private _activate(): void {
+  private _activate(instant = false): void {
     const tok = ++this._epoch; const wasOpen = Boolean(this._scopeAc);
     this._scopeAc?.abort(); const sc = (this._scopeAc = new AbortController());
-    if (this.modal && !this._locked) { setLock(this.ownerDocument, true); this._locked = true; }
-    else if (!this.modal && this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+    if (this.modal && !this._locked) { setOverlayScrollLock(this.ownerDocument, true); this._locked = true; }
+    else if (!this.modal && this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
     if (this.modal) {
       if (!this._scrim) { this._scrim = this.ownerDocument.createElement('div'); this._scrim.className = 'imp-sheet-scrim'; this._scrim.setAttribute('data-imp-sheet-scrim', ''); this._scrim.setAttribute('data-focus-live', 'scrim'); this._scrim.setAttribute('aria-hidden', 'true'); }
       this._scrim.style.pointerEvents = '';
@@ -199,26 +189,27 @@ export class ImpSheet extends HTMLElement {
     const mid = !this._settled && this._sp !== null;
     this._settled = false; this.hidden = false; this.inert = false; this.style.pointerEvents = '';
     this._layout('measure'); const tgt = this._offFor(this._active);
-    if (isReducedMotion(this) || wasOpen) { this._go(tgt, false); this._sig.set(true); }
-    else { if (mid) this.dataset['state'] = 'entering'; else { this._setRest(Math.max(0, Math.round(tgt - this._slack))); this._sp?.set(this._ext); } this._sig.set(true); void this._go(tgt, true)?.then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
+    if (instant || isHydrating() || isReducedMotion(this) || wasOpen) { this._go(tgt, false); this._sig.set(true); this.dataset['state'] = 'open'; }
+    else { if (!mid) { this._setRest(Math.max(0, Math.round(tgt - this._slack))); this._sp?.set(this._ext); } this._sig.set(true); this.dataset['state'] = 'entering'; void this._go(tgt, true)?.then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
+    this.style.pointerEvents = '';
     const [win, upd] = [this.ownerDocument.defaultView, (): void => { if (this.open) this._layout('snap'); }];
     win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
     for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
     attachKeyboardScrollAnchor(this, { signal: sc.signal });
-    if (this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
+    if (this.dismissible) { const g = globalThis as Record<symbol, number | undefined>; this.dataset['impEsc'] = String((g[OVERLAY_ESC_SEQ] = (g[OVERLAY_ESC_SEQ] ?? 0) + 1)); } else delete this.dataset['impEsc'];
     pushFocusScope(this, { layer: this.modal ? 'modal' : 'drawer', trap: this.modal, modal: this.modal, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
   }
   private _deactivate(vel?: number): void {
     const tok = ++this._epoch; this._rTok++; delete this.dataset['impEsc'];
+    this.inert = true; this.dataset['state'] = 'exiting';
     this._scopeAc?.abort(); this._scopeAc = null;
     if (this._scrim) this._scrim.style.pointerEvents = 'none';
-    this.inert = true; this.style.pointerEvents = 'none'; this.dataset['state'] = 'exiting';
     const done = (): void => {
       if (tok !== this._epoch || this.open) return;
       this._settled = true; this._sig.set(false); this.hidden = true; this.dataset['state'] = 'closed';
-      this._scrim?.remove(); if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
+      this._scrim?.remove(); if (this._locked) { this._locked = false; setOverlayScrollLock(this.ownerDocument, false); }
     };
-    if (isReducedMotion(this) || !this._sp) { this._sp?.set(this._ext); done(); } else void this._sp.retarget(this._ext, vel !== undefined ? { velocity: vel } : undefined).then(done);
+    if (isHydrating() || isReducedMotion(this) || !this._sp) { this._sp?.set(this._ext); done(); } else void this._sp.retarget(this._ext, { durationMs: PANE_EXIT_MS, ...(vel !== undefined ? { velocity: vel } : {}) }).then(done);
   }
 }
 if (typeof customElements !== 'undefined' && !customElements.get('imp-sheet')) customElements.define('imp-sheet', ImpSheet);

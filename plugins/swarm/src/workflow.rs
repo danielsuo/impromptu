@@ -1003,7 +1003,7 @@ pub fn derived_work_for_messages(
                 });
             }
             let snap = store.read_snapshot(reads)?;
-            for (tid, pair) in chunk.iter().zip(snap.results.chunks_exact(2)) {
+            for (tid, pair) in chunk.iter().zip(snap.results.as_chunks::<2>().0) {
                 let mut parents = Vec::new();
                 for res in pair {
                     if let StoreReadResult::Edges(edges) = res {

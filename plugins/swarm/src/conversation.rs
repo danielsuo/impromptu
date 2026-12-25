@@ -6,10 +6,11 @@ use crate::edges::{
     list_registered_user_channels, resolve_about_tag_plugin_channel, resolve_node_channel,
     EDGE_KIND_REPLIES_TO, EVENT_KIND_MESSAGE, MAIN_CHANNEL,
 };
+use impromptu_core::StateFn;
 use impromptu_store::backend::{
-    canonical_caller_principal, is_human_principal, next_node_id, opt_trimmed, validate_id, Caller,
-    CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent,
-    DEFAULT_HUMAN_PRINCIPAL,
+    canonical_caller_principal, is_human_principal, next_node_id, normalize_tag, opt_trimmed,
+    validate_id, Caller, CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition,
+    StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_store::{commit_fresh_numbered_result, Store, StoreError, TagPredicate};
 use impromptu_turn::JsonSchema;
@@ -19,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const MESSAGE_TAG: &str = "message";
 pub const BRANCH_TAG: &str = "branch";
+pub const VIEW_TAG_PREFIX: &str = "view:";
+pub const MAX_SOURCE_VIEW_LEN: usize = 32;
 pub const EDGE_KIND_FORKED_FROM: &str = "forked_from";
 /// Retired reply edge-kind alias retained solely for read-side matching, write rejection, and
 /// idempotent `store_migrate` / `backfill_typed_graph` canonicalization into
@@ -172,6 +175,220 @@ pub(crate) fn walk_to_thread_root(store: &Store, start: Node) -> Option<Node> {
     is_valid_thread_parent(&cur).then_some(cur)
 }
 
+/// Returns `true` for a canonical single-segment originating view slug
+/// (`^[a-z](?:[a-z0-9_-]{0,30}[a-z0-9_])?$`, excluding JS prototype keys).
+/// Rejects trailing `-` so `normalize_tag("view:<slug>")` round-trips losslessly,
+/// and rejects `:` so two-colon `plugins/views` tags (`view:<ns>:*`) can never collide.
+pub fn is_valid_source_view(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && bytes.len() <= MAX_SOURCE_VIEW_LEN
+        && bytes.last() != Some(&b'-')
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && !matches!(raw, "constructor" | "prototype" | "__proto__")
+}
+
+/// Validates a canonical single-segment originating view slug fail-closed.
+pub fn validate_source_view(raw: &str) -> Result<&str, String> {
+    if is_valid_source_view(raw) {
+        Ok(raw)
+    } else {
+        Err(format!(
+            "invalid source_view '{raw}': expected canonical single-segment lowercase view slug matching ^[a-z](?:[a-z0-9_-]{{0,30}}[a-z0-9_])?$"
+        ))
+    }
+}
+
+/// Formats a validated canonical `view:<slug>` Store tag.
+pub fn source_view_tag(raw: &str) -> Result<String, String> {
+    Ok(format!("{VIEW_TAG_PREFIX}{}", validate_source_view(raw)?))
+}
+
+/// Extracts the deterministic (lexicographically first) canonical single-segment
+/// `view:<slug>` originating view from `Node.tags`, ignoring two-colon `view:<ns>:*` tags.
+pub fn source_view_from_tags(tags: &[String]) -> Option<String> {
+    tags.iter()
+        .filter_map(|t| t.strip_prefix(VIEW_TAG_PREFIX))
+        .filter(|slug| is_valid_source_view(slug))
+        .min()
+        .map(str::to_string)
+}
+
+fn tag_enters_view_namespace(tag: &str) -> bool {
+    tag.trim_start()
+        .get(..VIEW_TAG_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(VIEW_TAG_PREFIX))
+        || normalize_tag(tag).ok().is_some_and(|n| n.starts_with(VIEW_TAG_PREFIX))
+}
+
+fn chat_kind_tag(tag: &str) -> Option<String> {
+    normalize_tag(tag).ok().filter(|n| n == MESSAGE_TAG || n == "post")
+}
+
+fn validate_strict_message_view_tag(tag: &str) -> Result<&str, String> {
+    let slug = tag.strip_prefix(VIEW_TAG_PREFIX).ok_or_else(|| {
+        format!("invalid message view tag '{tag}': expected exact lowercase 'view:<slug>'")
+    })?;
+    validate_source_view(slug)
+        .map_err(|_| format!("invalid message view tag '{tag}': expected canonical single-segment 'view:<slug>'"))
+}
+
+fn validate_view_tag_set<'a>(view_tags: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen: Option<&str> = None;
+    for raw in view_tags {
+        let slug = validate_strict_message_view_tag(raw)?;
+        if let Some(prev) = seen {
+            if prev != slug {
+                return Err(format!(
+                    "message node may carry at most one view:<slug> tag (got 'view:{prev}' and 'view:{slug}')"
+                ));
+            }
+        } else {
+            seen = Some(slug);
+        }
+    }
+    Ok(())
+}
+
+/// Validates `view:*` tags on a `PutNode` tag slice when the node carries `message` or `post`.
+/// Non-message nodes (such as `view_*` entities with two-colon `view:<ns>:*` tags) are untouched.
+pub fn validate_message_view_tags(tags: &[String]) -> Result<(), String> {
+    if !tags.iter().any(|t| chat_kind_tag(t).is_some()) {
+        return Ok(());
+    }
+    validate_view_tag_set(
+        tags.iter().filter(|t| tag_enters_view_namespace(t)).map(String::as_str),
+    )
+}
+
+#[derive(Default)]
+struct StagedMsgView {
+    chat_tags: BTreeSet<String>,
+    view_tags: BTreeSet<String>,
+}
+
+impl StagedMsgView {
+    fn from_tags(tags: &[String]) -> Self {
+        let mut out = Self::default();
+        out.add_tags(tags);
+        out
+    }
+
+    fn add_tags(&mut self, tags: &[String]) {
+        for t in tags {
+            if let Some(ck) = chat_kind_tag(t) {
+                self.chat_tags.insert(ck);
+            }
+            if tag_enters_view_namespace(t) {
+                self.view_tags.insert(t.clone());
+            }
+        }
+    }
+
+    fn remove_tags(&mut self, tags: &[String]) {
+        for t in tags {
+            if let Some(ck) = chat_kind_tag(t) {
+                self.chat_tags.remove(&ck);
+            }
+            if tag_enters_view_namespace(t) {
+                let norm = normalize_tag(t).ok();
+                self.view_tags.retain(|cur| {
+                    cur != t && !(norm.is_some() && normalize_tag(cur).ok() == norm)
+                });
+            }
+        }
+    }
+}
+
+async fn load_staged_msg_view<'a>(
+    staged: &'a mut BTreeMap<String, StagedMsgView>,
+    node_id: &str,
+    state: &Option<StateFn>,
+) -> Result<&'a mut StagedMsgView, String> {
+    if !staged.contains_key(node_id) {
+        let existing = match state {
+            Some(sf) => crate::store_util::read_node(sf, node_id)
+                .await?
+                .filter(|n| !n.deleted)
+                .map(|n| StagedMsgView::from_tags(&n.tags))
+                .unwrap_or_default(),
+            None => StagedMsgView::default(),
+        };
+        staged.insert(node_id.to_string(), existing);
+    }
+    Ok(staged.entry(node_id.to_string()).or_default())
+}
+
+/// Validates inside an existing `store.commit.before` gate (zero new hooks) that every
+/// `message`/`post` node carries at most one canonical single-segment `view:<slug>` tag and
+/// never a malformed or reserved two-colon `view:<ns>:*` tag.
+pub async fn validate_message_view_before_commit_async(
+    ops: &[CommitOp],
+    state: &Option<StateFn>,
+) -> Result<(), String> {
+    let relevant = ops.iter().any(|op| match op {
+        CommitOp::PutNode { tags, .. } => tags.iter().any(|t| tag_enters_view_namespace(t)),
+        CommitOp::AddTags { tags, .. } => {
+            tags.iter().any(|t| tag_enters_view_namespace(t) || chat_kind_tag(t).is_some())
+        }
+        _ => false,
+    });
+    if !relevant {
+        return Ok(());
+    }
+    let mut staged: BTreeMap<String, StagedMsgView> = BTreeMap::new();
+    let mut dirty: BTreeSet<String> = BTreeSet::new();
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id, tags, .. } => {
+                if let Some(nid) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let next = StagedMsgView::from_tags(tags);
+                    let check = !next.chat_tags.is_empty() && !next.view_tags.is_empty();
+                    staged.insert(nid.to_string(), next);
+                    if check {
+                        dirty.insert(nid.to_string());
+                    } else {
+                        dirty.remove(nid);
+                    }
+                } else {
+                    validate_message_view_tags(tags)?;
+                }
+            }
+            CommitOp::AddTags { id, tags, .. } => {
+                if tags.iter().any(|t| tag_enters_view_namespace(t) || chat_kind_tag(t).is_some()) {
+                    let nid = id.trim();
+                    let entry = load_staged_msg_view(&mut staged, nid, state).await?;
+                    entry.add_tags(tags);
+                    dirty.insert(nid.to_string());
+                }
+            }
+            CommitOp::RemoveTags { id, tags, .. } => {
+                if tags.iter().any(|t| tag_enters_view_namespace(t) || chat_kind_tag(t).is_some()) {
+                    let nid = id.trim();
+                    let entry = load_staged_msg_view(&mut staged, nid, state).await?;
+                    entry.remove_tags(tags);
+                }
+            }
+            CommitOp::DeleteNode { id, .. } => {
+                let nid = id.trim();
+                staged.remove(nid);
+                dirty.remove(nid);
+            }
+            _ => {}
+        }
+    }
+    for nid in dirty {
+        if let Some(entry) = staged.get(&nid) {
+            if !entry.chat_tags.is_empty() {
+                validate_view_tag_set(entry.view_tags.iter().map(String::as_str))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn de_null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Option::<Vec<String>>::deserialize(d).map(Option::unwrap_or_default)
 }
@@ -185,6 +402,8 @@ pub struct ConversationMessage {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_view: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -240,6 +459,7 @@ impl ConversationMessage {
                     .or_else(|| n.body["parentId"].as_str()),
             ),
             node_id: opt_trimmed(n.body["node_id"].as_str()),
+            source_view: source_view_from_tags(&n.tags),
             to,
             waiting_on: crate::waiting::collect_wait_targets(&n.tags),
             version: n.version,
@@ -258,6 +478,11 @@ pub struct ReplyReq {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// Optional originating UI view slug recorded strictly as a canonical `view:<slug>` tag.
+    /// Hidden from the agent `store_reply` JSON schema so non-UI callers omit it cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub source_view: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub to: Vec<String>,
     /// Canonical wait targets (`human:<id>`, `agent:<id>`, `role:<name>`, `external:<label>`)
@@ -475,6 +700,13 @@ pub fn reply_in_store_with_peers(
 ) -> Result<ReplyOutcome, StoreError> {
     let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
     let body = validate_message_body(&req.body)?;
+    let source_view = req
+        .source_view
+        .as_deref()
+        .map(validate_source_view)
+        .transpose()
+        .map_err(StoreError::BadRequest)?
+        .map(str::to_string);
     let target_node = require_existing_node_full(s, "node_id", "node", req.node_id.as_deref())?;
     let node_id = target_node.as_ref().map(|n| n.id.clone());
     let explicit_thread =
@@ -726,6 +958,9 @@ pub fn reply_in_store_with_peers(
     if let Some(ref ch) = eff_channel {
         node_tags.push(format!("channel:{ch}"));
     }
+    if let Some(ref sv) = source_view {
+        node_tags.push(format!("{VIEW_TAG_PREFIX}{sv}"));
+    }
     wait_delta.apply_to_tags(&mut node_tags);
     let mut ops = vec![CommitOp::PutNode {
         id: Some(msg_id.clone()),
@@ -785,6 +1020,9 @@ pub fn reply_in_store_with_peers(
     });
     if let Some(ref ch) = eff_channel {
         pl["channel"] = json!(ch);
+    }
+    if let Some(ref sv) = source_view {
+        pl["source_view"] = json!(sv);
     }
     if let Some(ref tid) = thread_id {
         pl["thread_id"] = json!(tid);
@@ -1349,7 +1587,7 @@ pub fn load_node_thread_json(
                     body_str(&root.body, "body").or_else(|| body_str(&root.body, "text"))
                 {
                     seen.insert(root.id.clone());
-                    rows.push(json!({
+                    let mut row = json!({
                         "id": root.id,
                         "author": body_str(&root.body, "author").unwrap_or(&root.owner),
                         "body": body,
@@ -1357,7 +1595,11 @@ pub fn load_node_thread_json(
                         "node_id": root.body.get("node_id").cloned().unwrap_or(Value::Null),
                         "waiting_on": crate::waiting::project_waiting_on(&root.tags),
                         "created_at": root.body.get("created_at").and_then(Value::as_i64).unwrap_or(root.updated_at),
-                    }));
+                    });
+                    if let Some(sv) = source_view_from_tags(&root.tags) {
+                        row["source_view"] = json!(sv);
+                    }
+                    rows.push(row);
                 }
             }
         }
@@ -1368,7 +1610,7 @@ pub fn load_node_thread_json(
                 if !seen.insert(m.id.clone()) {
                     continue;
                 }
-                rows.push(json!({
+                let mut row = json!({
                     "id": m.id,
                     "author": m.author,
                     "body": m.body,
@@ -1376,7 +1618,11 @@ pub fn load_node_thread_json(
                     "node_id": m.node_id,
                     "waiting_on": crate::waiting::project_wait_targets(&m.waiting_on),
                     "created_at": m.created_at,
-                }));
+                });
+                if let Some(sv) = m.source_view {
+                    row["source_view"] = json!(sv);
+                }
+                rows.push(row);
             }
         }
     };

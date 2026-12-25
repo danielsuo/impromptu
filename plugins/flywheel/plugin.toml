@@ -71,8 +71,8 @@ show_in_chat = { type = "boolean", default = true, title = "Show in chat", descr
 require_submitted_on_done = { type = "boolean", default = true, title = "Require submitted change on done", description = "Block closing a task with pending_cl as status:done without a verified submitted_cl unless hold_pending or an exempt resolution is set.", "x-reload" = "hot" }
 require_dev_gate = { type = ["boolean", "null"], title = "Require dev gate", description = "Require a dev_verified receipt before closing code tasks as status:done (defaults to true when promotion.dev_url is configured, false otherwise).", "x-reload" = "hot" }
 default_required_approvals = { type = "integer", minimum = 0, maximum = 10, default = 1, title = "Default required approvals", description = "Default single-pass approval quorum for flywheel code tasks.", "x-reload" = "hot" }
-executors = { type = "array", items = { type = "object" }, default = [], title = "Executors", description = "Configured flywheel execution backends displayed in the Flywheel dashboard.", "x-reload" = "hot", "x-advanced" = true }
-sources = { type = "array", items = { type = "object" }, default = [], title = "Sources", description = "Configured flywheel intake sources displayed in the Flywheel dashboard.", "x-reload" = "hot", "x-advanced" = true }
+executors = { type = "array", items = { type = "object" }, default = [], title = "Executors", description = "Configured flywheel execution backends (impromptu, command, external), merged across [[stack]] layers by id.", "x-reload" = "hot", "x-advanced" = true }
+sources = { type = "array", items = { type = "object" }, default = [], title = "Sources", description = "Configured flywheel intake sources (store_channel, self, github_issues, github_prs, command, external), merged across [[stack]] layers by id. Flywheel accepts work only from enabled sources (opt-in kind = 'self' defaults to manual triage).", "x-reload" = "hot", "x-advanced" = true }
 scope_channels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel channels", description = "Optional explicit list of task channels owned by flywheel automation (empty defaults to imp::flywheel, main, and untagged tasks while excluding all other channels such as cos).", "x-reload" = "hot" }
 scope_repos = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel repositories", description = "Optional repository names or path prefixes owned by flywheel; tasks targeting other repos stay untouched.", "x-reload" = "hot" }
 scope_tags = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel tags", description = "Optional explicit task tags enrolling tasks into flywheel scope when posted on main.", "x-reload" = "hot" }
@@ -319,11 +319,11 @@ additionalProperties = false
 "x-order" = 56
 
 [config_schema."x-sections".properties]
-enabled = { type = "boolean", default = true, title = "Enable shift-left ratchet", description = "Enable recurring defect and incident to verifier/eval proposal generation.", "x-reload" = "hot" }
+enabled = { type = "boolean", default = false, title = "Enable shift-left ratchet", description = "Opt-in recurring defect and incident to verifier/eval proposal generation (requires an enabled kind = 'self' source in [[plugins.flywheel.sources]]; enabled automatically when omitted alongside an active self source, set false to opt out).", "x-reload" = "hot" }
 min_occurrences = { type = "integer", minimum = 2, maximum = 100, default = 2, title = "Minimum occurrences", description = "Distinct defect/incident occurrences within window_ms required before proposing a verifier guard.", "x-reload" = "hot" }
 window_ms = { type = "integer", minimum = 60000, default = 1209600000, title = "Rolling window (ms)", description = "Rolling time window (ms) over which occurrences accumulate per fingerprint (default 14 days).", "x-reload" = "hot" }
 cooldown_ms = { type = "integer", minimum = 0, default = 604800000, title = "Proposal cooldown (ms)", description = "Minimum interval (ms) between repeat proposals for the same fingerprint (default 7 days).", "x-reload" = "hot" }
-triage = { type = "string", enum = ["manual", "auto"], default = "manual", title = "Proposal triage mode", description = "Queue shift-left verifier proposals in manual triage or auto-dispatch onto imp::flywheel.", "x-reload" = "hot" }
+triage = { type = "string", enum = ["manual", "auto"], default = "manual", title = "Proposal triage mode", description = "Legacy proposal triage field retained for compatibility; effective triage is governed by the active kind = 'self' source.", "x-reload" = "hot" }
 
 [[groups]]
 name = "flywheel"

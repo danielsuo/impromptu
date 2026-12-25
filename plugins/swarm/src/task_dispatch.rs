@@ -79,9 +79,10 @@ use impromptu_core::{lock_or_recover, EventQueue};
 use impromptu_core::config::try_load_config;
 use impromptu_turn::{ContextToolExt, FuncToolExt, ToolCall};
 use impromptu_store::{
-    format_state_node_id, next_node_id, normalize_tags, opt_trimmed_str,
-    watcher::truncate_preview_chars, Caller, CommitError, CommitOp, Edge, Handle, Node, NodePutReq,
-    NodeQuery, Precondition, Store, StoreEvent, STORE_PRINCIPAL,
+    encode_scope_segment, format_state_node_id, next_node_id, normalize_tags, opt_trimmed_str,
+    parse_actor_state_node_id, store_table, watcher::truncate_preview_chars, Caller, CommitError,
+    CommitOp, Edge, Filter, Handle, Node, NodeQuery, OrderBy, Precondition, SqlVal, Store,
+    StoreEvent, StoreRecord, TableQuery, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,6 +99,19 @@ static NEXT_BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const TASK_DISPATCH_NAME: &str = "task_dispatch";
 pub const STATE_TASK_DISPATCH_STATE: &str = "swarm.task_dispatch.state";
 pub const STATE_TASK_DISPATCH_PAUSE: &str = "swarm.task_dispatch.pause";
+pub const TABLE_TASK_DISPATCH_ENTRIES: &str = "task_dispatch_entries";
+/// Hard UTF-8 JSON ceiling on `state:<owner>:swarm.task_dispatch.state` (compact breaker/cursor
+/// summary only; per-task and per-scope records live in [`TABLE_TASK_DISPATCH_ENTRIES`]).
+pub const MAX_DISPATCH_STATE_NODE_BYTES: usize = 2_048;
+/// Bounded historical cap on quiescent per-task dispatch records retained per dispatcher owner;
+/// active, parked, failing/retrying, resumable, and pending-CL records are never evicted.
+pub const MAX_DISPATCH_TASK_RECORDS: usize = 1_024;
+/// Bounded historical cap on quiescent per-scope (`thread` / `goal`) role-pool records per owner.
+pub const MAX_DISPATCH_SCOPE_RECORDS: usize = 256;
+const DISPATCH_LEDGER_FORMAT_V2: u32 = 2;
+const DISPATCH_TABLE_PAGE_LIMIT: usize = 5_000;
+const MAX_HEADER_CIRCUIT_REASON_BYTES: usize = 512;
+const MAX_HEADER_CONSUMED_RESETS: usize = 8;
 
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
 pub const EVENT_TASK_PROMOTED: &str = "task.promoted";
@@ -1215,6 +1229,10 @@ pub struct TaskDispatchRecord {
     /// explicit retry unparks the ledger once and never clears a subsequent failure or trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_circuit_reset_ms: Option<i64>,
+    /// Highest `body.unpark_epoch` preserved across `v1 -> v2` ledger persistence and compact `v2`
+    /// header stubs for flywheel control readers.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_unpark_epoch: u64,
     /// True once `stage_cleanup_cmd` has been triggered for the current abandoned
     /// (`blocked`/`cancelled`/`circuit-open`) transition; cleared when the task returns to an
     /// active/queued state so a subsequent abandonment triggers cleanup again.
@@ -1397,6 +1415,744 @@ impl DispatchLedger {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+store_table! {
+    #[derive(Default, Eq, Serialize, Deserialize)]
+    struct TaskDispatchEntry {
+        table: "task_dispatch_entries",
+        pk: id,
+        versioned: false,
+        columns: {
+            #[serde(default)] id: Text,
+            #[serde(default)] owner: Text,
+            #[serde(default)] kind: Text,
+            #[serde(default)] entry_key: Text,
+            #[serde(default)] parked: Int,
+            #[serde(default)] record_json: Text,
+            #[serde(default)] updated_at: Int,
+        },
+        indexes: [
+            idx_task_dispatch_entries_owner(owner, kind),
+            idx_task_dispatch_entries_parked(owner, parked),
+        ],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchEntryKind {
+    Task,
+    ThreadScope,
+    GoalScope,
+    LatestRun,
+    RoleWakes,
+    HeaderOverflow,
+}
+
+impl DispatchEntryKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::ThreadScope => "thread",
+            Self::GoalScope => "goal",
+            Self::LatestRun => "latest_run",
+            Self::RoleWakes => "role_wakes",
+            Self::HeaderOverflow => "header_overflow",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "task" => Some(Self::Task),
+            "thread" => Some(Self::ThreadScope),
+            "goal" => Some(Self::GoalScope),
+            "latest_run" => Some(Self::LatestRun),
+            "role_wakes" => Some(Self::RoleWakes),
+            "header_overflow" => Some(Self::HeaderOverflow),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DispatchParkStub {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consumed_circuit_reset_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    last_unpark_epoch: u64,
+}
+
+/// Compact (`<= 2 KiB`) summary persisted in `state:<owner>:swarm.task_dispatch.state` (`v2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DispatchLedgerHeader {
+    ledger_format: u32,
+    #[serde(default)]
+    global_canary_failures: u32,
+    #[serde(default)]
+    circuit_open: bool,
+    #[serde(default)]
+    circuit_opened_by_external_pause: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_pause_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circuit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circuit_opened_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_reset_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    consumed_circuit_resets: BTreeMap<String, (i64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_boot_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_promotion_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    role_event_cursor: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    task_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    parked_count: usize,
+    /// Optional bounded park/reset stubs for lightweight external control readers while keeping
+    /// the serialized node strictly `<= MAX_DISPATCH_STATE_NODE_BYTES`. Full records live in
+    /// `TABLE_TASK_DISPATCH_ENTRIES`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tasks: BTreeMap<String, DispatchParkStub>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DispatchHeaderOverflow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circuit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consumed_circuit_resets: Option<BTreeMap<String, (i64, u64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_boot_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_promotion_rev: Option<String>,
+}
+
+impl DispatchHeaderOverflow {
+    fn is_empty(&self) -> bool {
+        self.circuit_reason.is_none()
+            && self.consumed_circuit_resets.is_none()
+            && self.active_boot_token.is_none()
+            && self.last_promotion_rev.is_none()
+    }
+}
+
+fn is_v2_dispatch_state_body(body: &Value) -> bool {
+    body.get("ledger_format").and_then(Value::as_u64) == Some(u64::from(DISPATCH_LEDGER_FORMAT_V2))
+}
+
+fn dispatch_entry_pk(owner: &str, kind: DispatchEntryKind, key: &str) -> String {
+    format!("{}:{}:{}", encode_scope_segment(owner), kind.as_str(), encode_scope_segment(key))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn task_record_protected(rec: &TaskDispatchRecord) -> bool {
+    rec.has_park_or_failure_state()
+        || rec.pending_cl.is_some()
+        || rec.role_slots.values().any(|s| s.active || s.pending_resume)
+}
+
+fn task_record_updated_ms(rec: &TaskDispatchRecord) -> i64 {
+    let run_ms = rec
+        .runs
+        .last()
+        .map_or(0, |r| r.finished_at_ms.unwrap_or(r.started_at_ms));
+    rec.last_dispatched_ms.unwrap_or(0).max(run_ms)
+}
+
+fn scope_record_protected(rec: &ScopeDispatchRecord) -> bool {
+    rec.role_slots.values().any(|s| {
+        s.active
+            || s.parked
+            || s.pending_resume
+            || s.consecutive_failures > 0
+            || s.consecutive_checkpoint_resumes > 0
+            || s.next_retry_at_ms.is_some()
+    })
+}
+
+fn scope_record_updated_ms(rec: &ScopeDispatchRecord) -> i64 {
+    rec.runs
+        .last()
+        .map_or(0, |r| r.finished_at_ms.unwrap_or(r.started_at_ms))
+}
+
+fn prune_bounded_map<V, FProt, FTs>(
+    map: &BTreeMap<String, V>,
+    max_entries: usize,
+    is_protected: FProt,
+    updated_ms: FTs,
+) -> HashSet<String>
+where
+    FProt: Fn(&V) -> bool,
+    FTs: Fn(&V) -> i64,
+{
+    if map.len() <= max_entries {
+        return HashSet::new();
+    }
+    let mut evictable: Vec<(i64, &str)> = map
+        .iter()
+        .filter(|(_, v)| !is_protected(v))
+        .map(|(k, v)| (updated_ms(v), k.as_str()))
+        .collect();
+    evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let need = map.len() - max_entries;
+    evictable
+        .into_iter()
+        .take(need)
+        .map(|(_, k)| k.to_string())
+        .collect()
+}
+
+fn query_dispatch_entries_for_owner(
+    store: &Store,
+    owner: &str,
+) -> Result<Vec<TaskDispatchEntry>, String> {
+    let mut out = Vec::new();
+    let mut after_id: Option<String> = None;
+    loop {
+        let mut q = TableQuery::new()
+            .filter(Filter::eq("owner", owner))
+            .order_by(OrderBy::asc("id"))
+            .limit(DISPATCH_TABLE_PAGE_LIMIT);
+        if let Some(ref last) = after_id {
+            q = q.filter(Filter::gt("id", last.as_str()));
+        }
+        let page = store.try_table_query::<TaskDispatchEntry>(q)?;
+        let n = page.len();
+        after_id = page.last().map(|r| r.id.clone());
+        out.extend(page);
+        if n < DISPATCH_TABLE_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn build_header_and_entries(
+    owner: &str,
+    ledger: &DispatchLedger,
+) -> Result<(Value, Vec<TaskDispatchEntry>), String> {
+    let drop_tasks = prune_bounded_map(
+        &ledger.tasks,
+        MAX_DISPATCH_TASK_RECORDS,
+        task_record_protected,
+        task_record_updated_ms,
+    );
+    let drop_threads = prune_bounded_map(
+        &ledger.thread_scopes,
+        MAX_DISPATCH_SCOPE_RECORDS,
+        scope_record_protected,
+        scope_record_updated_ms,
+    );
+    let drop_goals = prune_bounded_map(
+        &ledger.goal_scopes,
+        MAX_DISPATCH_SCOPE_RECORDS,
+        scope_record_protected,
+        scope_record_updated_ms,
+    );
+
+    let mut entries = Vec::with_capacity(
+        ledger.tasks.len().saturating_sub(drop_tasks.len())
+            + ledger.thread_scopes.len().saturating_sub(drop_threads.len())
+            + ledger.goal_scopes.len().saturating_sub(drop_goals.len())
+            + ledger.latest_runs.len()
+            + 2,
+    );
+    let mut push_entry =
+        |kind: DispatchEntryKind, key: &str, parked: bool, updated_at: i64, json: String| {
+            entries.push(TaskDispatchEntry {
+                id: dispatch_entry_pk(owner, kind, key),
+                owner: owner.to_string(),
+                kind: kind.as_str().to_string(),
+                entry_key: key.to_string(),
+                parked: i64::from(parked),
+                record_json: json,
+                updated_at,
+            });
+        };
+
+    let mut task_count = 0usize;
+    let mut parked_count = 0usize;
+    let mut stub_candidates: Vec<(bool, i64, u64, &str, DispatchParkStub)> = Vec::new();
+    for (tid, rec) in &ledger.tasks {
+        if drop_tasks.contains(tid) {
+            continue;
+        }
+        task_count += 1;
+        if rec.parked {
+            parked_count += 1;
+        }
+        let consumed = rec.consumed_circuit_reset_ms.filter(|&v| v > 0);
+        let last_unpark_epoch = rec.last_unpark_epoch;
+        if rec.parked || consumed.is_some() || last_unpark_epoch > 0 {
+            stub_candidates.push((
+                rec.parked,
+                consumed.unwrap_or(0),
+                last_unpark_epoch,
+                tid.as_str(),
+                DispatchParkStub {
+                    parked: rec.parked,
+                    consumed_circuit_reset_ms: consumed,
+                    last_unpark_epoch,
+                },
+            ));
+        }
+        let raw = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+        push_entry(DispatchEntryKind::Task, tid, rec.parked, task_record_updated_ms(rec), raw);
+    }
+    for (sid, rec) in &ledger.thread_scopes {
+        if drop_threads.contains(sid) {
+            continue;
+        }
+        let raw = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+        push_entry(DispatchEntryKind::ThreadScope, sid, false, scope_record_updated_ms(rec), raw);
+    }
+    for (gid, rec) in &ledger.goal_scopes {
+        if drop_goals.contains(gid) {
+            continue;
+        }
+        let raw = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+        push_entry(DispatchEntryKind::GoalScope, gid, false, scope_record_updated_ms(rec), raw);
+    }
+    for (role, run) in &ledger.latest_runs {
+        let raw = serde_json::to_string(run).map_err(|e| e.to_string())?;
+        let ts = run.finished_at_ms.unwrap_or(run.started_at_ms);
+        push_entry(DispatchEntryKind::LatestRun, role, false, ts, raw);
+    }
+    if !ledger.pending_role_wakes.is_empty() {
+        let raw = serde_json::to_string(&ledger.pending_role_wakes).map_err(|e| e.to_string())?;
+        push_entry(DispatchEntryKind::RoleWakes, "_", false, 0, raw);
+    }
+
+    let mut overflow = DispatchHeaderOverflow::default();
+    let header_reason = match &ledger.circuit_reason {
+        Some(r) if r.len() > MAX_HEADER_CIRCUIT_REASON_BYTES => {
+            overflow.circuit_reason = Some(r.clone());
+            Some(truncate_utf8_bytes(r, MAX_HEADER_CIRCUIT_REASON_BYTES))
+        }
+        other => other.clone(),
+    };
+    let header_resets = if ledger.consumed_circuit_resets.len() > MAX_HEADER_CONSUMED_RESETS {
+        overflow.consumed_circuit_resets = Some(ledger.consumed_circuit_resets.clone());
+        let mut pairs: Vec<(&String, &(i64, u64))> =
+            ledger.consumed_circuit_resets.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        pairs
+            .into_iter()
+            .take(MAX_HEADER_CONSUMED_RESETS)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    } else {
+        ledger.consumed_circuit_resets.clone()
+    };
+
+    let last_reset_at_ms = ledger
+        .consumed_circuit_resets
+        .values()
+        .map(|(ts, _)| *ts)
+        .filter(|&t| t > 0)
+        .max();
+    let mut header = DispatchLedgerHeader {
+        ledger_format: DISPATCH_LEDGER_FORMAT_V2,
+        global_canary_failures: ledger.global_canary_failures,
+        circuit_open: ledger.circuit_open,
+        circuit_opened_by_external_pause: ledger.circuit_opened_by_external_pause,
+        external_pause_active: ledger.external_pause_active,
+        circuit_reason: header_reason,
+        circuit_opened_at_ms: ledger.circuit_opened_at_ms,
+        last_reset_at_ms,
+        consumed_circuit_resets: header_resets,
+        active_boot_token: ledger.active_boot_token.clone(),
+        last_promotion_rev: ledger.last_promotion_rev.clone(),
+        role_event_cursor: ledger.role_event_cursor,
+        task_count,
+        parked_count,
+        tasks: BTreeMap::new(),
+    };
+
+    let encoded_len = |h: &DispatchLedgerHeader| -> Result<usize, String> {
+        serde_json::to_vec(h).map(|b| b.len()).map_err(|e| e.to_string())
+    };
+    if encoded_len(&header)? > MAX_DISPATCH_STATE_NODE_BYTES && !header.consumed_circuit_resets.is_empty() {
+        overflow.consumed_circuit_resets = Some(ledger.consumed_circuit_resets.clone());
+        // Preserve the single highest timestamp for `summarize_dispatch` if it fits.
+        let newest = header
+            .consumed_circuit_resets
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1))
+            .map(|(k, v)| (k.clone(), *v));
+        header.consumed_circuit_resets.clear();
+        if let Some((k, v)) = newest {
+            if k.len() <= 128 {
+                header.consumed_circuit_resets.insert(k, v);
+            }
+        }
+    }
+    if encoded_len(&header)? > MAX_DISPATCH_STATE_NODE_BYTES && header.last_promotion_rev.is_some() {
+        overflow.last_promotion_rev = ledger.last_promotion_rev.clone();
+        header.last_promotion_rev = None;
+    }
+    if encoded_len(&header)? > MAX_DISPATCH_STATE_NODE_BYTES && header.active_boot_token.is_some() {
+        overflow.active_boot_token = ledger.active_boot_token.clone();
+        header.active_boot_token = None;
+    }
+    if encoded_len(&header)? > MAX_DISPATCH_STATE_NODE_BYTES && header.circuit_reason.is_some() {
+        overflow.circuit_reason = ledger.circuit_reason.clone();
+        header.circuit_reason =
+            ledger.circuit_reason.as_deref().map(|r| truncate_utf8_bytes(r, 128));
+        if encoded_len(&header)? > MAX_DISPATCH_STATE_NODE_BYTES {
+            header.circuit_reason = None;
+        }
+    }
+
+    // Pack bounded parked/reset stubs (parked tasks first, then newest reset watermarks) strictly
+    // within `MAX_DISPATCH_STATE_NODE_BYTES` so external control readers keep seeing active parks.
+    stub_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(b.3))
+    });
+    let mut used = encoded_len(&header)?;
+    for (is_parked, _, _, tid, stub) in stub_candidates {
+        // Keep unparked historical reset watermarks compact; parked tasks may use remaining budget.
+        let cap = if is_parked {
+            MAX_DISPATCH_STATE_NODE_BYTES
+        } else {
+            MAX_DISPATCH_STATE_NODE_BYTES - 512
+        };
+        let approx = tid.len() + 64;
+        if used + approx > cap {
+            continue;
+        }
+        header.tasks.insert(tid.to_string(), stub);
+        let next = encoded_len(&header)?;
+        if next > cap {
+            header.tasks.remove(tid);
+        } else {
+            used = next;
+        }
+    }
+
+    if !overflow.is_empty() {
+        let raw = serde_json::to_string(&overflow).map_err(|e| e.to_string())?;
+        push_entry(DispatchEntryKind::HeaderOverflow, "_", false, 0, raw);
+    }
+
+    let header_val = serde_json::to_value(&header).map_err(|e| e.to_string())?;
+    debug_assert!(
+        serde_json::to_vec(&header_val).is_ok_and(|b| b.len() <= MAX_DISPATCH_STATE_NODE_BYTES)
+    );
+    Ok((header_val, entries))
+}
+
+/// Reads a [`DispatchLedger`] from `node` (transparently handling both compact `v2` header nodes
+/// backed by [`TABLE_TASK_DISPATCH_ENTRIES`] and legacy inline `v1` state nodes) without mutating
+/// `store`.
+pub fn load_dispatch_ledger_from_node(
+    store: &Store,
+    node: &Node,
+    fallback_owner: &str,
+) -> Result<DispatchLedger, String> {
+    if node.deleted || node.body.is_null() {
+        return Ok(DispatchLedger::default());
+    }
+    if !is_v2_dispatch_state_body(&node.body) {
+        return serde_json::from_value(node.body.clone())
+            .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"));
+    }
+    let header: DispatchLedgerHeader = serde_json::from_value(node.body.clone())
+        .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"))?;
+    let owner_buf;
+    let owner = if let Some((p, _)) = parse_actor_state_node_id(&node.id) {
+        owner_buf = p;
+        owner_buf.as_str()
+    } else {
+        opt_trimmed_str(Some(node.owner.as_str())).unwrap_or(fallback_owner)
+    };
+    let mut ledger = DispatchLedger {
+        tasks: BTreeMap::new(),
+        global_canary_failures: header.global_canary_failures,
+        circuit_open: header.circuit_open,
+        circuit_opened_by_external_pause: header.circuit_opened_by_external_pause,
+        external_pause_active: header.external_pause_active,
+        circuit_reason: header.circuit_reason,
+        circuit_opened_at_ms: header.circuit_opened_at_ms,
+        consumed_circuit_resets: header.consumed_circuit_resets,
+        active_boot_token: header.active_boot_token,
+        last_promotion_rev: header.last_promotion_rev,
+        thread_scopes: BTreeMap::new(),
+        goal_scopes: BTreeMap::new(),
+        latest_runs: BTreeMap::new(),
+        role_event_cursor: header.role_event_cursor,
+        pending_role_wakes: BTreeMap::new(),
+    };
+    for row in query_dispatch_entries_for_owner(store, owner)? {
+        let Some(kind) = DispatchEntryKind::parse(&row.kind) else {
+            continue;
+        };
+        match kind {
+            DispatchEntryKind::Task => {
+                let rec: TaskDispatchRecord = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} task '{}': {e}", row.entry_key))?;
+                ledger.tasks.insert(row.entry_key, rec);
+            }
+            DispatchEntryKind::ThreadScope => {
+                let rec: ScopeDispatchRecord = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} thread '{}': {e}", row.entry_key))?;
+                ledger.thread_scopes.insert(row.entry_key, rec);
+            }
+            DispatchEntryKind::GoalScope => {
+                let rec: ScopeDispatchRecord = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} goal '{}': {e}", row.entry_key))?;
+                ledger.goal_scopes.insert(row.entry_key, rec);
+            }
+            DispatchEntryKind::LatestRun => {
+                let rec: RoleRunReceipt = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} run '{}': {e}", row.entry_key))?;
+                ledger.latest_runs.insert(row.entry_key, rec);
+            }
+            DispatchEntryKind::RoleWakes => {
+                ledger.pending_role_wakes = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} role_wakes: {e}"))?;
+            }
+            DispatchEntryKind::HeaderOverflow => {
+                let ov: DispatchHeaderOverflow = serde_json::from_str(&row.record_json)
+                    .map_err(|e| format!("corrupt {TABLE_TASK_DISPATCH_ENTRIES} header_overflow: {e}"))?;
+                if let Some(reason) = ov.circuit_reason {
+                    ledger.circuit_reason = Some(reason);
+                }
+                if let Some(resets) = ov.consumed_circuit_resets {
+                    ledger.consumed_circuit_resets = resets;
+                }
+                if let Some(tok) = ov.active_boot_token {
+                    ledger.active_boot_token = Some(tok);
+                }
+                if let Some(rev) = ov.last_promotion_rev {
+                    ledger.last_promotion_rev = Some(rev);
+                }
+            }
+        }
+    }
+    Ok(ledger)
+}
+
+/// Returns active parked task IDs and their `consumed_circuit_reset_ms` watermarks for a dispatch
+/// state node (supports both `v2` table-backed headers and legacy inline `v1` state nodes).
+pub fn load_dispatch_parked_tasks(store: &Store, node: &Node) -> HashMap<String, Option<i64>> {
+    if node.deleted || node.body.is_null() {
+        return HashMap::new();
+    }
+    if is_v2_dispatch_state_body(&node.body) {
+        if node.body.get("parked_count").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            return HashMap::new();
+        }
+        let owner_buf;
+        let owner = if let Some((p, _)) = parse_actor_state_node_id(&node.id) {
+            owner_buf = p;
+            owner_buf.as_str()
+        } else if let Some(o) = opt_trimmed_str(Some(node.owner.as_str())) {
+            o
+        } else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        let mut after_id: Option<String> = None;
+        loop {
+            let mut q = TableQuery::new()
+                .filter(Filter::eq("owner", owner))
+                .filter(Filter::eq("parked", 1i64))
+                .order_by(OrderBy::asc("id"))
+                .limit(DISPATCH_TABLE_PAGE_LIMIT);
+            if let Some(ref last) = after_id {
+                q = q.filter(Filter::gt("id", last.as_str()));
+            }
+            let Ok(page) = store.try_table_query::<TaskDispatchEntry>(q) else {
+                break;
+            };
+            let n = page.len();
+            after_id = page.last().map(|r| r.id.clone());
+            for row in page {
+                if row.kind != DispatchEntryKind::Task.as_str() {
+                    continue;
+                }
+                let consumed = serde_json::from_str::<Value>(&row.record_json)
+                    .ok()
+                    .and_then(|v| v.get("consumed_circuit_reset_ms").and_then(Value::as_i64))
+                    .filter(|&ts| ts > 0);
+                out.insert(row.entry_key, consumed);
+            }
+            if n < DISPATCH_TABLE_PAGE_LIMIT {
+                break;
+            }
+        }
+        return out;
+    }
+    let parked: HashMap<String, Option<i64>> = node
+        .body
+        .get("tasks")
+        .and_then(Value::as_object)
+        .map_or_else(HashMap::new, |m| {
+            m.iter()
+                .filter(|(_, v)| v.get("parked").and_then(Value::as_bool) == Some(true))
+                .map(|(id, v)| {
+                    let consumed = v
+                        .get("consumed_circuit_reset_ms")
+                        .and_then(Value::as_i64)
+                        .filter(|&ts| ts > 0);
+                    (id.clone(), consumed)
+                })
+                .collect()
+        });
+    if node.body.get("tasks").is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        && (node.id == format!("state:{STATE_TASK_DISPATCH_STATE}")
+            || node.id.ends_with(&format!(":{STATE_TASK_DISPATCH_STATE}")))
+    {
+        if let Some(principal) = parse_actor_state_node_id(&node.id)
+            .map(|(p, _)| p)
+            .or_else(|| opt_trimmed_str(Some(node.owner.as_str())).map(str::to_string))
+        {
+            if let Ok(ledger) = load_dispatch_ledger_from_node(store, node, &principal) {
+                try_migrate_legacy_dispatch_node(
+                    store,
+                    &Caller::new(principal),
+                    &node.id,
+                    node.version,
+                    &ledger,
+                );
+            }
+        }
+    }
+    parked
+}
+
+/// Ensures [`TABLE_TASK_DISPATCH_ENTRIES`] exists and builds the minimal differential silent table
+/// ops plus compact (`<= 2 KiB`) header `CommitOp::PutNode` to persist `ledger` in a single atomic
+/// Store commit (so concurrent CAS preconditions cover every row and header write together).
+fn build_dispatch_ledger_commit_ops(
+    store: &Store,
+    caller: &Caller,
+    sid: &str,
+    ledger: &DispatchLedger,
+) -> Result<Vec<CommitOp>, String> {
+    store.ensure_table(&TaskDispatchEntry::SCHEMA)?;
+    let owner = caller.principal.as_str();
+    let (header_body, desired) = build_header_and_entries(owner, ledger)?;
+    let existing: HashMap<String, (i64, String)> = query_dispatch_entries_for_owner(store, owner)?
+        .into_iter()
+        .map(|r| (r.id, (r.parked, r.record_json)))
+        .collect();
+
+    let mut desired_ids = HashSet::with_capacity(desired.len());
+    let mut final_ops = Vec::new();
+    for entry in &desired {
+        desired_ids.insert(entry.id.as_str());
+        let unchanged = existing
+            .get(&entry.id)
+            .is_some_and(|(p, raw)| *p == entry.parked && *raw == entry.record_json);
+        if !unchanged {
+            final_ops.push(CommitOp::table_put(owner, entry, true)?);
+        }
+    }
+    for old_id in existing.keys() {
+        if !desired_ids.contains(old_id.as_str()) {
+            final_ops.push(CommitOp::TableDelete {
+                table: TABLE_TASK_DISPATCH_ENTRIES.into(),
+                pk: SqlVal::Text(old_id.clone()),
+                actor: owner.to_string(),
+                silent: true,
+            });
+        }
+    }
+    final_ops.push(CommitOp::PutNode {
+        id: Some(sid.to_string()),
+        tags: vec![TAG_STATE.into()],
+        owner: owner.to_string(),
+        body: header_body,
+    });
+    Ok(final_ops)
+}
+
+fn commit_dispatch_ledger_ops(
+    store: &Store,
+    caller: &Caller,
+    sid: &str,
+    pre: &[Precondition],
+    ops: &[CommitOp],
+) -> Result<(), CommitError> {
+    match store.commit_as(caller, pre, ops) {
+        // Admin-seeded `state:<principal>:swarm.task_dispatch.state` nodes have `node.owner == "store"`;
+        // keep all `task_dispatch_entries` rows keyed by `<principal>` while executing the atomic CAS
+        // under `Caller::store()` so neither migration nor subsequent `save_ledger` orphans `"store"` rows.
+        Err(CommitError::PermissionDenied(_) | CommitError::Vetoed { .. })
+            if parse_actor_state_node_id(sid).is_some_and(|(p, _)| p == caller.principal)
+                && store
+                    .node_get(sid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|n| {
+                        !n.deleted
+                            && (n.owner == STORE_PRINCIPAL || n.owner.starts_with("human:"))
+                    }) =>
+        {
+            store.commit_as(&Caller::store(), pre, ops).map(|_| ())
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+fn save_dispatch_ledger_in_store(
+    store: &Store,
+    caller: &Caller,
+    sid: &str,
+    ledger: &DispatchLedger,
+    expected_version: Option<u64>,
+) -> Result<(), CommitError> {
+    let ops = build_dispatch_ledger_commit_ops(store, caller, sid, ledger)
+        .map_err(CommitError::Backend)?;
+    let pre: Vec<Precondition> = expected_version
+        .map(|expected| Precondition::NodeVersion { id: sid.to_string(), expected })
+        .into_iter()
+        .collect();
+    commit_dispatch_ledger_ops(store, caller, sid, &pre, &ops)
+}
+
+/// Idempotently migrates a legacy inline `v1` `swarm.task_dispatch.state` node to the `v2`
+/// split representation (`<= 2 KiB` header + [`TABLE_TASK_DISPATCH_ENTRIES`]) in one atomic commit
+/// guarded by `Precondition::NodeVersion` on `legacy_version` so concurrent writers never lose
+/// updates.
+fn try_migrate_legacy_dispatch_node(
+    store: &Store,
+    caller: &Caller,
+    sid: &str,
+    legacy_version: u64,
+    ledger: &DispatchLedger,
+) {
+    let Ok(ops) = build_dispatch_ledger_commit_ops(store, caller, sid, ledger) else {
+        return;
+    };
+    let pre = [Precondition::NodeVersion { id: sid.to_string(), expected: legacy_version }];
+    let _ = commit_dispatch_ledger_ops(store, caller, sid, &pre, &ops);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4254,8 +5010,29 @@ impl TaskDispatcher {
         let caller = self.caller();
         let sid = self.ledger_node_id(&caller)?;
         match self.store.node_get(&sid)? {
-            Some(n) if !n.deleted && !n.body.is_null() => serde_json::from_value(n.body)
-                .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}")),
+            Some(n) if !n.deleted && !n.body.is_null() => {
+                let is_legacy = !is_v2_dispatch_state_body(&n.body);
+                let ledger = load_dispatch_ledger_from_node(&self.store, &n, &caller.principal)?;
+                if is_legacy {
+                    try_migrate_legacy_dispatch_node(
+                        &self.store,
+                        &caller,
+                        &sid,
+                        n.version,
+                        &ledger,
+                    );
+                    if let Some(migrated) = self.store.node_get(&sid)? {
+                        if !migrated.deleted && is_v2_dispatch_state_body(&migrated.body) {
+                            return load_dispatch_ledger_from_node(
+                                &self.store,
+                                &migrated,
+                                &caller.principal,
+                            );
+                        }
+                    }
+                }
+                Ok(ledger)
+            }
             _ => Ok(DispatchLedger::default()),
         }
     }
@@ -4263,17 +5040,8 @@ impl TaskDispatcher {
     fn save_ledger(&self, ledger: &DispatchLedger) -> Result<(), String> {
         let caller = self.caller();
         let sid = self.ledger_node_id(&caller)?;
-        self.store
-            .node_put(
-                &caller,
-                NodePutReq {
-                    id: Some(sid),
-                    tags: vec!["state".into()],
-                    body: serde_json::to_value(ledger).unwrap_or_default(),
-                    expected_version: None,
-                },
-            )
-            .map(|_| ())
+        save_dispatch_ledger_in_store(&self.store, &caller, &sid, ledger, None)
+            .map_err(|e| e.to_string())
     }
 
     fn save_ledger_if_dirty(
@@ -11607,8 +12375,7 @@ fn load_ledger_with_version(
     let sid = format_state_node_id(&caller.principal, STATE_TASK_DISPATCH_STATE)?;
     match store.node_get(&sid)? {
         Some(n) if !n.deleted && !n.body.is_null() => {
-            let ledger = serde_json::from_value(n.body)
-                .map_err(|e| format!("corrupt {STATE_TASK_DISPATCH_STATE}: {e}"))?;
+            let ledger = load_dispatch_ledger_from_node(store, &n, &caller.principal)?;
             Ok((sid, ledger, Some(n.version)))
         }
         Some(n) if !n.deleted => Ok((sid, DispatchLedger::default(), Some(n.version))),
@@ -12166,8 +12933,9 @@ fn latch_task_worker_stop(
                         obj.insert("dispatched_worker".into(), json!(bare));
                     }
                 }
-                let ledger_body = serde_json::to_value(&ledger)
-                    .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                let ledger_ops =
+                    build_dispatch_ledger_commit_ops(ctx.store, &caller, &sid, &ledger)
+                        .map_err(WorkerLifecycleError::Store)?;
                 let mut pre = vec![Precondition::NodeVersion {
                     id: task.id.clone(),
                     expected: task.version,
@@ -12175,20 +12943,14 @@ fn latch_task_worker_stop(
                 if let Some(v) = ledger_ver {
                     pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
                 }
-                let ops = vec![
-                    CommitOp::PutNode {
-                        id: Some(task.id.clone()),
-                        tags: next_tags,
-                        owner: preserve_node_owner(&task, &caller),
-                        body,
-                    },
-                    CommitOp::PutNode {
-                        id: Some(sid),
-                        tags: vec![TAG_STATE.into()],
-                        owner: caller.principal.clone(),
-                        body: ledger_body,
-                    },
-                ];
+                let mut ops = Vec::with_capacity(1 + ledger_ops.len());
+                ops.push(CommitOp::PutNode {
+                    id: Some(task.id.clone()),
+                    tags: next_tags,
+                    owner: preserve_node_owner(&task, &caller),
+                    body,
+                });
+                ops.extend(ledger_ops);
                 match ctx.store.commit_as(&caller, &pre, &ops) {
                     Ok(_) => {
                         for ev in stop_events {
@@ -12250,18 +13012,13 @@ fn latch_task_worker_stop(
                         rec.role_slots.insert(sk, slot);
                     }
                 }
-                let ledger_body = serde_json::to_value(&ledger)
-                    .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                let ops =
+                    build_dispatch_ledger_commit_ops(ctx.store, &caller, &sid, &ledger)
+                        .map_err(WorkerLifecycleError::Store)?;
                 let mut pre = Vec::new();
                 if let Some(v) = ledger_ver {
                     pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
                 }
-                let ops = [CommitOp::PutNode {
-                    id: Some(sid),
-                    tags: vec![TAG_STATE.into()],
-                    owner: caller.principal.clone(),
-                    body: ledger_body,
-                }];
                 match ctx.store.commit_as(&caller, &pre, &ops) {
                     Ok(_) => {
                         if let Some(ev) = stop_event {
@@ -12354,17 +13111,13 @@ pub(super) async fn stop_dispatched_worker(
                 }
             }
             if ledger != before {
-                if let Ok(body) = serde_json::to_value(&ledger) {
-                    let _ = ctx.store.node_put(
-                        &caller,
-                        NodePutReq {
-                            id: Some(sid),
-                            tags: vec![TAG_STATE.into()],
-                            body,
-                            expected_version: ledger_ver,
-                        },
-                    );
-                }
+                let _ = save_dispatch_ledger_in_store(
+                    ctx.store,
+                    &caller,
+                    &sid,
+                    &ledger,
+                    ledger_ver,
+                );
             }
         }
     } else if actor_get(ctx.store, &bare).ok().flatten().is_some_and(|a| !a.offline) {
@@ -12738,8 +13491,9 @@ pub(super) async fn resume_dispatched_worker(
                             }
                         }
                     }
-                    let ledger_body = serde_json::to_value(&ledger)
-                        .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                    let ledger_ops =
+                        build_dispatch_ledger_commit_ops(ctx.store, &caller, &sid, &ledger)
+                            .map_err(WorkerLifecycleError::Store)?;
                     let mut pre = vec![Precondition::NodeVersion {
                         id: task.id.clone(),
                         expected: task.version,
@@ -12747,20 +13501,14 @@ pub(super) async fn resume_dispatched_worker(
                     if let Some(v) = ledger_ver {
                         pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
                     }
-                    let ops = vec![
-                        CommitOp::PutNode {
-                            id: Some(task.id.clone()),
-                            tags: next_tags,
-                            owner: preserve_node_owner(&task, &caller),
-                            body,
-                        },
-                        CommitOp::PutNode {
-                            id: Some(sid),
-                            tags: vec![TAG_STATE.into()],
-                            owner: caller.principal.clone(),
-                            body: ledger_body,
-                        },
-                    ];
+                    let mut ops = Vec::with_capacity(1 + ledger_ops.len());
+                    ops.push(CommitOp::PutNode {
+                        id: Some(task.id.clone()),
+                        tags: next_tags,
+                        owner: preserve_node_owner(&task, &caller),
+                        body,
+                    });
+                    ops.extend(ledger_ops);
                     match ctx.store.commit_as(&caller, &pre, &ops) {
                         Ok(_) => {
                             for ev in resume_stop_events {
@@ -12879,18 +13627,13 @@ pub(super) async fn resume_dispatched_worker(
                             rec.role_slots.insert(sk, slot);
                         }
                     }
-                    let ledger_body = serde_json::to_value(&ledger)
-                        .map_err(|e| WorkerLifecycleError::Store(e.to_string()))?;
+                    let ops =
+                        build_dispatch_ledger_commit_ops(ctx.store, &caller, &sid, &ledger)
+                            .map_err(WorkerLifecycleError::Store)?;
                     let mut pre = Vec::new();
                     if let Some(v) = ledger_ver {
                         pre.push(Precondition::NodeVersion { id: sid.clone(), expected: v });
                     }
-                    let ops = [CommitOp::PutNode {
-                        id: Some(sid),
-                        tags: vec![TAG_STATE.into()],
-                        owner: caller.principal.clone(),
-                        body: ledger_body,
-                    }];
                     match ctx.store.commit_as(&caller, &pre, &ops) {
                         Ok(_) => {
                             if let Some(ev) = resume_stop_event {

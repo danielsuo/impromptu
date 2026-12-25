@@ -551,7 +551,6 @@ mod tests {
         )
         .expect("valid BundledSkills");
         assert_eq!(bundled.skills.len(), BUNDLED_UI_SKILLS.len());
-        let mut seen_tags = std::collections::HashSet::new();
         for expected in [
             "create-layout",
             "ui-widgets",
@@ -562,22 +561,35 @@ mod tests {
             "ui-construct",
             "views",
         ] {
-            let sk = bundled
-                .skills
-                .iter()
-                .find(|s| s.name == expected)
-                .unwrap_or_else(|| panic!("missing bundled skill {expected}"));
-            assert!(!sk.description.trim().is_empty());
+            assert!(
+                bundled.skills.iter().any(|s| s.name == expected),
+                "missing bundled skill {expected}"
+            );
+        }
+        let mut seen_tags = std::collections::HashSet::new();
+        for sk in &bundled.skills {
+            let name = &sk.name;
+            assert!(
+                !sk.description.trim().is_empty(),
+                "bundled skill '{name}' missing description"
+            );
             assert!(
                 sk.path.as_os_str().is_empty() || (sk.path.is_absolute() && sk.path.exists()),
-                "bundled skill '{expected}' has non-existent path '{}'",
+                "bundled skill '{name}' has non-existent path '{}'",
                 sk.path.display()
             );
-            assert!(sk.body.as_deref().is_some_and(|b| !b.is_empty() && b.len() < 16_000));
+            // Matches ui/tests/workspace_3win_test.rs and verifiers/doctor.sh #11i
+            // (full raw UTF-8 bytes including YAML frontmatter).
+            let body = sk.body.as_deref().unwrap_or("");
+            assert!(
+                !body.is_empty() && body.len() < 12_000,
+                "bundled skill '{name}' body must be non-empty and < 12,000 UTF-8 bytes (got {})",
+                body.len()
+            );
             for tag in &sk.tags {
                 assert!(
                     seen_tags.insert(tag.clone()),
-                    "MECE tag collision on '{tag}' in bundled skill '{expected}'"
+                    "MECE tag collision on '{tag}' in bundled skill '{name}'"
                 );
             }
         }

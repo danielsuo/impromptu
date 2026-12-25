@@ -1565,3 +1565,94 @@ fn mid_op_serialization_and_deadlock_errors_retry_across_precondition_mutation_d
         .is_err());
     assert!(store.node_get("n-exhausted").unwrap().is_none());
 }
+
+#[test]
+fn node_deleted_stamps_pre_delete_tags_and_supports_watch_filter_across_recreate() {
+    use impromptu_store::{Precondition, StoreBackend, StoreEvent, WatchFilter};
+
+    let (store, backend) =
+        open_fake_store(Arc::new(FakePgDriver::new()), "postgres://localhost/imp?scope=del_tags");
+    let put = |id: &str, tags: &[&str]| CommitOp::PutNode {
+        id: Some(id.into()),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        owner: "human:owner".into(),
+        body: json!({}),
+    };
+    let del = |id: &str| CommitOp::DeleteNode {
+        id: id.into(),
+        actor: "human:owner".into(),
+    };
+
+    // Non-CAS and CAS `DeleteNode` both stamp pre-delete `tags` onto `node.deleted`.
+    backend
+        .commit(
+            &[],
+            &[
+                put("card-1", &["task", "status:open"]),
+                put("worker-7", &["agent"]),
+                put("legacy-t", &["task"]),
+            ],
+        )
+        .unwrap();
+    let r1 = backend.commit(&[], &[del("card-1")]).unwrap();
+    assert_eq!(r1.events[0].payload["tags"], json!(["status:open", "task"]));
+    let r2 = backend
+        .commit(
+            &[Precondition::NodeVersion {
+                id: "worker-7".into(),
+                expected: 1,
+            }],
+            &[del("worker-7")],
+        )
+        .unwrap();
+    assert_eq!(r2.events[0].payload["tags"], json!(["agent"]));
+    backend.commit(&[], &[del("legacy-t")]).unwrap();
+    assert_eq!(
+        backend.deleted_node_tags("legacy-t"),
+        Some(vec!["task".to_string()])
+    );
+
+    // Recreate with swapped tags and verify both `include_tags` and `exclude_tags` stay exact.
+    backend
+        .commit(&[], &[put("card-1", &["note"]), put("worker-7", &["task"])])
+        .unwrap();
+    assert_eq!(backend.deleted_node_tags("card-1"), None);
+
+    let inc = WatchFilter {
+        include_tags: vec!["task".into()],
+        ..Default::default()
+    }
+    .normalized()
+    .unwrap();
+    let exc = WatchFilter {
+        exclude_tags: vec!["agent".into()],
+        ..Default::default()
+    }
+    .normalized()
+    .unwrap();
+    let evs = store.events_since(0, None).unwrap();
+    let inc_del: Vec<&str> = evs
+        .iter()
+        .filter(|e| e.kind == "node.deleted" && inc.matches_event_with_backend(backend.as_ref(), e, &[]))
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(inc_del, vec!["card-1", "legacy-t"]);
+    let exc_del: Vec<&str> = evs
+        .iter()
+        .filter(|e| e.kind == "node.deleted" && exc.matches_event_with_backend(backend.as_ref(), e, &[]))
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(exc_del, vec!["card-1", "legacy-t"]);
+
+    // Legacy event omitting `payload.tags` resolves via `PostgresStoreBackend::deleted_node_tags`.
+    let legacy = StoreEvent {
+        seq: 99,
+        kind: "node.deleted".into(),
+        actor: "human:owner".into(),
+        target: "legacy-t".into(),
+        payload: json!({ "id": "legacy-t" }),
+        created_at: 1,
+        client_op_id: None,
+    };
+    assert!(inc.matches_event_with_backend(backend.as_ref(), &legacy, &[]));
+}

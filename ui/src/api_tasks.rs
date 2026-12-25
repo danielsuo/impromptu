@@ -6,6 +6,7 @@
 //! - `PATCH /api/tasks/{id}`
 //! - `POST /api/tasks/{id}/link`
 //! - `POST /api/tasks/{id}/decide`
+//! - `POST /api/tasks/{id}/nudge`
 //! - `POST /api/tasks/organize`
 //! - `POST /api/tasks/proposals/{id}/resolve`
 
@@ -22,8 +23,8 @@ use crate::api_ops::{
 use crate::api_settings::{deep_merge_json_value, resolve_settings_paths};
 use crate::api_tasks_view::{
     append_waiting_legacy_goals, apply_task_verdict, clear_viewer_waits, open_decision_wait,
-    parse_decision_wait_target, post_task_reply, record_future_expiry, ProjectionLoadOpts,
-    TaskProjectionCtx, ViewerIdentity,
+    parse_decision_wait_target, post_task_reply, post_task_unblock_nudge, ProjectionLoadOpts,
+    TaskNudgeOpts, TaskProjectionCtx, ViewerIdentity,
 };
 use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::flywheel_index::EncodedPayload;
@@ -53,15 +54,17 @@ use impromptu_store::{sha256_hex_json, Caller, CommitOp, Node, Store};
 use impromptu_swarm::{
     is_pure_goal_node, load_node_thread_json, matches_wait_filter, parse_patch_wait_req,
     patch_legacy_goal, plan_waiting_tag_ops_async, project_legacy_goal_as_task_node,
-    set_waiting_on_typed, LegacyGoalPatch, LegacyGoalStatus, WAIT_REASON_DECIDED,
+    set_waiting_on_typed, validate_source_view, LegacyGoalPatch, LegacyGoalStatus,
+    WAIT_REASON_DECIDED,
 };
 use impromptu_tasks::query::{
     assemble_tasks_summary, build_projected_task_get_resp, collect_detail_node_ids,
     collect_list_node_ids, defer_proposal_in_store, disabled_tasks_summary, finalize_triage_items,
-    is_active_pending_proposal, paginate_task_nodes, parse_bool_param, resolve_task_detail_threads,
+    is_active_pending_proposal, paginate_task_nodes, parse_bool_param, plan_task_nudge_rbac_ops,
+    record_future_expiry, resolve_live_activity_target, resolve_task_detail_threads,
     select_explore_workstreams, split_task_query_pairs, strip_tasks_policy_and_envelope_keys,
-    task_thread_id, ExploreSelectInput, SummaryAssembleInput, TaskListQuery, TasksSummaryResponse,
-    MAX_TASK_SNIPPET_CHARS,
+    task_thread_id, ExploreSelectInput, SummaryAssembleInput, TaskListQuery, TaskNudgeReq,
+    TasksSummaryResponse, MAX_TASK_SNIPPET_CHARS,
 };
 use impromptu_tasks::{
     build_origin_entry, build_prereq_entry, build_proposal_row, collect_unresolved_dep_refs,
@@ -121,18 +124,27 @@ fn load_tasks_config_from_server(cfg: &ServerConfig) -> Result<TasksConfig, Stri
 }
 
 #[derive(serde::Serialize)]
-struct TasksSummaryEnvelope {
+pub(crate) struct TasksSummaryEnvelope {
     #[serde(flatten)]
-    summary: TasksSummaryResponse,
-    pending_tool_access_count: usize,
+    pub(crate) summary: TasksSummaryResponse,
+    pub(crate) pending_tool_access_count: usize,
 }
-
-struct ComputedTasksSummary {
-    envelope: TasksSummaryEnvelope,
-    plugins_stamp: Option<DisabledPluginsStamp>,
-    watched_node_ids: BTreeSet<String>,
-    next_expiry_ms: Option<i64>,
-    cacheable: bool,
+pub(crate) struct ComputedTasksSummary {
+    pub(crate) envelope: TasksSummaryEnvelope,
+    pub(crate) waiting_count: usize,
+    pub(crate) waiting_for_me_count: usize,
+    pub(crate) plugins_stamp: Option<DisabledPluginsStamp>,
+    pub(crate) watched_node_ids: BTreeSet<String>,
+    pub(crate) next_expiry_ms: Option<i64>,
+    pub(crate) cacheable: bool,
+}
+pub(crate) fn compute_tasks_summary_for_server(
+    cfg: &ServerConfig, store: &Store, store_id: String, viewer: &ViewerIdentity, now_ms: i64,
+) -> Result<(bool, ComputedTasksSummary), ApiErr> {
+    let tc = load_tasks_config_from_server(cfg).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let c = compute_tasks_summary_with_ctx(store, store_id, &tc, MAX_SUMMARY_TAG_ENTRIES, cfg.config_path.as_deref(), viewer, now_ms)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok((tc.enabled, c))
 }
 
 fn compute_tasks_summary_with_ctx(
@@ -150,6 +162,8 @@ fn compute_tasks_summary_with_ctx(
                 summary: disabled_tasks_summary(store_id, tasks_cfg),
                 pending_tool_access_count: 0,
             },
+            waiting_count: 0,
+            waiting_for_me_count: 0,
             plugins_stamp: None,
             watched_node_ids: BTreeSet::new(),
             next_expiry_ms: None,
@@ -208,6 +222,8 @@ fn compute_tasks_summary_with_ctx(
     }
     let proposals: Vec<Node> =
         raw_proposals.into_iter().filter(|p| is_active_pending_proposal(p, now_ms)).collect();
+    let waiting_count = proj.waits_by_node.len();
+    let waiting_for_me_count = proj.waits_by_node.values().filter(|ws| ws.iter().any(|w| viewer.matches_wait(w))).count();
     let pending_tool_access_count = proj.pending_approvals.len();
     // Route approval-only promoted task attentions through `peer_decision_count` so
     // `needs_you_counts.decision` keeps counting each promoted card once while
@@ -248,6 +264,8 @@ fn compute_tasks_summary_with_ctx(
     let cacheable = proj.cacheable && plugins_stamp.is_some();
     Ok(ComputedTasksSummary {
         envelope: TasksSummaryEnvelope { summary, pending_tool_access_count },
+        waiting_count,
+        waiting_for_me_count,
         plugins_stamp,
         watched_node_ids,
         next_expiry_ms,
@@ -833,6 +851,7 @@ async fn build_tasks_list(
             "pending_tool_access_count": proj.pending_approvals.len(),
             "merge_train": proj.merge_train,
             "default_defer_ms": tasks_cfg.sla.default_defer_ms,
+            "nudge_enabled": proj.swarm_active,
             "dag_epoch": dag_epoch,
         });
         if let (Some((ws, completed_count)), Some(obj)) = (workstreams_json, out.as_object_mut()) {
@@ -1110,6 +1129,7 @@ pub(crate) async fn handle_get_task(
                 "activity_thread_id": threads.activity_thread_id,
                 "activity_thread": threads.activity_thread,
                 "readiness": readiness,
+                "nudge_enabled": proj.swarm_active,
                 "timeline": resp.timeline,
             }),
         ))
@@ -1161,7 +1181,7 @@ pub(crate) async fn handle_patch_task(
     let task_id = validate_task_id(&raw_id).map_err(ApiErr::bad)?;
     let mut input = TaskMutationInput::parse(caller, &headers, "task_update", &q, &raw_body)?;
     let hash_body = input.body.clone();
-    let (wait_req, reply_text, verdict_str, has_task_fields, has_goal_unsupported) =
+    let (wait_req, reply_text, source_view, verdict_str, has_task_fields, has_goal_unsupported) =
         match input.body.as_object_mut() {
         Some(obj) => {
             if let Some(body_id) = obj.get("task_id").and_then(Value::as_str) {
@@ -1188,6 +1208,14 @@ pub(crate) async fn handle_patch_task(
                 }
                 Some(_) => return Err(ApiErr::bad("reply must be a string")),
             };
+            let sv = match obj.remove("source_view") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(validate_source_view(&s).map_err(ApiErr::bad)?.to_string()),
+                Some(_) => return Err(ApiErr::bad("source_view must be a string")),
+            };
+            if sv.is_some() && reply.is_none() {
+                return Err(ApiErr::bad("source_view requires a non-empty reply"));
+            }
             let verdict = match obj.remove("verdict") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -1210,9 +1238,9 @@ pub(crate) async fn handle_patch_task(
                                 | "deferred_until_ms"
                         )
                 });
-            (wr, reply, verdict, has_fields, goal_unsupported)
+            (wr, reply, sv, verdict, has_fields, goal_unsupported)
         }
-        None => (None, None, None, false, false),
+        None => (None, None, None, None, false, false),
     };
     let req_res = input.decode::<TaskUpdateReq>("task_update");
     let m = input.resolve(&state)?;
@@ -1286,6 +1314,7 @@ pub(crate) async fn handle_patch_task(
                     has_unsupported_fields: has_goal_unsupported,
                     status: req.status.and_then(|s| LegacyGoalStatus::parse(s.as_str())),
                     reply: reply_text.as_deref(),
+                    source_view: source_view.as_deref(),
                     comment: req.comment.as_deref(),
                     deferred_until_ms: req.deferred_until_ms,
                     wait_req,
@@ -1391,6 +1420,7 @@ pub(crate) async fn handle_patch_task(
                 &caller,
                 &cur,
                 r,
+                source_view.as_deref(),
                 &viewer,
                 wait_req.is_none() && swarm_active,
             )?);
@@ -1581,6 +1611,80 @@ pub(crate) async fn handle_post_task_decide(
             out.insert("inbox_item".into(), item);
         }
         Ok(Value::Object(out))
+    })
+    .await
+}
+
+fn require_nudge_swarm_enabled(
+    store: &Store,
+    cfg_path: Option<&Path>,
+) -> Result<BTreeSet<String>, ApiErr> {
+    let disabled = disabled_plugin_names_or_warn(store, cfg_path);
+    if disabled.contains("swarm") {
+        return Err(ApiErr(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unblock nudge requires the swarm plugin to be enabled".into(),
+        ));
+    }
+    Ok(disabled)
+}
+
+pub(crate) async fn handle_post_task_nudge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(raw_id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    raw_body: Bytes,
+) -> Result<Response, ApiErr> {
+    let viewer = ViewerIdentity::from_request(&state.cfg, &headers);
+    let (m, task_id, req): (_, _, TaskNudgeReq) =
+        parse_task_id_mutation(&state, &headers, &raw_id, "task_nudge", &q, &raw_body)?;
+    let cfg_path = state.cfg.config_path.clone();
+    let (pre_store, pre_id, pre_cfg) = (m.target.store.clone(), req.task_id, cfg_path.clone());
+    let (tasks_cfg, target_channel) = blocking(move || {
+        ensure_tasks_enabled(&pre_store, pre_cfg.as_deref())?;
+        let tasks_cfg = load_tasks_config(pre_cfg.as_deref())?;
+        require_nudge_swarm_enabled(&pre_store, pre_cfg.as_deref())?;
+        let Some(task) = get_live_node(&pre_store, &pre_id)?.filter(|n| has_tag(&n.tags, TAG_TASK))
+        else {
+            return Ok((tasks_cfg, None));
+        };
+        let (_, ch) = resolve_live_activity_target(&pre_store, &task)?;
+        let canon = impromptu_swarm::canonical_channel_for_store(&pre_store, ch.as_deref())?;
+        Ok((tasks_cfg, Some(canon)))
+    })
+    .await?;
+
+    let (rbac, tctx) = resolve_ui_trusted_context(&state.cfg, false, &m.caller)?;
+    let actor = tctx.acting_principal().to_string();
+    let sf = m.target.store.scoped_state_fn(&actor);
+    let ch = target_channel.as_deref().unwrap_or("main");
+    let check_ops = plan_task_nudge_rbac_ops(&task_id, &actor, ch, now_unix_ms());
+    rbac.validate_commit(&actor, &check_ops, &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+
+    let presence = Arc::clone(&state.presence);
+    let hash_payload = json!({ "op": "task_nudge", "id": &task_id, "body": &m.body });
+    m.run_idempotent(&hash_payload, StatusCode::OK, move |store, caller, store_id| {
+        let mtx = presence.acquire_dedupe_lock(&store_id, &format!("task_nudge:{task_id}"));
+        let _guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let disabled = require_nudge_swarm_enabled(&store, cfg_path.as_deref())?;
+        let task = get_live_node(&store, &task_id)?
+            .filter(|n| has_tag(&n.tags, TAG_TASK))
+            .ok_or_else(|| ApiErr::not_found(format!("task '{task_id}' not found")))?;
+        post_task_unblock_nudge(
+            &store,
+            &caller,
+            TaskNudgeOpts {
+                store_id: &store_id,
+                task: &task,
+                tasks_cfg: &tasks_cfg,
+                viewer: &viewer,
+                disabled_plugins: disabled,
+                now_ms: now_unix_ms(),
+            },
+        )
     })
     .await
 }

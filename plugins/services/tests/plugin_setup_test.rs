@@ -2703,3 +2703,179 @@ optional = true
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_rpc_only_needs_auth_spawns_without_deadlock_and_probe_cmd_honors_binary_override() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(SecretStore::vault_only(dir.path().join("vault")).with_env_fallback(false));
+
+    // (a) `probe_rpc`-only plugin in `NeedsAuth` spawns when the host probe has no pre-spawn RPC
+    // callback (e.g. `plugins/acp` with CLI-managed OAuth), whereas a `probe_rpc`-only plugin
+    // missing an unrelated required secret and a `probe_cmd`-backed plugin in `NeedsAuth` stay
+    // blocked.
+    let write_server = |name: &str, extra_setup: &str| -> (PathBuf, PathBuf) {
+        let pdir = dir.path().join("plugins").join(name);
+        fs::create_dir_all(&pdir).unwrap();
+        let marker = dir.path().join(format!("{name}.spawned"));
+        let script = pdir.join("server.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'spawned\\n' > '{}'\nwhile IFS= read -r _; do :; done\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = load_fixture_spec(
+            &dir.path().join("plugins"),
+            name,
+            &format!(
+                "name = \"{name}\"\ncmd = [\"/bin/sh\", \"server.sh\"]\nhandshake = false\n\n[setup]\n{extra_setup}\n"
+            ),
+        );
+        (pdir, marker)
+    };
+
+    let (rpc_ok_dir, rpc_ok_marker) = write_server(
+        "rpcauth",
+        r#"[setup.auth]
+label = "ACP OAuth"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+satisfies_secrets = ["GEMINI_API_KEY"]
+
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+optional = true
+description = "Optional API key"
+"#,
+    );
+    let (rpc_missing_dir, rpc_missing_marker) = write_server(
+        "rpcauth_missing",
+        r#"[setup.auth]
+label = "ACP OAuth"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+
+[[setup.secrets]]
+key = "UNRELATED_REQUIRED_KEY"
+description = "Required non-auth secret"
+"#,
+    );
+    let (cmd_unauth_dir, cmd_unauth_marker) = write_server(
+        "cmdauth",
+        r#"[setup.auth]
+label = "CLI OAuth"
+probe_cmd = ["nonexistent-cli-6868", "auth", "status"]
+probe_format = "json"
+ok_json_path = "loggedIn"
+login_cmd = ["nonexistent-cli-6868", "auth", "login"]
+"#,
+    );
+
+    let desired = Arc::new(StaticDesired(vec![
+        DesiredPluginEntry {
+            name: "rpcauth".into(),
+            path: rpc_ok_dir,
+            enabled: true,
+            removed: false,
+            source: "bundled".into(),
+        },
+        DesiredPluginEntry {
+            name: "rpcauth_missing".into(),
+            path: rpc_missing_dir,
+            enabled: true,
+            removed: false,
+            source: "bundled".into(),
+        },
+        DesiredPluginEntry {
+            name: "cmdauth".into(),
+            path: cmd_unauth_dir,
+            enabled: true,
+            removed: false,
+            source: "bundled".into(),
+        },
+    ]));
+    let host = PluginHost::new(
+        PluginHostConfig {
+            lock_path: Some(dir.path().join("host.lock")),
+            ..Default::default()
+        },
+        desired,
+        Arc::new(NoopSink),
+        None,
+    );
+    host.attach_setup(PluginHostSetup {
+        secret_store: Arc::clone(&secrets),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: None,
+    });
+    Box::pin(host.reconcile_once()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !rpc_ok_marker.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let st_ok = host.status("rpcauth");
+    let st_missing = host.status("rpcauth_missing");
+    let st_cmd = host.status("cmdauth");
+    host.shutdown().await;
+
+    assert!(
+        rpc_ok_marker.exists(),
+        "probe_rpc-only plugin must spawn despite NeedsAuth; status={st_ok:?}"
+    );
+    assert!(
+        !rpc_missing_marker.exists(),
+        "probe_rpc plugin missing unrelated required secret must stay blocked; status={st_missing:?}"
+    );
+    assert!(
+        !cmd_unauth_marker.exists(),
+        "probe_cmd plugin failing auth must stay blocked; status={st_cmd:?}"
+    );
+
+    // (b) `probe_cmd[0]` honors the configured `[[setup.requires_binaries]]` `config_key` override
+    // path even when the binary is not on `PATH`.
+    let custom_cli = dir.path().join("custom-claude-6868");
+    fs::write(
+        &custom_cli,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.0'; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&custom_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "override_cli",
+        r#"
+name = "override_cli"
+cmd = ["/bin/sh", "-c", "exit 0"]
+
+[setup]
+[[setup.requires_binaries]]
+name = "Claude Code CLI"
+binary = "not-on-path-claude-6868"
+config_key = "binary_path"
+version_args = ["--version"]
+
+[setup.auth]
+label = "Claude OAuth"
+probe_cmd = ["not-on-path-claude-6868", "auth", "status"]
+probe_format = "json"
+ok_json_path = "loggedIn"
+login_cmd = ["not-on-path-claude-6868", "auth", "login"]
+"#,
+    );
+    spec.config = serde_json::json!({ "binary_path": custom_cli.to_string_lossy() });
+    let report = evaluate_plugin_setup(&spec, true, &secrets, &HostSetupProbe::default());
+    assert_eq!(
+        report.state,
+        PluginSetupState::Ready,
+        "configured binary_path override must satisfy both binary and auth probe: {report:?}"
+    );
+}

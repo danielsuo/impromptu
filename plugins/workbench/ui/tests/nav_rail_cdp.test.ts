@@ -1,8 +1,9 @@
-// Real-server CDP regression suite for the expanded-by-default collapsible desktop
-// navigation rail (task-335): zero-CLS boot & reload persistence, tooltip suppression,
-// dynamic long-label slots + badges, keyboard roving/Tab/command, responsive breakpoints
-// (375/443/768/1024/1280/1440/1680), split-pane headroom, 4 themes + contrast:more,
-// prefers-reduced-motion, and RTL.
+// Real-server CDP regression suite for the full-height expanded-by-default collapsible
+// navigation rail & top hamburger toggle (task-335, task-372): zero-CLS boot & reload
+// persistence, tooltip suppression (active on icon-only toggle), dynamic long-label slots +
+// badges, keyboard roving/Tab/F6/command, responsive breakpoints
+// (375/443/600/768/1024/1280/1440/1680), split-pane headroom, 4 themes + contrast:more +
+// forced-colors, prefers-reduced-motion, safe-area insets, and LTR/RTL.
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -150,12 +151,16 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
   };
 
-  const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+  const pressKey = async (key: string, code: string, vk: number, text?: string, modifiers = 0): Promise<void> => {
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'keyDown', key, code, windowsVirtualKeyCode: vk,
+      ...(modifiers ? { modifiers } : {}),
       ...(text !== undefined ? { text } : {}),
     });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp', key, code, windowsVirtualKeyCode: vk,
+      ...(modifiers ? { modifiers } : {}),
+    });
   };
 
   const hoverSelector = async (sel: string): Promise<{ x: number; y: number }> => {
@@ -277,6 +282,17 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       widths: number[];
       states: string[];
       railW: number;
+      railTop: number;
+      railBottom: number;
+      railRight: number;
+      topbarLeft: number;
+      topbarRight: number;
+      crumbCy: number;
+      navTop: number;
+      firstNavTop: number;
+      back: { inTopbar: boolean; right: number; crumbLeft: number; iconCy: number; disabled: boolean; slotId: string | null };
+      hasFooter: boolean;
+      headerBorderBottomW: number;
       railExpanded: string;
       borderEndW: number;
       borderEndStyle: string;
@@ -284,11 +300,25 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       ovX: number;
       builtins: string[];
       items: Array<{ id: string; label: string; labelVis: boolean; labelL: number; iconCx: number; current: string | null; btnW: number; btnH: number }>;
-      toggle: { w: number; h: number; expanded: string | null; aria: string | null; controls: string | null; slotId: string | null; label: string; labelL: number; iconCx: number; bottom: number };
+      toggle: {
+        w: number; h: number; expanded: string | null; aria: string | null; controls: string | null;
+        slotId: string | null; hasLabel: boolean; iconName: string; iconPaths: number;
+        iconMissing: boolean; flipRtl: boolean; iconCx: number; iconCy: number;
+        top: number; bottom: number; inHeader: boolean;
+      };
     }>(`
       const rail = document.getElementById('pane-rail');
+      const rr = rail.getBoundingClientRect();
       const rcs = getComputedStyle(rail);
+      const tbEl = document.getElementById('pane-topbar');
+      const tb = tbEl.getBoundingClientRect();
+      const crumbNav = tbEl.querySelector('nav[aria-label="Breadcrumb"]').getBoundingClientRect();
+      const crumb = tbEl.querySelector('.imp-wb-breadcrumb-list').getBoundingClientRect();
       const nav = document.querySelector('[data-widget="workbench.nav"]');
+      const backEl = document.getElementById('imp-wb-btn-back');
+      const back = backEl.getBoundingClientRect();
+      const backIc = backEl.querySelector('imp-icon').getBoundingClientRect();
+      const hdr = rail.querySelector('.imp-wb-rail-header');
       const btns = [...nav.querySelectorAll('button[data-slot-id]')];
       const iconCenter = (b) => {
         const ic = b.querySelector('.imp-wb-icon-wrap, .swarm-agents-pet-wrap, [data-part="dial-stage"], imp-icon');
@@ -312,13 +342,31 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       });
       const tg = document.getElementById('imp-wb-rail-toggle');
       const tgr = tg.getBoundingClientRect();
-      const tlb = tg.querySelector('[data-part="nav-label"]');
-      const tlbr = tlb.getBoundingClientRect();
+      const tic = tg.querySelector('imp-icon');
+      const ticr = tic.getBoundingClientRect();
       return {
         cls: Number(window.__railCls || 0),
         widths: [...(window.__railWidths || [])],
         states: [...(window.__railStates || [])],
-        railW: Math.round(rail.getBoundingClientRect().width),
+        railW: Math.round(rr.width),
+        railTop: rr.top,
+        railBottom: rr.bottom,
+        railRight: rr.right,
+        topbarLeft: tb.left,
+        topbarRight: tb.right,
+        crumbCy: crumb.top + crumb.height / 2,
+        navTop: nav.getBoundingClientRect().top,
+        firstNavTop: btns[0].getBoundingClientRect().top,
+        back: {
+          inTopbar: tbEl.contains(backEl) && !rail.contains(backEl),
+          right: back.right,
+          crumbLeft: crumbNav.left,
+          iconCy: backIc.top + backIc.height / 2,
+          disabled: backEl.disabled,
+          slotId: backEl.getAttribute('data-slot-id'),
+        },
+        hasFooter: Boolean(rail.querySelector('.imp-wb-rail-footer, [data-part="rail-footer"]')),
+        headerBorderBottomW: hdr ? (parseFloat(getComputedStyle(hdr).borderBlockEndWidth) || 0) : -1,
         railExpanded: rail.dataset.expanded || '',
         borderEndW: parseFloat(rcs.borderInlineEndWidth) || 0,
         borderEndStyle: rcs.borderInlineEndStyle,
@@ -332,10 +380,16 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
           aria: tg.getAttribute('aria-label'),
           controls: tg.getAttribute('aria-controls'),
           slotId: tg.getAttribute('data-slot-id'),
-          label: (tlb.innerText || '').trim(),
-          labelL: tlbr.left,
-          iconCx: iconCenter(tg),
+          hasLabel: Boolean(tg.querySelector('[data-part="nav-label"]')) || (tg.innerText || '').trim().length > 0,
+          iconName: tic.getAttribute('name') || '',
+          iconPaths: tic.querySelectorAll('svg path').length,
+          iconMissing: tic.hasAttribute('data-missing'),
+          flipRtl: tic.hasAttribute('data-flip-rtl'),
+          iconCx: ticr.left + ticr.width / 2,
+          iconCy: ticr.top + ticr.height / 2,
+          top: tgr.top,
           bottom: tgr.bottom,
+          inHeader: Boolean(hdr && hdr.contains(tg) && hdr.nextElementSibling === nav),
         },
       };
     `);
@@ -350,11 +404,11 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(boot.reserveStart, '192px');
     assert.equal(boot.ovX, 0);
     assert.deepEqual(boot.builtins, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'], 'strict 3-shortcut default keymap preserved');
-    assert.equal(boot.items[0]!.id, 'back');
+    assert.equal(boot.items[0]!.id, 'chat');
+    assert.equal(boot.items.some((it) => it.id === 'back'), false, 'Back must not appear in #pane-rail');
     assert.equal(boot.items[boot.items.length - 1]!.id, 'settings');
 
     const wantLabels: Record<string, string> = {
-      back: 'Back',
       chat: 'Chat',
       tasks: 'Tasks',
       flywheel: 'Flywheel',
@@ -372,15 +426,32 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       assert.ok(Math.abs(it.labelL - refLabelL) <= 0.5, `${it.id} labelL ${it.labelL} vs ${refLabelL}`);
       assert.equal(it.current, it.id === 'chat' ? 'page' : null, `${it.id} aria-current`);
     }
+    assert.equal(boot.railTop, 0, 'rail starts at y=0');
+    assert.equal(boot.railBottom, 900, 'rail extends to innerHeight');
+    assert.equal(boot.topbarLeft, boot.railRight, 'topbar starts flush at rail.right');
+    assert.equal(boot.topbarRight, 1440, 'topbar ends at innerWidth');
+    assert.equal(boot.hasFooter, false, 'legacy rail footer removed');
+    assert.equal(boot.headerBorderBottomW, 0, 'no topbar bottom border bleeding across rail header');
     assert.equal(boot.toggle.slotId, null, 'toggle must not carry data-slot-id');
     assert.equal(boot.toggle.expanded, 'true');
     assert.equal(boot.toggle.aria, 'Collapse navigation');
     assert.equal(boot.toggle.controls, 'imp-wb-nav');
-    assert.equal(boot.toggle.label, 'Collapse');
-    assert.ok(boot.toggle.w >= 32 && boot.toggle.h >= 32, `toggle hit target ${boot.toggle.w}x${boot.toggle.h}`);
+    assert.equal(boot.toggle.hasLabel, false, 'hamburger toggle is icon-only');
+    assert.equal(boot.toggle.iconName, 'menu');
+    assert.equal(boot.toggle.iconPaths, 3);
+    assert.equal(boot.toggle.iconMissing, false);
+    assert.equal(boot.toggle.flipRtl, false);
+    assert.equal(boot.toggle.inHeader, true, 'toggle sits in .imp-wb-rail-header directly before #imp-wb-nav');
+    assert.ok(boot.toggle.w >= 32 && boot.toggle.w <= 48 && boot.toggle.h >= 32, `compact toggle hit target ${boot.toggle.w}x${boot.toggle.h}`);
     assert.ok(Math.abs(boot.toggle.iconCx - refIconCx) <= 0.5, `toggle iconCx ${boot.toggle.iconCx} vs ${refIconCx}`);
-    assert.ok(Math.abs(boot.toggle.labelL - refLabelL) <= 0.5, `toggle labelL ${boot.toggle.labelL} vs ${refLabelL}`);
-    assert.ok(boot.toggle.bottom <= 900, `toggle fits inside viewport (${boot.toggle.bottom})`);
+    assert.ok(Math.abs(boot.toggle.iconCy - boot.crumbCy) <= 0.5, `toggle iconCy ${boot.toggle.iconCy} vs crumbCy ${boot.crumbCy}`);
+    assert.ok(boot.toggle.top >= 0 && boot.toggle.bottom <= boot.navTop && boot.toggle.bottom < boot.firstNavTop, `toggle (${boot.toggle.top}..${boot.toggle.bottom}) must sit above nav (${boot.navTop}) and first view (${boot.firstNavTop})`);
+    assert.equal(boot.back.inTopbar, true, 'Back must live in #pane-topbar, not #pane-rail');
+    assert.equal(boot.back.slotId, null, 'Back must not carry data-slot-id');
+    assert.equal(boot.back.disabled, true, 'Back starts disabled at root');
+    assert.ok(boot.back.right <= boot.back.crumbLeft, `Back (${boot.back.right}) must sit strictly inline-start of breadcrumb (${boot.back.crumbLeft})`);
+    assert.ok(Math.abs(boot.back.iconCy - boot.crumbCy) <= 0.5, `Back iconCy ${boot.back.iconCy} vs crumbCy ${boot.crumbCy}`);
+    assert.ok(Math.abs(boot.back.iconCy - boot.toggle.iconCy) <= 0.5, `Back iconCy ${boot.back.iconCy} vs toggle iconCy ${boot.toggle.iconCy}`);
 
     // 1680x1822 fresh expanded check.
     await setVp(1680, 1822, false);
@@ -502,13 +573,39 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     `);
     assert.equal(removed, true);
 
-    // Duplicate tooltips suppressed while expanded; hover popover on agents_pet still works; quota_pill stays suppressed after popover close.
-    for (const sel of ['#imp-wb-nav-chat', '#imp-wb-btn-settings', '#imp-wb-rail-toggle']) {
+    // Duplicate tooltips suppressed on labeled nav items while expanded; icon-only hamburger keeps its tooltip;
+    // hover popover on agents_pet still works; quota_pill stays suppressed after popover close.
+    for (const sel of ['#imp-wb-nav-chat', '#imp-wb-btn-settings']) {
       await hoverSelector(sel);
       await sleep(500);
       const openTips = await ev<number>(`return document.querySelectorAll('#pane-rail imp-tooltip[open]').length;`);
       assert.equal(openTips, 0, `hovering ${sel} in expanded rail must not open a tooltip`);
     }
+    await hoverSelector('#imp-wb-rail-toggle');
+    await sleep(500);
+    const expandedToggleTip = await ev<{
+      open: boolean; placement: string | null; text: string | null;
+      gapX: number; dCy: number; shellIsFirstSafeHost: boolean;
+    }>(`
+      const tg = document.getElementById('imp-wb-rail-toggle').getBoundingClientRect();
+      const tip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-rail-toggle"]');
+      const tr = tip.getBoundingClientRect();
+      return {
+        open: tip.hasAttribute('open'),
+        placement: tip.getAttribute('placement'),
+        text: tip.getAttribute('text'),
+        gapX: tr.left - tg.right,
+        dCy: Math.abs((tr.top + tr.height / 2) - (tg.top + tg.height / 2)),
+        shellIsFirstSafeHost: document.querySelector('[data-safe-work-rect]') === document.getElementById('shell'),
+      };
+    `);
+    assert.equal(expandedToggleTip.open, true);
+    assert.equal(expandedToggleTip.placement, 'end');
+    assert.equal(expandedToggleTip.text, 'Collapse navigation');
+    assert.ok(Math.abs(expandedToggleTip.gapX - 8) <= 1, `expanded toggle tooltip gapX=${expandedToggleTip.gapX}`);
+    assert.ok(expandedToggleTip.dCy <= 4, `expanded toggle tooltip dCy=${expandedToggleTip.dCy}`);
+    assert.equal(expandedToggleTip.shellIsFirstSafeHost, true, '#shell remains primary [data-safe-work-rect] host');
+    await shot('t372_1440x900_expanded_toggle_tip_dark.png');
     await hoverSelector('button[data-slot-id="agents"]');
     await sleep(450);
     const petHover = await ev<{ popOpen: boolean; openTips: number }>(`
@@ -524,18 +621,31 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     await sleep(300);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 400 });
     await sleep(300);
-    const allSuppressed = await ev<boolean>(`
-      const tips = [...document.querySelectorAll('#pane-rail imp-tooltip')].filter((t) => !t.closest('imp-popover'));
-      return tips.length >= 5 && tips.every((t) => t.hasAttribute('disabled') && !t.hasAttribute('open'));
+    const allSuppressed = await ev<{ navSuppressed: boolean; toggleEnabledClosed: boolean }>(`
+      const tips = [...document.querySelectorAll('#imp-wb-nav imp-tooltip')].filter((t) => !t.closest('imp-popover'));
+      const tgTip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-rail-toggle"]');
+      return {
+        navSuppressed: tips.length >= 5 && tips.every((t) => t.hasAttribute('disabled') && !t.hasAttribute('open')),
+        toggleEnabledClosed: Boolean(tgTip && !tgTip.hasAttribute('disabled') && !tgTip.hasAttribute('open')),
+      };
     `);
-    assert.equal(allSuppressed, true, 'all rail tooltips remain disabled after quota_pill popover close');
+    assert.deepEqual(allSuppressed, { navSuppressed: true, toggleEnabledClosed: true }, 'labeled nav tooltips stay disabled after quota_pill popover close while icon-only toggle tooltip stays enabled');
   });
 
   it('2. collapses/expands via toggle, keyboard & omnibox command with active collapsed tooltips and 0-CLS reload persistence', async () => {
     await setVp(1440, 900, false);
-    const beforeIconCx = await ev<number>(`
+    const beforePos = await ev<{ chatCx: number; tgCx: number; tgCy: number; tgBtnCx: number; tgBtnCy: number }>(`
       const r = document.querySelector('#imp-wb-nav-chat .imp-wb-icon-wrap').getBoundingClientRect();
-      return r.left + r.width / 2;
+      const tg = document.getElementById('imp-wb-rail-toggle');
+      const tgr = tg.getBoundingClientRect();
+      const tic = tg.querySelector('imp-icon').getBoundingClientRect();
+      return {
+        chatCx: r.left + r.width / 2,
+        tgCx: tic.left + tic.width / 2,
+        tgCy: tic.top + tic.height / 2,
+        tgBtnCx: tgr.left + tgr.width / 2,
+        tgBtnCy: tgr.top + tgr.height / 2,
+      };
     `);
 
     // Click collapse toggle.
@@ -546,6 +656,10 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       exp: string;
       reserveStart: string;
       iconCx: number;
+      tgCx: number;
+      tgCy: number;
+      tgIcon: string;
+      openTipPopovers: number;
       visibleLabels: number;
       ariaExp: string | null;
       ariaLabel: string | null;
@@ -554,6 +668,8 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     }>(`
       const rail = document.getElementById('pane-rail');
       const tg = document.getElementById('imp-wb-rail-toggle');
+      const ticEl = tg.querySelector('imp-icon');
+      const tic = ticEl.getBoundingClientRect();
       const ic = document.querySelector('#imp-wb-nav-chat .imp-wb-icon-wrap').getBoundingClientRect();
       const visibleLabels = [...rail.querySelectorAll('[data-part="nav-label"]')]
         .filter((el) => getComputedStyle(el).display !== 'none').length;
@@ -563,6 +679,10 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
         exp: rail.dataset.expanded || '',
         reserveStart: getComputedStyle(document.getElementById('shell')).getPropertyValue('--imp-reserve-start').trim(),
         iconCx: ic.left + ic.width / 2,
+        tgCx: tic.left + tic.width / 2,
+        tgCy: tic.top + tic.height / 2,
+        tgIcon: ticEl.getAttribute('name') || '',
+        openTipPopovers: document.querySelectorAll('#pane-rail imp-tooltip:popover-open').length,
         visibleLabels,
         ariaExp: tg.getAttribute('aria-expanded'),
         ariaLabel: tg.getAttribute('aria-label'),
@@ -573,7 +693,21 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.ok(collapsed.railW >= 44 && collapsed.railW <= 72, `collapsed railW=${collapsed.railW}`);
     assert.equal(collapsed.exp, 'false');
     assert.equal(collapsed.reserveStart, `${collapsed.railW}px`);
-    assert.ok(Math.abs(collapsed.iconCx - beforeIconCx) <= 0.5, `icon center shifted ${beforeIconCx} -> ${collapsed.iconCx}`);
+    assert.ok(Math.abs(collapsed.iconCx - beforePos.chatCx) <= 0.5, `icon center shifted ${beforePos.chatCx} -> ${collapsed.iconCx}`);
+    assert.equal(collapsed.tgCx, beforePos.tgCx, `hamburger icon x shifted ${beforePos.tgCx} -> ${collapsed.tgCx}`);
+    assert.equal(collapsed.tgCy, beforePos.tgCy, `hamburger icon y shifted ${beforePos.tgCy} -> ${collapsed.tgCy}`);
+    assert.equal(collapsed.tgIcon, 'menu');
+    assert.equal(collapsed.openTipPopovers, 0, 'clicking toggle leaves 0 open tooltip popovers');
+    // Re-click at the exact same cursor coordinates (0px cursor jump) to expand and collapse back.
+    const samePt = { x: Math.round(beforePos.tgBtnCx), y: Math.round(beforePos.tgBtnCy) };
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...samePt, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...samePt, button: 'left', clickCount: 1 });
+    await ev('await new Promise((r) => requestAnimationFrame(r));');
+    assert.equal(await ev<string>(`return document.getElementById('pane-rail').dataset.expanded || '';`), 'true', 'same-point click re-expands');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...samePt, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...samePt, button: 'left', clickCount: 1 });
+    await ev('await new Promise((r) => requestAnimationFrame(r));');
+    assert.equal(await ev<string>(`return document.getElementById('pane-rail').dataset.expanded || '';`), 'false', 'same-point click re-collapses');
     assert.equal(collapsed.visibleLabels, 0, 'collapsed rail hides all inline labels');
     assert.equal(collapsed.ariaExp, 'false');
     assert.equal(collapsed.ariaLabel, 'Expand navigation');
@@ -605,11 +739,22 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
 
     await hoverSelector('#imp-wb-rail-toggle');
     await sleep(200);
-    const toggleTipOpen = await ev<{ open: boolean; text: string | null }>(`
+    const toggleTipOpen = await ev<{ open: boolean; text: string | null; gapX: number; dCy: number }>(`
+      const tg = document.getElementById('imp-wb-rail-toggle').getBoundingClientRect();
       const tip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-rail-toggle"]');
-      return { open: tip.hasAttribute('open'), text: tip.getAttribute('text') };
+      const tr = tip.getBoundingClientRect();
+      return {
+        open: tip.hasAttribute('open'),
+        text: tip.getAttribute('text'),
+        gapX: tr.left - tg.right,
+        dCy: Math.abs((tr.top + tr.height / 2) - (tg.top + tg.height / 2)),
+      };
     `);
-    assert.deepEqual(toggleTipOpen, { open: true, text: 'Expand navigation' });
+    assert.equal(toggleTipOpen.open, true);
+    assert.equal(toggleTipOpen.text, 'Expand navigation');
+    assert.ok(Math.abs(toggleTipOpen.gapX - 8) <= 1, `collapsed toggle tooltip gapX=${toggleTipOpen.gapX}`);
+    assert.ok(toggleTipOpen.dCy <= 4, `collapsed toggle tooltip dCy=${toggleTipOpen.dCy}`);
+    await shot('t372_1440x900_collapsed_toggle_tip_dark.png');
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 400 });
 
     // Persists across view switches.
@@ -642,9 +787,11 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     await waitNavReady();
     assert.equal(await ev<string>(`return document.getElementById('pane-rail').dataset.expanded || '';`), 'false', 'IDB restores collapsed without boot hint');
 
-    // Keyboard roving + Tab to toggle + Enter re-expands (verify identical roving in collapsed and expanded modes).
+    // Keyboard Tab from top toggle into nav + roving + Shift+Tab back to toggle + Enter re-expands.
     const checkRoving = async () => {
-      await ev(`document.getElementById('imp-wb-nav-chat').focus();`);
+      await ev(`document.getElementById('imp-wb-rail-toggle').focus();`);
+      await pressKey('Tab', 'Tab', 9);
+      const afterTabFromToggle = await ev<string>(`return document.activeElement?.dataset?.slotId || '';`);
       await pressKey('ArrowDown', 'ArrowDown', 40);
       const afterDown = await ev<string>(`return document.activeElement?.dataset?.slotId || '';`);
       await pressKey('End', 'End', 35);
@@ -653,14 +800,15 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       const afterUp = await ev<string>(`return document.activeElement?.dataset?.slotId || '';`);
       await pressKey('Home', 'Home', 36);
       const afterHome = await ev<string>(`return document.activeElement?.dataset?.slotId || '';`);
-      await pressKey('Tab', 'Tab', 9);
-      const afterTab = await ev<string>(`return document.activeElement?.id || '';`);
-      return { afterDown, afterEnd, afterUp, afterHome, afterTab };
+      await pressKey('Tab', 'Tab', 9, undefined, 8);
+      const afterShiftTab = await ev<string>(`return document.activeElement?.id || '';`);
+      return { afterTabFromToggle, afterDown, afterEnd, afterUp, afterHome, afterShiftTab };
     };
     const rovingCollapsed = await checkRoving();
+    assert.equal(rovingCollapsed.afterTabFromToggle, 'chat');
     assert.equal(rovingCollapsed.afterEnd, 'settings');
     assert.equal(rovingCollapsed.afterHome, 'chat');
-    assert.equal(rovingCollapsed.afterTab, 'imp-wb-rail-toggle');
+    assert.equal(rovingCollapsed.afterShiftTab, 'imp-wb-rail-toggle');
 
     await pressKey('Enter', 'Enter', 13, '\r');
     await ev('await new Promise((r) => requestAnimationFrame(r));');
@@ -705,11 +853,23 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     `);
     assert.deepEqual(cmdCheck, { listed: true, inPopup: true, afterLayoutRail: 'false', afterCmdExpand: 'true' });
 
-    // Re-expanded preference persists across reload.
+    // Re-expanded preference persists across warm reload with CLS <= 0.01.
     await sleep(200);
     await cdp.send('Page.reload');
     await waitNavReady();
-    assert.equal(await ev<string>(`return document.getElementById('pane-rail').dataset.expanded || '';`), 'true');
+    await sleep(150);
+    const warmExpanded = await ev<{ exp: string; cls: number; states: string[]; widths: number[] }>(`
+      return {
+        exp: document.getElementById('pane-rail').dataset.expanded || '',
+        cls: Number(window.__railCls || 0),
+        states: [...(window.__railStates || [])],
+        widths: [...(window.__railWidths || [])],
+      };
+    `);
+    assert.equal(warmExpanded.exp, 'true');
+    assert.ok(warmExpanded.cls <= 0.01, `warm expanded reload CLS ${warmExpanded.cls} > 0.01`);
+    assert.deepEqual(warmExpanded.states, ['true']);
+    assert.deepEqual(warmExpanded.widths, [192]);
   });
 
   it('3. preserves responsive breakpoints, focus, split-pane headroom, 4 themes + contrast:more, reduced-motion & RTL', async () => {
@@ -897,11 +1057,11 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
             const actBtn = document.getElementById('imp-wb-nav-chat');
             const actLb = actBtn.querySelector('[data-part="nav-label"]');
             const mutLb = document.querySelector('#imp-wb-btn-settings [data-part="nav-label"]');
-            const tgLb = document.querySelector('#imp-wb-rail-toggle [data-part="nav-label"]');
+            const tgIc = document.querySelector('#imp-wb-rail-toggle imp-icon');
             return {
               activeRatio: cr(getComputedStyle(actLb).color, [rBg, getComputedStyle(actBtn).backgroundColor]),
               mutedRatio: cr(getComputedStyle(mutLb).color, [rBg]),
-              toggleRatio: cr(getComputedStyle(tgLb).color, [rBg]),
+              toggleRatio: cr(getComputedStyle(tgIc).color, [rBg]),
               bgLum: lum([rBg]),
               colorScheme: getComputedStyle(r).colorScheme,
               borderW: parseFloat(getComputedStyle(rail).borderInlineEndWidth) || 0,
@@ -913,7 +1073,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
           assert.ok(scheme === 'light' ? res.bgLum > 0.5 : res.bgLum < 0.2, `${tag} unexpected rail bgLum=${res.bgLum.toFixed(3)}`);
           assert.ok(res.activeRatio >= 4.5, `${tag} active label contrast ${res.activeRatio.toFixed(2)} < 4.5`);
           assert.ok(res.mutedRatio >= 4.5, `${tag} muted label contrast ${res.mutedRatio.toFixed(2)} < 4.5`);
-          assert.ok(res.toggleRatio >= 4.5, `${tag} toggle label contrast ${res.toggleRatio.toFixed(2)} < 4.5`);
+          assert.ok(res.toggleRatio >= 4.5, `${tag} toggle icon contrast ${res.toggleRatio.toFixed(2)} < 4.5`);
           assert.ok(res.borderW >= 1, `${tag} borderW=${res.borderW}`);
           assert.equal(res.ovX, 0, `${tag} overflow=${res.ovX}`);
           if (theme === 'default' && scheme === 'light' && contrast === 'normal') await shot('expanded_1440x900_default_light.png');
@@ -1100,6 +1260,847 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       };
     `);
     assert.deepEqual(phone, { hasRailAttr: false, railHidden: true }, 'phone viewport clears data-has-rail-start');
+    assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
+  });
+
+  it('5. extends #pane-rail full-height beside #pane-topbar with pinned top hamburger across 6 viewports, LTR/RTL, safe-area, scroll, F6 & forced-colors (task-372)', async () => {
+    await setVp(1440, 900, false);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitNavReady();
+    await waitFor(
+      `Boolean(document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent?.trim() === 'main')`,
+      'Chat > main breadcrumb rendered',
+    );
+
+    const probeGeo = () => ev<{
+      vw: number; vh: number; ovX: number; tbOvX: number;
+      hasRailAttr: boolean; railHidden: boolean; railInert: boolean; railDisplay: string;
+      railGridRow: string; railBorderEndW: number; railBorderEndStyle: string;
+      railPadTop: number; railPadBottom: number; railPadLeft: number; railPadRight: number;
+      rail: { l: number; r: number; t: number; b: number; w: number };
+      tb: { l: number; r: number; t: number; b: number; h: number };
+      tbGridCol: string; tbPadStart: number; tbPadLeft: number; tbPadRight: number; tbPadTop: number;
+      views: { l: number; r: number; t: number; b: number };
+      bb: { l: number; r: number; t: number; b: number };
+      row3Px: number;
+      hdrBorderBottomW: number;
+      tgHidden: boolean; tgInert: boolean;
+      tg: { l: number; r: number; t: number; b: number; w: number; h: number };
+      tgIcon: { name: string; paths: number; flipRtl: boolean; transform: string; cx: number; cy: number };
+      firstNav: { t: number; cx: number };
+      back: {
+        inTopbar: boolean; inNav: boolean;
+        l: number; r: number; t: number; b: number; w: number; h: number;
+        cy: number; flipRtl: boolean; iconTransform: string; svgTransform: string;
+      };
+      crumb: { l: number; r: number };
+      navTop: number;
+      crumbCy: number;
+      safe: { l: number; r: number; t: number; b: number };
+      insets: { top: number; bottom: number; start: number; end: number };
+      shellTop: number; shellStart: number;
+    }>(`
+      const sh = document.getElementById('shell');
+      sh.measure();
+      const rail = document.getElementById('pane-rail');
+      const tb = document.getElementById('pane-topbar');
+      const bb = document.getElementById('pane-bottombar');
+      const views = document.getElementById('views');
+      const hdr = rail.querySelector('.imp-wb-rail-header');
+      const nav = document.getElementById('imp-wb-nav');
+      const tg = document.getElementById('imp-wb-rail-toggle');
+      const tic = tg.querySelector('imp-icon');
+      const svg = tic.querySelector('svg');
+      const firstNav = nav.querySelector('button[data-slot-id]');
+      const fic = firstNav.querySelector('.imp-wb-icon-wrap, .swarm-agents-pet-wrap, [data-part="dial-stage"], imp-icon').getBoundingClientRect();
+      const back = document.getElementById('imp-wb-btn-back');
+      const bkr = back.getBoundingClientRect();
+      const bicEl = back.querySelector('imp-icon');
+      const bic = bicEl.getBoundingClientRect();
+      const bsvg = bicEl.querySelector('svg');
+      const crumbNav = tb.querySelector('nav[aria-label="Breadcrumb"]').getBoundingClientRect();
+      const crumb = tb.querySelector('.imp-wb-breadcrumb-list').getBoundingClientRect();
+      const rcs = getComputedStyle(rail), tcs = getComputedStyle(tb), scs = getComputedStyle(sh);
+      const rr = rail.getBoundingClientRect(), tr = tb.getBoundingClientRect();
+      const vr = views.getBoundingClientRect(), br = bb.getBoundingClientRect();
+      const tgr = tg.getBoundingClientRect(), ticr = tic.getBoundingClientRect();
+      const rows = scs.gridTemplateRows.trim().split(/\\s+/).map((x) => parseFloat(x) || 0);
+      const sw = sh.safeWorkRect.peek(), ins = sh.reservedInsets.peek();
+      return {
+        vw: window.innerWidth, vh: window.innerHeight,
+        ovX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        tbOvX: tb.scrollWidth - tb.clientWidth,
+        hasRailAttr: sh.hasAttribute('data-has-rail-start'),
+        railHidden: rail.hidden, railInert: rail.inert, railDisplay: rcs.display,
+        railGridRow: rcs.gridRowStart + ' / ' + rcs.gridRowEnd,
+        railBorderEndW: parseFloat(rcs.borderInlineEndWidth) || 0,
+        railBorderEndStyle: rcs.borderInlineEndStyle,
+        railPadTop: parseFloat(rcs.paddingTop) || 0,
+        railPadBottom: parseFloat(rcs.paddingBottom) || 0,
+        railPadLeft: parseFloat(rcs.paddingLeft) || 0,
+        railPadRight: parseFloat(rcs.paddingRight) || 0,
+        rail: { l: rr.left, r: rr.right, t: rr.top, b: rr.bottom, w: rr.width },
+        tb: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom, h: tr.height },
+        tbGridCol: tcs.gridColumnStart + ' / ' + tcs.gridColumnEnd,
+        tbPadStart: parseFloat(tcs.paddingInlineStart) || 0,
+        tbPadLeft: parseFloat(tcs.paddingLeft) || 0,
+        tbPadRight: parseFloat(tcs.paddingRight) || 0,
+        tbPadTop: parseFloat(tcs.paddingTop) || 0,
+        views: { l: vr.left, r: vr.right, t: vr.top, b: vr.bottom },
+        bb: { l: br.left, r: br.right, t: br.top, b: br.bottom },
+        row3Px: rows[2] ?? -1,
+        hdrBorderBottomW: hdr ? (parseFloat(getComputedStyle(hdr).borderBlockEndWidth) || 0) : -1,
+        tgHidden: tg.hidden, tgInert: tg.inert,
+        tg: { l: tgr.left, r: tgr.right, t: tgr.top, b: tgr.bottom, w: tgr.width, h: tgr.height },
+        tgIcon: {
+          name: tic.getAttribute('name') || '',
+          paths: tic.querySelectorAll('svg path').length,
+          flipRtl: tic.hasAttribute('data-flip-rtl'),
+          transform: svg ? getComputedStyle(svg).transform : 'missing',
+          cx: ticr.left + ticr.width / 2,
+          cy: ticr.top + ticr.height / 2,
+        },
+        firstNav: { t: firstNav.getBoundingClientRect().top, cx: fic.left + fic.width / 2 },
+        back: {
+          inTopbar: tb.contains(back),
+          inNav: nav.contains(back) || rail.contains(back) || bb.contains(back),
+          l: bkr.left, r: bkr.right, t: bkr.top, b: bkr.bottom, w: bkr.width, h: bkr.height,
+          cy: bic.top + bic.height / 2,
+          flipRtl: bicEl.hasAttribute('data-flip-rtl'),
+          iconTransform: getComputedStyle(bicEl).transform,
+          svgTransform: bsvg ? getComputedStyle(bsvg).transform : 'missing',
+        },
+        crumb: { l: crumbNav.left, r: crumbNav.right },
+        navTop: nav.getBoundingClientRect().top,
+        crumbCy: crumb.top + crumb.height / 2,
+        safe: { l: sw.left, r: sw.right, t: sw.top, b: sw.bottom },
+        insets: { top: ins.top, bottom: ins.bottom, start: ins.start, end: ins.end },
+        shellTop: parseFloat(scs.getPropertyValue('--_shell-top')) || 0,
+        shellStart: parseFloat(scs.getPropertyValue('--_shell-start')) || 0,
+      };
+    `);
+
+    const matrix: ReadonlyArray<readonly [number, number, boolean]> = [
+      [375, 812, true],
+      [443, 862, true],
+      [600, 800, true],
+      [768, 1024, true],
+      [1024, 768, false],
+      [1440, 900, false],
+    ];
+    for (const [w, h, mobile] of matrix) {
+      await setVp(w, h, mobile);
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await ev(`
+          if (${JSON.stringify(dir)} === 'rtl') document.documentElement.dir = 'rtl';
+          else document.documentElement.removeAttribute('dir');
+          await new Promise((r) => requestAnimationFrame(r));
+        `);
+        if (w < 600) {
+          const g = await probeGeo();
+          const tag = `${w}x${h} ${dir} mobile`;
+          assert.equal(g.ovX, 0, `${tag}: doc overflow ${g.ovX}`);
+          assert.ok(g.tbOvX <= 0, `${tag}: topbar overflow ${g.tbOvX}`);
+          assert.equal(g.hasRailAttr, false, tag);
+          assert.equal(g.railHidden && g.railInert && g.railDisplay === 'none', true, `${tag}: rail hidden+inert`);
+          assert.equal(g.tgHidden && g.tgInert, true, `${tag}: hamburger hidden+inert`);
+          assert.equal(g.tb.l, 0, `${tag}: topbar.left === 0`);
+          assert.equal(g.tb.r, w, `${tag}: topbar.right === innerWidth`);
+          assert.equal(g.insets.start, 0, `${tag}: reservedInsets.start === 0`);
+          assert.equal(g.shellStart, 0, `${tag}: --_shell-start === 0`);
+          assert.equal(g.safe.t, Math.ceil(g.tb.b), `${tag}: safeWorkRect.top`);
+          assert.equal(g.safe.l, 0, `${tag}: safeWorkRect.left`);
+          assert.equal(g.safe.r, w, `${tag}: safeWorkRect.right`);
+          assert.equal(g.back.inTopbar && !g.back.inNav, true, `${tag}: Back in topbar only`);
+          assert.ok(g.back.w >= 44 && g.back.h >= 44, `${tag}: Back hit ${g.back.w}x${g.back.h} >= 44`);
+          assert.ok(Math.abs(g.back.cy - g.crumbCy) <= 0.5, `${tag}: Back cy ${g.back.cy} vs crumb cy ${g.crumbCy}`);
+          assert.equal(g.back.flipRtl, true, `${tag}: Back arrow carries data-flip-rtl`);
+          assert.equal(g.back.iconTransform, 'none', `${tag}: no double RTL flip on imp-icon`);
+          assert.equal(g.back.svgTransform, dir === 'rtl' ? 'matrix(-1, 0, 0, 1, 0, 0)' : 'none', `${tag}: Back svg RTL mirror`);
+          if (dir === 'ltr') {
+            assert.ok(g.back.l >= g.tb.l && g.back.r <= g.crumb.l, `${tag}: Back (${g.back.l}..${g.back.r}) left of crumb (${g.crumb.l})`);
+          } else {
+            assert.ok(g.back.r <= g.tb.r && g.back.l >= g.crumb.r, `${tag}: RTL Back (${g.back.l}..${g.back.r}) right of crumb (${g.crumb.r})`);
+          }
+          continue;
+        }
+        let prevIcon: { cx: number; cy: number } | null = null;
+        for (const expanded of [false, true] as const) {
+          await ev(`
+            await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: ${expanded} });
+            await new Promise((r) => requestAnimationFrame(r));
+          `);
+          const g = await probeGeo();
+          const tag = `${w}x${h} ${dir} exp=${expanded}`;
+          assert.equal(g.ovX, 0, `${tag}: doc overflow ${g.ovX}`);
+          assert.ok(g.tbOvX <= 0, `${tag}: topbar overflow ${g.tbOvX}`);
+          assert.equal(g.hasRailAttr, true, tag);
+          assert.equal(g.railHidden, false, tag);
+          assert.equal(g.tgHidden || g.tgInert, false, tag);
+          assert.equal(g.railGridRow, '1 / 4', `${tag}: rail grid-row`);
+          assert.equal(g.rail.t, 0, `${tag}: rail.top === 0`);
+          assert.equal(g.rail.b, h, `${tag}: rail.bottom === innerHeight`);
+          assert.equal(g.railBorderEndStyle, 'solid', tag);
+          assert.ok(g.railBorderEndW >= 1, `${tag}: rail border-inline-end ${g.railBorderEndW}`);
+          assert.equal(g.hdrBorderBottomW, 0, `${tag}: no border across rail header`);
+          assert.equal(g.tbGridCol, '2 / -1', `${tag}: topbar grid-column`);
+          assert.equal(g.tbPadStart, 0, `${tag}: topbar padding-inline-start === 0`);
+          assert.equal(g.tb.t, 0, `${tag}: topbar.top === 0`);
+          if (dir === 'ltr') {
+            assert.equal(g.rail.l, 0, `${tag}: rail.left === 0`);
+            assert.ok(Math.abs(g.tb.l - g.rail.r) <= 0.5, `${tag}: topbar.left ${g.tb.l} === rail.right ${g.rail.r}`);
+            assert.equal(g.tb.r, w, `${tag}: topbar.right === innerWidth`);
+            assert.equal(g.safe.l, Math.ceil(g.rail.r), `${tag}: safeWorkRect.left`);
+            assert.equal(g.safe.r, w, `${tag}: safeWorkRect.right`);
+          } else {
+            assert.equal(g.rail.r, w, `${tag}: RTL rail.right === innerWidth`);
+            assert.ok(Math.abs(g.tb.r - g.rail.l) <= 0.5, `${tag}: RTL topbar.right ${g.tb.r} === rail.left ${g.rail.l}`);
+            assert.equal(g.tb.l, 0, `${tag}: RTL topbar.left === 0`);
+            assert.equal(g.safe.l, 0, `${tag}: RTL safeWorkRect.left`);
+            assert.equal(g.safe.r, w - Math.ceil(w - g.rail.l), `${tag}: RTL safeWorkRect.right`);
+          }
+          if (w > 768) {
+            assert.equal(g.row3Px, 0, `${tag}: empty row 3 stays 0px under grid-row: 1 / 4`);
+            assert.ok(Math.abs(g.views.b - h) <= 1, `${tag}: views.bottom ${g.views.b} === ${h}`);
+          } else {
+            assert.ok(Math.abs(g.views.b - g.bb.t) <= 1, `${tag}: docked views.bottom ${g.views.b} === bb.top ${g.bb.t}`);
+          }
+          assert.equal(g.insets.top, Math.ceil(g.tb.b), `${tag}: reservedInsets.top`);
+          assert.equal(g.insets.start, Math.ceil(g.rail.w), `${tag}: reservedInsets.start`);
+          assert.equal(g.shellTop, Math.ceil(g.tb.b), `${tag}: --_shell-top`);
+          assert.equal(g.shellStart, Math.ceil(g.rail.w), `${tag}: --_shell-start`);
+          assert.equal(g.safe.t, Math.ceil(g.tb.b), `${tag}: safeWorkRect.top`);
+          assert.equal(g.tgIcon.name, 'menu', tag);
+          assert.equal(g.tgIcon.paths, 3, tag);
+          assert.equal(g.tgIcon.flipRtl, false, `${tag}: menu must not carry data-flip-rtl`);
+          assert.equal(g.tgIcon.transform, 'none', `${tag}: menu svg must not flip`);
+          assert.ok(g.tg.b <= g.navTop && g.tg.b < g.firstNav.t, `${tag}: hamburger above nav & first view`);
+          assert.ok(Math.abs(g.tgIcon.cx - g.firstNav.cx) <= 0.5, `${tag}: tg cx ${g.tgIcon.cx} vs firstNav cx ${g.firstNav.cx}`);
+          assert.ok(Math.abs(g.tgIcon.cy - g.crumbCy) <= 0.5, `${tag}: tg cy ${g.tgIcon.cy} vs crumb cy ${g.crumbCy}`);
+          assert.equal(g.back.inTopbar && !g.back.inNav, true, `${tag}: Back in topbar only`);
+          assert.ok(Math.abs(g.back.cy - g.crumbCy) <= 0.5, `${tag}: Back cy ${g.back.cy} vs crumb cy ${g.crumbCy}`);
+          assert.ok(Math.abs(g.back.cy - g.tgIcon.cy) <= 0.5, `${tag}: Back cy ${g.back.cy} vs tg cy ${g.tgIcon.cy}`);
+          assert.equal(g.back.iconTransform, 'none', `${tag}: no double RTL flip on imp-icon`);
+          assert.equal(g.back.svgTransform, dir === 'rtl' ? 'matrix(-1, 0, 0, 1, 0, 0)' : 'none', `${tag}: Back svg RTL mirror`);
+          if (dir === 'ltr') {
+            assert.ok(g.back.l >= g.tb.l && g.back.r <= g.crumb.l, `${tag}: Back (${g.back.l}..${g.back.r}) left of crumb (${g.crumb.l})`);
+          } else {
+            assert.ok(g.back.r <= g.tb.r && g.back.l >= g.crumb.r, `${tag}: RTL Back (${g.back.l}..${g.back.r}) right of crumb (${g.crumb.r})`);
+          }
+          const minHit = mobile ? 44 : 32;
+          assert.ok(g.tg.w >= minHit && g.tg.h >= minHit, `${tag}: hit target ${g.tg.w}x${g.tg.h} >= ${minHit}`);
+          assert.ok(g.back.w >= minHit && g.back.h >= minHit, `${tag}: Back hit target ${g.back.w}x${g.back.h} >= ${minHit}`);
+          if (prevIcon) {
+            assert.equal(g.tgIcon.cx, prevIcon.cx, `${tag}: 0px inline shift across toggle`);
+            assert.equal(g.tgIcon.cy, prevIcon.cy, `${tag}: 0px block shift across toggle`);
+          }
+          prevIcon = { cx: g.tgIcon.cx, cy: g.tgIcon.cy };
+          if (w === 1440 && dir === 'ltr' && expanded) await shot('t372_1440x900_expanded_ltr_dark.png');
+          if (w === 1440 && dir === 'ltr' && !expanded) await shot('t372_1440x900_collapsed_ltr_dark.png');
+          if (w === 1440 && dir === 'rtl' && expanded) await shot('t372_1440x900_expanded_rtl_dark.png');
+          if (w === 600 && dir === 'ltr' && expanded) await shot('t372_600x800_expanded_ltr_dark.png');
+        }
+      }
+    }
+    await ev(`document.documentElement.removeAttribute('dir');`);
+
+    // Fine-pointer 600x800 and 1023x768 also stay y-centered with topbar breadcrumb row.
+    for (const [w, h] of [[600, 800], [1023, 768]] as const) {
+      await setVp(w, h, false);
+      const g = await probeGeo();
+      assert.ok(Math.abs(g.tgIcon.cx - g.firstNav.cx) <= 0.5, `${w}x${h} fine: cx ${g.tgIcon.cx} vs ${g.firstNav.cx}`);
+      assert.ok(Math.abs(g.tgIcon.cy - g.crumbCy) <= 0.5, `${w}x${h} fine: cy ${g.tgIcon.cy} vs ${g.crumbCy}`);
+      assert.ok(Math.abs(g.back.cy - g.tgIcon.cy) <= 0.5, `${w}x${h} fine: back cy ${g.back.cy} vs tg cy ${g.tgIcon.cy}`);
+      assert.ok(g.tg.w >= 32 && g.tg.h >= 32, `${w}x${h} fine: hit ${g.tg.w}x${g.tg.h}`);
+    }
+
+    // Safe-area insets (top/bottom/left/right) + data-kb-open drop on rail & full-width mobile topbar.
+    await setVp(1024, 768, false);
+    await ev(`
+      const s = document.documentElement.style;
+      s.setProperty('--imp-inset-top', '28px');
+      s.setProperty('--imp-inset-bottom', '34px');
+      s.setProperty('--imp-inset-left', '40px');
+      s.setProperty('--imp-inset-right', '16px');
+      await new Promise((r) => requestAnimationFrame(r));
+    `);
+    const saLtr = await probeGeo();
+    assert.deepEqual([saLtr.railPadTop, saLtr.railPadBottom, saLtr.railPadLeft], [28, 34, 40]);
+    assert.deepEqual([saLtr.tbPadTop, saLtr.tbPadLeft, saLtr.tbPadRight], [28, 0, 16], 'no double --_inset-s on topbar');
+    assert.ok(saLtr.tg.t >= 28 && Math.abs(saLtr.tgIcon.cy - saLtr.crumbCy) <= 0.5, 'safe-area top keeps hamburger aligned with breadcrumb');
+    await ev(`document.documentElement.dir = 'rtl'; await new Promise((r) => requestAnimationFrame(r));`);
+    const saRtl = await probeGeo();
+    assert.deepEqual([saRtl.railPadTop, saRtl.railPadBottom, saRtl.railPadRight], [28, 34, 16]);
+    assert.deepEqual([saRtl.tbPadTop, saRtl.tbPadRight, saRtl.tbPadLeft], [28, 0, 40], 'RTL: no double --_inset-s on topbar');
+    assert.equal(saRtl.tb.l, 0);
+    assert.ok(Math.abs(saRtl.tb.r - saRtl.rail.l) <= 0.5, 'RTL safe-area topbar flush at rail.left');
+    await ev(`document.getElementById('imp-wb-nav-chat').focus();`);
+    await pressKey('Tab', 'Tab', 9, undefined, 8);
+    await ev(`await new Promise((r) => requestAnimationFrame(r));`);
+    const rtlTip = await ev<{ open: boolean; gapX: number; dCy: number }>(`
+      const tg = document.getElementById('imp-wb-rail-toggle').getBoundingClientRect();
+      const tip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-rail-toggle"]');
+      const tr = tip.getBoundingClientRect();
+      return { open: tip.hasAttribute('open'), gapX: tg.left - tr.right, dCy: Math.abs((tr.top + tr.height / 2) - (tg.top + tg.height / 2)) };
+    `);
+    assert.equal(rtlTip.open, true);
+    assert.ok(Math.abs(rtlTip.gapX - 8) <= 1 && rtlTip.dCy <= 4, `RTL toggle tooltip anchored beside hamburger: ${JSON.stringify(rtlTip)}`);
+    await ev(`document.activeElement?.blur?.(); document.documentElement.removeAttribute('dir'); await new Promise((r) => requestAnimationFrame(r));`);
+    await ev(`document.documentElement.style.setProperty('--imp-inset-kb', '260px'); window.dispatchEvent(new Event('resize')); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    const saKb = await probeGeo();
+    assert.equal(saKb.railPadTop, 28, 'data-kb-open preserves rail top safe-area');
+    assert.equal(saKb.railPadBottom, 0, 'data-kb-open drops rail bottom safe-area');
+    await ev(`document.documentElement.style.removeProperty('--imp-inset-kb');`);
+    await setVp(375, 812, true);
+    const saMob = await probeGeo();
+    assert.deepEqual([saMob.tb.l, saMob.tb.r, saMob.tbPadTop, saMob.tbPadLeft, saMob.tbPadRight], [0, 375, 28, 40, 16], 'mobile topbar restores full safe-area padding');
+    assert.ok(saMob.back.t >= 28 && saMob.back.l >= 40 && saMob.back.r <= saMob.crumb.l, `mobile Back clears top/left safe-area: ${JSON.stringify(saMob.back)}`);
+    await ev(`document.documentElement.dir = 'rtl'; await new Promise((r) => requestAnimationFrame(r));`);
+    const saMobRtl = await probeGeo();
+    assert.ok(saMobRtl.back.t >= 28 && saMobRtl.back.r <= 375 - 16 && saMobRtl.back.l >= saMobRtl.crumb.r, `RTL mobile Back clears top/right safe-area: ${JSON.stringify(saMobRtl.back)}`);
+    await ev(`document.documentElement.removeAttribute('dir'); for (const k of ['top','bottom','left','right']) document.documentElement.style.removeProperty('--imp-inset-' + k);`);
+
+    // Pinned hamburger above scrolling #imp-wb-nav on a short viewport (and row 3 stays 0px).
+    await setVp(1024, 240, false);
+    const scrollPin = await ev<{ canScroll: boolean; scrolled: number; tgTopBefore: number; tgTopAfter: number; firstMoved: number; backMoved: number; row3: number; tbH: number }>(`
+      const nav = document.getElementById('imp-wb-nav');
+      const tg = document.getElementById('imp-wb-rail-toggle');
+      const first = nav.querySelector('button[data-slot-id]');
+      const back = document.getElementById('imp-wb-btn-back');
+      nav.scrollTop = 0;
+      const tgTopBefore = tg.getBoundingClientRect().top;
+      const firstBefore = first.getBoundingClientRect().top;
+      const backBefore = back.getBoundingClientRect().top;
+      nav.scrollTop = 120;
+      await new Promise((r) => requestAnimationFrame(r));
+      const rows = getComputedStyle(document.getElementById('shell')).gridTemplateRows.trim().split(/\\s+/).map((x) => parseFloat(x) || 0);
+      return {
+        canScroll: nav.scrollHeight > nav.clientHeight + 20,
+        scrolled: nav.scrollTop,
+        tgTopBefore,
+        tgTopAfter: tg.getBoundingClientRect().top,
+        firstMoved: firstBefore - first.getBoundingClientRect().top,
+        backMoved: backBefore - back.getBoundingClientRect().top,
+        row3: rows[2] ?? -1,
+        tbH: document.getElementById('pane-topbar').getBoundingClientRect().height,
+      };
+    `);
+    assert.equal(scrollPin.canScroll, true, 'short viewport overflows #imp-wb-nav');
+    assert.ok(scrollPin.scrolled > 20 && scrollPin.firstMoved > 20, `nav scrolled ${JSON.stringify(scrollPin)}`);
+    assert.equal(scrollPin.backMoved, 0, 'topbar Back stays pinned while #imp-wb-nav scrolls');
+    assert.equal(scrollPin.tgTopAfter, scrollPin.tgTopBefore, 'hamburger stays pinned while #imp-wb-nav scrolls');
+    assert.equal(scrollPin.row3, 0, 'overflowing rail does not inflate grid row 3');
+    assert.ok(scrollPin.tbH <= 52, `overflowing rail does not inflate topbar row (${scrollPin.tbH}px)`);
+
+    // data-plugins-pending suppresses header only while nav is suppressed (0px layout shift),
+    // F6 cycles topbar -> rail (#imp-wb-rail-toggle) -> main -> back, and generic <imp-shell> stays unchanged.
+    await setVp(1440, 900, false);
+    const pendingAndGeneric = await ev<{
+      pendingVis: string; pendingNavVis: string; readyVis: string; readyNavVis: string; navTopDelta: number;
+      genTopCol: string; genRailRow: string;
+    }>(`
+      const sh = document.getElementById('shell');
+      const hdr = document.querySelector('.imp-wb-rail-header');
+      const nav = document.getElementById('imp-wb-nav');
+      const prevReady = sh.dataset.activePluginReady;
+      const t0 = nav.getBoundingClientRect().top;
+      delete sh.dataset.activePluginReady;
+      sh.dataset.pluginsPending = 'true';
+      const pendingVis = getComputedStyle(hdr).visibility;
+      const pendingNavVis = getComputedStyle(nav).visibility;
+      const t1 = nav.getBoundingClientRect().top;
+      sh.dataset.activePluginReady = 'true';
+      const readyVis = getComputedStyle(hdr).visibility;
+      const readyNavVis = getComputedStyle(nav).visibility;
+      delete sh.dataset.pluginsPending;
+      if (prevReady === undefined) delete sh.dataset.activePluginReady;
+      else sh.dataset.activePluginReady = prevReady;
+
+      const gen = document.createElement('imp-shell');
+      const gt = document.createElement('div'); gt.dataset.slot = 'topbar';
+      const gr = document.createElement('div'); gr.dataset.slot = 'rail';
+      gen.append(gt, gr);
+      document.body.append(gen);
+      const gtcs = getComputedStyle(gt), grcs = getComputedStyle(gr);
+      const out = {
+        pendingVis, pendingNavVis, readyVis, readyNavVis, navTopDelta: Math.abs(t1 - t0),
+        genTopCol: gtcs.gridColumnStart + ' / ' + gtcs.gridColumnEnd,
+        genRailRow: grcs.gridRowStart,
+      };
+      gen.remove();
+      return out;
+    `);
+    assert.deepEqual(pendingAndGeneric, {
+      pendingVis: 'hidden', pendingNavVis: 'hidden', readyVis: 'visible', readyNavVis: 'visible', navTopDelta: 0,
+      genTopCol: '1 / -1', genRailRow: '2',
+    });
+
+    await ev(`document.querySelector('#pane-topbar button[data-action="reload-ui"]').focus();`);
+    await pressKey('F6', 'F6', 117);
+    assert.equal(await ev<string>(`return document.activeElement?.id || '';`), 'imp-wb-rail-toggle', 'F6 from topbar enters rail at hamburger');
+    await pressKey('F6', 'F6', 117);
+    assert.equal(await ev<boolean>(`return Boolean(document.getElementById('views').contains(document.activeElement));`), true, 'F6 from rail enters main views');
+    await pressKey('F6', 'F6', 117, undefined, 8);
+    assert.equal(await ev<string>(`return document.activeElement?.id || '';`), 'imp-wb-rail-toggle', 'Shift+F6 returns to rail hamburger');
+    await pressKey('Tab', 'Tab', 9);
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await ev<string>(`return document.activeElement?.id || '';`), 'imp-wb-nav-customize', 'Tab past nav roving ring lands on Customize');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await ev<boolean>(`return !document.getElementById('pane-rail').contains(document.activeElement);`), true, 'Tab past Customize exits #pane-rail');
+
+    // Light & dark + forced-colors: active (expanded & collapsed).
+    for (const scheme of ['dark', 'light'] as const) {
+      await ev(`
+        const { setTheme } = await import('@imp/theme');
+        setTheme({ theme: 'default', scheme: ${JSON.stringify(scheme)}, contrast: 'normal' }, { persist: false });
+        await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });
+        await new Promise((r) => requestAnimationFrame(r));
+      `);
+      if (scheme === 'light') await shot('t372_1440x900_expanded_ltr_light.png');
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'forced-colors', value: 'active' },
+          { name: 'prefers-color-scheme', value: scheme },
+        ],
+      });
+      for (const expanded of [true, false] as const) {
+        await ev(`
+          await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: ${expanded} });
+          document.getElementById('imp-wb-nav-chat').focus();
+          await new Promise((r) => requestAnimationFrame(r));
+        `);
+        await pressKey('Tab', 'Tab', 9, undefined, 8);
+        const g = await probeGeo();
+        const fc = await ev<{ matched: boolean; outlineW: number; stroke: string; bg: string; tbBorderB: number }>(`
+          const tg = document.getElementById('imp-wb-rail-toggle');
+          const svg = tg.querySelector('imp-icon svg');
+          return {
+            matched: matchMedia('(forced-colors: active)').matches,
+            outlineW: parseFloat(getComputedStyle(tg).outlineWidth) || 0,
+            stroke: getComputedStyle(svg).stroke,
+            bg: getComputedStyle(document.getElementById('pane-rail')).backgroundColor,
+            tbBorderB: parseFloat(getComputedStyle(document.getElementById('pane-topbar')).borderBlockEndWidth) || 0,
+          };
+        `);
+        const tag = `forced-colors ${scheme} exp=${expanded}`;
+        assert.equal(fc.matched, true, tag);
+        assert.equal(g.rail.t, 0, tag);
+        assert.equal(g.rail.b, 900, tag);
+        assert.ok(Math.abs(g.tb.l - g.rail.r) <= 0.5, `${tag}: topbar.left ${g.tb.l} vs rail.right ${g.rail.r}`);
+        assert.ok(g.railBorderEndW >= 1 && fc.tbBorderB >= 1, `${tag}: borders ${g.railBorderEndW}/${fc.tbBorderB}`);
+        assert.equal(g.hdrBorderBottomW, 0, `${tag}: no horizontal border across rail header`);
+        assert.ok(fc.outlineW >= 2, `${tag}: focus-visible outline ${fc.outlineW}`);
+        assert.notEqual(fc.stroke, 'none', tag);
+        assert.notEqual(fc.stroke, fc.bg, `${tag}: icon stroke distinct from rail bg`);
+        assert.equal(g.ovX, 0, tag);
+        if (scheme === 'dark' && expanded) await shot('t372_1440x900_forced_colors_dark.png');
+      }
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    }
+
+    assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
+  });
+
+  it('6. places shared Back at #pane-topbar inline-start across all views, viewports, LTR/RTL & themes with safe focus and 0 CLS (task-391)', async () => {
+    await postJson('/api/reply', { body: 'Flywheel channel thread root for long breadcrumb check', channel: 'imp::flywheel' });
+    await setVp(1440, 900, false);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitNavReady();
+    await waitFor(`Boolean(document.querySelector('#pane-chat article[data-message-id]'))`, 'chat ready');
+    await sleep(120);
+
+    // Disabled at root -> 0px breadcrumb shift on enable -> tooltip + focus-visible -> keyboard unwind & safe focus rescue.
+    const rootSnap = await ev<{
+      cls: number; disabled: boolean; ariaDisabled: string | null; crumbLeft: number; backLeft: number; backW: number;
+      navBackCount: number; slotBackCount: number; firstTabStop: string; pages: string[];
+    }>(`
+      const back = document.getElementById('imp-wb-btn-back');
+      const crumb = document.querySelector('#pane-topbar nav[aria-label="Breadcrumb"]');
+      const br = back.getBoundingClientRect(), cr = crumb.getBoundingClientRect();
+      const nav = document.querySelector('[data-widget="workbench.nav"]');
+      const stops = [...nav.querySelectorAll('button[data-slot-id]')].filter((b) => b.tabIndex === 0).map((b) => b.dataset.slotId || '');
+      return {
+        cls: Number(window.__railCls || 0),
+        disabled: back.disabled,
+        ariaDisabled: back.getAttribute('aria-disabled'),
+        crumbLeft: cr.left,
+        backLeft: br.left,
+        backW: br.width,
+        navBackCount: document.querySelectorAll('#pane-rail #imp-wb-btn-back, #pane-bottombar #imp-wb-btn-back, [data-widget="workbench.nav"] [data-slot-id="back"], [data-widget="workbench.nav"] button[aria-label="Back"]').length,
+        slotBackCount: document.querySelectorAll('[data-slot-id="back"]').length,
+        firstTabStop: stops.join(','),
+        pages: [...window.__impWorkbench.inspect().pages],
+      };
+    `);
+    assert.ok(rootSnap.cls <= 0.01, `root CLS ${rootSnap.cls} > 0.01`);
+    assert.equal(rootSnap.disabled, true);
+    assert.equal(rootSnap.ariaDisabled, 'true');
+    assert.equal(rootSnap.navBackCount, 0, '0 Back controls in #pane-rail or #pane-bottombar');
+    assert.equal(rootSnap.slotBackCount, 0, '0 data-slot-id="back" slots anywhere');
+    assert.equal(rootSnap.firstTabStop, 'chat', 'nav roving tabindex starts at first view slot');
+
+    // Navigate to Settings -> Back enables with 0px shift; Shift+Tab onto Back shows unclipped :focus-visible & tooltip.
+    await ev(`window.__impWorkbench.navigateView('settings'); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    await waitFor(`document.getElementById('imp-wb-btn-back')?.disabled === false && Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 'settings + enabled Back');
+    const onSettings = await ev<{ crumbLeft: number; backLeft: number; backW: number; ariaDisabled: string | null }>(`
+      const back = document.getElementById('imp-wb-btn-back');
+      const br = back.getBoundingClientRect();
+      const cr = document.querySelector('#pane-topbar nav[aria-label="Breadcrumb"]').getBoundingClientRect();
+      return { crumbLeft: cr.left, backLeft: br.left, backW: br.width, ariaDisabled: back.getAttribute('aria-disabled') };
+    `);
+    assert.equal(onSettings.ariaDisabled, 'false');
+    assert.equal(onSettings.crumbLeft, rootSnap.crumbLeft, '0px breadcrumb shift when Back enables');
+    assert.equal(onSettings.backLeft, rootSnap.backLeft, '0px Back shift when Back enables');
+    assert.equal(onSettings.backW, rootSnap.backW, '0px Back width shift when Back enables');
+
+    await ev(`document.querySelector('#pane-topbar [data-action="view-toml"]').focus();`);
+    await pressKey('Tab', 'Tab', 9, undefined, 8);
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    const backFocus = await ev<{
+      activeId: string; fv: boolean; outlineW: number; outlineOff: number; unclipped: boolean;
+      tipOpen: boolean; tipText: string; tipPlacement: string; tipBelow: boolean;
+    }>(`
+      const back = document.getElementById('imp-wb-btn-back');
+      const tb = document.getElementById('pane-topbar').getBoundingClientRect();
+      const br = back.getBoundingClientRect();
+      const cs = getComputedStyle(back);
+      const tip = document.querySelector('#pane-topbar imp-tooltip[anchor="imp-wb-btn-back"]');
+      const tr = tip?.getBoundingClientRect();
+      const ow = parseFloat(cs.outlineWidth) || 0;
+      const oo = parseFloat(cs.outlineOffset) || 0;
+      const pad = Math.max(0, ow + oo);
+      return {
+        activeId: document.activeElement?.id || '',
+        fv: back.matches(':focus-visible'),
+        outlineW: ow,
+        outlineOff: oo,
+        unclipped: br.left - pad >= tb.left && br.right + pad <= tb.right && br.top - pad >= tb.top && br.bottom + pad <= tb.bottom,
+        tipOpen: Boolean(tip?.hasAttribute('open')),
+        tipText: tip?.getAttribute('text') || '',
+        tipPlacement: tip?.getAttribute('placement') || '',
+        tipBelow: Boolean(tr && tr.top >= br.bottom),
+      };
+    `);
+    assert.equal(backFocus.activeId, 'imp-wb-btn-back');
+    assert.ok(backFocus.fv && backFocus.outlineW >= 2 && backFocus.unclipped, `Back focus-visible: ${JSON.stringify(backFocus)}`);
+    assert.deepEqual(
+      { open: backFocus.tipOpen, text: backFocus.tipText, placement: backFocus.tipPlacement, below: backFocus.tipBelow },
+      { open: true, text: 'Back', placement: 'bottom-start', below: true },
+      `Back tooltip: ${JSON.stringify(backFocus)}`,
+    );
+
+    // Enter unwinds Settings -> Chat root, disables Back, closes tooltip, and moves focus off disabled Back (not into an editable input).
+    await pressKey('Enter', 'Enter', 13, '\r');
+    await waitFor(`window.__impWorkbench.view.peek() === 'chat' && document.getElementById('imp-wb-btn-back')?.disabled === true`, 'Enter on Back returns to chat root');
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    const afterEnter = await ev<{
+      activeId: string; activeTag: string; activeDisabled: boolean; isEditable: boolean;
+      inTopbar: boolean; tipOpen: boolean; crumbLeft: number; cls: number;
+    }>(`
+      const ae = document.activeElement;
+      const tip = document.querySelector('#pane-topbar imp-tooltip[anchor="imp-wb-btn-back"]');
+      return {
+        activeId: ae?.id || '',
+        activeTag: ae?.tagName || '',
+        activeDisabled: Boolean(ae && 'disabled' in ae && ae.disabled),
+        isEditable: Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)),
+        inTopbar: Boolean(ae && document.getElementById('pane-topbar').contains(ae)),
+        tipOpen: Boolean(tip?.matches(':popover-open') || tip?.hasAttribute('open')),
+        crumbLeft: document.querySelector('#pane-topbar nav[aria-label="Breadcrumb"]').getBoundingClientRect().left,
+        cls: Number(window.__railCls || 0),
+      };
+    `);
+    assert.notEqual(afterEnter.activeId, 'imp-wb-btn-back', 'focus must not stay trapped on disabled Back');
+    assert.notEqual(afterEnter.activeTag, 'BODY', 'focus must be rescued to a live control, not dropped to body');
+    assert.equal(afterEnter.activeDisabled, false);
+    assert.equal(afterEnter.isEditable, false, 'focus rescue must not focus composer/editable');
+    assert.equal(afterEnter.inTopbar, true);
+    assert.equal(afterEnter.tipOpen, false, 'Back tooltip dismissed on unwind');
+    assert.equal(afterEnter.crumbLeft, rootSnap.crumbLeft, '0px breadcrumb shift after returning to root');
+    assert.ok(afterEnter.cls <= 0.01, `post-unwind CLS ${afterEnter.cls} > 0.01`);
+
+    // Pointer click on mobile detail -> unwinds to root + preserves safe focus + /back command parity + bottombar Home roving stays on chat even when Back is enabled.
+    await setVp(443, 862, true);
+    await ev(`window.__impWorkbench.navigateView('chat', { thread: ${JSON.stringify(msgId)} });`);
+    await waitFor(`document.getElementById('imp-wb-btn-back')?.disabled === false && window.__impWorkbench.params.peek().thread === ${JSON.stringify(msgId)}`, 'mobile thread open');
+    await ev(`document.getElementById('imp-wb-btn-settings').focus();`);
+    await pressKey('Home', 'Home', 36);
+    assert.equal(await ev<string>(`return document.activeElement?.dataset?.slotId || '';`), 'chat', 'mobile bottombar Home lands on chat even while Back is enabled');
+    await clickSelector('#imp-wb-btn-back');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 220, y: 400 });
+    await waitFor(`!window.__impWorkbench.params.peek().thread && document.getElementById('imp-wb-btn-back')?.disabled === true`, 'mobile Back click unwinds thread');
+    const afterMobClick = await ev<{ trapped: boolean; editable: boolean }>(`
+      const ae = document.activeElement;
+      return {
+        trapped: ae?.id === 'imp-wb-btn-back' || Boolean(ae && 'disabled' in ae && ae.disabled),
+        editable: Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)),
+      };
+    `);
+    assert.deepEqual(afterMobClick, { trapped: false, editable: false });
+
+    // /back parity via omnibox command dispatch.
+    await ev(`window.__impWorkbench.navigateView('tasks');`);
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks' && document.getElementById('imp-wb-btn-back')?.disabled === false`, 'tasks open');
+    const slashBack = await ev<{ hasSlash: boolean; viewAfter: string; disabledAfter: boolean }>(`
+      const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+      om.openBrowse('/');
+      const ed = om.querySelector('[contenteditable="true"], textarea, input');
+      if (ed && 'value' in ed) ed.value = '/back';
+      else if (ed) ed.textContent = '/back';
+      ed?.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+      const hasSlash = (om.querySelector('.imp-omnibox-list')?.textContent || '').includes('/back');
+      if (ed && 'value' in ed) ed.value = '';
+      else if (ed) ed.textContent = '';
+      ed?.dispatchEvent(new Event('input', { bubbles: true }));
+      ed?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await window.__impWorkbench.dispatcher.dispatch('workbench.nav.back');
+      await new Promise((r) => requestAnimationFrame(r));
+      return {
+        hasSlash,
+        viewAfter: window.__impWorkbench.view.peek(),
+        disabledAfter: Boolean(document.getElementById('imp-wb-btn-back')?.disabled),
+      };
+    `);
+    assert.deepEqual(slashBack, { hasSlash: true, viewAfter: 'chat', disabledAfter: true });
+
+    // Every enabled list & detail route across 375/443/768/1024/1440, LTR & RTL, dark & light.
+    const pageSet = new Set(rootSnap.pages);
+    const routes: Array<{ name: string; params: Record<string, string> }> = [
+      { name: 'chat', params: { view: 'chat', thread: '' } },
+      { name: 'chat-thread', params: { view: 'chat', thread: msgId } },
+      { name: 'tasks', params: { view: 'tasks', tab: 'global', task: '' } },
+      { name: 'tasks-detail', params: { view: 'tasks', tab: 'global', task: taskId } },
+      { name: 'flywheel', params: { view: 'flywheel' } },
+      { name: 'agents', params: { view: 'agents', agent: '' } },
+      { name: 'agents-detail', params: { view: 'agents', agent: 'alpha' } },
+      { name: 'views', params: { view: 'views' } },
+      { name: 'quota', params: { view: 'quota' } },
+      { name: 'diff', params: { view: 'diff' } },
+      { name: 'runtimes', params: { view: 'runtimes' } },
+      { name: 'settings', params: { view: 'settings', section: '' } },
+      { name: 'settings-section', params: { view: 'settings', section: 'ui' } },
+    ].filter((r) => pageSet.has(r.params['view']!));
+
+    const vps: ReadonlyArray<readonly [number, number, boolean]> = [
+      [375, 812, true],
+      [443, 862, true],
+      [768, 1024, true],
+      [1024, 768, false],
+      [1440, 900, false],
+    ];
+
+    for (const route of routes) {
+      await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', ${JSON.stringify(route.params)});`);
+      await waitFor(`window.__impWorkbench.view.peek() === ${JSON.stringify(route.params['view'])}`, `route ${route.name}`);
+      await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+      for (const [w, h, mobile] of vps) {
+        await setVp(w, h, mobile);
+        const batch = await ev<Array<{
+          dir: string; scheme: string; docOv: number; tbOv: number; barH: number;
+          isFirst: boolean; navBack: number; w: number; h: number;
+          inlineStartOk: boolean; rootBtnOverlap: number; unclipped: boolean;
+          dCrumbCy: number; dTgCy: number | null; svgTf: string; iconTf: string;
+          contentRatio: number; dupBacks: string[]; contrast: number | null;
+          fbLast: boolean;
+        }>>(`
+          const { setTheme } = await import('@imp/theme');
+          const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+          const lum = (c) => {
+            ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const isVis = (el) => {
+            if (!el || el.hidden) return false;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const out = [];
+          for (const scheme of ['dark', 'light']) {
+            setTheme({ theme: 'default', scheme, contrast: 'normal' }, { persist: false });
+            for (const dir of ['ltr', 'rtl']) {
+              if (dir === 'rtl') document.documentElement.dir = 'rtl';
+              else document.documentElement.removeAttribute('dir');
+              const tb = document.getElementById('pane-topbar');
+              const bar = tb.querySelector('.imp-wb-topbar');
+              const back = document.getElementById('imp-wb-btn-back');
+              const bic = back.querySelector('imp-icon');
+              const bsvg = bic.querySelector('svg');
+              const crumb = bar.querySelector('nav[aria-label="Breadcrumb"]');
+              const crumbList = crumb.querySelector('.imp-wb-breadcrumb-list');
+              const rootBtn = crumb.querySelector('button');
+              const right = bar.querySelector('.imp-wb-topbar-right');
+              const fb = right.querySelector('#imp-wb-feedback-btn');
+              const tg = document.getElementById('imp-wb-rail-toggle');
+              const bb = document.getElementById('pane-bottombar');
+              const tr = tb.getBoundingClientRect(), br = bar.getBoundingClientRect();
+              const bkr = back.getBoundingClientRect(), bicr = bic.getBoundingClientRect();
+              const cr = crumb.getBoundingClientRect(), clr = crumbList.getBoundingClientRect();
+              const rbr = rootBtn && isVis(rootBtn) ? rootBtn.getBoundingClientRect() : null;
+              const rootBtnOverlap = rbr ? Math.max(0, Math.min(bkr.right, rbr.right) - Math.max(bkr.left, rbr.left)) : 0;
+              const backCy = bicr.top + bicr.height / 2;
+              const crumbCy = clr.top + clr.height / 2;
+              const tgVis = tg && !tg.hidden && isVis(tg);
+              const tgr = tgVis ? tg.querySelector('imp-icon').getBoundingClientRect() : null;
+              const bbr = bb.getBoundingClientRect();
+              const chromeH = tr.height + Math.max(0, window.innerHeight - bbr.top);
+              const dupBacks = [...document.querySelectorAll('#views button, #views imp-button')]
+                .filter((el) => !el.closest('imp-state-card, [popover], dialog, [data-part="attach-picker"]') && isVis(el))
+                .filter((el) => {
+                  const al = (el.getAttribute('aria-label') || '').trim();
+                  const act = el.getAttribute('data-action') || '';
+                  return /^back(\\b|$)/i.test(al) || act.startsWith('back-');
+                })
+                .map((el) => el.getAttribute('data-action') || el.getAttribute('aria-label') || el.tagName);
+              let contrast = null;
+              if (!back.disabled) {
+                const a = lum(getComputedStyle(back).color), b = lum(getComputedStyle(tb).backgroundColor);
+                contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+              }
+              out.push({
+                dir, scheme,
+                docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                tbOv: Math.max(tb.scrollWidth - tb.clientWidth, bar.scrollWidth - bar.clientWidth),
+                barH: br.height,
+                isFirst: bar.firstElementChild === back && back.nextElementSibling === crumb,
+                navBack: document.querySelectorAll('#pane-rail #imp-wb-btn-back, #pane-bottombar #imp-wb-btn-back, [data-widget="workbench.nav"] [data-slot-id="back"]').length,
+                w: bkr.width, h: bkr.height,
+                inlineStartOk: dir === 'ltr' ? bkr.right <= cr.left + 0.01 : bkr.left >= cr.right - 0.01,
+                rootBtnOverlap,
+                unclipped: bkr.left >= tr.left && bkr.right <= tr.right && bkr.top >= tr.top && bkr.bottom <= tr.bottom,
+                dCrumbCy: Math.abs(backCy - crumbCy),
+                dTgCy: tgr ? Math.abs(backCy - (tgr.top + tgr.height / 2)) : null,
+                svgTf: bsvg ? getComputedStyle(bsvg).transform : 'missing',
+                iconTf: getComputedStyle(bic).transform,
+                contentRatio: (window.innerHeight - chromeH) / window.innerHeight,
+                dupBacks,
+                contrast,
+                fbLast: !fb || right.lastElementChild === fb,
+              });
+            }
+          }
+          document.documentElement.removeAttribute('dir');
+          return out;
+        `);
+        for (const r of batch) {
+          const tag = `${route.name}@${w}x${h} ${r.dir} ${r.scheme}`;
+          assert.equal(r.isFirst, true, `${tag}: Back immediately precedes breadcrumb`);
+          assert.equal(r.navBack, 0, `${tag}: 0 Back in rail/bottombar`);
+          assert.equal(r.docOv, 0, `${tag}: doc overflow ${r.docOv}px`);
+          assert.ok(r.tbOv <= 0, `${tag}: topbar overflow ${r.tbOv}px`);
+          assert.ok(r.barH <= 52.5, `${tag}: single-row topbar ${r.barH}px`);
+          assert.ok(r.w >= (mobile ? 44 : 32) && r.h >= (mobile ? 44 : 32), `${tag}: Back hit ${r.w}x${r.h}`);
+          assert.equal(r.inlineStartOk, true, `${tag}: Back strictly inline-start of breadcrumb`);
+          assert.ok(r.rootBtnOverlap <= 0.01, `${tag}: Back overlaps breadcrumb root by ${r.rootBtnOverlap}px`);
+          assert.equal(r.unclipped, true, `${tag}: Back clipped`);
+          assert.ok(r.dCrumbCy <= 0.5, `${tag}: Back/crumb y-center delta ${r.dCrumbCy}`);
+          if (w >= 600) assert.ok(r.dTgCy !== null && r.dTgCy <= 0.5, `${tag}: Back/toggle y-center delta ${r.dTgCy}`);
+          assert.equal(r.iconTf, 'none', `${tag}: no double flip`);
+          assert.equal(r.svgTf, r.dir === 'rtl' ? 'matrix(-1, 0, 0, 1, 0, 0)' : 'none', `${tag}: RTL arrow mirror`);
+          if (w <= 443) assert.ok(r.contentRatio >= 0.65, `${tag}: mobile content ratio ${r.contentRatio}`);
+          if (w >= 1440) assert.ok(r.contentRatio >= 0.75, `${tag}: desktop content ratio ${r.contentRatio}`);
+          assert.deepEqual(r.dupBacks, [], `${tag}: duplicate page-level back controls`);
+          if (r.contrast !== null) assert.ok(r.contrast >= 4.5, `${tag}: enabled Back contrast ${r.contrast}`);
+          assert.equal(r.fbLast, true, `${tag}: feedback stays last in .imp-wb-topbar-right`);
+        }
+        if (SHOTS_DIR && (route.name === 'chat' || route.name === 'chat-thread' || route.name === 'quota') && (w === 375 || w === 443 || w === 1440)) {
+          await ev(`const { setTheme } = await import('@imp/theme'); setTheme({ theme: 'terminal-one-dark', scheme: 'dark', contrast: 'normal' }, { persist: false }); await new Promise((r) => requestAnimationFrame(r));`);
+          await shot(`t391_${route.name}_${w}x${h}_dark.png`);
+        }
+      }
+    }
+
+    // Narrow mobile (320/375/443) with long 3-segment breadcrumbs + view action + refresh + feedback.
+    for (const [w, h] of [[320, 568], [375, 812], [443, 862]] as const) {
+      await setVp(w, h, true);
+      const narrow = await ev<Array<{ label: string; dir: string; ov: number; barH: number; backW: number; backH: number; unclipped: boolean; overlap: boolean; truncated: boolean }>>(`
+        const { signal } = await import('@imp/core/reactive.js');
+        const wbBase = [...document.querySelectorAll('script[src], link[href]')]
+          .map((e) => e.getAttribute('src') || e.getAttribute('href') || '')
+          .map((u) => u.match(/\\/plugin-assets\\/workbench\\/[0-9a-f]+/)?.[0] || '')
+          .find(Boolean);
+        if (!wbBase) throw new Error('workbench plugin-assets base URL not found');
+        const { mountWorkbenchTopbar } = await import(wbBase + '/ui/dist/index.js');
+        const cases = [
+          {
+            label: 'chat-3',
+            crumbs: [
+              { label: 'Chat', action: { onActivate: () => {}, hasPopup: 'dialog', expanded: false } },
+              { label: 'imp::flywheel', onActivate: () => {} },
+              { label: 'Very long thread discussion title on narrow mobile' },
+            ],
+          },
+          {
+            label: 'quota-3',
+            crumbs: [
+              { label: 'Quota', onActivate: () => {} },
+              { label: 'Shared Pool Alpha', onActivate: () => {} },
+              { label: 'ultra-long-model-identifier-v2-preview' },
+            ],
+          },
+        ];
+        const out = [];
+        for (const c of cases) {
+          for (const dir of ['ltr', 'rtl']) {
+            if (dir === 'rtl') document.documentElement.dir = 'rtl';
+            else document.documentElement.removeAttribute('dir');
+            const host = document.createElement('div');
+            host.style.cssText = 'position:fixed;inset-inline:0;inset-block-start:0;inline-size:100%;';
+            document.body.appendChild(host);
+            const ac = new AbortController();
+            mountWorkbenchTopbar(host, {
+              view: signal('chat'),
+              canGoBack: signal(true),
+              breadcrumbs: signal(c.crumbs),
+              viewActions: signal([{ id: 'extra', icon: 'plus', ariaLabel: 'Add', onActivate: () => {} }]),
+              slots: signal([]),
+              navigateView: () => {},
+              dispatcher: window.__impWorkbench.dispatcher,
+              signal: ac.signal,
+              feedback: { enabled: signal(true), open: signal(false) },
+            });
+            await new Promise((r) => requestAnimationFrame(r));
+            const bar = host.querySelector('.imp-wb-topbar');
+            const back = bar.querySelector('#imp-wb-btn-back');
+            const title = bar.querySelector('[data-part="context-title"]');
+            const right = bar.querySelector('.imp-wb-topbar-right');
+            const cur = title.querySelector('[data-part="breadcrumb-current"]');
+            const br = bar.getBoundingClientRect(), bkr = back.getBoundingClientRect();
+            const tr = title.getBoundingClientRect(), rr = right.getBoundingClientRect();
+            const overlap = dir === 'ltr'
+              ? (bkr.right > tr.left + 0.01 || tr.right > rr.left + 0.01)
+              : (bkr.left < tr.right - 0.01 || tr.left < rr.right - 0.01);
+            out.push({
+              label: c.label, dir,
+              ov: bar.scrollWidth - bar.clientWidth,
+              barH: br.height,
+              backW: bkr.width, backH: bkr.height,
+              unclipped: bkr.left >= br.left && bkr.right <= br.right && rr.left >= br.left && rr.right <= br.right,
+              overlap,
+              truncated: Boolean(cur && cur.scrollWidth > cur.clientWidth && getComputedStyle(cur).textOverflow === 'ellipsis'),
+            });
+            ac.abort();
+            host.remove();
+          }
+        }
+        document.documentElement.removeAttribute('dir');
+        return out;
+      `);
+      for (const n of narrow) {
+        const tag = `narrow ${n.label}@${w}x${h} ${n.dir}`;
+        assert.ok(n.ov <= 0, `${tag}: overflow ${n.ov}px`);
+        assert.ok(n.barH <= 52.5, `${tag}: barH ${n.barH}px`);
+        assert.ok(n.backW >= 44 && n.backH >= 44, `${tag}: Back ${n.backW}x${n.backH}`);
+        assert.equal(n.unclipped, true, `${tag}: clipped`);
+        assert.equal(n.overlap, false, `${tag}: overlap`);
+        assert.equal(n.truncated, true, `${tag}: long leaf should truncate with ellipsis`);
+      }
+    }
+
     assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
   });
 });

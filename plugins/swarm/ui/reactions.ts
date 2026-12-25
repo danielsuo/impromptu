@@ -4,12 +4,14 @@
 import type { ImpClient } from '@imp/core/host/client.js';
 import { attachFloating } from '@imp/core/floating.js';
 import { formatDate } from '@imp/core/format.js';
-import { type ReadonlySignal, computed, effect, reconcileKeyed } from '@imp/core/reactive.js';
-import type { CommitOp, QueryResult, TableRowRecord } from '@imp/core/state.js';
+import { type ReadonlySignal, computed, effect, reconcileKeyed, signal } from '@imp/core/reactive.js';
+import type { CommitOp, QueryResult, QueryResult as StateQueryResult, TableRowRecord } from '@imp/core/state.js';
 import { type SurfaceLongPressHandle, attachSurfaceLongPress, isUnoccupiedSurface } from '@imp/components/message_helpers.js';
 import { attachKeyboardScrollAnchor, readVisualViewportInsets } from '@imp/components/scroll_helpers.js';
 import { showToast } from '@imp/components/toast.js';
-import { type AnyUiState, type OptimisticSlotStore, createOptimisticSlotStore, queryTableSafe } from './bus.js';
+import { type AnyUiState, type OptimisticSlotStore, createOptimisticSlotStore } from './bus.js';
+import { queryTableSafe } from './bus.js';
+import { EMPTY_RX_QR, applyEmbeddedReactionPage, bindEmbeddedReactionDelta, getEmbeddedReactionHub } from './history_cache.js';
 import { bindClientImage } from './history.js';
 import { collectPendingReactionKeys, reactionCoalesceKey, submitReactionTx } from './outbox.js';
 import {
@@ -19,13 +21,13 @@ import {
   type ReactionCatalogItem,
   type ReactionSummary,
   SKIN_TONES,
-  TABLE_MESSAGE_REACTIONS,
   TABLE_REACTION_CATALOG,
+  mergeReactionCatalog,
+  TABLE_MESSAGE_REACTIONS,
   applySkinTone,
   defaultCustomShortcode,
   formatReactorLabel,
   isViewerActor,
-  mergeReactionCatalog,
   normalizeSkinTone,
   parseReactionRow,
   reactionRowPk,
@@ -66,8 +68,8 @@ export function isRowLongPressSurface(article: Element, target: EventTarget | nu
 
 interface SharedReactionStore {
   readonly rxQuery: ReadonlySignal<QueryResult<TableRowRecord>>;
-  readonly catQuery: ReadonlySignal<QueryResult<TableRowRecord>>;
   readonly catalog: ReadonlySignal<MergedReactionCatalog>;
+  readonly ensureCatalog: () => void;
   readonly opt: OptimisticSlotStore<OptimisticReaction>;
   readonly ac: AbortController;
   refs: number;
@@ -75,25 +77,27 @@ interface SharedReactionStore {
 
 const SHARED_STORES = new WeakMap<object, SharedReactionStore>();
 
-const REACTION_QUERY_LIMIT = 5000;
-
-function acquireSharedStore(state: AnyUiState, sig: AbortSignal): SharedReactionStore {
-  const ownerKey: object = (state.sync as unknown as object | undefined) ?? (state as unknown as object);
+function acquireSharedStore(state: AnyUiState, sig: AbortSignal, hubKey?: object): SharedReactionStore {
+  const ownerKey = hubKey ?? (state.sync as unknown as object | undefined) ?? (state as unknown as object);
   let shared = SHARED_STORES.get(ownerKey);
   if (!shared) {
-    const ac = new AbortController();
-    const rxQuery = queryTableSafe(
-      state,
-      { kind: 'table', table: TABLE_MESSAGE_REACTIONS, orderBy: [{ col: 'created_at', dir: 'desc' }], limit: REACTION_QUERY_LIMIT },
-      ac.signal,
-    ) as unknown as ReadonlySignal<QueryResult<TableRowRecord>>;
-    const catQuery = queryTableSafe(
-      state,
-      { kind: 'table', table: TABLE_REACTION_CATALOG, orderBy: [{ col: 'sort_order', dir: 'asc' }], limit: REACTION_QUERY_LIMIT },
-      ac.signal,
-    ) as unknown as ReadonlySignal<QueryResult<TableRowRecord>>;
-    const catalog = computed(() => mergeReactionCatalog(catQuery.value.items));
-    shared = { rxQuery, catQuery, catalog, opt: createOptimisticSlotStore<OptimisticReaction>(state), ac, refs: 0 };
+    const ac = new AbortController(), h = getEmbeddedReactionHub(hubKey ?? state);
+    const tbl = (table: string, col: string, dir: 'asc' | 'desc') =>
+      queryTableSafe(state, { kind: 'table', table, orderBy: [{ col, dir }], limit: 200 }, ac.signal) as unknown as ReadonlySignal<StateQueryResult<TableRowRecord>>;
+    const rxQuery = h ? h.rxSig : tbl(TABLE_MESSAGE_REACTIONS, 'created_at', 'desc');
+    const catRef = signal<ReadonlySignal<StateQueryResult<TableRowRecord>>>({ value: EMPTY_RX_QR, peek: () => EMPTY_RX_QR });
+    let loaded = false;
+    const ensureCatalog = (): void => { if (!loaded && !ac.signal.aborted) { loaded = true; catRef.value = tbl(TABLE_REACTION_CATALOG, 'sort_order', 'asc'); } };
+    const catalog = computed<MergedReactionCatalog>(() => {
+      const live = h ? h.catSig.value : EMPTY_RX_QR.items;
+      if (!loaded && rxQuery.value.items.some((r) => {
+        const k = String(r.fields['reaction_key'] ?? '');
+        return k.startsWith('custom:') && !String(r.fields['image_url'] ?? '').trim() && !live.some((c) => c.fields['reaction_key'] === k);
+      })) queueMicrotask(ensureCatalog);
+      const base = catRef.value.value.items;
+      return mergeReactionCatalog(!live.length ? base : !base.length ? live : [...new Map([...base, ...live].map((r) => [r.pk, r])).values()]);
+    });
+    shared = { rxQuery, catalog, ensureCatalog, opt: createOptimisticSlotStore<OptimisticReaction>(state), ac, refs: 0 };
     SHARED_STORES.set(ownerKey, shared);
   }
   const active = shared;
@@ -230,6 +234,7 @@ export interface SwarmReactionsController {
 export interface CreateReactionsOptions {
   readonly host: HTMLElement;
   readonly state: AnyUiState;
+  readonly hubKey?: object;
   readonly getSelfId: () => string;
   readonly selfIdSignal?: ReadonlySignal<string>;
   readonly client?: ImpClient;
@@ -241,7 +246,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
   const { host, state, signal: sig } = opts;
   const doc = host.ownerDocument;
   const win = doc.defaultView;
-  const shared = acquireSharedStore(state, sig);
+  const shared = acquireSharedStore(state, sig, opts.hubKey);
 
   const recentsSig = state.local<string[]>('persisted', 'swarm.reactions.recents', []);
   const skinToneSig = state.local<string>('persisted', 'swarm.reactions.skinTone', '');
@@ -453,6 +458,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     lastPendSig = pendSig;
     for (const [msgId, slots] of mounted) {
       const list = map.get(msgId);
+      if (list?.some((r) => r.kind === 'custom' && !r.imageUrl)) shared.ensureCatalog();
       for (const slot of slots) {
         if (slot.article.isConnected) {
           slot.everConnected = true;
@@ -555,7 +561,8 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     activeReturnFocus = pOpts?.returnFocus ?? anchor;
 
     const isSheet = (win?.innerWidth ?? 1024) <= SHEET_MAX_WIDTH_PX;
-    const catalog = shared.catalog.peek();
+    shared.ensureCatalog();
+    let catalog = shared.catalog.peek();
     const reacted = viewerReactedKeys(messageId);
     let tone = normalizeSkinTone(skinToneSig.peek());
 
@@ -870,6 +877,17 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     }
     attachKeyboardScrollAnchor(scroll, { signal: ac.signal });
     bindOverlayDismiss(picker, ac);
+    const stopCatWatch = effect(() => {
+      const next = shared.catalog.value;
+      if (next !== catalog && (next.byKey.size !== catalog.byKey.size || next.sections.length !== catalog.sections.length)) {
+        catalog = next;
+        sectionDefs.length = 0;
+        if (recentItems.length > 0) sectionDefs.push({ id: 'recents', label: 'Frequently used', icon: '', items: recentItems, isRecents: true });
+        for (const s of catalog.sections) sectionDefs.push(s);
+        renderGrid();
+      }
+    });
+    ac.signal.addEventListener('abort', stopCatWatch, { once: true });
     searchInput.focus({ preventScroll: true });
   };
 
@@ -886,6 +904,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     const returnFocus = qOpts?.returnFocus ?? anchor;
     activeReturnFocus = returnFocus;
 
+    shared.ensureCatalog();
     const catalog = shared.catalog.peek();
     const reacted = viewerReactedKeys(messageId);
     const tone = normalizeSkinTone(skinToneSig.peek());
@@ -1172,4 +1191,29 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     close,
     isOpen: () => activeOverlayEl !== null,
   };
+}
+
+// --- Embedded `/api/feed` reactions + SSE delta hub ---
+
+export const attachReactionStoreDelta = bindEmbeddedReactionDelta;
+
+export function seedEmbeddedReactions(
+  state: object,
+  raw: Readonly<Record<string, unknown>> | undefined,
+  pageIds: readonly string[],
+  minLiveSeq = 1 / 0,
+): void {
+  applyEmbeddedReactionPage(state, raw, pageIds, minLiveSeq, (mid, s, out) => {
+    const v = typeof s['key'] === 'string' ? validateReactionKey(s['key']) : null;
+    if (!v || !Array.isArray(s['actors'])) return;
+    const asS = (x: unknown): string => (typeof x === 'string' ? x : '');
+    const label = sanitizeReactionLabel(asS(s['label'])), image_url = v.kind === 'custom' ? sanitizeReactionImageUrl(asS(s['image_url'])) : '';
+    const n = s['first_created_at'], created_at = typeof n === 'number' && Number.isFinite(n) ? n : 0;
+    for (const a of s['actors']) {
+      const actor = typeof a === 'string' && a.trim();
+      if (!actor) continue;
+      const id = reactionRowPk(mid, actor, v.key);
+      out.set(id, { table: TABLE_MESSAGE_REACTIONS, pk: id, fields: { id, message_id: mid, actor, reaction_key: v.key, label, image_url, source: 'local', external_id: '', created_at } });
+    }
+  });
 }

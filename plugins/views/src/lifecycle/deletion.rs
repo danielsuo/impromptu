@@ -14,6 +14,14 @@ impl ViewsEngine {
         ui_dir: Option<&Path>,
         class_id: &str,
     ) -> Result<EnumeratedImpact, ViewsError> {
+        if let Some(projected) = self.find_unshadowed_projected(ui_dir, class_id)? {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: prebuilt {} view_class '{}' cannot be deleted (disable plugin '{}' or remove file directly)",
+                projected.class.origin.as_str(),
+                projected.class.id,
+                projected.class.plugin.as_deref().unwrap_or("widgets")
+            )));
+        }
         let node = self
             .resolve_class_node(class_id)?
             .ok_or_else(|| ViewsError::NotFound(format!("view_class '{class_id}' not found")))?;
@@ -49,7 +57,14 @@ impl ViewsEngine {
 
         let owned_nodes = self.load_owned_data_nodes(&cls.id)?;
         let revision_nodes = self.load_revisions(&cls.id)?;
-        let owned_triggers = self.load_owned_trigger_ids(&cls.id)?;
+        let mut trigger_set: BTreeSet<String> =
+            self.load_owned_trigger_ids(&cls.id)?.into_iter().collect();
+        for (_, inst) in &live_instance_nodes {
+            for tid in self.load_owned_trigger_ids(&inst.id)? {
+                trigger_set.insert(tid);
+            }
+        }
+        let owned_triggers: Vec<String> = trigger_set.into_iter().collect();
 
         let mut summary = OwnedDataSummary {
             view_revisions: revision_nodes.len(),
@@ -685,30 +700,58 @@ impl ViewsEngine {
             }
         }
 
-        // Pause or delete class-level `owns_trigger` cron jobs.
+        // Pause or delete class-level `owns_trigger` cron jobs (instance-scoped triggers on
+        // cascaded instances were already reaped above; detached/retained instances' triggers are
+        // reaped on `purge_now` and paused on reversible trash/retain).
+        let class_trigger_ids: BTreeSet<String> = self
+            .load_owned_trigger_ids(&journal.class_id)?
+            .into_iter()
+            .collect();
         for tid in &journal.target_trigger_ids {
+            if outcome.reaped_trigger_ids.contains(tid) {
+                continue;
+            }
             if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
                 if !tn.has_tag(NODE_KIND_CRON_TRIGGER) {
                     continue;
                 }
                 if journal.data_policy == DataDeletionPolicy::PurgeNow {
-                    ops.push(del_edge_op(
-                        &caller.principal,
-                        &journal.class_id,
-                        tid,
-                        EDGE_KIND_OWNS_TRIGGER,
-                    ));
+                    if class_trigger_ids.contains(tid) {
+                        ops.push(del_edge_op(
+                            &caller.principal,
+                            &journal.class_id,
+                            tid,
+                            EDGE_KIND_OWNS_TRIGGER,
+                        ));
+                    }
+                    let dst_handle = Handle::Node(tid.clone()).to_string();
+                    for edge in self
+                        .store
+                        .edge_list_kind(None, Some(&dst_handle), Some(EDGE_KIND_OWNS_TRIGGER))
+                        .map_err(ViewsError::Internal)?
+                    {
+                        if edge.src != journal.class_id {
+                            ops.push(del_edge_op(
+                                &caller.principal,
+                                &edge.src,
+                                tid,
+                                EDGE_KIND_OWNS_TRIGGER,
+                            ));
+                        }
+                    }
                     ops.push(CommitOp::DeleteNode {
                         id: tid.clone(),
                         actor: caller.principal.clone(),
                     });
                     outcome.reaped_trigger_ids.push(tid.clone());
                 } else {
-                    ops.push(CommitOp::PatchNode {
-                        id: tid.clone(),
-                        patch: json!({ "enabled": false, "paused_by_view": journal.class_id }),
-                        actor: caller.principal.clone(),
-                    });
+                    super::triggers::append_trigger_pause_ops(
+                        &caller.principal,
+                        &tn,
+                        &journal.class_id,
+                        ViewTriggerSleepReason::ClassTrashed,
+                        &mut ops,
+                    );
                 }
             }
         }
@@ -932,6 +975,13 @@ impl ViewsEngine {
         ui_dir: Option<&Path>,
         req: &ViewClassRestoreReq,
     ) -> Result<ViewClassRestoreResp, ViewsError> {
+        if let Some(proj) = self.find_unshadowed_projected(ui_dir, &req.class_id)? {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_VIEW_CLASS_BUILTIN}: compiled {} view_class '{}' cannot be restored",
+                proj.class.origin.as_str(),
+                proj.class.id
+            )));
+        }
         let node = self
             .resolve_class_node(&req.class_id)?
             .ok_or_else(|| ViewsError::NotFound(format!("view_class '{}' not found", req.class_id)))?;
@@ -1069,6 +1119,10 @@ impl ViewsEngine {
             expected: req.expected_version.unwrap_or(node.version),
         }];
         commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+
+        // Restore/reconcile class-level `owns_trigger` cron jobs (staying asleep if no live
+        // instance has an active attachment unless `keep_alive_detached == true`).
+        let _ = self.reconcile_class_triggers(caller, &cls.id, now_unix_ms());
 
         let mut restored_files = Vec::new();
         if let (Some(dir), Some(ref j)) = (ui_dir, &journal) {
@@ -1210,6 +1264,7 @@ impl ViewsEngine {
                     expected: inode.version,
                 }];
                 commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+                resp.reaped_trigger_ids.extend(reaped);
                 resp.expired_instance_ids.push(inode.id);
             }
         }
@@ -1272,17 +1327,41 @@ impl ViewsEngine {
                         actor: caller.principal.clone(),
                     });
                 }
+                let mut class_reaped_triggers = BTreeSet::new();
                 for tid in self.load_owned_trigger_ids(&cls.id)? {
-                    ops.push(del_edge_op(
-                        &caller.principal,
-                        &cls.id,
-                        &tid,
-                        EDGE_KIND_OWNS_TRIGGER,
-                    ));
+                    class_reaped_triggers.insert(tid);
+                }
+                if let Some(ref j) = journal {
+                    for tid in &j.target_trigger_ids {
+                        if self
+                            .store
+                            .node_get(tid)
+                            .map_err(ViewsError::Internal)?
+                            .is_some_and(|n| n.has_tag(NODE_KIND_CRON_TRIGGER))
+                        {
+                            class_reaped_triggers.insert(tid.clone());
+                        }
+                    }
+                }
+                for tid in class_reaped_triggers {
+                    let dst_handle = Handle::Node(tid.clone()).to_string();
+                    for edge in self
+                        .store
+                        .edge_list_kind(None, Some(&dst_handle), Some(EDGE_KIND_OWNS_TRIGGER))
+                        .map_err(ViewsError::Internal)?
+                    {
+                        ops.push(del_edge_op(
+                            &caller.principal,
+                            &edge.src,
+                            &tid,
+                            EDGE_KIND_OWNS_TRIGGER,
+                        ));
+                    }
                     ops.push(CommitOp::DeleteNode {
-                        id: tid,
+                        id: tid.clone(),
                         actor: caller.principal.clone(),
                     });
+                    resp.reaped_trigger_ids.push(tid);
                 }
                 cls.lifecycle = ViewClassLifecycle::Deleted;
                 cls.trash_expires_ms = None;
@@ -1332,6 +1411,19 @@ impl ViewsEngine {
             }
         }
 
+        // 5. Reconcile view-managed `owns_trigger` cron jobs (auto-sleeping idle triggers whose
+        //    open/subscribed leases expired and reaping orphaned view-managed triggers whose
+        //    owning class/instance was closed or deleted).
+        let trig_report =
+            self.reconcile_all_managed_triggers(caller, privileged, now_ms)?;
+        resp.slept_trigger_ids.extend(trig_report.slept);
+        resp.woke_trigger_ids.extend(trig_report.woke);
+        for tid in trig_report.reaped {
+            if !resp.reaped_trigger_ids.contains(&tid) {
+                resp.reaped_trigger_ids.push(tid);
+            }
+        }
+
         Ok(resp)
     }
 
@@ -1341,6 +1433,7 @@ impl ViewsEngine {
             tags: tags.iter().map(|t| (*t).to_string()).collect(),
             any_tags: Vec::new(),
             exclude_tags: exclude.iter().map(|t| (*t).to_string()).collect(),
+            order_by: None,
             limit: Some(MAX_QUERY_LIMIT),
         };
         let mut reads = Vec::with_capacity(3);

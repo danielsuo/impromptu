@@ -8,7 +8,8 @@
 //!
 //! Verifies all security and lifecycle invariants over a real `impromptu_ui` HTTP server:
 //! zero secret leakage across HTTP responses / Store / TraceDb / `config.toml` / `secrets.vault` /
-//! `core::redact`, `Cache-Control: no-store`, `403 Forbidden` on untrusted/tainted/non-human/CSRF
+//! `core::redact`, `Cache-Control: private, no-cache` + weak `ETag`/`304` on `GET /api/plugins/setup`
+//! (and `Cache-Control: no-store` on mutations/errors), `403 Forbidden` on untrusted/tainted/non-human/CSRF
 //! requests, `DoorClass::OneWay` install/uninstall with receipt enforcement, and 1:1 deduped
 //! auto-clearing `INBOX_KIND_SETUP_REQUIRED` Inbox cards.
 
@@ -66,6 +67,32 @@ fn assert_no_store(headers: &str, label: &str) {
         lower.starts_with("cache-control:") && lower.contains("no-store")
     });
     assert!(ok, "{label} missing Cache-Control: no-store header: {headers}");
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn assert_private_etag(headers: &str, label: &str) -> String {
+    assert_eq!(
+        header_value(headers, "cache-control"),
+        Some("private, no-cache"),
+        "{label} expected Cache-Control: private, no-cache: {headers}"
+    );
+    let vary = header_value(headers, "vary").unwrap_or("");
+    for tok in ["Accept-Encoding", "Cookie", "Authorization"] {
+        assert!(
+            vary.split(',').any(|p| p.trim().eq_ignore_ascii_case(tok)),
+            "{label} missing {tok} in Vary: {headers}"
+        );
+    }
+    let etag = header_value(headers, "etag")
+        .unwrap_or_else(|| panic!("{label} missing ETag header: {headers}"));
+    assert!(etag.starts_with("W/\""), "{label} expected weak ETag, got {etag}");
+    etag.to_string()
 }
 
 fn assert_clean(haystack: &str, secrets: &[&str], label: &str) {
@@ -193,7 +220,7 @@ description = "Opaque non-regex credential"
     //    opens exactly 1 `setup_required` Inbox card; repeated GET never duplicates it.
     let (st, body, hdrs) = http_call(addr, "GET", "/api/plugins/setup", &[], None).await;
     assert_eq!(st, 200, "GET /api/plugins/setup: {body}");
-    assert_no_store(&hdrs, "GET /api/plugins/setup");
+    let initial_etag = assert_private_etag(&hdrs, "GET /api/plugins/setup");
     assert!(!target_bin.exists(), "GET/enable must never auto-exec install recipe");
     let overview: Value = serde_json::from_str(&body).unwrap();
     let demort = overview["plugins"]
@@ -204,8 +231,17 @@ description = "Opaque non-regex credential"
         .unwrap_or_else(|| panic!("demort missing from /api/plugins/setup: {body}"));
     assert_eq!(demort["state"], "needs_binary");
 
-    let (st2, _, _) = http_call(addr, "GET", "/api/plugins/setup", &[], None).await;
-    assert_eq!(st2, 200);
+    let (st2, b2_304, h2_304) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("If-None-Match", &initial_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(st2, 304, "repeat GET /api/plugins/setup should 304: {b2_304}");
+    assert!(b2_304.is_empty());
+    assert_eq!(assert_private_etag(&h2_304, "GET /api/plugins/setup 304"), initial_etag);
     let pending_cards = || -> Vec<impromptu_store::Node> {
         store
             .node_query(NodeQuery {
@@ -293,10 +329,18 @@ description = "Opaque non-regex credential"
         assert_eq!(s_ver, 403, "{label} POST verify must be 403: {b_ver}");
         assert_no_store(&h_ver, label);
     }
-    // Untrusted/tainted GET /api/plugins/setup must also fail closed (403).
-    let (s_tget, _, _) =
-        http_call(addr, "GET", "/api/plugins/setup", &[("x-imp-tainted", "1")], None).await;
+    // Untrusted/tainted GET /api/plugins/setup must fail closed (403, no-store, no ETag) even with a valid ETag.
+    let (s_tget, _, h_tget) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("x-imp-tainted", "1"), ("If-None-Match", &initial_etag)],
+        None,
+    )
+    .await;
     assert_eq!(s_tget, 403);
+    assert_no_store(&h_tget, "tainted GET /api/plugins/setup");
+    assert!(header_value(&h_tget, "etag").is_none());
     assert!(!target_bin.exists());
     assert!(secret_store.list_secrets().unwrap().is_empty());
 
@@ -338,6 +382,18 @@ description = "Opaque non-regex credential"
     assert_eq!(ins_json["executed"], true);
     assert_eq!(ins_json["setup"]["state"], "needs_secret");
     assert_eq!(pending_cards().len(), 1);
+    let (s_after_ins, b_after_ins, h_after_ins) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("If-None-Match", &initial_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(s_after_ins, 200, "install must invalidate cached setup ETag");
+    let after_ins_etag = assert_private_etag(&h_after_ins, "GET setup after install");
+    assert_ne!(after_ins_etag, initial_etag);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b_after_ins).unwrap(), "demort")["state"], "needs_secret");
 
     // 5. Write-only PUT /api/plugins/demort/secrets stores both `sk-test-secret-99999` and opaque
     //    credential, returns zero plaintext, flips `demort` to `ready`, and AUTO-CLEARS Inbox!
@@ -391,6 +447,19 @@ description = "Opaque non-regex credential"
     );
     assert_clean(&redact_secrets(&trace_line), &all_secrets, "TraceDb/log redaction");
 
+    let (s_after_put, b_after_put, h_after_put) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("If-None-Match", &after_ins_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(s_after_put, 200, "PUT secret must invalidate cached setup ETag");
+    assert_clean(&b_after_put, &all_secrets, "GET setup after PUT");
+    let after_put_etag = assert_private_etag(&h_after_put, "GET setup after PUT");
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b_after_put).unwrap(), "demort")["state"], "ready");
+
     // 8. 1-step DELETE secret + 1-step confirmed uninstall re-opens single Inbox card cleanly.
     let (s_d1, b_d1, _) = http_call(
         addr,
@@ -403,6 +472,17 @@ description = "Opaque non-regex credential"
     assert_eq!(s_d1, 200, "DELETE secret: {b_d1}");
     assert_eq!(serde_json::from_str::<Value>(&b_d1).unwrap()["setup"]["state"], "needs_secret");
     assert_eq!(pending_cards().len(), 1);
+    let (s_after_del, b_after_del, h_after_del) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("If-None-Match", &after_put_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(s_after_del, 200, "DELETE secret must invalidate cached setup ETag");
+    let after_del_etag = assert_private_etag(&h_after_del, "GET setup after DELETE");
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b_after_del).unwrap(), "demort")["state"], "needs_secret");
 
     let uninst = json!({ "binary": "demo-runtime-cli", "confirmed": true }).to_string();
     let (s_un, b_un, _) =
@@ -411,6 +491,17 @@ description = "Opaque non-regex credential"
     assert!(!target_bin.exists());
     assert_eq!(serde_json::from_str::<Value>(&b_un).unwrap()["setup"]["state"], "needs_binary");
     assert_eq!(pending_cards().len(), 1);
+    let (s_after_un, b_after_un, h_after_un) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("If-None-Match", &after_del_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(s_after_un, 200, "uninstall must invalidate cached setup ETag");
+    assert_ne!(assert_private_etag(&h_after_un, "GET setup after uninstall"), after_del_etag);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b_after_un).unwrap(), "demort")["state"], "needs_binary");
 
     srv.shutdown().await;
 }
@@ -508,7 +599,7 @@ header = "Authorization: Bearer"
     // 1. Builtin provider surfaces in GET /api/plugins/setup as OFF by default.
     let (st, body, hdrs) = http_call(addr, "GET", "/api/plugins/setup", &[], None).await;
     assert_eq!(st, 200, "{body}");
-    assert_no_store(&hdrs, "GET /api/plugins/setup");
+    let _ = assert_private_etag(&hdrs, "GET /api/plugins/setup");
     let ov: Value = serde_json::from_str(&body).unwrap();
     let prov = ov["plugins"]
         .as_array()
@@ -890,4 +981,185 @@ header = "Authorization: Bearer"
     }
 
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn setup_get_caches_probes_with_private_etag_and_invalidates_on_refresh_verify_manifest_and_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let secret_dir = tmp.path().join("secret_state");
+    let secret_store =
+        Arc::new(SecretStore::vault_only(secret_dir.clone()).with_env_fallback(false));
+
+    let auth_flag = tmp.path().join("signed_in");
+    let probe_log = tmp.path().join("probe.log");
+    let auth_script = tmp.path().join("auth_check.sh");
+    fs::write(
+        &auth_script,
+        format!(
+            "#!/bin/sh\necho x >> \"{log}\"\nif [ -f \"{flag}\" ]; then echo '{{\"loggedIn\":true}}'; else echo '{{\"loggedIn\":false}}'; fi\n",
+            log = probe_log.display(),
+            flag = auth_flag.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&auth_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let probe_count = || fs::read_to_string(&probe_log).map_or(0, |s| s.lines().count());
+
+    let prov_dir = tmp.path().join("cacheprov");
+    fs::create_dir_all(&prov_dir).unwrap();
+    let manifest_path = prov_dir.join("plugin.toml");
+    let write_manifest = |label: &str| {
+        fs::write(
+            &manifest_path,
+            format!(
+                "name = \"cacheprov\"\nversion = \"0.1.0\"\ndefault_enabled = false\n\
+                 [setup]\ndocs_url = \"https://docs.example.com/cacheprov\"\nlast_verified = \"2026-12-24\"\n\
+                 [setup.auth]\nlabel = \"{label}\"\nprobe_cmd = [\"{script}\"]\nprobe_format = \"json\"\nok_json_path = \"loggedIn\"\n\
+                 [[setup.secrets]]\nkey = \"CACHE_API_KEY\"\noptional = true\n",
+                script = auth_script.display(),
+            ),
+        )
+        .unwrap();
+    };
+    write_manifest("Cache CLI v1");
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "").unwrap();
+    let make_rt = |st: &impromptu_store::Store| PluginHostSetup {
+        secret_store: Arc::clone(&secret_store),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: Some(Arc::new(st.clone())),
+    };
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([prov_dir.clone()])
+        .with_plugin_setup(make_rt(&store));
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = Box::pin(start_server(cfg)).await.expect("start server");
+    let addr = srv.addr();
+
+    // First GET probes once; repeat GETs and If-None-Match 304 skip subprocess probes completely.
+    let (s1, b1, h1) = http_call(addr, "GET", "/api/plugins/setup", &[], None).await;
+    assert_eq!(s1, 200, "{b1}");
+    let et1 = assert_private_etag(&h1, "cold GET");
+    assert_eq!(probe_count(), 1);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b1).unwrap(), "cacheprov")["auth"]["authenticated"], false);
+
+    // Flip external auth flag without touching config/manifest: cached hit stays at 1 probe.
+    fs::write(&auth_flag, "1").unwrap();
+    let (s2, b2, h2) = http_call(addr, "GET", "/api/plugins/setup", &[], None).await;
+    assert_eq!(s2, 200);
+    assert_eq!(assert_private_etag(&h2, "warm 200"), et1);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&b2).unwrap(), "cacheprov")["auth"]["authenticated"], false);
+    let (s3, b3, h3) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et1)], None).await;
+    assert_eq!(s3, 304);
+    assert!(b3.is_empty());
+    assert_eq!(assert_private_etag(&h3, "warm 304"), et1);
+    assert_eq!(probe_count(), 1, "repeat GET/304 must skip auth subprocess probe");
+
+    // Non-human / tainted callers fail closed before any cache hit (even with valid ETag).
+    for hdr in [("x-impromptu-principal", "agent:worker1"), ("x-imp-tainted", "1")] {
+        let (sf, _, hf) = http_call(addr, "GET", "/api/plugins/setup", &[hdr, ("If-None-Match", &et1)], None).await;
+        assert_eq!(sf, 403, "{hdr:?}");
+        assert_no_store(&hf, "forbidden GET");
+        assert!(header_value(&hf, "etag").is_none());
+    }
+    // Distinct viewer cookie scopes ETag independently while still skipping subprocess probe.
+    let (sv, _, hv) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup",
+        &[("Cookie", "imp_sess=other"), ("If-None-Match", &et1)],
+        None,
+    )
+    .await;
+    assert_eq!(sv, 200);
+    assert_ne!(assert_private_etag(&hv, "other cookie"), et1);
+    assert_eq!(probe_count(), 1);
+
+    // Explicit ?refresh=1 forces a live re-probe and refreshes the cached ETag.
+    let (sr, br, hr) = http_call(addr, "GET", "/api/plugins/setup?refresh=1", &[("If-None-Match", &et1)], None).await;
+    assert_eq!(sr, 200, "{br}");
+    let et2 = assert_private_etag(&hr, "refresh=1");
+    assert_ne!(et2, et1);
+    assert_eq!(probe_count(), 2);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&br).unwrap(), "cacheprov")["auth"]["authenticated"], true);
+    let (sr304, _, _) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et2)], None).await;
+    assert_eq!(sr304, 304);
+    assert_eq!(probe_count(), 2);
+
+    // POST verify invalidates the cache so the next GET re-probes and returns 200.
+    fs::remove_file(&auth_flag).unwrap();
+    let (sver, bver, hver) = http_call(addr, "POST", "/api/plugins/cacheprov/setup/verify", &[], Some("{}")).await;
+    assert_eq!(sver, 200, "{bver}");
+    assert_no_store(&hver, "POST verify");
+    let probes_after_verify = probe_count();
+    let (spv, bpv, hpv) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et2)], None).await;
+    assert_eq!(spv, 200);
+    let et3 = assert_private_etag(&hpv, "after verify");
+    assert_ne!(et3, et2);
+    assert_eq!(probe_count(), probes_after_verify + 1);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&bpv).unwrap(), "cacheprov")["auth"]["authenticated"], false);
+
+    // Manifest edit invalidates immediately.
+    write_manifest("Cache CLI v2 extended");
+    let (sm, bm, hm) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et3)], None).await;
+    assert_eq!(sm, 200);
+    let et4 = assert_private_etag(&hm, "after manifest edit");
+    assert_ne!(et4, et3);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&bm).unwrap(), "cacheprov")["auth"]["label"], "Cache CLI v2 extended");
+
+    // Config edit invalidates immediately.
+    fs::write(&cfg_path, "[plugins.cacheprov]\nenabled = true\n").unwrap();
+    let (sc, bc, hc) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et4)], None).await;
+    assert_eq!(sc, 200);
+    let et5 = assert_private_etag(&hc, "after config edit");
+    assert_ne!(et5, et4);
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&bc).unwrap(), "cacheprov")["enabled"], true);
+
+    // Secret PUT rotates ETag and never leaks plaintext.
+    let secret = "cp-secret-value-never-cache-1234";
+    let (sp, bp, hp) = http_call(
+        addr,
+        "PUT",
+        "/api/plugins/cacheprov/secrets",
+        &[],
+        Some(&json!({ "key": "CACHE_API_KEY", "value": secret }).to_string()),
+    )
+    .await;
+    assert_eq!(sp, 200, "{bp}");
+    assert_no_store(&hp, "PUT secret");
+    let (sps, bps, hps) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et5)], None).await;
+    assert_eq!(sps, 200);
+    assert_clean(&bps, &[secret], "cached GET after PUT");
+    let et6 = assert_private_etag(&hps, "after secret PUT");
+    assert_ne!(et6, et5);
+
+    // Out-of-band secret-store write (vault/meta mtime) also invalidates, and store replace rotates ETag.
+    secret_store
+        .delete_secret("CACHE_API_KEY", &impromptu_services::secrets::SecretScope::Plugin("cacheprov".into()))
+        .unwrap();
+    let (soob, boob, hoob) = http_call(addr, "GET", "/api/plugins/setup", &[("If-None-Match", &et6)], None).await;
+    assert_eq!(soob, 200);
+    let et7 = assert_private_etag(&hoob, "after out-of-band secret delete");
+    assert_eq!(find_setup_plugin(&serde_json::from_str(&boob).unwrap(), "cacheprov")["secrets"][0]["present"], false);
+    srv.shutdown().await;
+
+    let db2 = tmp.path().join("store2.db");
+    let store2 = open_store_path(&db2).expect("open store2");
+    let mut cfg2 = ServerConfig::new(&db2)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([prov_dir])
+        .with_plugin_setup(make_rt(&store2));
+    cfg2.port = 0;
+    cfg2.hot_reload = false;
+    let srv2 = Box::pin(start_server(cfg2)).await.expect("start server 2");
+    let (srep, _, hrep) = http_call(srv2.addr(), "GET", "/api/plugins/setup", &[("If-None-Match", &et7)], None).await;
+    assert_eq!(srep, 200, "replaced store_uid must not 304");
+    assert_ne!(assert_private_etag(&hrep, "replaced store"), et7);
+    srv2.shutdown().await;
 }

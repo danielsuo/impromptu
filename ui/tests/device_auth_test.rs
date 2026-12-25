@@ -5,7 +5,7 @@
 //! `private` blob caching, `auth_dir` fail-closed enforcement, and `Store` isolation.
 
 use agent_test_common::http::raw_http;
-use impromptu_store::{StoreFileAction, StoreFileResult, StoreRead, TableQuery};
+use impromptu_store::{Caller, CommitOp, StoreFileAction, StoreFileResult, StoreRead, TableQuery};
 use impromptu_ui::device_auth::{
     DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS, DEVICES_DB_FILENAME,
 };
@@ -1305,6 +1305,7 @@ async fn auth_dir_fail_closed_config_conflicts_and_store_isolation() {
                 tags: Vec::new(),
                 any_tags: Vec::new(),
                 exclude_tags: Vec::new(),
+                order_by: None,
                 limit: Some(100),
             })
             .unwrap();
@@ -1389,6 +1390,683 @@ async fn auth_dir_fail_closed_config_conflicts_and_store_isolation() {
             doors.get(key)
         );
     }
+
+    srv.shutdown().await;
+}
+
+async fn read_sse_until(stream: &mut TcpStream, buf: &mut String, needles: &[&str], label: &str) {
+    let mut chunk = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !needles.iter().all(|n| buf.contains(n)) {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for SSE '{label}' needles {needles:?}; got:\n{buf}")
+            })
+            .unwrap();
+        assert!(
+            n > 0,
+            "SSE stream '{label}' closed before needles {needles:?}; got:\n{buf}"
+        );
+        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+fn cookie_has_attr(set_cookie: &str, attr: &str) -> bool {
+    set_cookie
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim().eq_ignore_ascii_case(attr))
+}
+
+#[tokio::test]
+async fn ios_local_oss_host_pairing_sse_reconnect_approvals_and_ota_headers_e2e() {
+    let (_tmp, db, auth_dir) = setup_dirs();
+    let static_tok = "ios-e2e-operator-secret-6869";
+    let static_hdr = format!("Bearer {static_tok}");
+
+    // 1. Non-loopback LAN/Tailscale bind guards fail closed with zero unauthenticated exposure.
+    {
+        let mut cfg = ServerConfig::new(&db);
+        cfg.bind = "0.0.0.0".into();
+        cfg.port = 0;
+        cfg.allow_remote = false;
+        cfg.auth_token = Some(static_tok.into());
+        cfg.auth_dir = Some(auth_dir.clone());
+        let err = start_server(cfg).await.err().expect("must reject without --allow-remote");
+        assert!(err.contains("--allow-remote"), "unexpected error: {err}");
+
+        let mut cfg = ServerConfig::new(&db);
+        cfg.bind = "0.0.0.0".into();
+        cfg.port = 0;
+        cfg.allow_remote = true;
+        cfg.auth_token = None;
+        cfg.device_auth = false;
+        cfg.auth_dir = Some(auth_dir.clone());
+        assert!(
+            start_server(cfg).await.is_err(),
+            "must reject non-loopback bind without auth_token or device_auth"
+        );
+
+        let mut cfg = ServerConfig::new(&db);
+        cfg.bind = "0.0.0.0".into();
+        cfg.port = 0;
+        cfg.allow_remote = true;
+        cfg.device_auth = true;
+        cfg.allow_unauthenticated = true;
+        cfg.auth_dir = Some(auth_dir.clone());
+        assert!(
+            start_server(cfg).await.is_err(),
+            "must reject conflicting device_auth and allow_unauthenticated"
+        );
+    }
+
+    // 2. When device_auth is disabled, /api/hello omits `device_pair` (so Zone A blocks
+    //    confirmation before POST /api/auth/pair/exchange returns 404).
+    {
+        let mut cfg = ServerConfig::new(&db);
+        cfg.port = 0;
+        cfg.auth_token = Some(static_tok.into());
+        cfg.device_auth = false;
+        cfg.auth_dir = Some(auth_dir.clone());
+        let srv = start_server(cfg).await.unwrap();
+        let addr = srv.addr();
+        let hello = raw_http(
+            addr,
+            "GET",
+            "/api/hello",
+            &[("Origin", "capacitor://localhost")],
+            None,
+        )
+        .await;
+        assert_eq!(hello.status, 200, "{}", hello.body());
+        let hj: Value = serde_json::from_str(hello.body()).unwrap();
+        let modes = hj["auth_modes"].as_array().unwrap();
+        assert!(!modes.iter().any(|m| m == "device_pair"), "{modes:?}");
+        let ex = raw_http(
+            addr,
+            "POST",
+            "/api/auth/pair/exchange",
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "capacitor://localhost"),
+            ],
+            Some(r#"{"code":"k7m4p9q2","device_label":"iPhone","platform":"ios","app_version":"0.0.1420"}"#),
+        )
+        .await;
+        assert_eq!(ex.status, 404, "{}", ex.body());
+        srv.shutdown().await;
+    }
+
+    // 3. Boot a live OSS server bound to 0.0.0.0 with --allow-remote + auth_token + device_auth
+    //    and loopback trusted_proxies (simulating both LAN HTTP and Tailscale Serve HTTPS).
+    let mut cfg = ServerConfig::new(&db);
+    cfg.bind = "0.0.0.0".into();
+    cfg.port = 0;
+    cfg.allow_remote = true;
+    cfg.auth_token = Some(static_tok.into());
+    cfg.device_auth = true;
+    cfg.auth_dir = Some(auth_dir.clone());
+    cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg.poll_ms = 25;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], srv.addr().port()));
+
+    // Unauthenticated LAN access fails closed; /plugin-assets/* stays authenticated and
+    // /ui-bundle/ is not exposed unauthenticated.
+    for path in [
+        "/api/events",
+        "/api/agents/events",
+        "/api/inbox",
+        "/api/version",
+        "/api/tasks",
+        "/plugin-assets/workbench/nonexistent.js",
+    ] {
+        let r = raw_http(addr, "GET", path, &[], None).await;
+        assert_eq!(r.status, 401, "expected 401 for unauthenticated {path}, got {}", r.status);
+    }
+    let unauth_bundle = raw_http(addr, "GET", "/ui-bundle/ui-bundle-manifest.json", &[], None).await;
+    assert_ne!(unauth_bundle.status, 200);
+
+    // 4. Zone A discovery CORS (`capacitor://localhost`) covers /.well-known/impromptu,
+    //    /api/hello, and /readyz without ever setting Access-Control-Allow-Credentials,
+    //    and withholds ACAO on cookie-bearing requests.
+    for path in ["/.well-known/impromptu", "/api/hello", "/readyz"] {
+        let pre = raw_http(
+            addr,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "capacitor://localhost"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(pre.status, 204, "preflight {path}: {}", pre.headers);
+        assert_eq!(
+            header_val(&pre.headers, "access-control-allow-origin"),
+            Some("capacitor://localhost"),
+            "preflight {path}"
+        );
+        assert!(header_val(&pre.headers, "access-control-allow-credentials").is_none());
+
+        let get = raw_http(
+            addr,
+            "GET",
+            path,
+            &[("Origin", "capacitor://localhost")],
+            None,
+        )
+        .await;
+        assert_eq!(get.status, 200, "GET {path}: {}", get.body());
+        assert_eq!(
+            header_val(&get.headers, "access-control-allow-origin"),
+            Some("capacitor://localhost"),
+            "GET {path}"
+        );
+        assert!(header_val(&get.headers, "access-control-allow-credentials").is_none());
+    }
+    let readyz_cookie = raw_http(
+        addr,
+        "GET",
+        "/readyz",
+        &[
+            ("Origin", "capacitor://localhost"),
+            ("Cookie", "imp_ui_session=probe"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(readyz_cookie.status, 200);
+    assert!(header_val(&readyz_cookie.headers, "access-control-allow-origin").is_none());
+
+    let hello: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/hello", &[], None).await.body(),
+    )
+    .unwrap();
+    let instance_id = hello["instance_id"].as_str().unwrap().to_string();
+
+    // 5. Pair owner iPhone via QR URI code and read_only iPad via 8-char Crockford short code.
+    let pair_owner = raw_http(
+        addr,
+        "POST",
+        "/api/auth/pair/start",
+        &[
+            ("Authorization", &static_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"label":"iPhone Owner","ttl_secs":300,"scope":"owner"}"#),
+    )
+    .await;
+    assert_eq!(pair_owner.status, 200, "{}", pair_owner.body());
+    let owner_offer: Value = serde_json::from_str(pair_owner.body()).unwrap();
+    let qr_uri = owner_offer["qr_uri"].as_str().unwrap();
+    let qr_code = owner_offer["qr_code"].as_str().unwrap();
+    assert!(qr_uri.starts_with("impromptu://pair?v=1&url="), "{qr_uri}");
+    assert!(qr_uri.contains(&format!("&code={qr_code}&iid={instance_id}")), "{qr_uri}");
+
+    let ex_owner = raw_http(
+        addr,
+        "POST",
+        "/api/auth/pair/exchange",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "capacitor://localhost"),
+            ("X-Forwarded-For", "192.168.1.50"),
+        ],
+        Some(
+            &json!({
+                "code": qr_code,
+                "device_label": "iPhone Owner",
+                "platform": "ios",
+                "app_version": "0.0.1420"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(ex_owner.status, 200, "{}", ex_owner.body());
+    let owner_pair: Value = serde_json::from_str(ex_owner.body()).unwrap();
+    let owner_dev_id = owner_pair["device_id"].as_str().unwrap().to_string();
+    let owner_a0 = owner_pair["access_token"].as_str().unwrap().to_string();
+    let owner_r0 = owner_pair["refresh_token"].as_str().unwrap().to_string();
+
+    let pair_ro = raw_http(
+        addr,
+        "POST",
+        "/api/auth/pair/start",
+        &[
+            ("Authorization", &static_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"label":"iPad Viewer","ttl_secs":300,"scope":"read_only"}"#),
+    )
+    .await;
+    assert_eq!(pair_ro.status, 200, "{}", pair_ro.body());
+    let ro_short = serde_json::from_str::<Value>(pair_ro.body()).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .to_ascii_lowercase();
+    let ex_ro = raw_http(
+        addr,
+        "POST",
+        "/api/auth/pair/exchange",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "capacitor://localhost"),
+            ("X-Forwarded-For", "192.168.1.51"),
+        ],
+        Some(
+            &json!({
+                "code": ro_short,
+                "device_label": "iPad Viewer",
+                "platform": "ios",
+                "app_version": "0.0.1420"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(ex_ro.status, 200, "{}", ex_ro.body());
+    let ro_a0 = serde_json::from_str::<Value>(ex_ro.body()).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Verify imp_ui_session `Secure` attribute matrix across LAN HTTP vs Tailscale HTTPS.
+    let mint_session = |token: String, host: String, extra: String| async move {
+        let req = format!(
+            "POST /api/auth/session HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (status, hdrs, body) = send_raw_http_bytes(addr, req.as_bytes()).await;
+        assert_eq!(status, 200, "session for Host={host}: {body}");
+        let (val, sc) = extract_cookie_pair(&hdrs, "imp_ui_session")
+            .unwrap_or_else(|| panic!("missing imp_ui_session for Host={host}: {hdrs}"));
+        assert!(cookie_has_attr(sc, "HttpOnly"), "{sc}");
+        assert!(cookie_has_attr(sc, "SameSite=Lax"), "{sc}");
+        assert!(cookie_has_attr(sc, "Path=/"), "{sc}");
+        (val.to_string(), sc.to_string())
+    };
+    for (host, extra, expect_secure) in [
+        ("192.168.1.10:7700", "", false),
+        ("box.local:7700", "", false),
+        ("macbook:7700", "", false),
+        ("app.localhost:7700", "", false),
+        ("[fc00::1]:7700", "", false),
+        ("[fc::1]:7700", "", true),
+        ("100.64.0.1:7700", "", true),
+        ("box.tail1234.ts.net", "", true),
+        (
+            "127.0.0.1:7700",
+            "X-Forwarded-Host: box.tail1234.ts.net\r\nX-Forwarded-Proto: https\r\n",
+            true,
+        ),
+        ("macbook:7700", "X-Forwarded-Proto: https\r\n", true),
+    ] {
+        let (_, sc) = mint_session(owner_a0.clone(), host.into(), extra.into()).await;
+        assert_eq!(
+            cookie_has_attr(&sc, "Secure"),
+            expect_secure,
+            "Host={host} extra={extra:?} -> {sc}"
+        );
+    }
+
+    let (owner_sess0, _) = mint_session(owner_a0.clone(), "macbook:7700".into(), String::new()).await;
+    let (ro_sess0, _) = mint_session(ro_a0.clone(), "macbook:7700".into(), String::new()).await;
+    let owner_cookie0 = format!("imp_ui_session={owner_sess0}");
+    let ro_cookie0 = format!("imp_ui_session={ro_sess0}");
+
+    // 7. Connected-Mode UI hot-reload endpoints work with cookie-only auth.
+    let ver_resp = raw_http(addr, "GET", "/api/version", &[("Cookie", &owner_cookie0)], None).await;
+    assert_eq!(ver_resp.status, 200, "{}", ver_resp.body());
+    let ver_j: Value = serde_json::from_str(ver_resp.body()).unwrap();
+    let asset_hash = ver_j["asset_manifest_hash"]
+        .as_str()
+        .or_else(|| ver_j["ui_version"].as_str())
+        .expect("asset_manifest_hash or ui_version in /api/version");
+    assert_eq!(asset_hash.len(), 16, "unexpected /api/version: {ver_j}");
+
+    let shell_resp = raw_http(addr, "GET", "/shell.html", &[("Cookie", &owner_cookie0)], None).await;
+    assert_eq!(shell_resp.status, 200);
+    let shell_cc = header_val(&shell_resp.headers, "cache-control").unwrap_or("");
+    assert!(!shell_cc.contains("no-store"), "/shell.html must stay cacheable for iOS warm: {shell_cc}");
+    assert!(header_val(&shell_resp.headers, "etag").is_some(), "{}", shell_resp.headers);
+
+    let theme_resp = raw_http(
+        addr,
+        "GET",
+        &format!("/assets/{asset_hash}/ui/theme.css"),
+        &[("Cookie", &owner_cookie0)],
+        None,
+    )
+    .await;
+    assert_eq!(theme_resp.status, 200);
+    let theme_cc = header_val(&theme_resp.headers, "cache-control").unwrap_or("");
+    assert!(theme_cc.contains("immutable"), "expected immutable asset header, got: {theme_cc}");
+
+    let sessions_resp = raw_http(
+        addr,
+        "GET",
+        "/api/agents/sessions",
+        &[("Cookie", &owner_cookie0)],
+        None,
+    )
+    .await;
+    assert_eq!(sessions_resp.status, 200, "{}", sessions_resp.body());
+
+    // 8. Cookie-only SSE /api/events (no Authorization header, simulating WKWebView EventSource)
+    //    streams mixed AGY + Claude agent updates and a pending tool_access_request Inbox item,
+    //    and is never gzip-compressed even when Accept-Encoding: gzip is sent.
+    let (mut sse1, mut sse1_buf) = open_sse_stream(
+        addr,
+        "/api/events",
+        &format!("Accept-Encoding: gzip\r\nCookie: {owner_cookie0}"),
+    )
+    .await;
+    let sse1_hdrs = sse1_buf.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+    assert!(sse1_hdrs.contains("text/event-stream"), "{sse1_hdrs}");
+    assert!(!sse1_hdrs.contains("content-encoding: gzip"), "{sse1_hdrs}");
+
+    let store = impromptu_store::open_store_path(&db).unwrap();
+    let agy_caller = Caller::new("agent:agy-1");
+    let claude_caller = Caller::new("agent:claude-1");
+    let owner_caller = Caller::new("human:owner");
+    store
+        .commit_as(
+            &agy_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg_agy_live_1".into()),
+                tags: vec!["message".into()],
+                owner: "agent:agy-1".into(),
+                body: json!({
+                    "runtime": "agy",
+                    "session_id": "sess-agy-1",
+                    "text": "AGY live planning update"
+                }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &claude_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg_claude_live_1".into()),
+                tags: vec!["message".into()],
+                owner: "agent:claude-1".into(),
+                body: json!({
+                    "runtime": "claude",
+                    "session_id": "sess-claude-1",
+                    "text": "Claude live diff update"
+                }),
+            }],
+        )
+        .unwrap();
+    let online_commit = store
+        .commit_as(
+            &owner_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox_aod_agy_1".into()),
+                tags: vec!["inbox".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "kind": "tool_access_request",
+                    "inbox_kind": "tool_access_request",
+                    "blocked_kind": "tool_access_request",
+                    "status": "pending",
+                    "principal": "agy-1",
+                    "tool": "run_shell",
+                    "scope": "exec:cargo test",
+                    "reason": "Run crate tests from AGY session",
+                    "choices": ["allow_once", "allow_session", "amend", "deny"]
+                }),
+            }],
+        )
+        .unwrap();
+    read_sse_until(
+        &mut sse1,
+        &mut sse1_buf,
+        &["msg_agy_live_1", "msg_claude_live_1", "inbox_aod_agy_1"],
+        "live mixed AGY/Claude + inbox",
+    )
+    .await;
+    let suspend_cursor = online_commit.head_seq;
+    assert!(suspend_cursor > 0);
+
+    // 9. Simulate iOS background suspend (drop stale SSE), commit mixed AGY/Claude output +
+    //    a second Inbox approval while offline, then rotate tokens + refresh imp_ui_session
+    //    and resume via Last-Event-ID and ?since_seq= with zero missed events.
+    drop(sse1);
+    store
+        .commit_as(
+            &claude_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg_claude_offline_2".into()),
+                tags: vec!["message".into()],
+                owner: "agent:claude-1".into(),
+                body: json!({
+                    "runtime": "claude",
+                    "session_id": "sess-claude-1",
+                    "text": "Claude output while iOS suspended"
+                }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &agy_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg_agy_offline_2".into()),
+                tags: vec!["message".into()],
+                owner: "agent:agy-1".into(),
+                body: json!({
+                    "runtime": "agy",
+                    "session_id": "sess-agy-1",
+                    "text": "AGY output while iOS suspended"
+                }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &owner_caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox_aod_claude_2".into()),
+                tags: vec!["inbox".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "kind": "tool_access_request",
+                    "inbox_kind": "tool_access_request",
+                    "blocked_kind": "tool_access_request",
+                    "status": "pending",
+                    "principal": "claude-1",
+                    "tool": "run_shell",
+                    "scope": "exec:rm -rf /tmp/scratch",
+                    "reason": "Clean scratch dir from Claude session",
+                    "choices": ["allow_once", "allow_session", "amend", "deny"]
+                }),
+            }],
+        )
+        .unwrap();
+
+    let rot = raw_http(
+        addr,
+        "POST",
+        "/api/auth/token",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "capacitor://localhost"),
+            ("X-Forwarded-For", "192.168.1.50"),
+        ],
+        Some(&json!({ "grant_type": "refresh_token", "refresh_token": owner_r0 }).to_string()),
+    )
+    .await;
+    assert_eq!(rot.status, 200, "{}", rot.body());
+    let rot_j: Value = serde_json::from_str(rot.body()).unwrap();
+    let owner_a1 = rot_j["access_token"].as_str().unwrap().to_string();
+    let owner_r1 = rot_j["refresh_token"].as_str().unwrap().to_string();
+    let (owner_sess1, _) = mint_session(owner_a1, "macbook:7700".into(), String::new()).await;
+    let owner_cookie1 = format!("imp_ui_session={owner_sess1}");
+
+    let (mut sse_last_id, mut sse_last_id_buf) = open_sse_stream(
+        addr,
+        "/api/events",
+        &format!("Cookie: {owner_cookie1}\r\nLast-Event-ID: {suspend_cursor}"),
+    )
+    .await;
+    read_sse_until(
+        &mut sse_last_id,
+        &mut sse_last_id_buf,
+        &["msg_claude_offline_2", "msg_agy_offline_2", "inbox_aod_claude_2"],
+        "resume via Last-Event-ID",
+    )
+    .await;
+    assert!(
+        !sse_last_id_buf.contains("msg_agy_live_1"),
+        "Last-Event-ID resume should not replay already-seen events"
+    );
+    drop(sse_last_id);
+
+    let (mut sse_since, mut sse_since_buf) = open_sse_stream(
+        addr,
+        &format!("/api/events?since_seq={suspend_cursor}"),
+        &format!("Cookie: {owner_cookie1}"),
+    )
+    .await;
+    read_sse_until(
+        &mut sse_since,
+        &mut sse_since_buf,
+        &["msg_claude_offline_2", "msg_agy_offline_2", "inbox_aod_claude_2"],
+        "resume via since_seq",
+    )
+    .await;
+
+    // Also open cookie-only /api/agents/events SSE (no initial event required before headers).
+    let mut agents_sse = TcpStream::connect(addr).await.unwrap();
+    agents_sse
+        .write_all(
+            format!(
+                "GET /api/agents/events HTTP/1.1\r\nHost: macbook:7700\r\nAccept: text/event-stream\r\nAccept-Encoding: gzip\r\nCookie: {owner_cookie1}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut agents_hdr_buf = String::new();
+    read_sse_until(&mut agents_sse, &mut agents_hdr_buf, &["\r\n\r\n"], "agents SSE headers").await;
+    let agents_hdrs_lc = agents_hdr_buf.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+    assert!(agents_hdrs_lc.starts_with("http/1.1 200"), "{agents_hdrs_lc}");
+    assert!(agents_hdrs_lc.contains("text/event-stream"), "{agents_hdrs_lc}");
+    assert!(!agents_hdrs_lc.contains("content-encoding: gzip"), "{agents_hdrs_lc}");
+
+    // 10. Inbox tool-approval actions: CSRF (403), read_only (403), owner LAN allow_once (200),
+    //     owner Tailscale-proxy deny (200), and double-respond CAS (409).
+    let post_respond = |id: &str, host: &str, extra: &str, cookie: &str, body: &str| {
+        let req = format!(
+            "POST /api/inbox/{id}/respond HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nCookie: {cookie}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        async move { send_raw_http_bytes(addr, req.as_bytes()).await }
+    };
+
+    let (csrf_st, _, csrf_body) = post_respond(
+        "inbox_aod_agy_1",
+        "macbook:7700",
+        "Origin: capacitor://localhost\r\n",
+        &owner_cookie1,
+        r#"{"decision":"allow_once"}"#,
+    )
+    .await;
+    assert_eq!(csrf_st, 403, "{csrf_body}");
+
+    let (ro_st, _, ro_body) = post_respond(
+        "inbox_aod_agy_1",
+        "macbook:7700",
+        "Origin: http://macbook:7700\r\n",
+        &ro_cookie0,
+        r#"{"decision":"allow_once"}"#,
+    )
+    .await;
+    assert_eq!(ro_st, 403, "{ro_body}");
+
+    let (allow_st, _, allow_body) = post_respond(
+        "inbox_aod_agy_1",
+        "macbook:7700",
+        "Origin: http://macbook:7700\r\n",
+        &owner_cookie1,
+        r#"{"decision":"allow_once"}"#,
+    )
+    .await;
+    assert_eq!(allow_st, 200, "{allow_body}");
+    let allow_j: Value = serde_json::from_str(&allow_body).unwrap();
+    assert_eq!(allow_j["item"]["kind"], "tool_access_request");
+    assert_eq!(allow_j["item"]["status"], "approved");
+
+    let (dup_st, _, dup_body) = post_respond(
+        "inbox_aod_agy_1",
+        "macbook:7700",
+        "Origin: http://macbook:7700\r\n",
+        &owner_cookie1,
+        r#"{"decision":"allow_once"}"#,
+    )
+    .await;
+    assert_eq!(dup_st, 409, "{dup_body}");
+
+    let (deny_st, _, deny_body) = post_respond(
+        "inbox_aod_claude_2",
+        "127.0.0.1:7700",
+        "X-Forwarded-Host: box.tail1234.ts.net\r\nX-Forwarded-Proto: https\r\nOrigin: https://box.tail1234.ts.net\r\n",
+        &owner_cookie1,
+        r#"{"decision":"deny"}"#,
+    )
+    .await;
+    assert_eq!(deny_st, 200, "{deny_body}");
+    let deny_j: Value = serde_json::from_str(&deny_body).unwrap();
+    assert_eq!(deny_j["item"]["kind"], "tool_access_request");
+    assert_eq!(deny_j["item"]["status"], "denied");
+
+    // 11. Revoking the paired iPhone immediately closes both /api/events and /api/agents/events
+    //     SSE streams and returns the exact `invalid refresh token` payload expected by iOS.
+    let rev = raw_http(
+        addr,
+        "DELETE",
+        &format!("/api/auth/devices/{owner_dev_id}"),
+        &[("Authorization", &static_hdr)],
+        None,
+    )
+    .await;
+    assert_eq!(rev.status, 200, "{}", rev.body());
+    assert_sse_closes_promptly(sse_since, "ios /api/events").await;
+    assert_sse_closes_promptly(agents_sse, "ios /api/agents/events").await;
+    assert_eq!(
+        raw_http(addr, "GET", "/api/inbox", &[("Cookie", &owner_cookie1)], None)
+            .await
+            .status,
+        401
+    );
+    let rev_rot = raw_http(
+        addr,
+        "POST",
+        "/api/auth/token",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "capacitor://localhost"),
+            ("X-Forwarded-For", "192.168.1.50"),
+        ],
+        Some(&json!({ "grant_type": "refresh_token", "refresh_token": owner_r1 }).to_string()),
+    )
+    .await;
+    assert_eq!(rev_rot.status, 401, "{}", rev_rot.body());
+    let rev_j: Value = serde_json::from_str(rev_rot.body()).unwrap();
+    assert_eq!(rev_j["ok"], false);
+    assert_eq!(rev_j["error"], "invalid refresh token");
 
     srv.shutdown().await;
 }

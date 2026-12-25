@@ -156,8 +156,10 @@ function buildHtml(origin: string): string {
     import * as stateMod from '@imp/core/state.js';
     import * as memMod from '@imp/core/transports/memory.js';
     import * as omniComp from '@imp/components/omnibox.js';
-    import * as wb from '@plugin/workbench/index.js';
+    import * as wbIndex from '@plugin/workbench/index.js';
+    import * as wbOmnibox from '@plugin/workbench/omnibox.js';
     import * as swarm from '@plugin/swarm/index.js';
+    const wb = { ...wbIndex, ...wbOmnibox };
 
     function makeAgentNode(id, tags, body = {}, updatedAt = 1_000_000, version = 1) {
       return { id, tags, body, owner: id, version, created_at: updatedAt - 1000, updated_at: updatedAt, deleted: false };

@@ -89,10 +89,29 @@ shape:
     -   `font-variant-numeric: tabular-nums lining-nums` on every KPI, counter,
         percentage, duration, timestamp, and numeric table cell (`numeric: true`
         for `compact`, `duration`, and `pct` columns).
-    -   No visible text below `--imp-fs-2xs` (`11px`, absolute `10px` floor);
-        never ellipsis-truncate a KPI number; separate sub-sections with `1px`
-        `--imp-border` hairlines and spacing rhythm rather than nested card
-        boxes.
+    -   No visible text below `--imp-fs-2xs` (`11px`, scaled only when
+        `--imp-text-scale < 1`); never ellipsis-truncate a KPI number; separate
+        sub-sections with `1px` `--imp-border` hairlines and spacing rhythm
+        rather than nested card boxes or decorative kickers/eyebrows.
+    -   **Numeric vertical-density ceilings** (at `--imp-density: 1`,
+        `--imp-text-scale: 1`; `specs/visual-style.md` §4.2, enforced by
+        `validate_view.py` and `ui/tests/density_audit.ts`):
+        -   Repeating `list`/suite/`table` rows: 1 line **`<= 40px`** desktop
+            (`1440x900`; `<imp-table row-height>` `<= 40`), max 2 lines
+            **`<= 56px`** mobile (`375x812`/`443x862`), `<= 2` inline
+            `row_actions`, `<= 3` `feed` chips; move extra metadata to inline
+            disclosure or the `detail` drawer/sheet (never 3–4 stacked lines).
+        -   Single-row pinned top/section chrome (`<= 1` `filter_bar` per
+            region, `<= 4` filters per `filter_bar`, `<= 1` `<imp-toolbar>` per
+            container) leaving **`>= 65%`** mobile and **`>= 75%`** desktop
+            viewport height for primary content.
+        -   Read-only `<imp-badge>`/chips: **`20–24px`** painted height (avoid
+            `size="lg"` inside `<imp-row>`/`<imp-list>`); no nested
+            `<imp-state-card>` or `> 2`-deep `<imp-section>` boxes.
+        -   Collapse passing, idle, and secondary `<imp-section>`s by default,
+            match `<imp-skeleton>` heights to row heights (`CLS <= 0.01`), and
+            relax pixel ceilings proportionally by
+            `max(1, density) * max(1, textScale)`.
     -   Style strictly with the 44 public semantic `--imp-*` tokens
         (`ui/theme/tokens.css`) inside `@layer widgets` (`ui/theme/layers.css`:
         `@layer reset, tokens, base, components, widgets`) using logical CSS
@@ -145,7 +164,9 @@ shape:
     contrast, `>= 3.0:1` large headings, icons, control borders
     (`--imp-border-strong`), and `:focus-visible` rings (automated floor
     `>= 2.8:1` per `specs/visual-style.md`). Respect user-owned
-    `--imp-text-scale` (`0.85..2`), `--imp-density`, `dir="ltr|rtl"`, and
+    `--imp-text-scale` (`0.85..2`), numeric `--imp-density` (`0.8..1.25`;
+    `DENSITY_PRESETS`: `0.85` compact, `1` default, `1.15` comfortable — never
+    `[data-density]` CSS selectors), `dir="ltr|rtl"`, and
     `prefers-reduced-motion: reduce` (`--imp-motion-scale: 0`).
 -   **Color-vision-deficiency (CVD) safety:** Never rely on hue alone—pair
     `--imp-ok`, `--imp-warn`, `--imp-danger`, and `--imp-info` with text labels,
@@ -162,9 +183,13 @@ shape:
         `col_span` to `activeColumns`; `<imp-split>` collapses detail into a
         drawer without reparenting DOM or mutating desktop spans.
     -   `mobile` (`< 768px`): single-column stack / `<imp-nav-stack>` +
-        `<imp-sheet>` detail, `>= 44x44px` coarse-pointer hit targets on every
-        action/filter/move/remove trigger (compact read-only `<imp-badge>` stays
-        `22px`), and `0px` horizontal overflow (`scrollWidth <= clientWidth`).
+        `<imp-sheet>` detail, `>= 65%` primary-content height, `<= 56px`
+        2-line rows, `>= 44x44px` coarse-pointer hit targets on every
+        action/filter/move/remove trigger via whole-row tap, `::after`
+        hit-slop, or `forced-colors`-clean transparent-border `padding-box`
+        rather than inflated row padding (compact read-only `<imp-badge>` stays
+        `20–24px`), and `0px` horizontal overflow
+        (`scrollWidth <= clientWidth`).
 
 --------------------------------------------------------------------------------
 
@@ -176,6 +201,10 @@ shape:
     primary CTA/region, zero nested cards, zero pie/3D/dual-axis charts.
 -   [ ] Bar/area baselines start at `0`; numeric columns set `numeric: true`;
     missing values show `'—'`; rollups reconcile with row totals.
+-   [ ] Rows `<= 40px` desktop / `<= 56px` mobile (`<= 2` `row_actions`),
+    `20–24px` read-only badges, `<= 1` `filter_bar`/region, `>= 65%` mobile /
+    `>= 75%` desktop content height, passing/idle sections collapsed, `>= 11px`
+    text, and decoupled `>= 44x44px` coarse hit targets.
 -   [ ] Zero `#hex`/`rgb()`/`hsl()`/`oklch()`/`!important`; all 5 states
     handled; color paired with text/icon/glyph; `0px` overflow on mobile &
     desktop.

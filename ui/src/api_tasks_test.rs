@@ -1611,6 +1611,7 @@ async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immedia
     let endpoints = [
         "/api/settings",
         "/api/settings/raw",
+        "/api/plugins/setup",
         "/api/mvp/plugins",
         "/api/feed?channel=main",
         "/api/channels",
@@ -1690,7 +1691,7 @@ async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immedia
             ),
         ] {
             let ra = raw_http(addr, "GET", ep, &alt, None).await;
-            if ep == "/api/settings/raw" && expect_raw_403 {
+            if matches!(ep, "/api/settings/raw" | "/api/plugins/setup") && expect_raw_403 {
                 assert_eq!(ra.status, 403, "{ep} ({label}) must fail 403 before ETag: {}", ra.body());
                 assert!(header_val(&ra.headers, "etag").is_none());
             } else {
@@ -1736,7 +1737,7 @@ async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immedia
         );
     }
 
-    for ep in ["/api/settings", "/api/settings/raw"] {
+    for ep in ["/api/settings", "/api/settings/raw", "/api/plugins/setup"] {
         assert!(!raw_http(addr, "GET", ep, ua, None).await.body().contains(secret), "{ep}");
     }
 
@@ -1862,6 +1863,7 @@ async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immedia
     // Replacing the backing DB (fresh store_uid, identical store_id="default" & config/body)
     // must never return 304 for ETags captured from the prior DB.
     let pre_replace_s = assert_priv_etag(&raw_http(addr, "GET", "/api/settings", ua, None).await.headers, "pre-s");
+    let pre_replace_ps = assert_priv_etag(&raw_http(addr, "GET", "/api/plugins/setup", ua, None).await.headers, "pre-ps");
     let pre_replace_mp = assert_priv_etag(&raw_http(addr, "GET", "/api/mvp/plugins", ua, None).await.headers, "pre-mp");
     srv.shutdown().await;
 
@@ -1881,6 +1883,7 @@ async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immedia
     let raddr = rsrv.addr();
     for (ep, old_et) in [
         ("/api/settings", pre_replace_s.as_str()),
+        ("/api/plugins/setup", pre_replace_ps.as_str()),
         ("/api/mvp/plugins", pre_replace_mp.as_str()),
         ("/api/waiting", etags["/api/waiting"].as_str()),
         ("/api/inbox", etags["/api/inbox"].as_str()),
@@ -1909,7 +1912,7 @@ fn post_task_reply_reparents_concurrent_lazy_thread_cas_loser() {
     let viewer = ViewerIdentity::default();
 
     // First reply binds the canonical discussion_thread_id.
-    let (win_msg, win_tid) = post_task_reply(&store, &caller, &stale_task, "first", &viewer, false)
+    let (win_msg, win_tid) = post_task_reply(&store, &caller, &stale_task, "first", None, &viewer, false)
         .map_err(|e| format!("{}: {}", e.0, e.1))
         .unwrap();
     assert_eq!(win_msg, win_tid);
@@ -1917,7 +1920,7 @@ fn post_task_reply_reparents_concurrent_lazy_thread_cas_loser() {
     // Concurrent second reply starting from the stale 0:1 snapshot loses the CAS bind
     // and gets re-parented onto the winning thread with a typed replies_to edge.
     let (lose_msg, lose_tid) =
-        post_task_reply(&store, &caller, &stale_task, "second", &viewer, false)
+        post_task_reply(&store, &caller, &stale_task, "second", None, &viewer, false)
             .map_err(|e| format!("{}: {}", e.0, e.1))
             .unwrap();
     assert_ne!(lose_msg, win_msg);
@@ -1932,4 +1935,357 @@ fn post_task_reply_reparents_concurrent_lazy_thread_cas_loser() {
         )
         .unwrap();
     assert_eq!(edges.len(), 1);
+}
+
+#[tokio::test]
+async fn task_nudge_route_enforces_auth_origin_safety_cooldown_idempotency_and_swarm_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let primary_dir = tmp.path().join("primary");
+    let secondary_dir = tmp.path().join("secondary");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&primary_dir).unwrap();
+    std::fs::create_dir_all(&secondary_dir).unwrap();
+    let primary_db = primary_dir.join("store.db");
+    let secondary_db = secondary_dir.join("store.db");
+    let cfg_path = tmp.path().join("config.toml");
+
+    let primary = open_store_path(&primary_db).unwrap();
+    let secondary = open_store_path(&secondary_db).unwrap();
+    let agent_lead = Caller::agent("lead").unwrap();
+    let now = now_unix_ms();
+    let stale_ms = now - 2 * 60 * 60 * 1_000;
+
+    // Seed a human-authored origin thread and a dedicated activity thread for t-rev.
+    put_node(
+        &primary,
+        "msg-human-origin",
+        &["message", "channel:main"],
+        json!({ "body": "Please fix this", "author": "human:alice", "channel": "main" }),
+    );
+    primary
+        .node_put(
+            &agent_lead,
+            NodePutReq {
+                id: Some("fw-thread-t-rev".into()),
+                tags: vec!["message".into(), "channel:main".into(), "flywheel_task_root".into()],
+                body: json!({
+                    "body": "[task] t-rev (in_review, P1): Quiet review",
+                    "author": "agent:flywheel",
+                    "task_id": "t-rev",
+                    "node_id": "t-rev",
+                    "thread_id": "fw-thread-t-rev",
+                    "channel": "main",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_node(
+        &primary,
+        "t-rev",
+        &["task", "status:in_review", "priority:1"],
+        json!({
+            "title": "Quiet review mentioning @alice and @role:worker",
+            "status": "in_review",
+            "priority": 1,
+            "origin_message_id": "msg-human-origin",
+            "origin_thread_id": "msg-human-origin",
+            "activity_thread_id": "fw-thread-t-rev",
+            "thread_id": "msg-human-origin",
+            "pending_change": "chg-42",
+            "dispatched_reviewer": "agent:rev-1",
+            "active_form": "Awaiting review from @bob",
+            "steps": ["[x] step 1", "[ ] step 2"],
+            "updated_at_ms": stale_ms,
+        }),
+    );
+
+    // Seed a blocked task whose activity_thread_id & thread_id point at a human origin thread.
+    put_node(
+        &primary,
+        "t-origin-only",
+        &["task", "status:blocked", "priority:2"],
+        json!({
+            "title": "Blocked without safe activity root",
+            "status": "blocked",
+            "blocked_kind": "external",
+            "blocked_reason": "Upstream timeout",
+            "priority": 2,
+            "origin_message_id": "msg-human-origin",
+            "origin_thread_id": "msg-human-origin",
+            "activity_thread_id": "msg-human-origin",
+            "thread_id": "msg-human-origin",
+            "updated_at_ms": stale_ms,
+        }),
+    );
+
+    // Seed a terminal task and a secondary-store-only task for 409 & store isolation.
+    put_node(
+        &primary,
+        "t-done",
+        &["task", "status:done"],
+        json!({ "title": "Already done", "status": "done" }),
+    );
+    put_node(
+        &secondary,
+        "t-sec",
+        &["task", "status:blocked"],
+        json!({ "title": "Secondary blocked", "status": "blocked", "updated_at_ms": stale_ms }),
+    );
+
+    let mut cfg = ServerConfig::new(&primary_db).with_store("secondary", &secondary_db);
+    cfg.port = 0;
+    cfg.poll_ms = 25;
+    cfg.auth_token = Some("tasks-nudge-secret".into());
+    cfg.device_auth = true;
+    cfg.auth_dir = Some(auth_dir.clone());
+    cfg.config_path = Some(cfg_path.clone());
+    let srv = crate::start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let hello: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/hello", &[], None).await.body()).unwrap();
+    let instance_id = hello["instance_id"].as_str().unwrap();
+    let owner_hdr =
+        pair_device_bearer(addr, &auth_dir, instance_id, DeviceScope::Owner, "Owner").await;
+    let ro_hdr =
+        pair_device_bearer(addr, &auth_dir, instance_id, DeviceScope::ReadOnly, "Viewer").await;
+
+    // Unauthenticated -> 401, read-only device -> 403, untrusted provenance -> 403.
+    let unauth = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[("Content-Type", "application/json")],
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(unauth.status, 401, "{}", unauth.body());
+
+    let ro = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[("Authorization", &ro_hdr), ("Content-Type", "application/json")],
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(ro.status, 403, "{}", ro.body());
+
+    let untrusted = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[
+            ("Authorization", &owner_hdr),
+            ("Content-Type", "application/json"),
+            ("X-Impromptu-Provenance", "untrusted_data"),
+        ],
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(untrusted.status, 403, "{}", untrusted.body());
+
+    // Store isolation: secondary task is 404 on default store; terminal task is 409.
+    let miss = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-sec/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(miss.status, 404, "{}", miss.body());
+
+    let closed = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-done/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(closed.status, 409, "{}", closed.body());
+
+    // First nudge posts structured [unblock] message to role:lead on fw-thread-t-rev.
+    let first = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[
+            ("Authorization", &owner_hdr),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "op-nudge-1"),
+        ],
+        Some(r#"{"client_op_id":"op-nudge-1"}"#),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body());
+    let first_json: Value = serde_json::from_str(first.body()).unwrap();
+    assert_eq!(first_json["nudged"], true);
+    assert_eq!(first_json["cooldown"], false);
+    assert_eq!(first_json["target"], "role:lead");
+    assert_eq!(first_json["activity_thread_id"], "fw-thread-t-rev");
+    let msg_id = first_json["message_id"].as_str().unwrap().to_string();
+    let nudged_at = first_json["last_nudged_at_ms"].as_i64().unwrap();
+    assert!(nudged_at >= now);
+
+    let msg = primary.node_get(&msg_id).unwrap().unwrap();
+    assert_eq!(msg.body["thread_id"], "fw-thread-t-rev");
+    assert_eq!(msg.body["node_id"], "t-rev");
+    assert_eq!(msg.body["to"], json!(["role:lead"]));
+    let msg_body = msg.body["body"].as_str().unwrap();
+    assert!(msg_body.starts_with("[unblock] "), "{msg_body}");
+    assert!(msg_body.contains("task_id: t-rev"), "{msg_body}");
+    assert!(msg_body.contains("idle_past_sla"), "{msg_body}");
+    assert!(msg_body.contains("pending_change: chg-42"), "{msg_body}");
+    assert!(msg_body.contains("actor: agent:rev-1 (offline)"), "{msg_body}");
+    assert!(msg_body.contains("1/2 steps done"), "{msg_body}");
+    let (direct, roles) = impromptu_swarm::extract_mentions_and_roles(msg_body, &msg.body);
+    assert!(direct.is_empty() && roles.is_empty(), "fenced body leaked mentions: {direct:?} {roles:?}");
+
+    // Stall age is preserved and last_nudged_at_ms + nudge_enabled are exposed on GET /api/tasks.
+    let list_resp = raw_http(
+        addr,
+        "GET",
+        "/api/tasks?view=all",
+        &[("Authorization", &owner_hdr)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200);
+    let list_json: Value = serde_json::from_str(list_resp.body()).unwrap();
+    assert_eq!(list_json["nudge_enabled"], true);
+    let t_rev_row = list_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-rev")
+        .unwrap();
+    assert_eq!(t_rev_row["last_nudged_at_ms"], nudged_at);
+    assert_eq!(t_rev_row["attention_reason"], "stalled");
+    assert_eq!(t_rev_row["attention"]["since_ms"], stale_ms);
+
+    // Same client_op_id replays original outcome; new client_op_id inside 5m hits cooldown.
+    let replay = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[
+            ("Authorization", &owner_hdr),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "op-nudge-1"),
+        ],
+        Some(r#"{"client_op_id":"op-nudge-1"}"#),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "{}", replay.body());
+    let replay_json: Value = serde_json::from_str(replay.body()).unwrap();
+    assert_eq!(replay_json["message_id"], msg_id);
+
+    let cd = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{"client_op_id":"op-nudge-2"}"#),
+    )
+    .await;
+    assert_eq!(cd.status, 200, "{}", cd.body());
+    let cd_json: Value = serde_json::from_str(cd.body()).unwrap();
+    assert_eq!(cd_json["nudged"], false);
+    assert_eq!(cd_json["cooldown"], true);
+    assert_eq!(cd_json["last_nudged_at_ms"], nudged_at);
+    let act_replies = primary
+        .edge_list_kind(
+            None,
+            Some(&Handle::Node("fw-thread-t-rev".into()).as_str()),
+            Some(impromptu_swarm::EDGE_KIND_REPLIES_TO),
+        )
+        .unwrap();
+    assert_eq!(act_replies.len(), 1, "replay and cooldown must not emit duplicate replies");
+
+    // Task attached only to a human origin thread lazily creates & binds a dedicated activity root,
+    // and reuses it once cooldown expires without ever replying to msg-human-origin.
+    let orig_nudge = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-origin-only/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{"client_op_id":"op-orig-1"}"#),
+    )
+    .await;
+    assert_eq!(orig_nudge.status, 200, "{}", orig_nudge.body());
+    let orig_json: Value = serde_json::from_str(orig_nudge.body()).unwrap();
+    let new_tid = orig_json["activity_thread_id"].as_str().unwrap().to_string();
+    assert_ne!(new_tid, "msg-human-origin");
+    let root_node = primary.node_get(&new_tid).unwrap().unwrap();
+    assert_eq!(root_node.body["task_activity_root"], true);
+    assert_eq!(root_node.body["to"], json!(["role:lead"]));
+    assert!(root_node.body["body"].as_str().unwrap().contains("Upstream timeout"));
+
+    // Expire cooldown and nudge again -> replies onto the same new_tid.
+    let cur_orig = primary.node_get("t-origin-only").unwrap().unwrap();
+    primary
+        .commit_as(
+            &human_caller(),
+            &[],
+            &[CommitOp::PatchNode {
+                id: cur_orig.id,
+                patch: json!({
+                    "last_nudged_at_ms": now - impromptu_tasks::query::TASK_NUDGE_COOLDOWN_MS - 1_000,
+                }),
+                actor: human_caller().principal.as_str().to_string(),
+            }],
+        )
+        .unwrap();
+    let orig_nudge2 = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-origin-only/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{"client_op_id":"op-orig-2"}"#),
+    )
+    .await;
+    assert_eq!(orig_nudge2.status, 200, "{}", orig_nudge2.body());
+    let orig_json2: Value = serde_json::from_str(orig_nudge2.body()).unwrap();
+    assert_eq!(orig_json2["nudged"], true);
+    assert_eq!(orig_json2["activity_thread_id"], new_tid);
+    assert_ne!(orig_json2["message_id"], new_tid);
+    let human_replies = primary
+        .edge_list_kind(
+            None,
+            Some(&Handle::Node("msg-human-origin".into()).as_str()),
+            Some(impromptu_swarm::EDGE_KIND_REPLIES_TO),
+        )
+        .unwrap();
+    assert!(human_replies.is_empty(), "must never post on human origin thread");
+
+    // Disabling swarm returns 503 and flips nudge_enabled=false on GET /api/tasks.
+    std::fs::write(&cfg_path, "[plugins.swarm]\nenabled = false\n").unwrap();
+    let disabled = raw_http(
+        addr,
+        "POST",
+        "/api/tasks/t-rev/nudge",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some(r#"{"client_op_id":"op-disabled"}"#),
+    )
+    .await;
+    assert_eq!(disabled.status, 503, "{}", disabled.body());
+    let list_off: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/tasks?view=all", &[("Authorization", &owner_hdr)], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    assert_eq!(list_off["nudge_enabled"], false);
+    let det_off: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/tasks/t-rev", &[("Authorization", &owner_hdr)], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    assert_eq!(det_off["nudge_enabled"], false);
+
+    srv.shutdown().await;
 }

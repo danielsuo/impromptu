@@ -572,3 +572,217 @@ async fn sse_multi_client_live_fanout_and_last_event_id_catchup() {
     u.end().await;
 }
 
+fn parse_sse_named_events(buf: &str, want: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cur_event = "";
+    for raw in buf.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(ev) = line.strip_prefix("event:") {
+            cur_event = ev.trim();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            if cur_event == want {
+                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                    out.push(v);
+                }
+            }
+        } else if line.is_empty() {
+            cur_event = "";
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn sse_uds_rpc_backend_tag_filters_node_deleted_and_pushes_immediate_chrome_summary() {
+    use std::time::{Duration, Instant};
+
+    // `Ui::start` connects over the out-of-process store UDS (`RpcStoreBackend`, where
+    // `deleted_node_tags` returns `None`).
+    let u = Ui::start_cfg("uds_sse.db", |c| c).await;
+    let rpc_store = u.store.clone();
+
+    // 1. P1-4: UDS-backed `/api/events` with `include_tags=task` and `exclude_tags=agent`
+    //    accurately delivers task `node.deleted` and suppresses non-`agent:`-prefixed agent deletes.
+    let mut inc_sse =
+        SseConn::connect_with_headers(u.addr, "/api/events?include_tags=task", &[]).await.unwrap();
+    let mut exc_sse =
+        SseConn::connect_with_headers(u.addr, "/api/events?exclude_tags=agent", &[]).await.unwrap();
+    inc_sse.until(3, |b| b.contains("event: hello"), "inc hello").await;
+    exc_sse.until(3, |b| b.contains("event: hello"), "exc hello").await;
+
+    rpc_store
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("worker-99".into()),
+                    tags: vec!["agent".into(), "actor".into()],
+                    owner: "agent:default".into(),
+                    body: json!({"hb": 1}),
+                },
+                CommitOp::DeleteNode {
+                    id: "worker-99".into(),
+                    actor: "agent:default".into(),
+                },
+                CommitOp::PutNode {
+                    id: Some("card-77".into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    owner: "agent:default".into(),
+                    body: json!({"title": "Card 77"}),
+                },
+                CommitOp::DeleteNode {
+                    id: "card-77".into(),
+                    actor: "agent:default".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    for (label, sse) in [("include_tags=task", &mut inc_sse), ("exclude_tags=agent", &mut exc_sse)]
+    {
+        sse.until(
+            3,
+            |b| {
+                parse_sse_store_events(b)
+                    .iter()
+                    .any(|v| v["kind"] == "node.deleted" && v["target"] == "card-77")
+            },
+            label,
+        )
+        .await;
+        let kinds_targets: Vec<(String, String)> = parse_sse_store_events(&sse.buf)
+            .iter()
+            .map(|v| {
+                (
+                    v["kind"].as_str().unwrap_or_default().to_string(),
+                    v["target"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds_targets,
+            vec![
+                ("node.put".into(), "card-77".into()),
+                ("node.deleted".into(), "card-77".into()),
+            ],
+            "{label} must deliver card-77 delete and suppress non-agent:-prefixed worker-99 delete"
+        );
+    }
+    drop(inc_sse);
+    drop(exc_sse);
+
+    // 2. P2-4: `chrome_summary=1&exclude_prefixes=agent:&exclude_tags=heartbeat` pushes immediate
+    //    `chrome_summary` updates (well below the 2s fallback poll) when `agent:w1` gains/loses
+    //    `waiting:human` or a `heartbeat`-tagged task enters `status:in_progress`, while still
+    //    suppressing all filtered `store_event` frames.
+    let mut cs_sse = SseConn::connect_with_headers(
+        u.addr,
+        "/api/events?chrome_summary=1&exclude_prefixes=agent:&exclude_tags=heartbeat",
+        &[],
+    )
+    .await
+    .unwrap();
+    cs_sse
+        .until(
+            3,
+            |b| !parse_sse_named_events(b, "chrome_summary").is_empty(),
+            "initial chrome_summary",
+        )
+        .await;
+
+    let t0 = Instant::now();
+    rpc_store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("agent:default".into()),
+                tags: vec!["actor".into(), "agent".into(), "waiting:human:owner".into()],
+                owner: "agent:default".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    cs_sse
+        .until(
+            3,
+            |b| {
+                parse_sse_named_events(b, "chrome_summary")
+                    .iter()
+                    .any(|v| v["waiting_count"].as_u64() == Some(1))
+            },
+            "agent:w1 waiting:human chrome_summary",
+        )
+        .await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(1200),
+        "agent:default waiting:human:owner chrome_summary must arrive via push, not 2s fallback poll (took {:?})",
+        t0.elapsed()
+    );
+
+    // Clearing `waiting:human:owner` on `agent:default` also pushes `waiting_count: 0` immediately.
+    let t0b = Instant::now();
+    rpc_store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("agent:default".into()),
+                tags: vec!["actor".into(), "agent".into()],
+                owner: "agent:default".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    cs_sse
+        .until(
+            3,
+            |b| {
+                let evs = parse_sse_named_events(b, "chrome_summary");
+                evs.len() >= 3 && evs.last().and_then(|v| v["waiting_count"].as_u64()) == Some(0)
+            },
+            "agent:default waiting cleared chrome_summary",
+        )
+        .await;
+    assert!(
+        t0b.elapsed() < Duration::from_millis(1200),
+        "agent:default waiting clear must arrive via push, not 2s fallback poll (took {:?})",
+        t0b.elapsed()
+    );
+
+    let t1 = Instant::now();
+    rpc_store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("task:hb-1".into()),
+                tags: vec!["task".into(), "heartbeat".into(), "status:in_progress".into()],
+                owner: "agent:default".into(),
+                body: json!({"title": "HB task", "status": "in_progress"}),
+            }],
+        )
+        .unwrap();
+    cs_sse
+        .until(
+            3,
+            |b| {
+                parse_sse_named_events(b, "chrome_summary")
+                    .iter()
+                    .any(|v| v["active_tasks"].as_u64() == Some(1))
+            },
+            "heartbeat-tagged task chrome_summary",
+        )
+        .await;
+    assert!(
+        t1.elapsed() < Duration::from_millis(1200),
+        "heartbeat-tagged task chrome_summary must arrive via push, not 2s fallback poll (took {:?})",
+        t1.elapsed()
+    );
+    assert!(
+        parse_sse_store_events(&cs_sse.buf).is_empty(),
+        "excluded agent: and heartbeat commits must emit 0 store_event frames"
+    );
+
+    drop(cs_sse);
+    drop(rpc_store);
+    u.end().await;
+}
+

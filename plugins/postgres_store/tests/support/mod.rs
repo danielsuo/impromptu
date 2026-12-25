@@ -1536,7 +1536,10 @@ fn exec_update_returning(
                 node.deleted = true;
                 node.version += 1;
                 node.updated_at = updated_at;
-                return Ok(vec![PgRow::new(vec![PgValue::int64(node.version)])]);
+                return Ok(vec![PgRow::new(vec![
+                    PgValue::int64(node.version),
+                    PgValue::text_array(node.tags.clone()),
+                ])]);
             }
             if sql.contains("SET tags = $3, version = version + 1, updated_at = $4") {
                 if node.deleted {
@@ -1857,7 +1860,7 @@ fn insert_dynamic_row(
             def.clone().unwrap_or_else(|| null_for_pg_type(pg_ty)),
         );
     }
-    for (c, v) in cols.into_iter().zip(vals.into_iter()) {
+    for (c, v) in cols.into_iter().zip(vals) {
         row.insert(c, v);
     }
     let scope = match row.get("scope") {

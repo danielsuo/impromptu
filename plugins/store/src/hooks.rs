@@ -1986,6 +1986,7 @@ fn exec_nodes_state_query(backend: &dyn StoreBackend, key: &str) -> Result<Vec<N
         tags: normalize_filter_tags(&tags)?,
         any_tags: normalize_filter_tags(&any_tags)?,
         exclude_tags: normalize_filter_tags(&exclude_tags)?,
+        order_by: None,
         limit,
     })? {
         StoreReadResult::Nodes(ns) => Ok(ns),

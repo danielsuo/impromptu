@@ -2811,4 +2811,221 @@ describe('M3b overlays headless Chrome CDP verification', () => {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     }
   });
+
+  it('14. <imp-drawer> direct & inner-scroller wheel/touch scroll, .imp-drawer-edge pan-y vs swipe-dismiss & nested <imp-textarea> chaining', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const drag2d = async (x0: number, y0: number, x1: number, y1: number, steps = 8, stepMs = 14): Promise<void> => {
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x0, y: y0, id: 1 }] });
+      for (let i = 1; i <= steps; i++) {
+        await new Promise((r) => setTimeout(r, stepMs));
+        await cdp!.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: Math.round(x0 + ((x1 - x0) * i) / steps), y: Math.round(y0 + ((y1 - y0) * i) / steps), id: 1 }],
+        });
+      }
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await new Promise((r) => setTimeout(r, 140));
+    };
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    try {
+      // (a) Direct-scroll <imp-drawer side="start"> with header/footer slots, nested <imp-textarea>, and .imp-drawer-edge.
+      const dir = await cdp.eval<{
+        ch: number; sh: number; edgeInlineTa: string; edgeCompTa: string; edgeX: number; edgeHit: boolean;
+        headH: number; hdrH: number; ftrH: number; shrinks: string[];
+        bodyPt: { x: number; y: number }; taPt: { x: number; y: number };
+      }>(`
+        await window.__resetStage();
+        if (!document.getElementById('t14-ta-css')) {
+          const lnk = document.createElement('link');
+          lnk.id = 't14-ta-css';
+          lnk.rel = 'stylesheet';
+          lnk.href = '/ui/components/textarea.css';
+          await new Promise((res, rej) => { lnk.onload = res; lnk.onerror = rej; document.head.append(lnk); });
+        }
+        await import('/ui/components/textarea.js');
+        const dr = document.createElement('imp-drawer');
+        dr.id = 't14-direct';
+        dr.side = 'start';
+        dr.title = 'Direct';
+        const hdr = document.createElement('div');
+        hdr.dataset.slot = 'header';
+        hdr.style.cssText = 'height: 36px;';
+        hdr.textContent = 'Subhead';
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display: flex; flex-direction: column; gap: 12px;';
+        const ta = document.createElement('imp-textarea');
+        ta.setAttribute('rows', '4');
+        ta.value = 'short note';
+        wrap.append(ta);
+        for (let i = 0; i < 16; i++) {
+          const row = document.createElement('div');
+          row.style.cssText = 'height: 90px;';
+          row.textContent = 'Direct row ' + i;
+          wrap.append(row);
+        }
+        const ftr = document.createElement('div');
+        ftr.dataset.slot = 'footer';
+        ftr.style.cssText = 'height: 40px;';
+        ftr.textContent = 'Footer';
+        dr.append(hdr, wrap, ftr);
+        window.__t14Reasons = [];
+        dr.addEventListener('imp-close', (e) => window.__t14Reasons.push(e.detail.reason));
+        document.getElementById('stage').append(dr);
+        dr.open = true;
+        await window.__sleep(350);
+        const edge = dr.querySelector('.imp-drawer-edge');
+        const er = edge.getBoundingClientRect();
+        const edgeX = Math.round(er.left + er.width / 2);
+        const head = dr.querySelector('.imp-drawer-head');
+        const tar = ta.getBoundingClientRect();
+        return {
+          ch: dr.clientHeight,
+          sh: dr.scrollHeight,
+          edgeInlineTa: edge.style.touchAction,
+          edgeCompTa: getComputedStyle(edge).touchAction,
+          edgeX,
+          edgeHit: document.elementFromPoint(edgeX, 400) === edge,
+          headH: Math.round(head.getBoundingClientRect().height),
+          hdrH: Math.round(hdr.getBoundingClientRect().height),
+          ftrH: Math.round(ftr.getBoundingClientRect().height),
+          shrinks: [head, hdr, ftr].map((e) => getComputedStyle(e).flexShrink),
+          bodyPt: { x: 160, y: 520 },
+          taPt: { x: Math.round(tar.left + tar.width / 2), y: Math.round(tar.top + tar.height / 2) },
+        };
+      `);
+      assert.equal(dir.edgeInlineTa, 'pan-y', '.imp-drawer-edge inline touchAction must be pan-y');
+      assert.equal(dir.edgeCompTa, 'pan-y', '.imp-drawer-edge computed touch-action must be pan-y');
+      assert.equal(dir.edgeHit, true, '.imp-drawer-edge must be hit-testable');
+      assert.ok(dir.sh > dir.ch + 400, `direct-scroll drawer must overflow: ${JSON.stringify(dir)}`);
+      assert.deepEqual(dir.shrinks, ['0', '0', '0']);
+      assert.ok(dir.headH >= 24 && dir.hdrH >= 36 && dir.ftrH >= 40, `chrome/slots stay unshrunk: ${JSON.stringify(dir)}`);
+
+      // Wheel & touch over nested non-overflowing <imp-textarea> chain to direct-scroll drawer.
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: dir.taPt.x, y: dir.taPt.y, deltaX: 0, deltaY: 220 });
+      await new Promise((r) => setTimeout(r, 140));
+      const taWheelSt = await cdp.eval<number>(`return document.getElementById('t14-direct').scrollTop;`);
+      assert.ok(taWheelSt > 40, `wheel over <imp-textarea> must scroll drawer, got ${taWheelSt}`);
+
+      await cdp.eval(`document.getElementById('t14-direct').scrollTop = 0; await window.__raf(2);`);
+      await drag2d(dir.taPt.x, dir.taPt.y, dir.taPt.x, dir.taPt.y - 120);
+      const taTouchSt = await cdp.eval<number>(`return document.getElementById('t14-direct').scrollTop;`);
+      assert.ok(taTouchSt > 20, `touch over <imp-textarea> must scroll drawer, got ${taTouchSt}`);
+
+      // Vertical touch scroll UP & DOWN starting on .imp-drawer-edge scrolls without dismissing.
+      await cdp.eval(`document.getElementById('t14-direct').scrollTop = 0; await window.__raf(2);`);
+      await drag2d(dir.edgeX, 500, dir.edgeX, 260);
+      const edgeUp = await cdp.eval<{ st: number; open: boolean }>(`
+        const d = document.getElementById('t14-direct');
+        return { st: d.scrollTop, open: d.open };
+      `);
+      assert.ok(edgeUp.st > 40 && edgeUp.open, `vertical touch up on .imp-drawer-edge must scroll without closing: ${JSON.stringify(edgeUp)}`);
+
+      await cdp.eval(`document.getElementById('t14-direct').scrollTop = 260; await window.__raf(2);`);
+      await drag2d(dir.edgeX, 220, dir.edgeX, 460);
+      const edgeDown = await cdp.eval<{ st: number; open: boolean; lastBot: number }>(`
+        const d = document.getElementById('t14-direct');
+        const st = d.scrollTop;
+        const open = d.open;
+        d.scrollTop = d.scrollHeight;
+        const lastBot = Math.round(d.querySelector('[data-slot="footer"]').getBoundingClientRect().bottom);
+        d.scrollTop = 0;
+        await window.__raf(2);
+        return { st, open, lastBot };
+      `);
+      assert.ok(edgeDown.st < 200 && edgeDown.open, `vertical touch down on .imp-drawer-edge must scroll without closing: ${JSON.stringify(edgeDown)}`);
+      assert.ok(edgeDown.lastBot <= 862, `direct-scroll footer reachable at maxScrollTop: ${edgeDown.lastBot}`);
+
+      // Horizontal real touch swipe-to-close on start .imp-drawer-edge dismisses with reason 'swipe'.
+      await drag2d(dir.edgeX, 400, dir.edgeX - 240, 400, 6, 10);
+      const startSwipe = await cdp.eval<{ open: boolean; reasons: string[] }>(`
+        await window.__sleep(300);
+        return { open: document.getElementById('t14-direct').open, reasons: window.__t14Reasons };
+      `);
+      assert.equal(startSwipe.open, false, 'horizontal touch swipe on start .imp-drawer-edge must close');
+      assert.ok(startSwipe.reasons.includes('swipe'), `expected swipe close: ${JSON.stringify(startSwipe)}`);
+
+      // (b) Inner-scroller <imp-drawer side="end"> with NO explicit flex-shrink (implicit-shrink contract).
+      const inn = await cdp.eval<{
+        drCh: number; drSh: number; bCh: number; bSh: number; bBot: number; headH: number; ftrH: number;
+        edgeX: number; edgeTa: string; pt: { x: number; y: number };
+      }>(`
+        await window.__resetStage();
+        const dr = document.createElement('imp-drawer');
+        dr.id = 't14-inner';
+        dr.side = 'end';
+        dr.title = 'Inner';
+        const body = document.createElement('div');
+        body.id = 't14-ibody';
+        body.style.cssText = 'display: flex; flex-direction: column; min-block-size: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;';
+        for (let i = 0; i < 16; i++) {
+          const row = document.createElement('div');
+          row.style.cssText = 'height: 90px; flex-shrink: 0;';
+          row.textContent = 'Inner row ' + i;
+          body.append(row);
+        }
+        const ftr = document.createElement('div');
+        ftr.dataset.slot = 'footer';
+        ftr.style.cssText = 'height: 40px;';
+        ftr.textContent = 'Done';
+        dr.append(body, ftr);
+        window.__t14EndReasons = [];
+        dr.addEventListener('imp-close', (e) => window.__t14EndReasons.push(e.detail.reason));
+        document.getElementById('stage').append(dr);
+        dr.open = true;
+        await window.__sleep(350);
+        const br = body.getBoundingClientRect();
+        const edge = dr.querySelector('.imp-drawer-edge');
+        const er = edge.getBoundingClientRect();
+        return {
+          drCh: dr.clientHeight,
+          drSh: dr.scrollHeight,
+          bCh: body.clientHeight,
+          bSh: body.scrollHeight,
+          bBot: Math.round(br.bottom),
+          headH: Math.round(dr.querySelector('.imp-drawer-head').getBoundingClientRect().height),
+          ftrH: Math.round(ftr.getBoundingClientRect().height),
+          edgeX: Math.round(er.left + er.width / 2),
+          edgeTa: getComputedStyle(edge).touchAction,
+          pt: { x: Math.round(br.left + br.width / 2), y: Math.round(Math.min(600, br.top + 320)) },
+        };
+      `);
+      assert.equal(inn.edgeTa, 'pan-y');
+      assert.ok(inn.bSh > inn.bCh + 400 && inn.drSh <= inn.drCh + 2, `implicit-shrink inner scroller must own scroll: ${JSON.stringify(inn)}`);
+      assert.ok(inn.headH >= 24 && inn.ftrH >= 40 && inn.bBot <= 862, `inner drawer chrome stays bounded: ${JSON.stringify(inn)}`);
+
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: inn.pt.x, y: inn.pt.y, deltaX: 0, deltaY: 260 });
+      await new Promise((r) => setTimeout(r, 140));
+      const innWheel = await cdp.eval<number>(`return document.getElementById('t14-ibody').scrollTop;`);
+      assert.ok(innWheel > 40, `wheel must scroll inner drawer body, got ${innWheel}`);
+
+      await cdp.eval(`document.getElementById('t14-ibody').scrollTop = 0; await window.__raf(2);`);
+      await drag2d(inn.pt.x, inn.pt.y, inn.pt.x, inn.pt.y - 220);
+      const innTouch = await cdp.eval<{ st: number; lastBot: number; bBot: number }>(`
+        const b = document.getElementById('t14-ibody');
+        const st = b.scrollTop;
+        b.scrollTop = b.scrollHeight;
+        return {
+          st,
+          lastBot: Math.round(b.lastElementChild.getBoundingClientRect().bottom),
+          bBot: Math.round(b.getBoundingClientRect().bottom),
+        };
+      `);
+      assert.ok(innTouch.st > 40, `touch must scroll inner drawer body, got ${innTouch.st}`);
+      assert.ok(innTouch.lastBot <= innTouch.bBot + 1 && innTouch.lastBot <= 862, `inner last child reachable: ${JSON.stringify(innTouch)}`);
+
+      await drag2d(inn.edgeX, 400, inn.edgeX + 240, 400, 6, 10);
+      const endSwipe = await cdp.eval<{ open: boolean; reasons: string[] }>(`
+        await window.__sleep(300);
+        return { open: document.getElementById('t14-inner').open, reasons: window.__t14EndReasons };
+      `);
+      assert.equal(endSwipe.open, false, 'horizontal touch swipe on end .imp-drawer-edge must close');
+      assert.ok(endSwipe.reasons.includes('swipe'), `expected swipe close: ${JSON.stringify(endSwipe)}`);
+      assert.deepEqual(cdp.consoleErrors, []);
+    } finally {
+      await cdp.eval(`document.getElementById('t14-ta-css')?.remove();`);
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    }
+  });
 });

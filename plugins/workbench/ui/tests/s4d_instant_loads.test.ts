@@ -967,6 +967,7 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
             { name: 'beta', sha16: sha('b'), trust: 'first-party', ring: 'ring1b', entryUrl: '/plugin-assets/beta/' + sha('b') + '/ui/dist/index.js', omnibox: { enabled: true }, pages: [wb.normalizeWorkbenchPageInput(window.__s4dSplitPages[1])] },
             { name: 'delta', sha16: sha('d'), trust: 'first-party', ring: 'ring1b', entryUrl: '/plugin-assets/delta/' + sha('d') + '/ui/dist/index.js', omnibox: { enabled: true }, pages: [mkPage('delta', 40)] },
             { name: 'eps', sha16: sha('e'), trust: 'first-party', ring: 'ring1b', entryUrl: '/plugin-assets/eps/' + sha('e') + '/ui/dist/index.js', omnibox: { enabled: true }, pages: [mkPage('eps', 50)] },
+            { name: 'gamma', sha16: sha('c'), trust: 'first-party', ring: 'ring1b', entryUrl: '/plugin-assets/gamma/' + sha('c') + '/ui/dist/index.js', omnibox: { enabled: true } },
             { name: 'ringtwo', sha16: sha('2'), trust: 'community', ring: 'ring2', entryUrl: '/plugin-assets/ringtwo/' + sha('2') + '/ui/dist/index.js' },
             { name: 'offplug', sha16: sha('f'), trust: 'first-party', ring: 'ring1b', entryUrl: '/plugin-assets/offplug/' + sha('f') + '/ui/dist/index.js' },
           ],
@@ -1068,12 +1069,14 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
       const logPromo = boot['logAfterPromote'] as string[];
       assert.equal(logPromo.filter((x) => x === 'import:alpha:v1').length, 1);
       assert.equal(logPromo.filter((x) => x === 'register:alpha:v1').length, 1);
-      assert.equal(logPromo.includes('import:delta:v1'), false, 'unvisited delta stays deferred until P2 idle');
+      assert.equal(logPromo.includes('import:delta:v1'), false, 'unvisited route-owned delta stays unimported');
+      assert.equal(logPromo.includes('import:gamma:v1'), false, 'page-less ambient gamma stays deferred until P2 idle');
       assert.equal(boot['settledAfterPromote'], false);
       assert.equal(boot['alphaUnmountsWhileWarm'], 0);
       assert.equal(boot['settledAfterIdle'], true);
       assert.equal(boot['pendingCleared'], true);
-      assert.equal((boot['logAfterIdle'] as string[]).filter((x) => x === 'import:delta:v1').length, 1);
+      assert.equal((boot['logAfterIdle'] as string[]).filter((x) => x === 'import:gamma:v1').length, 1, 'page-less ambient gamma loads at P2 idle');
+      assert.equal((boot['logAfterIdle'] as string[]).includes('import:delta:v1'), false, 'M0.2: inactive route-owned delta is NOT imported even after P2 idle');
       assert.equal(harness.pluginHits.some((h) => h.startsWith('ringtwo:') || h.startsWith('offplug:')), false, `G1/disabled leak: ${JSON.stringify(harness.pluginHits)}`);
       assert.equal(harness.pluginHits.filter((h) => h === `alpha:${'a'.repeat(16)}`).length, 1, 'single-flight HTTP GET');
       assert.equal(boot['alphaUnmountsAfterReload'], 1, 'plugin reload must unmount warm detailWidget');
@@ -1263,8 +1266,14 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
         const detailScrollBefore = detScroller.scrollTop;
 
         wb.closeDetail();
+        const exitInert = detPane.inert;
+        const exitAnims = detPane.getAnimations();
+        if (exitAnims.length) {
+          await Promise.allSettled(exitAnims.map((a) => a.finished));
+          await new Promise((r) => setTimeout(r, 0));
+        }
         const closedHidden = detPane.hidden;
-        const closedInert = detPane.inert;
+        const closedInert = exitInert && detPane.inert;
         const closedInactive = detPane.getAttribute('data-pane-inactive');
         const closedDetailHidden = detPane.getAttribute('data-detail-hidden');
         const closedWidth = detPane.getBoundingClientRect().width;
@@ -1323,6 +1332,11 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
           const wb = window.__impWorkbench;
           wb.navigateView('tasks', { tab: 'global' });
           wb.closeDetail();
+          const dp = document.querySelector('#pane-tasks-detail');
+          if (dp?.getAnimations().length) {
+            await Promise.allSettled(dp.getAnimations().map((a) => a.finished));
+            await new Promise((r) => setTimeout(r, 0));
+          }
           const sc = document.querySelector('#pane-tasks [data-part="scroll"]');
           if (sc) sc.scrollTop = 0;
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -1355,7 +1369,7 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
       // Direct `/?view=settings` boot: single-flight 1 `/api/settings` GET, 0 duplicates.
       reqUrls.length = 0;
       await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings` });
-      await waitFor(`window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('[data-setting-path="ui.theme"]')`, 'settings boot');
+      await waitFor(`window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('[data-disc-key="cat:appearance"]')`, 'settings boot');
       const settingsBootGets = reqUrls.filter((u) => u.includes('/api/settings')).length;
       assert.equal(settingsBootGets, 1, `expected 1 /api/settings GET on /?view=settings, got ${settingsBootGets}`);
       console.log('[S4D_RECEIPT]', JSON.stringify({
@@ -1365,6 +1379,583 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
         settingsBootGets,
         reopenReceipt,
         vpReceipts: vpReceipts.map(({ vp, overflowClosed, overflowOpen, cls }) => ({ vp, overflowClosed, overflowOpen, cls })),
+      }));
+      assert.deepEqual(errors, []);
+    } finally {
+      await chr?.stop();
+      await stopProc(srv);
+      try { rmSync(srvTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* ignore */ }
+    }
+  });
+
+  it('5. M0.2 live imp ui CDP: cold chat skips inactive Ring 1 JS/CSS, pushes chrome_summary rail badges live, holds 0 idle 15s GETs & 0 unsubscribed trace_delta, deep-links non-chat routes, and gates agent trace_scopes', { skip: LIVE_CDP_SKIP }, async () => {
+    assert.ok(CHROME && IMP_BIN);
+    const port = await allocPort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-m02-srv-'));
+    let srv: ChildProcess | null = null;
+    let chr: Awaited<ReturnType<typeof launchChrome>> | null = null;
+    try {
+      for (const d of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, d), { recursive: true });
+      const cfg = join(srvTmp, 'xdg', 'config.toml');
+      const storePath = join(srvTmp, 'data', 'store.db');
+      writeFileSync(
+        cfg,
+        `[ui]\ndeveloper_mode = true\nuser_name = "tester"\n\n[plugins]\ndirs = [${JSON.stringify(join(REPO_ROOT, 'plugins'))}]\n`,
+        { mode: 0o600 },
+      );
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
+      Object.assign(env, {
+        HOME: join(srvTmp, 'home'),
+        XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
+        XDG_STATE_HOME: join(srvTmp, 'state'),
+        XDG_DATA_HOME: join(srvTmp, 'data'),
+        IMP_REPO_ROOT: REPO_ROOT,
+        IMP_UI_ASSETS_ROOT: REPO_ROOT,
+        IMP_STORE_NO_DAEMON: '1',
+      });
+      let srvLog = '';
+      srv = spawn(
+        IMP_BIN,
+        ['ui', '--config', cfg, '--store', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+        { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });
+      srv.stderr?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });
+      let ready = false;
+      for (let i = 0; i < 120 && !ready; i++) {
+        if (srv.exitCode !== null) throw new Error(`imp ui exited ${srv.exitCode}: ${srvLog}`);
+        try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* wait */ }
+        if (!ready) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(ready, true, `imp ui did not become ready: ${srvLog}`);
+
+      const postCommit = async (ops: readonly unknown[]): Promise<void> => {
+        const opId = `m02-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const r = await fetch(`${baseUrl}/api/commit`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ client_op_id: opId, preconditions: [], ops }),
+        });
+        assert.equal(r.ok, true, `POST /api/commit failed (${r.status}): ${await r.text()}`);
+      };
+
+      // Seed data for every Ring 1 rail badge: tasks (active + blocked/flywheel needs_you),
+      // diff_attention, quota_top (in sibling `telemetry.db`), agents_counts (1 working, 1 idle),
+      // and 1 open tool_access_request approval.
+      const nowMs = Date.now();
+      const { DatabaseSync } = await import('node:sqlite');
+      const telDb = new DatabaseSync(join(srvTmp, 'data', 'telemetry.db'), { timeout: 5_000 });
+      try {
+        telDb.exec(`
+          CREATE TABLE IF NOT EXISTS quota_profiles (
+            bucket_key TEXT PRIMARY KEY,
+            provider TEXT,
+            surface TEXT,
+            bucket_id TEXT,
+            rollup_group TEXT,
+            display_name TEXT NOT NULL,
+            pool_kind TEXT NOT NULL,
+            sharing_scope TEXT NOT NULL,
+            stale_after_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            errors_429_tracked INTEGER NOT NULL,
+            circuit_open_until_ms INTEGER,
+            constraints TEXT NOT NULL,
+            health_signals TEXT,
+            meta TEXT,
+            _version INTEGER NOT NULL DEFAULT 1
+          );
+        `);
+        telDb.prepare(`
+          INSERT INTO quota_profiles (
+            bucket_key, provider, display_name, pool_kind, sharing_scope,
+            stale_after_ms, updated_ms, errors_429_tracked, constraints, _version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(
+          'm02-prof', 'openai', 'Primary 5h', 'account', 'shared_user',
+          3_600_000, nowMs, 0,
+          JSON.stringify([
+            {
+              kind: 'rolling_budget',
+              id: '5h',
+              window_ms: 18_000_000,
+              unit: 'percent',
+              remaining_fraction: 0.18,
+              reset_at_ms: nowMs + 9_000_000,
+            },
+          ]),
+        );
+      } finally {
+        telDb.close();
+      }
+      await postCommit([
+        {
+          PutNode: {
+            id: 'task:m02-active',
+            tags: ['task', 'status:in_progress', 'priority:1', 'owner:agent:worker1'],
+            owner: 'human:owner',
+            body: { title: 'Active task', status: 'in_progress', priority: 1, owner: 'agent:worker1' },
+          },
+        },
+        {
+          PutNode: {
+            id: 'task:m02-blocked',
+            tags: ['task', 'status:blocked', 'priority:0', 'flywheel'],
+            owner: 'human:owner',
+            body: { title: 'Blocked flywheel task', status: 'blocked', priority: 0, blocked_reason: 'needs ruling' },
+          },
+        },
+        {
+          PutNode: {
+            id: 'agent:worker1',
+            tags: ['actor', 'agent'],
+            owner: 'human:owner',
+            body: {
+              name: 'worker1',
+              role: 'worker',
+              last_heartbeat_at: nowMs,
+              working_on: 'task:m02-active',
+            },
+          },
+        },
+        {
+          PutNode: {
+            id: 'agent:worker2',
+            tags: ['actor', 'agent'],
+            owner: 'human:owner',
+            body: { name: 'worker2', role: 'worker', last_heartbeat_at: nowMs },
+          },
+        },
+        {
+          PutNode: {
+            id: 'inbox:m02-appr-1',
+            tags: ['inbox', 'status:pending', 'kind:tool_access_request'],
+            owner: 'human:owner',
+            body: {
+              kind: 'tool_access_request',
+              inbox_kind: 'tool_access_request',
+              status: 'pending',
+              attention_reason: 'decision',
+              title: 'Allow example.com',
+              agent_id: 'agent:worker1',
+              tool: 'http_get',
+              target: 'https://example.com',
+            },
+          },
+        },
+      ]);
+
+      // Seed a `diff_review` node directly (schema requires full diff plugin sync pipeline)
+      // so `chrome_summary.diff_attention` tracks both initial (1) and live push (2) updates.
+      const ingestDiffAttention = (num: number): void => {
+        const ref = `github:acme/repo#${num}`;
+        const id = `diff:${ref}`;
+        const ts = Date.now();
+        const db = new DatabaseSync(storePath, { timeout: 5_000 });
+        try {
+          db.prepare(
+            `INSERT OR REPLACE INTO nodes (id, tags, owner, body, version, updated_at, deleted)
+             VALUES (?, ?, 'human:owner', ?, 1, ?, 0)`,
+          ).run(
+            id,
+            JSON.stringify(['diff_review']),
+            JSON.stringify({
+              schema_version: 1,
+              change_ref: ref,
+              change_key: ref,
+              review: {
+                state: 'open',
+                participants: [
+                  { id: 'human:owner', display_name: 'Owner', kind: 'human', role: 'reviewer', in_attention: true },
+                ],
+              },
+            }),
+            ts,
+          );
+          db.prepare(
+            `INSERT OR REPLACE INTO node_tag_index (tag, node_id, source, created_at) VALUES ('diff_review', ?, '', ?)`,
+          ).run(id, ts);
+        } finally {
+          db.close();
+        }
+      };
+      ingestDiffAttention(1);
+
+      // Write helper for real live `<store_dir>/traces.db` rows tailed by `spawn_trace_tailer`.
+      const tracesDbPath = join(srvTmp, 'data', 'traces.db');
+      {
+        const tdb = new DatabaseSync(tracesDbPath, { timeout: 5_000 });
+        try {
+          tdb.exec(`
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS agent_traces (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              agent_id TEXT NOT NULL,
+              turn INTEGER NOT NULL,
+              step INTEGER NOT NULL,
+              kind TEXT NOT NULL,
+              payload TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_traces_agent_seq ON agent_traces(agent_id, seq);
+          `);
+        } finally {
+          tdb.close();
+        }
+      }
+      let traceSeq = 0;
+      const appendTrace = (agent: string, kind: string): void => {
+        const step = ++traceSeq;
+        const tdb = new DatabaseSync(tracesDbPath, { timeout: 5_000 });
+        try {
+          tdb
+            .prepare(
+              `INSERT INTO agent_traces (agent_id, turn, step, kind, payload, created_at)
+               VALUES (?, 1, ?, ?, ?, ?)`,
+            )
+            .run(`agent:${agent}`, step, kind, JSON.stringify({ summary: `${agent}:${kind}:${step}` }), Date.now());
+        } finally {
+          tdb.close();
+        }
+      };
+
+      chr = await launchChrome();
+      const { cdp } = chr;
+      const errors: string[] = [];
+      const netReqs: Array<{ method: string; url: string; ts: number }> = [];
+      const sseFrames: Array<{ eventName: string; ts: number; data: string }> = [];
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('Network.enable');
+      cdp.on('Runtime.exceptionThrown', (p) => {
+        errors.push(String((p['exceptionDetails'] as { text?: string } | undefined)?.text ?? 'exception'));
+      });
+      cdp.on('Network.requestWillBeSent', (p) => {
+        const req = p['request'] as { url?: string; method?: string } | undefined;
+        if (req?.url) netReqs.push({ method: req.method ?? 'GET', url: req.url, ts: Date.now() });
+      });
+      cdp.on('Network.eventSourceMessageReceived', (p) => {
+        sseFrames.push({
+          eventName: String(p['eventName'] ?? ''),
+          ts: Date.now(),
+          data: String(p['data'] ?? ''),
+        });
+      });
+      // Disable SharedWorker on this single-tab audit so Chrome Network domain captures every
+      // `/api/events` URL & `eventSourceMessageReceived` frame directly (multi-tab SharedWorker
+      // `trace_subscribe` union + crash-reap is verified in `ui/tests/multitab_budget_cdp.test.ts`).
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: 'try { delete window.SharedWorker; } catch {}',
+      });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+      const waitFor = async (expr: string, label: string, timeoutMs = 15_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          try {
+            if (await evalAsync<boolean>(cdp, `return Boolean(${expr});`)) return;
+          } catch { /* retry */ }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error(`timeout: ${label}`);
+      };
+
+      const INACTIVE_RING1 = ['flywheel', 'models', 'tasks', 'diff', 'views', 'agents'] as const;
+      const inactivePluginAssets = (urls: readonly string[]): string[] =>
+        urls.filter((u) => INACTIVE_RING1.some((n) => u.includes(`/plugin-assets/${n}/`)));
+
+      // 1. Cold boot on `/?view=chat` -> 0 inactive Ring 1 JS/CSS, 0 badge GETs, 1 deduped /api/inbox,
+      //    all rail badges rendered from `chrome_summary`, and `/api/events` has no `traces=1`.
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=chat` });
+      await waitFor(
+        `window.__impWorkbench?.pluginsSettled.peek() && window.__impWorkbench?.chromeSummary.peek()`,
+        'cold chat boot + P2 idle + chrome_summary',
+      );
+      await new Promise((r) => setTimeout(r, 400));
+
+      const coldUrls = netReqs.map((r) => r.url);
+      assert.deepEqual(
+        inactivePluginAssets(coldUrls),
+        [],
+        `expected 0 inactive Ring 1 plugin JS/CSS on cold chat boot: ${JSON.stringify(inactivePluginAssets(coldUrls))}`,
+      );
+      const coldStyles = await evalAsync<string[]>(
+        cdp,
+        `return [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => l.getAttribute('href') || '');`,
+      );
+      assert.deepEqual(
+        inactivePluginAssets(coldStyles),
+        [],
+        `expected 0 inactive Ring 1 stylesheets attached on cold chat boot: ${JSON.stringify(coldStyles)}`,
+      );
+      for (const banned of [
+        '/api/flywheel/dashboard',
+        '/api/flywheel/triage',
+        '/api/models/catalog',
+        '/api/quota/summary',
+        '/api/tasks/summary',
+        '/api/diff/list',
+        '/api/agents/summary',
+      ]) {
+        assert.equal(coldUrls.filter((u) => u.includes(banned)).length, 0, `0 cold ${banned}`);
+      }
+      assert.ok(
+        coldUrls.filter((u) => u.includes('/api/waiting')).length <= 1,
+        `expected <= 1 active-chat /api/waiting GET (0 idle refetches), got ${coldUrls.filter((u) => u.includes('/api/waiting')).length}`,
+      );
+      const coldInboxGets = coldUrls.filter((u) => u.includes('/api/inbox')).length;
+      assert.equal(coldInboxGets, 1, `expected deduplicated 1x /api/inbox GET when open_approvals=1, got ${coldInboxGets}`);
+      const coldEventsUrls = coldUrls.filter((u) => u.includes('/api/events'));
+      assert.equal(coldEventsUrls.length, 1, `expected 1 /api/events stream on cold chat boot: ${JSON.stringify(coldEventsUrls)}`);
+      const coldEventsQs = new URL(coldEventsUrls[0]!).searchParams;
+      assert.equal(coldEventsQs.get('traces'), null, `expected traces omitted on cold chat: ${coldEventsUrls[0]}`);
+      assert.equal(coldEventsQs.get('chrome_summary'), '1');
+
+      const readBadges = async (): Promise<Record<string, { pri: string; sec: string; aria: string }>> =>
+        evalAsync(cdp, `
+          const out = {};
+          for (const id of ['tasks', 'flywheel', 'quota', 'agents', 'diff']) {
+            const btn = document.querySelector('[data-slot-id="' + id + '"], [data-chrome-id="' + id + '"]');
+            const p = btn?.querySelector('imp-badge[data-part="count"]');
+            const s = btn?.querySelector('imp-badge[data-part="secondary-count"]');
+            out[id] = {
+              pri: p && !p.hidden ? (p.textContent || '').trim() : '',
+              sec: s && !s.hidden ? (s.textContent || '').trim() : '',
+              aria: btn?.getAttribute('aria-label') || '',
+            };
+          }
+          return out;
+        `);
+      const coldBadges = await readBadges();
+      assert.equal(coldBadges['tasks']?.pri, '1', `cold tasks badge: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['tasks']?.sec, '1', `cold tasks secondary (1 approval): ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['flywheel']?.pri, '1', `cold flywheel_needs_you badge: ${JSON.stringify(coldBadges)}`);
+      assert.match(coldBadges['quota']?.pri ?? '', /^(?:18|82)%?$/, `cold quota_top badge: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['agents']?.pri, '2', `cold agents_counts online badge: ${JSON.stringify(coldBadges)}`);
+      assert.match(coldBadges['agents']?.aria ?? '', /1 working, 1 idle \(2 online\)/, `cold agents aria: ${JSON.stringify(coldBadges)}`);
+      const lastChromeSummary = (): Record<string, unknown> | null => {
+        for (let i = sseFrames.length - 1; i >= 0; i--) {
+          if (sseFrames[i]!.eventName === 'chrome_summary') {
+            try { return JSON.parse(sseFrames[i]!.data) as Record<string, unknown>; } catch { return null; }
+          }
+        }
+        return null;
+      };
+      assert.equal(
+        lastChromeSummary()?.['diff_attention'],
+        1,
+        `cold chrome_summary.diff_attention: ${JSON.stringify(lastChromeSummary())}`,
+      );
+
+      // 2. Edge Case 4: live SSE `chrome_summary` push updates unloaded `diff_attention` (`1 -> 2`)
+      //    and `flywheel` rail badge (`1 -> 2`) with 0 inactive Ring 1 JS/CSS loaded.
+      ingestDiffAttention(2);
+      await postCommit([
+        {
+          PutNode: {
+            id: 'task:m02-blocked-2',
+            tags: ['task', 'status:blocked', 'priority:0', 'flywheel'],
+            owner: 'human:owner',
+            body: { title: 'Second blocked flywheel task', status: 'blocked', priority: 0, blocked_reason: 'needs key' },
+          },
+        },
+        {
+          EmitEvent: {
+            kind: 'node.put',
+            target: 'diff:review:github:acme/repo#2',
+            payload: { id: 'diff:review:github:acme/repo#2', tags: ['diff_review'] },
+          },
+        },
+      ]);
+      await waitFor(
+        `document.querySelector('[data-slot-id="flywheel"], [data-chrome-id="flywheel"]')?.querySelector('imp-badge[data-part="count"]')?.textContent?.trim() === '2'`,
+        'live flywheel_needs_you rail badge 1 -> 2 without flywheel JS',
+      );
+      assert.equal(
+        lastChromeSummary()?.['diff_attention'],
+        2,
+        `live chrome_summary.diff_attention 1 -> 2: ${JSON.stringify(lastChromeSummary())}`,
+      );
+      assert.deepEqual(inactivePluginAssets(netReqs.map((r) => r.url)), []);
+
+      // 3. Full 15 s idle window under live agent heartbeats + unsubscribed trace emission:
+      //    0 background GETs, 0 unsubscribed `trace_delta` frames, <= 1.5 SSE frames/s, 0 inactive JS.
+      const idleStartIdx = netReqs.length;
+      const idleSseStartIdx = sseFrames.length;
+      const idleStartMs = Date.now();
+      for (let tick = 0; tick < 15; tick++) {
+        appendTrace('worker1', 'tool.call');
+        appendTrace('worker2', 'tool.call');
+        if (tick % 3 === 0) {
+          await postCommit([
+            {
+              PutNode: {
+                id: 'agent:worker1',
+                tags: ['actor', 'agent'],
+                owner: 'human:owner',
+                body: {
+                  name: 'worker1',
+                  role: 'worker',
+                  last_heartbeat_at: Date.now(),
+                  working_on: 'task:m02-active',
+                },
+              },
+            },
+          ]);
+        }
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      const idleElapsedS = (Date.now() - idleStartMs) / 1_000;
+      const idleBrowserReqs = netReqs.slice(idleStartIdx);
+      const idleGets = idleBrowserReqs.filter((r) => r.method === 'GET');
+      const idleSse = sseFrames.slice(idleSseStartIdx);
+      const idleTraceDeltas = idleSse.filter((f) => f.eventName === 'trace_delta');
+      const idleSseFps = idleSse.length / idleElapsedS;
+      assert.deepEqual(idleGets, [], `expected 0 background GETs in 15s idle window: ${JSON.stringify(idleGets)}`);
+      assert.equal(idleTraceDeltas.length, 0, `expected 0 unsubscribed trace_delta frames: ${JSON.stringify(idleTraceDeltas)}`);
+      assert.ok(idleSseFps <= 1.5, `expected idle SSE <= 1.5 frames/s, got ${idleSseFps.toFixed(3)}/s (${idleSse.length} frames)`);
+      assert.deepEqual(inactivePluginAssets(netReqs.map((r) => r.url)), [], '0 inactive Ring 1 plugin JS/CSS after 15s idle');
+
+      // 4. Inspect `agent:worker1` detail pane -> lazy-imports `agents` + upgrades `/api/events` to
+      //    `traces=1&trace_scopes=agent:worker1`, receives live `worker1` `trace_delta` while filtering
+      //    `worker2`, and downgrades back to `traces=0` when returning to `/?view=chat`.
+      const preInspectEvents = netReqs.filter((r) => r.url.includes('/api/events')).length;
+      await evalAsync(cdp, `await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', agent: 'worker1' });`);
+      await waitFor(
+        `window.__impWorkbench.params.peek().view === 'agents' && !document.querySelector('#pane-agents-detail')?.hidden`,
+        'agents detail pane open',
+      );
+      const inspectDeadline = Date.now() + 8_000;
+      while (Date.now() < inspectDeadline) {
+        const lastEv = netReqs.filter((r) => r.url.includes('/api/events')).at(-1);
+        if (lastEv) {
+          const qs = new URL(lastEv.url).searchParams;
+          if (qs.get('traces') === '1' && qs.get('trace_scopes') === 'agent:worker1') break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const activeEventsUrl = netReqs.filter((r) => r.url.includes('/api/events')).at(-1);
+      assert.ok(
+        activeEventsUrl
+          && netReqs.filter((r) => r.url.includes('/api/events')).length > preInspectEvents
+          && new URL(activeEventsUrl.url).searchParams.get('traces') === '1'
+          && new URL(activeEventsUrl.url).searchParams.get('trace_scopes') === 'agent:worker1',
+        `expected scoped traces=1&trace_scopes=agent:worker1: ${JSON.stringify(activeEventsUrl)}`,
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      const traceStartIdx = sseFrames.length;
+      appendTrace('worker2', 'turn.start');
+      appendTrace('worker1', 'turn.start');
+      const rxDeadline = Date.now() + 8_000;
+      while (
+        Date.now() < rxDeadline
+        && !sseFrames.slice(traceStartIdx).some((f) => f.eventName === 'trace_delta' && f.data.includes('worker1'))
+      ) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const scopedTraces = sseFrames.slice(traceStartIdx).filter((f) => f.eventName === 'trace_delta');
+      assert.ok(scopedTraces.length >= 1, 'active agent detail view received live worker1 trace_delta');
+      assert.equal(
+        scopedTraces.some((f) => f.data.includes('worker2')),
+        false,
+        `server must suppress out-of-scope worker2 trace_delta: ${JSON.stringify(scopedTraces)}`,
+      );
+
+      await evalAsync(cdp, `await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat' });`);
+      const downDeadline = Date.now() + 8_000;
+      while (Date.now() < downDeadline) {
+        const lastEv = netReqs.filter((r) => r.url.includes('/api/events')).at(-1);
+        if (lastEv && new URL(lastEv.url).searchParams.get('traces') === null) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const postCloseEvents = netReqs.filter((r) => r.url.includes('/api/events')).at(-1)!;
+      assert.equal(new URL(postCloseEvents.url).searchParams.get('traces'), null, 'downgraded back to traces=0 on detail close');
+
+      // 5. Edge Case 3: direct cold deep-links to `/?view=flywheel`, `/?view=models` (alias -> `quota`),
+      //    `/?view=tasks`, `/?view=agents`, and (when enabled) `/?view=diff` immediately import only
+      //    that active plugin + its stylesheet and render without prior `chat` mount or double-nav.
+      const enabledNames = await evalAsync<string[]>(
+        cdp,
+        `return (await (await fetch('/api/mvp/plugins')).json()).enabled.map((p) => p.name);`,
+      );
+      const deepLinkCases: Array<readonly [string, string, string, string]> = [
+        ['view=flywheel', 'flywheel', 'flywheel', `Boolean(document.querySelector('imp-flywheel-view'))`],
+        ['view=models', 'quota', 'models', `(document.querySelector('#pane-quota')?.childElementCount ?? 0) > 0`],
+        ['view=tasks', 'tasks', 'tasks', `Boolean(document.querySelector('#pane-tasks article[data-task-id]'))`],
+        ['view=agents', 'agents', 'swarm', `(document.querySelector('#pane-agents')?.childElementCount ?? 0) > 0`],
+      ];
+      if (enabledNames.includes('diff')) {
+        deepLinkCases.push(['view=diff', 'diff', 'diff', `(document.querySelector('#pane-diff')?.childElementCount ?? 0) > 0`]);
+      }
+      const deepLinkReceipts: Record<string, string[]> = {};
+      await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+      for (const [query, expectedView, pluginName, domCheck] of deepLinkCases) {
+        await cdp.send('Page.navigate', { url: `${baseUrl}/?${query}` });
+        await waitFor(
+          `window.__impWorkbench?.params.peek().view === ${JSON.stringify(expectedView)} && (${domCheck})`,
+          `cold deep-link /?${query}`,
+        );
+        const docResources = await evalAsync<string[]>(
+          cdp,
+          `return performance.getEntriesByType('resource').map((e) => e.name);`,
+        );
+        const loaded = [
+          ...new Set(
+            docResources
+              .map((u) => /\/plugin-assets\/([^/]+)\//.exec(u)?.[1] ?? '')
+              .filter((n) => n && n !== 'workbench' && n !== 'speech2text'),
+          ),
+        ].sort();
+        deepLinkReceipts[query] = loaded;
+        assert.deepEqual(loaded, [pluginName], `cold deep-link /?${query} imports only ${pluginName}: ${JSON.stringify(loaded)}`);
+      }
+
+      // 6. Zero-approval cold chat boot issues 0 `/api/inbox` GETs.
+      await postCommit([
+        {
+          PutNode: {
+            id: 'inbox:m02-appr-1',
+            tags: ['inbox', 'status:resolved', 'kind:tool_access_request'],
+            owner: 'human:owner',
+            body: {
+              kind: 'tool_access_request',
+              inbox_kind: 'tool_access_request',
+              status: 'resolved',
+              attention_reason: 'decision',
+              title: 'Allow example.com',
+            },
+          },
+        },
+      ]);
+      netReqs.length = 0;
+      await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+      await waitFor(
+        `Boolean(window.__impWorkbench?.pluginsSettled.peek()) && window.__impWorkbench?.params.peek().view === 'chat'`,
+        'zero-approval cold chat boot',
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      const zeroApprovalInboxGets = netReqs.filter((r) => r.url.includes('/api/inbox')).length;
+      assert.equal(zeroApprovalInboxGets, 0, `expected 0 /api/inbox GETs when open_approvals=0, got ${zeroApprovalInboxGets}`);
+
+      console.log('[M02_LIVE_RECEIPT]', JSON.stringify({
+        coldInactivePluginAssets: inactivePluginAssets(coldUrls).length,
+        coldInactiveStylesheets: inactivePluginAssets(coldStyles).length,
+        coldInboxGets,
+        zeroApprovalInboxGets,
+        coldEventsUrl: coldEventsUrls[0],
+        coldBadges,
+        idleElapsedS: Number(idleElapsedS.toFixed(2)),
+        idleGets: idleGets.length,
+        idleBrowserReqs: idleBrowserReqs.length,
+        idleSseFrames: idleSse.length,
+        idleSseFps: Number(idleSseFps.toFixed(3)),
+        idleUnsubscribedTraceDeltas: idleTraceDeltas.length,
+        activeTraceEventsUrl: activeEventsUrl.url,
+        scopedTraceDeltasReceived: scopedTraces.length,
+        downgradedEventsUrl: postCloseEvents.url,
+        deepLinkReceipts,
       }));
       assert.deepEqual(errors, []);
     } finally {

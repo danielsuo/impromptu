@@ -91,8 +91,10 @@ Match the project's existing styling system; never introduce a second one.
     re-implementing focus traps and ARIA roles. If hand-rolling, ship the full
     keyboard (`Tab`, arrows, `Enter`, `Escape`), focus-return, and ARIA
     contract.
-3.  **Extract on second reuse**: Replace repeated long utility/style strings
-    with a shared component or token; never duplicate styles across call sites.
+3.  **Rule of two (`>= 2` views)**: Replace repeated styles or behaviors shared
+    by two or more views with a shared component, helper, or token; keep a
+    single genuinely domain-unique surface local (never speculative 1-caller
+    wrappers).
 
 --------------------------------------------------------------------------------
 
@@ -153,13 +155,28 @@ src/Button.tsx:42 - icon button missing aria-label
 src/Button.tsx:55 - missing :focus-visible replacement for outline: none
 ```
 
-## Library-First Component Composition
+## Library-First Component Composition & Generalization Check
 
-Before authoring new feature HTML or CSS, compose `@imp/components` primitives
-(`ui/components/`: `<imp-feed>`, `<imp-composer>`, `<imp-table>`, `<imp-list>`,
-`<imp-row>`, `<imp-omnibox>`, `<imp-field>`, `<imp-dialog>`, `<imp-button>`,
-`<imp-state-card>`, `<imp-confirm-gate>`) so ARIA roles, focus management,
-and light/dark tokens remain uniform across every surface.
+Before authoring or editing any UI HTML, CSS, or interaction, record the
+mandatory 2-line **UI Generalization Check** against the canonical Pattern ->
+Shared Primitive map (`specs/visual-style.md` §7):
+
+1.  **Sibling scan**: Grep all `plugins/*/ui/` for every other view or surface
+    sharing the element or interaction (never only the page named).
+2.  **Abstraction call**: Reuse/extend the owning `@imp/components` or
+    `@imp/core` primitive, extract a new one into `ui/components/` or `ui/core/`
+    on the rule of two (`>= 2` views; never speculative 1-caller wrappers or
+    cross-plugin `plugins/<a>/ui` -> `plugins/<b>/ui` imports), or stay local
+    with a 1-line domain-unique rationale. Split large migrations into a
+    shared-primitive-first slice plus an immediately queued sibling-adoption
+    slice; graduate any `2x`-repeated UI feedback into a shared primitive +
+    verifier check.
+
+Compose `@imp/components` primitives (`ui/components/`: `<imp-feed>`,
+`<imp-composer>`, `<imp-table>`, `<imp-list>`, `<imp-row>`, `<imp-omnibox>`,
+`<imp-field>`, `<imp-dialog>`, `<imp-button>`, `<imp-state-card>`,
+`<imp-confirm-gate>`) so ARIA roles, focus management, and light/dark tokens
+remain uniform across every surface.
 
 ## Upstream Attribution & Licenses
 

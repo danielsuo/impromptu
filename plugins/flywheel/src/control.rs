@@ -847,10 +847,7 @@ fn is_task_parked_for_unpark(
             .get("unpark_by")
             .and_then(Value::as_str)
             .is_some_and(is_human_principal);
-    if status != STATUS_BLOCKED && (fresh_reset || human_epoch) {
-        return false;
-    }
-    true
+    status == STATUS_BLOCKED || (!fresh_reset && !human_epoch)
 }
 
 /// Returns `true` iff `node` is an unparkable canary-parked task (used by `reset_breaker` when

@@ -218,6 +218,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
   let mockTriageItems: Array<Record<string, unknown>> = [];
   let mockInboxItems: Array<Record<string, unknown>> = [];
   let mockApprovals: Array<Record<string, unknown>> = [];
+  let mockExtraTasks: Array<Record<string, unknown>> = [];
   let doneFetches = 0;
   let holdStallPatch = false;
   let releaseStallPatch: (() => void) | null = null;
@@ -296,6 +297,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         { id: 't-dec', title: 'Choose drawer default', status: 'in_progress', priority: 1, version: 2, areas: ['ui'], unblocks_count: 3, updated_at: now - 300_000, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 300_000 }], attention_reason: 'decision', attention: { reason: 'decision', ask: 'Keep drawer docked above 1120px?', unblocks_count: 3, since_ms: now - 300_000, inline_actions: ['decide', 'defer'] }, change: { pending_change: 'chg-10', state: 'draft', diff_stat: { additions: 88, deletions: 14, files: 3 }, conflict_files: [] } },
         { id: 't-rev', title: 'Sign off Explore UX', status: 'in_review', priority: 1, version: 3, areas: ['ui'], updated_at: now - 240_000, review: { reviewers: ['human:alice'], round: 2, approvals: 0, required_approvals: 1 }, change: { pending_change: 'chg-11', state: 'in review', diff_stat: { additions: 42, deletions: 7, files: 2 }, conflict_files: [] }, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 240_000 }], attention_reason: 'review', attention: { reason: 'review', ask: 'Approve compact mini-DAG layout', unblocks_count: 0, since_ms: now - 240_000, inline_actions: ['approve', 'decide', 'defer'] } },
         { id: 't-stall', title: 'Peeled API patch', status: 'in_progress', priority: 2, version: 1, areas: ['ui'], updated_at: now - 600_000, change: { peel_count: 2, conflict_files: ['ui/src/api.rs'] }, attention_reason: 'stalled', attention: { reason: 'stalled', ask: 'peeled 2x · ui/src/api.rs', unblocks_count: 1, since_ms: now - 600_000, stall_kind: 'conflict_peeled', inline_actions: ['decide', 'defer'] } },
+        ...mockExtraTasks,
         ...base,
       ];
     };
@@ -343,6 +345,29 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
           ...(isExplore ? { workstreams: lf.workstreams, completed_workstream_count: 0 } : {}),
           default_defer_ms: 14_400_000, merge_train: lf.mergeTrain, dag_epoch: 1,
         }, isExplore ? undefined : { etag: lf.etag });
+      }
+      if (path === '/api/tasks/pipeline' && req.method === 'GET') {
+        return json(200, {
+          window: u.searchParams.get('window') ?? '24h',
+          source: 'all',
+          executor: 'all',
+          now_ms: now,
+          warming: false,
+          truncated: false,
+          control_endpoint: '/api/tasks/pipeline/control',
+          capabilities: { dispatch_control: true, train_control: false, swarm_enabled: true, flywheel_enabled: false, flywheel_running: false },
+          summary: { active_wip: 0, queued: 0, ready: 0, working: 0, in_review: 0, approved: 0, submitted: 0, landed_in_window: 0, workers_active: 0, workers_max: null, reviewers_active: 0, cycle_sample_count: 0, median_cycle_ms: null, p90_cycle_ms: null },
+          stages: [],
+          lane_health: {
+            circuit_breaker: { configured: true, state: 'closed', label: 'OK', parked_count: 0, parked_items: [], circuit_open: false, external_pause_active: false },
+            submit_lane: { configured: false, controls_enabled: false, state: 'unconfigured', paused: false, queued: 0 },
+            promote_lane: { configured: false, controls_enabled: false, state: 'unconfigured', paused: false, promoting: 0 },
+            merge_train: null,
+          },
+          items: [],
+          pressure_series: { bucket_ms: 3_600_000, buckets: [] },
+          throughput_series: { bucket_ms: 3_600_000, buckets: [] },
+        });
       }
       if (path === '/api/tasks/summary') {
         const ny = emptyNeedsYou ? { total: 0, decision: 0, review: 0, triage: 0, stalled: 0 } : { total: 4, decision: 1, review: 1, triage: 1, stalled: 1 };
@@ -488,7 +513,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       assert.equal(g.rawSelects, 0, `${tag} zero raw <select>`);
     };
 
-    // 1. Desktop 1440x900: legacy ?tab=attention redirects to global; strictly 2 tabs (Global | Explore).
+    // 1. Desktop 1440x900: legacy ?tab=attention redirects to global; 3 tabs (Global | Explore | Pipeline).
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await send('Page.navigate', { url: `${origin}/?tab=attention` });
     await waitFor(`Boolean(document.querySelector('[data-bucket="stalled"]'))`, '4 Needs You buckets');
@@ -510,7 +535,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       doneText: document.querySelector('.imp-tasks-done-summary')?.textContent ?? '',
       doneOpen: Boolean(document.querySelector('details.imp-tasks-achieved')?.open),
     }))()`);
-    assert.deepEqual(snap.tabs, ['Global', 'Explore']);
+    assert.deepEqual(snap.tabs, ['Global', 'Explore', 'Pipeline']);
     assert.equal(snap.tabParam, 'global');
     assert.deepEqual(snap.buckets, ['decision', 'review', 'triage', 'stalled']);
     assert.equal(snap.blast, 'unblocks 3 tasks');
@@ -550,7 +575,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       };
     })()`);
     assert.ok(stallAndChip.stallHeadline.includes('Pulled from merge train 2 times'), stallAndChip.stallHeadline);
-    assert.deepEqual(stallAndChip.stallActions, ['Retry', 'Details', 'Park', 'Defer 4h']);
+    assert.deepEqual(stallAndChip.stallActions, ['Retry', 'Unblock', 'Details', 'Park', 'Defer 4h']);
     assert.ok(
       stallAndChip.chipDisplay === 'block' || stallAndChip.chipDisplay === 'inline-block',
       `expected block/inline-block (not flex) for ellipsis, got ${stallAndChip.chipDisplay}`,
@@ -608,7 +633,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     await pressKey('/', 'Slash');
     assert.equal(await evalJs<number>(`window.__t183.searchOpens.length`), 1);
     await pressKey('3', 'Digit3');
-    assert.equal(await evalJs<string>(`window.__t183.board.getActiveTab()`), 'global', 'key 3 is unbound');
+    assert.equal(await evalJs<string>(`window.__t183.board.getActiveTab()`), 'pipeline', 'key 3 switches to pipeline');
+    await pressKey('1', 'Digit1');
+    await waitFor(`Boolean(document.querySelector('[data-task-id="t-stall"]'))`, 'back on Global after key 1');
+    assert.equal(await evalJs<string>(`window.__t183.board.getActiveTab()`), 'global');
 
     // 4. Inline Reply toggles in place, 1-tap stalled Retry locks only its own card (no click-through), and concurrent Approve succeeds.
     holdStallPatch = true;
@@ -668,7 +696,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     assert.equal(decideSnap.retryLoading, true);
     assert.equal(decideSnap.retryDisabled, false);
     assert.equal(decideSnap.inspectDisabled, false);
-    assert.deepEqual(decideSnap.stallDisabled, ['Defer 4h', 'Park']);
+    assert.deepEqual(decideSnap.stallDisabled, ['Defer 4h', 'Park', 'Unblock']);
     assert.equal(decideSnap.otherDisabled, 0, 'sibling Needs You cards stay unlocked');
 
     // Real pointer click on disabled Defer must not fall through to open the task drawer.
@@ -2172,6 +2200,148 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       holdMutationPaths = new Set();
       mockInboxItems = [];
       mockApprovals = [];
+    }
+  });
+
+  it('task-fw-c4040adaa46c3252: renders Unblock lead-nudge on stalled/blocked cards & detail with 0ms morph, rollback, >=44px targets & 0px overflow', async () => {
+    const now = Date.now();
+    emptyNeedsYou = false;
+    mutations.length = 0;
+    errors.length = 0;
+    heldMutations.length = 0;
+    holdMutationPaths = new Set(['/api/tasks/t-quiet-rev/nudge', '/api/tasks/t-dep-blk/nudge']);
+    mockExtraTasks = [
+      {
+        id: 't-quiet-rev', title: 'Quiet review awaiting sign-off', status: 'in_review', priority: 1, version: 4,
+        areas: ['eval'], dispatched_worker: 'agent:worker-quiet', active_form: 'Awaiting delta review on chg-42',
+        steps: ['[x] s1', '[x] s2'], updated_at: now - 3 * 3_600_000, attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'No task update for 3h while in review (30m threshold)',
+          unblocks_count: 0, since_ms: now - 3 * 3_600_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_review', label: 'Quiet in review', sla_ms: 1_800_000 },
+          inline_actions: ['defer', 'park'],
+        },
+      },
+      {
+        id: 't-ext-blk', title: 'External failure blocked stall', status: 'blocked', blocked_kind: 'external',
+        blocked_reason: 'Upstream registry timeout', priority: 1, version: 2, areas: ['ui'],
+        updated_at: now - 600_000, attention_reason: 'stalled',
+        attention: {
+          reason: 'stalled', ask: 'Blocked on an external failure',
+          unblocks_count: 1, since_ms: now - 600_000, stall_kind: 'retry_capped',
+          stall: { stage: 'external', label: 'External failure', cause: 'Upstream registry timeout' },
+          inline_actions: ['unblock', 'retry', 'park', 'defer'],
+        },
+      },
+    ];
+    try {
+      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await send('Page.navigate', { url: `${origin}/?view=tasks&tab=global` });
+      await waitFor(`Boolean(document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]') && document.querySelector('[data-task-id="t-dep-blk"] [data-action="nudge-unblock"]'))`, 'nudge buttons rendered');
+
+      const labels = await evalJs<{ quiet: string[]; ext: string[] }>(`({
+        quiet: [...document.querySelectorAll('[data-task-id="t-quiet-rev"] .imp-tasks-options-row imp-button')].map((b) => b.textContent.trim()),
+        ext: [...document.querySelectorAll('[data-task-id="t-ext-blk"] .imp-tasks-options-row imp-button')].map((b) => b.textContent.trim()),
+      })`);
+      assert.deepEqual(labels.quiet, ['Details', 'Unblock', 'Defer 4h', 'Park']);
+      assert.deepEqual(labels.ext, ['Resume', 'Unblock', 'Retry', 'Details', 'Park', 'Defer 4h']);
+
+      const auditVp = async (width: number, height: number, mobile: boolean, tag: string) => {
+        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const g = await evalJs<{ docOv: number; scOv: number; small: string[]; count: number }>(`(() => {
+          const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+          const btns = [...document.querySelectorAll('.imp-tasks-options-row > imp-button')];
+          const small = [];
+          let count = 0;
+          for (const b of btns) {
+            const r = b.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (b.dataset.action === 'nudge-unblock') count += 1;
+            if (${mobile} && (r.width < 43.5 || r.height < 43.5)) small.push(b.dataset.action + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+          return {
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            scOv: sc ? sc.scrollWidth - sc.clientWidth : 0,
+            small,
+            count,
+          };
+        })()`);
+        assert.ok(g.docOv <= 0, `${tag} docOv=${g.docOv}`);
+        assert.ok(g.scOv <= 0, `${tag} scOv=${g.scOv}`);
+        assert.deepEqual(g.small, [], `${tag} touch targets < 44px`);
+        assert.ok(g.count >= 1, `${tag} visible nudge button`);
+      };
+      await auditVp(375, 812, true, 'nudge-375');
+      await auditVp(443, 862, true, 'nudge-443');
+      if (process.env['IMP_NUDGE_SHOT_DIR']) {
+        mkdirSync(process.env['IMP_NUDGE_SHOT_DIR'], { recursive: true });
+        await evalJs(`document.querySelector('[data-task-id="t-quiet-rev"]').scrollIntoView({ block: 'start' })`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${process.env['IMP_NUDGE_SHOT_DIR']}/nudge-443.png`, Buffer.from(s.data, 'base64'));
+      }
+      await auditVp(1440, 900, false, 'nudge-1440');
+
+      // 0ms click -> Nudged + disabled + preserveDom + overlay intact -> 500 rollback -> danger -> retry 200 -> ok.
+      const n0 = await evalJs<{ sameCard: boolean; sameBtn: boolean; text: string; dis: boolean; hasOv: boolean; tone: string }>(`(() => {
+        const card = document.querySelector('[data-task-id="t-quiet-rev"]');
+        const btn = card.querySelector('[data-action="nudge-unblock"]');
+        btn.click();
+        btn.click();
+        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
+        window.__tNudge = t;
+        return {
+          sameCard: card === document.querySelector('[data-task-id="t-quiet-rev"]'),
+          sameBtn: btn === card.querySelector('[data-action="nudge-unblock"]'),
+          text: btn.textContent.trim(),
+          dis: btn.disabled,
+          hasOv: Boolean(btn.querySelector(':scope > [data-part="overlay"]')),
+          tone: t?.tone ?? '',
+        };
+      })()`);
+      assert.deepEqual(n0, { sameCard: true, sameBtn: true, text: 'Nudged', dis: true, hasOv: true, tone: 'info' });
+      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(heldMutations.length, 1, 'double-tap sends 1 POST');
+      assert.ok(typeof heldMutations[0]!.body['client_op_id'] === 'string');
+      heldMutations.shift()!.reply(500, { ok: false, error: 'nudge boom' });
+      await waitFor(`document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]')?.textContent.trim() === 'Unblock' && window.__tNudge?.tone === 'danger'`, 'nudge 500 rollback');
+
+      await evalJs(`(() => {
+        document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]').click();
+        window.__tNudge2 = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
+      })()`);
+      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
+      const nudgedAt = Date.now();
+      mockExtraTasks = mockExtraTasks.map((t) => t['id'] === 't-quiet-rev' ? { ...t, version: 5, last_nudged_at_ms: nudgedAt } : t);
+      heldMutations.shift()!.reply(200, { ok: true, nudged: true, cooldown: false, last_nudged_at_ms: nudgedAt, node_version: 5 });
+      await waitFor(`window.__tNudge2?.tone === 'ok' && document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]')?.textContent.trim() === 'Nudged'`, 'nudge 200 settle');
+      assert.equal(await evalJs<boolean>(`document.querySelector('[data-task-id="t-quiet-rev"] [data-action="nudge-unblock"]').disabled`), true);
+
+      // Detail drawer for blocked task exposes Unblock and nudges at 0ms -> 409 warn rollback.
+      await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'global', task: 't-dep-blk' })`);
+      await waitFor(`Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-blocker [data-action="nudge-unblock"]'))`, 'detail blocker Unblock');
+      await auditVp(1440, 900, false, 'nudge-detail-1440');
+      if (process.env['IMP_NUDGE_SHOT_DIR']) {
+        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${process.env['IMP_NUDGE_SHOT_DIR']}/nudge-1440.png`, Buffer.from(s.data, 'base64'));
+      }
+      const d0 = await evalJs<{ text: string; dis: boolean; tone: string }>(`(() => {
+        document.querySelector('#pane-task-detail .imp-tasks-detail-blocker [data-action="nudge-unblock"]').click();
+        const b = document.querySelector('#pane-task-detail .imp-tasks-detail-blocker [data-action="nudge-unblock"]');
+        const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
+        window.__tDetN = t;
+        return { text: b?.textContent.trim() ?? '', dis: Boolean(b?.disabled), tone: t?.tone ?? '' };
+      })()`);
+      assert.deepEqual(d0, { text: 'Nudged', dis: true, tone: 'info' });
+      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
+      heldMutations.shift()!.reply(409, { ok: false, error: 'closed' });
+      await waitFor(`document.querySelector('#pane-task-detail .imp-tasks-detail-blocker [data-action="nudge-unblock"]')?.textContent.trim() === 'Unblock' && window.__tDetN?.tone === 'warn'`, 'detail nudge 409 rollback');
+      assert.deepEqual(errors.filter((e) => !e.includes('500') && !e.includes('409')), []);
+    } finally {
+      while (heldMutations.length > 0) heldMutations.shift()!.reply(200, { ok: true });
+      holdMutationPaths = new Set();
+      mockExtraTasks = [];
     }
   });
 });

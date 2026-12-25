@@ -19,13 +19,36 @@
       pointer-events: none;
     }
     :scope[hidden] { display: none; }
+    :scope:not([data-peeking])[data-slide-state='entering'] { z-index: var(--imp-z-raised); }
+    :scope[data-slide-state='exiting'] {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      inline-size: var(--_slide-sz, 100%);
+      block-size: 100%;
+      z-index: var(--imp-z-float);
+      pointer-events: none;
+      visibility: visible;
+      border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+    :scope[data-slide-state='exiting'][data-slide-side='start'] {
+      inset-inline: 0 auto;
+      border-inline-start: 0;
+      border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+    :scope[data-slide-state='exiting']:is([data-slide-side='top'], [data-slide-side='bottom']) {
+      inset-inline: 0;
+      inset-block: 0 auto;
+      inline-size: 100%;
+      block-size: var(--_slide-sz, 100%);
+      border-inline: 0;
+    }
+    :scope[data-slide-state='exiting'][data-slide-side='bottom'] { inset-block: auto 0; }
 
-    /* Quiet docked grab pill: zero titlebar height, reveals on hover/:focus-within/coarse. */
     :scope:not([data-free-float]) > [data-part='grab-bar'] {
       position: absolute;
       inset-block-start: var(--imp-space-0h);
-      inset-inline-start: 0;
-      inset-inline-end: 0;
+      inset-inline: 0;
       display: flex;
       justify-content: center;
       pointer-events: none;
@@ -63,11 +86,12 @@
     :scope:not([data-free-float]) > [data-part='grab-bar'] [data-part='title'],
     :scope:not([data-free-float]) > [data-part='grab-bar'] > [data-part='dock'] { display: none; }
 
-    /* Free-floating PiP: compact reachable grab + dock header, --imp-surface-overlay + --imp-shadow-2. */
     :scope[data-free-float] {
       position: absolute;
       z-index: var(--imp-z-float);
       max-inline-size: none;
+    }
+    :scope:is([data-free-float], [data-anchored-float]) {
       background: var(--imp-surface-overlay);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);
@@ -139,13 +163,6 @@
       outline-offset: 1px;
     }
 
-    /* Anchored float dock (e.g. bottom-center command bar). */
-    :scope[data-anchored-float] {
-      background: var(--imp-surface-overlay);
-      border: var(--imp-border-width) solid var(--imp-border);
-      border-radius: var(--imp-radius-lg);
-      box-shadow: var(--imp-shadow-2);
-    }
     :scope:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: -2px; }
 
     @media (any-pointer: coarse) {

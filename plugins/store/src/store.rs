@@ -707,12 +707,29 @@ impl Store {
     pub fn subscribe_all(&self) -> Result<StoreSubscription, String> {
         Ok(self.backend.subscribe_all())
     }
+    /// Subscribes with a validated server-side [`crate::pubsub::WatchFilter`] (prefix/tag
+    /// include/exclude lists; fail-closed on malformed filter entries).
+    pub fn subscribe_filtered(
+        &self,
+        hs: Option<&[Handle]>,
+        filter: &crate::pubsub::WatchFilter,
+    ) -> Result<StoreSubscription, String> {
+        let norm = filter.normalized()?;
+        if norm.is_empty() {
+            return match hs {
+                Some(h) => self.subscribe(h),
+                None => self.subscribe_all(),
+            };
+        }
+        Ok(self.backend.subscribe_filtered(hs, &norm))
+    }
     rd_fn!(Node, node_get(id: &str) -> Option<Node> => StoreRead::Node { id: id.into() });
     rd_fn!(Nodes, node_query(q: NodeQuery) -> Vec<Node> => StoreRead::Nodes {
         owner: q.owner,
         tags: q.tags,
         any_tags: q.any_tags,
         exclude_tags: q.exclude_tags,
+        order_by: None,
         limit: q.limit,
     });
     rd_fn!(TagCounts, tag_counts(prefix: Option<&str>) -> Vec<TagCount> => StoreRead::TagCounts {

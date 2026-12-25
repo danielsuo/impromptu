@@ -42,6 +42,27 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     place on settle (`Undo` where `two-way`, rollback + error/conflict toast on
     failure); gate `one-way` actions behind `<imp-confirm-gate>` first
     (`ui/skills/ui-interactions/SKILL.md`).
+-   **High-density UI by default**: Keep repeating list/suite/table rows to 1
+    line (`<= 40px`) on desktop and `<= 2` lines (`<= 56px`) on mobile with
+    details on demand (disclosure/drawer/sheet, never 3–4 stacked metadata rows,
+    kickers, or nested cards), `20–24px` read-only badges, collapsed-by-default
+    passing/idle/secondary sections, and single-row pinned chrome leaving
+    `>= 65%` mobile (`375x812`/`443x862`) and `>= 75%` desktop (`1440x900`)
+    height for content; meet `>= 44x44px` coarse hit targets via whole-row tap,
+    `::after` hit-slop, or transparent-border `padding-box` (never inflated
+    visual padding), preserving `>= 11px` (`--imp-fs-2xs`), WCAG AA, and
+    `--imp-density`/`--imp-text-scale` scaling (`specs/visual-style.md`,
+    `ui/skills/ui-craft/SKILL.md`).
+-   **UI Generalization Check**: Before scoping or editing any UI change, record
+    a mandatory 2-line check: (1) *Sibling scan* — grep all `plugins/*/ui/` for
+    every other view sharing the element or interaction; (2) *Abstraction call*
+    — reuse/extend the owning shared primitive (`specs/visual-style.md` §7),
+    extract one into `ui/components/` or `ui/core/` on the rule of two (`>= 2`
+    views; never speculative 1-caller wrappers or cross-plugin `plugins/<a>/ui`
+    -> `plugins/<b>/ui` imports), or stay local with a 1-line domain-unique
+    rationale. Split large migrations into shared-primitive-first plus an
+    immediately queued sibling-adoption slice; graduate any `2x`-repeated UI
+    feedback into a shared primitive + verifier check.
 -   Full architecture, coordination axioms, UI, and flywheel operational
     contract lives in `plugins/flywheel/skills/flywheel/SKILL.md` (with
     `plugins/flywheel/skills/flywheel/references/`).

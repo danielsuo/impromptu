@@ -13,8 +13,8 @@ use impromptu_store::{
     QueryTagsReq, TagOpError, TagSummary,
 };
 use impromptu_swarm::{
-    find_similar_tags_and_nodes, merge_tags, validate_waiting_before_commit_async,
-    validate_waiting_tag, MergeTagsReq,
+    find_similar_tags_and_nodes, merge_tags, validate_message_view_before_commit_async,
+    validate_waiting_before_commit_async, validate_waiting_tag, MergeTagsReq,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -226,6 +226,7 @@ pub(crate) async fn handle_post_tags_apply(
         }
         let sf = Some(target.store.scoped_state_fn(&actor));
         validate_waiting_before_commit_async(&actor, &check_ops, &sf).await.map_err(ApiErr::bad)?;
+        validate_message_view_before_commit_async(&check_ops, &sf).await.map_err(ApiErr::bad)?;
         rbac.validate_commit(&actor, &check_ops, &Value::Null, &sf)
             .await
             .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
@@ -271,6 +272,7 @@ pub(crate) async fn handle_post_tags_apply(
     }
     let sf = Some(target.store.scoped_state_fn(&actor));
     validate_waiting_before_commit_async(&actor, &check_ops, &sf).await.map_err(ApiErr::bad)?;
+    validate_message_view_before_commit_async(&check_ops, &sf).await.map_err(ApiErr::bad)?;
     rbac.validate_commit(&actor, &check_ops, &Value::Null, &sf)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;

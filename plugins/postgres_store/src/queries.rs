@@ -27,6 +27,7 @@ pub(crate) async fn read_single_tx(
             tags,
             any_tags,
             exclude_tags,
+            order_by,
             limit,
         } => {
             let owner = opt_trimmed_str(owner.as_deref());
@@ -56,11 +57,9 @@ pub(crate) async fn read_single_tx(
                 params.push(PgValue::text_array(excl_tags));
                 sql.push_str(&format!(" AND NOT (tags && ${})", params.len()));
             }
+            let ord = order_by.unwrap_or_default().sql_order_clause();
             params.push(PgValue::int64(lim));
-            sql.push_str(&format!(
-                " ORDER BY updated_at DESC, id ASC LIMIT ${}",
-                params.len()
-            ));
+            sql.push_str(&format!(" ORDER BY {ord} LIMIT ${}", params.len()));
             let rows = tx.query(&sql, &params).await?;
             Ok(R::Nodes(
                 rows.iter().map(row_to_node).collect::<Result<_, _>>()?,

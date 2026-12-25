@@ -4131,7 +4131,11 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     );
     assert.match(quotaCss, /:scope\s*>\s*:not\(imp-models-quota-drawer\)\s*\{[^}]*flex-shrink:\s*0;/s);
     assert.match(drawerCss, /overflow-y:\s*auto;[^}]*touch-action:\s*pan-y;/s);
-    assert.match(drawerCss, /:scope\s*>\s*:not\(\.imp-drawer-edge\)\s*\{\s*flex-shrink:\s*0;\s*\}/s);
+    assert.doesNotMatch(drawerCss, /:scope\s*>\s*(?:\*|:not\([^)]*\))\s*\{\s*flex-shrink:\s*0;/s);
+    assert.match(
+      drawerCss,
+      /\.imp-drawer-head,\s*:scope\s*>\s*\[data-slot='header'\],\s*:scope\s*>\s*\[data-slot='actions'\],\s*:scope\s*>\s*\[data-slot='footer'\]\s*\{\s*flex-shrink:\s*0;\s*\}/s,
+    );
   });
 
   it('task-17: mobile compact-slots Refresh CSS preserves <imp-button> spinner overlay and refresh controls bind imp-action', () => {
@@ -5284,6 +5288,53 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     const quotaCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'quota.css'), 'utf8');
     assert.match(quotaCss, /\[data-part='dial-pct'\]\s*\{[^}]*min-inline-size:\s*72%;/s);
     assert.match(quotaCss, /scrollbar-gutter:\s*stable;/);
+  });
+
+  it('keeps quota dial readout centering owned by quota.css with zero cross-plugin dial-pct overrides', () => {
+    const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const quotaCss = stripComments(readFileSync(join(UI_DIR, 'quota.css'), 'utf8'));
+    const stageRule = /\[data-part='dial-stage'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    assert.match(stageRule, /inline-size:\s*var\(--imp-space-8\);/);
+    assert.match(stageRule, /block-size:\s*var\(--imp-space-8\);/);
+    assert.match(stageRule, /place-items:\s*center;/);
+    assert.match(stageRule, /contain:\s*layout style;/);
+
+    const pctRule = /\[data-part='dial-pct'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    assert.match(pctRule, /display:\s*block;/);
+    assert.match(pctRule, /text-align:\s*center;/);
+    assert.match(pctRule, /min-inline-size:\s*72%;/);
+    assert.match(pctRule, /font-variant-numeric:\s*tabular-nums lining-nums;/);
+    assert.match(pctRule, /direction:\s*ltr;/);
+    assert.match(pctRule, /unicode-bidi:\s*isolate;/);
+    assert.match(pctRule, /font-size:\s*min\(var\(--imp-fs-2xs\),\s*calc\(var\(--imp-space-8\)\s*\*\s*11\s*\/\s*32\)\);/);
+
+    const emptyRule = /\[data-part='dial-pct'\]\[data-empty\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    assert.match(emptyRule, /letter-spacing:\s*0;/);
+    const symRule = /\[data-part='dial-pct-sym'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    assert.match(symRule, /letter-spacing:\s*0;/);
+    assert.match(symRule, /line-height:\s*0;/);
+    assert.doesNotMatch(quotaCss, /\[data-part=['"]dial-pct-num['"]\]\s*\{[^}]*(?:min-inline-size|text-align:\s*(?:end|right))/s);
+
+    const pluginsDir = join(REPO_ROOT, 'plugins');
+    for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
+      if (!plugin.isDirectory() || plugin.name === 'models') continue;
+      const uiDir = join(pluginsDir, plugin.name, 'ui');
+      let entries: string[] = [];
+      try {
+        entries = readdirSync(uiDir);
+      } catch {
+        continue;
+      }
+      for (const file of entries) {
+        if (!file.endsWith('.css')) continue;
+        const css = stripComments(readFileSync(join(uiDir, file), 'utf8'));
+        assert.doesNotMatch(
+          css,
+          /data-part=['"]dial-(?:stage|pct|pct-num|pct-sym|track|arc)['"]/,
+          `plugins/${plugin.name}/ui/${file} must not override models.quota_pill dial internals`,
+        );
+      }
+    }
   });
 });
 

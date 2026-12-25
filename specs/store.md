@@ -186,3 +186,12 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     `VACUUM` + `wal_checkpoint(TRUNCATE)`, and dropping or closing a store (and
     any attached siblings) stops the WAL watcher and closes all pooled reader
     file descriptors before the primary connection.
+-   **Inline `node.put` payloads & batched UI reads**: `node.put` `StoreEvent`
+    payloads inline node `body` JSON up to `16 KiB` and set
+    `body_omitted: true` above that cap so SSE subscribers apply typical
+    commits with zero follow-up `Node` fetches and coalesce any omitted-body or
+    concurrent entity/scoped-edge reads into repeatable-read
+    `StoreRead::Snapshot` batches (enforced alongside `0` full-store `Edges`
+    dumps and `<= 2` warm boot/reconnect `POST /api/read` calls by
+    `verifiers/perf_ratchet.sh` and
+    `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).

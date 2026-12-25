@@ -297,7 +297,7 @@ pub(crate) fn reply_payload_hash(store_id: &str, req: &ReplyReq) -> String {
     to_sorted.sort();
     let mut waiting_sorted = req.waiting_on.clone();
     waiting_sorted.sort();
-    sha256_hex_json(&json!({
+    let mut payload = json!({
         "op": "reply.send",
         "store_id": store_id,
         "thread_id": req.thread_id,
@@ -306,7 +306,9 @@ pub(crate) fn reply_payload_hash(store_id: &str, req: &ReplyReq) -> String {
         "to": to_sorted,
         "waiting_on": waiting_sorted,
         "body": req.body,
-    }))
+    });
+    if let Some(ref sv) = req.source_view { payload["source_view"] = json!(sv); }
+    sha256_hex_json(&payload)
 }
 
 #[cfg(test)]
@@ -353,6 +355,10 @@ mod tests {
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r2));
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r3));
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r4));
+        let r5 = ReplyReq { source_view: Some("tasks".into()), ..r1.clone() };
+        let r6 = ReplyReq { source_view: Some("v_ops".into()), ..r1.clone() };
+        assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r5));
+        assert_ne!(reply_payload_hash("default", &r5), reply_payload_hash("default", &r6));
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("other", &r1));
     }
 }

@@ -273,8 +273,8 @@
     pointer-events: none;
   }
 
-  /* Attachment paperclip action button — mirrors sibling omnibox action buttons, placed left of mic/send. */
-  .imp-wb-attach-btn {
+  .imp-wb-attach-btn,
+  .imp-wb-drafts-btn {
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -294,12 +294,27 @@
     transition-timing-function: var(--imp-ease-standard);
   }
 
-  .imp-wb-attach-btn[hidden] {
+  .imp-wb-attach-btn[hidden],
+  .imp-wb-drafts-btn[hidden] {
     display: none;
   }
 
+  .imp-wb-drafts-btn::after {
+    content: attr(data-count);
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-end: 2px;
+    font-size: var(--imp-fs-2xs);
+    font-weight: var(--imp-fw-semibold);
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--imp-accent-text);
+    pointer-events: none;
+  }
+
   @media (hover: hover) and (pointer: fine) {
-    .imp-wb-attach-btn:not(:disabled):hover {
+    .imp-wb-attach-btn:not(:disabled):hover,
+    .imp-wb-drafts-btn:hover {
       background-color: var(--imp-state-hover);
       color: var(--imp-fg);
     }
@@ -309,7 +324,8 @@
     }
   }
 
-  .imp-wb-attach-btn[aria-expanded='true'] {
+  .imp-wb-attach-btn[aria-expanded='true'],
+  .imp-wb-drafts-btn[aria-current='page'] {
     background-color: var(--imp-surface-3);
     color: var(--imp-fg);
   }
@@ -319,7 +335,8 @@
     transition-duration: var(--imp-duration-instant);
   }
 
-  .imp-wb-attach-btn:focus-visible {
+  .imp-wb-attach-btn:focus-visible,
+  .imp-wb-drafts-btn:focus-visible {
     outline: 2px solid var(--imp-focus-ring);
     outline-offset: 2px;
   }
@@ -329,7 +346,6 @@
     cursor: not-allowed;
   }
 
-  /* Top-Layer anchored attachment tray, source menu & browser popover. */
   .imp-wb-attach-picker {
     --imp-radius-outer: var(--imp-radius-lg);
     --imp-radius-pad: var(--imp-space-2);
@@ -978,6 +994,7 @@
     }
 
     .imp-wb-attach-btn,
+    .imp-wb-drafts-btn,
     .imp-wb-attach-icon-btn {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);
@@ -988,9 +1005,6 @@
       min-block-size: var(--imp-touch-min);
     }
 
-    /* base.css already enforces a >=44px button floor on coarse pointers; match the
-       chip height (without negative-inset ::after) so wrapped chips never overlap or
-       intercept taps on adjacent remove, retry, or cancel controls. */
     .imp-wb-attach-chip {
       block-size: max(var(--imp-touch-min), var(--imp-control-xs));
       padding-inline-start: var(--imp-space-2);
@@ -1065,7 +1079,6 @@
     }
   }
 
-  /* Active page-filter pill strip (0px when inactive) above the docked omnibox. */
   .imp-wb-active-filters {
     display: flex;
     flex: none;

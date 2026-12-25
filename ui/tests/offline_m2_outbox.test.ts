@@ -45,7 +45,9 @@ const [
   stateMod,
   memMod,
   widgetsMod,
-  wb,
+  wbIndex,
+  wbOmnibox,
+  wbFeedback,
   swarm,
   swarmBus,
   swarmRx,
@@ -59,6 +61,8 @@ const [
   import('@imp/core/transports/memory'),
   import('@imp/core/widgets'),
   import('../../plugins/workbench/ui/index.ts'),
+  import('../../plugins/workbench/ui/omnibox.ts'),
+  import('../../plugins/workbench/ui/feedback.ts'),
   import('../../plugins/swarm/ui/index.ts'),
   import('../../plugins/swarm/ui/bus.ts'),
   import('../../plugins/swarm/ui/reactions.ts'),
@@ -67,6 +71,7 @@ const [
   import('../../plugins/swarm/ui/message_status.ts'),
   import('../../plugins/tasks/ui/index.ts'),
 ]);
+const wb = { ...wbIndex, ...wbOmnibox };
 
 type StoreBag = { keyPath: string | null; idx: Map<string, string>; rows: Map<string, unknown> };
 
@@ -263,6 +268,7 @@ async function openSession(opts: {
   readonly transport: import('@imp/core/state').SyncTransport;
   readonly caches?: CacheStorage;
   readonly allowLegacyMigration?: boolean;
+  readonly legacySweepDelayMs?: number;
   readonly authRequired?: boolean;
   readonly maxStagedBlobs?: number;
   readonly maxStagedBlobsBytes?: number;
@@ -289,6 +295,8 @@ async function openSession(opts: {
     storeId: 'default',
     ...(opts.authRequired !== undefined ? { authRequired: opts.authRequired } : {}),
     ...(opts.allowLegacyMigration !== undefined ? { allowLegacyMigration: opts.allowLegacyMigration } : {}),
+    ...(opts.legacySweepDelayMs !== undefined ? { legacySweepDelayMs: opts.legacySweepDelayMs } : {}),
+    signal: ac.signal,
     getActiveViewId: () => 'chat',
   });
   const state = stateMod.createState({
@@ -358,6 +366,7 @@ describe('Offline M2.3–M2.5 unified causal outbox integration', () => {
       transport: tr,
       caches: fc.caches,
       allowLegacyMigration: true,
+      legacySweepDelayMs: 0,
     });
     assert.equal(fake.dbs.has('impromptu-workbench-v1'), false);
     assert.equal(fake.dbs.has('imp-ui-v1:old:default'), false);
@@ -382,11 +391,139 @@ describe('Offline M2.3–M2.5 unified causal outbox integration', () => {
       transport: tr,
       authRequired: true,
       allowLegacyMigration: false,
+      legacySweepDelayMs: 0,
     });
     assert.equal(fake2.dbs.has('impromptu-workbench-v1'), false);
     assert.equal(s2.state.outbox.peek().length, 0);
     assert.deepEqual(Object.keys(await s2.cache.listDrafts()), []);
     s2.close();
+  });
+
+  it('1b. defers indexedDB.databases() legacy sweep to >= 5s requestIdleCallback with setTimeout fallback and clean dispose', async () => {
+    assert.ok(wb.LEGACY_IDB_SWEEP_DELAY_MS >= 5_000);
+    const wrapFactory = (base: IDBFactory) => {
+      let calls = 0;
+      const orig = base.databases.bind(base);
+      const factory = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+        databases: async () => { calls++; return orig(); },
+      }) as IDBFactory;
+      return { factory, getCalls: () => calls };
+    };
+
+    // (a) Default delay schedules >= 5000ms timer, 0 eager databases() calls on load(),
+    //     and dispose() cancels before it ever runs.
+    const seenDelays: number[] = [];
+    const clearedIds = new Set<unknown>();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const fakeA = makeFakeIdb();
+    const wA = wrapFactory(fakeA.factory);
+    const acA = new AbortController();
+    const idbA = idbMod.createIdbStorage({ instanceId: 'inst_idle_a', principalHash: 'a'.repeat(32), storeId: 'default', indexedDB: wA.factory, signal: acA.signal });
+    const stA = wb.createWorkbenchIdbStateStorage({
+      idb: idbA,
+      indexedDB: wA.factory,
+      storeId: 'default',
+      signal: acA.signal,
+      getActiveViewId: () => 'chat',
+    });
+    let sweepHandle: unknown = null;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      const h = origSetTimeout(fn, ms, ...rest);
+      if (typeof ms === 'number' && ms >= 5_000) { seenDelays.push(ms); sweepHandle = h; }
+      return h;
+    }) as typeof globalThis.setTimeout;
+    globalThis.clearTimeout = ((h?: ReturnType<typeof setTimeout>) => {
+      clearedIds.add(h);
+      return origClearTimeout(h);
+    }) as typeof globalThis.clearTimeout;
+    try {
+      await stA.load('chat');
+      assert.equal(wA.getCalls(), 0, 'load() must not call indexedDB.databases() eagerly');
+      assert.deepEqual(seenDelays, [wb.LEGACY_IDB_SWEEP_DELAY_MS]);
+      stA.dispose();
+      assert.equal(clearedIds.has(sweepHandle), true, 'dispose() must clear pending sweep timer');
+      assert.equal(wA.getCalls(), 0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      acA.abort();
+      idbA.close();
+    }
+
+    // (b) After delay, runs inside requestIdleCallback; aborting while idle-queued cancels it.
+    const fakeB = makeFakeIdb();
+    const wB = wrapFactory(fakeB.factory);
+    const acB = new AbortController();
+    let idleCb: (() => void) | null = null;
+    const cancelledIdle: number[] = [];
+    const idbB = idbMod.createIdbStorage({ instanceId: 'inst_idle_b', principalHash: 'b'.repeat(32), storeId: 'default', indexedDB: wB.factory, signal: acB.signal });
+    const stB = wb.createWorkbenchIdbStateStorage({
+      idb: idbB,
+      indexedDB: wB.factory,
+      storeId: 'default',
+      legacySweepDelayMs: 15,
+      idleTarget: {
+        requestIdleCallback: (cb) => { idleCb = cb; return 42; },
+        cancelIdleCallback: (id) => { cancelledIdle.push(id); },
+      },
+      signal: acB.signal,
+      getActiveViewId: () => 'chat',
+    });
+    await stB.load('chat');
+    assert.equal(wB.getCalls(), 0);
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(typeof idleCb, 'function', 'expected requestIdleCallback scheduling');
+    assert.equal(wB.getCalls(), 0, 'must wait for idle callback');
+    acB.abort();
+    assert.deepEqual(cancelledIdle, [42], 'abort must cancel queued idle callback');
+    idleCb!();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(wB.getCalls(), 0, 'cancelled idle callback must not sweep');
+    idbB.close();
+
+    // (c) Without requestIdleCallback (Safari/WebKit/Node), falls back to setTimeout and sweeps
+    //     without clobbering outbox entries enqueued during the delay window.
+    const fakeC = makeFakeIdb();
+    fakeC.seedLegacyWorkbench(
+      { omni: { text: 'late draft', attachments: [], updatedMs: 1 } },
+      [{ clientOpId: 'leg-late', target: { kind: 'omni' }, body: 'old', status: 'queued', createdMs: 1 }],
+    );
+    fakeC.dbs.set('imp-ui-v1:orphan', { stores: new Map(), conns: new Set() });
+    const wC = wrapFactory(fakeC.factory);
+    const idbC = idbMod.createIdbStorage({ instanceId: 'inst_idle_c', principalHash: 'c'.repeat(32), storeId: 'default', indexedDB: wC.factory });
+    const stC = wb.createWorkbenchIdbStateStorage({
+      idb: idbC,
+      indexedDB: wC.factory,
+      storeId: 'default',
+      allowLegacyMigration: true,
+      legacySweepDelayMs: 15,
+      idleTarget: null,
+      getActiveViewId: () => 'chat',
+    });
+    await stC.load('chat');
+    assert.equal(wC.getCalls(), 0);
+    await idbC.saveOutbox([{
+      clientOpId: 'fresh-1',
+      storeId: 'default',
+      door: 'two-way',
+      dependsOn: [],
+      preconditions: [],
+      ops: [],
+      baseSnapshot: {},
+      status: 'queued',
+      attempts: 0,
+      createdAt: 500,
+      label: 'fresh',
+    }]);
+    for (let i = 0; i < 40 && fakeC.dbs.has('imp-ui-v1:orphan'); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(wC.getCalls(), 1);
+    assert.equal(fakeC.dbs.has('imp-ui-v1:orphan'), false);
+    assert.equal(fakeC.dbs.has('impromptu-workbench-v1'), false);
+    assert.deepEqual((await idbC.loadOutbox()).map((e) => e.clientOpId), ['fresh-1']);
+    stC.close();
   });
 
   it('2. persists drafts in drafts store across reload, preserves feedback:active, merges pre-hydration writes, and scopes BC', async () => {
@@ -637,7 +774,7 @@ describe('Offline M2.3–M2.5 unified causal outbox integration', () => {
     const imgId = sha256(imgBytes);
 
     const s1 = await openSession({ factory: fake.factory, instanceId: 'inst_fb', transport: offTr });
-    const entry = await wb.enqueueFeedbackSubmit({
+    const entry = await wbFeedback.enqueueFeedbackSubmit({
       state: s1.state,
       cache: s1.cache,
       req: {
@@ -658,7 +795,7 @@ describe('Offline M2.3–M2.5 unified causal outbox integration', () => {
     // Cancel releases a separate feedback's pinned screenshot.
     const cBytes = Buffer.from([1, 2, 3, 99]);
     const cId = sha256(cBytes);
-    await wb.enqueueFeedbackSubmit({
+    await wbFeedback.enqueueFeedbackSubmit({
       state: s1.state,
       cache: s1.cache,
       req: {
@@ -695,7 +832,7 @@ describe('Offline M2.3–M2.5 unified causal outbox integration', () => {
     const s2 = await openSession({ factory: fake.factory, instanceId: 'inst_fb', transport: wrapped });
     s2.state.registerActionExecutor(
       wb.ACTION_FEEDBACK_SUBMIT,
-      wb.createFeedbackSubmitExecutor({
+      wbFeedback.createFeedbackSubmitExecutor({
         submit: (req) => backend.submitFeedback(req),
         getLastSeq: () => s2.state.sync.peek().lastSeq,
       }),

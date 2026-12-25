@@ -1,21 +1,38 @@
 //! SSE event streaming (`/api/events`, `/api/agents/{id}/trajectory`) and trace tailer.
 
+use crate::api_inbox::load_pending_tool_access_nodes;
+use crate::api_tasks::{compute_tasks_summary_for_server, TasksSummaryEnvelope};
+use crate::api_tasks_view::ViewerIdentity;
+use crate::chrome_summary::{
+    classify_chrome_extras_event, parse_sse_trace_filter, splice_chrome_summary_frame,
+    ChromeExtrasDirty, ChromeExtrasState, ChromeExtrasWatch, SseTraceFilter,
+};
 use crate::multistore::{
     mounted_stores_json, resolve_stores_filter, tag_value_store_id, MountedStore,
 };
+use crate::plugins::disabled_plugin_names_or_warn_with_stamp;
 use crate::server::{blocking, hdr, parse_u64, req_str, ActiveStore, ApiErr, AppState};
+use crate::ServerConfig;
+use crate::services::UiReadCache;
+use crate::tasks_cache::{
+    encode_json_payload, is_tasks_cache_ignorable_event, record_watched_if_prefixed,
+    TasksBuildResult, TasksCacheKey, TasksCacheMeta, TasksEndpoint, TasksPreBuildStamp,
+    TasksValidateInput,
+};
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::HeaderMap;
 use axum::response::{sse::*, IntoResponse, Response};
 use impromptu_store::{
-    opt_trimmed, pubsub::event_matches_handles, validate_identifier, Handle, Store,
+    opt_trimmed, pubsub::event_matches_handles, validate_identifier, Handle, Store, WatchFilter,
 };
 use crate::trace_rpc::TraceEntry;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -23,6 +40,109 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(serde::Serialize)]
+struct ChromeSummaryCached<'a> {
+    store_id: &'a str,
+    waiting_count: usize,
+    waiting_for_me_count: usize,
+    open_approvals: usize,
+    active_tasks: usize,
+    tasks: &'a TasksSummaryEnvelope,
+}
+
+/// Single-flight, event-validated compact chrome summary for `/api/events` `event: chrome_summary`.
+/// Returns `(raw_json_bytes_without_seq, watched_node_ids)` so callers deduplicate identical
+/// snapshots in `O(1)` byte comparison and skip unrelated Store commits without spawning tasks.
+async fn compute_chrome_summary_cached(
+    cfg: &ServerConfig,
+    read_cache: &UiReadCache,
+    store_path: &std::path::Path,
+    store_id: &str,
+    store: &Store,
+    viewer: &ViewerIdentity,
+) -> Result<(Bytes, BTreeSet<String>), ApiErr> {
+    let cache_key = TasksCacheKey {
+        store_path: store_path.to_path_buf(),
+        store_id: store_id.to_string(),
+        endpoint: TasksEndpoint::ChromeSummary,
+        viewer: viewer.cache_key(),
+        query: Vec::new(),
+    };
+    let (payload, _) = read_cache
+        .tasks
+        .get_or_build_scoped(
+            cache_key.clone(),
+            || TasksValidateInput {
+                cfg: cfg.clone(),
+                store: store.clone(),
+                store_path: store_path.to_path_buf(),
+                flywheel_running: false,
+            },
+            || {
+                let (cfg, sp, sid, st, viewer) = (
+                    cfg.clone(),
+                    store_path.to_path_buf(),
+                    store_id.to_string(),
+                    store.clone(),
+                    viewer.clone(),
+                );
+                blocking(move || {
+                    let pre = TasksPreBuildStamp::capture(&cfg, &st, &sp)?;
+                    let (enabled, mut c) =
+                        compute_tasks_summary_for_server(&cfg, &st, sid.clone(), &viewer, pre.now_ms)?;
+                    if !enabled {
+                        let (dis, stamp) =
+                            disabled_plugin_names_or_warn_with_stamp(&st, cfg.config_path.as_deref());
+                        c.plugins_stamp = stamp;
+                        let waits_ok = if dis.contains("swarm") {
+                            true
+                        } else if let Ok(snap) = impromptu_swarm::list_active_waits(&st) {
+                            for it in &snap.items {
+                                record_watched_if_prefixed(&mut c.watched_node_ids, &it.node_id);
+                                if it.waiting_on.iter().any(|w| viewer.matches_wait(w)) {
+                                    c.waiting_for_me_count += 1;
+                                }
+                            }
+                            c.waiting_count = snap.items.len();
+                            true
+                        } else {
+                            false
+                        };
+                        let appr_ok = if let Ok(nodes) = load_pending_tool_access_nodes(&st) {
+                            for n in &nodes {
+                                record_watched_if_prefixed(&mut c.watched_node_ids, &n.id);
+                            }
+                            c.envelope.pending_tool_access_count = nodes.len();
+                            true
+                        } else {
+                            false
+                        };
+                        c.cacheable = waits_ok && appr_ok && c.plugins_stamp.is_some();
+                    }
+                    let cached = ChromeSummaryCached {
+                        store_id: &sid,
+                        waiting_count: c.waiting_count,
+                        waiting_for_me_count: c.waiting_for_me_count,
+                        open_approvals: c.envelope.pending_tool_access_count,
+                        active_tasks: c.envelope.summary.active_count,
+                        tasks: &c.envelope,
+                    };
+                    let payload = encode_json_payload(&cached)?;
+                    let meta = c.cacheable.then_some(TasksCacheMeta {
+                        pre,
+                        plugins_stamp: c.plugins_stamp,
+                        watched_node_ids: c.watched_node_ids,
+                        next_expiry_ms: c.next_expiry_ms,
+                        invalidate_when_flywheel_running: false,
+                    });
+                    Ok(TasksBuildResult { payload, meta })
+                })
+            },
+        )
+        .await?;
+    Ok((payload.raw, read_cache.tasks.peek_watched_node_ids(&cache_key)))
+}
 
 fn spawn_sse<Fut: Future<Output = Result<(), ()>> + Send + 'static>(
     f: impl FnOnce(mpsc::Sender<Result<Event, Infallible>>) -> Fut + Send + 'static,
@@ -83,12 +203,28 @@ pub(crate) fn spawn_trace_tailer(
         let mut active = active_rx.borrow_and_update().clone();
         let mut cursor: Option<crate::TraceCursor> = None;
         loop {
-            if trace_tx.receiver_count() == 0 {
+            let mut idle = false;
+            trace_ready.send_if_modified(|g| {
+                if trace_tx.receiver_count() == 0 {
+                    idle = true;
+                    let changed = *g != 0;
+                    *g = 0;
+                    changed
+                } else {
+                    false
+                }
+            });
+            if idle {
                 cursor = None;
-                let _ = trace_ready.send(0);
+                let woken = trace_wake.notified();
+                tokio::pin!(woken);
+                woken.as_mut().enable();
+                if trace_tx.receiver_count() > 0 {
+                    continue;
+                }
                 tokio::select! {
                     _ = stop.cancelled() => break,
-                    _ = trace_wake.notified() => continue,
+                    _ = woken => continue,
                     res = active_rx.changed() => {
                         if res.is_err() { break; }
                         active = active_rx.borrow_and_update().clone();
@@ -127,6 +263,36 @@ pub(crate) fn spawn_trace_tailer(
             }
         }
     });
+}
+
+fn parse_csv_filter_list(q: &HashMap<String, String>, key: &str) -> Result<Vec<String>, ApiErr> {
+    let Some(raw) = q.get(key).map(String::as_str) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.is_empty() && !raw.trim().is_empty() {
+        return Err(ApiErr::bad(format!("{key} must contain at least one non-empty entry")));
+    }
+    Ok(out)
+}
+
+fn parse_sse_watch_filter(q: &HashMap<String, String>) -> Result<Option<WatchFilter>, ApiErr> {
+    let filter = WatchFilter {
+        include_prefixes: parse_csv_filter_list(q, "include_prefixes")?,
+        exclude_prefixes: parse_csv_filter_list(q, "exclude_prefixes")?,
+        include_tags: parse_csv_filter_list(q, "include_tags")?,
+        exclude_tags: parse_csv_filter_list(q, "exclude_tags")?,
+    };
+    if filter.is_empty() {
+        return Ok(None);
+    }
+    filter.normalized().map(Some).map_err(ApiErr::bad)
 }
 
 fn parse_sse_handles(q: &HashMap<String, String>) -> Result<Option<Vec<Handle>>, ApiErr> {
@@ -251,6 +417,7 @@ fn parse_sse_cursors_and_since(
 
 struct SseStoreCursor {
     store_id: String,
+    store_path: PathBuf,
     store: Store,
     store_uid: String,
     schema_version: u64,
@@ -258,6 +425,11 @@ struct SseStoreCursor {
     pending_expected_uid: Option<String>,
     pending_expected_schema: Option<u64>,
     fence_schema: bool,
+    chrome_dirty: bool,
+    last_chrome_raw: Option<Bytes>,
+    last_chrome_dedup: Option<String>,
+    chrome_watched_ids: BTreeSet<String>,
+    chrome_extras: ChromeExtrasState,
     dirty: Arc<AtomicBool>,
     push_live: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -265,15 +437,39 @@ struct SseStoreCursor {
 
 const PUSH_BACKED_SSE_FALLBACK_POLL: Duration = Duration::from_secs(2);
 
+fn is_chrome_safe_watch_filter(f: &WatchFilter) -> bool {
+    // Keep `agent:`/`node:agent:` (which can gain/lose `waiting:*`/`attention:*` tags) and
+    // `exclude_tags` (a task node may also carry an excluded tag) out of the push-bridge filter so
+    // `chrome_summary` always updates immediately; `drain_store_cursor` still suppresses their
+    // `store_event` frames from crossing SSE.
+    const SAFE_PFX: &[&str] = &["blob:", "node:blob:", "lock-", "node:lock-"];
+    f.include_prefixes.is_empty()
+        && f.include_tags.is_empty()
+        && f.exclude_tags.is_empty()
+        && f.exclude_prefixes.iter().all(|p| SAFE_PFX.iter().any(|s| p.starts_with(s)))
+}
+
+fn push_bridge_filter(c: &SseLoopCtx) -> Option<&WatchFilter> {
+    match c.wf.as_ref() {
+        Some(f) if c.emit_chrome_summary && !is_chrome_safe_watch_filter(f) => None,
+        other => other,
+    }
+}
+
 fn spawn_store_push_bridge(
     store: &Store,
     hf: Option<&[Handle]>,
+    wf: Option<&WatchFilter>,
     dirty: Arc<AtomicBool>,
     wake: Arc<Notify>,
     parent_stop: &CancellationToken,
 ) -> (CancellationToken, Arc<AtomicBool>) {
     let cancel = parent_stop.child_token();
-    let sub = hf.map_or_else(|| store.subscribe_all().ok(), |hs| store.subscribe(hs).ok());
+    let sub = match (hf, wf) {
+        (handles, Some(filter)) => store.subscribe_filtered(handles, filter).ok(),
+        (Some(hs), None) => store.subscribe(hs).ok(),
+        (None, None) => store.subscribe_all().ok(),
+    };
     let push_live = Arc::new(AtomicBool::new(
         sub.is_some() && store.backend().is_remote_rpc(),
     ));
@@ -369,12 +565,14 @@ impl SseCursors {
             let (cancel, push_live) = spawn_store_push_bridge(
                 &m.store,
                 c.hf.as_deref(),
+                push_bridge_filter(c),
                 Arc::clone(&dirty),
                 Arc::clone(&self.wake),
                 &self.stream_stop,
             );
             self.entries.push(SseStoreCursor {
                 store_id: m.store_id.clone(),
+                store_path: m.store_path.clone(),
                 store: m.store.clone(),
                 store_uid: meta.store_uid,
                 schema_version: meta.schema_version,
@@ -382,6 +580,11 @@ impl SseCursors {
                 pending_expected_uid,
                 pending_expected_schema,
                 fence_schema,
+                chrome_dirty: c.emit_chrome_summary,
+                last_chrome_raw: None,
+                last_chrome_dedup: None,
+                chrome_watched_ids: BTreeSet::new(),
+                chrome_extras: ChromeExtrasState::new(c.emit_chrome_summary),
                 dirty,
                 push_live,
                 cancel,
@@ -497,6 +700,10 @@ async fn send_resync_frame(
         })
     };
     let ev_id = format_sse_event_id(entries, idx, meta.head_seq);
+    entries[idx].last_chrome_raw = None;
+    entries[idx].last_chrome_dedup = None;
+    entries[idx].chrome_dirty = true;
+    entries[idx].chrome_extras.reset(true);
     sse_send(tx, Some(&ev_id), "resync", &payload).await
 }
 
@@ -630,10 +837,75 @@ fn serialize_sse_store_event(ev: &impromptu_store::StoreEvent, store_id: &str) -
     Some(tag_value_store_id(val, store_id))
 }
 
+async fn flush_chrome_summary(
+    cur: &mut SseStoreCursor,
+    c: &SseLoopCtx,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> Result<(), ()> {
+    if !c.emit_chrome_summary {
+        return Ok(());
+    }
+    let now_ms = impromptu_store::epoch_now_ms();
+    cur.chrome_extras.poll_expiries(&cur.store_path, now_ms);
+    let need_base = cur.chrome_dirty || cur.last_chrome_raw.is_none();
+    let need_extras = cur.chrome_extras.dirty.any();
+    if !need_base && !need_extras {
+        return Ok(());
+    }
+    if need_base {
+        cur.chrome_dirty = false;
+        let Ok((raw, watched)) = compute_chrome_summary_cached(
+            &c.cfg,
+            &c.read_cache,
+            &cur.store_path,
+            &cur.store_id,
+            &cur.store,
+            &c.chrome_viewer,
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        cur.chrome_watched_ids = watched;
+        cur.last_chrome_raw = Some(raw);
+    }
+    if cur.chrome_extras.dirty.any() {
+        let mut extras = cur.chrome_extras.clone();
+        let cfg = c.cfg.clone();
+        let st = cur.store.clone();
+        let sp = cur.store_path.clone();
+        if let Ok(updated) = blocking(move || {
+            extras.refresh_dirty_sync(&cfg, &st, &sp, now_ms);
+            Ok(extras)
+        })
+        .await
+        {
+            cur.chrome_extras = updated;
+        }
+    }
+    let Some(ref raw) = cur.last_chrome_raw else {
+        return Ok(());
+    };
+    let Some((dedup, framed)) =
+        splice_chrome_summary_frame(cur.last_seq, raw, &cur.chrome_extras.value)
+    else {
+        return Ok(());
+    };
+    if cur.last_chrome_dedup.as_deref() == Some(dedup.as_str()) {
+        return Ok(());
+    }
+    cur.last_chrome_dedup = Some(dedup);
+    tx.send(Ok(Event::default().event("chrome_summary").data(framed)))
+        .await
+        .map_err(|_| ())
+}
+
 async fn drain_store_cursor(
     entries: &mut [SseStoreCursor],
     idx: usize,
     hf: Option<&[Handle]>,
+    wf: Option<&WatchFilter>,
+    track_chrome: bool,
     viewer: &str,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
@@ -649,39 +921,98 @@ async fn drain_store_cursor(
         let since = entries[idx].last_seq;
         let s = entries[idx].store.clone();
         let viewer_owned = viewer.to_string();
+        let wf_owned = wf.cloned();
+        let need_chrome = track_chrome && !entries[idx].chrome_dirty;
+        let need_extras = if track_chrome {
+            let d = entries[idx].chrome_extras.dirty;
+            ChromeExtrasDirty {
+                flywheel: !d.flywheel,
+                quota: !d.quota,
+                agents: !d.agents,
+                diff: !d.diff,
+            }
+        } else {
+            ChromeExtrasDirty::default()
+        };
+        let watched_owned = if need_chrome || need_extras.flywheel {
+            entries[idx].chrome_watched_ids.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let extras_watch = if need_extras.any() {
+            entries[idx].chrome_extras.watch.clone()
+        } else {
+            ChromeExtrasWatch::default()
+        };
         // Fetch the event batch and `(store_uid, schema_version, head_seq, events_floor_seq)`
         // inside a single repeatable-read snapshot transaction (fail-closed on backend error) so
         // concurrent compaction — including selective mid-range pruning that preserves `since + 1`
         // while advancing `events_floor_seq` — always emits `resync` instead of skipping events.
-        let Ok((snap_meta, raw_len, max_ev_seq, visible_events)) = blocking(move || {
-            let mut snap = s.read_snapshot(vec![impromptu_store::StoreRead::EventsSince {
-                since_seq: since,
-                limit: Some(batch),
-            }])?;
-            let events = match snap.results.pop() {
-                Some(impromptu_store::StoreReadResult::Events(evs)) => evs,
-                _ => {
-                    return Err(crate::server::ApiErr(
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected EventsSince snapshot result".into(),
-                    ));
-                }
-            };
-            let raw_len = events.len();
-            let max_ev_seq = events.iter().map(|ev| ev.seq).max().unwrap_or(since);
-            let visible: Vec<_> = events
-                .into_iter()
-                .filter(|ev| sse_event_visible_to(ev, &s, &viewer_owned))
-                .collect();
-            let sm = impromptu_store::StoreSyncMeta {
-                store_uid: snap.store_uid,
-                schema_version: snap.schema_version,
-                head_seq: snap.seq,
-                events_floor_seq: snap.events_floor_seq,
-            };
-            Ok((sm, raw_len, max_ev_seq, visible))
-        })
-        .await
+        let Ok((snap_meta, raw_len, max_ev_seq, chrome_hit, extras_hit, visible_events)) =
+            blocking(move || {
+                let mut snap = s.read_snapshot(vec![impromptu_store::StoreRead::EventsSince {
+                    since_seq: since,
+                    limit: Some(batch),
+                }])?;
+                let events = match snap.results.pop() {
+                    Some(impromptu_store::StoreReadResult::Events(evs)) => evs,
+                    _ => {
+                        return Err(crate::server::ApiErr(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "unexpected EventsSince snapshot result".into(),
+                        ));
+                    }
+                };
+                let raw_len = events.len();
+                let max_ev_seq = events.iter().map(|ev| ev.seq).max().unwrap_or(since);
+                let mut chrome_hit = false;
+                let mut extras_hit = ChromeExtrasDirty::default();
+                let mut rem_extras = need_extras;
+                let isolated = if wf_owned.is_some() {
+                    s.backend().isolated_edge_kinds()
+                } else {
+                    Vec::new()
+                };
+                let visible: Vec<_> = events
+                    .into_iter()
+                    .filter(|ev| {
+                        let task_hit = if (need_chrome && !chrome_hit) || rem_extras.flywheel {
+                            !is_tasks_cache_ignorable_event(ev, &watched_owned)
+                        } else {
+                            false
+                        };
+                        if need_chrome && task_hit {
+                            chrome_hit = true;
+                        }
+                        if rem_extras.any() {
+                            let hit = classify_chrome_extras_event(
+                                ev,
+                                task_hit,
+                                rem_extras,
+                                &extras_watch,
+                            );
+                            if hit.any() {
+                                extras_hit.merge(hit);
+                                rem_extras.flywheel &= !hit.flywheel;
+                                rem_extras.quota &= !hit.quota;
+                                rem_extras.agents &= !hit.agents;
+                                rem_extras.diff &= !hit.diff;
+                            }
+                        }
+                        wf_owned.as_ref().is_none_or(|f| {
+                            f.matches_event_with_backend(s.backend().as_ref(), ev, &isolated)
+                        }) && sse_event_visible_to(ev, &s, &viewer_owned)
+                    })
+                    .collect();
+                let sm = impromptu_store::StoreSyncMeta {
+                    store_uid: snap.store_uid,
+                    schema_version: snap.schema_version,
+                    head_seq: snap.seq,
+                    events_floor_seq: snap.events_floor_seq,
+                };
+                Ok((sm, raw_len, max_ev_seq, chrome_hit, extras_hit, visible))
+            })
+            .await
         else {
             return Err(());
         };
@@ -714,6 +1045,12 @@ async fn drain_store_cursor(
         }
         if raw_len == 0 {
             break;
+        }
+        if chrome_hit {
+            entries[idx].chrome_dirty = true;
+        }
+        if extras_hit.any() {
+            entries[idx].chrome_extras.dirty.merge(extras_hit);
         }
         for ev in &visible_events {
             entries[idx].last_seq = entries[idx].last_seq.max(ev.seq);
@@ -785,6 +1122,15 @@ async fn drain_store_cursor(
     Ok(())
 }
 
+async fn recv_trace_opt(
+    rx: &mut Option<broadcast::Receiver<TraceEntry>>,
+) -> Result<TraceEntry, broadcast::error::RecvError> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 struct SseLoopCtx {
     _sse_guard: crate::api_presence::SseConnGuard,
     _drive_guard: crate::api_ui_drive::UiDriveConnGuard,
@@ -795,7 +1141,8 @@ struct SseLoopCtx {
     fe_rx: watch::Receiver<u64>,
     upd_rx: watch::Receiver<crate::upgrade::UpdateStatus>,
     upg_ev_rx: broadcast::Receiver<(String, serde_json::Value)>,
-    trace_rx: broadcast::Receiver<TraceEntry>,
+    trace_rx: Option<broadcast::Receiver<TraceEntry>>,
+    trace_filter: SseTraceFilter,
     plugin_host: std::sync::Arc<impromptu_services::plugin_host::PluginHost>,
     plugin_status_rx: watch::Receiver<u64>,
     stores_filter: Option<Vec<String>>,
@@ -808,8 +1155,12 @@ struct SseLoopCtx {
     init_schema_version: Option<u64>,
     init_cursors: HashMap<String, RequestedStoreCursor>,
     hf: Option<Vec<Handle>>,
+    wf: Option<WatchFilter>,
+    emit_chrome_summary: bool,
+    chrome_viewer: ViewerIdentity,
+    cfg: crate::ServerConfig,
+    read_cache: Arc<crate::services::UiReadCache>,
     viewer_principal: String,
-    agent_filter: Option<String>,
     watch_scope: crate::hot_reload::UiWatchScope,
     last_fp: crate::hot_reload::UiBuildFingerprint,
     hot_reload: bool,
@@ -832,15 +1183,46 @@ async fn run_sse_loop(
     sse_send(&tx, None, "ready", &c.ready).await?;
     for idx in 0..cursors.entries.len() {
         if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
-            drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
+            drain_store_cursor(
+                &mut cursors.entries,
+                idx,
+                c.hf.as_deref(),
+                c.wf.as_ref(),
+                c.emit_chrome_summary,
+                &c.viewer_principal,
+                &tx,
+            )
+            .await?;
             if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                 wake.notify_one();
             }
         }
+        flush_chrome_summary(&mut cursors.entries[idx], &c, &tx).await?;
     }
     loop {
         tokio::select! {
-            _ = c.stop.cancelled() => break,
+            _ = c.stop.cancelled() => {
+                // Flush upgrade/restart events already queued before shutdown
+                // (e.g. POST /api/restart while initial chrome_summary runs)
+                // without blocking shutdown on a stalled SSE client.
+                loop {
+                    match c.upg_ev_rx.try_recv() {
+                        Ok((kind, payload)) => {
+                            if let Ok(f) = Event::default().event(kind).json_data(&payload) {
+                                if tx.try_send(Ok(f)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                }
+                break;
+            }
             _ = tx.closed() => break,
             Some(frame) = c.drive_rx.recv() => {
                 sse_send(&tx, None, crate::api_ui_drive::UI_DRIVE_SSE_EVENT, &frame).await?;
@@ -859,14 +1241,25 @@ async fn run_sse_loop(
                     let stop_cl = cursors.stream_stop.clone();
                     if let Some(cur) = cursors.entries.iter_mut().find(|x| x.store_id == c.active_store_id) {
                         cur.cancel.cancel();
+                        cur.store_path = next.store_path.clone();
                         cur.store = next.store.clone();
                         cur.store_uid = meta.store_uid.clone();
                         cur.schema_version = meta.schema_version;
                         cur.last_seq = meta.head_seq;
+                        cur.last_chrome_raw = None;
+                        cur.last_chrome_dedup = None;
+                        cur.chrome_watched_ids.clear();
+                        cur.chrome_dirty = c.emit_chrome_summary;
+                        cur.chrome_extras.reset(c.emit_chrome_summary);
                         cur.dirty.store(true, Ordering::Release);
+                        let pb_wf = match c.wf.as_ref() {
+                            Some(f) if c.emit_chrome_summary && !is_chrome_safe_watch_filter(f) => None,
+                            other => other,
+                        };
                         (cur.cancel, cur.push_live) = spawn_store_push_bridge(
                             &cur.store,
                             c.hf.as_deref(),
+                            pb_wf,
                             Arc::clone(&cur.dirty),
                             wake_cl,
                             &stop_cl,
@@ -928,11 +1321,10 @@ async fn run_sse_loop(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            res = c.trace_rx.recv() => {
+            res = recv_trace_opt(&mut c.trace_rx) => {
                 match res {
                     Ok(entry) => {
-                        let bare = entry.agent_id.strip_prefix("agent:").unwrap_or(&entry.agent_id);
-                        if c.agent_filter.as_deref().is_none_or(|a| a == bare) {
+                        if c.trace_filter.matches(&entry) {
                             sse_send(&tx, None, "trace_delta", &sanitize_trace_entry(&entry)).await?;
                         }
                     }
@@ -943,20 +1335,40 @@ async fn run_sse_loop(
             _ = wake.notified() => {
                 for idx in 0..cursors.entries.len() {
                     if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
-                        drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
+                        drain_store_cursor(
+                            &mut cursors.entries,
+                            idx,
+                            c.hf.as_deref(),
+                            c.wf.as_ref(),
+                            c.emit_chrome_summary,
+                            &c.viewer_principal,
+                            &tx,
+                        )
+                        .await?;
                         if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                             wake.notify_one();
                         }
                     }
+                    flush_chrome_summary(&mut cursors.entries[idx], &c, &tx).await?;
                 }
             }
             _ = tokio::time::sleep(sse_fallback_poll(&cursors.entries, c.poll)) => {
                 for idx in 0..cursors.entries.len() {
                     cursors.entries[idx].dirty.store(false, Ordering::Release);
-                    drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
+                    drain_store_cursor(
+                        &mut cursors.entries,
+                        idx,
+                        c.hf.as_deref(),
+                        c.wf.as_ref(),
+                        c.emit_chrome_summary,
+                        &c.viewer_principal,
+                        &tx,
+                    )
+                    .await?;
                     if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                         wake.notify_one();
                     }
+                    flush_chrome_summary(&mut cursors.entries[idx], &c, &tx).await?;
                 }
             }
         }
@@ -986,6 +1398,16 @@ pub(crate) async fn handle_get_events(
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
     let hf = parse_sse_handles(&q)?;
+    let wf = parse_sse_watch_filter(&q)?;
+    let emit_chrome_summary = match q.get("chrome_summary").map(|s| s.trim()) {
+        None | Some("") => hf.is_none() && wf.is_none(),
+        Some("1" | "true" | "TRUE") => true,
+        Some("0" | "false" | "FALSE") => false,
+        Some(other) => {
+            return Err(ApiErr::bad(format!("invalid chrome_summary '{other}'")));
+        }
+    };
+    let chrome_viewer = ViewerIdentity::from_request(&state.cfg, &headers);
     let explicit_store_id = opt_trimmed(q.get("store_id").map(String::as_str));
     let explicit_stores = opt_trimmed(q.get("stores").map(String::as_str));
     if let (Some(sid), Some(st)) = (&explicit_store_id, &explicit_stores) {
@@ -1002,15 +1424,7 @@ pub(crate) async fn handle_get_events(
         ),
         None => None,
     };
-    let agent_filter = q
-        .get("agent")
-        .map(|v| {
-            let t = v.trim();
-            t.strip_prefix("agent:").unwrap_or(t).trim()
-        })
-        .filter(|v| !v.is_empty())
-        .map(|v| validate_identifier("principal", v))
-        .transpose()?;
+    let trace_filter_opt = parse_sse_trace_filter(&q)?;
     let (rx, mut mounted_rx, mut fe_rx) = (
         state.active.subscribe(),
         state.mounted.subscribe(),
@@ -1066,23 +1480,28 @@ pub(crate) async fn handle_get_events(
         .and_then(|c| c.since)
         .or(init_since)
         .unwrap_or(active_meta.head_seq);
-    let trace_rx = state.trace_events.subscribe();
-    let mut trace_ready_rx = state.trace_ready.subscribe();
-    state.trace_wake.notify_one();
-    if *trace_ready_rx.borrow_and_update() < active.generation {
-        let wait_ready = async {
-            while *trace_ready_rx.borrow() < active.generation {
-                if trace_ready_rx.changed().await.is_err() {
-                    break;
+    let (trace_rx, trace_filter) = if let Some(tf) = trace_filter_opt {
+        let rx = state.trace_events.subscribe();
+        let mut trace_ready_rx = state.trace_ready.subscribe();
+        state.trace_wake.notify_one();
+        if *trace_ready_rx.borrow_and_update() < active.generation {
+            let wait_ready = async {
+                while *trace_ready_rx.borrow() < active.generation {
+                    if trace_ready_rx.changed().await.is_err() {
+                        break;
+                    }
                 }
+            };
+            tokio::select! {
+                _ = state.stop.cancelled() => return Err(ApiErr::from("server shutting down".to_string())),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = wait_ready => {}
             }
-        };
-        tokio::select! {
-            _ = state.stop.cancelled() => return Err(ApiErr::from("server shutting down".to_string())),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = wait_ready => {}
         }
-    }
+        (Some(rx), tf)
+    } else {
+        (None, SseTraceFilter::default())
+    };
     let mut upd_rx = state.update_status.subscribe();
     let _ = *upd_rx.borrow_and_update();
     let init_upd = crate::api_ops::snapshot_update_status(&state);
@@ -1167,6 +1586,7 @@ pub(crate) async fn handle_get_events(
         upd_rx,
         upg_ev_rx: state.upgrade_events.subscribe(),
         trace_rx,
+        trace_filter,
         plugin_host: std::sync::Arc::clone(&state.plugin_host),
         plugin_status_rx,
         stores_filter,
@@ -1179,8 +1599,12 @@ pub(crate) async fn handle_get_events(
         init_schema_version,
         init_cursors,
         hf,
+        wf,
+        emit_chrome_summary,
+        chrome_viewer,
+        cfg: state.cfg.clone(),
+        read_cache: Arc::clone(&state.read_cache),
         viewer_principal: sse_principal,
-        agent_filter,
         watch_scope,
         last_fp: init_fp,
         hot_reload: state.cfg.hot_reload,
@@ -1306,6 +1730,13 @@ fn sanitize_trace_entry(entry: &TraceEntry) -> TraceEntry {
                     out.insert(k.to_string(), clean);
                 }
             }
+            if let Some(sid) = map
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|s| validate_identifier("session", s.trim()).ok())
+            {
+                out.insert("session_id".to_string(), Value::String(sid));
+            }
             Value::Object(out)
         }
         _ => sanitize_trace_value(&entry.payload, 0),
@@ -1418,21 +1849,9 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel(32);
-        let cursor = SseStoreCursor {
-            store_id: "default".into(),
-            store: store.clone(),
-            store_uid: String::new(),
-            schema_version: 0,
-            last_seq: 0,
-            pending_expected_uid: None,
-            pending_expected_schema: None,
-            fence_schema: false,
-            dirty: Arc::new(AtomicBool::new(false)),
-            push_live: Arc::new(AtomicBool::new(false)),
-            cancel: CancellationToken::new(),
-        };
+        let cursor = mk_test_cursor("default", &store, 0);
         let mut entries = vec![cursor];
-        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, None, false, "human:owner", &tx).await.unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
@@ -1462,22 +1881,12 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel(16);
-        let cursor = SseStoreCursor {
-            store_id: "default".into(),
-            store: store.clone(),
-            store_uid: String::new(),
-            schema_version: 0,
-            last_seq: 0,
-            pending_expected_uid: None,
-            pending_expected_schema: None,
-            fence_schema: false,
-            dirty: Arc::new(AtomicBool::new(false)),
-            push_live: Arc::new(AtomicBool::new(false)),
-            cancel: CancellationToken::new(),
-        };
+        let cursor = mk_test_cursor("default", &store, 0);
         let mut entries = vec![cursor];
         let filter = vec![Handle::parse("agent:someone-else").unwrap()];
-        drain_store_cursor(&mut entries, 0, Some(&filter), "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, Some(&filter), None, false, "human:owner", &tx)
+            .await
+            .unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
@@ -1489,8 +1898,10 @@ mod tests {
 
     fn mk_test_cursor(store_id: &str, store: &Store, last_seq: u64) -> SseStoreCursor {
         let meta = store.sync_meta().unwrap();
+        let store_path = store.path().map(PathBuf::from).unwrap_or_default();
         SseStoreCursor {
             store_id: store_id.into(),
+            store_path,
             store: store.clone(),
             store_uid: meta.store_uid,
             schema_version: meta.schema_version,
@@ -1498,6 +1909,11 @@ mod tests {
             pending_expected_uid: None,
             pending_expected_schema: None,
             fence_schema: false,
+            chrome_dirty: false,
+            chrome_extras: ChromeExtrasState::new(false),
+            last_chrome_raw: None,
+            last_chrome_dedup: None,
+            chrome_watched_ids: BTreeSet::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             push_live: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
@@ -1549,8 +1965,8 @@ mod tests {
             mk_test_cursor("alpha", &store_a, 0),
         ];
         let (tx, rx) = mpsc::channel(32);
-        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
-        drain_store_cursor(&mut entries, 1, None, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, None, false, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, None, false, "human:owner", &tx).await.unwrap();
         drop(tx);
         let wire = String::from_utf8(
             to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
@@ -1627,8 +2043,8 @@ mod tests {
         let mut entries = vec![mk_test_cursor("alpha", &store_a, 0), cur_b];
 
         let (tx, rx) = mpsc::channel(16);
-        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
-        drain_store_cursor(&mut entries, 1, None, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, None, false, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, None, false, "human:owner", &tx).await.unwrap();
         drop(tx);
         let wire = String::from_utf8(
             to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
@@ -1782,7 +2198,7 @@ mod tests {
             async move {
                 let mut entries = vec![mk_test_cursor("alpha", &sa, 0)];
                 let (tx, rx) = mpsc::channel(32);
-                drain_store_cursor(&mut entries, 0, None, viewer, &tx).await.unwrap();
+                drain_store_cursor(&mut entries, 0, None, None, false, viewer, &tx).await.unwrap();
                 drop(tx);
                 let wire = String::from_utf8(
                     to_bytes(
@@ -1846,6 +2262,7 @@ mod tests {
 
         let make = |id: &str, store: Store, live: bool| SseStoreCursor {
             store_id: id.to_string(),
+            store_path: PathBuf::new(),
             store,
             store_uid: "u".to_string(),
             schema_version: 2,
@@ -1853,6 +2270,11 @@ mod tests {
             pending_expected_uid: None,
             pending_expected_schema: None,
             fence_schema: false,
+            chrome_dirty: false,
+            chrome_extras: ChromeExtrasState::new(false),
+            last_chrome_raw: None,
+            last_chrome_dedup: None,
+            chrome_watched_ids: BTreeSet::new(),
             dirty: Arc::new(AtomicBool::new(false)),
             push_live: Arc::new(AtomicBool::new(live)),
             cancel: CancellationToken::new(),
@@ -1871,5 +2293,178 @@ mod tests {
         // If any cursor drops out of live push (or is unsubscribed), immediately revert to default.
         entries[1].push_live.store(false, Ordering::Release);
         assert_eq!(sse_fallback_poll(&entries, default_poll), default_poll);
+    }
+
+    #[tokio::test]
+    async fn sse_watch_filter_and_chrome_summary_skip_heartbeats_advance_cursor_and_push_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sse_chrome.db");
+        let store = open_store_path(&db).unwrap();
+        let cfg = ServerConfig::new(&db);
+        let read_cache = UiReadCache::new();
+        let viewer = ViewerIdentity::from_request(&cfg, &HeaderMap::new());
+
+        // 1. Fail-closed `parse_sse_watch_filter` rejects control chars; valid filter parses cleanly.
+        let mut bad_q = HashMap::new();
+        bad_q.insert("exclude_prefixes".into(), "agent:\nboom".into());
+        assert!(parse_sse_watch_filter(&bad_q).is_err());
+        let mut good_q = HashMap::new();
+        good_q.insert("exclude_prefixes".into(), "agent:".into());
+        good_q.insert("exclude_tags".into(), "heartbeat".into());
+        let wf = parse_sse_watch_filter(&good_q).ok().unwrap().unwrap();
+        // Neither `exclude_prefixes=agent:` (hides `agent:*` `waiting:human`) nor any non-empty
+        // `exclude_tags` (can suppress a co-tagged task/approval/message) is chrome-safe; only
+        // strictly non-chrome prefix exclusions (`blob:`, `lock-`) stay on the filtered bridge.
+        assert!(!is_chrome_safe_watch_filter(&wf));
+        let agent_only = WatchFilter {
+            exclude_prefixes: vec!["agent:".into()],
+            ..WatchFilter::default()
+        }
+        .normalized()
+        .unwrap();
+        assert!(!is_chrome_safe_watch_filter(&agent_only));
+        let tag_only = WatchFilter {
+            exclude_tags: vec!["heartbeat".into()],
+            ..WatchFilter::default()
+        }
+        .normalized()
+        .unwrap();
+        assert!(!is_chrome_safe_watch_filter(&tag_only));
+        let blob_only = WatchFilter {
+            exclude_prefixes: vec!["blob:".into()],
+            ..WatchFilter::default()
+        }
+        .normalized()
+        .unwrap();
+        assert!(is_chrome_safe_watch_filter(&blob_only));
+        let narrow = WatchFilter {
+            include_prefixes: vec!["msg:".into()],
+            ..WatchFilter::default()
+        }
+        .normalized()
+        .unwrap();
+        assert!(!is_chrome_safe_watch_filter(&narrow));
+
+        // 2. Initial `chrome_summary` starts at all zeros and stays untouched across 20 `agent:*` heartbeat commits.
+        let (raw0, _) =
+            compute_chrome_summary_cached(&cfg, &read_cache, &db, "default", &store, &viewer)
+                .await
+                .ok()
+                .unwrap();
+        let v0: Value = serde_json::from_slice(&raw0).unwrap();
+        assert_eq!(v0["waiting_count"], 0);
+        assert_eq!(v0["open_approvals"], 0);
+        assert_eq!(v0["active_tasks"], 0);
+
+        let mut entries = vec![mk_test_cursor("default", &store, 0)];
+        entries[0].last_chrome_raw = Some(raw0.clone());
+        let (tx, rx) = mpsc::channel(64);
+
+        for i in 0..20u64 {
+            let aid = format!("agent:w{}", i % 4);
+            store
+                .commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(aid.clone()),
+                        tags: vec!["agent".into(), "heartbeat".into()],
+                        owner: aid,
+                        body: json!({"beat": i}),
+                    }],
+                )
+                .unwrap();
+        }
+        let head_after_beats = store.sync_meta().unwrap().head_seq;
+        assert_eq!(head_after_beats, 20);
+        drain_store_cursor(&mut entries, 0, None, Some(&wf), true, "human:owner", &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            entries[0].last_seq, head_after_beats,
+            "filtered-out heartbeats must still advance cursor without looping"
+        );
+        assert!(
+            !entries[0].chrome_dirty,
+            "agent:* heartbeats must NOT mark chrome_summary dirty"
+        );
+
+        // 3. Committing an active waiting task + pending approval delivers the unfiltered event & updates `chrome_summary`.
+        store
+            .commit(
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("task:t-1".into()),
+                        tags: vec![
+                            "task".into(),
+                            "status:in_progress".into(),
+                            "priority:0".into(),
+                            impromptu_swarm::WaitTarget::parse("human:owner").unwrap().to_tag(),
+                        ],
+                        owner: "human:owner".into(),
+                        body: json!({"title": "Step 2 lock-in", "status": "in_progress", "priority": 0}),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("inbox:appr-1".into()),
+                        tags: vec![
+                            impromptu_services::inbox::INBOX_NODE_KIND.into(),
+                            "status:pending".into(),
+                        ],
+                        owner: "human:owner".into(),
+                        body: json!({
+                            "kind": impromptu_services::inbox::INBOX_KIND_TOOL_ACCESS_REQUEST,
+                            "status": "pending",
+                            "title": "Approve tool",
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+        drain_store_cursor(&mut entries, 0, None, Some(&wf), true, "human:owner", &tx)
+            .await
+            .unwrap();
+        assert!(entries[0].chrome_dirty, "task/waiting/approval commit must mark chrome_summary dirty");
+        let (raw1, _) =
+            compute_chrome_summary_cached(&cfg, &read_cache, &db, "default", &store, &viewer)
+                .await
+                .ok()
+                .unwrap();
+        assert_ne!(raw0, raw1);
+        let v1: Value = serde_json::from_slice(&raw1).unwrap();
+        assert_eq!(v1["active_tasks"], 1);
+        assert_eq!(v1["waiting_count"], 1);
+        assert_eq!(v1["waiting_for_me_count"], 1);
+        assert_eq!(v1["open_approvals"], 1);
+        assert_eq!(v1["tasks"]["active_count"], 1);
+        assert_eq!(v1["tasks"]["pending_tool_access_count"], 1);
+
+        drop(tx);
+        let wire = String::from_utf8(
+            to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!wire.contains("\"target\":\"agent:"), "filtered agent:* commits must never cross SSE: {wire}");
+        assert!(wire.contains("\"target\":\"task:t-1\""), "unfiltered task commit must cross SSE: {wire}");
+
+        // 4. Reconnecting from a pre-heartbeat seq skips all 20 filtered commits and delivers the exact post-heartbeat task!
+        let mut reconn = vec![mk_test_cursor("default", &store, 5)];
+        let (tx2, rx2) = mpsc::channel(64);
+        drain_store_cursor(&mut reconn, 0, None, Some(&wf), false, "human:owner", &tx2)
+            .await
+            .unwrap();
+        assert_eq!(reconn[0].last_seq, store.sync_meta().unwrap().head_seq);
+        drop(tx2);
+        let wire2 = String::from_utf8(
+            to_bytes(Sse::new(ReceiverStream::new(rx2)).into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!wire2.contains("\"target\":\"agent:"));
+        assert!(wire2.contains("\"target\":\"task:t-1\""));
     }
 }

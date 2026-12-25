@@ -246,6 +246,7 @@ impl TypedNode for TaskGraphNode {
             .with_field_type("thread_id", FieldType::String)
             .with_field_type("discussion_thread_id", FieldType::String)
             .with_field_type("activity_thread_id", FieldType::String)
+            .with_field_type("last_nudged_at_ms", FieldType::Integer)
             .with_field_type("goal_id", FieldType::String)
             .with_field_type("goal_title", FieldType::String)
             .with_field_type("goal_summary", FieldType::String)

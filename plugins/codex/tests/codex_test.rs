@@ -112,6 +112,7 @@ fn bare_session_spec(session_id: &str, agent_id: &str, cwd: String) -> AgentSess
         max_stop_continuations: 4,
         spawn_depth: 0,
         runtime_config: json!({}),
+        bridges: None,
     }
 }
 

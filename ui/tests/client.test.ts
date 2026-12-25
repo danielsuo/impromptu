@@ -679,9 +679,15 @@ describe('ImpClient (ui/core/host/client.ts)', () => {
         { status: 200 },
       );
     };
-    const flushAll = async (expected: number): Promise<void> => {
-      await waitFor(() => gates.length === expected, `expected ${expected} in-flight fetches (got ${gates.length})`);
-      while (gates.length) gates.shift()!();
+    const flushAll = async (expected: number, maxWave?: number): Promise<void> => {
+      let drained = 0;
+      while (drained < expected) {
+        const want = Math.min(expected - drained, maxWave !== undefined ? 4 : expected);
+        await waitFor(() => gates.length >= want, `expected >=${want} in-flight fetches (${drained}/${expected})`);
+        if (maxWave !== undefined) assert.ok(gates.length <= maxWave, `in-flight ${gates.length} > cap ${maxWave}`);
+        while (gates.length) { gates.shift()!(); drained += 1; }
+      }
+      assert.equal(drained, expected);
     };
 
     const cl = createImpClient({ fetch: makeFetch() });
@@ -712,7 +718,8 @@ describe('ImpClient (ui/core/host/client.ts)', () => {
       cl.json<{ id: number }>('/api/feed?store=alpha', { credentials: 'include' }),
       cl2.json<{ id: number }>('/api/feed?store=alpha'),
     ]);
-    await flushAll(10);
+    // In-tab read semaphore caps `cl` at <=4 concurrent origin reads (+1 for `cl2` + 1 bypass `Range` header = <=6).
+    await flushAll(10, 6);
     assert.equal(new Set((await scoped).map((r) => r.id)).size, 10);
 
     // (c) Non-GET mutation fences pre-mutation in-flight GET from being joined by post-mutation GET.
@@ -814,8 +821,7 @@ describe('ImpClient (ui/core/host/client.ts)', () => {
     assert.equal(reqs[0]!.aborted, false);
     fAc.abort();
     assert.equal(reqs[0]!.aborted, true, 'cookie client.fetch abort must propagate synchronously');
-    reqs[0]!.resolve(new Response('ok', { status: 200 }));
-    await fp;
+    await assert.rejects(() => fp, { name: 'AbortError' });
 
     const jAc1 = new AbortController();
     const jAc2 = new AbortController();

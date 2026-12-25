@@ -26,6 +26,14 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, perms).expect("chmod +x");
 }
 
+fn opt_in_self_sources() -> Vec<impromptu_flywheel::FlywheelSourceConfig> {
+    vec![impromptu_flywheel::FlywheelSourceConfig {
+        id: "self".into(),
+        kind: Some("self".into()),
+        ..Default::default()
+    }]
+}
+
 fn store_with_landing_gate(cfg: FlywheelConfig) -> Store {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let mut hooks_ctx = Context::new();
@@ -360,6 +368,7 @@ async fn triage_emission_dedups_by_fingerprint_clears_on_resolve_reintroduces_an
     let cfg = FlywheelConfig {
         enabled: true,
         scope_channels: vec!["imp::flywheel".into()],
+        sources: opt_in_self_sources(),
         health: HealthConfig {
             enabled: true,
             history_limit: 10,
@@ -794,6 +803,7 @@ async fn r1_regression_gates_warn_pct_cwd_cron_dedupe_and_agent_human_backfill()
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         health: HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {
@@ -1359,6 +1369,7 @@ async fn triage_health_suite_ignores_info_warn_groups_error_by_rule_and_surfaces
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         health: HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {
@@ -2083,7 +2094,11 @@ async fn coordination_axioms_store_dag_hygiene_dedups_and_auto_resolves() {
         "64".into(),
     ];
     suite.validate().unwrap();
-    let mut cfg = FlywheelConfig::default();
+    let mut cfg = FlywheelConfig {
+        sources: opt_in_self_sources(),
+        ..Default::default()
+    };
+    cfg.shift_left.enabled = true;
     cfg.health.suites = vec![suite];
     let shift_left = ShiftLeftSubscriber::new(cfg.clone());
     let mut seen_seq = store.head_seq().unwrap();
@@ -2612,6 +2627,7 @@ async fn health_triage_context_enriches_grouped_and_legacy_items_and_excludes_re
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         health: HealthConfig {
             enabled: true,
             suites: vec![HealthSuiteConfig {
@@ -2901,6 +2917,7 @@ async fn m1_3_strict_ratchet_ok_and_gate_aware_display_status_across_all_modes()
 
     let mut cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         ..Default::default()
     };
     cfg.health.enabled = true;
@@ -3590,6 +3607,7 @@ async fn m1_3_post_fix_promoted_60s_debounced_recheck_coalesces_bounds_concurren
 
     let mut cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         ..Default::default()
     };
     cfg.health.enabled = true;
@@ -3914,6 +3932,7 @@ exit 1
 
     let cfg = FlywheelConfig {
         enabled: true,
+        sources: opt_in_self_sources(),
         health: HealthConfig {
             enabled: true,
             ratchet_warn_pct: 80,

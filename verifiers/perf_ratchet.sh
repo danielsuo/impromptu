@@ -1144,6 +1144,12 @@ _EXPORT_INT_CONST_RE = re.compile(
 _LAZY_MOD_SPEC_RE = re.compile(
     r"^(?:\./|\.\./)(?:.*/)?(?:settings|feedback|omnibox)(?:\.(?:m?js|ts))?$"
 )
+# Hard-0 S9 sub-locks: `settings`/`feedback` lazy split (S3d) and `0` full-store `Edges`
+# dump (`src: null, dst: null`, S5f) may never regress behind unrelated legacy-violation headroom.
+_HARD_ZERO_LAZY_SPEC_DETAIL_RE = re.compile(
+    r"^static import of lazy module `(?:\./|\.\./)(?:.*/)?(?:settings|feedback)(?:\.(?:m?js|ts))?` in `(?:boot|shell)\.ts`"
+)
+_HARD_ZERO_FULL_EDGES_DETAIL = "unbounded `Edges` read with both `src: null` and `dst: null`"
 _INACTIVE_PLUGIN_SPEC_RE = re.compile(
     r"(?:(?:^|/)plugins/([A-Za-z0-9_-]+)/ui(?:/|$)|^\.\./\.\./([A-Za-z0-9_-]+)/ui(?:/|$)|^@imp/plugin-([A-Za-z0-9_-]+)(?:/|$))"
 )
@@ -2719,6 +2725,24 @@ def main() -> int:
                 _fail(f"perf-ban:{k}", it.loc, it.detail)
         else:
             _note_tighten(f"max_legacy_violations.{k}", actual, cap)
+
+    # 3b. Hard-0 S9 sub-locks: fail closed even if aggregate `max_legacy_violations` has headroom.
+    if int(cur["max_legacy_violations"]["static_lazy_imports"]) >= len(bans["static_lazy_imports"]):
+        for it in bans["static_lazy_imports"]:
+            if _HARD_ZERO_LAZY_SPEC_DETAIL_RE.search(it.detail):
+                _fail(
+                    "perf-ban:static_lazy_imports",
+                    it.loc,
+                    f"{it.detail} (hard-0 lock: `settings`/`feedback` must remain lazy dynamic `import()`)",
+                )
+    if int(cur["max_legacy_violations"]["unbounded_store_reads"]) >= len(bans["unbounded_store_reads"]):
+        for it in bans["unbounded_store_reads"]:
+            if it.detail == _HARD_ZERO_FULL_EDGES_DETAIL:
+                _fail(
+                    "perf-ban:unbounded_store_reads",
+                    it.loc,
+                    f"{it.detail} (hard-0 lock: full-store `Edges` dumps are forbidden; use scoped incident edges)",
+                )
 
     ok = not failures
     if json_mode:

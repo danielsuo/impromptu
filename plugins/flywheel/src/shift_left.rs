@@ -480,7 +480,8 @@ fn unwrap_error_line(line: &str) -> &str {
 fn normalize_build_label(tok: &str) -> Option<String> {
     let after_slashes = if let Some(rest) = tok.strip_prefix("//") {
         rest
-    } else if let Some(rest) = tok.strip_prefix('@') {
+    } else {
+        let rest = tok.strip_prefix('@')?;
         let (repo, after) = rest.split_once("//")?;
         if repo.is_empty()
             || !repo
@@ -490,8 +491,6 @@ fn normalize_build_label(tok: &str) -> Option<String> {
             return None;
         }
         after
-    } else {
-        return None;
     };
     let (pkg, name) = after_slashes.split_once(':')?;
     let valid_part = |s: &str| {
@@ -1359,6 +1358,7 @@ fn task_is_open(node: &Node) -> bool {
 fn build_auto_task_commit_op(
     binding: &FlywheelBinding,
     task_id: &str,
+    executor_id: &str,
     now_ms: i64,
 ) -> Result<CommitOp, String> {
     let mut tags = vec![
@@ -1391,7 +1391,7 @@ fn build_auto_task_commit_op(
         "source_item_id": binding.source_item_id,
         "dedup_key": binding.dedup_key,
         "item_kind": binding.item_kind.as_str(),
-        "executor": "impromptu",
+        "executor": executor_id,
         "binding_id": binding.binding_id,
         "accepted_revision": binding.revision_fingerprint,
         "file_scopes": binding.file_scopes,
@@ -1461,7 +1461,10 @@ impl ShiftLeftSubscriber {
         sf: &StateFn,
         now_ms: i64,
     ) -> Result<Output, String> {
-        if !self.config.enabled || !self.config.shift_left.enabled {
+        // Strict source-only intake invariant: shift-left never emits triage items or tasks unless
+        // an enabled `kind = "self"` source (routed to a configured executor) is active and
+        // `shift_left.enabled` is true.
+        if !self.config.is_shift_left_intake_enabled() {
             return Ok(Output::default());
         }
         let Ok(ev) = serde_json::from_value::<StoreEvent>(payload.clone()) else {
@@ -1722,6 +1725,25 @@ impl ShiftLeftSubscriber {
         *any_changed = true;
 
         if should_propose {
+            let Some(self_src) = self.config.active_self_source() else {
+                continue;
+            };
+            let target_exec = self
+                .config
+                .resolve_source_executor(self_src)
+                .unwrap_or(crate::config::DEFAULT_IMPROMPTU_EXECUTOR_ID);
+            let exec_is_impromptu = self
+                .config
+                .executors
+                .iter()
+                .find(|e| e.enabled && e.id.trim().eq_ignore_ascii_case(target_exec))
+                .map_or_else(
+                    || target_exec.eq_ignore_ascii_case(crate::config::DEFAULT_IMPROMPTU_EXECUTOR_ID),
+                    |e| {
+                        e.effective_kind()
+                            .eq_ignore_ascii_case(crate::config::DEFAULT_IMPROMPTU_EXECUTOR_ID)
+                    },
+                );
             let item = build_shift_left_source_item(
                 entry,
                 distinct_count,
@@ -1729,18 +1751,23 @@ impl ShiftLeftSubscriber {
                 signal.detail_summary.as_deref(),
                 now_ms,
             );
-            let triage_mode = self.config.shift_left.triage_mode();
+            let auto_accepted = self_src.triage == TriageModeKind::Auto;
+            let triage_mode = if auto_accepted {
+                crate::config::TriageMode::Auto
+            } else {
+                crate::config::TriageMode::Manual
+            };
             let triage = FlywheelTriage::evaluate_initial(&triage_mode, &item, now_ms);
-            let mut binding = FlywheelBinding::from_source_item(&item, triage, None, now_ms);
-            let auto_accepted = self.config.shift_left.triage == TriageModeKind::Auto;
+            let mut binding =
+                FlywheelBinding::from_source_item(&item, triage, Some(target_exec), now_ms);
             let mut created_task_id = None;
-            if auto_accepted {
+            if auto_accepted && exec_is_impromptu {
                 let tid = ImpromptuExecutor::deterministic_task_id(&binding);
-                binding.executor_name = Some("impromptu".to_string());
+                binding.executor_name = Some(target_exec.to_string());
                 binding.execution_id = Some(tid.clone());
                 binding.execution_phase = ExecutionPhase::Queued;
                 pre.push(Precondition::NodeVersion { id: tid.clone(), expected: 0 });
-                ops.push(build_auto_task_commit_op(&binding, &tid, now_ms)?);
+                ops.push(build_auto_task_commit_op(&binding, &tid, target_exec, now_ms)?);
                 created_task_id = Some(tid);
             }
             let bid = binding.binding_id.clone();
@@ -1858,7 +1885,7 @@ pub fn query_shift_left_status(
     let entries: Vec<ShiftLeftEntry> = ledger.entries.into_values().collect();
     let total_proposals_emitted = entries.iter().map(|e| e.proposals_emitted).sum();
     Ok(ShiftLeftStatusReport {
-        enabled: config.enabled && config.shift_left.enabled,
+        enabled: config.is_shift_left_intake_enabled(),
         min_occurrences: config.shift_left.min_occurrences,
         window_ms: config.shift_left.window_ms,
         cooldown_ms: config.shift_left.cooldown_ms,

@@ -1,6 +1,7 @@
 // Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
 
+import { VIEW_TAG_PREFIX, isValidSourceView, parseOptionalSourceView, sourceViewFromTags } from '@imp/components/omnibox_search.js';
 import {
   type CanonicalWriteEdgeKind, type CommitOp, type EdgeRecord, type Handle, type JsonValue,
   type NodeRecord, type OutboxEntry, type PendingStatus, putEdge, putRepliesToEdge,
@@ -74,6 +75,7 @@ export interface GraphMessage {
   readonly version: number;
   readonly tags: readonly string[];
   readonly channel?: string;
+  readonly sourceView?: string;
   readonly replyTo: string | null;
   readonly rootId: string | null;
   readonly mentions: readonly string[];
@@ -154,6 +156,7 @@ export interface SendMessageInput {
   readonly createdAt: number;
   readonly replyTo?: string | null;
   readonly channel?: string | null;
+  readonly sourceView?: string | null;
   readonly attachments?: readonly { readonly blobId: string; readonly name: string; readonly mime: string; readonly size?: number; readonly width?: number; readonly height?: number }[];
   readonly about?: readonly string[];
   readonly tags?: readonly string[];
@@ -258,6 +261,7 @@ interface RawMsgDraft {
   version: number;
   tags: readonly string[];
   channel: string;
+  sourceView: string | undefined;
   replyTo: string | null;
   threadRef: string;
   parentRef: string;
@@ -492,6 +496,7 @@ export function projectStoreGraph(
       version: node.version,
       tags: mergedTags,
       channel: asStr(b['channel']),
+      sourceView: sourceViewFromTags(node.tags),
       replyTo: explicitReply && explicitReply !== node.id ? explicitReply : null,
       threadRef,
       parentRef,
@@ -569,6 +574,7 @@ export function projectStoreGraph(
         version: 0,
         tags: pendingTags,
         channel: asStr(pn.body['channel']),
+        sourceView: sourceViewFromTags(pn.tags),
         replyTo: replyRef && replyRef !== id ? replyRef : null,
         threadRef,
         parentRef,
@@ -719,6 +725,7 @@ export function projectStoreGraph(
       version: d.version,
       tags: d.tags,
       ...(d.channel ? { channel: d.channel } : {}),
+      ...(d.sourceView ? { sourceView: d.sourceView } : {}),
       replyTo: d.replyTo,
       rootId,
       mentions: d.mentions,
@@ -852,7 +859,15 @@ function messageMatchesToken(msg: GraphMessage, tok: string): boolean {
   }
   if (tok.startsWith('tag:') || tok.startsWith('#')) {
     const target = tok.startsWith('tag:') ? tok.slice(4) : tok.slice(1);
-    return !target || msg.tags.some((t) => t.toLowerCase() === target || t.toLowerCase().includes(target));
+    if (!target) return true;
+    if (target.startsWith(VIEW_TAG_PREFIX)) {
+      const slug = target.slice(VIEW_TAG_PREFIX.length);
+      return isValidSourceView(slug) && msg.sourceView === slug;
+    }
+    return msg.tags.some((t) => {
+      const low = t.toLowerCase();
+      return !low.startsWith(VIEW_TAG_PREFIX) && (low === target || low.includes(target));
+    });
   }
   return msg.body.toLowerCase().includes(tok)
     || msg.author.toLowerCase().includes(tok)
@@ -860,7 +875,10 @@ function messageMatchesToken(msg: GraphMessage, tok: string): boolean {
     || msg.about.some((a) => a.toLowerCase().includes(tok))
     || msg.cites.some((c) => c.toLowerCase().includes(tok))
     || msg.mentions.some((m) => m.toLowerCase().includes(tok))
-    || msg.tags.some((t) => t !== 'message' && t.toLowerCase().includes(tok));
+    || msg.tags.some((t) => {
+      const low = t.toLowerCase();
+      return t !== 'message' && !low.startsWith(VIEW_TAG_PREFIX) && low.includes(tok);
+    });
 }
 
 export interface FilterOmniOptions {
@@ -1011,12 +1029,13 @@ export function buildSendMessageOps(input: SendMessageInput): readonly CommitOp[
   const auxRefs = extractAuxRefs(input.text);
   const replyTo = input.replyTo?.trim() || null;
   const author = formatHumanPrincipal(input.author);
-  // Keep `PutNode.tags` strictly `['message']` so capability-scoped `opScopes` never rejects topic tags;
-  // persist extra user topic tags in `body.tags` (merged back on projection for `#tag` / `tag:` filtering).
+  const sourceView = parseOptionalSourceView(input.sourceView);
+  // Keep `PutNode.tags` scoped to `message`, `channel:<id>`, and canonical `view:<slug>` so `opScopes`
+  // never rejects topic tags; persist extra user topic tags in `body.tags` (never `view:*`).
   const extraTags: string[] = [];
   for (const t of input.tags ?? []) {
     const clean = t.trim().toLowerCase();
-    if (clean && clean !== 'message' && !extraTags.includes(clean)) extraTags.push(clean);
+    if (clean && clean !== 'message' && !clean.startsWith(VIEW_TAG_PREFIX) && !extraTags.includes(clean)) extraTags.push(clean);
   }
   const cleanAbout: string[] = [];
   for (const ab of input.about ?? []) {
@@ -1050,6 +1069,7 @@ export function buildSendMessageOps(input: SendMessageInput): readonly CommitOp[
   };
 
   const nodeTags = channel && channel !== 'main' ? ['message', `channel:${channel}`] : ['message'];
+  if (sourceView) nodeTags.push(`${VIEW_TAG_PREFIX}${sourceView}`);
   const ops: CommitOp[] = [
     { PutNode: { id: input.id, tags: nodeTags, body } },
   ];
@@ -1079,6 +1099,7 @@ export function buildSendMessageOps(input: SendMessageInput): readonly CommitOp[
         message_id: input.id,
         client_op_id: input.clientOpId,
         ...(replyTo ? { reply_to: replyTo } : {}),
+        ...(sourceView ? { source_view: sourceView } : {}),
         ...(mentions.length > 0 ? { to: [...mentions] } : {}),
       },
     },

@@ -7,6 +7,7 @@ import type { CommandSpec, Dispatcher, JsonSchema } from '@imp/core/dispatch';
 import type { Capability, CapabilityManifest } from '@imp/core/doors';
 import { type PurgeTarget, onCrossTabPurge } from '@imp/core/idb';
 import type {
+  ChromeSummarySnapshot,
   ContributionContext,
   ContributionSpec,
   JsonObject,
@@ -1134,6 +1135,7 @@ interface HttpQuotaFeedSource {
   syncScopeAndLoad(): void;
   waitReady(signal?: AbortSignal): Promise<void>;
   ensureBucketHistory(bucketKey: string, window: QuotaWindowId): Promise<void>;
+  isActive(): boolean;
   retain(): () => void;
 }
 
@@ -2066,6 +2068,7 @@ function createHttpQuotaFeedSource(opts: {
     syncScopeAndLoad,
     waitReady,
     ensureBucketHistory,
+    isActive: () => refCount > 0 && !disposed,
     retain,
   };
 }
@@ -2417,6 +2420,285 @@ function createStateFeed(
             http.ensureBucketHistory(bucketKey, window),
         }
       : {}),
+  };
+}
+
+export interface ChromeQuotaTopHeadline {
+  readonly pct: number | null;
+  readonly window: string;
+  readonly health: string;
+}
+
+function readChromeQuotaTop(
+  summary: ChromeSummarySnapshot | null | undefined,
+): ChromeQuotaTopHeadline | null {
+  const raw = summary?.extras?.['quota_top'];
+  if (!isRecord(raw) || typeof raw['health'] !== 'string') return null;
+  const rawPct = raw['pct'];
+  const pct =
+    typeof rawPct === 'number' && Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(100, rawPct))
+      : null;
+  const window = typeof raw['window'] === 'string' ? raw['window'].trim() : '';
+  return { pct, window, health: raw['health'] };
+}
+
+/**
+ * Projects a lightweight `QuotaSnapshot` directly from `chrome_summary` `quota_top`
+ * (`{ pct, window, health }`, where `pct` is cap-proximity/used percentage in `[0, 100]`) so
+ * `models.quota_pill` renders with 0 cold `/api/quota/summary` or `/api/models/catalog` GETs.
+ */
+export function buildChromeSummaryQuotaSnapshot(
+  quotaTop: ChromeQuotaTopHeadline | null | undefined,
+  nowMs: number,
+  extra?: {
+    readonly models?: readonly Readonly<Record<string, unknown>>[];
+    readonly routing?: RoutingContext;
+    readonly previous?: QuotaHysteresisMap;
+  },
+): QuotaSnapshot {
+  const profiles: Record<string, unknown>[] = [];
+  if (quotaTop) {
+    const h = quotaTop.health;
+    const win = quotaTop.window || undefined;
+    if (h === 'unmetered') {
+      profiles.push({
+        bucket_key: 'chrome:top',
+        provider: 'quota',
+        display_name: 'Quota',
+        sharing_scope: 'per_user',
+        updated_ms: nowMs,
+        constraints: [{ kind: 'unmetered' }],
+      });
+    } else {
+      const blocked = h === 'blocked';
+      const stale = h === 'stale';
+      const staleAfterMs = 900_000;
+      const obsMs = stale ? Math.max(1, nowMs - staleAfterMs - 60_000) : nowMs;
+      const rem = quotaTop.pct !== null ? Math.max(0, Math.min(100, 100 - quotaTop.pct)) : null;
+      profiles.push({
+        bucket_key: 'chrome:top',
+        provider: 'quota',
+        display_name: 'Quota',
+        sharing_scope: 'per_user',
+        stale_after_ms: staleAfterMs,
+        updated_ms: obsMs,
+        ...(win ? { window_label: win } : {}),
+        ...(blocked ? { blocked_until_ms: nowMs + 60_000 } : {}),
+        ...(rem !== null ? { remaining_pct: rem } : {}),
+        ...(h === 'warn' && rem === null ? { errors_429: 1 } : {}),
+        constraints: [
+          {
+            kind: 'rolling_budget',
+            ...(win ? { window_label: win } : {}),
+            ...(rem !== null ? { remaining_pct: rem, remaining_fraction: rem / 100 } : {}),
+            ...(h === 'warn' && rem === null ? { errors_429: 1 } : {}),
+            ...(blocked ? { blocked_until_ms: nowMs + 60_000 } : {}),
+            observed_at_ms: obsMs,
+          },
+        ],
+      });
+    }
+  }
+  return evaluateQuotaRisk(
+    {
+      ...(profiles.length > 0 ? { profiles } : {}),
+      ...(extra?.models && extra.models.length > 0 ? { models: extra.models } : {}),
+      ...(extra?.routing ? { routing: extra.routing } : {}),
+    },
+    { nowMs, window: '5m', ...(extra?.previous ? { previous: extra.previous } : {}) },
+  );
+}
+
+interface PassiveChromePillFeed extends StateFeed {
+  hydrateOnDemand(signal?: AbortSignal): Promise<void>;
+}
+
+function createPassiveChromePillFeed(
+  state: UiState,
+  lifeSignal: AbortSignal,
+  chromeSummary: ReadonlySignal<ChromeSummarySnapshot | null>,
+  http: HttpQuotaFeedSource,
+  opts: {
+    readonly now: () => number;
+    readonly getRouting?: () => JsonObject | undefined;
+    readonly routingVersion?: ReadonlySignal<number>;
+    readonly optDefault: DefaultOverlay;
+    readonly document?: Document | null | undefined;
+  },
+): PassiveChromePillFeed {
+  const { optDefault } = opts;
+  const winSig = signal<QuotaWindowId>('5m');
+  const snapSig = signal<QuotaSnapshot>(evaluateQuotaRisk({}, { nowMs: opts.now(), window: '5m' }));
+  const loadingSig = signal<boolean>(false);
+  const errorSig = signal<string>('');
+  const syncAuthSig = computed(() => isSyncAuthRequired(state.sync?.value));
+  const syncStoreSig = computed(() => trimStr(state.sync?.value?.storeId));
+  const offlineSig = computed(() => isModelsSyncOffline(state.sync?.value));
+  let prev: QuotaHysteresisMap = snapSig.value.hysteresis;
+  let refreshErr = '';
+  let hasChromePush = false;
+  let demandSeq = -1;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearFallback = (): void => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const compute = (): QuotaSnapshot => {
+    void opts.routingVersion?.value;
+    const auth = syncAuthSig.value;
+    const sid = syncStoreSig.value;
+    const cs = chromeSummary.value;
+    const validCs = !auth && cs && !(sid && cs.storeId && cs.storeId !== sid) ? cs : null;
+    if (validCs) {
+      hasChromePush = true;
+      clearFallback();
+    }
+    const baseRouting = extractRoutingFromRow(opts.getRouting?.());
+    const optModel = optDefault.model.value;
+    const effDefault = optModel ?? baseRouting?.defaultModel ?? http.defaultModel.value;
+    const routing: RoutingContext | undefined =
+      baseRouting || effDefault
+        ? {
+            fallbacks: baseRouting?.fallbacks ?? [],
+            disabledProviders: baseRouting?.disabledProviders ?? [],
+            ...baseRouting,
+            defaultModel: effDefault,
+          }
+        : undefined;
+    const loaded = !auth && http.hasLoaded.value;
+    const models = loaded ? stripDefaultFlag(http.models.value, optModel) : [];
+    const useHttpBuckets =
+      loaded && (http.isActive() || !validCs || (demandSeq >= 0 && validCs.seq <= demandSeq));
+    const nowMs = opts.now();
+    const next = useHttpBuckets
+      ? evaluateQuotaRisk(
+          {
+            profiles: http.buckets.value,
+            models,
+            ...(routing ? { routing } : {}),
+          },
+          { nowMs, window: '5m', previous: prev },
+        )
+      : buildChromeSummaryQuotaSnapshot(readChromeQuotaTop(validCs), nowMs, {
+          models,
+          ...(routing ? { routing } : {}),
+          previous: prev,
+        });
+    prev = next.hysteresis;
+    const syncErr = auth ? AUTH_REQUIRED_ERROR : '';
+    batch(() => {
+      loadingSig.value = false;
+      errorSig.value = syncErr || refreshErr;
+      snapSig.value = next;
+    });
+    return next;
+  };
+
+  const hydrateOnDemand = async (sig?: AbortSignal): Promise<void> => {
+    if (lifeSignal.aborted || sig?.aborted || syncAuthSig.peek() || offlineSig.peek()) return;
+    clearFallback();
+    http.observeSync(state.sync?.peek(), false);
+    const curSeq = chromeSummary.peek()?.seq ?? 0;
+    if (!http.hasLoaded.peek()) {
+      await http.waitReady(sig);
+    } else if (!http.isActive() && curSeq > demandSeq) {
+      await http.reload({ window: '5m', includeCatalog: http.models.peek().length === 0 });
+    }
+    if (!lifeSignal.aborted && !syncAuthSig.peek()) {
+      demandSeq = Math.max(demandSeq, chromeSummary.peek()?.seq ?? curSeq);
+      compute();
+    }
+  };
+
+  const armFallback = (): void => {
+    if (hasChromePush || lifeSignal.aborted || syncAuthSig.peek() || offlineSig.peek()) return;
+    clearFallback();
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      if (
+        !lifeSignal.aborted &&
+        !hasChromePush &&
+        !syncAuthSig.peek() &&
+        !offlineSig.peek() &&
+        opts.document?.visibilityState !== 'hidden'
+      ) {
+        void hydrateOnDemand();
+      }
+    }, 1_500);
+  };
+
+  if (!lifeSignal.aborted) {
+    http.observeSync(state.sync?.peek(), false);
+    let prevSid = syncStoreSig.peek();
+    let prevAuth = syncAuthSig.peek();
+    const stopScope = effect(() => {
+      const auth = syncAuthSig.value;
+      const sid = syncStoreSig.value;
+      const wasSid = prevSid, wasAuth = prevAuth;
+      prevSid = sid;
+      prevAuth = auth;
+      untrack(() => {
+        if (auth || sid !== wasSid) {
+          hasChromePush = false;
+          demandSeq = -1;
+          refreshErr = '';
+          clearFallback();
+          optDefault.clear();
+        }
+        if (auth) {
+          http.observeSync(state.sync?.peek(), false);
+          http.handleAuthRequired();
+          return;
+        }
+        if (wasAuth || sid !== wasSid) {
+          http.observeSync(state.sync?.peek(), false);
+          armFallback();
+        }
+      });
+    });
+    const stop = effect(() => {
+      compute();
+    });
+    if (!hasChromePush) armFallback();
+    lifeSignal.addEventListener(
+      'abort',
+      () => {
+        clearFallback();
+        stop();
+        stopScope();
+      },
+      { once: true },
+    );
+  }
+
+  return {
+    snapshot: snapSig,
+    loading: loadingSig,
+    error: errorSig,
+    offline: offlineSig,
+    window: winSig,
+    optDefault,
+    setRefreshError: (message: string) => {
+      refreshErr = message.trim();
+      errorSig.value = (syncAuthSig.peek() ? AUTH_REQUIRED_ERROR : '') || refreshErr;
+    },
+    recompute: compute,
+    reloadNow: async () => {
+      clearFallback();
+      await http.reload({ window: '5m', includeCatalog: true });
+      if (!lifeSignal.aborted && !syncAuthSig.peek()) {
+        demandSeq = Math.max(demandSeq, chromeSummary.peek()?.seq ?? 0);
+        compute();
+      }
+    },
+    onAuthRequired: () => http.handleAuthRequired(),
+    ensureBucketHistory: (bucketKey: string, window: QuotaWindowId) =>
+      http.ensureBucketHistory(bucketKey, window),
+    hydrateOnDemand,
   };
 }
 
@@ -2869,7 +3151,7 @@ export interface ModelsWorkbenchHost {
   readonly client?: ImpClient;
   readonly document?: Document;
   readonly dispatcher?: Pick<Dispatcher, 'undoStack'>;
-  readonly state?: { readonly sync: ReadonlySignal<ModelsSyncLike & { readonly lastSeq?: number }> };
+  readonly state?: { readonly sync: ReadonlySignal<ModelsSyncLike & { readonly storeEpoch?: number }> };
   readonly offlineCache?: ModelsOfflineCacheLike | null;
   readonly getStoreId?: () => string;
   readonly isOffline?: () => boolean;
@@ -3087,7 +3369,6 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
         | { kind: 'updated'; warnings: string[]; syncRead?: Promise<void> }
         | { kind: 'failed'; error: string }
         | { kind: 'no_collector' };
-      const minSeq = wb.state?.sync.peek().lastSeq ?? 0;
       const buffered: ModelsStoreEventDetail[] = [];
       let requestSeq: number | null = null;
       let sawTaggedAck = false;
@@ -3106,7 +3387,7 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
           return;
         }
         if (requestSeq === null) {
-          if (ev.seq > minSeq) buffered.push(ev);
+          buffered.push(ev);
           return;
         }
         const taggedSeq =
@@ -3331,10 +3612,12 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
     refreshing: Signal<boolean>,
     isReadOnly: () => boolean,
     env: DefaultChangeEnv,
+    waitReadyOverride?: (signal: AbortSignal) => Promise<void>,
   ): void => {
+    const waitReady = waitReadyOverride ?? (httpSource ? (sig: AbortSignal) => httpSource.waitReady(sig) : undefined);
     const prov = createModelsOmniboxProvider(() => feed.snapshot.value, {
       isReadOnly,
-      ...(httpSource ? { waitReady: (sig) => httpSource.waitReady(sig) } : {}),
+      ...(waitReady ? { waitReady } : {}),
       onSelectModel: (id) => {
         if (!isReadOnly()) runDefaultModelChangeSafely(id, feed.snapshot.value.defaultModel, env);
       },
@@ -3355,16 +3638,28 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
     order: 50,
     factory(root, ctx) {
       defineModelsQuotaPill();
-      const feed = createStateFeed(ctx.state, ctx.signal, {
-        now,
-        tickMs,
-        initialWindow: '5m',
-        syncHttpWindow: false,
-        ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
-        ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
-        httpSource,
-        optDefault: sharedOpt,
-      });
+      const passiveFeed =
+        httpSource && ctx.chromeSummary
+          ? createPassiveChromePillFeed(ctx.state, ctx.signal, ctx.chromeSummary, httpSource, {
+              now,
+              ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
+              ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+              optDefault: sharedOpt,
+              document: resolveDoc(opts?.document ?? root.ownerDocument),
+            })
+          : null;
+      const feed: StateFeed =
+        passiveFeed ??
+        createStateFeed(ctx.state, ctx.signal, {
+          now,
+          tickMs,
+          initialWindow: '5m',
+          syncHttpWindow: false,
+          ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
+          ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+          httpSource,
+          optDefault: sharedOpt,
+        });
       const refreshing = signal(false);
       const taint = watchRootTaint(root, Boolean(opts?.readOnly), ctx.signal);
       const env = mkEnv(root, ctx, feed, taint.forceTaintClamp);
@@ -3391,8 +3686,24 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         { once: true },
       );
 
-      attachOmni(ctx, feed, refreshing, taint.isReadOnly, env);
+      attachOmni(
+        ctx,
+        feed,
+        refreshing,
+        taint.isReadOnly,
+        env,
+        passiveFeed ? (sig) => passiveFeed.hydrateOnDemand(sig) : undefined,
+      );
 
+      if (passiveFeed) {
+        pill.addEventListener(
+          'imp-open-change',
+          () => {
+            if (pill.popoverOpen) void passiveFeed.hydrateOnDemand(ctx.signal);
+          },
+          { signal: ctx.signal },
+        );
+      }
       pill.addEventListener(
         'imp-quota-refresh',
         () => {

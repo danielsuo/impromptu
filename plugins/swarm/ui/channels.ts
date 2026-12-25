@@ -6,10 +6,11 @@ import {type ImpButton, defineButton} from '@imp/components/button.js';
 import '@imp/components/drawer.js';
 import type {DrawerCloseReason, ImpDrawer} from '@imp/components/drawer.js';
 import {type ImpIcon, defineIcon} from '@imp/components/icon.js';
+import {hasPageSearchHost, isPlainEscape} from '@imp/components/omnibox_search.js';
 import {type ImpRow, defineRow} from '@imp/components/row.js';
 import {attachKeyboardScrollAnchor} from '@imp/components/scroll_helpers.js';
 import {type ImpStack, defineStack} from '@imp/components/stack.js';
-import {attachRovingFocus, getTopFocusLayer, isElementVisible} from '@imp/core/focus.js';
+import {attachRovingFocus, getTopFocusLayer, hasOpenOverlay, isElementVisible} from '@imp/core/focus.js';
 import {attachDrag, projectSnap} from '@imp/core/gesture.js';
 import {getMotionScale} from '@imp/core/motion.js';
 import type {Signal} from '@imp/core/reactive.js';
@@ -46,6 +47,7 @@ import {
   channelBadgeActionSig,
   dispatchChatCrumb,
   getBusChannelUnreadAction,
+  getBusChannelWaiting,
   getUnreadMentions,
   guardChannelUnreadToggle,
   setBusChannelUnreadToggle,
@@ -381,6 +383,7 @@ export function createThreadCrumbEmitter(host: HTMLElement, bus: object, getVisi
     else threadCrumbOpen.delete(bus);
     const u = label ? 0 : getBusChannelUnread(bus, channel);
     const m = label ? 0 : getBusChannelMentions(bus, channel);
+    const w = label ? 0 : getBusChannelWaiting(bus, channel);
     dispatchChatCrumb(
       host,
       label ? keys : [`channel:${channel}`],
@@ -391,7 +394,8 @@ export function createThreadCrumbEmitter(host: HTMLElement, bus: object, getVisi
         chLabel,
         u,
         m,
-        label ? undefined : getBusChannelUnreadAction(bus, chLabel, u, m),
+        label ? undefined : getBusChannelUnreadAction(bus, chLabel, u, m, w),
+        w,
       ),
     );
   };
@@ -779,11 +783,12 @@ export function createChannelListController(
     const solo = lastChannels.length <= 1 && !lastHasOpenThread;
     const activeBadge = solo ? (lastUnread.get(lastActive) ?? 0) : 0;
     const activeMentions = solo ? (getUnreadMentions(lastUnread).get(lastActive) ?? 0) : 0;
+    const activeWaiting = solo ? (unreadToggle?.getWaitingCount?.(lastActive) ?? 0) : 0;
     const meta = buildChannelViewActionMeta(
       activeItem, mountedId, isOpen, sumUnread(lastActive), activeBadge, sumMentions(lastActive), activeMentions,
-      solo ? unreadToggle : undefined,
+      solo ? unreadToggle : undefined, activeWaiting,
     );
-    const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${channelBadgeActionSig(meta)}\0${meta.ariaLabel}\0${meta.title}`;
+    const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${meta.waitingBadgeCount ?? 0}\0${channelBadgeActionSig(meta)}\0${meta.ariaLabel}\0${meta.title}`;
     if (sig === lastActionSig) return;
     lastActionSig = sig;
     actionPublished = true;
@@ -1213,12 +1218,13 @@ export function createChannelListController(
     const label = vis.find((c) => c.id === act)?.label ?? act;
     const unread = lastUnread.get(act) ?? 0;
     const mentions = getUnreadMentions(lastUnread).get(act) ?? 0;
-    const action = buildChannelUnreadAction(label, unreadToggle, unread, mentions);
+    const waiting = unreadToggle?.getWaitingCount?.(act) ?? 0;
+    const action = buildChannelUnreadAction(label, unreadToggle, unread, mentions, waiting);
     if (vis.length <= 1 && wantsTrigger()) syncTrigger();
-    const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${channelBadgeActionSig(action)}`;
+    const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${waiting}\0${channelBadgeActionSig(action)}`;
     if (sig === lastCrumbSig) return;
     lastCrumbSig = sig;
-    dispatchChatCrumb(host, [`channel:${act}`], buildChatBreadcrumbSegments(act, vis.length, null, label, unread, mentions, action));
+    dispatchChatCrumb(host, [`channel:${act}`], buildChatBreadcrumbSegments(act, vis.length, null, label, unread, mentions, action, waiting));
   };
 
   const publishUnread = (): void => {
@@ -1390,17 +1396,8 @@ export function bindFeedFilterEscape(
   },
 ): void {
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if (
-      ev.key !== 'Escape' ||
-      ev.defaultPrevented ||
-      ev.isComposing ||
-      ev.metaKey ||
-      ev.ctrlKey ||
-      ev.altKey ||
-      ev.shiftKey
-    ) {
-      return;
-    }
+    if (!isPlainEscape(ev) || hasOpenOverlay(doc)) return;
+    if (ev.currentTarget !== filterPill && hasPageSearchHost(filterPill)) return;
     const layer = getTopFocusLayer(doc);
     if (!opts.hasFilter() || (layer !== 'base' && layer !== 'pane')) return;
     if (ev.currentTarget !== filterPill && opts.hasOpenThread()) return;

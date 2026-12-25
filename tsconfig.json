@@ -8,6 +8,7 @@
       "@imp/core/*": ["./ui/core/*"],
       "@imp/components/*": ["./ui/components/*"]
     },
+    "removeComments": true,
     "noEmit": true
   },
   "include": [

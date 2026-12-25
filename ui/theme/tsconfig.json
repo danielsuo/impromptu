@@ -6,6 +6,7 @@
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
     "verbatimModuleSyntax": true,
+    "removeComments": true,
     "noEmit": true
   },
   "include": [

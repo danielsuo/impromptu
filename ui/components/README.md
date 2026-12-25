@@ -7,6 +7,15 @@ Reusable, zero-dependency Web Components (`<imp-*>`) and ESM helpers served via
 `ui/dist/custom-elements.json`). See `ui/dist/llms.txt` for the generated
 Custom Elements reference.
 
+For the single canonical **Pattern -> Shared Primitive** lookup table (mapping
+every recurring UI concern to its owning `@imp/components/*` / `@imp/core/*`
+module and declarative `ViewSpec` counterpart, plus the rule-of-two extraction
+rule), see `specs/visual-style.md` §7 — it and `ui/dist/custom-elements.json`
+govern live v2 module ownership where older rows below predate v2. Run the
+mandatory 2-line UI Generalization Check (`AGENTS.md`,
+`ui/skills/create-layout/SKILL.md`) before adding or editing a component or
+plugin view; do not duplicate that table here.
+
 ## Primitives (see `ui/dist/custom-elements.json` & `ui/core/motion.ts`)
 
 | Tag / Factory           | File                | Key Contract & Accessibility          |
@@ -193,6 +202,7 @@ navigation (for example, Agent Detail `Working on` and `Recent activity`):
 
 1. **Instant autocomplete (`0ms`):** `.imp-cmp-ac-popup` (`data-motion-gate="instant"`) never animates.
 2. **Dialogs, Popovers & Linear Motion (`<= 220ms`):** Use `ui/core/motion.ts` (`spring`, `presence`, `glide`, `animateScroll`, `isReducedMotion`) alongside `@starting-style` / popover origin positioning.
-3. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse to instant under `@media (prefers-reduced-motion: reduce)` while preserving synchronous dismiss cleanup.
-4. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
-5. **UI Skill Suite:** Views authoring/data-modeling, layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,views,web-ui-design}/SKILL.md`.
+3. **Pane, Split, Drawer, Sheet & Nav-Stack Slides:** `<imp-pane>` (`slidePane` / `pane.slide`, `data-slide-side`), `<imp-split>` (collapse/expand, edge-peek, `nav-stack` mode), `<imp-drawer>` (overlay and `pin="docked"`; skips double-slide inside `imp-pane[data-slide-side]`), `<imp-sheet>`, and `<imp-nav-stack>` ship compositor-only (`translate3d` + scrim/`opacity`), RTL-logical `start`/`end`, interruptible slides via `spring().retarget({ durationMs })` (`140-180ms` enter / `PANE_ENTER_MS = 175`, `100-130ms` exit / `PANE_EXIT_MS = 125`, `zeta = 1.0`, never `> 250ms`). Desktop/tablet slides inline; mobile uses horizontal push/pop for drill-ins and vertical `<imp-sheet>`. Exiting panes turn `inert` + `pointer-events: none` and restore focus immediately before setting final `hidden`/`content-visibility: hidden`. Do not add bespoke instant `hidden` toggles on live pane open/close; keep cold mount/deep-links (`withHydrating`), already-open item swaps, splitter drags, tier flips, and lateral tab/view switches at `0ms`.
+4. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse synchronously to `0ms` under `@media (prefers-reduced-motion: reduce)`, `[data-motion="reduce"|"reduced"|"none"]`, and `--imp-motion-scale: 0` while preserving synchronous dismiss cleanup.
+5. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
+6. **UI Skill Suite:** Views authoring/data-modeling, layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,views,web-ui-design}/SKILL.md`.

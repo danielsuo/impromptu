@@ -184,7 +184,7 @@ async fn event_handle_matching_covers_human_agent_role_node_and_wildcard() {
             },
         );
         let StoreReadResult::Nodes(got) = backend
-            .read(StoreRead::Nodes { owner: None, tags: vec!["task".into()], limit: None, any_tags: Vec::new(), exclude_tags: Vec::new() })
+            .read(StoreRead::Nodes { owner: None, tags: vec!["task".into()], order_by: None, limit: None, any_tags: Vec::new(), exclude_tags: Vec::new() })
             .unwrap()
         else {
             panic!("expected Nodes");
@@ -1077,6 +1077,120 @@ fn tagged_page_and_incoming_tree_backend_parity() {
         )
         .unwrap();
         assert_tagged_page_and_incoming_tree_parity(&Store::from_backend(Arc::new(rpc_backend)), &rc, "rpc-sqlite");
+    }
+}
+
+#[test]
+fn nodes_order_by_and_limit_backend_parity() {
+    use impromptu_store::{NodeOrderBy, NodePutReq};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    fn run_case(backend: Arc<dyn StoreBackend>, clock: &AtomicI64, label: &str) {
+        let store = Store::from_backend(Arc::clone(&backend));
+        let owner = Caller::new("human:owner");
+        // Seed out-of-ID-order timestamps plus an exact timestamp tie (`ts == 300`).
+        for (id, ts, tags) in [
+            ("n-delta", 200i64, vec!["message", "alpha"]),
+            ("n-alpha", 500, vec!["message", "alpha"]),
+            ("n-echo", 100, vec!["message", "beta"]),
+            ("n-charlie", 300, vec!["message", "beta"]),
+            ("n-bravo", 300, vec!["message", "alpha"]),
+            ("n-skip", 999, vec!["message", "alpha", "archived"]),
+        ] {
+            clock.store(ts, Ordering::Relaxed);
+            store
+                .node_put(
+                    &owner,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: tags.into_iter().map(String::from).collect(),
+                        body: json!({ "ts": ts }),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        }
+        let query_ids = |order_by: Option<NodeOrderBy>, limit: Option<usize>| -> Vec<String> {
+            let StoreReadResult::Nodes(rows) = backend
+                .read(StoreRead::Nodes {
+                    owner: None,
+                    tags: vec!["message".into()],
+                    any_tags: vec!["beta".into(), "alpha".into()],
+                    exclude_tags: vec!["archived".into()],
+                    order_by,
+                    limit,
+                })
+                .unwrap()
+            else {
+                panic!("{label}: expected Nodes result");
+            };
+            rows.into_iter().map(|n| n.id).collect()
+        };
+
+        // LIMIT must apply strictly AFTER ORDER BY across every sort variant (including ties).
+        assert_eq!(
+            query_ids(None, Some(3)),
+            vec!["n-alpha", "n-bravo", "n-charlie"],
+            "{label}: default updated_at desc + limit"
+        );
+        assert_eq!(
+            query_ids(Some(NodeOrderBy::UpdatedAtDesc), Some(3)),
+            vec!["n-alpha", "n-bravo", "n-charlie"],
+            "{label}: explicit updated_at_desc + limit"
+        );
+        assert_eq!(
+            query_ids(Some(NodeOrderBy::UpdatedAtAsc), Some(3)),
+            vec!["n-echo", "n-delta", "n-bravo"],
+            "{label}: updated_at_asc + limit"
+        );
+        assert_eq!(
+            query_ids(Some(NodeOrderBy::IdAsc), Some(2)),
+            vec!["n-alpha", "n-bravo"],
+            "{label}: id_asc + limit"
+        );
+        assert_eq!(
+            query_ids(Some(NodeOrderBy::IdDesc), Some(2)),
+            vec!["n-echo", "n-delta"],
+            "{label}: id_desc + limit"
+        );
+
+        // JSON wire deserialization forwards `order_by` alongside `limit` and defaults cleanly when omitted.
+        let wire: StoreRead = serde_json::from_value(json!({
+            "Nodes": {
+                "tags": ["message"],
+                "exclude_tags": ["archived"],
+                "order_by": "updated_at_asc",
+                "limit": 2,
+            }
+        }))
+        .unwrap();
+        let StoreReadResult::Nodes(wire_rows) = backend.read(wire).unwrap() else {
+            panic!("{label}: expected wire Nodes result");
+        };
+        assert_eq!(
+            wire_rows.into_iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec!["n-echo", "n-delta"],
+            "{label}: wire order_by + limit"
+        );
+    }
+
+    let mc = Arc::new(AtomicI64::new(0));
+    let mc2 = Arc::clone(&mc);
+    let mem: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || mc2.load(Ordering::Relaxed))));
+    run_case(mem, &mc, "memory");
+
+    #[cfg(feature = "sqlite")]
+    {
+        let sc = Arc::new(AtomicI64::new(0));
+        let sc2 = Arc::clone(&sc);
+        let dir = tempfile::tempdir().unwrap();
+        let sq: Arc<dyn StoreBackend> = Arc::new(
+            SqliteBackend::open(dir.path().join("order.db"))
+                .unwrap()
+                .with_clock(Arc::new(move || sc2.load(Ordering::Relaxed))),
+        );
+        run_case(sq, &sc, "sqlite");
     }
 }
 

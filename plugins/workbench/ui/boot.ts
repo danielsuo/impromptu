@@ -1,5 +1,5 @@
 // Entrypoint booted by canonical `/` under strict per-request 128-bit nonced CSP (zero inline module script).
-import { type WorkbenchHandle, mountWorkbench } from './index';
+import { type WorkbenchHandle, mountWorkbench } from './shell';
 
 declare global {
   interface Window {

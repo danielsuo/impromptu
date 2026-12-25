@@ -138,6 +138,7 @@ fn snapshot(b: &dyn StoreBackend) -> BackendSnapshot {
             tags: Vec::new(),
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: None,
         })
         .unwrap()
@@ -558,6 +559,7 @@ fn store_prop_memory_sqlite_differential_equivalence() {
                             tags,
                             any_tags,
                             exclude_tags,
+                            order_by: None,
                             limit: None,
                         };
                         let mut mn = match mem.read(req.clone()).unwrap() {

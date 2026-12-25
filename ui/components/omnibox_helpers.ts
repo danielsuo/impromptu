@@ -811,7 +811,7 @@ export function shouldSuppressAutoFocus(view?: MediaQueryViewLike | null): boole
 }
 
 export const isImeComposing = (ev: ImeKeyEventLike, active = false): boolean =>
-  active || ev.isComposing || ev.keyCode === 229 || ev.key === 'Process';
+  active || ev.isComposing || ev.keyCode === 229 || ev.key === 'Process' || ev.key === 'Dead';
 
 /** Returns true when bare Enter should insert a newline instead of submitting (mobile / coarse-pointer keyboards). */
 export function prefersEnterNewline(view?: MediaQueryViewLike | null): boolean {
@@ -875,6 +875,58 @@ export function syncTargetPill(
     clr.hidden = t.clearable === false;
     clr.setAttribute('aria-label', `Clear ${t.label}`);
   }
+}
+
+const PLACEHOLDER_SEP_RE = /( \u00b7 |\u00b7)/;
+
+/** Patches the non-interactive omnibox placeholder overlay in place, isolating middle-dot separators. */
+export function syncOmniboxPlaceholder(el: HTMLElement, text: string): void {
+  const doc = el.ownerDocument;
+  const parts = text ? text.split(PLACEHOLDER_SEP_RE).filter(Boolean) : [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    const isSep = part === ' \u00b7 ' || part === '\u00b7';
+    const cur = el.childNodes[i];
+    if (isSep) {
+      if (cur && cur.nodeType === 1) {
+        const sep = cur as HTMLElement;
+        if (sep.textContent !== part) sep.textContent = part;
+        sep.toggleAttribute('data-spaced', part.length === 3);
+      } else {
+        const sep = makeEl(doc, 'span', 'imp-omnibox-placeholder-sep', 'placeholder-sep', part);
+        if (part.length === 3) sep.setAttribute('data-spaced', '');
+        if (cur) el.replaceChild(sep, cur); else el.appendChild(sep);
+      }
+    } else if (cur && cur.nodeType === 3) {
+      if ((cur as Text).data !== part) (cur as Text).data = part;
+    } else {
+      const tn = doc.createTextNode(part);
+      if (cur) el.replaceChild(tn, cur); else el.appendChild(tn);
+    }
+  }
+  while (el.childNodes.length > parts.length) el.lastChild?.remove();
+}
+
+/** Creates an `aria-hidden` sibling placeholder overlay synced with `inp.placeholder`. */
+export function attachOmniboxPlaceholder(inp: HTMLElement & { placeholder: string }): HTMLSpanElement {
+  const ph = makeEl(inp.ownerDocument, 'span', 'imp-omnibox-placeholder', 'placeholder');
+  ph.setAttribute('aria-hidden', 'true');
+  let last = inp.placeholder;
+  const desc = Object.getOwnPropertyDescriptor(inp, 'placeholder');
+  if (desc?.configurable && desc.get && desc.set) {
+    const set = desc.set;
+    Object.defineProperty(inp, 'placeholder', {
+      configurable: true,
+      get: desc.get,
+      set(v: string) {
+        const next = String(v ?? '');
+        set.call(this, next);
+        if (next !== last) { last = next; syncOmniboxPlaceholder(ph, next); }
+      },
+    });
+  }
+  syncOmniboxPlaceholder(ph, last);
+  return ph;
 }
 
 export function renderOmniboxLabelSpans(doc: Document, label: string, spans: readonly OmniboxMatchSpan[]): HTMLElement {
@@ -1066,6 +1118,60 @@ export function syncOmniboxActionButton(
   } else {
     if (btn.hasAttribute('title')) btn.removeAttribute('title');
     syncSendActionButton(btn, off);
+  }
+}
+
+/** Prevents primary pointer/mouse presses on a send button from stealing focus from a focused composer input. */
+export function attachSendFocusGuard(
+  btn: HTMLElement,
+  getInput: () => HTMLElement | null,
+  signal: AbortSignal,
+  enabled?: () => boolean,
+): () => boolean {
+  let armedUntil = 0;
+  const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const onDown = (ev: Event): void => {
+    const btnIdx = (ev as MouseEvent).button;
+    const inp = getInput();
+    if ((typeof btnIdx === 'number' && btnIdx > 0) || (enabled && !enabled()) || !inp) {
+      armedUntil = 0;
+      return;
+    }
+    const ae = inp.ownerDocument?.activeElement;
+    if (ae === inp || (ae && inp.contains(ae))) {
+      if (ev.cancelable) ev.preventDefault();
+      armedUntil = now() + 5000;
+    } else if (ev.type !== 'mousedown' || now() > armedUntil) {
+      armedUntil = 0;
+    }
+  };
+  btn.addEventListener('pointerdown', onDown, { signal });
+  btn.addEventListener('mousedown', onDown, { signal });
+  btn.addEventListener('pointerup', () => { if (armedUntil > 0) armedUntil = now() + 600; }, { passive: true, signal });
+  btn.addEventListener('pointercancel', () => { armedUntil = 0; }, { passive: true, signal });
+  btn.addEventListener('click', () => { if (armedUntil > 0) queueMicrotask(() => { armedUntil = 0; }); }, { capture: true, passive: true, signal });
+  return () => {
+    const ok = armedUntil > 0 && now() <= armedUntil;
+    armedUntil = 0;
+    return ok;
+  };
+}
+
+/** Keeps focus and a collapsed end caret inside a composer input after submit without stealing from other controls. */
+export function retainComposerFocus(
+  inp: (HTMLElement & { readonly value: string; readonly disabled?: boolean; setSelectionRange(start: number, end: number): void }) | null,
+  sendBtn?: HTMLElement | null,
+): void {
+  const doc = inp?.ownerDocument;
+  if (!inp || !doc || !inp.isConnected || inp.disabled) return;
+  const ae = doc.activeElement;
+  if (ae !== inp) {
+    if (ae && ae !== doc.body && ae !== doc.documentElement && ae !== sendBtn) return;
+    inp.focus({ preventScroll: true });
+  }
+  if (doc.activeElement === inp) {
+    const end = inp.value.length;
+    inp.setSelectionRange(end, end);
   }
 }
 

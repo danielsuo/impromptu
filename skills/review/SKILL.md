@@ -19,8 +19,6 @@ Evaluates whether a change solves the right problem at the right boundary with
 minimal surface area, unrepresentable invalid states, behavioral tests, and
 direct execution proof.
 
---------------------------------------------------------------------------------
-
 ## 1. Execution Mode & Full-Context Gathering
 
 1.  **Fresh-Context Isolation**: Post-`verify` gate runs in a fresh-context
@@ -36,8 +34,6 @@ direct execution proof.
     `no-cache` flags — run targeted delta checks (`./verifiers/test.sh --fast
     <target>`) only on concrete suspicion or `P0`/`P1` risk, or re-run the
     affected package if receipts are missing, stale, or narrow.
-
---------------------------------------------------------------------------------
 
 ## 2. The 5 Review Lenses (All 24 Poteto Principles)
 
@@ -79,8 +75,6 @@ a violation). Audit every change across all five lenses:
     rerunnable scripts/verifiers for sweeps, and flag committed dumps, bloated
     prompts/skills not justified by ablation (`eval compare`), mid-session
     `tools[]` prefix mutations, redundant doc stubs, or unrelated churn.
-
---------------------------------------------------------------------------------
 
 ## 2.5. Mandatory Pre-Approve Hygiene & Boundary Gate
 
@@ -124,8 +118,6 @@ workspace (never rely solely on passing tests):
         `SafeShell`/`SafeNet`, `ProtectedWrites`, `<knowledge-base-data>`
         fencing) — never accept prose-only reminders as security controls.
 
---------------------------------------------------------------------------------
-
 ## 2.6. Mandatory Prompt-Coverage & Negative-Constraint Gate
 
 Applies to **all** task classes (`code`, `agentic`, and `response`), including
@@ -138,10 +130,8 @@ clause in the task prompt / `TASK.md` / `Public API Contract`:
 2.  **Explicit proof & affected-package test receipts**: Require explicit
     `file:line` citations for every claimed code/config fact and verbatim CLI
     output (`exit 0` from the **full** affected crate/package test target, not
-    just new unit tests) for every claimed pass — auditing fresh post-final-edit
-    author receipts plus targeted reviewer delta checks when the workspace is
-    unchanged, or re-running the affected package suite when receipts are
-    missing, stale, or narrow.
+    just new unit tests) for every claimed pass, reusing fresh receipts or
+    re-running missing, stale, or narrow suites per §1.3.
 3.  **Negative constraints & format rules**: Explicitly audit every negative
     constraint (`without X`, `do not modify Y`, `no analogies`, `ELI10` literal
     clarity, `no ASCII art`, output schema/length caps) and confirm zero
@@ -151,8 +141,6 @@ Cast `CHANGES REQUESTED` (`P0`/`P1`) whenever any single clause, required
 symbol/file citation, full-package test receipt, or negative constraint lacks
 direct `file:line` or verbatim CLI verification. Never rubber-stamp an
 unverified diff or partial response in one turn.
-
---------------------------------------------------------------------------------
 
 ## 2.7. Mandatory Macro Scope & Subtraction Gate
 
@@ -179,8 +167,6 @@ Before hunk-by-hunk review, audit macro necessity and net-LOC direction; cast
     toggles); in Impromptu verify `plugins/flywheel/skills/flywheel/SKILL.md`
     (§5a) before merge-queue submission.
 
---------------------------------------------------------------------------------
-
 ## 2.8. Canonical Style, Coordination Axioms & Fixed-Point Gate
 
 On Impromptu diffs (or automated Code Health / UI audits), judge against:
@@ -191,6 +177,17 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     loud config errors, zero `Mock*`/lint-suppression creep, Two-Edit tests; on
     UI diffs, OKLCH tokens, `@imp/*` composition, `<= 220ms` motion, `<= 768px`
     non-clipping layout, honest states, and fail-closed `IMP_REQUIRE_CDP=1`.
+    -   *UI generalization & shared-primitive gate* (`specs/visual-style.md`
+        §7): Reject (`P1`) any UI diff that omits the 2-line Generalization
+        Check (sibling-view scan across all `plugins/*/ui/` + abstraction call),
+        or that fixes a shared pattern in only one plugin or duplicates
+        DOM/CSS/helpers owned by `@imp/components` or `@imp/core` without an
+        explicit 1-line domain-unique local justification or linked
+        sibling-adoption task (shared primitive landed first). Enforce the rule
+        of two (`>= 2` views -> `ui/components/` or `ui/core/`); reject
+        speculative 1-caller wrappers and cross-plugin `plugins/<a>/ui` ->
+        `plugins/<b>/ui` imports, and require `2x`-repeated UI feedback to
+        graduate into a shared primitive + verifier check.
     -   *`0 ms` optimistic UI/toast gate* (`ui/skills/ui-interactions/SKILL.md`
         §2): Reject (`P1`) new await-before-paint delays, missing rollback, lost
         drafts, or faked `one-way` completion. Reversible (`two-way`) actions
@@ -204,6 +201,30 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
         in-progress/dismissed state + feedback, and fail closed offline
         (`E_OFFLINE_ONE_WAY`). Require gated slow-response + `500`/`409`
         rollback tests for stateful UI mutations.
+    -   *UI density & vertical-budget gate* (`specs/visual-style.md` §4.2,
+        `ui/skills/ui-craft/SKILL.md` §1): Reject (`P1`) multi-line metadata
+        sprawl (3–4 stacked lines/row), oversized or wrapped headers/toolbars/
+        filter strips, nested cards, decorative kickers/eyebrows, redundant
+        labels/actions, uncollapsed passing/idle/secondary sections, read-only
+        badges `> 24px` (target `20–24px`), or repeating list/suite/table rows
+        exceeding `40px` desktop (1 line) / `56px` mobile (`<= 2` lines) or
+        pushing primary content below the fold (`< 65%` content height at
+        `375x812`/`443x862`, `< 75%` at `1440x900`, scaled proportionally by
+        `--imp-density` and `--imp-text-scale`). Require decoupled `>= 44x44px`
+        coarse hit targets (whole-row tap, `::after`, or `forced-colors`-clean
+        `padding-box`, zero overlap), `>= 11px` (`--imp-fs-2xs`), WCAG AA,
+        `0px` overflow, `CLS <= 0.01`, and `ui/tests/density_audit.ts` /
+        `layout_density_cdp.test.ts` receipts on layout/row diffs.
+    -   *Pane slide gate* (`ui/skills/ui-animations/SKILL.md` §2): Reuse
+        `<imp-{pane,split,drawer,sheet,nav-stack}>` (`140-180ms` in,
+        `100-130ms` out, `translate3d`/`opacity`, RTL, mobile push/pop &
+        vertical sheet); reject instant `hidden` toggles, `>250ms`, or
+        non-`0ms` mount/swap/tab/drag/reduced-motion.
+    -   *Single-bounded-scroller gate* (`ui/skills/ui-interactions/SKILL.md`
+        §5): Reject (`P1`) `clip`+`auto`/`scroll`, `min-block-size: 100%` +
+        `max-*`, blanket overlay `flex-shrink: 0`, clobbered `pan-y`, nested
+        `overscroll-behavior(-y): contain` (use `-x: contain; -y: auto`), or
+        raw SSE `replaceChildren` (use `createStableScrollBody`).
 2.  **Swarm Coordination Axioms & Typed Graph Checklist** (apply on-demand when
     diffs touch `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
     `agents/*/AGENT.md`, or skills; reject violations as `P0`/`P1`):
@@ -236,8 +257,6 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     severity (`P0`/`P1` block; `P2`/`P3` non-blocking notes); suppress
     formatter-clean nits so clean surfaces converge to `0` spurious churn.
 
---------------------------------------------------------------------------------
-
 ## 3. Severity Taxonomy
 
 -   **`P0` (Blocker)**: Broken correctness, data loss/race, security/trust hole,
@@ -253,8 +272,6 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
 
 Block (`CHANGES REQUESTED`) only on `P0`/`P1`; approve with fold notes on
 `P2`/`P3`. Suppress praise, diff narration, and formatter whitespace nits.
-
---------------------------------------------------------------------------------
 
 ## 4. Output Contract
 

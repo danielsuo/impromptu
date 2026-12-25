@@ -383,15 +383,14 @@ export function hEl<K extends keyof HTMLElementTagNameMap>(
   text?: string,
 ): HTMLElementTagNameMap[K] {
   const n = doc.createElement(tag);
+  if (tag === 'button') (n as HTMLButtonElement).type = 'button';
   if (className) n.className = className;
   if (text !== undefined) n.textContent = text;
   return n;
 }
 
 function hBtn(doc: Document, className: string, text?: string): HTMLButtonElement {
-  const b = hEl(doc, 'button', className, text);
-  b.type = 'button';
-  return b;
+  return hEl(doc, 'button', className, text);
 }
 
 function hChip(doc: Document, text: string, tone?: HealthTone, className = 'fw-chip'): HTMLSpanElement {
@@ -400,17 +399,26 @@ function hChip(doc: Document, text: string, tone?: HealthTone, className = 'fw-c
   return c;
 }
 
-function hIcon(doc: Document, name?: string): HTMLElement {
+/** Creates a small `<imp-icon>` element shared across Flywheel renderers. */
+export function hIcon(doc: Document, name?: string, hidden = false): HTMLElement {
   const ic = doc.createElement('imp-icon');
   if (name) ic.setAttribute('name', name);
   ic.setAttribute('size', 'sm');
+  if (hidden) ic.setAttribute('aria-hidden', 'true');
   return ic;
 }
 
-function setOfflineHint(btn: HTMLButtonElement, offline: boolean, queueable = false): void {
-  if (!offline) return;
-  btn.title = queueable ? 'Queues offline until reconnected' : 'Needs connection';
-  btn.dataset[queueable ? 'offlineQueueable' : 'offlineReason'] = queueable ? 'true' : 'Needs connection';
+/** Syncs offline reason/queueable dataset attributes and tooltip text on a button. */
+export function setOfflineHint(
+  btn: HTMLButtonElement,
+  offline: boolean,
+  queueable = false,
+  onlineTitle?: string,
+): void {
+  setData(btn, 'offlineReason', offline && !queueable ? 'Needs connection' : null);
+  setData(btn, 'offlineQueueable', offline && queueable ? 'true' : null);
+  if (offline) btn.title = queueable ? 'Queues offline until reconnected' : 'Needs connection';
+  else if (onlineTitle !== undefined) btn.title = onlineTitle;
 }
 
 export function setTxt(node: Node, text: string): void {
@@ -440,15 +448,22 @@ export function syncKids(parent: HTMLElement, next: readonly HTMLElement[]): voi
   }
 }
 
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
+/** Returns true when `v` is a finite number. */
+export function isNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+/** Formats a count with a simple singular/plural English noun suffix. */
+export function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
 
 export function clampCount(v: unknown): number {
   return isNum(v) && v > 0 ? Math.floor(v) : 0;
 }
 
 function formatMetricNum(v: number, unit: string): string {
-  if (!Number.isFinite(v)) return '—';
+  if (!isNum(v)) return '—';
   const num = formatNumber(v, { maxDecimals: Number.isInteger(v) ? 0 : 2 });
   const u = unit.trim();
   if (!u || u === 'count') return num;
@@ -474,9 +489,7 @@ function humanizeId(id: string): string {
 
 function normalizeGate(raw: string | null | undefined): 'blocking' | 'triage' | 'advisory' {
   const g = (raw ?? 'triage').trim().toLowerCase();
-  if (g === 'blocking') return 'blocking';
-  if (g === 'advisory') return 'advisory';
-  return 'triage';
+  return g === 'blocking' || g === 'advisory' ? g : 'triage';
 }
 
 export function normalizeTriageCounts(
@@ -484,7 +497,7 @@ export function normalizeTriageCounts(
   fallbackPending = 0,
 ): FlywheelTriageCounts {
   return {
-    pending: raw?.pending !== undefined ? clampCount(raw.pending) : clampCount(fallbackPending),
+    pending: clampCount(raw?.pending !== undefined ? raw.pending : fallbackPending),
     fixing: clampCount(raw?.fixing),
     snoozed: clampCount(raw?.snoozed),
     dismissed: clampCount(raw?.dismissed),
@@ -542,52 +555,34 @@ export function formatHealthCron(expr: string | null | undefined): string | null
  */
 export function classifyHealthMetric(metric: FlywheelHealthMetric): ClassifiedHealthMetric {
   const up = metric.direction.trim().toLowerCase() === 'up';
-  const finite = Number.isFinite(metric.value);
+  const finite = isNum(metric.value);
   const val = finite ? metric.value : NaN;
   const lim = isNum(metric.baseline) ? metric.baseline : null;
   const tgt = isNum(metric.target) ? metric.target : null;
   const valueText = formatMetricNum(val, metric.unit);
+  const missed = tgt !== null && finite && (up ? val < tgt : val > tgt);
 
-  let state: HealthMetricState = 'observed';
-  let tone: HealthTone = 'neutral';
-  let statusText = 'Observed';
-
+  let [state, tone, statusText]: [HealthMetricState, HealthTone, string] = ['observed', 'neutral', 'Observed'];
   if (lim !== null) {
-    const breached = !finite || (up ? val < lim : val > lim);
-    if (breached) {
-      state = 'over_limit';
-      tone = 'warn';
+    if (!finite || (up ? val < lim : val > lim)) {
       const delta = finite ? Math.abs(val - lim) : NaN;
-      statusText = Number.isFinite(delta)
-        ? `Over limit (${up ? '-' : '+'}${formatMetricNum(delta, metric.unit)})`
-        : 'Over limit';
+      [state, tone, statusText] = [
+        'over_limit',
+        'warn',
+        isNum(delta) ? `Over limit (${up ? '-' : '+'}${formatMetricNum(delta, metric.unit)})` : 'Over limit',
+      ];
+    } else if (tgt !== null ? !missed : !up && lim === 0 && val <= 0) {
+      [state, tone, statusText] = ['at_goal', 'ok', 'At goal'];
     } else {
-      const metGoal = tgt !== null ? (up ? val >= tgt : val <= tgt) : !up && lim === 0 && val <= 0;
-      if (metGoal) {
-        state = 'at_goal';
-        tone = 'ok';
-        statusText = 'At goal';
-      } else {
-        state = 'within_limit';
-        tone = 'neutral';
-        statusText = 'Within limit';
-      }
+      [state, tone, statusText] = ['within_limit', 'neutral', 'Within limit'];
     }
   } else if (tgt !== null && finite) {
-    const missed = up ? val < tgt : val > tgt;
-    if (missed) {
-      state = 'above_goal';
-      tone = 'info';
-      statusText = up ? 'Below goal' : 'Above goal';
-    } else {
-      state = 'at_goal';
-      tone = 'ok';
-      statusText = 'At goal';
-    }
+    [state, tone, statusText] = missed
+      ? ['above_goal', 'info', up ? 'Below goal' : 'Above goal']
+      : ['at_goal', 'ok', 'At goal'];
   }
 
-  const goalGap =
-    state !== 'over_limit' && tgt !== null && finite && (up ? val < tgt : val > tgt);
+  const goalGap = state !== 'over_limit' && missed;
   const boundParts: string[] = [];
   if (lim !== null) boundParts.push(`limit ${formatMetricNum(lim, metric.unit)}`);
   if (tgt !== null) boundParts.push(`goal ${formatMetricNum(tgt, metric.unit)}`);
@@ -674,7 +669,7 @@ export function evaluateHealthFreshness(
     return mk('never', 'Not run', 'No saved run yet.');
   }
 
-  const refNow = Number.isFinite(nowMs) ? nowMs : suite.last_run_at_ms;
+  const refNow = isNum(nowMs) ? nowMs : suite.last_run_at_ms;
   const ageMs = Math.max(0, refNow - suite.last_run_at_ms);
   const age = compactAge(ageMs);
   const cronMs = estimateHealthCronIntervalMs(suite.schedule_cron);
@@ -728,19 +723,20 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
   const hasRatchetFile = Boolean((suite.ratchet_file ?? '').trim());
   const linked = new Set<string>(suite.linked_tasks ?? []);
 
-  if (suite.last_run_at_ms === null || !Number.isFinite(suite.last_run_at_ms)) {
-    const emptyCounts: FlywheelHealthSuiteCounts = {
-      unhandled_errors: 0,
-      unhandled_warnings: 0,
-      fixing: 0,
-      snoozed: 0,
-      dismissed: 0,
-      baseline_capped: 0,
-      over_limit: 0,
-      within_limit: 0,
-      above_goal: 0,
-      at_goal: 0,
-    };
+  const counts: Record<keyof FlywheelHealthSuiteCounts, number> = {
+    unhandled_errors: 0,
+    unhandled_warnings: 0,
+    fixing: 0,
+    snoozed: 0,
+    dismissed: 0,
+    baseline_capped: 0,
+    over_limit: 0,
+    within_limit: 0,
+    above_goal: 0,
+    at_goal: 0,
+  };
+
+  if (!isNum(suite.last_run_at_ms)) {
     return {
       status: 'not_run',
       badgeLabel: 'Not run',
@@ -748,7 +744,7 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
       icon: 'target',
       hasRatchet: suite.has_ratchet ?? hasRatchetFile,
       ratchetOk: true,
-      counts: emptyCounts,
+      counts,
       towardGoal: 0,
       actionCount: 0,
       summary: 'Awaiting first run',
@@ -757,19 +753,12 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
     };
   }
 
-  let overLimit = 0;
-  let withinLimit = 0;
-  let aboveGoal = 0;
-  let atGoal = 0;
   let towardGoal = 0;
   let anyBaseline = false;
   for (const m of suite.metrics) {
     if (isNum(m.baseline)) anyBaseline = true;
     const cm = classifyHealthMetric(m);
-    if (cm.state === 'over_limit') overLimit += 1;
-    else if (cm.state === 'within_limit') withinLimit += 1;
-    else if (cm.state === 'above_goal') aboveGoal += 1;
-    else if (cm.state === 'at_goal') atGoal += 1;
+    if (cm.state !== 'observed') counts[cm.state] += 1;
     if (cm.goalGap) towardGoal += 1;
   }
 
@@ -779,81 +768,47 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
   );
   // Strict hard-limit compliance: unratcheted findings and goal-only metrics never flip ratchet_ok false.
   const ratchetOk =
-    overLimit === 0 &&
+    counts.over_limit === 0 &&
     !hasMetricFailureText &&
     (suite.display_status !== undefined || (hasRatchet && suite.metrics.length === 0)
       ? suite.ratchet_ok !== false
       : true);
 
-  let uErr = 0;
-  let uWarn = 0;
-  let uInfo = 0;
-  let fixing = 0;
-  let snoozed = 0;
-  let dismissed = 0;
-  let capped = 0;
+  const tallyRes = (res: FlywheelFindingResolution | null | undefined, inc: boolean): boolean => {
+    const st = res?.triage_status;
+    const key = st === 'accepted' ? 'fixing' : st === 'deferred' ? 'snoozed' : st === 'rejected' ? 'dismissed' : null;
+    if (!key) return false;
+    if (inc) counts[key] += 1;
+    if (key === 'fixing' && res?.task_id) linked.add(res.task_id);
+    return true;
+  };
 
+  let uInfo = 0;
   for (const v of suite.open_violations) {
     if (v.baseline_capped === true) {
-      capped += 1;
+      counts.baseline_capped += 1;
       continue;
     }
-    const res = v.resolution;
-    if (res?.triage_status === 'accepted') {
-      fixing += 1;
-      if (res.task_id) linked.add(res.task_id);
-      continue;
-    }
-    if (res?.triage_status === 'deferred') {
-      snoozed += 1;
-      continue;
-    }
-    if (res?.triage_status === 'rejected') {
-      dismissed += 1;
-      continue;
-    }
+    if (tallyRes(v.resolution, true)) continue;
     const sev = v.severity.trim().toLowerCase();
-    if (sev === 'error') uErr += 1;
+    if (sev === 'error') counts.unhandled_errors += 1;
     else if (sev === 'info') uInfo += 1;
-    else uWarn += 1;
-  }
-
-  if (!suite.counts && suite.open_violations.length === 0 && suite.violation_counts) {
-    uErr = clampCount(suite.violation_counts.error);
-    uWarn = clampCount(suite.violation_counts.warning);
-    uInfo = clampCount(suite.violation_counts.info);
-  }
-
-  let ratchetBreachUnhandled = !ratchetOk;
-  if (!ratchetOk && suite.ratchet_resolution) {
-    const rs = suite.ratchet_resolution.triage_status;
-    if (rs === 'accepted') {
-      ratchetBreachUnhandled = false;
-      if (!suite.counts) fixing += 1;
-      if (suite.ratchet_resolution.task_id) linked.add(suite.ratchet_resolution.task_id);
-    } else if (rs === 'deferred') {
-      ratchetBreachUnhandled = false;
-      if (!suite.counts) snoozed += 1;
-    } else if (rs === 'rejected') {
-      ratchetBreachUnhandled = false;
-      if (!suite.counts) dismissed += 1;
-    }
+    else counts.unhandled_warnings += 1;
   }
 
   const sc = suite.counts;
-  const counts: FlywheelHealthSuiteCounts = {
-    unhandled_errors: sc?.unhandled_errors !== undefined ? clampCount(sc.unhandled_errors) : uErr,
-    unhandled_warnings: sc?.unhandled_warnings !== undefined ? clampCount(sc.unhandled_warnings) : uWarn,
-    fixing: sc?.fixing !== undefined ? clampCount(sc.fixing) : fixing,
-    snoozed: sc?.snoozed !== undefined ? clampCount(sc.snoozed) : snoozed,
-    dismissed: sc?.dismissed !== undefined ? clampCount(sc.dismissed) : dismissed,
-    baseline_capped: sc?.baseline_capped !== undefined ? clampCount(sc.baseline_capped) : capped,
-    over_limit: sc?.over_limit !== undefined ? clampCount(sc.over_limit) : overLimit,
-    within_limit: sc?.within_limit !== undefined ? clampCount(sc.within_limit) : withinLimit,
-    above_goal: sc?.above_goal !== undefined ? clampCount(sc.above_goal) : aboveGoal,
-    at_goal: sc?.at_goal !== undefined ? clampCount(sc.at_goal) : atGoal,
-  };
+  if (!sc && suite.open_violations.length === 0 && suite.violation_counts) {
+    counts.unhandled_errors = clampCount(suite.violation_counts.error);
+    counts.unhandled_warnings = clampCount(suite.violation_counts.warning);
+    uInfo = clampCount(suite.violation_counts.info);
+  }
+
+  const ratchetBreachUnhandled = !ratchetOk && !tallyRes(suite.ratchet_resolution, !sc);
+
   if (sc) {
+    for (const k of Object.keys(counts) as Array<keyof FlywheelHealthSuiteCounts>) {
+      if (sc[k] !== undefined) counts[k] = clampCount(sc[k]);
+    }
     towardGoal = Math.max(towardGoal, counts.within_limit + counts.above_goal);
   }
 
@@ -1041,7 +996,7 @@ export function parseHealthViolation(v: FlywheelHealthViolation): ParsedHealthVi
   const summary = ((v.summary ?? v.title ?? '').replace(/\s+/g, ' ').trim()) || gateId || v.fingerprint;
   const path = (v.path ?? '').trim();
   const location = path
-    ? typeof v.line === 'number' && Number.isFinite(v.line) && v.line > 0
+    ? isNum(v.line) && v.line > 0
       ? `${path}:${Math.floor(v.line)}`
       : path
     : null;
@@ -1164,20 +1119,18 @@ const METRIC_STATE_ORDER: Readonly<Record<HealthMetricState, number>> = Object.f
 
 function splitLocationFile(loc: string): { file: string; line: number | null } | null {
   const clean = loc.trim();
-  if (!clean || clean.includes('..') || clean.startsWith('http://') || clean.startsWith('https://')) {
-    return null;
-  }
+  if (!clean || clean.includes('..') || /^https?:\/\//.test(clean)) return null;
   const m = clean.match(/^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?::(\d+))?(?::\d+)?$/);
   if (!m?.[1]) return null;
   const line = m[2] ? Number(m[2]) : null;
-  return { file: m[1], line: line && Number.isFinite(line) && line > 0 ? line : null };
+  return { file: m[1], line: isNum(line) && line > 0 ? line : null };
 }
 
 function formatMetricDelta(metric: FlywheelHealthMetric, history: readonly FlywheelHealthHistoryPoint[]): string | null {
-  if (history.length < 2 || !Number.isFinite(metric.value)) return null;
+  if (history.length < 2 || !isNum(metric.value)) return null;
   const sorted = [...history].sort((a, b) => b.ts_ms - a.ts_ms);
   const prev = sorted[1]?.metric_values?.[metric.id];
-  if (typeof prev !== 'number' || !Number.isFinite(prev)) return null;
+  if (!isNum(prev)) return null;
   const diff = metric.value - prev;
   if (Math.abs(diff) < 1e-6) return null;
   const sign = diff > 0 ? '+' : '−';
@@ -1188,30 +1141,30 @@ function formatMetricDelta(metric: FlywheelHealthMetric, history: readonly Flywh
 /** Compact Band 3b `Project Health` scorecard: 1 keyed compact row per active suite, zero card wall. */
 export class FlywheelHealthRenderer {
   private _built = false;
-  private _chips: HTMLElement | null = null;
-  private _seg: HTMLElement | null = null;
+  declare private _chips: HTMLElement | undefined;
+  declare private _seg: HTMLElement | undefined;
   private _filterBtns = new Map<HealthQuickFilter, HTMLButtonElement>();
-  private _runDueBtn: HTMLButtonElement | null = null;
-  private _runAllBtn: HTMLButtonElement | null = null;
-  private _body: HTMLElement | null = null;
-  private _errBar: HTMLElement | null = null;
-  private _errText: HTMLElement | null = null;
-  private _list: HTMLElement | null = null;
-  private _slot: HTMLElement | null = null;
+  declare private _runDueBtn: HTMLButtonElement | undefined;
+  declare private _runAllBtn: HTMLButtonElement | undefined;
+  declare private _body: HTMLElement | undefined;
+  declare private _errBar: HTMLElement | undefined;
+  declare private _errText: HTMLElement | undefined;
+  declare private _list: HTMLElement | undefined;
+  declare private _slot: HTMLElement | undefined;
   private _skelPool: HTMLElement[] = [];
-  private _empty: HTMLElement | null = null;
-  private _emptyCard: HTMLElement | null = null;
-  private _emptyActions: HTMLElement | null = null;
-  private _passingWrap: HTMLElement | null = null;
-  private _passingToggle: HTMLButtonElement | null = null;
-  private _passingLabel: HTMLElement | null = null;
-  private _passingIcon: HTMLElement | null = null;
-  private _passingList: HTMLElement | null = null;
-  private _inactiveWrap: HTMLElement | null = null;
-  private _inactiveToggle: HTMLButtonElement | null = null;
-  private _inactiveLabel: HTMLElement | null = null;
-  private _inactiveIcon: HTMLElement | null = null;
-  private _inactiveList: HTMLElement | null = null;
+  declare private _empty: HTMLElement | undefined;
+  declare private _emptyCard: HTMLElement | undefined;
+  declare private _emptyActions: HTMLElement | undefined;
+  declare private _passingWrap: HTMLElement | undefined;
+  declare private _passingToggle: HTMLButtonElement | undefined;
+  declare private _passingLabel: HTMLElement | undefined;
+  declare private _passingIcon: HTMLElement | undefined;
+  declare private _passingList: HTMLElement | undefined;
+  declare private _inactiveWrap: HTMLElement | undefined;
+  declare private _inactiveToggle: HTMLButtonElement | undefined;
+  declare private _inactiveLabel: HTMLElement | undefined;
+  declare private _inactiveIcon: HTMLElement | undefined;
+  declare private _inactiveList: HTMLElement | undefined;
   private _rowRefs = new Map<string, SuiteRowRefs>();
   private _inactiveRefs = new Map<string, InactiveRowRefs>();
   private _chipPool: HTMLElement[] = [];
@@ -1524,10 +1477,10 @@ export class FlywheelHealthRenderer {
 
     const head = hEl(doc, 'div', 'fw-health-head');
     const title = hEl(doc, 'h2', 'fw-section-title', 'Project Health');
-    const chips = hEl(doc, 'div', 'fw-health-chips');
+    const chips = (this._chips = hEl(doc, 'div', 'fw-health-chips'));
 
     const ctrls = hEl(doc, 'div', 'fw-health-controls');
-    const seg = hEl(doc, 'div', 'fw-seg');
+    const seg = (this._seg = hEl(doc, 'div', 'fw-seg'));
     seg.setAttribute('role', 'group');
     seg.setAttribute('aria-label', 'Filter health suites');
     for (const f of QUICK_FILTERS) {
@@ -1538,25 +1491,26 @@ export class FlywheelHealthRenderer {
       seg.append(b);
     }
 
-    const runDue = hBtn(doc, 'fw-btn', 'Run Due');
+    const runDue = (this._runDueBtn = hBtn(doc, 'fw-btn', 'Run Due'));
     runDue.dataset['healthAction'] = 'run-due';
     runDue.addEventListener('click', () => {
       this._armedRunAll = false;
       this._lastInput?.onRunHealth?.({ onlyDue: true });
     });
 
-    const runAll = hBtn(doc, 'fw-btn', 'Run All');
+    const runAll = (this._runAllBtn = hBtn(doc, 'fw-btn', 'Run All'));
     runAll.dataset['healthAction'] = 'run-all';
     runAll.addEventListener('click', (ev) => {
       const cur = this._lastInput;
       if (!cur?.onRunHealth || cur.offline) return;
-      if (this._activeSuiteCount > RUN_ALL_CONFIRM_THRESHOLD && !this._armedRunAll) {
+      if (this._activeSuiteCount > RUN_ALL_CONFIRM_THRESHOLD) {
         if (!ev.isTrusted) return;
-        this._armedRunAll = true;
-        this.render(cur);
-        return;
+        if (!this._armedRunAll) {
+          this._armedRunAll = true;
+          this.render(cur);
+          return;
+        }
       }
-      if (this._activeSuiteCount > RUN_ALL_CONFIRM_THRESHOLD && !ev.isTrusted) return;
       this._armedRunAll = false;
       cur.onRunHealth({ force: true });
     });
@@ -1564,13 +1518,13 @@ export class FlywheelHealthRenderer {
     ctrls.append(seg, runDue, runAll);
     head.append(title, chips, ctrls);
 
-    const body = hEl(doc, 'div', 'fw-health-body');
+    const body = (this._body = hEl(doc, 'div', 'fw-health-body'));
 
-    const errBar = hEl(doc, 'div', 'fw-inline-notice fw-health-notice');
+    const errBar = (this._errBar = hEl(doc, 'div', 'fw-inline-notice fw-health-notice'));
     errBar.dataset['tone'] = 'warn';
     errBar.setAttribute('role', 'status');
     errBar.hidden = true;
-    const errText = hEl(doc, 'span', 'fw-notice-text');
+    const errText = (this._errText = hEl(doc, 'span', 'fw-notice-text'));
     const errDismiss = hBtn(doc, 'fw-icon-btn fw-notice-dismiss');
     errDismiss.dataset['healthAction'] = 'dismiss-error';
     errDismiss.setAttribute('aria-label', 'Dismiss health notice');
@@ -1582,12 +1536,12 @@ export class FlywheelHealthRenderer {
     });
     errBar.append(errText, errDismiss);
 
-    const list = hEl(doc, 'div', 'fw-suite-list');
+    const list = (this._list = hEl(doc, 'div', 'fw-suite-list'));
     list.setAttribute('role', 'list');
-    const slot = hEl(doc, 'div', 'fw-health-slot fw-skel-wrap');
+    const slot = (this._slot = hEl(doc, 'div', 'fw-health-slot fw-skel-wrap'));
     slot.setAttribute('aria-hidden', 'true');
     slot.hidden = true;
-    const empty = hEl(doc, 'div', 'fw-empty-slot');
+    const empty = (this._empty = hEl(doc, 'div', 'fw-empty-slot'));
     empty.hidden = true;
 
     const mkFold = (kind: string, listCls: string, flip: () => void) => {
@@ -1607,40 +1561,19 @@ export class FlywheelHealthRenderer {
       wrap.append(toggle, items);
       return [wrap, toggle, icon, label, items] as const;
     };
-    const [passingWrap, passingToggle, passingIcon, passingLabel, passingList] = mkFold(
+    [this._passingWrap, this._passingToggle, this._passingIcon, this._passingLabel, this._passingList] = mkFold(
       'passing',
       'fw-suite-list fw-passing-list',
       () => { this._passingOpen = !this._passingOpen; },
     );
-    passingList.setAttribute('role', 'list');
-    const [inactiveWrap, inactiveToggle, inactiveIcon, inactiveLabel, inactiveList] = mkFold(
+    this._passingList.setAttribute('role', 'list');
+    [this._inactiveWrap, this._inactiveToggle, this._inactiveIcon, this._inactiveLabel, this._inactiveList] = mkFold(
       'inactive',
       'fw-inactive-list',
       () => { this._inactiveOpen = !this._inactiveOpen; },
     );
 
-    this._chips = chips;
-    this._seg = seg;
-    this._runDueBtn = runDue;
-    this._runAllBtn = runAll;
-    this._body = body;
-    this._errBar = errBar;
-    this._errText = errText;
-    this._list = list;
-    this._slot = slot;
-    this._empty = empty;
-    this._passingWrap = passingWrap;
-    this._passingToggle = passingToggle;
-    this._passingIcon = passingIcon;
-    this._passingLabel = passingLabel;
-    this._passingList = passingList;
-    this._inactiveWrap = inactiveWrap;
-    this._inactiveToggle = inactiveToggle;
-    this._inactiveIcon = inactiveIcon;
-    this._inactiveLabel = inactiveLabel;
-    this._inactiveList = inactiveList;
-
-    body.append(list, slot, empty, passingWrap, inactiveWrap, errBar);
+    body.append(list, slot, empty, this._passingWrap, this._inactiveWrap, errBar);
     card.replaceChildren(head, body);
   }
 
@@ -1936,8 +1869,7 @@ export class FlywheelHealthRenderer {
         refs.actionBtn.disabled = !inp.onRunHealth || inp.offline || inp.runningSuite !== null;
         refs.actionBtn.hidden = !inp.onRunHealth;
       }
-      refs.actionBtn.title = inp.offline ? 'Needs connection' : '';
-      setData(refs.actionBtn, 'offlineReason', inp.offline ? 'Needs connection' : null);
+      setOfflineHint(refs.actionBtn, inp.offline, false, '');
       nodes.push(refs.row);
     }
     if (this._armedArchiveSuiteId && !seen.has(this._armedArchiveSuiteId)) {
@@ -2024,11 +1956,10 @@ export function renderInlineDagPreview(
   }
   if (dag.proposedEdges.length > 0 && dag.cycleOk && onApply) {
     const applying = busyKey === 'control:sync_dag_edges';
-    const count = dag.proposedEdges.length;
     const applyBtn = hBtn(
       doc,
       'fw-btn fw-btn-primary',
-      applying ? 'Applying…' : `Apply ${count} ${count === 1 ? 'edge' : 'edges'}`,
+      applying ? 'Applying…' : `Apply ${plural(dag.proposedEdges.length, 'edge')}`,
     );
     applyBtn.dataset['dagAction'] = 'apply';
     applyBtn.disabled = offline || applying;
@@ -2522,7 +2453,7 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
 
         const bound = isNum(m.baseline) && m.baseline > 0 ? m.baseline : isNum(m.target) && m.target > 0 ? m.target : null;
         const bText = [cm.boundsText, formatMetricDelta(m, suite.history)].filter(Boolean).join(' · ');
-        const hasBar = bound !== null && Number.isFinite(m.value) && m.value >= 0;
+        const hasBar = bound !== null && isNum(m.value) && m.value >= 0;
         if (bText || hasBar) {
           const sub = hEl(doc, 'div', 'fw-check-sub');
           if (bText) {
@@ -2562,7 +2493,7 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
         const line = hEl(doc, 'div', 'fw-run-line');
         const chip = hChip(doc, runPassed ? 'Passed' : 'Failed', runPassed ? 'ok' : desc.blocksLanding ? 'danger' : 'warn');
         const metaParts: string[] = [`${compactAge(inp.nowMs - run.ts_ms)} ago`];
-        if (Number.isFinite(run.duration_ms) && run.duration_ms >= 0) metaParts.push(formatDuration(run.duration_ms));
+        if (isNum(run.duration_ms) && run.duration_ms >= 0) metaParts.push(formatDuration(run.duration_ms));
         if (run.promoted_rev != null) metaParts.push(`@${run.promoted_rev}`);
         else if (run.revision) metaParts.push(run.revision.slice(0, 10));
         if (run.trigger) metaParts.push(run.trigger.replace(/_/g, ' '));

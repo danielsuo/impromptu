@@ -1,5 +1,7 @@
 // Live plugin model-catalog refresh and optimistic actor-overlay reconciliation for `swarm.agents`.
 
+import { type ImpBadge, defineBadge } from '@imp/components/badge.js';
+import { type ImpChip, defineChip } from '@imp/components/chip.js';
 import {
   type FilterBoxDisclosureTarget,
   type FilterBoxQueryDetail,
@@ -9,8 +11,9 @@ import {
   createFilterBoxDisclosure,
   defineFilterBox,
 } from '@imp/components/filter_box.js';
+import { type ImpIcon, defineIcon } from '@imp/components/icon.js';
 import type {CommandSpec} from '@imp/core/dispatch.js';
-import {computed, effect, type ReadonlySignal, signal, untrack} from '@imp/core/reactive.js';
+import {batch, computed, effect, type ReadonlySignal, signal, untrack} from '@imp/core/reactive.js';
 import type {EdgeRecord, JsonObject, NodeRecord, TableRowRecord} from '@imp/core/state.js';
 import type {WidgetContext} from '@imp/core/widgets.js';
 import {
@@ -49,7 +52,13 @@ import {
   normalizeUserHandle,
 } from './graph.js';
 import { acquireChannelReadStore, isRootReadByThread } from './history.js';
-import { type ChannelUnreadToggle, getUnreadMentions, isDirectSelfMention } from './mentions.js';
+import {
+  type ChannelUnreadToggle,
+  MENTION_BADGE_ICON,
+  UNREAD_BADGE_ICON,
+  getUnreadMentions,
+  isDirectSelfMention,
+} from './mentions.js';
 import { type ThreadReadCursor, type ThreadReadStore, acquireThreadReadStore, isThreadReplyUnread } from './message_status.js';
 import { type DerivedWorkRef, hasActiveDerivedWork } from './provenance.js';
 import type { ImpList } from '@imp/components/list.js';
@@ -486,7 +495,7 @@ export function createAgentsSyncController(opts: {
       let prevMd: string | null = null;
       let prevSyncPhase: string | null = null;
       let prevStoreKey: string | null = null;
-      let prevLastSeq: number | null = null;
+      let prevStoreEpoch: number | null = null;
       let prevAgentsView: boolean | null = null;
       let prevActorIdsDigest: string | null = null;
       let prevPoolStopVer: number | null = null;
@@ -501,9 +510,9 @@ export function createAgentsSyncController(opts: {
         const storeKey = `${sync?.storeId ?? ''}\x01${paramStore || opts.getStoreId?.().trim() || ''}\x01${formatSwarmPartitionKey(curPart)}`;
         const phase = sync?.phase ?? 'live';
         const auth = isSwarmAuthBlocked(sync);
-        const lastSeq = typeof sync?.lastSeq === 'number' ? sync.lastSeq : null;
+        const storeEpoch = typeof sync?.storeEpoch === 'number' ? sync.storeEpoch : 0;
         const storeSwitched = prevStoreKey !== null && storeKey !== prevStoreKey;
-        const storeReset = !storeSwitched && prevLastSeq !== null && lastSeq !== null && lastSeq < prevLastSeq;
+        const storeReset = !storeSwitched && prevStoreEpoch !== null && storeEpoch !== prevStoreEpoch;
         const reconnected = !auth && ((prevSyncPhase !== null && prevSyncPhase !== 'live' && phase === 'live') || (prevAuth && phase === 'live'));
         const isAgentsView = readActiveView() === 'agents';
         const returnedToView = prevAgentsView === false && isAgentsView;
@@ -511,7 +520,7 @@ export function createAgentsSyncController(opts: {
         prevStoreKey = storeKey;
         prevSyncPhase = phase;
         prevAuth = auth;
-        prevLastSeq = lastSeq;
+        prevStoreEpoch = storeEpoch;
         prevAgentsView = isAgentsView;
 
         if (becameAuth) clearOverlay(false, true);
@@ -667,8 +676,8 @@ export function createAgentsTopbarSync(opts: AgentsTopbarSyncOptions): {
     syncRoster(offline = false): void {
       const inShell = detectInShell();
       const showFilter = disclosure.sync(false, !inShell);
-      const addLabel = offline ? 'Add agent (Unavailable offline)' : 'Add agent';
-      const addTitle = offline ? 'Unavailable offline' : 'Add agent';
+      const addLabel = offline ? 'New agent (Unavailable offline)' : 'New agent';
+      const addTitle = offline ? 'Unavailable offline' : 'New agent';
       addBtn.hidden = inShell;
       (addBtn as HTMLButtonElement).disabled = offline;
       addBtn.title = addTitle;
@@ -685,6 +694,7 @@ export function createAgentsTopbarSync(opts: AgentsTopbarSyncOptions): {
         actions: [
           {
             id: 'add-agent',
+            role: 'create',
             icon: 'plus',
             action: 'add-agent',
             ariaLabel: addLabel,
@@ -908,6 +918,103 @@ export function describeEmptyChatFilter(q: string, shortcuts: ChatFilterShortcut
 
 let feedFilterSeq = 0;
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_WAITING_MAP: ReadonlyMap<string, readonly RolledWait[]> = new Map();
+
+export interface WaitingFilterChipHandle {
+  readonly strip: HTMLDivElement;
+  readonly chip: ImpChip;
+  sync(state: { readonly active: boolean; readonly count: number }): void;
+}
+
+function countViewerWaiting(
+  messages: readonly GraphMessage[],
+  waitingByThread: ReadonlyMap<string, readonly RolledWait[]>,
+): number {
+  if (waitingByThread.size === 0 || messages.length === 0) return 0;
+  const seen = new Set<string>();
+  for (const m of messages) {
+    if (!seen.has(m.id) && hasViewerWait(waitingByThread.get(m.id))) seen.add(m.id);
+  }
+  return seen.size;
+}
+
+/** Creates the compact single-row `Waiting on me` `<imp-chip>` strip synced to `?filter=waiting`. */
+export function createWaitingFilterChip(
+  doc: Document,
+  opts: { readonly signal: AbortSignal; readonly onToggle: (next: boolean) => void },
+): WaitingFilterChipHandle {
+  defineChip();
+  defineBadge();
+  defineIcon();
+  const strip = doc.createElement('div');
+  strip.className = 'swarm-feed-strip';
+  strip.dataset['part'] = 'feed-strip';
+  const chip = doc.createElement('imp-chip') as ImpChip;
+  chip.className = 'swarm-waiting-chip';
+  chip.size = 'sm';
+  chip.tone = 'neutral';
+  chip.value = 'waiting';
+  chip.dataset['quiet'] = '';
+  chip.dataset['part'] = 'waiting-chip';
+  chip.dataset['action'] = 'toggle-waiting';
+  const icon = doc.createElement('imp-icon') as ImpIcon;
+  icon.size = 'sm';
+  icon.name = 'hourglass';
+  icon.setAttribute('aria-hidden', 'true');
+  const label = doc.createElement('span');
+  label.dataset['part'] = 'waiting-label';
+  label.textContent = 'Waiting on me';
+  const countEl = doc.createElement('imp-badge') as ImpBadge;
+  countEl.dataset['part'] = 'waiting-count';
+  countEl.variant = 'solid';
+  countEl.tone = 'warn';
+  countEl.size = 'sm';
+  countEl.setAttribute('aria-hidden', 'true');
+  countEl.hidden = true;
+  chip.append(icon, label, countEl);
+  strip.appendChild(chip);
+
+  let syncing = false;
+  let lastLabel = '';
+  const sync = ({ active, count }: { readonly active: boolean; readonly count: number }): void => {
+    const n = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
+    const has = n > 0;
+    const tone = has ? 'warn' : 'neutral';
+    const iconName = active ? 'check' : 'hourglass';
+    const countText = has ? String(n) : '';
+    const countAttr = String(n);
+    const ariaLabel = has ? `Waiting on me (${n})` : 'Waiting on me';
+    syncing = true;
+    try {
+      if (chip.selected !== active) chip.selected = active;
+      if (chip.tone !== tone) chip.tone = tone;
+      if (has) {
+        if (chip.dataset['hasWaiting'] !== 'true') chip.dataset['hasWaiting'] = 'true';
+      } else if ('hasWaiting' in chip.dataset) {
+        delete chip.dataset['hasWaiting'];
+      }
+      if (chip.dataset['count'] !== countAttr) chip.dataset['count'] = countAttr;
+      if (icon.name !== iconName) icon.name = iconName;
+      if (countEl.textContent !== countText) countEl.textContent = countText;
+      if (countEl.hidden !== !has) countEl.hidden = !has;
+      if (lastLabel !== ariaLabel) {
+        lastLabel = ariaLabel;
+        chip.setAttribute('aria-label', ariaLabel);
+      }
+    } finally {
+      syncing = false;
+    }
+  };
+  sync({ active: false, count: 0 });
+
+  chip.addEventListener('imp-change', (ev) => {
+    if (syncing || ev.target !== chip) return;
+    const d = (ev as CustomEvent<{ readonly selected?: boolean }>).detail;
+    opts.onToggle(typeof d?.selected === 'boolean' ? d.selected : chip.selected);
+  }, { signal: opts.signal });
+
+  return { strip, chip, sync };
+}
 
 /** Builds the `<imp-filter-box>` shortcut descriptors for Chat. */
 export function buildChatFilterShortcuts(
@@ -916,10 +1023,10 @@ export function buildChatFilterShortcuts(
 ): readonly FilterBoxShortcut[] {
   const u = counts?.unread ?? 0, m = counts?.mentions ?? 0, w = counts?.working ?? 0, wt = counts?.waiting ?? 0;
   return [
-    { id: 'unread', label: 'Unread', icon: 'inbox', active: active.unread, ...(u > 0 ? { count: u } : {}) },
-    { id: 'mentions', label: 'Mentions', icon: 'message-circle', active: active.mentions, ...(m > 0 ? { count: m } : {}) },
+    { id: 'unread', label: 'Unread', icon: UNREAD_BADGE_ICON, active: active.unread, ...(u > 0 ? { count: u } : {}) },
+    { id: 'mentions', label: 'Mentions', icon: MENTION_BADGE_ICON, active: active.mentions, ...(m > 0 ? { count: m } : {}) },
     { id: 'working', label: 'Working', icon: 'bot', active: active.working, ...(w > 0 ? { count: w } : {}) },
-    { id: 'waiting', label: 'Waiting on me', icon: 'user', active: active.waiting, ...(wt > 0 ? { count: wt } : {}) },
+    { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: active.waiting, ...(wt > 0 ? { count: wt } : {}) },
   ];
 }
 
@@ -988,6 +1095,9 @@ export function createFeedFilterController(opts: {
   readonly getEdges?: () => readonly EdgeRecord[];
   readonly getDerivedByThread?: () => ReadonlyMap<string, readonly DerivedWorkRef[]>;
   readonly getWaitingByThread?: () => ReadonlyMap<string, readonly RolledWait[]>;
+  readonly trackWaiting?: boolean;
+  readonly onBeforeWaitingToggle?: (next: boolean) => void;
+  readonly onWaitingSync?: (state: { readonly active: boolean; readonly count: number }) => void;
 }) {
   defineFilterBox();
   const { doc, wrap, bar, ctx, bus, paramsSig, inChatSig, taskQuery } = opts;
@@ -1052,12 +1162,17 @@ export function createFeedFilterController(opts: {
   };
   const setFilterState = (q: string, filter: string, replace = true): void => {
     uiShortcuts = parseChatFilter(filter);
+    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
     if (!box.open && q.trim().length > 0) topbar.reset();
     navigateSwarm(doc, bus, ctx, { view: 'chat', q, filter: serializeChatFilter(uiShortcuts) }, { replace });
   };
   const clearAll = (collapse = false): void => {
     uiShortcuts = EMPTY_CHAT_SHORTCUTS;
+    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
     if (box.value !== '') box.value = '';
+    if (Array.isArray(box.shortcuts) && box.shortcuts.some((s) => s.active)) {
+      box.shortcuts = box.shortcuts.map((s) => (s.active ? { ...s, active: false } : s));
+    }
     if (collapse) topbar.reset();
     navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
   };
@@ -1084,10 +1199,12 @@ export function createFeedFilterController(opts: {
         s.id === 'unread' ? { ...s, active: unread } : s.id === 'mentions' ? { ...s, active: mentions } : s
       ));
     }
+    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
     navigateSwarm(doc, bus, ctx, { view: 'chat', filter: serializeChatFilter(uiShortcuts) }, { replace: true });
   }, { signal: sig });
   box.addEventListener('imp-clear', () => {
     uiShortcuts = EMPTY_CHAT_SHORTCUTS;
+    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
     navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
   }, { signal: sig });
 
@@ -1115,7 +1232,23 @@ export function createFeedFilterController(opts: {
     });
   };
 
+  const authBlockedSig = computed(() => isSwarmAuthBlocked(ctx.state.sync?.value));
+  const waitingCountSig = signal(0);
+  const waitingChannelSig = signal('');
+  const setWaiting = (count: number, active: boolean, channel?: string): void => {
+    const chChanged = channel !== undefined && waitingChannelSig.peek() !== channel;
+    const nChanged = waitingCountSig.peek() !== count;
+    if (chChanged || nChanged) {
+      batch(() => {
+        if (chChanged) waitingChannelSig.value = channel;
+        if (nChanged) waitingCountSig.value = count;
+      });
+    }
+    opts.onWaitingSync?.({ active, count });
+  };
+
   const readWaitingByThread = (graph: StoreGraphProjection, selfId: string): ReadonlyMap<string, readonly RolledWait[]> => {
+    if (authBlockedSig.value) return EMPTY_WAITING_MAP;
     if (opts.getWaitingByThread) return opts.getWaitingByThread();
     const derivedByThread = opts.getDerivedByThread?.();
     const edges = opts.getEdges?.();
@@ -1175,11 +1308,19 @@ export function createFeedFilterController(opts: {
     }
     return { unreadIds, mentionIds };
   };
+  const toggleWaiting = (force?: boolean): boolean => {
+    const next = typeof force === 'boolean' ? force : !shortcutsSig.peek().waiting;
+    opts.onBeforeWaitingToggle?.(next);
+    return box.toggleShortcut('waiting', force);
+  };
   const unreadToggle: Required<ChannelUnreadToggle> = {
     isActive: () => shortcutsSig.peek().unread,
     onToggle: () => { box.toggleShortcut('unread'); },
     isMentionsActive: () => shortcutsSig.peek().mentions,
     onToggleMentions: () => { box.toggleShortcut('mentions'); },
+    isWaitingActive: () => shortcutsSig.peek().waiting,
+    onToggleWaiting: () => { toggleWaiting(); },
+    getWaitingCount: (channelId: string) => (waitingChannelSig.peek() === channelId ? waitingCountSig.peek() : 0),
   };
   const needsWorkQ = (q: string): boolean => IS_WORKING_TOKEN_RE.test(q) || HAS_WORKING_TAG_RE.test(q);
   const needsWaitQ = (q: string): boolean => hasWaitingQueryToken(q) || HAS_WAITING_TAG_RE.test(q);
@@ -1190,6 +1331,10 @@ export function createFeedFilterController(opts: {
     qSig,
     shortcutsSig,
     unreadToggle,
+    waitingCountSig: waitingCountSig as ReadonlySignal<number>,
+    waitingChannelSig: waitingChannelSig as ReadonlySignal<string>,
+    toggleWaiting,
+    resetWaiting: (): void => setWaiting(0, uiShortcuts.waiting, ''),
     needsUnreadSig,
     hasFilterSig,
     setQuery,
@@ -1230,7 +1375,7 @@ export function createFeedFilterController(opts: {
       });
       return { q, shortcuts, hasFilter, filterKey: `${q}\0${serializeChatFilter(shortcuts)}`, filtered };
     },
-    start(readSnapshot: () => {
+    start(readSnapshot: (needUnread?: boolean) => {
       readonly messages: readonly GraphMessage[];
       readonly graph: StoreGraphProjection;
       readonly wm: number | null;
@@ -1250,7 +1395,7 @@ export function createFeedFilterController(opts: {
         clearFilter: () => { topbar.dismiss(false); clearAll(false); },
         onOpen: ensureGoals,
         readState: () => {
-          const snap = readSnapshot();
+          const snap = readSnapshot(true);
           const { unreadIds, mentionIds } = collectUnreadSets(snap);
           const workingIds = computeWorkingIds(snap.messages, snap.graph);
           const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
@@ -1278,19 +1423,25 @@ export function createFeedFilterController(opts: {
           uiShortcuts = parseChatFilter(rawF);
         }
         const show = topbar.sync({ inChat, hasFilter, hasUnread });
-        if (!show && !(inChat && (hasFilter || box.observed))) {
+        const needFull = show || (inChat && (hasFilter || box.observed));
+        if (!needFull && !(inChat && (opts.onWaitingSync || opts.trackWaiting))) {
+          if (!inChat && authBlockedSig.value) setWaiting(0, false, '');
+          else opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
           box.shortcuts = buildChatFilterShortcuts(uiShortcuts);
           return;
         }
-        ensureGoals();
-        const snap = readSnapshot();
+        if (needFull || !opts.getWaitingByThread) ensureGoals();
+        const snap = readSnapshot(needFull);
+        const waiting = countViewerWaiting(snap.messages, readWaitingByThread(snap.graph, snap.selfId));
+        setWaiting(waiting, uiShortcuts.waiting, snap.activeChannel);
+        if (!needFull) {
+          box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { waiting });
+          return;
+        }
         const { unreadIds, mentionIds } = collectUnreadSets(snap);
         const workingSet = computeWorkingIds(snap.messages, snap.graph);
         let working = 0;
         for (const m of snap.messages) if (workingSet.has(m.id)) working++;
-        const waitingMap = readWaitingByThread(snap.graph, snap.selfId);
-        let waiting = 0;
-        for (const m of snap.messages) if (hasViewerWait(waitingMap.get(m.id))) waiting++;
         box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { unread: unreadIds.size, mentions: mentionIds.size, working, waiting });
       }, { signal: sig, owner: ctx.owner });
     },

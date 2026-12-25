@@ -59,6 +59,7 @@ export class ImpShell extends HTMLElement {
   }
 
   measure(): DOMRectReadOnly {
+    if (this._raf !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(this._raf); this._raf = null; }
     const doc = this.ownerDocument, win = this.isConnected ? doc.defaultView : null;
     if (!win) return this._safeRect.peek();
     this._bindVv(win); this._syncRails();

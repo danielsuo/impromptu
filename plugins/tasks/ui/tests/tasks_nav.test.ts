@@ -188,6 +188,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
 
     const registered: unknown[] = [];
     let unregistered = false;
+    let emitDelta: ((ev: import('../tasks_detail.js').TasksStoreDeltaEvent) => void) | null = null;
     const { watcher, dispose } = tasksMod.createTasksNavPlugin({
       client: {
         async fetch(url) {
@@ -198,6 +199,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
           });
         },
       },
+      subscribeStoreDelta: (fn) => { emitDelta = fn as typeof emitDelta; return () => { emitDelta = null; }; },
       state: { sync },
       view,
       settingsSnapshot,
@@ -205,7 +207,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
         registered.push(contrib);
         return () => { unregistered = true; };
       },
-    });
+    }, { minRefreshIntervalMs: 0 });
 
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(fetchedUrls, ['/api/tasks/summary']);
@@ -273,9 +275,10 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     assert.equal(fetchedUrls[fetchedUrls.length - 1], '/api/tasks/summary?store_id=cos%2Falpha');
     assert.equal(watcher.indicator.value?.count, 1);
 
-    // Back to 0 on Store update.
+    // Back to 0 on task-scoped Store delta (unrelated raw lastSeq tick does not refetch).
     payload = { count: 0, hidden: true, preset: 'active', tone: 'accent', cap: 9, aria_label: 'Tasks' };
     sync.value = { ...sync.value, lastSeq: 3 };
+    emitDelta?.({ kind: 'delta', storeId: 'cos/alpha', ops: [{ kind: 'put_node', node: { id: 'task-1', tags: ['task'] } as never }] });
     await new Promise((r) => setTimeout(r, 90));
     assert.equal(watcher.indicator.value?.count, 0);
 
@@ -373,7 +376,8 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     });
     assert.equal(tasksMod.resolveInitialTasksTab('', 'auto', blkSolo), 'global');
     assert.equal(tasksMod.resolveInitialTasksTab('attention', 'global', blkSolo), 'global');
-    assert.equal(tasksMod.resolveInitialTasksTab('pipeline', 'global', blkSolo), 'global');
+    assert.equal(tasksMod.resolveInitialTasksTab('pipeline', 'global', blkSolo), 'pipeline');
+    assert.equal(tasksMod.resolveInitialTasksTab('unknown', 'global', blkSolo), 'global');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'global', blkSolo, 'ws-1'), 'explore');
     assert.equal(tasksMod.resolveInitialTasksTab('', 'global', blkSolo, 'batch:83'), 'global');
 
@@ -439,6 +443,8 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       uiUpdateAvailable: null,
     });
     const view = reactive.signal('chat');
+    let emitDelta: ((ev: import('../tasks_detail.js').TasksStoreDeltaEvent) => void) | null = null;
+    const fireTaskDelta = () => emitDelta?.({ kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id: 'task-1', tags: ['task'] } as never }] });
     const watcher = tasksMod.createTasksSummaryWatcher({
       client: {
         async fetch() {
@@ -448,6 +454,8 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
           });
         },
       },
+      subscribeStoreDelta: (fn) => { emitDelta = fn as typeof emitDelta; return () => { emitDelta = null; }; },
+      minRefreshIntervalMs: 0,
       state: { sync },
       view,
     });
@@ -467,6 +475,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       blocked_count: 1,
     };
     sync.value = { ...sync.value, lastSeq: 11 };
+    fireTaskDelta();
     await new Promise((r) => setTimeout(r, 95));
     assert.equal(watcher.indicator.value?.count, 1);
     assert.deepEqual(watcher.indicator.value?.secondary, { tone: 'danger', count: 1, cap: 99 });
@@ -475,6 +484,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     // SSE transition: 0 in_progress + 1 blocked, then both 0 (e.g. blocked task parked/cancelled).
     payload = { ...payload, count: 0, hidden: true, aria_label: 'Tasks', in_progress_count: 0, blocked_count: 1 };
     sync.value = { ...sync.value, lastSeq: 12 };
+    fireTaskDelta();
     await new Promise((r) => setTimeout(r, 95));
     assert.equal(watcher.indicator.value?.count, 0);
     assert.deepEqual(watcher.indicator.value?.secondary, { tone: 'danger', count: 1, cap: 99 });
@@ -482,6 +492,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
 
     payload = { ...payload, blocked_count: 0 };
     sync.value = { ...sync.value, lastSeq: 13 };
+    fireTaskDelta();
     await new Promise((r) => setTimeout(r, 95));
     assert.equal(watcher.indicator.value?.count, 0);
     assert.equal(watcher.indicator.value?.secondary, undefined);
@@ -587,6 +598,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       uiUpdateAvailable: null,
     });
     const calls: Array<{ url: string; signal?: AbortSignal; resolve: (count: number) => void }> = [];
+    let emitDelta: ((ev: import('../tasks_detail.js').TasksStoreDeltaEvent) => void) | null = null;
     const watcher = tasksMod.createTasksSummaryWatcher({
       client: {
         fetch(url, init) {
@@ -601,16 +613,18 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
           });
         },
       },
+      subscribeStoreDelta: (fn) => { emitDelta = fn as typeof emitDelta; return () => { emitDelta = null; }; },
+      minRefreshIntervalMs: 0,
       state: { sync },
     });
 
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(calls.length, 1);
 
-    // Burst of same-store SSE ticks + explicit refresh while call #1 is in flight: 0 aborts, 1 queued trailing call.
-    sync.value = { ...sync.value, lastSeq: 2 };
+    // Burst of same-store task SSE deltas + explicit refresh while call #1 is in flight: 0 aborts, 1 queued trailing call.
+    emitDelta?.({ kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id: 'task-1', tags: ['task'] } as never }] });
     await new Promise((r) => setTimeout(r, 80));
-    sync.value = { ...sync.value, lastSeq: 3 };
+    emitDelta?.({ kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id: 'task-2', tags: ['task'] } as never }] });
     await new Promise((r) => setTimeout(r, 80));
     const trailing = watcher.refresh(false);
     assert.equal(calls.length, 1, 'must not start overlapping same-store summary fetch');
@@ -866,8 +880,20 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     assert.equal(replied['discussionThreadId'], 'msg-r1');
     assert.equal(calls[1]?.method, 'PATCH');
     assert.equal(calls[1]?.url, '/api/tasks/task-99');
-    assert.equal(calls[1]?.body['reply'], 'Start here\n\n![shot.png](/api/blobs/b1)');
+    assert.equal(calls[1]?.body['reply'], 'Start here\n\n[![shot.png](/api/blobs/b1?w=640)](/api/blobs/b1)');
     assert.equal(calls[1]?.body['expected_version'], undefined);
+    assert.equal('source_view' in (calls[1]?.body ?? {}), false);
+
+    await replyCmd.run({ taskId: 'task-99', body: 'From tasks', sourceView: 'tasks' });
+    assert.equal(calls[2]?.body['source_view'], 'tasks');
+    await replyCmd.run({ taskId: 'task-99', body: 'From custom', sourceView: 'v_ops-1' });
+    assert.equal(calls[3]?.body['source_view'], 'v_ops-1');
+    const beforeBadReply = calls.length;
+    for (const bad of ['', '   ', 'Tasks', 'class:foo', 'view:class:foo', 'tasks/1', 'tasks?token=x', 'tasks-', 'prototype', 42]) {
+      await assert.rejects(() => replyCmd.run({ taskId: 'task-99', body: 'bad', sourceView: bad }));
+    }
+    await assert.rejects(() => replyCmd.run({ taskId: 'task-99', body: '   ', sourceView: 'class:foo' }));
+    assert.equal(calls.length, beforeBadReply, 'invalid sourceView rejected before PATCH /api/tasks');
 
     assert.deepEqual(navs, [
       { view: 'tasks', task: 'task-1' },
@@ -922,8 +948,11 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       },
     };
 
+    let emitDelta: ((ev: import('../tasks_detail.js').TasksStoreDeltaEvent) => void) | null = null;
     const watcher = tasksMod.createTasksSummaryWatcher({
       client,
+      subscribeStoreDelta: (fn) => { emitDelta = fn as typeof emitDelta; return () => { emitDelta = null; }; },
+      minRefreshIntervalMs: 0,
       state: { sync },
       offlineCache: cache,
       getViewerUserName: () => 'alice',
@@ -947,10 +976,13 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     assert.equal(reqs[0]?.inm, 'W/"tasks:alice:v1"', 'sends If-None-Match from cached peekPage');
     assert.equal(watcher.summary.peek()?.count, 3, '304 keeps cached summary');
 
-    // Real SSE commit after live triggers conditional revalidation.
+    // Unrelated raw lastSeq tick does NOT refetch; task-scoped SSE delta triggers conditional revalidation.
     currentEtag = 'W/"tasks:alice:v2"';
     currentCount = 5;
     sync.value = { ...sync.value, lastSeq: 43, lastSyncedAt: 3000 };
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(reqs.length, 1, 'unrelated lastSeq bump must not refetch summary');
+    emitDelta?.({ kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id: 'task-1', tags: ['task'] } as never }] });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(reqs.length, 2);
     assert.equal(reqs[1]?.inm, 'W/"tasks:alice:v1"');
@@ -976,6 +1008,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     // Cold boot: hydrating(0) -> live(0, lastSyncedAt: null) -> live(42, lastSyncedAt: 2000) fires 1 GET, then 43 reloads.
     const coldReqs: string[] = [];
     const coldSync = reactive.signal({ ...sync0, phase: 'hydrating' as 'hydrating' | 'live' });
+    let emitColdDelta: ((ev: import('../tasks_detail.js').TasksStoreDeltaEvent) => void) | null = null;
     const coldWatcher = tasksMod.createTasksSummaryWatcher({
       client: {
         async fetch(url: string) {
@@ -986,6 +1019,8 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
           });
         },
       },
+      subscribeStoreDelta: (fn) => { emitColdDelta = fn as typeof emitColdDelta; return () => { emitColdDelta = null; }; },
+      minRefreshIntervalMs: 0,
       state: { sync: coldSync },
       view: reactive.signal('tasks'),
       offlineCache: null,
@@ -995,7 +1030,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     coldSync.value = { ...coldSync.value, phase: 'live', lastSeq: 42, lastSyncedAt: 2000 };
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(coldReqs.length, 1, 'cold boot initial SSE hello does not duplicate summary GET');
-    coldSync.value = { ...coldSync.value, lastSeq: 43, lastSyncedAt: 2500 };
+    emitColdDelta?.({ kind: 'delta', storeId: 'default', ops: [{ kind: 'put_node', node: { id: 'task-1', tags: ['task'] } as never }] });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(coldReqs.length, 2, 'subsequent SSE delta after initial hello reloads');
     coldWatcher.dispose();
@@ -1162,5 +1197,97 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     rel2();
     relOther();
     assert.deepEqual(tasksMod.getTasksDetailLruKeys(otherClient), []);
+  });
+
+  it('M0.4: resolveTaskBlobThumb maps inline /api/blobs URLs to {320, 640} tiers and skips SVG/thumb=0/unsafe paths', async () => {
+    const detailMod = await import(pathToFileURL(resolve(TASKS_UI, 'tasks_detail.ts')).href) as {
+      resolveTaskBlobThumb: (rawSrc: string, viewportWidth?: number, alt?: string) => {
+        thumbUrl: string;
+        fullUrl: string;
+        thumbWidth: 320 | 640;
+      } | null;
+    };
+    const { resolveTaskBlobThumb } = detailMod;
+    assert.deepEqual(resolveTaskBlobThumb('/api/blobs/abc123', 1440, 'shot.png'), {
+      thumbUrl: '/api/blobs/abc123?w=640',
+      fullUrl: '/api/blobs/abc123',
+      thumbWidth: 640,
+    });
+    assert.deepEqual(resolveTaskBlobThumb('/imp/api/blobs/abc123?store_id=s2&w=640', 390, 'shot.png'), {
+      thumbUrl: '/imp/api/blobs/abc123?store_id=s2&w=320',
+      fullUrl: '/imp/api/blobs/abc123?store_id=s2',
+      thumbWidth: 320,
+    });
+    assert.deepEqual(resolveTaskBlobThumb('/api/blobs/abc123?thumb=1', 480, 'shot.webp'), {
+      thumbUrl: '/api/blobs/abc123?w=320',
+      fullUrl: '/api/blobs/abc123',
+      thumbWidth: 320,
+    });
+    assert.equal(resolveTaskBlobThumb('/api/blobs/abc123', 1440, 'diagram.svg'), null);
+    assert.equal(resolveTaskBlobThumb('/api/blobs/abc123', 1440, 'icon.SVGZ'), null);
+    assert.equal(resolveTaskBlobThumb('/api/blobs/abc123?thumb=0', 1440, 'shot.png'), null);
+    assert.equal(resolveTaskBlobThumb('/api/blobs/abc123?thumb=false', 1440, 'shot.png'), null);
+    assert.equal(resolveTaskBlobThumb('//evil.example/api/blobs/abc123', 1440, 'shot.png'), null);
+    assert.equal(resolveTaskBlobThumb('https://evil.example/api/blobs/abc123', 1440, 'shot.png'), null);
+    assert.equal(resolveTaskBlobThumb('/imp/../api/blobs/abc123', 1440, 'shot.png'), null);
+    assert.equal(resolveTaskBlobThumb('/api/tasks/abc123', 1440, 'shot.png'), null);
+  });
+
+  it('task-393: submitTaskUpdate & submitTaskDecisionOrUnblock preserve source_view offline and reject without reply', async () => {
+    const offlineMod = await import('../tasks_offline.js');
+    const detailMod = await import('../tasks_detail.js');
+    const queued: Array<Record<string, unknown>> = [];
+    const fakeOutbox = {
+      sync: { value: { phase: 'offline', storeId: 'default' }, peek: () => ({ phase: 'offline', storeId: 'default' }) },
+      outbox: { value: [], peek: () => [] },
+      enqueue: async (tx: Record<string, unknown>) => {
+        queued.push(tx);
+        return { clientOpId: tx['clientOpId'], status: 'queued', action: tx['action'], ops: tx['ops'], createdAt: 1 };
+      },
+    };
+    const fakeClient = { fetch: async () => { throw new Error('should not fetch while offline'); } };
+    const r1 = await offlineMod.submitTaskUpdate({
+      client: fakeClient,
+      outbox: fakeOutbox as never,
+      taskId: 'task-7',
+      input: { reply: 'Queued reply', source_view: 'v_triage' } as never,
+    });
+    assert.equal(r1.queued, true);
+    const p1 = (queued[0]!['action'] as { payload: { body: Record<string, unknown> } }).payload.body;
+    assert.equal(p1['reply'], 'Queued reply');
+    assert.equal(p1['source_view'], 'v_triage');
+
+    const r2 = await (detailMod.submitTaskDecisionOrUnblock as (...a: unknown[]) => Promise<{ queued: boolean }>)(
+      fakeClient,
+      { id: 'task-8', version: 3, status: 'needs_decision', decision: null },
+      'Go ahead',
+      undefined,
+      undefined,
+      fakeOutbox,
+      'tasks',
+    );
+    assert.equal(r2.queued, true);
+    const p2 = (queued[1]!['action'] as { payload: { body: Record<string, unknown> } }).payload.body;
+    assert.equal(p2['source_view'], 'tasks');
+
+    await assert.rejects(() => offlineMod.submitTaskUpdate({
+      client: fakeClient,
+      outbox: fakeOutbox as never,
+      taskId: 'task-7',
+      input: { title: 'No reply', source_view: 'tasks' } as never,
+    }));
+    await assert.rejects(() => offlineMod.submitTaskUpdate({
+      client: fakeClient,
+      outbox: fakeOutbox as never,
+      taskId: 'task-7',
+      input: { parent_id: 'task-1', source_view: 'tasks' } as never,
+    }));
+    await assert.rejects(() => offlineMod.submitTaskUpdate({
+      client: fakeClient,
+      outbox: fakeOutbox as never,
+      taskId: 'task-7',
+      input: { reply: 'Bad', source_view: 'view:slug:x' } as never,
+    }));
+    assert.equal(queued.length, 2);
   });
 });

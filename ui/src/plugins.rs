@@ -495,7 +495,7 @@ pub(crate) fn manifest_enable_clears() -> u64 {
     MANIFEST_ENABLE_CLEARS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-fn manifest_path_for_entry(raw_path: &str) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn manifest_path_for_entry(raw_path: &str) -> Option<(PathBuf, PathBuf)> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -822,6 +822,21 @@ pub(crate) fn disabled_plugin_names_or_warn_with_stamp(
             (BTreeSet::new(), None)
         }
     }
+}
+
+pub(crate) fn try_read_plugin_records(store: &Store) -> Result<Vec<VersionedRow<PluginRecord>>, String> {
+    let (_, raw_rows) = try_read_plugins_table_rows(store)?;
+    decode_plugin_records(&raw_rows)
+}
+
+pub(crate) fn disabled_plugin_names_from_records_with_overlay(
+    rows: &[VersionedRow<PluginRecord>],
+    cfg_path: Option<&Path>,
+    user_overlay: Option<&Path>,
+) -> Result<BTreeSet<String>, String> {
+    let root_obj =
+        impromptu_services::plugin_setup::load_merged_config_root(cfg_path, user_overlay)?;
+    Ok(collect_disabled_from_records(rows, cfg_path, root_obj.as_ref()))
 }
 
 pub(crate) fn disabled_plugin_names_from_records(
@@ -2574,7 +2589,7 @@ pub(crate) struct UiDesiredPluginSource {
     pub seeded_stores: Mutex<BTreeSet<String>>,
 }
 
-fn bundle_default_user_overlay(cfg_path: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn bundle_default_user_overlay(cfg_path: Option<&Path>) -> Option<PathBuf> {
     let cp = cfg_path?;
     if !impromptu_core::config::is_bundle_default_config_path(cp, &[]) {
         return None;
@@ -2699,7 +2714,8 @@ impl UiDesiredPluginSource {
             .filter(|r| {
                 // Host-managed builtin tools live in the agent runtime, except `tape` (`traces.db`
                 // query RPCs), `models` (interactive `models.refresh`), `flywheel` (interactive
-                // `/api/flywheel/health/run` RPCs and widget actions), `diff`/`workspace` (for
+                // `/api/flywheel/health/run` RPCs and widget actions), `agents` (for
+                // `/api/agents/*` peer-runtime coordination), `diff`/`workspace` (for
                 // `/api/diff/*` and `ws:<id>` delegation), and any launchable builtin that
                 // declaratively exposes `[[ui.attachment_sources]]` or `[contracts]`
                 // `diff_provider = 1` / `review_provider = 1`.
@@ -2720,7 +2736,7 @@ impl UiDesiredPluginSource {
                                 &r.record,
                                 self.cfg_path.as_deref(),
                             )))
-                    || ((matches!(r.name.as_str(), "diff" | "views" | "workspace")
+                    || ((matches!(r.name.as_str(), "agents" | "diff" | "views" | "workspace")
                         || crate::diff_rpc::plugin_record_declares_diff_contract(
                             &r.record,
                             self.cfg_path.as_deref(),
@@ -3605,5 +3621,33 @@ optional = true
         assert!(!d3.iter().find(|e| e.name == "ovprov").unwrap().enabled);
         assert!(!d3.iter().find(|e| e.name == "cfgonly").unwrap().enabled);
         assert!(d3.iter().all(|e| e.name != "bionly"));
+
+        // Builtin `agents` coordinator (no `[setup]` or `[contracts]`) is hosted even when a
+        // standalone user `--config` omits `[plugins].paths`, and honors explicit `enabled = false`.
+        let agents_dir = tmp.path().join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("plugin.toml"),
+            format!(
+                "name = \"agents\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"{}\"]\nhandshake = true\n\n[[groups]]\nname = \"agents\"\nscope = \"agent\"\nkind = \"capability\"\ndefault_enabled = true\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        let standalone_cfg = tmp.path().join("standalone.toml");
+        std::fs::write(&standalone_cfg, "[plugins.bionly]\nenabled = true\n").unwrap();
+        src.cfg_path = Some(standalone_cfg.clone());
+        src.builtin_plugin_roots = vec![agents_dir, bi_dir];
+        let d4 = src.list_desired_with_overlay(None).unwrap();
+        let agents_entry = d4
+            .iter()
+            .find(|e| e.name == "agents")
+            .expect("builtin agents coordinator must be UI-hosted without [plugins].paths");
+        assert_eq!(agents_entry.source, "builtin");
+        assert!(agents_entry.enabled);
+
+        std::fs::write(&standalone_cfg, "[plugins.agents]\nenabled = false\n").unwrap();
+        let d5 = src.list_desired_with_overlay(None).unwrap();
+        assert!(!d5.iter().find(|e| e.name == "agents").unwrap().enabled);
     }
 }

@@ -533,13 +533,17 @@ pub fn handle_health_findings_triage(
             (b, Some(bnode.version), false)
         }
         None => {
+            let default_exec = config
+                .active_self_source()
+                .and_then(|s| config.resolve_source_executor(s))
+                .or_else(|| config.default_enabled_executor());
             let b = FlywheelBinding::from_source_item(
                 &item,
                 TriageState::Pending {
                     re_triage_reason: None,
                     prior_revision: None,
                 },
-                None,
+                default_exec,
                 now_ms,
             );
             (b, None, true)

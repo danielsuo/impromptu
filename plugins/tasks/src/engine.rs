@@ -46,7 +46,8 @@ pub use create::{
 pub use freshness::TaskFreshness;
 pub use lifecycle::{
     bind_discussion_thread_in_store, bind_reply_discussion_thread_in_store, decide_task_in_store,
-    link_task_in_store,
+    link_task_in_store, prepare_task_nudge_in_store, record_task_nudge_in_store, RecordTaskNudge,
+    TaskNudgeError, TaskNudgePreflight, TaskNudgeReady,
 };
 
 const MAX_CAS_RETRIES: usize = 8;

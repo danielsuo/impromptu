@@ -1,4 +1,3 @@
-/* V0 Component #24: <imp-field> — 0-reparent, 0-shift label/hint/error/required wrapper (ui/SPEC.md §§2.5, 7.3 #24). */
 @layer components {
   @scope (imp-field) {
     :scope {
@@ -54,7 +53,6 @@
       display: none;
     }
 
-    /* Reserved 1-line description track shared by hint & error for 0px error swap. */
     :scope > [data-part='hint'],
     :scope > [data-part='error'] {
       grid-column: 1 / -1;

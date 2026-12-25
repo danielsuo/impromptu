@@ -964,7 +964,7 @@ export function createAgentDetailCache(opts: {
         if (key) {
           droppedKeys.delete(key);
           lru.set(key, d, part, v, c);
-          const seq = ctx.state.sync?.peek().lastSeq ?? 0;
+          const seq = ctx.state.sync?.peek().storeEpoch ?? 0;
           freshMeta.delete(key);
           freshMeta.set(key, {
             rev: inp.rev ?? `${seq}:${d.state}:${d.model}:${d.lastSeenMs ?? ''}`,
@@ -1116,7 +1116,7 @@ export function attachAgentDetailPrefetch(opts: {
     return { c, pKey: formatSwarmPartitionKey(part, opts.getViewer()) };
   });
   const revOf = (row: ClassifiedAgent): string =>
-    `${ctx.state.sync?.peek().lastSeq ?? 0}:${row.state}:${row.model}:${row.lastActiveMs ?? ''}`;
+    `${ctx.state.sync?.peek().storeEpoch ?? 0}:${row.state}:${row.model}:${row.lastActiveMs ?? ''}`;
   const isInactive = (): boolean =>
     !untrack(opts.getRoute).inAgents || Boolean(wrap.hidden || list.hidden || wrap.closest?.(AGENT_INACTIVE_SEL));
 

@@ -1,4 +1,3 @@
-/* Cohort-S Component #84: <imp-row> — uniform dense row w/ 0-reparent leading/trailing slots & tabular-nums (ui/SPEC.md §7.3 #84). */
 @layer components {
   @scope (imp-row) {
     :scope {
@@ -30,7 +29,6 @@
       display: none;
     }
 
-    /* 0-reparent leading / body / trailing flex ordering */
     :scope > :where([data-slot='leading'], [slot='leading']) {
       order: 0;
       display: inline-flex;
@@ -133,12 +131,10 @@
       cursor: not-allowed;
     }
 
-    /* Incremental-disclosure row contract (`ui/components/row_helpers.ts`):
-       non-interactive <imp-row data-disclosure> host with sibling toggle, open link, and presence() panel. */
     :scope[data-disclosure] {
       display: grid;
       grid-template-columns: auto auto minmax(0, 1fr) auto auto;
-      grid-template-rows: minmax(var(--imp-touch-min), auto) auto;
+      grid-template-rows: minmax(var(--imp-control-md), auto) auto;
       align-items: center;
       column-gap: 0;
       row-gap: 0;
@@ -390,7 +386,8 @@
       min-inline-size: 0;
       max-block-size: 16rem;
       overflow-y: auto;
-      overscroll-behavior: contain;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
       -webkit-overflow-scrolling: touch;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -566,6 +563,20 @@
         overflow-wrap: anywhere;
       }
     }
+
+    :where([data-imp-aux]) :scope {
+      min-block-size: var(--imp-control-sm);
+      padding: var(--imp-space-1) var(--imp-space-2);
+      border-width: 0;
+      border-radius: 0;
+    }
+    :where([data-imp-aux]) imp-row + :scope { border-block-start: var(--imp-border-width) solid var(--imp-border-subtle); }
+    :where([data-imp-aux]) :scope > [data-part='body'] { gap: var(--imp-space-0h); }
+    :where([data-imp-aux]) :scope [data-part='title'] { font-size: var(--imp-fs-xs); line-height: var(--imp-lh-heading); }
+    :where([data-imp-aux]) :scope [data-part='subtitle'] { font-size: var(--imp-fs-2xs); line-height: var(--imp-lh-heading); }
+    :where([data-imp-aux]) :scope > [data-aux='main'] { order: 1; flex: 1 1 0%; min-inline-size: 0; }
+    :where([data-imp-aux]) :scope:has(> [data-aux='main']) > [data-part='body'] { display: none; }
+    :where([data-imp-aux]) :scope > [data-aux='metric'] { flex-direction: column; align-items: flex-end; gap: var(--imp-space-0h); }
 
     @media (any-pointer: coarse) {
       :scope {

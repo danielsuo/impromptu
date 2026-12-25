@@ -1,33 +1,25 @@
 // Capability-checked contribution host, UiDocument/UiPatch & depth-3 BindingExpr (ui/SPEC.md §6.1).
 
 import { type CommandSpec, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, validateJsonSchema } from './dispatch';
-import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability } from './doors';
+import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability, projectPluginSync } from './doors';
 import { type DrivableHandle, type DrivableRegistry, type DrivableSpec, type JsonObject, type JsonValue, defaultDrivableRegistry } from './drivable';
 import { type FormatKind, formatValue, isSafeUrl } from './format';
 import type { KeyBinding, KeyConflict, KeyEngine, ReadonlySignal } from './key';
 import { ID_RE, dict, hasProtoKey, isPlainObject, isProtoKey, isValidDocId, isValidNodeId, own, validateKeys } from './layout';
 import type { ToolSource, WebMcpRegistry } from './webmcp/registry';
 
+export const createPluginSyncSignal = <S extends object>(raw: ReadonlySignal<S>): ReadonlySignal<PluginSyncStatus> => projectPluginSync<PluginSyncStatus>(raw);
 export { ID_RE, dict, hasProtoKey, isPlainObject, isProtoKey, isValidDocId, isValidNodeId, own, validateKeys };
 export type { DoorClass, FormatKind, JsonObject, JsonValue, ReadonlySignal };
 export type JsonPrimitive = string | number | boolean | null;
 export type BindingScope = 'query' | 'node' | 'item' | 'form' | 'param' | 'local' | 'args' | 'event' | 'sync';
 export interface Signal<T> extends ReadonlySignal<T> { value: T; }
 export type MountMode = 'inline' | 'widget' | 'layout';
-export type MountErrorCode =
-  | 'E_INVALID_DOC' | 'E_PROTO_KEY' | 'E_UNKNOWN_KEY' | 'E_SIZE_LIMIT' | 'E_MAX_NODES' | 'E_MAX_DEPTH' | 'E_MAX_QUERIES'
-  | 'E_DISALLOWED_TAG' | 'E_UNSAFE_URL' | 'E_INVALID_BINDING' | 'E_CYCLE' | 'E_DUPLICATE_ID' | 'E_DANGLING_CHILD'
-  | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED' | 'E_OFFLINE_ONE_WAY' | 'E_UNKNOWN_SLOT' | 'E_MOUNT_FAILED';
-
+export type MountErrorCode = 'E_INVALID_DOC' | 'E_PROTO_KEY' | 'E_UNKNOWN_KEY' | 'E_SIZE_LIMIT' | 'E_MAX_NODES' | 'E_MAX_DEPTH' | 'E_MAX_QUERIES' | 'E_DISALLOWED_TAG' | 'E_UNSAFE_URL' | 'E_INVALID_BINDING' | 'E_CYCLE' | 'E_DUPLICATE_ID' | 'E_DANGLING_CHILD' | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED' | 'E_OFFLINE_ONE_WAY' | 'E_UNKNOWN_SLOT' | 'E_MOUNT_FAILED';
 export class MountError extends Error { readonly code: MountErrorCode; constructor(code: MountErrorCode, m: string = code) { super(m); this.code = code; } }
-
-export interface SyncStatus {
-  readonly storeId: string;
-  readonly phase: 'hydrating' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'paused_auth' | 'error';
-  readonly lastSeq: number; readonly pendingCount: number; readonly conflictCount: number; readonly unknownCount: number;
-  readonly authRequired?: boolean; readonly lastSyncedAt?: number | null;
-  readonly failedCount?: number; readonly visiblePendingCount?: number; readonly storageDegraded?: boolean;
-}
+export interface SyncStatus { readonly storeId: string; readonly phase: 'hydrating' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'paused_auth' | 'error'; readonly lastSeq: number; readonly pendingCount: number; readonly conflictCount: number; readonly unknownCount: number; readonly authRequired?: boolean; readonly lastSyncedAt?: number | null; readonly failedCount?: number; readonly visiblePendingCount?: number; readonly storageDegraded?: boolean; readonly storeEpoch?: number; }
+export interface PluginSyncStatus extends Omit<SyncStatus, 'lastSeq'> { readonly storeEpoch?: number; readonly lastSeq?: undefined; }
+export interface ChromeSummarySnapshot { readonly seq: number; readonly storeId: string; readonly waitingCount: number; readonly waitingForMeCount: number; readonly openApprovals: number; readonly activeTasks: number; readonly tasks: JsonObject | null; readonly extras?: JsonObject | null; }
 export type SqlScalar = string | number | boolean | null;
 export interface NodeQuerySpec { readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[]; readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly orderBy?: { readonly field: 'updated_at' | 'id' | `body.${string}`; readonly dir: 'asc' | 'desc' }; readonly limit?: number; readonly cursor?: string; }
 export type TableFilter = { readonly op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'like'; readonly col: string; readonly val: SqlScalar } | { readonly op: 'in'; readonly col: string; readonly vals: readonly SqlScalar[] } | { readonly op: 'is_null' | 'is_not_null'; readonly col: string };
@@ -39,19 +31,8 @@ export type CommitOp = Readonly<Record<string, JsonValue>>;
 export interface MutateTx { readonly clientOpId: string; readonly door: 'two-way' | 'one-way'; readonly ops: readonly CommitOp[]; readonly storeId?: string; }
 export interface EdgeItem { readonly src: string; readonly dst: string; readonly kind: string; readonly created_at: number; }
 export interface OutboxItem { readonly clientOpId: string; readonly status: string; readonly ops: readonly CommitOp[]; }
-export interface UiState {
-  readonly sync?: ReadonlySignal<SyncStatus>;
-  readonly outbox?: ReadonlySignal<readonly OutboxItem[]>;
-  node?(id: string, o?: { readonly signal?: AbortSignal }): ReadonlySignal<JsonObject | undefined>;
-  row?(table: string, pk: string, o?: { readonly signal?: AbortSignal }): ReadonlySignal<JsonObject | undefined>;
-  edges?(nodeId: string, dir?: 'out' | 'in', kind?: string): ReadonlySignal<readonly EdgeItem[]>;
-  query?(spec: NodeQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>;
-  queryTable?(spec: TableQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>;
-  mutate(tx: MutateTx): Promise<unknown>;
-  enqueue?(tx: MutateTx): Promise<unknown>;
-  dismissOp?(clientOpId: string): void;
-  local<T extends JsonValue>(scope: 'transient' | 'persisted' | 'url', key: string, fallback: T): Signal<T>;
-}
+export interface UiState { readonly sync?: ReadonlySignal<SyncStatus | PluginSyncStatus>; readonly outbox?: ReadonlySignal<readonly OutboxItem[]>; node?(id: string, o?: { readonly signal?: AbortSignal }): ReadonlySignal<JsonObject | undefined>; row?(table: string, pk: string, o?: { readonly signal?: AbortSignal }): ReadonlySignal<JsonObject | undefined>; edges?(nodeId: string, dir?: 'out' | 'in', kind?: string): ReadonlySignal<readonly EdgeItem[]>; query?(spec: NodeQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>; queryTable?(spec: TableQuerySpec, o?: { readonly signal?: AbortSignal }): ReadonlySignal<QueryResult>; mutate(tx: MutateTx): Promise<unknown>; enqueue?(tx: MutateTx): Promise<unknown>; dismissOp?(clientOpId: string): void; local<T extends JsonValue>(scope: 'transient' | 'persisted' | 'url', key: string, fallback: T): Signal<T>; }
+export interface PluginUiState extends Omit<UiState, 'sync'> { readonly sync?: ReadonlySignal<PluginSyncStatus>; }
 
 export type BindingFn = 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'and' | 'or' | 'not' | 'if' | 'coalesce' | 'count' | 'get';
 export type BindingExpr =
@@ -75,7 +56,7 @@ export interface CallActionRequest { readonly clientOpId: string; readonly comma
 export interface MountDocumentContext { readonly state: UiState; readonly manifest: CapabilityManifest; readonly scopeId: string; readonly mode: MountMode; readonly signal: AbortSignal; readonly dispatcher?: Dispatcher; readonly webmcp?: WebMcpRegistry; readonly allowedTags?: ReadonlySet<string>; readonly callAction?: (req: CallActionRequest) => unknown | Promise<unknown>; readonly open?: (intent: JsonObject) => unknown | Promise<unknown>; }
 export type MountDocumentResult = { readonly ok: true; readonly root: HTMLElement; applyPatch(p: UiPatch | readonly UiPatch[]): readonly VerifyDiagnostic[]; snapshot(): UiDocument } | { readonly ok: false; readonly diagnostics: readonly VerifyDiagnostic[] };
 export interface ContributionContext {
-  readonly id: string; readonly manifest: CapabilityManifest; readonly signal: AbortSignal; readonly state?: UiState;
+  readonly id: string; readonly manifest: CapabilityManifest; readonly signal: AbortSignal; readonly state?: PluginUiState;
   registerCommand<A = Record<string, unknown>, R = unknown>(spec: CommandSpec<A, R>, o?: { readonly scope?: Element | null; readonly source?: ToolSource; readonly priority?: number }): void;
   registerKeybinding(binding: KeyBinding): readonly KeyConflict[];
   attachDrivable<S extends JsonObject = JsonObject>(el: HTMLElement, spec: DrivableSpec<S>, o?: { readonly source?: ToolSource }): DrivableHandle;
@@ -164,7 +145,7 @@ export function intersectManifests(hi: CapabilityManifest, lo?: CapabilityManife
   return freezeManifest({ capabilities: lo.capabilities.filter((c) => isValidCapability(c) && can(c, hi)), ...(reads !== undefined ? { reads } : {}), ...(writes !== undefined ? { writes } : {}), ...(t ? { tainted: true } : {}) });
 }
 
-export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: string, die: (c: 'E_PROTO_KEY' | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED') => never): UiState {
+export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: string, die: (c: 'E_PROTO_KEY' | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED') => never): PluginUiState {
   const rd = (ss: readonly string[]): void => { if ((ss.length ? ss : ['*']).some((s) => !s || isProtoKey(s) || !canRead(s, caps()))) die('E_CAPABILITY_DENIED'); };
   const wr = (ops: readonly CommitOp[]): boolean => ops.some((op) => opScopes(op).some((s) => !canWrite(s, caps())));
   const chk = (tx: MutateTx): MutateTx => {
@@ -172,8 +153,8 @@ export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: str
     const clean = sanitizeRecord(tx) as unknown as MutateTx | null;
     return !clean || !Array.isArray(clean.ops) || !clean.ops.length || wr(clean.ops) ? die('E_CAPABILITY_DENIED') : clean;
   };
-  return Object.freeze<UiState>({
-    ...(raw.sync ? { sync: raw.sync } : {}),
+  return Object.freeze<PluginUiState>({
+    ...(raw.sync ? { sync: createPluginSyncSignal(raw.sync) } : {}),
     ...(raw.outbox ? { outbox: { get value() { rd(['*']); return raw.outbox!.value; }, peek: () => (rd(['*']), raw.outbox!.peek()) } } : {}),
     ...(raw.node ? { node: (id, o) => (rd(['*']), raw.node!(id, o)) } : {}),
     ...(raw.row ? { row: (t, pk, o) => (rd([typeof t === 'string' ? t : '']), raw.row!(t, pk, o)) } : {}),
@@ -256,7 +237,7 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
   const [disp, ac, nodes, form, param, qm, qu, cmdAc] = [ctx.dispatcher ?? defaultDispatcher, new AbortController(), dict<UiNode>(), dict(), dict<string>(), dict<ReadonlySignal<QueryResult> | undefined>(), dict<() => void>(), dict<{ ac: AbortController; sp: CommandSpec }>()];
   const gState = guardState(ctx.state, () => eff, `doc:${ctx.scopeId}`, (c) => { throw new MountError(c, did); });
   ac.signal.addEventListener('abort', () => { Object.values(qu).forEach((u) => u()); Object.values(cmdAc).forEach((x) => x.ac.abort()); }, { once: true });
-  const sc = (x?: Record<string, unknown>): Record<string, unknown> => ({ query: Object.fromEntries(Object.entries(qm).map(([k, s]) => [k, s?.value.items ?? []])), form, param, sync: ctx.state.sync?.value ?? null, ...x });
+  const sc = (x?: Record<string, unknown>): Record<string, unknown> => ({ query: Object.fromEntries(Object.entries(qm).map(([k, s]) => [k, s?.value.items ?? []])), form, param, sync: gState.sync?.value ?? null, ...x });
   const reg = (sp: CommandSpec, s: AbortSignal): void => ctx.webmcp ? ctx.webmcp.registerCommand(sp, { scope: box, signal: s }) : disp.registerCommand(box, sp, s);
   let ready = false;
   const putQ = (k: string, q: QuerySpec): MountErrorCode | null => {
@@ -402,7 +383,7 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
       if (b.debounceMs && b.debounceMs > 0) rac.signal.addEventListener('abort', () => clearTimeout(dbt), { once: true });
       el.addEventListener('imp-change', (e) => {
         const nx = scrub((e as CustomEvent).detail?.value, 8); if (nx === undefined) return;
-        if (b.debounceMs && b.debounceMs > 0) { clearTimeout(dbt); dbt = setTimeout(() => apply(nx), b.debounceMs); unref(dbt); } else apply(nx);
+        if (b.debounceMs && b.debounceMs > 0 && nx !== '') { clearTimeout(dbt); dbt = setTimeout(() => apply(nx), b.debounceMs); unref(dbt); } else { clearTimeout(dbt); apply(nx); }
       }, { signal: rac.signal });
     }
     for (const [en, a] of Object.entries(n.on ?? {})) el.addEventListener(en, (e) => {

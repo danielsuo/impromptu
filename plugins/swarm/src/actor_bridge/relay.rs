@@ -12,7 +12,7 @@ use crate::actors::{
 };
 use crate::edges::{
     configure_swarm_store, is_authorized_supervisor_caller, is_swarm_control_event,
-    is_urgent_event, watcher_cursor_get, watcher_cursor_set, with_swarm_watch_defaults,
+    watcher_cursor_get, watcher_cursor_set, with_swarm_watch_defaults,
     EDGE_KIND_SUBSCRIBES,
 };
 use crate::process::opt_trimmed;
@@ -306,7 +306,7 @@ impl ActorBridge {
                                 }
                             }
                         }
-                        let urgent = is_urgent_event(wake_ev);
+                        let urgent = crate::role_fork::is_urgent_wake_event(wake_ev);
                         let outbound = if mid_turn && urgent {
                             build_urgent_interrupt_event(wake_ev, &canonical)
                         } else if mid_turn {
@@ -316,12 +316,20 @@ impl ActorBridge {
                                 crate::attention_cap::EVENT_WAKE_DELIVER,
                                 wake_ev.payload.clone(),
                             )
-                            .with_priority(1)
+                            .with_priority(2)
                         } else {
-                            Event::new(
+                            let ev_out = Event::new(
                                 crate::attention_cap::EVENT_WAKE_DELIVER,
                                 wake_ev.payload.clone(),
-                            )
+                            );
+                            let st_p = self.cfg.store.clone();
+                            let wev_p = wake_ev.clone();
+                            let is_human = tokio::task::spawn_blocking(move || {
+                                crate::role_fork::is_prioritized_human_wake(&st_p, &wev_p)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if is_human { ev_out.with_priority(1) } else { ev_out }
                         };
                         if let Err(err) =
                             self.cfg.spawn.deliver_uri_event(&endpoint, outbound).await
@@ -405,6 +413,7 @@ impl ActorBridge {
         fork_principal: &str,
         plan: crate::role_fork::ForkExitPlan,
     ) {
+        let completed = plan.completed_wake;
         let mut wakes: Vec<(&'static str, StoreEvent)> = Vec::new();
         if let Some(orig) = plan.recovery_wake {
             wakes.push((crate::role_fork::FORK_RECOVERY_SOURCE, orig));
@@ -412,28 +421,55 @@ impl ActorBridge {
         for fu in plan.queued_followups {
             wakes.push((crate::role_fork::FORK_FOLLOWUP_SOURCE, fu));
         }
-        if wakes.is_empty() {
+        if completed.is_none() && wakes.is_empty() {
             return;
         }
         let self_bare = strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
         let fork_bare = strip_agent_prefix(fork_principal).trim().to_string();
         let st = self.cfg.store.clone();
         let tc = plan.trunk_canonical.clone();
+        let tb = plan.trunk_bare.clone();
+        let role_fork = self.role_fork.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            if let Some(done) = completed {
+                if let Err(err) = crate::activity::record_fork_consumed_wake(
+                    &st,
+                    &tb,
+                    done.seq,
+                    &done.payload,
+                ) {
+                    eprintln!(
+                        "[role_fork] failed recording fork_consumed_seqs on '{tc}' for seq={}: {err}",
+                        done.seq
+                    );
+                } else {
+                    role_fork.ack_trunk_wake(&tc, done.seq);
+                }
+            }
             for (src, orig) in wakes {
+                let orig_seq = orig.seq;
                 let mut payload = orig.payload;
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("source".into(), json!(src));
                     obj.insert("target".into(), json!(tc));
+                    if orig_seq > 0 {
+                        obj.insert(
+                            crate::role_fork::META_RECOVERED_WAKE_SEQ.into(),
+                            json!(orig_seq),
+                        );
+                    }
                 }
-                if let Err(err) = crate::role_fork::emit_durable_trunk_wake(
+                match crate::role_fork::emit_durable_trunk_wake(
                     &st,
                     Some(fork_bare.as_str()),
                     &self_bare,
                     &tc,
                     payload,
                 ) {
-                    eprintln!("[role_fork] failed to emit {src} wake for '{tc}': {err}");
+                    Ok(_) => role_fork.ack_trunk_wake(&tc, orig_seq),
+                    Err(err) => {
+                        eprintln!("[role_fork] failed to emit {src} wake for '{tc}': {err}");
+                    }
                 }
             }
         })

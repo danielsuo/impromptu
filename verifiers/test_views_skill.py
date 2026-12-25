@@ -545,6 +545,153 @@ class ViewsSkillNegativeTests(unittest.TestCase):
         "multiple_primary_ctas", _codes(VALIDATE.validate_payload(two_cta))
     )
 
+  def test_high_density_budget_lints(self) -> None:
+    """Enforces row, badge, toolbar/filter, kicker, nesting, and font caps."""
+    # ViewSpec: stacked filter_bars, >4 filters warning, >2 list row_actions.
+    wl = SCAFFOLD.scaffold(
+        template="worklist-detail", slug="dense-wl", output_format="view-spec"
+    )
+    for i in range(3):
+      wl["actions"][f"act_{i}"] = {
+          "label": f"Act {i}",
+          "door": "read",
+          "capability": "ui.read",
+          "target": "ui.refresh",
+      }
+    fb = next(a for a in wl["atoms"] if a["kind"] == "filter_bar")
+    for i in range(5):
+      wl["params"][f"f{i}"] = {"type": "string", "default": ""}
+    fb["filters"] = [{"param": f"f{i}", "label": f"F{i}"} for i in range(5)]
+    fb2 = {"kind": "filter_bar", "id": "fb_dup"}
+    if "region" in fb:
+      fb2["region"] = fb["region"]
+    wl["atoms"].append(fb2)
+    lst = next(a for a in wl["atoms"] if a["kind"] == "list")
+    lst["row_actions"] = ["act_0", "act_1", "act_2"]
+    wl_res = VALIDATE.validate_payload(wl)
+    wl_codes = _codes(wl_res)
+    wl_warns = {w.code for w in wl_res.warnings}
+    self.assertIn("stacked_filter_bars", wl_codes)
+    self.assertIn("filter_bar_sprawl", wl_warns)
+    self.assertIn("row_actions_overflow", wl_codes)
+
+    # ViewSpec feed: >3 chips warns.
+    fp = SCAFFOLD.scaffold(
+        template="feed-pulse", slug="dense-feed", output_format="view-spec"
+    )
+    feed = next(a for a in fp["atoms"] if a["kind"] == "feed")
+    feed["chips"] = ["body.a", "body.b", "body.c", "body.d"]
+    fp_res = VALIDATE.validate_payload(fp)
+    self.assertIn("row_chip_sprawl", {w.code for w in fp_res.warnings})
+
+    # UiDocument: row-height > 40, stacked toolbars, kicker, lg row badge,
+    # nested state-card, and >2-deep imp-section.
+    doc_bundle = SCAFFOLD.scaffold(
+        template="kpi-dashboard",
+        slug="dense-doc",
+        data_path="multi-table",
+        output_format="view-class",
+    )
+    doc = copy.deepcopy(doc_bundle["spec"])
+    doc["root"] = {
+        "id": "r",
+        "tag": "imp-stack",
+        "children": [
+            {"id": "tb1", "tag": "imp-toolbar"},
+            {"id": "tb2", "tag": "imp-toolbar"},
+            {
+                "id": "tbl",
+                "tag": "imp-table",
+                "props": {
+                    "emptyLabel": "None",
+                    "row-height": 48,
+                    "class": "card-kicker",
+                },
+            },
+            {
+                "id": "row1",
+                "tag": "imp-row",
+                "children": [{
+                    "id": "b1",
+                    "tag": "imp-badge",
+                    "props": {"size": "lg"},
+                }],
+            },
+            {
+                "id": "sc1",
+                "tag": "imp-state-card",
+                "children": [{"id": "sc2", "tag": "imp-state-card"}],
+            },
+            {
+                "id": "s1",
+                "tag": "imp-section",
+                "children": [{
+                    "id": "s2",
+                    "tag": "imp-section",
+                    "children": [{"id": "s3", "tag": "imp-section"}],
+                }],
+            },
+        ],
+    }
+    doc.pop("nodes", None)
+    doc_codes = _codes(VALIDATE.validate_payload(doc))
+    for expected in (
+        "stacked_toolbars",
+        "row_height_overflow",
+        "decorative_kicker",
+        "oversized_row_badge",
+        "nested_card",
+        "nested_section_depth",
+    ):
+      self.assertIn(expected, doc_codes)
+
+    # Boundary: row-height == 40 and default/sm badge inside row are accepted.
+    doc_ok = copy.deepcopy(doc)
+    doc_ok["root"]["children"] = [
+        {"id": "tb1", "tag": "imp-toolbar"},
+        {
+            "id": "tbl",
+            "tag": "imp-table",
+            "props": {"emptyLabel": "None", "row-height": 40},
+        },
+        {
+            "id": "row1",
+            "tag": "imp-row",
+            "children": [
+                {"id": "b1", "tag": "imp-badge", "props": {"size": "sm"}}
+            ],
+        },
+    ]
+    ok_codes = _codes(VALIDATE.validate_payload(doc_ok))
+    self.assertEqual(
+        ok_codes
+        & {
+            "stacked_toolbars",
+            "row_height_overflow",
+            "decorative_kicker",
+            "oversized_row_badge",
+            "nested_card",
+            "nested_section_depth",
+        },
+        set(),
+    )
+
+    # imp.frame@1: sub-11px font-size fails; [data-density] warns.
+    frame_vc = copy.deepcopy(doc_bundle)
+    frame_vc["paradigm"] = "imp.frame@1"
+    frame_vc["spec"] = {
+        "title": "Tiny",
+        "module_ts": (
+            "const css = `.x { font-size: 9px; } [data-density='compact'] {}`;"
+        ),
+    }
+    frame_vc["spec_sha256"] = VALIDATE.canonical_spec_sha256(frame_vc["spec"])
+    fres = VALIDATE.validate_payload(frame_vc)
+    self.assertIn("font_below_floor", _codes(fres))
+    self.assertIn(
+        "legacy_data_density_selector", {w.code for w in fres.warnings}
+    )
+
   def test_unconfirmed_one_way_and_tainted_write_escalation_rejected(
       self,
   ) -> None:

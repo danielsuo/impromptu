@@ -2747,3 +2747,46 @@ workspace_mode = "none"
 
     u.end().await;
 }
+
+#[tokio::test]
+async fn post_api_read_rejects_unbounded_edges_and_allows_scoped_edges_with_ordered_nodes() {
+    let u = Ui::start_cfg("bounded_edges.db", |c| c).await;
+    u.req("POST", "/api/node", Some(r#"{"id":"msg-root","tags":["message"],"body":{"text":"root"}}"#), 201).await;
+    u.req("POST", "/api/node", Some(r#"{"id":"msg-reply","tags":["message"],"body":{"text":"reply"}}"#), 201).await;
+    u.req("POST", "/api/edge", Some(r#"{"src":"msg-reply","dst":"node:msg-root","kind":"replies_to"}"#), 201).await;
+
+    for bad in [
+        r#"{"Edges":{"src":null,"dst":null,"kind":null}}"#,
+        r#"{"Edges":{"src":null,"dst":null,"kind":"replies_to"}}"#,
+        r#"{"Edges":{"src":"","dst":"   ","kind":null}}"#,
+        r#"{"Edges":{"src":null,"dst":"node: ","kind":null}}"#,
+        r#"{"Snapshot":{"reads":[{"Node":{"id":"msg-root"}},{"Edges":{"src":null,"dst":null,"kind":"mentions"}}]}}"#,
+    ] {
+        let err = u.req("POST", "/api/read", Some(bad), 400).await;
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("non-empty `src` or `dst`"),
+            "unexpected 400 body for {bad}: {err}"
+        );
+    }
+
+    let ok = u
+        .req(
+            "POST",
+            "/api/read",
+            Some(
+                r#"{"Snapshot":{"reads":[{"Edges":{"src":null,"dst":"node:msg-root","kind":"replies_to"}},{"Nodes":{"tags":["message"],"order_by":"id_desc","limit":1}}]}}"#,
+            ),
+            200,
+        )
+        .await;
+    let results = ok["Snapshot"]["results"].as_array().expect("snapshot results");
+    assert_eq!(results[0]["Edges"].as_array().map(Vec::len), Some(1));
+    assert_eq!(results[0]["Edges"][0]["src"], "msg-reply");
+    assert_eq!(results[1]["Nodes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(results[1]["Nodes"][0]["id"], "msg-root");
+
+    u.end().await;
+}

@@ -1201,6 +1201,7 @@ fn frontend_and_backend_route_coverage() {
         "src/diff_rpc.rs",
         "src/flywheel_rpc.rs",
         "src/sse.rs",
+        "src/views_overlays.rs",
         "src/views_rpc.rs",
     ] {
         let ep = manifest.join(extra);
@@ -5384,7 +5385,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
 
     // 1. Excluded files (`transports/memory.js`, `sw.js`, `plot_math.js`) and
     // stripped JSDoc/line comments/whitespace must NOT trip either the `<= 12 KiB` per-module or
-    // `<= 114 KiB` cumulative unmangled-stripped `@imp/core` budget.
+    // `<= 118 KiB` cumulative unmangled-stripped `@imp/core` budget.
     let blob = make_blob(0x9e37_79b9_7f4a_7c15, 100_000);
     let huge = format!("export const PAYLOAD = '{blob}';");
     put_js(
@@ -5414,7 +5415,7 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         "excluded core files or comments tripped #10g:\n{out1}"
     );
 
-    // 2. Per-module gate: a single `ui/core/dist/foo.js` > 12 KiB stripped-gz (well under 114 KiB
+    // 2. Per-module gate: a single `ui/core/dist/foo.js` > 12 KiB stripped-gz (well under 118 KiB
     // cumulative) fails closed with exit 1.
     let single_bloat = make_blob(0x517c_c1b7_2722_0a95, 20_000);
     put_js(
@@ -5428,18 +5429,42 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         "expected 12KiB per-module failure:\n{out2}"
     );
     assert!(
-        !out2.contains("exceeds 114KiB (116736B) budget"),
-        "single ~15KiB module must not trip 114KiB cumulative gate:\n{out2}"
+        !out2.contains("exceeds 118KiB (120832B) budget"),
+        "single ~15KiB module must not trip 118KiB cumulative gate:\n{out2}"
     );
     std::fs::remove_file(root.join("ui/core/foo.ts")).unwrap();
     std::fs::remove_file(root.join("ui/core/dist/foo.js")).unwrap();
 
-    // 3. Cumulative gate: 12 modules each < 12 KiB stripped-gz (~10 KiB each, ~120 KiB joint) pass
-    // the per-module gate and fail the <= 114 KiB cumulative gate with exit 1.
-    for idx in 0..12_u64 {
+    // 3. Main-thread (`<= 114 KiB`, excl. `host/sse_worker.js`) & cumulative (`<= 118 KiB`) gates:
+    // 11 main-thread modules (~10.6 KiB each, ~116.1 KiB joint) pass the per-module and 118 KiB
+    // cumulative gates while failing the 114 KiB main-thread gate; adding a 12th (~126.7 KiB joint)
+    // also fails 118 KiB; putting the 11th module in `ui/core/host/dist/sse_worker.js` (~105.6 KiB
+    // main-thread, ~116.1 KiB cumulative) passes both.
+    for idx in 0..11_u64 {
         let chunk = make_blob(
             0x94d0_49bb_1331_11eb ^ (idx + 1).wrapping_mul(0x1000_0003),
-            13_500,
+            14_350,
+        );
+        put_js(
+            &format!("ui/core/mod{idx}.ts"),
+            &format!("ui/core/dist/mod{idx}.js"),
+            &format!("export const M{idx} = '{chunk}';"),
+        );
+    }
+    let (ok2a, out2a) = run_doctor();
+    assert!(
+        !ok2a && out2a.contains("exceeds 114KiB (116736B) budget"),
+        "expected 114KiB main-thread failure:\n{out2a}"
+    );
+    assert!(
+        !out2a.contains("exceeds 118KiB (120832B) budget"),
+        "~116.1KiB must not trip 118KiB cumulative gate:\n{out2a}"
+    );
+    {
+        let idx = 11_u64;
+        let chunk = make_blob(
+            0x94d0_49bb_1331_11eb ^ (idx + 1).wrapping_mul(0x1000_0003),
+            14_350,
         );
         put_js(
             &format!("ui/core/mod{idx}.ts"),
@@ -5449,14 +5474,33 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
     }
     let (ok2b, out2b) = run_doctor();
     assert!(
-        !ok2b && out2b.contains("exceeds 114KiB (116736B) budget"),
-        "expected 114KiB cumulative failure:\n{out2b}"
+        !ok2b
+            && out2b.contains("exceeds 114KiB (116736B) budget")
+            && out2b.contains("exceeds 118KiB (120832B) budget"),
+        "expected 114KiB + 118KiB cumulative failure:\n{out2b}"
     );
     assert!(
         !out2b.contains("exceeds 12KiB (12288B) per-module budget"),
         "sub-12KiB modules must not trip per-module gate:\n{out2b}"
     );
-    for idx in 0..12_u64 {
+    for idx in 10..12_u64 {
+        std::fs::remove_file(root.join(format!("ui/core/mod{idx}.ts"))).unwrap();
+        std::fs::remove_file(root.join(format!("ui/core/dist/mod{idx}.js"))).unwrap();
+    }
+    let worker_chunk = make_blob(0x94d0_49bb_1331_11eb ^ 99_u64.wrapping_mul(0x1000_0003), 14_350);
+    put_js(
+        "ui/core/host/sse_worker.ts",
+        "ui/core/host/dist/sse_worker.js",
+        &format!("export const W = '{worker_chunk}';"),
+    );
+    let (_, out2c) = run_doctor();
+    assert!(
+        !out2c.contains("bundle-and-supply-chain"),
+        "off-main-thread host/sse_worker.js must count only toward 118KiB cumulative cap:\n{out2c}"
+    );
+    std::fs::remove_file(root.join("ui/core/host/sse_worker.ts")).unwrap();
+    std::fs::remove_file(root.join("ui/core/host/dist/sse_worker.js")).unwrap();
+    for idx in 0..10_u64 {
         std::fs::remove_file(root.join(format!("ui/core/mod{idx}.ts"))).unwrap();
         std::fs::remove_file(root.join(format!("ui/core/dist/mod{idx}.js"))).unwrap();
     }

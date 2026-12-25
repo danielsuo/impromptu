@@ -5343,7 +5343,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         assert.equal(res.listHidden, false, `${tc.name}: unified 2-line list visible`);
         assert.ok(res.listOverflow <= 0, `${tc.name}: listOverflow=${res.listOverflow}`);
         assert.equal(res.rowCount, 4, `${tc.name}: expected 4 rows`);
-        assert.ok(res.minRowH >= 44, `${tc.name}: row height ${res.minRowH} < 44`);
+        if (tc.coarse || tc.w < 768) {
+          assert.ok(res.minRowH >= 44, `${tc.name}: row height ${res.minRowH} < 44`);
+        } else {
+          assert.ok(res.minRowH >= 34 && res.minRowH <= 40, `${tc.name}: desktop row height ${res.minRowH} outside 34..40`);
+        }
         assert.deepEqual(res.clipped, [], `${tc.name}: clipped elements`);
         assert.deepEqual(res.layoutIssues, [], `${tc.name}: 3-col 2-line layout issues`);
         assert.equal(res.reviewerWork, 'Idle', `${tc.name}: idle agent shows Idle`);
@@ -5352,8 +5356,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         assert.equal(res.leadAria, '@lead, Working', `${tc.name}: avatar carries accessible status label`);
         assert.equal(res.addBtnIconOnly, true, `${tc.name}: add-agent must be icon-only`);
         assert.equal(res.addBtnText, '', `${tc.name}: add-agent must have zero visible text`);
-        assert.equal(res.addBtnLabel, 'Add agent', `${tc.name}: add-agent aria-label`);
-        assert.equal(res.addBtnTitle, 'Add agent', `${tc.name}: add-agent title`);
+        assert.equal(res.addBtnLabel, 'New agent', `${tc.name}: add-agent aria-label`);
+        assert.equal(res.addBtnTitle, 'New agent', `${tc.name}: add-agent title`);
         assert.ok(res.addBtnW > 0 && Math.abs(res.addBtnW - res.addBtnH) <= 1, `${tc.name}: add-agent must be square (${res.addBtnW}x${res.addBtnH})`);
         if (tc.coarse || tc.w < 768) {
           assert.ok(res.minBtnW >= 43.5 && res.minBtnH >= 43.5, `${tc.name}: touch target ${res.minBtnW}x${res.minBtnH} < 44x44`);
@@ -6284,7 +6288,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const icon = btn.querySelector('imp-icon');
         const svg = icon?.querySelector('svg');
         const visibleAddAgentTextCount = [...host.querySelectorAll('button, imp-button, [role="button"]')]
-          .filter((el) => /add\\s+agent/i.test((el.textContent || '').trim())).length;
+          .filter((el) => /(?:add|new)\\s+agent/i.test((el.textContent || '').trim())).length;
         return {
           tag: btn.tagName,
           role: btn.getAttribute('role'),
@@ -6311,8 +6315,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.equal(attrs.role, 'button');
       assert.equal(attrs.type, 'button');
       assert.equal(attrs.iconOnly, true);
-      assert.equal(attrs.ariaLabel, 'Add agent');
-      assert.equal(attrs.title, 'Add agent');
+      assert.equal(attrs.ariaLabel, 'New agent');
+      assert.equal(attrs.title, 'New agent');
       assert.equal(attrs.text, '');
       assert.equal(attrs.innerText, '');
       assert.equal(attrs.iconName, 'plus');
@@ -10870,5 +10874,438 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.deepEqual(res['lTones'], ['danger', 'warn', 'ok']);
     assert.deepEqual(pageExceptions.slice(excBefore), []);
     assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+  });
+
+  it('task-fw-a4527b65ae93a840: shows state-aware quiet-motion tooltip on agents_pet moon button with preserveDom, 2-stage Escape, hover bridge & 0px overflow', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    const labelOff = 'Quiet motion: pause companion animation (does not pause agents)';
+    const labelOn = 'Quiet motion on: resume companion animation (does not pause agents)';
+    const shotDir = process.env['IMP_SCREENSHOT_PET_QUIET_DIR']?.trim() || '';
+    const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (expr: string, label: string, timeoutMs = 2_500): Promise<void> => {
+      const ok = await session.eval<boolean>(`(async () => {
+        const dl = Date.now() + ${timeoutMs};
+        while (Date.now() < dl) {
+          if (${expr}) return true;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        return Boolean(${expr});
+      })()`);
+      assert.equal(ok, true, label);
+    };
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, name), Buffer.from(png.data, 'base64'));
+    };
+
+    try {
+      await setViewport(session, 1440, 900, false);
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 10, y: 10 });
+
+      const petCenter = await session.eval<{ x: number; y: number; hit: string }>(`(async () => {
+        const { createHarness } = window.__w4;
+        const { clearToasts } = await import('@imp/components/toast.js');
+        const { resetTooltipHandoff } = await import('@imp/components/tooltip.js');
+        clearToasts();
+        resetTooltipHandoff();
+        const root = document.documentElement;
+        root.dir = 'ltr';
+        root.dataset.theme = 'default';
+        root.dataset.scheme = 'light';
+        root.style.colorScheme = 'light';
+        root.dataset.motion = 'full';
+        const petSlot = document.getElementById('pet-slot');
+        const stage = document.getElementById('stage');
+        petSlot.replaceChildren();
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=chat');
+        const now = 30_000_000;
+        const h = createHarness({
+          now: () => now,
+          tickMs: 0,
+          nodes: [
+            { id: 'agent:lead', version: 1, updated_at: now, owner: 'agent:lead', deleted: false, tags: ['agent', 'actor'], body: { role: 'lead', status: 'working', active_form: 'Triaging queue', heartbeat_ms: now - 500 } },
+            { id: 'agent:worker1', version: 1, updated_at: now, owner: 'agent:worker1', deleted: false, tags: ['agent', 'actor'], body: { role: 'worker', status: 'working', active_form: 'Running checks', heartbeat_ms: now - 500 } },
+          ],
+          edges: [],
+        });
+        const petM = await h.mountWidget('swarm.agents_pet', petSlot, {});
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const petBtn = petSlot.querySelector('.swarm-agents-pet-btn');
+        const pop = petSlot.querySelector('.swarm-agents-pet-popover');
+        const popCard = pop.querySelector('.swarm-pet-pop');
+        const popHead = pop.querySelector('.swarm-pet-pop-head');
+        const spriteBtn = pop.querySelector('.swarm-pet-pop-sprite');
+        const quietBtn = pop.querySelector('.swarm-pet-quiet-btn[data-action="toggle-quiet"]');
+        const moonIcon = quietBtn?.querySelector('imp-icon') ?? null;
+        const quietTip = pop.querySelector('imp-tooltip');
+        window.__petQuietCtx = { h, petM, petBtn, pop, popCard, popHead, spriteBtn, quietBtn, moonIcon, quietTip, now };
+        const r = petBtn.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const hitEl = document.elementFromPoint(x, y);
+        return { x, y, hit: hitEl ? hitEl.tagName + '.' + hitEl.className : 'null' };
+      })()`);
+      assert.match(petCenter.hit, /swarm-agents-pet-btn/, `pet trigger unobstructed at (${petCenter.x}, ${petCenter.y})`);
+
+      // 1. Hover trigger -> popover opens, quiet tooltip stays closed until hovering/focusing moon button.
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: petCenter.x, y: petCenter.y });
+      await waitFor(`window.__petQuietCtx.pop.open && window.__petQuietCtx.pop.matches(':popover-open')`, 'hover opens agents popover');
+      await sleep(300);
+
+      const initial = await session.eval<{
+        headW: number; headH: number; headChromeH: number; cardW: number; cardH: number; popW: number; popH: number;
+        spriteH: number; quietW: number; quietH: number; headChildren: number;
+        hasTip: boolean; tipInPop: boolean; tipInHead: boolean; tipOpen: boolean;
+        outerTipCount: number; describedByOk: boolean; title: string | null;
+        pressed: string | null; aria: string | null; tipText: string;
+        qx: number; qy: number;
+      }>(`(() => {
+        const c = window.__petQuietCtx;
+        const hr = c.popHead.getBoundingClientRect();
+        const hs = getComputedStyle(c.popHead);
+        const headChromeH = parseFloat(hs.paddingTop) + parseFloat(hs.paddingBottom)
+          + parseFloat(hs.borderTopWidth) + parseFloat(hs.borderBottomWidth);
+        const cr = c.popCard.getBoundingClientRect();
+        const pr = c.pop.getBoundingClientRect();
+        const sr = c.spriteBtn.getBoundingClientRect();
+        const qr = c.quietBtn.getBoundingClientRect();
+        const allTips = [...document.querySelectorAll('#pet-slot imp-tooltip')];
+        const desc = (c.quietBtn.getAttribute('aria-describedby') || '').split(/\\s+/).filter(Boolean);
+        return {
+          headW: hr.width, headH: hr.height, headChromeH, cardW: cr.width, cardH: cr.height, popW: pr.width, popH: pr.height,
+          spriteH: sr.height, quietW: qr.width, quietH: qr.height, headChildren: c.popHead.children.length,
+          hasTip: Boolean(c.quietTip),
+          tipInPop: Boolean(c.quietTip && c.quietTip.closest('imp-popover') === c.pop),
+          tipInHead: Boolean(c.quietTip && c.quietTip.closest('.swarm-pet-pop-head')),
+          tipOpen: Boolean(c.quietTip && c.quietTip.open),
+          outerTipCount: allTips.filter((t) => !t.closest('imp-popover')).length,
+          describedByOk: Boolean(c.quietTip && c.quietTip.id && desc.includes(c.quietTip.id)),
+          title: c.quietBtn.getAttribute('title'),
+          pressed: c.quietBtn.getAttribute('aria-pressed'),
+          aria: c.quietBtn.getAttribute('aria-label'),
+          tipText: c.quietTip ? c.quietTip.text : '',
+          qx: qr.left + qr.width / 2, qy: qr.top + qr.height / 2,
+        };
+      })()`);
+      console.log(`PET_QUIET_BASE ${JSON.stringify({ headW: initial.headW, headH: initial.headH, headChromeH: initial.headChromeH, spriteH: initial.spriteH, cardW: initial.cardW, cardH: initial.cardH, popW: initial.popW, popH: initial.popH, quietW: initial.quietW, quietH: initial.quietH })}`);
+      assert.equal(initial.headChildren, 3, 'popover header keeps exact 3 children');
+      assert.ok(
+        initial.headH <= Math.max(initial.spriteH, initial.quietH) + initial.headChromeH + 0.5 && initial.headH <= 40,
+        `compact header height ${initial.headH} (sprite=${initial.spriteH}, quiet=${initial.quietH}, chrome=${initial.headChromeH})`,
+      );
+      assert.equal(initial.hasTip, true, 'quiet button mounts an <imp-tooltip> inside popover');
+      assert.equal(initial.tipInPop, true, 'quiet tooltip stays inside imp-popover so expanded rail does not suppress it');
+      assert.equal(initial.tipInHead, false, 'quiet tooltip stays outside .swarm-pet-pop-head flex row');
+      assert.equal(initial.tipOpen, false, 'hovering pet trigger must not open quiet tooltip');
+      assert.equal(initial.outerTipCount, 1, 'only the trigger tooltip lives outside imp-popover');
+      assert.equal(initial.describedByOk, true, 'quiet button links aria-describedby to quiet tooltip');
+      assert.equal(initial.title, null, 'no duplicate native title tooltip');
+      assert.equal(initial.pressed, 'false');
+      assert.equal(initial.aria, labelOff);
+      assert.equal(initial.tipText, labelOff);
+
+      // 2. Hover moon button -> tooltip opens in top layer with 0px header/popover growth & 0px overflow.
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: initial.qx, y: initial.qy });
+      await waitFor(`window.__petQuietCtx.quietTip.open && window.__petQuietCtx.quietTip.matches(':popover-open')`, 'hover opens quiet tooltip');
+      await sleep(220);
+
+      const hovered = await session.eval<{
+        popOpen: boolean; text: string; topHit: boolean;
+        headW: number; headH: number; cardW: number; cardH: number; popW: number; popH: number;
+        popScrollOvX: number; popScrollOvY: number; docOvX: number;
+        tip: { left: number; right: number; top: number; bottom: number; width: number; height: number };
+        vw: number; vh: number;
+      }>(`(() => {
+        const c = window.__petQuietCtx;
+        const hr = c.popHead.getBoundingClientRect();
+        const cr = c.popCard.getBoundingClientRect();
+        const pr = c.pop.getBoundingClientRect();
+        const tr = c.quietTip.getBoundingClientRect();
+        const hit = document.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2);
+        return {
+          popOpen: c.pop.open,
+          text: (c.quietTip.textContent || '').trim(),
+          topHit: Boolean(hit && c.quietTip.contains(hit)),
+          headW: hr.width, headH: hr.height, cardW: cr.width, cardH: cr.height, popW: pr.width, popH: pr.height,
+          popScrollOvX: Math.max(0, c.pop.scrollWidth - c.pop.clientWidth),
+          popScrollOvY: Math.max(0, c.pop.scrollHeight - c.pop.clientHeight),
+          docOvX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+          tip: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom, width: tr.width, height: tr.height },
+          vw: window.innerWidth, vh: window.innerHeight,
+        };
+      })()`);
+      assert.equal(hovered.popOpen, true);
+      assert.equal(hovered.text, labelOff);
+      assert.equal(hovered.topHit, true, 'quiet tooltip renders unclipped above popover in top layer');
+      assert.equal(hovered.headW, initial.headW, '0px header width growth when tooltip opens');
+      assert.equal(hovered.headH, initial.headH, '0px header height growth when tooltip opens');
+      assert.equal(hovered.cardW, initial.cardW, '0px card width growth when tooltip opens');
+      assert.equal(hovered.cardH, initial.cardH, '0px card height growth when tooltip opens');
+      assert.equal(hovered.popW, initial.popW, '0px popover width growth when tooltip opens');
+      assert.equal(hovered.popH, initial.popH, '0px popover height growth when tooltip opens');
+      assert.equal(hovered.popScrollOvX, 0);
+      assert.equal(hovered.popScrollOvY, 0);
+      assert.equal(hovered.docOvX, 0);
+      assert.ok(hovered.tip.width > 0 && hovered.tip.height > 0);
+      assert.ok(hovered.tip.left >= 0 && hovered.tip.right <= hovered.vw && hovered.tip.top >= 0 && hovered.tip.bottom <= hovered.vh, `tooltip in viewport: ${JSON.stringify(hovered.tip)}`);
+
+      // Move pointer onto tooltip itself (WCAG 1.4.13) -> both tooltip and parent popover stay open.
+      await session.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: hovered.tip.left + hovered.tip.width / 2,
+        y: hovered.tip.top + hovered.tip.height / 2,
+      });
+      await sleep(320);
+      const bridged = await session.eval<{ popOpen: boolean; tipOpen: boolean }>(
+        `({ popOpen: window.__petQuietCtx.pop.open, tipOpen: window.__petQuietCtx.quietTip.open })`,
+      );
+      assert.deepEqual(bridged, { popOpen: true, tipOpen: true }, 'hovering tooltip keeps parent popover open');
+
+      // Moving pointer away closes both popover and tooltip.
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 100, y: 600 });
+      await waitFor(`!window.__petQuietCtx.pop.open && !window.__petQuietCtx.quietTip.open`, 'hover-leave closes popover and tooltip');
+
+      // 3. Keyboard ArrowDown -> Tab (:focus-visible) opens tooltip; Enter/Space toggle with preserveDom; 2-stage Escape.
+      await session.eval(`window.__petQuietCtx.petBtn.focus()`);
+      await sendKey(session, 'ArrowDown', 'ArrowDown', 40);
+      await waitFor(`window.__petQuietCtx.pop.open && document.activeElement === window.__petQuietCtx.spriteBtn`, 'ArrowDown opens popover and focuses sprite');
+      await sendKey(session, 'Tab', 'Tab', 9);
+      await waitFor(`document.activeElement === window.__petQuietCtx.quietBtn && window.__petQuietCtx.quietTip.open`, 'Tab focuses quiet button and opens tooltip');
+      await sleep(220);
+
+      const unrelatedMutations = await session.eval<number>(`(async () => {
+        const c = window.__petQuietCtx;
+        let count = 0;
+        const mo = new MutationObserver((recs) => { count += recs.length; });
+        mo.observe(c.quietBtn, { attributes: true, childList: true, subtree: true, characterData: true });
+        mo.observe(c.quietTip, { attributes: true, childList: true, subtree: true, characterData: true });
+        try {
+          c.h.state.patchNodeBody('agent:worker1', { active_form: 'Still running checks' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          count += mo.takeRecords().length;
+        } finally {
+          mo.disconnect();
+        }
+        return count;
+      })()`);
+      assert.equal(unrelatedMutations, 0, 'unrelated agent update triggers 0 quietBtn/quietTip mutations');
+
+      const snapState = () => session.eval<{
+        pressed: string | null; aria: string | null; tipText: string; tipRendered: string;
+        tipOpen: boolean; popOpen: boolean; petQuiet: string | undefined; persisted: unknown;
+        commits: number; sameDom: boolean; headW: number; headH: number;
+      }>(`(() => {
+        const c = window.__petQuietCtx;
+        const hr = c.popHead.getBoundingClientRect();
+        return {
+          pressed: c.quietBtn.getAttribute('aria-pressed'),
+          aria: c.quietBtn.getAttribute('aria-label'),
+          tipText: c.quietTip.text,
+          tipRendered: (c.quietTip.textContent || '').trim(),
+          tipOpen: c.quietTip.open,
+          popOpen: c.pop.open,
+          petQuiet: c.petBtn.dataset.quiet,
+          persisted: c.h.state.dumpPersisted()['swarm.pet.quiet'],
+          commits: c.h.state.committedLog.length,
+          sameDom: c.pop.querySelector('.swarm-pet-pop-head') === c.popHead
+            && c.pop.querySelector('.swarm-pet-quiet-btn') === c.quietBtn
+            && c.quietBtn.querySelector('imp-icon') === c.moonIcon
+            && c.pop.querySelector('imp-tooltip') === c.quietTip
+            && c.pop.querySelectorAll('imp-tooltip').length === 1,
+          headW: hr.width, headH: hr.height,
+        };
+      })()`);
+
+      await sendKey(session, 'Enter', 'Enter', 13);
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'true'`, 'Enter toggles quiet motion on');
+      const afterEnter = await snapState();
+      assert.deepEqual(afterEnter, {
+        pressed: 'true', aria: labelOn, tipText: labelOn, tipRendered: labelOn,
+        tipOpen: true, popOpen: true, petQuiet: 'true', persisted: true,
+        commits: 0, sameDom: true, headW: initial.headW, headH: initial.headH,
+      });
+
+      await sendKey(session, ' ', 'Space', 32);
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'false'`, 'Space toggles quiet motion off');
+      const afterSpace = await snapState();
+      assert.deepEqual(afterSpace, {
+        pressed: 'false', aria: labelOff, tipText: labelOff, tipRendered: labelOff,
+        tipOpen: true, popOpen: true, petQuiet: 'false', persisted: false,
+        commits: 0, sameDom: true, headW: initial.headW, headH: initial.headH,
+      });
+
+      // 1st Escape closes only the tooltip; 2nd Escape closes the popover and restores focus to petBtn.
+      await sendKey(session, 'Escape', 'Escape', 27);
+      await sleep(80);
+      const esc1 = await session.eval<{ tipOpen: boolean; popOpen: boolean; focusedQuiet: boolean }>(
+        `({ tipOpen: window.__petQuietCtx.quietTip.open, popOpen: window.__petQuietCtx.pop.open, focusedQuiet: document.activeElement === window.__petQuietCtx.quietBtn })`,
+      );
+      assert.deepEqual(esc1, { tipOpen: false, popOpen: true, focusedQuiet: true }, 'first Escape dismisses only quiet tooltip');
+
+      await sendKey(session, 'Escape', 'Escape', 27);
+      await waitFor(`!window.__petQuietCtx.pop.open`, 'second Escape closes agents popover');
+      const esc2 = await session.eval<{ tipOpen: boolean; expanded: string | null; focusedPet: boolean }>(
+        `({ tipOpen: window.__petQuietCtx.quietTip.open, expanded: window.__petQuietCtx.petBtn.getAttribute('aria-expanded'), focusedPet: document.activeElement === window.__petQuietCtx.petBtn })`,
+      );
+      assert.deepEqual(esc2, { tipOpen: false, expanded: 'false', focusedPet: true }, 'second Escape closes popover and restores focus');
+
+      // 4. Real mouse click, programmatic .click(), and command dispatch each toggle cleanly; closing cancels pending tooltip.
+      await session.eval(`window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: true })`);
+      await waitFor(`window.__petQuietCtx.pop.open`, 'command opens popover');
+      await sleep(220);
+      const qPt = await session.eval<{ x: number; y: number; hx: number; hy: number }>(`(() => {
+        const qr = window.__petQuietCtx.quietBtn.getBoundingClientRect();
+        const sr = window.__petQuietCtx.spriteBtn.getBoundingClientRect();
+        return { x: qr.left + qr.width / 2, y: qr.top + qr.height / 2, hx: sr.left + sr.width / 2, hy: sr.top + sr.height / 2 };
+      })()`);
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: qPt.x, y: qPt.y });
+      await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: qPt.x, y: qPt.y, button: 'left', buttons: 1, clickCount: 1 });
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: qPt.x, y: qPt.y, button: 'left', buttons: 0, clickCount: 1 });
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'true'`, 'mouse click toggles quiet on');
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: qPt.hx, y: qPt.hy });
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: qPt.x, y: qPt.y });
+      await waitFor(`window.__petQuietCtx.quietTip.open`, 're-hover shows updated quiet tooltip');
+      assert.equal((await snapState()).tipRendered, labelOn);
+
+      // Closing popover via command while tooltip is open closes tooltip immediately (no orphan in top layer).
+      await session.eval(`window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: false })`);
+      await waitFor(`!window.__petQuietCtx.pop.open && !window.__petQuietCtx.quietTip.open`, 'command close hides open tooltip');
+
+      // Closing popover during the 400ms cold-open timer prevents the tooltip from popping open later.
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 100, y: 600 });
+      await session.eval(`(async () => {
+        const { resetTooltipHandoff } = await import('@imp/components/tooltip.js');
+        resetTooltipHandoff();
+        await window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: true });
+      })()`);
+      await sleep(220);
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: qPt.x, y: qPt.y });
+      await sleep(60);
+      await session.eval(`window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: false })`);
+      await sleep(500);
+      const leaked = await session.eval<boolean>(
+        `window.__petQuietCtx.quietTip.open || window.__petQuietCtx.quietTip.matches(':popover-open')`,
+      );
+      assert.equal(leaked, false, 'pending cold-open tooltip timer is cancelled on popover close');
+
+      // Programmatic .click() and explicit command dispatch.
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 100, y: 600 });
+      await session.eval(`window.__petQuietCtx.quietBtn.click()`);
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'false'`, '.click() toggles quiet off');
+      await session.eval(`window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.quiet', { quiet: true })`);
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'true'`, 'command sets quiet true');
+      assert.equal((await snapState()).aria, labelOn);
+      await session.eval(`window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.quiet', { quiet: false })`);
+      await waitFor(`window.__petQuietCtx.quietBtn.getAttribute('aria-pressed') === 'false'`, 'command sets quiet false');
+      assert.equal((await snapState()).aria, labelOff);
+
+      // 5. Optional visual capture in terminal-one-dark (off + on) at 1440x900.
+      if (shotDir) {
+        await session.eval(`(async () => {
+          const root = document.documentElement;
+          root.dataset.theme = 'terminal-one-dark';
+          root.dataset.scheme = 'dark';
+          root.style.colorScheme = 'dark';
+          await window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: true });
+          await new Promise((r) => setTimeout(r, 220));
+          window.__petQuietCtx.quietTip.show({ instant: true });
+          await new Promise((r) => setTimeout(r, 120));
+        })()`);
+        await saveShot('desktop-1440-off.png');
+        await session.eval(`(async () => {
+          await window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.quiet', { quiet: true });
+          await new Promise((r) => setTimeout(r, 120));
+        })()`);
+        await saveShot('desktop-1440-on.png');
+        await session.eval(`(async () => {
+          await window.__petQuietCtx.h.dispatcher.dispatch('swarm.agents_pet.quiet', { quiet: false });
+          const root = document.documentElement;
+          root.dataset.theme = 'default';
+          root.dataset.scheme = 'light';
+          root.style.colorScheme = 'light';
+        })()`);
+      }
+
+      // 6. RTL desktop + mobile coarse-pointer viewports (443x862, 375x812, 320x800): >= 44px hit target, 0px growth & overflow.
+      const cases: Array<{ w: number; h: number; mobile: boolean; dir: 'ltr' | 'rtl' }> = [
+        { w: 1440, h: 900, mobile: false, dir: 'rtl' },
+        { w: 443, h: 862, mobile: true, dir: 'ltr' },
+        { w: 375, h: 812, mobile: true, dir: 'ltr' },
+        { w: 320, h: 800, mobile: true, dir: 'ltr' },
+      ];
+      for (const tc of cases) {
+        await setViewport(session, tc.w, tc.h, tc.mobile);
+        await session.send(
+          'Emulation.setTouchEmulationEnabled',
+          tc.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false },
+        );
+        const m = await session.eval<{
+          quietW: number; quietH: number; headDeltaW: number; headDeltaH: number;
+          docOvX: number; popOvX: number;
+          tipInBounds: boolean; popInBounds: boolean;
+          tip: { left: number; right: number; top: number; bottom: number };
+          pop: { left: number; right: number; top: number; bottom: number };
+        }>(`(async () => {
+          const c = window.__petQuietCtx;
+          document.documentElement.dir = '${tc.dir}';
+          await c.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: false });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          await c.h.dispatcher.dispatch('swarm.agents_pet.popover', { open: true });
+          await new Promise((r) => setTimeout(r, 240));
+          const h0 = c.popHead.getBoundingClientRect();
+          c.quietTip.show({ instant: true });
+          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const h1 = c.popHead.getBoundingClientRect();
+          const qr = c.quietBtn.getBoundingClientRect();
+          const tr = c.quietTip.getBoundingClientRect();
+          const pr = c.pop.getBoundingClientRect();
+          const vw = window.innerWidth, vh = window.innerHeight;
+          return {
+            quietW: qr.width, quietH: qr.height,
+            headDeltaW: h1.width - h0.width, headDeltaH: h1.height - h0.height,
+            docOvX: Math.max(0, document.documentElement.scrollWidth - vw),
+            popOvX: Math.max(0, c.pop.scrollWidth - c.pop.clientWidth),
+            tipInBounds: tr.width > 0 && tr.height > 0 && tr.left >= 0 && tr.right <= vw && tr.top >= 0 && tr.bottom <= vh,
+            popInBounds: pr.left >= 0 && pr.right <= vw && pr.top >= 0 && pr.bottom <= vh,
+            tip: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom },
+            pop: { left: pr.left, right: pr.right, top: pr.top, bottom: pr.bottom },
+          };
+        })()`);
+        const tag = `${tc.w}x${tc.h} ${tc.dir}`;
+        console.log(`PET_QUIET_VP ${tag} ${JSON.stringify({ quietW: m.quietW, quietH: m.quietH, headDeltaW: m.headDeltaW, headDeltaH: m.headDeltaH, docOvX: m.docOvX, popOvX: m.popOvX, tip: m.tip, pop: m.pop })}`);
+        if (tc.mobile) {
+          assert.ok(m.quietW >= 44 && m.quietH >= 44, `${tag}: coarse quiet button must be >= 44x44px, got ${m.quietW}x${m.quietH}`);
+        }
+        assert.equal(m.headDeltaW, 0, `${tag}: 0px header width delta`);
+        assert.equal(m.headDeltaH, 0, `${tag}: 0px header height delta`);
+        assert.equal(m.docOvX, 0, `${tag}: 0px document horizontal overflow`);
+        assert.equal(m.popOvX, 0, `${tag}: 0px popover horizontal overflow`);
+        assert.equal(m.tipInBounds, true, `${tag}: tooltip in viewport ${JSON.stringify(m.tip)}`);
+        assert.equal(m.popInBounds, true, `${tag}: popover in viewport ${JSON.stringify(m.pop)}`);
+        if (shotDir && tc.w === 375) await saveShot('mobile-375-off.png');
+      }
+
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`(() => {
+        const c = window.__petQuietCtx;
+        if (c) { c.petM.unmount(); c.h.destroy(); delete window.__petQuietCtx; }
+        const root = document.documentElement;
+        root.dir = 'ltr';
+        root.dataset.theme = 'default';
+        root.dataset.scheme = 'light';
+        root.style.colorScheme = 'light';
+        root.dataset.motion = 'full';
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
   });
 });

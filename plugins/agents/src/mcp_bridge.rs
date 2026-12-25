@@ -19,7 +19,7 @@ use crate::inbox_broker::{InboxBroker, InteractionContext, PolicyEvaluation, INB
 use crate::wire::{
     validate_identifier_slug, AgentEvent, AgentToolPolicy, DoorClass, InteractionDecision,
     InteractionPayload, InteractionRequest, InteractionVerdict, McpMountSpec, McpMountTransport,
-    SessionIsolation, ToolCallPhase,
+    SessionBridgeRefs, SessionIsolation, ToolCallPhase,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -27,7 +27,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use impromptu_core::redact::REDACTED;
+use impromptu_core::redact::{ZeroizingSecret, REDACTED};
 use impromptu_core::rpc::validate_json_schema;
 use impromptu_core::{BoxFut, Context, Event, Func, Input};
 use impromptu_store::{
@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use subtle::ConstantTimeEq;
@@ -173,6 +173,36 @@ fn extract_bearer_token(auth: &str) -> Option<&str> {
     (!tok.is_empty()).then_some(tok)
 }
 
+pub const MAX_MCP_BEARER_TOKEN_BYTES: usize = 256;
+
+fn parse_http_host_port(rest: &str) -> Option<(&str, Option<u16>)> {
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return None;
+    }
+    let (host, port_opt) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (h, tail) = bracketed.split_once(']')?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (h, port)
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+    let port = match port_opt {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(p.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    Some((host, port))
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
     let s = origin.trim().to_ascii_lowercase();
     let Some(rest) = s
@@ -181,33 +211,169 @@ fn is_loopback_origin(origin: &str) -> bool {
     else {
         return false;
     };
-    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host_port.is_empty() || host_port.contains('@') {
+    parse_http_host_port(rest)
+        .is_some_and(|(host, _)| matches!(host, "127.0.0.1" | "localhost" | "::1"))
+}
+
+fn is_strict_loopback_http_url(url: &str) -> bool {
+    let s = url.trim().to_ascii_lowercase();
+    let Some(rest) = s.strip_prefix("http://") else {
         return false;
-    }
-    let (host, port_opt) = if let Some(bracketed) = host_port.strip_prefix('[') {
-        let Some((h, tail)) = bracketed.split_once(']') else {
-            return false;
-        };
-        let port = match tail {
-            "" => None,
-            t => match t.strip_prefix(':') {
-                Some(p) => Some(p),
-                None => return false,
-            },
-        };
-        (h, port)
-    } else if let Some((h, p)) = host_port.split_once(':') {
-        (h, Some(p))
-    } else {
-        (host_port, None)
     };
-    if let Some(p) = port_opt {
-        if p.parse::<u16>().is_err() {
-            return false;
+    parse_http_host_port(rest).is_some_and(|(host, port)| {
+        matches!(host, "127.0.0.1" | "::1") && port.is_some_and(|p| p > 0)
+    })
+}
+
+/// Validates that a coordinator-minted ephemeral bridge file path is absolute, a non-symlink
+/// regular file, and owner-only (`mode & 0o077 == 0` on Unix).
+pub fn validate_private_bridge_file(path: &Path, label: &str) -> Result<std::fs::Metadata, String> {
+    if !path.is_absolute() {
+        return Err(format!("{label} must be an absolute path"));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label} '{}' is unreadable: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{label} '{}' must not be group- or world-accessible (mode {mode:04o})",
+                path.display()
+            ));
         }
     }
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    Ok(meta)
+}
+
+/// Reads the coordinator-minted loopback MCP bearer token for `mount` from the `0600` file
+/// referenced by `bridges`, returning `Ok(None)` when `mount` is not bound to `bridges`.
+///
+/// Fails closed if the bound mount URL is not a strict `http://127.0.0.1:<port>` /
+/// `http://[::1]:<port>` loopback endpoint, if the file is a symlink, swapped, or not owner-only,
+/// or if the token is empty, oversized, or contains non-RFC-6750 `b64token` characters.
+pub fn read_loopback_mcp_bearer_token(
+    mount: &McpMountSpec,
+    bridges: Option<&SessionBridgeRefs>,
+) -> Result<Option<ZeroizingSecret>, String> {
+    use std::io::Read as _;
+
+    let Some(refs) = bridges else {
+        return Ok(None);
+    };
+    let Some(raw_path) = refs
+        .mcp_token_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected_name = refs
+        .mcp_mount_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(IMPROMPTU_MCP_MOUNT_NAME);
+    if mount.name.trim() != expected_name || !mount.has_bearer_auth {
+        return Ok(None);
+    }
+    let McpMountTransport::StreamableHttp { url } = &mount.transport else {
+        return Err(format!(
+            "MCP mount '{expected_name}' has mcp_token_file but is not Streamable HTTP"
+        ));
+    };
+    if !is_strict_loopback_http_url(url) {
+        return Err(format!(
+            "refusing to attach mcp_token_file to non-loopback MCP mount '{expected_name}'"
+        ));
+    }
+
+    let path = Path::new(raw_path);
+    let meta = validate_private_bridge_file(path, "mcp_token_file")?;
+    if meta.len() > MAX_MCP_BEARER_TOKEN_BYTES as u64 {
+        return Err(format!(
+            "mcp_token_file '{}' exceeds {MAX_MCP_BEARER_TOKEN_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("open mcp_token_file '{}': {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("stat mcp_token_file '{}': {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!(
+            "mcp_token_file '{}' is no longer a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fmeta.dev() != meta.dev()
+            || fmeta.ino() != meta.ino()
+            || (fmeta.permissions().mode() & 0o077) != 0
+        {
+            return Err(format!(
+                "mcp_token_file '{}' changed identity or permissions while opening",
+                path.display()
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(MAX_MCP_BEARER_TOKEN_BYTES + 1);
+    if let Err(e) = file
+        .take((MAX_MCP_BEARER_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        zero_bytes(&mut buf);
+        return Err(format!("read mcp_token_file '{}': {e}", path.display()));
+    }
+    if buf.len() > MAX_MCP_BEARER_TOKEN_BYTES {
+        zero_bytes(&mut buf);
+        return Err(format!(
+            "mcp_token_file '{}' exceeds {MAX_MCP_BEARER_TOKEN_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let res = match std::str::from_utf8(&buf) {
+        Ok(text) => {
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            let valid = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+                });
+            if valid {
+                Ok(Some(ZeroizingSecret::new(trimmed)))
+            } else {
+                Err(format!(
+                    "mcp_token_file '{}' must contain a non-empty ASCII bearer token",
+                    path.display()
+                ))
+            }
+        }
+        Err(_) => Err(format!(
+            "mcp_token_file '{}' is not valid UTF-8",
+            path.display()
+        )),
+    };
+    zero_bytes(&mut buf);
+    res
+}
+
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *std::hint::black_box(b) = std::hint::black_box(0);
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Callback invoked by `swarm_spawn_session` to spawn a bounded child session on `AgentCoordinator`
@@ -1056,8 +1222,8 @@ async fn dispatch_jsonrpc(
                 .and_then(Value::as_str)
                 .unwrap_or(MCP_PROTOCOL_VERSION_2024);
             let negotiated = match requested {
-                MCP_PROTOCOL_VERSION_2025 => MCP_PROTOCOL_VERSION_2025,
-                _ => MCP_PROTOCOL_VERSION_2024,
+                MCP_PROTOCOL_VERSION_2024 => MCP_PROTOCOL_VERSION_2024,
+                _ => MCP_PROTOCOL_VERSION_2025,
             };
             jsonrpc_ok(
                 id,

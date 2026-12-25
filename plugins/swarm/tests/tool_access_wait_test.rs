@@ -1625,8 +1625,15 @@ async fn wait_stopped(spawn: &Spawn, principal: &str) {
 
 fn load_ledger(st: &Store) -> (Value, DispatchLedger) {
     let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
-    let raw = st.node_get(&sid).unwrap().expect("dispatch ledger exists").body;
-    let parsed: DispatchLedger = serde_json::from_value(raw.clone()).unwrap();
+    let node = st.node_get(&sid).unwrap().expect("dispatch ledger exists");
+    assert!(
+        serde_json::to_vec(&node.body).unwrap().len()
+            <= impromptu_swarm::MAX_DISPATCH_STATE_NODE_BYTES,
+        "dispatch state header exceeded 2 KiB cap"
+    );
+    let parsed =
+        impromptu_swarm::load_dispatch_ledger_from_node(st, &node, "agent:lead").unwrap();
+    let raw = serde_json::to_value(&parsed).unwrap();
     (raw, parsed)
 }
 

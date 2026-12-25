@@ -2,6 +2,7 @@
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { attachFloating, resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
+import { isValidSourceView, parseOptionalSourceView } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
 import { presence, tierDurationMs } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
@@ -16,7 +17,7 @@ import type {
 } from '@imp/core/state';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import type { ImpFeed } from '@imp/components/feed';
-import type { FilterBoxShortcut, ImpFilterBox } from '@imp/components/filter_box';
+import type { FilterBoxClearReason, FilterBoxShortcut, ImpFilterBox } from '@imp/components/filter_box';
 import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
 import type { ImpList } from '@imp/components/list';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
@@ -40,19 +41,97 @@ import {
 } from '@imp/components/omnibox';
 import {
   type SearchTagExclude,
+  attachSendFocusGuard,
   buildPageSearchTagItems,
+  clearScopeFilter,
+  createScopeFilterOps,
+  findScopeFilterBox,
   isLeadingTagQuery,
   isSearchTagBody,
   normalizeApplicableSearchQuery,
   parsePageSearchQuery,
+  retainComposerFocus,
   scoreOmniboxCandidate,
   scorePageSearchCandidate,
   splitSearchTagTokens,
   toggleSearchTagQuery,
 } from '@imp/components/omnibox_helpers';
 import { toast } from '@imp/components/toast';
-import { SECRET_REGION_SELECTOR } from './feedback';
-import type { WorkbenchComposerContribution } from './pages';
+import {
+  DRAFTS_PAGE_ID,
+  MAX_PARAMS_PER_PAGE,
+  type WorkbenchComposerContribution,
+  isValidPageId,
+  isValidPageParamKey,
+} from './pages';
+import {
+  type MentionCandidate,
+  type NormalizedMentionPrincipal,
+  extractMentions,
+  normalizeMentionCandidates,
+  normalizeMentionPrincipal,
+  resolveAgentMentionPrefill,
+  stripCodeSpans,
+} from './mentions';
+import {
+  AttachmentSourceError,
+  COMMANDS_PLACEHOLDER,
+  DEFAULT_DRAFT_LIMIT,
+  EMPTY_DRAFT,
+  MAX_ATTACHMENT_BYTES,
+  MAX_RECENT_ATTACHMENTS,
+  MAX_SOURCE_ATTACHMENT_BYTES,
+  MAX_UNCACHED_VIDEO_PREVIEW_BYTES,
+  OMNI_PLACEHOLDER,
+  OMNI_TARGET,
+  PAGE_SEARCH_PROVIDER_ID,
+  PAGE_TAGS_PROVIDER_ID,
+  RECENT_ATTACHMENTS_SNAP_KEY,
+  RECENT_PREVIEW_THUMB_WIDTH,
+  THREAD_PLACEHOLDER,
+  canPrefetchRecentAttachments,
+  draftBlobPinRef,
+  formatThreadShortId,
+  mergeAttachmentSources,
+  parseAttachmentSourceDescriptor,
+  registerOmniboxModule,
+  resolveOmniboxTarget,
+  targetKey,
+} from './omnibox_bar';
+
+export {
+  AttachmentSourceError,
+  COMMANDS_PLACEHOLDER,
+  DEFAULT_DRAFT_LIMIT,
+  MAX_ATTACHMENT_BYTES,
+  MAX_RECENT_ATTACHMENTS,
+  MAX_SOURCE_ATTACHMENT_BYTES,
+  MAX_UNCACHED_VIDEO_PREVIEW_BYTES,
+  type MentionCandidate,
+  type NormalizedMentionPrincipal,
+  OMNI_PLACEHOLDER,
+  RECENT_ATTACHMENTS_SNAP_KEY,
+  RECENT_PREVIEW_THUMB_WIDTH,
+  THREAD_PLACEHOLDER,
+  canPrefetchRecentAttachments,
+  draftBlobPinRef,
+  extractMentions,
+  formatThreadShortId,
+  mergeAttachmentSources,
+  normalizeMentionCandidates,
+  normalizeMentionPrincipal,
+  parseAttachmentSourceDescriptor,
+  resolveAgentMentionPrefill,
+  resolveOmniboxTarget,
+  stripCodeSpans,
+  targetKey,
+};
+
+export const MAX_DRAFT_BYTES = 64 * 1024;
+export const MAX_DRAFT_ATTACHMENTS = 16;
+export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
+export const MAX_WARM_RECENT_PREVIEWS = 12;
+export const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
 import {
   ACTION_BLOB_UPLOAD,
   ACTION_REPLY_SEND,
@@ -61,8 +140,15 @@ import {
   type OfflineCache,
   SAFE_INLINE_IMAGE_MIMES,
   draftsChannelName,
-  snapPageKey,
 } from './offline_cache';
+
+const SECRET_REGION_SELECTOR = [
+  'input[type="password"]',
+  'imp-input[type="password"]',
+  '[data-imp-secret]',
+  '[data-secret]',
+  '[data-setting-control="secret"]',
+].join(', ');
 
 export type WorkbenchOmniboxTarget =
   | { readonly kind: 'thread'; readonly threadId: string; readonly shortId: string }
@@ -201,23 +287,16 @@ export interface OmniboxAttachmentClient {
   ): Promise<AttachmentPreviewLease | null>;
 }
 
-/** Typed error surfaced when listing, attaching, or uploading from an attachment source fails. */
-export class AttachmentSourceError extends Error {
-  readonly status: number;
-  readonly code?: string;
-  readonly reason?: string;
-
-  constructor(
-    message: string,
-    meta?: { readonly status?: number; readonly code?: string; readonly reason?: string },
-  ) {
-    super(message);
-    this.name = 'AttachmentSourceError';
-    this.status = meta?.status ?? 0;
-    if (meta?.code) this.code = meta.code;
-    if (meta?.reason) this.reason = meta.reason;
-  }
+export interface OmniboxDraftOrigin {
+  readonly view: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly chipDismissedToOmni?: boolean;
+  readonly viewLabel?: string;
+  readonly contextLabel?: string;
+  readonly targetLabel?: string;
 }
+
+export type DraftChangeReason = 'set' | 'clear' | 'remote' | 'hydrate' | 'evict' | 'purge';
 
 export interface OmniboxDraft {
   readonly text: string;
@@ -225,14 +304,7 @@ export interface OmniboxDraft {
   readonly selectionStart: number;
   readonly selectionEnd: number;
   readonly updatedMs: number;
-}
-
-export interface MentionCandidate {
-  readonly id: string;
-  readonly kind: 'agent' | 'role';
-  readonly role?: string;
-  readonly online?: boolean;
-  readonly status?: string;
+  readonly origin?: OmniboxDraftOrigin;
 }
 
 export interface DraftPersistence {
@@ -249,6 +321,9 @@ export interface DraftStore {
   clear(key: string): void;
   snapshot(): Readonly<Record<string, OmniboxDraft>>;
   setLimit(limit: number): void;
+  flush(): void;
+  clearMemory(): void;
+  subscribe(fn: (reason: DraftChangeReason, key?: string) => void): () => void;
   hydrateAsync(activeFocusedKey: () => string | null): Promise<void>;
   dispose(): void;
 }
@@ -259,6 +334,7 @@ export interface OutboxRecord {
   readonly body: string;
   readonly mentions: readonly string[];
   readonly attachments: readonly OmniboxAttachment[];
+  readonly sourceView?: string;
   readonly createdMs: number;
   readonly status: 'queued' | 'sending' | 'failed';
   readonly error?: string;
@@ -312,28 +388,6 @@ export interface SlashAliasSpec {
   readonly parseArgs?: (arg: string) => Readonly<Record<string, unknown>> | null;
 }
 
-export const DEFAULT_DRAFT_LIMIT = 64;
-export const MAX_DRAFT_BYTES = 64 * 1024;
-/** Matches `POST /api/blobs` server-side `MAX_BLOB_BYTES` and offline blob-cache entry cap (`8 MiB`). */
-export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
-/** Matches base64 plugin-RPC attachment upload cap (`2 MiB`). */
-export const MAX_SOURCE_ATTACHMENT_BYTES = 2 * 1024 * 1024;
-/** Maximum staged (ready + in-flight/failed) attachments allowed per omnibox draft. */
-export const MAX_DRAFT_ATTACHMENTS = 16;
-/** Bounded parallel upload concurrency for multi-file picks, pastes, and drops. */
-export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
-/** Maximum recent-file square tiles kept and displayed in the attachment tray. */
-export const MAX_RECENT_ATTACHMENTS = 16;
-/** Canonical compact thumbnail width (px) requested for 56x56 attach-tray and chip previews. */
-export const RECENT_PREVIEW_THUMB_WIDTH = 320 as const;
-/** Maximum decoded image preview leases retained in the warm LRU across tray close/reopen. */
-export const MAX_WARM_RECENT_PREVIEWS = 12;
-/** Maximum byte size downloaded eagerly for an uncached video tile preview (`512 KiB`). */
-export const MAX_UNCACHED_VIDEO_PREVIEW_BYTES = 512 * 1024;
-/** Upper input size eligible for client-side photo downscaling into `MAX_ATTACHMENT_BYTES` (`24 MiB`). */
-export const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
-/** Per-(instance, principal, store) `OfflineCache` snapshot key for recent attachment metadata. */
-export const RECENT_ATTACHMENTS_SNAP_KEY = snapPageKey('recent_attachments');
 /** Container MIME types allowed for client-side `blob:` `<video>` first-frame thumbnails. */
 export const SAFE_PREVIEW_VIDEO_MIMES: ReadonlySet<string> = new Set([
   'video/mp4',
@@ -343,67 +397,12 @@ export const SAFE_PREVIEW_VIDEO_MIMES: ReadonlySet<string> = new Set([
 ]);
 const UNAVAILABLE_OFFLINE_LABEL = 'Unavailable offline';
 const OFFLINE_ONE_WAY_CODE = 'E_OFFLINE_ONE_WAY';
-/** Default root composer omnibox placeholder advertising live trigger sigils. */
-export const OMNI_PLACEHOLDER = 'Message \u00b7 ? > # / @';
-/** Detail/reply composer omnibox placeholder advertising live trigger sigils. */
-export const THREAD_PLACEHOLDER = 'Reply \u00b7 ? > # / @';
-/** Command-and-navigation omnibox placeholder when no plugin registers a live `composer` (`specs/workbench.md` §7.3 #4). */
-export const COMMANDS_PLACEHOLDER = 'Type / for commands or ? to jump\u2026';
-
 export interface FocusStepChoice {
   readonly target: string;
   readonly desc: string;
 }
 
-const OMNI_TARGET: WorkbenchOmniboxTarget = Object.freeze({ kind: 'omni' });
-const EMPTY_DRAFT: OmniboxDraft = Object.freeze({
-  text: '',
-  attachments: Object.freeze([]),
-  selectionStart: 0,
-  selectionEnd: 0,
-  updatedMs: 0,
-});
 const utf8 = new TextEncoder();
-
-export function targetKey(target: WorkbenchOmniboxTarget): string {
-  if (target.kind === 'task') return `task:${target.taskId}`;
-  return target.kind === 'thread' ? `thread:${target.threadId}` : 'omni';
-}
-
-export function formatThreadShortId(threadId: string): string {
-  const raw = threadId.trim();
-  const prefixed = /^(?:msg|post|thread|node)[-_]([a-z0-9]+)$/i.exec(raw);
-  if (prefixed?.[1]) {
-    const stripped = prefixed[1].replace(/^0+(?=\d)/, '');
-    return stripped || prefixed[1];
-  }
-  return raw.length > 10 ? raw.slice(-8) : raw;
-}
-
-/** Deterministic total-order Omnibox target resolver (WORKBENCH.md §2.3). */
-export function resolveOmniboxTarget(
-  threadParam: string,
-  chipDismissedToOmni: boolean,
-  taskParam = '',
-  taskThreadId: string | null = null,
-): WorkbenchOmniboxTarget {
-  if (chipDismissedToOmni) return OMNI_TARGET;
-  const taskId = taskParam.trim();
-  if (taskId.length > 0) {
-    const cleanThread = typeof taskThreadId === 'string' ? taskThreadId.trim() : '';
-    return Object.freeze({
-      kind: 'task',
-      taskId,
-      threadId: cleanThread.length > 0 ? cleanThread : null,
-      shortId: formatThreadShortId(taskId),
-    });
-  }
-  const tid = threadParam.trim();
-  if (tid.length > 0) {
-    return Object.freeze({ kind: 'thread', threadId: tid, shortId: formatThreadShortId(tid) });
-  }
-  return OMNI_TARGET;
-}
 
 const ENTITY_OMNIBOX_PROVIDER_SUFFIX = '.omnibox';
 const STORE_OMNIBOX_PROVIDER_SUFFIX = '.omnibox.store';
@@ -502,465 +501,9 @@ export function dedupeStoreOmniboxProviders(providers: readonly OmniboxProvider[
   });
 }
 
-const HTML_MASK_TAGS = ['code', 'pre', 'script', 'html-inline', 'html-widget'] as const;
-const HTML_WS_RE = /^[\t\n\f\r ]$/;
-const LINE_BLANK_RE = /^[\t\r ]*$/;
-const URL_DELIM_RE = /^[\t\n\v\f\r "'<>`]$/;
-const MENTION_SCAN_RE = /(^|[^a-zA-Z0-9._%+/=:&?#@\\-])@((?:role:[a-zA-Z0-9][a-zA-Z0-9._-]*|[a-zA-Z0-9][a-zA-Z0-9._-]*))(?![a-zA-Z0-9._@-])/gi;
-const MAX_MENTION_LEN = 96;
-
-function skipBq(src: string, from: number, end: number, max: number): readonly [number, number] {
-  let p = from;
-  let d = 0;
-  while (d < max) {
-    let s = p;
-    while (s < end && s - p < 3 && src[s] === ' ') s++;
-    if (s >= end || src[s] !== '>') break;
-    d++;
-    p = s + 1;
-    if (p < end && (src[p] === ' ' || src[p] === '\t')) p++;
-  }
-  return [p, d];
-}
-
-function matchFenceOpen(src: string, ls: number, le: number): readonly [string, number, number, number, number] | null {
-  const [p, bq] = skipBq(src, ls, le, le - ls + 1);
-  let s = p;
-  while (s < le && s - p < 3 && src[s] === ' ') s++;
-  let listIndent = 0;
-  const first = src[s];
-  if (first !== undefined) {
-    let me = -1;
-    if (first === '-' || first === '*' || first === '+') {
-      me = s + 1;
-    } else if (first >= '0' && first <= '9') {
-      let d = s + 1;
-      while (d < le && d - s < 9 && src[d]! >= '0' && src[d]! <= '9') d++;
-      if (src[d] === '.' || src[d] === ')') me = d + 1;
-    }
-    if (me >= 0) {
-      let after = me;
-      while (after < le && after - me < 4 && src[after] === ' ') after++;
-      if (after > me) {
-        s = after;
-        listIndent = after - p;
-      }
-    }
-  }
-  const ch = src[s];
-  if (ch !== '`' && ch !== '~') return null;
-  let e = s + 1;
-  while (e < le && src[e] === ch) e++;
-  if (e - s < 3 || (ch === '`' && src.slice(e, le).includes('`'))) return null;
-  const brk = listIndent === 0 && LINE_BLANK_RE.test(src.slice(e, le)) ? s : ls - 1;
-  return [ch, e - s, bq, brk, listIndent];
-}
-
-function maskMarkdownCode(src: string): string {
-  if (!src.includes('`') && !src.includes('~')) return src;
-  const n = src.length;
-  const runs: Array<readonly [number, number, boolean]> = [];
-  const byLen = new Map<number, number[]>();
-  const runAt = new Map<number, number>();
-  const breaks: number[] = [];
-  let prevBq = 0;
-  let nextTick = src.indexOf('`');
-  for (let ls = 0; ls < n; ) {
-    const idx = src.indexOf('\n', ls);
-    const le = idx < 0 ? n : idx;
-    const [p, bq] = skipBq(src, ls, le, le - ls + 1);
-    if (LINE_BLANK_RE.test(src.slice(p, le))) {
-      breaks.push(ls);
-      prevBq = 0;
-    } else {
-      if (bq > prevBq) {
-        breaks.push(ls);
-      } else {
-        const fo = matchFenceOpen(src, ls, le);
-        if (fo) breaks.push(fo[3]);
-      }
-      prevBq = bq;
-      if (nextTick >= 0 && nextTick < p) nextTick = src.indexOf('`', p);
-      while (nextTick >= 0 && nextTick < le) {
-        const k = nextTick;
-        let bs = k;
-        while (bs > p && src[bs - 1] === '\\') bs--;
-        let te = k + 1;
-        while (te < le && src[te] === '`') te++;
-        const ri = runs.length;
-        const rl = te - k;
-        runs.push([k, rl, (k - bs) % 2 === 1]);
-        runAt.set(k, ri);
-        let bucket = byLen.get(rl);
-        if (!bucket) { bucket = []; byLen.set(rl, bucket); }
-        bucket.push(ri);
-        nextTick = src.indexOf('`', te);
-      }
-    }
-    ls = idx < 0 ? n : idx + 1;
-  }
-
-  const out: string[] = [];
-  const cursors = new Map<number, number>();
-  let cur = 0;
-  let i = 0;
-  let bol = true;
-  let bi = 0;
-  const maskTo = (from: number, to: number): void => {
-    if (from > cur) out.push(src.slice(cur, from));
-    out.push(src.slice(from, to).replace(/[^\n]/g, ' '));
-    cur = to;
-  };
-  while (i < n) {
-    if (bol) {
-      const idx = src.indexOf('\n', i);
-      const le = idx < 0 ? n : idx;
-      const fo = matchFenceOpen(src, i, le);
-      if (fo) {
-        const [ch, flen, bq, , listIndent] = fo;
-        let sc = idx < 0 ? n : idx + 1;
-        let end = n;
-        while (sc < n) {
-          const ci = src.indexOf('\n', sc);
-          const ce0 = ci < 0 ? n : ci;
-          const [cp, gbq] = skipBq(src, sc, ce0, bq);
-          if (gbq < bq) { end = sc; break; }
-          let cs = cp;
-          let col = 0;
-          while (cs < ce0 && col < listIndent + 3) {
-            if (src[cs] === ' ') { col++; cs++; }
-            else if (listIndent > 0 && src[cs] === '\t') { col += 4 - (col % 4); cs++; }
-            else break;
-          }
-          if (listIndent > 0 && col < listIndent && !LINE_BLANK_RE.test(src.slice(cs, ce0))) {
-            end = sc;
-            break;
-          }
-          let ce = cs;
-          while (ce < ce0 && src[ce] === ch) ce++;
-          if (col <= listIndent + 3 && ce - cs >= flen && LINE_BLANK_RE.test(src.slice(ce, ce0))) {
-            end = ci < 0 ? n : ci + 1;
-            break;
-          }
-          sc = ci < 0 ? n : ci + 1;
-        }
-        maskTo(i, end);
-        i = end;
-        continue;
-      }
-    }
-    if (src[i] === '`') {
-      const ri = runAt.get(i);
-      if (ri !== undefined) {
-        const [st, rl, esc] = runs[ri]!;
-        const os = esc ? st + 1 : st;
-        const ol = esc ? rl - 1 : rl;
-        if (ol > 0) {
-          const list = byLen.get(ol);
-          if (list) {
-            let c = cursors.get(ol) ?? 0;
-            while (c < list.length && list[c]! <= ri) c++;
-            cursors.set(ol, c);
-            const ci = list[c];
-            if (ci !== undefined) {
-              const cs = runs[ci]![0];
-              while (bi < breaks.length && breaks[bi]! <= os) bi++;
-              if (bi >= breaks.length || breaks[bi]! >= cs) {
-                cursors.set(ol, c + 1);
-                maskTo(os, cs + ol);
-                i = cs + ol;
-                bol = false;
-                continue;
-              }
-            }
-          }
-        }
-        i = st + rl;
-        bol = false;
-        continue;
-      }
-    }
-    bol = src[i] === '\n';
-    i++;
-  }
-  return cur === 0 ? src : (out.push(src.slice(cur)), out.join(''));
-}
-
-function maskSuppressedHtml(src: string): string {
-  if (!src.includes('<')) return src;
-  const n = src.length;
-  // `memo = [noGtFrom, noDquoteFrom, noSquoteFrom]` + `failed` quote-open offsets bound every failed
-  // attribute scan (including overlapping alternating-quote chains) to strictly O(n) total.
-  const openTag = (pos: number, memo: number[], failed: Set<number>): readonly [number, number, boolean] | null => {
-    for (let k = 0; k < HTML_MASK_TAGS.length; k++) {
-      const t = HTML_MASK_TAGS[k]!;
-      const a = pos + 1 + t.length;
-      if (a >= n || src.slice(pos + 1, a).toLowerCase() !== t) continue;
-      const b = src[a]!;
-      if (b === '>') return [k, a + 1, false];
-      if (b === '/') return src[a + 1] === '>' ? [k, a + 2, true] : null;
-      if (!HTML_WS_RE.test(b)) continue;
-      let j = a + 1;
-      let uq = j;
-      let st = 0; // 0=space, 1=name, 2=afterName, 3=beforeVal, 4=unquotedVal, 5=selfCloseSlash
-      if (j >= memo[0]!) return null;
-      let seen: number[] | undefined;
-      const fail = (): null => {
-        if (seen) {
-          for (const qp of seen) failed.add(qp);
-        }
-        return null;
-      };
-      while (j < n) {
-        const c = src[j]!;
-        if (st === 5) return c === '>' ? [k, j + 1, true] : fail();
-        if (c === '>') return [k, j + 1, false];
-        if (c === '<') return fail();
-        if ((st === 0 || st === 3) && (c === '"' || c === "'")) {
-          const qi = c === '"' ? 1 : 2;
-          if (failed.has(j) || j + 1 >= memo[qi]!) return fail();
-          (seen ??= []).push(j);
-          const q = src.indexOf(c, j + 1);
-          if (q < 0) { memo[qi] = j + 1; return fail(); }
-          j = uq = q + 1;
-          st = 0;
-          if (j >= memo[0]!) return fail();
-        } else if (c === '/' && st < 3) { st = 5; j++; }
-        else if (c === '=' && (st === 1 || st === 2)) { st = 3; j++; }
-        else if (HTML_WS_RE.test(c)) { if (st === 1) st = 2; else if (st === 4) st = 0; j++; }
-        else { if (st === 0 || st === 2) st = 1; else if (st === 3) st = 4; j++; }
-      }
-      if (uq < memo[0]!) memo[0] = uq;
-      return fail();
-    }
-    return null;
-  };
-  const closeTag = (pos: number, t: string): number => {
-    if (src[pos + 1] !== '/') return -1;
-    let j = pos + 2;
-    while (j < n && HTML_WS_RE.test(src[j]!)) j++;
-    if (j + t.length >= n || src.slice(j, j + t.length).toLowerCase() !== t) return -1;
-    j += t.length;
-    while (j < n && HTML_WS_RE.test(src[j]!)) j++;
-    return src[j] === '>' ? j + 1 : -1;
-  };
-  const findScript = (from: number, sc: number[]): number => {
-    if (sc[0]) return -1;
-    if (sc[1]! >= from) return sc[2]!;
-    for (let p = Math.max(from, sc[2]!); (p = src.indexOf('<', p)) >= 0; p++) {
-      const ce = closeTag(p, 'script');
-      if (ce >= 0) { sc[1] = p; sc[2] = ce; return ce; }
-    }
-    sc[0] = 1;
-    return -1;
-  };
-  const maps: Array<Map<number, number> | undefined> = [];
-  const buildMap = (kind: number, start: number): Map<number, number> => {
-    const t = HTML_MASK_TAGS[kind]!;
-    const map = new Map<number, number>();
-    const stk: number[] = [];
-    const m = [n + 1, n + 1, n + 1];
-    const failed = new Set<number>();
-    const sc = [0, -1, -1];
-    for (let p = start; (p = src.indexOf('<', p)) >= 0; ) {
-      const ce = closeTag(p, t);
-      if (ce >= 0) {
-        const openAt = stk.pop();
-        if (openAt !== undefined) map.set(openAt, ce);
-        p = ce;
-        continue;
-      }
-      const op = openTag(p, m, failed);
-      if (op) {
-        if (op[0] === kind && !op[2]) stk.push(p);
-        else if (op[0] === 2 && !op[2]) {
-          const end = findScript(op[1], sc);
-          if (end >= 0) { p = end; continue; }
-        }
-        p = op[1];
-        continue;
-      }
-      p++;
-    }
-    return map;
-  };
-  const memo = [n + 1, n + 1, n + 1];
-  const failed = new Set<number>();
-  const sc = [0, -1, -1];
-  const out: string[] = [];
-  let cur = 0;
-  for (let i = 0; (i = src.indexOf('<', i)) >= 0; ) {
-    const op = openTag(i, memo, failed);
-    if (!op) { i++; continue; }
-    const end = op[2]
-      ? op[1]
-      : op[0] === 2
-        ? findScript(op[1], sc)
-        : ((maps[op[0]] ??= buildMap(op[0], i)).get(i) ?? -1);
-    if (end >= 0) {
-      out.push(src.slice(cur, i), src.slice(i, end).replace(/[^\n]/g, ' '));
-      cur = i = end;
-    } else {
-      i = op[1];
-    }
-  }
-  return cur === 0 ? src : (out.push(src.slice(cur)), out.join(''));
-}
-
-/** Two-phase Markdown-then-HTML O(n) masker for code spans/fences, `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>` before mention parsing (HTML comments are not stripped and an unclosed fence inside raw `<pre>` masks to EOF). */
-export function stripCodeSpans(text: string): string {
-  return maskSuppressedHtml(maskMarkdownCode(text));
-}
-
-function isInsideUrl(text: string, atStart: number, cache: number[]): boolean {
-  if (atStart < cache[0]! || atStart >= cache[1]!) {
-    let s = atStart;
-    let e = atStart + 1;
-    while (s > 0 && !URL_DELIM_RE.test(text[s - 1]!)) s--;
-    while (e < text.length && !URL_DELIM_RE.test(text[e]!)) e++;
-    const tok = text.slice(s, e);
-    let hit = tok.length + 1;
-    const mi = tok.search(/mailto:/i);
-    const wi = tok.search(/www\./i);
-    if (mi >= 0) hit = Math.min(hit, mi + 7);
-    if (wi >= 0) hit = Math.min(hit, wi + 4);
-    for (let p = 0; (p = tok.indexOf('://', p)) >= 0 && p < hit; p += 3) {
-      let k = p;
-      while (k > 0 && /[a-z0-9+.-]/i.test(tok[k - 1]!)) k--;
-      if (/[a-z]/i.test(tok.slice(k, p))) { hit = Math.min(hit, p + 3); break; }
-    }
-    cache[0] = s;
-    cache[1] = e;
-    cache[2] = hit <= tok.length ? s + hit : -1;
-  }
-  return cache[2]! >= 0 && cache[2]! <= atStart;
-}
-
-/** Extracts deduplicated `@id` / `@role:<name>` mentions outside Markdown code, URLs/emails, HTML `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>`. */
-export function extractMentions(text: string): readonly string[] {
-  if (!text.includes('@')) return Object.freeze([]);
-  const clean = stripCodeSpans(text);
-  if (!clean.includes('@')) return Object.freeze([]);
-  const urlCache = [0, 0, -1];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  MENTION_SCAN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = MENTION_SCAN_RE.exec(clean)) !== null) {
-    const raw = m[2]!;
-    const atStart = m.index + (m[1]?.length ?? 0);
-    if (isInsideUrl(clean, atStart, urlCache)) continue;
-    const endIdx = m.index + m[0].length;
-    if (raw.length === 4 && raw.toLowerCase() === 'role' && clean[endIdx] === ':') continue;
-    const trimmed = raw.replace(/[.:-]+$/, '');
-    if (!trimmed || trimmed.length > MAX_MENTION_LEN) continue;
-    const lower = trimmed.toLowerCase();
-    const isRole = lower.startsWith('role:');
-    if (isRole && (trimmed.length <= 5 || !/[a-z0-9]/i.test(trimmed[5]!))) continue;
-    if (clean[endIdx] === ':') {
-      let k = endIdx + 1;
-      while (k < clean.length && (clean[k] === '.' || clean[k] === ':' || clean[k] === '-')) k++;
-      if (k < clean.length && /[a-z0-9_]/i.test(clean[k]!)) continue;
-    }
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      out.push(isRole ? lower : trimmed);
-    }
-  }
-  return Object.freeze(out);
-}
-
 const MENTION_ICON_AGENT = 'bot';
 const MENTION_ICON_ROLE = 'inbox';
 const MENTION_ICON_HUMAN = 'user';
-
-/** Canonicalized `@` mention principal produced by `normalizeMentionPrincipal`. */
-export interface NormalizedMentionPrincipal {
-  readonly kind: 'agent' | 'role';
-  readonly id: string;
-  readonly token: string;
-}
-
-/** Normalizes `foo`, `@foo`, `@@foo`, `agent:foo`, `@agent:foo`, `role:r`, `@role:r` into one canonical target. */
-export function normalizeMentionPrincipal(
-  rawId: string,
-  kindHint?: 'agent' | 'role',
-): NormalizedMentionPrincipal | null {
-  let s = rawId.trim().replace(/^(?:@+|mention:)+/i, '').trim();
-  if (!s) return null;
-  if (kindHint === 'role' || /^role:/i.test(s)) {
-    const role = s.replace(/^(?:@+|role:)+/i, '').trim().toLowerCase();
-    return role ? { kind: 'role', id: role, token: `role:${role}` } : null;
-  }
-  s = s.replace(/^(?:@+|agent:)+/i, '').trim();
-  if (!s) return null;
-  if (/^role:/i.test(s)) {
-    const role = s.replace(/^(?:@+|role:)+/i, '').trim().toLowerCase();
-    return role ? { kind: 'role', id: role, token: `role:${role}` } : null;
-  }
-  return { kind: 'agent', id: s, token: s };
-}
-
-/** Returns the canonical `@<handle> ` omnibox prefill for a routable agent detail param, or `''`. */
-export function resolveAgentMentionPrefill(rawAgent: string): string {
-  const norm = normalizeMentionPrincipal(rawAgent);
-  if (!norm || norm.kind !== 'agent' || norm.token.includes(':') || /^(?:system|store)$/i.test(norm.token)) return '';
-  return extractMentions(`@${norm.token}`)[0] === norm.token ? `@${norm.token} ` : '';
-}
-
-function hasSpecificMentionStatus(c: MentionCandidate): boolean {
-  const st = c.status?.trim().toLowerCase() ?? '';
-  return st.length > 0 && st !== 'online';
-}
-
-function preferMentionCandidate(a: MentionCandidate, b: MentionCandidate): boolean {
-  const aSpec = hasSpecificMentionStatus(a);
-  const bSpec = hasSpecificMentionStatus(b);
-  if (aSpec !== bSpec) return aSpec;
-  if (a.online !== undefined && b.online === undefined) return true;
-  if (b.online !== undefined && a.online === undefined) return false;
-  if (a.online !== b.online) return a.online === true;
-  return Boolean(a.status?.trim()) && !b.status?.trim();
-}
-
-/** Collapses duplicate/unnormalized mention candidates by canonical principal, merging best live metadata. */
-export function normalizeMentionCandidates(
-  candidates: readonly MentionCandidate[],
-): readonly MentionCandidate[] {
-  const byKey = new Map<string, MentionCandidate>();
-  for (const raw of candidates) {
-    if (!raw || typeof raw.id !== 'string') continue;
-    const norm = normalizeMentionPrincipal(raw.id, raw.kind === 'role' ? 'role' : 'agent');
-    if (!norm) continue;
-    const role = norm.kind === 'role' ? norm.id : (raw.role?.trim() ?? '');
-    const status = raw.status?.trim() ?? '';
-    const next: MentionCandidate = {
-      id: norm.token,
-      kind: norm.kind,
-      ...(role ? { role } : {}),
-      ...(typeof raw.online === 'boolean' ? { online: raw.online } : {}),
-      ...(status ? { status } : {}),
-    };
-    const key = norm.token.toLowerCase();
-    const prev = byKey.get(key);
-    if (!prev) {
-      byKey.set(key, next);
-      continue;
-    }
-    const [win, lose] = preferMentionCandidate(next, prev) ? [next, prev] : [prev, next];
-    const mergedRole = win.role || lose.role;
-    const mergedStatus = win.status || lose.status;
-    const mergedOnline = win.online ?? lose.online;
-    byKey.set(key, {
-      id: prev.id,
-      kind: norm.kind,
-      ...(mergedRole ? { role: mergedRole } : {}),
-      ...(mergedOnline !== undefined ? { online: mergedOnline } : {}),
-      ...(mergedStatus ? { status: mergedStatus } : {}),
-    });
-  }
-  return Object.freeze([...byKey.values()]);
-}
 
 /** Canonicalizes an inline `@` omnibox item's id, label, insertText, category, and icon; preserves custom `@ns:*` items. */
 export function normalizeMentionOmniboxItem(item: OmniboxItem): OmniboxItem {
@@ -1043,6 +586,65 @@ function clampDraftText(text: string): string {
   return text.slice(0, hi);
 }
 
+const DRAFT_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DRAFT_CTRL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const DRAFT_EXT_URL_RE = /^(?:\/\/|\/\\|[a-z][a-z0-9+.-]*:\/\/|(?:javascript|data|vbscript|blob|file|about):)/i;
+const OMNI_DRAFT_KEY_RE = /^(?:omni|channel|thread|task):./;
+
+const cleanDraftLabel = (v: unknown): string | undefined =>
+  typeof v === 'string' && !DRAFT_CTRL_RE.test(v) ? (v.trim().slice(0, 64) || undefined) : undefined;
+
+/** Validates and sanitizes persisted originating-view metadata for an Omnibox draft. */
+export function normalizeDraftOrigin(raw: unknown, allowed?: ReadonlySet<string>): OmniboxDraftOrigin | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const view = typeof r['view'] === 'string' ? r['view'].trim().toLowerCase() : '';
+  if (!isValidPageId(view) || view === DRAFTS_PAGE_ID) return undefined;
+  const params = Object.create(null) as Record<string, string>;
+  const rp = r['params'];
+  if (rp && typeof rp === 'object' && !Array.isArray(rp)) {
+    let n = 0;
+    for (const [k, v] of Object.entries(rp as Record<string, unknown>)) {
+      if (n >= MAX_PARAMS_PER_PAGE) break;
+      if (!isValidPageParamKey(k) || DRAFT_PROTO_KEYS.has(k) || (allowed && !allowed.has(k))) continue;
+      if (typeof v !== 'string' || !v || v.length > 256 || DRAFT_CTRL_RE.test(v) || DRAFT_EXT_URL_RE.test(v.trim())) continue;
+      params[k] = v;
+      n++;
+    }
+  }
+  const viewLabel = cleanDraftLabel(r['viewLabel']);
+  const contextLabel = cleanDraftLabel(r['contextLabel']);
+  const targetLabel = cleanDraftLabel(r['targetLabel']);
+  return Object.freeze({
+    view,
+    params: Object.freeze(params),
+    ...(r['chipDismissedToOmni'] === true ? { chipDismissedToOmni: true } : {}),
+    ...(viewLabel ? { viewLabel } : {}),
+    ...(contextLabel ? { contextLabel } : {}),
+    ...(targetLabel ? { targetLabel } : {}),
+  });
+}
+
+export function isTransientCommandText(val: string): boolean {
+  return parseSlashCommand(val) !== null
+    || ((val.startsWith('?') || val.startsWith('>')) && !val.includes('\n'))
+    || isLeadingTagQuery(val);
+}
+
+export function isOmniboxDraftKey(key: string): boolean {
+  return key !== FEEDBACK_DRAFT_KEY && (key === 'omni' || OMNI_DRAFT_KEY_RE.test(key));
+}
+
+export function isVisibleOmniboxDraft(key: string, d: OmniboxDraft): boolean {
+  return isOmniboxDraftKey(key) && (d.attachments.length > 0 || (d.text.trim().length > 0 && !isTransientCommandText(d.text)));
+}
+
+export function countOmniboxDrafts(snap: Readonly<Record<string, OmniboxDraft>>): number {
+  let n = 0;
+  for (const [k, d] of Object.entries(snap)) if (isVisibleOmniboxDraft(k, d)) n++;
+  return n;
+}
+
 function isDraftEmpty(d: OmniboxDraft): boolean {
   return d.text.length === 0 && d.attachments.length === 0;
 }
@@ -1074,24 +676,36 @@ export function normalizeDraft(raw: unknown): OmniboxDraft | null {
     ? Math.max(selStart, Math.min(text.length, Math.trunc(r['selectionEnd'])))
     : selStart;
   const updatedMs = typeof r['updatedMs'] === 'number' && Number.isFinite(r['updatedMs']) ? r['updatedMs'] : 0;
-  const draft: OmniboxDraft = { text, attachments: Object.freeze(atts), selectionStart: selStart, selectionEnd: selEnd, updatedMs };
+  const origin = normalizeDraftOrigin(r['origin']);
+  const draft: OmniboxDraft = {
+    text, attachments: Object.freeze(atts), selectionStart: selStart, selectionEnd: selEnd, updatedMs,
+    ...(origin ? { origin } : {}),
+  };
   return isDraftEmpty(draft) ? null : Object.freeze(draft);
 }
 
 /** Merges saved draft text cleanly when a failed message is restored without clobbering newer input. */
-export function mergeRestoredDraft(existing: OmniboxDraft, body: string, attachments: readonly OmniboxAttachment[], nowMs = Date.now()): OmniboxDraft {
+export function mergeRestoredDraft(
+  existing: OmniboxDraft,
+  body: string,
+  attachments: readonly OmniboxAttachment[],
+  nowMs = Date.now(),
+  origin?: OmniboxDraftOrigin,
+): OmniboxDraft {
   const joined = existing.text.trim().length > 0 && body.length > 0
     ? `${existing.text}\n${body}`
     : (existing.text.trim().length > 0 ? existing.text : body);
   const text = clampDraftText(joined);
   const seen = new Set(existing.attachments.map((a) => a.blobId));
   const merged = [...existing.attachments, ...attachments.filter((a) => !seen.has(a.blobId))];
+  const orig = existing.origin ?? origin;
   return Object.freeze({
     text,
     attachments: Object.freeze(merged),
     selectionStart: text.length,
     selectionEnd: text.length,
     updatedMs: nowMs,
+    ...(orig ? { origin: orig } : {}),
   });
 }
 
@@ -1138,12 +752,18 @@ function normalizeReplyPayload(
       }));
     }
   }
+  let sourceView: string | undefined;
+  if (r['sourceView'] !== undefined && r['sourceView'] !== null) {
+    if (!isValidSourceView(r['sourceView'])) return null;
+    sourceView = r['sourceView'];
+  }
   return Object.freeze({
     clientOpId,
     target,
     body: r['body'],
     mentions: Object.freeze(mentions),
     attachments: Object.freeze(attachments),
+    ...(sourceView !== undefined ? { sourceView } : {}),
     createdMs,
     status,
     ...(error !== undefined ? { error } : {}),
@@ -1257,9 +877,15 @@ export function createDraftStore(
   let limit = Math.max(1, Math.min(DEFAULT_DRAFT_LIMIT, Math.trunc(opts.limit ?? DEFAULT_DRAFT_LIMIT)));
   const debounceMs = Math.max(0, opts.debounceMs ?? 120);
   const map = new Map<string, OmniboxDraft>();
+  const subs = new Set<(reason: DraftChangeReason, key?: string) => void>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let epoch = 0;
+  const notify = (reason: DraftChangeReason, key?: string): void => {
+    for (const fn of [...subs]) { try { fn(reason, key); } catch { /* ignore */ } }
+  };
 
   for (const [k, v] of Object.entries(persistence.loadSync())) {
+    if (k === FEEDBACK_DRAFT_KEY) continue;
     const norm = normalizeDraft(v);
     if (norm) map.set(k, norm);
   }
@@ -1297,12 +923,13 @@ export function createDraftStore(
   };
 
   const offRemote = persistence.onRemote?.((key, incoming) => {
-    if (opts.isKeyLocked?.(key)) return;
+    if (key === FEEDBACK_DRAFT_KEY || opts.isKeyLocked?.(key)) return;
     const cur = map.get(key);
     if (!incoming || isDraftEmpty(incoming)) {
       if (cur) {
         map.delete(key);
         opts.onRemoteUpdate?.(key, EMPTY_DRAFT);
+        notify('remote', key);
       }
       return;
     }
@@ -1310,33 +937,35 @@ export function createDraftStore(
       map.set(key, incoming);
       evict();
       opts.onRemoteUpdate?.(key, incoming);
+      notify('remote', key);
     }
   });
 
   return {
     get: (key) => map.get(key) ?? EMPTY_DRAFT,
     set(key, draft) {
+      if (key === FEEDBACK_DRAFT_KEY) return;
       const norm = normalizeDraft(draft);
       if (!norm) {
         if (map.delete(key)) {
           flushPersist();
           persistence.broadcast?.(key, null);
+          notify('clear', key);
         }
         return;
       }
-      if (!map.has(key)) {
-        map.set(key, norm);
-        evict();
-      } else {
-        map.set(key, norm);
-      }
+      const isNew = !map.has(key);
+      map.set(key, norm);
+      if (isNew) evict();
       schedulePersist();
       persistence.broadcast?.(key, norm);
+      notify('set', key);
     },
     clear(key) {
-      if (map.delete(key)) {
+      if (key !== FEEDBACK_DRAFT_KEY && map.delete(key)) {
         flushPersist();
         persistence.broadcast?.(key, null);
+        notify('clear', key);
       }
     },
     snapshot,
@@ -1344,15 +973,29 @@ export function createDraftStore(
       limit = Math.max(1, Math.min(DEFAULT_DRAFT_LIMIT, Math.trunc(next)));
       const before = map.size;
       evict();
-      if (map.size !== before) flushPersist();
+      if (map.size !== before) { flushPersist(); notify('evict'); }
+    },
+    flush() {
+      if (saveTimer !== undefined) flushPersist();
+    },
+    clearMemory() {
+      epoch++;
+      if (saveTimer !== undefined) { clearTimeout(saveTimer); saveTimer = undefined; }
+      map.clear();
+      notify('purge');
+    },
+    subscribe(fn) {
+      subs.add(fn);
+      return () => { subs.delete(fn); };
     },
     async hydrateAsync(activeFocusedKey) {
+      const myEpoch = epoch;
       const loaded = await persistence.loadAsync?.();
-      if (!loaded) return;
+      if (!loaded || myEpoch !== epoch) return;
       const locked = activeFocusedKey();
       let changed = false;
       for (const [k, raw] of Object.entries(loaded)) {
-        if (k === locked) continue;
+        if (k === FEEDBACK_DRAFT_KEY || k === locked) continue;
         const norm = normalizeDraft(raw);
         if (!norm) continue;
         const cur = map.get(k);
@@ -1365,16 +1008,16 @@ export function createDraftStore(
       if (changed) {
         evict();
         flushPersist();
+        notify('hydrate');
       }
     },
     dispose() {
       if (saveTimer !== undefined) flushPersist();
       offRemote?.();
+      subs.clear();
     },
   };
 }
-
-export const draftBlobPinRef = (draftKey: string): string => `draft:${draftKey}`;
 
 function isUnackedBlobUploadFor(entry: OutboxEntry, blobId: string): boolean {
   if (entry.action?.kind !== ACTION_BLOB_UPLOAD || entry.status === 'acked') return false;
@@ -1585,8 +1228,10 @@ export async function enqueueReplySend(
     readonly attachments: readonly OmniboxAttachment[];
     readonly clientOpId?: string;
     readonly channel?: string;
+    readonly sourceView?: string;
   },
 ): Promise<OutboxEntry> {
+  const sourceView = parseOptionalSourceView(input.sourceView);
   const clientOpId = input.clientOpId?.trim() || mintClientOpId();
   const outbox = state.outbox.peek();
   const { opIds, blobRefs } = findPendingBlobUploads(outbox, input.attachments.map((a) => a.blobId));
@@ -1632,6 +1277,7 @@ export async function enqueueReplySend(
         mentions: [...input.mentions],
         attachments: attJson,
         ...(normCh && normCh !== 'main' ? { channel: normCh } : {}),
+        ...(sourceView !== undefined ? { sourceView } : {}),
       },
     },
     label: input.body.trim().slice(0, 60) || 'Message',
@@ -1697,6 +1343,11 @@ export interface WorkbenchOmniboxOptions {
   readonly contextPrefill?: ReadonlySignal<string>;
   readonly chipDismissed: Signal<boolean>;
   readonly drafts: DraftStore;
+  readonly omniDraftKey?: ReadonlySignal<string>;
+  readonly getDraftOrigin?: (target: WorkbenchOmniboxTarget, key: string) => OmniboxDraftOrigin | undefined;
+  readonly onOpenDrafts?: () => void;
+  readonly onDraftsIntent?: () => void;
+  readonly draftsTriggerAnchor?: Element | null;
   readonly offline?: ReadonlySignal<boolean>;
   readonly dispatcher: Dispatcher;
   readonly keyEngine: KeyEngine;
@@ -1717,6 +1368,8 @@ export interface WorkbenchOmniboxOptions {
   readonly onSentAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
   readonly onRestoreAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
   readonly jumpToTarget?: (pageId: string, detailId?: string) => void;
+  /** Pre-mounted dock elements adopted in place when upgrading from `omnibox_bar.ts`. */
+  readonly existing?: { readonly wrap: HTMLDivElement; readonly box: ImpOmnibox };
   readonly signal: AbortSignal;
 }
 
@@ -1728,7 +1381,11 @@ export interface MountedWorkbenchOmnibox {
   insertMention(handle: string): void;
   restoreDraft(target: WorkbenchOmniboxTarget, body: string, attachments: readonly OmniboxAttachment[]): void;
   getDraftValue(): string;
+  getActiveDraftKey(): string;
   flushActiveDraft(): void;
+  activateDraft(key: string, focus?: boolean): void;
+  clearDraftOverride(): void;
+  resetActiveDraft(key?: string): void;
   isKeyFocused(key: string): boolean;
   syncRemoteDraft(key: string): void;
   prefetchAttachmentRecents(): void;
@@ -1761,13 +1418,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       opts.taskThreadId?.value ?? null,
     );
   });
-  const wrap = doc.createElement('div');
+  const adopted = opts.existing;
+  const wrap = adopted?.wrap ?? doc.createElement('div');
   wrap.className = 'imp-wb-omnibox';
   wrap.dataset['widget'] = 'workbench.omnibox';
 
-  const box = doc.createElement('imp-omnibox') as ImpOmnibox;
+  const box = adopted?.box ?? (doc.createElement('imp-omnibox') as ImpOmnibox);
   box.id = 'workbench-omnibox';
   box.mode = 'dock';
+  box.dataset['preserveDraft'] = 'true';
   box.setAttribute('aria-label', 'Omnibox');
 
   const meta = doc.createElement('div');
@@ -1809,10 +1468,24 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   sendWaitEl.append(sendWaitLabel, sendWaitCancel);
 
   meta.append(filesEl, sendWaitEl, hintEl, queueBadge);
-  wrap.append(box, meta);
-  hostEl.replaceChildren(wrap);
+  if (adopted && box.parentNode === wrap && wrap.parentNode === hostEl) {
+    wrap.append(meta);
+  } else {
+    wrap.append(box, meta);
+    hostEl.replaceChildren(wrap);
+  }
 
-  let activeKey = targetKey(target.peek());
+  const resolveKey = (t: WorkbenchOmniboxTarget, ok = opts.omniDraftKey?.peek() || 'omni'): string =>
+    t.kind === 'omni' ? ok : targetKey(t);
+  let activeKey = resolveKey(target.peek());
+  let lastRouteKey = activeKey;
+  let overrideKey: string | null = null;
+  const pendingOriginByKey = new Map<string, OmniboxDraftOrigin>();
+  const notePendingOrigin = (k: string): void => {
+    if (pendingOriginByKey.has(k) || opts.drafts.get(k).origin) return;
+    const o = opts.getDraftOrigin?.(target.peek(), k);
+    if (o) pendingOriginByKey.set(k, o);
+  };
   let attachments: OmniboxAttachment[] = [];
   let savedSel: [number, number] = [0, 0];
   let pendingDraftSel: [number, number] | null = null;
@@ -1930,6 +1603,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   interface PendingSend {
     readonly target: WorkbenchOmniboxTarget;
     readonly taskReplyCommandId?: string;
+    readonly sourceView?: string;
     rawValue: string;
   }
 
@@ -2416,10 +2090,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         const nextAtts = [...existing.attachments, uploaded].sort(
           (a, b) => ensureReadyOrder(originKey, a.blobId) - ensureReadyOrder(originKey, b.blobId),
         );
+        const orig = existing.origin ?? pendingOriginByKey.get(originKey);
+        pendingOriginByKey.delete(originKey);
         opts.drafts.set(originKey, {
           ...existing,
           attachments: Object.freeze(nextAtts),
           updatedMs: Date.now(),
+          ...(orig ? { origin: orig } : {}),
         });
         added = true;
       }
@@ -2522,6 +2199,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
   const stageFilesOptimistically = (files: readonly File[], originKey = activeKey): number => {
     if (files.length === 0 || opts.signal.aborted) return 0;
+    notePendingOrigin(originKey);
     const queued: PendingAttachment[] = [];
     const warnings: string[] = [];
     let count = getTotalAttachmentCountForKey(originKey);
@@ -2674,10 +2352,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       });
   };
 
-  const isTransientCommand = (val: string): boolean =>
-    parseSlashCommand(val) !== null
-    || ((val.startsWith('?') || val.startsWith('>')) && !val.includes('\n'))
-    || isLeadingTagQuery(val);
+  const isTransientCommand = isTransientCommandText;
 
   const currentProseText = (): string => {
     const val = box.value;
@@ -2727,12 +2402,26 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       opts.drafts.clear(activeKey);
       return;
     }
+    const prev = opts.drafts.get(activeKey);
+    const origin = prev.origin
+      ?? pendingOriginByKey.get(activeKey)
+      ?? (overrideKey === null ? opts.getDraftOrigin?.(target.peek(), activeKey) : undefined);
+    pendingOriginByKey.delete(activeKey);
+    if (
+      prev.text === text
+      && prev.selectionStart === selStart
+      && prev.selectionEnd === selEnd
+      && prev.attachments.length === attachments.length
+      && prev.attachments.every((a, i) => a.blobId === attachments[i]!.blobId)
+      && (prev.origin !== undefined || origin === undefined)
+    ) return;
     opts.drafts.set(activeKey, {
       text,
       attachments,
       selectionStart: selStart,
       selectionEnd: selEnd,
       updatedMs: Date.now(),
+      ...(origin ? { origin } : {}),
     });
   };
 
@@ -3038,9 +2727,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     nextPrefill: string,
     comp: WorkbenchComposerContribution | null | undefined,
     immediate = false,
+    omniKey = opts.omniDraftKey?.peek() || 'omni',
   ): void => {
     const commandsOnly = opts.composer !== undefined && comp === null;
-    const key = targetKey(t);
+    const routeKey = resolveKey(t, omniKey);
+    if (routeKey !== lastRouteKey) {
+      overrideKey = null;
+      lastRouteKey = routeKey;
+    }
+    const key = overrideKey ?? routeKey;
     const changed = key !== activeKey;
     if (changed) {
       const queued = pendingSendByKey.get(activeKey);
@@ -3101,7 +2796,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const t = target.value;
     const prefill = opts.contextPrefill?.value ?? '';
     const comp = opts.composer ? opts.composer.value : undefined;
-    untrack(() => applyTargetUi(t, prefill, comp));
+    const ok = opts.omniDraftKey?.value || 'omni';
+    untrack(() => applyTargetUi(t, prefill, comp, false, ok));
   });
   const stopProviders = effect(syncProviders);
   const stopQueue = effect(() => {
@@ -3206,6 +2902,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   };
 
   // Capture Enter on unrecognized /command (leak guard) and attachment-only submit.
+  let inpComposing = false;
   const inp = box.inputElement;
   if (inp) {
     inp.addEventListener('select', () => {
@@ -3243,7 +2940,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       popObs.observe(inp, { attributes: true, attributeFilter: ['aria-expanded'] });
       opts.signal.addEventListener('abort', () => popObs.disconnect(), { once: true });
     }
-    let inpComposing = false;
     inp.addEventListener('compositionstart', () => { inpComposing = true; }, { signal: opts.signal });
     inp.addEventListener('compositionend', () => { inpComposing = false; }, { signal: opts.signal });
     inp.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -3309,9 +3005,16 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     restoreTarget: WorkbenchOmniboxTarget,
     body: string,
     atts: readonly OmniboxAttachment[],
+    explicitKey?: string,
   ): void => {
-    const key = targetKey(restoreTarget);
-    const merged = mergeRestoredDraft(opts.drafts.get(key), body, atts);
+    const key = explicitKey ?? resolveKey(restoreTarget);
+    const merged = mergeRestoredDraft(
+      opts.drafts.get(key),
+      body,
+      atts,
+      Date.now(),
+      opts.getDraftOrigin?.(restoreTarget, key),
+    );
     opts.drafts.set(key, merged);
     if (atts.length > 0) opts.onRestoreAttachments?.(atts, key);
     if (key === activeKey) loadDraftForKey(key);
@@ -3343,6 +3046,42 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   });
   attachPickerRef = attachPicker;
 
+  if (sendBtn && opts.onOpenDrafts) {
+    const actions = sendBtn.parentElement;
+    if (actions) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'imp-wb-drafts-btn';
+      btn.dataset['part'] = 'drafts-trigger';
+      btn.hidden = true;
+      btn.appendChild(createIconEl(doc, 'edit', 'sm'));
+      const syncBtn = (): void => {
+        const n = countOmniboxDrafts(opts.drafts.snapshot());
+        btn.hidden = n === 0;
+        if (n > 0) {
+          btn.dataset['count'] = n > 99 ? '99+' : String(n);
+          const lbl = `Drafts (${n} saved)`;
+          btn.setAttribute('aria-label', lbl);
+          btn.title = lbl;
+        }
+        if (opts.view.peek() === DRAFTS_PAGE_ID) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+      };
+      btn.addEventListener('pointerdown', (ev) => { if (ev.button === 0) opts.onDraftsIntent?.(); }, { passive: true, signal: opts.signal });
+      btn.addEventListener('click', () => { opts.onOpenDrafts?.(); }, { signal: opts.signal });
+      const anchor = opts.draftsTriggerAnchor;
+      if (anchor?.parentElement) {
+        btn.classList.add('imp-wb-icon-btn');
+        anchor.parentElement.insertBefore(btn, anchor);
+      } else {
+        actions.insertBefore(btn, actions.firstChild);
+      }
+      const offSub = opts.drafts.subscribe(syncBtn);
+      const stopView = effect(() => { void opts.view.value; untrack(syncBtn); });
+      opts.signal.addEventListener('abort', () => { offSub(); stopView(); btn.remove(); }, { once: true });
+    }
+  }
+
   if (sendBtn) {
     box.addEventListener('imp-input', syncSendForAttachments, { signal: opts.signal });
     if (typeof MutationObserver === 'function') {
@@ -3352,13 +3091,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       sendObs.observe(sendBtn, { attributes: true, attributeFilter: ['disabled', 'data-ready'] });
       opts.signal.addEventListener('abort', () => sendObs.disconnect(), { once: true });
     }
+    const takeAttFocus = attachSendFocusGuard(sendBtn, () => box.inputElement, opts.signal, () => box.mode === 'dock' && !box.popupOpen);
     // Capture phase runs ahead of <imp-omnibox>'s attachPress bubble listener, which otherwise
     // swallows clicks while text is empty even when draft attachments are ready to send.
     sendBtn.addEventListener('click', (ev) => {
       if (!box.loading && box.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        submitMessage('');
+        const keep = (takeAttFocus() && ev.detail > 0) || (box.inputElement !== null && doc.activeElement === box.inputElement);
+        submitMessage('', keep);
       }
     }, { capture: true, signal: opts.signal });
   }
@@ -3370,6 +3111,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     rawValue: string,
     sentAttachments: readonly OmniboxAttachment[],
     taskReplyCommandId = '',
+    sourceView?: string,
   ): void => {
     const trimmed = rawValue.trim();
     const body = rawValue.startsWith(' /') ? rawValue.slice(1) : trimmed;
@@ -3377,7 +3119,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
     const onDispatchFailure = (reason: string): void => {
       if (opts.signal.aborted) return;
-      restoreDraftIntoTarget(curTarget, body, sentAttachments);
+      restoreDraftIntoTarget(curTarget, body, sentAttachments, curKey);
       toast({
         title: `Send failed: ${reason || 'rejected'}`,
         tone: 'danger',
@@ -3401,6 +3143,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
               body,
               mentions: [...mentions],
               attachments: [...sentAttachments],
+              ...(sourceView ? { sourceView } : {}),
             },
             { source: 'omnibox', target: box },
           );
@@ -3409,7 +3152,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         if (typeof enqueue === 'function') {
           return enqueueReplySend(
             { outbox: opts.state.outbox, enqueue: (tx) => enqueue.call(opts.state, tx) },
-            { target: curTarget, body, mentions, attachments: sentAttachments },
+            { target: curTarget, body, mentions, attachments: sentAttachments, ...(sourceView ? { sourceView } : {}) },
           ).then((entry) => ({ ok: true, value: { clientOpId: entry.clientOpId, status: entry.status } }));
         }
       }
@@ -3423,6 +3166,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           mentions: [...mentions],
           attachments: [...sentAttachments],
           ...(replyTo ? { replyTo } : {}),
+          ...(sourceView ? { sourceView } : {}),
         },
         { source: 'omnibox', target: box },
       );
@@ -3471,7 +3215,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }
   };
 
-  const submitMessage = (rawValue: string): boolean => {
+  const submitMessage = (rawValue: string, keepFocus = false, capturedSourceView?: string | null): boolean => {
     const slash = parseSlashCommand(rawValue);
     if (slash !== null) {
       void runDirectSlash(slash);
@@ -3482,7 +3226,9 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       return false;
     }
     const curTarget = target.peek();
-    const curKey = targetKey(curTarget);
+    const curKey = activeKey;
+    const rawView = capturedSourceView === undefined ? opts.view.peek() : capturedSourceView;
+    const sourceView = isValidSourceView(rawView) ? rawView : undefined;
     const taskReplyCommandId = curTarget.kind === 'task' ? (opts.taskReplyCommandId?.peek() ?? '').trim() : '';
     if (countFailedForKey(curKey) > 0) {
       setHint('Retry or remove failed attachments before sending.');
@@ -3493,6 +3239,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       pendingSendByKey.set(curKey, {
         target: curTarget,
         ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
+        ...(sourceView ? { sourceView } : {}),
         rawValue,
       });
       setHint('');
@@ -3501,6 +3248,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }
     const trimmed = rawValue.trim();
     if (trimmed.length === 0 && attachments.length === 0) return false;
+    const wasFocused = keepFocus || (box.inputElement !== null && doc.activeElement === box.inputElement);
     pendingSendByKey.delete(curKey);
     box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
     const sentAttachments = [...attachments];
@@ -3519,14 +3267,29 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     setHint('');
     wrap.dataset['commandMode'] = 'false';
 
-    dispatchTargetMessage(comp, curTarget, curKey, rawValue, sentAttachments, taskReplyCommandId);
+    dispatchTargetMessage(comp, curTarget, curKey, rawValue, sentAttachments, taskReplyCommandId, sourceView);
 
-    // Dismiss soft keyboard cleanly after send (no deferred refocus).
-    box.inputElement?.blur();
-    if (desiredPrefill()) {
-      // Re-apply after <imp-omnibox>'s synchronous post-submit clear without refocusing.
+    // Keep focus and caret in the docked input when already focused (never steal when unfocused).
+    if (wasFocused && box.mode === 'dock') retainComposerFocus(box.inputElement, sendBtn);
+    if (overrideKey !== null || desiredPrefill()) {
+      // Re-apply after <imp-omnibox>'s synchronous post-submit clear without stealing focus or clobbering input.
       queueMicrotask(() => {
-        if (!opts.signal.aborted && activeKey === curKey && !box.value && isDraftEmpty(opts.drafts.get(curKey))) {
+        if (
+          opts.signal.aborted
+          || activeKey !== curKey
+          || box.value
+          || box.inputElement?.value
+          || inpComposing
+          || hasAnyActiveAttachment()
+        ) return;
+        if (overrideKey === curKey) {
+          overrideKey = null;
+          activeKey = resolveKey(target.peek());
+          lastRouteKey = activeKey;
+          wrap.dataset['targetKey'] = activeKey;
+          if (!isDraftEmpty(opts.drafts.get(activeKey))) { loadDraftForKey(activeKey); return; }
+        }
+        if (desiredPrefill() && isDraftEmpty(opts.drafts.get(activeKey))) {
           syncContextPrefill(desiredPrefill(), true);
         }
       });
@@ -3541,7 +3304,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (key === activeKey) {
       syncSendWaitUi();
       const val = isTransientCommand(box.value) ? queued.rawValue : box.value;
-      if (submitMessage(val)) {
+      const wasFocused = box.inputElement !== null && doc.activeElement === box.inputElement;
+      if (submitMessage(val, false, queued.sourceView ?? null)) {
         syncingTarget = true;
         try {
           if (box.value !== '') box.value = '';
@@ -3549,6 +3313,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           syncingTarget = false;
         }
         syncSendForAttachments();
+        if (wasFocused && box.mode === 'dock') retainComposerFocus(box.inputElement, sendBtn);
       }
       return;
     }
@@ -3560,14 +3325,18 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (val.trim().length === 0 && sentAttachments.length === 0) return;
     readyOrderByKey.delete(key);
     opts.drafts.clear(key);
-    dispatchTargetMessage(comp, queued.target, key, val, sentAttachments, queued.taskReplyCommandId ?? '');
+    dispatchTargetMessage(comp, queued.target, key, val, sentAttachments, queued.taskReplyCommandId ?? '', queued.sourceView);
   };
 
   box.addEventListener('imp-action', (ev: Event) => {
-    const detail = (ev as CustomEvent<{ id?: string; value?: string }>).detail;
+    const detail = (ev as CustomEvent<{ id?: string; value?: string; sourceView?: string }>).detail;
     if (!detail) return;
     if (detail.id === 'submit') {
-      const ok = submitMessage(typeof detail.value === 'string' ? detail.value : box.value);
+      const ok = submitMessage(
+        typeof detail.value === 'string' ? detail.value : box.value,
+        false,
+        typeof detail.sourceView === 'string' ? detail.sourceView : undefined,
+      );
       if (!ok) ev.preventDefault();
     }
   }, { signal: opts.signal });
@@ -3644,7 +3413,46 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       restoreDraftIntoTarget(restoreTarget, body, atts);
     },
     getDraftValue: () => box.value,
+    getActiveDraftKey: () => activeKey,
     flushActiveDraft: saveCurrentDraft,
+    activateDraft(key, shouldFocus = true) {
+      const rk = resolveKey(target.peek());
+      if (key !== activeKey) saveCurrentDraft();
+      lastRouteKey = rk;
+      overrideKey = key === rk ? null : key;
+      activeKey = key;
+      wrap.dataset['targetKey'] = key;
+      loadDraftForKey(key);
+      if (shouldFocus) {
+        const el = box.inputElement;
+        if (el) {
+          const [s, e] = savedSel;
+          pendingDraftSel = null;
+          box.openAndFocus();
+          el.setSelectionRange(s, e);
+        }
+      }
+    },
+    clearDraftOverride() {
+      if (overrideKey === null) return;
+      saveCurrentDraft();
+      overrideKey = null;
+      activeKey = resolveKey(target.peek());
+      lastRouteKey = activeKey;
+      wrap.dataset['targetKey'] = activeKey;
+      loadDraftForKey(activeKey);
+    },
+    resetActiveDraft(key) {
+      if (key !== undefined && key !== activeKey) return;
+      if (key === undefined) {
+        overrideKey = null;
+        pendingOriginByKey.clear();
+        activeKey = resolveKey(target.peek());
+        lastRouteKey = activeKey;
+        wrap.dataset['targetKey'] = activeKey;
+      }
+      loadDraftForKey(activeKey);
+    },
     isKeyFocused(key) {
       const inp = box.inputElement;
       return key === activeKey && Boolean(inp && doc.activeElement === inp);
@@ -3670,7 +3478,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
 const ATTACHMENT_LIST_LIMIT = 50;
 const ATTACHMENT_SEARCH_DEBOUNCE_MS = 120;
-const DEFAULT_ATTACHMENT_SOURCE_ORDER = 100;
 const RECENT_PREFETCH_THROTTLE_MS = 10_000;
 const RECENT_POINTERDOWN_COALESCE_MS = 250;
 const RECENT_EAGER_PREVIEW_COUNT = 4;
@@ -3678,7 +3485,7 @@ const RECENT_PREFETCH_THUMB_COUNT = 4;
 const RECENT_PREFETCH_THUMB_SCAN = 6;
 const RECENT_PREFETCH_THUMB_CONCURRENCY = 2;
 const MAX_RECENT_IMAGE_DIM = 8192;
-const CANONICAL_THUMB_URL_RE = /^(?:\/[A-Za-z0-9._-]+)*\/api\/blobs\/([0-9a-f]{64})\?w=(320|640)$/;
+const CANONICAL_THUMB_URL_RE = /^(?:\/[A-Za-z0-9._-]+)*\/api\/blobs\/([0-9a-f]{64})\?(?:w=(320|640)|thumb=1(?:&w=(320|640))?)$/;
 const DOWNSCALE_MAX_EDGE_PX = 2560;
 const TRAY_CHROME_INLINE_PX = 18;
 
@@ -3891,19 +3698,6 @@ export interface PrefetchNetworkEnv {
       readonly type?: string;
     } | null;
   } | null | undefined;
-}
-
-/** Returns `true` when speculative attach-tray prefetch is allowed (online, visible, non-saveData, non-2g). */
-export function canPrefetchRecentAttachments(env: PrefetchNetworkEnv = {}): boolean {
-  if (env.online === false || env.hidden === true) return false;
-  const nav = env.navigator;
-  if (nav?.onLine === false) return false;
-  const conn = nav?.connection;
-  if (conn) {
-    if (conn.saveData === true || conn.type === 'none') return false;
-    if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g') return false;
-  }
-  return true;
 }
 
 /** Parses and validates a server or cached recent-attachment record, rejecting unsafe IDs/secrets. */
@@ -4250,6 +4044,8 @@ export async function maybeDownscaleOversizedImage(
   try {
     const img = doc.createElement('img');
     img.decoding = 'async';
+    img.width = 1;
+    img.height = 1;
     await new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
         img.removeAttribute('src');
@@ -4393,86 +4189,6 @@ export function formatAttachmentSize(bytes: number): string {
   return `${mib >= 10 ? Math.round(mib) : mib.toFixed(1)} MiB`;
 }
 
-/** Parses a server-provided `[[ui.attachment_sources]]` JSON descriptor, returning `null` if invalid. */
-export function parseAttachmentSourceDescriptor(raw: unknown): OmniboxAttachmentSource | null {
-  if (!isPlainRecord(raw)) return null;
-  const plugin = typeof raw['plugin'] === 'string' ? raw['plugin'].trim() : '';
-  const id = typeof raw['id'] === 'string' ? raw['id'].trim() : '';
-  const label = typeof raw['label'] === 'string' ? raw['label'].trim() : '';
-  if (!plugin || !id || !label) return null;
-  const browse = raw['browse'] !== false;
-  const upload = raw['upload'] === true;
-  if (!browse && !upload) return null;
-  const key = `${plugin}:${id}`;
-  const description = typeof raw['description'] === 'string' && raw['description'].trim()
-    ? raw['description'].trim()
-    : undefined;
-  const icon = typeof raw['icon'] === 'string' && raw['icon'].trim()
-    ? raw['icon'].trim()
-    : 'file';
-  const group = typeof raw['group'] === 'string' && raw['group'].trim()
-    ? raw['group'].trim()
-    : undefined;
-  const accept = typeof raw['accept'] === 'string' && raw['accept'].trim()
-    ? raw['accept'].trim()
-    : undefined;
-  const maxBytes = typeof raw['maxBytes'] === 'number' && Number.isFinite(raw['maxBytes']) && raw['maxBytes'] > 0
-    ? Math.min(Math.floor(raw['maxBytes']), MAX_SOURCE_ATTACHMENT_BYTES)
-    : MAX_SOURCE_ATTACHMENT_BYTES;
-  const order = typeof raw['order'] === 'number' && Number.isFinite(raw['order'])
-    ? raw['order']
-    : DEFAULT_ATTACHMENT_SOURCE_ORDER;
-  return Object.freeze({
-    key,
-    plugin,
-    id,
-    label,
-    ...(description ? { description } : {}),
-    icon,
-    ...(group ? { group } : {}),
-    browse,
-    upload,
-    ...(accept ? { accept } : {}),
-    maxBytes,
-    order,
-  });
-}
-
-/**
- * Merges declarative manifest attachment sources with UI-contributed sources (UI entries override
- * matching `plugin:id` keys), filters out disabled plugins and groups, and sorts deterministically.
- */
-export function mergeAttachmentSources(
-  manifestSources: readonly OmniboxAttachmentSource[],
-  pluginSources: readonly OmniboxAttachmentSource[],
-  disabledPlugins: readonly string[],
-): readonly OmniboxAttachmentSource[] {
-  const disabled = new Set(disabledPlugins.map((s) => s.trim()).filter(Boolean));
-  const byKey = new Map<string, OmniboxAttachmentSource>();
-  const consider = (src: OmniboxAttachmentSource, override: boolean): void => {
-    if (!src.plugin || !src.id || !src.label) return;
-    if (disabled.has(src.plugin)) return;
-    if (src.group && disabled.has(src.group)) return;
-    const key = `${src.plugin}:${src.id}`;
-    if (!override && byKey.has(key)) return;
-    byKey.set(key, src.key === key ? src : Object.freeze({ ...src, key }));
-  };
-  for (const s of manifestSources) consider(s, false);
-  for (const s of pluginSources) consider(s, true);
-  const out = [...byKey.values()];
-  out.sort((a, b) => {
-    const oa = a.order ?? DEFAULT_ATTACHMENT_SOURCE_ORDER;
-    const ob = b.order ?? DEFAULT_ATTACHMENT_SOURCE_ORDER;
-    if (oa !== ob) return oa - ob;
-    const la = a.label.toLowerCase();
-    const lb = b.label.toLowerCase();
-    if (la !== lb) return la < lb ? -1 : 1;
-    if (a.plugin !== b.plugin) return a.plugin < b.plugin ? -1 : 1;
-    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
-  });
-  return Object.freeze(out);
-}
-
 function createIconEl(doc: Document, name: string | undefined, size: 'sm' | 'md' | 'lg' = 'md'): ImpIcon {
   const el = doc.createElement('imp-icon') as ImpIcon;
   el.name = name && hasIcon(name) ? name : 'file';
@@ -4587,7 +4303,8 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   const actions = sendBtn.parentElement ?? bar;
 
   const pickerId = 'workbench-omnibox-attach-picker';
-  const attachBtn = doc.createElement('button');
+  const existingAttach = actions.querySelector<HTMLButtonElement>(':scope > button.imp-wb-attach-btn[data-part="attach"]');
+  const attachBtn = existingAttach ?? doc.createElement('button');
   attachBtn.type = 'button';
   attachBtn.className = 'imp-wb-attach-btn';
   attachBtn.dataset['part'] = 'attach';
@@ -4596,8 +4313,10 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   attachBtn.setAttribute('aria-expanded', 'false');
   attachBtn.setAttribute('aria-controls', pickerId);
   attachBtn.title = 'Attach';
-  attachBtn.hidden = true;
-  attachBtn.appendChild(createIconEl(doc, 'paperclip', 'md'));
+  if (!existingAttach) {
+    attachBtn.hidden = true;
+    attachBtn.appendChild(createIconEl(doc, 'paperclip', 'md'));
+  }
 
   const placeAttachBtn = (): void => {
     const micBtn = actions.querySelector<HTMLElement>('[data-part="mic"]');
@@ -7518,6 +7237,12 @@ export interface WorkbenchPageSearchOptions {
   readonly signal: AbortSignal;
 }
 
+/** Options for {@link WorkbenchPageSearchController.clearFilter}. */
+export interface WorkbenchClearFilterOptions {
+  readonly restoreFocus?: boolean;
+  readonly reason?: FilterBoxClearReason;
+}
+
 /** Controller wiring page-scoped search, `#` tags & active-filter pills onto the docked `<imp-omnibox>`. */
 export interface WorkbenchPageSearchController {
   readonly provider: OmniboxProvider;
@@ -7528,6 +7253,9 @@ export interface WorkbenchPageSearchController {
   toggle(req?: WorkbenchPageSearchRequest): void;
   close(restoreFocus?: boolean): void;
   refresh(): void;
+  hasFilterController(root?: HTMLElement | null): boolean;
+  hasActiveFilter(root?: HTMLElement | null): boolean;
+  clearFilter(root?: HTMLElement | null, opts?: WorkbenchClearFilterOptions): boolean;
 }
 
 /** Options for {@link buildWorkbenchTagItems}. */
@@ -7541,26 +7269,15 @@ export interface WorkbenchTagItemsOptions {
   readonly onFallbackSearch?: (tag: string) => void;
 }
 
-const PAGE_SEARCH_PROVIDER_ID = 'workbench.page-search' as const;
-const PAGE_TAGS_PROVIDER_ID = 'workbench.omnibox.tags' as const;
 const WORKBENCH_TAG_EXCLUDE: SearchTagExclude = Object.freeze({
   tags: new Set(['channel', 'plugin_channel']),
   prefixes: Object.freeze(['channel:']),
 });
 
-const findScopeFilterBox = (root: HTMLElement | null): ImpFilterBox | null =>
-  root?.querySelector?.<ImpFilterBox>('imp-filter-box') ?? null;
-
 const readScopeQuery = (src: PageSearchSource | null, fb: ImpFilterBox | null): string => {
   const fromSrc = src?.getFilter?.();
   if (typeof fromSrc === 'string') return fromSrc.trim();
   return typeof fb?.value === 'string' ? fb.value.trim() : '';
-};
-
-const clearScopeFilter = (src: PageSearchSource | null, fb: ImpFilterBox | null): void => {
-  if (src?.clearFilter) src.clearFilter();
-  else if (fb) fb.clear('button');
-  else if (src?.applyFilter) src.applyFilter('');
 };
 
 const isFocusableTrigger = (el: HTMLElement | null): el is HTMLElement =>
@@ -8680,6 +8397,13 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     pillMap.clear();
   }, { once: true });
 
+  const { hasFilterController, hasActiveFilter, clearFilter } = createScopeFilterOps(
+    opts,
+    readVisibleScopes,
+    bumpFilterRev,
+    () => syncActiveFiltersNow(),
+  );
+
   return {
     provider,
     tagProvider,
@@ -8689,5 +8413,29 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     toggle,
     close,
     refresh: () => activeSession?.refresh(),
+    hasFilterController,
+    hasActiveFilter,
+    clearFilter,
   };
 }
+
+registerOmniboxModule({
+  mountWorkbenchOmnibox,
+  createWorkbenchPageSearch,
+  revealPageSearchTarget,
+  createDraftStore,
+  createBrowserDraftPersistence,
+  createBlobUploadExecutor,
+  createReplySendExecutor,
+  createConcurrencyLimiter,
+  classifyAttachmentPreviewKind,
+  isRetryableUploadError,
+  isVisibleOmniboxDraft,
+  normalizeDraftOrigin,
+  parseRecentAttachment,
+  mergeRecentAttachments,
+  stageDraftAttachment,
+  removeStagedDraftAttachment,
+  releaseDraftAttachmentPins,
+  prepareStagedAttachmentsForSend,
+});

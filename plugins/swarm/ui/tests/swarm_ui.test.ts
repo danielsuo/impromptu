@@ -1400,11 +1400,11 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     assert.equal(swarm.SWARM_AGENTS_PET_MANIFEST.capabilities.writes, undefined);
     assert.deepEqual(
       swarm.SWARM_FEED_MANIFEST.capabilities.writes,
-      ['message', 'channel:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
+      ['message', 'channel:*', 'view:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
     );
     assert.deepEqual(
       swarm.SWARM_THREAD_MANIFEST.capabilities.writes,
-      ['message', 'channel:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
+      ['message', 'channel:*', 'view:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
     );
 
     const transport = createMemoryTransport({ storeId: 'default' });
@@ -2602,15 +2602,17 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       const rxB = createSwarmReactionsController({ host: makeHostStub(), state: guardB, getSelfId: () => 'alice', signal: acB.signal });
       await new Promise((r) => setTimeout(r, 15));
 
-      // P1.2: both table queries request explicit orderBy and limit=5000 (not default 500).
+      // P1.2 + M0.1: standalone message_reactions query requests explicit orderBy and bounded limit=200
+      // (never 5,001-row boot dumps), while reaction_catalog stays lazy until a custom key or picker needs it.
       const rxRead = seenTableReads.find((r) => r.table === 'message_reactions');
-      const catRead = seenTableReads.find((r) => r.table === 'reaction_catalog');
       assert.ok(rxRead, 'expected message_reactions queryTable read');
       assert.deepEqual(JSON.parse(JSON.stringify(rxRead.orderBy)), [{ col: 'created_at', dir: 'desc' }]);
-      assert.equal(rxRead.limit, 5000);
-      assert.ok(catRead, 'expected reaction_catalog queryTable read');
-      assert.deepEqual(JSON.parse(JSON.stringify(catRead.orderBy)), [{ col: 'sort_order', dir: 'asc' }]);
-      assert.equal(catRead.limit, 5000);
+      assert.equal(rxRead.limit, 200);
+      assert.equal(
+        seenTableReads.find((r) => r.table === 'reaction_catalog'),
+        undefined,
+        'reaction_catalog must not fire eagerly before picker open or unresolved custom reaction',
+      );
 
       // P1.1a: rapid add -> remove BEFORE SSE delta echo arrives (0 CAS conflicts, empty outbox).
       tabA.setHold(true);
@@ -5622,14 +5624,16 @@ describe('Generic ephemeral role-pool rows, detail & HTTP client (task-6370)', (
   });
 
   it('clears rolePools and discards stale in-flight fetches on store switch, store reset, and mutation', async () => {
-    const [{ batch, signal }, { createAgentsSyncController }] = await Promise.all([
+    const [{ batch, signal }, { createPluginSyncSignal }, { createAgentsSyncController }] = await Promise.all([
       import('../../../../ui/core/reactive.ts'),
+      import('../../../../ui/core/mount.ts'),
       import('../agent_sync.ts'),
     ]);
     type SyncOpts = Parameters<typeof createAgentsSyncController>[0];
     type PoolsRes = { ok: true; data: ReturnType<typeof mkSnap> } | { ok: false; status: number; error: string };
     const pending: Array<{ store: string; resolve: (r: PoolsRes) => void }> = [];
     const syncSig = signal({ storeId: 'store-a', phase: 'live', lastSeq: 10 });
+    const pluginSync = createPluginSyncSignal(syncSig as never);
     const paramsSig = signal<Record<string, string>>({ view: 'agents', store_id: 'store-a' });
     const actorsQuery = signal<{ items: readonly NodeRecord[]; completeness: string }>({ items: [], completeness: 'complete' });
     const ac = new AbortController();
@@ -5642,7 +5646,7 @@ describe('Generic ephemeral role-pool rows, detail & HTTP client (task-6370)', (
       ctx: {
         signal: ac.signal,
         owner: { id: 'test:agents', onError(e: unknown) { throw e; } },
-        state: { sync: syncSig },
+        state: { sync: pluginSync },
       } as unknown as SyncOpts['ctx'],
       doc: { visibilityState: 'visible' } as unknown as Document,
       api: {
@@ -6674,11 +6678,15 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     await flush();
     assert.equal(store.values.peek().has('m1\0👍'), false);
 
-    // Store seq regression (reset) clears prior snapshot entries and bumps generations, preserving a post-reset tap.
+    // Store epoch bump (projected from seq regression / wipe by createPluginSyncSignal) clears prior snapshot entries
+    // and bumps generations, preserving a post-reset tap without exposing raw lastSeq to plugins.
+    const { createPluginSyncSignal } = await import('@imp/core/mount.js');
+    const pluginSync = createPluginSyncSignal(syncSig);
     store.generations.set('m2\0🔥', 1);
     store.set('m2\0🔥', { desired: true });
-    store.checkReset({ storeId: 's1', lastSeq: 12 }, ac.signal);
-    store.checkReset({ storeId: 's1', lastSeq: 1 }, ac.signal);
+    store.checkReset(pluginSync.value, ac.signal);
+    syncSig.value = { ...syncSig.peek(), lastSeq: 1 };
+    store.checkReset(pluginSync.value, ac.signal);
     assert.equal(store.generations.get('m2\0🔥'), 2);
     store.set('m3\0🎉', { desired: true });
     await flush();
@@ -7120,10 +7128,10 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.deepEqual(
       buildChatFilterShortcuts({ unread: true, mentions: false, working: false, waiting: false }, { unread: 2, mentions: 1, working: 0, waiting: 0 }),
       [
-        { id: 'unread', label: 'Unread', icon: 'inbox', active: true, count: 2 },
-        { id: 'mentions', label: 'Mentions', icon: 'message-circle', active: false, count: 1 },
+        { id: 'unread', label: 'Unread', icon: 'mail', active: true, count: 2 },
+        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false, count: 1 },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
-        { id: 'waiting', label: 'Waiting on me', icon: 'user', active: false },
+        { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: false },
       ],
     );
 
@@ -7342,7 +7350,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
       readonly tagName: string;
       readonly ownerDocument: FakeDoc;
       className = '';
-      textContent = '';
+      private ownText = '';
       title = '';
       hidden = false;
       isConnected = true;
@@ -7366,7 +7374,28 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
         this.children.push(child);
         return child;
       }
+      insertBefore(child: FakeEl, ref: FakeEl | null): FakeEl {
+        if (child.parentElement) child.remove();
+        child.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child); else this.children.push(child);
+        return child;
+      }
       append(...nodes: FakeEl[]): void { for (const n of nodes) this.appendChild(n); }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.ownText = '';
+        this.append(...nodes);
+      }
+      get textContent(): string {
+        return this.children.length > 0 ? this.children.map((c) => c.textContent).join('') : this.ownText;
+      }
+      set textContent(v: string) {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.ownText = v;
+      }
       removeChild(child: FakeEl): FakeEl { child.remove(); return child; }
       remove(): void {
         if (!this.parentElement) return;
@@ -7417,11 +7446,11 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     assert.doesNotMatch(fmtRead.ariaLabel, /unread/);
     const fmtUnread = msgBody.formatReplyBarMeta({ replyCount: 150, replyAuthors: ['lead'], lastReplyAt: now - 60_000 }, 120, now);
     assert.equal(fmtUnread.countLabel, '150 replies');
-    assert.equal(fmtUnread.badgeText, '99+ new');
+    assert.equal(fmtUnread.badgeText, '99+');
     assert.match(fmtUnread.ariaLabel, /^Open thread, 150 replies, 120 unread, from lead,/);
     const fmtClamped = msgBody.formatReplyBarMeta({ replyCount: 2, replyAuthors: [], lastReplyAt: null }, 9, now);
     assert.equal(fmtClamped.unread, 2);
-    assert.equal(fmtClamped.badgeText, '2 new');
+    assert.equal(fmtClamped.badgeText, '2');
 
     const doc = new FakeDoc();
     const feedEl = doc.createElement('div');
@@ -7490,7 +7519,13 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     assert.equal(bar.findAll('swarm-reply-count')[0]!.textContent, '3 replies');
     const badge = bar.findAll('swarm-reply-unread')[0]!;
     assert.equal(badge.hidden, false);
-    assert.equal(badge.textContent, '1 new');
+    assert.equal(badge.textContent, '1');
+    assert.equal(badge.children[0]?.tagName, 'IMP-ICON');
+    assert.equal(badge.children[0]?.getAttribute('name'), 'mail');
+    assert.equal(badge.children[0]?.getAttribute('size'), '12');
+    assert.equal(badge.children[0]?.getAttribute('aria-hidden'), 'true');
+    assert.deepEqual(bar.children.map((c) => c.className), ['swarm-reply-unread', 'swarm-reply-count']);
+    const badgeIcon = badge.children[0]!;
     assert.equal(badge.getAttribute('aria-hidden'), 'true');
     assert.equal(art.dataset['hasUnread'], 'true');
     assert.equal(bar.dataset['hasUnread'], 'true');
@@ -7517,6 +7552,7 @@ describe('Thread unread vs. total reply count, watermarks & DOM preservation (ta
     projection.value = { graph: mkGraph([r2, r3, r4]), completeness: 'complete', selfId: 'jdoe' };
     assert.equal(handle.get('m1'), 1);
     assert.equal(bar.findAll('swarm-reply-unread')[0], badge, 'badge DOM node preserved across 1 -> 0 -> 1');
+    assert.equal(badge.children[0], badgeIcon, 'badge icon DOM node preserved across 1 -> 0 -> 1');
     assert.equal(badge.hidden, false);
     doc.emit('imp-workbench-mark-read', { view: 'chat' });
     assert.equal(handle.get('m1'), 0);
@@ -8391,7 +8427,7 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
       id = '';
       hidden = false;
       open = false;
-      textContent = '';
+      private ownText = '';
       title = '';
       name = '';
       size = '';
@@ -8414,6 +8450,9 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
       toggleAttribute(k: string, force?: boolean) { const on = force ?? !this.attrs.has(k); if (on) this.attrs.set(k, ''); else this.attrs.delete(k); return on; }
       appendChild(c: MiniEl) { if (c.parentNode) c.remove(); c.parentNode = this; this.children.push(c); return c; }
       append(...cs: MiniEl[]) { for (const c of cs) this.appendChild(c); }
+      replaceChildren(...cs: MiniEl[]) { for (const c of this.children) c.parentNode = null; this.children.length = 0; this.ownText = ''; this.append(...cs); }
+      get textContent(): string { return this.children.length > 0 ? this.children.map((c) => c.textContent).join('') : this.ownText; }
+      set textContent(v: string) { for (const c of this.children) c.parentNode = null; this.children.length = 0; this.ownText = v; }
       insertBefore(c: MiniEl, ref: MiniEl | null) {
         if (!ref) return this.appendChild(c);
         if (c.parentNode) c.remove();
@@ -8575,6 +8614,11 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.equal(fwBadge.tone, 'neutral');
     assert.equal(fwBadge.variant, 'soft');
     assert.equal(fwBadge.textContent, '2');
+    assert.equal(fwBadge.children[0]?.tagName, 'IMP-ICON');
+    assert.equal(fwBadge.children[0]?.getAttribute('name'), 'mail');
+    assert.equal(fwBadge.children[0]?.getAttribute('size'), '12');
+    assert.equal(fwBadge.children[0]?.getAttribute('aria-hidden'), 'true');
+    const fwBadgeIcon = fwBadge.children[0]!;
     assert.equal(fwRow.getAttribute('aria-label'), 'imp::flywheel, muted, 2 unread — Flywheel');
 
     // Live SSE root + reply on muted channel keep badge/dot unchanged while accumulating unread; unmuted bumps.
@@ -8584,6 +8628,7 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.equal(lastAct()['indicatorCount'], 1);
     assert.equal(list.getUnread('imp::flywheel'), 4);
     assert.equal(fwBadge.textContent, '4');
+    assert.equal(fwBadge.children[0], fwBadgeIcon, 'channel unread icon preserved on live SSE bump');
     assert.equal(rowOf('imp::flywheel'), fwRow);
     nodes.push(mkMsg('d2', 9, 'design'));
     syncGraph();
@@ -9848,14 +9893,16 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(uMarked.get('imp::flywheel'), 2);
 
     // Breadcrumb & view-action badge metadata.
-    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 5.9), [{ label: 'main', badge: 5 }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 5.9), [{ label: 'main', badge: 5, badgeIcon: 'mail' }]);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 0), [{ label: 'main' }]);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1' }, 'main', 5), [
       { label: 'main', patch: { channel: '', thread: '' } },
       { label: 't1' },
     ]);
     assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 0, 4).badgeCount, 4);
+    assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 0, 4).badgeIcon, 'mail');
     assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 2, 0).badgeCount, undefined);
+    assert.equal(ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 2, 0).badgeIcon, undefined);
 
     // markSummariesRead covers summaries at or above headSeq without bumping base > headSeq.
     const bus2 = {};
@@ -12863,7 +12910,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     readonly tagName: string;
     readonly ownerDocument: MiniDoc;
     className = '';
-    textContent = '';
+    private ownText = '';
     title = '';
     tone = '';
     variant = '';
@@ -12902,6 +12949,20 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
       return child;
     }
     append(...nodes: MiniEl[]): void { for (const n of nodes) this.appendChild(n); }
+    replaceChildren(...nodes: MiniEl[]): void {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.ownText = '';
+      this.append(...nodes);
+    }
+    get textContent(): string {
+      return this.children.length > 0 ? this.children.map((c) => c.textContent).join('') : this.ownText;
+    }
+    set textContent(v: string) {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.ownText = v;
+    }
     remove(): void {
       if (!this.parentElement) return;
       this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
@@ -13017,7 +13078,18 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.doesNotMatch(rxCss, /:scope\[data-(?:mentions-self|unread-mention)\]\s*\{[^}]*border-inline-start/);
   });
 
-  it('renders distinct @M vs N new badges with preserveDom across reply pills, thread header, channel rows & posts', async () => {
+  const assertIconBadge = (badge: MiniEl, icon: 'at-sign' | 'mail', count: string, label: string): MiniEl => {
+    assert.deepEqual(badge.children.map((c) => c.tagName), ['IMP-ICON', 'SPAN'], `${label}: [imp-icon, span]`);
+    const ic = badge.children[0]!;
+    assert.equal(ic.getAttribute('name'), icon, `${label}: icon name`);
+    assert.equal(ic.getAttribute('size'), '12', `${label}: icon size`);
+    assert.equal(ic.getAttribute('aria-hidden'), 'true', `${label}: icon aria-hidden`);
+    assert.equal(badge.getAttribute('dir'), 'ltr', `${label}: dir=ltr`);
+    assert.equal(badge.textContent, count, `${label}: numeric textContent`);
+    return ic;
+  };
+
+  it('renders distinct at-sign vs mail icon badges with preserveDom across reply pills, thread header, channel rows & posts', async () => {
     const [ment, msgBody, g, distStatus, reactive] = await Promise.all([
       import('../dist/mentions.js'),
       import('../dist/message_body.js'),
@@ -13034,13 +13106,17 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(ment.formatUnreadSummary(3, 1), '1 unread mention, 2 other unread');
 
     const mixed = msgBody.formatReplyBarMeta({ replyCount: 5, replyAuthors: ['lead'], lastReplyAt: null }, 3, now, 1);
-    assert.equal(mixed.mentionBadgeText, '@1');
-    assert.equal(mixed.badgeText, '2 new');
+    assert.equal(mixed.mentionBadgeText, '1');
+    assert.equal(mixed.badgeText, '2');
     assert.equal(mixed.ariaLabel, 'Open thread, 5 replies, 1 unread mention, 2 other unread, from lead');
     const onlyM = msgBody.formatReplyBarMeta({ replyCount: 2, replyAuthors: [], lastReplyAt: null }, 2, now, 9);
     assert.equal(onlyM.mentions, 2);
-    assert.equal(onlyM.mentionBadgeText, '@2');
+    assert.equal(onlyM.mentionBadgeText, '2');
     assert.equal(onlyM.badgeText, '');
+    const cappedBoth = msgBody.formatReplyBarMeta({ replyCount: 200, replyAuthors: ['lead'], lastReplyAt: null }, 200, now, 100);
+    assert.equal(cappedBoth.mentionBadgeText, '99+');
+    assert.equal(cappedBoth.badgeText, '99+');
+    assert.equal(cappedBoth.otherUnread, 100);
 
     // Live SSE reply pill: unread-only -> edit adds @alex at constant count -> mixed -> mark-read -> re-mention (preserveDom).
     const doc = new MiniDoc();
@@ -13099,16 +13175,20 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(art.getAttribute('aria-label'), null);
 
     const bar = art.findAll('swarm-reply-bar')[0]!;
+    const countSpan = bar.findAll('swarm-reply-count')[0]!;
+    const elOrder = (el: MiniEl) => el.children.filter((c) => c.tagName !== '#TEXT').map((c) => c.className);
     projection.value = { graph: mkG([msgNode('r2', 3, 'agent:w1', 'Plain', now + 2, { reply_to: 'm1' })]), completeness: 'complete', selfId: 'alex' };
     assert.equal(render(art), art);
     const uBadge = bar.findAll('swarm-reply-unread')[0]!;
     assert.equal(uBadge.tone, 'accent');
     assert.equal(uBadge.variant, 'soft');
-    assert.equal(uBadge.textContent, '1 new');
+    const uIcon = assertIconBadge(uBadge, 'mail', '1', 'reply unread-only');
     assert.equal(bar.findAll('swarm-reply-mention').length, 0);
     assert.equal(art.dataset['hasMention'], undefined);
+    assert.equal(bar.children.filter((c) => c.tagName === '#TEXT').length, 0, 'no spacer text nodes');
+    assert.deepEqual(elOrder(bar), ['swarm-reply-unread', 'swarm-reply-count']);
 
-    // Edit r2 to mention @alex at constant unread=1 -> counts signal & mounted pill flip to @1 in place.
+    // Edit r2 to mention @alex at constant unread=1 -> counts signal & mounted pill flip to at-sign 1 before unread & count.
     const prevCountsRef = handle.counts.peek();
     projection.value = { graph: mkG([msgNode('r2', 3, 'agent:w1', 'Ping @alex', now + 2, { reply_to: 'm1' })]), completeness: 'complete', selfId: 'alex' };
     assert.notEqual(handle.counts.peek(), prevCountsRef);
@@ -13116,12 +13196,16 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     const mBadge = bar.findAll('swarm-reply-mention')[0]!;
     assert.equal(mBadge.tone, 'warn');
     assert.equal(mBadge.variant, 'solid');
-    assert.equal(mBadge.textContent, '@1');
+    const mIcon = assertIconBadge(mBadge, 'at-sign', '1', 'reply mention promoted');
     assert.equal(uBadge.hidden, true);
+    assert.equal(uBadge.children[0], uIcon, 'hidden unread badge keeps mail icon');
+    assert.equal(uBadge.textContent, '');
     assert.equal(art.dataset['hasMention'], 'true');
-    assert.ok(bar.children.indexOf(mBadge) < bar.children.indexOf(uBadge), '@M precedes N new');
+    assert.equal(bar.findAll('swarm-reply-count')[0], countSpan);
+    assert.equal(bar.children.filter((c) => c.tagName === '#TEXT').length, 0, 'no spacer text nodes');
+    assert.deepEqual(elOrder(bar), ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count'], 'mention and unread precede reply count');
 
-    // Add a non-mention reply -> @1 + 1 new.
+    // Add a non-mention reply -> [at-sign 1] [mail 1] 3 replies.
     projection.value = {
       graph: mkG([
         msgNode('r2', 3, 'agent:w1', 'Ping @alex', now + 2, { reply_to: 'm1' }),
@@ -13131,16 +13215,20 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
       selfId: 'alex',
     };
     assert.equal(render(art), art);
-    assert.equal(mBadge.textContent, '@1');
+    assert.equal(assertIconBadge(mBadge, 'at-sign', '1', 'reply mixed mention'), mIcon);
+    assert.equal(countSpan.textContent, '3 replies');
     assert.equal(uBadge.hidden, false);
-    assert.equal(uBadge.textContent, '1 new');
+    assert.equal(assertIconBadge(uBadge, 'mail', '1', 'reply mixed unread'), uIcon);
+    assert.deepEqual(elOrder(bar), ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
 
-    // Mark thread read -> both hide; new mention reuses exact same DOM nodes.
+    // Mark thread read -> both hide; new mention reuses exact same DOM nodes and icons.
     distStatus.acquireThreadReadStore(bus).markThreadRead('m1', projection.peek().graph.repliesByRoot.get('m1')!);
     assert.equal(handle.get('m1'), 0);
     assert.equal(handle.getMentions('m1'), 0);
     assert.equal(mBadge.hidden, true);
     assert.equal(uBadge.hidden, true);
+    assert.equal(mBadge.children[0], mIcon);
+    assert.equal(uBadge.children[0], uIcon);
     assert.equal(art.dataset['hasMention'], undefined);
     projection.value = {
       graph: mkG([
@@ -13153,7 +13241,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     };
     assert.equal(bar.findAll('swarm-reply-mention')[0], mBadge);
     assert.equal(mBadge.hidden, false);
-    assert.equal(mBadge.textContent, '@1');
+    assert.equal(assertIconBadge(mBadge, 'at-sign', '1', 'reply re-mention'), mIcon);
     doc.emit('imp-workbench-mark-read', { view: 'chat' });
     assert.equal(mBadge.hidden, true);
 
@@ -13163,20 +13251,30 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     const tBadge = doc.createElement('imp-badge');
     hdr.appendChild(tBadge);
     const fmt = (n: number) => (n > 99 ? '99+' : String(n));
+    ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 0, fmt, 0);
+    assert.equal(tBadge.hidden, true);
+    assert.equal(tBadge.children.length, 0, 'zero-unread thread badge stays empty until first unread');
     ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 3, fmt, 1);
     const tMent = hdr.children[0]!;
     assert.equal(tMent.className, 'swarm-thread-mention');
     assert.equal(tMent.tone, 'warn');
     assert.equal(tMent.variant, 'solid');
-    assert.equal(tMent.textContent, '@1');
+    const tMentIcon = assertIconBadge(tMent, 'at-sign', '1', 'thread mention');
     assert.equal(tMent.getAttribute('aria-label'), '1 unread mention');
-    assert.equal(tBadge.textContent, '2 new');
+    const tUnreadIcon = assertIconBadge(tBadge, 'mail', '2', 'thread unread');
     assert.equal(tBadge.getAttribute('aria-label'), '2 other unread replies');
     assert.equal(wrap.dataset['mentionCount'], '1');
     ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 0, fmt, 0);
     assert.equal(tMent.hidden, true);
     assert.equal(tBadge.hidden, true);
+    assert.equal(tMent.children[0], tMentIcon, 'thread mention icon preserved on hide');
+    assert.equal(tBadge.children[0], tUnreadIcon, 'thread unread icon preserved on hide');
+    assert.equal(tMent.getAttribute('aria-label'), null);
+    assert.equal(tBadge.getAttribute('aria-label'), null);
     assert.equal(wrap.dataset['mentionCount'], '0');
+    ment.syncThreadUnreadBadge(tBadge as never, wrap as never, 120, fmt, 100);
+    assert.equal(assertIconBadge(tMent, 'at-sign', '99+', 'thread mention cap'), tMentIcon);
+    assert.equal(assertIconBadge(tBadge, 'mail', '20', 'thread unread resume'), tUnreadIcon);
 
     const row = doc.createElement('imp-row');
     const trailing = doc.createElement('span');
@@ -13195,10 +13293,10 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(cMent.className, 'swarm-channel-mention');
     assert.equal(cMent.tone, 'warn');
     assert.equal(cMent.variant, 'solid');
-    assert.equal(cMent.textContent, '@1');
+    const cMentIcon = assertIconBadge(cMent, 'at-sign', '1', 'channel mention');
     assert.equal(cBadge.tone, 'accent');
     assert.equal(cBadge.variant, 'soft');
-    assert.equal(cBadge.textContent, '3');
+    const cUnreadIcon = assertIconBadge(cBadge, 'mail', '3', 'channel unread');
     assert.equal(row.hasAttribute('data-has-mention'), true);
     assert.equal(row.getAttribute('aria-label'), 'main, 1 unread mention, 3 other unread — Direct chat.');
     ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 4, 1, fmt, true);
@@ -13224,7 +13322,134 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 0, 0, fmt, false);
     assert.equal(trailing.hidden, true);
     assert.equal(row.hasAttribute('data-muted'), false);
+    assert.equal(cMent.children[0], cMentIcon, 'channel mention icon preserved across mute/hide');
+    assert.equal(cBadge.children[0], cUnreadIcon, 'channel unread icon preserved across mute/hide');
+    ment.syncChannelRowBadges(entry, 'main', 'Direct chat.', 0, 0, fmt, false, 'Queued');
+    const pBadge = trailing.findAll('swarm-channel-pending')[0]!;
+    assert.equal(pBadge.children.length, 0, 'pending status badge stays plain text without icon');
+    assert.equal(pBadge.getAttribute('dir'), null);
+    assert.equal(pBadge.textContent, 'Queued');
     ac.abort();
+  });
+
+  it('orders reply-bar [mention, unread, count] across transitions & permutations with preserveDom & token gaps (task-369, task-fw-f9bdf956089ba15b)', async () => {
+    const ment = await import('../dist/mentions.js');
+    const now = 1_797_100_000_000;
+    const doc = new MiniDoc();
+    const art = doc.createElement('article');
+    const bar = doc.createElement('imp-button');
+    bar.className = 'swarm-reply-bar';
+    const count = doc.createElement('span');
+    count.className = 'swarm-reply-count';
+    bar.appendChild(count);
+    art.appendChild(bar);
+
+    const elOrder = () => bar.children.map((c) => c.className);
+    const visTokens = () => bar.children.filter((c) => !c.hidden).map((c) => {
+      const ic = c.children[0]?.tagName === 'IMP-ICON' ? c.children[0]!.getAttribute('name') : null;
+      return ic ? `${ic}:${c.textContent}` : c.textContent;
+    });
+    const update = (replyCount: number, unread: number, mentions: number) =>
+      ment.updateReplyBarEl(
+        art as never,
+        bar as never,
+        { replyCount, replyAuthors: ['lead'], lastReplyAt: null },
+        unread,
+        now,
+        mentions,
+      );
+
+    // (3, 0, 0) -> plain count, no badges mounted.
+    assert.equal(update(3, 0, 0), true);
+    assert.equal(update(3, 0, 0), false);
+    assert.deepEqual(elOrder(), ['swarm-reply-count']);
+    assert.deepEqual(visTokens(), ['3 replies']);
+    assert.equal(bar.getAttribute('aria-label'), 'Open thread, 3 replies, from lead');
+    assert.equal(bar.title, '3 replies · from lead');
+
+    // (3, 1, 1) -> [at-sign 1] before 3 replies (no spacer text nodes).
+    assert.equal(update(3, 1, 1), true);
+    const mBadge = bar.findAll('swarm-reply-mention')[0]!;
+    assert.equal(bar.findAll('swarm-reply-count')[0], count);
+    assert.deepEqual(elOrder(), ['swarm-reply-mention', 'swarm-reply-count']);
+    const mIcon = assertIconBadge(mBadge, 'at-sign', '1', 's1 mention');
+    assert.equal(mBadge.hidden, false);
+    assert.equal(mBadge.getAttribute('aria-hidden'), 'true');
+    assert.deepEqual(visTokens(), ['at-sign:1', '3 replies']);
+    assert.equal(bar.getAttribute('aria-label'), 'Open thread, 3 replies, 1 unread mention, from lead');
+    assert.equal(bar.title, '3 replies · 1 unread mention · from lead');
+
+    // (14, 6, 4) -> [at-sign 4], [mail 2], 14 replies (same count, mBadge & mIcon nodes).
+    assert.equal(update(14, 6, 4), true);
+    const uBadge = bar.findAll('swarm-reply-unread')[0]!;
+    assert.equal(bar.findAll('swarm-reply-mention')[0], mBadge);
+    assert.equal(bar.findAll('swarm-reply-count')[0], count);
+    assert.equal(assertIconBadge(mBadge, 'at-sign', '4', 's14 mention'), mIcon);
+    const uIcon = assertIconBadge(uBadge, 'mail', '2', 's14 unread');
+    assert.equal(uBadge.getAttribute('aria-hidden'), 'true');
+    assert.deepEqual(elOrder(), ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+    assert.deepEqual(visTokens(), ['at-sign:4', 'mail:2', '14 replies']);
+    assert.equal(bar.getAttribute('aria-label'), 'Open thread, 14 replies, 4 unread mentions, 2 other unread, from lead');
+    assert.equal(bar.title, '14 replies · 4 unread mentions, 2 other unread · from lead');
+    assert.equal(bar.children.length, 3, 'strictly 3 element children, zero spacer text nodes');
+    assert.equal(update(14, 6, 4), false);
+
+    // (120, 120, 100) -> [at-sign 99+], [mail 20], 120 replies; (200, 200, 100) -> [at-sign 99+], [mail 99+], 200 replies.
+    assert.equal(update(120, 120, 100), true);
+    assert.equal(bar.findAll('swarm-reply-mention')[0], mBadge);
+    assert.equal(bar.findAll('swarm-reply-count')[0], count);
+    assert.equal(bar.findAll('swarm-reply-unread')[0], uBadge);
+    assert.deepEqual(visTokens(), ['at-sign:99+', 'mail:20', '120 replies']);
+    assert.equal(update(200, 200, 100), true);
+    assert.deepEqual(visTokens(), ['at-sign:99+', 'mail:99+', '200 replies']);
+    assert.equal(mBadge.children[0], mIcon);
+    assert.equal(uBadge.children[0], uIcon);
+    assert.equal(bar.children.length, 3);
+
+    // (3, 0, 0) -> hides both badges without recreating nodes/icons or leaving extra children.
+    assert.equal(update(3, 0, 0), true);
+    assert.equal(mBadge.hidden, true);
+    assert.equal(mBadge.textContent, '');
+    assert.equal(mBadge.children[0], mIcon);
+    assert.equal(uBadge.hidden, true);
+    assert.equal(uBadge.textContent, '');
+    assert.equal(uBadge.children[0], uIcon);
+    assert.deepEqual(visTokens(), ['3 replies']);
+    assert.equal(bar.textContent, '3 replies');
+    assert.equal(art.dataset['hasMention'], undefined);
+    assert.equal(art.dataset['hasUnread'], undefined);
+    assert.equal(bar.children.length, 3);
+
+    // Every out-of-order permutation normalizes to [mention, unread, count] in place without recreation.
+    for (const perm of [
+      [mBadge, count, uBadge],
+      [count, mBadge, uBadge],
+      [count, uBadge, mBadge],
+      [uBadge, mBadge, count],
+      [uBadge, count, mBadge],
+    ]) {
+      bar.replaceChildren(...perm);
+      assert.equal(update(3, 2, 1), true);
+      assert.equal(bar.findAll('swarm-reply-mention')[0], mBadge);
+      assert.equal(bar.findAll('swarm-reply-unread')[0], uBadge);
+      assert.equal(bar.findAll('swarm-reply-count')[0], count);
+      assert.equal(mBadge.children[0], mIcon);
+      assert.equal(uBadge.children[0], uIcon);
+      assert.deepEqual(elOrder(), ['swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+      assert.deepEqual(visTokens(), ['at-sign:1', 'mail:1', '3 replies']);
+      assert.equal(update(3, 2, 1), false);
+    }
+
+    // Spacing uses --imp-space-2 tokens across reply bar, channel drawer trailing slot, and thread header.
+    const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
+    const threadCss = readFileSync(join(SWARM_UI_ROOT, 'thread.css'), 'utf8');
+    const replyRule = /\.swarm-reply-bar\s*\{([^}]*)\}/.exec(feedCss)?.[1] ?? '';
+    assert.match(replyRule, /\bgap:\s*var\(--imp-space-2\);/);
+    assert.doesNotMatch(replyRule, /\b\d+px\b|#[0-9a-fA-F]/);
+    const trailRule = /\[data-slot='trailing'\]\s*\{([^}]*)\}/.exec(feedCss)?.[1] ?? '';
+    assert.match(trailRule, /\bgap:\s*var\(--imp-space-2\);/);
+    assert.doesNotMatch(trailRule, /\b\d+px\b|#[0-9a-fA-F]/);
+    assert.match(threadCss, /\.swarm-thread-header\s*\{[^}]*\bgap:\s*var\(--imp-space-2\);/);
   });
 
   it('rolls up per-channel unread mentions across trackers, view-action/crumb, controller & mark-read (task-180/161)', async () => {
@@ -13288,7 +13513,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(meta.indicatorMentions, 1);
     assert.equal(meta.mentionBadgeCount, 2);
     assert.equal(meta.ariaLabel, 'Chat, channel main, 1 unread mention, 1 other unread in other channels, open channels');
-    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 4, 2), [{ label: 'main', badge: 4, mentionBadge: 2 }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 4, 2), [{ label: 'main', badge: 4, badgeIcon: 'mail', mentionBadge: 2 }]);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1', mentionBadge: 1 }, 'main'), [
       { label: 'main', patch: { channel: '', thread: '' } },
       { label: 't1', mentionBadge: 1 },
@@ -13533,6 +13758,9 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     };
     const soloM1 = lastViewAct()['mentionBadgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
     const soloU1 = lastViewAct()['badgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
+    assert.equal(hasIcon('mail'), true, 'mail unread icon must exist in ICON_GLYPHS');
+    assert.equal(hasIcon('at-sign'), true, 'at-sign mention icon must exist in ICON_GLYPHS');
+    assert.equal(lastViewAct()['badgeIcon'], 'mail', 'solo root keeps mail badgeIcon when unread toggle is bound (incl. 0 pressed)');
     assert.equal(soloM1.pressed, false);
     assert.equal(soloU1.pressed, false);
     assert.notEqual(soloM1.ariaLabel, soloU1.ariaLabel);
@@ -13550,6 +13778,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     const multiVis = ch.buildVisibleChannels(reg, []);
     ctrl.syncCrumb('main', multiVis);
     const leafAct = lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string; onActivate: () => void }>;
+    assert.equal((leafAct as Record<string, unknown>)['badgeIcon'], 'mail', 'leaf action carries mail badgeIcon at 0 unread');
     assert.equal(leafAct['mentionBadgeAction']!.pressed, true);
     assert.equal(leafAct['badgeAction']!.pressed, false);
     const busCounts = new Map<string, number>([['main', 5]]);
@@ -13558,7 +13787,9 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     const emitThread = ch.createThreadCrumbEmitter(host, bus, () => multiVis);
     emitThread(['t-1'], 'main', 2, 'Thread 1', 1);
     emitThread([], 'main', 2, '');
+    assert.equal(lastDetailSeg()!['badgeIcon'], 'mail', 'thread close restores segment mail badgeIcon');
     const restoredAct = lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string }>;
+    assert.equal((restoredAct as Record<string, unknown>)['badgeIcon'], 'mail');
     assert.equal(restoredAct['mentionBadgeAction']!.pressed, true);
     assert.equal(restoredAct['mentionBadgeAction']!.ariaLabel, '2 unread mentions, filter mentions');
     assert.equal(restoredAct['badgeAction']!.ariaLabel, '3 other unread (5 total), filter unread');
@@ -13622,6 +13853,164 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     fc.unreadToggle.onToggle();
     fc.unreadToggle.onToggle();
     assert.deepEqual(navs, ['working', 'unread,working', 'mentions,working', 'unread,working', 'working']);
+    fcAc.abort();
+  });
+
+  it('publishes orthogonal channel-scoped waiting badge & toggle across solo root, leaf & thread-close restore (task-400)', async () => {
+    const [agentSync, ch, hist, ment, { signal }] = await Promise.all([
+      import('../dist/agent_sync.js'),
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/mentions.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    // Never clamped to or subtracted from unread; omitted at 0 and on open-thread segments.
+    assert.deepEqual(
+      ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 0, 0, undefined, 4.8),
+      [{ label: 'main', waitingBadge: 4 }],
+    );
+    assert.deepEqual(
+      ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 2, 1, undefined, 6),
+      [{ label: 'main', badge: 2, badgeIcon: 'mail', mentionBadge: 1, waitingBadge: 6 }],
+    );
+    assert.deepEqual(
+      ch.buildChatBreadcrumbSegments('main', 2, { label: 'T1' }, 'main', 2, 1, undefined, 6),
+      [{ label: 'main', patch: { channel: '', thread: '' } }, { label: 'T1' }],
+    );
+    assert.equal(
+      ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 0, 0, 0, 0, undefined, 3).waitingBadgeCount,
+      3,
+    );
+    assert.equal(
+      ch.buildChannelViewActionMeta({ label: 'main', description: '' }, '', false, 0, 2, 0, 1, undefined, 0).waitingBadgeCount,
+      undefined,
+    );
+
+    let waitOn = false;
+    let waitCh = 'main';
+    let waitN = 3;
+    let calls = 0;
+    const toggle = {
+      isActive: () => false,
+      onToggle: () => {},
+      isMentionsActive: () => false,
+      onToggleMentions: () => {},
+      isWaitingActive: () => waitOn,
+      onToggleWaiting: () => { calls++; waitOn = !waitOn; },
+      getWaitingCount: (id: string) => (id === waitCh ? waitN : 0),
+    };
+    const bus = {};
+    const ac = new AbortController();
+    const events: Array<{ type: string; detail: Record<string, unknown> }> = [];
+    const host = {
+      dispatchEvent: (ev: CustomEvent<Record<string, unknown>>) => { events.push({ type: ev.type, detail: ev.detail }); return true; },
+    } as unknown as HTMLElement;
+    const ctrl = ch.createChannelListController(new MiniDoc() as unknown as Document, host, {
+      signal: ac.signal, bus, onSelect: () => {}, onCreate: () => {}, unreadToggle: toggle,
+    });
+    const soloVis = ch.buildVisibleChannels([], []);
+    ctrl.update(soloVis, 'main', true, true, false);
+    const lastViewAct = () => [...events].reverse().find((e) => e.type === ch.CHAT_VIEW_ACTION_EVENT)?.detail['action'] as Record<string, unknown>;
+    const lastDetailSeg = () => {
+      const d = [...events].reverse().find((e) => e.type === 'imp-workbench-detail')?.detail;
+      return (d?.['segments'] as ReadonlyArray<Record<string, unknown>>)?.[0];
+    };
+    assert.equal(lastViewAct()['waitingBadgeCount'], 3);
+    const soloW = lastViewAct()['waitingBadgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
+    assert.equal(soloW.pressed, false);
+    assert.equal(soloW.ariaLabel, '3 waiting on you, filter waiting on you');
+    soloW.onActivate();
+    ctrl.syncCrumb('main', soloVis);
+    assert.equal((lastViewAct()['waitingBadgeAction'] as { pressed: boolean }).pressed, true);
+
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::flywheel', version: 1, updated_at: 1, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:flywheel', 'channel:imp::flywheel'],
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const multiVis = ch.buildVisibleChannels(reg, []);
+    ctrl.syncCrumb('main', multiVis);
+    assert.equal(lastDetailSeg()!['waitingBadge'], 3);
+    // Switching channel before waitingChannel updates must not leak main's count.
+    ctrl.syncCrumb('imp::flywheel', multiVis);
+    assert.equal(lastDetailSeg()!['waitingBadge'], undefined);
+    waitCh = 'imp::flywheel';
+    waitN = 5;
+    ctrl.syncCrumb('imp::flywheel', multiVis);
+    assert.equal(lastDetailSeg()!['waitingBadge'], 5);
+    // Thread close restores orthogonal waiting count + pressed action alongside unread/mentions.
+    const busCounts = new Map<string, number>([['imp::flywheel', 2]]);
+    ment.addUnreadMention(busCounts, 'imp::flywheel', 1);
+    hist.setBusChannelUnread(bus, busCounts);
+    const emitThread = ch.createThreadCrumbEmitter(host, bus, () => multiVis);
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', 0);
+    emitThread([], 'imp::flywheel', 2, '');
+    assert.equal(lastDetailSeg()!['badge'], 2);
+    assert.equal(lastDetailSeg()!['mentionBadge'], 1);
+    assert.equal(lastDetailSeg()!['waitingBadge'], 5);
+    const restoredW = (lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string }>)['waitingBadgeAction']!;
+    assert.equal(restoredW.pressed, true);
+    assert.equal(restoredW.ariaLabel, '5 waiting on you, filter waiting on you');
+    ac.abort();
+    assert.equal(ment.getBusChannelWaiting(bus, 'imp::flywheel'), 0);
+    const beforeAbort = calls;
+    soloW.onActivate();
+    assert.equal(calls, beforeAbort, 'aborted waiting badge callback is a no-op');
+
+    // Controller onToggleWaiting composes with unread/mentions/working and preserves channel/thread/q.
+    const fcAc = new AbortController();
+    const navs: string[] = [];
+    const boxListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const fakeBox = {
+      id: '', className: '', size: 'sm', placeholder: '', value: '', open: false, hidden: true, observed: false,
+      shortcuts: [] as Array<{ id: string; label: string; active: boolean; count?: number }>,
+      get activeShortcuts() { return this.shortcuts.filter((s) => s.active).map((s) => s.id); },
+      inputElement: {},
+      setAttribute: () => {},
+      addEventListener: (t: string, fn: (ev: unknown) => void) => { boxListeners.set(t, [...(boxListeners.get(t) ?? []), fn]); },
+      toggleShortcut(id: string) {
+        const cur = this.shortcuts.find((s) => s.id === id);
+        if (!cur) return false;
+        const next = !cur.active;
+        this.shortcuts = this.shortcuts.map((s) => (s.id === id ? { ...s, active: next } : s));
+        const activeShortcuts = this.activeShortcuts;
+        for (const fn of boxListeners.get('imp-toggle') ?? []) {
+          fn({ detail: { id, active: next, activeShortcuts, hasActive: activeShortcuts.length > 0 } });
+        }
+        return next;
+      },
+      focus: () => {},
+    };
+    const routeSig = signal({ view: 'chat', channel: 'ops', thread: 't-1', q: 'ping', filter: '', status: 'all', focus: '', agent: '', human: '', tab: 'models' });
+    const fc = agentSync.createFeedFilterController({
+      doc: { defaultView: null, activeElement: null, createElement: () => fakeBox, addEventListener: () => {} } as unknown as Document,
+      wrap: { dataset: {}, closest: () => ({}), dispatchEvent: () => true } as unknown as HTMLElement,
+      bar: { hidden: true } as unknown as HTMLElement,
+      ctx: {
+        signal: fcAc.signal,
+        owner: null,
+        params: { subscribe: () => () => {} },
+        state: { local: (_s: string, _k: string, fb: unknown) => signal(fb) },
+        dispatch: async (_cmd: string, args: Record<string, unknown>) => {
+          navs.push(String(args['filter'] ?? ''));
+          return { ok: true };
+        },
+      } as never,
+      bus: { route: routeSig } as never,
+      paramsSig: signal<Record<string, unknown>>({ view: 'chat', channel: 'ops', thread: 't-1', q: 'ping', filter: '' }) as never,
+      inChatSig: signal(true),
+      activeThreadSig: signal('t-1'),
+      taskQuery: signal({ items: [] }) as never,
+      trackWaiting: true,
+    });
+    fc.unreadToggle.onToggleWaiting();
+    fc.unreadToggle.onToggle();
+    fc.unreadToggle.onToggleMentions();
+    fc.unreadToggle.onToggleWaiting();
+    assert.deepEqual(navs, ['waiting', 'unread,waiting', 'mentions,waiting', 'mentions']);
+    assert.equal(routeSig.peek().channel, 'ops');
+    assert.equal(routeSig.peek().thread, 't-1');
+    assert.equal(routeSig.peek().q, 'ping');
     fcAc.abort();
   });
 });
@@ -14129,10 +14518,10 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     assert.equal(feedMap.get('t-empty-ledger') ?? 0, 0);
 
     const pillEvicted = msgBody.formatReplyBarMeta(g.messagesById.get('t-evicted')!, 3, base + 9000, 2);
-    assert.equal(pillEvicted.mentionBadgeText, '@2');
-    assert.equal(pillEvicted.badgeText, '1 new');
+    assert.equal(pillEvicted.mentionBadgeText, '2');
+    assert.equal(pillEvicted.badgeText, '1');
     const pillLastLive = msgBody.formatReplyBarMeta(g.messagesById.get('t-last-live')!, 2, base + 9000, 2);
-    assert.equal(pillLastLive.mentionBadgeText, '@2');
+    assert.equal(pillLastLive.mentionBadgeText, '2');
     assert.equal(pillLastLive.badgeText, '');
 
     // Channel rollup matches feed pills (3+2+1=6 unread, 2+2+1=5 mentions) and survives switching to imp::flywheel.
@@ -15673,7 +16062,13 @@ describe('Instant Loads S4c: frame-0 peekPage SWR, 8-item scoped LRU, 4-way stat
     assert.equal((await ch1).ok, false);
     assert.equal(aborted.size, 0, 'aborting one caller must never abort shared sibling GET');
 
-    for (const release of gates.values()) release();
+    // Drain across the bounded (<= 4) read-coalescer concurrency batches.
+    while (gates.size > 0) {
+      const batch = [...gates.values()];
+      gates.clear();
+      for (const release of batch) release();
+      await new Promise((r) => setTimeout(r, 5));
+    }
     const [fr, agr, rpr1, rpr2, mcr1, mcr2, chr] = await Promise.all([f2, ag2, rp1, rp2, mc1, mc2, ch2]);
     assert.equal(fr.items[0]?.id, 'm1');
     assert.equal(agr.ok, true);
@@ -16321,7 +16716,7 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       const feedHist = hist.createHistoryPager({ api, cache, isOnline: () => true, getViewer: () => 'alice', signal: ac.signal });
       const threadHist = hist.createHistoryPager({
         api, cache, isOnline: () => true, getViewer: () => 'alice',
-        getSeq: () => syncSig.peek().lastSeq, warmBus: bus, signal: ac.signal,
+        getSeq: () => (syncSig.peek() as { readonly storeEpoch?: number }).storeEpoch ?? 0, warmBus: bus, signal: ac.signal,
       });
       const inChatSig = signal(true);
       const activeThreadSig = signal('');
@@ -16460,17 +16855,17 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       assert.deepEqual(idleIds, ['t4', 't11', 't10', 't9', 't8']);
       assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
 
-      // imp-select (j/k) dwell triggers t12, and advancing lastSeq re-enables click-through revalidation.
+      // imp-select (j/k) dwell triggers t12, and advancing storeEpoch (resync/reset) re-enables click-through revalidation.
       feed.emit('imp-select', { detail: { keys: ['t12'] } });
       t.mock.timers.tick(80);
       await flush();
       assert.equal(countsById.get('t12'), 1);
       reqs.find((r) => r.id === 't12')!.resolve();
       await flush();
-      syncSig.value = { ...syncSig.peek(), lastSeq: 11 };
+      syncSig.value = { ...syncSig.peek(), storeEpoch: 1 };
       threadHist.setScope({ kind: 'thread', threadRootId: 't12' });
       await flush();
-      assert.equal(countsById.get('t12'), 2, 'seq advance triggers background revalidation');
+      assert.equal(countsById.get('t12'), 2, 'storeEpoch advance triggers background revalidation');
       reqs.at(-1)!.resolve();
       await flush();
 
@@ -16767,5 +17162,404 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
     assert.equal(pfMod.warmThreadLruSize(isoBus), 0);
     assert.equal(mentions.lookupHydratedNode(isoBus, 'ta'), undefined);
     isoAc.abort();
+  });
+});
+
+describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedded reactions (task-6791)', () => {
+  it('defers swarm.omnibox.store queries until ? query, bounds catalog & seeds embedded reactions without 5000-row boot scan', async () => {
+    const [{ signal }, idxMod, busLive, rxMod, emojiMod, petMod] = await Promise.all([
+      import('../../../../ui/core/reactive.ts'),
+      import('../index.ts'),
+      import('../bus.ts'),
+      import('../reactions.ts'),
+      import('../emoji_catalog.ts'),
+      import('../agents_pet.ts'),
+    ]);
+    const specs: Array<Record<string, unknown>> = [];
+    const ac = new AbortController();
+    const mkState = () => {
+      const s = {
+        sync: signal({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: false }),
+        query(spec: Record<string, unknown>) {
+          specs.push(spec);
+          const items: unknown[] = [];
+          if (spec['kind'] === 'nodes' && Array.isArray(spec['anyTags']) && spec['anyTags'].includes('task')) {
+            items.push({ id: 'task-99', tags: ['task'], body: { title: 'Kill boot fanout', status: 'in_progress' }, updated_at: 100 });
+          } else if (spec['kind'] === 'table' && spec['table'] === 'reaction_catalog') {
+            items.push({
+              table: 'reaction_catalog',
+              pk: 'custom:slack:shipit',
+              fields: { provider: 'slack', reaction_key: 'custom:slack:shipit', label: 'shipit', image_url: '/api/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', created_at: 10 },
+            });
+          }
+          return signal({
+            items,
+            totalKnown: items.length,
+            hasMore: false,
+            asOfSeq: 10,
+            nextCursor: null,
+            completeness: 'complete',
+            totalExact: items.length,
+            loadMore: async () => undefined,
+          });
+        },
+        queryTable(spec: Record<string, unknown>) { return s.query(spec); },
+        mutate: async () => ({ ok: true, clientOpId: 'op1', headSeq: 11 }),
+        local: <T>(_scope: string, _key: string, init: T) => signal(init),
+      };
+      return s;
+    };
+
+    // 1) swarm.omnibox.store issues ZERO state.query calls on registration; hydrates bounded query only on open.
+    const prov = idxMod.createSwarmOmniboxProvider(mkState() as never, {
+      signal: ac.signal,
+      omniboxConfig: { enabled: true },
+    });
+    assert.equal(specs.length, 0, 'omnibox provider must issue 0 state.query calls before Cmd+K/? open');
+    const found = await prov.query({ trigger: '?', query: 'fanout', signal: ac.signal });
+    assert.ok(specs.length > 0, 'omnibox provider must lazy-hydrate on first ? query');
+    const mainOmni = specs.find((s) => Array.isArray(s['anyTags']) && s['anyTags'].includes('message'));
+    assert.ok(mainOmni && typeof mainOmni['limit'] === 'number' && mainOmni['limit'] <= 320);
+    assert.deepEqual(mainOmni['orderBy'], { field: 'updated_at', dir: 'desc' });
+    assert.ok(found.some((f) => f.id === 'swarm.store:task-99'), 'lazy omnibox search must find task-99');
+
+    // 2) Live reaction controller issues ZERO boot table queries (no 5,001-row scan), hydrates /api/feed
+    //    embedded reactions + live SSE deltas into real chips, and lazy-loads reaction_catalog only on picker/custom key.
+    specs.length = 0;
+    const rxState = mkState();
+    let onDelta: ((ev: unknown) => void) | null = null;
+    rxMod.attachReactionStoreDelta(
+      rxState as never,
+      (cb) => { onDelta = cb as (ev: unknown) => void; return () => { onDelta = null; }; },
+      ac.signal,
+    );
+    const noop = () => undefined;
+    const rxHostStub = {
+      ownerDocument: { defaultView: null, addEventListener: noop, removeEventListener: noop },
+      addEventListener: noop,
+      removeEventListener: noop,
+    } as unknown as HTMLElement;
+    const { getEmbeddedReactionHub } = await import('../history_cache.ts');
+    rxMod.createSwarmReactionsController({
+      host: rxHostStub,
+      state: rxState as never,
+      getSelfId: () => 'alice',
+      signal: ac.signal,
+    });
+    const hub = getEmbeddedReactionHub(rxState as never)!;
+    assert.ok(hub, 'attachReactionStoreDelta must register embedded reaction hub');
+    assert.equal(specs.length, 0, 'live reaction controller must issue 0 message_reactions/reaction_catalog queries at boot');
+    rxMod.seedEmbeddedReactions(
+      rxState as never,
+      { 'msg-1': [{ key: '👍', actors: ['human:alice', 'agent:lead'], first_created_at: 100 }] },
+      ['msg-1'],
+    );
+    const sums = emojiMod.summarizeReactions(hub.rxSig.value.items, 'alice', new Map()).get('msg-1') ?? [];
+    assert.equal(sums.length, 1);
+    assert.equal(sums[0]!.count, 2);
+    assert.equal(sums[0]!.viewerReacted, true);
+    // Live SSE delta adds a reaction and bumps count without hitting /api/read.
+    const pk2 = emojiMod.reactionRowPk('msg-1', 'agent:worker1', '👍');
+    onDelta!({
+      kind: 'delta',
+      txSeq: 12,
+      lastSeq: 12,
+      ops: [{ kind: 'table_put', row: { table: 'message_reactions', pk: pk2, fields: { id: pk2, message_id: 'msg-1', actor: 'agent:worker1', reaction_key: '👍', created_at: 120 } } }],
+    });
+    const sums2 = emojiMod.summarizeReactions(hub.rxSig.value.items, 'alice', new Map()).get('msg-1') ?? [];
+    assert.equal(sums2[0]!.count, 3);
+    assert.equal(specs.length, 0, 'rendering embedded + live SSE reactions must issue 0 table queries');
+    // Custom reaction without inline image_url triggers lazy bounded reaction_catalog load (limit <= 200) once.
+    const pkCustom = emojiMod.reactionRowPk('msg-1', 'agent:worker2', 'custom:slack:shipit');
+    onDelta!({
+      kind: 'delta',
+      txSeq: 13,
+      lastSeq: 13,
+      ops: [{ kind: 'table_put', row: { table: 'message_reactions', pk: pkCustom, fields: { id: pkCustom, message_id: 'msg-1', actor: 'agent:worker2', reaction_key: 'custom:slack:shipit', created_at: 130 } } }],
+    });
+    await Promise.resolve();
+    assert.equal(
+      specs.filter((s) => s['kind'] === 'table' && s['table'] === 'reaction_catalog' && typeof s['limit'] === 'number' && s['limit'] <= 200).length,
+      1,
+      'unresolved custom reaction must lazy-subscribe bounded reaction_catalog (limit<=200) once without Write in computed',
+    );
+    assert.equal(specs.some((s) => s['table'] === 'message_reactions'), false, 'never full-scan message_reactions');
+
+    // 2b) resolveVisibleKnowledgeNodes inside computed() schedules knLazy without Write in computed.
+    const { computed } = await import('../../../../ui/core/reactive.ts');
+    specs.length = 0;
+    const knState = mkState();
+    const knLazy = busLive.lazyQueryNodes(knState as never, undefined, ac.signal, ['knowledge'], { limit: 100 });
+    const knComp = computed(() => busLive.resolveVisibleKnowledgeNodes(
+      knState as never,
+      [{ id: 'm1', version: 1, updated_at: 1, owner: '', deleted: false, tags: ['post'], body: { text: 'see aux://kn-000001' } }],
+      knLazy,
+    ));
+    assert.deepEqual(knComp.value, []);
+    assert.equal(knLazy.isStarted(), false);
+    await Promise.resolve();
+    assert.equal(knLazy.isStarted(), true);
+    assert.equal(specs.filter((s) => s['kind'] === 'nodes').length, 1);
+
+    // 3) swarm.agents_pet issues ZERO unbounded message/task/edges queries on mount (popover lazy-loads on click).
+    specs.length = 0;
+    const mkEl = (tag: string): Record<string, unknown> => {
+      const attrs = new Map<string, string>();
+      const kids: unknown[] = [];
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(), className: '', textContent: '', hidden: false, style: { setProperty() {}, removeProperty() {} },
+        dataset: {}, children: kids, ownerDocument: null,
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
+        getAttribute(k: string) { return attrs.get(k) ?? null; },
+        removeAttribute(k: string) { attrs.delete(k); },
+        appendChild(c: unknown) { kids.push(c); return c; },
+        append(...cs: unknown[]) { kids.push(...cs); },
+        replaceChildren(...cs: unknown[]) { kids.length = 0; kids.push(...cs); },
+        remove() {}, addEventListener() {}, removeEventListener() {},
+        querySelector: () => null, querySelectorAll: () => [],
+      };
+      return el;
+    };
+    const fakeDoc: Record<string, unknown> = {
+      defaultView: null, documentElement: { dataset: {} },
+      createElement(t: string) { const e = mkEl(t); e['ownerDocument'] = fakeDoc; return e; },
+      createElementNS(_ns: string, t: string) { const e = mkEl(t); e['ownerDocument'] = fakeDoc; return e; },
+      createTextNode(t: string) { return { textContent: t }; },
+      addEventListener() {}, removeEventListener() {},
+    };
+    const petHost = (fakeDoc['createElement'] as (t: string) => Record<string, unknown>)('div');
+    const petState = mkState();
+    const bus = { subscribeStoreDelta: () => () => {} };
+    const cleanup = petMod.mountSwarmAgentsPet(petHost as unknown as HTMLElement, {
+      widgetId: 'swarm.agents_pet',
+      plugin: 'swarm',
+      state: petState as never,
+      signal: ac.signal,
+      bus,
+      chromeSummary: signal({
+        activeCount: 2,
+        waitingCount: 0,
+        errorCount: 0,
+        unreadCount: 0,
+        mentionCount: 0,
+        runningTasks: 2,
+      }),
+      params: { value: {}, peek: () => ({}), subscribe: () => () => {} },
+      theme: signal('light'),
+      route: signal({ pageId: 'chat', params: {} }),
+      navigate: () => undefined,
+      registerCommand: () => () => {},
+      executeCommand: async () => undefined,
+    } as never);
+    assert.equal(
+      specs.some((s) => s['kind'] === 'edges' || (Array.isArray(s['tags']) && (s['tags'].includes('message') || s['tags'].includes('task')))),
+      false,
+      `agents_pet mount must issue 0 message/task/edges queries: ${JSON.stringify(specs)}`,
+    );
+    if (typeof cleanup === 'function') cleanup();
+
+    // 4) R2 P1-1: attachSwarmLiveStream hydrates >16 KiB bodyOmitted set_tags ops on demand across
+    //    liveMessages/liveWakes/liveTasks/liveGoals (new + edited version bump + tag-strip eviction),
+    //    while issuing 0 /api/read fetches for unwatched state:* / doc / view nodes.
+    {
+      const liveBus = busLive.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      let emitDelta: ((ev: Record<string, unknown>) => void) | null = null;
+      const hydratedIds: string[] = [];
+      const bigBody = { text: 'x'.repeat(17_000), channel: 'main', author: 'human:alice' };
+      const remote = new Map<string, Record<string, unknown>>([
+        ['msg-big', { id: 'msg-big', version: 1, updated_at: 500, owner: 'human:alice', tags: ['message', 'channel:main'], body: bigBody }],
+        ['wake-big', { id: 'wake-big', version: 1, updated_at: 501, owner: 'agent:lead', tags: ['swarm_wake'], body: { note: 'w' } }],
+        ['task-big', { id: 'task-big', version: 1, updated_at: 502, owner: 'agent:lead', tags: ['task'], body: { title: 't' } }],
+        ['goal-big', { id: 'goal-big', version: 1, updated_at: 503, owner: 'agent:lead', tags: ['goal'], body: { title: 'g' } }],
+      ]);
+      busLive.attachSwarmLiveStream(
+        liveBus,
+        ((fn: (ev: Record<string, unknown>) => void) => { emitDelta = fn; return () => {}; }) as never,
+        ac.signal,
+        {
+          json: async (_u: string, init?: RequestInit) => {
+            const id = (JSON.parse(String(init?.body ?? '{}')) as { Node: { id: string } }).Node.id;
+            hydratedIds.push(id);
+            return { Node: remote.get(id) };
+          },
+        } as never,
+      );
+      emitDelta!({
+        kind: 'delta', txSeq: 20, lastSeq: 20,
+        ops: [
+          { kind: 'set_tags', id: 'msg-big', tags: ['message', 'channel:main'], version: 1, updated_at: 500, bodyOmitted: true },
+          { kind: 'set_tags', id: 'wake-big', tags: ['swarm_wake'], version: 1, updated_at: 501, bodyOmitted: true },
+          { kind: 'set_tags', id: 'task-big', tags: ['task'], version: 1, updated_at: 502, bodyOmitted: true },
+          { kind: 'set_tags', id: 'goal-big', tags: ['goal'], version: 1, updated_at: 503, bodyOmitted: true },
+          { kind: 'set_tags', id: 'state:agent:lead:huge', tags: ['state'], version: 9, updated_at: 504, bodyOmitted: true },
+          { kind: 'set_tags', id: 'view-1', tags: ['view'], version: 2, updated_at: 505, bodyOmitted: true },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.deepEqual(hydratedIds, ['msg-big', 'wake-big', 'task-big', 'goal-big']);
+      assert.equal((liveBus.liveMessages.value.items[0]?.body['text'] as string)?.length, 17_000);
+      assert.equal(liveBus.liveWakes.value.items[0]?.id, 'wake-big');
+      assert.equal(liveBus.liveTasks.value.items[0]?.id, 'task-big');
+      assert.equal(liveBus.liveGoals.value.items[0]?.id, 'goal-big');
+      // Edit msg-big (v:1 -> v:2, >16 KiB bodyOmitted) re-hydrates; tag-strip (v:3) evicts with 0 fetches.
+      remote.set('msg-big', { id: 'msg-big', version: 2, updated_at: 510, owner: 'human:alice', tags: ['message', 'channel:main'], body: { ...bigBody, text: 'y'.repeat(18_000) } });
+      emitDelta!({
+        kind: 'delta', txSeq: 21, lastSeq: 21,
+        ops: [{ kind: 'set_tags', id: 'msg-big', tags: ['message', 'channel:main'], version: 2, updated_at: 510, bodyOmitted: true }],
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal((liveBus.liveMessages.value.items[0]?.body['text'] as string)?.length, 18_000);
+      assert.equal(hydratedIds.length, 5);
+      emitDelta!({
+        kind: 'delta', txSeq: 22, lastSeq: 22,
+        ops: [{ kind: 'set_tags', id: 'msg-big', tags: ['archived'], version: 3, updated_at: 511, bodyOmitted: true }],
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(liveBus.liveMessages.value.items.length, 0);
+      assert.equal(hydratedIds.length, 5, 'tag-stripped bodyOmitted edit must evict without fetching');
+    }
+
+    // 5) R2 P1-5: bindLiveHistory.rxHooks.getStartSeq reads the bus-keyed reaction hub seq across
+    //    per-widget capability-wrapped state, pruning removed live reactions on revalidation while
+    //    keeping newer in-flight live reactions.
+    {
+      const { bindLiveHistory } = await import('../history_cache.ts');
+      const busKey = { liveResyncGen: signal(0) };
+      const wrappedWidgetState = { sync: signal({ phase: 'live' }) };
+      let pushRx: ((ev: Record<string, unknown>) => void) | null = null;
+      rxMod.attachReactionStoreDelta(busKey, ((fn: (ev: Record<string, unknown>) => void) => { pushRx = fn; return () => {}; }) as never, ac.signal);
+      const lh = bindLiveHistory(wrappedWidgetState, busKey, true, ac.signal, null, (rx, ids, s) => rxMod.seedEmbeddedReactions(busKey, rx, ids, s));
+      const oldPk = emojiMod.reactionRowPk('msg-9', 'agent:w1', '👍');
+      const newPk = emojiMod.reactionRowPk('msg-9', 'agent:w2', '🚀');
+      pushRx!({
+        kind: 'delta', txSeq: 42, lastSeq: 42,
+        ops: [{ kind: 'table_put', row: { table: 'message_reactions', pk: oldPk, fields: { id: oldPk, message_id: 'msg-9', actor: 'agent:w1', reaction_key: '👍', created_at: 10 } } }],
+      });
+      const startSeq = lh.rxHooks.getStartSeq();
+      assert.equal(startSeq, 42, 'getStartSeq must read the bus-keyed reaction hub seq, not 0');
+      // Concurrent live reaction arrives at seq=43 while /api/feed revalidation started at seq=42 is in flight.
+      pushRx!({
+        kind: 'delta', txSeq: 43, lastSeq: 43,
+        ops: [{ kind: 'table_put', row: { table: 'message_reactions', pk: newPk, fields: { id: newPk, message_id: 'msg-9', actor: 'agent:w2', reaction_key: '🚀', created_at: 11 } } }],
+      });
+      lh.rxHooks.onPageReactions({}, ['msg-9'], startSeq);
+      const items = getEmbeddedReactionHub(busKey)!.rxSig.value.items;
+      assert.deepEqual(items.map((r) => r.pk), [newPk], 'seq<=startSeq removed reaction pruned; seq>startSeq in-flight reaction preserved');
+    }
+
+    ac.abort();
+  });
+
+  it('task-393: sourceView stamps canonical view:<slug>, validates fail-closed, passes guarded opScopes, survives retry, and filters #view:<slug> cleanly', async () => {
+    const tagMod = await import('@imp/components/omnibox_search.js') as Record<string, unknown>;
+    const searchMod = await import('../search_tags.ts');
+    const outboxMod = await import('../outbox.ts');
+    const isValid = tagMod['isValidSourceView'] as (v: unknown) => boolean;
+    const fromTags = tagMod['sourceViewFromTags'] as (t: readonly string[]) => string | undefined;
+    assert.equal(typeof isValid, 'function');
+    for (const ok of ['a', 'chat', 'tasks', 'flywheel', 'settings', 'drafts', 'v_ops', 'v_ops-1_a', 'v_' + 'a'.repeat(30)]) {
+      assert.equal(isValid(ok), true, `expected valid: ${ok}`);
+    }
+    const invalid = [
+      '', ' ', ' chat', 'chat ', 'Chat', '1chat', '_chat', '-chat', 'chat-',
+      'class:foo', 'slug:foo', 'collection:foo', 'surface:page', 'workspace:w', 'instance:i', 'target:t',
+      'view:chat', 'view:class:foo', 'a/b', 'chat?token=1', 'chat#x', 'chat\n', 'chat\x00',
+      'https://example.com', 'constructor', 'prototype', '__proto__', 'a'.repeat(33),
+    ];
+    for (const bad of invalid) {
+      assert.equal(isValid(bad), false, `expected invalid: ${JSON.stringify(bad)}`);
+      assert.throws(
+        () => buildSendMessageOps({ id: 'm-bad', clientOpId: 'op-bad', text: 'hi', createdAt: 1, sourceView: bad } as never),
+        `buildSendMessageOps must reject ${JSON.stringify(bad)}`,
+      );
+    }
+    assert.equal(fromTags(['message', 'view:class:vc_1', 'view:tasks', 'view:chat']), 'chat');
+    assert.equal(fromTags(['message', 'view:class:vc_1', 'view:Chat']), undefined);
+
+    const ops = buildSendMessageOps({
+      id: 'm-sv-1', clientOpId: 'op-sv-1', text: 'hello', channel: 'ops',
+      createdAt: 100, sourceView: 'v_ops-1', tags: ['perf', 'view:spoof'],
+    } as never);
+    const put = (ops[0] as { PutNode: { tags: string[]; body: Record<string, unknown> } }).PutNode;
+    assert.deepEqual(put.tags, ['message', 'channel:ops', 'view:v_ops-1']);
+    assert.equal('source_view' in put.body, false, 'no duplicate body.source_view');
+    assert.deepEqual(put.body['tags'], ['perf'], 'view:* never stored in body.tags');
+
+    // Guarded SWARM_FEED_MANIFEST allows view:<slug> on main & #ops, rejects invalid sourceView (incl. empty).
+    const transport = createMemoryTransport({ storeId: 'default' });
+    const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null });
+    const ac = new AbortController();
+    try {
+      const bus = msgBody.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      outboxMod.bindSwarmOutboxState(bus, state, ac.signal);
+      const guarded = wrapCapabilityState(state, () => swarm.SWARM_FEED_MANIFEST.capabilities, 'widget:swarm.feed');
+      await msgBody.enqueueSwarmMessage(guarded, bus, {
+        id: 'm-main', clientOpId: 'op-main', text: 'alpha note', createdAt: 10, sourceView: 'chat',
+      } as never);
+      await msgBody.enqueueSwarmMessage(guarded, bus, {
+        id: 'm-ops', clientOpId: 'op-ops', text: 'beta note', channel: 'ops', createdAt: 20, sourceView: 'v_ops',
+      } as never);
+      await assert.rejects(() => msgBody.enqueueSwarmMessage(guarded, bus, {
+        id: 'm-empty', clientOpId: 'op-empty', text: 'no', createdAt: 30, sourceView: '',
+      } as never));
+      await assert.rejects(() => msgBody.enqueueSwarmMessage(guarded, bus, {
+        id: 'm-colon', clientOpId: 'op-colon', text: 'no', createdAt: 31, sourceView: 'class:foo',
+      } as never));
+      assert.deepEqual(state.node('m-main').peek()?.tags, ['message', 'view:chat']);
+      assert.deepEqual(state.node('m-ops').peek()?.tags, ['channel:ops', 'message', 'view:v_ops']);
+
+      // Retry recovery keeps sourceView from persisted PutNode.tags / msg.sourceView without leaking into body.tags.
+      const extras = outboxMod.extractRetryMessageExtras(state, bus, 'missing-op', {
+        id: 'm-retry', replyTo: null, tags: ['message', 'channel:ops', 'view:flywheel', 'perf'],
+        mentions: [], sourceView: 'flywheel',
+      } as never) as { tags?: string[]; sourceView?: string };
+      assert.equal(extras.sourceView, 'flywheel');
+      assert.deepEqual(extras.tags, ['perf']);
+      const fakeStaleState = {
+        outbox: {
+          peek: () => [{
+            clientOpId: 'op-stale',
+            ops: [{ PutNode: { id: 'm-stale', tags: ['message', 'view:settings'], body: { body: 'x', tags: ['perf', 'view:spoof'] } } }],
+          }],
+        },
+      };
+      const staleExtras = outboxMod.extractRetryMessageExtras(fakeStaleState as never, {}, 'op-stale', {
+        id: 'm-stale', replyTo: null, tags: ['message', 'view:settings', 'perf'], mentions: [],
+      }) as { tags?: string[]; sourceView?: string };
+      assert.equal(staleExtras.sourceView, 'settings');
+      assert.deepEqual(staleExtras.tags, ['perf']);
+
+      // Projection + #view:<slug> search: exact match, body.tags cannot spoof, plain-text/keywords exclude view:*.
+      const nodes: NodeRecord[] = [
+        { id: 'n-chat', version: 1, updated_at: 1, owner: 'human:alice', tags: ['message', 'view:chat'], body: { body: 'plain alpha', created_at: 1 } },
+        { id: 'n-vops', version: 1, updated_at: 2, owner: 'human:alice', tags: ['message', 'view:v_ops'], body: { body: 'plain beta', created_at: 2 } },
+        { id: 'n-vops2', version: 1, updated_at: 3, owner: 'human:alice', tags: ['message', 'view:v_ops_2'], body: { body: 'plain gamma', created_at: 3 } },
+        { id: 'n-spoof', version: 1, updated_at: 4, owner: 'agent:w1', tags: ['message'], body: { body: 'plain delta', tags: ['view:tasks', 'view:class:x'], created_at: 4 } },
+      ];
+      const proj = swarm.projectStoreGraph(nodes, []);
+      assert.equal((proj.messagesById.get('n-chat') as { sourceView?: string }).sourceView, 'chat');
+      assert.equal((proj.messagesById.get('n-spoof') as { sourceView?: string }).sourceView, undefined);
+      assert.deepEqual(swarm.filterOmniMessages(proj.omniMessages, '#view:v_ops').map((m) => m.id), ['n-vops']);
+      assert.deepEqual(swarm.filterOmniMessages(proj.omniMessages, 'tag:view:chat').map((m) => m.id), ['n-chat']);
+      assert.deepEqual(swarm.filterOmniMessages(proj.omniMessages, '#view:tasks').map((m) => m.id), []);
+      assert.deepEqual(swarm.filterOmniMessages(proj.omniMessages, '#chat').map((m) => m.id), []);
+      assert.deepEqual(swarm.filterOmniMessages(proj.omniMessages, 'chat').map((m) => m.id), []);
+      assert.deepEqual(searchMod.filterThreadMessages(proj.omniMessages, '#view:v_ops', () => ({})).map((m) => m.id), ['n-vops']);
+      assert.deepEqual(searchMod.filterThreadMessages(proj.omniMessages, '#view:tasks', () => ({})).map((m) => m.id), []);
+      assert.ok(searchMod.collectMessageSearchTags(proj.messagesById.get('n-vops')!).includes('view:v_ops'));
+      assert.equal(searchMod.collectMessageSearchTags(proj.messagesById.get('n-spoof')!).some((t) => t.startsWith('view:')), false);
+      const items = searchMod.buildThreadSearchItems(
+        swarm.buildThreadRows(proj.messagesById.get('n-chat')!, [proj.messagesById.get('n-vops')!]),
+      );
+      const chatItem = items.find((i) => i.id === 'thread:n-chat');
+      const vopsItem = items.find((i) => i.id === 'thread:n-vops');
+      assert.equal(chatItem?.keywords?.some((k) => k.startsWith('view:')), false);
+      assert.ok(chatItem?.tags?.includes('view:chat'));
+      assert.ok(vopsItem?.tags?.includes('view:v_ops'));
+    } finally {
+      ac.abort();
+      state.dispose();
+    }
   });
 });

@@ -46,6 +46,8 @@ pub const TAG_PREFIX_FORK_OF: &str = "fork_of:";
 pub const META_FORK_OF: &str = "fork_of";
 pub const META_FORK_ORIGIN_THREAD: &str = "fork_origin_thread";
 pub const META_FORK_ORIGIN_NODE: &str = "fork_origin_node";
+pub const META_FORK_WAKE_SEQ: &str = "fork_wake_seq";
+pub const META_RECOVERED_WAKE_SEQ: &str = "recovered_wake_seq";
 pub const META_FORKED_FROM_TURN_ID: &str = "forked_from_turn_id";
 pub const META_LAST_COMMITTED_TURN_ID: &str = "last_committed_turn_id";
 pub const META_LAST_COMMITTED_SESSION_ID: &str = "last_committed_session_id";
@@ -146,11 +148,12 @@ pub enum WakeForkDecision {
     DeliverToTrunk { reason: ForkSkipReason },
     Forked { fork_principal: String, forked_from_turn_id: String, origin_thread: String },
     QueuedOnFork { fork_principal: String, origin_thread: String },
+    AlreadyConsumed,
 }
 
 impl WakeForkDecision {
     pub fn suppresses_trunk_delivery(&self) -> bool {
-        matches!(self, Self::Forked { .. } | Self::QueuedOnFork { .. })
+        matches!(self, Self::Forked { .. } | Self::QueuedOnFork { .. } | Self::AlreadyConsumed)
     }
 }
 
@@ -160,7 +163,26 @@ pub struct PendingForkLaunch { pub extra_args: Vec<String>, pub env: BTreeMap<St
 #[derive(Clone, Debug)]
 pub struct ForkExitPlan {
     pub trunk_canonical: String, pub trunk_bare: String,
+    pub completed_wake: Option<StoreEvent>,
     pub recovery_wake: Option<StoreEvent>, pub queued_followups: Vec<StoreEvent>,
+}
+
+pub(crate) type TrunkWakeAckFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PersistedForkState {
+    None,
+    Consumed { needs_trunk_record: bool },
+    LiveOwner { fork_principal: String, forked_from_turn_id: String, origin_thread: String },
+    LiveThreadOwner { fork_principal: String, origin_thread: String },
+    FailedOrphan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrphanForkPoll {
+    Running,
+    Completed,
+    NeedsReplay,
 }
 
 #[derive(Clone, Debug)]
@@ -206,9 +228,37 @@ struct ForkState {
     local_turn_epochs: BTreeMap<String, u64>,
     local_sessions: BTreeMap<String, LocalTapeSession>,
     hydrated: BTreeSet<String>,
+    trunk_ackers: BTreeMap<String, TrunkWakeAckFn>,
+    orphan_monitors: BTreeSet<(String, u64)>,
+    /// Forks pruned from `active` after `Spawn` dropped them from `running` but before
+    /// `finalize_fork_exit` runs, so completion/recovery and cursor ack are never dropped.
+    awaiting_exit: BTreeMap<String, ActiveFork>,
+    /// Seqs removed from `active` by `finalize_fork_exit` whose durable completion/recovery write
+    /// has not yet completed via `ack_trunk_wake`.
+    pending_exit_seqs: BTreeSet<(String, u64)>,
+    /// Bounded set of fork-owned seqs durably settled via `ack_trunk_wake`.
+    settled_seqs: BTreeSet<(String, u64)>,
 }
 
 impl ForkState {
+    fn prune_exited_active(&mut self, running: &BTreeSet<String>) {
+        let exited: Vec<String> = self
+            .active
+            .iter()
+            .filter(|(fp, af)| {
+                !af.spawning && af.queued_followups.is_empty() && !running.contains(*fp)
+            })
+            .map(|(fp, _)| fp.clone())
+            .collect();
+        for fp in exited {
+            if let Some(af) = self.active.remove(&fp) {
+                self.awaiting_exit.insert(fp, af);
+                while self.awaiting_exit.len() > 64 {
+                    self.awaiting_exit.pop_first();
+                }
+            }
+        }
+    }
     fn lookup_decision(&self, trunk_bare: &str, seq: u64) -> Option<WakeForkDecision> {
         if seq == 0 || trunk_bare.is_empty() {
             return None;
@@ -329,6 +379,71 @@ impl RoleForkCoordinator {
         self.lock().active.values().filter(|f| f.trunk_bare == tb).count()
     }
     pub fn is_tracked_fork(&self, p: &str) -> bool { self.lock().active.contains_key(strip_agent_prefix(p).trim()) }
+    pub(crate) fn set_trunk_wake_acker(&self, trunk: &str, acker: TrunkWakeAckFn) {
+        let tb = strip_agent_prefix(trunk).trim().to_string();
+        if !tb.is_empty() {
+            self.lock().trunk_ackers.insert(tb, acker);
+        }
+    }
+    pub(crate) fn ack_trunk_wake(&self, trunk: &str, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let tb = strip_agent_prefix(trunk).trim().to_string();
+        let acker = {
+            let mut st = self.lock();
+            if !tb.is_empty() {
+                let key = (tb.clone(), seq);
+                st.pending_exit_seqs.remove(&key);
+                st.settled_seqs.insert(key);
+                while st.settled_seqs.len() > 256 {
+                    st.settled_seqs.pop_first();
+                }
+            }
+            st.trunk_ackers.get(&tb).cloned()
+        };
+        if let Some(f) = acker {
+            f(seq);
+        }
+    }
+    pub(crate) fn is_seq_settled(&self, trunk: &str, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let tb = strip_agent_prefix(trunk).trim();
+        self.lock().settled_seqs.contains(&(tb.to_string(), seq))
+    }
+    pub(crate) fn is_seq_in_flight(&self, trunk: &str, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let tb = strip_agent_prefix(trunk).trim();
+        let key = (tb.to_string(), seq);
+        let st = self.lock();
+        st.orphan_monitors.contains(&key)
+            || st.pending_exit_seqs.contains(&key)
+            || st.active.values().chain(st.awaiting_exit.values()).any(|af| {
+                af.trunk_bare == tb
+                    && (af.wake.seq == seq || af.queued_followups.iter().any(|fu| fu.seq == seq))
+            })
+    }
+    pub(crate) fn claim_orphan_monitor(&self, trunk: &str, seq: u64) -> bool {
+        let tb = strip_agent_prefix(trunk).trim().to_string();
+        if tb.is_empty() || seq == 0 {
+            return false;
+        }
+        let key = (tb, seq);
+        let mut st = self.lock();
+        !st.settled_seqs.contains(&key)
+            && !st.pending_exit_seqs.contains(&key)
+            && st.orphan_monitors.insert(key)
+    }
+    pub(crate) fn finish_orphan_monitor(&self, trunk: &str, seq: u64) {
+        let tb = strip_agent_prefix(trunk).trim().to_string();
+        if !tb.is_empty() && seq > 0 {
+            self.lock().orphan_monitors.remove(&(tb, seq));
+        }
+    }
     pub fn take_pending_launch(&self, p: &str) -> Option<PendingForkLaunch> {
         self.lock().pending_launches.remove(strip_agent_prefix(p).trim())
     }
@@ -436,24 +551,61 @@ impl RoleForkCoordinator {
         ev: &StoreEvent, mid_turn_hint: Option<bool>, now_ms: i64,
     ) -> Result<WakeForkDecision, String> {
         let skip = |reason| Ok(WakeForkDecision::DeliverToTrunk { reason });
-        if matches!(ev.payload.get("source").and_then(Value::as_str), Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)) {
-            return skip(ForkSkipReason::InternalWake);
-        }
-        if is_urgent_event(ev) {
-            return skip(ForkSkipReason::Urgent);
-        }
-        let local_sess = self.lock().local_sessions.get(trunk_bare).cloned();
-        let (st_c, tb_c, pl_c, ev_actor, cfg_c) = (
-            store.clone(), trunk_bare.to_string(), ev.payload.clone(), ev.actor.clone(),
-            self.config.clone(),
+        let is_replay_src = matches!(
+            ev.payload.get("source").and_then(Value::as_str),
+            Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)
         );
-        let (trunk, origin, meta_threads, verified) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let recovered_seq = ev
+            .payload
+            .get(META_RECOVERED_WAKE_SEQ)
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0);
+        let urgent = is_urgent_wake_event(ev);
+        let local_sess = self.lock().local_sessions.get(trunk_bare).cloned();
+        let (st_c, tb_c, pl_c, ev_actor, cfg_c, wake_seq) = (
+            store.clone(), trunk_bare.to_string(), ev.payload.clone(), ev.actor.clone(),
+            self.config.clone(), ev.seq,
+        );
+        let (trunk, origin, fallback_thread, persisted, meta_threads, verified) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let Some(t) = actor_get(&st_c, &tb_c)? else {
-                return Ok((None, Err(ForkSkipReason::RoleDisabled), BTreeSet::new(), None));
+                return Ok((None, Err(ForkSkipReason::RoleDisabled), None, PersistedForkState::None, BTreeSet::new(), None));
             };
+            if (wake_seq > 0 && crate::activity::actor_fork_consumed_contains(&t, wake_seq))
+                || recovered_seq.is_some_and(|rs| crate::activity::actor_fork_consumed_contains(&t, rs))
+            {
+                return Ok((
+                    Some(t),
+                    Err(ForkSkipReason::InternalWake),
+                    None,
+                    PersistedForkState::Consumed { needs_trunk_record: false },
+                    BTreeSet::new(),
+                    None,
+                ));
+            }
+            if is_replay_src || urgent {
+                return Ok((Some(t), Err(ForkSkipReason::InternalWake), None, PersistedForkState::None, BTreeSet::new(), None));
+            }
             let orig = extract_wake_origin(&st_c, &pl_c, &ev_actor);
+            let fb_thread = match &orig {
+                Ok((th, _)) => Some(th.clone()),
+                Err(_) if is_flywheel_source_reply_wake(&st_c, &pl_c) => {
+                    resolve_single_payload_thread(&st_c, &pl_c)
+                }
+                Err(_) => None,
+            };
+            let pstate = inspect_persisted_fork_state(
+                &st_c,
+                &tb_c,
+                wake_seq,
+                fb_thread.as_deref(),
+                now_ms,
+            );
+            if matches!(pstate, PersistedForkState::Consumed { needs_trunk_record: true }) {
+                let _ = crate::activity::record_fork_consumed_wake(&st_c, &tb_c, wake_seq, &pl_c);
+            }
             let mth = actor_active_threads(&st_c, &t);
-            let eligible = orig.is_ok()
+            let eligible = matches!(pstate, PersistedForkState::None)
+                && orig.is_ok()
                 && !t.offline
                 && !is_retired_actor(&t)
                 && !is_ephemeral_actor(&t)
@@ -462,9 +614,22 @@ impl RoleForkCoordinator {
             let ckpt = eligible
                 .then(|| verify_committed_checkpoint(&t, local_sess.as_ref()))
                 .flatten();
-            Ok((Some(t), orig, mth, ckpt))
+            Ok((Some(t), orig, fb_thread, pstate, mth, ckpt))
         }).await.map_err(|e| e.to_string())??;
         let Some(trunk) = trunk else { return skip(ForkSkipReason::RoleDisabled) };
+        match persisted {
+            PersistedForkState::Consumed { .. } => return Ok(WakeForkDecision::AlreadyConsumed),
+            PersistedForkState::LiveOwner { fork_principal, forked_from_turn_id, origin_thread } => {
+                return Ok(WakeForkDecision::Forked { fork_principal, forked_from_turn_id, origin_thread });
+            }
+            _ => {}
+        }
+        if is_replay_src {
+            return skip(ForkSkipReason::InternalWake);
+        }
+        if urgent {
+            return skip(ForkSkipReason::Urgent);
+        }
         if trunk.offline || is_retired_actor(&trunk) || is_ephemeral_actor(&trunk) || is_fork_actor(&trunk) {
             return skip(ForkSkipReason::RoleDisabled);
         }
@@ -472,13 +637,34 @@ impl RoleForkCoordinator {
         let Some(policy) = self.config.policy_for_role(role.as_deref()).filter(|p| p.max_forks > 0) else {
             return skip(ForkSkipReason::RoleDisabled);
         };
+        let running: BTreeSet<String> = spawn.list(None, false).into_iter().filter(|i| i.running).map(|i| i.principal).collect();
+        if let Some(ref ct) = fallback_thread {
+            let mut st = self.lock();
+            st.prune_exited_active(&running);
+            if let Some((fp, af)) = st.active.iter_mut().find(|(_, f)| f.trunk_bare == trunk_bare && &f.origin_thread == ct) {
+                if af.queued_followups.len() >= MAX_QUEUED_FOLLOWUPS {
+                    return skip(ForkSkipReason::MaxForksReached);
+                }
+                af.queued_followups.push(ev.clone());
+                return Ok(WakeForkDecision::QueuedOnFork {
+                    fork_principal: fp.clone(),
+                    origin_thread: ct.clone(),
+                });
+            }
+        }
+        match persisted {
+            PersistedForkState::LiveThreadOwner { fork_principal, origin_thread } => {
+                return Ok(WakeForkDecision::QueuedOnFork { fork_principal, origin_thread });
+            }
+            PersistedForkState::FailedOrphan => return skip(ForkSkipReason::SpawnFailed),
+            _ => {}
+        }
         let (origin_thread, origin_node) = match origin { Ok(v) => v, Err(r) => return skip(r) };
         let cfg = spawn.config();
         let has_imp = cfg.can_spawn() && !cfg.imp_binary.as_os_str().is_empty();
-        let running: BTreeSet<String> = spawn.list(None, false).into_iter().filter(|i| i.running).map(|i| i.principal).collect();
         let (fork_principal, turn_id, args) = {
             let mut st = self.lock();
-            st.active.retain(|fp, af| af.spawning || !af.queued_followups.is_empty() || running.contains(fp));
+            st.prune_exited_active(&running);
             if let Some((fp, af)) = st.active.iter_mut().find(|(_, f)| f.trunk_bare == trunk_bare && f.origin_thread == origin_thread) {
                 if af.queued_followups.len() >= MAX_QUEUED_FOLLOWUPS { return skip(ForkSkipReason::MaxForksReached); }
                 af.queued_followups.push(ev.clone());
@@ -539,18 +725,24 @@ impl RoleForkCoordinator {
                 st.active.remove(&fork_principal).map(|af| af.queued_followups).unwrap_or_default()
             };
             if !orphans.is_empty() {
-                let (st_f, fp, tb, tc) = (
+                let (st_f, fp, tb, tc, rf) = (
                     store.clone(),
                     fork_principal.clone(),
                     trunk_bare.to_string(),
                     agent_principal(trunk_bare),
+                    self.clone(),
                 );
                 let _ = tokio::task::spawn_blocking(move || for mut fu in orphans {
+                    let orig_seq = fu.seq;
                     if let Some(o) = fu.payload.as_object_mut() {
                         o.extend([("source".into(), json!(FORK_FOLLOWUP_SOURCE)), ("target".into(), json!(tc))]);
+                        if orig_seq > 0 {
+                            o.insert(META_RECOVERED_WAKE_SEQ.into(), json!(orig_seq));
+                        }
                     }
-                    if let Err(e) = emit_durable_trunk_wake(&st_f, Some(&fp), &tb, &tc, fu.payload) {
-                        eprintln!("[role_fork] failed to replay orphaned follow-up for '{tc}': {e}");
+                    match emit_durable_trunk_wake(&st_f, Some(&fp), &tb, &tc, fu.payload) {
+                        Ok(_) => rf.ack_trunk_wake(&tc, orig_seq),
+                        Err(e) => eprintln!("[role_fork] failed to replay orphaned follow-up for '{tc}': {e}"),
                     }
                 }).await;
             }
@@ -569,18 +761,371 @@ impl RoleForkCoordinator {
         st.local_threads.remove(bare);
         st.local_turn_epochs.remove(bare);
         st.local_sessions.remove(bare);
-        let af = st.active.remove(bare)?;
+        let af = st.active.remove(bare).or_else(|| st.awaiting_exit.remove(bare))?;
+        if af.wake.seq > 0 {
+            st.pending_exit_seqs.insert((af.trunk_bare.clone(), af.wake.seq));
+        }
+        for fu in &af.queued_followups {
+            if fu.seq > 0 {
+                st.pending_exit_seqs.insert((af.trunk_bare.clone(), fu.seq));
+            }
+        }
         let turn_failed = actor.and_then(|a| a.meta.get(META_LAST_TURN_STATUS)).and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "error" | "failed" | "aborted" | "cancelled"));
+            .is_some_and(|s| matches!(s, "error" | "failed" | "aborted" | "cancelled" | "preempted"));
         let failed = !info.clean || info.exit_code.is_some_and(|c| c != 0)
             || info.stopped_by_parent || turn_failed;
-        (failed || !af.queued_followups.is_empty()).then(|| ForkExitPlan {
-            trunk_canonical: agent_principal(&af.trunk_bare),
-            trunk_bare: af.trunk_bare,
-            recovery_wake: failed.then_some(af.wake),
-            queued_followups: af.queued_followups,
-        })
+        let completed_wake = (!failed && af.wake.seq > 0).then(|| af.wake.clone());
+        let recovery_wake = failed.then_some(af.wake);
+        (completed_wake.is_some() || recovery_wake.is_some() || !af.queued_followups.is_empty())
+            .then(|| ForkExitPlan {
+                trunk_canonical: agent_principal(&af.trunk_bare),
+                trunk_bare: af.trunk_bare,
+                completed_wake,
+                recovery_wake,
+                queued_followups: af.queued_followups,
+            })
     }
+}
+
+fn fork_owned_wake_seq(actor: &Actor) -> Option<u64> {
+    actor
+        .meta
+        .get(META_FORK_WAKE_SEQ)
+        .or_else(|| actor.meta.get(META_ACTIVE_WAKE_SEQ))
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+}
+
+fn is_persisted_fork_live(actor: &Actor, now_ms: i64) -> bool {
+    if actor.offline || is_retired_actor(actor) {
+        return false;
+    }
+    if let Some(pid) = actor
+        .meta
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+    {
+        return crate::role_pool::is_live_non_zombie_pid(pid);
+    }
+    let (online, _, _) =
+        crate::actors::eval_actor_liveness(actor, crate::edges::DEFAULT_STALE_AFTER_SECS, now_ms);
+    online
+}
+
+fn is_persisted_fork_completed(actor: &Actor) -> bool {
+    actor.meta.get(META_LAST_TURN_STATUS).and_then(Value::as_str) == Some("completed")
+}
+
+fn inspect_persisted_fork_state(
+    store: &Store,
+    trunk_bare: &str,
+    wake_seq: u64,
+    origin_thread: Option<&str>,
+    now_ms: i64,
+) -> PersistedForkState {
+    let query = impromptu_store::NodeQuery {
+        tags: vec![TAG_ACTOR.into(), fork_of_tag(trunk_bare)],
+        ..Default::default()
+    };
+    let Ok(nodes) = store.node_query(query) else {
+        return PersistedForkState::None;
+    };
+    let forks: Vec<Actor> = nodes.into_iter().filter(|n| !n.deleted).map(|n| Actor::from_node(&n, None)).collect();
+    if wake_seq > 0 {
+        let mut saw_failed = false;
+        for f in &forks {
+            if fork_owned_wake_seq(f) != Some(wake_seq) {
+                continue;
+            }
+            if is_persisted_fork_completed(f) {
+                return PersistedForkState::Consumed { needs_trunk_record: true };
+            }
+            if is_persisted_fork_live(f, now_ms) {
+                let ot = trimmed(f.meta.get(META_FORK_ORIGIN_THREAD).and_then(Value::as_str))
+                    .or_else(|| origin_thread.map(str::to_string))
+                    .unwrap_or_default();
+                let turn_id = trimmed(f.meta.get(META_FORKED_FROM_TURN_ID).and_then(Value::as_str))
+                    .unwrap_or_default();
+                return PersistedForkState::LiveOwner {
+                    fork_principal: f.short_id().to_string(),
+                    forked_from_turn_id: turn_id,
+                    origin_thread: ot,
+                };
+            }
+            saw_failed = true;
+        }
+        if saw_failed {
+            return PersistedForkState::FailedOrphan;
+        }
+    }
+    if let Some(ot) = origin_thread.filter(|s| !s.is_empty()) {
+        for f in &forks {
+            let f_thread = trimmed(f.meta.get(META_FORK_ORIGIN_THREAD).and_then(Value::as_str))
+                .map(|raw| thread_root(store, &raw));
+            if f_thread.as_deref() == Some(ot) && is_persisted_fork_live(f, now_ms) {
+                return PersistedForkState::LiveThreadOwner {
+                    fork_principal: f.short_id().to_string(),
+                    origin_thread: ot.to_string(),
+                };
+            }
+        }
+    }
+    PersistedForkState::None
+}
+
+pub(crate) fn poll_orphaned_fork(
+    store: &Store,
+    fork_principal: &str,
+    wake_seq: u64,
+    is_followup: bool,
+    now_ms: i64,
+) -> OrphanForkPoll {
+    let Ok(Some(fork)) = actor_get(store, fork_principal) else {
+        return OrphanForkPoll::NeedsReplay;
+    };
+    if !is_followup && fork_owned_wake_seq(&fork) == Some(wake_seq) && is_persisted_fork_completed(&fork) {
+        return OrphanForkPoll::Completed;
+    }
+    if is_persisted_fork_live(&fork, now_ms) {
+        OrphanForkPoll::Running
+    } else {
+        OrphanForkPoll::NeedsReplay
+    }
+}
+
+fn is_flywheel_source_reply_wake(store: &Store, payload: &Value) -> bool {
+    let item_is_fw = |v: &Value| {
+        let node = trimmed(v.get("node_id").and_then(Value::as_str))
+            .and_then(|id| store.node_get(&id).ok().flatten());
+        is_flywheel_source_reply_item(v, node.as_ref())
+    };
+    if item_is_fw(payload) {
+        return true;
+    }
+    payload
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .is_some_and(|items| {
+            let mut saw = false;
+            items.iter().filter(|i| !is_audit_item(i)).all(|it| {
+                saw = true;
+                item_is_fw(it)
+            }) && saw
+        })
+}
+
+fn resolve_single_payload_thread(store: &Store, payload: &Value) -> Option<String> {
+    if let Some(items) = payload.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let mut threads = BTreeSet::new();
+        for it in items {
+            if let Some((tid, _)) = item_thread(store, it) {
+                threads.insert(tid);
+            }
+        }
+        return (threads.len() == 1).then(|| threads.into_iter().next().unwrap_or_default());
+    }
+    item_thread(store, payload).map(|(tid, _)| tid)
+}
+
+/// Returns `true` when `ev` carries an urgent/interrupt signal on either the top-level payload or
+/// any coalesced `items[*]` entry.
+pub(crate) fn is_urgent_wake_event(ev: &StoreEvent) -> bool {
+    is_urgent_event(ev)
+        || ev
+            .payload
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|it| {
+                crate::edges::SWARM_URGENT_FIELDS
+                    .iter()
+                    .any(|f| it.get(*f).and_then(Value::as_bool) == Some(true))
+            })
+}
+
+/// Returns `true` when a `wake.deliver` event represents a genuine human/external message or
+/// feedback wake (including a `fork_recovery` / `fork_followup` replay of one), excluding
+/// internal/background wakes and automated `[flywheel]` source-reply echoes.
+pub(crate) fn is_prioritized_human_wake(store: &Store, ev: &StoreEvent) -> bool {
+    if ev.kind != EVENT_WAKE_DELIVER {
+        return false;
+    }
+    let mut owned;
+    let payload = if matches!(
+        ev.payload.get("source").and_then(Value::as_str),
+        Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)
+    ) {
+        owned = ev.payload.clone();
+        if let Some(obj) = owned.as_object_mut() {
+            obj.remove("source");
+        }
+        &owned
+    } else {
+        &ev.payload
+    };
+    let wake_actor = trimmed(payload.get("actor").and_then(Value::as_str))
+        .filter(|_| !ev.actor.is_empty() && matches!(
+            ev.payload.get("source").and_then(Value::as_str),
+            Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)
+        ))
+        .unwrap_or_else(|| ev.actor.clone());
+    let load = |v: &Value| {
+        trimmed(v.get("node_id").and_then(Value::as_str))
+            .and_then(|id| store.node_get(&id).ok().flatten())
+    };
+    if is_audit_item(payload)
+        || payload.get("auto_audit").and_then(Value::as_bool) == Some(true)
+        || is_flywheel_source_reply_item(payload, None)
+    {
+        return false;
+    }
+    if let Some(items) = payload.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        return items
+            .iter()
+            .filter(|i| !is_audit_item(i))
+            .any(|it| is_human_or_external_wake_item(it, load(it).as_ref(), &wake_actor));
+    }
+    is_human_or_external_wake_item(payload, load(payload).as_ref(), &wake_actor)
+}
+
+/// Returns `true` on startup catch-up when every human message in `ev` already has a non-error
+/// `replies_to` response posted after `ev` by `self_canon` (or one of its prefix forks) and no
+/// newer unanswered human reply on that node.
+pub(crate) fn is_already_answered_human_wake(
+    store: &Store,
+    self_canon: &str,
+    ev: &StoreEvent,
+) -> bool {
+    if ev.seq == 0 || !is_prioritized_human_wake(store, ev) {
+        return false;
+    }
+    let self_bare = strip_agent_prefix(self_canon).trim();
+    if self_bare.is_empty() {
+        return false;
+    }
+    let fork_prefix = format!("agent:{self_bare}-f-");
+    let is_self_or_fork = |owner: &str| {
+        let t = owner.trim();
+        t == self_canon
+            || (t.starts_with(&fork_prefix)
+                && actor_get(store, t)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| fork_parent_of_actor(&a))
+                    .is_some_and(|p| p == self_bare))
+    };
+    let node_ts = |n: &Node| {
+        if n.updated_at > 0 {
+            n.updated_at
+        } else {
+            n.body.get("created_at").and_then(Value::as_i64).unwrap_or(0)
+        }
+    };
+    let node_ids: Vec<String> = match ev
+        .payload
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        Some(items) => {
+            let mut ids = Vec::new();
+            for it in items.iter().filter(|i| !is_audit_item(i)) {
+                let Some(id) = trimmed(it.get("node_id").and_then(Value::as_str)) else {
+                    return false;
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
+        None => match trimmed(ev.payload.get("node_id").and_then(Value::as_str)) {
+            Some(id) => vec![id],
+            None => return false,
+        },
+    };
+    if node_ids.is_empty() {
+        return false;
+    }
+    let post_wake_puts = |reply_id: &str| -> bool {
+        store
+            .events_since(ev.seq, Some(512))
+            .ok()
+            .is_some_and(|evs| {
+                evs.iter().any(|e| e.kind == "node.put" && e.target == reply_id)
+            })
+    };
+    for nid in node_ids {
+        let Ok(Some(target_node)) = store.node_get(&nid) else {
+            return false;
+        };
+        if target_node.deleted
+            || !(target_node.has_tag("message") || target_node.has_tag("post") || is_feedback_node(&target_node))
+            || ["task", "review", "goal", "actor", "agent", "state", "lock"]
+                .iter()
+                .any(|t| target_node.has_tag(t))
+        {
+            return false;
+        }
+        let dst = format!("node:{nid}");
+        let Ok(edges) =
+            store.edge_list_by_kind(None, Some(&dst), Some(crate::edges::EDGE_KIND_REPLIES_TO))
+        else {
+            return false;
+        };
+        let mut latest_agent_reply_ts: Option<i64> = None;
+        let mut latest_human_reply_ts: Option<i64> = None;
+        for edge in edges {
+            let Ok(Some(reply)) = store.node_get(&edge.src) else {
+                continue;
+            };
+            if reply.deleted || !(reply.has_tag("message") || reply.has_tag("post")) {
+                continue;
+            }
+            if is_flywheel_source_reply_item(&Value::Null, Some(&reply)) {
+                continue;
+            }
+            let rts = node_ts(&reply);
+            if is_self_or_fork(&reply.owner) {
+                let is_err_reply = reply.has_tag("error")
+                    || reply.has_tag("turn_error")
+                    || reply
+                        .body
+                        .get("body")
+                        .or_else(|| reply.body.get("text"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|b| b.contains("could not respond"));
+                if is_err_reply {
+                    continue;
+                }
+                let after_wake = if ev.created_at > 0 && rts > ev.created_at {
+                    true
+                } else if ev.created_at > 0 && rts < ev.created_at {
+                    false
+                } else {
+                    post_wake_puts(&reply.id)
+                };
+                if after_wake {
+                    latest_agent_reply_ts =
+                        Some(latest_agent_reply_ts.map_or(rts, |prev| prev.max(rts)));
+                }
+            } else if is_human_or_ext(&reply.owner) {
+                latest_human_reply_ts =
+                    Some(latest_human_reply_ts.map_or(rts, |prev| prev.max(rts)));
+            }
+        }
+        let Some(agent_ts) = latest_agent_reply_ts else {
+            return false;
+        };
+        if latest_human_reply_ts.is_some_and(|hts| hts >= agent_ts) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Emits a durable `fork_recovery` / `fork_followup` `wake.deliver` to `trunk_canonical`.
@@ -912,7 +1457,12 @@ fn build_fork_spawn_args(
     if let Some(nid) = origin_node {
         meta.extend([(META_FORK_ORIGIN_NODE.into(), json!(nid)), (META_ACTIVE_NODE.into(), json!(nid))]);
     }
-    if wake.seq > 0 { meta.insert(META_ACTIVE_WAKE_SEQ.into(), json!(wake.seq)); }
+    if wake.seq > 0 {
+        meta.extend([
+            (META_ACTIVE_WAKE_SEQ.into(), json!(wake.seq)),
+            (META_FORK_WAKE_SEQ.into(), json!(wake.seq)),
+        ]);
+    }
     let mut env = policy.env.clone();
     env.remove(ENV_FORK_PREFIX_PATH);
     env.extend([
@@ -1432,7 +1982,7 @@ pub fn write_fork_prefix_snapshot(
             let m = e.metadata().ok().filter(|m| m.is_file())?;
             (!n.starts_with('.') && n.ends_with(".json")).then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
         }).collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, p) in files.into_iter().skip(MAX_RETAINED_SNAPSHOTS) {
             if p != path { let _ = std::fs::remove_file(p); }
         }

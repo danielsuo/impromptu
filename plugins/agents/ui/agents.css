@@ -1,4 +1,3 @@
-/* Agent Runtimes surface stylesheet (100% canonical --imp-* tokens, logical properties, desktop + mobile 0px overflow). */
 @layer widgets {
   @scope (imp-agents-view) {
     :scope {
@@ -28,7 +27,7 @@
       min-inline-size: 0;
       min-block-size: 0;
       overflow-y: auto;
-      overflow-x: clip;
+      overflow-x: hidden;
       -webkit-overflow-scrolling: touch;
       overscroll-behavior: contain;
     }
@@ -83,7 +82,6 @@
       gap: var(--imp-space-2);
     }
 
-    /* Quota pills strip */
     .ag-quota-strip {
       display: flex;
       flex-wrap: wrap;
@@ -194,7 +192,6 @@
       font-weight: var(--imp-fw-medium);
     }
 
-    /* Cards */
     .ag-card {
       display: flex;
       flex-direction: column;
@@ -247,7 +244,6 @@
       font-weight: var(--imp-fw-medium);
     }
 
-    /* Status pills */
     .ag-pill {
       display: inline-flex;
       align-items: center;
@@ -288,7 +284,6 @@
       color: var(--imp-on-accent-soft);
     }
 
-    /* Segmented mode switch */
     .ag-segmented {
       display: inline-flex;
       align-items: center;
@@ -324,7 +319,6 @@
       cursor: not-allowed;
     }
 
-    /* Runtime & Model Picker */
     .ag-picker-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
@@ -390,7 +384,6 @@
       outline-offset: 1px;
     }
 
-    /* Buttons */
     .ag-btn {
       appearance: none;
       display: inline-flex;
@@ -461,7 +454,6 @@
       cursor: not-allowed;
     }
 
-    /* Capability badges */
     .ag-caps {
       display: flex;
       flex-wrap: wrap;
@@ -479,7 +471,6 @@
       font-size: var(--imp-fs-2xs);
     }
 
-    /* Setup readiness banner & Secret Vault drawer */
     .ag-setup {
       display: flex;
       flex-direction: column;
@@ -654,7 +645,6 @@
       text-decoration: underline;
     }
 
-    /* Notice & wake banners */
     .ag-notice,
     .ag-wake-banner {
       display: flex;
@@ -705,7 +695,6 @@
       font-weight: var(--imp-fw-semibold);
     }
 
-    /* Session workspace split */
     .ag-workspace {
       display: grid;
       grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
@@ -776,7 +765,6 @@
       overflow-wrap: anywhere;
     }
 
-    /* Active session detail */
     .ag-detail {
       gap: var(--imp-space-4);
     }
@@ -815,7 +803,6 @@
       gap: var(--imp-space-2);
     }
 
-    /* Inline interactive action cards */
     .ag-interactions {
       display: flex;
       flex-direction: column;
@@ -856,7 +843,8 @@
       max-block-size: 10rem;
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
-      overscroll-behavior-y: contain;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
     }
 
     .ag-question {
@@ -927,7 +915,6 @@
       gap: var(--imp-space-2);
     }
 
-    /* Tape & Composer */
     .ag-tape {
       display: flex;
       flex-direction: column;
@@ -939,7 +926,8 @@
       max-block-size: 18rem;
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
-      overscroll-behavior-y: contain;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
       min-inline-size: 0;
     }
 
@@ -980,7 +968,6 @@
       flex: 1 1 14rem;
     }
 
-    /* Checkpoints & Revert */
     .ag-checkpoints {
       display: flex;
       flex-direction: column;

@@ -12,7 +12,7 @@ import {
   makeEl, makeIcon, matchTrigger, prefersEnterNewline, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft,
   scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline,
 } from './omnibox';
-import { deleteTextareaRange, matchTokenBackspaceRange } from './omnibox_helpers';
+import { attachSendFocusGuard, deleteTextareaRange, matchTokenBackspaceRange, retainComposerFocus } from './omnibox_helpers';
 
 export type ComposerTarget = OmniboxTarget;
 export type ComposerSubmitKey = 'enter' | 'mod-enter';
@@ -101,9 +101,9 @@ export class ImpComposer extends HTMLElement {
   }
   submit(): boolean {
     if (this.loading || this.disabled || (!this._value.trim() && !this._attachments.length)) return false;
-    this._closePopup();
+    const wasFocused = this._input !== null && this.ownerDocument.activeElement === this._input; this._closePopup();
     const ok = emitImp(this, 'imp-action', { id: 'submit', value: this._value, target: this._target, attachments: [...this._attachments] }, true);
-    if (ok) { this._attachments = []; this._renderChips(); this._setNotice(''); this._setValue('', false, true); }
+    if (ok) { this._attachments = []; this._renderChips(); this._setNotice(''); this._setValue('', false, true); if (wasFocused) retainComposerFocus(this._input, this._sendBtn); }
     this._drivable?.bumpEpoch(); return ok;
   }
   clear(): void { this._closePopup(); this._attachments = []; this._renderChips(); this._setNotice(''); this._setValue('', true, true); this._emitChange(); }
@@ -172,7 +172,7 @@ export class ImpComposer extends HTMLElement {
     registerEscapePreemptor(() => !this._composing && !isElementInert(this) && this._popOpen.peek() && (this._dismissPopup(), true), sig);
     attachPress(this._pillClr!, { signal: sig, onPress: () => this._clearTarget() });
     attachPress(this._attachBtn!, { signal: sig, onPress: () => { if (!this.disabled && !this.loading) this._fileIn?.click(); } });
-    attachPress(this._sendBtn!, { signal: sig, onPress: () => { this.submit(); } });
+    const takeFocus = attachSendFocusGuard(this._sendBtn!, () => this._input, sig); attachPress(this._sendBtn!, { signal: sig, onPress: (ev) => { const keep = takeFocus() && ev.modality !== 'virtual'; if (this.submit() && keep) retainComposerFocus(this._input, this._sendBtn); } });
     const ta = this._input!, box = this._box!, pop = this._popup!, hasFiles = (ev: DragEvent): boolean => Array.from(ev.dataTransfer?.types ?? []).includes('Files');
     const rowIdx = (ev: Event): number => Number((ev.target as Element | null)?.closest<HTMLElement>('[data-index]')?.dataset['index'] ?? -1);
     ta.addEventListener('compositionstart', () => { this._composing = true; }, { signal: sig });

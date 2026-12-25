@@ -31,6 +31,16 @@ lifecycle_emits = [
     "view.instance.restored",
     "view.record.saved",
     "view.record.deleted",
+    "view.annotation.saved",
+    "view.annotation.deleted",
+    "view.saved_filter.saved",
+    "view.saved_filter.deleted",
+    "view.rollup.saved",
+    "view.rollup.deleted",
+    "view.trigger.saved",
+    "view.trigger.deleted",
+    "view.trigger.state",
+    "view.selection.updated",
     "view.journal.recovered",
     "block_catalog.updated",
 ]
@@ -50,6 +60,16 @@ emit_allow = [
     "view.instance.restored",
     "view.record.saved",
     "view.record.deleted",
+    "view.annotation.saved",
+    "view.annotation.deleted",
+    "view.saved_filter.saved",
+    "view.saved_filter.deleted",
+    "view.rollup.saved",
+    "view.rollup.deleted",
+    "view.trigger.saved",
+    "view.trigger.deleted",
+    "view.trigger.state",
+    "view.selection.updated",
     "view.journal.recovered",
     "block_catalog.updated",
 ]
@@ -65,6 +85,7 @@ tools = [
     "view_class_list",
     "view_class_get",
     "view_class_save",
+    "view_class_approve_staged",
     "view_class_fork",
     "view_class_revert",
     "view_class_delete_plan",
@@ -73,11 +94,25 @@ tools = [
     "view_instance_list",
     "view_instance_create",
     "view_instance_update",
+    "view_instance_select",
     "view_instance_move",
     "view_instance_delete",
     "view_record_list",
     "view_record_save",
     "view_record_delete",
+    "view_annotation_list",
+    "view_annotation_save",
+    "view_annotation_delete",
+    "view_saved_filter_list",
+    "view_saved_filter_save",
+    "view_saved_filter_delete",
+    "view_rollup_list",
+    "view_rollup_save",
+    "view_rollup_delete",
+    "view_trigger_list",
+    "view_trigger_save",
+    "view_trigger_presence",
+    "view_trigger_delete",
     "view_recover",
 ]
 lifecycle_emits = [
@@ -93,6 +128,16 @@ lifecycle_emits = [
     "view.instance.restored",
     "view.record.saved",
     "view.record.deleted",
+    "view.annotation.saved",
+    "view.annotation.deleted",
+    "view.saved_filter.saved",
+    "view.saved_filter.deleted",
+    "view.rollup.saved",
+    "view.rollup.deleted",
+    "view.trigger.saved",
+    "view.trigger.deleted",
+    "view.trigger.state",
+    "view.selection.updated",
     "view.journal.recovered",
     "block_catalog.updated",
 ]
@@ -172,7 +217,7 @@ description = { type = ["string", "null"] }
 icon = { type = ["string", "null"] }
 origin = { anyOf = [{ type = "string", enum = ["builtin", "plugin", "user", "workspace_repo"] }, { type = "null" }] }
 plugin = { type = ["string", "null"] }
-paradigm = { anyOf = [{ type = "string", enum = ["imp.view@1", "imp.doc@1", "imp.frame@1", "imp.markdown@1"] }, { type = "null" }] }
+paradigm = { anyOf = [{ type = "string", enum = ["imp.view@1", "imp.doc@1", "imp.frame@1", "imp.markdown@1", "imp.module@1"] }, { type = "null" }] }
 spec = { type = "object" }
 params_schema = { type = ["object", "null"] }
 param_migrations = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
@@ -320,7 +365,7 @@ workspace_id = { type = "string", minLength = 1 }
 workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
 container_id = { type = ["string", "null"] }
 page_slug = { type = ["string", "null"] }
-page_nav = { anyOf = [{ type = "string", enum = ["primary", "none"] }, { type = "null" }] }
+page_nav = { anyOf = [{ type = "string", enum = ["primary", "actions", "none"] }, { type = "null" }] }
 order = { type = ["integer", "null"], minimum = 0 }
 grid = { type = ["object", "null"] }
 split_ratio = { type = ["number", "null"], minimum = 0.2, maximum = 0.8 }
@@ -354,6 +399,8 @@ filter_state = { type = ["object", "null"] }
 link_bindings = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
 follows_selection_of = { type = ["string", "null"] }
 clear_follows_selection = { type = ["boolean", "null"] }
+apply_migrations = { type = ["boolean", "null"] }
+rebind_class_id = { type = ["string", "null"] }
 expected_version = { type = ["integer", "null"], minimum = 0 }
 
 [[tools]]
@@ -375,7 +422,7 @@ workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] },
 container_id = { type = ["string", "null"] }
 clear_container_id = { type = ["boolean", "null"] }
 page_slug = { type = ["string", "null"] }
-page_nav = { anyOf = [{ type = "string", enum = ["primary", "none"] }, { type = "null" }] }
+page_nav = { anyOf = [{ type = "string", enum = ["primary", "actions", "none"] }, { type = "null" }] }
 order = { type = ["integer", "null"], minimum = 0 }
 grid = { type = ["object", "null"] }
 clear_grid = { type = ["boolean", "null"] }
@@ -453,6 +500,285 @@ required = ["class_id", "record_id"]
 store = { type = ["string", "null"] }
 class_id = { type = "string", minLength = 1 }
 record_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_class_approve_staged"
+description = "Approve or reject a held staged_version capability-widening View Class revision (one_way, human-gated, fails closed offline)."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "staged_version"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+staged_version = { type = "integer", minimum = 1 }
+reject = { type = ["boolean", "null"] }
+offline = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_instance_select"
+description = "Update caller-scoped selection[principal] on a View Instance for live follows_selection cross-filtering without clobbering other principals."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["instance_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+instance_id = { type = "string", minLength = 1 }
+selection = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
+clear = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_annotation_list"
+description = "List schema-validated view_annotation overlay nodes owned by a View Class (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+target_id = { type = ["string", "null"] }
+starred_only = { type = ["boolean", "null"] }
+include_orphaned = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_annotation_save"
+description = "Create or CAS-update a view_annotation overlay node linked via owned_by_class and annotates (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "target_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+annotation_id = { type = ["string", "null"] }
+target_id = { type = "string", minLength = 1 }
+note = { type = ["string", "null"] }
+starred = { type = ["boolean", "null"] }
+labels = { anyOf = [{ type = "array", items = { type = "string" } }, { type = "null" }] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_annotation_delete"
+description = "Delete a view_annotation overlay node owned by a View Class (never touches annotated shared/domain nodes; rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "annotation_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+annotation_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_saved_filter_list"
+description = "List schema-validated view_saved_filter presets owned by a View Class (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+include_orphaned = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_saved_filter_save"
+description = "Create or CAS-update a schema-validated view_saved_filter preset scoped to a View Class or View Instance (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "name", "filters"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+filter_id = { type = ["string", "null"] }
+name = { type = "string", minLength = 1, maxLength = 96 }
+filters = { type = "object" }
+param_values = { type = ["object", "null"] }
+pinned = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_saved_filter_delete"
+description = "Delete a view_saved_filter preset owned by a View Class (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "filter_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+filter_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_rollup_list"
+description = "List materialized view_rollup summary nodes owned by a View Class (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+include_orphaned = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_rollup_save"
+description = "Materialize or CAS-update a zero-token view_rollup summary node from a bounded Store query (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "name", "source_query"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+rollup_id = { type = ["string", "null"] }
+name = { type = "string", minLength = 1, maxLength = 96 }
+source_query = { type = "object" }
+grain = { type = ["string", "null"] }
+rows = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
+source_uri = { type = ["string", "null"] }
+etag = { type = ["string", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_rollup_delete"
+description = "Delete a view_rollup node owned by a View Class (never touches shared source nodes; rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "rollup_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+rollup_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_trigger_list"
+description = "List Store-first owns_trigger cron ingestion triggers linked to a View Class or View Instance (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = ["string", "null"] }
+instance_id = { type = ["string", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_trigger_save"
+description = "Create or CAS-update a budgeted Store-first owns_trigger cron ingestion job with idle auto-sleep (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "name", "budget"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_id = { type = ["string", "null"] }
+name = { type = "string", minLength = 1, maxLength = 96 }
+tenant_id = { type = ["string", "null"] }
+every_secs = { type = ["integer", "null"], minimum = 0 }
+cron = { type = ["string", "null"] }
+prompt = { type = ["string", "null"] }
+cmd = { type = ["string", "null"] }
+budget = { type = "object" }
+keep_alive_detached = { type = ["boolean", "null"] }
+paused = { type = ["boolean", "null"] }
+source_uri = { type = ["string", "null"] }
+etag = { type = ["string", "null"] }
+as_of_ms = { type = ["integer", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_trigger_presence"
+description = "Record open/subscribed View Instance attachment presence to wake or idle auto-sleep linked owns_trigger cron jobs."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["instance_id", "client_id", "subscribed"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+instance_id = { type = "string", minLength = 1 }
+client_id = { type = "string", minLength = 1 }
+subscribed = { type = "boolean" }
+lease_ttl_ms = { type = ["integer", "null"], minimum = 1000, maximum = 3600000 }
+now_ms = { type = ["integer", "null"] }
+
+[[tools]]
+name = "view_trigger_delete"
+description = "Delete and unlink a view-owned owns_trigger cron ingestion job (rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["trigger_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+trigger_id = { type = "string", minLength = 1 }
+class_id = { type = ["string", "null"] }
+instance_id = { type = ["string", "null"] }
 expected_version = { type = ["integer", "null"], minimum = 0 }
 
 [[tools]]
@@ -628,7 +954,7 @@ detail_label = "View"
 detail_placeholder = "Search this view…"
 
 [ui.pages.offline]
-node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_record"]]
+node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_record", "view_annotation", "view_saved_filter", "view_rollup"]]
 row_table_tiers = []
 row_budget_pct = 20
 edge_budget_pct = 15

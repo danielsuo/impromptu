@@ -5,13 +5,18 @@
 
 use crate::api_settings::{
     is_direct_human_caller, is_settings_request_tainted, resolve_settings_paths,
-    verify_mutation_csrf,
+    verify_mutation_csrf, SettingsTargetPaths,
 };
 use crate::auth::{resolve_http_caller, AuthContext, TrustedProxy};
 use crate::server::{blocking, json_ok, AppState};
+use crate::services::{
+    build_settings_cache_slot, collect_settings_watch_and_host, hash_plugin_host_specs,
+    payload_sha256_hex, settings_private_etag_response, CachedProjectionHit, PluginSetupCacheKey,
+    SettingsCacheView, SettingsMetaArgs, SettingsSlotArgs,
+};
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use impromptu_core::plugin::PluginSpec;
 use impromptu_core::redact::redact_secrets;
@@ -22,14 +27,16 @@ use impromptu_services::plugin_setup::{
     api_put_plugin_secret, api_uninstall_plugin_binary, api_verify_plugin_setup,
     append_builtin_setup_entries, reconcile_setup_entries_with_overlay, HostRecipeExecutor,
     HostSetupProbe, HttpDeleteSecretQuery, HttpPutSecretBody, HttpSetupInstallBody,
-    HttpSetupUninstallBody, HttpSetupVerifyBody, SetupApiEnv, SetupApiError, SetupVerifyOptions,
+    HttpSetupUninstallBody, HttpSetupVerifyBody, PluginsSetupOverview, SetupApiEnv, SetupApiError,
+    SetupVerifyOptions, SETUP_RECEIPTS_FILENAME,
 };
 use impromptu_services::secrets::SecretStore;
 use impromptu_store::{Caller, Store, TableQuery};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -226,10 +233,19 @@ fn setup_discovery_paths(state: &AppState) -> (Vec<PathBuf>, Option<PathBuf>, Op
     (state.cfg.builtin_plugin_roots.clone(), cfg_path, user_cfg_path)
 }
 
+fn emit_setup_updated(store: &Store, caller: &Caller, plugin: &str, action: &str) {
+    let _ = store.emit_event(
+        caller,
+        "plugin.setup_updated",
+        &format!("plugin:{plugin}"),
+        Some(json!({ "plugin": plugin, "action": action })),
+    );
+}
+
 async fn run_setup_op<T, F>(
     state: &AppState,
     caller: Caller,
-    reconcile_on_ok: bool,
+    mutation: Option<(String, &'static str)>,
     op: F,
 ) -> Response
 where
@@ -238,9 +254,11 @@ where
 {
     let host = Arc::clone(&state.plugin_host);
     let host_wake = Arc::clone(&state.plugin_host);
+    let cache = Arc::clone(&state.read_cache);
     let rt = resolve_setup_runtime(state);
     let store = state.active.borrow().store.clone();
     let (builtin_roots, cfg_path, user_cfg_path) = setup_discovery_paths(state);
+    let reconcile_on_ok = mutation.is_some();
     match blocking(move || {
         let entries = collect_setup_entries(
             &host,
@@ -257,7 +275,14 @@ where
             executor: rt.executor.as_ref(),
             store: Some((&store, &caller)),
         };
-        Ok(op(&env))
+        let out = op(&env);
+        if out.is_ok() {
+            if let Some((plugin, action)) = mutation {
+                cache.invalidate_plugin_setup();
+                emit_setup_updated(&store, &caller, &plugin, action);
+            }
+        }
+        Ok(out)
     })
     .await
     {
@@ -272,12 +297,221 @@ where
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GetPluginsSetupQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+fn wants_live_refresh(query: &GetPluginsSetupQuery) -> bool {
+    query
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn build_setup_cache_key(
+    cfg: &crate::ServerConfig,
+    store_path: &FsPath,
+    store_id: &str,
+    paths: &SettingsTargetPaths,
+    secret_state_dir: &FsPath,
+) -> PluginSetupCacheKey {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        &cfg.plugin_roots,
+        &cfg.builtin_plugin_roots,
+        &paths.protected_paths,
+        std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok(),
+    )
+        .hash(&mut h);
+    PluginSetupCacheKey {
+        store_path: store_path.to_path_buf(),
+        store_id: store_id.to_string(),
+        config_path: cfg.config_path.clone(),
+        user_path: paths.user_path.clone(),
+        bundle_path: paths.bundle_path.clone(),
+        secret_state_dir: secret_state_dir.to_path_buf(),
+        roots_hash: h.finish(),
+    }
+}
+
+fn setup_etag_digest(overview: &PluginsSetupOverview, raw: &[u8], epoch: u64) -> String {
+    let mut stable = overview.clone();
+    for rep in &mut stable.plugins {
+        rep.checked_at_ms = 0;
+    }
+    let content = serde_json::to_vec(&stable)
+        .map_or_else(|_| payload_sha256_hex(raw), |b| payload_sha256_hex(&b));
+    format!("{epoch}:{content}")
+}
+
+async fn load_cached_plugins_setup(
+    state: &AppState,
+    caller: Caller,
+    force_refresh: bool,
+) -> Result<(CachedProjectionHit, String), SetupApiError> {
+    let cfg = state.cfg.clone();
+    let host = Arc::clone(&state.plugin_host);
+    let settings_rt = Arc::clone(&state.settings_state);
+    let cache = Arc::clone(&state.read_cache);
+    let rt = resolve_setup_runtime(state);
+    let act = state.active.borrow().clone();
+    blocking(move || {
+        let paths = resolve_settings_paths(&cfg);
+        let key = build_setup_cache_key(
+            &cfg,
+            &act.store_path,
+            &act.store_id,
+            &paths,
+            rt.secret_store.state_dir(),
+        );
+        let try_hit = |k: &PluginSetupCacheKey| {
+            let cs = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
+            let gens = (settings_rt.generation(), hash_plugin_host_specs(&host));
+            cache.get_plugin_setup_cached(k, &cs, (&act.store, &act.store_path), gens)
+        };
+        if !force_refresh {
+            if let Some(hit) = try_hit(&key) {
+                return Ok(Ok((hit, act.store_id)));
+            }
+        }
+        let flight = cache.plugin_setup_flight_lock(&act.store_path);
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_refresh {
+            if let Some(hit) = try_hit(&key) {
+                return Ok(Ok((hit, act.store_id)));
+            }
+        }
+        let ep = cache.plugin_setup_epoch();
+        let pre_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
+        let pre_gen = settings_rt.generation();
+        let pre_hh = hash_plugin_host_specs(&host);
+        let pre_tbl = crate::plugins::read_plugins_table_stamp(&act.store).ok();
+        let cfg_path = cfg.config_path.clone();
+        let user_cfg_path = paths.user_path.clone().filter(|up| cfg_path.as_ref() != Some(up));
+        let entries = collect_setup_entries(
+            &host,
+            &act.store,
+            &cfg.builtin_plugin_roots,
+            cfg_path.as_deref(),
+            user_cfg_path.as_deref(),
+        );
+        let env = SetupApiEnv {
+            is_untrusted: false,
+            plugins: &entries,
+            secret_store: rt.secret_store.as_ref(),
+            probe: rt.probe.as_ref(),
+            executor: rt.executor.as_ref(),
+            store: Some((&act.store, &caller)),
+        };
+        let overview = match api_list_plugins_setup(&env) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let payload = match crate::tasks_cache::encode_json_payload(&overview) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(SetupApiError::Internal(redact_secrets(&e.1)))),
+        };
+        let eff = paths
+            .user_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .or(paths.bundle_path.as_deref())
+            .or(cfg.config_path.as_deref());
+        let (_, mut wp, post_hh) = collect_settings_watch_and_host(SettingsMetaArgs {
+            cfg: &cfg,
+            user_path: paths.user_path.as_deref(),
+            bundle_path: paths.bundle_path.as_deref(),
+            protected_paths: &paths.protected_paths,
+            host: &host,
+            eff,
+            view: SettingsCacheView::All,
+        });
+        wp.push(rt.secret_store.vault_path());
+        wp.push(rt.secret_store.meta_path());
+        wp.push(rt.secret_store.state_dir().join(SETUP_RECEIPTS_FILENAME));
+        let mut env_vars = BTreeSet::new();
+        env_vars.insert("PATH".to_string());
+        for (spec, _) in &entries {
+            if !spec.root_dir.as_os_str().is_empty() {
+                wp.push(spec.root_dir.clone());
+                wp.push(spec.root_dir.join("plugin.toml"));
+            }
+            if let Some(ref setup) = spec.setup {
+                for sec in &setup.secrets {
+                    env_vars.insert(sec.key.clone());
+                    let ev = sec.effective_env_var();
+                    if !ev.is_empty() {
+                        env_vars.insert(ev.to_string());
+                    }
+                }
+            }
+        }
+        wp.sort();
+        wp.dedup();
+        let post_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
+        let post_gen = settings_rt.generation();
+        let mut slot = build_settings_cache_slot(SettingsSlotArgs {
+            cfg_stamp: post_cfg.clone(),
+            user_writable: false,
+            watched_paths: wp,
+            host_hash: post_hh,
+            env_vars: env_vars.into_iter().collect(),
+            store: &act.store,
+            store_path: &act.store_path,
+            runtime_gen: post_gen,
+            payload: payload.clone(),
+        });
+        slot.body_digest = setup_etag_digest(&overview, &payload.raw, ep);
+        let hit = CachedProjectionHit {
+            payload,
+            store_uid: slot.store_uid.clone().unwrap_or_default(),
+            body_digest: slot.body_digest.clone(),
+        };
+        let post_key = build_setup_cache_key(
+            &cfg,
+            &act.store_path,
+            &act.store_id,
+            &paths,
+            rt.secret_store.state_dir(),
+        );
+        if post_key == key
+            && post_cfg == pre_cfg
+            && post_gen == pre_gen
+            && post_hh == pre_hh
+            && slot.plugins_table_stamp == pre_tbl
+        {
+            cache.put_plugin_setup_cached(ep, post_key, slot);
+        }
+        Ok(Ok((hit, act.store_id)))
+    })
+    .await
+    .map_err(|e| SetupApiError::Internal(redact_secrets(&e.1)))?
+}
+
 pub(crate) async fn handle_get_plugins_setup(
     State(s): State<AppState>,
+    method: Method,
+    Query(query): Query<GetPluginsSetupQuery>,
+    tp: Option<Extension<TrustedProxy>>,
+    auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
 ) -> Response {
-    match authorize_setup_request(&s, &headers, false, None, None) {
-        Ok(c) => run_setup_op(&s, c, false, api_list_plugins_setup).await,
+    let caller = match authorize_setup_request(&s, &headers, false, tp, auth.clone()) {
+        Ok(c) => c,
+        Err(e) => return setup_err(e),
+    };
+    match load_cached_plugins_setup(&s, caller, wants_live_refresh(&query)).await {
+        Ok((hit, sid)) => settings_private_etag_response(
+            &s.cfg,
+            &method,
+            &headers,
+            auth.as_ref().map(|Extension(c)| c),
+            "plugin-setup",
+            &sid,
+            hit,
+        ),
         Err(e) => setup_err(e),
     }
 }
@@ -303,6 +537,7 @@ async fn run_recipe_op(
         executor: rt.executor.as_ref(),
         store: Some((&store, &caller)),
     };
+    let action = if install.is_some() { "install" } else { "uninstall" };
     let res = if let Some(req) = install {
         api_install_plugin_binary(&env, &name, req).await
     } else if let Some(req) = uninstall {
@@ -313,11 +548,20 @@ async fn run_recipe_op(
     match res {
         Ok(out) => {
             if out.executed {
+                state.read_cache.invalidate_plugin_setup();
+                let _ = blocking(move || {
+                    emit_setup_updated(&store, &caller, &name, action);
+                    Ok(())
+                })
+                .await;
                 state.plugin_host.notify_reconcile();
             }
             no_store(json_ok(StatusCode::OK, out))
         }
-        Err(err) => setup_err(err),
+        Err(err) => {
+            state.read_cache.invalidate_plugin_setup();
+            setup_err(err)
+        }
     }
 }
 
@@ -400,7 +644,15 @@ pub(crate) async fn handle_post_plugin_setup_verify(
         })
     }));
     match api_verify_plugin_setup(&env, Arc::clone(&rt.probe), &name, req, &opts).await {
-        Ok(out) => no_store(json_ok(StatusCode::OK, out)),
+        Ok(out) => {
+            s.read_cache.invalidate_plugin_setup();
+            let _ = blocking(move || {
+                emit_setup_updated(&store, &caller, &name, "verify");
+                Ok(())
+            })
+            .await;
+            no_store(json_ok(StatusCode::OK, out))
+        }
         Err(err) => setup_err(err),
     }
 }
@@ -421,7 +673,8 @@ pub(crate) async fn handle_put_plugin_secret(
         Ok(v) => v,
         Err(e) => return setup_err(e),
     };
-    run_setup_op(&s, caller, true, move |env| {
+    let ev_name = name.clone();
+    run_setup_op(&s, caller, Some((ev_name, "secret_put")), move |env| {
         api_put_plugin_secret(env, &name, req)
     })
     .await
@@ -437,7 +690,8 @@ pub(crate) async fn handle_delete_plugin_secret(
 ) -> Response {
     match authorize_setup_request(&s, &headers, true, tp, ac) {
         Ok(c) => {
-            run_setup_op(&s, c, true, move |env| {
+            let ev_name = name.clone();
+            run_setup_op(&s, c, Some((ev_name, "secret_delete")), move |env| {
                 api_delete_plugin_secret(env, &name, query)
             })
             .await

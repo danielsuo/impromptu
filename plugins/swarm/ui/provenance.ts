@@ -1,19 +1,10 @@
-// Bidirectional message <-> task/goal provenance projection and preserveDom UI.
-
 import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
 import type { ImpPopover } from '@imp/components/popover.js';
 import type { ImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import {
-  type AnyUiState,
-  DIRECT_EDGE_SCAN_LIMIT,
-  type SwarmSharedBus,
-  hasFullEdges,
-  navigateSwarm,
-  queryNodes,
-} from './bus.js';
+import { type AnyUiState, DIRECT_EDGE_SCAN_LIMIT, type SwarmSharedBus, hasFullEdges, navigateSwarm, queryNodes } from './bus.js';
 import {
   type AgentLinkOptions,
   EDGE_DERIVED_FROM,
@@ -26,11 +17,16 @@ import {
   setMentionText,
 } from './graph.js';
 import {
+  type ActiveWaitNodeKind,
+  type RolledWait,
+  type ThreadWaitTarget,
+  type WaitPillActionOptions,
   type WaitTargetView,
   bindFeedWaiting,
   bindThreadWaiting,
   parseWaitingOn,
   readNodeWaiting,
+  resolveThreadWaitTarget,
 } from './waiting.js';
 import {
   NO_BLOCKER_REASON,
@@ -458,6 +454,7 @@ export function collectDerivedEdges(
   messageNodes: readonly NodeRecord[],
   focusWorkIds: readonly string[] = [],
   getFallbackEdges?: () => readonly EdgeRecord[],
+  liveEdges?: readonly EdgeRecord[],
 ): readonly EdgeRecord[] {
   const out: EdgeRecord[] = [];
   const seen = new Set<string>();
@@ -469,14 +466,11 @@ export function collectDerivedEdges(
     }
   };
   if (getFallbackEdges) push(getFallbackEdges());
-  if (!hasFullEdges(state)) return out;
-  if (messageNodes.length <= DIRECT_EDGE_SCAN_LIMIT) {
-    for (const n of messageNodes) {
-      push(state.edges(n.id, 'in', EDGE_DERIVED_FROM).value);
-    }
-  }
-  for (const wid of focusWorkIds) {
-    if (wid) push(state.edges(wid, 'out', EDGE_DERIVED_FROM).value);
+  if (liveEdges) push(liveEdges);
+  if (hasFullEdges(state)) {
+    const rd = (id: string, d: 'out' | 'in') => push(liveEdges ? state.edges(id, d, EDGE_DERIVED_FROM).peek() : state.edges(id, d, EDGE_DERIVED_FROM).value);
+    if (messageNodes.length <= DIRECT_EDGE_SCAN_LIMIT) for (const n of messageNodes) rd(n.id, 'in');
+    for (const wid of focusWorkIds) if (wid) rd(wid, 'out');
   }
   return out;
 }
@@ -1243,6 +1237,8 @@ export interface PaneProvenanceOptions {
   readonly client?: ImpClient | undefined;
   readonly getStoreId?: (() => string) | undefined;
   readonly beforeNav?: (() => void) | undefined;
+  readonly onActivateWait?: WaitPillActionOptions['onActivate'] | undefined;
+  readonly getWaitActionLabel?: WaitPillActionOptions['getLabel'] | undefined;
 }
 
 type NodeItemsSig = ReadonlySignal<{ readonly items: readonly NodeRecord[] }>;
@@ -1259,15 +1255,30 @@ function collectWorkEdges(state: AnyUiState, id: string, fb?: () => readonly Edg
   return out;
 }
 
+const liveE = (o: Pick<PaneProvenanceOptions, 'client' | 'bus'>) => (o.client && o.bus.liveStreamActive.peek() ? o.bus.liveEdges.value : undefined);
+
 function makePaneProvenance(opts: PaneProvenanceOptions) {
   const { doc, host, ctx, bus } = opts;
   const sig = ctx.signal;
-  const goalQuery = queryNodes(ctx.state, undefined, sig, ['goal']);
+  const goalQuery = opts.client && bus.liveStreamActive.peek() ? bus.liveGoals : queryNodes(ctx.state, undefined, sig, ['goal']);
   let taskQuery: NodeItemsSig | null = null;
   let latest: ProvenanceProjection = EMPTY_PROVENANCE;
   const getWorkNode = (id: string): NodeRecord | undefined =>
     (ctx.state.node?.(id).peek() as unknown as NodeRecord | undefined)
     ?? mergeWork(taskQuery?.peek().items ?? [], goalQuery.peek().items).find((n) => n.id === id);
+  const canOpenTask = (): boolean => Boolean(doc.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])'));
+  const openTask = (task: string): void => {
+    opts.beforeNav?.();
+    void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task })).catch(() => {});
+  };
+  const getWorkKind = (id: string): ActiveWaitNodeKind | undefined => {
+    const wk = latest.workById.get(id)?.kind;
+    if (wk === 'task' || wk === 'goal') return wk;
+    const tags = getWorkNode(id)?.tags;
+    if (!tags) return undefined;
+    if (tags.some((t) => t.toLowerCase() === 'task')) return 'task';
+    return tags.some((t) => t.toLowerCase() === 'goal') ? 'goal' : undefined;
+  };
   const ctrl = createProvenanceController({
     host,
     signal: sig,
@@ -1281,11 +1292,8 @@ function makePaneProvenance(opts: PaneProvenanceOptions) {
       const storeId = opts.getStoreId?.() || ctx.state.sync?.peek().storeId || '';
       return loadWorkReadSnapshot(opts.client!, id, { storeId, signal, hasNode: (nid) => Boolean(getWorkNode(nid)) });
     } : undefined,
-    canOpenTask: () => Boolean(doc.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])')),
-    onOpenTask: (task) => {
-      opts.beforeNav?.();
-      void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task })).catch(() => {});
-    },
+    canOpenTask,
+    onOpenTask: openTask,
     onOpenDiff: (change, task) => {
       opts.beforeNav?.();
       void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'diff', change, task })).catch(() => {});
@@ -1317,6 +1325,9 @@ function makePaneProvenance(opts: PaneProvenanceOptions) {
   return {
     ctrl,
     goalQuery,
+    canOpenTask,
+    openTask,
+    getWorkKind,
     setTasks: (tq: NodeItemsSig) => { taskQuery = tq; },
     setLatest: (p: ProvenanceProjection) => { latest = p; },
   };
@@ -1354,8 +1365,8 @@ export function bindFeedProvenance(opts: PaneProvenanceOptions) {
         const seeded = historyData.value.derivedGoals;
         if (workNodes.length === 0 && seeded.size === 0) return EMPTY_PROVENANCE;
         const liveMsgs = msgQuery.value.items;
-        const edges = collectDerivedEdges(ctx.state, liveMsgs, [], opts.getEdges);
-        const scanned = seeded.size > 0 && hasFullEdges(ctx.state) && liveMsgs.length <= DIRECT_EDGE_SCAN_LIMIT
+        const se = liveE(opts), edges = collectDerivedEdges(ctx.state, liveMsgs, [], opts.getEdges, se);
+        const scanned = !se && seeded.size > 0 && hasFullEdges(ctx.state) && liveMsgs.length <= DIRECT_EDGE_SCAN_LIMIT
           ? new Set(liveMsgs.map((n) => n.id))
           : undefined;
         return projectDerivedWork({
@@ -1414,6 +1425,18 @@ export function bindThreadProvenance(opts: PaneProvenanceOptions) {
     resync: () => { const c = pane.ctrl.resync(feed); return wait.resync() || c; },
     close: pane.ctrl.close,
     clear: () => { pane.ctrl.close(); bar.clear(); wait.clear(); },
+    canOpenTask: pane.canOpenTask,
+    openTask: pane.openTask,
+    resolveWaitTarget: (rw: Pick<RolledWait, 'sources'>, rowMessageId?: string): ThreadWaitTarget | null =>
+      resolveThreadWaitTarget(rw, {
+        rootId: opts.getThread(),
+        messagesById: opts.getMsgs(),
+        rowMessageId,
+        getNodeKind: (id) => {
+          const k = wait.getNodeKind(id);
+          return k && k !== 'other' ? k : (pane.getWorkKind(id) ?? k);
+        },
+      }),
     start: (
       taskQuery: NodeItemsSig,
       viewModel: ReadonlySignal<ThreadProvenanceView>,
@@ -1439,7 +1462,7 @@ export function bindThreadProvenance(opts: PaneProvenanceOptions) {
         const subjectId = findThreadSubjectWorkId(vm.rootId, src.rootNode, workNodes);
         const ids = new Set<string>([vm.rootId, ...vm.replies.map((r) => r.id)]);
         const msgNodes = src.msgNodes.filter((n) => ids.has(n.id));
-        const edges = collectDerivedEdges(ctx.state, msgNodes, subjectId ? [subjectId] : [], opts.getEdges);
+        const edges = collectDerivedEdges(ctx.state, msgNodes, subjectId ? [subjectId] : [], opts.getEdges, liveE(opts));
         const proj = projectDerivedWork({
           workNodes,
           edges,

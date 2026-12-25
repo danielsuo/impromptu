@@ -118,8 +118,13 @@ document.getElementById('f').onsubmit = async (e) => {
 
 pub(crate) fn authority_host(s: &str) -> Option<String> {
     let auth = s.trim().parse::<Authority>().ok()?;
-    let h = strip_brackets(auth.host());
-    (!h.is_empty()).then(|| h.to_string())
+    let raw = auth.host();
+    if raw.starts_with('[') || raw.ends_with(']') {
+        let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(inner.to_string());
+    }
+    (!raw.is_empty()).then(|| raw.to_string())
 }
 
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -249,7 +254,16 @@ fn is_local_cleartext_host(host: &str) -> bool {
             }
         };
     }
-    bare.to_ascii_lowercase().ends_with(".local")
+    if host.contains('[') || host.contains(']') {
+        return false;
+    }
+    let lc = bare.to_ascii_lowercase();
+    if lc.is_empty() || lc.contains(':') || lc.starts_with('.') {
+        return false;
+    }
+    // Match iOS ATS NSAllowsLocalNetworking (ServerURL.swift) and mobile/src/discovery.ts:
+    // .local, .localhost, and unqualified single-label LAN hostnames (e.g. http://macbook:7700).
+    lc.ends_with(".local") || lc.ends_with(".localhost") || !lc.contains('.')
 }
 
 /// Returns `true` when `imp_ui_session` must carry `; Secure` — always over HTTPS (via a trusted
@@ -555,6 +569,7 @@ fn is_cors_eligible_path(path: &str, base_path: &str) -> bool {
         rest
     };
     rel == "/.well-known/impromptu"
+        || rel == "/readyz"
         || (rel.starts_with("/api/") && rel != "/api/frame" && !rel.starts_with("/api/frame/"))
 }
 
@@ -596,9 +611,10 @@ fn are_allowed_preflight_headers(headers: &HeaderMap) -> bool {
     true
 }
 
-/// Strict Bearer-only CORS + `OPTIONS` preflight middleware for `/.well-known/impromptu` and
-/// `/api/*` (excluding `/api/frame/*`). Never emits `Access-Control-Allow-Credentials: true` and
-/// withholds `Access-Control-Allow-Origin` on cookie-bearing requests.
+/// Strict Bearer-only CORS + `OPTIONS` preflight middleware for `/.well-known/impromptu`,
+/// `/readyz`, and `/api/*` (excluding `/api/frame/*`). Never emits
+/// `Access-Control-Allow-Credentials: true` and withholds `Access-Control-Allow-Origin` on
+/// cookie-bearing requests.
 pub(crate) async fn cors_middleware(
     State(s): State<AppState>,
     req: Request,
@@ -1902,11 +1918,29 @@ mod tests {
         assert!(!should_set_session_cookie_secure(&local, false));
         local.insert(header::HOST, HeaderValue::from_static("box.local:7700"));
         assert!(!should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("app.localhost:7700"));
+        assert!(!should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("macbook:7700"));
+        assert!(!should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("[fc00::1]:7700"));
+        assert!(!should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("[fc::1]:7700"));
+        assert!(should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("[not-ipv6]:7700"));
+        assert!(should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static(".local:7700"));
+        assert!(should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("100.64.0.10:7700"));
+        assert!(should_set_session_cookie_secure(&local, false));
+        local.insert(header::HOST, HeaderValue::from_static("box.tail1234.ts.net"));
+        assert!(should_set_session_cookie_secure(&local, false));
         local.insert(header::HOST, HeaderValue::from_static("lab.example.com"));
         assert!(should_set_session_cookie_secure(&local, false));
         let mut local_https = HeaderMap::new();
         local_https.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7700"));
         local_https.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(should_set_session_cookie_secure(&local_https, true));
+        local_https.insert(header::HOST, HeaderValue::from_static("macbook:7700"));
         assert!(should_set_session_cookie_secure(&local_https, true));
         assert!(should_set_session_cookie_secure(&HeaderMap::new(), false));
 
@@ -1943,6 +1977,9 @@ mod tests {
         assert!(match_allowed_cors_origin("https://evil.example", &extra).is_none());
         assert!(is_cors_eligible_path("/.well-known/impromptu", "/imp"));
         assert!(is_cors_eligible_path("/imp/.well-known/impromptu", "/imp"));
+        assert!(is_cors_eligible_path("/readyz", ""));
+        assert!(is_cors_eligible_path("/imp/readyz", "/imp"));
+        assert!(!is_cors_eligible_path("/readyz", "/imp"));
         assert!(is_cors_eligible_path("/imp/api/hello", "/imp"));
         assert!(!is_cors_eligible_path("/imp/api/frame", "/imp"));
         assert!(!is_cors_eligible_path("/imp/api/frame/abc", "/imp"));

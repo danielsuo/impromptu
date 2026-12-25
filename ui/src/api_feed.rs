@@ -31,6 +31,7 @@ use impromptu_swarm::{
     list_registered_plugin_channels, list_registered_user_channels, origin_messages_for,
     parse_channel_name, parse_plugin_channel_node, parse_user_channel_node,
     resolve_about_tag_plugin_channel, resolve_node_channel, resolve_node_plugin_channel,
+    source_view_from_tags, source_view_tag, validate_source_view,
     ChannelCreateReq, ChannelCrudError, ChannelUpdateReq, OriginMessageRef,
     RegisteredPluginChannel, RegisteredUserChannel, ReplySummaryEnrichOpts, ThreadActivity,
     ThreadActivityOpts, BRANCH_TAG, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FORKED_FROM,
@@ -55,6 +56,7 @@ pub(crate) struct FeedQueryParams {
     pub(crate) store_id: Option<String>,
     pub(crate) channel: Option<String>,
     pub(crate) thread_root_id: Option<String>,
+    pub(crate) source_view: Option<String>,
     pub(crate) limit: Option<usize>,
     pub(crate) before_ts: Option<i64>,
     pub(crate) before_id: Option<String>,
@@ -595,6 +597,7 @@ fn node_with_activity(
 ) -> Result<Value, ApiErr> {
     let activity = activity_by_thread.get(&node.id).cloned();
     let waiting_on = project_waiting_on_with_entries(&node.id, &node.tags, tag_entries);
+    let source_view = source_view_from_tags(&node.tags);
     let (body, truncated_bytes) = truncate_inline_body(std::mem::take(&mut node.body))?;
     node.body = body;
     let mut val =
@@ -612,6 +615,7 @@ fn node_with_activity(
             None => Value::Null,
         });
         obj.insert("waiting_on".into(), json!(waiting_on));
+        if let Some(sv) = source_view { obj.insert("source_view".into(), json!(sv)); }
     }
     Ok(val)
 }
@@ -642,6 +646,7 @@ pub(crate) fn query_channel_feed_inner(
     mut watch: Option<&mut FeedHeadWatch>,
 ) -> Result<(StatusCode, Value, FeedQueryStats), ApiErr> {
     let init_cursor = parse_before_cursor(q)?;
+    let view_tag = q.source_view.as_deref().map(source_view_tag).transpose().map_err(ApiErr::bad)?;
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
 
@@ -652,6 +657,7 @@ pub(crate) fn query_channel_feed_inner(
             tags: vec![TAG_PLUGIN_CHANNEL.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(64),
         },
         StoreRead::Nodes {
@@ -659,6 +665,7 @@ pub(crate) fn query_channel_feed_inner(
             tags: vec![TAG_USER_CHANNEL.into()],
             any_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            order_by: None,
             limit: Some(500),
         },
         StoreRead::NodeTagEntries {
@@ -710,11 +717,8 @@ pub(crate) fn query_channel_feed_inner(
     let is_main = effective_channel == MAIN_CHANNEL;
     let is_plugin_channel = !is_main && registered.iter().any(|rc| rc.id == effective_channel);
 
-    let require_tags = if is_main {
-        Vec::new()
-    } else {
-        vec![format!("channel:{effective_channel}")]
-    };
+    let mut require_tags = if is_main { Vec::new() } else { vec![format!("channel:{effective_channel}")] };
+    if let Some(vt) = view_tag { require_tags.push(vt); }
     let mut channel_excludes: Vec<String> = Vec::new();
     if is_main {
         channel_excludes.extend(registered.iter().map(|rc| format!("channel:{}", rc.id)));
@@ -1040,6 +1044,7 @@ fn query_thread_feed(
     stale_after_secs: u64,
 ) -> Result<(StatusCode, Value), ApiErr> {
     let cursor = parse_before_cursor(q)?;
+    let view_tag = q.source_view.as_deref().map(source_view_tag).transpose().map_err(ApiErr::bad)?;
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_THREAD_LIMIT).clamp(1, MAX_FEED_LIMIT);
 
@@ -1055,6 +1060,7 @@ fn query_thread_feed(
                 tags: vec![TAG_PLUGIN_CHANNEL.into()],
                 any_tags: Vec::new(),
                 exclude_tags: Vec::new(),
+                order_by: None,
                 limit: Some(64),
             },
             StoreRead::Nodes {
@@ -1062,6 +1068,7 @@ fn query_thread_feed(
                 tags: vec![TAG_USER_CHANNEL.into()],
                 any_tags: Vec::new(),
                 exclude_tags: Vec::new(),
+                order_by: None,
                 limit: Some(500),
             },
         ])
@@ -1098,52 +1105,53 @@ fn query_thread_feed(
         true,
         exclude_channels.iter().map(|rc| format!("channel:{}", rc.id)),
     );
-    let (before_ts, before_id) = match cursor {
+    let (mut before_ts, mut before_id) = match cursor {
         Some((ts, bid)) => (Some(ts), bid),
         None => (None, None),
     };
-    let tree = store
-        .query_incoming_tree(&IncomingTreeQuery {
-            root_id: resolved_root_id.clone(),
-            edge_kinds: reply_edge_kinds(),
-            exclusion,
-            before_ts,
-            before_id,
-            limit: Some(limit),
-            max_nodes: Some(MAX_THREAD_DESCENDANTS),
-            include_tag_entries: true,
-        })
-        .map_err(internal_err)?;
-
-    let has_more = tree.has_more;
-    let next_cursor = if has_more {
-        match (tree.next_before_ts, tree.next_before_id) {
-            (Some(ts), Some(id)) => Some(json!({ "before_ts": ts, "before_id": id })),
-            _ => None,
+    let batch_limit = if view_tag.is_some() { 500 } else { limit };
+    let (mut kept, mut node_tags, mut pruned) = (Vec::new(), Vec::new(), HashSet::new());
+    let (mut has_more, mut next_pair) = (false, None);
+    for round in 0..if view_tag.is_some() { MAX_THREAD_DESCENDANTS / 500 } else { 1 } {
+        let tree = store.query_incoming_tree(&IncomingTreeQuery {
+            root_id: resolved_root_id.clone(), edge_kinds: reply_edge_kinds(),
+            exclusion: exclusion.clone(), before_ts, before_id,
+            limit: Some(batch_limit), max_nodes: Some(MAX_THREAD_DESCENDANTS), include_tag_entries: true,
+        }).map_err(internal_err)?;
+        has_more = tree.has_more;
+        next_pair = if has_more { tree.next_before_ts.zip(tree.next_before_id) } else { None };
+        let mut batch = Vec::new();
+        for it in tree.items {
+            let parent_pruned = it.edge.dst.strip_prefix("node:").is_some_and(|pid| pruned.contains(pid));
+            if parent_pruned || (!exclude_channels.is_empty() && resolve_node_plugin_channel(&it.node, exclude_channels).is_some()) {
+                pruned.insert(it.node.id);
+                continue;
+            }
+            if view_tag.as_deref().is_none_or(|vt| it.node.has_tag(vt)) { batch.push(it); }
         }
-    } else {
-        None
-    };
-
-    let mut pruned: HashSet<String> = HashSet::new();
-    let mut page_items = Vec::with_capacity(tree.items.len());
-    let mut page_edges = Vec::with_capacity(tree.items.len());
-    for it in tree.items {
-        let parent_pruned =
-            it.edge.dst.strip_prefix("node:").is_some_and(|pid| pruned.contains(pid));
-        if parent_pruned
-            || (!exclude_channels.is_empty()
-                && resolve_node_plugin_channel(&it.node, exclude_channels).is_some())
-        {
-            pruned.insert(it.node.id);
-            continue;
-        }
+        batch.append(&mut kept);
+        kept = batch;
+        node_tags.extend(tree.tag_entries.into_iter().filter(|nt| round == 0 || nt.node_id != resolved_root_id));
+        if view_tag.is_none() || kept.len() >= limit || !has_more { break; }
+        let Some((nts, nid)) = next_pair.clone() else { break; };
+        before_ts = Some(nts);
+        before_id = Some(nid);
+    }
+    if view_tag.is_some() && kept.len() > limit {
+        let drop_n = kept.len() - limit;
+        kept.drain(..drop_n);
+        has_more = true;
+        next_pair = kept.first().map(|it| (it.edge.created_at, it.node.id.clone()));
+    }
+    let next_cursor = next_pair.map(|(ts, id)| json!({ "before_ts": ts, "before_id": id }));
+    let (mut page_items, mut page_edges) = (Vec::with_capacity(kept.len()), Vec::with_capacity(kept.len()));
+    for it in kept {
         page_edges.push(it.edge.clone());
         page_items.push((it.edge.created_at, it.node));
     }
-    let mut node_tags = tree.tag_entries;
-    if !pruned.is_empty() {
-        node_tags.retain(|nt| !pruned.contains(&nt.node_id));
+    if !pruned.is_empty() || view_tag.is_some() {
+        let kept_ids: HashSet<&str> = page_items.iter().map(|(_, n)| n.id.as_str()).collect();
+        node_tags.retain(|nt| nt.node_id == resolved_root_id || kept_ids.contains(nt.node_id.as_str()));
     }
     let mut tag_created_at: HashMap<&str, i64> = HashMap::new();
     for nt in &node_tags {
@@ -1574,7 +1582,10 @@ pub(crate) async fn handle_get_feed(
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    if thread_root.is_none() && cursor.is_none() {
+    if let Some(ref sv) = q.source_view {
+        if let Err(e) = validate_source_view(sv) { return ApiErr::bad(e).into_response(); }
+    }
+    if thread_root.is_none() && cursor.is_none() && q.source_view.is_none() {
         let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
         return serve_cached_feed_head(&st, &method, &headers, auth_ref, store_id.as_deref(), &channel, (limit, viewer)).await;
     }

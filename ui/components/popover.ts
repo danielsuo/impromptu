@@ -1,4 +1,4 @@
-// <imp-popover> — Top-Layer anchored popover, hover safe-triangle & which-key chord HUD (ui/SPEC.md §§3.2, 6.4, 7.3 #92).
+// <imp-popover> — Top-Layer anchored popover, hover safe-triangle, aux placement & which-key chord HUD.
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { type Placement, attachFloating, resolveSafeWorkRect } from '../core/floating';
 import { announce, getResponderChain, isElementInert, isElementVisible, pushFocusScope, setAnchorOwner } from '../core/focus';
@@ -9,6 +9,20 @@ import { attachPress } from '../core/press';
 export type PopoverTrigger = 'click' | 'hover' | 'manual';
 export type PopoverChordSource = SubscribableSignal<ChordContinuation | null> | KeyEngine;
 export const WHICH_KEY_DELAY_MS = 220;
+export const isCoarseOnlyTouch = (doc?: Document | null): boolean => Boolean(doc?.defaultView?.matchMedia?.('(any-hover: none) and (any-pointer: coarse)').matches);
+const isRtl = (a: Element): boolean => (a.ownerDocument?.defaultView?.getComputedStyle?.(a)?.direction || a.closest?.('[dir]')?.getAttribute('dir')?.toLowerCase()) === 'rtl';
+export const resolveAuxPlacement = (a: Element | null, fb: Placement = 'bottom-end'): Placement => { const r = a?.closest?.('[data-slot=rail]') ?? a?.closest?.('[data-orientation=vertical]'); return r ? (r.getAttribute('data-side') === 'end' ? 'start-start' : 'end-start') : a?.closest?.('[data-slot=bottombar]') ? 'top' : fb; };
+export const resolveAuxOpenKey = (a: Element | null): 'ArrowDown' | 'ArrowLeft' | 'ArrowRight' => { const p = !a || a.closest?.('[data-orientation],[data-slot=rail]')?.getAttribute('data-orientation') === 'horizontal' ? '' : resolveAuxPlacement(a); return a && (p === 'end-start' || p === 'start-start') ? ((p === 'start-start') !== isRtl(a) ? 'ArrowLeft' : 'ArrowRight') : 'ArrowDown'; };
+export function clampPopoverSafeRect(a: Element | null): DOMRectReadOnly {
+  const s = resolveSafeWorkRect(a), w = a?.ownerDocument?.defaultView, vv = w?.visualViewport; if (!w) return s;
+  const [vl, vt] = [vv?.offsetLeft ?? 0, vv?.offsetTop ?? 0], [vr, vb] = [vl + (vv?.width ?? w.innerWidth), vt + (vv?.height ?? w.innerHeight)];
+  let [l, t, r, b] = s.width > 0 && s.height > 0 ? [Math.max(vl, s.left), Math.max(vt, s.top), Math.min(vr, s.right), Math.min(vb, s.bottom)] : [vl, vt, vr, vb];
+  if (r <= l || b <= t) [l, t, r, b] = [vl, vt, vr, vb];
+  const rr = a?.closest?.('[data-slot=rail]')?.getBoundingClientRect();
+  if (rr && rr.width > 0 && rr.height > 0) { if (rr.left + rr.width / 2 <= (vl + vr) / 2) l = Math.max(l, rr.right); else r = Math.min(r, rr.left); }
+  const [cw, ch] = [Math.max(0, r - l), Math.max(0, b - t)], o = { x: l, y: t, left: l, top: t, width: cw, height: ch, right: l + cw, bottom: t + ch };
+  return typeof DOMRectReadOnly === 'function' ? new DOMRectReadOnly(l, t, cw, ch) : { ...o, toJSON: () => ({ ...o }) };
+}
 
 let seq = 0;
 const uid = (el: HTMLElement, p: string): string => el.id || (el.id = `imp-${p}-${++seq}`);
@@ -31,29 +45,21 @@ export class ImpPopover extends HTMLElement {
   private _floatCtl: { update(): void } | null = null; private _anchorEl: HTMLElement | null = null;
   private _chordSrc: PopoverChordSource | null = null; private _chordUnsub: (() => void) | null = null;
   private _hudT: ReturnType<typeof setTimeout> | undefined; private _hovT: ReturnType<typeof setTimeout> | undefined;
-  private _drv: DrivableHandle | null = null; private _sync = false;
+  private _drv: DrivableHandle | null = null; private _sync = false; private _ret = false;
   private readonly _sig = mkSig();
-
-  get open(): boolean { return this.hasAttribute('open'); }
-  set open(v: boolean) { this._setOpen(Boolean(v), false); }
+  get open(): boolean { return this.hasAttribute('open'); } set open(v: boolean) { this._setOpen(Boolean(v), false); }
   get anchor(): HTMLElement | string | null { return this._anchorEl ?? this.getAttribute('anchor'); }
   set anchor(v: HTMLElement | string | null) {
     this._anchorEl = v instanceof HTMLElement ? v : null;
     if (typeof v === 'string') this.setAttribute('anchor', v); else if (v === null) this.removeAttribute('anchor');
     if (this._ac) { this._bindTrigger(); if (this.open) this._place(); }
   }
-  get placement(): Placement { return (this.getAttribute('placement') as Placement | null) ?? 'bottom-start'; }
-  set placement(v: Placement) { this.setAttribute('placement', v); }
-  get trigger(): PopoverTrigger { const t = this.getAttribute('trigger'); return t === 'hover' || t === 'manual' ? t : 'click'; }
-  set trigger(v: PopoverTrigger) { this.setAttribute('trigger', v); }
-  get modal(): boolean { return this.hasAttribute('modal'); }
-  set modal(v: boolean) { this.toggleAttribute('modal', Boolean(v)); }
-  get arrow(): boolean { return this.hasAttribute('arrow'); }
-  set arrow(v: boolean) { this.toggleAttribute('arrow', Boolean(v)); }
-  get disabled(): boolean { return this.hasAttribute('disabled'); }
-  set disabled(v: boolean) { this.toggleAttribute('disabled', Boolean(v)); }
-  get chordSource(): PopoverChordSource | null { return this._chordSrc; }
-  set chordSource(v: PopoverChordSource | null) { this._chordSrc = v; if (this._ac) this._bindChord(); }
+  get placement(): Placement { return (this.getAttribute('placement') as Placement | null) ?? 'bottom-start'; } set placement(v: Placement) { this.setAttribute('placement', v); }
+  get trigger(): PopoverTrigger { const t = this.getAttribute('trigger'); return t === 'hover' || t === 'manual' ? t : 'click'; } set trigger(v: PopoverTrigger) { this.setAttribute('trigger', v); }
+  get modal(): boolean { return this.hasAttribute('modal'); } set modal(v: boolean) { this.toggleAttribute('modal', Boolean(v)); }
+  get arrow(): boolean { return this.hasAttribute('arrow'); } set arrow(v: boolean) { this.toggleAttribute('arrow', Boolean(v)); }
+  get disabled(): boolean { return this.hasAttribute('disabled'); } set disabled(v: boolean) { this.toggleAttribute('disabled', Boolean(v)); }
+  get chordSource(): PopoverChordSource | null { return this._chordSrc; } set chordSource(v: PopoverChordSource | null) { this._chordSrc = v; if (this._ac) this._bindChord(); }
 
   connectedCallback(): void {
     upgrade(this, ['anchor', 'placement', 'trigger', 'modal', 'arrow', 'disabled', 'chordSource', 'open']);
@@ -94,7 +100,7 @@ export class ImpPopover extends HTMLElement {
     if (anchor !== undefined) { const p = this._resolveAnchor(); if (p && this.trigger === 'click') p.setAttribute('aria-expanded', 'false'); this._anchorEl = anchor; if (this._ac) this._bindTrigger(); }
     if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); }
   }
-  hide(): void { this._setOpen(false, true); }
+  hide(): void { clearTimeout(this._hovT); this._setOpen(false, true); }
   toggle(anchor?: HTMLElement | null): void { if (this.open) this.hide(); else this.show(anchor); }
   updatePosition(): void { if (this._chordSrc) this._placeHud(); else this._floatCtl?.update(); }
 
@@ -111,26 +117,23 @@ export class ImpPopover extends HTMLElement {
     if (emit) { this.dispatchEvent(new CustomEvent('imp-open-change', { detail: { open: next }, bubbles: true, composed: true })); if (!next) this.dispatchEvent(new CustomEvent('imp-close', { bubbles: true, composed: true })); }
   }
   private _place(): void {
-    this._floatAc?.abort(); const ac = (this._floatAc = new AbortController());
+    this._floatAc?.abort(); const ac = (this._floatAc = new AbortController()), upd = (): void => this.updatePosition();
+    this.ownerDocument.addEventListener('imp-safe-rect-change', upd, { signal: ac.signal });
     if (this._chordSrc) {
-      this._placeHud(); const win = this.ownerDocument.defaultView; const upd = (): void => this._placeHud();
-      win?.addEventListener('resize', upd, { passive: true, signal: ac.signal });
-      win?.visualViewport?.addEventListener('resize', upd, { passive: true, signal: ac.signal });
-      return;
+      this._placeHud(); const win = this.ownerDocument.defaultView;
+      win?.addEventListener('resize', upd, { passive: true, signal: ac.signal }); win?.visualViewport?.addEventListener('resize', upd, { passive: true, signal: ac.signal }); return;
     }
     let arrow = this.querySelector<HTMLElement>(':scope > [data-imp-arrow]') ?? undefined;
     if (!this.arrow) { arrow?.remove(); arrow = undefined; }
     else if (!arrow) { arrow = this.ownerDocument.createElement('span'); arrow.className = 'imp-popover-arrow'; arrow.setAttribute('data-imp-arrow', ''); arrow.setAttribute('aria-hidden', 'true'); this.prepend(arrow); }
-    const anc = this._resolveAnchor();
-    setAnchorOwner(this, anc);
-    if (!anc) return;
+    const anc = this._resolveAnchor(); setAnchorOwner(this, anc); if (!anc) return;
     if (this.trigger === 'click') anc.setAttribute('aria-expanded', 'true');
-    this._floatCtl = attachFloating(anc, this, { placement: this.placement, offset: arrow ? 9 : 6, flip: true, shift: true, ...(arrow ? { arrow } : {}), signal: ac.signal });
+    this._floatCtl = attachFloating(anc, this, { placement: this.placement, offset: arrow ? 9 : 6, flip: true, shift: true, safeRect: () => clampPopoverSafeRect(anc), ...(arrow ? { arrow } : {}), signal: ac.signal });
   }
   private _activate(): void {
     this._scopeAc?.abort(); this.hidden = false; topOn(this); this._place(); this._sig.set(true);
     if (this._chordSrc) return;
-    const [sc, live] = [(this._scopeAc = new AbortController()), this.trigger !== 'hover'];
+    const [sc, live] = [(this._scopeAc = new AbortController()), this.trigger !== 'hover' && !this.hasAttribute('data-passive')];
     if (this.modal) this.setAttribute('aria-modal', 'true'); else this.removeAttribute('aria-modal');
     pushFocusScope(this, {
       layer: this.modal ? 'modal' : 'popover', trap: this.modal, modal: this.modal, restoreFocus: live,
@@ -145,31 +148,29 @@ export class ImpPopover extends HTMLElement {
     }, { capture: true, signal: sc.signal });
   }
   private _deactivate(): void {
-    delete this.dataset['impEsc'];
+    delete this.dataset['impEsc']; clearTimeout(this._hovT); this._ret = this.contains(this.ownerDocument.activeElement); if (this._ret) queueMicrotask(() => { this._ret = false; });
     const anc = this._resolveAnchor(); if (anc && this.trigger === 'click') anc.setAttribute('aria-expanded', 'false');
-    this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false);
+    this._scopeAc?.abort(); this._scopeAc = null; if (this._ret && anc && (this.trigger === 'hover' || this.hasAttribute('data-passive')) && !isElementInert(anc) && isElementVisible(anc)) anc.focus({ preventScroll: true }); this._sig.set(false);
   }
   private _bindTrigger(): void {
     this._trigAc?.abort(); this._trigAc = null;
-    const anc = this._chordSrc || this.trigger === 'manual' ? null : this._resolveAnchor();
-    if (!anc) return;
+    const anc = this._chordSrc || this.trigger === 'manual' ? null : this._resolveAnchor(); if (!anc) return;
     const sig = (this._trigAc = new AbortController()).signal;
     if (this.trigger === 'click') {
       anc.setAttribute('aria-haspopup', this.modal ? 'dialog' : 'true'); anc.setAttribute('aria-controls', this.id); anc.setAttribute('aria-expanded', String(this.open));
-      attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() });
-      return;
+      attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() }); return;
     }
-    let corAc: AbortController | null = null;
-    const stop = (): void => { corAc?.abort(); corAc = null; clearTimeout(this._hovT); };
+    let corAc: AbortController | null = null, tf = false;
+    const stop = (): void => { corAc?.abort(); corAc = null; clearTimeout(this._hovT); }, noHov = (pt?: string): boolean => pt === 'touch' || isCoarseOnlyTouch(this.ownerDocument);
     sig.addEventListener('abort', stop, { once: true });
-    anc.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') { stop(); this.show(); } }, { signal: sig });
+    anc.addEventListener('pointerdown', (e) => { tf = noHov(e.pointerType); stop(); }, { passive: true, signal: sig });
+    anc.addEventListener('pointerenter', (e) => { if (noHov(e.pointerType)) return; stop(); const d = Number(this.dataset['hoverDelay']) || 0; if (d > 0) this._hovT = setTimeout(() => { if (!this.disabled && !isElementInert(anc) && !noHov()) this.show(); }, d); else this.show(); }, { signal: sig });
     this.addEventListener('pointerenter', stop, { signal: sig });
     this.addEventListener('pointerleave', (e) => { if (e.pointerType === 'touch' || isElementInert(this)) return; stop(); this._hovT = setTimeout(() => { if (!isElementInert(this) && !anc.matches(':hover') && !this.matches(':hover')) this.hide(); }, 90); }, { signal: sig });
     anc.addEventListener('pointerleave', (e) => {
-      if (!this.open || e.pointerType === 'touch' || isElementInert(this)) return;
-      stop(); const [ox, oy, pr, s] = [e.clientX, e.clientY, this.getBoundingClientRect(), this.dataset['side'] ?? 'bottom'];
-      const [bx, by, cx, cy] = s === 'top' ? [pr.left, pr.bottom, pr.right, pr.bottom]
-        : s === 'left' ? [pr.right, pr.top, pr.right, pr.bottom] : s === 'right' ? [pr.left, pr.top, pr.left, pr.bottom] : [pr.left, pr.top, pr.right, pr.top];
+      if (e.pointerType === 'touch' || (this.open && isElementInert(this))) return;
+      stop(); if (!this.open) return; const [ox, oy, pr, s] = [e.clientX, e.clientY, this.getBoundingClientRect(), this.dataset['side'] ?? 'bottom'];
+      const [bx, by, cx, cy] = s === 'top' ? [pr.left, pr.bottom, pr.right, pr.bottom] : s === 'left' ? [pr.right, pr.top, pr.right, pr.bottom] : s === 'right' ? [pr.left, pr.top, pr.left, pr.bottom] : [pr.left, pr.top, pr.right, pr.top];
       corAc = new AbortController();
       this._hovT = setTimeout(() => { stop(); if (!isElementInert(this) && !this.matches(':hover') && !anc.matches(':hover')) this.hide(); }, 260);
       this.ownerDocument.addEventListener('pointermove', (m) => {
@@ -177,8 +178,8 @@ export class ImpPopover extends HTMLElement {
         else if (!inTri(m.clientX, m.clientY, ox, oy, bx, by, cx, cy)) { stop(); this.hide(); }
       }, { passive: true, signal: corAc.signal });
     }, { signal: sig });
-    anc.addEventListener('focusin', () => { stop(); this.show(); }, { signal: sig });
-    anc.addEventListener('focusout', (e) => { const r = e.relatedTarget instanceof Node ? e.relatedTarget : null; if (isElementInert(this) || (r instanceof Element && r.closest('[data-imp-preserve-overlays]'))) return; if (!r || (!this.contains(r) && !anc.contains(r))) this.hide(); }, { signal: sig });
+    anc.addEventListener('focusin', (e) => { const skip = tf || this._ret, r = e.relatedTarget instanceof Node ? e.relatedTarget : null; tf = this._ret = false; if (skip || (r && this.contains(r)) || this.hasAttribute('data-imp-aux') || noHov()) return; stop(); this.show(); }, { signal: sig });
+    anc.addEventListener('focusout', (e) => { const r = e.relatedTarget instanceof Node ? e.relatedTarget : null; if (isElementInert(this) || (r instanceof Element && r.closest('[data-imp-preserve-overlays]'))) return; if ((!r || (!this.contains(r) && !anc.contains(r))) && !this.matches(':hover')) this.hide(); }, { signal: sig });
   }
   private _bindChord(): void {
     clearTimeout(this._hudT); this._chordUnsub?.(); this._chordUnsub = null;
@@ -217,8 +218,7 @@ export class ImpPopover extends HTMLElement {
     box.replaceChildren(head, grid);
   }
   private _placeHud(): void {
-    const [safe, pad] = [resolveSafeWorkRect(this), 8];
-    const rtl = (this.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? this.ownerDocument.defaultView?.getComputedStyle?.(this).direction) === 'rtl';
+    const [safe, pad, rtl] = [clampPopoverSafeRect(this), 8, isRtl(this)];
     const [maxW, maxH] = [Math.max(0, Math.floor(safe.width - pad * 2)), Math.max(0, Math.floor(safe.height - pad * 2))];
     Object.assign(this.style, { position: 'fixed', inset: 'auto', margin: '0', maxInlineSize: `${maxW}px`, maxBlockSize: `${maxH}px` });
     const [w, h] = [Math.min(this.offsetWidth || 240, maxW), Math.min(this.offsetHeight || 96, maxH)];

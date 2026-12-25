@@ -1,4 +1,3 @@
-/* <imp-sheet> — Bottom/side detent sheet w/ velocity spring, safe-area/VK clamp & 0 PTR conflict (ui/SPEC.md §§2.5, 3.1, 7.3 #99). */
 @layer components {
   .imp-sheet-scrim {
     position: fixed;
@@ -220,6 +219,23 @@
       .imp-sheet-close {
         min-inline-size: var(--imp-touch-min);
         min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+
+      :scope:is(:not([side]), [side='bottom']):has(> .imp-sheet-head > :not([hidden])) {
+        padding-block-start: 0;
+      }
+
+      :scope:is(:not([side]), [side='bottom']):has(> .imp-sheet-head > :not([hidden])) > .imp-sheet-handle {
+        box-sizing: border-box;
+        position: relative;
+        z-index: var(--imp-z-raised);
+        align-items: flex-start;
+        padding-block: 6px 0;
+        margin-block-end: -28px;
+      }
+
+      .imp-sheet-handle:focus-visible {
+        outline-offset: -2px;
       }
     }
 

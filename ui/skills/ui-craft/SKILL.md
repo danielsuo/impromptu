@@ -69,12 +69,35 @@ light/dark contrast stay uniform across all surfaces.
 -   **Uneven breathing rhythm**: Group tightly related controls, then leave
     generous air between groups; put more space *above* a heading than *below*
     it. Prefer `gap` on flex/grid containers over child margins.
--   **Explicit density & proportions**: Pick density intentionally (`12–16px`
-    workbench padding vs `24px` airy) and hold it everywhere. Widths declare
-    role (`280px` supporting sidebar vs `360px` peer split).
--   **Minimum hit areas**: Target `44×44px` on touch (`>=40×40px` in dense
-    desktop UI). Extend smaller visible controls (e.g. a `20×20` checkbox) via a
-    centered `::after` pseudo-element without overlapping neighbors.
+-   **Explicit high-density budgets & proportions** (`specs/visual-style.md`
+    §4.2, at `--imp-density: 1`, `--imp-text-scale: 1`): Use compact `2–4px`
+    row block padding (`8–12px` inline, `8–12px` panel padding; avoid `16–24px`
+    airy card padding in operational panes). Scale via numeric `--imp-density`
+    (`ui/theme/tokens.css`, `DENSITY_PRESETS` in `ui/theme/theme.ts`: `0.85`
+    compact, `1` default, `1.15` comfortable, clamped `0.8..1.25`) — never
+    `[data-density]` CSS selectors. Widths declare role (`280px` supporting
+    sidebar vs `360px` peer split).
+    -   *Repeating list/suite/table rows*: 1 line (`<= 40px`) desktop, max 2
+        lines (`<= 56px`) mobile, hairline-separated; move secondary metadata
+        into inline disclosure or a drawer/sheet (never 3–4 stacked metadata
+        rows). Match skeleton/reserve heights to row heights (`CLS <= 0.01`).
+    -   *Chrome & badges*: Single-row pinned top/section/drawer chrome leaving
+        `>= 65%` of mobile (`375x812`/`443x862`) and `>= 75%` of desktop
+        (`1440x900`) height for primary content. Keep read-only badges/chips
+        `20–24px` painted height (`<= 24px`), never `--imp-touch-min`. Collapse
+        passing, idle, and secondary sections by default.
+    -   *Readable floor*: Keep visible text `>= 11px` (`--imp-fs-2xs`, scaled
+        only when `--imp-text-scale < 1`) with WCAG AA contrast and `0px`
+        horizontal overflow.
+-   **Decoupled hit areas (never inflate visual padding)**: Meet `>= 44×44px`
+    on `any-pointer: coarse` (`>= 24×24px` WCAG 2.5.8 floor, `24–34px`
+    `--imp-control-xs..md` on fine-pointer desktop; never lock desktop rows to
+    `--imp-touch-min`). Keep visuals compact via whole-row tap targets, a
+    centered `::after` hit-slop pseudo-element, or transparent-border
+    `background-clip: padding-box` + inset `box-shadow` gated on
+    `forced-colors: none` (avoiding thick opaque borders in
+    `forced-colors: active`), with zero overlapping sibling hit boxes and
+    unclipped `:focus-visible` (`outline-offset: -2px` inside clipped rows).
 -   **Flex truncation safety**: Set `min-width: 0` on flex children so text
     truncation never pushes sibling controls out of bounds.
 -   **Visual craft bans**: Zero kickers/eyebrows above headings, zero nested

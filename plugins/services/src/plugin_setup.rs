@@ -266,6 +266,10 @@ pub trait SetupProbe: Send + Sync {
     fn has_binary(&self, binary: &str) -> bool;
     fn probe_binary(&self, decl: &SetupBinaryDecl, override_path: Option<&str>) -> BinaryProbeOutcome;
     fn probe_auth(&self, plugin: &str, decl: &SetupAuthDecl) -> AuthProbeOutcome;
+    /// Returns `true` when this probe can evaluate `[setup.auth] probe_rpc` before spawning.
+    fn has_rpc_auth_probe(&self) -> bool {
+        false
+    }
 }
 
 /// Optional callback resolving `[setup.auth] probe_rpc = "..."` against a live plugin host.
@@ -337,6 +341,10 @@ impl SetupProbe for HostSetupProbe {
         }
     }
 
+    fn has_rpc_auth_probe(&self) -> bool {
+        self.rpc_probe.is_some()
+    }
+
     fn probe_auth(&self, plugin: &str, decl: &SetupAuthDecl) -> AuthProbeOutcome {
         if let Some(ref rpc) = decl.probe_rpc {
             return match &self.rpc_probe {
@@ -349,10 +357,22 @@ impl SetupProbe for HostSetupProbe {
         let Some((prog, args)) = decl.probe_cmd.split_first() else {
             return AuthProbeOutcome::Unauthenticated { detail: None };
         };
-        let Some(exe) = find_on_path(prog) else {
-            return AuthProbeOutcome::Unauthenticated {
-                detail: Some(format!("auth probe binary '{prog}' not found on PATH")),
+        let prog_path = Path::new(prog);
+        let exe = if prog_path.components().count() > 1 {
+            if !is_executable_file(prog_path) {
+                return AuthProbeOutcome::Error(format!(
+                    "configured auth probe binary '{}' is not an executable file",
+                    redact_secrets(prog)
+                ));
+            }
+            prog_path.to_path_buf()
+        } else {
+            let Some(found) = find_on_path(prog) else {
+                return AuthProbeOutcome::Unauthenticated {
+                    detail: Some(format!("auth probe binary '{prog}' not found on PATH")),
+                };
             };
+            found
         };
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (code, stdout, stderr) = match run_readonly_probe(&exe, &arg_refs, PROBE_TIMEOUT) {
@@ -693,8 +713,9 @@ pub fn evaluate_plugin_setup(
     let mut auth_status: Option<AuthSetupStatus> = None;
     if let Some(ref auth_decl) = setup.auth {
         let alt_keys_satisfied = auth_alt_keys_satisfied(auth_decl, &secrets);
+        let resolved_auth = resolve_auth_probe_decl(auth_decl, &spec.config, &setup.requires_binaries);
 
-        let (ast, gate_err) = evaluate_auth(&spec.name, auth_decl, alt_keys_satisfied, probe);
+        let (ast, gate_err) = evaluate_auth(&spec.name, &resolved_auth, alt_keys_satisfied, probe);
         if ast.authenticated || ast.satisfied_by_secret {
             for sk in &auth_decl.satisfies_secrets {
                 auth_satisfied_keys.insert(sk.as_str());
@@ -1229,6 +1250,38 @@ fn unprobed_auth_status(decl: &SetupAuthDecl, secrets: &[PluginSecretStatus]) ->
         docs_url: decl.docs_url.clone(),
         help: decl.help.clone(),
         diagnostic: None,
+    }
+}
+
+/// Substitutes a configured `[[setup.requires_binaries]]` `config_key` override path into
+/// `auth.probe_cmd[0]` when it names that binary (e.g. `plugins.claude.binary_path`), leaving
+/// `login_cmd`/`logout_cmd` and un-overridden probes untouched.
+fn resolve_auth_probe_decl<'a>(
+    decl: &'a SetupAuthDecl,
+    plugin_config: &Value,
+    requires_binaries: &[SetupBinaryDecl],
+) -> std::borrow::Cow<'a, SetupAuthDecl> {
+    let Some(prog) = decl.probe_cmd.first().map(String::as_str) else {
+        return std::borrow::Cow::Borrowed(decl);
+    };
+    let override_path = requires_binaries.iter().find_map(|bin| {
+        if bin.effective_binary() != prog {
+            return None;
+        }
+        bin.config_key
+            .as_deref()
+            .and_then(|k| plugin_config.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    match override_path {
+        Some(custom) => {
+            let mut cloned = decl.clone();
+            cloned.probe_cmd[0] = custom.to_string();
+            std::borrow::Cow::Owned(cloned)
+        }
+        None => std::borrow::Cow::Borrowed(decl),
     }
 }
 

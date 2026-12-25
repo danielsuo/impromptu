@@ -31,6 +31,7 @@ pub mod asset_pack;
 mod attachments;
 mod auth;
 mod blobs;
+mod chrome_summary;
 pub mod config;
 pub mod device_auth;
 mod diff_rpc;
@@ -54,6 +55,7 @@ mod sse;
 mod standalone_assets;
 pub mod surface_verify;
 mod tasks_cache;
+mod tasks_pipeline;
 pub mod trace_rpc;
 pub mod ui_construct;
 pub mod upgrade;
@@ -295,6 +297,17 @@ impl PartialEq for UpdateCheckerHook {
 
 impl Eq for UpdateCheckerHook {}
 
+#[derive(Clone, Debug)]
+pub(crate) struct PluginVersionsHook(pub upgrade::PluginVersionRegistry);
+
+impl PartialEq for PluginVersionsHook {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for PluginVersionsHook {}
+
 #[derive(Clone)]
 pub(crate) struct TranscribeBackendHook(pub Arc<dyn impromptu_speech2text::TranscribeBackend>);
 
@@ -462,6 +475,7 @@ pub struct ServerConfig {
     pub diagnostics: Vec<StartupDiagnostic>,
     pub(crate) model_catalog: Option<ModelCatalogHook>,
     pub(crate) update_checker: Option<UpdateCheckerHook>,
+    pub(crate) plugin_versions: Option<PluginVersionsHook>,
     pub(crate) transcribe_backend: Option<TranscribeBackendHook>,
     pub(crate) caches: Option<UiCachesHook>,
     pub(crate) preopened: Option<PreopenedStoreHook>,
@@ -511,6 +525,7 @@ impl ServerConfig {
             diagnostics: Vec::new(),
             model_catalog: None,
             update_checker: None,
+            plugin_versions: None,
             transcribe_backend: None,
             caches: None,
             preopened: None,
@@ -675,6 +690,11 @@ impl ServerConfig {
 
     pub fn with_update_checker(mut self, checker: Arc<dyn upgrade::UpstreamUpdateChecker>) -> Self {
         self.update_checker = Some(UpdateCheckerHook(checker));
+        self
+    }
+
+    pub fn with_plugin_versions(mut self, registry: upgrade::PluginVersionRegistry) -> Self {
+        self.plugin_versions = Some(PluginVersionsHook(registry));
         self
     }
 
@@ -983,6 +1003,10 @@ impl Ui {
         self.config = self.config.with_update_checker(checker);
         self
     }
+    pub fn with_plugin_versions(mut self, registry: upgrade::PluginVersionRegistry) -> Self {
+        self.config = self.config.with_plugin_versions(registry);
+        self
+    }
     pub fn with_transcribe_backend(
         mut self,
         backend: Arc<dyn impromptu_speech2text::TranscribeBackend>,
@@ -1122,6 +1146,7 @@ impl Ui {
             preset_ui_assets_plugin_subdirs,
             model_catalog,
             update_checker,
+            plugin_versions,
             transcribe_backend,
             preset_upgrade,
             preset_config_path,
@@ -1135,6 +1160,7 @@ impl Ui {
                 u.config.ui_assets_plugin_subdirs,
                 u.config.model_catalog,
                 u.config.update_checker,
+                u.config.plugin_versions,
                 u.config.transcribe_backend,
                 Some(u.config.upgrade),
                 u.config.config_path,
@@ -1146,6 +1172,7 @@ impl Ui {
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
                 None,
                 None,
                 None,
@@ -1214,6 +1241,7 @@ impl Ui {
             .with_ui_assets_plugin_subdirs(preset_ui_assets_plugin_subdirs);
         cfg.model_catalog = model_catalog;
         cfg.update_checker = update_checker;
+        cfg.plugin_versions = plugin_versions;
         cfg.transcribe_backend = transcribe_backend;
         Ok((cfg, watch))
     }

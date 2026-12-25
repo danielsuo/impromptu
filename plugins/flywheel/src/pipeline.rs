@@ -2,7 +2,7 @@
 
 use crate::config::FlywheelConfig;
 use crate::executor::{FlywheelExecutor, ImpromptuExecutor, build_executor};
-use crate::source::{FlywheelSource, build_source};
+use crate::source::{FlywheelSource, build_source_with_owner};
 use crate::triage::{
     ExecutionPhase, FlywheelBinding, FlywheelTriage, LandedArtifact, TriageState, binding_node_id,
     commit_binding_cas, load_all_bindings, load_binding_node,
@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 pub const METHOD_FLYWHEEL_SYNC_SOURCES: &str = "flywheel/sync_sources";
 
-/// Builds the runnable executor map from `[flywheel.executors]`, always including the built-in
-/// `"impromptu"` Store task executor unless overridden.
+/// Builds the runnable executor map from `[flywheel.executors]`. Includes the built-in
+/// `"impromptu"` Store executor unless explicitly declared in `cfg.executors`, honoring
+/// `enabled = false` tombstones rather than re-injecting a disabled executor.
 pub fn build_configured_executors(
     cfg: &FlywheelConfig,
 ) -> Result<BTreeMap<String, Arc<dyn FlywheelExecutor>>, String> {
@@ -28,9 +29,15 @@ pub fn build_configured_executors(
             executors.insert(exec.id().trim().to_ascii_lowercase(), exec);
         }
     }
-    executors
-        .entry("impromptu".to_string())
-        .or_insert_with(|| Arc::new(ImpromptuExecutor::new("impromptu")));
+    let impromptu_explicitly_declared = cfg
+        .executors
+        .iter()
+        .any(|e| e.id.trim().eq_ignore_ascii_case("impromptu"));
+    if !impromptu_explicitly_declared {
+        executors
+            .entry("impromptu".to_string())
+            .or_insert_with(|| Arc::new(ImpromptuExecutor::new("impromptu")));
+    }
     Ok(executors)
 }
 
@@ -130,18 +137,33 @@ impl FlywheelPipeline {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let src = cfg
+        let src_cfg = cfg
             .sources
             .iter()
-            .find(|s| s.id.eq_ignore_ascii_case(&binding.source_name))
-            .and_then(|sc| build_source(sc).ok().flatten());
+            .find(|s| s.id.eq_ignore_ascii_case(&binding.source_name));
+        let src = src_cfg.and_then(|sc| {
+            build_source_with_owner(sc, cfg.instance_owner.as_deref())
+                .ok()
+                .flatten()
+        });
         let exec_id = binding
             .executor_name
             .clone()
             .or_else(|| {
-                src.as_ref()
-                    .and_then(|s| s.default_executor().map(str::to_string))
+                src_cfg
+                    .and_then(|sc| cfg.resolve_source_executor(sc))
+                    .map(str::to_string)
             })
+            .or_else(|| {
+                cfg.active_self_source()
+                    .filter(|_| {
+                        binding.source_name.starts_with("health:")
+                            || binding.source_name == crate::shift_left::SHIFT_LEFT_SOURCE_NAME
+                    })
+                    .and_then(|sc| cfg.resolve_source_executor(sc))
+                    .map(str::to_string)
+            })
+            .or_else(|| cfg.default_enabled_executor().map(str::to_string))
             .unwrap_or_else(|| "impromptu".to_string())
             .to_ascii_lowercase();
         let is_external = cfg.executors.iter().any(|e| {
@@ -224,20 +246,38 @@ impl FlywheelPipeline {
         }
 
         let mut sources: BTreeMap<String, Arc<dyn FlywheelSource>> = BTreeMap::new();
+        let mut source_executors: BTreeMap<String, String> = BTreeMap::new();
+        let self_source = cfg.active_self_source().cloned();
+        let only_trimmed = req.source_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let only_is_self = only_trimmed.is_some_and(|only| {
+            self_source
+                .as_ref()
+                .is_some_and(|ss| ss.id.eq_ignore_ascii_case(only))
+        });
+        let mut report = FlywheelSyncReport::default();
         for sc in &cfg.sources {
-            if let Some(ref only) = req.source_name {
-                if sc.id != only.trim() {
+            if let Some(only) = only_trimmed {
+                if sc.id != only {
                     continue;
                 }
             }
-            if let Some(src) = build_source(sc)? {
+            if !sc.enabled {
+                continue;
+            }
+            let Some(exec_id) = cfg.resolve_source_executor(sc) else {
+                report.errors.push(format!(
+                    "source '{}' has no configured enabled executor",
+                    sc.id.trim()
+                ));
+                continue;
+            };
+            source_executors.insert(sc.id.clone(), exec_id.to_string());
+            if let Some(src) = build_source_with_owner(sc, cfg.instance_owner.as_deref())? {
                 sources.insert(src.id().to_string(), src);
             }
         }
 
         let executors = build_configured_executors(&cfg)?;
-
-        let mut report = FlywheelSyncReport::default();
 
         // Prune malformed or stale bindings owned by configured sources first so startup
         // self-heals immediately even before scheduled health suites or polling complete.
@@ -250,11 +290,7 @@ impl FlywheelPipeline {
 
         // Phase A0: Evaluate due scheduled / path-triggered `[flywheel.health.suites]`.
         let run_health = cfg.has_health_suites_configured()
-            && req
-                .source_name
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(|s| s.is_empty() || s.starts_with("health:"));
+            && only_trimmed.is_none_or(|s| only_is_self || s.starts_with("health:"));
         if run_health {
             let suite_filter = req
                 .source_name
@@ -311,10 +347,14 @@ impl FlywheelPipeline {
                 match load_binding_node(&self.store, &b_id)? {
                     None => {
                         let triage = FlywheelTriage::evaluate_initial(&mode, &item, now_ms);
+                        let resolved_exec = source_executors
+                            .get(src_id)
+                            .map(String::as_str)
+                            .or_else(|| src.default_executor());
                         let binding = FlywheelBinding::from_source_item(
                             &item,
                             triage,
-                            src.default_executor(),
+                            resolved_exec,
                             now_ms,
                         );
                         commit_binding_cas(&self.store, &self.caller, &binding, None, None)?;
@@ -365,8 +405,11 @@ impl FlywheelPipeline {
         // Phase B: Drive accepted bindings through executors and two-way source reporting.
         let bindings = load_all_bindings(&self.store)?;
         for (node, mut binding) in bindings {
-            if let Some(ref only) = req.source_name {
-                if binding.source_name != only.trim() {
+            if let Some(only) = only_trimmed {
+                let matches_self = only_is_self
+                    && (binding.source_name.starts_with("health:")
+                        || binding.source_name == crate::shift_left::SHIFT_LEFT_SOURCE_NAME);
+                if !matches_self && binding.source_name != only {
                     continue;
                 }
             }
@@ -440,12 +483,33 @@ impl FlywheelPipeline {
             let exec_id = binding
                 .executor_name
                 .clone()
+                .or_else(|| source_executors.get(&binding.source_name).cloned())
                 .or_else(|| {
                     src.as_ref()
                         .and_then(|s| s.default_executor().map(str::to_string))
                 })
-                .unwrap_or_else(|| "impromptu".to_string());
+                .or_else(|| {
+                    self_source
+                        .as_ref()
+                        .filter(|_| {
+                            binding.source_name.starts_with("health:")
+                                || binding.source_name == crate::shift_left::SHIFT_LEFT_SOURCE_NAME
+                        })
+                        .and_then(|ss| cfg.resolve_source_executor(ss))
+                        .map(str::to_string)
+                })
+                .or_else(|| cfg.default_enabled_executor().map(str::to_string))
+                .unwrap_or_else(|| "impromptu".to_string())
+                .to_ascii_lowercase();
+            let is_external = cfg.executors.iter().any(|e| {
+                e.enabled
+                    && e.id.trim().eq_ignore_ascii_case(&exec_id)
+                    && e.effective_kind().eq_ignore_ascii_case("external")
+            });
             let Some(exec) = executors.get(&exec_id).cloned() else {
+                if is_external {
+                    continue;
+                }
                 report.errors.push(format!(
                     "binding '{}' references unknown or disabled executor '{exec_id}'",
                     binding.binding_id

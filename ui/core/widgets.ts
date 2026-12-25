@@ -5,10 +5,18 @@ import { type CapabilityManifest, clampTaintedManifest } from './doors';
 import { resolvePaneId } from './focus';
 import type { ReadonlySignal, SubscribableSignal } from './key';
 import {
-  type JsonObject, type UiDocument, type UiState, checkCapabilities, checkManifestCeiling, freezeManifest, guardState, hasProtoKey,
+  type ChromeSummarySnapshot, type JsonObject, type PluginSyncStatus, type PluginUiState,
+  type UiDocument, type UiState, checkCapabilities, checkManifestCeiling, freezeManifest, guardState, hasProtoKey,
   intersectManifests, isPlainObject, isProtoKey, isValidCapability, isValidManifest, mountDocument, sanitizeRecord, validateKeys,
 } from './mount';
+import type { SyncDeltaOp } from './state';
 import type { WebMcpRegistry } from './webmcp/registry';
+
+export type { ChromeSummarySnapshot, PluginSyncStatus, PluginUiState };
+export interface ScopedDeltaFilter { readonly prefixes?: readonly string[]; readonly excludePrefixes?: readonly string[]; readonly tags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly tables?: readonly string[]; readonly edgeKinds?: readonly string[]; readonly eventKinds?: readonly string[]; readonly includeResync?: boolean; }
+export type ScopedDeltaOp = SyncDeltaOp;
+export type ScopedDeltaEvent = { readonly kind: 'delta'; readonly storeId: string; readonly ops: readonly ScopedDeltaOp[] } | { readonly kind: 'resync'; readonly storeId: string; readonly reason: string };
+export type SubscribeScopedDelta = (filter: ScopedDeltaFilter, listener: (ev: ScopedDeltaEvent) => void, signal?: AbortSignal) => () => void;
 
 export type WidgetTrust = 'first-party' | 'sandboxed';
 export type WidgetMode = 'spec' | 'module' | 'frame';
@@ -28,16 +36,16 @@ export interface WidgetManifest {
   readonly paramsSchema?: JsonSchema; readonly slot?: string; readonly order?: number;
 }
 export interface WidgetContext {
-  readonly paneId: string; readonly params: SubscribableSignal<JsonObject>;
-  readonly state: UiState; readonly theme: ReadonlySignal<ResolvedTheme>;
-  readonly owner: BoundaryOwner; readonly signal: AbortSignal;
+  readonly paneId: string; readonly params: SubscribableSignal<JsonObject>; readonly state: PluginUiState;
+  readonly theme: ReadonlySignal<ResolvedTheme>; readonly owner: BoundaryOwner; readonly signal: AbortSignal;
+  readonly chromeSummary?: ReadonlySignal<ChromeSummarySnapshot | null>; readonly subscribeScopedDelta?: SubscribeScopedDelta;
   registerCommand<A = Record<string, unknown>, R = unknown>(spec: CommandSpec<A, R>): void;
   dispatch<R = unknown>(command: string, args?: Record<string, unknown>): Promise<DispatchResult<R>>;
 }
 export type WidgetFactory = (root: HTMLElement, ctx: WidgetContext) => void | Promise<void>;
 export interface SandboxFrameRequest {
   readonly paneId: string; readonly kind: string; readonly trust: WidgetTrust; readonly entry: string;
-  readonly params: SubscribableSignal<JsonObject>; readonly state: UiState;
+  readonly params: SubscribableSignal<JsonObject>; readonly state: PluginUiState;
   readonly theme: ReadonlySignal<ResolvedTheme>; readonly capabilities: () => CapabilityManifest;
   readonly owner: BoundaryOwner; readonly signal: AbortSignal;
   readonly dispatch: <R = unknown>(command: string, args?: Record<string, unknown>) => Promise<DispatchResult<R>>;
@@ -63,8 +71,8 @@ export interface WidgetRegistryOptions {
   readonly state: UiState; readonly theme: ReadonlySignal<ResolvedTheme>;
   readonly dispatcher?: Dispatcher; readonly webmcp?: WebMcpRegistry;
   readonly frameFactory?: SandboxFrameFactory; readonly allowFirstParty?: boolean;
-  readonly isSurfaceTainted?: (el: Element | null) => boolean;
-  readonly onError?: (err: unknown, paneId: string, kind: string) => void;
+  readonly isSurfaceTainted?: (el: Element | null) => boolean; readonly onError?: (err: unknown, paneId: string, kind: string) => void;
+  readonly chromeSummary?: ReadonlySignal<ChromeSummarySnapshot | null>; readonly subscribeScopedDelta?: SubscribeScopedDelta;
 }
 export interface WidgetRegistry {
   register(manifest: WidgetManifest, opts: RegisterWidgetOptions): void;
@@ -104,7 +112,7 @@ export function validateWidgetManifest(raw: unknown, trust: WidgetTrust): { read
   return { ok: true, manifest: Object.freeze({ ...(raw as unknown as WidgetManifest), capabilities: freezeManifest(b) }) };
 }
 
-export const wrapCapabilityState = (raw: UiState, caps: () => CapabilityManifest, ns: string): UiState =>
+export const wrapCapabilityState = (raw: UiState, caps: () => CapabilityManifest, ns: string): PluginUiState =>
   guardState(raw, caps, `widget:${ns}`, (c) => { throw new WidgetError(c, ns); });
 
 export function createWidgetRegistry(opts: WidgetRegistryOptions): WidgetRegistry {
@@ -173,7 +181,7 @@ export function createWidgetRegistry(opts: WidgetRegistryOptions): WidgetRegistr
         try {
           if (d.manifest.mode === 'frame') { if (!opts.frameFactory) throw new WidgetError('E_NO_FRAME_HOST', req.kind); await opts.frameFactory(req.root, { paneId: req.paneId, kind: req.kind, trust: d.trust, entry: d.manifest.entry!, params, state, theme: opts.theme, capabilities: caps, owner, signal: cur.signal, dispatch }); }
           else if (d.manifest.mode === 'spec') { const sDisp: Dispatcher = { ...disp, dispatch: (c, a, x) => disp.dispatch(c, a, { ...x, source: src, actorLabel: req.paneId, paneId: resolvePaneId(req.root) ?? req.paneId, manifest: intersectManifests(caps(), x?.manifest) }) }; const r = mountDocument(req.root, d.manifest.spec!, { state, manifest: caps(), scopeId: req.paneId, mode: 'widget', signal: cur.signal, dispatcher: sDisp, ...(opts.webmcp ? { webmcp: opts.webmcp } : {}) }); if (!r.ok) { const c = r.diagnostics[0]!.code; throw new WidgetError(c === 'E_TAINT_BLOCKED' || c === 'E_CAPABILITY_DENIED' ? c : 'E_MOUNT_FAILED', c); } }
-          else await d.factory!(req.root, { paneId: req.paneId, params, state, theme: opts.theme, owner, signal: cur.signal, dispatch, registerCommand(sp) { const ce = checkCapabilities(caps(), sp.capabilities, sp.door); if (ce) throw new WidgetError(ce, sp.id); if (opts.webmcp) opts.webmcp.registerCommand(sp, { scope: req.root, signal: cur.signal }); else disp.registerCommand(req.root, sp, cur.signal); } });
+          else await d.factory!(req.root, { paneId: req.paneId, params, state, theme: opts.theme, owner, signal: cur.signal, dispatch, ...(opts.chromeSummary ? { chromeSummary: opts.chromeSummary } : {}), ...(opts.subscribeScopedDelta ? { subscribeScopedDelta: (f, fn, s) => { const ce = checkCapabilities(caps(), ['state.read'], 'read'); if (ce) throw new WidgetError(ce, req.kind); return cur.signal.aborted || s?.aborted ? () => {} : opts.subscribeScopedDelta!(f, fn, s ? AbortSignal.any([cur.signal, s]) : cur.signal); } } : {}), registerCommand(sp) { const ce = checkCapabilities(caps(), sp.capabilities, sp.door); if (ce) throw new WidgetError(ce, sp.id); if (opts.webmcp) opts.webmcp.registerCommand(sp, { scope: req.root, signal: cur.signal }); else disp.registerCommand(req.root, sp, cur.signal); } });
         } catch (e) { req.signal.removeEventListener('abort', up); if (ac === cur) wipe(); (req.onError ?? opts.onError)?.(e, req.paneId, req.kind); throw e instanceof WidgetError ? e : new WidgetError('E_MOUNT_FAILED', e instanceof Error ? e.message : String(e)); }
         if (cur.signal.aborted) { req.signal.removeEventListener('abort', up); if (ac === cur) wipe(); }
         else cur.signal.addEventListener('abort', () => req.signal.removeEventListener('abort', up), { once: true });

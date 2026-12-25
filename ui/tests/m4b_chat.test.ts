@@ -1586,4 +1586,135 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     // Pending rAF window update is cancelled on disconnect.
     assert.match(feedTs, /disconnectedCallback\(\): void \{ this\._cancelWin\(\);/);
   });
+
+  it('task-373: delimits omnibox placeholder sigils with ` · `, patches separator spans in place, and drops ::before', async () => {
+    const helpers = await import('../components/omnibox_helpers.ts') as Record<string, unknown>;
+    const syncPh = helpers['syncOmniboxPlaceholder'] as ((el: HTMLElement, text: string) => void) | undefined;
+    const attachPh = helpers['attachOmniboxPlaceholder'] as ((inp: HTMLElement & { placeholder: string }) => HTMLElement) | undefined;
+    assert.equal(typeof syncPh, 'function', 'syncOmniboxPlaceholder must be exported from omnibox_helpers.ts');
+    assert.equal(typeof attachPh, 'function', 'attachOmniboxPlaceholder must be exported from omnibox_helpers.ts');
+
+    const omniTs = readFileSync(join(UI_DIR, 'components', 'omnibox.ts'), 'utf8');
+    assert.match(omniTs, /const DEFAULT_PLACEHOLDER = 'Message \\u00b7 \? \\u00b7 > \\u00b7 # \\u00b7 \/ \\u00b7 @';/);
+    const expectedMsg = 'Message \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @';
+    const expectedReply = 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @';
+    assert.equal(expectedMsg.length, 27);
+    assert.equal(expectedReply.length, 25);
+
+    const css = readFileSync(join(UI_DIR, 'components', 'omnibox.css'), 'utf8');
+    assert.doesNotMatch(css, /\.imp-omnibox-input\[data-empty\]::before/, 'must remove legacy ::before placeholder to prevent double rendering');
+    assert.match(css, /\.imp-omnibox-placeholder-sep\s*\{[^}]*color:\s*color-mix\(in ok(?:lab|lch),\s*var\(--imp-fg-muted\)\s+\d+%,\s*transparent\)/);
+    assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.imp-omnibox-placeholder-sep[\s\S]*color:\s*GrayText;/);
+
+    // Minimal DOM stub verifying in-place node reuse (preserveDom), zero innerHTML, and direct inp.placeholder sync.
+    class FakeNode {
+      nodeType: number;
+      parentNode: FakeEl | null = null;
+      constructor(nodeType: number) { this.nodeType = nodeType; }
+      remove(): void {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+        this.parentNode = null;
+      }
+    }
+    class FakeText extends FakeNode {
+      data: string;
+      constructor(data: string) { super(3); this.data = data; }
+    }
+    class FakeEl extends FakeNode {
+      tagName: string;
+      className = '';
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      childNodes: FakeNode[] = [];
+      ownerDocument: FakeDoc;
+      constructor(tag: string, doc: FakeDoc) { super(1); this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get lastChild(): FakeNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+      get textContent(): string {
+        return this.childNodes.map((c) => (c instanceof FakeText ? c.data : (c as FakeEl).textContent)).join('');
+      }
+      set textContent(v: string) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        if (v) this.appendChild(new FakeText(v));
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      toggleAttribute(k: string, force?: boolean): boolean {
+        const on = force ?? !this.attrs.has(k);
+        if (on) this.attrs.set(k, ''); else this.attrs.delete(k);
+        return on;
+      }
+      appendChild<T extends FakeNode>(n: T): T { n.parentNode = this; this.childNodes.push(n); return n; }
+      replaceChild<T extends FakeNode>(next: T, old: FakeNode): FakeNode {
+        const idx = this.childNodes.indexOf(old);
+        assert.ok(idx >= 0);
+        old.parentNode = null;
+        next.parentNode = this;
+        this.childNodes[idx] = next;
+        return old;
+      }
+    }
+    class FakeDoc {
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createTextNode(data: string): FakeText { return new FakeText(data); }
+    }
+
+    const doc = new FakeDoc();
+    const inp = doc.createElement('div') as unknown as FakeEl & { placeholder: string };
+    Object.defineProperty(inp, 'placeholder', {
+      configurable: true,
+      get: () => inp.getAttribute('data-placeholder') ?? '',
+      set: (v: string) => { if (v) inp.setAttribute('data-placeholder', v); else inp.removeAttribute('data-placeholder'); },
+    });
+    inp.placeholder = expectedMsg;
+    const ph = attachPh!(inp as unknown as HTMLElement & { placeholder: string }) as unknown as FakeEl;
+    assert.equal(ph.getAttribute('aria-hidden'), 'true');
+    assert.equal(ph.dataset['part'], 'placeholder');
+    assert.equal(ph.className, 'imp-omnibox-placeholder');
+    assert.equal(ph.textContent, expectedMsg);
+    assert.equal(inp.placeholder, expectedMsg);
+    assert.equal(inp.getAttribute('data-placeholder'), expectedMsg);
+    assert.equal(ph.childNodes.length, 11);
+    const snap = [...ph.childNodes];
+    const seps = snap.filter((n): n is FakeEl => n instanceof FakeEl);
+    assert.equal(seps.length, 5);
+    for (const s of seps) {
+      assert.equal(s.className, 'imp-omnibox-placeholder-sep');
+      assert.equal(s.dataset['part'], 'placeholder-sep');
+      assert.equal(s.textContent, ' \u00b7 ');
+      assert.equal(s.hasAttribute('data-spaced'), true);
+    }
+
+    // Message -> Reply reuses every single text node and separator span in place.
+    inp.placeholder = expectedReply;
+    assert.equal(ph.textContent, expectedReply);
+    assert.equal(ph.childNodes.length, 11);
+    for (let i = 0; i < snap.length; i++) assert.strictEqual(ph.childNodes[i], snap[i], `node ${i} must be preserved in place`);
+
+    // Plain placeholder (zero middle dots) collapses to a single reused text node.
+    inp.placeholder = 'Search this page\u2026';
+    assert.equal(ph.textContent, 'Search this page\u2026');
+    assert.equal(ph.childNodes.length, 1);
+    assert.strictEqual(ph.childNodes[0], snap[0]);
+
+    // Unspaced custom middle dot is still styled as a separator without data-spaced.
+    inp.placeholder = 'Note\u00b7draft';
+    assert.equal(ph.textContent, 'Note\u00b7draft');
+    assert.equal(ph.childNodes.length, 3);
+    const bareSep = ph.childNodes[1] as FakeEl;
+    assert.equal(bareSep.textContent, '\u00b7');
+    assert.equal(bareSep.hasAttribute('data-spaced'), false);
+
+    // Clearing placeholder empties overlay and removes data-placeholder; no-op repeat stays empty.
+    inp.placeholder = '';
+    assert.equal(ph.childNodes.length, 0);
+    assert.equal(inp.hasAttribute('data-placeholder'), false);
+    syncPh!(ph as unknown as HTMLElement, 'Type / for commands or ? to jump\u2026');
+    assert.equal(ph.textContent, 'Type / for commands or ? to jump\u2026');
+    assert.equal(ph.childNodes.length, 1);
+  });
 });

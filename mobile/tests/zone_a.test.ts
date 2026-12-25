@@ -50,6 +50,7 @@ registerHooks({
 const {
   APP_MAX_PROTO,
   APP_MIN_PROTO,
+  DEVICE_PAIR_DISABLED_HINT,
   TAILSCALE_SERVE_HINT,
   evaluateProtocolCompatibility,
   isSafeExternalUrl,
@@ -100,8 +101,10 @@ const { ZoneAController } = await import('../src/controller.ts');
 const {
   UiBundleHotReloadController,
   canonicalUiBundleSigningPayload,
+  compareSemver,
   isAllowedUiBundleManifestUrl,
   isAllowedUiBundlePath,
+  parseSemver,
   sanitizePreservedNavigation,
   sha256Hex,
   validateUiBundleManifest,
@@ -233,6 +236,34 @@ describe('URL normalization & discovery fallback', () => {
       assert.equal(lan.value.isCleartextLan, true);
       assert.equal(resolveTailscaleHint(lan.value, false), null);
       assert.equal(resolveTailscaleHint(lan.value, true), TAILSCALE_SERVE_HINT);
+    }
+
+    // Cleartext LAN/loopback parity with ServerURL.swift and ui/src/auth.rs:
+    // single-label LAN, *.localhost, and full 16-bit-hextet IPv6 ULA [fc00::1] are allowed;
+    // [fc::1] (00fc::1, outside fc00::/7) is public and rejected over plain http://.
+    const singleLabel = normalizeServerUrl('http://macbook:7700');
+    assert.equal(singleLabel.ok, true);
+    if (singleLabel.ok) {
+      assert.equal(singleLabel.value.hostKind, 'lan');
+      assert.equal(singleLabel.value.isCleartextLan, true);
+    }
+    const subLocalhost = normalizeServerUrl('http://app.localhost:7700');
+    assert.equal(subLocalhost.ok, true);
+    if (subLocalhost.ok) {
+      assert.equal(subLocalhost.value.hostKind, 'loopback');
+    }
+    const ula = normalizeServerUrl('http://[fc00::1]:7700');
+    assert.equal(ula.ok, true);
+    if (ula.ok) {
+      assert.equal(ula.value.hostKind, 'lan');
+      assert.equal(ula.value.isCleartextLan, true);
+    }
+    const notUla = normalizeServerUrl('http://[fc::1]:7700');
+    assert.equal(notUla.ok, false);
+    const notUlaHttps = normalizeServerUrl('https://[fc::1]:7700');
+    assert.equal(notUlaHttps.ok, true);
+    if (notUlaHttps.ok) {
+      assert.equal(notUlaHttps.value.hostKind, 'public');
     }
 
     const hostPort = normalizeServerUrl('nas.local:8443');
@@ -492,6 +523,49 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
       assert.equal(ctrl.state.registry.instances.length, 0);
       ctrl.dispose();
     }
+  });
+
+  it('blocks pairing confirmation when auth_modes omits device_pair and avoids stale imp pair copy', async () => {
+    let exchangeCalls = 0;
+    const bridge = createFallbackZoneABridge({
+      storage: new MemoryStorage(),
+      eventTarget: new EventTarget(),
+      onProbe: async ({ baseUrl }) => ({
+        status: 'ok',
+        baseUrl,
+        handshake: makeHandshake({ auth_modes: ['bearer_token', 'cookie'] }),
+      }),
+      onExchange: async () => {
+        exchangeCalls++;
+        throw new Error('must not exchange when device_pair is disabled');
+      },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    await ctrl.boot();
+    ctrl.setUrlInput('http://macbook:7700');
+    ctrl.setCodeInput('k7m4p9q2');
+    assert.equal(await ctrl.prepareCodePairing(), false);
+    assert.equal(ctrl.state.pendingConfirmation, null);
+    assert.notEqual(ctrl.state.view, 'confirm_origin');
+    assert.equal(ctrl.state.onboarding.pairErrorCode, null);
+    assert.equal(ctrl.state.onboarding.pairErrorMessage, DEVICE_PAIR_DISABLED_HINT);
+    assert.equal(exchangeCalls, 0);
+    await assert.rejects(() => ctrl.confirmPairing('http://macbook:7700'), /Explicit origin confirmation/);
+    ctrl.dispose();
+
+    // Ensure Zone A hints reference Settings → Paired Devices / imp setup tailscale,
+    // never the nonexistent `imp pair` CLI command.
+    assert.match(TAILSCALE_SERVE_HINT, /imp setup tailscale/);
+    assert.match(TAILSCALE_SERVE_HINT, /Settings → Paired Devices/);
+    assert.match(describePairError('code_expired'), /Settings → Paired Devices/);
+    assert.match(describePairError('code_burned'), /Settings → Paired Devices/);
+    for (const file of readdirSync(join(MOBILE_DIR, 'src'))) {
+      if (!file.endsWith('.ts')) continue;
+      const src = readFileSync(join(MOBILE_DIR, 'src', file), 'utf8');
+      assert.equal(/\bimp pair\b/.test(src), false, `stale 'imp pair' reference in mobile/src/${file}`);
+    }
+    const appSrc = readFileSync(join(MOBILE_DIR, 'src', 'app.ts'), 'utf8');
+    assert.ok(appSrc.includes('device-pair-disabled-warning'));
   });
 });
 
@@ -1221,6 +1295,14 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
       assert.match(rootVc, new RegExp(`--imp-inset-${key}`), `RootViewController must sync --imp-inset-${key} to Zone A`);
     }
     assert.match(rootVc, /scrollView\.bounces\s*=\s*false/);
+    for (const swiftFile of ['RootViewController.swift', 'InstanceViewManager.swift', 'EmbeddedDemoServer.swift']) {
+      const swiftSrc = readFileSync(resolve(MOBILE_DIR, 'ios/App', swiftFile), 'utf8');
+      assert.match(
+        swiftSrc,
+        /scrollView\.keyboardDismissMode\s*=\s*\.interactive/,
+        `${swiftFile} must set scrollView.keyboardDismissMode = .interactive`,
+      );
+    }
   });
 
   it('matches the fixed Rust/TS/Swift cross-language Ed25519 UI bundle manifest vector', async () => {
@@ -1342,5 +1424,11 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
     assert.equal(resolveUiBundleAssetUrl('../ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
     assert.equal(resolveUiBundleAssetUrl('/ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
     assert.equal(resolveUiBundleAssetUrl('demo.sqlite', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
+
+    // Large monotonic patch numbers (e.g. 0.0.1420) parse and compare numerically.
+    assert.deepEqual(parseSemver('0.0.1420'), [0, 0, 1420]);
+    assert.equal(parseSemver('0.0.01420'), null);
+    assert.ok(compareSemver('0.0.1420', '0.0.4') > 0);
+    assert.ok(compareSemver('0.0.1420', '0.0.9999') < 0);
   });
 });

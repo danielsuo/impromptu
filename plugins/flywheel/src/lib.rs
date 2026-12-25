@@ -73,14 +73,16 @@ pub use cleanup::{
     CLEANUP_GROUP_NAME, EVENT_TRACE_CLEANUP,
 };
 pub use config::{
-    paths_alias_or_nest, sanitize_slug, CleanupConfig, FlywheelConfig, FlywheelExecutorConfig,
-    FlywheelSourceConfig, HealthConfig, HealthGateMode, HealthSuiteConfig, HealthSuiteKind,
-    LandingConfig, PromotionConfig, ShiftLeftConfig, TriageMode, TriageModeKind, UiFastLaneMode,
-    VerifyConfig,
-    WorkspaceFlywheelConfig, WorkspaceMode, DEFAULT_HEALTH_HISTORY_LIMIT,
-    DEFAULT_HEALTH_RATCHET_WARN_PCT, DEFAULT_REQUIRED_APPROVALS, DEFAULT_SHIFT_LEFT_COOLDOWN_MS,
-    DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES, DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_TTL_SECS,
-    DEFAULT_TMP_GRACE_SECS, DEFAULT_TMP_PREFIXES,
+    extract_flywheel_layers_from_root, normalize_instance_owner_principal, paths_alias_or_nest,
+    resolve_stack_layer_config_paths, sanitize_slug, CleanupConfig, FlywheelConfig,
+    FlywheelExecutorConfig, FlywheelSourceConfig, HealthConfig, HealthGateMode, HealthSuiteConfig,
+    HealthSuiteKind, LandingConfig, PromotionConfig, ResolvedExecutorSummary,
+    ResolvedSourceSummary, ShiftLeftConfig, TriageMode, TriageModeKind, UiFastLaneMode,
+    VerifyConfig, WorkspaceFlywheelConfig, WorkspaceMode, DEFAULT_FEEDBACK_SOURCE_ID,
+    DEFAULT_HEALTH_HISTORY_LIMIT, DEFAULT_HEALTH_RATCHET_WARN_PCT, DEFAULT_IMPROMPTU_EXECUTOR_ID,
+    DEFAULT_REQUIRED_APPROVALS, DEFAULT_SHIFT_LEFT_COOLDOWN_MS, DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES,
+    DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_TTL_SECS, DEFAULT_TMP_GRACE_SECS,
+    DEFAULT_TMP_PREFIXES, ROOT_STACK_LAYER_LABEL, SOURCE_KIND_SELF, SOURCE_KIND_STORE_CHANNEL,
 };
 pub use executor::{build_executor, CommandExecutor, FlywheelExecutor, ImpromptuExecutor};
 pub use coordination_health::{
@@ -223,8 +225,8 @@ pub use shift_left::{
     SHIFT_LEFT_GROUP_NAME, SHIFT_LEFT_SOURCE_NAME, SHIFT_LEFT_STATE_NODE_ID, SHIFT_LEFT_STATE_TAG,
 };
 pub use source::{
-    build_source, prune_stale_store_channel_bindings, CommandSource, FlywheelSource, GithubSource,
-    StoreChannelSource, TAG_FLYWHEEL_SOURCE_REPLY,
+    build_source, build_source_with_owner, prune_stale_store_channel_bindings, CommandSource,
+    FlywheelSource, GithubSource, StoreChannelSource, TAG_FLYWHEEL_SOURCE_REPLY,
 };
 pub use control::{
     apply_train_follow_up, handle_control_rpc, ControlAction, ControlError, ControlFollowUp,
@@ -259,7 +261,7 @@ pub use ui_overlay::{
 
 use impromptu_core::config::try_load_config;
 use impromptu_core::plugin::{
-    resolve_named_plugin_group, CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult,
+    CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult,
     EmitMsg, EventParams, HelloParams, HostContext, PluginPeerSlot, StateView, ToolDecl,
     CORE_PLUGIN_RPC_VERSION,
 };
@@ -691,91 +693,106 @@ fn store_targets_match(a: &StoreTarget, b: &StoreTarget) -> bool {
 
 fn resolve_flywheel_config(
     cfg_path: Option<&std::path::Path>,
+    stack_env: Option<&str>,
+    fallback_owner: Option<&str>,
     host: &HostContext,
     top_cfg: &Value,
     group_configs: &BTreeMap<String, impromptu_core::plugin::GroupConfigEntry>,
 ) -> Result<FlywheelConfig, String> {
-    let mut layers: Vec<Value> = Vec::new();
+    let mut layers: Vec<(Option<String>, Value)> = Vec::new();
     let mut file_resolved_enabled = false;
+    let mut has_stack_layers = false;
+    let mut instance_owner: Option<String> = config::normalize_instance_owner_principal(
+        host.principal
+            .as_deref()
+            .filter(|p| p.trim().to_ascii_lowercase().starts_with("human:")),
+    );
+    let is_store_scope = host.principal.as_deref() == Some(STORE_PRINCIPAL)
+        || (!group_configs.contains_key(PLUGIN_NAME)
+            && [
+                LANDING_GATE_NAME,
+                CLEANUP_GROUP_NAME,
+                CHANNEL_GROUP_NAME,
+                SHIFT_LEFT_GROUP_NAME,
+            ]
+            .iter()
+            .any(|g| group_configs.contains_key(*g)));
+    let scope = if is_store_scope { "store" } else { "agent" };
+    let store_alias = host
+        .store_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(':'));
     if let Some(path) = cfg_path.filter(|p| p.is_file()) {
-        let root = try_load_config::<Value>(path)
+        let (stack_files, _) = config::resolve_stack_layer_config_paths(path, stack_env)
             .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
-        if let Some(root_obj) = root.as_object() {
-            let mut legacy_enabled = true;
-            if let Some(sec) = root_obj.get(PLUGIN_NAME).filter(|v| !v.is_null()) {
-                let sec_obj = sec.as_object().ok_or_else(|| {
-                    format!(
-                        "invalid [flywheel] config in '{}': expected a table/object",
-                        path.display()
-                    )
-                })?;
-                if let Some(en) = sec_obj.get("enabled") {
-                    legacy_enabled = en.as_bool().ok_or_else(|| {
-                        format!(
-                            "invalid [flywheel].enabled in '{}': expected boolean",
-                            path.display()
-                        )
-                    })?;
-                }
-                if !sec_obj.is_empty() {
-                    layers.push(sec.clone());
-                }
-            }
-            let is_store_scope = host.principal.as_deref() == Some(STORE_PRINCIPAL)
-                || (!group_configs.contains_key(PLUGIN_NAME)
-                    && [
-                        LANDING_GATE_NAME,
-                        CLEANUP_GROUP_NAME,
-                        CHANNEL_GROUP_NAME,
-                        SHIFT_LEFT_GROUP_NAME,
-                    ]
-                    .iter()
-                    .any(|g| group_configs.contains_key(*g)));
-            let scope = if is_store_scope { "store" } else { "agent" };
-            let store_alias = host
-                .store_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(':'));
-            let pf_entry = resolve_named_plugin_group(
-                Some(root_obj),
+        has_stack_layers = !stack_files.is_empty();
+        let mut inherited_enabled = true;
+        for (label, layer_path) in stack_files {
+            let layer_root = try_load_config::<Value>(&layer_path).map_err(|e| {
+                format!(
+                    "invalid [plugins.flywheel] config in stack layer '{label}' ('{}'): {e}",
+                    layer_path.display()
+                )
+            })?;
+            let (extracted, layer_owner) = config::extract_flywheel_layers_from_root(
+                &layer_root,
+                &layer_path,
+                &label,
                 scope,
-                PLUGIN_NAME,
-                legacy_enabled,
                 host.role.as_deref(),
                 store_alias,
-            )
-            .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
-            if !pf_entry.config.is_null() {
-                if !pf_entry.config.is_object() {
-                    return Err(format!(
-                        "invalid [plugins.flywheel] config in '{}': expected a table/object",
-                        path.display()
-                    ));
-                }
-                if !pf_entry.config.as_object().is_some_and(|m| m.is_empty()) {
-                    layers.push(pf_entry.config);
-                }
+                &mut inherited_enabled,
+            )?;
+            if layer_owner.is_some() {
+                instance_owner = layer_owner;
             }
-            // Host `apply_host_config_and_groups` strips `PLUGIN_POLICY_KEYS` (including `enabled`)
-            // from `HelloParams.config` and `flywheel` group is agent-scoped, so apply the resolved
-            // `[plugins.flywheel]` / `[plugins].disabled` / scoped-overlay `enabled` bit explicitly
-            // for both Store and Agent hosts (overriding any legacy `[flywheel].enabled`).
-            layers.push(serde_json::json!({ "enabled": pf_entry.enabled }));
-            file_resolved_enabled = true;
-        } else if !root.is_null() {
-            return Err(format!(
-                "invalid config in '{}': expected a root table/object",
-                path.display()
-            ));
+            layers.extend(extracted);
         }
+        let root = try_load_config::<Value>(path)
+            .map_err(|e| format!("invalid [plugins.flywheel] config in '{}': {e}", path.display()))?;
+        let (extracted, root_owner) = config::extract_flywheel_layers_from_root(
+            &root,
+            path,
+            config::ROOT_STACK_LAYER_LABEL,
+            scope,
+            host.role.as_deref(),
+            store_alias,
+            &mut inherited_enabled,
+        )?;
+        if root_owner.is_some() {
+            instance_owner = root_owner;
+        }
+        layers.extend(extracted);
+        layers.push((None, serde_json::json!({ "enabled": inherited_enabled })));
+        file_resolved_enabled = true;
     }
+    // When `[[stack]]` layers were resolved from disk, host `top_cfg` / `group_configs` may carry
+    // array-replaced `sources`/`executors` from `core::stack::merge_config_leaf_keys`; strip
+    // duplicate array fields from inline host overlays when `cfg_path` already supplied all
+    // `[[stack]]` + root `sources`/`executors` so ID-keyed merging and layer provenance hold.
+    let strip_host_arrays = |v: &Value| -> Value {
+        if !has_stack_layers {
+            return v.clone();
+        }
+        let Some(obj) = v.as_object() else {
+            return v.clone();
+        };
+        if !obj.contains_key("sources") && !obj.contains_key("executors") {
+            return v.clone();
+        }
+        let mut copy = obj.clone();
+        copy.remove("sources");
+        copy.remove("executors");
+        Value::Object(copy)
+    };
     if !top_cfg.is_null() {
         if !top_cfg.is_object() {
             return Err("invalid [plugins.flywheel] config: expected a table/object".to_string());
         }
-        if !top_cfg.as_object().is_some_and(|m| m.is_empty()) {
-            layers.push(top_cfg.clone());
+        let cleaned = strip_host_arrays(top_cfg);
+        if !cleaned.as_object().is_some_and(|m| m.is_empty()) {
+            layers.push((None, cleaned));
         }
     }
     let mut explicit_group_enabled = top_cfg.get("enabled").is_some();
@@ -788,15 +805,16 @@ fn resolve_flywheel_config(
                 if entry.config.get("enabled").is_some() {
                     explicit_group_enabled = true;
                 }
-                if !entry.config.as_object().is_some_and(|m| m.is_empty()) {
-                    layers.push(entry.config.clone());
+                let cleaned = strip_host_arrays(&entry.config);
+                if !cleaned.as_object().is_some_and(|m| m.is_empty()) {
+                    layers.push((None, cleaned));
                 }
             }
         }
     }
     if let Some(entry) = group_configs.get(PLUGIN_NAME) {
         if !explicit_group_enabled && (!entry.enabled || !file_resolved_enabled) {
-            layers.push(serde_json::json!({ "enabled": entry.enabled }));
+            layers.push((None, serde_json::json!({ "enabled": entry.enabled })));
         }
     }
     if let Some(entry) = group_configs.get(MEDIA_GROUP_NAME) {
@@ -812,12 +830,18 @@ fn resolve_flywheel_config(
                 } else {
                     serde_json::json!({ "media": entry.config })
                 };
-                layers.push(wrapped);
+                layers.push((None, wrapped));
             }
         }
     }
-    let refs: Vec<&Value> = layers.iter().collect();
-    FlywheelConfig::from_merged_layers(&refs)
+    let refs: Vec<(Option<&str>, &Value)> =
+        layers.iter().map(|(l, v)| (l.as_deref(), v)).collect();
+    let mut cfg = FlywheelConfig::from_optional_labeled_layers(&refs)?;
+    if cfg.instance_owner.is_none() {
+        cfg.instance_owner =
+            instance_owner.or_else(|| config::normalize_instance_owner_principal(fallback_owner));
+    }
+    Ok(cfg)
 }
 
 fn build_cleanup_tool(slot: &StoreSlot) -> Func {
@@ -1516,8 +1540,14 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 .config_path
                 .clone()
                 .or_else(|| slot_hello.env_var("IMP_CONFIG_PATH").map(PathBuf::from));
+            let stack_env = slot_hello.env_var(impromptu_core::stack::STACK_ENV_VAR);
+            let fallback_owner = slot_hello
+                .env_var("USER")
+                .or_else(|| slot_hello.env_var("LOGNAME"));
             let cfg = resolve_flywheel_config(
                 cfg_path.as_deref(),
+                stack_env.as_deref(),
+                fallback_owner.as_deref(),
                 &params.host,
                 &params.config,
                 &params.group_configs,
@@ -1694,8 +1724,14 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                     resolve_group_flags(&params.group_configs)
                 };
                 let (cfg_path, host) = lock_or_recover(&path_reload).clone();
+                let stack_env = slot_reload.env_var(impromptu_core::stack::STACK_ENV_VAR);
+                let fallback_owner = slot_reload
+                    .env_var("USER")
+                    .or_else(|| slot_reload.env_var("LOGNAME"));
                 let cfg = resolve_flywheel_config(
                     cfg_path.as_deref(),
+                    stack_env.as_deref(),
+                    fallback_owner.as_deref(),
                     &host,
                     &params.config,
                     &params.group_configs,

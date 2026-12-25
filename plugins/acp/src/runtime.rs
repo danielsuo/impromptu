@@ -8,7 +8,7 @@ use crate::config::{
 };
 use crate::protocol::{
     classify_acp_error, elicitation_decision_to_response, elicitation_request_to_interaction,
-    mcp_mounts_to_acp, permission_request_to_interaction, select_permission_outcome,
+    mcp_mounts_to_acp_with_bearer, permission_request_to_interaction, select_permission_outcome,
     turn_input_to_acp_prompt, validate_negotiated_version, AcpAgentCapabilities,
     AcpClientCapabilities, AcpContentBlock, AcpImplementation, AcpRpcError, AcpStopReason,
     AcpSystemPrompt, CloseSessionRequest, ForkSessionRequest, InitializeRequest,
@@ -17,7 +17,8 @@ use crate::protocol::{
     RequestPermissionResponse, SessionNotification, SessionUsageCursor,
     SetSessionConfigOptionRequest, SetSessionModeRequest, TurnAccumulator, UsageReportInput,
     ACP_ERR_AUTH_REQUIRED, ACP_ERR_INVALID_PARAMS, ACP_ERR_METHOD_NOT_FOUND,
-    ACP_METHOD_CANCEL_REQUEST, ACP_METHOD_ELICITATION_CREATE, ACP_METHOD_INITIALIZE,
+    ACP_METHOD_AUTHENTICATE, ACP_METHOD_CANCEL_REQUEST, ACP_METHOD_ELICITATION_CREATE,
+    ACP_METHOD_INITIALIZE,
     ACP_METHOD_QUOTA_STATUS, ACP_METHOD_QUOTA_STATUS_UPDATE, ACP_METHOD_REQUEST_PERMISSION,
     ACP_METHOD_SESSION_CLOSE, ACP_METHOD_SESSION_FORK, ACP_METHOD_SESSION_LOAD,
     ACP_METHOD_SESSION_NEW, ACP_METHOD_SESSION_PROMPT, ACP_METHOD_SESSION_RESUME,
@@ -29,14 +30,19 @@ use crate::{ACP_PLUGIN_TOML, PLUGIN_NAME, PLUGIN_VERSION};
 use async_trait::async_trait;
 use impromptu_agents::wire::{
     AgentCapabilities, AgentEvent, AgentRuntimeDescriptor, AgentSessionSpec, CancelReason,
-    DefaultAgentPreset, InteractionDecision, InteractionRequest, RuntimeSessionHandle,
-    RuntimeUsageSnapshot, SessionOpenMode, TurnCompletionStatus, TurnFailure, TurnFailureCode,
-    TurnInput,
+    CredentialBinding, DefaultAgentPreset, InteractionDecision, InteractionRequest,
+    RuntimeSessionHandle, RuntimeUsageSnapshot, SessionOpenMode, TurnCompletionStatus, TurnFailure,
+    TurnFailureCode, TurnInput,
 };
-use impromptu_agents::{usage_event_from_report, AgentEventSink, AgentRuntime, ReportContext};
+use impromptu_agents::{
+    read_loopback_mcp_bearer_token, usage_event_from_report, AgentEventSink, AgentRuntime,
+    ReportContext,
+};
 use impromptu_core::child::{is_sensitive_env_var, ScopedSecretEnv};
 use impromptu_core::lock_or_recover;
-use impromptu_core::redact::redact_secrets;
+use impromptu_core::redact::{
+    redact_secrets, register_secret_literal, unregister_secret_literal, ZeroizingSecret,
+};
 use impromptu_core::rpc::RpcId;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -298,6 +304,7 @@ impl AcpRuntime {
             if let Some(mut t) = entry.transport.take() {
                 t.shutdown();
             }
+            unregister_secret_literal(&mcp_bearer_slot_for_session(&entry.impromptu_session_id));
         }
     }
 }
@@ -438,12 +445,25 @@ fn open_acp_child_blocking(
         return Err(format!("ACP preset '{}': {err}", launch.preset_id));
     }
 
-    // 2. Convert attenuated MCP mounts per agent's `mcpCapabilities`.
-    let mcp_servers = mcp_mounts_to_acp(
+    // 2. Convert attenuated MCP mounts per agent's `mcpCapabilities`, attaching the
+    // coordinator-minted loopback bearer token (read from its `0600` file, never in `argv`).
+    let bearer_slot = mcp_bearer_slot_for_session(&spec.session_id);
+    let mcp_bearer = resolve_loopback_mcp_bearer(spec).inspect_err(|_| transport.shutdown())?;
+    if let Some((_, ref tok)) = mcp_bearer {
+        let _ = register_secret_literal(&bearer_slot, tok.as_str());
+    }
+    let mcp_servers = mcp_mounts_to_acp_with_bearer(
         &spec.mcp_mounts,
         &init_resp.agent_capabilities.mcp_capabilities,
+        mcp_bearer
+            .as_ref()
+            .map(|(name, tok)| (name.as_str(), tok.as_str())),
     )
-    .inspect_err(|_| transport.shutdown())?;
+    .inspect_err(|_| {
+        transport.shutdown();
+        unregister_secret_literal(&bearer_slot);
+    })?;
+    drop(mcp_bearer);
 
     // 3. Attach native `systemPrompt` append when supported, else stage for first prompt turn.
     let raw_sys = spec
@@ -483,7 +503,10 @@ fn open_acp_child_blocking(
         native_system_prompt,
         hs_timeout,
     )
-    .inspect_err(|_| transport.shutdown())?;
+    .inspect_err(|_| {
+        transport.shutdown();
+        unregister_secret_literal(&bearer_slot);
+    })?;
 
     // 5. Apply optional session mode and config options (`model`, `effort`, explicit overrides).
     if let Err(err) = apply_initial_session_settings(
@@ -495,6 +518,7 @@ fn open_acp_child_blocking(
         hs_timeout,
     ) {
         transport.shutdown();
+        unregister_secret_literal(&bearer_slot);
         return Err(err);
     }
 
@@ -504,6 +528,98 @@ fn open_acp_child_blocking(
         init_resp,
         pending_system_prompt,
     })
+}
+
+fn mcp_bearer_slot_for_session(session_id: &str) -> String {
+    format!("plugins.acp.session.{session_id}.mcp_bearer")
+}
+
+fn resolve_loopback_mcp_bearer(
+    spec: &AgentSessionSpec,
+) -> Result<Option<(String, ZeroizingSecret)>, String> {
+    let mut found: Option<(usize, String, ZeroizingSecret)> = None;
+    for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
+        if let Some(token) = read_loopback_mcp_bearer_token(mount, spec.bridges.as_ref())? {
+            let name = mount.name.trim().to_string();
+            if found.is_some() {
+                return Err(format!(
+                    "duplicate MCP mount '{name}' matches loopback mcp_token_file"
+                ));
+            }
+            found = Some((idx, name, token));
+        }
+    }
+    if let Some((bound_idx, ref bound_name, _)) = found {
+        for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
+            if idx != bound_idx && mount.name.trim().eq_ignore_ascii_case(bound_name) {
+                return Err(format!(
+                    "MCP mount '{}' collides with bearer-bound loopback mount '{bound_name}'",
+                    mount.name.trim()
+                ));
+            }
+        }
+    }
+    Ok(found.map(|(_, name, token)| (name, token)))
+}
+
+fn matching_api_key_auth_method<'a>(
+    launch: &ResolvedAcpLaunch,
+    init_resp: &'a InitializeResponse,
+) -> Option<&'a str> {
+    if !matches!(launch.credential, CredentialBinding::ApiKey { .. })
+        || launch.matched_api_key_env.is_none()
+    {
+        return None;
+    }
+    let wanted = launch.builtin_preset?.spec().api_key_auth_method?;
+    init_resp
+        .auth_methods
+        .iter()
+        .find(|m| m.id == wanted)
+        .map(|m| m.id.as_str())
+}
+
+fn call_session_open_with_auth_retry(
+    transport: &mut AcpChildTransport,
+    method: &str,
+    params: Value,
+    launch: &ResolvedAcpLaunch,
+    init_resp: &InitializeResponse,
+    timeout: Duration,
+) -> Result<Value, String> {
+    match transport.call_simple(method, params.clone(), timeout, |_, _| {}) {
+        Ok(val) => Ok(val),
+        Err(CallFailure::Rpc(err)) if err.code == ACP_ERR_AUTH_REQUIRED => {
+            let Some(auth_method) = matching_api_key_auth_method(launch, init_resp) else {
+                return Err(format_session_open_failure(
+                    method,
+                    CallFailure::Rpc(err),
+                    launch,
+                    init_resp,
+                ));
+            };
+            // The API key is already injected into the child's scrubbed env; pass only `methodId`
+            // so no secret literal crosses JSON-RPC.
+            transport
+                .call_simple(
+                    ACP_METHOD_AUTHENTICATE,
+                    json!({ "methodId": auth_method }),
+                    timeout,
+                    |_, _| {},
+                )
+                .map_err(|f| {
+                    format!(
+                        "ACP authenticate ('{auth_method}') failed for preset '{}': {}",
+                        launch.preset_id,
+                        f.into_message()
+                    )
+                })?;
+            transport
+                .call_simple(method, params, timeout, |_, _| {})
+                .map_err(|f| format_session_open_failure(method, f, launch, init_resp))
+        }
+        Err(f) => Err(format_session_open_failure(method, f, launch, init_resp)),
+    }
 }
 
 fn open_or_restore_session(
@@ -524,11 +640,14 @@ fn open_or_restore_session(
                 system_prompt: native_system_prompt,
             })
             .map_err(|e| format!("encode session/new: {e}"))?;
-            let val = transport
-                .call_simple(ACP_METHOD_SESSION_NEW, params, timeout, |_, _| {})
-                .map_err(|f| {
-                    format_session_open_failure(ACP_METHOD_SESSION_NEW, f, launch, init_resp)
-                })?;
+            let val = call_session_open_with_auth_retry(
+                transport,
+                ACP_METHOD_SESSION_NEW,
+                params,
+                launch,
+                init_resp,
+                timeout,
+            )?;
             let resp: NewSessionResponse = serde_json::from_value(val).map_err(|e| {
                 format!(
                     "invalid ACP NewSessionResponse: {}",
@@ -565,9 +684,9 @@ fn open_or_restore_session(
             .map_err(|e| format!("encode {method}: {e}"))?;
             // Per ACP v1, `session/load` streams prior conversation `session/update` notifications
             // before returning `LoadSessionResponse`; drain them so they don't duplicate on tape.
-            let val = transport
-                .call_simple(method, params, timeout, |_, _| {})
-                .map_err(|f| format_session_open_failure(method, f, launch, init_resp))?;
+            let val = call_session_open_with_auth_retry(
+                transport, method, params, launch, init_resp, timeout,
+            )?;
             let resp: LoadSessionResponse = serde_json::from_value(val).unwrap_or_default();
             Ok((target_sid, resp.config_options))
         }
@@ -590,11 +709,14 @@ fn open_or_restore_session(
                 mcp_servers,
             })
             .map_err(|e| format!("encode session/fork: {e}"))?;
-            let val = transport
-                .call_simple(ACP_METHOD_SESSION_FORK, params, timeout, |_, _| {})
-                .map_err(|f| {
-                    format_session_open_failure(ACP_METHOD_SESSION_FORK, f, launch, init_resp)
-                })?;
+            let val = call_session_open_with_auth_retry(
+                transport,
+                ACP_METHOD_SESSION_FORK,
+                params,
+                launch,
+                init_resp,
+                timeout,
+            )?;
             let resp: NewSessionResponse = serde_json::from_value(val).map_err(|e| {
                 format!(
                     "invalid ACP ForkSessionResponse: {}",
@@ -1540,6 +1662,7 @@ impl AgentRuntime for AcpRuntime {
         if had_active_turn {
             let _ = tokio::time::timeout(drain_timeout, idle_wait).await;
         }
+        unregister_secret_literal(&mcp_bearer_slot_for_session(&entry.impromptu_session_id));
         Ok(())
     }
 

@@ -1,4 +1,3 @@
-/* <imp-menu> — Top-Layer menu w/ concentric radii, unclipped focus & 44px coarse hit boxes (ui/SPEC.md §§2.5, 7.3 #95). */
 @layer components {
   @scope (imp-menu) {
     :scope {

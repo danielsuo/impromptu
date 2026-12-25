@@ -6,6 +6,7 @@ import type { ViewsWidgetHost } from './views_types.js';
 export type { ViewsOfflineCacheLike, ViewsWidgetHost } from './views_types.js';
 
 export interface ViewsWorkbenchHost {
+  readonly params?: { peek(): { readonly channel?: string } };
   readonly refreshPluginManifest?: () => Promise<void>;
   readonly registerPlugin: (contribution: {
     readonly plugin: 'views';
@@ -19,38 +20,33 @@ type NetNav = Navigator & {
   readonly connection?: { readonly saveData?: boolean; readonly effectiveType?: string };
 };
 
+let t: CatalogMod | undefined, b: ViewsWorkbenchHost | undefined,
+  k = (kind: string, title: string): WidgetManifest => Object.freeze({ schemaVersion: 1, kind, title, description: title, icon: 'eye', mode: 'module', slot: 'view', capabilities: Object.freeze({ capabilities: Object.freeze(['ui.read', 'ui.navigate', 'state.read:views', 'state.write:views'] as const), reads: Object.freeze(['views'] as const), writes: Object.freeze(['views'] as const) }) }),
+  l = (): Promise<CatalogMod> => Promise.all([import('./views_catalog.js'), import('./views_api.js'), import('./views_dom.js'), import('./views_model.js')]).then((m) => t = m[0]);
+
 export const VIEWS_PLUGIN_NAME = 'views' as const,
   VIEWS_CATALOG_KIND = 'views.catalog' as const,
   VIEWS_HOST_KIND = 'views.host' as const,
   VIEWS_DASHBOARD_KIND = 'views.dashboard' as const,
-  VIEWS_PAGE_KIND = 'views.page' as const;
-
-const f = Object.freeze,
-  v = f([VIEWS_PLUGIN_NAME] as const),
-  capabilities = f({ capabilities: f(['ui.read', 'ui.navigate', 'state.read:views', 'state.write:views'] as const), reads: v, writes: v }),
-  mk = (kind: string, title: string): WidgetManifest => f({ schemaVersion: 1, kind, title, description: title, icon: 'eye', mode: 'module', slot: 'view', capabilities });
-
-export const VIEWS_CATALOG_MANIFEST: WidgetManifest = mk(VIEWS_CATALOG_KIND, 'Views'),
-  VIEWS_HOST_MANIFEST: WidgetManifest = mk(VIEWS_HOST_KIND, 'View'),
-  VIEWS_DASHBOARD_MANIFEST: WidgetManifest = mk(VIEWS_DASHBOARD_KIND, 'Views Dashboard'),
-  VIEWS_PAGE_MANIFEST: WidgetManifest = mk(VIEWS_PAGE_KIND, 'View Page');
-
-let cat: CatalogMod | undefined, w0: ViewsWorkbenchHost | undefined;
-const l = (): Promise<CatalogMod> => Promise.all([import('./views_catalog.js'), import('./views_api.js'), import('./views_dom.js'), import('./views_model.js')]).then(([m]) => cat = m),
-  j = () => import('./views_host.js');
+  VIEWS_PAGE_KIND = 'views.page' as const,
+  VIEWS_CATALOG_MANIFEST: WidgetManifest = k('views.catalog', 'Views'),
+  VIEWS_HOST_MANIFEST: WidgetManifest = k('views.host', 'View'),
+  VIEWS_DASHBOARD_MANIFEST: WidgetManifest = k('views.dashboard', 'Views Dashboard'),
+  VIEWS_PAGE_MANIFEST: WidgetManifest = k('views.page', 'View Page');
 
 export function registerWidgets(r: WidgetRegistry, u?: ViewsWidgetHost): void {
-  const h: ViewsWidgetHost = { ...u, refreshPages: async () => { await (u?.refreshPages ?? w0?.refreshPluginManifest)?.(); } },
-    s = u?.signal, d = u?.document, n = d?.defaultView?.navigator as NetNav | undefined, q = n?.connection,
-    g = <K extends string>(m: WidgetManifest, p: () => Promise<Record<K, MountFn>>, a: K): void => r.register(m, { trust: 'first-party', replace: true, ...(s && { signal: s }), factory: (e: HTMLElement, c: WidgetContext): void | Promise<void> => c.signal.aborted || s?.aborted ? void 0 : (p as unknown) === l && cat ? cat.mountViewsCatalog(e, c, h) : p().then((x) => { c.signal.aborted || s?.aborted || x[a](e, c, h); }) });
+  const h: ViewsWidgetHost = { getChannel: () => b?.params?.peek().channel, refreshPages: async () => b?.refreshPluginManifest?.(), ...u },
+    s = u?.signal, n = u?.document?.defaultView?.navigator as NetNav | undefined,
+    g = <K extends string>(m: WidgetManifest, p: () => Promise<Record<K, MountFn>>, a: K): void => r.register(m, { trust: 'first-party', replace: true, ...s && { signal: s }, factory: (e: HTMLElement, c: WidgetContext): void | Promise<void> => { if (!c.signal.aborted && !s?.aborted) { return t && (p as unknown) === l ? t.mountViewsCatalog(e, c, h) : p().then((m) => { if (!c.signal.aborted && !s?.aborted) { m[a](e, c, h); } }); } } });
   g(VIEWS_CATALOG_MANIFEST, l, 'mountViewsCatalog');
-  g(VIEWS_HOST_MANIFEST, j, 'mountViewsHost');
+  g(VIEWS_HOST_MANIFEST, () => import('./views_host.js'), 'mountViewsHost');
   g(VIEWS_DASHBOARD_MANIFEST, () => import('./views_dashboard.js'), 'mountViewsDashboard');
-  g(VIEWS_PAGE_MANIFEST, j, 'mountViewsHost');
-  d && u.state && !s?.aborted && !d.hidden && n?.onLine && !q?.saveData && !/2g|3g/.test(q?.effectiveType || '') && l().then((m) => m.warm(h), () => {});
+  g(VIEWS_PAGE_MANIFEST, () => import('./views_host.js'), 'mountViewsHost');
+  u?.nav?.onPin?.((i, p, q) => i.startsWith('v_') ? import('./views_api.js').then((m) => m.syncNav(h, i, p, q)) : void 0, s);
+  u?.state && !s?.aborted && !u.document?.hidden && n?.onLine && !n.connection?.saveData && !/[23]g/.test(n.connection?.effectiveType ?? '') && l().then((m) => m.warm(h), () => {});
 }
 
 export function registerWorkbenchPlugin(w: ViewsWorkbenchHost): () => void {
-  const o = (w0 = w).registerPlugin({ plugin: VIEWS_PLUGIN_NAME, chrome: [] });
-  return () => { w0 === w && (w0 = void 0); o(); };
+  const d = (b = w).registerPlugin({ plugin: 'views', chrome: [] });
+  return () => { b === w && (b = void 0); d(); };
 }

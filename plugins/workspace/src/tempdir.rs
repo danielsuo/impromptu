@@ -123,7 +123,7 @@ impl TempDir {
                 h.update([0]);
                 h.update(target.as_bytes());
             }
-            h.update([b'\n']);
+            h.update(b"\n");
         }
         hex::encode(h.finalize())
     }

@@ -5,6 +5,7 @@
 //! Depends strictly on `impromptu_core`, `impromptu_store`, and `impromptu_turn` (zero sibling L2
 //! plugin dependencies, zero `ui/` coupling, and zero new `store.commit.before` hooks).
 
+pub mod catalog;
 pub mod disk_mirror;
 pub mod lifecycle;
 pub mod model;
@@ -36,14 +37,16 @@ pub use tools::{
 };
 pub use validate::{
     apply_param_migrations, canonical_json_bytes, canonical_spec_sha256, check_param_link_cycles,
-    clamp_tainted_manifest, freeze_read_only_snapshot, is_confined_rel_path,
-    is_mutating_capability, is_proto_segment, is_read_only_view_capability,
+    check_view_link_cycles, clamp_tainted_manifest, freeze_read_only_snapshot,
+    is_confined_rel_path, is_mutating_capability, is_proto_segment, is_read_only_view_capability,
     is_taint_safe_ui_capability, is_valid_ident, is_valid_page_slug, is_valid_plugin_ident,
     is_valid_slug, is_valid_ui_capability, param_value_matches, parse_param_type,
     validate_and_resolve_param_values, validate_capability_manifest, validate_data_ownership,
-    validate_grid, validate_params_schema, validate_placement, validate_record_data, validate_slug,
+    validate_grid, validate_param_migrations, validate_params_schema, validate_placement,
+    validate_record_data, validate_rollup_source_query, validate_safe_json_map, validate_slug,
     validate_spec_for_paradigm, validate_split_ratio, validate_standalone_payload,
-    validate_tier_deltas, validate_ui_document, validate_view_spec, Collector, SpecValidationMeta,
+    validate_tier_deltas, validate_trigger_budget, validate_ui_document, validate_view_spec,
+    Collector, SpecValidationMeta,
 };
 
 /// Embedded Views manifest and compiled UI bundle (sorted by relative path).
@@ -56,6 +59,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/views_dialogs.js", include_bytes!("../ui/dist/views_dialogs.js")),
     ("ui/dist/views_dom.js", include_bytes!("../ui/dist/views_dom.js")),
     ("ui/dist/views_host.js", include_bytes!("../ui/dist/views_host.js")),
+    ("ui/dist/views_inspector.js", include_bytes!("../ui/dist/views_inspector.js")),
     ("ui/dist/views_model.js", include_bytes!("../ui/dist/views_model.js")),
     ("ui/dist/views_types.js", include_bytes!("../ui/dist/views_types.js")),
     ("ui/views.css", include_bytes!("../ui/views.css")),

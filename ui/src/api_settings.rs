@@ -111,13 +111,13 @@ impl SettingsRuntimeState {
 type CachedSettingsPayload = (crate::services::CachedProjectionHit, String);
 
 async fn load_cached_settings_payload(
-    s: &AppState, is_raw: bool,
+    s: &AppState, view: crate::services::SettingsCacheView,
     encode: fn(&ServerConfig, &SettingsRuntimeState, &LoadedSettingsContext) -> Result<crate::flywheel_index::EncodedPayload, SettingsPatchError>,
 ) -> Result<Result<CachedSettingsPayload, SettingsPatchError>, crate::server::ApiErr> {
     let (cfg, host, rt, cache, act) = (s.cfg.clone(), Arc::clone(&s.plugin_host), Arc::clone(&s.settings_state), Arc::clone(&s.read_cache), s.active.borrow().clone());
     blocking(move || {
         let paths = resolve_settings_paths(&cfg);
-        let key = crate::services::build_settings_cache_key(&crate::services::SettingsMetaArgs { cfg: &cfg, user_path: paths.user_path.as_deref(), bundle_path: paths.bundle_path.as_deref(), protected_paths: &paths.protected_paths, host: &host, eff: None, is_raw });
+        let key = crate::services::build_settings_cache_key(&crate::services::SettingsMetaArgs { cfg: &cfg, user_path: paths.user_path.as_deref(), bundle_path: paths.bundle_path.as_deref(), protected_paths: &paths.protected_paths, host: &host, eff: None, view });
         let pre_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
         let writable = || paths.user_path.as_deref().is_some_and(|p| is_user_config_writable(p, &paths.protected_paths));
         let hh = crate::services::hash_plugin_host_specs(&host);
@@ -128,7 +128,7 @@ async fn load_cached_settings_payload(
         Ok(load_settings_context(&cfg, &host).and_then(|ctx| {
             let payload = encode(&cfg, &rt, &ctx)?;
             let eff2 = ctx.paths.user_path.as_deref().filter(|_| ctx.exists).or(ctx.paths.bundle_path.as_deref());
-            let (k2, wp, hh2) = crate::services::collect_settings_watch_and_host(crate::services::SettingsMetaArgs { cfg: &cfg, user_path: ctx.paths.user_path.as_deref(), bundle_path: ctx.paths.bundle_path.as_deref(), protected_paths: &ctx.paths.protected_paths, host: &host, eff: eff2, is_raw });
+            let (k2, wp, hh2) = crate::services::collect_settings_watch_and_host(crate::services::SettingsMetaArgs { cfg: &cfg, user_path: ctx.paths.user_path.as_deref(), bundle_path: ctx.paths.bundle_path.as_deref(), protected_paths: &ctx.paths.protected_paths, host: &host, eff: eff2, view });
             let mut ev = BTreeSet::new();
             let _ = ctx.catalog.build_env_layer(|var| { ev.insert(var.to_string()); None });
             let post_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
@@ -1539,17 +1539,37 @@ fn infer_diagnostic_path(msg: &str) -> String {
     }
 }
 
-/// `GET /api/settings` — returns the rolled-up [`SettingsSnapshot`] with 6-layer provenance,
-/// opaque `secretState` (never any secret value/prefix), `baseHash`, and `pendingRestartKeys`.
+type SettingsEncoder = fn(&ServerConfig, &SettingsRuntimeState, &LoadedSettingsContext) -> Result<crate::flywheel_index::EncodedPayload, SettingsPatchError>;
+
+fn encode_settings_json<T: Serialize>(v: &T) -> Result<crate::flywheel_index::EncodedPayload, SettingsPatchError> {
+    crate::tasks_cache::encode_json_payload(v)
+        .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.1)))
+}
+
+/// `GET /api/settings` — returns the rolled-up [`SettingsSnapshot`] (default / `?view=all`),
+/// compact live values (`?view=values`), or static field schema (`?view=schema`), each with ETag/304.
 pub(crate) async fn handle_get_settings(
-    State(s): State<AppState>, method: axum::http::Method, headers: HeaderMap,
+    State(s): State<AppState>, method: axum::http::Method, uri: Uri, headers: HeaderMap,
     auth: Option<Extension<crate::auth::AuthContext>>,
 ) -> Response {
-    match load_cached_settings_payload(&s, false, |cfg, rt, ctx| {
-        crate::tasks_cache::encode_json_payload(&snapshot_from_context(cfg, rt, ctx))
-            .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.1)))
-    }).await {
-        Ok(Ok((hit, sid))) => crate::services::settings_private_etag_response(&s.cfg, &method, &headers, auth.as_ref().map(|e| &e.0), "settings", &sid, hit),
+    use crate::services::SettingsCacheView;
+    let raw_view = uri.query().into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.split_once('=')).find(|(k, _)| *k == "view").map(|(_, v)| v.trim()).unwrap_or("");
+    let (view, prefix, enc): (SettingsCacheView, &'static str, SettingsEncoder) = match raw_view {
+        "" | "all" => (SettingsCacheView::All, "settings", |cfg, rt, ctx| encode_settings_json(&snapshot_from_context(cfg, rt, ctx))),
+        "values" => (SettingsCacheView::Values, "settings-values", |cfg, rt, ctx| {
+            let v = crate::services::project_settings_values(&snapshot_from_context(cfg, rt, ctx))
+                .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.to_string())))?;
+            encode_settings_json(&v)
+        }),
+        "schema" => (SettingsCacheView::Schema, "settings-schema", |cfg, rt, ctx| {
+            let v = crate::services::project_settings_schema(&snapshot_from_context(cfg, rt, ctx))
+                .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.to_string())))?;
+            encode_settings_json(&v)
+        }),
+        other => return patch_error_response(SettingsPatchError::single(SettingDiagnostic::new("view", SettingsErrorCode::SettingInvalid, format!("invalid view parameter '{other}' (expected all, values, or schema)"))), None),
+    };
+    match load_cached_settings_payload(&s, view, enc).await {
+        Ok(Ok((hit, sid))) => crate::services::settings_private_etag_response(&s.cfg, &method, &headers, auth.as_ref().map(|e| &e.0), prefix, &sid, hit),
         Ok(Err(err)) => patch_error_response(err, None),
         Err(api_err) => internal_settings_error(api_err.1),
     }
@@ -1604,7 +1624,7 @@ pub(crate) async fn handle_get_settings_raw(
         return patch_error_response(SettingsPatchError::forbidden("", e.1), None);
     }
 
-    match load_cached_settings_payload(&s, true, |_, _, ctx| {
+    match load_cached_settings_payload(&s, crate::services::SettingsCacheView::Raw, |_, _, ctx| {
         let toml = redact_user_config_toml(&ctx.raw_content, &ctx.catalog)?;
         let path = ctx.paths.user_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         let resp = RawSettingsResponse {

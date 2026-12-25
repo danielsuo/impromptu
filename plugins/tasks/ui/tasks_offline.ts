@@ -5,6 +5,7 @@ import type { BadgeTone } from '@imp/components/badge';
 import type { ImpClient } from '@imp/core/host/client';
 import { mintClientOpId } from '@imp/core/dispatch';
 import { IDB_PREFIX, type PurgeTarget, formatIdbName, onCrossTabPurge } from '@imp/core/idb';
+import { parseOptionalSourceView } from '@imp/components/omnibox_search';
 import { type IdleDeadlineLike, type Queue, createQueue } from '@imp/core/queue';
 import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
 import {
@@ -21,6 +22,7 @@ import {
   mintUuidV7,
   putEdge,
 } from '@imp/core/state';
+import type { PluginSyncStatus } from '@imp/core/mount';
 
 import {
   type TaskDetailPayload,
@@ -28,10 +30,13 @@ import {
   type TaskProposal,
   type TaskRow,
   type TaskStatus,
+  type TasksPipelineWindow,
   TASKS_LIST_PATH,
+  TASKS_PIPELINE_PATH,
   TASKS_PROPOSAL_RESOLVE_PREFIX,
   buildTasksMutationUrl,
   isTerminalStatus,
+  normalizePipelineWindow,
   normalizeTaskStatus,
   parseTaskDetailResponse,
   parseTaskRow,
@@ -44,6 +49,46 @@ export const ACTION_TASK_UPDATE = 'task.update' as const;
 export const ACTION_TASK_DECIDE = 'task.decide' as const;
 export const ACTION_TASK_PROPOSAL_RESOLVE = 'task.proposal_resolve' as const;
 export const TASKS_SUMMARY_SNAP_KEY = 'snap:tasks_summary' as const;
+export const TASKS_PIPELINE_SNAP_KEY = 'snap:tasks_pipeline' as const;
+
+export function tasksPipelineScopeKey(storeId?: string): string {
+  const sid = (storeId ?? '').trim();
+  return sid && sid !== 'default'
+    ? `${TASKS_PIPELINE_SNAP_KEY}:store=${encodeURIComponent(sid)}`
+    : TASKS_PIPELINE_SNAP_KEY;
+}
+
+export function tasksPipelineCacheKey(
+  window?: string,
+  source?: string,
+  storeId?: string,
+): string {
+  const win: TasksPipelineWindow = normalizePipelineWindow(window);
+  const src = (source ?? '').trim().toLowerCase();
+  const normSrc = !src || src === 'all' ? 'all' : src;
+  return `${tasksPipelineScopeKey(storeId)}:w=${win}:s=${encodeURIComponent(normSrc)}`;
+}
+
+export function buildTasksPipelineUrl(opts: {
+  readonly window?: string;
+  readonly source?: string;
+  readonly executor?: string;
+  readonly tzOffsetMin?: number;
+  readonly storeId?: string;
+} = {}): string {
+  const qs = new URLSearchParams();
+  qs.set('window', normalizePipelineWindow(opts.window));
+  const src = (opts.source ?? '').trim();
+  if (src && src.toLowerCase() !== 'all') qs.set('source', src);
+  const ex = (opts.executor ?? '').trim();
+  if (ex && ex.toLowerCase() !== 'all') qs.set('executor', ex);
+  if (typeof opts.tzOffsetMin === 'number' && Number.isFinite(opts.tzOffsetMin)) {
+    qs.set('tz_offset_min', String(Math.max(-840, Math.min(840, Math.trunc(opts.tzOffsetMin)))));
+  }
+  const sid = (opts.storeId ?? '').trim();
+  if (sid && sid !== 'default') qs.set('store_id', sid);
+  return `${TASKS_PIPELINE_PATH}?${qs.toString()}`;
+}
 export const TASKS_LOADING_DELAY_MS = 120;
 export const TASKS_DETAIL_LRU_MAX = 8;
 export const TASKS_PREFETCH_DWELL_MS = 80;
@@ -219,9 +264,8 @@ export interface TasksSyncDecision {
 export interface TasksSyncSnapshot {
   readonly storeId: string;
   readonly phase?: string | undefined;
-  readonly lastSeq: number;
+  readonly storeEpoch?: number | undefined;
   readonly authRequired?: boolean | undefined;
-  readonly lastSyncedAt?: number | null | undefined;
 }
 
 export interface TasksSyncTracker {
@@ -234,7 +278,7 @@ export interface TasksSyncTracker {
 
 /** Minimal structural contract for the unified `ui/core` causal outbox (`specs/offline.md`). */
 export interface TasksOutboxState {
-  readonly sync: ReadonlySignal<SyncStatus>;
+  readonly sync: ReadonlySignal<SyncStatus | PluginSyncStatus>;
   readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
   enqueue(tx: MutateInput): Promise<OutboxEntry>;
   registerActionExecutor?(kind: string, fn: OutboxActionExecutor, signal?: AbortSignal): () => void;
@@ -274,6 +318,7 @@ export interface TaskUpdateInput {
   readonly remove_tags?: readonly string[];
   readonly comment?: string;
   readonly reply?: string;
+  readonly source_view?: string;
   readonly parent_id?: string;
   readonly add_depends_on?: readonly string[];
   readonly remove_depends_on?: readonly string[];
@@ -833,61 +878,39 @@ export function acquireTasksCacheLease(
     syncTasksCacheScope(client, opts.scope, { fromWatcher: kind === 'watcher' });
   }
   ensurePurgeSubscription(store);
-  let released = false;
+  let done = false;
   return () => {
-    if (released) return;
-    released = true;
+    if (done) return;
+    done = true;
     if (opts.onWipe) store.wipeListeners.delete(opts.onWipe);
-    if (kind === 'board') {
-      store.boardLeases = Math.max(0, store.boardLeases - 1);
-      if (store.boardLeases === 0) store.boardSeeds.clear();
-    } else if (kind === 'detail') {
-      store.detailLeases = Math.max(0, store.detailLeases - 1);
-    } else {
-      store.watcherLeases = Math.max(0, store.watcherLeases - 1);
-    }
-    if (totalLeases(store) === 0) {
-      wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: true });
-    } else if ((kind === 'board' || kind === 'detail') && viewLeases(store) === 0) {
-      wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: false, keepSummarySnaps: true });
-    } else {
-      maybeReleasePurgeSubscription(store);
-    }
+    if (kind === 'board') { if (!(store.boardLeases = Math.max(0, store.boardLeases - 1))) store.boardSeeds.clear(); }
+    else if (kind === 'detail') store.detailLeases = Math.max(0, store.detailLeases - 1);
+    else store.watcherLeases = Math.max(0, store.watcherLeases - 1);
+    const view = kind === 'board' || kind === 'detail';
+    if (!totalLeases(store)) wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: true });
+    else if (view && !viewLeases(store)) wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: false, keepSummarySnaps: true });
+    else maybeReleasePurgeSubscription(store);
   };
 }
 
-/** Synchronously wipes in-memory Tasks L1 caches (detail LRU, board seeds, page mirror) for one or all clients. */
 export function clearTasksMemoryCache(
-  client?: TasksFetchClient | null,
-  reason: TasksCacheWipeReason = 'manual',
-  cache?: TasksOfflineCacheLike | null,
+  client?: TasksFetchClient | null, reason: TasksCacheWipeReason = 'manual', cache?: TasksOfflineCacheLike | null,
 ): void {
-  const notify = reason === 'auth' || reason === 'purge';
+  const opt = { notify: reason === 'auth' || reason === 'purge', clearActiveScope: true, ...(cache !== undefined && { cache }) };
   if (client) {
-    const store = getClientStore(client, false);
-    if (store) {
-      wipeClientStore(store, reason, { notify, clearActiveScope: true, ...(cache !== undefined ? { cache } : {}) });
-      return;
-    }
-    if (reason === 'auth') notifyHostAuthWipe(cache);
+    const s = getClientStore(client, false);
+    s ? wipeClientStore(s, reason, opt) : reason === 'auth' && notifyHostAuthWipe(cache);
     return;
   }
-  for (const store of [...activeTasksClientStores]) {
-    wipeClientStore(store, reason, { notify, clearActiveScope: true, ...(cache !== undefined ? { cache } : {}) });
-  }
+  for (const s of [...activeTasksClientStores]) wipeClientStore(s, reason, opt);
 }
 
-export function getTasksCacheEpoch(client: TasksFetchClient): number {
-  return getClientStore(client, false)?.epoch ?? 0;
-}
+export const getTasksCacheEpoch = (c: TasksFetchClient): number => getClientStore(c, false)?.epoch ?? 0;
+export const getTasksMutationGen = (c: TasksFetchClient): number => getClientStore(c, false)?.mutationGen ?? 0;
 
-export function getTasksMutationGen(client: TasksFetchClient): number {
-  return getClientStore(client, false)?.mutationGen ?? 0;
-}
-
-function clearDetailFresh(store: TasksClientStore | undefined, dropEtag: boolean): void {
-  if (!store) return;
-  for (const e of store.detailLru.values()) {
+function clearDetailFresh(s: TasksClientStore | undefined, dropEtag: boolean): void {
+  if (!s) return;
+  for (const e of s.detailLru.values()) {
     if (dropEtag) e.etag = null;
     e.at = null;
     e.pf = false;
@@ -908,97 +931,52 @@ export function invalidateTasksClientEtags(client: TasksFetchClient): number {
   return store.mutationGen;
 }
 
-/** Strict 4-way load-state classifier (quiet 0-120ms, delayed skeleton, content, empty vs filtered-empty). */
-export function resolveTasksLoadState(input: TasksLoadStateInput): TasksLoadState {
-  if (input.waitingUncached) return input.skeletonReady ? 'skeleton' : 'quiet';
-  if (input.offlineUncached && !input.hasLoadedData && !input.hasItems) return 'offline';
-  if (input.hasError && !input.hasLoadedData && !input.hasItems) return 'error';
-  if (input.isEmpty) return input.hasActiveFilter ? 'empty_filtered' : 'empty';
-  return 'content';
-}
+export const resolveTasksLoadState = (x: TasksLoadStateInput): TasksLoadState =>
+  x.waitingUncached ? (x.skeletonReady ? 'skeleton' : 'quiet')
+    : !x.hasLoadedData && !x.hasItems && (x.offlineUncached || x.hasError) ? (x.offlineUncached ? 'offline' : 'error')
+    : x.isEmpty ? (x.hasActiveFilter ? 'empty_filtered' : 'empty') : 'content';
 
-/** Returns `true` when a Store sync snapshot signals auth-required or `paused_auth`. */
-export function isTasksSyncAuthRequired(sync?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean {
-  return Boolean(sync && (sync.authRequired === true || sync.phase === 'paused_auth'));
-}
+export const isTasksSyncAuthRequired = (s?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean =>
+  !!s && (s.authRequired === true || s.phase === 'paused_auth');
 
-/**
- * Tracks Store `sync` transitions so initial boot hydration (`hydrating` IDB load + initial SSE `hello`)
- * never triggers redundant duplicate GETs, while real SSE commits, store switches, `authRequired`, and
- * `offline`/`reconnecting -> live` recoveries always reload.
- */
-const SYNC_NONE: TasksSyncDecision = { action: 'none', recoveredLive: false };
-const SYNC_RELOAD: TasksSyncDecision = { action: 'reload', recoveredLive: false };
-const SYNC_RECOVER: TasksSyncDecision = { action: 'reload', recoveredLive: true };
-const isBootPhase = (p: string): boolean => p === 'hydrating' || p === 'connecting';
+const sp = (s: string): string[] => s.split(' '),
+  TP = sp('task: task- proposal: goal: goal- triage: inbox: approval: approve: decision: flywheel: friction:'),
+  TX = sp('agent: presence: wm: read_marker: trace: telemetry: session: heartbeat: quota: usage:'),
+  TT = sp('task proposal task_proposal goal workstream flywheel_triage flywheel_binding flywheel_state merge_train tool_access_request inbox input_request approval review decision friction status: waiting: attention: review: reviewer: priority: goal: task: flywheel: triage: approval: decision: blocked blocked: needs_decision needs_review needs_triage'),
+  TB = sp('flywheel_triage flywheel_state flywheel_bindings tool_access_requests approvals'),
+  TE = sp('task. tasks. proposal. goal. flywheel. triage. tool_access. approval. inbox. decision.'),
+  act = (action: TasksSyncDecision['action'], recoveredLive = false): TasksSyncDecision => ({ action, recoveredLive }),
+  S0 = act('none'), SR = act('reload', true);
+
+export const subscribeTasksScoped = (
+  sub: ((f: object, fn: () => void, sig?: AbortSignal) => () => void) | undefined,
+  p: readonly string[], t: readonly string[], fn: () => void, sig: AbortSignal,
+): (() => void) | null => sub
+  ? sub({ prefixes: [...TP, ...p], excludePrefixes: TX, tags: [...TT, ...t], tables: TB, eventKinds: TE }, fn, sig)
+  : null;
 
 export function createTasksSyncTracker(initial?: TasksSyncSnapshot | null): TasksSyncTracker {
-  let sid = '', ph = '', seq = 0, okAt = 0;
-  let waitHello = false, seenLive = false, seenOff = false, wasAuth = false;
-  let tried = false, busy = false, failed = false, srvSeq: number | null = null;
-
+  let sid = '', ph = '', ep = 0, okAt = 0, wl = false, wo = false, wa = false, tr = false, bs = false, fl = false;
   const init = (s?: TasksSyncSnapshot | null): void => {
-    sid = s?.storeId ?? '';
-    ph = s?.phase ?? '';
-    seq = fin(s?.lastSeq) ?? 0;
-    wasAuth = isTasksSyncAuthRequired(s);
-    seenLive = ph === 'live';
-    seenOff = ph === 'offline';
-    waitHello = !wasAuth && (isBootPhase(ph) || ((ph === 'live' || ph === 'reconnecting') && seq <= 0 && s?.lastSyncedAt === null));
-    tried = busy = failed = false;
-    okAt = 0;
-    srvSeq = null;
+    sid = s?.storeId ?? ''; ph = s?.phase ?? ''; ep = fin(s?.storeEpoch) ?? 0;
+    wa = isTasksSyncAuthRequired(s); wl = ph === 'live'; wo = ph === 'offline'; tr = bs = fl = false; okAt = 0;
   };
   init(initial);
-
   return {
-    observe(s, nowMs = Date.now()): TasksSyncDecision {
-      const np = s.phase ?? '', ns = fin(s.lastSeq) ?? 0;
-      if (isTasksSyncAuthRequired(s)) {
-        sid = s.storeId; ph = np; seq = ns;
-        wasAuth = seenOff = failed = true;
-        waitHello = tried = busy = false;
-        srvSeq = null;
-        return { action: 'auth_required', recoveredLive: false };
-      }
-      if (s.storeId !== sid) { init(s); return { action: 'store_changed', recoveredLive: false }; }
-      const pp = ph, ps = seq, pa = wasAuth, wLive = seenLive, wOff = seenOff;
-      ph = np; seq = ns; wasAuth = false;
-      if (np === 'offline') { seenOff = true; waitHello = false; return SYNC_NONE; }
-      const fresh = tried && !failed;
-      const recent = fresh && (busy || (okAt > 0 && nowMs - okAt <= INITIAL_HELLO_GRACE_MS));
-      const initReconn = pp === 'reconnecting' && !wLive && !wOff && !pa && recent;
-      const live = np === 'live';
-      if (live) { seenLive = true; seenOff = false; }
-      if (live && (pp === 'offline' || pa || (pp === 'reconnecting' && !initReconn))) {
-        waitHello = false;
-        return SYNC_RECOVER;
-      }
-      if (np === 'reconnecting' && (wLive || wOff)) waitHello = false;
-      if ((isBootPhase(np) || (np === 'reconnecting' && !wLive && !wOff)) && fresh) return SYNC_NONE;
-      if (ns > 0 && ns < ps) srvSeq = null;
-      const chg = ns !== ps && ns > 0;
-      const covered = srvSeq !== null && ns > 0 && ns >= ps && ns <= srvSeq;
-      if (live && (isBootPhase(pp) || initReconn)) {
-        if (!fresh) { waitHello = false; return SYNC_RECOVER; }
-        if (!chg) { if (ns > 0 || s.lastSyncedAt != null) waitHello = false; return SYNC_NONE; }
-      }
-      if (waitHello && live) {
-        if (!chg) { if (s.lastSyncedAt != null) waitHello = false; return SYNC_NONE; }
-        waitHello = false;
-        if (ps <= 0 && fresh) {
-          if (srvSeq !== null) return covered ? SYNC_NONE : SYNC_RELOAD;
-          if (recent) return SYNC_NONE;
-        }
-      }
-      return !chg || (covered && fresh) ? SYNC_NONE : SYNC_RELOAD;
+    observe(s, now = Date.now()) {
+      const np = s.phase ?? '', ne = fin(s.storeEpoch) ?? 0;
+      if (isTasksSyncAuthRequired(s)) { sid = s.storeId; ph = np; ep = ne; wa = wo = fl = true; tr = bs = false; return act('auth_required'); }
+      if (s.storeId !== sid || ne !== ep) { init(s); return act('store_changed'); }
+      const pp = ph, pa = wa, fr = tr && !fl, rc = pp === 'reconnecting' && !wl && !wo && !pa && fr && (bs || (okAt > 0 && now - okAt <= INITIAL_HELLO_GRACE_MS));
+      ph = np; ep = ne; wa = false;
+      if (np === 'offline') { wo = true; return S0; }
+      if (np !== 'live') return S0;
+      wl = true; wo = false;
+      return pp === 'offline' || pa || (pp === 'reconnecting' && !rc) || (!fr && (rc || pp === 'hydrating' || pp === 'connecting')) ? SR : S0;
     },
-    markFetchStarted() { tried = busy = true; failed = false; },
-    markFetchSucceeded(ss, nowMs = Date.now()) {
-      tried = true; busy = failed = false; okAt = nowMs;
-      if (typeof ss === 'number' && Number.isSafeInteger(ss) && ss >= 0) srvSeq = srvSeq === null ? ss : Math.max(srvSeq, ss);
-    },
-    markFetchFailed() { busy = false; failed = true; },
+    markFetchStarted() { tr = bs = true; fl = false; },
+    markFetchSucceeded(_s, now = Date.now()) { tr = true; bs = fl = false; okAt = now; },
+    markFetchFailed() { bs = false; fl = true; },
     reset: init,
   };
 }
@@ -1055,14 +1033,12 @@ function unwrapTasksCachedPayload(
   stale: boolean,
 ): { readonly raw: JsonValue; readonly etag: string | null } | null {
   if (!isObj(payload)) return { raw: payload, etag: null };
-  if (!Object.prototype.hasOwnProperty.call(payload, TASKS_SWR_META_KEY)) {
-    const rawStore = typeof payload['store_id'] === 'string' ? payload['store_id'].trim() : '';
-    if (rawStore && rawStore !== scope.storeId) return null;
-    return { raw: payload, etag: null };
+  if (!Object.hasOwn(payload, TASKS_SWR_META_KEY)) {
+    const sid = typeof payload['store_id'] === 'string' ? payload['store_id'].trim() : '';
+    return sid && sid !== scope.storeId ? null : { raw: payload, etag: null };
   }
   const meta = payload[TASKS_SWR_META_KEY];
-  if (!isObj(meta) || meta['v'] !== 1) return null;
-  if (typeof meta['scope'] !== 'string' || meta['scope'] !== scope.partitionKey) return null;
+  if (!isObj(meta) || meta['v'] !== 1 || meta['scope'] !== scope.partitionKey) return null;
   const metaViewer = typeof meta['viewer'] === 'string' ? meta['viewer'] : '';
   if (metaViewer && scope.viewer && metaViewer !== scope.viewer) return null;
   const { [TASKS_SWR_META_KEY]: _drop, ...rest } = payload as Record<string, JsonValue>;
@@ -2050,7 +2026,7 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
     const exp = cd.get(id);
     if (exp !== undefined) { if (now() < exp) return true; cd.delete(id); }
     if ((o.canFetchTask && !o.canFetchTask(id)) || hasInFlightTaskDetail(client, env.scope, id, env.storeId)) return true;
-    return isLruFresh(st, env.scope, id, env.cache, sync?.peek().lastSeq, now(), freshMs, o.getRowMeta?.(id));
+    return isLruFresh(st, env.scope, id, env.cache, undefined, now(), freshMs, o.getRowMeta?.(id));
   };
   const armYield = () => {
     const rem = yUntil - now();
@@ -2083,7 +2059,7 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
     else runP2();
   };
   const fetchOne = async (id: string, env: ReturnType<typeof readEnv>, cs: AbortSignal, myEp: number): Promise<boolean> => {
-    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen, sSeq = sync?.peek().lastSeq;
+    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen, sSeq: number | undefined = undefined;
     const ck = tasksDetailCacheKey(id, scope.storeId), lru = st.detailLru.get(id);
     let hint: { etag: string; cachedRaw: JsonValue; cachedParsed?: TaskDetailPayload } | null = null, inOc = false;
     if (lru && lru.scopeKey === scope.key) {
@@ -2426,6 +2402,11 @@ function isLinkUpdate(input: TaskUpdateInput): boolean {
 }
 
 function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
+  const sourceView = parseOptionalSourceView(input.source_view);
+  const hasReply = typeof input.reply === 'string' && input.reply.trim().length > 0;
+  if (sourceView !== undefined && (link || !hasReply)) {
+    throw new Error('source_view requires a non-empty reply');
+  }
   const body: Record<string, JsonValue> = {};
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
   if (link) {
@@ -2439,6 +2420,7 @@ function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
   for (const k of ['title', 'summary', 'description', 'status', 'priority', 'parked_reason', 'comment', 'reply'] as const) {
     if (input[k] !== undefined) body[k] = input[k];
   }
+  if (sourceView !== undefined) body['source_view'] = sourceView;
   const addT = input.add_tags ? safeTags(input.add_tags) : [];
   const remT = input.remove_tags ? safeTags(input.remove_tags) : [];
   if (addT.length > 0) body['add_tags'] = addT;
@@ -2815,7 +2797,7 @@ export function registerTaskOutboxExecutors(opts: {
       opts.onCommitted?.(entry.action?.kind ?? '', entry, data);
       const seq = typeof data['seq'] === 'number' && Number.isSafeInteger(data['seq'])
         ? data['seq']
-        : opts.state.sync.peek().lastSeq;
+        : 0;
       const deduped = typeof data['deduped'] === 'boolean' ? data['deduped'] : undefined;
       return {
         ok: true,

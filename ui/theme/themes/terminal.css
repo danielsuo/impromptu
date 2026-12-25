@@ -1,5 +1,3 @@
-/* Built-in theme: terminal — Crisp 2px/4px radii, mono-forward high-density telemetry (H=175, 100% sRGB).
-   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
 @layer tokens {
   html[data-theme='terminal'] {
     --imp-bg: light-dark(oklch(0.938 0.006 175), oklch(0.132 0.008 175));

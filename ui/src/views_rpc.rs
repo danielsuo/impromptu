@@ -67,6 +67,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
+#[path = "views_overlays.rs"]
+mod overlays;
+
 const VIEWS_PLUGIN: &str = "views";
 const VIEWS_DEFAULT_BIN: &str = "impromptu-views";
 const VIEWS_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -85,6 +88,7 @@ pub(crate) fn views_routes() -> Router<AppState> {
     Router::new()
         .route("/api/views/classes", get(handle_list_classes).post(handle_save_class).layer(lim()))
         .route("/api/views/classes/{id}", get(handle_get_class))
+        .route("/api/views/classes/{id}/approve-staged", post(overlays::handle_approve_staged).layer(lim()))
         .route("/api/views/classes/{id}/fork", post(handle_fork_class).layer(lim()))
         .route("/api/views/classes/{id}/revert", post(handle_revert_class).layer(lim()))
         .route("/api/views/classes/{id}/delete-plan", get(handle_delete_plan))
@@ -95,9 +99,11 @@ pub(crate) fn views_routes() -> Router<AppState> {
             get(handle_list_instances).post(handle_create_instance).layer(lim()),
         )
         .route("/api/views/instances/{id}", post(handle_update_instance).layer(lim()))
+        .route("/api/views/instances/{id}/select", post(overlays::handle_select_instance).layer(lim()))
         .route("/api/views/instances/{id}/move", post(handle_move_instance).layer(lim()))
         .route("/api/views/instances/{id}/delete", post(handle_delete_instance).layer(lim()))
         .route("/api/views/render", get(handle_render))
+        .merge(overlays::overlay_routes())
 }
 
 fn forbidden(msg: impl Into<String>) -> ApiErr {
@@ -437,14 +443,6 @@ impl ViewsListKind {
     fn tool(self) -> &'static str {
         match self { Self::Classes => "view_class_list", Self::Instances => "view_instance_list" }
     }
-
-    fn empty_payload(self) -> EncodedPayload {
-        let raw = match self {
-            Self::Classes => Bytes::from_static(br#"{"classes":[],"truncated":false}"#),
-            Self::Instances => Bytes::from_static(br#"{"instances":[],"truncated":false}"#),
-        };
-        EncodedPayload { raw, gzip: None }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -456,6 +454,7 @@ struct ViewsListKey {
     multi_user: bool,
     viewer_scope: String,
     principal: String,
+    projected_digest: String,
     query: String,
 }
 
@@ -601,6 +600,7 @@ fn nodes_read(tag: &str, exclude: &[&str], limit: usize) -> StoreRead {
         tags: vec![tag.to_string()],
         any_tags: Vec::new(),
         exclude_tags: exclude.iter().map(|t| (*t).to_string()).collect(),
+        order_by: None,
         limit: Some(limit),
     }
 }
@@ -957,6 +957,8 @@ async fn load_resolved_views_config(
 struct ListPrepReq {
     cfg_inp: ViewsCfgInput,
     list_key: ViewsListKey,
+    params: Map<String, Value>,
+    projected: pages::ProjectedViewsSnapshot,
     has_class_id: bool,
     empty_ok: bool,
     fast_ok: bool,
@@ -1054,7 +1056,15 @@ fn prepare_views_list_sync(req: &ListPrepReq) -> Result<ListPrep, ApiErr> {
                 }
             }
             if probe.empty && req.empty_ok {
-                let payload = kind.empty_payload();
+                let val = match kind {
+                    ViewsListKind::Classes => {
+                        pages::merge_projected_classes(None, &req.projected, &req.params)
+                    }
+                    ViewsListKind::Instances => {
+                        pages::merge_projected_instances(None, &req.projected, &req.params)
+                    }
+                };
+                let payload = encode_json_payload(&val)?;
                 if VIEWS_WRITE_EPOCH.load(Ordering::Acquire) == pre_epoch {
                     store_list_cache_entry(
                         req.list_key.clone(),
@@ -1242,6 +1252,8 @@ pub(crate) fn resolve_views_viewer_principal(
 
 #[path = "views_graduate.rs"]
 mod graduate;
+#[path = "views_pages.rs"]
+mod pages;
 pub(crate) use graduate::{
     collect_promoted_view_pages, maybe_graduate_http_ui_construct,
     maybe_graduate_tool_ui_construct, read_mvp_plugins_stamp,
@@ -1500,6 +1512,72 @@ async fn run_write_op(
             }
         }
     }
+    // Defense-in-depth G1 / OD-5(A) + `E_VIEW_CLASS_BUILTIN` guard at the HTTP boundary before RPC.
+    if op.method == "views/class_save" {
+        if let Some(orig) = body.get("origin").and_then(Value::as_str) {
+            if matches!(orig, "builtin" | "plugin") {
+                return Err(forbidden(format!(
+                    "E_VIEW_CLASS_BUILTIN: permission denied: origin '{orig}' is reserved for server-discovered plugin manifests"
+                )));
+            }
+        }
+        if body.get("paradigm").and_then(Value::as_str) == Some("imp.module@1") {
+            let tainted = body.get("tainted").and_then(Value::as_bool) == Some(true)
+                || body.get("origin").and_then(Value::as_str) == Some("workspace_repo");
+            let code = if tainted { "E_TAINT_BLOCKED" } else { "E_CAPABILITY_DENIED" };
+            return Err(forbidden(format!(
+                "{code}: permission denied: paradigm 'imp.module@1' is strictly reserved for compiled Ring 1 first-party plugin manifests (OD-5(A))"
+            )));
+        }
+        if let Some(slug) = body.get("slug").and_then(Value::as_str).map(str::trim).filter(|s| s.contains('.')) {
+            reject_if_projected_builtin_class(&ctx, slug, false).await?;
+        }
+    } else if matches!(
+        op.method,
+        "views/class_delete" | "views/class_revert" | "views/class_restore"
+    ) {
+        if let Some(cid) = body.get("class_id").and_then(Value::as_str) {
+            reject_if_projected_builtin_class(&ctx, cid, false).await?;
+        }
+    } else if op.method == "views/instance_create" {
+        if let Some(cid) = body.get("class_id").and_then(Value::as_str) {
+            reject_if_projected_builtin_class(&ctx, cid, true).await?;
+        }
+    } else if op.method == "views/class_fork" {
+        if let Some(cid) = body.get("source_class_id").and_then(Value::as_str).map(str::trim) {
+            match find_unshadowed_projected_for_ctx(&ctx, cid).await? {
+                Some(rec) => {
+                    let pdm = rec.pointer("/class/paradigm").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(pdm, "imp.view@1" | "imp.doc@1" | "imp.markdown@1") {
+                        return Err(forbidden(format!(
+                            "E_CAPABILITY_DENIED: compiled '{pdm}' view_class '{cid}' cannot be forked until declarative ViewSpec support is available"
+                        )));
+                    }
+                }
+                None if cid.contains('.') => {
+                    return Err(ApiErr::not_found(format!("source view_class '{cid}' not found")));
+                }
+                None => {}
+            }
+        }
+    } else if matches!(
+        op.method,
+        "views/instance_update" | "views/instance_move" | "views/instance_delete"
+    ) {
+        if let Some(iid) = body.get("instance_id").and_then(Value::as_str) {
+            let proj = load_projected_for_ctx(&ctx).await?;
+            if proj.find_instance(iid).is_some() {
+                return Err(forbidden(format!(
+                    "E_VIEW_CLASS_BUILTIN: built-in/plugin page view_instance '{iid}' cannot be mutated or deleted"
+                )));
+            }
+        }
+        if op.method == "views/instance_update" {
+            if let Some(rcid) = body.get("rebind_class_id").and_then(Value::as_str) {
+                reject_if_projected_builtin_class(&ctx, rcid, true).await?;
+            }
+        }
+    }
     let req_hash = op_id.as_ref().map(|_| sha256_hex_json(&json!({ "op": op.method, "body": &body })));
     if let Some(obj) = body.as_object_mut() {
         ctx.set_store(obj);
@@ -1583,6 +1661,33 @@ async fn handle_list_common(
     let viewer_scope = compute_viewer_etag_scope(&s.cfg, headers, auth);
     let fast_ok =
         plugin_state_allows_fast_read(s.plugin_host.status(VIEWS_PLUGIN).map(|st| st.state));
+    // Project built-in/plugin `[[ui.pages]]` from the active host store's cached bundle registry
+    // (zero per-request disk scan); secondary federated `?store_id=` queries still project the
+    // enabled Workbench/plugin pages scoped against `target` when plugin overrides live there.
+    let proj_store = target.store.clone();
+    let proj_path = target.store_path.clone();
+    let proj_cache = s.read_cache.clone();
+    let proj_cfg = s.cfg.clone();
+    let proj_ov = s.cfg.ui_asset_overlay();
+    let Some(pre_resolved) = load_resolved_views_config(s, &target).await? else {
+        return Ok(disabled_resp());
+    };
+    let proj_ui_dir = pre_resolved
+        .cfg
+        .ui_dir
+        .or_else(|| ui_assets_dir_for_config(s.cfg.config_path.as_deref()));
+    let projected = blocking(move || {
+        Ok(pages::project_enabled_page_views(
+            &proj_store,
+            &proj_path,
+            &proj_cache,
+            &proj_cfg,
+            &proj_ov,
+            proj_ui_dir.as_deref(),
+        ))
+    })
+    .await?;
+    let query_params = params.clone();
     let list_key = ViewsListKey {
         boot_id: s.boot_id.clone(),
         store_path: target.store_path.clone(),
@@ -1591,11 +1696,14 @@ async fn handle_list_common(
         multi_user: vc.multi_user,
         viewer_scope: viewer_scope.clone(),
         principal: vc.caller.principal.clone(),
+        projected_digest: projected.digest.clone(),
         query: canonical_params_key(&params),
     };
     let prep_req = ListPrepReq {
         cfg_inp: ViewsCfgInput::from_state(s, &target),
         list_key: list_key.clone(),
+        params: query_params.clone(),
+        projected: projected.clone(),
         has_class_id: kind == ViewsListKind::Instances && params.contains_key("class_id"),
         empty_ok: is_valid_empty_list_query(kind, &params),
         fast_ok,
@@ -1620,6 +1728,9 @@ async fn handle_list_common(
                         is_instance_visible_to_principal(owner, scope, viewer, multi_user)
                     });
                 }
+                val = pages::merge_projected_instances(Some(val), &projected, &query_params);
+            } else {
+                val = pages::merge_projected_classes(Some(val), &projected, &query_params);
             }
             let payload = encode_json_payload(&val)?;
             if fast_ok
@@ -1670,6 +1781,53 @@ async fn handle_list_classes(
         .await
 }
 
+async fn load_projected_for_ctx(ctx: &ReqCtx<'_>) -> Result<pages::ProjectedViewsSnapshot, ApiErr> {
+    let st = ctx.target.store.clone();
+    let sp = ctx.target.store_path.clone();
+    let rc = ctx.s.read_cache.clone();
+    let cfg = ctx.s.cfg.clone();
+    let ov = ctx.s.cfg.ui_asset_overlay();
+    let ud = ctx.effective_ui_dir();
+    blocking(move || Ok(pages::project_enabled_page_views(&st, &sp, &rc, &cfg, &ov, ud.as_deref()))).await
+}
+
+async fn find_unshadowed_projected_for_ctx(
+    ctx: &ReqCtx<'_>,
+    cid: &str,
+) -> Result<Option<Value>, ApiErr> {
+    let key = cid.trim();
+    let proj = load_projected_for_ctx(ctx).await?;
+    let hit = proj.find_class(key).cloned().or_else(|| {
+        (!key.is_empty() && !key.starts_with("vc_") && !key.contains('.'))
+            .then(|| proj.find_class(&format!("vc_{key}")).cloned())
+            .flatten()
+    });
+    Ok(hit)
+}
+
+async fn reject_if_projected_builtin_class(
+    ctx: &ReqCtx<'_>,
+    cid: &str,
+    for_instantiate: bool,
+) -> Result<(), ApiErr> {
+    if let Some(rec) = find_unshadowed_projected_for_ctx(ctx, cid).await? {
+        let id = rec.pointer("/class/id").and_then(Value::as_str).unwrap_or(cid);
+        let pdm = rec.pointer("/class/paradigm").and_then(Value::as_str).unwrap_or("");
+        let page_or_mod =
+            rec.pointer("/class/page").is_some() || pdm == "imp.module@1" || id == "views.views";
+        if !for_instantiate || page_or_mod {
+            let orig = rec.pointer("/class/origin").and_then(Value::as_str).unwrap_or("builtin");
+            let plug = rec.pointer("/class/plugin").and_then(Value::as_str).unwrap_or("widgets");
+            return Err(forbidden(format!(
+                "E_VIEW_CLASS_BUILTIN: prebuilt {orig} view_class '{id}' cannot be mutated or deleted (source: '{plug}')"
+            )));
+        }
+    } else if for_instantiate && cid.trim().contains('.') {
+        return Err(ApiErr::not_found(format!("view_class '{}' not found", cid.trim())));
+    }
+    Ok(())
+}
+
 async fn handle_get_class(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1680,11 +1838,25 @@ async fn handle_get_class(
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else {
         return Ok(disabled_resp());
     };
+    let cid = clean_id(&id, "class_id")?;
+    if let Some(rec) = find_unshadowed_projected_for_ctx(&ctx, &cid).await? {
+        return Ok(private_json(StatusCode::OK, pages::projected_class_get_response(&rec, &q)?));
+    }
     let mut p = ctx.store_map();
-    p.insert("class_id".into(), json!(clean_id(&id, "class_id")?));
+    p.insert("class_id".into(), json!(cid));
     put_q_u64(&q, &mut p, "version")?;
     put_q_bool(&q, &mut p, "include_revisions")?;
-    Ok(private_json(StatusCode::OK, ctx.call("views/class_get", "view_class_get", Value::Object(p)).await?))
+    let val = ctx.call("views/class_get", "view_class_get", Value::Object(p)).await?;
+    if val.pointer("/record/class/page").is_some()
+        || val.pointer("/record/owner").and_then(Value::as_str) == Some("local:widgets")
+        || matches!(
+            val.pointer("/record/class/origin").and_then(Value::as_str),
+            Some("builtin" | "plugin")
+        )
+    {
+        return Err(ApiErr::not_found(format!("view_class '{cid}' not found")));
+    }
+    Ok(private_json(StatusCode::OK, val))
 }
 
 async fn handle_delete_plan(
@@ -1697,8 +1869,10 @@ async fn handle_delete_plan(
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else {
         return Ok(disabled_resp());
     };
+    let cid = clean_id(&id, "class_id")?;
+    reject_if_projected_builtin_class(&ctx, &cid, false).await?;
     let mut p = ctx.store_map();
-    p.insert("class_id".into(), json!(clean_id(&id, "class_id")?));
+    p.insert("class_id".into(), json!(cid));
     put_q_str(&q, &mut p, "instance_policy");
     put_q_str(&q, &mut p, "data_policy");
     put_q_u64(&q, &mut p, "trash_ttl_ms")?;
@@ -2190,13 +2364,31 @@ async fn handle_render(
         (cid, ver)
     };
 
-    let mut p = ctx.store_map();
-    p.insert("class_id".into(), json!(class_id));
-    if let Some(v) = req_version {
-        p.insert("version".into(), json!(v));
-        p.insert("include_revisions".into(), json!(true));
-    }
-    let got = ctx.call("views/class_get", "view_class_get", Value::Object(p)).await?;
+    let got = if let Some(rec) = find_unshadowed_projected_for_ctx(&ctx, &class_id).await? {
+        let mut qv = HashMap::new();
+        if let Some(v) = req_version {
+            qv.insert("version".into(), v.to_string());
+        }
+        pages::projected_class_get_response(&rec, &qv)?
+    } else {
+        let mut p = ctx.store_map();
+        p.insert("class_id".into(), json!(class_id));
+        if let Some(v) = req_version {
+            p.insert("version".into(), json!(v));
+            p.insert("include_revisions".into(), json!(true));
+        }
+        let g = ctx.call("views/class_get", "view_class_get", Value::Object(p)).await?;
+        if g.pointer("/record/class/page").is_some()
+            || g.pointer("/record/owner").and_then(Value::as_str) == Some("local:widgets")
+            || matches!(
+                g.pointer("/record/class/origin").and_then(Value::as_str),
+                Some("builtin" | "plugin")
+            )
+        {
+            return Err(ApiErr::not_found(format!("view_class '{class_id}' not found")));
+        }
+        g
+    };
     let cls = got
         .pointer("/record/class")
         .ok_or_else(|| ApiErr(StatusCode::BAD_GATEWAY, "views/class_get missing record.class".into()))?;
@@ -2212,12 +2404,34 @@ async fn handle_render(
     let class_tainted = q_tainted
         || cls.get("tainted").and_then(Value::as_bool) == Some(true)
         || cls.get("ring").and_then(Value::as_str) == Some("ring3b");
-    let spec = got.get("active_spec").cloned().unwrap_or(Value::Null);
+    let mut spec = got.get("active_spec").cloned().unwrap_or(Value::Null);
     let spec_sha256 = got
         .get("active_spec_sha256")
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| sha256_hex_json(&spec));
+    if paradigm == "imp.frame@1"
+        && !class_tainted
+        && matches!(cls.get("origin").and_then(Value::as_str), Some("builtin" | "plugin"))
+    {
+        if let (Some(plug), Some(entry)) = (
+            cls.get("plugin").and_then(Value::as_str).map(str::to_string),
+            spec.get("entry").and_then(Value::as_str).map(str::to_string),
+        ) {
+            let (st, sp, rc, cfg, ov) = (
+                ctx.target.store.clone(), ctx.target.store_path.clone(),
+                ctx.s.read_cache.clone(), ctx.s.cfg.clone(), ctx.s.cfg.ui_asset_overlay(),
+            );
+            let code = blocking(move || {
+                pages::read_projected_plugin_frame_asset(&st, &sp, &rc, &cfg, &ov, &plug, &entry)
+                    .ok_or_else(|| ApiErr::not_found(format!("plugin frame asset '{plug}:{entry}' not found")))
+            })
+            .await?;
+            if let Some(obj) = spec.as_object_mut() {
+                obj.insert("module_ts".into(), json!(code));
+            }
+        }
+    }
     let slug = cls.get("slug").and_then(Value::as_str).unwrap_or("view").to_string();
     let st = ctx.target.store.clone();
     let inp = RenderInput {

@@ -242,6 +242,22 @@ pub struct McpMountSpec {
     pub has_bearer_auth: bool,
 }
 
+/// Coordinator-minted paths to ephemeral `0600` per-session bridge files.
+///
+/// Populated solely by `AgentCoordinator` (never accepted on `CreateSessionRequest`) so
+/// `core::rpc` v1 runtime plugins can authenticate to the loopback MCP bridge and attach the
+/// non-clobbering hook relay without placing raw secret tokens in RPC payloads, Store, or `argv`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBridgeRefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_mount_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_token_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_script_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSessionSpec {
@@ -279,6 +295,8 @@ pub struct AgentSessionSpec {
     pub max_stop_continuations: u32,
     #[serde(default = "empty_obj")]
     pub runtime_config: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridges: Option<SessionBridgeRefs>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

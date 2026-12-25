@@ -99,9 +99,13 @@ pub fn with_flywheel_plugin(staging_dir: &Path, mut cfg: ServerConfig) -> Server
     let fw_src_dir = std::env::var_os("TEST_SRCDIR")
         .and_then(|d| find_plugin_dir_under(&PathBuf::from(d), "flywheel", 5))
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/flywheel"));
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")));
+    let exe_dir = std::env::current_exe().ok().and_then(|p| {
+        p.ancestors()
+            .skip(1)
+            .take(6)
+            .map(|d| d.join("impromptu-flywheel"))
+            .find(|c| c.is_file())
+    });
     let bin = option_env!("CARGO_BIN_EXE_impromptu-flywheel")
         .map(PathBuf::from)
         .filter(|p| p.is_file())

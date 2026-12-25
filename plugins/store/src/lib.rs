@@ -41,6 +41,7 @@ pub use backend::{
     canonical_agent_principal, canonical_caller_principal, canonical_human_principal, cas_conflict,
     compute_commit_request_hash, decode_scope_segment, edge_event_payload, encode_scope_segment,
     epoch_now_ms, generate_store_uid, has_create_if_absent_node_pre, id_event_payload,
+    node_deleted_payload,
     is_actor_principal, is_agent_principal, is_human_principal, is_store_principal,
     is_valid_store_uid, next_node_id, node_put_event_payload, node_tags_delta_payload,
     normalize_filter_tags, normalize_fingerprint, normalize_tag, normalize_tags, opt_trimmed,
@@ -51,7 +52,8 @@ pub use backend::{
     validate_request_hash,
     validate_snapshot_reads, validate_store_relative_path, Caller, ClockFn, CommitError,
     CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingSummary, IncomingSummarySpec,
-    IncomingTreeItem, IncomingTreeQuery, IncomingTreeResult, Node, NodePutReq, NodeQuery,
+    IncomingTreeItem, IncomingTreeQuery, IncomingTreeResult, Node, NodeOrderBy, NodePutReq,
+    NodeQuery,
     NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord,
     OutEdgeTargetFilter, Precondition, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction,
     StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount,
@@ -104,7 +106,8 @@ pub use policy::{
 };
 pub use pubsub::{
     event_matches_handles, event_matches_handles_isolated, notify_events, PublishHub,
-    StoreNotification, StoreSubscription,
+    StoreNotification, StoreSubscription, WatchFilter, MAX_WATCH_FILTER_ENTRIES,
+    MAX_WATCH_FILTER_ENTRY_LEN,
 };
 pub use rpc::{
     commit_error_to_rpc, methods as store_rpc_methods, rpc_error_to_commit, store_methods,

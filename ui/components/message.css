@@ -1,4 +1,3 @@
-/* <imp-message> — Calm editorial stream entry w/ 0-reparent slots & 0px hover action bar (ui/SPEC.md §§2.5, 7.3 #63). */
 @layer components {
   @scope (imp-message) {
     :scope {
@@ -177,7 +176,6 @@
       animation-iteration-count: infinite;
     }
 
-    /* Zero-reparent default slot + sanitized <imp-markdown> body column. */
     .imp-message-body,
     :scope > :not([data-imp-chrome]):not([data-slot='attachments']):not([data-slot='actions']) {
       grid-column: 2;
@@ -209,7 +207,6 @@
       margin-block-start: var(--imp-space-1);
     }
 
-    /* Zero-layout-shift floating hover/focus-within action bar (always keyboard & coarse-touch reachable). */
     :scope > [data-slot='actions'] {
       --imp-radius-outer: var(--imp-radius-md);
       --imp-radius-pad: var(--imp-space-0h);
@@ -362,6 +359,32 @@
     }
 
     @media (any-pointer: coarse) {
+      :scope > button[data-part='avatar-btn'] {
+        position: relative;
+      }
+
+      :scope > button[data-part='avatar-btn']::after {
+        content: '';
+        position: absolute;
+        inset-block: -10px;
+        inset-inline: -12px -8px;
+      }
+
+      .imp-message-header {
+        position: relative;
+        isolation: isolate;
+      }
+
+      button.imp-message-author::after {
+        content: '';
+        position: absolute;
+        z-index: -1;
+        inset-block-start: min(0px, calc(100% + var(--imp-space-1) - var(--imp-touch-min)));
+        inset-inline-start: 0;
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+      }
+
       :scope > [data-slot='actions'] {
         opacity: 1;
         pointer-events: auto;

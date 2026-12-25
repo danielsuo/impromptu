@@ -3,10 +3,15 @@
 //! and `impromptu-ui --build-info` CLI output (`task-4425` C2b).
 
 use agent_test_common::http::raw_http;
-use impromptu_ui::{start_server, ServerConfig};
+use impromptu_ui::{ServerConfig, ServerHandle};
 use serde_json::Value;
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+async fn start_server(cfg: ServerConfig) -> Result<ServerHandle, String> {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    Box::pin(impromptu_ui::start_server(cfg)).await
+}
 
 fn header_val<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
     raw_headers.lines().skip(1).find_map(|line| {
@@ -2307,4 +2312,584 @@ async fn static_shell_etag_ignores_schema_ddl_and_rotates_on_asset_or_base_path_
         304
     );
     sub_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn api_version_exposes_server_update_plugin_versions_and_read_only_scope() {
+    use impromptu_ui::device_auth::{
+        DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS,
+    };
+    use impromptu_ui::upgrade::{
+        PluginVersionInput, PluginVersionRegistry, UpdateStatus, UpgradeFuture,
+        UpstreamUpdateChecker, VersionUpdateState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingChecker {
+        calls: Arc<AtomicUsize>,
+        secret_path: String,
+    }
+    impl UpstreamUpdateChecker for CountingChecker {
+        fn check(&self) -> UpgradeFuture<'_, UpdateStatus> {
+            let calls = Arc::clone(&self.calls);
+            let secret_path = self.secret_path.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                UpdateStatus {
+                    available: true,
+                    status: "available".into(),
+                    current: Some("rev/100".into()),
+                    latest: Some("rev/105".into()),
+                    summary: Some(format!(
+                        "Updated in {secret_path} via https://alice@example.com/r key=sk-test-1234567890abcdef"
+                    )),
+                    channel: "stable".into(),
+                    can_apply: true,
+                    logs: vec![format!("raw log {secret_path}")],
+                    ..UpdateStatus::default()
+                }
+            })
+        }
+    }
+
+    // 1. Unconfigured server returns server_version, server_update: null, read_only: false, no-store.
+    let tmp = TempDir::new().unwrap();
+    let db0 = tmp.path().join("ver_unconfigured.db");
+    let _seed0 = impromptu_store::open_store_path(&db0).unwrap();
+    let mut cfg0 = ServerConfig::new(&db0);
+    cfg0.port = 0;
+    cfg0.hot_reload = false;
+    let srv0 = start_server(cfg0).await.unwrap();
+    let r0 = raw_http(srv0.addr(), "GET", "/api/version", &[], None).await;
+    assert_eq!(r0.status, 200);
+    assert_eq!(header_val(&r0.headers, "cache-control"), Some("no-store"));
+    let j0: Value = serde_json::from_str(r0.body()).unwrap();
+    assert_eq!(j0["server_version"].as_str(), Some(impromptu_ui::upgrade::IMP_VERSION));
+    assert_ne!(j0["server_version"].as_str(), Some("0.0.0"));
+    if env!("CARGO_PKG_VERSION") != "0.0.0" {
+        assert_eq!(j0["server_version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    }
+    assert!(j0["server_update"].is_null(), "unconfigured server_update must be null: {j0}");
+    assert_eq!(j0["read_only"], Value::Bool(false));
+    assert!(j0["plugins"].is_array());
+    srv0.shutdown().await;
+
+    // 2. Configured checker (poll_secs = 0 -> zero ambient probes on GET /api/version),
+    //    manifest [versioning] (valid + malformed + disabled), in-proc registry, OOP runtime
+    //    registration, secret/path/userinfo scrubbing, and DeviceScope::ReadOnly fencing.
+    let store_dir = tmp.path().join("store");
+    let auth_dir = tmp.path().join("auth");
+    let plugins_dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    let alpha_dir = plugins_dir.join("alpha");
+    let broken_dir = plugins_dir.join("broken");
+    let off_dir = plugins_dir.join("offplug");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::create_dir_all(&off_dir).unwrap();
+    std::fs::write(
+        alpha_dir.join("plugin.toml"),
+        "name = \"alpha\"\nversion = \"1.0.0\"\n[versioning]\nlabel = \"Alpha Notes\"\navailable_version = \"1.2.0\"\nstatus = \"update_available\"\nsummary = \"Release at /srv/private/alpha token=https://bob@example.com/x\"\nrelease_url = \"https://releases.example.com/alpha/1.2.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        broken_dir.join("plugin.toml"),
+        "name = \"broken\"\nversion = \"0.3.0\"\n[versioning]\nstatus = \"update_available\"\nrelease_url = \"http://insecure.example.com\"\nunknown_key = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        off_dir.join("plugin.toml"),
+        "name = \"offplug\"\nversion = \"0.4.0\"\ndefault_enabled = false\n[versioning]\navailable_version = \"0.9.0\"\nstatus = \"update_available\"\n",
+    )
+    .unwrap();
+
+    let registry = PluginVersionRegistry::new();
+    registry
+        .register(
+            "inproc-demo",
+            PluginVersionInput {
+                label: Some("Inproc Demo".into()),
+                installed_version: Some("2.0.0".into()),
+                available_version: Some("2.1.0".into()),
+                status: Some(VersionUpdateState::UpdateAvailable),
+                summary: Some("Minor fix".into()),
+                release_url: Some("https://releases.example.com/inproc/2.1.0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Disabled plugin registration must not surface an active update.
+    registry
+        .register(
+            "offplug",
+            PluginVersionInput {
+                installed_version: Some("0.4.0".into()),
+                available_version: Some("0.9.0".into()),
+                status: Some(VersionUpdateState::UpdateAvailable),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let db = store_dir.join("ver.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let secret_path = "/opt/private/release/bin".to_string();
+    let mut cfg = ServerConfig::new(&db)
+        .with_update_checker(Arc::new(CountingChecker {
+            calls: Arc::clone(&calls),
+            secret_path: secret_path.clone(),
+        }))
+        .with_plugin_versions(registry);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    cfg.upgrade.poll_secs = 0;
+    cfg.plugin_roots = vec![alpha_dir.clone(), broken_dir.clone(), off_dir.clone()];
+    cfg.device_auth = true;
+    cfg.auth_dir = Some(auth_dir.clone());
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // Unauthenticated request stays 401.
+    assert_eq!(raw_http(addr, "GET", "/api/version", &[], None).await.status, 401);
+
+    let hello: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/hello", &[], None).await.body()).unwrap();
+    let inst = hello["instance_id"].as_str().unwrap().to_string();
+    let pair = |scope: DeviceScope, label: &'static str| {
+        let auth_dir = auth_dir.clone();
+        let inst = inst.clone();
+        async move {
+            let store = DeviceAuthStore::open(&auth_dir).unwrap();
+            let offer = store
+                .start_pairing(PairStartInput {
+                    principal: "human:owner".into(),
+                    scope,
+                    label: Some(label.into()),
+                    ttl_secs: DEFAULT_PAIR_TTL_SECS,
+                    base_url: None,
+                    instance_id: inst,
+                })
+                .unwrap();
+            let body = serde_json::json!({ "code": offer.code, "platform": "android" }).to_string();
+            let resp = raw_http(
+                addr,
+                "POST",
+                "/api/auth/pair/exchange",
+                &[("Content-Type", "application/json")],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{}", resp.body());
+            let j: Value = serde_json::from_str(resp.body()).unwrap();
+            format!("Bearer {}", j["access_token"].as_str().unwrap())
+        }
+    };
+    let owner_hdr = pair(DeviceScope::Owner, "owner").await;
+    let ro_hdr = pair(DeviceScope::ReadOnly, "ro").await;
+
+    // GET /api/version must NOT invoke checker.check().
+    let pre = raw_http(addr, "GET", "/api/version", &[("Authorization", &owner_hdr)], None).await;
+    assert_eq!(pre.status, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "zero ambient probe on GET /api/version");
+    assert_eq!(header_val(&pre.headers, "cache-control"), Some("no-store"));
+    assert!(
+        header_val(&pre.headers, "vary").unwrap_or("").contains("Authorization"),
+        "expected Vary to include Authorization: {}",
+        pre.headers
+    );
+
+    // Read-only device cannot POST /api/update/check.
+    let ro_chk = raw_http(
+        addr,
+        "POST",
+        "/api/update/check",
+        &[("Authorization", &ro_hdr), ("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(ro_chk.status, 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Owner triggers explicit POST /api/update/check.
+    let own_chk = raw_http(
+        addr,
+        "POST",
+        "/api/update/check",
+        &[("Authorization", &owner_hdr), ("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(own_chk.status, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let own_ver_res =
+        raw_http(addr, "GET", "/api/version", &[("Authorization", &owner_hdr)], None).await;
+    assert_eq!(own_ver_res.status, 200);
+    let raw_body = own_ver_res.body();
+    assert!(!raw_body.contains(&secret_path), "leaked server path: {raw_body}");
+    assert!(!raw_body.contains("/srv/private/alpha"), "leaked plugin path: {raw_body}");
+    assert!(!raw_body.contains(&plugins_dir.display().to_string()), "leaked plugin root: {raw_body}");
+    assert!(!raw_body.contains("alice@"), "leaked server userinfo: {raw_body}");
+    assert!(!raw_body.contains("bob@"), "leaked plugin userinfo: {raw_body}");
+    assert!(!raw_body.contains("sk-test-1234567890abcdef"), "leaked secret key: {raw_body}");
+    assert!(!raw_body.contains("raw log"), "leaked upgrade logs: {raw_body}");
+
+    let own_j: Value = serde_json::from_str(raw_body).unwrap();
+    assert_eq!(own_j["read_only"], Value::Bool(false));
+    assert_eq!(own_j["server_update"]["status"], "update_available");
+    assert_eq!(own_j["server_update"]["current_version"], "rev/100");
+    assert_eq!(own_j["server_update"]["available_version"], "rev/105");
+    assert_eq!(own_j["server_update"]["can_check"], Value::Bool(true));
+    assert_eq!(own_j["server_update"]["can_apply"], Value::Bool(true));
+
+    let find_p = |name: &str| {
+        own_j["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing plugin {name} in {}", own_j["plugins"]))
+    };
+    let alpha = find_p("alpha");
+    assert_eq!(alpha["version"], "1.0.0");
+    assert_eq!(alpha["available_version"], "1.2.0");
+    assert_eq!(alpha["update_available"], Value::Bool(true));
+    assert_eq!(alpha["release_url"], "https://releases.example.com/alpha/1.2.0");
+    let broken = find_p("broken");
+    assert_eq!(broken["version"], "0.3.0");
+    assert_eq!(broken["update_available"], Value::Bool(false));
+    assert_eq!(broken["status"], "unconfigured");
+    assert_eq!(broken["registered"], Value::Bool(false));
+    let off = find_p("offplug");
+    assert_eq!(off["enabled"], Value::Bool(false));
+    assert_eq!(off["version"], "0.4.0");
+    assert_eq!(off["update_available"], Value::Bool(false));
+    assert!(off["available_version"].is_null());
+    let inproc = find_p("inproc-demo");
+    assert_eq!(inproc["version"], "2.0.0");
+    assert_eq!(inproc["available_version"], "2.1.0");
+    assert_eq!(inproc["update_available"], Value::Bool(true));
+
+    // Read-only viewer gets read_only: true and can_check/can_apply: false.
+    let ro_ver: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/version", &[("Authorization", &ro_hdr)], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    assert_eq!(ro_ver["read_only"], Value::Bool(true));
+    assert_eq!(ro_ver["server_update"]["can_check"], Value::Bool(false));
+    assert_eq!(ro_ver["server_update"]["can_apply"], Value::Bool(false));
+
+    // Runtime registration via ServerHandle overrides manifest [versioning] (e.g. up_to_date).
+    srv.plugin_versions()
+        .register_runtime_json(
+            "alpha",
+            serde_json::json!({ "installed_version": "1.2.0", "status": "up_to_date" }),
+        )
+        .unwrap();
+    let after_rt: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/version", &[("Authorization", &owner_hdr)], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let alpha_rt = after_rt["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_rt["version"], "1.2.0");
+    assert_eq!(alpha_rt["status"], "up_to_date");
+    assert_eq!(alpha_rt["update_available"], Value::Bool(false));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn github_release_detector_etag_mock_http_and_api_version_wiring() {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use impromptu_ui::upgrade::{
+        default_oss_update_checker, DetectorConfig, GitHubReleaseDetector, UpdateDetector,
+        UpgradeConfig, DEFAULT_GITHUB_RELEASE_REPO, IMP_VERSION,
+    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    // 1. default_oss_update_checker policy: on by default, preserves apply_cmd,
+    //    respects enabled=false and explicit detector/check_cmd overrides.
+    assert!(default_oss_update_checker(&UpgradeConfig::default()).is_some());
+    assert!(
+        default_oss_update_checker(&UpgradeConfig {
+            apply_cmd: Some(vec!["/bin/true".into()]),
+            ..UpgradeConfig::default()
+        })
+        .is_some()
+    );
+    assert!(
+        default_oss_update_checker(&UpgradeConfig {
+            enabled: false,
+            ..UpgradeConfig::default()
+        })
+        .is_none()
+    );
+    assert!(
+        default_oss_update_checker(&UpgradeConfig {
+            check_cmd: Some(vec!["/bin/true".into()]),
+            ..UpgradeConfig::default()
+        })
+        .is_none()
+    );
+    assert!(
+        default_oss_update_checker(&UpgradeConfig {
+            detector: Some(DetectorConfig::Command {
+                argv: vec!["/bin/true".into()],
+                poll_secs: 60,
+            }),
+            ..UpgradeConfig::default()
+        })
+        .is_none()
+    );
+
+    // 2. Scripted axum mock GitHub Releases API server.
+    struct MockReply {
+        status: StatusCode,
+        etag: Option<&'static str>,
+        location: Option<&'static str>,
+        body: String,
+    }
+    #[derive(Debug, Clone)]
+    struct SeenReq {
+        if_none_match: Option<String>,
+        user_agent: Option<String>,
+        accept: Option<String>,
+    }
+
+    let queue: Arc<Mutex<VecDeque<MockReply>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let seen: Arc<Mutex<Vec<SeenReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let q_h = Arc::clone(&queue);
+    let s_h = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/repos/danielsuo/impromptu/releases/latest",
+        get(move |headers: HeaderMap| {
+            let q_h = Arc::clone(&q_h);
+            let s_h = Arc::clone(&s_h);
+            async move {
+                let get_h = |k: header::HeaderName| {
+                    headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string)
+                };
+                s_h.lock().unwrap().push(SeenReq {
+                    if_none_match: get_h(header::IF_NONE_MATCH),
+                    user_agent: get_h(header::USER_AGENT),
+                    accept: get_h(header::ACCEPT),
+                });
+                let reply = q_h.lock().unwrap().pop_front().expect("queued mock reply");
+                let mut out = HeaderMap::new();
+                out.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                if let Some(etag) = reply.etag {
+                    out.insert(header::ETAG, etag.parse().unwrap());
+                }
+                if let Some(loc) = reply.location {
+                    out.insert(header::LOCATION, loc.parse().unwrap());
+                }
+                (reply.status, out, reply.body).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let push = |status, etag, location, body: String| {
+        queue.lock().unwrap().push_back(MockReply { status, etag, location, body });
+    };
+
+    let det = GitHubReleaseDetector::with_api_base(DEFAULT_GITHUB_RELEASE_REPO, &base_url)
+        .unwrap()
+        .with_current_version("0.0.9");
+
+    // 2a. Unexpected 304 without prior cache fails closed.
+    push(StatusCode::NOT_MODIFIED, None, None, String::new());
+    assert!(det.probe().await.unwrap_err().contains("304"));
+    {
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs[0].if_none_match, None);
+        assert_eq!(reqs[0].user_agent.as_deref(), Some("impromptu/0.0.9"));
+        assert_eq!(reqs[0].accept.as_deref(), Some("application/vnd.github+json"));
+    }
+
+    // 2b. 200 OK with weak ETag + numeric semver v0.0.10 > 0.0.9.
+    push(
+        StatusCode::OK,
+        Some("W/\"rel-10\""),
+        None,
+        serde_json::json!({
+            "tag_name": "v0.0.10",
+            "name": "Impromptu v0.0.10",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/danielsuo/impromptu/releases/tag/v0.0.10",
+        })
+        .to_string(),
+    );
+    let c1 = det.probe().await.unwrap().expect("v0.0.10 > 0.0.9");
+    assert_eq!(c1.current_rev.as_deref(), Some("0.0.9"));
+    assert_eq!(c1.target_rev, "0.0.10");
+    assert_eq!(c1.source, "github");
+    assert_eq!(c1.summary.as_deref(), Some("Impromptu v0.0.10"));
+
+    // 2c. 304 Not Modified sends If-None-Match and returns cached candidate.
+    push(StatusCode::NOT_MODIFIED, Some("W/\"rel-10\""), None, String::new());
+    assert_eq!(det.probe().await.unwrap(), Some(c1.clone()));
+    assert_eq!(seen.lock().unwrap()[2].if_none_match.as_deref(), Some("W/\"rel-10\""));
+
+    // 2d. 403 rate limit, 302 redirect (not followed), malformed JSON, and >256 KiB body
+    //     all return Err without clobbering the cached ETag or candidate.
+    push(StatusCode::FORBIDDEN, None, None, "{}".into());
+    assert!(det.probe().await.unwrap_err().contains("403"));
+    push(StatusCode::FOUND, None, Some("https://example.invalid/elsewhere"), String::new());
+    assert!(det.probe().await.unwrap_err().contains("302"));
+    push(StatusCode::OK, Some("W/\"bad\""), None, "{broken".into());
+    assert!(det.probe().await.is_err());
+    push(StatusCode::OK, Some("W/\"huge\""), None, " ".repeat(256 * 1024 + 1));
+    assert!(det.probe().await.unwrap_err().contains("limit"));
+    push(StatusCode::NOT_MODIFIED, None, None, String::new());
+    assert_eq!(det.probe().await.unwrap(), Some(c1));
+    assert_eq!(seen.lock().unwrap()[7].if_none_match.as_deref(), Some("W/\"rel-10\""));
+
+    // 2e. Ignored mobile-v* / draft / prerelease cache as None; 200 without ETag clears ETag.
+    push(
+        StatusCode::OK,
+        Some("W/\"mob-1\""),
+        None,
+        serde_json::json!({"tag_name": "mobile-v9.9.9"}).to_string(),
+    );
+    assert_eq!(det.probe().await.unwrap(), None);
+    push(StatusCode::NOT_MODIFIED, None, None, String::new());
+    assert_eq!(det.probe().await.unwrap(), None);
+    assert_eq!(seen.lock().unwrap()[9].if_none_match.as_deref(), Some("W/\"mob-1\""));
+
+    push(
+        StatusCode::OK,
+        None,
+        None,
+        serde_json::json!({"tag_name": "v9.9.9", "prerelease": true}).to_string(),
+    );
+    assert_eq!(det.probe().await.unwrap(), None);
+    push(
+        StatusCode::OK,
+        None,
+        None,
+        serde_json::json!({"tag_name": "v9.9.9", "draft": true}).to_string(),
+    );
+    assert_eq!(det.probe().await.unwrap(), None);
+    assert_eq!(seen.lock().unwrap()[11].if_none_match, None);
+
+    // 3. End-to-end ServerConfig -> POST /api/update/check -> GET /api/version.
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("gh_ver.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    cfg.upgrade.poll_secs = 0;
+    cfg.upgrade.detector = Some(DetectorConfig::GithubRelease {
+        repo: DEFAULT_GITHUB_RELEASE_REPO.into(),
+        api_base: base_url,
+        poll_secs: 600,
+    });
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // Same version -> up_to_date with current_version and channel="github".
+    push(
+        StatusCode::OK,
+        Some("W/\"same\""),
+        None,
+        serde_json::json!({"tag_name": format!("v{IMP_VERSION}")}).to_string(),
+    );
+    let chk1 = raw_http(
+        addr,
+        "POST",
+        "/api/update/check",
+        &[("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(chk1.status, 200, "{}", chk1.body());
+    let v1: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/version", &[], None).await.body(),
+    )
+    .unwrap();
+    assert_eq!(v1["server_update"]["configured"], true);
+    assert_eq!(v1["server_update"]["status"], "up_to_date");
+    assert_eq!(v1["server_update"]["available"], false);
+    assert_eq!(v1["server_update"]["current_version"], IMP_VERSION);
+    assert_eq!(v1["server_update"]["channel"], "github");
+    assert_eq!(v1["server_update"]["can_check"], true);
+    assert_eq!(v1["server_update"]["can_apply"], false);
+
+    // Newer release -> update_available with matching X.Y.Z and summary.
+    push(
+        StatusCode::OK,
+        Some("W/\"new\""),
+        None,
+        serde_json::json!({
+            "tag_name": "v99.0.1",
+            "name": "Impromptu v99.0.1",
+        })
+        .to_string(),
+    );
+    let chk2 = raw_http(
+        addr,
+        "POST",
+        "/api/update/check",
+        &[("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(chk2.status, 200, "{}", chk2.body());
+    let v2: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/version", &[], None).await.body(),
+    )
+    .unwrap();
+    assert_eq!(v2["server_update"]["status"], "update_available");
+    assert_eq!(v2["server_update"]["available"], true);
+    assert_eq!(v2["server_update"]["current_version"], IMP_VERSION);
+    assert_eq!(v2["server_update"]["available_version"], "99.0.1");
+    assert_eq!(v2["server_update"]["summary"], "Impromptu v99.0.1");
+    assert_eq!(v2["server_update"]["channel"], "github");
+    assert_eq!(v2["server_update"]["can_apply"], false);
+
+    // 500 error fails open to unknown while retaining current_version.
+    push(StatusCode::INTERNAL_SERVER_ERROR, None, None, String::new());
+    let chk3 = raw_http(
+        addr,
+        "POST",
+        "/api/update/check",
+        &[("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(chk3.status, 200, "{}", chk3.body());
+    let v3: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/version", &[], None).await.body(),
+    )
+    .unwrap();
+    assert_eq!(v3["server_update"]["status"], "unknown");
+    assert_eq!(v3["server_update"]["available"], false);
+    assert_eq!(v3["server_update"]["current_version"], IMP_VERSION);
+
+    srv.shutdown().await;
+    mock_task.abort();
 }

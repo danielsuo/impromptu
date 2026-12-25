@@ -1506,50 +1506,46 @@ async fn run_hook_relay_inner(hook_dir: &Path, hook_event: &str) -> Result<i32, 
         return Ok(2);
     }
     let decision = resp.decision.unwrap_or(HookDecision::allow());
-    let action = match decision {
-        HookDecision::Allow { .. } => "allow",
-        HookDecision::Block { .. } => "block",
-        HookDecision::Modify { .. } => "modify",
-    };
-    let mut out = Map::new();
-    out.insert("decision".into(), Value::String(action.into()));
-    if let Some(reason) = decision.reason() {
-        out.insert("reason".into(), Value::String(reason.to_string()));
-    }
-    if let HookDecision::Modify {
-        ref updated_input, ..
-    } = decision
-    {
-        out.insert("updated_input".into(), updated_input.clone());
-        let is_pre = resp.hook_event == Some(HookEventKind::PreToolUse)
-            || HookEventKind::parse(hook_ev_trimmed).ok() == Some(HookEventKind::PreToolUse)
-            || payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse");
-        if is_pre {
-            out.insert(
-                "hookSpecificOutput".into(),
-                json!({
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                    "updatedInput": updated_input,
-                }),
-            );
+    match decision {
+        // Emit no stdout on `Allow` so callers (including Claude Code, whose hook JSON schema
+        // accepts only `"block"` for top-level `decision`) proceed with normal permission flow.
+        HookDecision::Allow { .. } => Ok(0),
+        HookDecision::Modify {
+            ref updated_input,
+            ref reason,
+        } => {
+            let is_pre = resp.hook_event == Some(HookEventKind::PreToolUse)
+                || HookEventKind::parse(hook_ev_trimmed).ok() == Some(HookEventKind::PreToolUse)
+                || payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse");
+            let out = if is_pre {
+                let mut spec = Map::new();
+                spec.insert("hookEventName".into(), Value::String("PreToolUse".into()));
+                spec.insert("permissionDecision".into(), Value::String("allow".into()));
+                spec.insert("updatedInput".into(), updated_input.clone());
+                if let Some(r) = reason {
+                    spec.insert("permissionDecisionReason".into(), Value::String(r.clone()));
+                }
+                json!({ "hookSpecificOutput": Value::Object(spec) })
+            } else {
+                let mut map = Map::new();
+                map.insert("updated_input".into(), updated_input.clone());
+                if let Some(r) = reason {
+                    map.insert("reason".into(), Value::String(r.clone()));
+                }
+                Value::Object(map)
+            };
+            let line = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+            println!("{line}");
+            Ok(0)
         }
-    }
-    if resp.stop_circuit_open {
-        out.insert("stop_circuit_open".into(), Value::Bool(true));
-    }
-    if resp.single_gate_mcp {
-        out.insert("single_gate_mcp".into(), Value::Bool(true));
-    }
-    let line = serde_json::to_string(&Value::Object(out)).map_err(|e| e.to_string())?;
-    println!("{line}");
-    if matches!(decision, HookDecision::Block { .. }) {
-        if let Some(reason) = decision.reason() {
+        HookDecision::Block { ref reason } => {
+            let out = json!({ "decision": "block", "reason": reason });
+            let line = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+            println!("{line}");
             eprintln!("{reason}");
+            Ok(2)
         }
-        return Ok(2);
     }
-    Ok(0)
 }
 
 fn resolve_bundled_relay_bin() -> Option<PathBuf> {
@@ -1585,7 +1581,8 @@ fn resolve_bundled_relay_bin() -> Option<PathBuf> {
     None
 }
 
-fn shell_single_quote(raw: &str) -> String {
+/// Quotes `raw` as a single POSIX shell literal token (safe for `/bin/sh -c`).
+pub fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
@@ -1657,28 +1654,32 @@ else:
     has_updated = "updated_input" in resp
     updated_input = resp.get("updated_input")
 
-out = {"decision": action}
-if reason is not None:
-    out["reason"] = reason
-if has_updated:
-    out["updated_input"] = updated_input
-    if (hook_event or payload.get("hook_event_name")) == "PreToolUse":
-        out["hookSpecificOutput"] = {
+if action == "block":
+    out = {"decision": "block"}
+    if reason is not None:
+        out["reason"] = reason
+    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    if reason:
+        sys.stderr.write(str(reason) + "\n")
+    sys.exit(2)
+if action == "modify" and has_updated:
+    ev_name = resp.get("hook_event") or hook_event or payload.get("hook_event_name")
+    if ev_name in ("PreToolUse", "pre_tool_use"):
+        spec = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",
             "updatedInput": updated_input,
         }
-if resp.get("stop_circuit_open"):
-    out["stop_circuit_open"] = True
-if resp.get("single_gate_mcp"):
-    out["single_gate_mcp"] = True
-sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
-sys.stdout.flush()
-
-if action == "block":
-    if reason:
-        sys.stderr.write(str(reason) + "\n")
-    sys.exit(2)
+        if reason is not None:
+            spec["permissionDecisionReason"] = reason
+        out = {"hookSpecificOutput": spec}
+    else:
+        out = {"updated_input": updated_input}
+        if reason is not None:
+            out["reason"] = reason
+    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
 sys.exit(0)
 ' "$HOOK_DIR" "$HOOK_EVENT"
 "#,

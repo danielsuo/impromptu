@@ -2,48 +2,10 @@
 // @generated
 export const DIFF_PLUGIN_NAME = 'diff';
 export const DIFF_WIDGET_KIND = 'diff.view';
-export const DIFF_VIEW_MANIFEST = Object.freeze({
-    schemaVersion: 1,
-    kind: DIFF_WIDGET_KIND,
-    title: 'Diff',
-    description: 'Physical and conceptual 100%-coverage diff viewer, multi-party reviews, and comment-to-task loop.',
-    icon: 'code',
-    mode: 'module',
-    slot: 'view',
-    capabilities: Object.freeze({
-        capabilities: Object.freeze([
-            'ui.read',
-            'ui.navigate',
-            'state.read:diff',
-            'state.read:tasks',
-            'state.write:diff',
-        ]),
-        reads: Object.freeze(['diff', 'tasks']),
-        writes: Object.freeze(['diff']),
-    }),
-});
-let cachedAppMod = null;
-export function registerWidgets(registry, host) {
-    registry.register(DIFF_VIEW_MANIFEST, {
-        trust: 'first-party',
-        replace: true,
-        ...(host?.signal ? { signal: host.signal } : {}),
-        factory(root, ctx) {
-            if (ctx.signal.aborted || host?.signal?.aborted)
-                return;
-            if (cachedAppMod) {
-                cachedAppMod.mountDiffView(root, ctx, host);
-                return;
-            }
-            return import('./diff_app.js').then((mod) => {
-                cachedAppMod = mod;
-                if (ctx.signal.aborted || host?.signal?.aborted)
-                    return;
-                mod.mountDiffView(root, ctx, host);
-            });
-        },
-    });
-}
-export function registerWorkbenchPlugin(wb) {
-    return wb.registerPlugin({ plugin: DIFF_PLUGIN_NAME, chrome: [] });
-}
+export const DIFF_VIEW_MANIFEST = Object.freeze({schemaVersion: 1,kind: DIFF_WIDGET_KIND,title: 'Diff',description: 'Physical and conceptual 100%-coverage diff viewer, multi-party reviews, and comment-to-task loop.',icon: 'code',mode: 'module',slot: 'view',capabilities: Object.freeze({capabilities: Object.freeze(['ui.read','ui.navigate','state.read:diff','state.read:tasks','state.write:diff',]),reads: Object.freeze(['diff','tasks']),writes: Object.freeze(['diff']),}),});
+let cachedAppMod=null;
+export function registerWidgets(registry,host){registry.register(DIFF_VIEW_MANIFEST,{trust: 'first-party',replace: true,...(host?.signal?{signal: host.signal}:{}),factory(root,ctx){if(ctx.signal.aborted||host?.signal?.aborted)
+return;if(cachedAppMod){cachedAppMod.mountDiffView(root,ctx,host);return;}
+return import('./diff_app.js').then((mod)=>{cachedAppMod=mod;if(ctx.signal.aborted||host?.signal?.aborted)
+return;mod.mountDiffView(root,ctx,host);});},});}
+export function registerWorkbenchPlugin(wb){return wb.registerPlugin({plugin: DIFF_PLUGIN_NAME,chrome: []});}

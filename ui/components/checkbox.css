@@ -1,4 +1,3 @@
-/* V0 Component #11: <imp-checkbox> — zero-shift Light-DOM native checkbox + vector check/dash (ui/SPEC.md §§2.5, 7.3 #11). */
 @layer components {
   @scope (imp-checkbox) {
     :scope {
@@ -19,7 +18,6 @@
       touch-action: manipulation;
     }
 
-    /* Native <input type="checkbox"> stays accessible & interactive, overlaid onto the indicator box */
     [data-part='control'] {
       position: absolute;
       inset-block-start: var(--imp-space-0);
@@ -69,7 +67,6 @@
       transition-timing-function: var(--imp-ease-spring);
     }
 
-    /* Keep active glyph visible while outer <svg> compositor-fades/scales out (0 SVG <path> repaint, 0 empty fade). */
     [data-glyph='check'] { opacity: 1; }
     [data-glyph='dash'] { opacity: 0; }
 

@@ -6,8 +6,10 @@
 // zero timers/frame scheduling, and zero forced sync layout reads. Zero cross-plugin imports.
 
 import { formatNumber } from '@imp/core/format';
+import { clampCount as safeCount, hEl as gEl } from './flywheel_health_render.js';
 import type { FlywheelConnectionState } from './flywheel_offline.js';
 import {
+  ATTENTION_KIND_LABELS as KIND_LABELS,
   type FlywheelAttentionKind,
   type FlywheelDashboardData,
   type FlywheelVerdictState,
@@ -117,19 +119,6 @@ export interface FlywheelGlanceViewSpec {
   readonly atoms: readonly FlywheelGlanceViewSpecAtom[];
 }
 
-const KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = Object.freeze({
-  breaker: 'Breaker',
-  train: 'Train',
-  parked: 'Parked',
-  triage: 'Triage',
-  stranded: 'Blocked',
-  gate: 'Decision',
-});
-
-function safeCount(v: number | null | undefined): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
-}
-
 function formatAge(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1_000));
   if (s < 60) return `${s}s`;
@@ -144,23 +133,23 @@ function canonicalBreaker(
   cb: NonNullable<FlywheelDashboardData['lane_health']>['circuit_breaker'] | undefined,
   locked: boolean,
 ): { readonly state: string; readonly label: string; readonly tone: FlywheelGlanceTone } {
-  const rawState = typeof cb?.state === 'string' && cb.state.trim() ? cb.state.trim() : 'ok';
+  const rawState = cb?.state?.trim() || 'ok';
+  const lbl = (fb: string): string => (locked ? fb : cb?.label?.trim() || fb);
   if (cb?.circuit_open || rawState === 'open' || rawState === 'tripped') {
-    return { state: 'open', label: locked ? 'Open' : (cb?.label?.trim() || 'Open'), tone: 'danger' };
+    return { state: 'open', label: lbl('Open'), tone: 'danger' };
   }
   if (cb?.external_pause_active || rawState === 'paused') {
-    return { state: 'paused', label: locked ? 'Paused' : (cb?.label?.trim() || 'Paused'), tone: 'warn' };
+    return { state: 'paused', label: lbl('Paused'), tone: 'warn' };
   }
   const parked = safeCount(cb?.parked_count);
   if (parked > 0 || rawState === 'parked' || rawState === 'degraded') {
-    const safeLabel = parked > 0 ? `${parked} parked` : 'Parked';
     return {
       state: locked ? 'parked' : rawState,
-      label: locked ? safeLabel : (cb?.label?.trim() || safeLabel),
+      label: lbl(parked > 0 ? `${parked} parked` : 'Parked'),
       tone: 'warn',
     };
   }
-  return { state: 'ok', label: locked ? 'OK' : (cb?.label?.trim() || 'OK'), tone: 'ok' };
+  return { state: 'ok', label: lbl('OK'), tone: 'ok' };
 }
 
 /** Builds a canonical `/?view=flywheel` deep link (with optional `focus=` drawer/sheet target). */
@@ -236,59 +225,19 @@ export function projectFlywheelGlanceSummary(
     });
   });
 
+  const pubAtom = (id: string, label: string, value: string, tone: FlywheelGlanceTone = 'neutral'): FlywheelGlanceAtom =>
+    Object.freeze({ id, label, value, privacy: 'public', redacted: false, tone });
   const atoms: FlywheelGlanceAtom[] = [
-    Object.freeze({
-      id: 'verdict',
-      label: 'Verdict',
-      value: verdictHeadline,
-      privacy: 'public',
-      redacted: false,
-      tone: verdictTone,
-    }),
-    Object.freeze({
-      id: 'needs_you_count',
-      label: 'Needs you',
-      value: formatNumber(needsYou),
-      privacy: 'public',
-      redacted: false,
-      tone: needsYou > 0 ? (verdict.blocking_count > 0 ? 'danger' : 'warn') : 'neutral',
-    }),
-    Object.freeze({
-      id: 'in_flight',
-      label: 'In flight',
-      value: formatNumber(inFlight),
-      privacy: 'public',
-      redacted: false,
-      tone: inFlight > 0 ? 'accent' : 'neutral',
-    }),
-    Object.freeze({
-      id: 'breaker_state',
-      label: 'Breaker',
-      value: breaker.label,
-      privacy: 'public',
-      redacted: false,
-      tone: connection !== 'live' && breaker.tone === 'ok' ? 'neutral' : breaker.tone,
-    }),
+    pubAtom('verdict', 'Verdict', verdictHeadline, verdictTone),
+    pubAtom('needs_you_count', 'Needs you', formatNumber(needsYou), needsYou > 0 ? (verdict.blocking_count > 0 ? 'danger' : 'warn') : 'neutral'),
+    pubAtom('in_flight', 'In flight', formatNumber(inFlight), inFlight > 0 ? 'accent' : 'neutral'),
+    pubAtom('breaker_state', 'Breaker', breaker.label, connection !== 'live' && breaker.tone === 'ok' ? 'neutral' : breaker.tone),
   ];
 
   if (sizeSlot === 'md') {
     atoms.push(
-      Object.freeze({
-        id: 'landed_24h',
-        label: landedWindow === '24h' ? 'Landed 24h' : `Landed ${landedWindow}`,
-        value: formatNumber(landed24h),
-        privacy: 'public',
-        redacted: false,
-        tone: 'neutral',
-      }),
-      Object.freeze({
-        id: 'live_promoted_rev',
-        label: 'Promoted',
-        value: revLabel,
-        privacy: 'public',
-        redacted: false,
-        tone: 'neutral',
-      }),
+      pubAtom('landed_24h', `Landed ${landedWindow}`, formatNumber(landed24h)),
+      pubAtom('live_promoted_rev', 'Promoted', revLabel),
     );
     for (let i = 0; i < items.length; i += 1) {
       const it = items[i]!;
@@ -354,59 +303,23 @@ export function buildFlywheelGlanceViewSpec(
           ? summary.items.map((it) => stripTemplateBraces(it.title)).join(' · ').slice(0, 240)
           : `${summary.needs_you_count} needing attention`;
 
+  const textAtom = (
+    id: string,
+    variant: FlywheelGlanceViewSpecAtom['variant'],
+    title: string,
+    template: string,
+  ): FlywheelGlanceViewSpecAtom => ({ kind: 'text', id, variant, title, template });
   const atoms: FlywheelGlanceViewSpecAtom[] = [
-    {
-      kind: 'text',
-      id: 'verdict',
-      variant: 'heading',
-      title: 'Flywheel status',
-      template: `${headline} · ${summary.needs_you_count} need you · ${summary.in_flight} in flight`,
-    },
-    {
-      kind: 'text',
-      id: 'needs_you_count',
-      variant: 'body',
-      title: 'Needs you',
-      template: `${summary.needs_you_count} needing attention`,
-    },
-    {
-      kind: 'text',
-      id: 'in_flight',
-      variant: 'body',
-      title: 'In flight',
-      template: `${summary.in_flight} in flight`,
-    },
-    {
-      kind: 'text',
-      id: 'breaker_state',
-      variant: 'muted',
-      title: 'Breaker',
-      template: `Breaker: ${breakerLabel}`,
-    },
+    textAtom('verdict', 'heading', 'Flywheel status', `${headline} · ${summary.needs_you_count} need you · ${summary.in_flight} in flight`),
+    textAtom('needs_you_count', 'body', 'Needs you', `${summary.needs_you_count} needing attention`),
+    textAtom('in_flight', 'body', 'In flight', `${summary.in_flight} in flight`),
+    textAtom('breaker_state', 'muted', 'Breaker', `Breaker: ${breakerLabel}`),
   ];
   if (summary.sizeSlot === 'md') {
     atoms.push(
-      {
-        kind: 'text',
-        id: 'landed_24h',
-        variant: 'body',
-        title: summary.landed_window === '24h' ? 'Landed (24h)' : `Landed (${summary.landed_window})`,
-        template: `${summary.landed_24h} landed in ${summary.landed_window}`,
-      },
-      {
-        kind: 'text',
-        id: 'live_promoted_rev',
-        variant: 'muted',
-        title: 'Promoted revision',
-        template: `Promoted: ${revLabel}`,
-      },
-      {
-        kind: 'text',
-        id: 'attention_items',
-        variant: 'muted',
-        title: 'Attention items',
-        template: attentionSummary,
-      },
+      textAtom('landed_24h', 'body', `Landed (${summary.landed_window})`, `${summary.landed_24h} landed in ${summary.landed_window}`),
+      textAtom('live_promoted_rev', 'muted', 'Promoted revision', `Promoted: ${revLabel}`),
+      textAtom('attention_items', 'muted', 'Attention items', attentionSummary),
     );
   }
 
@@ -432,18 +345,6 @@ export function buildFlywheelGlanceViewSpec(
   });
 }
 
-function gEl<K extends keyof HTMLElementTagNameMap>(
-  doc: Document,
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = doc.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 /** Renders a `FlywheelGlanceSummary` card synchronously using pure `textContent` DOM nodes. */
 export function renderFlywheelGlance(
   root: HTMLElement,
@@ -451,6 +352,13 @@ export function renderFlywheelGlance(
   opts?: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number },
 ): void {
   const doc = root.ownerDocument;
+  const nav = opts?.onNavigate;
+  const mkLink = (cls: string, href: string, text?: string): HTMLAnchorElement => {
+    const a = gEl(doc, 'a', cls, text);
+    a.href = href;
+    if (nav) a.addEventListener('click', (ev) => { ev.preventDefault(); nav(href); });
+    return a;
+  };
   const card = gEl(doc, 'section', 'fw-glance');
   card.dataset['paradigm'] = summary.paradigm;
   card.dataset['blockKind'] = summary.blockKind;
@@ -463,16 +371,8 @@ export function renderFlywheelGlance(
   card.setAttribute('aria-label', `Flywheel: ${summary.verdictHeadline}`);
 
   const head = gEl(doc, 'div', 'fw-glance-head');
-  const titleLink = gEl(doc, 'a', 'fw-glance-title');
-  titleLink.href = summary.deepLink;
+  const titleLink = mkLink('fw-glance-title', summary.deepLink);
   titleLink.dataset['glanceLink'] = 'root';
-  if (opts?.onNavigate) {
-    const nav = opts.onNavigate;
-    titleLink.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      nav(summary.deepLink);
-    });
-  }
   const dot = gEl(doc, 'span', 'fw-verdict-dot');
   dot.dataset['tone'] = summary.verdictTone;
   dot.setAttribute('aria-hidden', 'true');
@@ -528,16 +428,8 @@ export function renderFlywheelGlance(
         placeholder.dataset['redacted'] = 'true';
         li.append(badge, placeholder);
       } else {
-        const link = gEl(doc, 'a', 'fw-glance-item-title', it.title);
-        link.href = it.deepLink;
+        const link = mkLink('fw-glance-item-title', it.deepLink, it.title);
         if (it.focus) link.dataset['focus'] = it.focus;
-        if (opts?.onNavigate) {
-          const nav = opts.onNavigate;
-          link.addEventListener('click', (ev) => {
-            ev.preventDefault();
-            nav(it.deepLink);
-          });
-        }
         li.append(badge, link);
       }
       list.append(li);
@@ -550,17 +442,15 @@ export function renderFlywheelGlance(
 
 /** Lightweight custom element hosting the 0-token `imp.view@1` Flywheel glanceable card. */
 export class ImpFlywheelGlance extends HTMLElement {
-  private _summary: FlywheelGlanceSummary | null = null;
-  private _onNavigate: ((url: string) => void) | undefined;
-  private _nowMs: number | undefined;
+  declare private _summary: FlywheelGlanceSummary | undefined;
+  declare private _opts: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number } | undefined;
 
   setSummary(
     summary: FlywheelGlanceSummary,
     opts?: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number },
   ): void {
     this._summary = summary;
-    this._onNavigate = opts?.onNavigate;
-    this._nowMs = opts?.nowMs;
+    this._opts = opts;
     if (this.isConnected) this._paint();
   }
 
@@ -573,11 +463,7 @@ export class ImpFlywheelGlance extends HTMLElement {
   }
 
   private _paint(): void {
-    if (!this._summary) return;
-    renderFlywheelGlance(this, this._summary, {
-      ...(this._onNavigate ? { onNavigate: this._onNavigate } : {}),
-      ...(this._nowMs !== undefined ? { nowMs: this._nowMs } : {}),
-    });
+    if (this._summary) renderFlywheelGlance(this, this._summary, this._opts);
   }
 }
 

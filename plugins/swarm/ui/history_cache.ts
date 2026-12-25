@@ -5,7 +5,7 @@ import type { ImpButton } from '@imp/components/button.js';
 import type { ImpInput } from '@imp/components/input.js';
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import type { JsonObject } from '@imp/core/mount.js';
-import { type ReadonlySignal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, type Signal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
 import type {
   CancelQueuedOptions,
   CancelQueuedResult,
@@ -15,11 +15,14 @@ import type {
   EditQueuedPatch,
   EditQueuedResult,
   Handle,
+  InboundSyncEvent,
   JsonValue,
   MutateInput,
   NodeRecord,
   OutboxEntry,
   PendingStatus,
+  QueryResult as StateQueryResult,
+  TableRowRecord,
   UiState as FullUiState,
 } from '@imp/core/state.js';
 import {
@@ -79,6 +82,7 @@ export interface HistoryPageResult {
   readonly channel?: string;
   readonly derivedGoals?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
   readonly threadOrigins?: readonly OriginMessageRef[];
+  readonly reactions?: Readonly<Record<string, unknown>>;
   readonly headTs?: number;
 }
 
@@ -553,6 +557,7 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
     ...(rawChannel ? { channel: rawChannel } : {}),
     ...(derivedGoals.size > 0 ? { derivedGoals } : {}),
     ...(threadOrigins !== undefined ? { threadOrigins } : {}),
+    ...(isRec(data['reactions']) ? { reactions: data['reactions'] } : {}),
     ...(headTs !== undefined ? { headTs } : {}),
   };
 }
@@ -1081,4 +1086,126 @@ function renderInlineOutboxBar(doc: Document, article: HTMLElement, msg: GraphMe
 
   renderMain();
   if (bar.children.length > 0) article.appendChild(bar);
+}
+
+// --- Embedded `/api/feed` reaction + SSE delta cache (no cold-boot table scan) ---
+
+export type ReactionDeltaSub = (
+  fn: (ev: Extract<InboundSyncEvent, { readonly kind: 'delta' | 'resync' }>) => void,
+  signal?: AbortSignal,
+  tables?: readonly string[],
+) => () => void;
+
+export interface EmbeddedReactionHub {
+  readonly rx: Map<string, TableRowRecord>;
+  readonly seqs: Map<string, number>;
+  readonly cat: Map<string, TableRowRecord>;
+  readonly rxSig: Signal<StateQueryResult<TableRowRecord>>;
+  readonly catSig: Signal<readonly TableRowRecord[]>;
+  seq: number;
+}
+
+const RX_TBL = 'message_reactions', CAT_TBL = 'reaction_catalog';
+export const EMPTY_RX_QR: StateQueryResult<TableRowRecord> = Object.freeze({
+  items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: 0,
+  hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
+});
+const RX_HUBS = new WeakMap<object, EmbeddedReactionHub>();
+const rxOwner = (s: object): object => ((s as { readonly sync?: object }).sync) ?? s;
+const rxQr = (m: ReadonlyMap<string, TableRowRecord>, asOfSeq: number): StateQueryResult<TableRowRecord> => {
+  const items = m.size ? Object.freeze([...m.values()]) : EMPTY_RX_QR.items;
+  return { ...EMPTY_RX_QR, items, totalKnown: items.length, totalExact: items.length, asOfSeq };
+};
+const trimRx = (h: EmbeddedReactionHub): void => {
+  while (h.rx.size > 2048) { const k = h.rx.keys().next().value!; h.rx.delete(k); h.seqs.delete(k); }
+};
+const putRx = (h: EmbeddedReactionHub, pk: string, row: TableRowRecord, seq: number): void => {
+  h.rx.delete(pk); h.rx.set(pk, row); h.seqs.set(pk, seq);
+};
+export const getEmbeddedReactionHub = (s: object): EmbeddedReactionHub | undefined => RX_HUBS.get(rxOwner(s));
+
+export function bindEmbeddedReactionDelta(s: object, sub: ReactionDeltaSub, sig: AbortSignal): () => void {
+  if (sig.aborted) return () => {};
+  const key = rxOwner(s);
+  let h = RX_HUBS.get(key);
+  if (!h) RX_HUBS.set(key, h = { rx: new Map(), seqs: new Map(), cat: new Map(), rxSig: signal(EMPTY_RX_QR), catSig: signal(EMPTY_RX_QR.items), seq: 0 });
+  const unsub = sub((ev) => {
+    if (sig.aborted) return;
+    if (ev.kind === 'resync') {
+      const n = ev.headSeq ?? 0, hadR = h.rx.size > 0, hadC = h.cat.size > 0;
+      h.seq = n; h.rx.clear(); h.seqs.clear(); h.cat.clear();
+      if (hadR || h.rxSig.peek().asOfSeq !== n) h.rxSig.value = rxQr(h.rx, n);
+      if (hadC) h.catSig.value = EMPTY_RX_QR.items;
+      return;
+    }
+    if (ev.lastSeq > h.seq) h.seq = ev.lastSeq;
+    let dR = false, dC = false;
+    for (const op of ev.ops) {
+      const tbl = op.kind === 'table_put' ? op.row.table : op.kind === 'table_patch' || op.kind === 'table_delete' ? op.table : '';
+      if (tbl !== RX_TBL && tbl !== CAT_TBL) continue;
+      const isR = tbl === RX_TBL, pk = String(op.kind === 'table_put' ? op.row.pk : (op as { pk: string | number }).pk);
+      if (op.kind === 'table_put') {
+        if (isR) { putRx(h, pk, op.row, ev.lastSeq); trimRx(h); dR = true; } else { h.cat.set(pk, op.row); dC = true; }
+      } else if (op.kind === 'table_patch') {
+        const m = isR ? h.rx : h.cat, cur = m.get(pk);
+        if (cur) {
+          const fields = { ...cur.fields };
+          for (const [k, v] of Object.entries(op.fields)) v === undefined ? delete fields[k] : (fields[k] = v);
+          m.set(pk, { ...cur, fields, ...(op.version !== undefined && { version: op.version }) });
+          if (isR) { h.seqs.set(pk, ev.lastSeq); dR = true; } else dC = true;
+        }
+      } else if (isR) { h.seqs.delete(pk); h.rx.delete(pk); dR = true; }
+      else if (h.cat.delete(pk)) dC = true;
+    }
+    if (dR) h.rxSig.value = rxQr(h.rx, h.seq);
+    if (dC) h.catSig.value = h.cat.size ? Object.freeze([...h.cat.values()]) : EMPTY_RX_QR.items;
+  }, sig, [RX_TBL, CAT_TBL]);
+  const stop = (): void => { unsub(); if (RX_HUBS.get(key) === h) RX_HUBS.delete(key); };
+  sig.addEventListener('abort', stop, { once: true });
+  return stop;
+}
+
+export function applyEmbeddedReactionPage(
+  s: object,
+  raw: Readonly<Record<string, unknown>> | undefined,
+  pageIds: readonly string[],
+  minLiveSeq: number,
+  parseItem: (mid: string, item: Record<string, unknown>, out: Map<string, TableRowRecord>) => void,
+): void {
+  const h = RX_HUBS.get(rxOwner(s));
+  if (!h) return;
+  const page = new Set([...pageIds, ...Object.keys(raw ?? {})].map((x) => x.trim()).filter(Boolean));
+  if (!page.size) return;
+  const inc = new Map<string, TableRowRecord>();
+  for (const [k, list] of Object.entries(raw ?? {})) {
+    const mid = k.trim();
+    if (mid && Array.isArray(list)) for (const it of list) if (it && typeof it === 'object') parseItem(mid, it as Record<string, unknown>, inc);
+  }
+  let dirty = false;
+  for (const [pk, r] of [...h.rx]) {
+    if (page.has(String(r.fields['message_id'] ?? '')) && !inc.has(pk) && (h.seqs.get(pk) ?? 0) <= minLiveSeq) {
+      h.rx.delete(pk); h.seqs.delete(pk); dirty = true;
+    }
+  }
+  for (const [pk, r] of inc) {
+    const p = h.rx.get(pk)?.fields, f = r.fields;
+    if (p && p['label'] === f['label'] && p['image_url'] === f['image_url'] && p['created_at'] === f['created_at']) continue;
+    putRx(h, pk, r, h.seqs.get(pk) ?? 0); dirty = true;
+  }
+  if (h.rx.size > 2048) { trimRx(h); dirty = true; }
+  if (dirty) h.rxSig.value = rxQr(h.rx, h.seq);
+}
+
+export function bindLiveHistory(
+  state: object, bus: { readonly liveResyncGen: ReadonlySignal<number> }, useLive: boolean, sig: AbortSignal, owner: unknown,
+  onPageReactions: (rx: Readonly<Record<string, unknown>> | undefined, ids: readonly string[], startSeq: number) => void,
+) {
+  return {
+    rxHooks: { getStartSeq: () => (getEmbeddedReactionHub(bus) ?? getEmbeddedReactionHub(state))?.seq ?? 0, onPageReactions },
+    watchResync(fn: () => void): void {
+      if (!useLive) return;
+      let p = bus.liveResyncGen.peek();
+      effect(() => { const g = bus.liveResyncGen.value; if (g !== p) { p = g; fn(); } }, { signal: sig, owner: owner as never });
+    },
+  };
 }

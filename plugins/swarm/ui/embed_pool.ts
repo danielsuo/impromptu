@@ -60,6 +60,7 @@ export type EmbedKind = 'html-inline' | 'html-widget';
 export interface FrameChordDetail {
   readonly chord: 'Mod+Shift+p' | 'Mod+Shift+f' | 'Escape';
   readonly frame: ImpFrame;
+  readonly event?: Event;
 }
 
 /** Host callbacks, optional bridge, and lifecycle abort signal wired into each embed frame. */
@@ -616,7 +617,7 @@ export function createSandboxedEmbedFrame(
       if (hooks.signal.aborted) return;
       const chord = (ev as CustomEvent<{ readonly chord?: unknown }>).detail?.chord;
       if (chord === 'Mod+Shift+p' || chord === 'Mod+Shift+f' || chord === 'Escape') {
-        hooks.onFrameChord({ chord, frame });
+        hooks.onFrameChord({ chord, frame, event: ev });
       }
     });
   }
@@ -707,7 +708,7 @@ export interface SwarmPrefetcherOptions {
   readonly sync?: ReadonlySignal<{
     readonly storeId?: string;
     readonly phase?: string;
-    readonly lastSeq?: number;
+    readonly storeEpoch?: number;
     readonly authRequired?: boolean;
   }> | undefined;
   readonly getStoreId?: () => string;
@@ -1247,7 +1248,7 @@ export function createThreadPrefetchTaskFactory(opts: {
   readonly signal: AbortSignal;
   readonly now: () => number;
   readonly getCache: () => SwarmOfflineCacheLike | null;
-  readonly getSync: () => { readonly storeId?: string; readonly lastSeq?: number; readonly phase?: string; readonly authRequired?: boolean } | undefined;
+  readonly getSync: () => { readonly storeId?: string; readonly storeEpoch?: number; readonly phase?: string; readonly authRequired?: boolean } | undefined;
   readonly getStoreId: () => string;
   readonly getViewer: () => string;
   readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
@@ -1266,7 +1267,7 @@ export function createThreadPrefetchTaskFactory(opts: {
     const ok = cacheMatchesStore(raw, part.storeId)
       && (!raw?.partition || (raw.partition.instanceId === part.instanceId && raw.partition.principalHash === part.principalHash));
     const v = opts.getViewer();
-    const seq = typeof sync?.lastSeq === 'number' ? sync.lastSeq : 0;
+    const seq = typeof sync?.storeEpoch === 'number' ? sync.storeEpoch : 0;
     return { raw, c: ok ? raw : null, scSid, part, v, seq, pKey: formatSwarmPartitionKey(part, v) };
   });
   const canFetchThread = (snap: FeedPrefetchSnapshot, rootId: string): boolean => {

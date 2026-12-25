@@ -97,23 +97,23 @@ async fn resolve_enabled_source(
     s: &AppState,
     plugin: &str,
     source_id: &str,
-) -> Result<AttachmentSourceDescriptor, Response> {
+) -> Result<AttachmentSourceDescriptor, Box<Response>> {
     if !is_valid_plugin_ident(plugin) || !is_valid_source_ident(source_id) {
-        return Err(error_response(
+        return Err(Box::new(error_response(
             AttachmentErrorCode::InvalidRequest,
             Some("invalid_source"),
             "Invalid attachment source identifier.",
-        ));
+        )));
     }
     let sources = load_enabled_sources(s).await.map_err(|e| {
-        error_response(AttachmentErrorCode::Unavailable, Some("discovery_failed"), &e.1)
+        Box::new(error_response(AttachmentErrorCode::Unavailable, Some("discovery_failed"), &e.1))
     })?;
     sources.into_iter().find(|src| src.plugin == plugin && src.id == source_id).ok_or_else(|| {
-        error_response(
+        Box::new(error_response(
             AttachmentErrorCode::NotFound,
             Some("source_unavailable"),
             &format!("Attachment source '{plugin}:{source_id}' is not enabled or does not exist."),
-        )
+        ))
     })
 }
 
@@ -200,7 +200,7 @@ pub(crate) async fn handle_get_attachment_source_items(
 ) -> Result<Response, ApiErr> {
     let source = match resolve_enabled_source(&s, &plugin, &source_id).await {
         Ok(src) => src,
-        Err(resp) => return Ok(resp),
+        Err(resp) => return Ok(*resp),
     };
     if !source.browse {
         return Ok(error_response(
@@ -233,7 +233,7 @@ pub(crate) async fn handle_post_attachment_source_attach(
     let caller = resolve_http_caller(&hdrs)?;
     let source = match resolve_enabled_source(&s, &plugin, &source_id).await {
         Ok(src) => src,
-        Err(resp) => return Ok(resp),
+        Err(resp) => return Ok(*resp),
     };
     if !source.browse {
         return Ok(error_response(
@@ -280,7 +280,7 @@ pub(crate) async fn handle_post_attachment_source_upload(
     let caller = resolve_http_caller(&hdrs)?;
     let source = match resolve_enabled_source(&s, &plugin, &source_id).await {
         Ok(src) => src,
-        Err(resp) => return Ok(resp),
+        Err(resp) => return Ok(*resp),
     };
     if !source.upload {
         return Ok(error_response(

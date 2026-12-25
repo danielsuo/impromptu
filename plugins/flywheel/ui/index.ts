@@ -21,7 +21,13 @@ import {
 } from '@imp/core/idb';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
 import { type NodeQuerySpec, type OutboxActionExecutor, StateError } from '@imp/core/state';
-import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
+import type {
+  ChromeSummarySnapshot,
+  ScopedDeltaFilter,
+  WidgetContext,
+  WidgetManifest,
+  WidgetRegistry,
+} from '@imp/core/widgets';
 import {
   CONFIRM_GUARD_MS,
   type ConfirmGateOptions,
@@ -121,16 +127,13 @@ export const FLYWHEEL_DOCKED_DRAWER_MIN_PX = 1_120;
 export const FLYWHEEL_SSE_DEBOUNCE_MS = 400;
 export const FLYWHEEL_SSE_MIN_INTERVAL_MS = 1_500;
 export const FLYWHEEL_HEALTH_SSE_MIN_INTERVAL_MS = 10_000;
-export const FLYWHEEL_BADGE_DEBOUNCE_MS = 800;
-/** Minimum interval in ms between background nav-badge dashboard revalidations. */
-export const FLYWHEEL_BADGE_MIN_INTERVAL_MS = 10_000;
 export const FLYWHEEL_WARMING_RETRY_MS = 500;
 export const FLYWHEEL_LOADING_DELAY_MS = 120;
 
 /**
  * Store node tags whose mutations can change Flywheel verdict, `needs_you` badge, triage, health,
  * or train state. Routine `agent:*` / `human:*` heartbeats and chat/note commits never carry these
- * tags, keeping background badge refreshes at 0 during heartbeat traffic.
+ * tags, keeping Flywheel refreshes at 0 during heartbeat traffic.
  */
 export const FLYWHEEL_BADGE_WATCH_TAGS: readonly string[] = Object.freeze([
   'task',
@@ -156,13 +159,42 @@ export const FLYWHEEL_BADGE_DISPATCH_STATE_IDS: readonly string[] = Object.freez
   'state:flywheel.promote_train.state',
 ]);
 
+/** Typed `subscribeScopedDelta` filter for Flywheel/task/triage/health/train/dispatch updates. */
+export const FLYWHEEL_SCOPED_DELTA_FILTER: ScopedDeltaFilter = Object.freeze({
+  prefixes: Object.freeze([
+    ...FLYWHEEL_BADGE_DISPATCH_STATE_IDS,
+    'task:', 'task-', 'flywheel:', 'flywheel_', 'triage:', 'proposal:', 'friction:',
+    'state:flywheel.ui_lane.state',
+    'state:agent:lead:flywheel.ui_lane.state',
+    'state:human:owner:flywheel.ui_lane.state',
+  ]),
+  excludePrefixes: Object.freeze([
+    'agent:', 'human:', 'presence:', 'wm:', 'read_marker:', 'trace:',
+    'telemetry:', 'session:', 'heartbeat:', 'quota:', 'usage:', 'blob:', 'lock-',
+  ]),
+  tags: Object.freeze([
+    ...FLYWHEEL_BADGE_WATCH_TAGS,
+    'flywheel:', 'flywheel_triage', 'flywheel_state', 'flywheel_task_root',
+    'merge_train', 'promote_train', 'triage', 'triage:', 'proposal', 'task_proposal', 'friction',
+  ]),
+  tables: Object.freeze(['flywheel_triage', 'flywheel_state', 'flywheel_bindings']),
+  eventKinds: Object.freeze([
+    'flywheel.', 'task.', 'tasks.', 'triage.', 'proposal.',
+    'review.shift_left', 'review.defect_recorded', 'review.fast_track_invalidated',
+    'trace.flywheel_health', 'trace.flywheel_control', 'trace.flywheel_promote_train',
+    'trace.flywheel_landing_blocked', 'trace.flywheel_shift_left_proposed',
+    'trace.flywheel_ui_lane', 'trace.flywheel_cleanup', 'trace.flywheel_triage',
+  ]),
+});
+
 /** Minimal reactive Store surface used to watch Flywheel-relevant state without polling heartbeats. */
 export interface FlywheelWatchableState {
   readonly sync?: ReadonlySignal<{
     readonly phase?: string;
-    readonly lastSeq: number;
     readonly storeId?: string;
+    readonly storeEpoch?: number;
     readonly authRequired?: boolean;
+    readonly lastSyncedAt?: number | null;
   }>;
   readonly query?: (
     spec: NodeQuerySpec,
@@ -205,6 +237,7 @@ export interface FlywheelPageRuntimeHook {
 export interface FlywheelWorkbenchHost {
   readonly client?: Pick<ImpClient, 'fetch'>;
   readonly state?: FlywheelWatchableState;
+  readonly chromeSummary?: ReadonlySignal<ChromeSummarySnapshot | null>;
   readonly view?: ReadonlySignal<string>;
   readonly offlineCache?: FlywheelOfflineCacheLike | null;
   readonly getStoreId?: () => string;
@@ -251,7 +284,7 @@ export interface FlywheelActionController {
 export interface FlywheelWidgetHost {
   readonly client?: Pick<ImpClient, 'fetch'>;
   readonly signal?: AbortSignal;
-  readonly navigate?: (params: Record<string, string>) => void;
+  readonly navigate?: (params: Record<string, string>, opts?: { readonly replace?: boolean }) => void;
   readonly state?: unknown;
   readonly offlineCache?: FlywheelOfflineCacheLike | null;
   readonly storage?: IdbStorage | null;
@@ -1133,6 +1166,7 @@ export const FLYWHEEL_DASHBOARD_MANIFEST: WidgetManifest = Object.freeze({
     capabilities: Object.freeze([
       'ui.read',
       'ui.navigate',
+      'state.read',
       'state.read:tasks',
       'state.read:flywheel',
       'state.write:tasks',
@@ -1144,14 +1178,14 @@ export const FLYWHEEL_DASHBOARD_MANIFEST: WidgetManifest = Object.freeze({
   }),
 });
 
-let sharedActiveViewFetchInFlight = false;
 let sharedUnfilteredViewCount = 0;
-let sharedStateWatcherCount = 0;
-const sharedFlywheelChangeEpoch = signal(0);
 const sharedBadgeIndicator = signal<FlywheelBadgeIndicator | null>(null);
 let sharedBadgeBase: FlywheelDashboardData | null = null;
+let sharedChromeNeedsYou: number | null = null;
+let sharedChromeSeq = 0;
 let sharedExtTriageGen = 0;
 const sharedExtHidden = new Map<string, OptimisticTriageEntry>();
+const sharedExtResolvedAtSeq = new Map<string, number>();
 
 function sameBadge(a: FlywheelBadgeIndicator | null, b: FlywheelBadgeIndicator | null): boolean {
   if (a === b) return true;
@@ -1165,8 +1199,54 @@ function sameBadge(a: FlywheelBadgeIndicator | null, b: FlywheelBadgeIndicator |
   );
 }
 
+/** Builds a strict `needs_you` nav badge directly from `chrome_summary.extras.flywheel_needs_you`. */
+export function computeFlywheelChromeSummaryBadge(
+  needsYouCount: number,
+): FlywheelBadgeIndicator | null {
+  if (!Number.isSafeInteger(needsYouCount) || needsYouCount <= 0) return null;
+  const noun = needsYouCount === 1 ? 'item needs you' : 'items need you';
+  return {
+    tone: 'warn',
+    count: needsYouCount,
+    cap: 99,
+    tooltip: `Flywheel: ${needsYouCount} ${noun}`,
+    ariaLabel: `Flywheel — ${needsYouCount} ${noun}`,
+  };
+}
+
+function readChromeSummaryNeedsYou(
+  summary: ChromeSummarySnapshot | null | undefined,
+): number | null {
+  const raw = summary?.extras?.['flywheel_needs_you'];
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+}
+
+function updateSharedBadgeFromChromeCount(rawCount: number): void {
+  const effective = Math.max(0, rawCount - sharedExtHidden.size);
+  if (sharedBadgeBase) {
+    const rich = computeFlywheelBadgeIndicator(
+      sharedExtHidden.size ? projectOptimisticTriage(sharedBadgeBase, sharedExtHidden) : sharedBadgeBase,
+    );
+    if ((rich?.count ?? 0) === effective) {
+      if (!sameBadge(sharedBadgeIndicator.peek(), rich)) sharedBadgeIndicator.value = rich;
+      return;
+    }
+    if (sharedUnfilteredViewCount > 0) return;
+    sharedBadgeBase = null;
+  }
+  const next = computeFlywheelChromeSummaryBadge(effective);
+  if (!sameBadge(sharedBadgeIndicator.peek(), next)) {
+    sharedBadgeIndicator.value = next;
+  }
+}
+
 function updateSharedBadgeFromData(data: FlywheelDashboardData, startedExtGen?: number): void {
-  if (startedExtGen !== undefined) pruneSettled(sharedExtHidden, startedExtGen);
+  if (startedExtGen !== undefined) {
+    pruneSettled(sharedExtHidden, startedExtGen);
+    for (const id of sharedExtResolvedAtSeq.keys()) {
+      if (!sharedExtHidden.has(id)) sharedExtResolvedAtSeq.delete(id);
+    }
+  }
   sharedBadgeBase = data;
   const next = computeFlywheelBadgeIndicator(
     sharedExtHidden.size ? projectOptimisticTriage(data, sharedExtHidden) : data,
@@ -1391,7 +1471,10 @@ function readErrorMessage(body: unknown, fallback: string): string {
 
 function clearSharedBadge(): void {
   sharedBadgeBase = null;
+  sharedChromeNeedsYou = null;
+  sharedChromeSeq = 0;
   sharedExtHidden.clear();
+  sharedExtResolvedAtSeq.clear();
   sharedExtTriageGen += 1;
   if (sharedBadgeIndicator.peek() !== null) sharedBadgeIndicator.value = null;
 }
@@ -1497,12 +1580,12 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const isOfflineNow = (): boolean => connSig.peek() === 'offline';
       const isMutationsOffline = (): boolean => connSig.peek() !== 'live';
       const readLastSyncedAt = (): number | null => {
-        const raw = (ctx.state.sync?.peek() as { readonly lastSyncedAt?: unknown } | undefined)
-          ?.lastSyncedAt;
+        const s = ctx.state.sync?.peek();
+        const raw = s?.phase === 'offline' ? s.lastSyncedAt : null;
         return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
       };
       const conflictRevisionTick = signal(0);
-      const currentSeq = (): number => ctx.state.sync?.peek().lastSeq ?? 0;
+      const currentSeq = (): number => ctx.chromeSummary?.peek()?.seq ?? 0;
 
       const initParams = ctx.params.peek();
       let lastParamSelfId = trimStr(initParams['selfId']);
@@ -1513,8 +1596,25 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       let source = parseSource(initParams);
       let section: FlywheelSectionId = normalizeFlywheelSection(initParams['section'], initParams['tab']);
       let stageFilter: FlywheelStageTileId | null = parseStageScope(initParams['scope']);
-      const rawInitFocus = typeof initParams['focus'] === 'string' ? initParams['focus'].trim() : '';
-      let activeDrawer: FlywheelDrawerTarget | null = parseFlywheelDrawerTarget(rawInitFocus);
+      const readLegacyDrawerParam = (p: Readonly<Record<string, unknown>>): string => {
+        const fromParam = trimStr(p['drawer']);
+        if (fromParam) return fromParam;
+        if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') return '';
+        const search = win?.location?.search;
+        return typeof search === 'string' && search ? (new URLSearchParams(search).get('drawer') ?? '').trim() : '';
+      };
+      const clearLegacyDrawerUrl = (): void => {
+        const loc = win?.location;
+        if (!loc || typeof loc.search !== 'string' || !loc.search || typeof win?.history?.replaceState !== 'function') return;
+        const qs = new URLSearchParams(loc.search);
+        if (!qs.has('drawer')) return;
+        qs.delete('drawer');
+        const q = qs.toString();
+        win.history.replaceState(win.history.state ?? null, '', `${loc.pathname}${q ? `?${q}` : ''}${loc.hash ?? ''}`);
+      };
+      const rawInitFocus = trimStr(initParams['focus']);
+      const rawInitDrawer = rawInitFocus ? '' : readLegacyDrawerParam(initParams);
+      let activeDrawer: FlywheelDrawerTarget | null = parseFlywheelDrawerTarget(rawInitFocus || rawInitDrawer);
       let focusParam = activeDrawer ? '' : rawInitFocus;
       let activeTriageDetail: FlywheelTriageDetail | null = null;
       const computeDrawerDocked = (): boolean =>
@@ -1543,7 +1643,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       let lastAuthRequired = isSyncAuthRequired(initSync);
       let lastConn: FlywheelConnectionState = connSig.peek();
       let lastOffline = lastConn !== 'live';
-      let seenSeq = initSync?.lastSeq ?? 0;
+      let seenStoreEpoch = initSync?.storeEpoch ?? 0;
+      let lastOfflineSyncedAt: number | null = readLastSyncedAt();
 
       let hasData = false;
       let hasHealth = false;
@@ -1689,14 +1790,14 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           dashLoadingTimer = null;
         }
       };
-      const armDashLoadingTimer = (myEpoch: number): void => {
-        if (hasData || ctx.signal.aborted || dashLoadingTimer !== null) return;
+      const armDashLoadingTimer = (myEpoch: number, reval = false): void => {
+        if ((!reval && hasData) || ctx.signal.aborted || dashLoadingTimer !== null) return;
         dashLoadingTimer = globalThis.setTimeout(() => {
           dashLoadingTimer = null;
-          if (!ctx.signal.aborted && myEpoch === scopeEpoch && !hasData && dashInFlight) {
-            scheduleState({ loadingVisible: true });
+          if (!ctx.signal.aborted && myEpoch === scopeEpoch && dashInFlight && (reval || !hasData)) {
+            scheduleState(reval ? { revalidatingVisible: true } : { loadingVisible: true });
           }
-        }, loadingDelayMs);
+        }, reval ? 300 : loadingDelayMs);
       };
       const cancelHealthLoadingTimer = (): void => {
         if (healthLoadingTimer !== null) {
@@ -1861,7 +1962,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         dashReqSeq += 1;
         healthReqSeq += 1;
         resolvedReqSeq += 1;
-        if (dashInFlight) sharedActiveViewFetchInFlight = false;
         dashInFlight = false;
         healthInFlight = false;
         hasData = false;
@@ -2004,7 +2104,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         return true;
       };
 
-      const pushParams = (patch: Record<string, string>): void => {
+      const pushParams = (patch: Record<string, string>, replace = false): void => {
+        clearLegacyDrawerUrl();
         if (!host?.navigate) return;
         const next: Record<string, string> = { view: 'flywheel', window: windowId };
         if (executor !== 'all') next['executor'] = executor;
@@ -2017,7 +2118,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }
         if (next['executor'] === 'all') next['executor'] = '';
         if (next['source'] === 'all') next['source'] = '';
-        host.navigate(next);
+        host.navigate(next, replace ? { replace: true } : undefined);
       };
 
       const loadHealth = async (
@@ -2190,7 +2291,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
         dashInFlight = true;
         const isUnfiltered = executor === 'all' && source === 'all';
-        if (isUnfiltered) sharedActiveViewFetchInFlight = true;
 
         const url = buildFlywheelDashboardUrl(windowId, executor, source, localTzOffsetMin());
         const cached = opts.forceFresh ? null : readCachedDash(url);
@@ -2199,30 +2299,34 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           pendingPatch = rest;
         }
         const offlineNow = isOfflineNow();
-        const done = { loading: false, loadingVisible: false, revalidating: false } as const;
+        const done = { loading: false, loadingVisible: false, revalidating: false, revalidatingVisible: false } as const;
         const ocOk = !cached && !opts.forceFresh && oc && ocMatchesScope(oc, myScope) ? oc : null;
         const readIdb = (): Promise<EtagEntry<FlywheelDashboardData> | null> =>
           ocOk!.getPage<unknown>(FLYWHEEL_DASHBOARD_SNAP_KEY).then((p) => decodeBundleMap(p, myScope, isDashboardPayload)?.get(url) ?? null, () => null);
-        const endDash = (): void => { if (seq === dashReqSeq && myEpoch === scopeEpoch) { dashInFlight = false; sharedActiveViewFetchInFlight = false; } };
+        const endDash = (): void => { if (seq === dashReqSeq && myEpoch === scopeEpoch) dashInFlight = false; };
         const setNet = (data: FlywheelDashboardData, fetchedAtMs: number): void =>
           scheduleState({ data, fromCache: false, ...done, error: null, offline: isMutationsOffline(), connectionState: connSig.peek(), fetchedAtMs, lastSyncedAtMs: fetchedAtMs });
         const netOpts = { isUnfiltered, fromNetwork: true, startedGen: startedTriageGen, startedExtGen } as const;
         if (cached) {
           cancelDashLoadingTimer();
+          if (!offlineNow) armDashLoadingTimer(myEpoch, true);
           if (!opts.alreadySeeded) {
+            const sameLive = hasData && !offlineNow && cached.data === baseDashboardData;
             scheduleState({
               windowId, executor, source, data: applyDashboardBase(cached.data, { isUnfiltered }),
-              fetchedAtMs: cached.fetchedAtMs, fromCache: true, ...done, revalidating: !offlineNow,
+              fetchedAtMs: cached.fetchedAtMs, ...(sameLive ? {} : { fromCache: true }),
+              ...done, revalidating: !offlineNow,
               ...(reason === 'user' ? { error: null } : {}),
             });
             if (reason === 'init' || offlineNow) flushState();
           }
         } else {
-          if (!hasData && !offlineNow) armDashLoadingTimer(myEpoch);
-          else cancelDashLoadingTimer();
+          if (hasData || offlineNow) cancelDashLoadingTimer();
+          if (!offlineNow) armDashLoadingTimer(myEpoch, hasData);
           if (!opts.alreadySeeded) {
             scheduleState({
-              windowId, executor, source, loading: !hasData, ...(hasData ? { loadingVisible: false } : {}),
+              windowId, executor, source, loading: !hasData,
+              ...(hasData ? { loadingVisible: false, revalidatingVisible: false } : {}),
               revalidating: hasData && !offlineNow, ...(reason === 'user' ? { error: null } : {}),
             });
           }
@@ -2252,6 +2356,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           void readIdb().then((hit) => {
             if (!hit || networkSettled || !isCurrent() || hasData) return;
             cancelDashLoadingTimer();
+            if (dashInFlight) armDashLoadingTimer(myEpoch, true);
             putBounded(cache.dashboard, url, hit);
             scheduleState({ data: applyDashboardBase(hit.data, { isUnfiltered }), fetchedAtMs: hit.fetchedAtMs, fromCache: true, ...done, revalidating: dashInFlight });
           });
@@ -3491,7 +3596,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (norm === executor) return;
           executor = norm;
           syncUnfilteredCount();
-          pushParams({ executor: norm === 'all' ? '' : norm });
+          pushParams({ executor: norm === 'all' ? '' : norm }, norm === 'all');
           void load({ reason: 'user', includeHealth: false });
         },
         onSelectSource(next) {
@@ -3499,7 +3604,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (norm === source) return;
           source = norm;
           syncUnfilteredCount();
-          pushParams({ source: norm === 'all' ? '' : norm, scope: '' });
+          pushParams({ source: norm === 'all' ? '' : norm, scope: '' }, norm === 'all');
           void load({ reason: 'user', includeHealth: false });
         },
         onResetFilters() {
@@ -3507,7 +3612,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           executor = 'all';
           source = 'all';
           syncUnfilteredCount();
-          pushParams({ executor: '', source: '', scope: '' });
+          pushParams({ executor: '', source: '', scope: '' }, true);
           void load({ reason: 'user', includeHealth: false });
         },
         onRefresh() {
@@ -3546,7 +3651,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (sameFlywheelDrawerTarget(activeDrawer, next)) return;
           activeDrawer = next;
           if (next) focusParam = '';
-          pushParams({ focus: serializeFlywheelDrawerTarget(next) });
+          const hadDrawerParam = Boolean(trimStr(ctx.params.peek()['drawer']));
+          pushParams({
+            focus: serializeFlywheelDrawerTarget(next),
+            ...(hadDrawerParam ? { drawer: '' } : {}),
+          });
           hydrateDrawerTarget(next, { skipSuiteIfFull: true });
         },
         onRequestSearch: openFlywheelSearch,
@@ -3628,6 +3737,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
                   loading: false,
                   loadingVisible: false,
                   revalidating: !isOfflineNow(),
+                  revalidatingVisible: false,
                 }
               : {
                   loading: true,
@@ -3662,8 +3772,9 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const ns = parseSource(p);
         const nsec = normalizeFlywheelSection(p['section'], p['tab']);
         const nstage = parseStageScope(p['scope']);
-        const rawFoc = typeof p['focus'] === 'string' ? p['focus'].trim() : '';
-        const ndrawer = parseFlywheelDrawerTarget(rawFoc);
+        const rawFoc = trimStr(p['focus']);
+        const rawDrw = rawFoc ? '' : readLegacyDrawerParam(p);
+        const ndrawer = parseFlywheelDrawerTarget(rawFoc || rawDrw);
         const nfoc = ndrawer ? '' : rawFoc;
         const drawerChanged = !sameFlywheelDrawerTarget(activeDrawer, ndrawer);
         if (drawerChanged) {
@@ -3768,7 +3879,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           ev.preventDefault();
           return;
         }
-        if (!isEditableElement(active) && view.stepEscape()) {
+        if (!isEditableElement(active) && view.stepEscape({ overlayOnly: true })) {
           ev.preventDefault();
         }
       };
@@ -3882,10 +3993,13 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const conn = connSig.value;
         const authReq = isSyncAuthRequired(st);
         const off = conn !== 'live';
+        const storeEpoch = st?.storeEpoch ?? 0;
         if (authReq !== lastAuthRequired) {
           lastAuthRequired = authReq;
           lastConn = conn;
           lastOffline = off;
+          seenStoreEpoch = storeEpoch;
+          lastOfflineSyncedAt = null;
           if (authReq) {
             const nextViewer = currentViewer();
             const nextScope = resolveFlywheelScope(
@@ -3937,10 +4051,18 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           else needsReloadOnActivate = true;
           return;
         }
-        if (syncScopeIfChanged(st, currentViewer())) {
+        const scopeChanged = syncScopeIfChanged(st, currentViewer());
+        if (scopeChanged || storeEpoch !== seenStoreEpoch) {
           lastConn = conn;
           lastOffline = off;
-          seenSeq = st?.lastSeq ?? 0;
+          seenStoreEpoch = storeEpoch;
+          lastOfflineSyncedAt = null;
+          if (!scopeChanged) {
+            resetForScopeOrAuth({
+              error: lastAuthRequired ? SIGN_IN_REQUIRED_MSG : null,
+              loading: !lastAuthRequired,
+            });
+          }
           if (!lastAuthRequired) {
             if (viewActive) reinitActiveView();
             else needsReloadOnActivate = true;
@@ -3952,6 +4074,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           lastConn = conn;
           lastOffline = off;
           const syncedAt = readLastSyncedAt();
+          lastOfflineSyncedAt = syncedAt;
           scheduleState({
             offline: off,
             connectionState: conn,
@@ -3966,6 +4089,12 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             outboxState?.retryNow?.();
             resumeScheduler.trigger();
           }
+        } else if (st?.phase === 'offline') {
+          const syncedAt = readLastSyncedAt();
+          if (syncedAt !== null && syncedAt !== lastOfflineSyncedAt) {
+            lastOfflineSyncedAt = syncedAt;
+            scheduleState({ lastSyncedAtMs: syncedAt });
+          }
         }
       });
       const triggerSseRefresh = (): void => {
@@ -3978,23 +4107,14 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         sseScheduled = true;
         sseScheduler.trigger();
       };
-      let seenEpoch = sharedFlywheelChangeEpoch.peek();
-      const stopSync = effect(() => {
-        const epoch = sharedFlywheelChangeEpoch.value;
-        if (sharedStateWatcherCount > 0) {
-          seenSeq = ctx.state.sync?.peek().lastSeq ?? seenSeq;
-          if (epoch !== seenEpoch) {
-            seenEpoch = epoch;
-            triggerSseRefresh();
-          }
-          return;
-        }
-        const seq = ctx.state.sync?.value.lastSeq ?? 0;
-        if (seq > 0 && seq !== seenSeq) {
-          seenSeq = seq;
-          triggerSseRefresh();
-        }
-      });
+      const stopScopedDelta =
+        ctx.subscribeScopedDelta?.(
+          FLYWHEEL_SCOPED_DELTA_FILTER,
+          () => {
+            if (!ctx.signal.aborted) triggerSseRefresh();
+          },
+          ctx.signal,
+        ) ?? null;
 
       const unsubPurge = onCrossTabPurge((target) => {
         if (ctx.signal.aborted) return;
@@ -4080,7 +4200,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         'abort',
         () => {
           scopeEpoch += 1;
-          if (dashInFlight) sharedActiveViewFetchInFlight = false;
           dashInFlight = false;
           healthInFlight = false;
           hasData = false;
@@ -4097,7 +4216,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           unsubNetwork();
           unsubParams();
           stopOffline();
-          stopSync();
+          stopScopedDelta?.();
           unsubPurge();
           doc.removeEventListener?.('keydown', onEscapeCapture, true);
           doc.removeEventListener?.('keydown', onKeyDown);
@@ -4202,118 +4321,14 @@ function isStateKeySuffix(id: string, key: string): boolean {
   return id.length > key.length + 1 && id.endsWith(key) && id[id.length - key.length - 1] === ':';
 }
 
-function stampNode(raw: unknown): string {
-  if (!raw || typeof raw !== 'object') return '';
-  const rec = raw as Record<string, unknown>;
-  const id = typeof rec['id'] === 'string' ? rec['id'] : '';
-  if (!id) return '';
-  const ver = typeof rec['version'] === 'number' ? rec['version'] : 0;
-  const upd = typeof rec['updated_at'] === 'number' ? rec['updated_at'] : 0;
-  return `${id}@${ver}:${upd};`;
-}
-
-function stampNodes(items: readonly unknown[]): string {
-  let out = `${items.length}:`;
-  for (let i = 0; i < items.length; i++) {
-    out += stampNode(items[i]);
-  }
-  return out;
-}
-
 /**
- * Subscribes strictly to Flywheel/task/triage/health/train/dispatch Store changes — never raw
- * `sync.lastSeq` bumps — so high-frequency unrelated commits (`agent:*` heartbeats, chat posts,
- * notes) cause zero refreshes.
+ * Standard Workbench bottom-nav slot registration (`order: 35`, strict `needs_you` badge).
+ * Driven purely by warm cache + host `chrome_summary.extras.flywheel_needs_you` and mounted
+ * `flywheel.dashboard` projections: 0 network fetches and 0 Store scans while Flywheel is unmounted.
  */
-function createFlywheelStateWatcher(
-  state: FlywheelWatchableState,
-  signal: AbortSignal,
-  opts: { readonly emitInitial: boolean; readonly onChange: () => void },
-): () => void {
-  const storeIdSig = computed(() => state.sync?.value.storeId ?? '');
-  const isLiveSig = computed(() => state.sync?.value.phase === 'live');
-  if (typeof state.query !== 'function') {
-    let seenStore: string | null = null;
-    let didInit = !opts.emitInitial;
-    return effect(() => {
-      const store = storeIdSig.value;
-      const live = isLiveSig.value;
-      if (seenStore === null) {
-        seenStore = store;
-        if (!didInit && live) {
-          didInit = true;
-          opts.onChange();
-        }
-        return;
-      }
-      if (store !== seenStore) {
-        seenStore = store;
-        didInit = true;
-        opts.onChange();
-      } else if (!didInit && live) {
-        didInit = true;
-        opts.onChange();
-      }
-    });
-  }
-
-  const watchQuery = state.query(
-    {
-      kind: 'nodes',
-      anyTags: FLYWHEEL_BADGE_WATCH_TAGS,
-      orderBy: { field: 'updated_at', dir: 'desc' },
-      limit: 16,
-    },
-    { signal },
-  );
-  const stateSigs =
-    typeof state.node === 'function'
-      ? FLYWHEEL_BADGE_DISPATCH_STATE_IDS.map((id) => state.node!(id))
-      : [];
-
-  const stampSig = computed(() => {
-    const store = storeIdSig.value;
-    const watched = watchQuery.value;
-    let states = '';
-    for (let i = 0; i < stateSigs.length; i++) {
-      states += stampNode(stateSigs[i]!.value);
-    }
-    return `${store}|${stampNodes(watched.items)}|${states}`;
-  });
-
-  let prevStamp: string | null = null;
-  let emittedInitial = !opts.emitInitial;
-  return effect(() => {
-    const next = stampSig.value;
-    const live = isLiveSig.value;
-    if (prevStamp === null) {
-      prevStamp = next;
-      if (!emittedInitial && live) {
-        emittedInitial = true;
-        opts.onChange();
-      }
-      return;
-    }
-    if (next !== prevStamp) {
-      prevStamp = next;
-      emittedInitial = true;
-      opts.onChange();
-    } else if (!emittedInitial && live) {
-      emittedInitial = true;
-      opts.onChange();
-    }
-  });
-}
-
-/** Standard Workbench bottom-nav slot registration (`order: 35`, strict `needs_you` badge). */
 export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
   const ac = new AbortController();
-  let badgeAc: AbortController | null = null;
-  let badgeScheduled = false;
-  let badgeDeferred = false;
-  let badgeEpoch = 0;
   const doc = typeof document !== 'undefined' ? document : null;
-  const isHidden = (): boolean => doc?.visibilityState === 'hidden';
   const getOc = (): FlywheelOfflineCacheLike | null => getFlywheelOfflineCache(wb.offlineCache);
   const readScope = (st: unknown): FlywheelCacheScope =>
     resolveFlywheelScope(
@@ -4323,198 +4338,91 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
       wb.getStoreId,
       trimStr(wb.getViewerUserName?.()),
     );
-
-  const initSync = wb.state?.sync?.peek();
-  let badgeScope = readScope(initSync);
-  let badgeAuthRequired = isSyncAuthRequired(initSync);
-  if (badgeAuthRequired) {
-    wipeClientCache(wb.client, true);
-    clearSharedBadge();
-  } else if (wb.client) {
+  const seedFromWarmCache = (scope: FlywheelCacheScope): void => {
+    if (!wb.client) return;
     const initUrl = buildFlywheelDashboardUrl('24h', 'all', 'all', localTzOffsetMin());
     const initCached = readBundleCached(
       getOc(),
       FLYWHEEL_DASHBOARD_SNAP_KEY,
       initUrl,
-      getClientCache(wb.client, badgeScope.key).dashboard,
-      badgeScope,
+      getClientCache(wb.client, scope.key).dashboard,
+      scope,
       isDashboardPayload,
     );
     if (initCached) updateSharedBadgeFromData(initCached.data);
+  };
+  const applyChromeSummary = (summary: ChromeSummarySnapshot | null | undefined): void => {
+    if (ac.signal.aborted || badgeAuthRequired || !summary) return;
+    const seq = typeof summary.seq === 'number' && Number.isFinite(summary.seq) ? summary.seq : 0;
+    if (seq > sharedChromeSeq) {
+      sharedChromeSeq = seq;
+      for (const [id, atSeq] of [...sharedExtResolvedAtSeq.entries()]) {
+        if (seq > atSeq) {
+          sharedExtResolvedAtSeq.delete(id);
+          sharedExtHidden.delete(id);
+        }
+      }
+    }
+    const count = readChromeSummaryNeedsYou(summary);
+    if (count === null) return;
+    sharedChromeNeedsYou = count;
+    updateSharedBadgeFromChromeCount(count);
+  };
+
+  const initSync = wb.state?.sync?.peek();
+  let badgeScope = readScope(initSync);
+  let badgeStoreEpoch = initSync?.storeEpoch ?? 0;
+  let badgeAuthRequired = isSyncAuthRequired(initSync);
+  if (badgeAuthRequired) {
+    wipeClientCache(wb.client, true);
+    clearSharedBadge();
+  } else {
+    seedFromWarmCache(badgeScope);
+    applyChromeSummary(wb.chromeSummary?.peek());
   }
-
-  const requestBadgeRefresh = (): void => {
-    if (ac.signal.aborted || !wb.client || badgeAuthRequired) return;
-    if (isHidden()) {
-      badgeDeferred = true;
-      return;
-    }
-    if (sharedActiveViewFetchInFlight || sharedUnfilteredViewCount > 0) return;
-    badgeScheduled = true;
-    badgeScheduler.trigger();
-  };
-
-  const refreshBadge = async (): Promise<void> => {
-    if (
-      ac.signal.aborted ||
-      !wb.client ||
-      badgeAuthRequired ||
-      badgeAc !== null ||
-      sharedActiveViewFetchInFlight ||
-      sharedUnfilteredViewCount > 0
-    ) {
-      return;
-    }
-    if (isHidden()) {
-      badgeDeferred = true;
-      return;
-    }
-    const navOnline =
-      typeof doc?.defaultView?.navigator?.onLine === 'boolean'
-        ? doc.defaultView.navigator.onLine
-        : true;
-    if (resolveFlywheelConnectionState(wb.state?.sync?.peek(), navOnline) === 'offline') {
-      return;
-    }
-    const nextScope = readScope(wb.state?.sync?.peek());
-    if (nextScope.key !== badgeScope.key) {
-      badgeScope = nextScope;
-      badgeEpoch += 1;
-      wipeClientCache(wb.client, true, nextScope.key);
-      clearSharedBadge();
-    }
-    const reqAc = new AbortController();
-    badgeAc = reqAc;
-    const onOuterAbort = (): void => reqAc.abort();
-    ac.signal.addEventListener('abort', onOuterAbort, { once: true });
-    const myEpoch = badgeEpoch;
-    const myScope = badgeScope;
-    const startedExtGen = sharedExtTriageGen;
-    const oc = getOc();
-    const isValid = (): boolean =>
-      !ac.signal.aborted && !reqAc.signal.aborted && !badgeAuthRequired && myEpoch === badgeEpoch;
-    const url = buildFlywheelDashboardUrl('24h', 'all', 'all', localTzOffsetMin());
-    const cache = getClientCache(wb.client, myScope.key);
-    const cached = readBundleCached(
-      oc,
-      FLYWHEEL_DASHBOARD_SNAP_KEY,
-      url,
-      cache.dashboard,
-      myScope,
-      isDashboardPayload,
-    );
-    try {
-      const resp = await singleFlightGet(wb.client, myScope.key, url, reqAc.signal, {
-        etag: cached?.etag ?? null,
-        fallback: cached,
-      });
-      if (!isValid()) return;
-      if (resp.status === 401) {
-        badgeEpoch += 1;
-        wipeClientCache(wb.client, true);
-        clearSharedBadge();
-        void oc?.handleAuthRequired?.().catch(() => undefined);
-        void purgeFlywheelSnapshots(oc).catch(() => undefined);
-        return;
-      }
-      if (isHidden()) {
-        badgeDeferred = true;
-        return;
-      }
-      if (resp.status === 304) {
-        const hit = (resp.fallback as EtagEntry<FlywheelDashboardData> | null) ?? cached;
-        if (hit) updateSharedBadgeFromData(hit.data, startedExtGen);
-        return;
-      }
-      if (!resp.ok) return;
-      const data = resp.body as FlywheelDashboardData;
-      const entry: EtagEntry<FlywheelDashboardData> = {
-        etag: resp.etag,
-        fetchedAtMs: Date.now(),
-        data,
-      };
-      const badgeDash = getClientCache(wb.client, myScope.key).dashboard;
-      putBounded(badgeDash, url, entry);
-      if (!data.warming && isDashboardPayload(data)) {
-        persistBundleEntry(
-          oc,
-          FLYWHEEL_DASHBOARD_SNAP_KEY,
-          url,
-          entry,
-          badgeDash,
-          myScope,
-          isDashboardPayload,
-          wb.state?.sync?.peek().lastSeq ?? 0,
-          isValid,
-        );
-      }
-      updateSharedBadgeFromData(data, startedExtGen);
-    } catch {
-      // Ignore background badge poll / abort errors.
-    } finally {
-      ac.signal.removeEventListener('abort', onOuterAbort);
-      if (badgeAc === reqAc) badgeAc = null;
-    }
-  };
-
-  const badgeScheduler = createCoalescedScheduler(
-    () => {
-      badgeScheduled = false;
-      void refreshBadge();
-    },
-    { debounceMs: FLYWHEEL_BADGE_DEBOUNCE_MS, minIntervalMs: FLYWHEEL_BADGE_MIN_INTERVAL_MS },
-  );
-
-  const cancelBadge = (): void => { badgeScheduled = false; badgeScheduler.cancel(); badgeAc?.abort(); badgeAc = null; };
 
   const stopBadgeScope = wb.state?.sync
     ? effect(() => {
         const st = wb.state!.sync!.value;
         const authReq = isSyncAuthRequired(st);
         const nextScope = readScope(st);
-        if (authReq === badgeAuthRequired && nextScope.key === badgeScope.key) return;
-        const scopeChanged = nextScope.key !== badgeScope.key;
+        const nextEpoch = st.storeEpoch ?? 0;
+        if (
+          authReq === badgeAuthRequired &&
+          nextScope.key === badgeScope.key &&
+          nextEpoch === badgeStoreEpoch
+        ) {
+          return;
+        }
+        const prev = badgeScope;
+        const scopeRotated =
+          nextEpoch !== badgeStoreEpoch ||
+          nextScope.storeId !== prev.storeId ||
+          nextScope.instanceId !== prev.instanceId ||
+          (prev.principalHash.length > 0 && nextScope.principalHash !== prev.principalHash) ||
+          (prev.viewer.length > 0 && nextScope.viewer !== prev.viewer);
         badgeAuthRequired = authReq;
         badgeScope = nextScope;
-        badgeEpoch += 1;
-        cancelBadge();
+        badgeStoreEpoch = nextEpoch;
         if (authReq) {
           wipeClientCache(wb.client, true);
           clearSharedBadge();
           return;
         }
-        if (scopeChanged) {
+        if (scopeRotated) {
           wipeClientCache(wb.client, true, nextScope.key);
           clearSharedBadge();
         }
-        requestBadgeRefresh();
+        seedFromWarmCache(nextScope);
+        applyChromeSummary(wb.chromeSummary?.peek());
       })
     : null;
 
-  // Defer even attaching the live Store query while a background tab is hidden; once visible,
-  // refresh strictly on flywheel/task/triage/health/dispatch Store changes (0 heartbeat polls).
-  let stopSync: (() => void) | null = null;
-  let countedWatcher = false;
-  const ensureStateWatcher = (): void => {
-    if (stopSync !== null || !wb.state || ac.signal.aborted || isHidden()) return;
-    let firstEmit = true;
-    countedWatcher = true;
-    sharedStateWatcherCount += 1;
-    stopSync = createFlywheelStateWatcher(wb.state, ac.signal, {
-      emitInitial: true,
-      onChange: () => {
-        if (!firstEmit) {
-          sharedFlywheelChangeEpoch.value = sharedFlywheelChangeEpoch.peek() + 1;
-        }
-        firstEmit = false;
-        requestBadgeRefresh();
-      },
-    });
-  };
-  if (wb.state) {
-    if (isHidden()) badgeDeferred = true;
-    else ensureStateWatcher();
-  }
+  const stopChromeSummary = wb.chromeSummary
+    ? effect(() => {
+        applyChromeSummary(wb.chromeSummary!.value);
+      })
+    : null;
 
   const unsubPurge = onCrossTabPurge((target) => {
     if (ac.signal.aborted) return;
@@ -4526,59 +4434,31 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
     ) {
       return;
     }
-    badgeEpoch += 1;
-    cancelBadge();
     wipeClientCache(wb.client, true);
     clearSharedBadge();
     void purgeFlywheelSnapshots(getOc());
   }, ac.signal);
 
-  const activeView = computed(() => wb.view?.value ?? '');
-  const stopView = effect(() => {
-    if (
-      activeView.value === 'flywheel' &&
-      !badgeAuthRequired &&
-      !sharedActiveViewFetchInFlight &&
-      sharedUnfilteredViewCount === 0
-    ) {
-      requestBadgeRefresh();
-    }
-  });
-
-  const onVisibilityChange = (): void => {
-    if (ac.signal.aborted) return;
-    if (isHidden()) {
-      const hadPending = badgeScheduled || badgeAc !== null;
-      cancelBadge();
-      if (hadPending) badgeDeferred = true;
-      return;
-    }
-    const wasUnwatched = stopSync === null && Boolean(wb.state);
-    ensureStateWatcher();
-    if (badgeDeferred && !badgeAuthRequired) {
-      badgeDeferred = false;
-      if (!wasUnwatched || wb.state?.sync?.peek().phase !== 'live') {
-        requestBadgeRefresh();
-      }
-    }
-  };
   const onBadgeTriageSync = (ev: Event): void => {
     if (ac.signal.aborted || badgeAuthRequired) return;
     const s = parseTriageSync(ev, badgeScope.storeId);
     if (!s) return;
     if (s.kind === 'pending' || s.kind === 'resolved') {
-      setBoundedTriageHide(sharedExtHidden, s.id, { action: s.action, pending: s.kind === 'pending', gen: ++sharedExtTriageGen, token: 0 });
+      setBoundedTriageHide(sharedExtHidden, s.id, {
+        action: s.action,
+        pending: s.kind === 'pending',
+        gen: ++sharedExtTriageGen,
+        token: 0,
+      });
+      if (s.kind === 'resolved') sharedExtResolvedAtSeq.set(s.id, sharedChromeSeq);
+      else sharedExtResolvedAtSeq.delete(s.id);
     } else if (s.kind === 'rollback' || s.kind === 'reopened') {
       sharedExtHidden.delete(s.id);
+      sharedExtResolvedAtSeq.delete(s.id);
     } else return;
     if (sharedBadgeBase) updateSharedBadgeFromData(sharedBadgeBase);
-    if ((s.kind === 'resolved' || s.kind === 'reopened') && !isHidden()) {
-      badgeAc?.abort();
-      badgeAc = null;
-      void refreshBadge();
-    }
+    else if (sharedChromeNeedsYou !== null) updateSharedBadgeFromChromeCount(sharedChromeNeedsYou);
   };
-  doc?.addEventListener?.('visibilitychange', onVisibilityChange);
   doc?.addEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onBadgeTriageSync);
 
   const unregister = wb.registerPlugin({
@@ -4593,22 +4473,11 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
   });
 
   return () => {
-    badgeEpoch += 1;
     ac.abort();
-    badgeAc?.abort();
-    badgeAc = null;
-    if (countedWatcher) {
-      countedWatcher = false;
-      sharedStateWatcherCount -= 1;
-    }
     stopBadgeScope?.();
-    stopSync?.();
-    stopSync = null;
-    stopView();
+    stopChromeSummary?.();
     unsubPurge();
-    doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
     doc?.removeEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onBadgeTriageSync);
-    badgeScheduler.cancel();
     wipeClientCache(wb.client, true);
     clearSharedBadge();
     unregister();

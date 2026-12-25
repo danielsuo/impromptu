@@ -6,7 +6,8 @@
  * provider-activated leading `#` `OmniboxTrigger` (`?` / `>` / `#` / `/` / `@`);
  * `#` stays inert when no `#` provider is registered and in inline-slash composers.
  */
-import type { ReadonlySignal } from '../core/reactive';
+import { type ReadonlySignal, batch, untrack } from '../core/reactive';
+import type { FilterBoxClearReason, ImpFilterBox } from './filter_box';
 
 /** Valid canonical `#<tag>` body (supports namespaces `a:b`, `a::b`, `role:a/b`, and `scope:@id`). */
 export const SEARCH_TAG_BODY_RE = /^[\p{L}\p{N}_](?:[\p{L}\p{N}_.:/@-]*[\p{L}\p{N}_-])?$/u;
@@ -18,6 +19,44 @@ export const SEARCH_TAG_HIGHLIGHT = 'imp-search-tag' as const;
 export const PAGE_SEARCH_TAG_ID_PREFIX = 'tag:' as const;
 /** Category heading for synthesized `#<tag>` completion rows. */
 export const PAGE_SEARCH_TAG_CATEGORY = 'Tags' as const;
+/** Canonical Store tag prefix for a message's originating single-segment view slug. */
+export const VIEW_TAG_PREFIX = 'view:' as const;
+/** Maximum byte/character length of a canonical originating view slug. */
+export const MAX_SOURCE_VIEW_LEN = 32;
+const SOURCE_VIEW_RE = /^[a-z](?:[a-z0-9_-]{0,30}[a-z0-9_])?$/;
+
+/**
+ * Returns true for a canonical single-segment originating view slug (including
+ * promoted `v_<slug>` pages), rejecting trailing `-`, `:`, `/`, whitespace,
+ * uppercase, control chars, query strings, and JS prototype keys.
+ */
+export const isValidSourceView = (v: unknown): v is string =>
+  typeof v === 'string'
+  && v.length <= MAX_SOURCE_VIEW_LEN
+  && SOURCE_VIEW_RE.test(v)
+  && v !== 'constructor'
+  && v !== 'prototype'
+  && v !== '__proto__';
+
+/** Validates an optional originating view slug fail-closed (`undefined`/`null` pass through). */
+export function parseOptionalSourceView(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!isValidSourceView(v)) {
+    throw new Error('Invalid source_view: expected canonical single-segment lowercase view slug');
+  }
+  return v;
+}
+
+/** Extracts the lexicographically first canonical single-segment `view:<slug>` tag. */
+export function sourceViewFromTags(tags: readonly string[]): string | undefined {
+  let best: string | undefined;
+  for (const t of tags) {
+    if (!t.startsWith(VIEW_TAG_PREFIX)) continue;
+    const s = t.slice(VIEW_TAG_PREFIX.length);
+    if (isValidSourceView(s) && (best === undefined || s < best)) best = s;
+  }
+  return best;
+}
 
 const MAX_TAG_LEN = 96;
 const MAX_HASH_COMPLETIONS = 40;
@@ -689,6 +728,56 @@ function findPageSearchHost(from: Element | null | undefined): PageSearchHostHan
   return null;
 }
 
+export interface EscapeKeyEventLike {
+  readonly key: string;
+  readonly defaultPrevented?: boolean;
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly metaKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly altKey?: boolean;
+  readonly shiftKey?: boolean;
+}
+
+/** Returns true for an unmodified, unprevented `Escape` outside IME composition. */
+export const isPlainEscape = (ev: EscapeKeyEventLike, composing = false): boolean =>
+  ev.key === 'Escape' && !composing && !ev.defaultPrevented && !ev.isComposing && ev.keyCode !== 229
+  && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey;
+
+/** Returns true when `el` remains connected, visible, and distinct from `body`/`html`. */
+export function isLiveFocusElement(doc: Document, el: Element | null | undefined): el is HTMLElement {
+  if (!el || el === doc.body || el === doc.documentElement) return false;
+  const h = el as HTMLElement;
+  if (!h.isConnected || h.hidden || h.closest?.('[hidden]')) return false;
+  if (doc.documentElement && typeof doc.documentElement.contains === 'function' && !doc.documentElement.contains(h)) return false;
+  const gcs = doc.defaultView?.getComputedStyle;
+  if (typeof gcs === 'function') {
+    for (let c: Element | null = h; c && c !== doc.body && c !== doc.documentElement; c = c.parentElement) {
+      const cs = gcs.call(doc.defaultView, c);
+      if (cs && (cs.display === 'none' || (c === h && cs.visibility === 'hidden'))) return false;
+    }
+  }
+  return true;
+}
+
+/** Moves focus to `fallback` (with temporary `tabindex="-1"`) when clearing a filter detached or hid `prev`. */
+export function recoverFilterFocus(
+  doc: Document,
+  prev: Element | null | undefined,
+  fallback: HTMLElement | null | undefined,
+): void {
+  if (!prev || prev === doc.body || prev === doc.documentElement || !fallback) return;
+  if (isLiveFocusElement(doc, doc.activeElement) || !isLiveFocusElement(doc, fallback)) return;
+  const added = !fallback.hasAttribute?.('tabindex');
+  if (added) {
+    fallback.setAttribute?.('tabindex', '-1');
+    fallback.addEventListener?.('blur', () => {
+      if (fallback.getAttribute?.('tabindex') === '-1') fallback.removeAttribute?.('tabindex');
+    }, { once: true });
+  }
+  fallback.focus?.({ preventScroll: true });
+}
+
 /** Returns true when `from` sits inside a container with a registered page-search host handler. */
 export function hasPageSearchHost(from: Element | null | undefined): boolean {
   return findPageSearchHost(from) !== null;
@@ -700,4 +789,119 @@ export function requestPageSearch(req: PageSearchOpenRequest): boolean {
   if (!handler) return false;
   handler(req);
   return true;
+}
+
+/** Minimal visible scope entry consulted by {@link createScopeFilterOps}. */
+export interface ScopeFilterEntry {
+  readonly root: HTMLElement | null;
+  readonly filterBox?: ImpFilterBox | null;
+}
+
+/** Host handles required by {@link createScopeFilterOps}. */
+export interface ScopeFilterOpsOptions {
+  readonly omnibox: { readonly ownerDocument: Document };
+  readonly shell: HTMLElement;
+  readonly getViewRoot: () => HTMLElement | null;
+  readonly signal: AbortSignal;
+}
+
+/** Options for clearing an active scope filter via {@link createScopeFilterOps}. */
+export interface ScopeClearFilterOptions {
+  readonly restoreFocus?: boolean;
+  readonly reason?: FilterBoxClearReason;
+}
+
+/** Returns the first `<imp-filter-box>` within `root`, if any. */
+export const findScopeFilterBox = (root: HTMLElement | null): ImpFilterBox | null =>
+  root?.querySelector?.<ImpFilterBox>('imp-filter-box') ?? null;
+
+const hasHiddenAncestor = (el: Element, root: Element): boolean => {
+  for (let cur: Element | null = el.parentElement; cur && cur !== root; cur = cur.parentElement) {
+    if ((cur as HTMLElement).hidden || cur.hasAttribute('hidden')) return true;
+  }
+  return false;
+};
+
+const findVisibleFilterBoxes = (root: HTMLElement | null): ImpFilterBox[] => {
+  if (!root) return [];
+  const out: ImpFilterBox[] = [];
+  for (const fb of root.querySelectorAll?.<ImpFilterBox>('imp-filter-box') ?? []) {
+    if (!hasHiddenAncestor(fb, root)) out.push(fb);
+  }
+  return out;
+};
+
+const isFilterBoxClearable = (fb: ImpFilterBox): boolean =>
+  !fb.disabled && (Boolean(fb.active) || (typeof fb.value === 'string' && fb.value.length > 0));
+
+/** Clears a scope's `PageSearchSource` or `<imp-filter-box>` synchronously. */
+export const clearScopeFilter = (
+  src: PageSearchSource | null,
+  fb: ImpFilterBox | null,
+  reason: FilterBoxClearReason = 'button',
+): void => {
+  if (src?.clearFilter) src.clearFilter();
+  else if (fb) fb.clear(reason);
+  else if (src?.applyFilter) src.applyFilter('');
+};
+
+/** Synchronous `0 ms` `PageSearchSource` / `<imp-filter-box>` filter ops shared by lazy and full page search. */
+export function createScopeFilterOps(
+  opts: ScopeFilterOpsOptions,
+  readScopes: () => readonly ScopeFilterEntry[],
+  onCleared?: () => void,
+  afterCleared?: () => void,
+) {
+  const doc = opts.omnibox.ownerDocument;
+  const resolveFilterRoot = (root: HTMLElement | null) => {
+    if (!root) return { src: null, canClearSrc: false, fb: null, fbs: [] as ImpFilterBox[] };
+    const sc = untrack(readScopes).find((s) => s.root === root);
+    const src = findPageSearch(root);
+    const canClearSrc = Boolean(src?.clearFilter || src?.applyFilter);
+    const hasExplicitFb = sc !== undefined && sc.filterBox !== undefined;
+    const fb = hasExplicitFb ? (sc.filterBox ?? null) : findScopeFilterBox(root);
+    const fbs = hasExplicitFb || canClearSrc ? (fb ? [fb] : []) : findVisibleFilterBoxes(root);
+    return { src, canClearSrc, fb, fbs };
+  };
+  const hasFilterController = (root: HTMLElement | null = opts.getViewRoot()): boolean => {
+    if (opts.signal.aborted) return false;
+    const { canClearSrc, fbs } = resolveFilterRoot(root);
+    return canClearSrc || fbs.some((b) => !b.disabled);
+  };
+  const hasActiveFilter = (root: HTMLElement | null = opts.getViewRoot()): boolean => untrack(() => {
+    if (opts.signal.aborted) return false;
+    const { src, canClearSrc, fbs } = resolveFilterRoot(root);
+    const rawQ = src?.getFilter?.();
+    const srcActive = Boolean(src?.filterActive?.peek() || (typeof rawQ === 'string' && rawQ.length > 0));
+    return (canClearSrc && srcActive) || fbs.some(isFilterBoxClearable);
+  });
+  const clearFilter = (
+    root: HTMLElement | null = opts.getViewRoot(),
+    clearOpts?: ScopeClearFilterOptions,
+  ): boolean => {
+    if (opts.signal.aborted || !root || !hasActiveFilter(root)) return false;
+    const { src, canClearSrc, fb, fbs } = resolveFilterRoot(root);
+    const reason = clearOpts?.reason ?? 'button';
+    const prevActive = doc.activeElement;
+    let cleared = false;
+    batch(() => {
+      if (canClearSrc) {
+        clearScopeFilter(src, fb, reason);
+        cleared = true;
+      } else {
+        for (const b of fbs) {
+          if (isFilterBoxClearable(b) && b.clear(reason)) cleared = true;
+        }
+      }
+      if (cleared) onCleared?.();
+    });
+    if (!cleared) return false;
+    if (afterCleared) untrack(afterCleared);
+    if (clearOpts?.restoreFocus) {
+      const liveRoot = Boolean(root.isConnected && !root.hidden && !root.closest?.('[hidden]'));
+      recoverFilterFocus(doc, prevActive, liveRoot ? root : opts.shell);
+    }
+    return true;
+  };
+  return { hasFilterController, hasActiveFilter, clearFilter };
 }

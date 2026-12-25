@@ -342,7 +342,13 @@ fn check_spec_node(node: &Value, depth: usize, path: &str, seen: &mut BTreeSet<S
     }
     match obj.get("children") {
         None => true,
-        Some(Value::Array(ch)) => ch.iter().fold(true, |ok, c| check_spec_node(c, depth + 1, path, seen, rep) && ok),
+        Some(Value::Array(ch)) => {
+            let mut ok = true;
+            for c in ch {
+                ok &= check_spec_node(c, depth + 1, path, seen, rep);
+            }
+            ok
+        }
         Some(_) => { rep.fail("E_INVALID_DOC", path, format!("spec UiNode '{id}' children must be an array")); false }
     }
 }

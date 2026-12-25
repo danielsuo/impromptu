@@ -88,6 +88,7 @@ fn manifest_schema_and_default_config_match_1_to_1() {
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "plugin.toml" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/approvals.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/boot.js" && !b.is_empty()));
+    assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/drafts.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/index.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS
         .iter()
@@ -150,11 +151,19 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(raw_toml["ui"]["omnibox"]["enabled"].as_bool(), Some(true));
     let ui_pages = raw_toml["ui"]["pages"].as_array().expect("ui.pages entries");
     let page_ids: Vec<&str> = ui_pages.iter().filter_map(|p| p["id"].as_str()).collect();
-    assert_eq!(page_ids, vec!["settings"], "workbench must declare only settings in [[ui.pages]]");
+    assert_eq!(
+        page_ids,
+        vec!["settings", "drafts"],
+        "workbench must declare only settings and drafts in [[ui.pages]]"
+    );
     assert_eq!(ui_pages[0]["nav"].as_str(), Some("actions"));
     assert_eq!(ui_pages[0]["nav_order"].as_integer(), Some(100));
     assert_eq!(ui_pages[0]["default_priority"].as_integer(), Some(1000));
     assert_eq!(ui_pages[0]["widget"].as_str(), Some("workbench.settings"));
+    assert_eq!(ui_pages[1]["nav"].as_str(), Some("none"));
+    assert_eq!(ui_pages[1]["default_priority"].as_integer(), Some(999));
+    assert_eq!(ui_pages[1]["slash"].as_str(), Some("drafts"));
+    assert_eq!(ui_pages[1]["widget"].as_str(), Some("workbench.drafts"));
 
     assert!(
         raw_toml["ui"].get("layouts").is_none(),
