@@ -15,7 +15,7 @@ import { mintClientOpId } from '@imp/core/dispatch';
 import { defaultUndoStack } from '@imp/core/doors';
 import { hasOpenOverlay, isEditableElement } from '@imp/core/focus';
 import { resolveViewportTier } from '@imp/core/layout';
-import { type UiState, mountDocument } from '@imp/core/mount';
+import { type UiState, isProtoKey, mountDocument } from '@imp/core/mount';
 import { effect, signal } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
 import { type ViewsHub, acquireViewsHub } from './views_api.js';
@@ -30,8 +30,12 @@ import {
   softCloseInstance,
 } from './views_dialogs.js';
 import {
+  applyDocPatches,
   applyOfflineCompleteness,
+  bindDocSelection,
+  buildRpcRefreshPatches,
   closePopover,
+  createDocDispatcher,
   createViewsActionRunner,
   el,
   ensureDocumentComponents,
@@ -51,6 +55,7 @@ import {
   setText,
   shouldPreserveDom,
   syncChildren,
+  syncDocContent,
   syncPromotedPageHost,
   syncSelect,
   watchCompact,
@@ -64,7 +69,7 @@ import {
   renderInspectPane,
 } from './views_inspector.js';
 import {
-  DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKBENCH_ID,
   ERR_OFFLINE_ONE_WAY,
   ERR_TAINT_BLOCKED,
   applyInstanceParamsToDoc,
@@ -79,11 +84,13 @@ import {
   formatErrorMessage,
   formatParamValue,
   formatPlacementSummary,
+  hasRpcViewSources,
   isAbortError,
   isClassEditable,
   isClassForkable,
   isClassInstantiable,
   isClassTainted,
+  isDeclarativeParadigm,
   isLiveInstance,
   isModuleClass,
   isPageBackedClass,
@@ -136,6 +143,8 @@ export interface ViewSurfaceHandle {
   clearFilters(): boolean;
   dispose(): void;
 }
+
+export { syncDocContent };
 
 /** Creates a reusable, LKG-preserving runtime surface for any View Class or View Instance. */
 export function createViewSurface(opts: {
@@ -240,15 +249,6 @@ export function createViewSurface(opts: {
     if (liveBox) liveBox.inert = false;
   };
 
-  // `view_compiler.rs` emits `props.markdown` (avoiding `mount.ts` `URL_RE` on `src`), while
-  // `<imp-markdown>` renders from `.src`; bridge it cleanly without touching `ui/{core,components}`.
-  const syncDocMarkdown = (box: HTMLElement): void => {
-    for (const md of box.querySelectorAll<ImpMarkdown>('imp-markdown[markdown]')) {
-      const raw = md.getAttribute('markdown');
-      if (raw !== null && !md.hasAttribute('src') && md.src !== raw) md.src = raw;
-    }
-  };
-
   const commitBox = (box: HTMLElement, ac: AbortController, kind: ViewParadigm, sig: string, offline: boolean, filterDefs?: Map<string, string>): void => {
     liveAc?.abort();
     liveAc = ac;
@@ -262,7 +262,7 @@ export function createViewSurface(opts: {
     root.dataset['state'] = 'live';
     root.dataset['offline'] = off ? 'true' : 'false';
     clearFault();
-    if (isDoc) syncDocMarkdown(box);
+    if (isDoc) syncDocContent(box);
     syncChildren(stage, [box]);
     applyOfflineCompleteness(box, off);
     if (isDoc) {
@@ -292,10 +292,10 @@ export function createViewSurface(opts: {
     if (typeof MutationObserver === 'function' && isDoc) {
       const mo = new MutationObserver(() => {
         if (liveBox !== box) return;
-        syncDocMarkdown(box);
+        syncDocContent(box);
         if (lastTarget?.offline || hub.isOffline()) applyOfflineCompleteness(box, true);
       });
-      mo.observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['completeness', 'markdown'] });
+      mo.observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['completeness', 'markdown', 'text', 'label', 'badge', 'empty-label', 'hidden'] });
       ac.signal.addEventListener('abort', () => mo.disconnect(), { once: true });
     }
   };
@@ -341,10 +341,11 @@ export function createViewSurface(opts: {
     mode: MountMode,
     sig: string,
     gen: number,
+    rpcMeta?: { readonly ver: number; readonly sha: string; readonly baseParams: JsonObject },
   ): Promise<void> => {
     const inst = target.instance?.instance;
     const effInputs = resolveEffectiveInputs(target);
-    const prepared = applyInstanceParamsToDoc(rawDoc, effInputs.paramValues, effInputs.filterState);
+    const prepared = applyInstanceParamsToDoc(rawDoc, rpcMeta ? rpcMeta.baseParams : effInputs.paramValues, rpcMeta ? undefined : effInputs.filterState);
     await ensureDocumentComponents(prepared);
     if (disposed || gen !== runGen) return;
     const box = el(doc, 'div', 'vw-doc-mount');
@@ -356,13 +357,37 @@ export function createViewSurface(opts: {
     );
     const scopePrefix = inst ? `block:${inst.id}` : `view:${cls?.id ?? opts.scopeId}`;
     const wrapped = wrapInstanceUiState(host?.state ?? state, scopePrefix, hub.isOffline);
+    const cmdTitles = new Map((prepared.commands ?? []).map((c) => [c.id, c.title]));
+    const { dispatcher, toasts } = createDocDispatcher(doc, hub.isOffline, ac.signal, host?.frameBridge?.dispatcher, cmdTitles);
+    let curDoc = prepared;
+    let refreshRpc: (() => void) | null = null;
     const res = mountDocument(box, prepared, {
       state: wrapped,
       manifest,
       scopeId: `${opts.scopeId}:${scopePrefix}`,
       mode,
       signal: ac.signal,
-      callAction: (req) => hub.api.callWidgetAction(req),
+      dispatcher,
+      callAction: async (req) => {
+        const label = cmdTitles.get(req.commandId) ?? req.commandId;
+        const wt = toasts.open(`Running ${label}\u2026`);
+        try {
+          const out = await hub.api.callWidgetAction(req, {
+            ...(cls?.id && { classId: cls.id }),
+            tainted: tainted || readOnly,
+            confirmed: req.door === 'one-way',
+          });
+          if (!ac.signal.aborted) {
+            toasts.settle(wt, { tone: 'ok', message: `${label} completed` });
+            if (req.door !== 'read') refreshRpc?.();
+          } else toasts.dismiss(wt);
+          return out;
+        } catch (e) {
+          if (ac.signal.aborted || isAbortError(e)) toasts.dismiss(wt);
+          else toasts.settle(wt, { tone: 'danger', message: formatErrorMessage(e), durationMs: 5000 });
+          throw e;
+        }
+      },
       open: (intent) => {
         if (host?.navigate && typeof intent['view'] === 'string') host.navigate(intent);
       },
@@ -372,6 +397,40 @@ export function createViewSurface(opts: {
       const msg = res.diagnostics.map((d) => `${d.code}${d.nodeId ? ` (${d.nodeId})` : ''}: ${d.message}`).join('; ');
       showFault('Declarative view rejected', msg || 'E_MOUNT_FAILED', target.cls, sig);
       return;
+    }
+    bindDocSelection(box, res.applyPatch, () => curDoc.form, ac.signal);
+    if (rpcMeta && cls && kind === 'imp.view@1' && hasRpcViewSources(cls.spec)) {
+      const liveParams: Record<string, JsonValue> = { ...rpcMeta.baseParams };
+      let rTimer: ReturnType<typeof setTimeout> | undefined;
+      let rAc: AbortController | null = null;
+      ac.signal.addEventListener('abort', () => { clearTimeout(rTimer); rAc?.abort(); }, { once: true });
+      const doRefresh = (): void => {
+        if (disposed || ac.signal.aborted || hub.isOffline()) return;
+        rAc?.abort();
+        const cur = (rAc = new AbortController());
+        const ps = Object.keys(liveParams).length ? JSON.stringify(liveParams) : undefined;
+        const rk = renderCacheKey({ classId: cls.id, version: rpcMeta.ver, sha256: rpcMeta.sha, mode, ...(ps && { params: ps }) });
+        void hub.fetchRender({ class_id: cls.id, version: rpcMeta.ver, mode, ...(ps && { params: ps }) }, rk, cur.signal, { force: true }).then((nr) => {
+          if (disposed || ac.signal.aborted || cur.signal.aborted || !nr.ui_document) return;
+          const patches = buildRpcRefreshPatches(nr.ui_document, curDoc);
+          curDoc = nr.ui_document;
+          applyDocPatches(box, res.applyPatch, patches);
+        }).catch(() => { /* keep live LKG snapshot on transient filter fetch error */ });
+      };
+      refreshRpc = doRefresh;
+      const onParam = (ev: Event): void => {
+        const ctrl = (ev.target as Element | null)?.closest<HTMLElement>('[data-param]');
+        const pk = ctrl?.getAttribute('data-param');
+        if (!ctrl || !pk || isProtoKey(pk) || !box.contains(ctrl)) return;
+        const dv = (ev as CustomEvent<{ value?: unknown }>).detail?.value;
+        const val = ev.type === 'imp-clear' ? '' : String(dv ?? (ctrl as HTMLElement & { value?: string }).value ?? '');
+        if (liveParams[pk] === val) return;
+        liveParams[pk] = val;
+        clearTimeout(rTimer);
+        rTimer = setTimeout(doRefresh, ctrl.tagName === 'IMP-FILTER-BOX' ? 140 : 0);
+      };
+      box.addEventListener('imp-change', onParam, { signal: ac.signal });
+      box.addEventListener('imp-clear', onParam, { signal: ac.signal });
     }
     commitBox(box, ac, kind, sig, target.offline, collectDocFilterSelectDefaults(rawDoc));
   };
@@ -425,6 +484,7 @@ export function createViewSurface(opts: {
     const pageSaved = !snap && cls && isModuleClass(cls.class)
       ? state.local<JsonObject>('persisted', pageDefaultsStorageKey(cls.class.id), {}).peek()
       : null;
+    const showPageCard = Boolean(pageSaved && cls && !isDeclarativeParadigm(cls.class.paradigm));
     const effInputs = resolveEffectiveInputs(target);
     setAttr(root, 'data-linked-from', effInputs.linkedFrom.length ? effInputs.linkedFrom.join(',') : null);
     setAttr(root, 'data-active-selection', effInputs.activeSelection.length ? effInputs.activeSelection.map((s) => s.id).join(',') : null);
@@ -459,7 +519,7 @@ export function createViewSurface(opts: {
     };
 
       const run = async (): Promise<void> => {
-      if (pageSaved && cls) {
+      if (showPageCard && pageSaved && cls) {
         commitBox(buildPageViewCard(doc, cls.class, { ...inst?.instance.param_values, ...pageSaved }, host?.navigate ? (i) => host.navigate?.(i) : undefined), new AbortController(), cls.class.paradigm, sig, target.offline);
         return;
       }
@@ -492,14 +552,18 @@ export function createViewSurface(opts: {
         mountMarkdown(c.spec['content'], typeof c.spec['empty_label'] === 'string' ? c.spec['empty_label'] : 'No content.', sig, target.offline);
         return;
       }
-      const key = renderCacheKey({ classId: c.id, version: ver, sha256: cur ? c.spec_sha256 : '', mode });
+      const baseParams: JsonObject = { ...effInputs.paramValues, ...effInputs.filterState, ...pageSaved };
+      const isRpc = c.paradigm === 'imp.view@1' && cur && hasRpcViewSources(c.spec);
+      const paramsJson = isRpc && Object.keys(baseParams).length ? JSON.stringify(baseParams) : undefined;
+      const sha = cur ? c.spec_sha256 : '';
+      const key = renderCacheKey({ classId: c.id, version: ver, sha256: sha, mode, ...(paramsJson && { params: paramsJson }) });
       if ((isFrame && cur && target.offline) || (!hub.getCachedRender(key) && target.offline)) {
         if (c.paradigm === 'imp.doc@1' && cur) { await mountDoc(c.spec as unknown as UiDocument, 'imp.doc@1', target, tainted, false, mode, sig, gen); return; }
         showOfflineCard(isFrame ? 'Frame unavailable offline' : 'View unavailable offline', 'Reconnect to load this view.', sig);
         return;
       }
       if (!hub.getCachedRender(key)) showLoading();
-      const res = await hub.fetchRender({ class_id: c.id, version: ver, mode }, key, rac.signal, uopts);
+      const res = await hub.fetchRender({ class_id: c.id, version: ver, mode, ...(paramsJson && { params: paramsJson }) }, key, rac.signal, uopts);
       if (disposed || gen !== runGen) return;
       if (res.paradigm === 'imp.frame@1') {
         if (tainted) { showFault('Frame blocked', `${ERR_TAINT_BLOCKED}: tainted frame forbidden.`, cls, sig); return; }
@@ -513,7 +577,7 @@ export function createViewSurface(opts: {
       } else if (res.paradigm === 'imp.markdown@1') {
         mountMarkdown(res.markdown ?? '', res.empty_label ?? 'No content.', sig, target.offline);
       } else if (res.ui_document && (res.paradigm === 'imp.view@1' || res.paradigm === 'imp.doc@1')) {
-        await mountDoc(res.ui_document, res.paradigm, target, tainted || res.tainted, Boolean(res.frozen), mode, sig, gen);
+        await mountDoc(res.ui_document, res.paradigm, target, tainted || res.tainted, Boolean(res.frozen), mode, sig, gen, { ver, sha, baseParams });
       } else showFault('Render failed', 'Empty view payload.', cls, sig);
     };
 
@@ -608,13 +672,21 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
   const readSlug = (p: JsonObject): string => (isPageSlot ? readPromotedPageSlug(p) : '');
   const readId = (p: JsonObject): string => (typeof p['view_id'] === 'string' ? p['view_id'].trim() : '');
   const readSec = (p: JsonObject): ViewsHostTab => (p['section'] === 'configure' || p['section'] === 'inspect' ? p['section'] : 'preview');
-  const readWs = (p: JsonObject): string => (typeof p['workspace'] === 'string' && p['workspace'].trim() ? p['workspace'].trim() : DEFAULT_WORKSPACE_ID);
+  const readWb = (p: JsonObject): string => (typeof p['workbench'] === 'string' && p['workbench'].trim() ? p['workbench'].trim() : DEFAULT_WORKBENCH_ID);
   const p0 = ctx.params.peek();
   let pageSlug = readSlug(p0), viewId = readId(p0), activeTab: ViewsHostTab = readSec(p0);
-  let configSig = '', inspectSig = '', detailCache: ViewClassGetResp | null = null, detailKey = '', detailAc: AbortController | null = null;
+  let configSig = '', inspectSig = '', closingSlug = '', detailCache: ViewClassGetResp | null = null, detailKey = '', detailAc: AbortController | null = null;
 
   const refreshPages = async (): Promise<void> => { await host?.refreshPages?.().catch(() => {}); };
   const closeDetail = (): void => navigate({ view: 'views', view_id: null, section: null }, Boolean(pageSlug));
+  const closeStalePage = (offline: boolean): void => {
+    const slug = pageSlug;
+    if (!slug || closingSlug === slug) return;
+    closingSlug = slug;
+    const done = (): void => { if (!ctx.signal.aborted && pageSlug === slug && closingSlug === slug) closeDetail(); };
+    if (offline) done();
+    else void refreshPages().finally(done);
+  };
   const runner = createViewsActionRunner(doc, ctx.signal, { isOffline: hub.isOffline, onConflict: () => { void hub.refresh({ force: true }); } });
   const doRevert = async (cls: ViewClassRecord, v: number): Promise<void> => {
     await runner.run(`revert:${cls.class.id}`, `Reverting ${cls.class.slug}\u2026`, async () => {
@@ -637,7 +709,30 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
       return false;
     },
   });
-  previewPane.appendChild(surface.el);
+  const auxSlot = el(doc, 'div', 'vw-stack');
+  auxSlot.dataset['part'] = 'page-aux-preview';
+  auxSlot.hidden = true;
+  let auxKey = '', auxAc: AbortController | null = null;
+  const clearAux = (): void => {
+    auxAc?.abort(); auxAc = null; auxKey = '';
+    auxSlot.hidden = true;
+    syncChildren(auxSlot, []);
+  };
+  const syncAux = (cls: ViewClassRecord | undefined): void => {
+    const pg = !pageSlug && host?.mountAuxView && !root.closest('[data-imp-aux-host]') ? cls?.class.page : undefined;
+    const list = pg?.aux_views ?? [];
+    const pick = list.find((a) => a.contexts.includes('glance')) ?? list.find((a) => a.contexts.includes('inline'));
+    if (!pg || !pick || !host?.mountAuxView) { if (auxKey) clearAux(); return; }
+    const auxCtx = pick.contexts.includes('glance') ? 'glance' : 'inline';
+    const nextKey = `${pg.page_id}:${auxCtx}:${pick.id}:${pick.paradigm}`;
+    if (nextKey === auxKey) return;
+    clearAux();
+    auxKey = nextKey;
+    auxSlot.hidden = false;
+    auxAc = new AbortController();
+    host.mountAuxView(auxSlot, pg.page_id, auxCtx, { signal: auxAc.signal });
+  };
+  previewPane.append(surface.el, auxSlot);
   tabs.addEventListener('imp-change', (ev) => {
     const val = (ev as CustomEvent<{ value?: string }>).detail?.value;
     if (val === 'preview' || val === 'configure' || val === 'inspect') {
@@ -838,7 +933,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
     const sel = resolveEffectiveSelection(pageSlug, viewId, snap.classes, snap.instances);
     if (sel.kind === 'none' || sel.kind === 'missing') {
       if (pageSlug && sel.kind === 'missing' && settled) {
-        closeDetail();
+        closeStalePage(snap.offline);
         return;
       }
       header.hidden = sel.kind === 'none';
@@ -846,6 +941,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
       banners.hidden = true;
       tabs.hidden = true;
       previewPane.hidden = true;
+      clearAux();
       configPane.hidden = true;
       inspectPane.hidden = true;
       emptyPane.hidden = false;
@@ -868,9 +964,10 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
     const detached = inst?.instance.detached_snapshot;
     const label = inst?.instance.title_override || cls?.class.title || inst?.instance.id || 'View';
     if (pageSlug && settled && inst && isPromotedInstanceStale(inst, cls)) {
-      closeDetail();
+      closeStalePage(snap.offline);
       return;
     }
+    closingSlug = '';
     header.hidden = false;
     emptyPane.hidden = true;
     tabs.hidden = false;
@@ -907,8 +1004,16 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
       syncChildren(badgesEl, bs);
 
       headLead = []; headPromo = []; headTail = [];
+      const mkForkBtn = (src: ViewClassRecord): HTMLElement => mkButton(doc, '', {
+        icon: 'copy', ariaLabel: `Fork ${src.class.title}`, action: 'host-fork-class', disabled: snap.offline,
+        onAction: () => openForkClassDialog({
+          doc, hub, signal: ctx.signal, source: src,
+          onForked: (rec) => navigate({ view: 'views', view_id: rec.class.id }),
+        }),
+      });
       if (cls && isPageBackedClass(cls.class) && cls.class.lifecycle === 'active') {
         headLead.push(mkButton(doc, '', { variant: 'primary', icon: 'arrow-right', ariaLabel: `Open ${cls.class.title} view`, action: 'open-view', onAction: () => openPageView(cls, inst) }));
+        if (isClassForkable(cls.class)) headLead.push(mkForkBtn(cls));
         if (navHost && projPageId) {
           const locked = navPinned && !navCanUnpin;
           const pinBtn = mkButton(doc, navPinned ? 'Unpin nav' : 'Pin to nav', {
@@ -926,7 +1031,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
             ...(snap.offline && { title: 'Unavailable offline' }),
             onAction: () => {
               void addDashboardInstance({
-                doc, hub, cls, workspaceId: readWs(ctx.params.peek()), signal: ctx.signal,
+                doc, hub, cls, workbenchId: readWb(ctx.params.peek()), signal: ctx.signal,
                 onCreated: (r) => navigate({ view: 'views', tab: 'dashboard', view_id: r.instance.id }),
                 onUndone: (closed) => {
                   if (viewId === closed.instance.id) navigate({ view: 'views', tab: 'dashboard', view_id: null, section: null }, true);
@@ -938,13 +1043,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
           }));
         }
         if (!isClassEditable(cls.class, cls.owner) && isClassForkable(cls.class)) {
-          headLead.push(mkButton(doc, '', {
-            icon: 'copy', ariaLabel: `Fork ${cls.class.title}`, action: 'host-fork-class', disabled: snap.offline,
-            onAction: () => openForkClassDialog({
-              doc, hub, signal: ctx.signal, source: cls,
-              onForked: (rec) => navigate({ view: 'views', view_id: rec.class.id }),
-            }),
-          }));
+          headLead.push(mkForkBtn(cls));
         }
       }
       if (inst && isLiveInstance(inst) && !isPendingInstance(inst) && !isProjectedPageInstance(inst, cls)) {
@@ -999,6 +1098,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
       offline: snap.offline,
       mode: 'widget',
     });
+    if (activeTab === 'preview') syncAux(cls);
     if (activeTab === 'configure') {
       if (inst && !detached) renderConfig(inst, cls);
       else if (cls && pageConfigurable) renderPageConfig(cls);
@@ -1008,7 +1108,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
 
   const unsubParams = ctx.params.subscribe((p) => {
     const ns = readSlug(p), ni = readId(p);
-    if (ni !== viewId || ns !== pageSlug) { pageSlug = ns; viewId = ni; configSig = inspectSig = ''; scroller.scrollTop = 0; closePopover(morePop); }
+    if (ni !== viewId || ns !== pageSlug) { pageSlug = ns; viewId = ni; configSig = inspectSig = closingSlug = ''; scroller.scrollTop = 0; closePopover(morePop); }
     activeTab = readSec(p);
     render();
   });
@@ -1023,7 +1123,10 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
     unsubParams();
     stopSnap();
     detailAc?.abort();
+    clearAux();
     surface.dispose();
     page.remove();
   }, { once: true });
 }
+
+export { mountViewsHost as mount };

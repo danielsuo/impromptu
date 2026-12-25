@@ -1,0 +1,44 @@
+{
+  "v": 1,
+  "id": "views-catalog-summary",
+  "title": "Views",
+  "layout": "stack",
+  "capabilities": ["ui.read", "state.read:views"],
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "pinned",
+      "variant": "body",
+      "title": "Pinned",
+      "template": "Pinned: —"
+    },
+    {
+      "kind": "text",
+      "id": "active",
+      "variant": "body",
+      "title": "Active instances",
+      "template": "Active instances: —"
+    },
+    {
+      "kind": "text",
+      "id": "catalog",
+      "variant": "body",
+      "title": "Catalog views",
+      "template": "Catalog views: —"
+    },
+    {
+      "kind": "text",
+      "id": "user",
+      "variant": "muted",
+      "title": "User views",
+      "template": "User views: —"
+    },
+    {
+      "kind": "text",
+      "id": "staged",
+      "variant": "muted",
+      "title": "Staged updates",
+      "template": "Staged updates: —"
+    }
+  ]
+}

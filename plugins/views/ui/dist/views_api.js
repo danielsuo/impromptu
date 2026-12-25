@@ -3,39 +3,40 @@
 import {getDefaultImpClient as be} from '@imp/core/host/client.js';
 import {mintClientOpId as h} from '@imp/core/dispatch.js';
 import {onCrossTabPurge as xe} from '@imp/core/idb.js';
-import {parseOptionalSourceView as m} from '@imp/components/omnibox_search.js';
+import {parseOptionalSourceView as j} from '@imp/components/omnibox_search.js';
 import {isPlainObject as t,unref} from '@imp/core/mount.js';
 import {effect,signal as je} from '@imp/core/reactive.js';
-import {ERR_OFFLINE as d,ERR_OFFLINE_ONE_WAY as o,MAX_CACHED_DETAILS as qe,MAX_CACHED_RENDERED as ze,deletedViewLocalTargets as Pe,formatErrorMessage as Ee,isAbortError as De,isLiveInstance as g,isProjectedPageInstance as k,isValidPageSlug as x,isViewConflictError as j,normalizeReplyChannel as q,trimRecordLru as ve,viewsSnapKey as he,} from './views_model.js';
-const z=Symbol.for('imp.offlineCache.v1');
+import {ERR_OFFLINE as d,ERR_OFFLINE_ONE_WAY as o,MAX_CACHED_DETAILS as qe,MAX_CACHED_RENDERED as ze,deletedViewLocalTargets as Pe,formatErrorMessage as Ee,isAbortError as De,isLiveInstance as m,isProjectedPageInstance as w,isValidPageSlug as q,isViewConflictError as g,normalizeReplyChannel as z,trimRecordLru as ve,viewsSnapKey as he,} from './views_model.js';
+const E=Symbol.for('imp.offlineCache.v1');
 const Te=new Set('view_class,view_instance,view_revision,view_annotation,view_saved_filter,view_rollup,view_deletion_journal'.split(','));
 const we=new Set('instance_of,revision_of,owned_by_class,placed_in,follows_selection,owns_trigger,annotates'.split(','));
 const Ne='vc_,vi_,vrev_,vann_,vsf_,vrol_,vdel_'.split(',');
 const Re='agent:,blob:,lock-,state:'.split(',');
 const p=/^[a-z][a-z0-9_-]{0,62}$/,c=/^[a-z][a-z0-9_-]{0,62}\.[a-z][a-z0-9_-]{0,47}$/;
-const Ie='class,slug,collection,surface,workspace,instance,target'.split(',').map((k)=>`view:${k}:`);
+const Ie='class,slug,collection,surface,workbench,instance,target'.split(',').map((k)=>`view:${k}:`);
 const n=(e)=>e.some((t)=>Te.has(t)||Ie.some((p)=>t.startsWith(p)));
 const u=(e)=>Re.some((p)=>e.startsWith(p));
 const r=(e,t)=>Boolean(t?.has(e))||Ne.some((p)=>e.startsWith(p))||c.test(e);
 function Ve(e,t){if(e.kind==='resync')
 return true;return e.ops.some((e)=>{switch(e.kind){case'put_node':return Boolean(t?.has(e.node.id))||(!u(e.node.id)&&n(e.node.tags));case'set_tags':return Boolean(t?.has(e.id))||(!u(e.id)&&(n(e.tags)||Boolean(e.delta&&n(e.delta))||r(e.id,t)));case'patch_node':return r(e.id,t);case'delete_node':return r(e.id,t)||Boolean(e.tags&&n(e.tags));case'put_edge':return we.has(e.edge.kind);case'delete_edge':return Boolean(e.edgeKind&&we.has(e.edgeKind));case'table_put':return e.row.table==='plugins';case'table_patch':case'table_delete':return e.table==='plugins';case'emit_event':return e.eventKind.startsWith('view.')||e.eventKind==='block_catalog.updated'||(/^table\.(put|patch|deleted)$/.test(e.eventKind)&&e.payload?.['table']==='plugins');default:return false}});}
 export class ViewsApiError extends Error{code;constructor(e,t){super(t);this.name='ViewsApiError';this.code=e}}
-const v=(e)=>new ViewsApiError(o,`${o}: '${e}' is blocked while offline.`);
+const k=(e)=>new ViewsApiError(o,`${o}: '${e}' is blocked while offline.`);
 function me(e){if(e===null)
-return null;const c=(e??globalThis[z]);return c&&typeof c==='object'&&typeof c['getPage']==='function'&&typeof c['putPage']==='function'?c:null}
+return null;const c=(e??globalThis[E]);return c&&typeof c==='object'&&typeof c['getPage']==='function'&&typeof c['putPage']==='function'?c:null}
 const ge=(e,t)=>e.sync?.peek().phase==='offline'||(t?.defaultView?.navigator??globalThis.navigator)?.onLine===false;
 function ke(l,c,f){const a=(n,r={})=>{const e=new URLSearchParams();const t=c();if(t&&t!=='default')
 e.set('store_id',t);for(const[k,v]of Object.entries(r)){if(v!==undefined&&v!=='')
 e.set(k,String(v));}
-const s=e.toString();return s?`${n}?${s}`:n};const n=(e,t,n)=>l.json(a(e,n),{signal: t});const o=(e,t,n,r=h())=>l.json(a(e),{method: 'POST',headers: {'content-type':'application/json','Idempotency-Key':r},body: JSON.stringify(t),signal: n});const i=(e,t,n)=>t?Promise.reject(v(e)):n();const u=encodeURIComponent;return{listClasses: (o,e)=>n('/api/views/classes',e,{...(o.includeTrashed&&{include_trashed: true}),limit: o.limit??200}),getClass: (e,o,t)=>n(`/api/views/classes/${u(e)}`,t,{version: o.version,...(o.includeRevisions&&{include_revisions: true})}),saveClass: (r,e,t)=>i('view_class_save',Boolean(r.approve_widening)&&f(),()=>o('/api/views/classes',r,e,t)),async requestClass(r,s,i=h()){if(f())
-throw new ViewsApiError(d,'Unavailable offline. Reconnect to send your view request.');const t=q(r.channel);const n=m(r.source_view);const e=await o('/api/reply',{body: r.body,client_op_id: i,...(t&&{channel: t}),...(n&&{source_view: n})},s,i);if(e.status==='pending')
+const s=e.toString();return s?`${n}?${s}`:n};const n=(e,t,n)=>l.json(a(e,n),{signal: t});const o=(e,t,n,r=h())=>l.json(a(e),{method: 'POST',headers: {'content-type':'application/json','Idempotency-Key':r},body: JSON.stringify(t),signal: n});const i=(e,t,n)=>t?Promise.reject(k(e)):n();const u=encodeURIComponent;return{listClasses: (o,e)=>n('/api/views/classes',e,{...(o.includeTrashed&&{include_trashed: true}),limit: o.limit??200}),getClass: (e,o,t)=>n(`/api/views/classes/${u(e)}`,t,{version: o.version,...(o.includeRevisions&&{include_revisions: true})}),saveClass: (r,e,t)=>i('view_class_save',Boolean(r.approve_widening)&&f(),()=>o('/api/views/classes',r,e,t)),async requestClass(r,s,i=h()){if(f())
+throw new ViewsApiError(d,'Unavailable offline. Reconnect to send your view request.');const t=z(r.channel);const n=j(r.source_view);const e=await o('/api/reply',{body: r.body,client_op_id: i,...(t&&{channel: t}),...(n&&{source_view: n})},s,i);if(e.status==='pending')
 throw new ViewsApiError('E_REPLY_PENDING','Request is still pending. Please retry.');if(e.ok===false)
-throw new ViewsApiError('E_ACTION_FAILED',e.error||'Failed to send view request.');return e},approveStagedClass: (r,e,t)=>i('view_class_approve_staged',f()||r.offline===true,()=>o(`/api/views/classes/${u(r.class_id)}/approve-staged`,r,e,t)),forkClass: (r,e,t)=>o(`/api/views/classes/${u(r.source_class_id)}/fork`,r,e,t),revertClass: (r,e,t)=>o(`/api/views/classes/${u(r.class_id)}/revert`,r,e,t),deletePlan: (r,e)=>n(`/api/views/classes/${u(r.class_id)}/delete-plan`,e,{instance_policy: r.instance_policy,data_policy: r.data_policy,trash_ttl_ms: r.trash_ttl_ms}),deleteClass: (r,e,t)=>i('view_class_delete',f()||r.offline===true,()=>o(`/api/views/classes/${u(r.class_id)}/delete`,r,e,t)),restoreClass: (e,v,t,n)=>o(`/api/views/classes/${u(e)}/restore`,{class_id: e,...(v!==undefined&&{expected_version: v})},t,n),listInstances: (o,e)=>n('/api/views/instances',e,{...(o.includeClosed&&{include_closed: true}),limit: o.limit??200}),createInstance: (r,e,t)=>o('/api/views/instances',r,e,t),updateInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}`,r,e,t),selectInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/select`,r,e,t),moveInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/move`,r,e,t),deleteInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/delete`,r,e,t),listAnnotations: (r,e)=>n('/api/views/annotations',e,{limit: 100,...r}),saveAnnotation: (r,e,t)=>o('/api/views/annotations',r,e,t),deleteAnnotation: (r,e,t)=>o(`/api/views/annotations/${u(r.annotation_id)}/delete`,r,e,t),listSavedFilters: (r,e)=>n('/api/views/saved-filters',e,{limit: 100,...r}),saveSavedFilter: (r,e,t)=>o('/api/views/saved-filters',r,e,t),deleteSavedFilter: (r,e,t)=>o(`/api/views/saved-filters/${u(r.filter_id)}/delete`,r,e,t),listRollups: (r,e)=>n('/api/views/rollups',e,{limit: 100,...r}),listTriggers: (r,e)=>n('/api/views/triggers',e,{limit: 100,...r}),setTriggerPresence: (r,e,t)=>o('/api/views/triggers/presence',r,e,t),deleteTrigger: (r,e,t)=>o(`/api/views/triggers/${u(r.trigger_id)}/delete`,r,e,t),renderView: (r,e)=>n('/api/views/render',e,{...r}),async callWidgetAction(s){if(s.door==='one-way'&&f())
-throw v(s.commandId);const[t,n,...i]=s.method.split('.'),r=i.join('.');if(!t||!n||!r||!p.test(t)||!p.test(n)){throw new ViewsApiError('E_INVALID_ACTION',`Invalid action '${s.method}'`);}
-const e=await l.json(a(`/api/plugins/widgets/${u(t)}/${u(n)}/action`),{method: 'POST',headers: {'content-type':'application/json'},body: JSON.stringify({action: r,payload: s.args,client_op_id: s.clientOpId}),...(s.signal&&{signal: s.signal})});if(e.ok===false)
+throw new ViewsApiError('E_ACTION_FAILED',e.error||'Failed to send view request.');return e},approveStagedClass: (r,e,t)=>i('view_class_approve_staged',f()||r.offline===true,()=>o(`/api/views/classes/${u(r.class_id)}/approve-staged`,r,e,t)),forkClass: (r,e,t)=>o(`/api/views/classes/${u(r.source_class_id)}/fork`,r,e,t),revertClass: (r,e,t)=>o(`/api/views/classes/${u(r.class_id)}/revert`,r,e,t),deletePlan: (r,e)=>n(`/api/views/classes/${u(r.class_id)}/delete-plan`,e,{instance_policy: r.instance_policy,data_policy: r.data_policy,trash_ttl_ms: r.trash_ttl_ms}),deleteClass: (r,e,t)=>i('view_class_delete',f()||r.offline===true,()=>o(`/api/views/classes/${u(r.class_id)}/delete`,r,e,t)),restoreClass: (e,v,t,n)=>o(`/api/views/classes/${u(e)}/restore`,{class_id: e,...(v!==undefined&&{expected_version: v})},t,n),listInstances: (o,e)=>n('/api/views/instances',e,{...(o.includeClosed&&{include_closed: true}),limit: o.limit??200}),createInstance: (r,e,t)=>o('/api/views/instances',r,e,t),updateInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}`,r,e,t),selectInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/select`,r,e,t),moveInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/move`,r,e,t),deleteInstance: (r,e,t)=>o(`/api/views/instances/${u(r.instance_id)}/delete`,r,e,t),listAnnotations: (r,e)=>n('/api/views/annotations',e,{limit: 100,...r}),saveAnnotation: (r,e,t)=>o('/api/views/annotations',r,e,t),deleteAnnotation: (r,e,t)=>o(`/api/views/annotations/${u(r.annotation_id)}/delete`,r,e,t),listSavedFilters: (r,e)=>n('/api/views/saved-filters',e,{limit: 100,...r}),saveSavedFilter: (r,e,t)=>o('/api/views/saved-filters',r,e,t),deleteSavedFilter: (r,e,t)=>o(`/api/views/saved-filters/${u(r.filter_id)}/delete`,r,e,t),listRollups: (r,e)=>n('/api/views/rollups',e,{limit: 100,...r}),listTriggers: (r,e)=>n('/api/views/triggers',e,{limit: 100,...r}),setTriggerPresence: (r,e,t)=>o('/api/views/triggers/presence',r,e,t),deleteTrigger: (r,e,t)=>o(`/api/views/triggers/${u(r.trigger_id)}/delete`,r,e,t),renderView: (r,e)=>n('/api/views/render',e,{...r}),async callWidgetAction(s,o){if(o?.tainted&&s.door!=='read')
+throw new ViewsApiError('E_TAINT_BLOCKED',`Tainted view cannot run '${s.commandId}'.`);if(s.door==='one-way'&&f())
+throw k(s.commandId);const[t,n,...i]=s.method.split('.'),r=i.join('.');if(!t||!n||!r||!p.test(t)||!p.test(n)){throw new ViewsApiError('E_INVALID_ACTION',`Invalid action '${s.method}'`);}
+const e=o?.classId?await l.json(a('/api/views/action'),{method: 'POST',headers: {'content-type':'application/json','Idempotency-Key':s.clientOpId},body: JSON.stringify({class_id: o.classId,method: s.method,door: s.door,args: s.args,client_op_id: s.clientOpId,...(o.confirmed&&{confirmed: true}),...(f()&&{offline: true})}),...(s.signal&&{signal: s.signal})}):await l.json(a(`/api/plugins/widgets/${u(t)}/${u(n)}/action`),{method: 'POST',headers: {'content-type':'application/json'},body: JSON.stringify({action: r,payload: s.args,client_op_id: s.clientOpId}),...(s.signal&&{signal: s.signal})});if(e.ok===false)
 throw new ViewsApiError('E_ACTION_FAILED',e.error||'Action failed');return e.state??e}}}
-function Me(e){if(!t(e)||e['v']!==1||!Array.isArray(e['classes'])||!Array.isArray(e['instances']))
-return null;return{v: 1,saved_at_ms: typeof e['saved_at_ms']==='number'?e['saved_at_ms']:0,classes: e['classes'],instances: e['instances'],rendered: t(e['rendered'])?e['rendered']:{},details: t(e['details'])?e['details']:{}}}
+function Me(e){if(!t(e)||e['v']!==2||!Array.isArray(e['classes'])||!Array.isArray(e['instances']))
+return null;return{v: 2,saved_at_ms: typeof e['saved_at_ms']==='number'?e['saved_at_ms']:0,classes: e['classes'],instances: e['instances'],rendered: t(e['rendered'])?e['rendered']:{},details: t(e['details'])?e['details']:{}}}
 const y=new WeakMap();
 const fe=new WeakMap();
 const i=new WeakMap();
@@ -45,7 +46,7 @@ e.set(d,m=new Map());return m};
 const l=()=>Object.assign(new Error('Aborted'),{name: 'AbortError'});
 const Se=(e)=>{const r=e&&typeof e==='object'?e:null;return Boolean(r&&(r.status===401||r.code==='auth_required'||r.name==='AuthRequiredError'));};
 const le=(s)=>{const v=s.sync?.peek();return Boolean(v&&(v.authRequired===true||v.phase==='paused_auth'));};
-const E=(e)=>{const c=(e.defaultView?.navigator??globalThis.navigator)?.connection;return Boolean(c&&(c.saveData===true||/^(slow-)?2g$|^3g$/.test(c.effectiveType??'')));};
+const T=(e)=>{const c=(e.defaultView?.navigator??globalThis.navigator)?.connection;return Boolean(c&&(c.saveData===true||/^(slow-)?2g$|^3g$/.test(c.effectiveType??'')));};
 const ce=(i,r,s)=>{const p=i?.partition,e=p?.instanceId??'',t=p?.principalHash??'',n=p?.dbName??'';return{key: `${e}\0${t}\0${r}\0${s?.getViewerUserName?.()??''}`,instanceId: e,principalHash: t,storeId: r,dbName: n}};
 const pe=(c,e)=>Boolean(c&&(!c.partition||c.partition.storeId===e));
 const ye=(t,s)=>!t||(typeof t==='string'?!s.dbName||t===s.dbName:!s.instanceId||t.instanceId===s.instanceId);
@@ -58,10 +59,10 @@ const Ue=(d,t)=>{for(const[k,e]of[...(fe.get(d)??[])])
 if(ye(t,e.scope)){fe.get(d).delete(k);s(d,k);}
 for(const[k,e]of[...(i.get(d)??[])])
 if(!e.scope||ye(t,e.scope)){a(d,k);s(d,k);}};
-const w=(e,t,n)=>{if(typeof e.peekPage!=='function')
+const x=(e,t,n)=>{if(typeof e.peekPage!=='function')
 return null;try{return e.peekPage(n,{allowStale: true,...(e.partition&&{instanceId: t.instanceId,principalHash: t.principalHash,storeId: t.storeId})});}catch{return null}};
 const Ae=(d,n,t,r)=>{if(!pe(n,t.storeId))
-return null;const e=w(n,t,r);if(e)
+return null;const e=x(n,t,r);if(e)
 return{payload: e.payload,stale: Boolean(e.stale)};const p=fe.get(d)?.get(t.key);return p&&p.cache===n&&p.gen===b(d,t.key)?{payload: p.payload,stale: p.stale}:null};
 const Fe=(m,e)=>{if(m.size>=e){const k=m.keys().next().value;if(k!==undefined)
 m.delete(k);}};
@@ -84,19 +85,19 @@ return;if(e!==null){clearTimeout(e);e=null}
 if(t!==null){i?.cancelIdleCallback?.(t);t=null}
 f.abort();const p=fe.get(u);p?.delete(l.key);if(d!==null)
 p?.delete(d);};m.signal?.addEventListener('abort',r,{once: true});xe((t)=>{Ue(u,t);if(ye(t,ce(h(),c(),m)))
-r();},f.signal);const v=pe(n,l.storeId)&&!w(n,l,s)?n.getPage(s).catch(()=>null):Promise.resolve(null);if(m.view?.peek()==='views')
-return r;const p=()=>!f.signal.aborted&&u.visibilityState!=='hidden'&&m.view?.peek()!=='views'&&!ge(a,u)&&!le(a)&&a.sync?.peek().phase==='live'&&!E(u);const o=async()=>{if(!p())
+r();},f.signal);const v=pe(n,l.storeId)&&!x(n,l,s)?n.getPage(s).catch(()=>null):Promise.resolve(null);if(m.view?.peek()==='views')
+return r;const p=()=>!f.signal.aborted&&u.visibilityState!=='hidden'&&m.view?.peek()!=='views'&&!ge(a,u)&&!le(a)&&a.sync?.peek().phase==='live'&&!T(u);const o=async()=>{if(!p())
 return;const t=await v;const r=h(),e=c();if(!p()||!pe(r,e))
 return;const n=ce(r,e,m),i=he(e);if(y.get(u)?.has(n.key)||Ae(u,r,n,i))
 return;if(n.key===l.key?(t&&typeof r.peekPage!=='function'):((await r.getPage(i).catch(()=>null))||!p()||y.get(u)?.has(n.key)))
 return;const s=b(u,n.key);const o=ke(m.client??be(),()=>e,()=>ge(a,u));try{const[e,t]=await He(u,n,o,f.signal,false);if(f.signal.aborted||le(a)||b(u,n.key)!==s||ce(h(),c(),m).key!==n.key||y.get(u)?.has(n.key))
-return;d=n.key;Le(u,r,n,i,{v: 1,saved_at_ms: Date.now(),classes: e.classes,instances: t.instances,rendered: {},details: {}},false,undefined);}catch(e){if(Se(e)){Oe(u,n.key,true);void r.handleAuthRequired?.().catch(()=>{});}}};e=setTimeout(()=>{e=null;if(!p())
+return;d=n.key;Le(u,r,n,i,{v: 2,saved_at_ms: Date.now(),classes: e.classes,instances: t.instances,rendered: {},details: {}},false,undefined);}catch(e){if(Se(e)){Oe(u,n.key,true);void r.handleAuthRequired?.().catch(()=>{});}}};e=setTimeout(()=>{e=null;if(!p())
 return;if(typeof i?.requestIdleCallback==='function')
 t=i.requestIdleCallback(()=>{t=null;void o();},{timeout: 2_000});else void o();},Math.max(0,g?.delayMs??1_200));unref(e);return r}
 function Ye(o,u,s,a){const i=()=>s?.getStoreId?.()||u.sync?.peek().storeId||'default';const n=ce(me(s?.offlineCache),i(),s).key,r=f(y,o);let e=r.get(n);if(!e)
-r.set(n,e=T(o,u,s,i));const t=e;t.refs++;a.addEventListener('abort',()=>{if(--t.refs<=0){t.dispose();if(r.get(n)===t)
+r.set(n,e=N(o,u,s,i));const t=e;t.refs++;a.addEventListener('abort',()=>{if(--t.refs<=0){t.dispose();if(r.get(n)===t)
 r.delete(n);}},{once: true});return t.hub}
-function T(se,oe,ue,ae){const c=new AbortController();const s=()=>me(ue?.offlineCache);const v=()=>ge(oe,se);const R=ke(ue?.client??be(),ae,v);const j=()=>ce(s(),ae(),ue);let b={},g={};let w='',I='',S='',h=0,q=j(),W=0,O=0;let m=[];const l=new Map();const p=new Map();const z=()=>{if(!l.size)
+function N(se,oe,ue,ae){const c=new AbortController();const s=()=>me(ue?.offlineCache);const v=()=>ge(oe,se);const R=ke(ue?.client??be(),ae,v);const j=()=>ce(s(),ae(),ue);let b={},g={};let w='',I='',S='',h=0,q=j(),W=0,O=0;let m=[];const l=new Map();const p=new Map();const z=()=>{if(!l.size)
 return m;const i=[],s=new Set();for(const r of m){const e=l.get(r.instance.id);if(!e){i.push(r);continue}
 s.add(r.instance.id);const n=e.fn(r);if(n)
 i.push(n);}
@@ -109,7 +110,7 @@ e.add(r.instance.id);return e};const f=(t,e)=>{const p=Me(t);if(!p)
 return false;b={...p.rendered,...b};g={...p.details,...g};w=de(p.classes,p.instances);if(!e)
 I=w;m=p.instances;y({classes: p.classes,instances: z(),hydrated: true,fromCache: true,stale: e||v(),loading: false,error: null});return true};const V=()=>{if(le(oe))
 return false;const t=j(),e=Ae(se,s(),t,he(t.storeId));return e?f(e.payload,e.stale):false};let E=V(),k=null,i=false,r=null;const u=new Map();const x=()=>{const n=s(),t=j(),e=d.peek();if(c.signal.aborted||le(oe)||!e.hydrated||!pe(n,t.storeId))
-return;I=e.stale?'':de(e.classes,m);Le(se,n,t,he(t.storeId),{v: 1,saved_at_ms: Date.now(),classes: e.classes,instances: m,rendered: ve(b,ze),details: ve(g,qe)},e.stale,e.seq>0?e.seq:undefined);};const M=()=>{r?.abort();r=null;for(const e of u.values())
+return;I=e.stale?'':de(e.classes,m);Le(se,n,t,he(t.storeId),{v: 2,saved_at_ms: Date.now(),classes: e.classes,instances: m,rendered: ve(b,ze),details: ve(g,qe)},e.stale,e.seq>0?e.seq:undefined);};const M=()=>{r?.abort();r=null;for(const e of u.values())
 e.ac.abort();u.clear();for(const e of l.values())
 e.resolve();l.clear();p.clear();S=''};const U=(e,t,n,r=null)=>{h++;i=false;k=null;M();m=[];b={};g={};w='';I='';E=false;Oe(se,e,true);if(t){const c=s();c?.clearMemory?.();void c?.handleAuthRequired?.().catch(()=>{});}
 y({classes: [],instances: [],loading: n,hydrated: false,fromCache: false,stale: false,offline: v(),error: r});};const X=async(r,i)=>{const e=s();if(E||!pe(e,i.storeId)){if(e)
@@ -155,7 +156,7 @@ N=false;if(t!==null)
 clearTimeout(t);t=setTimeout(()=>{t=null;if(!c.signal.aborted&&!v())
 void T({force: true});},160);unref(t);};const D=()=>{const e=v();if(e!==C){C=e;y({offline: e,stale: e?d.peek().hydrated:d.peek().stale});if(!e)
 H();}};const B=(t)=>{if(!c.signal.aborted&&!(t.kind==='delta'&&t.storeId&&t.storeId!==ae())&&Ve(t,K())){if(t.kind==='delta'){let i=false;for(const e of t.ops){if(e.kind!=='emit_event')
-continue;const p=e.payload;if(e.eventKind==='view.class.deleted'){i=true;const e=typeof p?.['class_id']==='string'?p['class_id']:'';const t=typeof p?.['slug']==='string'?p['slug']:'';const n=Array.isArray(p?.['cascaded_instance_ids'])?p['cascaded_instance_ids'].filter((x)=>typeof x==='string'):[];const r=p?.['lifecycle']==='deleted';a({...(r?{classId: e,slug: t}:{evictClassId: e}),instanceIds: n});}else if(e.eventKind==='view.instance.deleted'){i=true;if(p?.['lifecycle']==='closed'&&typeof p['instance_id']==='string'){a({instanceIds: [p['instance_id']]});}}else if(e.eventKind==='view.class.restored'||e.eventKind==='view.instance.restored'||e.eventKind==='view.instance.moved'||e.eventKind==='view.journal.recovered'){i=true}}
+continue;const p=e.payload;if(e.eventKind==='view.class.deleted'){i=true;const e=typeof p?.['class_id']==='string'?p['class_id']:'';const t=typeof p?.['slug']==='string'?p['slug']:'';const n=Array.isArray(p?.['cascaded_instance_ids'])?p['cascaded_instance_ids'].filter((x)=>typeof x==='string'):[];const r=p?.['lifecycle']==='deleted';a({...(r?{classId: e,slug: t}:{evictClassId: e}),instanceIds: n});}else if(e.eventKind==='view.instance.deleted'){i=true;if(p?.['lifecycle']==='closed'&&typeof p['instance_id']==='string'){a({instanceIds: [p['instance_id']]});}}else if(e.eventKind==='view.class.restored'||e.eventKind==='view.instance.restored'||e.eventKind==='view.instance.moved'||e.eventKind==='view.journal.recovered'||(e.eventKind==='view.instance.created'&&p?.['surface']==='page')){i=true}}
 if(i&&!v())
 void ue?.refreshPages?.().catch(()=>{});}
 H();}};const ne=n?ue.subscribeStoreDelta(B,c.signal):ee?ue.subscribeScopedDelta({prefixes: [...Ne,'view:','view_','imp:view:'],excludePrefixes: Re,tags: [...Te,'imp:view',...Ie],tables: ['plugins'],edgeKinds: [...we],eventKinds: ['view.','block_catalog.updated','table.']},B,c.signal):null;const re=xe((t)=>{Ue(se,t);const e=j();if(ye(t,e))
@@ -167,12 +168,32 @@ const e=F,a=n!==A;F=t;A=n;D();const i=P(o);const f=t==='live'&&(u||e==='reconnec
 H(i);});se.addEventListener('visibilitychange',()=>{if(N&&P())
 H(true);},{signal: c.signal});se.defaultView?.addEventListener('online',D,{signal: c.signal});se.defaultView?.addEventListener('offline',D,{signal: c.signal});void T();return{hub: {api: R,snapshot: d,overlayRev: e,getStoreId: ae,isOffline: v,scopeEpoch: ()=>h,getCreateDraft: ()=>S,setCreateDraft: (t)=>{S=t},refresh: T,upsertClass: J,upsertInstance: G,overlayInstance: Q,waitInstance: Z,purgeDeletedArtifacts: a,getCachedRender: (k)=>b[k],fetchRender: _,getCachedDetail: (e)=>g[e],fetchDetail: $,persist: x},refs: 0,dispose(){ne?.();re();ie();if(t!==null)
 clearTimeout(t);M();fe.get(se)?.delete(q.key);c.abort();}}}
-async function Be(l,h,p,c){if(!x(h)||c.aborted)
-return false;const e=l.document??(typeof document!=='undefined'?document:undefined);const r=()=>l.getStoreId?.()||l.state?.sync?.peek().storeId||'default';const t=e?y.get(e)?.get(ce(me(l.offlineCache),r(),l).key)?.hub:undefined;const i=()=>t?t.isOffline():(l.state?ge(l.state,e):(e?.defaultView?.navigator??globalThis.navigator)?.onLine===false);if(i()){throw new ViewsApiError(d,'Unavailable offline. Reconnect to update page navigation.');}
-const s=t?.api??ke(l.client??be(),r,i);const o=(e)=>e.find((r)=>g(r)&&!k(r)&&r.instance.surface==='page'&&r.instance.placement.page_slug===h);let n=t?o(t.snapshot.peek().instances):undefined;if(!n){n=o((await s.listInstances({limit: 200},c)).instances);}
+const v='Unavailable offline. Reconnect to update page navigation.';
+async function Be(s,a,o,u){if(s.isOffline())
+throw new ViewsApiError(d,v);const e=s.snapshot.peek().instances.find((r)=>m(r)&&!w(r)&&!r.instance.detached_snapshot&&r.instance.class_id===o.classId&&r.instance.surface==='page'&&r.instance.placement.page_slug===o.pageSlug);const i=(e)=>s.snapshot.peek().instances.find((r)=>r.instance.id===e.instance.id)??e;if(e){const n=e.instance.placement.page_nav??'none';let r=e;if(n==='none'){try{r=(await s.api.moveInstance({instance_id: e.instance.id,expected_version: e.node_version,surface: 'page',page_slug: o.pageSlug,page_nav: 'primary'},u)).record}catch(e){if(g(e))
+void s.refresh({force: true});throw e}
+s.upsertInstance(r);}
+if(!u.aborted)
+await a?.refreshPages?.();return async(t)=>{if(n!=='none')
+return;if(s.isOffline())
+throw new ViewsApiError(d,v);const l=i(r);const e=await s.api.moveInstance({instance_id: l.instance.id,expected_version: l.node_version,surface: 'page',page_slug: o.pageSlug,page_nav: n},t);s.upsertInstance(e.record);if(!t.aborted)
+await a?.refreshPages?.();}}
+let n;try{n=await s.api.createInstance({class_id: o.classId,workbench_id: o.workbenchId,surface: 'page',page_slug: o.pageSlug,page_nav: 'primary',order: s.snapshot.peek().instances.filter(m).length},u);}catch(e){if(g(e))
+void s.refresh({force: true});throw e}
+s.upsertInstance(n);const t=async(t)=>{if(s.isOffline())
+throw new ViewsApiError(d,v);const l=i(n);if(l.instance.lifecycle==='closed')
+return;const e=await s.api.deleteInstance({instance_id: l.instance.id,expected_version: l.node_version,force_close: true},t);s.upsertInstance(e.record);if(e.record.instance.lifecycle==='closed')
+s.purgeDeletedArtifacts?.({instanceIds: [e.record.instance.id]});if(!t.aborted)
+await a?.refreshPages?.();};try{if(!u.aborted)
+await a?.refreshPages?.();}catch(e){if(!u.aborted){try{await t(u);}catch{}}
+throw e}
+return t}
+async function We(l,h,p,c){if(!q(h)||c.aborted)
+return false;const e=l.document??(typeof document!=='undefined'?document:undefined);const r=()=>l.getStoreId?.()||l.state?.sync?.peek().storeId||'default';const t=e?y.get(e)?.get(ce(me(l.offlineCache),r(),l).key)?.hub:undefined;const i=()=>t?t.isOffline():(l.state?ge(l.state,e):(e?.defaultView?.navigator??globalThis.navigator)?.onLine===false);if(i()){throw new ViewsApiError(d,v);}
+const s=t?.api??ke(l.client??be(),r,i);const o=(e)=>e.find((r)=>m(r)&&!w(r)&&r.instance.surface==='page'&&r.instance.placement.page_slug===h);let n=t?o(t.snapshot.peek().instances):undefined;if(!n){n=o((await s.listInstances({limit: 200},c)).instances);}
 if(!n||c.aborted)
 return false;const u=n.instance.placement.page_nav??'none';const a=p?'primary':'none';if(p?u!=='none':u==='none')
 return false;const f=t?.overlayInstance(n.instance.id,(e)=>(e?{...e,instance: {...e.instance,placement: {...e.instance.placement,page_nav: a}}}:null));try{const e=await s.moveInstance({instance_id: n.instance.id,expected_version: n.node_version,surface: 'page',page_slug: h,page_nav: a},c);f?.commit(e.record);if(!c.aborted)
-await l.refreshPages?.();return true}catch(e){f?.rollback();if(t&&j(e))
+await l.refreshPages?.();return true}catch(e){f?.rollback();if(t&&g(e))
 void t.refresh({force: true});throw e}}
-export{Ve as isViewsRelevantDelta,v as offlineOneWayError,me as resolveOfflineCache,ge as isOfflineNow,ke as createViewsApi,Ge as scheduleViewsCatalogWarm,Ye as acquireViewsHub,Be as syncNav};
+export{Ve as isViewsRelevantDelta,k as offlineOneWayError,me as resolveOfflineCache,ge as isOfflineNow,ke as createViewsApi,Ge as scheduleViewsCatalogWarm,Ye as acquireViewsHub,Be as promoteViewToNav,We as syncNav};

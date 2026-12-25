@@ -66,11 +66,12 @@ export {
 };
 
 export const ACTION_BLOB_UPLOAD = 'blob.upload' as const;
-export const ACTION_CHANNEL_CREATE = 'channel.create' as const;
-export const ACTION_CHANNEL_UPDATE = 'channel.update' as const;
+const ACTION_CHANNEL_CREATE = 'channel.create' as const;
+const ACTION_CHANNEL_UPDATE = 'channel.update' as const;
+export const ACTION_BTW_SEND = 'swarm.btw.send' as const;
 export const TABLE_UI_READ_MARKERS = 'ui_read_markers' as const;
 export const READ_MARKERS_LOCAL_KEY = 'swarm.read.v1' as const;
-export const MAX_READ_MARKER_SCOPE_KEY_BYTES = 256;
+const MAX_READ_MARKER_SCOPE_KEY_BYTES = 256;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const BAD_SCOPE_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
@@ -146,11 +147,11 @@ function peekOutboxOrNull(state: AnyState | SwarmOutboxState, bus?: object): rea
   return null;
 }
 
-export function peekOutboxSafe(state: AnyState | SwarmOutboxState, bus?: object): readonly OutboxEntry[] {
+function peekOutboxSafe(state: AnyState | SwarmOutboxState, bus?: object): readonly OutboxEntry[] {
   return peekOutboxOrNull(state, bus) ?? [];
 }
 
-export function isPolicyDenial(err: unknown): boolean {
+function isPolicyDenial(err: unknown): boolean {
   if (!isObj(err)) return false;
   const code = err['code'];
   if (typeof code === 'string' && POLICY_CODES.has(code)) return true;
@@ -179,7 +180,7 @@ function isLegacyReplyEdgeKind(kind: unknown): boolean {
 }
 
 /** Rewrites retired `PutEdge.kind` (`reply_to`) to typed canonical `replies_to`, preserving `DeleteEdge` and body metadata. */
-export function canonicalizeReplyEdgeOps(ops: readonly CommitOp[]): readonly CommitOp[] {
+function canonicalizeReplyEdgeOps(ops: readonly CommitOp[]): readonly CommitOp[] {
   let changed = false;
   const next = ops.map((op): CommitOp => {
     if (!('PutEdge' in op) || !isLegacyReplyEdgeKind((op.PutEdge as { readonly kind?: unknown }).kind)) return op;
@@ -296,12 +297,13 @@ export function parseRetryAfterMs(raw: string | null | undefined, nowMs = Date.n
   return Number.isFinite(ms) ? Math.max(250, Math.min(300_000, Math.round(ms))) : undefined;
 }
 
-export function isRetryableHttpStatus(status: number): boolean {
+function isRetryableHttpStatus(status: number): boolean {
   return status === 0 || status === 202 || status === 408 || status === 429 || status >= 500;
 }
 
 function entryCreatesNode(e: OutboxEntry, nodeId: string): boolean {
   if (e.ops.some((op) => 'PutNode' in op && op.PutNode.id === nodeId)) return true;
+  if (e.action?.kind === ACTION_BTW_SEND && asStr(e.action.payload['branch_id']) === nodeId) return true;
   return e.action?.kind === 'reply.send' && (e.clientOpId === nodeId || `msg-${e.clientOpId}` === nodeId);
 }
 
@@ -499,7 +501,7 @@ export const reactionCoalesceKey = (msgId: string, reactionKey: string): string 
   `rx:${msgId}:${reactionKey}`;
 
 /** Builds a reaction `MutateInput` with UUIDv7 `clientOpId`, `coalesceKey`, and causal `dependsOn`. */
-export function buildReactionTx(
+function buildReactionTx(
   state: AnyState,
   msgId: string,
   reactionKey: string,
@@ -642,7 +644,7 @@ export function createChannelHttpRequester(opts?: {
         });
         ok = res.ok; status = res.status; headers = res.headers;
         if (status === 401) wipeSwarmAuth(cache, sid);
-        if (ok) invalidateSwarmGet(cl, '/api/channels');
+        if (ok) invalidateSwarmGet(cl, path.startsWith('/api/channels') ? '/api/channels' : '/api/feed');
         try {
           text = await res.text();
           if (text) parsed = JSON.parse(text);
@@ -742,7 +744,7 @@ function rewriteChannelInOps(ops: readonly CommitOp[], oldId: string, newId: str
   return { ops: next, changed };
 }
 
-export async function enqueueChannelCreate(
+async function enqueueChannelCreate(
   state: SwarmOutboxState,
   input: ChannelCreateInput,
   toNode: (rec: ChannelApiRecord) => NodeRecord | null,
@@ -767,7 +769,7 @@ export async function enqueueChannelCreate(
   return { entry, record };
 }
 
-export async function enqueueChannelUpdate(
+async function enqueueChannelUpdate(
   state: SwarmOutboxState,
   id: string,
   patch: {
@@ -958,7 +960,7 @@ export function wrapChannelsApiWithOutbox(
   };
 }
 
-function mapChannelFailure<T>(res: Extract<ChannelsApiResult<T>, { ok: false }>): TransportCommitResult {
+export function mapChannelFailure<T>(res: Extract<ChannelsApiResult<T>, { ok: false }>): TransportCommitResult {
   if (res.status === 401) return { ok: false, kind: 'auth_required', message: res.error, sent: true };
   if (res.status === 403) return { ok: false, kind: 'permission', message: res.error };
   if (res.code === 'E_OP_UNKNOWN') return { ok: false, kind: 'unknown', code: res.code, message: res.error, sent: true };
@@ -1052,7 +1054,7 @@ export function readMarkerRowPk(principal: string, scopeKey: string): string {
   return `rm:${ENC.encode(principal).byteLength}:${principal}:${scopeKey}`;
 }
 
-export function isValidReadMarkerScopeKey(raw: string): boolean {
+function isValidReadMarkerScopeKey(raw: string): boolean {
   const s = raw.trim();
   return s.length > 0
     && !PROTO_KEYS.has(s)
@@ -1061,17 +1063,17 @@ export function isValidReadMarkerScopeKey(raw: string): boolean {
     && ENC.encode(s).byteLength <= MAX_READ_MARKER_SCOPE_KEY_BYTES;
 }
 
-export const channelReadScopeKey = (channelId: string): string => {
+const channelReadScopeKey = (channelId: string): string => {
   const c = normalizeChannelParam(channelId);
   return !c || c === 'main' ? 'main' : `channel:${c}`;
 };
 
-export const channelThreadsScopeKey = (channelId: string): string => {
+const channelThreadsScopeKey = (channelId: string): string => {
   const c = normalizeChannelParam(channelId);
   return `threads:${c || 'main'}`;
 };
 
-export const threadReadScopeKey = (rootId: string): string => `thread:${rootId.trim()}`;
+const threadReadScopeKey = (rootId: string): string => `thread:${rootId.trim()}`;
 
 const RM_MONO_SEQ_MAX = 1e11;
 const serverSeededByStore = new WeakMap<ThreadReadStore, Map<string, number>>();

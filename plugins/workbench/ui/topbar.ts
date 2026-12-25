@@ -513,77 +513,38 @@ export function attachFeedbackTriggerGuard(opts: FeedbackTriggerGuardOptions): v
 
 /** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
 export function makeFeedbackBugIcon(doc: Document): SVGSVGElement {
-  const svg = doc.createElementNS(TOPBAR_SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.5');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-  svg.setAttribute('class', 'imp-wb-fb-bug-svg');
-
-  const addPath = (parent: SVGGElement, d: string): void => {
-    const p = doc.createElementNS(TOPBAR_SVG_NS, 'path');
-    p.setAttribute('d', d);
-    parent.append(p);
+  const el = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...kids: SVGElement[]): SVGElementTagNameMap[K] => {
+    const n = doc.createElementNS(TOPBAR_SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (kids.length) n.append(...kids);
+    return n;
   };
-  const addDot = (parent: SVGGElement, cx: string, cy: string, r: string): void => {
-    const c = doc.createElementNS(TOPBAR_SVG_NS, 'circle');
-    c.setAttribute('cx', cx);
-    c.setAttribute('cy', cy);
-    c.setAttribute('r', r);
-    c.setAttribute('fill', 'currentColor');
-    c.setAttribute('stroke', 'none');
-    parent.append(c);
-  };
-
-  const legsA = doc.createElementNS(TOPBAR_SVG_NS, 'g');
-  legsA.setAttribute('class', 'imp-bug-legs-a');
-  addPath(legsA, 'M8.1 11.4L4.7 9.6');
-  addPath(legsA, 'M16.5 14.2H20.1');
-  addPath(legsA, 'M8.1 16.9L4.8 19.0');
-
-  const legsB = doc.createElementNS(TOPBAR_SVG_NS, 'g');
-  legsB.setAttribute('class', 'imp-bug-legs-b');
-  addPath(legsB, 'M15.9 11.4L19.3 9.6');
-  addPath(legsB, 'M7.5 14.2H3.9');
-  addPath(legsB, 'M15.9 16.9L19.2 19.0');
-
-  const body = doc.createElementNS(TOPBAR_SVG_NS, 'g');
-  body.setAttribute('class', 'imp-bug-body');
-
-  const antL = doc.createElementNS(TOPBAR_SVG_NS, 'g');
-  antL.setAttribute('class', 'imp-bug-ant-l');
-  addPath(antL, 'M10.2 6.8L8.2 3.8');
-  addDot(antL, '7.9', '3.5', '0.65');
-
-  const antR = doc.createElementNS(TOPBAR_SVG_NS, 'g');
-  antR.setAttribute('class', 'imp-bug-ant-r');
-  addPath(antR, 'M13.8 6.8L15.8 3.8');
-  addDot(antR, '16.1', '3.5', '0.65');
-
-  addPath(body, 'M9.1 9.0a2.9 2.9 0 0 1 5.8 0');
-
-  const shell = doc.createElementNS(TOPBAR_SVG_NS, 'rect');
-  shell.setAttribute('x', '7.5');
-  shell.setAttribute('y', '8.8');
-  shell.setAttribute('width', '9');
-  shell.setAttribute('height', '11.4');
-  shell.setAttribute('rx', '4.5');
-  body.append(shell);
-
-  addPath(body, 'M7.9 12.1h8.2');
-  addPath(body, 'M12 12.1v8.0');
-  addDot(body, '10.1', '15.0', '0.55');
-  addDot(body, '13.9', '15.0', '0.55');
-  addDot(body, '10.2', '17.5', '0.45');
-  addDot(body, '13.8', '17.5', '0.45');
-
-  body.prepend(antL, antR);
-  svg.append(legsA, legsB, body);
-  return svg;
+  const p = (d: string) => el('path', { d });
+  const dot = (cx: string, cy: string, r: string) => el('circle', { cx, cy, r, fill: 'currentColor', stroke: 'none' });
+  const g = (cls: string, ...kids: SVGElement[]) => el('g', { class: cls }, ...kids);
+  return el(
+    'svg',
+    {
+      viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5',
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+      focusable: 'false', class: 'imp-wb-fb-bug-svg',
+    },
+    g('imp-bug-legs-a', p('M8.1 11.4L4.7 9.6'), p('M16.5 14.2H20.1'), p('M8.1 16.9L4.8 19.0')),
+    g('imp-bug-legs-b', p('M15.9 11.4L19.3 9.6'), p('M7.5 14.2H3.9'), p('M15.9 16.9L19.2 19.0')),
+    g(
+      'imp-bug-body',
+      g('imp-bug-ant-l', p('M10.2 6.8L8.2 3.8'), dot('7.9', '3.5', '0.65')),
+      g('imp-bug-ant-r', p('M13.8 6.8L15.8 3.8'), dot('16.1', '3.5', '0.65')),
+      p('M9.1 9.0a2.9 2.9 0 0 1 5.8 0'),
+      el('rect', { x: '7.5', y: '8.8', width: '9', height: '11.4', rx: '4.5' }),
+      p('M7.9 12.1h8.2'),
+      p('M12 12.1v8.0'),
+      dot('10.1', '15.0', '0.55'),
+      dot('13.9', '15.0', '0.55'),
+      dot('10.2', '17.5', '0.45'),
+      dot('13.8', '17.5', '0.45'),
+    ),
+  );
 }
 
 export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
@@ -2165,6 +2126,7 @@ export function attachSlotAuxPopover(opts: {
     if (pop) return pop;
     const p = doc.createElement('imp-popover') as ImpPopover;
     p.dataset['impAux'] = 'hover';
+    if (button.dataset['slotId']) p.dataset['auxFor'] = button.dataset['slotId'];
     p.dataset['hoverDelay'] = String(WHICH_KEY_DELAY_MS);
     p.trigger = 'hover';
     p.placement = getPlacement();
@@ -2214,14 +2176,15 @@ export function attachSlotAuxPopover(opts: {
   button.setAttribute('aria-haspopup', 'dialog');
   button.setAttribute('aria-expanded', 'false');
   button.addEventListener('pointerenter', (ev) => {
-    if (pop) { pop.disabled = button.disabled; return; }
+    const d = container.querySelector('imp-popover[open]') ? 140 : WHICH_KEY_DELAY_MS;
+    if (pop) { pop.disabled = button.disabled; pop.dataset['hoverDelay'] = String(d); return; }
     if (button.disabled || ev.pointerType === 'touch' || isCoarseOnlyTouch(doc)) return;
     clearFirst();
     const p = ensurePop();
     firstHoverT = setTimeout(() => {
       firstHoverT = undefined;
       if (!signal.aborted && !button.disabled && !isElementInert(button) && !isCoarseOnlyTouch(doc)) p.show(button);
-    }, WHICH_KEY_DELAY_MS);
+    }, d);
   }, { signal });
   button.addEventListener('pointerleave', clearFirst, { signal });
   button.addEventListener('pointerdown', clearFirst, { passive: true, signal });
@@ -2234,7 +2197,8 @@ export function attachSlotAuxPopover(opts: {
       p.disabled = false;
       p.placement = getPlacement();
       p.show(button);
-      p.querySelector<HTMLElement>(AUX_FOCUS_SEL)?.focus({ preventScroll: true });
+      const ff = (): boolean => { const el = p.querySelector<HTMLElement>(AUX_FOCUS_SEL); el?.focus({ preventScroll: true }); return Boolean(el); };
+      if (!ff() && popAc) p.addEventListener('imp-aux-ready', () => { if (p.open && doc.activeElement === button) ff(); }, { once: true, signal: popAc.signal });
     } else if (ev.key === 'Escape' && pop?.open) {
       ev.preventDefault();
       ev.stopPropagation();

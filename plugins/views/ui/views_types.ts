@@ -3,7 +3,10 @@
 import type { FrameHostBridge, FrameProtocol } from '@imp/components/frame';
 import type { ImpClient } from '@imp/core/host/client';
 import type { ViewportTier } from '@imp/core/layout';
-import type { JsonObject, JsonValue, MountMode, UiDocument, UiState } from '@imp/core/mount';
+import type {
+  JsonObject, JsonValue, MountMode, NavDropSession, NavDropTarget, NavHost,
+  NavPinOptions, NavPinResult, NavPinUndo, UiDocument, UiState,
+} from '@imp/core/mount';
 import type { ReadonlySignal } from '@imp/core/reactive';
 import type { InboundSyncEvent, OutboxActionExecutor } from '@imp/core/state';
 
@@ -28,7 +31,7 @@ export type ViewTriggerScope = 'class' | 'instance';
 export type ViewTriggerSleepReason = 'idle_no_attachments' | 'soft_closed' | 'class_trashed' | 'manual_pause';
 export type InstanceDeletionPolicy = 'block_if_active' | 'detach_snapshot' | 'cascade_remove';
 export type DataDeletionPolicy = 'retain' | 'export_then_purge' | 'trash_then_purge' | 'purge_now';
-export type WorkspaceScope = 'personal' | 'shared';
+export type WorkbenchScope = 'personal' | 'shared';
 export type SharedSourceKind = 'nodes' | 'table' | 'edges' | 'markdown' | 'rpc' | 'events';
 export type MirrorSyncState = 'disabled' | 'in_sync' | 'missing_on_disk' | 'drifted_on_disk';
 export type ViewsCatalogTab = 'catalog' | 'dashboard';
@@ -148,6 +151,48 @@ export interface ViewPageAliasSpec {
   readonly slash?: string;
 }
 
+export type ViewAuxContext = 'hover' | 'glance' | 'inline';
+export type ViewAuxTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface ViewPageAuxSpec {
+  readonly id: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly contexts: readonly ViewAuxContext[];
+  readonly paradigm: 'imp.view@1' | 'imp.doc@1' | 'imp.module@1';
+  readonly block?: string;
+  readonly spec_ref?: string;
+  readonly spec_url?: string;
+  readonly size_slot: 'sm' | 'md';
+  readonly max_rows: number;
+  readonly capabilities?: readonly string[];
+  readonly tainted?: boolean;
+}
+
+export interface ViewsAuxViewSnapshot {
+  readonly state: 'ready' | 'loading' | 'empty' | 'offline' | 'error';
+  readonly title: string;
+  readonly badge?: string;
+  readonly badgeTone?: ViewAuxTone;
+  readonly rows?: readonly {
+    readonly key: string;
+    readonly label: string;
+    readonly subtitle?: string;
+    readonly value?: string;
+    readonly badge?: string;
+    readonly tone?: ViewAuxTone;
+    readonly params?: Readonly<Record<string, string>>;
+  }[];
+  readonly emptyText?: string;
+  readonly meta?: string;
+  readonly actionLabel: string;
+}
+
+export interface ViewsAuxRenderContext {
+  readonly signal: AbortSignal;
+  readonly update: (snapshot: ViewsAuxViewSnapshot | null) => void;
+}
+
 export interface ViewPageSpec {
   readonly page_id: string;
   readonly nav: PageNavMode;
@@ -177,6 +222,7 @@ export interface ViewPageSpec {
   readonly representations?: readonly string[];
   readonly offline?: ViewPageOfflineSpec;
   readonly aliases?: readonly ViewPageAliasSpec[];
+  readonly aux_views?: readonly ViewPageAuxSpec[];
 }
 
 export interface ViewClassBody {
@@ -231,8 +277,8 @@ export interface ViewRevisionBody {
 }
 
 export interface ViewPlacement {
-  readonly workspace_id: string;
-  readonly workspace_scope?: WorkspaceScope;
+  readonly workbench_id: string;
+  readonly workbench_scope?: WorkbenchScope;
   readonly container_id?: string;
   readonly page_slug?: string;
   readonly page_nav?: PageNavMode;
@@ -338,8 +384,8 @@ export interface LiveInstanceImpact {
   readonly id: string;
   readonly owner: string;
   readonly surface: ViewSurface;
-  readonly workspace_id: string;
-  readonly workspace_scope: WorkspaceScope;
+  readonly workbench_id: string;
+  readonly workbench_scope: WorkbenchScope;
   readonly pinned: boolean;
   readonly lifecycle: ViewInstanceLifecycle;
   readonly page_slug?: string;
@@ -542,8 +588,8 @@ export interface ViewInstanceCreateReq {
   readonly upgrade_policy?: UpgradePolicy;
   readonly pinned_class_version?: number;
   readonly surface?: ViewSurface;
-  readonly workspace_id: string;
-  readonly workspace_scope?: WorkspaceScope;
+  readonly workbench_id: string;
+  readonly workbench_scope?: WorkbenchScope;
   readonly container_id?: string;
   readonly page_slug?: string;
   readonly page_nav?: PageNavMode;
@@ -889,7 +935,8 @@ export interface ViewTriggerDeleteResp {
 export interface ViewInstanceMoveReq {
   readonly instance_id: string;
   readonly surface?: ViewSurface;
-  readonly workspace_id?: string;
+  readonly workbench_id?: string;
+  readonly workbench_scope?: WorkbenchScope;
   readonly container_id?: string;
   readonly clear_container_id?: boolean;
   readonly page_slug?: string;
@@ -951,6 +998,7 @@ export interface ViewRenderReq {
   readonly instance_id?: string;
   readonly version?: number;
   readonly mode?: MountMode;
+  readonly params?: string;
 }
 
 export interface ViewRenderResp {
@@ -970,7 +1018,7 @@ export interface ViewRenderResp {
 }
 
 export interface ViewsCachedPayload {
-  readonly v: 1;
+  readonly v: 2;
   readonly saved_at_ms: number;
   readonly classes: readonly ViewClassRecord[];
   readonly instances: readonly ViewInstanceRecord[];
@@ -1019,22 +1067,9 @@ export interface ViewsOfflineCacheLike {
 
 export type ViewsHttpClient = Pick<ImpClient, 'fetch' | 'json' | 'resolveUrl' | 'baseUrl'>;
 
-export interface ViewsNavPinResult {
-  readonly changed: boolean;
-  readonly pinned: boolean;
-  readonly reason?: 'unchanged' | 'last_pinned' | 'unknown';
-  readonly settled?: Promise<boolean>;
-}
-
-export interface ViewsNavHost {
-  readonly pinned: ReadonlySignal<readonly string[]>;
-  readonly canUnpin: ReadonlySignal<boolean>;
-  setPinned(pageId: string, pinned: boolean, opts?: { readonly silent?: boolean }): ViewsNavPinResult;
-  onPin?(
-    fn: (pageId: string, pinned: boolean, signal: AbortSignal) => Promise<unknown> | void,
-    signal?: AbortSignal,
-  ): () => void;
-}
+export type { NavDropSession, NavDropTarget, NavPinOptions, NavPinUndo };
+export type ViewsNavPinResult = NavPinResult;
+export type ViewsNavHost = NavHost;
 
 export interface ViewsWidgetHost {
   readonly client?: ViewsHttpClient;
@@ -1053,5 +1088,11 @@ export interface ViewsWidgetHost {
   readonly navigate?: (params: Record<string, unknown>, opts?: { readonly replace?: boolean }) => void;
   readonly refreshPages?: () => Promise<void>;
   readonly nav?: ViewsNavHost;
+  readonly mountAuxView?: (
+    container: HTMLElement,
+    pageId: string,
+    context: ViewAuxContext,
+    opts?: { readonly signal?: AbortSignal; readonly hideFooter?: boolean },
+  ) => () => void;
   readonly registerActionExecutor?: (kind: string, fn: OutboxActionExecutor, sig?: AbortSignal) => () => void;
 }

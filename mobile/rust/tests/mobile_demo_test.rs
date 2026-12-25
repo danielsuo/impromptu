@@ -308,6 +308,271 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
         "expected Sudoku feed: {feed_str}"
     );
 
+    // Every first-party UI plugin (Chat, Tasks, Views, Diff, Agents, Flywheel,
+    // Quota/Models, Settings, Drafts, Runtimes) is enabled and serves clean 200 OK
+    // data against the seeded Sudoku Store with zero auto-docked `ui_construction` clutter.
+    let mvp_plugins: Value = client
+        .get(format!("{}/api/mvp/plugins", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get mvp plugins")
+        .error_for_status()
+        .expect("mvp plugins 200")
+        .json()
+        .await
+        .expect("mvp plugins json");
+    assert_eq!(mvp_plugins["viewer"]["user_name"], json!("alex"));
+    assert_eq!(mvp_plugins["viewer"]["principal"], json!("human:alex"));
+    let enabled_ids: Vec<&str> = mvp_plugins["enabled"]
+        .as_array()
+        .expect("enabled plugins array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for expected in [
+        "agents",
+        "diff",
+        "flywheel",
+        "models",
+        "swarm",
+        "tasks",
+        "views",
+        "workbench",
+    ] {
+        assert!(
+            enabled_ids.contains(&expected),
+            "expected plugin '{expected}' enabled in demo, got {enabled_ids:?}"
+        );
+    }
+
+    // Agents: @solver is online/working on task-4, @reviewer is online/idle (zero stale/offline).
+    let agents_resp: Value = client
+        .get(format!("{}/api/agents", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get agents")
+        .error_for_status()
+        .expect("agents 200")
+        .json()
+        .await
+        .expect("agents json");
+    let agents_arr = agents_resp["agents"].as_array().expect("agents array");
+    assert_eq!(agents_arr.len(), 2);
+    assert!(agents_arr
+        .iter()
+        .all(|a| a["online"] == json!(true) && a["stale"] == json!(false)));
+    assert!(agents_arr.iter().any(|a| {
+        a["id"] == json!("solver")
+            && a["live_status"] == json!("working")
+            && a["working_on"] == json!("task-4")
+    }));
+
+    // Views: 11 builtins + 1 seeded `sudoku-progress` class, 1 dashboard instance, clean 200 render.
+    let views_classes: Value = client
+        .get(format!("{}/api/views/classes", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get view classes")
+        .error_for_status()
+        .expect("view classes 200")
+        .json()
+        .await
+        .expect("view classes json");
+    let class_arr = views_classes["classes"].as_array().expect("classes array");
+    assert!(
+        class_arr
+            .iter()
+            .any(|c| c["class"]["slug"] == json!("sudoku-progress")),
+        "expected sudoku-progress view class"
+    );
+    let views_instances: Value = client
+        .get(format!("{}/api/views/instances", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get view instances")
+        .error_for_status()
+        .expect("view instances 200")
+        .json()
+        .await
+        .expect("view instances json");
+    let inst_arr = views_instances["instances"]
+        .as_array()
+        .expect("instances array");
+    let grid_inst = inst_arr
+        .iter()
+        .find(|i| i["instance"]["surface"] == json!("grid"))
+        .expect("seeded grid dashboard instance");
+    let inst_id = grid_inst["instance"]["id"]
+        .as_str()
+        .expect("grid instance id");
+    let rendered_view: Value = client
+        .get(format!(
+            "{}/api/views/render?instance_id={inst_id}",
+            s.base_url
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("render sudoku-progress")
+        .error_for_status()
+        .expect("render sudoku-progress 200")
+        .json()
+        .await
+        .expect("render json");
+    assert_eq!(rendered_view["paradigm"], json!("imp.view@1"));
+    assert_eq!(rendered_view["tainted"], json!(false));
+    assert_eq!(rendered_view["ui_document"]["id"], json!("sudoku-progress"));
+
+    // Diff: seeded 2-file Sudoku patch (`src/hint.rs` + `src/solver.rs`) with live review state.
+    let diff_catalog: Value = client
+        .get(format!("{}/api/diff/changes", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get diff catalog")
+        .error_for_status()
+        .expect("diff catalog 200")
+        .json()
+        .await
+        .expect("diff catalog json");
+    assert!(
+        diff_catalog.to_string().contains("next_hint()"),
+        "expected seeded Sudoku diff change: {diff_catalog}"
+    );
+
+    // Flywheel: single active passing `coordination_axioms` suite (`Workspace Checks`) + live
+    // in-process run without child spawning and with identical metric IDs pre/post-run.
+    let fw_health: Value = client
+        .get(format!("{}/api/flywheel/health", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get flywheel health")
+        .error_for_status()
+        .expect("flywheel health 200")
+        .json()
+        .await
+        .expect("flywheel health json");
+    let fw_suites = fw_health
+        .get("suites")
+        .and_then(Value::as_array)
+        .or_else(|| fw_health.as_array())
+        .expect("flywheel suites array");
+    let suite_before = fw_suites
+        .iter()
+        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
+        .unwrap_or_else(|| panic!("expected coordination-axioms suite: {fw_health}"));
+    assert_eq!(
+        suite_before.get("enabled").and_then(Value::as_bool),
+        Some(true),
+        "demo health suite must be enabled: {suite_before}"
+    );
+    assert_eq!(
+        suite_before.get("configured").and_then(Value::as_bool),
+        Some(true),
+        "demo health suite must be configured: {suite_before}"
+    );
+    assert_eq!(
+        suite_before.get("last_status").and_then(Value::as_str),
+        Some("pass")
+    );
+    let before_metric_ids: Vec<String> = suite_before["metrics"]
+        .as_array()
+        .expect("seeded metrics array")
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert!(!before_metric_ids.is_empty());
+
+    let fw_run: Value = client
+        .post(format!("{}/api/flywheel/health/run", s.base_url))
+        .header("Cookie", &cookie)
+        .header("Origin", &s.base_url)
+        .json(&json!({ "suite_id": "coordination-axioms" }))
+        .send()
+        .await
+        .expect("run flywheel suite")
+        .error_for_status()
+        .expect("in-process coordination-axioms run must return 200")
+        .json()
+        .await
+        .expect("flywheel run json");
+    assert_eq!(
+        fw_run.get("suites_run").and_then(Value::as_u64),
+        Some(1),
+        "expected suites_run == 1: {fw_run}"
+    );
+    let fw_after: Value = client
+        .get(format!("{}/api/flywheel/health", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("re-get flywheel health")
+        .error_for_status()
+        .expect("flywheel health after run 200")
+        .json()
+        .await
+        .expect("flywheel health after run json");
+    let suite_after = fw_after["suites"]
+        .as_array()
+        .expect("post-run suites")
+        .iter()
+        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
+        .expect("post-run coordination-axioms");
+    assert_eq!(
+        suite_after.get("last_status").and_then(Value::as_str),
+        Some("pass")
+    );
+    let after_metric_ids: Vec<String> = suite_after["metrics"]
+        .as_array()
+        .expect("post-run metrics array")
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(
+        before_metric_ids, after_metric_ids,
+        "seeded and live-run Workspace Checks metrics must stay domain-identical"
+    );
+
+    // Quota/Models: 2 fresh commercial pools + 3 usable models (anthropic + google only).
+    let quota_resp: Value = client
+        .get(format!("{}/api/quota/summary", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get quota")
+        .error_for_status()
+        .expect("quota 200")
+        .json()
+        .await
+        .expect("quota json");
+    let quota_str = quota_resp.to_string();
+    assert!(quota_str.contains("claude-sonnet-4-6") && quota_str.contains("gemini-2.5-pro"));
+    assert!(
+        !quota_str.contains("openai"),
+        "demo quota should stay minimal (2 providers)"
+    );
+
+    // Settings: schema + isolated writable config return 200 OK with zero error.
+    let settings_schema = client
+        .get(format!("{}/api/config/schema", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get config schema");
+    assert_eq!(settings_schema.status(), 200);
+    let settings_get = client
+        .get(format!("{}/api/config", s.base_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("get isolated demo config");
+    assert_eq!(settings_get.status(), 200);
+
     // Real thread reply mutation persists into writable Application Support/demo/store.db.
     let reply_resp: Value = client
         .post(format!("{}/api/reply", s.base_url))
@@ -1143,4 +1408,163 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     ota_task.abort();
     demo.shutdown().await;
     remote.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes_quota() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundled = dir.path().join("demo.sqlite");
+    let support = dir.path().join("app_support");
+    seed_demo_store(&bundled, None, "0.0.1630", "0.0.1630").expect("seed demo.sqlite");
+
+    // Seeded `models` ORM rows must have normalized timestamps (zero live build-clock leakage).
+    {
+        let conn = rusqlite::Connection::open(&bundled).expect("open bundled sqlite");
+        let model_ts: Vec<i64> = conn
+            .prepare("SELECT DISTINCT updated_at FROM models")
+            .expect("prepare models.updated_at")
+            .query_map([], |r| r.get(0))
+            .expect("query models.updated_at")
+            .map(|r| r.expect("row"))
+            .collect();
+        assert_eq!(
+            model_ts,
+            vec![impromptu_mobile::DEMO_BASE_EPOCH_MS],
+            "models.updated_at must be normalized to DEMO_BASE_EPOCH_MS"
+        );
+    }
+
+    // Simulate a device upgrading from 0.0.1600 (build 14) with the legacy minimal config.toml
+    // and an older demo store already materialized in Application Support.
+    let old_bundled = dir.path().join("demo-old.sqlite");
+    seed_demo_store(&old_bundled, None, "0.0.1600", "0.0.1600").expect("seed old demo.sqlite");
+    DemoStoreManager::new(&old_bundled, &support, "0.0.1600")
+        .expect("old manager")
+        .ensure_writable_copy()
+        .expect("materialize 0.0.1600 copy");
+    let cfg_dir = support.join("demo-config");
+    fs::create_dir_all(&cfg_dir).expect("mkdir demo-config");
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[store]\nbackend = \"sqlite\"\n\n[upgrade]\nenabled = false\n",
+    )
+    .expect("write legacy 0.0.1600 config.toml");
+
+    // Upgrade boot (`CopiedUpdated`) must refresh config.toml so Flywheel's suite is enabled & runs.
+    let srv = Box::pin(EmbeddedDemoServer::start(EmbeddedDemoConfig {
+        bundled_db_path: bundled.clone(),
+        app_support_dir: support.clone(),
+        app_version: "0.0.1630".into(),
+        ui_assets_root: None,
+        port: 0,
+        auth_token: None,
+    }))
+    .await
+    .expect("start upgraded demo");
+    assert_eq!(srv.session().store_action, DemoStoreAction::CopiedUpdated);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let cookie = format!("{}={}", srv.session().cookie_name, srv.session().auth_token);
+    let base = srv.session().base_url.clone();
+    let health: Value = client
+        .get(format!("{base}/api/flywheel/health"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("health after upgrade")
+        .error_for_status()
+        .expect("health 200")
+        .json()
+        .await
+        .expect("health json");
+    let suites = health
+        .get("suites")
+        .and_then(Value::as_array)
+        .or_else(|| health.as_array())
+        .expect("suites");
+    let suite = suites
+        .iter()
+        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
+        .unwrap_or_else(|| panic!("missing coordination-axioms after upgrade: {health}"));
+    assert_eq!(suite.get("enabled").and_then(Value::as_bool), Some(true));
+    assert_eq!(suite.get("configured").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        suite.get("last_status").and_then(Value::as_str),
+        Some("pass")
+    );
+
+    let run: Value = client
+        .post(format!("{base}/api/flywheel/health/run"))
+        .header("Cookie", &cookie)
+        .header("Origin", &base)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("run after upgrade")
+        .error_for_status()
+        .expect("run 200")
+        .json()
+        .await
+        .expect("run json");
+    assert_eq!(run.get("suites_run").and_then(Value::as_u64), Some(1));
+
+    let count_quota_snaps = || -> i64 {
+        let conn = rusqlite::Connection::open(support.join("demo").join("telemetry.db"))
+            .expect("open telemetry.db");
+        conn.query_row("SELECT COUNT(*) FROM quota_snapshots", [], |r| r.get(0))
+            .expect("count quota_snapshots")
+    };
+    let snaps_initial = count_quota_snaps();
+    assert_eq!(
+        snaps_initial, 8,
+        "expected 4 snapshots x 2 demo quota pools"
+    );
+
+    // User Settings edit persists across ordinary reopen (`ReusedExisting`) without stacking quota rows.
+    let mut edited = fs::read_to_string(&cfg_path).expect("read upgraded config");
+    edited.push_str("\n# user-demo-setting-marker\n");
+    fs::write(&cfg_path, &edited).expect("write user setting edit");
+    srv.shutdown().await;
+
+    let mut reopened = Box::pin(EmbeddedDemoServer::start(EmbeddedDemoConfig {
+        bundled_db_path: bundled,
+        app_support_dir: support.clone(),
+        app_version: "0.0.1630".into(),
+        ui_assets_root: None,
+        port: 0,
+        auth_token: None,
+    }))
+    .await
+    .expect("reopen demo");
+    assert_eq!(
+        reopened.session().store_action,
+        DemoStoreAction::ReusedExisting
+    );
+    assert!(
+        fs::read_to_string(&cfg_path)
+            .expect("read reopened config")
+            .contains("# user-demo-setting-marker"),
+        "ReusedExisting must preserve user config.toml edits"
+    );
+    assert_eq!(
+        count_quota_snaps(),
+        snaps_initial,
+        "ordinary reopen must not append duplicate quota_snapshots"
+    );
+
+    // Explicit `Reset Demo Store` (`ResetFromBundle`) restores clean default config.toml + 8 quota rows.
+    let reset_info = Box::pin(reopened.reset()).await.expect("reset demo");
+    assert_eq!(reset_info.store_action, DemoStoreAction::ResetFromBundle);
+    let reset_cfg = fs::read_to_string(&cfg_path).expect("read reset config");
+    assert!(
+        !reset_cfg.contains("# user-demo-setting-marker")
+            && reset_cfg.contains("id = \"coordination-axioms\""),
+        "ResetFromBundle must restore default demo config.toml: {reset_cfg}"
+    );
+    assert_eq!(count_quota_snaps(), 8);
+    reopened.shutdown().await;
 }

@@ -522,7 +522,7 @@ function resolveQuotaPillState(
         ? `Quota · blocked (${blocked!.displayName}: ${blocked!.reasonText}) · ${baseSummary}`
         : `Quota · ${baseSummary} · ${subheadlineText}`,
       worstBucket: worst,
-      popoverBuckets: orderedPop.slice(0, 6),
+      popoverBuckets: orderedPop.slice(0, 5),
       hasStale,
       eligibleCount: Math.max(eligible.length, freshCap.length),
       totalBuckets,
@@ -530,7 +530,7 @@ function resolveQuotaPillState(
   }
 
   if (eligible.length === 0 && staleSlots.length === 0) {
-    const topPools = [...nonHidden].sort(compareBucketsByRisk).slice(0, 6);
+    const topPools = [...nonHidden].sort(compareBucketsByRisk).slice(0, 5);
     const hasUnknown = nonHidden.some((b) => !b.isUnmetered);
     const sub = hasUnknown ? 'No usage reported' : 'No constrained active pools';
     return makePillState({
@@ -592,7 +592,7 @@ function resolveQuotaPillState(
       : severity === 'ok' ? `Quota · ${MISSING_VALUE} (no usage reported)`
       : `Quota · ${MISSING_VALUE} (${word} · ${worst.displayName}: ${worst.reasonText})`,
     worstBucket: worst,
-    popoverBuckets: (atRisk.length > 0 ? atRisk : sortedEligible.length > 0 ? sortedEligible : staleSlots).slice(0, 6),
+    popoverBuckets: (atRisk.length > 0 ? atRisk : sortedEligible.length > 0 ? sortedEligible : staleSlots).slice(0, 5),
     hasStale,
     eligibleCount: eligible.length,
     totalBuckets,
@@ -1064,7 +1064,7 @@ export function evaluateQuotaRisk(
     const hidden = (boolOf(metaRaw['hidden']) ?? boolOf(r['hidden'])) === true;
     const sharingScope = resolveSharingScope(profile.sharingScope, poolKind);
     const scopeCategory: 'per-user' | 'shared-slot' =
-      poolKind === 'slot' || sharingScope === 'shared_pool' || hasGuardrail
+      poolKind === 'slot' || hasGuardrail || slotDetail !== null
         ? 'shared-slot'
         : 'per-user';
     const bucketId = profile.bucketId;
@@ -1714,7 +1714,7 @@ export function evaluateQuotaRisk(
       b.slotDetail != null ||
       b.scopeCategory === 'shared-slot',
   ).length;
-  const availableFilters: QuotaScopeFilter[] = ['shared-slot', 'models'];
+  const availableFilters: QuotaScopeFilter[] = ['shared-slot'];
 
   return {
     nowMs,

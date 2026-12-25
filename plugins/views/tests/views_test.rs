@@ -15,7 +15,7 @@
 //!   protection, builtin protection, and 0 `shared_reads` mutations);
 //! - mid-delete crash simulation (`journal_written`, `store_applied`, `fs_applied`) with idempotent
 //!   `recover()` replay and `.trash/` TTL purge;
-//! - Ring 3b / `tainted: true` strict read-only clamping, `MAX_VIEW_SOURCES = 1`, bounded query
+//! - Ring 3b / `tainted: true` strict read-only clamping, `MAX_VIEW_SOURCES = 8`, bounded query
 //!   limits, mandatory KPI/chart/sparkline `unit`/`explain`/`empty_label`, raw hex & pie-chart
 //!   rejection, confirmed `one_way` actions, cyclic `link_bindings`, and `view_record <= 5,000` cap;
 //! - clean disablement (`Views::with_enabled(false)` leaves zero registered tools).
@@ -58,7 +58,7 @@ fn hooked_store_with_mutable_prefixes(register_views: bool, mutable_views: bool)
     let mut reg = GraphSchemaRegistry::new()
         .with_enforce_registered_schemas(true)
         .with_require_non_empty_edge_kinds(true);
-    for kind in ["task", "message", "workspace", "cron_trigger"] {
+    for kind in ["task", "message", "workbench", "cron_trigger"] {
         reg.register_node(NodeSchema::new(NodeKind::new(kind).unwrap()))
             .unwrap();
     }
@@ -227,7 +227,7 @@ fn base_save_req(slug: &str, title: &str) -> ViewClassSaveReq {
     }
 }
 
-fn basic_instance_req(class_id: &str, workspace_id: &str) -> ViewInstanceCreateReq {
+fn basic_instance_req(class_id: &str, workbench_id: &str) -> ViewInstanceCreateReq {
     ViewInstanceCreateReq {
         store: None,
         class_id: class_id.into(),
@@ -237,8 +237,8 @@ fn basic_instance_req(class_id: &str, workspace_id: &str) -> ViewInstanceCreateR
         upgrade_policy: None,
         pinned_class_version: None,
         surface: Some(ViewSurface::Grid),
-        workspace_id: workspace_id.into(),
-        workspace_scope: Some(WorkspaceScope::Personal),
+        workbench_id: workbench_id.into(),
+        workbench_scope: Some(WorkbenchScope::Personal),
         container_id: None,
         page_slug: None,
         page_nav: None,
@@ -299,8 +299,8 @@ fn seed_shared_nodes(store: &Store, owner: &Caller) -> (u64, u64) {
             owner,
             NodePutReq {
                 id: Some("ws-main".into()),
-                tags: vec!["workspace".into()],
-                body: json!({ "title": "Main Workspace" }),
+                tags: vec!["workbench".into()],
+                body: json!({ "title": "Main Workbench" }),
                 expected_version: None,
             },
         )
@@ -572,8 +572,8 @@ fn class_and_instance_crud_cas_mirror_move_tier_deltas_fork_evolution_and_revert
                 store: None,
                 instance_id: inst1.instance.id.clone(),
                 surface: None,
-                workspace_id: None,
-                workspace_scope: None,
+                workbench_id: None,
+                workbench_scope: None,
                 container_id: None,
                 clear_container_id: None,
                 page_slug: None,
@@ -639,8 +639,8 @@ fn class_and_instance_crud_cas_mirror_move_tier_deltas_fork_evolution_and_revert
                 store: None,
                 instance_id: inst1.instance.id.clone(),
                 surface: Some(ViewSurface::Page),
-                workspace_id: None,
-                workspace_scope: None,
+                workbench_id: None,
+                workbench_scope: None,
                 container_id: None,
                 clear_container_id: None,
                 page_slug: Some("v_task_pulse".into()),
@@ -673,8 +673,8 @@ fn class_and_instance_crud_cas_mirror_move_tier_deltas_fork_evolution_and_revert
                 store: None,
                 instance_id: inst1.instance.id.clone(),
                 surface: Some(ViewSurface::Split),
-                workspace_id: None,
-                workspace_scope: None,
+                workbench_id: None,
+                workbench_scope: None,
                 container_id: None,
                 clear_container_id: None,
                 page_slug: None,
@@ -1462,7 +1462,24 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
         let pg = rec.class.page.as_ref().expect("page spec");
         assert_eq!(pg.nav, want_nav, "{cid}");
         assert_eq!(pg.detail_widget.as_deref(), want_detail, "{cid}");
+        assert_eq!(pg.aux_views.len(), 1, "{cid} must project its declared aux_view");
+        let aux = &pg.aux_views[0];
+        assert_eq!(aux.contexts, vec!["hover", "glance", "inline"], "{cid}");
+        assert!((1..=5).contains(&aux.max_rows), "{cid}");
+        assert!(!aux.tainted, "{cid}");
+        assert!(aux.capabilities.iter().any(|c| c == "ui.read"), "{cid}");
+        assert!(
+            aux.capabilities
+                .iter()
+                .all(|c| c == "ui.read" || c == "state.read" || c.starts_with("state.read:")),
+            "{cid} aux capabilities must be strictly read-only: {:?}",
+            aux.capabilities
+        );
     }
+    assert_eq!(
+        by_id["flywheel.flywheel"].class.page.as_ref().unwrap().aux_views[0].spec_ref.as_deref(),
+        Some("ui/glance.view.json")
+    );
     assert!(by_id.contains_key("views.views"), "views.views must self-list as first-class View");
     assert!(by_id.contains_key("agents.runtimes"), "secondary 1P page projected");
     assert!(!by_id.contains_key("diff.diff"), "uncompiled external-only plugin stays non-Ring-1");
@@ -1497,7 +1514,7 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
         .instance_list(&ViewInstanceListReq {
             store: None,
             class_id: None,
-            workspace_id: None,
+            workbench_id: None,
             surface: Some(ViewSurface::Page),
             lifecycle: None,
             include_closed: None,
@@ -2045,12 +2062,39 @@ fn trust_ring_taint_validation_ux_gates_link_cycles_and_view_record_5000_row_cap
         "{rec_taint_err}"
     );
 
-    // 2. MAX_VIEW_SOURCES = 1 enforced (`OD-6(A)`).
+    // 2. MAX_VIEW_SOURCES = 8 enforced (`OD-6(B)`): explicit empty, unscoped, duplicate, >8 fail; 2..=8 pass.
+    let mut empty_src = base_save_req("empty_sources", "Empty Sources");
+    empty_src.spec["sources"] = json!({});
+    empty_src.spec["atoms"] = json!([{ "kind": "text", "variant": "body", "template": "hi" }]);
+    let e_err = eng.class_save(&owner, &cfg, None, &empty_src).unwrap_err();
+    assert!(e_err.to_string().contains("empty_sources"), "{e_err}");
+
     let mut two_src = base_save_req("two_sources", "Two Sources");
     two_src.spec["sources"]["msgs"] = json!({
         "read": { "Nodes": { "tags": ["message"], "limit": 20 } }
     });
-    assert!(eng.class_save(&owner, &cfg, None, &two_src).is_err());
+    let u_err = eng.class_save(&owner, &cfg, None, &two_src).unwrap_err();
+    assert!(u_err.to_string().contains("missing_source_capability"), "{u_err}");
+    two_src.spec["capabilities"] = json!(["ui.read", "state.read:task", "state.read:message"]);
+    assert!(eng.class_save(&owner, &cfg, None, &two_src).is_ok());
+
+    let mut eight_src = base_save_req("eight_sources", "Eight Sources");
+    eight_src.spec["capabilities"] = json!(["ui.read", "state.read:task"]);
+    for i in 1..8 {
+        eight_src.spec["sources"][format!("s{i}")] = json!({
+            "capability": "state.read:task",
+            "read": { "Nodes": { "tags": ["task"], "limit": 500 } }
+        });
+    }
+    assert!(eng.class_save(&owner, &cfg, None, &eight_src).is_ok());
+    let mut nine_src = base_save_req("nine_sources", "Nine Sources");
+    nine_src.spec = eight_src.spec.clone();
+    nine_src.spec["sources"]["s8"] = json!({
+        "capability": "state.read:task",
+        "read": { "Nodes": { "tags": ["task"], "limit": 10 } }
+    });
+    let n_err = eng.class_save(&owner, &cfg, None, &nine_src).unwrap_err();
+    assert!(n_err.to_string().contains("too_many_sources"), "{n_err}");
 
     // 3. Unbounded query limit rejected (both missing and > MAX_QUERY_LIMIT).
     let mut no_limit = base_save_req("no_limit", "No Limit");
@@ -2735,7 +2779,10 @@ fn ui_document_array_commands_nodes_dag_ux_snapshot_and_default_pw_restore() {
         "schemaVersion": 1,
         "id": "views.multi_ops",
         "title": "Multi Ops",
-        "capabilities": { "capabilities": ["ui.read", "state.read:task", "state.write:view_record"] },
+        "capabilities": {
+            "capabilities": ["ui.read", "state.read:task", "state.read:metrics", "state.write:view_record"],
+            "reads": ["task", "metrics"]
+        },
         "queries": {
             "entities": { "kind": "nodes", "tags": ["task"], "limit": 50 },
             "samples": { "kind": "table", "table": "metrics", "limit": 50 }
@@ -2776,7 +2823,7 @@ fn ui_document_array_commands_nodes_dag_ux_snapshot_and_default_pw_restore() {
             {
                 "id": "btn_1",
                 "tag": "imp-button",
-                "on": { "imp-click": { "command": "views.purge" } }
+                "on": { "imp-action": { "command": "views.purge" } }
             }
         ]
     });
@@ -2791,7 +2838,8 @@ fn ui_document_array_commands_nodes_dag_ux_snapshot_and_default_pw_restore() {
         Err(ViewsError::Forbidden(_))
     ));
     doc_req.capabilities = Some(ViewCapabilityManifest {
-        capabilities: vec!["ui.read".into(), "state.read:task".into(), "state.write:view_record".into()],
+        capabilities: vec!["ui.read".into(), "state.read:task".into(), "state.read:metrics".into(), "state.write:view_record".into()],
+        reads: Some(vec!["task".into(), "metrics".into()]),
         ..Default::default()
     });
     let saved = eng.class_save(&human, &cfg, None, &doc_req).unwrap();
@@ -3016,8 +3064,8 @@ fn promoted_page_slug_guards_cross_principal_and_deletion_deregistration() {
             store: None,
             instance_id: id.into(),
             surface,
-            workspace_id: None,
-            workspace_scope: None,
+            workbench_id: None,
+            workbench_scope: None,
             container_id: None,
             clear_container_id: None,
             page_slug: slug.map(str::to_string),
@@ -3112,7 +3160,7 @@ fn promoted_page_slug_guards_cross_principal_and_deletion_deregistration() {
 
     // Shared instance lets another human promote, but blocks non-human callers.
     let mut shared_req = basic_instance_req("vc_settings", "default");
-    shared_req.workspace_scope = Some(WorkspaceScope::Shared);
+    shared_req.workbench_scope = Some(WorkbenchScope::Shared);
     let shared = eng.instance_create(&alice, &shared_req).unwrap();
     assert!(matches!(
         eng.instance_move(&agent, &mk_move(&shared.instance.id, Some(ViewSurface::Page), Some("v_shared"), None)),
@@ -3243,6 +3291,12 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
     std::fs::copy(
         src_plugins.join("flywheel/ui/glance.view.json"),
         builtin_root.join("flywheel/ui/glance.view.json"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(builtin_root.join("flywheel/ui/views")).unwrap();
+    std::fs::copy(
+        src_plugins.join("flywheel/ui/views/flywheel.view.json"),
+        builtin_root.join("flywheel/ui/views/flywheel.view.json"),
     )
     .unwrap();
     std::fs::write(builtin_root.join("workbench/ui/dist/feedback.js"), "export {};\n").unwrap();
@@ -3432,7 +3486,7 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
         .is_ok());
     let insts = eng
         .instance_list(&ViewInstanceListReq {
-            store: None, class_id: None, workspace_id: None,
+            store: None, class_id: None, workbench_id: None,
             surface: Some(ViewSurface::Page), lifecycle: None, include_closed: None, limit: Some(200),
         })
         .unwrap();
@@ -3449,11 +3503,59 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
         let err = eng.instance_create(&owner, &req).unwrap_err();
         assert!(err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{surf:?}: {err}");
     }
-    for bad_save in ["views.views", "flywheel.glance"] {
+    for bad_save in ["views.views", "flywheel.glance", "flywheel.flywheel"] {
         let err = eng.class_save(&owner, &cfg, Some(&ui_dir), &base_save_req(bad_save, "X")).unwrap_err();
         assert!(err.to_string().contains(ERR_VIEW_CLASS_BUILTIN), "{bad_save}: {err}");
     }
-    for cid in ["views.views", "flywheel.glance", "vc_local_note"] {
+    // Manifest-declared `[[ui.views]]` upgrades `flywheel.flywheel` to declarative `origin = plugin`,
+    // supports human 1-click fork to Ring 3a `vc_fw_custom` (leaving source untouched, staging later
+    // capability widening), and blocks non-human self-grant fork.
+    let fw = &by_id["flywheel.flywheel"];
+    assert_eq!(fw.class.origin, ViewOrigin::Plugin);
+    assert_eq!(fw.class.paradigm, ViewParadigm::ImpViewV1);
+    assert_eq!(fw.class.page.as_ref().unwrap().page_id, "flywheel");
+    assert_eq!(fw.class.spec["sources"].as_object().unwrap().len(), 7);
+    assert!(!by_id.contains_key("flywheel.flywheel_view"), "no duplicate from ui/views/ scan");
+    let fw_sha_before = fw.class.spec_sha256.clone();
+    let bot = Caller::new("agent:worker");
+    assert!(eng
+        .class_fork(&bot, &cfg, Some(&ui_dir), &ViewClassForkReq {
+            store: None, source_class_id: "flywheel.flywheel".into(), source_version: None,
+            new_slug: "fw_bot".into(), title: None, description: None,
+            rebind_instance_id: None, rebind_expected_version: None,
+        })
+        .is_err());
+    let fw_fork = eng
+        .class_fork(&owner, &cfg, Some(&ui_dir), &ViewClassForkReq {
+            store: None, source_class_id: "flywheel.flywheel".into(), source_version: None,
+            new_slug: "fw_custom".into(), title: Some("My Flywheel".into()), description: None,
+            rebind_instance_id: None, rebind_expected_version: None,
+        })
+        .expect("fork flywheel.flywheel");
+    assert_eq!(fw_fork.record.class.id, "vc_fw_custom");
+    assert_eq!(fw_fork.record.class.origin, ViewOrigin::User);
+    assert_eq!(fw_fork.record.class.ring, ViewTrustRing::Ring3a);
+    assert!(fw_fork.record.class.page.is_none());
+    let mut widen_caps = fw_fork.record.class.capabilities.clone();
+    widen_caps.capabilities.push("plugin.action:flywheel.control.kick_train".into());
+    let mut widen_req = base_save_req("fw_custom", "My Flywheel v2");
+    widen_req.spec = fw_fork.record.class.spec.clone();
+    widen_req.params_schema = Some(fw_fork.record.class.params_schema.clone());
+    widen_req.data_ownership = Some(fw_fork.record.class.data_ownership.clone());
+    widen_req.capabilities = Some(widen_caps);
+    widen_req.expected_version = Some(fw_fork.record.node_version);
+    widen_req.approve_widening = Some(false);
+    let widened = eng.class_save(&owner, &cfg, Some(&ui_dir), &widen_req).expect("stage widening");
+    assert!(widened.staged_for_approval, "widening must stage for approval");
+    assert_eq!(widened.record.class.lkg_version, 1);
+    assert_eq!(widened.record.class.staged_version, Some(2));
+    let fw_after = eng
+        .class_get(&cfg, Some(&ui_dir), &ViewClassGetReq {
+            store: None, class_id: "flywheel.flywheel".into(), version: None, include_revisions: None,
+        })
+        .unwrap();
+    assert_eq!(fw_after.record.class.spec_sha256, fw_sha_before);
+    for cid in ["views.views", "flywheel.glance", "flywheel.flywheel", "vc_local_note"] {
         let dp = eng
             .class_delete_plan(&cfg, Some(&ui_dir), &ViewClassDeletePlanReq {
                 store: None, class_id: cid.into(), instance_policy: None, data_policy: None, trash_ttl_ms: None,
@@ -3681,5 +3783,167 @@ fn message_single_segment_view_tag_isolated_from_views_policy_queries_and_deleti
         assert!(!node.deleted, "deleting view class must never delete {mid}");
         assert!(node.has_tag("message") && node.has_tag(tag));
         assert!(!node.tags.iter().any(|t| t.starts_with("view_data_orphaned:")));
+    }
+}
+
+#[test]
+fn imp_doc_validation_rejects_broken_wire_shapes_and_reports_hints() {
+    let store = strict_views_store();
+    let agent = Caller::agent("builder").unwrap();
+    let cfg = ViewsConfig::default();
+    let eng = ViewsEngine::new(Arc::clone(&store));
+    let tags = vec![
+        "view_record".to_string(),
+        "view:class:vc_review-queue".to_string(),
+        "view:collection:reviews".to_string(),
+    ];
+    let caps = ViewCapabilityManifest {
+        capabilities: vec![
+            "ui.read".into(),
+            "state.read:view_record".into(),
+            "state.read:view:class:vc_review-queue".into(),
+            "state.read:view:collection:reviews".into(),
+        ],
+        reads: Some(tags.clone()),
+        writes: Some(vec![]),
+        tainted: None,
+    };
+    let broken = json!({
+        "schemaVersion": 1,
+        "id": "review-queue",
+        "title": "Review Queue",
+        "params": { "relation": "all" },
+        "queries": {
+            "items": {
+                "kind": "nodes",
+                "tags": tags,
+                "limit": 100,
+                "orderBy": { "field": "updated_at", "dir": "desc" }
+            }
+        },
+        "capabilities": serde_json::to_value(&caps).unwrap(),
+        "root": {
+            "id": "root",
+            "tag": "imp-stack",
+            "children": [
+                {
+                    "id": "scope-filter",
+                    "tag": "imp-select",
+                    "bind": { "scope": "param", "key": "relation" },
+                    "props": { "ariaLabel": "Filter reviews" }
+                },
+                {
+                    "id": "total-badge",
+                    "tag": "imp-badge",
+                    "props": { "text": { "$op": "len", "args": [{ "$query": "items" }] } }
+                },
+                {
+                    "id": "empty-state",
+                    "tag": "imp-state-card",
+                    "when": { "$op": "eq", "args": [{ "$op": "len", "args": [{ "$query": "items" }] }, 0] },
+                    "props": { "kind": "empty", "heading": "Queue clear", "description": "Nothing pending." }
+                },
+                {
+                    "id": "item-list",
+                    "tag": "imp-stack",
+                    "each": {
+                        "source": { "$query": "items" },
+                        "as": "row",
+                        "key": { "$item": "row.id" },
+                        "template": {
+                            "id": "item-row",
+                            "tag": "imp-stack",
+                            "when": { "$op": "eq", "args": [{ "$param": "relation" }, "all"] },
+                            "children": [
+                                { "id": "item-link", "tag": "imp-markdown", "props": { "markdown": { "$item": "row.body.data.link_md" } } },
+                                { "id": "item-status", "tag": "imp-badge", "props": { "text": { "$item": "row.body.data.status_label" } } }
+                            ]
+                        }
+                    }
+                }
+            ]
+        }
+    });
+    let rep = validate_standalone_payload(&broken, Some(ViewParadigm::ImpDocV1), MountMode::Widget, false);
+    assert!(!rep.ok, "broken imp.doc@1 must be rejected");
+    let paths: std::collections::BTreeSet<&str> = rep.diagnostics.iter().map(|d| d.path.as_str()).collect();
+    for want in [
+        "$.params.relation",
+        "$.root.children[0].props.ariaLabel",
+        "$.root.children[1].props.text",
+        "$.root.children[2].when",
+        "$.root.children[2].props.heading",
+        "$.root.children[3].each.as",
+        "$.root.children[3].each.key",
+        "$.root.children[3].each.source",
+        "$.root.children[3].each.template.when",
+        "$.root.children[3].each.template.children[0].props.markdown",
+        "$.root.children[3].each.template.children[1].props.text",
+    ] {
+        assert!(paths.contains(want), "missing diagnostic for {want}; got {paths:?}");
+    }
+
+    let mut req = base_save_req("review-queue", "Review Queue");
+    req.paradigm = Some(ViewParadigm::ImpDocV1);
+    req.capabilities = Some(caps);
+    req.data_ownership = Some(DataOwnershipSpec::default());
+    req.spec = broken.clone();
+    let err = eng.class_save(&agent, &cfg, None, &req).expect_err("class_save must reject broken doc");
+    let msg = format!("{err:?}");
+    assert!(matches!(err, ViewsError::Invalid(_)), "{msg}");
+    assert!(msg.contains("hint:") && msg.contains("more)"), "expected multi-error summary with hints: {msg}");
+
+    let mut fixed = broken;
+    fixed["params"] = json!({ "relation": { "default": "all", "url": true } });
+    fixed["root"]["children"][0]["props"] = json!({ "aria-label": "Filter reviews" });
+    fixed["root"]["children"][1]["props"] = json!({ "text": { "$fn": "count", "args": [{ "$ref": "query.items" }] } });
+    fixed["root"]["children"][2]["when"] = json!({ "$fn": "eq", "args": [{ "$fn": "count", "args": [{ "$ref": "query.items" }] }, 0] });
+    fixed["root"]["children"][2]["props"] = json!({ "kind": "empty", "title": "Queue clear", "description": "Nothing pending." });
+    fixed["root"]["children"][3]["each"] = json!({
+        "source": { "$ref": "query.items" },
+        "key": "id",
+        "template": {
+            "id": "item-row",
+            "tag": "imp-stack",
+            "when": {
+                "$fn": "or",
+                "args": [
+                    { "$fn": "eq", "args": [{ "$ref": "param.relation" }, "all"] },
+                    { "$fn": "eq", "args": [{ "$ref": "param.relation" }, { "$ref": "item.body.data.relation" }] }
+                ]
+            },
+            "children": [
+                { "id": "item-link", "tag": "imp-markdown", "props": { "markdown": { "$ref": "item.body.data.link_md" } } },
+                { "id": "item-status", "tag": "imp-badge", "props": { "text": { "$ref": "item.body.data.status_label" } } }
+            ]
+        }
+    });
+    req.spec = fixed.clone();
+    assert!(eng.class_save(&agent, &cfg, None, &req).is_ok());
+
+    type DocEdit = fn(&mut Value);
+    let cases: &[(&str, DocEdit)] = &[
+        ("bare_form", |d| d["form"] = json!({ "x": "1" })),
+        ("non_str_param", |d| d["params"]["relation"] = json!({ "default": 3 })),
+        ("extra_param", |d| d["params"]["relation"] = json!({ "default": "all", "type": "string" })),
+        ("literal_when", |d| d["root"]["children"][2]["when"] = json!(true)),
+        ("undeclared_query", |d| d["root"]["children"][1]["props"]["text"] = json!({ "$ref": "query.nope" })),
+        ("query_rows", |d| d["root"]["children"][1]["props"]["text"] = json!({ "$ref": "query.items.rows" })),
+        ("undeclared_param", |d| d["root"]["children"][1]["props"]["text"] = json!({ "$ref": "param.nope" })),
+        ("item_outside_each", |d| d["root"]["children"][1]["props"]["text"] = json!({ "$ref": "item.id" })),
+        ("md_content", |d| d["root"]["children"][3]["each"]["template"]["children"][0]["props"] = json!({ "content": "x" })),
+        ("btn_imp_click", |d| d["root"]["children"].as_array_mut().unwrap().push(json!({ "id": "b", "tag": "imp-button", "on": { "imp-click": { "command": "q.run" } } }))),
+        ("bad_skeleton", |d| d["root"]["skeleton"] = json!("true")),
+        ("bad_url_prop", |d| d["root"]["children"].as_array_mut().unwrap().push(json!({ "id": "b", "tag": "imp-button", "props": { "href": "javascript:alert(1)" } }))),
+        ("missing_reads", |d| d["capabilities"]["reads"] = json!(["view_record"])),
+        ("bad_order_by", |d| d["queries"]["items"]["orderBy"] = json!({ "field": "created_at", "dir": "desc" })),
+        ("bad_query_kind", |d| d["queries"]["items"] = json!({ "kind": "events", "limit": 10 })),
+        ("bad_bind_debounce", |d| d["root"]["children"][0]["bind"]["debounceMs"] = json!(-5)),
+    ];
+    for (name, edit) in cases {
+        let mut d = fixed.clone();
+        edit(&mut d);
+        let r = validate_standalone_payload(&d, Some(ViewParadigm::ImpDocV1), MountMode::Widget, false);
+        assert!(!r.ok, "expected {name} to fail");
     }
 }

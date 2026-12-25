@@ -66,6 +66,14 @@ export interface ContributionContext {
 export interface ContributionSpec { readonly id: string; readonly trust?: 'first-party' | 'sandboxed'; readonly manifest: CapabilityManifest; readonly requiredCapabilities?: readonly Capability[]; readonly mount: (ctx: ContributionContext) => void | (() => void) | Promise<void | (() => void)>; }
 export interface ContributionHost { readonly signal: AbortSignal; readonly hostManifest?: CapabilityManifest; readonly allowFirstParty?: boolean; readonly tainted?: boolean; readonly dispatcher?: Dispatcher; readonly keys?: KeyEngine; readonly drivables?: DrivableRegistry; readonly webmcp?: WebMcpRegistry; readonly slots?: Readonly<Record<string, HTMLElement>>; readonly state?: UiState; readonly onError?: (err: unknown, contributionId: string) => void; }
 export interface MountedContribution { readonly id: string; readonly manifest: CapabilityManifest; isActive(): boolean; isTainted(): boolean; setTainted(tainted: boolean): void; unmount(): void; }
+export type NavPinHandler = (pageId: string, pinned: boolean, signal: AbortSignal) => Promise<unknown> | void;
+export type NavPinUndo = (signal: AbortSignal) => Promise<void> | void;
+export interface NavProvisionalPage { readonly title: string; readonly icon: string; readonly widget: string; }
+export interface NavPinOptions { readonly silent?: boolean; readonly index?: number; readonly provisional?: NavProvisionalPage; readonly commit?: (signal: AbortSignal) => Promise<NavPinUndo | void> | void; }
+export interface NavPinResult { readonly changed: boolean; readonly pinned: boolean; readonly reason?: 'unchanged' | 'last_pinned' | 'unknown'; readonly settled?: Promise<boolean>; }
+export interface NavDropTarget { readonly index: number; readonly slot: number; readonly overflow: boolean; readonly mode: 'rail' | 'bottom'; }
+export interface NavDropSession { move(clientX: number, clientY: number): NavDropTarget | null; drop(clientX: number, clientY: number): NavDropTarget | null; cancel(): void; }
+export interface NavHost { readonly pinned: ReadonlySignal<readonly string[]>; readonly unpinned?: ReadonlySignal<readonly string[]>; readonly canUnpin: ReadonlySignal<boolean>; setPinned(pageId: string, pinned: boolean, opts?: NavPinOptions): NavPinResult; beginDrop?(pageId: string, signal?: AbortSignal): NavDropSession | null; onPin?(fn: NavPinHandler, signal?: AbortSignal): () => void; }
 
 export const utf8 = new TextEncoder();
 export const unref = (t: ReturnType<typeof setTimeout>): void => { (t as unknown as { unref?: () => void }).unref?.(); };
@@ -183,7 +191,8 @@ export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: str
 }
 
 const isEx = (v: unknown): v is BindingExpr => isO(v) && (own(v, '$ref') || own(v, '$fn'));
-const CK = new Set(['method', 'args']), AK = new Set(['command', 'args']), OK = new Set(['open']);
+const CK = new Set(['method', 'args']), AK = new Set(['command', 'args']), OK = new Set(['open']), EK = new Set(['source', 'key', 'template']), RK = new Set(['$ref', 'fallback', 'format', 'unit', 'tz']), FK = new Set(['$fn', 'args']), PMK = new Set(['default', 'url']), FMK = new Set(['default', 'schema']);
+const hasD = (v: unknown, d = 0): boolean => d <= 8 && (isA(v) ? v.some((x) => hasD(x, d + 1)) : isO(v) && O.getOwnPropertyNames(v).some((k) => k[0] === '$' || hasD(v[k], d + 1)));
 const iM = (v: unknown): v is string => isS(v) && v.length <= 128 && /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(v) && v.split('.').every((s) => !isProtoKey(s));
 const hasAct = (m: CapabilityManifest, c: Capability): boolean => m === FIRST_PARTY_MANIFEST || m.capabilities.includes(c);
 const dig = (r: unknown, ps: string[]): unknown => ps.reduce<unknown>((o, k) => isA(o) && /^\d+$/.test(k) ? o[+k] : isO(o) && own(o, k) && !isProtoKey(k) ? o[k] : undefined, r);
@@ -204,14 +213,13 @@ const FNS: Record<BindingFn, (a: unknown[]) => unknown> = {
 const PK = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const BP = /^(?:on[a-z]+|innerhtml|outerhtml|srcdoc|srcset|style|sandbox|is|dataset|classlist|attributes|children|childnodes|part|shadowroot|ownerdocument|parentnode|parentelement|data-(?:pane-id|tainted|node-id|slot|skeleton|safe-work-rect|focus-layer))$/i;
 const okEx = (v: unknown, d = 0): boolean => {
-  if (!isEx(v)) return scrub(v, 8) !== U;
+  if (!isEx(v)) return scrub(v, 8) !== U && !hasD(v);
   const r = v as Record<string, unknown>;
-  if (own(r, '$ref') && own(r, '$fn')) return false;
-  if (own(r, '$ref')) return d <= 3 && okP(r['$ref'], 8, 1) && (r['fallback'] === U || scrub(r['fallback'], 8) !== U) && (r['format'] === U || isS(r['format'])) && (r['unit'] === U || isS(r['unit'])) && (r['tz'] === U || isS(r['tz']));
+  if (own(r, '$ref')) return d <= 3 && !validateKeys(r, RK) && okP(r['$ref'], 8, 1) && (r['fallback'] === U || (scrub(r['fallback'], 8) !== U && !hasD(r['fallback']))) && (r['format'] === U || isS(r['format'])) && (r['unit'] === U || isS(r['unit'])) && (r['tz'] === U || isS(r['tz']));
   const fn = r['$fn'], args = r['args'];
-  return d < 3 && isS(fn) && own(FNS, fn) && isA(args) && args.length <= 16 && args.every((x) => okEx(x, d + 1));
+  return d < 3 && !validateKeys(r, FK) && isS(fn) && own(FNS, fn) && isA(args) && args.length <= 16 && args.every((x) => okEx(x, d + 1));
 };
-const okVal = (v: unknown, d = 0): boolean => isEx(v) ? okEx(v) : iPr(v) || (d <= 8 && (isA(v) ? v.every((x) => okVal(x, d + 1)) : isO(v) && O.getOwnPropertyNames(v).every((k) => !isProtoKey(k) && (v[k] === U || okVal(v[k], d + 1)))));
+const okVal = (v: unknown, d = 0): boolean => isEx(v) ? okEx(v) : iPr(v) || (d <= 8 && (isA(v) ? v.every((x) => okVal(x, d + 1)) : isO(v) && O.getOwnPropertyNames(v).every((k) => !isProtoKey(k) && k[0] !== '$' && (v[k] === U || okVal(v[k], d + 1)))));
 const okMap = (v: unknown): v is Record<string, unknown> => isO(v) && !isEx(v) && okVal(v);
 
 export function evalBinding(e: BindingExpr, sc: Readonly<Record<string, unknown>>, d = 0): unknown {
@@ -298,20 +306,23 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
     try { reg(sp, cac.signal); cmdAc[id] = { ac: cac, sp }; return null; }
     catch { cac.abort(); if (prev) { const rac = new AbortController(); reg(prev.sp, rac.signal); cmdAc[id] = { ac: rac, sp: prev.sp }; } else delete cmdAc[id]; return ED; }
   };
-  const okN = (n: UiNode): VerifyDiagnostic | null => {
+  const okN = (n: UiNode, td = 0): VerifyDiagnostic | null => {
+    if (td > maxD) return dg('E_MAX_DEPTH', isO(n) && isS(n.id) ? n.id : U);
     if (!isO(n) || !isValidNodeId(n.id) || (n.children !== U && n.childIds !== U) ||
         (n.slot !== U && (!isS(n.slot) || isProtoKey(n.slot))) ||
         (n.props !== U && !isO(n.props))) return dg(ED, isO(n) && isS(n.id) ? n.id : undefined);
     if (!isS(n.tag) || !/^imp-[a-z][a-z0-9-]*$/.test(n.tag) || deny.test(n.tag) || (ctx.allowedTags && !ctx.allowedTags.has(n.tag))) return dg('E_DISALLOWED_TAG', n.id);
     for (const [k, v] of O.entries(n.props ?? {})) {
       if (isProtoKey(k) || !PK.test(k) || BP.test(k)) return dg(EP, n.id);
-      if (isEx(v)) { if (!okEx(v)) return dg(EB, n.id); }
+      if (isEx(v) || hasD(v)) { if (!okEx(v)) return dg(EB, n.id); }
       else if (URL_RE.test(k) && v !== null && (!isS(v) || !isSafeUrl(v))) return dg('E_UNSAFE_URL', n.id);
     }
-    if ((n.when !== U && !okEx(n.when)) ||
+    if ((n.when !== U && (!isEx(n.when) || !okEx(n.when))) ||
         (n.bind !== U && (!isO(n.bind) || (n.bind.scope !== 'form' && n.bind.scope !== 'param' && n.bind.scope !== 'local') || !okP(n.bind.key, 4) || (n.bind.debounceMs !== U && (typeof n.bind.debounceMs !== 'number' || !Number.isFinite(n.bind.debounceMs) || n.bind.debounceMs < 0)))) ||
-        (n.each !== U && (!isO(n.each) || !okEx(n.each.source))) || (n.on !== U && !isO(n.on))) return dg(EB, n.id);
-    if (n.each) { const te = okN(n.each.template); if (te) return te; }
+        (n.each !== U && (!isO(n.each) || validateKeys(n.each, EK) || !isEx(n.each.source) || !okEx(n.each.source) || (n.each.key !== U && !okP(n.each.key, 8)))) || (n.on !== U && !isO(n.on))) return dg(EB, n.id);
+    if (n.each) { const te = okN(n.each.template, td + 1); if (te) return te; }
+    if (td && n.children !== U) { if (!isA(n.children)) return dg(ED, n.id); for (const c of n.children) { const ce = okN(c, td + 1); if (ce) return ce; } }
+    if (td && n.childIds !== U && (!isA(n.childIds) || !n.childIds.every(isValidNodeId))) return dg(ED, n.id);
     for (const [e, a] of O.entries(n.on ?? {})) {
       if (!e.startsWith('imp-') || !isO(a)) return dg(EB, n.id);
       if (own(a, 'open')) {
@@ -334,11 +345,12 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
     for (const c of children ?? []) { const ce = putN(c, up); if (ce) return ce; }
     return null;
   };
+  const tD = (n?: UiNode): number => !n ? 0 : Math.max(n.each ? 1 + tD(n.each.template) : 0, ...(n.children?.map((c) => 1 + tD(c)) ?? [0]));
   const cD = (id: string, must?: 1): VerifyDiagnostic | null => {
     const [act, depth] = [new Set<string>(), dict<number>()];
     const step = (u: string, d: number): VerifyDiagnostic | null => {
       if (act.has(u)) return dg('E_CYCLE', u);
-      if (d > maxD) return dg('E_MAX_DEPTH', u);
+      if (d + tD(nodes[u]) > maxD) return dg('E_MAX_DEPTH', u);
       if ((depth[u] ?? 0) >= d) return null;
       depth[u] = d; act.add(u);
       for (const c of nodes[u]?.childIds ?? []) { const e = own(nodes, c) ? step(c, d + 1) : must ? dg('E_DANGLING_CHILD', c) : null; if (e) return e; }
@@ -347,67 +359,75 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
     return step(id, 1);
   };
   const bail = (d: VerifyDiagnostic): MountDocumentResult => (ac.abort(), { ok: false, diagnostics: [d] });
-  const fD = isO(doc.form) ? doc.form : dict<{ readonly default: JsonValue; readonly schema?: JsonSchema }>();
-  const pD = isO(doc.params) ? doc.params : dict<{ readonly default: string; readonly url?: boolean }>();
-  for (const [k, f] of O.entries(fD)) if (okP(k, 4) && isO(f)) pP(form, k.split('.'), f.default);
-  for (const [k, p] of O.entries(pD)) if (okP(k, 4) && isO(p) && isS(p.default)) param[k] = p.default;
-  if ((doc.queries !== U && !isO(doc.queries)) || (doc.commands !== U && !isA(doc.commands)) || (doc.nodes !== U && !isA(doc.nodes))) return bail(dg(ED));
+  if ((doc.form !== U && !isO(doc.form)) || (doc.params !== U && !isO(doc.params)) || (doc.queries !== U && !isO(doc.queries)) || (doc.commands !== U && !isA(doc.commands)) || (doc.nodes !== U && !isA(doc.nodes))) return bail(dg(ED));
+  const fD = doc.form ?? dict<{ readonly default: JsonValue; readonly schema?: JsonSchema }>(), pD = doc.params ?? dict<{ readonly default: string; readonly url?: boolean }>();
+  for (const [k, f] of O.entries(fD)) { if (!okP(k, 4)) return bail(dg(EB)); if (!isO(f) || !own(f, 'default') || f.default === U || validateKeys(f, FMK) || (f.schema !== U && !isO(f.schema))) return bail(dg(ED)); pP(form, k.split('.'), f.default); }
+  for (const [k, p] of O.entries(pD)) { if (!okP(k, 4)) return bail(dg(EB)); if (!isO(p) || !isS(p.default) || validateKeys(p, PMK) || (p.url !== U && typeof p.url !== 'boolean')) return bail(dg(ED)); param[k] = p.default; }
   for (const [k, q] of O.entries(doc.queries ?? {})) { const e = putQ(k, q); if (e) return bail(dg(e)); }
   for (const c of doc.commands ?? []) { const e = putC(c); if (e) return bail(dg(e)); }
   for (const n of [...(doc.nodes ?? []), ...(isS(doc.root) ? [] : [doc.root])]) { const e = putN(n); if (e) return bail(e); }
   const de = own(nodes, rid) ? cD(rid, 1) : dg('E_DANGLING_CHILD', rid);
   if (de) return bail(de);
 
-  const mD = Math.min(2048, maxN * 4);
-  let [rac, rootEl, skT, domN] = [new AbortController(), null as HTMLElement | null, undefined as ReturnType<typeof setTimeout> | undefined, 0];
-  const mk = (n: UiNode, s: Record<string, unknown>, d: number): HTMLElement => {
-    domN++;
-    const el = box.ownerDocument.createElement(n.tag);
-    el.setAttribute('data-node-id', n.id);
-    if (n.slot) el.setAttribute('data-slot', n.slot);
-    if (n.skeleton) el.setAttribute('data-skeleton', 'true');
-    el.hidden = el.inert = Boolean(n.when && !evalBinding(n.when, s));
-    for (const [k, r] of O.entries(n.props ?? {})) {
-      const v = isEx(r) ? evalBinding(r, s) : r;
-      if (v == null || v === false || (URL_RE.test(k) && (!isS(v) || !isSafeUrl(v)))) continue;
-      if (typeof v === 'object') { try { (el as unknown as Record<string, unknown>)[k] = v; } catch { /* ignore read-only DOM prop */ } }
-      else el.setAttribute(k, v === true ? '' : String(v));
-    }
+  type Up = (s: Record<string, unknown>) => void;
+  const mD = Math.min(2048, maxN * 4), sync = (): void => { if (!ac.signal.aborted && rUps.length) { const cs = sc(); for (const f of rUps) f(cs); } };
+  let [rac, rootEl, skT, domN, rUps, dirty] = [new AbortController(), null as HTMLElement | null, undefined as ReturnType<typeof setTimeout> | undefined, 0, [] as Up[], false];
+  const setP = (el: HTMLElement, k: string, v: unknown, up?: 1): void => {
+    if (v == null || v === false || (URL_RE.test(k) && (!isS(v) || !isSafeUrl(v)))) { if (up && el.getAttribute(k) !== null) el.removeAttribute(k); }
+    else if (typeof v === 'object') { try { (el as unknown as Record<string, unknown>)[k] = v; } catch { /* ignore read-only DOM prop */ } }
+    else { const sv = v === true ? '' : String(v); if (!up || el.getAttribute(k) !== sv) el.setAttribute(k, sv); }
+  };
+  const mk = (n: UiNode, s: Record<string, unknown>, d: number, ups: Up[]): HTMLElement => {
+    domN++; const el = box.ownerDocument.createElement(n.tag), dp: [string, BindingExpr][] = [];
+    el.setAttribute('data-node-id', n.id); if (n.slot) el.setAttribute('data-slot', n.slot); if (n.skeleton) el.setAttribute('data-skeleton', 'true');
+    for (const [k, r] of O.entries(n.props ?? {})) if (isEx(r)) dp.push([k, r]); else setP(el, k, r);
+    const ap = (cs: Record<string, unknown>, up?: 1): void => { if (n.when) el.hidden = el.inert = !evalBinding(n.when, cs); for (const [k, r] of dp) setP(el, k, evalBinding(r, cs), up); };
+    ap(s); if (n.when || dp.length) ups.push((cs) => ap(cs, 1));
     if (n.bind) {
-      const [b, kp] = [n.bind, n.bind.key.split('.')];
-      const sg = b.scope === 'local' ? gState.local('persisted', `${did}:${b.key}`, b.default ?? null)
-        : b.scope === 'param' && own(pD, b.key) && pD[b.key]?.url ? gState.local('url', b.key, String(b.default ?? param[b.key] ?? '')) : null;
-      const v = sg ? sg.value : (b.scope === 'form' ? dig(form, kp) : own(param, b.key) ? param[b.key] : undefined) ?? b.default;
+      const [b, kp] = [n.bind, n.bind.key.split('.')], isP = b.scope === 'param';
+      const sg = b.scope === 'local' ? gState.local('persisted', `${did}:${b.key}`, b.default ?? null) : isP && own(pD, b.key) && pD[b.key]?.url ? gState.local('url', b.key, String(b.default ?? param[b.key] ?? '')) : null;
+      const v = sg && !(eff.tainted && isP) ? sg.value : (b.scope === 'form' ? dig(form, kp) : own(param, b.key) ? param[b.key] : U) ?? b.default;
+      if (isP && sg && v != null && param[b.key] !== String(v)) { param[b.key] = String(v); dirty = true; }
       if (v != null) el.setAttribute('value', String(v));
       let dbt: ReturnType<typeof setTimeout> | undefined;
       const apply = (nx: unknown): void => {
-        if (b.scope === 'form') { const sh = own(fD, b.key) ? fD[b.key]?.schema : undefined; if (!sh || !validateJsonSchema(sh, nx)) pP(form, kp, nx); }
-        else if (sg) { if (!eff.tainted) sg.value = b.scope === 'param' ? String(nx ?? '') : nx as JsonValue; }
-        else param[b.key] = String(nx ?? '');
+        if (b.scope === 'form') { const sh = own(fD, b.key) ? fD[b.key]?.schema : U; if (sh && validateJsonSchema(sh, nx)) return; pP(form, kp, nx); }
+        else if (isP) { const sv = String(nx ?? ''); param[b.key] = sv; if (sg && !eff.tainted) sg.value = sv; }
+        else if (sg && !eff.tainted) sg.value = nx as JsonValue; else return;
+        sync();
       };
       if (b.debounceMs && b.debounceMs > 0) rac.signal.addEventListener('abort', () => clearTimeout(dbt), { once: true });
       el.addEventListener('imp-change', (e) => {
-        const nx = scrub((e as CustomEvent).detail?.value, 8); if (nx === U) return;
+        const nx = e.target && e.target !== el ? U : scrub((e as CustomEvent).detail?.value, 8); if (nx === U) return;
         if (b.debounceMs && b.debounceMs > 0 && nx !== '') { clearTimeout(dbt); dbt = setTimeout(() => apply(nx), b.debounceMs); unref(dbt); } else { clearTimeout(dbt); apply(nx); }
       }, { signal: rac.signal });
     }
     for (const [en, a] of O.entries(n.on ?? {})) el.addEventListener(en, (e) => {
-      const es = { ...s, event: sanitizeRecord((e as CustomEvent).detail) };
+      const es = { ...s, ...sc(), event: sanitizeRecord((e as CustomEvent).detail) };
       if (a.open) {
         const it = !ac.signal.aborted && typeof ctx.open === 'function' && !checkCapabilities(eff, ['ui.navigate']) ? scrub(ev(a.open, es), 0, 1) as JsonObject | undefined : undefined;
         if (it) { try { void Promise.resolve(ctx.open!(it)).catch(() => {}); } catch { /* ignore host open throw */ } }
       } else if (a.command) void disp.dispatch(a.command, ev(a.args ?? {}, es) as Record<string, unknown>, { source: 'mount', target: el, manifest: eff, signal: ac.signal });
     }, { signal: rac.signal });
     if (d < maxD && domN < mD) {
-      if (n.each) { const xs = evalBinding(n.each.source, s); if (isA(xs)) for (const it of xs.slice(0, Math.min(200, maxN))) { if (domN >= mD) break; el.appendChild(mk(n.each.template, { ...s, item: it }, d + 1)); } }
-      else for (const c of n.childIds ?? []) { if (domN >= mD) break; if (own(nodes, c)) el.appendChild(mk(nodes[c]!, s, d + 1)); }
+      if (n.each) {
+        const ea = n.each; let pv: unknown[] | null = null, eu: [unknown, Up[]][] = [], ee: HTMLElement[] = [], en = 0;
+        const fill = (cs: Record<string, unknown>, up?: 1): void => {
+          const raw = evalBinding(ea.source, cs), xs = isA(raw) ? raw.slice(0, Math.min(200, maxN)) : [];
+          if (up && pv?.length === xs.length && pv.every((x, i) => x === xs[i])) { const b0 = domN; for (const [it, iu] of eu) { const is = { ...cs, item: it }; for (const f of iu) f(is); } en += domN - b0; return; }
+          for (const k of ee) k.remove(); domN -= en; const b0 = domN; ee = []; eu = []; pv = xs;
+          for (const it of xs) { if (domN >= mD) break; const iu: Up[] = [], k = mk(ea.template, { ...cs, item: it }, d + 1, iu); ee.push(k); eu.push([it, iu]); el.appendChild(k); }
+          en = domN - b0;
+        };
+        fill(s); ups.push((cs) => fill(cs, 1));
+      } else for (const c of n.children ?? (n.childIds ?? []).flatMap((i) => own(nodes, i) ? [nodes[i]!] : [])) { if (domN >= mD) break; el.appendChild(mk(c, s, d + 1, ups)); }
     }
     return el;
   };
   const uS = (): void => { for (const k of O.keys(nodes)) if (nodes[k]!.skeleton) nodes[k] = { ...nodes[k]!, skeleton: false }; draw(); };
   const draw = (): void => {
     if (ac.signal.aborted || !own(nodes, rid)) return;
-    rac.abort(); rac = new AbortController(); domN = 0; rootEl = mk(nodes[rid]!, sc(), 1); box.replaceChildren(rootEl);
+    rac.abort(); rac = new AbortController(); domN = 0; rUps = []; dirty = false; rootEl = mk(nodes[rid]!, sc(), 1, rUps); if (dirty) sync(); box.replaceChildren(rootEl);
     if (skT === U && O.keys(nodes).some((k) => nodes[k]!.skeleton)) { skT = setTimeout(() => { skT = undefined; uS(); }, 30_000); unref(skT); }
   };
   const stop = (): void => { clearTimeout(skT); skT = undefined; rac.abort(); ac.abort(); box.replaceChildren(); };

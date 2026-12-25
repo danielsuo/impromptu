@@ -14381,6 +14381,7 @@ fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
 
     for required in [
         "ui/glance.view.json",
+        "ui/views/flywheel.view.json",
         "plugin.toml",
         "ui/dist/flywheel_glance_render.js",
         "ui/dist/flywheel_health_render.js",
@@ -14427,6 +14428,32 @@ fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
     assert!(manifest_raw.contains("size_slots = [\"sm\", \"md\"]"));
     assert!(manifest_raw.contains("optional_features = [\"redact_locked\"]"));
     assert!(manifest_raw.contains("spec_ref = \"ui/glance.view.json\""));
+    assert!(manifest_raw.contains("[[ui.views]]"));
+    assert!(manifest_raw.contains("spec_ref = \"ui/views/flywheel.view.json\""));
+    let fw_view: serde_json::Value =
+        serde_json::from_slice(find("ui/views/flywheel.view.json")).expect("parse flywheel.view.json");
+    assert_eq!(fw_view["v"], json!(1));
+    assert_eq!(fw_view["id"], json!("flywheel"));
+    assert_eq!(fw_view["layout"], json!("split"));
+    let fw_sources = fw_view["sources"].as_object().expect("flywheel sources");
+    assert!((2..=8).contains(&fw_sources.len()), "sources={}", fw_sources.len());
+    for (name, src) in fw_sources {
+        assert_eq!(src["capability"], json!("state.read:flywheel"), "{name}");
+        let lim = src.pointer("/rpc/limit").and_then(|v| v.as_u64()).expect("rpc.limit");
+        assert!((1..=500).contains(&lim), "{name} limit={lim}");
+    }
+    assert_eq!(fw_view.pointer("/actions/reset_breaker/door"), Some(&json!("one_way")));
+    assert!(fw_view.pointer("/actions/reset_breaker/confirm/blast_radius").is_some());
+    for act in ["triage_accept", "triage_defer", "triage_reject", "triage_reopen"] {
+        assert_eq!(
+            fw_view.pointer(&format!("/actions/{act}/args")),
+            Some(&json!({
+                "binding_id": "$selected.binding_id",
+                "expected_revision": "$selected.expected_revision",
+            })),
+            "{act} must bind binding_id and expected_revision for CAS",
+        );
+    }
 }
 
 #[tokio::test]

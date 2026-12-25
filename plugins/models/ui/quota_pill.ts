@@ -191,6 +191,87 @@ function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
   return b.reasonText;
 }
 
+export interface QuotaAuxViewRow {
+  readonly key: string;
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly badge: string;
+  readonly tone: QuotaTone;
+  readonly meterPct?: number | null;
+  readonly params: Readonly<Record<string, string>>;
+}
+
+export interface QuotaAuxViewSnapshot {
+  readonly state: 'ready' | 'loading' | 'empty' | 'offline';
+  readonly title: string;
+  readonly badge?: string;
+  readonly badgeTone?: QuotaTone;
+  readonly kpi?: string;
+  readonly kpiTone?: 'ok' | 'warn' | 'danger';
+  readonly sub?: string;
+  readonly rows?: readonly QuotaAuxViewRow[];
+  readonly totalRows?: number;
+  readonly emptyText?: string;
+  readonly actionLabel: string;
+}
+
+function pillHeaderBadge(p: QuotaPillState): { readonly text: string; readonly tone: QuotaTone } | null {
+  const pct = p.capProximityPct !== null && p.health !== 'blocked' ? formatCompactPct(p.capProximityPct) : null;
+  if (p.severity === 'danger') {
+    return {
+      tone: 'danger',
+      text: p.health === 'blocked' ? 'Blocked' : p.health === 'exhausted' ? 'Exhausted' : pct ? `${pct} · Critical` : 'Critical',
+    };
+  }
+  if (p.severity === 'warn') return { tone: 'warn', text: pct ? `${pct} · High` : 'Low' };
+  if (p.severity === 'stale') return { tone: 'neutral', text: 'Stale' };
+  if (p.health === 'unmetered') return { tone: 'neutral', text: 'Unmetered' };
+  if (pct !== null) return { tone: 'ok', text: pct };
+  if (p.hasStale) return { tone: 'neutral', text: 'Stale' };
+  return p.totalBuckets > 0 ? { tone: 'neutral', text: MISSING_VALUE } : null;
+}
+
+function bucketMeterPct(b: ProjectedBucket, p: QuotaPillState): number | null {
+  if (b.isUnmetered) return null;
+  const pd = usePluginDial(b, p) ? b.dial : null;
+  return pd ? pd.proximityPct : b.capProximityPct ?? (b.remainingPct !== null && !b.windowExpired ? Math.max(0, 100 - b.remainingPct) : null);
+}
+
+const quotaEmptyText = (p: QuotaPillState): string =>
+  p.dialMode === 'plugin' && p.dialSource
+    ? `No active pools reported for ${p.dialSource}.`
+    : 'No model quota pools configured yet.';
+
+/** Projects a `QuotaSnapshot` into a `<= 5`-row auxiliary view aligned with `models.quota_pill`. */
+export function buildQuotaAuxSnapshot(
+  snap: QuotaSnapshot | null,
+  opts?: { readonly offline?: boolean },
+): QuotaAuxViewSnapshot {
+  const off = !!opts?.offline, actionLabel = 'Open Quota';
+  if (!snap) {
+    return { state: off ? 'offline' : 'loading', title: 'Quota', emptyText: off ? 'Quota unavailable offline.' : 'Loading quota…', actionLabel };
+  }
+  const p = snap.pill, hb = pillHeaderBadge(p), t = p.tone;
+  const rows: QuotaAuxViewRow[] = p.popoverBuckets.slice(0, 5).map((b) => {
+    const s = popoverRowSubtitle(b, p);
+    return {
+      key: b.bucketKey, label: b.displayName, ...(s ? { subtitle: s } : {}),
+      badge: statusBadgeLabel(b, p), tone: statusBadgeTone(b, p),
+      meterPct: bucketMeterPct(b, p),
+      params: b.scopeCategory === 'shared-slot' ? { tab: 'slots', focus: b.bucketKey } : { tab: 'slots' },
+    };
+  });
+  return {
+    state: rows.length ? 'ready' : 'empty',
+    title: p.windowLabel ? `Quota · ${p.windowLabel}` : 'Quota',
+    ...(hb ? { badge: hb.text, badgeTone: off && hb.tone === 'ok' ? 'neutral' : hb.tone } : off ? { badge: 'Offline', badgeTone: 'neutral' } : {}),
+    kpi: p.headlineText || MISSING_VALUE,
+    ...(t === 'ok' || t === 'warn' || t === 'danger' ? { kpiTone: t } : {}),
+    ...(p.subheadlineText ? { sub: p.subheadlineText } : {}),
+    rows, totalRows: p.totalBuckets, emptyText: quotaEmptyText(p), actionLabel,
+  };
+}
+
 function createMarkerSvg(doc: Document, marker: QuotaMarker): SVGSVGElement | null {
   if (marker === 'none') return null;
   const svg = svgEl(doc, 'svg', { viewBox: '0 0 10 10', width: '9', height: '9', 'data-part': 'marker-glyph' });
@@ -388,10 +469,18 @@ export class ImpModelsQuotaPill extends ImpElement {
           });
           return;
         }
-        const tab = bucket.poolKind === 'slot' ? 'slots' : 'models';
-        const params = Object.freeze({ view: 'quota', tab, focus: bucket.bucketKey });
+        const params = Object.freeze(
+          bucket.scopeCategory === 'shared-slot'
+            ? { view: 'quota', tab: 'slots', focus: bucket.bucketKey }
+            : { view: 'quota', tab: 'slots' },
+        );
         const url = buildQuotaViewUrl(params);
-        this.emit<QuotaNavigateDetail>('imp-quota-navigate', { url, view: 'quota', params, pool: bucket.bucketKey });
+        this.emit<QuotaNavigateDetail>('imp-quota-navigate', {
+          url,
+          view: 'quota',
+          params,
+          ...(bucket.scopeCategory === 'shared-slot' ? { pool: bucket.bucketKey } : {}),
+        });
       },
       { signal },
     );
@@ -575,6 +664,7 @@ export class ImpModelsQuotaPill extends ImpElement {
     const popover = doc.createElement('imp-popover') as ImpPopover;
     popover.placement = resolveAuxPlacement(this);
     popover.dataset['impAux'] = 'hover';
+    popover.dataset['auxFor'] = 'quota';
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-label', 'Model quota summary');
     popover.setAttribute('data-part', 'popover');
@@ -670,12 +760,8 @@ export class ImpModelsQuotaPill extends ImpElement {
       if (rowBadge.textContent !== rowLabel) rowBadge.textContent = rowLabel;
 
       const plugDial = usePluginDial(bucket, curPill) ? bucket.dial : null;
-      const meterPct =
-        plugDial !== null ? plugDial.proximityPct
-        : bucket.capProximityPct !== null ? bucket.capProximityPct
-        : bucket.remainingPct !== null && !bucket.windowExpired ? Math.max(0, 100 - bucket.remainingPct)
-        : null;
-      if (meterPct !== null && !bucket.isUnmetered) {
+      const meterPct = bucketMeterPct(bucket, curPill);
+      if (meterPct !== null) {
         let meter = entry.meter;
         if (!meter) {
           meter = doc.createElement('imp-meter') as ImpMeter;
@@ -875,42 +961,11 @@ export class ImpModelsQuotaPill extends ImpElement {
     }
 
     const badge = this.#headerBadge!;
-    const winPctText =
-      pill.capProximityPct !== null && pill.health !== 'blocked'
-        ? formatCompactPct(pill.capProximityPct)
-        : null;
-    if (pill.severity === 'danger') {
+    const hb = pillHeaderBadge(pill);
+    if (hb) {
       badge.hidden = false;
-      badge.setAttribute('tone', 'danger');
-      badge.textContent =
-        pill.health === 'blocked' ? 'Blocked'
-        : pill.health === 'exhausted' ? 'Exhausted'
-        : winPctText ? `${winPctText} · Critical`
-        : 'Critical';
-    } else if (pill.severity === 'warn') {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'warn');
-      badge.textContent = winPctText ? `${winPctText} · High` : 'Low';
-    } else if (pill.severity === 'stale') {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'neutral');
-      badge.textContent = 'Stale';
-    } else if (pill.health === 'unmetered') {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'neutral');
-      badge.textContent = 'Unmetered';
-    } else if (winPctText !== null) {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'ok');
-      badge.textContent = winPctText;
-    } else if (pill.hasStale) {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'neutral');
-      badge.textContent = 'Stale';
-    } else if (pill.totalBuckets > 0) {
-      badge.hidden = false;
-      badge.setAttribute('tone', 'neutral');
-      badge.textContent = MISSING_VALUE;
+      badge.setAttribute('tone', hb.tone);
+      badge.textContent = hb.text;
     } else {
       badge.hidden = true;
     }
@@ -937,10 +992,7 @@ export class ImpModelsQuotaPill extends ImpElement {
       }
       list.hidden = true;
       empty.hidden = false;
-      empty.textContent =
-        pill.dialMode === 'plugin' && pill.dialSource
-          ? `No active pools reported for ${pill.dialSource}.`
-          : 'No model quota pools configured yet.';
+      empty.textContent = quotaEmptyText(pill);
       return;
     }
 
@@ -949,17 +1001,12 @@ export class ImpModelsQuotaPill extends ImpElement {
     const nextSig = JSON.stringify(
       pill.popoverBuckets.map((b) => {
         const pd = usePluginDial(b, pill) ? b.dial : null;
-        const meterPct =
-          pd !== null ? pd.proximityPct
-          : b.capProximityPct !== null ? b.capProximityPct
-          : b.remainingPct !== null && !b.windowExpired ? Math.max(0, 100 - b.remainingPct)
-          : null;
         return [
           b.bucketKey, b.displayName, b.health, b.constraints.map((c) => c.kind).join('+'), b.poolKind,
           popoverRowSubtitle(b, pill),
           statusBadgeTone(b, pill),
           statusBadgeLabel(b, pill),
-          !b.isUnmetered ? meterPct : null,
+          bucketMeterPct(b, pill),
           pd ? [pd.source, pd.warnPct, pd.dangerPct, pd.targetUrl, pd.targetParams, pd.targetPool] : null,
         ];
       }),

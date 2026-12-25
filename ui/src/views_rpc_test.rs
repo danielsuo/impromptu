@@ -1,6 +1,7 @@
 use super::*;
 use crate::device_auth::DeviceAuthContext;
 use crate::ui_construct::clamp_view_spec_value_read_only;
+use crate::view_compiler::UiRoot;
 
 #[test]
 fn confined_file_rejects_traversal_dotfiles_ext_and_symlinks() {
@@ -62,6 +63,8 @@ fn compile_render_enforces_taint_and_is_side_effect_free() {
         frozen: false,
         mode: MountMode::Widget,
         ui_dir: None,
+        rpc_payloads: BTreeMap::new(),
+        param_overrides: BTreeMap::new(),
     })
     .unwrap_or_else(|e| panic!("compile failed {}: {}", e.0, e.1));
     assert_eq!(out["tainted"], json!(true));
@@ -79,6 +82,8 @@ fn compile_render_enforces_taint_and_is_side_effect_free() {
         frozen: false,
         mode: MountMode::Widget,
         ui_dir: None,
+        rpc_payloads: BTreeMap::new(),
+        param_overrides: BTreeMap::new(),
     })
     .expect_err("tainted frame must fail closed");
     assert_eq!(frame_err.0, StatusCode::FORBIDDEN);
@@ -155,6 +160,9 @@ fn caller_gate_and_private_headers() {
     assert_eq!(map_rpc_err("rpc error -32603: page_slug 'v_x' is already claimed by live view_instance 'vi_1'".into(), true).0, StatusCode::CONFLICT);
     assert_eq!(map_rpc_err("rpc error -32603: view_class 'vc_x' is 'trashed' (restore before saving new revisions)".into(), true).0, StatusCode::CONFLICT);
     assert_eq!(map_rpc_err("rpc error -32603: unsupported_surface: surface 'page'".into(), true).0, StatusCode::BAD_REQUEST);
+    for code in ["E_UNSAFE_URL", "E_DISALLOWED_TAG", "E_CYCLE", "E_DANGLING_CHILD", "E_DUPLICATE_ID", "E_PROTO_KEY", "E_INVALID_BINDING"] {
+        assert_eq!(map_rpc_err(format!("rpc error -32603: {code}: bad doc"), true).0, StatusCode::BAD_REQUEST, "{code}");
+    }
 }
 
 #[test]
@@ -214,7 +222,10 @@ fn promoted_pages_isolation_stamp_and_graduation_clamping() {
     let ptags = &["view_instance", "view:surface:page", "status:active"];
     put("human:alice", "vi_a", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "page_slug": "v_alice", "page_nav": "primary", "order": 1 } }));
     put("human:bob", "vi_b", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "page_slug": "v_bob", "page_nav": "none", "order": 2 } }));
-    put("human:bob", "vi_sh", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "workspace_scope": "shared", "page_slug": "v_shared", "page_nav": "none", "order": 3 } }));
+    put("human:bob", "vi_sh", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "workbench_scope": "shared", "page_slug": "v_shared", "page_nav": "none", "order": 3 } }));
+    put("human:bob", "vi_leg_sh", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "workspace_scope": "shared", "page_slug": "v_leg_shared", "page_nav": "none", "order": 5 } }));
+    put("human:bob", "vi_leg_priv", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "workbench_scope": "personal", "workspace_scope": "shared", "page_slug": "v_leg_priv", "page_nav": "none", "order": 6 } }));
+    put("human:bob", "vi_leg_bad", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "workbench_scope": 42, "workspace_scope": "shared", "page_slug": "v_leg_bad", "page_nav": "none", "order": 7 } }));
     put("agent:bot", "vi_ag", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "placement": { "page_slug": "v_agent", "page_nav": "none", "order": 4 } }));
     put("human:alice", "vi_det", ptags, json!({ "class_id": "vc_ops", "lifecycle": "active", "surface": "page", "detached_snapshot": { "badge": "frozen" }, "placement": { "page_slug": "v_det" } }));
     put("human:alice", "vi_dead", ptags, json!({ "class_id": "vc_dead", "lifecycle": "active", "surface": "page", "placement": { "page_slug": "v_dead" } }));
@@ -225,9 +236,9 @@ fn promoted_pages_isolation_stamp_and_graduation_clamping() {
     let ids = |cp: Option<&Path>, who: &str| -> Vec<String> {
         collect_promoted_view_pages(&store, cp, who).into_iter().map(|p| p.id).collect()
     };
-    assert_eq!(ids(None, "human:alice"), vec!["v_alice", "v_shared", "v_agent"]);
-    assert_eq!(ids(Some(&mu_cfg), "human:alice"), vec!["v_alice", "v_shared"]);
-    assert_eq!(ids(Some(&mu_cfg), "human:bob"), vec!["v_bob", "v_shared"]);
+    assert_eq!(ids(None, "human:alice"), vec!["v_alice", "v_shared", "v_agent", "v_leg_shared"]);
+    assert_eq!(ids(Some(&mu_cfg), "human:alice"), vec!["v_alice", "v_shared", "v_leg_shared"]);
+    assert_eq!(ids(Some(&mu_cfg), "human:bob"), vec!["v_bob", "v_shared", "v_leg_shared", "v_leg_priv", "v_leg_bad"]);
     assert!(ids(Some(&mu_cfg), "").is_empty());
 
     // Trashing backing class flips stamp and immediately drops all its promoted pages.
@@ -311,6 +322,7 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
         active_path: path.to_path_buf(),
         target_store: st.clone(),
         target_path: path.to_path_buf(),
+        rev_fence: None,
         cold,
     };
     let mk_req = |st: &Store, path: &Path, kind: ViewsListKind, viewer: &str, params: &Map<String, Value>, fast_ok: bool| {
@@ -417,7 +429,7 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
         .unwrap_or_else(|e| panic!("{}", e.1));
     store_list_cache_entry(
         req_a.list_key.clone(),
-        ViewsListEntry { store_uid: uid.clone(), db_stamp: tdb, node_sig: sig, write_epoch: ep, payload: cached.clone(), cached_at: Instant::now() },
+        ViewsListEntry { store_uid: uid.clone(), db_stamp: *tdb, node_sig: sig, write_epoch: ep, payload: cached.clone(), cached_at: Instant::now() },
     );
 
     // Unrelated commit keeps tier-2 list hit and skips config re-parse; viewer "b" misses.
@@ -466,7 +478,11 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
     let sa = compute_viewer_etag_scope(&scfg, &ha, None);
     let sb = compute_viewer_etag_scope(&scfg, &hb, None);
     let sc = compute_viewer_etag_scope(&scfg, &hc, None);
-    let r1 = views_etag_response(&Method::GET, &ha, "default", &uid, &sa, cached.clone());
+    let views_resp = |hdrs: &HeaderMap, sid: &str, suid: &str, vscope: &str, body: EncodedPayload| {
+        let et = crate::rev_table::format_domain_rev_etag("views", suid, vscope, 1, 0, sid);
+        crate::server::build_private_weak_etag_response(&Method::GET, hdrs, et, body.raw, body.gzip)
+    };
+    let r1 = views_resp(&ha, "default", &uid, &sa, cached.clone());
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(r1.headers().get(header::CACHE_CONTROL).unwrap(), "private, no-cache");
     let etag = r1.headers().get(header::ETAG).unwrap().clone();
@@ -474,11 +490,11 @@ fn views_config_and_list_cache_isolation_and_invalidation() {
     for h in [&mut ha, &mut hb, &mut hc] {
         h.insert(header::IF_NONE_MATCH, etag.clone());
     }
-    assert_eq!(views_etag_response(&Method::GET, &ha, "default", &uid, &sa, cached.clone()).status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(views_etag_response(&Method::GET, &hb, "default", &uid, &sb, cached.clone()).status(), StatusCode::OK);
-    assert_eq!(views_etag_response(&Method::GET, &hc, "default", &uid, &sc, cached.clone()).status(), StatusCode::OK);
-    assert_eq!(views_etag_response(&Method::GET, &ha, "other", &uid, &sa, cached.clone()).status(), StatusCode::OK);
-    assert_eq!(views_etag_response(&Method::GET, &ha, "default", "uid-2", &sa, cached).status(), StatusCode::OK);
+    assert_eq!(views_resp(&ha, "default", &uid, &sa, cached.clone()).status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(views_resp(&hb, "default", &uid, &sb, cached.clone()).status(), StatusCode::OK);
+    assert_eq!(views_resp(&hc, "default", &uid, &sc, cached.clone()).status(), StatusCode::OK);
+    assert_eq!(views_resp(&ha, "other", &uid, &sa, cached.clone()).status(), StatusCode::OK);
+    assert_eq!(views_resp(&ha, "default", "uid-2", &sa, cached).status(), StatusCode::OK);
 
     // Fresh SQLite handles (no prior ensure_table on backend): introspected Bool(Int) and
     // Json(Text) decode cleanly for primary and secondary (same_store == false) stores,
@@ -578,7 +594,7 @@ fn projected_page_views_merge_is_host_authoritative_and_validates_get_query() {
             "id": "vp_alpha_board",
             "class_id": "alpha.board",
             "surface": "page",
-            "placement": { "workspace_id": "default", "page_slug": "board", "page_nav": "primary", "order": 20 },
+            "placement": { "workbench_id": "default", "page_slug": "board", "page_nav": "primary", "order": 20 },
             "lifecycle": "active",
         }
     });
@@ -628,6 +644,18 @@ fn projected_page_views_merge_is_host_authoritative_and_validates_get_query() {
     let mut only_grid = Map::new();
     only_grid.insert("surface".into(), json!("grid"));
     assert_eq!(pages::merge_projected_instances(None, &snap, &only_grid)["instances"], json!([]));
+
+    let wb_params = build_list_params(
+        ViewsListKind::Instances,
+        &HashMap::from([("workbench_id".into(), "ops".into()), ("workspace_id".into(), "default".into())]),
+    )
+    .unwrap_or_else(|e| panic!("build_list_params failed: {}: {}", e.0, e.1));
+    assert_eq!(wb_params.get("workbench_id"), Some(&json!("ops")));
+    assert!(!wb_params.contains_key("workspace_id"));
+    assert_eq!(pages::merge_projected_instances(None, &snap, &wb_params)["instances"], json!([]));
+    let mut def_wb = Map::new();
+    def_wb.insert("workbench_id".into(), json!("default"));
+    assert_eq!(pages::merge_projected_instances(None, &snap, &def_wb)["instances"].as_array().unwrap().len(), 1);
 
     let ok_get = pages::projected_class_get_response(
         &proj_cls,
@@ -816,4 +844,393 @@ fn project_enabled_page_views_discovers_prebuilt_specs_widgets_and_dedupes_store
     let snap2 = pages::project_enabled_page_views(&store, &db_path, &rc, &scfg, &ov, Some(&ui_dir));
     assert_ne!(snap.digest, snap2.digest);
     assert!(snap2.find_class("vc_second").is_some());
+}
+
+#[test]
+fn manifest_ui_views_compiles_multi_source_containers_and_clamps_taint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("store.db");
+    let store = impromptu_store::open_store_path(&db_path).expect("open store");
+    let spec = json!({
+        "v": 1,
+        "id": "ops",
+        "title": "Ops",
+        "layout": "split",
+        "params": {
+            "tab": { "type": "string", "default": "triage", "url": true },
+            "scope": { "type": "string", "default": "", "url": true }
+        },
+        "capabilities": [
+            "ui.read",
+            "ui.select",
+            "state.read:flywheel",
+            "plugin.action:flywheel.control.pause_dispatch",
+            "plugin.action:flywheel.control.reset_breaker"
+        ],
+        "sources": {
+            "verdict": {
+                "capability": "state.read:flywheel",
+                "rpc": { "endpoint": "/api/flywheel/dashboard", "rows_path": "verdict", "limit": 1 }
+            },
+            "attention": {
+                "capability": "state.read:flywheel",
+                "rpc": { "endpoint": "/api/flywheel/dashboard", "rows_path": "attention_items", "limit": 2 },
+                "where": [{ "path": "$row.title", "op": "contains", "value": "$params.scope" }]
+            }
+        },
+        "actions": {
+            "pause": {
+                "label": "Pause",
+                "door": "two_way",
+                "capability": "plugin.action:flywheel.control.pause_dispatch",
+                "target": "rpc:flywheel:control:pause_dispatch"
+            },
+            "reset": {
+                "label": "Reset",
+                "door": "one_way",
+                "capability": "plugin.action:flywheel.control.reset_breaker",
+                "target": "rpc:flywheel:control:reset_breaker",
+                "confirm": {
+                    "title": "Reset?",
+                    "summary": "Clear breaker.",
+                    "blast_radius": "Active store.",
+                    "confirm_label": "Reset",
+                    "tone": "danger"
+                }
+            }
+        },
+        "atoms": [
+            { "kind": "text", "id": "banner", "region": "main", "variant": "banner", "source": "verdict", "value_path": "$row.headline", "template": "Idle" },
+            { "kind": "section", "id": "kpis", "region": "main", "title": "Overview", "layout": "grid", "atoms": [
+                { "kind": "metric_chip", "id": "k1", "label": "Needs you", "source": "verdict", "agg": "sum", "value_path": "$row.needs_you_count", "unit": "items", "explain": "Open", "empty_label": "—" }
+            ] },
+            { "kind": "tabs", "id": "bands", "region": "main", "param": "tab", "default_tab": "triage", "tabs": [
+                { "id": "triage", "label": "Triage", "atoms": [
+                    { "kind": "table", "id": "tbl", "source": "attention", "row_key": "$row.subject", "select_as": "selected", "empty_label": "None", "columns": [
+                        { "key": "title", "label": "Item", "path": "$row.title" }
+                    ] }
+                ] },
+                { "id": "ops", "label": "Ops", "atoms": [
+                    { "kind": "action_bar", "id": "bar", "label": "Controls", "items": [
+                        { "action_id": "pause", "variant": "primary" },
+                        { "action_id": "reset", "variant": "danger" }
+                    ] }
+                ] }
+            ] },
+            { "kind": "kv", "id": "detail", "region": "detail", "bind": "$selected", "title": "Detail", "fields": [
+                { "label": "Title", "path": "$selected.title", "empty_label": "—" }
+            ] }
+        ]
+    });
+    let rpc_payloads = BTreeMap::from([
+        ("verdict".into(), json!({ "verdict": { "headline": "1 item needs you", "needs_you_count": 1 } })),
+        ("attention".into(), json!({ "attention_items": [
+            { "subject": "a", "title": "Alpha bug" },
+            { "subject": "b", "title": "Beta bug" },
+            { "subject": "c", "title": "Alpha two" },
+            { "subject": "d", "title": "Alpha three" }
+        ] })),
+    ]);
+    let overrides = render::parse_render_param_overrides(
+        Some(r#"{"scope":"alpha","tab":"ops","__proto__":"x","unknown":"y"}"#),
+        &spec,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.1));
+    assert_eq!(overrides.len(), 2);
+    let out = compile_render_payload(&store, RenderInput {
+        doc_id: "ops".into(),
+        paradigm: "imp.view@1".into(),
+        spec: spec.clone(),
+        spec_sha256: "0".repeat(64),
+        version: 1,
+        class_tainted: false,
+        read_only: false,
+        frozen: false,
+        mode: MountMode::Widget,
+        ui_dir: None,
+        rpc_payloads: rpc_payloads.clone(),
+        param_overrides: overrides,
+    })
+    .unwrap_or_else(|e| panic!("{}", e.1));
+    let rows = out.pointer("/ui_document/form/src_attention/default").and_then(Value::as_array).unwrap();
+    assert_eq!(rows.len(), 2, "filtered + capped by rpc.limit=2: {rows:?}");
+    let cmds = out.pointer("/ui_document/commands").and_then(Value::as_array).unwrap();
+    assert_eq!(cmds.len(), 2);
+    assert!(
+        cmds.iter().any(|c| c["id"] == "act.reset" && c["door"] == "one-way" && c["confirm"]["title"] == "Reset?"),
+        "expected act.reset one-way command with confirm: {cmds:?}"
+    );
+    let doc_txt = out["ui_document"].to_string();
+    assert!(!doc_txt.contains("\"imp-confirm-gate\""), "never emit raw imp-confirm-gate");
+    assert!(doc_txt.contains("\"imp-tabs\"") && doc_txt.contains("\"imp-section\"") && doc_txt.contains("\"action-bar\""));
+
+    let tainted = compile_render_payload(&store, RenderInput {
+        doc_id: "ops".into(),
+        paradigm: "imp.view@1".into(),
+        spec,
+        spec_sha256: "0".repeat(64),
+        version: 1,
+        class_tainted: true,
+        read_only: false,
+        frozen: false,
+        mode: MountMode::Widget,
+        ui_dir: None,
+        rpc_payloads,
+        param_overrides: BTreeMap::new(),
+    })
+    .unwrap_or_else(|e| panic!("{}", e.1));
+    assert_eq!(tainted["tainted"], json!(true));
+    assert!(tainted.pointer("/ui_document/commands").and_then(Value::as_array).is_none_or(Vec::is_empty));
+    assert_eq!(
+        tainted.pointer("/ui_document/capabilities/capabilities"),
+        Some(&json!(["state.read:flywheel", "ui.read"]))
+    );
+
+    assert!(render::reject_duplicate_save_keys(br#"{"spec":{"sources":{"a":{},"a":{}}}}"#).is_err());
+
+    // Embedded `[[ui.views]]` upgrades page to `origin = "plugin"` + `imp.view@1` and omits when disabled.
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+    static DEMO_ASSETS: &[(&str, &[u8])] = &[
+        ("plugin.toml", b"name = \"demo\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"impromptu-demo\"]\n[ui]\nentry = \"ui/dist/index.js\"\n[[ui.pages]]\nid = \"demo\"\ntitle = \"Demo\"\ndescription = \"Demo\"\nicon = \"box\"\nnav = \"primary\"\nnav_order = 60\ndefault_priority = 60\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"demo.main\"\nparams = [\"window\"]\n[[ui.views]]\nid = \"demo\"\npage = \"demo\"\nparadigm = \"imp.view@1\"\nspec_ref = \"ui/views/demo.view.json\"\n"),
+        ("ui/dist/index.js", b"export {};\n"),
+        ("ui/views/demo.view.json", br#"{"v":1,"id":"demo","title":"Demo","capabilities":["ui.read"],"atoms":[{"kind":"text","variant":"body","template":"Hello"}]}"#),
+    ];
+    let mut scfg = ServerConfig::new(&db_path).with_embedded_plugin_assets([
+        crate::EmbeddedPluginAssetPack { plugin: "demo", assets: DEMO_ASSETS },
+    ]);
+    scfg.config_path = Some(cfg_path.clone());
+    let rc = crate::services::UiReadCache::new();
+    let ov = crate::asset_pack::UiAssetOverlay::default();
+    let p_snap = pages::project_enabled_page_views(&store, &db_path, &rc, &scfg, &ov, None);
+    let demo = p_snap.find_class("demo.demo").expect("demo.demo projected");
+    assert_eq!(demo.pointer("/class/origin"), Some(&json!("plugin")));
+    assert_eq!(demo.pointer("/class/paradigm"), Some(&json!("imp.view@1")));
+    assert_eq!(demo.pointer("/class/page/page_id"), Some(&json!("demo")));
+    assert!(demo.pointer("/class/params_schema/window").is_some());
+    assert!(p_snap.find_class("demo.demo_view").is_none());
+    std::fs::write(&cfg_path, "[plugins.demo]\nenabled = false\n").unwrap();
+    rc.invalidate_mvp_plugins();
+    let p_off = pages::project_enabled_page_views(&store, &db_path, &rc, &scfg, &ov, None);
+    assert!(p_off.find_class("demo.demo").is_none());
+}
+
+#[tokio::test]
+async fn views_rpc_multistore_render_and_triage_action_guards() {
+    use agent_test_common::http::raw_http;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let p_dir = tmp.path().join("primary");
+    let s_dir = tmp.path().join("secondary");
+    let views_dir = tmp.path().join("plugins/views");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&s_dir).unwrap();
+    write_views_manifest(&views_dir, "[\"impromptu-views\"]", "scope = \"store\"\n");
+    let p_db = p_dir.join("store.db");
+    let s_db = s_dir.join("store.db");
+    let cfg_path = tmp.path().join("config.toml");
+    let user_cfg_path = tmp.path().join("user.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.views]
+enabled = true
+
+[plugins.flywheel]
+enabled = true
+
+[[plugins.flywheel.executors]]
+id = "impromptu"
+kind = "impromptu"
+
+[[plugins.flywheel.executors]]
+id = "ExternalRunner"
+kind = "external"
+
+[[plugins.flywheel.sources]]
+id = "ext_src"
+kind = "external"
+executor = "ExternalRunner"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &user_cfg_path,
+        r#"
+[[plugins.flywheel.executors]]
+id = "OverlayExt"
+kind = "external"
+"#,
+    )
+    .unwrap();
+
+    let now = impromptu_store::epoch_now_ms();
+    let seed_b = |st: &Store, id: &str, rev: &str, src: &str, state: &str, exec: Option<&str>, exec_id: Option<&str>| {
+        let ts = if state == "accepted" {
+            json!({ "state": "accepted", "accepted_by": "human:owner", "accepted_at": now, "accepted_revision": rev })
+        } else {
+            json!({ "state": "pending" })
+        };
+        let mut body = json!({
+            "binding_id": id,
+            "source_name": src,
+            "source_item_id": id,
+            "dedup_key": format!("{src}:{id}"),
+            "item_kind": "issue",
+            "author": "reporter",
+            "trusted_author": false,
+            "title": format!("Item {id}"),
+            "body": "Details",
+            "priority": 1,
+            "revision_fingerprint": rev,
+            "triage_state": ts,
+            "execution_phase": if state == "accepted" { "queued" } else { "awaiting_triage" },
+            "progress_comment_key": format!("k:{id}"),
+            "metadata": {},
+            "created_at_ms": now,
+            "updated_at_ms": now,
+        });
+        if let Some(e) = exec { body["executor_name"] = json!(e); }
+        if let Some(eid) = exec_id { body["execution_id"] = json!(eid); }
+        let t_tag = format!("triage:{state}");
+        let s_tag = format!("source:{src}");
+        put_node(st, id, &["flywheel_binding", &t_tag, &s_tag], body);
+    };
+
+    let caller = impromptu_store::human_caller();
+    let primary = impromptu_store::open_store_path(&p_db).unwrap();
+    let secondary = impromptu_store::open_store_path(&s_db).unwrap();
+    primary.table_put(&caller, &make_views_record(&views_dir, true), None, false).unwrap();
+    secondary.table_put(&caller, &make_views_record(&views_dir, true), None, false).unwrap();
+    seed_b(&primary, "flywheel_binding:p-local", "fp-p-local", "health:arch", "pending", Some("impromptu"), None);
+    seed_b(&primary, "flywheel_binding:p-fixing", "fp-p-fix", "health:arch", "accepted", Some("impromptu"), Some("task-p1"));
+    seed_b(&secondary, "flywheel_binding:s-local", "fp-s-local", "health:arch", "pending", Some("impromptu"), None);
+    seed_b(&secondary, "flywheel_binding:s-ext-pending", "fp-s-ext-p", "health:arch", "pending", Some("ExternalRunner"), None);
+    seed_b(&secondary, "flywheel_binding:s-ext-active", "fp-s-ext-a", "health:arch", "accepted", Some("ExternalRunner"), Some("ext-99"));
+    seed_b(&secondary, "flywheel_binding:s-src-ext", "fp-s-src", "ext_src", "pending", None, None);
+    drop((primary, secondary));
+
+    static FW_ASSETS: &[(&str, &[u8])] = &[
+        ("plugin.toml", b"name = \"flywheel\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"impromptu-flywheel\"]\n[ui]\nentry = \"ui/dist/index.js\"\n[[ui.pages]]\nid = \"flywheel\"\ntitle = \"Flywheel\"\ndescription = \"FW\"\nicon = \"pinwheel\"\nnav = \"primary\"\nnav_order = 50\ndefault_priority = 50\nmode = \"module\"\nlayout = \"pane\"\nwidget = \"flywheel.main\"\n[[ui.views]]\nid = \"flywheel\"\npage = \"flywheel\"\nparadigm = \"imp.view@1\"\nspec_ref = \"ui/views/flywheel.view.json\"\n"),
+        ("ui/dist/index.js", b"export {};\n"),
+        ("ui/views/flywheel.view.json", br#"{"v":1,"id":"flywheel","title":"Flywheel","layout":"split","capabilities":["ui.read","ui.select","state.read:flywheel","plugin.action:flywheel.triage.accept","plugin.action:flywheel.triage.defer","plugin.action:flywheel.triage.reject","plugin.action:flywheel.triage.reopen"],"sources":{"attention":{"capability":"state.read:flywheel","rpc":{"endpoint":"/api/flywheel/dashboard","rows_path":"attention_items","limit":50}},"auto_fixing":{"capability":"state.read:flywheel","rpc":{"endpoint":"/api/flywheel/dashboard","rows_path":"auto_fixing","limit":50}}},"actions":{"triage_accept":{"label":"Accept","door":"two_way","capability":"plugin.action:flywheel.triage.accept","target":"rpc:flywheel:triage:accept","args":{"binding_id":"$selected.binding_id","expected_revision":"$selected.expected_revision"}},"triage_reject":{"label":"Dismiss","door":"two_way","capability":"plugin.action:flywheel.triage.reject","target":"rpc:flywheel:triage:reject","args":{"binding_id":"$selected.binding_id","expected_revision":"$selected.expected_revision"}}},"atoms":[{"kind":"list","id":"triage_list","region":"main","source":"attention","row_key":"$row.subject","primary":"$row.title","select_as":"selected","empty_label":"None"},{"kind":"list","id":"fix_list","region":"main","source":"auto_fixing","row_key":"$row.subject","primary":"$row.title","select_as":"selected","empty_label":"None"},{"kind":"kv","id":"detail","region":"detail","bind":"$selected","title":"Detail","fields":[{"label":"Binding","path":"$selected.binding_id","empty_label":"-"}]}]}"#),
+    ];
+
+    let tok = "views-ms-test-secret";
+    let auth = format!("Bearer {tok}");
+    let mut cfg = ServerConfig::new(&p_db)
+        .with_store("secondary", &s_db)
+        .with_embedded_plugin_assets([crate::EmbeddedPluginAssetPack { plugin: "flywheel", assets: FW_ASSETS }]);
+    cfg.port = 0;
+    cfg.poll_ms = 25;
+    cfg.auth_token = Some(tok.into());
+    cfg.config_path = Some(cfg_path.clone());
+    cfg.user_config_path = Some(user_cfg_path.clone());
+    let srv = crate::start_server(cfg).await.expect("start_server");
+    let addr = srv.addr();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let get_hdrs = [("Authorization", auth.as_str())];
+    let post_hdrs = [
+        ("Authorization", auth.as_str()),
+        ("Origin", origin.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+
+    let render_json = |path: &'static str| async move {
+        let r = raw_http(addr, "GET", path, &get_hdrs, None).await;
+        assert_eq!(r.status, 200, "GET {path}: {}", r.body());
+        serde_json::from_str::<Value>(r.body()).unwrap()
+    };
+
+    // Primary render projects expected_revision on attention_items & auto_fixing, and data-row-key on imp-list.
+    let p_ren = render_json("/api/views/render?class_id=flywheel.flywheel").await;
+    let p_doc_str = p_ren["ui_document"].to_string();
+    assert!(p_doc_str.contains("\"data-row-key\":\"subject\""), "imp-list must emit data-row-key: {p_doc_str}");
+    let p_attn = p_ren.pointer("/ui_document/form/src_attention/default").and_then(Value::as_array).unwrap();
+    assert_eq!(p_attn.len(), 1, "primary attention: {p_attn:?}");
+    assert_eq!(p_attn[0]["binding_id"], "flywheel_binding:p-local");
+    assert_eq!(p_attn[0]["expected_revision"], "fp-p-local");
+    let p_fix = p_ren.pointer("/ui_document/form/src_auto_fixing/default").and_then(Value::as_array).unwrap();
+    assert_eq!(p_fix.len(), 1, "primary auto_fixing: {p_fix:?}");
+    assert_eq!(p_fix[0]["expected_revision"], "fp-p-fix");
+
+    // Non-primary mounted store hydrates secondary's RPC snapshot (not dropped via store_path as store_id).
+    let s_ren = render_json("/api/views/render?class_id=flywheel.flywheel&store_id=secondary").await;
+    let s_attn = s_ren.pointer("/ui_document/form/src_attention/default").and_then(Value::as_array).unwrap();
+    assert_eq!(s_attn.len(), 3, "secondary attention: {s_attn:?}");
+    let s_loc = s_attn.iter().find(|r| r["binding_id"] == "flywheel_binding:s-local").expect("s-local");
+    assert_eq!(s_loc["expected_revision"], "fp-s-local");
+
+    let post_act = |path: &'static str, body: Value| async move {
+        let raw = body.to_string();
+        raw_http(addr, "POST", path, &post_hdrs, Some(&raw)).await
+    };
+
+    // Non-primary POST /api/views/action forwards store_id="secondary" (never filesystem path).
+    let no_rev = post_act("/api/views/action?store_id=secondary", json!({
+        "class_id": "flywheel.flywheel", "method": "flywheel.triage.accept", "door": "two-way",
+        "args": { "binding_id": "flywheel_binding:s-local" },
+    })).await;
+    assert_eq!(no_rev.status, 400, "{}", no_rev.body());
+    assert!(no_rev.body().contains("expected_revision"), "expected CAS error, got: {}", no_rev.body());
+
+    let local_ok = post_act("/api/views/action?store_id=secondary", json!({
+        "class_id": "flywheel.flywheel", "method": "flywheel.triage.accept", "door": "two-way",
+        "args": { "binding_id": "flywheel_binding:s-local", "expected_revision": "fp-s-local" },
+    })).await;
+    assert_eq!(local_ok.status, 503, "local accept should reach flywheel RPC (not 400/403): {}", local_ok.body());
+
+    // External-executor triage accept/reject enforce E_OFFLINE_ONE_WAY and confirmed one-way.
+    for (label, method, args) in [
+        ("bound external accept", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-ext-pending", "expected_revision": "fp-s-ext-p" })),
+        ("requested external accept", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-local", "expected_revision": "fp-s-local", "executor": "externalrunner" })),
+        ("overlay external accept", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-local", "expected_revision": "fp-s-local", "executor": "OverlayExt" })),
+        ("source-default external accept", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-src-ext", "expected_revision": "fp-s-src" })),
+        ("active external accept w/ local override", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-ext-active", "expected_revision": "fp-s-ext-a", "executor": "impromptu" })),
+        ("active external reject", "flywheel.triage.reject", json!({ "binding_id": "flywheel_binding:s-ext-active", "expected_revision": "fp-s-ext-a" })),
+    ] {
+        let off = post_act("/api/views/action?store_id=secondary", json!({
+            "class_id": "flywheel.flywheel", "method": method, "door": "two-way", "offline": true, "args": args,
+        })).await;
+        assert_eq!(off.status, 403, "{label} offline: {}", off.body());
+        assert!(off.body().contains("E_OFFLINE_ONE_WAY"), "{label} offline: {}", off.body());
+
+        let tw = post_act("/api/views/action?store_id=secondary", json!({
+            "class_id": "flywheel.flywheel", "method": method, "door": "two-way", "confirmed": true, "args": args,
+        })).await;
+        assert_eq!(tw.status, 403, "{label} two-way: {}", tw.body());
+        assert!(tw.body().contains("E_CAPABILITY_DENIED"), "{label} two-way: {}", tw.body());
+
+        let conf = post_act("/api/views/action?store_id=secondary", json!({
+            "class_id": "flywheel.flywheel", "method": method, "door": "one-way", "confirmed": true, "args": args,
+        })).await;
+        assert_eq!(conf.status, 503, "{label} confirmed one-way should reach RPC: {}", conf.body());
+    }
+
+    // Re-targeting undispatched external binding to local, or rejecting undispatched external binding, stays two-way.
+    for (label, method, args) in [
+        ("retarget pending to local", "flywheel.triage.accept", json!({ "binding_id": "flywheel_binding:s-ext-pending", "expected_revision": "fp-s-ext-p", "executor": "impromptu" })),
+        ("reject undispatched external", "flywheel.triage.reject", json!({ "binding_id": "flywheel_binding:s-ext-pending", "expected_revision": "fp-s-ext-p" })),
+    ] {
+        let r = post_act("/api/views/action?store_id=secondary", json!({
+            "class_id": "flywheel.flywheel", "method": method, "door": "two-way", "args": args,
+        })).await;
+        assert_eq!(r.status, 503, "{label} should pass as two-way: {}", r.body());
+    }
+
+    // Switching active store to secondary still routes explicit ?store_id=default to primary.
+    let sw = post_act("/api/store", json!({ "path": s_db.to_string_lossy() })).await;
+    assert_eq!(sw.status, 200, "switch store: {}", sw.body());
+    let p_after = render_json("/api/views/render?class_id=flywheel.flywheel&store_id=default").await;
+    let p_after_attn = p_after.pointer("/ui_document/form/src_attention/default").and_then(Value::as_array).unwrap();
+    assert_eq!(p_after_attn.len(), 1, "explicit default after switch: {p_after_attn:?}");
+    assert_eq!(p_after_attn[0]["binding_id"], "flywheel_binding:p-local");
+
+    // Corrupt user overlay config fails closed instead of silently treating external executors as two-way.
+    std::fs::write(&user_cfg_path, "[[plugins.flywheel.executors\nbroken =").unwrap();
+    let bad_cfg = post_act("/api/views/action?store_id=secondary", json!({
+        "class_id": "flywheel.flywheel", "method": "flywheel.triage.accept", "door": "two-way",
+        "args": { "binding_id": "flywheel_binding:s-local", "expected_revision": "fp-s-local", "executor": "OverlayExt" },
+    })).await;
+    assert_eq!(bad_cfg.status, 500, "corrupt overlay must fail closed: {}", bad_cfg.body());
 }

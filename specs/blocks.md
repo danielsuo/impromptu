@@ -54,7 +54,7 @@ Pair with `ui/SPEC.md`, [`workbench.md`](workbench.md),
     one typed wire (`core::rpc` v1), and one domain-free `Store`. Even `Turn` is
     a `Plugin` plus `RunDriver` (`plugins/turn/src/lib.rs`). The UI layer
     already ships a domain-free rendering engine
-    (`ui/theme -> ui/core -> ui/components`), yet its workspace plane remains
+    (`ui/theme -> ui/core -> ui/components`), yet its workbench plane remains
     hardcoded and client-centric (`plugins/workbench/ui/shell.ts`). Blocks apply
     the exact same microkernel pattern to the UI plane without inventing a
     second runtime or giving first-party blocks private APIs.
@@ -77,7 +77,7 @@ Pair with `ui/SPEC.md`, [`workbench.md`](workbench.md),
     `block <-> agent` / `agent <-> human`. *(c)* **Clean identity, state, and
     lifecycle** (§5): four-level identity, four-way state separation,
     `owns_trigger` cron reaping, non-blanking double-buffered reload with
-    last-known-good (LKG) recovery, and personal/shared revisioned workspaces.
+    last-known-good (LKG) recovery, and personal/shared revisioned workbenches.
     *(d)* **Trust, doors, and offline continuity** (§6): strict two-tier browser
     isolation mapped to concentric trust rings, three-variant `DoorClass`,
     capability-widening diffs, `ProofReceipt`, `imp-ui-v2` IndexedDB (IDB)
@@ -220,7 +220,7 @@ first-party units.
 | **`Model` / `model/complete` + `tools/*`** (`plugins/turn/src/turn/model.rs`) | **UI Paradigm** (`imp.module@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `imp.stream.{pty,bytes}@1`). | **Structural dual.** Bilateral versioned contract; `core::rpc` + JSON Schema is the "zeroth" (headless) paradigm for agents. |
 | **`Actor` & `waiting:<target>`** (`actors.rs`, `waiting.rs`, `contract.rs`) | `human:<id>` + `HumanSurfaceProfile` + host-derived `ActorInterface` (dual of `rpc/methods` / `tools/list`); `waiting:human:<id>` paired with `Inbox` and `turn.parked`. | **Same actor graph.** Zero new actor primitive. |
 | **`core::rpc` v1** (`core/src/rpc/{mod,schema}.rs`, `InprocFactory`, `HostRpcRegistrar`) | `blocks/*` control plane (1P in-proc and 3P OOP share one wire), `blocks/render` streaming (`done: false`), reverse RPCs (`blocks/state_patch`, `blocks/request_open`, `ui/prompt`), `rpc/methods`, `rpc/cancel`. | **Same protocol**, reusing `MethodSpec`, `validate_json_schema`, and `check_schema_compatible`. |
-| **Typed `Store`** (`plugins/store/`, [`store.md`](store.md)) | `block`, `workspace`, and `actor_profile` `TypedNode`s; `placed_in`, `opened_from`, `owns_trigger`, `follows_selection`, `aggregates`, `derived_from` `TypedEdge`s; CAS `version`; `op_dedupe`; `ProtectedWrites`; `*scratch*`. | **Same substrate.** Zero new domain files in `plugins/store/src/`. |
+| **Typed `Store`** (`plugins/store/`, [`store.md`](store.md)) | `block`, `workbench`, and `actor_profile` `TypedNode`s; `placed_in`, `opened_from`, `owns_trigger`, `follows_selection`, `aggregates`, `derived_from` `TypedEdge`s; CAS `version`; `op_dedupe`; `ProtectedWrites`; `*scratch*`. | **Same substrate.** Zero new domain files in `plugins/store/src/`. |
 | **`Tape`** (`plugins/tape/`) | Execution traces, `block.error` / friction telemetry, repair-turn diagnostics, and replay — never mixed into `block.state` or chat nodes ([`app-host-contract.md`](app-host-contract.md) §4). | **Same separation.** |
 | **`core::stack`** (`[[stack]]`, `core/src/stack.rs`) | Layered `base -> org -> user` block manifests, layouts, themes, and opener overrides delivered server-side with zero mobile app rebuild ([`mobile-native.md`](mobile-native.md)). | **Same mechanism.** |
 
@@ -291,7 +291,7 @@ belong strictly in `ui/`, `plugins/workbench/`, and `mobile/`:
 | `PluginManifest.contracts` (`core/src/plugin/manifest_parse.rs`) | Rejects any entry where `*ver != CORE_PLUGIN_RPC_VERSION` (`1`). | **Never** place paradigm versions in top-level `contracts`; version paradigms (`min_version`/`max_version`) inside `[[ui.blocks.representations]]` and `blocks/catalog`. |
 | `Capability` (`core/src/plugin/protocol.rs`) | Closed enum containing `Capability::Widgets` (`"widgets"`), no `"blocks"`. | Gate OOP block registration on `Capability::Widgets` (plus `EventsEmit`, `Tables`, `ToolsInvoke` as needed); enforce fine-grained `CapabilityManifest` rules in `plugins/services/` + `ui/src/`. |
 | `EntityScope` (`core/src/contracts.rs`) | Closed enum `{ Agent, Store }`. | Attach server-resident block providers at `EntityScope::Store` (outliving any single turn); attach agent-facing `block_*` tools and `block://` emit routing at `EntityScope::Agent`. |
-| `is_reserved_core_table` (`core/src/plugin/validate.rs`) | Reserves `windows`, `panes`, `oop_widgets`, `oop_layouts`, `plugins` (not `blocks`). | Store `block`, `workspace`, and `actor_profile` as `TypedNode`s in `nodes` (already reserved, indexed, CAS-versioned, `PatchNode`-capable, `GraphSchemaRegistry`-validated, and IDB-synced). |
+| `is_reserved_core_table` (`core/src/plugin/validate.rs`) | Reserves `windows`, `panes`, `oop_widgets`, `oop_layouts`, `plugins` (not `blocks`). | Store `block`, `workbench`, and `actor_profile` as `TypedNode`s in `nodes` (already reserved, indexed, CAS-versioned, `PatchNode`-capable, `GraphSchemaRegistry`-validated, and IDB-synced). |
 | `PluginBuilder` / `PluginChildHandle` / `HostRpcRegistrar` (`core/src/plugin/{builder,supervisor}.rs`) | Already exposes `rpc_{method,stream_method,notify_method}`, `request_stream`, and `HostBridges.extra_rpcs`. | Wrap `request_stream` in `PluginHost::call_rpc_stream` and register `blocks/state_patch`, `blocks/request_open`, and `ui/prompt` in `plugins/services/src/plugin_host/lifecycle.rs`. |
 | `validate_hello_methods_against` (`core/src/rpc/schema.rs`) | Checks `HelloReply.methods` via `check_schema_compatible(base, cur, dir)` (note argument ordering). | Reuse `MethodSpec` and `validate_json_schema` directly; pin `check_schema_compatible` parameter-order directionality in unit tests for block-method evolution. |
 | `imp/src/cli/ui*` (`ui.rs`, `ui/check.rs`, `ui/init.rs`, `imp/tests/cli_ui_test.rs`) | References `/widget_frame` and `window.IMP_WIDGET` in `imp ui schema`/`check`/`init-widget`. | Runtime `/widget_frame` removal in `ui/` needs `0` `imp/` edits. Updating CLI schema/check/scaffolding (or adding `imp ui block`) is a **separate, optional** owner-approved PR/CL (`IMPROMPTU_OWNER_APPROVED_CORE=1`). |
@@ -317,7 +317,7 @@ open standards, open-source systems, or published literature:
 | **A2UI v1.0 (Apache-2.0)** | Macro/inference -> transport split (mirrors `ViewSpec -> UiDocument`), preference-ordered `catalogId` negotiation, separated data model; optional `a2ui@1` adapter in M4. | Replacing `ViewSpec`/`UiDocument` (lacks `Store` `QuerySpec`, `DoorClass`, `unit`/`explain`). |
 | **Shopify Remote DOM** | Principle that host-owned component rendering beats raw HTML for theming and accessibility. | Extra Web Worker DOM-polyfill runtime (`imp.doc@1` + `imp.frame@1` cover both poles). |
 | **Plan 9 `acme(4)` & `plumber(4)`** | Same-substrate UI (`core::rpc` + `Store`), decoupled opener rules, lazy launch with hold-until-ready delivery, explicit unhandled error. | Untyped text-only byte files. |
-| **GNU Emacs (buffers/modes/frames/server)** | `BlockInstance` (buffer, `0`-window detached) / `ViewAttachment` (window) / `Workspace` (frame) / `Client` (terminal); simultaneous GUI + TTY; 1 `BlockKind` + `N` `[[groups]]` and `Func` hooks. | Single-threaded shared-memory image without isolation. |
+| **GNU Emacs (buffers/modes/frames/server)** | `BlockInstance` (buffer, `0`-window detached) / `ViewAttachment` (window) / `Workbench` (frame) / `Client` (terminal); simultaneous GUI + TTY; 1 `BlockKind` + `N` `[[groups]]` and `Func` hooks. | Single-threaded shared-memory image without isolation. |
 | **Self / Smalltalk Morphic (UIST '95)** | Reified inspectable structure (`UiDocument`, `drivable`), reified layout (`LayoutDocument`), live editing (`ui_construct`, `[Fix with Impromptu]`), calm motion. | Shared mutable object image with no sandbox boundary. |
 | **VS Code Custom Editors & Webviews** | 1-model / `N`-view lifecycle, `default`/`option` opener priority, lazy activation, host-owned undo/redo (`doors.ts`), serialized state over unbounded keep-alive. | Extension-authored `<meta>` CSP and untyped `postMessage`. |
 | **Jupyter MIME Bundles, Comms & Widgets** | Multi-representation offers, non-persisted `transient` metadata, model/view split, out-of-JSON binary channel, immediate close on unknown target. | Fire-and-forget-only comms, volatile kernel-only state, client-installed JS extension coupling. |
@@ -521,7 +521,7 @@ export interface HumanSurfaceProfile { // Store TypedNode: actor_profile
   exclude_paradigms: string[];
   prefer_semantic_text: boolean;       // functional preference, not AT label
   opener_overrides: Record<string, string>; // matcher key -> BlockKind
-  default_workspace_id?: string;
+  default_workbench_id?: string;
   attention_policy: {
     dnd?: boolean;
     max_interrupt_class?: InterruptClass;
@@ -618,7 +618,7 @@ version clamping, and MCP Apps / A2UI capability intersection. It runs per
 |---|---|---|---|
 | `human:alice` (desktop) | `Owner` · `DeviceScope::Owner` · `Directive` | `imp.module@1` (`lg`, dense split, keyboard; `imp.stream.pty@1` for shells) | Full edit/split/opener bindings; exposes live `annotate_region`, `review_diff`, `approve` (incl. Tier 3), `selection[human:alice]`. |
 | `human:alice` (phone / offline / widget) | `Owner` · `ReadOnly` or `glance` (or offline) | `imp.view@1` (`sm` card or `glance` redacted; `imp.markdown@1` fallback) | Read-only (or offline-queued `two_way` on `Owner` phone); `approve` hidden on `ReadOnly`/offline; live canvas calls park or degrade to `form`. |
-| `human:bob` (mobile touch) | `Member` · `Request` (`MultiUser`) | `imp.view@1` (`sm`, dark, `nav-stack`, `>= 44 px` touch, own workspace) | Role-scoped comment/review/request actions; exposes `pick_rows`, `review_diff` (fallback `form`); **cannot** expose or resolve `Owner`-only gates. |
+| `human:bob` (mobile touch) | `Member` · `Request` (`MultiUser`) | `imp.view@1` (`sm`, dark, `nav-stack`, `>= 44 px` touch, own workbench) | Role-scoped comment/review/request actions; exposes `pick_rows`, `review_diff` (fallback `form`); **cannot** expose or resolve `Owner`-only gates. |
 | `human:carol` (semantic-text / voice / CLI) | `Admin` · `Request` (or `Owner` if listed) | `imp.view@1` or `imp.markdown@1` (`prefer_semantic_text`) + `Speech2Text` | Semantic ARIA/text + voice-dictated replies; skips opaque `imp.frame@1`/PTY; exposes `markdown_prompt`, `form`, `review` (no canvas-only calls). |
 | `agent:worker-1` (headless) | `Agent` · `UntrustedData` (clamped by `TrustedContext`) | *(none / `0` UI)* — `blocks/call` + `StoreEvent`s | Calls `visibility ∋ "model"` methods via `block_call`; reads authorized `selection[principal]`; calls humans via `ActorInterface` (§4.4). |
 
@@ -656,7 +656,7 @@ Widgets preserve all four core design choices inside the unified Block model:
     capability badges stay legible. Keep the promotion ladder unmistakable:
     *Ephemeral chat preview (`preview`/`constructing`) -> Verified `ViewSpec`
     artifact (`ui_construct` -> `widgets/<id>.view.json` / `spec_ref`) -> Pinned
-    `BlockInstance` in a saved `workspace` pane* (replacing retired
+    `BlockInstance` in a saved `workbench` pane* (replacing retired
     `POST /api/windows`).
 
 **Size slots & starter gallery (Slice 1, M3):** `imp.view@1` adds explicit
@@ -762,7 +762,7 @@ Existing `plugin/hello`, `config/reload`, `event/handle`, `event/observe`,
 unchanged.
 
 **Three-lane ordering (no head-of-line blocking):** *(a)* per-instance and
-per-workspace serialized FIFO for state-mutating calls, layout edits, and
+per-workbench serialized FIFO for state-mutating calls, layout edits, and
 ordered input; *(b)* bounded concurrent lane for `read` calls and
 `blocks/render` streams; *(c)* non-blocking control/reply lane for `rpc/cancel`,
 `ui/prompt` responses, `drive_reply`, and `plugin/shutdown`.
@@ -778,11 +778,11 @@ ordered input; *(b)* bounded concurrent lane for `read` calls and
         `/api/plugins/widgets/{plugin}/{kind}/action`; supports `client_op_id` +
         `op_dedupe`), `GET /api/blocks/{id}/render`, and
         `POST /api/blocks/open`.
-    -   `GET|PATCH /api/workspaces/{id}` (CAS on `Node.version`; supports atomic
-        multi-block create + place).
+    -   `GET|PATCH /api/workbenches/{id}` (CAS on `Node.version`; supports
+        atomic multi-block create + place).
     -   `GET /api/actors/{principal}/interface` (caller-filtered
         `ActorInterface`, §4.4).
--   **SSE `/api/events`:** Reuse `store_event` (for `block`, `workspace`, and
+-   **SSE `/api/events`:** Reuse `store_event` (for `block`, `workbench`, and
     `actor_profile` deltas), `plugin_status` (enriched with `next_retry_at_ms`,
     `latched_error`, and split `host_message`/`plugin_detail`),
     `frontend_reload`, and `ui_drive_req`, plus `block_catalog`
@@ -858,7 +858,7 @@ ordered input; *(b)* bounded concurrent lane for `read` calls and
         and records an `opened_from` `TypedEdge`; `decline` advances to the next
         candidate; `refuse` halts immediately with an explicit error (no silent
         fallback on policy refusal); zero matches returns `E_NO_OPENER`. Nothing
-        flashes in the workspace until accepted. First migration target: replace
+        flashes in the workbench until accepted. First migration target: replace
         `swarm.feed`'s bespoke `aux://` reader dialog
         (`plugins/swarm/ui/message_body.ts`) with a `knowledge.viewer` opener.
 2.  **Two-tier selection & shared context (zero `Store` spam):**
@@ -893,14 +893,14 @@ ordered input; *(b)* bounded concurrent lane for `read` calls and
         absolute; cross-instance transfers require a gesture-gated Zone A broker
         (`ImpHost` share).
 4.  **Three composition modes (no nested window managers):**
-    -   *Macro (spatial):* host-owned workspace tree.
+    -   *Macro (spatial):* host-owned workbench tree.
     -   *Micro (dataflow):* shared `Store` graph + `TypedEdge`s (`opened_from`,
         `follows_selection`, `aggregates`, `owns_trigger`, `derived_from`).
         Multi-source dashboards compose via an explicit headless aggregator
         block (or scheduled `cron` writer) feeding 1-source glanceable blocks.
     -   *Inline embed -> pin:* Omni-Chat embeds a `block_id` (or ephemeral
         `imp.view@1` preview) with 1-tap `[Allow & Pin]` promoting it to a
-        workspace pane. Nested `<imp-frame>` stays forbidden (`frame-src 'none'`
+        workbench pane. Nested `<imp-frame>` stays forbidden (`frame-src 'none'`
         in `ui/src/frame.rs`).
 
 ### 4.4 Boundary 4: `block <-> agent` & `agent <-> human` (`ActorInterface`)
@@ -1042,7 +1042,7 @@ and taint clamp — never bypassing `ToolPolicy`), `block_open`, and `block_clos
 
 --------------------------------------------------------------------------------
 
-## 5. Identity, State Strata, Lifecycle, LKG & Workspaces
+## 5. Identity, State Strata, Lifecycle, LKG & Workbenches
 
 ### 5.1 Four-Level Identity & `Store` Graph Schema
 
@@ -1060,7 +1060,7 @@ and taint clamp — never bypassing `ToolPolicy`), `block_open`, and `block_clos
     not a separate method-owning layer.
 3.  **`BlockInstance` (`blk_<uuidv7>`, or `blk_sys_<slug>` for seeded
     defaults):** `TypedNode` (`NodeKind = "block"`) in `Store`, excluded from
-    chat posts alongside `workspace` and `actor_profile` in
+    chat posts alongside `workbench` and `actor_profile` in
     `EXCLUDED_CHAT_POST_TAGS` (`plugins/swarm/ui/graph.ts`).
 4.  **`ViewAttachment` (`(principal, client_id, pane_id, block_id)`):**
     Ephemeral, principal-bound binding of a pane, inline chat slot, float,
@@ -1094,7 +1094,7 @@ export interface BlockInstanceBody {   // TypedNode: NodeKind = 'block'
 
 Registered `GraphSchemaRegistry` `TypedEdge`s (all matching
 `GRAPH_KIND_PATTERN`, [`store.md`](store.md) §1): `placed_in`
-(`block -> workspace`), `opened_from` (`block -> block | message | node`),
+(`block -> workbench`), `opened_from` (`block -> block | message | node`),
 `owns_trigger` (`block -> cron_trigger`), `follows_selection`
 (`block -> block`), `aggregates` (`block -> block | node`), and `derived_from`
 (`block -> message | node`).
@@ -1176,9 +1176,9 @@ preview / constructing (shell -> skeleton -> controls -> live)
         across resizes, and evict LRU hidden frames cleanly after
         `ui/resource-teardown`, restoring from `Store` + `local.persisted`.
 
-### 5.4 Personal & Shared Revisioned Workspaces & Forward Compatibility
+### 5.4 Personal & Shared Revisioned Workbenches & Forward Compatibility
 
--   **Structure-only `workspace` `TypedNode`:** Stores `id`, `title`,
+-   **Structure-only `workbench` `TypedNode`:** Stores `id`, `title`,
     `scope: "personal" | "shared"` (default `"personal"`, OD-10), `owner`
     (`human:<id>` for personal; shared/role-scoped for collaborative),
     `spaces[]` (dynamic tabs/views replacing closed `WorkbenchViewId`, seeded
@@ -1189,12 +1189,12 @@ preview / constructing (shell -> skeleton -> controls -> live)
     `ClosedPaneEntry`, `MAX_CLOSED_PANES = 10`). `Store`'s CAS `Node.version`
     **is** the monotonic revision (no second counter).
 -   **Atomic multi-block placement:** Probe/create OOP instances first; commit
-    all `block` nodes, `placed_in` `TypedEdge`s, and the `workspace` `PatchNode`
+    all `block` nodes, `placed_in` `TypedEdge`s, and the `workbench` `PatchNode`
     (`Precondition::NodeVersion`) in one `Store` transaction. On any failure,
     call `blocks/close(destroy)` on every already-started instance.
 -   **Per-human & per-device independence:** `human:alice` and `human:bob` may
-    each place the *same* `BlockInstance` into their own `personal` workspace or
-    attach to one `shared` workspace. Each `(principal, device)` keeps its
+    each place the *same* `BlockInstance` into their own `personal` workbench or
+    attach to one `shared` workbench. Each `(principal, device)` keeps its
     active `space`/view in `local.url` and its `PerTierLayoutDeltas`
     (`wide | medium | compact | mobile`) in `local.persisted`, so collapsing a
     split or minimizing a float on mobile never mutates desktop or another
@@ -1204,7 +1204,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
     `chrome: "quiet"` on content panes (`0` permanent titlebars),
     `MAX_TOP_STATUS_SLOTS = 2`, `MAX_FREE_FLOATS = 3`, `MAX_LAYOUT_DEPTH = 16`,
     and the strict two-shortcut default (`Mod+Shift+f`, `Mod+Shift+p`).
--   **Asymmetric forward compatibility:** Client-read catalog and workspace
+-   **Asymmetric forward compatibility:** Client-read catalog and workbench
     enums declare explicit unknown-value fallbacks (unknown `paradigm` -> skip;
     unknown `placement` -> `detached`; unknown `availability.status` ->
     `unavailable`; unknown `priority` -> `option`; unknown `split.mode` ->
@@ -1300,7 +1300,7 @@ manifests, which remain strictly declarative-only until trusted.)
         can mutate `human:<id>`'s `HumanSurfaceProfile`. Gate reads behind
         `privacy_policy` (`none | coarse | shared_blocks | full`): never expose
         raw AT/disability identifiers, unsent `local.persisted` drafts,
-        private-workspace block titles, raw idle/keystroke telemetry, or an
+        private-workbench block titles, raw idle/keystroke telemetry, or an
         unauthorized human's `selection`.
 
 ### 6.2 Doors, Four-State Trust Loop, Anti-Fatigue Updates & `ProofReceipt`
@@ -1368,7 +1368,7 @@ manifests, which remain strictly declarative-only until trusted.)
 
 ### 6.3 Offline Read-Through, Causal Outbox & Mobile Delivery Path
 
--   **Read-through cache ([`offline.md`](offline.md)):** `block`, `workspace`,
+-   **Read-through cache ([`offline.md`](offline.md)):** `block`, `workbench`,
     and `actor_profile` `TypedNode`s plus `snap:blocks_catalog` live in
     `imp-ui-v2` IDB partitioned by `(instance_id, principalHash, storeId)`
     (inside per-`pairing_id` `WKWebsiteDataStore(forIdentifier:)` / Android
@@ -1378,7 +1378,7 @@ manifests, which remain strictly declarative-only until trusted.)
     `<imp-state-card kind="offline">`; staleness anchors to `sync.lastSyncedAt`.
 -   **Causal write queue:**
     -   *Store-backed `two_way` mutations* (`PatchNode` on `block.state`,
-        `workspace` edits) use `OutboxEntry` (`ops`, `preconditions`,
+        `workbench` edits) use `OutboxEntry` (`ops`, `preconditions`,
         `dependsOn`, 3-way disjoint auto-rebase up to 2 tries, `Needs review`
         conflict UI, `acked`-until-`ackSeq` hold).
     -   *Server-resident `two_way` block methods* explicitly declaring
@@ -1485,7 +1485,7 @@ node_kinds = ["knowledge"]
 
 | Legacy / Current Seam | Unified Blocks Equivalent | Action |
 |---|---|---|
-| Tier 1: `.tmux`/`.json` layouts, `[windows].paths`, `POST /api/windows` ([`app-host-contract.md`](app-host-contract.md) §5) | `workspace` `TypedNode` + `LayoutDocument` (`ui/core/layout.ts`) + `GET\|PATCH /api/workspaces/{id}` | Reconcile `default.layout.json`; update `app-host-contract.md` in M1/M2. |
+| Tier 1: `.tmux`/`.json` layouts, `[windows].paths`, `POST /api/windows` ([`app-host-contract.md`](app-host-contract.md) §5) | `workbench` `TypedNode` + `LayoutDocument` (`ui/core/layout.ts`) + `GET\|PATCH /api/workbenches/{id}` | Reconcile `default.layout.json`; update `app-host-contract.md` in M1/M2. |
 | Tier 2: `ViewSpec` + `ui_construct` + `*.view.json` (`ui/src/{surface_verify,ui_construct,standalone_assets}.rs`) | `imp.view@1` (lowered to `imp.doc@1` on web) + `BlockInstance` (`constructing -> active`) | Keep `ui_construct`; wire live frontend mount via `mount.ts`. |
 | v2 `WidgetMode = 'spec'` (`UiDocument`, `ui/core/widgets.ts`) | `imp.doc@1` paradigm | Keep single browser renderer `ui/core/mount.ts`. |
 | Tier 3 `mode = "iframe"` (`/widget_frame`, `IMP_WIDGET`) | `imp.frame@1` (`<imp-frame>` + `/api/frame/{cap}`) or `mcp.app@2026-01-26` | **Retire `/widget_frame`** (§9.1). |
@@ -1522,7 +1522,7 @@ dashboards and high-craft generation loops remain tracked in §10.2.
 |---:|---|---|---|
 | 1 | **Plugin upgrade changes `representations[]` mid-session** | Active `imp.frame@1` block reloads with `["imp.doc@1", "imp.markdown@1"]` -> re-negotiate on `block_catalog { generation }`, double-buffer swap, preserve `block_id`, `state`, and pane slot. | `0` pane close, `0` blank frame, `0` state loss across reload. |
 | 2 | **Transient disconnect vs. cold offline mount of `imp.frame@1`** | `live -> offline` keeps mounted frame alive with `stale-offline` badge; cold `F5` offline selects `imp.view@1`/`imp.markdown@1` (or `<imp-state-card kind="offline">`). | Offline browser test: `0` `POST /api/frame` requests while offline; `one_way` returns `E_OFFLINE_ONE_WAY`. |
-| 3 | **Opener `decline` vs. `refuse` vs. crash** | Candidate 1 `decline` -> try candidate 2; `refuse` -> halt with explicit error (no fallback); timeout/crash -> no orphan `block` node or empty pane. | `workspace.version` unchanged and `0` orphan nodes on refusal/crash. |
+| 3 | **Opener `decline` vs. `refuse` vs. crash** | Candidate 1 `decline` -> try candidate 2; `refuse` -> halt with explicit error (no fallback); timeout/crash -> no orphan `block` node or empty pane. | `workbench.version` unchanged and `0` orphan nodes on refusal/crash. |
 | 4 | **Atomic multi-block create partial failure** | 3-block dashboard where block #3's `blocks/create` fails -> blocks #1–#2 receive `blocks/close(destroy)`. | `0` `block` nodes, `0` `placed_in` edges, and `0` leaked plugin instances. |
 | 5 | **Concurrent CAS, soft-close & prompt race** | `blocks/call` while `soft_closed` -> reject `E_BLOCK_SUSPENDED` (until `restore`); two devices answering one `ui/prompt` -> one CAS commit wins, second gets `409` and dismisses. | Exactly 1 `input.responded` event; second device clears prompt cleanly. |
 | 6 | **Taint latch mid-call & `ConfirmGate` spoofing** | Raw `<imp-confirm-gate>` in `UiDocument` is rejected (`E_DISALLOWED_TAG`); `frame.confirm` quarantines frame (`forbidden_confirm`); `tainted` latching mid-turn blocks non-`read` `block_call` and `frame.dispatch`. | Unit + frame-bridge tests verify rejection/quarantine and zero side effects. |
@@ -1597,7 +1597,7 @@ is enabled before M3, pull **G11** (`M3(h)` isolation fixes) forward into M1.
 | Milestone | Priority | Core Deliverables (File-Disjoint Slices) | `core/` / `imp/` | Key Exit Oracle |
 |---|---|---|---|---|
 | **M1 — Subtract, Harden & Unify Seam** | **P0** | *(a)* Close G1 (`trust`/`ring` in `/api/mvp/plugins`, block non-1P main-frame `import()`). *(b)* Close `G3`/`G4` (single `FrameBridgeMsg` envelope, cap-scoped CORS frame asset routes, wire `frameFactory` + `frameBridge.transport`). *(c)* Rust `ViewSpec -> UiDocument` compiler + live `ui_construct` mount + `DeclarativeCommand.call` (G2). *(d)* `[[ui.blocks]]` parser + migrate 6 1P manifests (G6) + normalize `DoorClass` (G9). *(e)* Retire `/widget_frame` (§9.1). | `0` *(+ optional separate `imp/` CLI PR/CL)* | Non-1P plugin cannot run main-frame JS; `ui_construct` mounts live & survives `F5`; `mode: 'frame'` mounts via `<imp-frame>` (`0` `E_NO_FRAME_HOST`, `0` `bad_envelope`); `GET /widget_frame` -> `404`; `@imp/core <= 118 KiB` gz, `state.js <= 12 KiB` gz, `doctor.sh --strict` exit `0`. |
-| **M2 — Multi-Instance Workspace & LKG** | **P0** | *(a)* `block` & `workspace` (`scope: personal \| shared`, `owner`) `TypedNode`s + `TypedEdge`s in `GraphSchemaRegistry` + `ViewAttachment(principal, client_id, pane_id, block_id)` + `ProtectedWrites` anti-self-escalation. *(b)* Reconcile `default.layout.json` with `layout.ts` (`blockId`); replace `WorkbenchViewId` / `VIEW_WIDGET_OWNERS` / `slot:${kind}` with dynamic multi-instance host + `PerTierLayoutDeltas` + `block:${instanceId}` `local` + scoped `guardState` (G5, G8). *(c)* Detached blocks, atomic multi-block create, soft-close undo, `owns_trigger` cron pause/reap. *(d)* Double-buffered reload, LKG + `availability` (split error text), `[Revert]` & `[Fix with Impromptu]`. | `0` | Two instances of one `BlockKind` have isolated `state`/`local`; phone collapse leaves desktop unchanged; plugin restart keeps pane visible with LKG (`0` blanking) & restores; soft-close undo revives block, expiry deletes `CronTriggerNode`; agent `node_put` widening `granted_manifest` returns `403`; budgets green. |
+| **M2 — Multi-Instance Workbench & LKG** | **P0** | *(a)* `block` & `workbench` (`scope: personal \| shared`, `owner`) `TypedNode`s + `TypedEdge`s in `GraphSchemaRegistry` + `ViewAttachment(principal, client_id, pane_id, block_id)` + `ProtectedWrites` anti-self-escalation. *(b)* Reconcile `default.layout.json` with `layout.ts` (`blockId`); replace `WorkbenchViewId` / `VIEW_WIDGET_OWNERS` / `slot:${kind}` with dynamic multi-instance host + `PerTierLayoutDeltas` + `block:${instanceId}` `local` + scoped `guardState` (G5, G8). *(c)* Detached blocks, atomic multi-block create, soft-close undo, `owns_trigger` cron pause/reap. *(d)* Double-buffered reload, LKG + `availability` (split error text), `[Revert]` & `[Fix with Impromptu]`. | `0` | Two instances of one `BlockKind` have isolated `state`/`local`; phone collapse leaves desktop unchanged; plugin restart keeps pane visible with LKG (`0` blanking) & restores; soft-close undo revives block, expiry deletes `CronTriggerNode`; agent `node_put` widening `granted_manifest` returns `403`; budgets green. |
 | **M3 — Paradigms, Headless API, Openers, Trust Loop & Per-Human API** | **P1** | *(a)* Ordered `representations[]` negotiation + hysteresis + cold-offline fallback + `"blocks.v1"` in `/.well-known/impromptu` & `/api/hello`. *(b)* `blocks/*` `core::rpc` + `PluginHost::call_rpc_stream` + `HostRpcRegistrar` (`blocks/state_patch`, `blocks/request_open`, `ui/prompt`). *(c)* `POST /api/blocks/{id}/call` (role `ToolPolicy`, primary `auth_store`, `op_dedupe`, `OutboxAction` `block.call` paired with [`offline.md`](offline.md) M2). *(d)* `GET /api/blocks/{catalog,llms.txt}` + 5 `block_*` meta-tools + `block://` `EmitRouter`. *(e)* Wire WebMCP (align `64/256 KiB` & CG-DRAFT) + complete SEP-1865 lifecycle (G3, G7). *(f)* `[[ui.openers]]` (migrate `aux://`) + principal-keyed `selection`. *(g)* Slice 1 (4 micro-atoms, `sm`/`md`/`lg`, starter gallery) & Slice 2 (`[Allow & Pin]`, widening diff, `inline_double_tap`, `ProofReceipt`). *(h)* Close G11: authenticated `Caller` + `target`/`min_role` in `api_inbox.rs`, extended `UiPromptRequest` + `waiting:human:<id>`, principal-scoped `api_ui_drive.rs` & `api_presence.rs`, `HumanSurfaceProfile`, `BlockKind.affordances[]`, `GET /api/actors/{principal}/interface` (+ `actor_interface`). | `0` | `block_call` succeeds with `0` open tabs and honors `visibility`/`DoorClass`/taint; one `BlockInstance` renders `imp.module@1` on desktop + `imp.view@1` offline/mobile simultaneously; `aux://` opens via `[[ui.openers]]` with decline-before-place; non-widening edit auto-applies w/ `[Undo]`, widening edit prompts; `human:bob` gets `403` on `human:alice`'s prompt; `api_ui_drive` never lists/drives an unauthorized human's tab; `ActorInterface` degrades/parks at `0` surfaces; `ui/dist/llms.txt <= 16 KiB` & `@imp/core`/`state.js` caps green. |
 | **M4 — Transfer, Prompts, Streams & Native** | **P2** *(on demand)* | *(a)* Semantic `TransferOffer` DnD (`fs_realm_id`, `ImpHost` share preserving `crossInstanceHandleForbidden`). *(b)* Multi-device first-answer-wins parkable `ui/prompt` & `OneWay` UX + `park_until_capable` + `AttentionCap` `interrupt_class` budgets + `Speech2Text` voice modality + `DeviceScope` ↔ `PrincipalRole` refinement. *(c)* Vibe-authored dashboard + watcher bundles (auto-sleep, budgets, aggregator blocks). *(d)* Ticketed `imp.stream.pty@1` (revocable `geometry_owner` lease) & `imp.stream.bytes@1`. *(e)* PWA widget deck + `?block=`/`?space=` deep-links + native `WidgetKit`+`AppIntents` / Android Glance (lock-screen redaction). *(f)* Optional `a2ui@1` adapter & optional 2-origin SEP-1865 sandbox proxy. | `0` | Cross-block drop never leaks source cap or cross-realm path; answering `ui/prompt` on device A atomically dismisses device B; stream ticket rejects wrong principal/subprotocol/replay and cuts off lagging consumer; `WidgetKit` redacts `redact_locked` atoms; budgets green. |
 
@@ -1626,7 +1626,7 @@ is enabled before M3, pull **G11** (`M3(h)` isolation fixes) forward into M1.
 | **OD-7** | **Taint scope & SEP-1865 sandbox proxy** | (A) Whole-tab WebMCP taint clamp + per-block server taint + single opaque `<imp-frame>` (`connect-src 'none'`). (B) Per-block browser taint + mandatory 2-origin proxy. | **(A)** for M1–M3 (fail-closed, zero extra DNS origin); add optional 2-origin proxy in M4 only if `ui.csp.connectDomains` is needed. |
 | **OD-8** | **1-source cap & non-block UX backlog home** | (A) Strict `sources.len() <= 1` on `imp.view@1` (aggregator for fan-in); `<= 12` queries on `imp.doc@1`. (B) Soft warning badge for `> 1` source. Backlog: retain in §10.2 vs. split later to `workbench.md`/`ui-roadmap.md`. | **(A)** for `imp.view@1`; retain all non-block UX items in §10.2 now (zero dropped items), optionally relocating composer/shell items later. |
 | **OD-9** | **`ActorInterface` discovery & human-call tools** | (A) `GET /api/actors/{principal}/interface` + 1 read-only `actor_interface` tool (or `block_inspect(actor=...)`), reusing extended `get_input`/`ui/prompt` + `human://<id>`. (B) Dynamic `human_<id>_<affordance>` tools. (C) Separate `human_call` pipeline. | **(A).** Keeps tool surfaces `O(1)` and reuses `Inbox`, `ui/prompt`, `waiting:human:<id>`, and `turn.parked` without duplication. |
-| **OD-10** | **`HumanSurfaceProfile` storage, privacy & workspace scope** | (A) Dedicated `actor_profile` `TypedNode` (`GraphSchemaRegistry` + `ProtectedWrites`), `privacy_policy` defaulting to `shared_blocks` (own turn) / `coarse` (others in `MultiUser`), `workspace.scope = "personal"` default (opt-in `"shared"`). (B) Inline in `ActorBody.meta` + single shared workspace + `full` visibility. | **(A).** Keeps `Actor` reads slim, enforces schema/write isolation and AT-neutral privacy, and feels seamless in `SingleUser` while scaling to `N` humans. |
+| **OD-10** | **`HumanSurfaceProfile` storage, privacy & workbench scope** | (A) Dedicated `actor_profile` `TypedNode` (`GraphSchemaRegistry` + `ProtectedWrites`), `privacy_policy` defaulting to `shared_blocks` (own turn) / `coarse` (others in `MultiUser`), `workbench.scope = "personal"` default (opt-in `"shared"`). (B) Inline in `ActorBody.meta` + single shared workbench + `full` visibility. | **(A).** Keeps `Actor` reads slim, enforces schema/write isolation and AT-neutral privacy, and feels seamless in `SingleUser` while scaling to `N` humans. |
 
 <!-- mdformat on -->
 
@@ -1645,7 +1645,7 @@ deferred.*
     components** *(Partially enabled by Blocks; packaging deferred)*: Cleanly
     separate personal day-to-day UI layouts, harness presets, and workflow
     defaults from the general-purpose open-source distribution. `[[stack]]`
-    `base -> org -> user` overlays (§2.2, §7.1), personal `workspace` nodes, and
+    `base -> org -> user` overlays (§2.2, §7.1), personal `workbench` nodes, and
     `HumanSurfaceProfile` provide the mechanism; auditing and splitting existing
     defaults remains deferred.
 -   **`[P0]` Editable mid-turn submit queue (`SubmitQueue`)** *(Deferred —
@@ -1699,8 +1699,8 @@ deferred.*
         token/run budgets), auto-sleep when unviewed, auto-GC/reaping via
         `owns_trigger` when a dashboard or block is deleted, and persistence of
         bundle config and canonical `Store` state across reloads and restarts.
-    -   *Workspace composability & cross-linking:* Mount live dashboards into
-        `workspace` panes and saved spaces (replacing retired `.tmux` layouts
+    -   *Workbench composability & cross-linking:* Mount live dashboards into
+        `workbench` panes and saved spaces (replacing retired `.tmux` layouts
         and `/api/windows`), wire shared selection/filtering via principal-keyed
         `selection` and `follows_selection` edges (replacing retired
         `ui/core/selection_bus/`), and deep-link rows, cells, and charts back to
@@ -1745,7 +1745,7 @@ deferred.*
         undo/repair rates as repeatable evals (paired with
         [`evals.md`](evals.md) and §5.3 friction counters).
 -   **`[P2]` Unified Health Window (machines, agents, endpoints & swarm
-    productivity)** *(Deferred — candidate saved multi-block `workspace`
+    productivity)** *(Deferred — candidate saved multi-block `workbench`
     space)*: Explore a dedicated health space in `ui/` surfacing live status
     across four operational dimensions without duplicating existing surfaces:
     connected machines (host reachability, resource headroom, and active worker

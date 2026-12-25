@@ -1568,10 +1568,23 @@ pub(crate) async fn handle_get_settings(
         }),
         other => return patch_error_response(SettingsPatchError::single(SettingDiagnostic::new("view", SettingsErrorCode::SettingInvalid, format!("invalid view parameter '{other}' (expected all, values, or schema)"))), None),
     };
+    let _ = prefix;
+    let auth_ref = auth.as_ref().map(|e| &e.0);
+    let vn = match view {
+        SettingsCacheView::All => "all",
+        SettingsCacheView::Values => "values",
+        SettingsCacheView::Raw => "raw",
+        SettingsCacheView::Schema => "schema",
+    };
+    let prep = match crate::rev_table::precheck_settings_view(&s, (&method, &headers, auth_ref), vn).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(not_mod)) => return not_mod,
+        Err(e) => return internal_settings_error(e.1),
+    };
     match load_cached_settings_payload(&s, view, enc).await {
-        Ok(Ok((hit, sid))) => crate::services::settings_private_etag_response(&s.cfg, &method, &headers, auth.as_ref().map(|e| &e.0), prefix, &sid, hit),
+        Ok(Ok((hit, _))) => prep.into_encoded_response(&s.cfg, (&method, &headers, auth_ref), hit.payload),
         Ok(Err(err)) => patch_error_response(err, None),
-        Err(api_err) => internal_settings_error(api_err.1),
+        Err(e) => internal_settings_error(e.1),
     }
 }
 

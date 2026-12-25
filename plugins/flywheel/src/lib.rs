@@ -52,6 +52,10 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/flywheel.css", include_bytes!("../ui/flywheel.css")),
     ("ui/glance.view.json", include_bytes!("../ui/glance.view.json")),
+    (
+        "ui/views/flywheel.view.json",
+        include_bytes!("../ui/views/flywheel.view.json"),
+    ),
 ];
 
 /// Returns compile-time embedded v2 UI assets for `plugins/flywheel`.

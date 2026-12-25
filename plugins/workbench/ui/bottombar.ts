@@ -3,6 +3,7 @@ import type { Dispatcher } from '@imp/core/dispatch';
 import { announce, hasOpenOverlay } from '@imp/core/focus';
 import { attachDrag, attachLongPress } from '@imp/core/gesture';
 import { type SpringController, hapticTick, isHydrating, isReducedMotion, spring } from '@imp/core/motion';
+import type { NavDropSession, NavDropTarget } from '@imp/core/mount';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive';
 import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
@@ -17,17 +18,21 @@ import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
 import {
   SETTINGS_PAGE_ID,
+  type NavSlotBox,
   type WorkbenchNavLayout,
   type WorkbenchPageDescriptor,
   type WorkbenchPageRuntimeHook,
   isInNavOsEdge,
   resolveMobileNavCapacity,
+  resolveNavDropSlot,
+  resolvePageAuxView,
   resolveWorkbenchNav,
   splitMobileNavItems,
 } from './pages';
 import {
   type ChromeIndicatorTone,
   type ChromeSlotContribution,
+  type SlotAuxPopoverHandle,
   attachBarRoving,
   attachExclusivePopovers,
   attachSlotAuxPopover,
@@ -119,6 +124,10 @@ export interface WorkbenchBottombarOptions {
     page: WorkbenchPageDescriptor,
   ) => ((host: HTMLElement, signal: AbortSignal) => void | (() => void)) | undefined;
   readonly navWidgetsVersion?: ReadonlySignal<number>;
+  /** Optional lazy hover-popover renderer for pages declaring `[[ui.pages.aux_views]]` with `hover`. */
+  readonly renderPageAuxHover?: (
+    page: WorkbenchPageDescriptor,
+  ) => ChromeSlotContribution['renderPopover'] | undefined;
   readonly slots?: ReadonlySignal<readonly ChromeSlotContribution[]>;
   /** Optional shared nav layout model enabling drag/keyboard reorder, pin/unpin, picker, and reset. */
   readonly navLayout?: WorkbenchBottombarNavLayoutOptions;
@@ -152,6 +161,8 @@ export interface MountedWorkbenchBottombar {
   readonly customizeButton: HTMLButtonElement | null;
   openCustomize(anchor?: HTMLElement | null): Promise<boolean>;
   closeOverlays(): void;
+  /** Starts a cross-surface drag-to-nav drop-target session over the active rail or bottom bar. */
+  beginDrop(pageId: string, signal?: AbortSignal): NavDropSession | null;
   /** Clears in-memory and L1-cached seeded nav badges; `disable` blocks future writes to this scope key. */
   clearSeededBadges(opts?: { readonly disable?: boolean }): void;
 }
@@ -231,44 +242,132 @@ function makeCornerBadge(
   return el;
 }
 
+function makeEl<K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  cls?: string,
+  part?: string,
+): HTMLElementTagNameMap[K] {
+  const el = doc.createElement(tag);
+  if (cls) el.className = cls;
+  if (part) el.dataset['part'] = part;
+  return el;
+}
+
+function makeIcon(doc: Document, name: string, size: 'sm' | 'md' = 'md', slot?: string): ImpIcon {
+  const ic = doc.createElement('imp-icon') as ImpIcon;
+  ic.name = name;
+  ic.size = size;
+  if (slot) ic.dataset['slot'] = slot;
+  ic.setAttribute('aria-hidden', 'true');
+  return ic;
+}
+
+function makePip(doc: Document): HTMLSpanElement {
+  const pip = makeEl(doc, 'span', 'imp-wb-slot-pip', 'indicator');
+  pip.setAttribute('aria-hidden', 'true');
+  pip.hidden = true;
+  return pip;
+}
+
+function makeTooltip(doc: Document, anchor: string, text: string, placement?: string): ImpTooltip {
+  const tip = doc.createElement('imp-tooltip') as ImpTooltip;
+  tip.setAttribute('anchor', anchor);
+  if (placement) tip.setAttribute('placement', placement);
+  tip.setAttribute('text', text);
+  return tip;
+}
+
+function makeMiniIconBtn(
+  doc: Document,
+  iconName: string,
+  action: string,
+  ariaLabel: string,
+  title = ariaLabel,
+): HTMLButtonElement {
+  const btn = makeEl(doc, 'button', 'imp-wb-icon-btn');
+  btn.type = 'button';
+  btn.dataset['action'] = action;
+  btn.setAttribute('aria-label', ariaLabel);
+  btn.title = title;
+  btn.append(makeIcon(doc, iconName, 'sm'));
+  return btn;
+}
+
+function makePageRow(doc: Document, page: WorkbenchPageDescriptor, buttons: readonly HTMLElement[]): ImpRow {
+  const row = doc.createElement('imp-row') as ImpRow;
+  row.dataset['pageId'] = page.id;
+  row.setAttribute('role', 'listitem');
+  row.title = page.title;
+  const trail = makeEl(doc, 'div', 'imp-wb-nav-row-actions');
+  trail.dataset['slot'] = 'trailing';
+  trail.append(...buttons);
+  row.append(makeIcon(doc, page.icon, 'sm', 'leading'), trail);
+  return row;
+}
+
+function floorCount(n: number | undefined): number {
+  return n !== undefined && Number.isFinite(n) && n >= 1 ? Math.floor(n) : 0;
+}
+
+function readUnreadCounts(unread: WorkbenchPageUnreadState | null, isActive: boolean) {
+  const count = floorCount(unread?.count);
+  const rawM = floorCount(unread?.mentions);
+  const mentions = count > 0 ? Math.min(count, rawM) : rawM;
+  return { count, mentions, pip: !isActive && Boolean(unread?.mentionPip) && !count && !mentions };
+}
+
+function syncData(el: HTMLElement, key: string, value: string): void {
+  if (value) {
+    if (el.dataset[key] !== value) el.dataset[key] = value;
+  } else if (el.dataset[key] !== undefined) {
+    delete el.dataset[key];
+  }
+}
+
+function syncBadge(
+  badge: ImpBadge,
+  text: string,
+  tone?: BadgeTone,
+  variant?: 'solid' | 'soft',
+  kind = '',
+  seeded?: boolean,
+): void {
+  if (seeded !== undefined) syncData(badge, 'seeded', seeded ? 'true' : '');
+  if (tone !== undefined && badge.tone !== tone) badge.tone = tone;
+  if (variant !== undefined && badge.variant !== variant) badge.variant = variant;
+  syncData(badge, 'kind', kind);
+  const hide = seeded ? false : text === '';
+  if (badge.hidden !== hide) badge.hidden = hide;
+  if (badge.textContent !== text) badge.textContent = text;
+}
+
+function syncPip(pip: HTMLElement, glyph = '', tone = ''): void {
+  const hide = !glyph;
+  if (pip.hidden !== hide) pip.hidden = hide;
+  syncData(pip, 'glyph', glyph);
+  syncData(pip, 'tone', hide ? '' : tone);
+}
+
 function makeCustomizeSlot(doc: Document): CustomizeButtonHandle {
-  const button = doc.createElement('button');
+  const button = makeEl(doc, 'button', 'imp-wb-icon-btn imp-wb-nav-customize', 'nav-customize');
   button.type = 'button';
   button.id = NAV_CUSTOMIZE_BUTTON_ID;
-  button.className = 'imp-wb-icon-btn imp-wb-nav-customize';
-  button.dataset['part'] = 'nav-customize';
-  button.dataset['icon'] = 'sliders';
-  button.dataset['overflow'] = 'false';
-  button.dataset['overflowCount'] = '0';
-  button.dataset['active'] = 'false';
+  Object.assign(button.dataset, { icon: 'sliders', overflow: 'false', overflowCount: '0', active: 'false' });
   button.setAttribute('aria-label', 'Customize navigation');
   button.setAttribute('aria-haspopup', 'dialog');
   button.setAttribute('aria-expanded', 'false');
 
-  const wrap = doc.createElement('span');
-  wrap.className = 'imp-wb-icon-wrap';
-  const icon = doc.createElement('imp-icon') as ImpIcon;
-  icon.name = 'sliders';
-  icon.size = 'md';
-  icon.setAttribute('aria-hidden', 'true');
+  const wrap = makeEl(doc, 'span', 'imp-wb-icon-wrap');
+  const icon = makeIcon(doc, 'sliders');
   const badge = makeCornerBadge(doc, 'top-end', 'count', 'accent');
   wrap.append(icon, badge);
 
-  const pip = doc.createElement('span');
-  pip.className = 'imp-wb-slot-pip';
-  pip.dataset['part'] = 'indicator';
-  pip.setAttribute('aria-hidden', 'true');
-  pip.hidden = true;
-
+  const pip = makePip(doc);
   const labelEl = makeNavLabel(doc, 'Customize');
   button.append(wrap, pip, labelEl);
 
-  const tooltip = doc.createElement('imp-tooltip') as ImpTooltip;
-  tooltip.setAttribute('anchor', button.id);
-  tooltip.setAttribute('placement', 'top');
-  tooltip.setAttribute('text', 'Customize navigation');
-
-  return { button, tooltip, pip, icon, badge, labelEl };
+  return { button, tooltip: makeTooltip(doc, button.id, 'Customize navigation', 'top'), pip, icon, badge, labelEl };
 }
 
 function readSpecAttention(
@@ -277,16 +376,13 @@ function readSpecAttention(
   restartCount: number,
 ): NavAttentionSummary {
   if (spec.id === SETTINGS_PAGE_ID) {
-    return restartCount > 0
-      ? { count: 0, mentions: 0, fromIndicator: true, tone: 'warn', pipGlyph: 'dot' }
-      : { count: 0, mentions: 0, fromIndicator: false, tone: 'neutral', pipGlyph: '' };
+    const on = restartCount > 0;
+    return { count: 0, mentions: 0, fromIndicator: on, tone: on ? 'warn' : 'neutral', pipGlyph: on ? 'dot' : '' };
   }
   const ind = spec.indicator?.value ?? null;
   if (ind) {
-    const c1 = Number.isFinite(ind.count) && (ind.count ?? 0) >= 1 ? Math.floor(ind.count!) : 0;
-    const c2 = ind.secondary && Number.isFinite(ind.secondary.count) && ind.secondary.count >= 1
-      ? Math.floor(ind.secondary.count)
-      : 0;
+    const c1 = floorCount(ind.count);
+    const c2 = floorCount(ind.secondary?.count);
     const tone = c2 > 0
       ? pickHigherTone(toBadgeTone(ind.tone), toBadgeTone(ind.secondary?.tone ?? 'danger'))
       : toBadgeTone(ind.tone);
@@ -298,43 +394,15 @@ function readSpecAttention(
       pipGlyph: c1 + c2 === 0 && ind.glyph ? ind.glyph : '',
     };
   }
-  const unread = spec.getUnread?.() ?? null;
-  const rawU = unread?.count ?? 0;
-  const count = Number.isFinite(rawU) && rawU >= 1 ? Math.floor(rawU) : 0;
-  const rawM = unread?.mentions ?? 0;
-  const mentions = Number.isFinite(rawM) && rawM >= 1
-    ? Math.min(count > 0 ? count : Math.floor(rawM), Math.floor(rawM))
-    : 0;
   const isActive = spec.action.kind === 'view' && activeView === spec.action.viewId;
-  const pipGlyph = !isActive && Boolean(unread?.mentionPip) && count === 0 && mentions === 0 ? 'diamond' : '';
+  const { count, mentions, pip } = readUnreadCounts(spec.getUnread?.() ?? null, isActive);
   return {
     count,
     mentions,
     fromIndicator: false,
-    tone: mentions > 0 || pipGlyph ? 'warn' : (count > 0 ? 'accent' : 'neutral'),
-    pipGlyph,
+    tone: mentions > 0 || pip ? 'warn' : (count > 0 ? 'accent' : 'neutral'),
+    pipGlyph: pip ? 'diamond' : '',
   };
-}
-
-function makeMiniIconBtn(
-  doc: Document,
-  iconName: string,
-  action: string,
-  ariaLabel: string,
-  title = ariaLabel,
-): HTMLButtonElement {
-  const btn = doc.createElement('button');
-  btn.type = 'button';
-  btn.className = 'imp-wb-icon-btn';
-  btn.dataset['action'] = action;
-  btn.setAttribute('aria-label', ariaLabel);
-  btn.title = title;
-  const ic = doc.createElement('imp-icon') as ImpIcon;
-  ic.name = iconName;
-  ic.size = 'sm';
-  ic.setAttribute('aria-hidden', 'true');
-  btn.append(ic);
-  return btn;
 }
 
 function makePanelBtn(
@@ -343,9 +411,8 @@ function makePanelBtn(
   action: string,
   variant: 'primary' | 'secondary' | 'ghost' = 'secondary',
 ): HTMLButtonElement {
-  const btn = doc.createElement('button');
+  const btn = makeEl(doc, 'button', 'imp-wb-nav-btn');
   btn.type = 'button';
-  btn.className = 'imp-wb-nav-btn';
   btn.dataset['action'] = action;
   if (variant !== 'secondary') btn.dataset['variant'] = variant;
   btn.textContent = label;
@@ -353,17 +420,14 @@ function makePanelBtn(
 }
 
 function makeNavLabel(doc: Document, text: string): HTMLSpanElement {
-  const el = doc.createElement('span');
-  el.className = 'imp-wb-nav-label';
-  el.dataset['part'] = 'nav-label';
+  const el = makeEl(doc, 'span', 'imp-wb-nav-label', 'nav-label');
   el.setAttribute('aria-hidden', 'true');
   el.textContent = text;
   return el;
 }
 
 function syncTooltipState(tip: Element, mode: 'rail' | 'bottom', expanded: boolean): void {
-  const placement = mode === 'rail' ? 'end' : 'top';
-  if (tip.getAttribute('placement') !== placement) tip.setAttribute('placement', placement);
+  syncOptAttr(tip, 'placement', mode === 'rail' ? 'end' : 'top');
   setTooltipSuppressed(tip, mode === 'rail' && expanded);
 }
 
@@ -395,34 +459,17 @@ function makeIconSlot(
   iconName: string,
   label: string,
 ): BottomButtonHandle {
-  const button = doc.createElement('button');
+  const button = makeEl(doc, 'button', 'imp-wb-icon-btn');
   button.type = 'button';
   button.id = `imp-wb-btn-${id}`;
-  button.className = 'imp-wb-icon-btn';
   button.dataset['slotId'] = id;
   button.dataset['icon'] = iconName;
   button.setAttribute('aria-label', label);
 
-  const icon = doc.createElement('imp-icon') as ImpIcon;
-  icon.name = iconName;
-  icon.size = 'md';
-  icon.setAttribute('aria-hidden', 'true');
+  const pip = makePip(doc);
+  button.append(makeIcon(doc, iconName), pip, makeNavLabel(doc, label));
 
-  const pip = doc.createElement('span');
-  pip.className = 'imp-wb-slot-pip';
-  pip.dataset['part'] = 'indicator';
-  pip.setAttribute('aria-hidden', 'true');
-  pip.hidden = true;
-
-  const labelEl = makeNavLabel(doc, label);
-  button.append(icon, pip, labelEl);
-
-  const tooltip = doc.createElement('imp-tooltip') as ImpTooltip;
-  tooltip.setAttribute('anchor', button.id);
-  tooltip.setAttribute('placement', 'top');
-  tooltip.setAttribute('text', label);
-
-  return { button, tooltip, pip };
+  return { button, tooltip: makeTooltip(doc, button.id, label, 'top'), pip };
 }
 
 function moveChildPreservingFocus(
@@ -590,17 +637,8 @@ export function mountWorkbenchBottombar(
     railToggle.setAttribute('aria-expanded', 'true');
     railToggle.setAttribute('aria-label', 'Collapse navigation');
 
-    const railToggleIcon = doc.createElement('imp-icon') as ImpIcon;
-    railToggleIcon.name = 'menu';
-    railToggleIcon.size = 'md';
-    railToggleIcon.setAttribute('aria-hidden', 'true');
-
-    railToggle.append(railToggleIcon);
-
-    railToggleTip = doc.createElement('imp-tooltip') as ImpTooltip;
-    railToggleTip.setAttribute('anchor', RAIL_TOGGLE_BUTTON_ID);
-    railToggleTip.setAttribute('placement', 'end');
-    railToggleTip.setAttribute('text', 'Collapse navigation');
+    railToggle.append(makeIcon(doc, 'menu'));
+    railToggleTip = makeTooltip(doc, RAIL_TOGGLE_BUTTON_ID, 'Collapse navigation', 'end');
 
     const toggleBtn = railToggle;
     const toggleTip = railToggleTip;
@@ -629,6 +667,7 @@ export function mountWorkbenchBottombar(
     readonly cluster: 'primary' | 'actions';
     readonly order: number;
     readonly rootEl: HTMLElement;
+    readonly tipEl?: ImpTooltip;
     readonly getButton: () => HTMLButtonElement | null;
     readonly syncPlacement: (mode: 'rail' | 'bottom', expanded: boolean) => void;
     readonly dispose: () => void;
@@ -704,8 +743,20 @@ export function mountWorkbenchBottombar(
     }
   };
 
+  let sPop: SlotAuxPopoverHandle | null = null, sAc: AbortController | null = null, sKey = '';
+  const clearSAux = (): void => {
+    sPop?.dispose(); sPop = null; sAc?.abort(); sAc = null; sKey = '';
+    settings.button.removeAttribute('aria-haspopup');
+    settings.button.removeAttribute('aria-expanded');
+  };
+  const syncAux = (p: SlotAuxPopoverHandle | null, t: ImpTooltip, m: 'rail' | 'bottom'): void => {
+    if (p?.isOpen()) setTooltipSuppressed(t, true);
+    p?.setPlacement(m === 'rail' ? 'end-start' : 'top');
+  };
   settings.button.addEventListener('click', (ev) => {
     ev.preventDefault();
+    settings.tooltip.removeAttribute('open');
+    sPop?.close(false);
     opts.navigateView(SETTINGS_PAGE_ID);
   }, { signal: opts.signal });
 
@@ -731,6 +782,8 @@ export function mountWorkbenchBottombar(
   let exitEditModeRef: (() => void) | null = null;
   let cancelDragRef: (() => void) | null = null;
   let closeOverlaysRef: (() => void) | null = null;
+  let dirtyDropRef: (() => void) | null = null;
+  let beginDropImpl = (_pageId: string, _signal?: AbortSignal): NavDropSession | null => null;
   const placeEditBar = (mode: 'rail' | 'bottom'): void => {
     if (!editBarEl) return;
     if (mode === 'rail' && opts.railRoot) {
@@ -776,50 +829,33 @@ export function mountWorkbenchBottombar(
     const expandedAttr = nextExpanded ? 'true' : 'false';
     const kbAttr = kbOpen ? 'true' : 'false';
 
-    if (useRail && opts.railRoot) {
-      if (opts.railRoot.hidden) opts.railRoot.hidden = false;
-      if (opts.railRoot.dataset['navMode'] !== 'rail') opts.railRoot.dataset['navMode'] = 'rail';
-      if (opts.railRoot.dataset['expanded'] !== expandedAttr) opts.railRoot.dataset['expanded'] = expandedAttr;
-      if (opts.railRoot.dataset['kbOpen'] !== kbAttr) opts.railRoot.dataset['kbOpen'] = kbAttr;
-      if (nav.dataset['orientation'] !== 'vertical') nav.dataset['orientation'] = 'vertical';
-      if (nav.dataset['expanded'] !== expandedAttr) nav.dataset['expanded'] = expandedAttr;
-      moveChildPreservingFocus(opts.railRoot, nav, doc);
-      if (railHeader && railToggle && railToggleTip) {
-        if (railHeader.hidden) railHeader.hidden = false;
-        if (railToggle.hidden) railToggle.hidden = false;
-        if (railToggle.inert) railToggle.inert = false;
+    if (opts.railRoot) {
+      if (opts.railRoot.hidden !== !useRail) opts.railRoot.hidden = !useRail;
+      syncData(opts.railRoot, 'navMode', nextMode);
+      syncData(opts.railRoot, 'expanded', expandedAttr);
+      syncData(opts.railRoot, 'kbOpen', kbAttr);
+    }
+    syncData(nav, 'orientation', useRail ? 'vertical' : 'horizontal');
+    syncData(nav, 'expanded', expandedAttr);
+    if (useRail && opts.railRoot) moveChildPreservingFocus(opts.railRoot, nav, doc);
+    if (railHeader && railToggle && railToggleTip) {
+      if (railHeader.hidden !== !useRail) railHeader.hidden = !useRail;
+      if (railToggle.hidden !== !useRail) railToggle.hidden = !useRail;
+      if (railToggle.inert !== !useRail) railToggle.inert = !useRail;
+      if (useRail) {
         const toggleLabel = nextExpanded ? 'Collapse navigation' : 'Expand navigation';
-        if (railToggle.getAttribute('aria-expanded') !== expandedAttr) {
-          railToggle.setAttribute('aria-expanded', expandedAttr);
-        }
-        if (railToggle.getAttribute('aria-label') !== toggleLabel) {
-          railToggle.setAttribute('aria-label', toggleLabel);
-        }
+        syncOptAttr(railToggle, 'aria-expanded', expandedAttr);
+        syncOptAttr(railToggle, 'aria-label', toggleLabel);
         if (modeChanged || expandedChanged) {
           dismissTooltipNow(railToggleTip);
           syncTooltipState(railToggleTip, 'rail', false);
         }
-        if (railToggleTip.getAttribute('text') !== toggleLabel) {
-          railToggleTip.setAttribute('text', toggleLabel);
-        }
+        syncOptAttr(railToggleTip, 'text', toggleLabel);
+      } else if (modeChanged || expandedChanged) {
+        setTooltipSuppressed(railToggleTip, true);
       }
-    } else {
-      if (opts.railRoot) {
-        if (!opts.railRoot.hidden) opts.railRoot.hidden = true;
-        if (opts.railRoot.dataset['navMode'] !== 'bottom') opts.railRoot.dataset['navMode'] = 'bottom';
-        if (opts.railRoot.dataset['expanded'] !== 'false') opts.railRoot.dataset['expanded'] = 'false';
-        if (opts.railRoot.dataset['kbOpen'] !== kbAttr) opts.railRoot.dataset['kbOpen'] = kbAttr;
-      }
-      if (railHeader && railToggle && railToggleTip) {
-        if (!railHeader.hidden) railHeader.hidden = true;
-        if (!railToggle.hidden) railToggle.hidden = true;
-        if (!railToggle.inert) railToggle.inert = true;
-        if (modeChanged || expandedChanged) setTooltipSuppressed(railToggleTip, true);
-      }
-      if (nav.dataset['orientation'] !== 'horizontal') nav.dataset['orientation'] = 'horizontal';
-      if (nav.dataset['expanded'] !== 'false') nav.dataset['expanded'] = 'false';
-      moveChildPreservingFocus(bar, nav, doc);
     }
+    if (!useRail) moveChildPreservingFocus(bar, nav, doc);
 
     // Mirror imp-shell's `data-has-rail-start` synchronously so bottombar.css needs no root `:has()`.
     const railParent = opts.railRoot?.parentElement;
@@ -839,6 +875,7 @@ export function mountWorkbenchBottombar(
     if (modeChanged || expandedChanged) {
       clearRailSlide();
       for (const h of handles) syncTooltipState(h.tooltip, nextMode, nextExpanded);
+      syncAux(sPop, settings.tooltip, nextMode);
       syncNavChordHint(
         settings.button,
         settings.tooltip,
@@ -916,6 +953,7 @@ export function mountWorkbenchBottombar(
     const kbHiddenAttr = collapseIcons ? 'true' : 'false';
     if (nav.dataset['kbHidden'] !== kbHiddenAttr) nav.dataset['kbHidden'] = kbHiddenAttr;
     if (collapseIcons && editBarEl) exitEditModeRef?.();
+    if (modeChanged || expandedChanged || collapseChanged) dirtyDropRef?.();
     if (modeChanged) {
       cancelDragRef?.();
       closeOverlaysRef?.();
@@ -958,20 +996,37 @@ export function mountWorkbenchBottombar(
     visibleItems = [];
   };
 
+  const modeNow = (): 'rail' | 'bottom' =>
+    currentMode ?? (Boolean(opts.railRoot) && !isPhoneViewport() ? 'rail' : 'bottom');
+  const expandedNow = (): boolean =>
+    currentExpanded ?? (
+      Boolean(opts.railRoot) &&
+      resolveRailExpanded(
+        readViewportWidth(),
+        opts.railCollapsed?.peek() ?? false,
+        opts.compactRailExpanded?.peek() ?? false,
+      )
+    );
+  const bindAuxPop = (
+    button: HTMLButtonElement,
+    tip: ImpTooltip,
+    label: string,
+    render: NonNullable<ChromeSlotContribution['renderPopover']>,
+    signal: AbortSignal,
+  ): SlotAuxPopoverHandle =>
+    attachSlotAuxPopover({
+      container: nav,
+      button,
+      label,
+      render,
+      getPlacement: () => (modeNow() === 'rail' ? 'end-start' : 'top'),
+      signal,
+      onOpenChange: (open) => { setTooltipSuppressed(tip, open || (modeNow() === 'rail' && expandedNow())); },
+    });
+
   const buildNavSlot = (slot: NavRenderSpec): MountedNavSlotEntry => {
     const slotAc = new AbortController();
     const slotLabelText = (slot.label?.trim() || slot.ariaLabel.trim()) || slot.id;
-    const modeNow = (): 'rail' | 'bottom' =>
-      currentMode ?? (Boolean(opts.railRoot) && !isPhoneViewport() ? 'rail' : 'bottom');
-    const expandedNow = (): boolean =>
-      currentExpanded ?? (
-        Boolean(opts.railRoot) &&
-        resolveRailExpanded(
-          readViewportWidth(),
-          opts.railCollapsed?.peek() ?? false,
-          opts.compactRailExpanded?.peek() ?? false,
-        )
-      );
 
     if (slot.mountWidget) {
       const host = doc.createElement('div');
@@ -1173,42 +1228,20 @@ export function mountWorkbenchBottombar(
     btn.setAttribute('aria-label', slot.ariaLabel);
     btn.inert = currentCollapseIcons;
 
-    const icon = doc.createElement('imp-icon') as ImpIcon;
-    icon.name = slot.icon;
-    icon.size = 'md';
-    icon.setAttribute('aria-hidden', 'true');
-
-    const wrap = doc.createElement('span');
-    wrap.className = 'imp-wb-icon-wrap';
+    const icon = makeIcon(doc, slot.icon);
+    const wrap = makeEl(doc, 'span', 'imp-wb-icon-wrap');
     const badge = makeCornerBadge(doc, 'top-end', 'count', 'accent');
     const secondaryBadge = makeCornerBadge(doc, 'bottom-end', 'secondary-count', 'danger');
     wrap.append(icon, badge, secondaryBadge);
 
-    const pip = doc.createElement('span');
-    pip.className = 'imp-wb-slot-pip';
-    pip.dataset['part'] = 'indicator';
-    pip.setAttribute('aria-hidden', 'true');
-    pip.hidden = true;
-
+    const pip = makePip(doc);
     btn.append(wrap, pip, makeNavLabel(doc, slotLabelText));
 
-    const tip = doc.createElement('imp-tooltip') as ImpTooltip;
-    tip.setAttribute('anchor', btn.id);
-    tip.setAttribute('text', slot.ariaLabel);
+    const tip = makeTooltip(doc, btn.id, slot.ariaLabel);
     syncTooltipState(tip, modeNow(), expandedNow());
 
     const auxPop = slot.renderPopover
-      ? attachSlotAuxPopover({
-          container: nav,
-          button: btn,
-          label: slot.ariaLabel,
-          render: slot.renderPopover,
-          getPlacement: () => (modeNow() === 'rail' ? 'end-start' : 'top'),
-          signal: slotAc.signal,
-          onOpenChange: (open) => {
-            setTooltipSuppressed(tip, open || (modeNow() === 'rail' && expandedNow()));
-          },
-        })
+      ? bindAuxPop(btn, tip, slot.ariaLabel, slot.renderPopover, slotAc.signal)
       : null;
 
     btn.addEventListener('click', (ev) => {
@@ -1242,21 +1275,10 @@ export function mountWorkbenchBottombar(
         btn.disabled = isDisabled;
         if (isDisabled) auxPop?.close(false);
       }
-      if (btn.dataset['active'] !== activeAttr) btn.dataset['active'] = activeAttr;
-      if (isActive) {
-        if (btn.getAttribute('aria-current') !== 'page') btn.setAttribute('aria-current', 'page');
-      } else if (btn.getAttribute('aria-current') !== null) {
-        btn.removeAttribute('aria-current');
-      }
+      syncData(btn, 'active', activeAttr);
+      syncOptAttr(btn, 'aria-current', isActive ? 'page' : '');
 
-      const rawUnread = unread?.count ?? 0;
-      const unreadCount = Number.isFinite(rawUnread) && rawUnread >= 1 ? Math.floor(rawUnread) : 0;
-      const rawMentions = unread?.mentions ?? 0;
-      const mentionCount =
-        Number.isFinite(rawMentions) && rawMentions >= 1
-          ? Math.min(unreadCount > 0 ? unreadCount : Math.floor(rawMentions), Math.floor(rawMentions))
-          : 0;
-      const showMentionPip = !isActive && Boolean(unread?.mentionPip) && unreadCount === 0 && mentionCount === 0;
+      const { count: unreadCount, mentions: mentionCount, pip: showMentionPip } = readUnreadCounts(unread, isActive);
       const hasUnreadDisplay = !ind && (unreadCount > 0 || mentionCount > 0 || showMentionPip);
 
       const baseLabel = (ind?.ariaLabel || slot.ariaLabel).trim() || slot.id;
@@ -1285,96 +1307,36 @@ export function mountWorkbenchBottombar(
       if (!slotSawLiveBadge) void seededBadgesRev.value;
       const seeded = !slotSawLiveBadge ? (seededBadges.get(slot.id) ?? null) : null;
       if (seeded) {
-        if (badge.tone !== seeded.tone) badge.tone = seeded.tone;
-        if (badge.variant !== seeded.variant) badge.variant = seeded.variant;
-        if (seeded.kind) {
-          if (badge.dataset['kind'] !== seeded.kind) badge.dataset['kind'] = seeded.kind;
-        } else if (badge.dataset['kind'] !== undefined) {
-          delete badge.dataset['kind'];
-        }
-        badge.dataset['seeded'] = 'true';
-        if (badge.hidden) badge.hidden = false;
-        if (badge.textContent !== seeded.text) badge.textContent = seeded.text;
-      } else if (!ind && (unreadCount > 0 || mentionCount > 0)) {
-        if (badge.dataset['seeded'] !== undefined) delete badge.dataset['seeded'];
-        const hasMention = mentionCount > 0;
-        const badgeText = hasMention ? `@${formatNavBadgeCount(mentionCount)}` : formatNavBadgeCount(unreadCount);
-        const hideBadge = badgeText === '';
-        const wantTone = hasMention ? 'warn' : 'accent';
-        const wantVariant = hasMention ? 'solid' : 'soft';
-        const wantKind = hasMention ? 'mention' : hideBadge ? '' : 'unread';
-        if (badge.tone !== wantTone) badge.tone = wantTone;
-        if (badge.variant !== wantVariant) badge.variant = wantVariant;
-        if (wantKind) {
-          if (badge.dataset['kind'] !== wantKind) badge.dataset['kind'] = wantKind;
-        } else if (badge.dataset['kind'] !== undefined) {
-          delete badge.dataset['kind'];
-        }
-        if (badge.hidden !== hideBadge) badge.hidden = hideBadge;
-        if (badge.textContent !== badgeText) badge.textContent = badgeText;
-        if (slotSawLiveBadge) {
-          persistSeededBadge(slot.id, hideBadge ? null : {
-            text: badgeText,
-            tone: wantTone,
-            variant: wantVariant,
-            ...(wantKind ? { kind: wantKind } : {}),
-          });
-        }
+        syncBadge(badge, seeded.text, seeded.tone, seeded.variant, seeded.kind ?? '', true);
       } else {
-        if (badge.dataset['seeded'] !== undefined) delete badge.dataset['seeded'];
-        if (badge.variant !== 'solid') badge.variant = 'solid';
-        if (badge.dataset['kind'] !== undefined) delete badge.dataset['kind'];
-        const rawCount = ind?.count ?? 0;
-        const badgeText = formatNavBadgeCount(rawCount, ind?.cap);
-        const hideBadge = badgeText === '';
-        const badgeTone = ind?.tone ?? 'accent';
-        if (badge.tone !== badgeTone) badge.tone = badgeTone;
-        if (badge.hidden !== hideBadge) badge.hidden = hideBadge;
-        if (badge.textContent !== badgeText) badge.textContent = badgeText;
+        const useUnread = !ind && (unreadCount > 0 || mentionCount > 0);
+        const hasMention = useUnread && mentionCount > 0;
+        const text = useUnread
+          ? (hasMention ? `@${formatNavBadgeCount(mentionCount)}` : formatNavBadgeCount(unreadCount))
+          : formatNavBadgeCount(ind?.count ?? 0, ind?.cap);
+        const tone: BadgeTone = useUnread ? (hasMention ? 'warn' : 'accent') : (ind?.tone ?? 'accent');
+        const variant: 'solid' | 'soft' = useUnread && !hasMention ? 'soft' : 'solid';
+        const kind = hasMention ? 'mention' : (useUnread && text ? 'unread' : '');
+        syncBadge(badge, text, tone, variant, kind, false);
         if (slotSawLiveBadge) {
-          persistSeededBadge(slot.id, hideBadge ? null : {
-            text: badgeText,
-            tone: badgeTone,
-            variant: 'solid',
-          });
+          persistSeededBadge(slot.id, text ? { text, tone, variant, ...(kind ? { kind } : {}) } : null);
         }
       }
 
       const hideBadge = badge.hidden;
       const sec = ind?.secondary;
       const secText = sec ? formatNavBadgeCount(sec.count, sec.cap ?? ind?.cap) : '';
-      const hideSec = secText === '';
-      const secTone = sec?.tone ?? 'danger';
-      if (secondaryBadge.tone !== secTone) secondaryBadge.tone = secTone;
-      if (secondaryBadge.hidden !== hideSec) secondaryBadge.hidden = hideSec;
-      if (secondaryBadge.textContent !== secText) secondaryBadge.textContent = secText;
+      syncBadge(secondaryBadge, secText, sec?.tone ?? 'danger');
+      syncData(wrap, 'dualBadge', !hideBadge && secText ? 'true' : '');
 
-      if (!hideBadge && !hideSec) {
-        if (wrap.dataset['dualBadge'] !== 'true') wrap.dataset['dualBadge'] = 'true';
-      } else if (wrap.dataset['dualBadge'] !== undefined) {
-        delete wrap.dataset['dualBadge'];
-      }
-
-      if (showMentionPip && hideBadge) {
-        if (pip.hidden) pip.hidden = false;
-        if (pip.dataset['glyph'] !== 'diamond') pip.dataset['glyph'] = 'diamond';
-        if (pip.dataset['tone'] !== 'warn') pip.dataset['tone'] = 'warn';
-      } else if (ind?.glyph && hideBadge) {
-        if (pip.hidden) pip.hidden = false;
-        if (pip.dataset['glyph'] !== ind.glyph) pip.dataset['glyph'] = ind.glyph;
-        if (pip.dataset['tone'] !== ind.tone) pip.dataset['tone'] = ind.tone;
-      } else {
-        if (!pip.hidden) pip.hidden = true;
-        if (pip.dataset['glyph'] !== undefined) delete pip.dataset['glyph'];
-        if (pip.dataset['tone'] !== undefined) delete pip.dataset['tone'];
-      }
+      if (showMentionPip && hideBadge) syncPip(pip, 'diamond', 'warn');
+      else if (ind?.glyph && hideBadge) syncPip(pip, ind.glyph, ind.tone);
+      else syncPip(pip);
       if (lastDisabled !== isDisabled) {
         lastDisabled = isDisabled;
         syncRoving();
       }
     });
-
-    nav.append(tip);
 
     return {
       key: slot.key,
@@ -1383,11 +1345,11 @@ export function mountWorkbenchBottombar(
       cluster: slot.cluster,
       order: slot.order,
       rootEl: btn,
+      tipEl: tip,
       getButton: () => btn,
       syncPlacement: (mode, expanded) => {
         syncTooltipState(tip, mode, expanded);
-        if (auxPop?.isOpen()) setTooltipSuppressed(tip, true);
-        auxPop?.setPlacement(mode === 'rail' ? 'end-start' : 'top');
+        syncAux(auxPop, tip, mode);
         syncNavChordHint(
           btn,
           tip,
@@ -1405,18 +1367,6 @@ export function mountWorkbenchBottombar(
       },
     };
   };
-
-  const modeNow = (): 'rail' | 'bottom' =>
-    currentMode ?? (Boolean(opts.railRoot) && !isPhoneViewport() ? 'rail' : 'bottom');
-  const expandedNow = (): boolean =>
-    currentExpanded ?? (
-      Boolean(opts.railRoot) &&
-      resolveRailExpanded(
-        readViewportWidth(),
-        opts.railCollapsed?.peek() ?? false,
-        opts.compactRailExpanded?.peek() ?? false,
-      )
-    );
 
   const dismissNavAux = (): void => {
     if (typeof nav.querySelectorAll !== 'function') return;
@@ -1436,12 +1386,23 @@ export function mountWorkbenchBottombar(
     const layout = navLayout?.layout.value ?? null;
     const cap = mobileCap.value;
 
+    const pickHover = (
+      pg: WorkbenchPageDescriptor | undefined,
+      hk: WorkbenchPageRuntimeHook | undefined,
+    ): readonly [ChromeSlotContribution['renderPopover'] | undefined, string] => {
+      if (hk?.renderPopover) return [hk.renderPopover, 'p'];
+      const ax = resolvePageAuxView(pg, 'hover');
+      const fn = ax && pg ? opts.renderPageAuxHover?.(pg) : undefined;
+      return fn && ax ? [fn, `a:${ax.id}`] : [undefined, ''];
+    };
     let nextSettingsLabel = 'Settings';
+    let sPage: WorkbenchPageDescriptor | undefined;
     const pageIds = new Set<string>();
     for (const page of pages) {
       pageIds.add(page.id);
       if (page.id === SETTINGS_PAGE_ID) {
         nextSettingsLabel = page.ariaLabel || page.title || 'Settings';
+        sPage = page;
       }
     }
 
@@ -1466,8 +1427,9 @@ export function mountWorkbenchBottombar(
         page.navWidget && opts.resolveNavWidget
           ? opts.resolveNavWidget(page.navWidget, page)
           : undefined;
+      const [renderPopover, popTag] = pickHover(mountWidget ? undefined : page, hook);
       const widgetTag = mountWidget ? `w:${page.navWidget}` : 'd';
-      const hookTag = `${hook?.indicator ? 'i' : ''}${hook?.unread ? 'u' : ''}${hook?.renderPopover ? 'p' : ''}`;
+      const hookTag = `${hook?.indicator ? 'i' : ''}${hook?.unread ? 'u' : ''}${popTag}`;
       return {
         key: `page:${page.plugin}:${page.id}:${page.icon}:${page.title}:${page.ariaLabel}:${widgetTag}:${hookTag}`,
         id: page.id,
@@ -1495,7 +1457,7 @@ export function mountWorkbenchBottombar(
           }
           return fromEvent ?? null;
         },
-        ...(hook?.renderPopover !== undefined ? { renderPopover: hook.renderPopover } : {}),
+        ...(renderPopover !== undefined ? { renderPopover } : {}),
         ...(mountWidget !== undefined ? { mountWidget } : {}),
       };
     };
@@ -1571,6 +1533,15 @@ export function mountWorkbenchBottombar(
       const prevFocusedSlot = prevFocused?.dataset['slotId'] ?? '';
       settingsVisible = hasSettings;
       settingsBaseLabel = nextSettingsLabel;
+      const [sFn, wKey] = hasSettings ? pickHover(sPage, hooks?.get(SETTINGS_PAGE_ID)) : [undefined, ''];
+      if (wKey !== sKey) {
+        clearSAux();
+        if (sFn) {
+          sAc = new AbortController();
+          sPop = bindAuxPop(settings.button, settings.tooltip, nextSettingsLabel, sFn, sAc.signal);
+          sKey = wKey;
+        }
+      }
 
       const wantedKeys = new Set<string>();
       for (const s of split.visible) {
@@ -1650,11 +1621,17 @@ export function mountWorkbenchBottombar(
         }
         nav.insertBefore(el, cursor ?? firstTrailing);
       }
+      // Append newly created slot tooltips only after their anchor buttons are connected so
+      // `imp-tooltip`'s `connectedCallback` binds cleanly even when added to a collapsed rail.
+      for (const m of allMountedSlots()) {
+        if (m.tipEl && m.tipEl.parentNode !== nav) nav.append(m.tipEl);
+      }
 
       const prevOv = overflowSpecs.peek();
       const sameOv = prevOv.length === split.overflow.length
         && prevOv.every((s, i) => s.key === split.overflow[i]!.key);
       if (!sameOv) overflowSpecs.value = Object.freeze([...split.overflow]);
+      dirtyDropRef?.();
 
       const orderedBtns = getOrderedButtons();
       const keptFocus = prevFocused && nav.contains(prevFocused)
@@ -1678,21 +1655,20 @@ export function mountWorkbenchBottombar(
     const btn = customize.button;
     const badge = customize.badge;
     const pip = customize.pip;
+    const setChrome = (ic: string, hasOv: boolean, cnt: string, act: boolean, text: string, label: string): void => {
+      if (customize.icon.name !== ic) customize.icon.name = ic;
+      syncData(btn, 'icon', ic);
+      syncData(btn, 'overflow', hasOv ? 'true' : 'false');
+      syncData(btn, 'overflowCount', cnt);
+      syncData(btn, 'active', act ? 'true' : 'false');
+      if (customize.labelEl.textContent !== text) customize.labelEl.textContent = text;
+      syncOptAttr(btn, 'aria-label', label);
+      syncOptAttr(customize.tooltip, 'text', label);
+    };
     if (ov.length === 0) {
-      if (customize.icon.name !== 'sliders') customize.icon.name = 'sliders';
-      if (btn.dataset['icon'] !== 'sliders') btn.dataset['icon'] = 'sliders';
-      if (btn.dataset['overflow'] !== 'false') btn.dataset['overflow'] = 'false';
-      if (btn.dataset['overflowCount'] !== '0') btn.dataset['overflowCount'] = '0';
-      if (btn.dataset['active'] !== 'false') btn.dataset['active'] = 'false';
-      if (customize.labelEl.textContent !== 'Customize') customize.labelEl.textContent = 'Customize';
-      if (!badge.hidden) badge.hidden = true;
-      if (badge.textContent !== '') badge.textContent = '';
-      if (badge.dataset['kind'] !== undefined) delete badge.dataset['kind'];
-      if (!pip.hidden) pip.hidden = true;
-      if (pip.dataset['glyph'] !== undefined) delete pip.dataset['glyph'];
-      if (pip.dataset['tone'] !== undefined) delete pip.dataset['tone'];
-      if (btn.getAttribute('aria-label') !== 'Customize navigation') btn.setAttribute('aria-label', 'Customize navigation');
-      if (customize.tooltip.getAttribute('text') !== 'Customize navigation') customize.tooltip.setAttribute('text', 'Customize navigation');
+      syncBadge(badge, '');
+      syncPip(pip);
+      setChrome('sliders', false, '0', false, 'Customize', 'Customize navigation');
       return;
     }
     const activeView = opts.view.value;
@@ -1718,52 +1694,27 @@ export function mountWorkbenchBottombar(
         pipTone = pickHigherTone(pipTone, att.tone);
       }
     }
-    const countStr = String(ov.length);
-    const activeAttr = anyActive ? 'true' : 'false';
-    if (customize.icon.name !== 'more-horizontal') customize.icon.name = 'more-horizontal';
-    if (btn.dataset['icon'] !== 'more-horizontal') btn.dataset['icon'] = 'more-horizontal';
-    if (btn.dataset['overflow'] !== 'true') btn.dataset['overflow'] = 'true';
-    if (btn.dataset['overflowCount'] !== countStr) btn.dataset['overflowCount'] = countStr;
-    if (btn.dataset['active'] !== activeAttr) btn.dataset['active'] = activeAttr;
-    if (customize.labelEl.textContent !== 'More') customize.labelEl.textContent = 'More';
-
     let label = anyActive ? `More views (${ov.length}, active)` : `More views (${ov.length})`;
     if (totalMentions > 0 || totalCount > 0) {
       const hasMention = totalMentions > 0;
       const text = hasMention ? `@${formatNavBadgeCount(totalMentions)}` : formatNavBadgeCount(totalCount);
-      const wantTone: BadgeTone = hasMention ? 'warn' : (hasIndCount ? badgeTone : 'accent');
-      const wantVariant = hasMention || hasIndCount ? 'solid' : 'soft';
-      const wantKind = hasMention ? 'mention' : (hasIndCount ? '' : 'unread');
-      if (badge.tone !== wantTone) badge.tone = wantTone;
-      if (badge.variant !== wantVariant) badge.variant = wantVariant;
-      if (wantKind) {
-        if (badge.dataset['kind'] !== wantKind) badge.dataset['kind'] = wantKind;
-      } else if (badge.dataset['kind'] !== undefined) {
-        delete badge.dataset['kind'];
-      }
-      if (badge.hidden) badge.hidden = false;
-      if (badge.textContent !== text) badge.textContent = text;
+      syncBadge(
+        badge,
+        text,
+        hasMention ? 'warn' : (hasIndCount ? badgeTone : 'accent'),
+        hasMention || hasIndCount ? 'solid' : 'soft',
+        hasMention ? 'mention' : (hasIndCount ? '' : 'unread'),
+      );
       if (!pip.hidden) pip.hidden = true;
       label = hasIndCount && !hasMention
         ? `${label} \u00b7 ${totalCount} ${totalCount === 1 ? 'item' : 'items'}`
         : formatUnreadAriaLabel(label, totalCount, totalMentions, false);
     } else {
-      if (!badge.hidden) badge.hidden = true;
-      if (badge.textContent !== '') badge.textContent = '';
-      if (badge.dataset['kind'] !== undefined) delete badge.dataset['kind'];
-      if (pipGlyph) {
-        if (pip.hidden) pip.hidden = false;
-        if (pip.dataset['glyph'] !== pipGlyph) pip.dataset['glyph'] = pipGlyph;
-        if (pip.dataset['tone'] !== pipTone) pip.dataset['tone'] = pipTone;
-        label = `${label} \u00b7 needs attention`;
-      } else {
-        if (!pip.hidden) pip.hidden = true;
-        if (pip.dataset['glyph'] !== undefined) delete pip.dataset['glyph'];
-        if (pip.dataset['tone'] !== undefined) delete pip.dataset['tone'];
-      }
+      syncBadge(badge, '');
+      syncPip(pip, pipGlyph, pipTone);
+      if (pipGlyph) label = `${label} \u00b7 needs attention`;
     }
-    if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
-    if (customize.tooltip.getAttribute('text') !== label) customize.tooltip.setAttribute('text', label);
+    setChrome('more-horizontal', true, String(ov.length), anyActive, 'More', label);
   });
 
   // --- Lazy context menu, mobile More overflow, and Customize navigation picker ---
@@ -1795,49 +1746,45 @@ export function mountWorkbenchBottombar(
   };
   closeOverlaysRef = closeOverlays;
 
-  const mountOverlayShell = async (cfg: {
-    readonly kind: 'more' | 'customize';
-    readonly part: string;
-    readonly title: string;
-    readonly detent: number;
-    readonly anchor?: HTMLElement | null;
-    readonly seq: number;
-  }): Promise<{ readonly host: HTMLElement; readonly isSheet: boolean; readonly signal: AbortSignal; readonly close: () => void } | null> => {
-    if (opts.signal.aborted || !doc.body) return null;
+  const mountOverlayShell = async (
+    kind: 'more' | 'customize',
+    part: string,
+    title: string,
+    detent: number,
+    anchor?: HTMLElement | null,
+  ): Promise<{ readonly host: ImpSheet | ImpPopover; readonly isSheet: boolean; readonly signal: AbortSignal; readonly close: () => void } | null> => {
+    closeOverlays();
+    dismissNavAux();
+    const seq = overlaySeq;
     const isSheet = readViewportWidth() <= MOBILE_OVERFLOW_MAX_PX;
     await Promise.all([
       import('@imp/components/row'),
       ...(isSheet ? [import('@imp/components/sheet')] : []),
     ]);
-    if (opts.signal.aborted || cfg.seq !== overlaySeq || !doc.body) return null;
+    if (opts.signal.aborted || seq !== overlaySeq || !doc.body) return null;
     const ovAc = new AbortController();
-    const rtl = isNavRtl();
     let el: ImpSheet | ImpPopover;
     if (isSheet) {
       const sheet = doc.createElement('imp-sheet') as ImpSheet;
-      sheet.dataset['part'] = cfg.part;
       sheet.side = 'bottom';
-      sheet.title = cfg.title;
-      sheet.detents = [cfg.detent];
-      sheet.activeDetent = cfg.detent;
+      sheet.title = title;
+      sheet.detents = [detent];
+      sheet.activeDetent = detent;
       sheet.modal = true;
       sheet.dismissible = true;
       el = sheet;
     } else {
       const pop = doc.createElement('imp-popover') as ImpPopover;
       pop.className = 'imp-wb-nav-popover';
-      pop.dataset['part'] = cfg.part;
       pop.trigger = 'manual';
       pop.placement = modeNow() === 'rail' ? 'end-end' : 'top-end';
       pop.setAttribute('role', 'dialog');
-      pop.setAttribute('aria-label', cfg.title);
-      const anc = cfg.anchor && cfg.anchor.isConnected && !cfg.anchor.hidden
-        ? cfg.anchor
-        : (customizeMounted ? customize.button : nav);
-      pop.anchor = anc;
+      pop.setAttribute('aria-label', title);
+      pop.anchor = anchor && anchor.isConnected && !anchor.hidden ? anchor : (customizeMounted ? customize.button : nav);
       el = pop;
     }
-    if (rtl) el.setAttribute('dir', 'rtl');
+    el.dataset['part'] = part;
+    if (isNavRtl()) el.setAttribute('dir', 'rtl');
     let closed = false;
     const teardown = (): void => {
       if (closed) return;
@@ -1858,48 +1805,32 @@ export function mountWorkbenchBottombar(
     };
     el.addEventListener('imp-close', teardown, { once: true, signal: ovAc.signal });
     activeOverlayClose = close;
-    activeOverlayKind = cfg.kind;
+    activeOverlayKind = kind;
     customize.button.setAttribute('aria-expanded', 'true');
     return { host: el, isSheet, signal: ovAc.signal, close };
   };
 
   const openCustomize = async (anchor?: HTMLElement | null): Promise<boolean> => {
     if (!navLayout || opts.signal.aborted || !doc.body) return false;
-    closeOverlays();
-    dismissNavAux();
-    const seq = overlaySeq;
-    const shell = await mountOverlayShell({
-      kind: 'customize',
-      part: 'nav-customize-overlay',
-      title: 'Customize navigation',
-      detent: 0.85,
-      anchor: anchor ?? null,
-      seq,
-    });
+    const shell = await mountOverlayShell('customize', 'nav-customize-overlay', 'Customize navigation', 0.85, anchor);
     if (!shell) return false;
+    const sig = { signal: shell.signal };
 
-    const panel = doc.createElement('div');
-    panel.className = 'imp-wb-nav-panel';
+    const panel = makeEl(doc, 'div', 'imp-wb-nav-panel');
     if (!shell.isSheet) {
-      const head = doc.createElement('div');
-      head.className = 'imp-wb-nav-panel-head';
-      const h = doc.createElement('h2');
-      h.className = 'imp-wb-nav-panel-title';
+      const head = makeEl(doc, 'div', 'imp-wb-nav-panel-head');
+      const h = makeEl(doc, 'h2', 'imp-wb-nav-panel-title');
       h.textContent = 'Customize navigation';
       const closeBtn = makeMiniIconBtn(doc, 'x', 'nav-close', 'Close');
-      closeBtn.addEventListener('click', () => shell.close(), { signal: shell.signal });
+      closeBtn.addEventListener('click', shell.close, sig);
       head.append(h, closeBtn);
       panel.append(head);
     }
 
-    const mkSection = (part: string): { readonly sec: HTMLElement; readonly label: HTMLElement; readonly list: HTMLElement } => {
-      const sec = doc.createElement('section');
-      sec.className = 'imp-wb-nav-section';
-      const label = doc.createElement('h3');
-      label.className = 'imp-wb-nav-section-label';
-      const list = doc.createElement('div');
-      list.className = 'imp-wb-nav-list';
-      list.dataset['part'] = part;
+    const mkSection = (part: string) => {
+      const sec = makeEl(doc, 'section', 'imp-wb-nav-section');
+      const label = makeEl(doc, 'h3', 'imp-wb-nav-section-label');
+      const list = makeEl(doc, 'div', 'imp-wb-nav-list', part);
       list.setAttribute('role', 'list');
       sec.append(label, list);
       return { sec, label, list };
@@ -1910,27 +1841,24 @@ export function mountWorkbenchBottombar(
     pinnedSec.list.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') return;
-      const row = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>('[data-page-id]') : null;
-      const pid = row?.dataset['pageId'];
+      const pid = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>('[data-page-id]')?.dataset['pageId'] : undefined;
       if (!pid) return;
       ev.preventDefault();
       ev.stopPropagation();
       navLayout.onStep(pid, ev.key === 'ArrowUp' ? -1 : 1);
-    }, { signal: shell.signal });
+    }, sig);
 
-    const actions = doc.createElement('div');
-    actions.className = 'imp-wb-nav-panel-actions';
+    const actions = makeEl(doc, 'div', 'imp-wb-nav-panel-actions');
     const resetBtn = makePanelBtn(doc, 'Reset to default', 'nav-reset', 'ghost');
-    resetBtn.addEventListener('click', () => { navLayout.onReset(); }, { signal: shell.signal });
+    resetBtn.addEventListener('click', () => { navLayout.onReset(); }, sig);
     const doneBtn = makePanelBtn(doc, 'Done', 'nav-done', 'primary');
-    doneBtn.addEventListener('click', () => { exitEditModeRef?.(); shell.close(); }, { signal: shell.signal });
+    doneBtn.addEventListener('click', () => { exitEditModeRef?.(); shell.close(); }, sig);
     actions.append(resetBtn, doneBtn);
     panel.append(pinnedSec.sec, availSec.sec, actions);
 
     const stopRender = effect(() => {
-      const pages = opts.pages?.value ?? [];
       const curLayout = navLayout.layout.value;
-      const resolved = resolveWorkbenchNav(pages, curLayout);
+      const resolved = resolveWorkbenchNav(opts.pages?.value ?? [], curLayout);
       const activeEl = doc.activeElement instanceof HTMLElement && panel.contains(doc.activeElement)
         ? doc.activeElement
         : null;
@@ -1938,62 +1866,31 @@ export function mountWorkbenchBottombar(
       const focusAct = activeEl?.dataset['action'] ?? '';
 
       pinnedSec.label.textContent = `Pinned (${resolved.pinned.length})`;
-      const pinnedRows = resolved.pinned.map((page, idx) => {
-        const row = doc.createElement('imp-row') as ImpRow;
-        row.dataset['pageId'] = page.id;
-        row.setAttribute('role', 'listitem');
-        row.title = page.title;
-        const ic = doc.createElement('imp-icon') as ImpIcon;
-        ic.name = page.icon;
-        ic.size = 'sm';
-        ic.dataset['slot'] = 'leading';
-        ic.setAttribute('aria-hidden', 'true');
-        const trail = doc.createElement('div');
-        trail.className = 'imp-wb-nav-row-actions';
-        trail.dataset['slot'] = 'trailing';
+      pinnedSec.list.replaceChildren(...resolved.pinned.map((page, idx) => {
         const up = makeMiniIconBtn(doc, 'chevron-up', 'nav-move-up', `Move ${page.title} up`);
         up.disabled = idx === 0;
-        up.addEventListener('click', () => { navLayout.onStep(page.id, -1); }, { signal: shell.signal });
+        up.addEventListener('click', () => { navLayout.onStep(page.id, -1); }, sig);
         const down = makeMiniIconBtn(doc, 'chevron-down', 'nav-move-down', `Move ${page.title} down`);
         down.disabled = idx === resolved.pinned.length - 1;
-        down.addEventListener('click', () => { navLayout.onStep(page.id, 1); }, { signal: shell.signal });
-        const unpinTitle = resolved.canUnpin ? `Unpin ${page.title} from nav` : 'Keep at least one view pinned';
-        const unpin = makeMiniIconBtn(doc, 'pin-off', 'nav-unpin', `Unpin ${page.title} from nav`, unpinTitle);
+        down.addEventListener('click', () => { navLayout.onStep(page.id, 1); }, sig);
+        const unpinLbl = `Unpin ${page.title} from nav`;
+        const unpin = makeMiniIconBtn(doc, 'pin-off', 'nav-unpin', unpinLbl, resolved.canUnpin ? unpinLbl : 'Keep at least one view pinned');
         unpin.disabled = !resolved.canUnpin;
-        unpin.addEventListener('click', () => { navLayout.onSetPinned(page.id, false); }, { signal: shell.signal });
-        trail.append(up, down, unpin);
-        row.append(ic, trail);
-        return row;
-      });
-      pinnedSec.list.replaceChildren(...pinnedRows);
+        unpin.addEventListener('click', () => { navLayout.onSetPinned(page.id, false); }, sig);
+        return makePageRow(doc, page, [up, down, unpin]);
+      }));
 
       availSec.label.textContent = `Available (${resolved.unpinned.length})`;
       if (resolved.unpinned.length === 0) {
-        const empty = doc.createElement('p');
-        empty.className = 'imp-wb-nav-empty';
+        const empty = makeEl(doc, 'p', 'imp-wb-nav-empty');
         empty.textContent = 'All views are pinned.';
         availSec.list.replaceChildren(empty);
       } else {
-        const availRows = resolved.unpinned.map((page) => {
-          const row = doc.createElement('imp-row') as ImpRow;
-          row.dataset['pageId'] = page.id;
-          row.setAttribute('role', 'listitem');
-          row.title = page.title;
-          const ic = doc.createElement('imp-icon') as ImpIcon;
-          ic.name = page.icon;
-          ic.size = 'sm';
-          ic.dataset['slot'] = 'leading';
-          ic.setAttribute('aria-hidden', 'true');
-          const trail = doc.createElement('div');
-          trail.className = 'imp-wb-nav-row-actions';
-          trail.dataset['slot'] = 'trailing';
+        availSec.list.replaceChildren(...resolved.unpinned.map((page) => {
           const pin = makeMiniIconBtn(doc, 'plus', 'nav-pin', `Pin ${page.title} to nav`);
-          pin.addEventListener('click', () => { navLayout.onSetPinned(page.id, true); }, { signal: shell.signal });
-          trail.append(pin);
-          row.append(ic, trail);
-          return row;
-        });
-        availSec.list.replaceChildren(...availRows);
+          pin.addEventListener('click', () => { navLayout.onSetPinned(page.id, true); }, sig);
+          return makePageRow(doc, page, [pin]);
+        }));
       }
 
       resetBtn.disabled = !resolved.customized && curLayout === null;
@@ -2004,45 +1901,29 @@ export function mountWorkbenchBottombar(
           ?? doneBtn;
         nextBtn.focus({ preventScroll: true });
       }
-      if (!shell.isSheet && shell.host.isConnected) {
-        (shell.host as ImpPopover).updatePosition();
-      }
+      if (!shell.isSheet && shell.host.isConnected) (shell.host as ImpPopover).updatePosition();
     });
     shell.signal.addEventListener('abort', stopRender, { once: true });
 
     shell.host.append(panel);
     doc.body.append(shell.host);
-    if (shell.isSheet) (shell.host as ImpSheet).show();
-    else (shell.host as ImpPopover).show();
+    shell.host.show();
     return true;
   };
 
   const openMore = async (anchor?: HTMLElement | null): Promise<boolean> => {
     if (opts.signal.aborted || !doc.body || overflowSpecs.peek().length === 0) return false;
-    closeOverlays();
-    dismissNavAux();
-    const seq = overlaySeq;
-    const shell = await mountOverlayShell({
-      kind: 'more',
-      part: 'nav-more-overlay',
-      title: 'More views',
-      detent: 0.65,
-      anchor: anchor ?? null,
-      seq,
-    });
+    const shell = await mountOverlayShell('more', 'nav-more-overlay', 'More views', 0.65, anchor);
     if (!shell) return false;
+    const sig = { signal: shell.signal };
 
-    const panel = doc.createElement('div');
-    panel.className = 'imp-wb-nav-panel';
-    const list = doc.createElement('div');
-    list.className = 'imp-wb-nav-list';
-    list.dataset['part'] = 'nav-more-list';
+    const panel = makeEl(doc, 'div', 'imp-wb-nav-panel');
+    const list = makeEl(doc, 'div', 'imp-wb-nav-list', 'nav-more-list');
     panel.append(list);
     if (navLayout) {
-      const actions = doc.createElement('div');
-      actions.className = 'imp-wb-nav-panel-actions';
+      const actions = makeEl(doc, 'div', 'imp-wb-nav-panel-actions');
       const custBtn = makePanelBtn(doc, 'Customize navigation', 'open-nav-customize', 'secondary');
-      custBtn.addEventListener('click', () => { void openCustomize(customize.button); }, { signal: shell.signal });
+      custBtn.addEventListener('click', () => { void openCustomize(customize.button); }, sig);
       actions.append(custBtn);
       panel.append(actions);
     }
@@ -2050,13 +1931,13 @@ export function mountWorkbenchBottombar(
     const stopRender = effect(() => {
       const ov = overflowSpecs.value;
       if (ov.length === 0) {
-        queueMicrotask(() => shell.close());
+        queueMicrotask(shell.close);
         return;
       }
       const activeView = opts.view.value;
       const restartCount = opts.pendingRestartCount.value;
       const chords = opts.pageChords?.value;
-      const rows = ov.map((spec) => {
+      list.replaceChildren(...ov.map((spec) => {
         const isActive = spec.action.kind === 'view' && spec.action.viewId === activeView;
         const row = doc.createElement('imp-row') as ImpRow;
         row.dataset['navOverflowId'] = spec.id;
@@ -2067,12 +1948,7 @@ export function mountWorkbenchBottombar(
         if (isActive) row.setAttribute('aria-current', 'page');
         const aria = spec.isPage ? (chords?.get(spec.id)?.aria ?? '') : '';
         if (aria) row.setAttribute('aria-keyshortcuts', aria);
-        const ic = doc.createElement('imp-icon') as ImpIcon;
-        ic.name = spec.icon;
-        ic.size = 'md';
-        ic.dataset['slot'] = 'leading';
-        ic.setAttribute('aria-hidden', 'true');
-        row.append(ic);
+        row.append(makeIcon(doc, spec.icon, 'md', 'leading'));
         const att = readSpecAttention(spec, activeView, restartCount);
         if (att.mentions > 0 || att.count > 0 || att.pipGlyph) {
           const bd = doc.createElement('imp-badge') as ImpBadge;
@@ -2089,17 +1965,15 @@ export function mountWorkbenchBottombar(
           shell.close();
           if (spec.action.kind === 'view') opts.navigateView(spec.action.viewId);
           else void opts.dispatcher.dispatch(spec.action.commandId, undefined, { source: 'pointer', target: customize.button });
-        }, { signal: shell.signal });
+        }, sig);
         return row;
-      });
-      list.replaceChildren(...rows);
+      }));
     });
     shell.signal.addEventListener('abort', stopRender, { once: true });
 
     shell.host.append(panel);
     doc.body.append(shell.host);
-    if (shell.isSheet) (shell.host as ImpSheet).show();
-    else (shell.host as ImpPopover).show();
+    shell.host.show();
     return true;
   };
 
@@ -2111,10 +1985,9 @@ export function mountWorkbenchBottombar(
     const rect = typeof anchorEl.getBoundingClientRect === 'function' ? anchorEl.getBoundingClientRect() : null;
     const vertical = modeNow() === 'rail';
     const rtl = isNavRtl();
-    const x = pt && (pt.x !== 0 || pt.y !== 0)
-      ? pt.x
-      : (rect ? (vertical ? (rtl ? rect.left : rect.right) : rect.left + rect.width / 2) : 0);
-    const y = pt && (pt.x !== 0 || pt.y !== 0) ? pt.y : (rect ? rect.top : 0);
+    const hasPt = Boolean(pt && (pt.x !== 0 || pt.y !== 0));
+    const x = hasPt ? pt!.x : (rect ? (vertical ? (rtl ? rect.left : rect.right) : rect.left + rect.width / 2) : 0);
+    const y = hasPt ? pt!.y : (rect ? rect.top : 0);
     void import('@imp/components/menu').then(() => {
       if (opts.signal.aborted || seq !== menuSeq || !doc.body) return;
       const curLayout = navLayout.layout.peek();
@@ -2334,12 +2207,9 @@ export function mountWorkbenchBottombar(
     }, { signal: opts.signal });
 
     if (nav.style && typeof nav.getBoundingClientRect === 'function') {
-      interface SlotBox {
+      interface SlotBox extends NavSlotBox {
         readonly item: VisibleNavItem;
-        readonly start: number;
-        readonly end: number;
         readonly size: number;
-        readonly center: number;
       }
       interface PendingDrag {
         readonly item: VisibleNavItem;
@@ -2405,8 +2275,19 @@ export function mountWorkbenchBottombar(
         }
       };
 
+      const measureBoxes = (items: readonly VisibleNavItem[], vertical: boolean): SlotBox[] =>
+        items.map((item) => {
+          const r = item.rootEl.getBoundingClientRect();
+          const start = vertical ? r.top : r.left;
+          const end = vertical ? r.bottom : r.right;
+          return { item, start, end, size: end - start, center: (start + end) * 0.5 };
+        });
+
+      const isRtlBoxes = (vertical: boolean, boxes: readonly SlotBox[]): boolean =>
+        !vertical && (boxes.length > 1 ? boxes[1]!.center < boxes[0]!.center : isNavRtl());
+
       const cancelDrag = (): void => {
-        if (pending) pending.ignored = true;
+        if (pending) { pending.ignored = true; pending.ac.abort(); }
         const d = activeDrag;
         if (!d) return;
         activeDrag = null;
@@ -2420,18 +2301,8 @@ export function mountWorkbenchBottombar(
         const delta = Math.max(d.minDelta, Math.min(d.maxDelta, rawDelta));
         d.delta = delta;
         const fromBox = d.boxes[d.fromIdx]!;
-        const dragCenter = fromBox.center + delta;
-        const rtlHoriz = !d.vertical && d.boxes.length > 1 && d.boxes[1]!.center < d.boxes[0]!.center;
-        let nextTo = d.fromIdx;
-        if (rtlHoriz ? delta < 0 : delta > 0) {
-          for (let i = d.fromIdx + 1; i < d.boxes.length; i += 1) {
-            if (rtlHoriz ? dragCenter <= d.boxes[i]!.center : dragCenter >= d.boxes[i]!.center) nextTo = i;
-          }
-        } else if (rtlHoriz ? delta > 0 : delta < 0) {
-          for (let i = d.fromIdx - 1; i >= 0; i -= 1) {
-            if (rtlHoriz ? dragCenter >= d.boxes[i]!.center : dragCenter <= d.boxes[i]!.center) nextTo = i;
-          }
-        }
+        const rtlHoriz = isRtlBoxes(d.vertical, d.boxes);
+        const nextTo = resolveNavDropSlot(d.boxes, fromBox.center + delta, rtlHoriz, d.fromIdx).index;
         if (nextTo !== d.toIdx) {
           d.toIdx = nextTo;
           hapticTick('selection');
@@ -2460,12 +2331,7 @@ export function mountWorkbenchBottombar(
         if (pageItems.length < 2 || fromIdx < 0) return false;
         clearDropSpring();
         // Read all slot boxes in one pass before mutating attributes or styles.
-        const boxes: SlotBox[] = pageItems.map((item) => {
-          const r = item.rootEl.getBoundingClientRect();
-          const start = vertical ? r.top : r.left;
-          const end = vertical ? r.bottom : r.right;
-          return { item, start, end, size: end - start, center: (start + end) * 0.5 };
-        });
+        const boxes = measureBoxes(pageItems, vertical);
         const fromBox = boxes[fromIdx]!;
         let minStart = fromBox.start;
         let maxEnd = fromBox.end;
@@ -2551,16 +2417,11 @@ export function mountWorkbenchBottombar(
         onFrame: (f) => {
           const p = pending;
           if (f.phase === 'start') {
-            if (!p || p.ignored || !p.touchArmed) {
+            if (!p || p.ignored || !p.touchArmed || !startDrag(p, p.lastX - p.downX, p.lastY - p.downY)) {
               if (p) {
                 p.ignored = true;
                 try { if (nav.hasPointerCapture?.(p.pointerId)) nav.releasePointerCapture(p.pointerId); } catch { /* noop */ }
               }
-              return;
-            }
-            if (!startDrag(p, p.lastX - p.downX, p.lastY - p.downY)) {
-              p.ignored = true;
-              try { if (nav.hasPointerCapture?.(p.pointerId)) nav.releasePointerCapture(p.pointerId); } catch { /* noop */ }
             }
             return;
           }
@@ -2626,6 +2487,7 @@ export function mountWorkbenchBottombar(
           if (isInNavOsEdge(ev.clientX, vw)) return;
           pending.touchArmed = true;
           pending.longPressed = true;
+          ev.lockScroll(pending.ac.signal);
           suppressTouchCtxUntil = Date.now() + TOUCH_CTX_SUPPRESS_MS;
           armClickSuppress();
           hapticTick('threshold');
@@ -2633,7 +2495,106 @@ export function mountWorkbenchBottombar(
         },
       });
 
+      let activeDropCancel: (() => void) | null = null;
+      beginDropImpl = (pageId, sig) => {
+        if (opts.signal.aborted || sig?.aborted || currentCollapseIcons) return null;
+        activeDropCancel?.();
+        const id = pageId.trim().toLowerCase();
+        const sac = new AbortController();
+        const ind = doc.createElement('span');
+        ind.className = 'imp-wb-nav-drop-ind';
+        ind.dataset['part'] = 'nav-drop-indicator';
+        ind.dataset['dragging'] = 'true';
+        ind.setAttribute('aria-hidden', 'true');
+        let done = false, lastKey = '';
+        const readSnap = () => {
+          const mode = modeNow(), v = mode === 'rail';
+          const pane = v && opts.railRoot ? opts.railRoot : root;
+          const pr = pane.getBoundingClientRect(), nr = nav.getBoundingClientRect();
+          const boxes = measureBoxes(visibleItems.filter((it) => it.isPage), v);
+          const ov = overflowSpecs.peek().filter((s) => s.isPage);
+          const cr = ov.length && customizeMounted ? customize.button.getBoundingClientRect() : null;
+          const pinned = [...boxes.map((b) => b.item.id), ...ov.map((s) => s.id)];
+          return { mode, v, pane, pr, nr, boxes, cr, rtl: isRtlBoxes(v, boxes), from: pinned.indexOf(id), total: pinned.length, st: nav.scrollTop || 0, sh: nav.scrollHeight || nr.height };
+        };
+        let snap: ReturnType<typeof readSnap> | null = readSnap();
+        const markDirty = (): void => { snap = null; ind.remove(); };
+        dirtyDropRef = markDirty;
+        const setState = (pane: HTMLElement | null, st: string): void => {
+          for (const el of [nav, root, opts.railRoot]) {
+            if (!el) continue;
+            if (st && (el === nav || el === pane)) el.dataset['dropTarget'] = st;
+            else delete el.dataset['dropTarget'];
+          }
+        };
+        const cancel = (): void => {
+          if (done) return;
+          done = true;
+          if (activeDropCancel === cancel) { activeDropCancel = null; dirtyDropRef = null; }
+          sac.abort();
+          ind.remove();
+          delete customize.button.dataset['dropOver'];
+          setState(null, '');
+        };
+        const evalAt = (x: number, y: number, paint: boolean): NavDropTarget | null => {
+          if (done || currentCollapseIcons || !Number.isFinite(x) || !Number.isFinite(y)) {
+            if (paint && !done) { ind.remove(); delete customize.button.dataset['dropOver']; setState(null, ''); }
+            return null;
+          }
+          const s = (snap ??= readSnap());
+          const { pr, nr, boxes, v, rtl, from, cr } = s;
+          const over = nr.width > 0 && nr.height > 0 && x >= pr.left && x <= pr.right && y >= pr.top && y <= pr.bottom;
+          if (!over) {
+            if (paint) { lastKey = ''; ind.remove(); delete customize.button.dataset['dropOver']; setState(s.pane, 'ready'); }
+            return null;
+          }
+          const coord = v ? y : x;
+          const onMore = Boolean(cr && (v ? y >= cr.top : (rtl ? x <= cr.right : x >= cr.left)));
+          const hit = onMore
+            ? { slot: boxes.length, index: from >= 0 ? s.total - 1 : s.total }
+            : resolveNavDropSlot(boxes, coord, rtl, from);
+          const cap = mobileCap.peek();
+          const overflow = onMore || (cap > 0 && hit.index >= cap - 1 - (visibleItems.length - boxes.length));
+          if (paint) {
+            const key = `${hit.slot}:${+onMore}`;
+            if (!lastKey) { closeContextMenu(); dismissNavAux(); }
+            if (key !== lastKey) { lastKey = key; hapticTick('selection'); }
+            setState(s.pane, 'over');
+            if (onMore) {
+              customize.button.dataset['dropOver'] = 'true';
+              ind.remove();
+            } else {
+              delete customize.button.dataset['dropOver'];
+              const n = boxes.length, lead = (b: SlotBox) => (rtl ? b.end : b.start), trail = (b: SlotBox) => (rtl ? b.start : b.end);
+              const edge = !n ? (v ? nr.top + 4 : (rtl ? nr.right : nr.left))
+                : hit.slot === 0 ? lead(boxes[0]!) - (v ? 2 : 0)
+                : hit.slot >= n ? trail(boxes[n - 1]!) + (v ? 2 : 0)
+                : (trail(boxes[hit.slot - 1]!) + lead(boxes[hit.slot]!)) * 0.5;
+              const max = Math.max(0, (v ? s.sh : nr.width) - 2);
+              const pos = v ? Math.max(0, Math.min(max, edge - nr.top + s.st - 1))
+                : rtl ? Math.max(-max, Math.min(0, edge - nr.right + 1))
+                : Math.max(0, Math.min(max, edge - nr.left - 1));
+              ind.dataset['slot'] = String(hit.slot);
+              ind.style.transform = fmtTf(v, pos);
+              if (ind.parentNode !== nav) nav.append(ind);
+            }
+          }
+          return { index: hit.index, slot: hit.slot, overflow, mode: s.mode };
+        };
+        activeDropCancel = cancel;
+        nav.addEventListener('scroll', markDirty, { passive: true, signal: sac.signal });
+        doc.defaultView?.addEventListener('resize', markDirty, { passive: true, signal: sac.signal });
+        sig?.addEventListener('abort', cancel, { once: true, signal: sac.signal });
+        setState(modeNow() === 'rail' && opts.railRoot ? opts.railRoot : root, 'ready');
+        return {
+          move: (x, y) => evalAt(x, y, true),
+          drop: (x, y) => { const r = evalAt(x, y, false); cancel(); if (r) armClickSuppress(); return r; },
+          cancel,
+        };
+      };
+
       opts.signal.addEventListener('abort', () => {
+        activeDropCancel?.();
         cancelDrag();
         clearPending();
       }, { once: true });
@@ -2683,6 +2644,7 @@ export function mountWorkbenchBottombar(
     stopSync();
     stopSlots?.();
     stopOverflow();
+    clearSAux();
     clearMountedSlots();
     railHeader?.remove();
   }, { once: true });
@@ -2698,6 +2660,7 @@ export function mountWorkbenchBottombar(
     customizeButton: navLayout ? customize.button : null,
     openCustomize,
     closeOverlays,
+    beginDrop: (pageId, sig) => beginDropImpl(pageId, sig),
     clearSeededBadges,
   };
 }

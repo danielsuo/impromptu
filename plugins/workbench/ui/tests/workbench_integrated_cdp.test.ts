@@ -997,7 +997,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       surface: 'vertex',
       bucket_id: 'gemini-shared',
       display_name: 'Gemini Shared Pool',
-      pool_kind: 'model',
+      pool_kind: 'slot',
       sharing_scope: 'shared_pool',
       stale_after_ms: 900_000,
       errors_429_tracked: true,
@@ -1977,20 +1977,23 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       '← Back restored Agents with exact status=working filter intact',
     );
 
-    // 5. Navigate to Quota (`models.quota`) -> verify full regime matrix bridged from sibling `telemetry.db`,
-    //    `<imp-plot>`, detail `<imp-drawer>`, `Set as Default` updating real `config.toml` sparsely + Undo,
-    //    and `?view=agents&q=model:<id>` cross-link + `←` Back!
+    // 5. Navigate to Quota (`models.quota`) -> verify shared-slot-only rendering (non-slot pools
+    //    stay in the bridged `telemetry.db` snapshot with honest `—` nulls, excluded from the page),
+    //    historical `<imp-plot>`, detail `<imp-drawer>`, `Set as Default` updating real `config.toml`
+    //    sparsely + Undo, and `?view=agents&q=model:<id>` cross-link + `←` Back!
     await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { q: '' })`);
     await waitFor(
       cdp,
-      `document.querySelector('imp-models-quota-view') && /Anthropic Opus Tier 4/.test(document.querySelector('imp-models-quota-view').textContent || '')`,
+      `(() => { const v = document.querySelector('imp-models-quota-view'); return Boolean(v && /Gemini Shared Pool/.test(v.textContent || '') && v.querySelector('[data-part="slot-history-plot"]:not([hidden])')); })()`,
       8_000,
-      'models.quota hydrated with models + sibling telemetry.db quota_profiles',
+      'models.quota hydrated with shared slot + historical <imp-plot> from sibling telemetry.db',
     );
     await capturePng(cdp, '04-quota-default-light-1440');
 
     const quotaAudit = await evalJs<{
       text: string;
+      slotCards: number;
+      excludesNonSlot: boolean;
       hasOpus74: boolean;
       hasSonnet7Guarded: boolean;
       hasSharedGemini: boolean;
@@ -2001,32 +2004,41 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     }>(cdp, `(async () => {
       const root = document.querySelector('imp-models-quota-view');
       const text = root.textContent || '';
-      const hasOpus74 = /Anthropic Opus Tier 4/.test(text) && /74%/.test(text);
-      const hasSonnet7Guarded = /Anthropic Sonnet Guarded/.test(text) && /7(?:\.0)?%/.test(text);
-      const hasSharedGemini = /Gemini Shared Pool/.test(text) && /62%/.test(text);
-      const hasUnmeteredLocal = /Local Workstation/.test(text) && /Unmetered|No limit|∞/i.test(text);
-      // Locate OpenAI unreported bucket row and verify null remaining_fraction NEVER renders as "0%"!
-      const rows = [...root.querySelectorAll('[data-bucket-key], [data-model-id], tr, [role="row"], article, li')];
-      const o3Row = rows.find((r) => /openai-o3/.test(r.dataset?.bucketKey || r.dataset?.modelId || '') || /OpenAI Unreported Headers|OpenAI o3/.test(r.textContent || ''));
-      const o3Text = o3Row ? (o3Row.textContent || '') : '';
-      const o3NeverZeroPct = Boolean(o3Row) && !/\b0(?:\.0)?%/.test(o3Text) && /\u2014|Unknown/i.test(o3Text);
-      // Check Models tab stale indicator & inspect drawer <imp-plot>
-      const hasStaleIndicator = /stale/i.test(text);
-      const opusBtn = root.querySelector('[data-part="inspect-btn"][data-model-id="claude-opus-4-6"]') || root.querySelector('[data-part="inspect-btn"]');
-      opusBtn?.click();
+      const byKey = new Map((root.snapshot?.buckets ?? []).map((b) => [b.bucketKey, b]));
+      const slotCards = root.querySelectorAll('[data-part="slot-card"]').length;
+      const excludesNonSlot =
+        !root.querySelector('[data-part="scope-tabs"], [data-part="ep-row"]') &&
+        !/Anthropic Opus Tier 4|Anthropic Sonnet Guarded|Local Workstation|OpenAI Unreported Headers/.test(text);
+      const remPct = (key) => {
+        const p = byKey.get(key)?.remainingPct;
+        return typeof p === 'number' && Number.isFinite(p) ? Math.round(p) : null;
+      };
+      const hasOpus74 = remPct('anthropic:api:opus-tier4') === 74;
+      const hasSonnet7Guarded = remPct('anthropic:api:sonnet-tier4') === 7;
+      const hasSharedGemini = /Gemini Shared Pool/.test(text) && remPct('gemini:vertex:gemini-shared') === 62;
+      const hasUnmeteredLocal = Boolean(byKey.get('local:local:local-unlimited')?.isUnmetered);
+      const o3 = byKey.get('openai:api:openai-unreported');
+      const o3NeverZeroPct = Boolean(o3) && o3.remainingFraction === null && o3.remainingText === '\u2014';
+      const hasStaleIndicator = root.dataset.state === 'stale' && Boolean(o3?.isStale);
+      const slotBtn = root.querySelector('[data-part="slot-title-btn"]');
+      slotBtn?.click();
       await new Promise((r) => setTimeout(r, 120));
-      const hasPlot = Boolean(document.querySelector('#quota imp-models-quota-drawer imp-plot, #quota imp-models-quota-drawer svg'));
+      const hasPlot =
+        Boolean(root.querySelector('[data-part="slot-history-plot"]:not([hidden])')) &&
+        Boolean(document.querySelector('#quota imp-models-quota-drawer imp-plot, #quota imp-models-quota-drawer svg'));
       document.querySelector('#quota imp-models-quota-drawer')?.close();
       await new Promise((r) => setTimeout(r, 80));
-      return { text: text.slice(0, 400), hasOpus74, hasSonnet7Guarded, hasSharedGemini, hasUnmeteredLocal, o3NeverZeroPct, hasStaleIndicator, hasPlot };
+      return { text: text.slice(0, 400), slotCards, excludesNonSlot, hasOpus74, hasSonnet7Guarded, hasSharedGemini, hasUnmeteredLocal, o3NeverZeroPct, hasStaleIndicator, hasPlot };
     })()`);
-    assert.equal(quotaAudit.hasOpus74, true, `metered Opus 74% rendered (${quotaAudit.text})`);
-    assert.equal(quotaAudit.hasSonnet7Guarded, true, 'metered tight/guarded Sonnet 7% rendered');
-    assert.equal(quotaAudit.hasSharedGemini, true, 'shared-pool Gemini 62% rendered');
-    assert.equal(quotaAudit.hasUnmeteredLocal, true, 'unmetered Local model rendered');
-    assert.equal(quotaAudit.o3NeverZeroPct, true, 'null remaining_fraction renders — (never 0%)');
-    assert.equal(quotaAudit.hasStaleIndicator, true, 'stale >15m bucket renders Stale indicator');
-    assert.equal(quotaAudit.hasPlot, true, 'Quota renders visual burn/history plot');
+    assert.equal(quotaAudit.slotCards, 1, `only shared-slot pool rendered (${quotaAudit.text})`);
+    assert.equal(quotaAudit.excludesNonSlot, true, `non-slot pools & Models tab excluded (${quotaAudit.text})`);
+    assert.equal(quotaAudit.hasOpus74, true, `metered Opus 74% bridged (${quotaAudit.text})`);
+    assert.equal(quotaAudit.hasSonnet7Guarded, true, 'metered tight/guarded Sonnet 7% bridged');
+    assert.equal(quotaAudit.hasSharedGemini, true, 'shared-slot Gemini 62% rendered');
+    assert.equal(quotaAudit.hasUnmeteredLocal, true, 'unmetered Local model bridged');
+    assert.equal(quotaAudit.o3NeverZeroPct, true, 'null remaining_fraction projects — (never 0%)');
+    assert.equal(quotaAudit.hasStaleIndicator, true, 'stale >15m bucket sets stale state');
+    assert.equal(quotaAudit.hasPlot, true, 'Quota renders visual history plot');
 
     // Verify untainted callers without `plugin.action:models` are denied `models.set_default` and `models.refresh`!
     const beforeToml = readFileSync(srv.configPath, 'utf8');
@@ -2050,11 +2062,10 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     // Open real bucket drawer -> click real `Set as Default` button (no fallback dispatch!) -> sparse `config.toml` -> `/undo` byte-identical!
     const clickedSetDefaultBtn = await evalJs<boolean>(cdp, `(async () => {
       const root = document.querySelector('imp-models-quota-view');
-      const inspectBtns = [...(root?.querySelectorAll('[data-part="inspect-btn"]') ?? [])];
-      const opusInspect = inspectBtns.find((b) => /Anthropic Opus Tier 4/i.test(b.closest('article, tr, [role="row"]')?.textContent || ''));
-      opusInspect?.click();
+      const slotInspect = root?.querySelector('[data-part="slot-card"][data-bucket-key="gemini:vertex:gemini-shared"] [data-part="slot-title-btn"]');
+      slotInspect?.click();
       await new Promise((r) => setTimeout(r, 120));
-      const setBtn = document.querySelector('imp-models-quota-drawer [data-part="set-default"], imp-models-quota-view [data-part="row-set-default"]');
+      const setBtn = document.querySelector('imp-models-quota-drawer [data-part="set-default"]');
       if (!setBtn) return false;
       setBtn.click();
       return true;
@@ -2081,11 +2092,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(readFileSync(srv.configPath, 'utf8'), beforeToml, 'Undo restored config.toml byte-for-byte');
 
     // Open Quota detail drawer for screenshot + `?view=agents&q=model:<id>` cross-link + `←` Back verification.
-    await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'quota', pool: 'anthropic:api:sonnet-tier4', focus: 'anthropic:api:sonnet-tier4', replace: true })`);
+    await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'quota', pool: 'gemini:vertex:gemini-shared', focus: 'gemini:vertex:gemini-shared', replace: true })`);
     await sleep(200);
     await capturePng(cdp, '04b-quota-drawer-default-light-1440');
     const clickedAgentCrossLink = await evalJs<boolean>(cdp, `(() => {
-      const link = document.querySelector('imp-models-quota-drawer [data-part="agents-link"], imp-models-quota-view [data-part="agents-link"]');
+      const link = document.querySelector('imp-models-quota-drawer [data-part="agents-link"]');
       if (!link) return false;
       link.click();
       return true;
@@ -2093,9 +2104,9 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(clickedAgentCrossLink, true, 'Quota drawer must expose real [data-part="agents-link"] cross-link button');
     await waitFor(
       cdp,
-      `window.__impWorkbench.params.peek().view === 'agents' && window.__impWorkbench.params.peek().q === 'model:claude-sonnet-4-6'`,
+      `window.__impWorkbench.params.peek().view === 'agents' && /^model:gemini-2\\.5-(pro|flash)$/.test(window.__impWorkbench.params.peek().q || '')`,
       5_000,
-      'Quota drawer -> ?view=agents&q=model:claude-sonnet-4-6 cross-link',
+      'Quota drawer -> ?view=agents&q=model:gemini-2.5-* cross-link',
     );
     await evalJs(cdp, `document.querySelector('[data-widget="workbench.topbar"] #imp-wb-btn-back').click()`);
     await waitFor(cdp, `window.__impWorkbench.params.peek().view === 'quota'`, 5_000, '← Back returns to Quota');
@@ -4432,7 +4443,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const viewRoutes: ReadonlyArray<readonly [string, string]> = [
         ['chat', '/'],
         ['chat-thread', `/?thread=${encodeURIComponent(seeded.rootThreadId)}`],
-        ['quota', '/?view=quota&tab=models'],
+        ['quota', '/?view=quota'],
         ['guardrails', '/?view=guardrails'],
         ['agents', '/?view=agents'],
         ['settings', '/?view=settings'],
@@ -4633,12 +4644,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
 
       // --- (B) Quota Pool/Model Detail at 443x511: docked mobile detail (0 scrim, 0 drawer-head x, 0 Close), in-app <- + scroll restore, cold deep-link <-, active-tab return ---
       await setVp(443, 511, true);
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
       await waitFor(
         cdp,
-        `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`,
+        `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`,
         6_000,
-        'quota list rendered with inspect buttons',
+        'quota list rendered with slot title buttons',
       );
       const quotaDetailCheck = await evalJs<{
         bucketKey: string;
@@ -4658,8 +4669,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         overflowX: number;
       }>(cdp, `(async () => {
         const view = document.querySelector('#quota imp-models-quota-view');
-        const btn = view.querySelector('[data-part="inspect-btn"]');
-        const bucketKey = btn.dataset.bucketKey || '';
+        const btn = view.querySelector('[data-part="slot-title-btn"]');
+        const bucketKey = btn.closest('[data-part="slot-card"]')?.dataset.bucketKey || '';
         btn.click();
         await new Promise((r) => setTimeout(r, 60));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -4771,11 +4782,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
       await waitFor(cdp, `!location.search.includes('agent=')`, 4_000, 'desktop topbar Agents breadcrumb click returns to Agents list');
 
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
-      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'desktop quota ready');
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`, 6_000, 'desktop quota ready');
       const desktopQuota = await evalJs<{ mobileDocked: string; pin: string; headHeight: number; closeHeight: number }>(cdp, `(async () => {
         const view = document.querySelector('#quota imp-models-quota-view');
-        view.querySelector('[data-part="inspect-btn"]').click();
+        view.querySelector('[data-part="slot-title-btn"]').click();
         await new Promise((r) => setTimeout(r, 60));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const qd = document.querySelector('#pane-quota-detail imp-models-quota-drawer');
@@ -4814,8 +4825,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await setVp(443, 862, true);
 
       // Quota list: top bar shows 'Quota' (depth=1), in-body h1[data-part="heading"] is hidden (0 duplicate Quota row).
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
-      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'mobile quota list ready');
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`, 6_000, 'mobile quota list ready');
       const quotaList = await evalJs<{
         navRole: string;
         ariaLabel: string | null;
@@ -4854,7 +4865,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await capturePng(cdp, '14a-mobile-quota-list-443x862');
 
       // Quota Pool Detail (mobile 443x862): topbar shows 'Quota › <Pool DisplayName>', duplicate drawer h2 hidden, parent click pops back.
-      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]').click()`);
       await waitFor(
         cdp,
         `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#quota imp-models-quota-drawer')?.open)`,
@@ -5114,14 +5125,14 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(desktopAgentCheck.overflowX, 0);
       await capturePng(cdp, '14e-desktop-agent-detail-1440x900');
 
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
-      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'desktop quota list ready');
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`, 6_000, 'desktop quota list ready');
       const desktopQuotaListH1 = await evalJs<number>(cdp, `Math.round(document.querySelector('#quota imp-models-quota-view [data-part="heading"]').getBoundingClientRect().height)`);
       assert.equal(desktopQuotaListH1, 0, 'desktop Quota list hides duplicate in-body Quota h1');
       await capturePng(cdp, '14f-desktop-quota-list-1440x900');
 
       // Open desktop Quota slide-over drawer -> topbar shows Quota › <Pool>, AND drawer keeps its own pool h2 legible!
-      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]').click()`);
       await waitFor(
         cdp,
         `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer')?.open)`,
@@ -5347,56 +5358,39 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         assert.equal(agentsBody.barH, 0, `${pfx} agents: entire in-body .swarm-agents-bar reclaimed`);
         const fbAnchorLeft = gAgents.fbRect!.left;
 
-        // 2. SPA -> Quota (models) -> Quota (slots): refresh + two scope-tabs inline; empty titlebar reclaimed on slots.
-        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { tab: 'models', q: '' })`);
+        // 2. SPA -> Quota (shared-slot-only): refresh action, zero scope tabs, empty titlebar reclaimed.
+        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { q: '' })`);
         await waitFor(
           cdp,
-          `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`,
+          `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`,
           6_000,
-          `${pfx} quota models ready`,
+          `${pfx} quota slots ready`,
         );
         const gQuotaAll = await measureTopbar();
         assert.deepEqual(gQuotaAll.actionIds, ['refresh'], `${pfx} quota: only refresh action (zero stale agent buttons)`);
-        assert.deepEqual(gQuotaAll.tabIds, ['shared-slot', 'models'], `${pfx} quota: only Slots + Models tabs inline in topbar`);
-        assertInlineGeo(gQuotaAll, `${pfx} quota-all`, vp.mobile, false, false);
+        assert.deepEqual(gQuotaAll.tabIds, [], `${pfx} quota: no Slots | Models scope tabs in topbar`);
+        assertInlineGeo(gQuotaAll, `${pfx} quota-slots`, vp.mobile, false, false);
         assert.ok(Math.abs(gQuotaAll.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} quota: feedback button 0px shift`);
-        if (gQuotaAll.tabsRect) {
-          assert.ok(
-            gQuotaAll.tabsRect.scrollW <= gQuotaAll.tabsRect.clientW + 1,
-            `${pfx} quota: inline scope tabs fit without clipping (${gQuotaAll.tabsRect.scrollW} > ${gQuotaAll.tabsRect.clientW})`,
-          );
-        }
-        const quotaAllBody = await evalJs<{ leadH: number; refH: number }>(cdp, `(() => {
+        const quotaAllBody = await evalJs<{ barH: number; leadH: number; refH: number }>(cdp, `(() => {
           const v = document.querySelector('#quota imp-models-quota-view');
           return {
+            barH: Math.round(v.querySelector('[data-part="titlebar"]').getBoundingClientRect().height),
             leadH: Math.round(v.querySelector('[data-part="titlebar-lead"]').getBoundingClientRect().height),
             refH: Math.round(v.querySelector('[data-part="titlebar-controls"] > [data-part="refresh"]').getBoundingClientRect().height),
           };
         })()`);
-        assert.equal(quotaAllBody.leadH, 0, `${pfx} quota-all: in-body titlebar-lead reclaimed`);
-        assert.equal(quotaAllBody.refH, 0, `${pfx} quota-all: in-body refresh button hidden`);
-
-        if (gQuotaAll.tabIds.includes('shared-slot')) {
-          await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="shared-slot"]').click()`);
-          await waitFor(
-            cdp,
-            `document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="shared-slot"]')?.getAttribute('aria-selected') === 'true'`,
-            4_000,
-            `${pfx} quota slots tab selected`,
-          );
-          const slotsBarH = await evalJs<number>(cdp, `Math.round(document.querySelector('#quota imp-models-quota-view [data-part="titlebar"]').getBoundingClientRect().height)`);
-          assert.equal(slotsBarH, 0, `${pfx} quota-slots: entire second titlebar row reclaimed (0px)`);
-          assertInlineGeo(await measureTopbar(), `${pfx} quota-slots`, vp.mobile, false, false);
-          if (vp.w === 443 || vp.w === 1280) {
-            const slotsRefreshFired = await evalJs<boolean>(cdp, `(() => {
-              let fired = false;
-              const v = document.querySelector('#quota imp-models-quota-view');
-              v.addEventListener('imp-quota-refresh', () => { fired = true; }, { once: true });
-              document.querySelector('#pane-topbar [data-action="refresh-quota"]').click();
-              return fired;
-            })()`);
-            assert.equal(slotsRefreshFired, true, `${pfx} quota-slots: single topbar refresh button triggers imp-quota-refresh`);
-          }
+        assert.equal(quotaAllBody.barH, 0, `${pfx} quota-slots: entire second titlebar row reclaimed (0px)`);
+        assert.equal(quotaAllBody.leadH, 0, `${pfx} quota-slots: in-body titlebar-lead reclaimed`);
+        assert.equal(quotaAllBody.refH, 0, `${pfx} quota-slots: in-body refresh button hidden`);
+        if (vp.w === 443 || vp.w === 1280) {
+          const slotsRefreshFired = await evalJs<boolean>(cdp, `(() => {
+            let fired = false;
+            const v = document.querySelector('#quota imp-models-quota-view');
+            v.addEventListener('imp-quota-refresh', () => { fired = true; }, { once: true });
+            document.querySelector('#pane-topbar [data-action="refresh-quota"]').click();
+            return fired;
+          })()`);
+          assert.equal(slotsRefreshFired, true, `${pfx} quota-slots: single topbar refresh button triggers imp-quota-refresh`);
         }
 
         // 3. SPA -> Chat: zero search/view actions (omnibox ? owns search), zero leaked Quota/Agents actions or tabs.
@@ -5433,7 +5427,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         const gAgentsReload = await measureTopbar();
         assertInlineGeo(gAgentsReload, `${pfx} agents+reload`, vp.mobile);
         assert.ok(Math.abs(gAgentsReload.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} agents+reload: feedback 0px shift`);
-        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { tab: 'models' })`);
+        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { tab: 'slots' })`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]'))`, 4_000, `${pfx} quota+reload`);
         assertInlineGeo(await measureTopbar(), `${pfx} quota+reload`, vp.mobile);
       }
@@ -5503,8 +5497,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 4_000, 'agent detail clears roster topbar actions and tabs');
 
       // Quota refresh click dispatches imp-quota-refresh; drawer depth=2 hides inline tabs while keeping refresh.
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
-      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'quota interactive ready');
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]'))`, 6_000, 'quota interactive ready');
       assertInlineGeo(await measureTopbar(), '443x862 quota-models', true, false, false);
       const refreshFired = await evalJs<boolean>(cdp, `(() => {
         let fired = false;
@@ -5514,7 +5508,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         return fired;
       })()`);
       assert.equal(refreshFired, true, 'topbar refresh button triggers imp-quota-refresh');
-      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="slot-title-btn"]').click()`);
       await waitFor(
         cdp,
         `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
@@ -5559,7 +5553,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     }
   });
 
-  it('Oracle #16 (task-16): bare ?view=quota and Quota nav default to Slots when shared-slot buckets exist, honor explicit tabs/deep-links/history/SSE, and fall back to Models without slots', async () => {
+  it('Oracle #16 (task-16): bare ?view=quota and Quota nav stay shared-slot-only, normalize legacy tabs/deep-links, preserve history/SSE, and show empty state without slots', async () => {
     const { cdp } = chrome;
     chrome.resetErrors();
     const slotSrv = await startImpUiServer(INITIAL_CONFIG_TOML, { includeTelemetryAlias: true });
@@ -5772,8 +5766,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(mob443.search, '?view=quota');
       assert.equal(mob443.paramTab, '');
       assert.equal(mob443.scope, 'shared-slot');
-      assert.equal(mob443.tabValue, 'shared-slot');
-      assert.equal(mob443.topbarTab, 'shared-slot');
+      assert.equal(mob443.tabValue, '');
+      assert.equal(mob443.topbarTab, '');
       assert.equal(mob443.titlebarHidden, true);
       assert.equal(mob443.compact, true);
       assert.equal(mob443.compactCards, 4);
@@ -5801,60 +5795,50 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitForSlots('mobile bottom-bar Quota tap lands on Slots (4)');
       assert.equal((await readQuotaState()).paramTab, '');
 
-      // 4. Explicit tab switches, command-palette Quota: Models clearing scope=, re-tap Quota, and browser back/forward.
-      const clickTab = async (id: string): Promise<void> => {
-        const clicked = await evalJs<boolean>(cdp, `(() => {
-          const btn = document.querySelector('#pane-topbar [data-part="view-tabs"] [role="tab"][data-tab-id="${id}"]');
-          if (!btn || btn.getBoundingClientRect().width === 0) return false;
-          btn.click();
-          return true;
-        })()`);
-        assert.equal(clicked, true, `visible topbar quota tab "${id}" exists and is clickable`);
-      };
-      await clickTab('models');
-      await waitFor(cdp, `location.search.includes('tab=models') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Alpha Standard Pool/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 5_000, 'switch to Models emits tab=models');
+      // 4. Zero scope tabs, live SSE filter preservation, legacy tab=models normalization, re-tap Quota, and browser back/forward.
+      const topbarTabIds = await evalJs<string[]>(cdp, `[...document.querySelectorAll('#pane-topbar [data-part="view-tabs"] [role="tab"]')].map((b) => b.dataset.tabId || '')`);
+      assert.deepEqual(topbarTabIds, []);
+      assert.equal(/Alpha Standard Pool/.test((await readQuotaState()).text), false, 'non-slot pool excluded from Quota');
 
-      // Live SSE quota.updated while on Models must keep tab=models and preserve filter input text.
+      // Live SSE quota.updated while filtered keeps shared-slot scope and preserves filter input text.
       await evalJs(cdp, `(() => {
-        const inp = document.querySelector('#quota imp-models-quota-view [data-part="filter-input"] input, #quota imp-models-quota-view imp-input input');
-        inp.value = 'Alpha';
+        const inp = document.querySelector('#quota imp-models-quota-view imp-input input');
+        inp.value = 'shared-slot-3';
         inp.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       writeSlotBuckets(0.64, 240_000, Date.now());
       await commitOps(slotSrv.baseUrl, [{ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: { source: 'test' } } }]);
-      await waitFor(cdp, `/64%/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'live SSE updates Alpha Standard Pool to 64%');
+      await waitFor(cdp, `/240k/.test(document.querySelector('#quota imp-models-quota-view [data-part="slot-card"]')?.textContent || '')`, 6_000, 'live SSE updates shared-slot-3 to 240k');
       const afterSse = await evalJs<{ scope: string; filterVal: string }>(cdp, `(() => {
         const v = document.querySelector('#quota imp-models-quota-view');
-        const inp = v.querySelector('[data-part="filter-input"] input, imp-input input');
+        const inp = v.querySelector('imp-input input');
         return { scope: v.scope, filterVal: inp?.value || '' };
       })()`);
-      assert.deepEqual(afterSse, { scope: 'models', filterVal: 'Alpha' });
+      assert.deepEqual(afterSse, { scope: 'shared-slot', filterVal: 'shared-slot-3' });
 
-      // Only Slots and Models tabs exist (All/User/Rules removed); legacy bookmarks normalize to Slots.
-      const topbarTabIds = await evalJs<string[]>(cdp, `[...document.querySelectorAll('#pane-topbar [data-part="view-tabs"] [role="tab"]')].map((b) => b.dataset.tabId || '')`);
-      assert.deepEqual(topbarTabIds, ['shared-slot', 'models']);
+      // Legacy workbench.view.quota({ tab: 'models' }) normalizes to tab=slots and clears scope=.
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.view.quota', { tab: 'models' })`);
-      await waitFor(cdp, `location.search.includes('tab=models') && !location.search.includes('scope=') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models'`, 4_000, 'workbench.view.quota tab=models stays on Models');
+      await waitFor(cdp, `location.search.includes('tab=slots') && !location.search.includes('scope=') && document.querySelector('#quota imp-models-quota-view')?.scope === 'shared-slot'`, 4_000, 'workbench.view.quota tab=models normalizes to tab=slots');
 
-      // Re-tapping Quota clears tab=models and returns to Slots (4); history.back()/forward() round-trips.
+      // Re-tapping Quota clears tab=slots and returns to bare ?view=quota; history.back()/forward() round-trips.
       await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]').click()`);
-      await waitForSlots('re-tapping Quota returns to Slots (4)');
-      assert.equal((await readQuotaState()).search.includes('tab='), false);
+      await waitFor(cdp, `!location.search.includes('tab=') && document.querySelectorAll('#quota imp-models-quota-view [data-part="slot-card"][data-compact]').length === 4`, 4_000, 're-tapping Quota clears tab=');
       await evalJs(cdp, `history.back()`);
-      await waitFor(cdp, `location.search.includes('tab=models') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models'`, 4_000, 'history.back restores tab=models');
+      await waitFor(cdp, `location.search.includes('tab=slots') && document.querySelector('#quota imp-models-quota-view')?.scope === 'shared-slot'`, 4_000, 'history.back restores tab=slots');
       await evalJs(cdp, `history.forward()`);
-      await waitForSlots('history.forward restores default Slots (4)');
+      await waitFor(cdp, `!location.search.includes('tab=') && document.querySelectorAll('#quota imp-models-quota-view [data-part="slot-card"][data-compact]').length === 4`, 4_000, 'history.forward restores bare ?view=quota');
 
-      // Legacy ?tab=all|user|rules bookmarks normalize cleanly to tab=slots.
-      for (const legacyTab of ['all', 'user', 'rules']) {
+      // Legacy ?tab=models|all|user|rules bookmarks normalize cleanly to tab=slots.
+      for (const legacyTab of ['models', 'all', 'user', 'rules']) {
         await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota&tab=${legacyTab}`);
         await waitFor(cdp, `location.search.includes('tab=slots') && document.querySelector('#quota imp-models-quota-view')?.scope === 'shared-slot'`, 5_000, `legacy tab=${legacyTab} normalizes to tab=slots`);
       }
 
-      // 5. Explicit cross-view model deep link (Agents -> ?view=quota&tab=models&q=alpha-pro) and bare command dispatch.
+      // 5. Legacy cross-view model deep link (Agents -> ?view=quota&tab=models&q=alpha-pro) normalizes cleanly without leaking non-slot pools.
       await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota&tab=models&q=alpha-pro`);
-      await waitFor(cdp, `document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Alpha Standard Pool/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'explicit tab=models&q=alpha-pro opens Models');
+      await waitFor(cdp, `location.search.includes('tab=slots') && document.querySelector('#quota imp-models-quota-view')?.scope === 'shared-slot' && document.querySelector('#quota imp-models-quota-view [data-part="tab-empty"]')?.title === 'No matching slots'`, 6_000, 'legacy tab=models&q=alpha-pro normalizes to slots empty filter');
       assert.equal((await readQuotaState()).paramQ, 'alpha-pro');
+      assert.equal(/Alpha Standard Pool/.test((await readQuotaState()).text), false);
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.view.quota', {})`);
       await waitForSlots('workbench.view.quota {} returns to Slots (4)');
 
@@ -5866,7 +5850,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitForSlots('desktop rail Quota tap lands on Slots (4)');
       const deskLight = await readQuotaState();
       assert.equal(deskLight.paramTab, '');
-      assert.equal(deskLight.topbarTab, 'shared-slot');
+      assert.equal(deskLight.topbarTab, '');
       assert.ok(deskLight.overflowX <= 1 && deskLight.viewOverflowX <= 1, `1440x900 light overflow: ${JSON.stringify(deskLight)}`);
       await capturePng(cdp, '16d-quota-default-slots-1440x900-terminal-light');
 
@@ -5875,9 +5859,18 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.ok(deskDark.overflowX <= 1 && deskDark.viewOverflowX <= 1, `1440x900 dark overflow: ${JSON.stringify(deskDark)}`);
       await capturePng(cdp, '16e-quota-default-slots-1440x900-terminal-dark');
 
-      // 7. OSS fallback (shared `srv` has no slot/guardrail buckets): bare /?view=quota lands on Models.
-      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
-      await waitFor(cdp, `document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Anthropic Opus Tier 4/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'OSS-only /?view=quota falls back to Models');
+      // 7. OSS zero-slot fallback (only non-slot alpha:api:std + alpha-pro remain): calm "No shared slots" state.
+      const clearDb = new DatabaseSync(slotSrv.telemetryPath);
+      try {
+        clearDb.exec(`DELETE FROM quota_profiles WHERE pool_kind = 'slot'`);
+        clearDb.prepare('INSERT INTO events (kind, actor, target, payload, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run('table.delete', 'test', 'quota_profiles', '{}', Date.now());
+      } finally {
+        clearDb.close();
+      }
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/quota/summary?force=1`)).status, 200);
+      await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `(() => { const v = document.querySelector('#quota imp-models-quota-view'); return v?.scope === 'shared-slot' && v.querySelector('[data-part="tab-empty"]')?.title === 'No shared slots' && !v.querySelector('[data-part="tab-empty"]')?.hidden && !/Alpha Standard Pool/.test(v.textContent || ''); })()`, 6_000, 'OSS-only /?view=quota shows No shared slots');
       assert.equal((await readQuotaState()).paramTab, '');
 
       assertZeroRuntimeErrors('Oracle #16 task-16 default Quota tab routing');

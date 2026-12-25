@@ -537,6 +537,8 @@ pub(super) fn assemble_base_snapshot_scoped(
             suite_id: b.health_suite.clone(),
             executor_id: b.executor_id.clone(),
             execution_id: b.execution_id.clone(),
+            expected_revision: (!b.expected_revision.trim().is_empty())
+                .then(|| b.expected_revision.clone()),
             execution_terminal,
             priority: b.priority,
             created_at_ms: b.created_at_ms,

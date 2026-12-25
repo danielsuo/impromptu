@@ -127,6 +127,14 @@ through `shell -> skeleton -> controls -> live` (or `error`).
         `stage: "live"`.
     -   Once accepted, the blueprint frame dissolves cleanly into the live,
         Store-SSE-connected widget (`0` extra LLM tokens for live updates!).
+    -   Before reporting completion, run the mandatory 3-part verification gate
+        in `ui/skills/views/SKILL.md` step 4: `validate_view.py` + HTTP `200`
+        `/api/views/render` (for saved/graduated View Classes), headless browser
+        screenshots visually inspected at `1440x900` and `443x862` (empty and
+        populated, `0` errors/blank bindings/`0 px` overflow), and interactive
+        clicks on every filter, tab, link, and button (using temporary
+        mock/fixture rows and mocked action handlers when data is empty or
+        external, cleaned up afterward).
 
     ```json
     {

@@ -65,6 +65,7 @@ fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
             surface: "primary:prod".into(),
             bucket_id: "pool-a".into(),
             display_name: "Primary Prod Pool A".into(),
+            pool_kind: QuotaPoolKind::Slot,
             sharing_scope: SharingScope::SharedUser,
             constraints: vec![QuotaConstraint::RollingBudget {
                 id: "20h".into(),
@@ -680,6 +681,7 @@ async fn models_workbench_dark_cls_and_sse_stability_cdp() {
                             surface: "primary:prod".into(),
                             bucket_id: "pool-a".into(),
                             display_name: "Primary Prod Pool A".into(),
+                            pool_kind: QuotaPoolKind::Slot,
                             sharing_scope: SharingScope::SharedUser,
                             constraints: vec![QuotaConstraint::RollingBudget {
                                 id: "5h".into(),
@@ -1427,6 +1429,12 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                         pillLabel: pillBtn?.getAttribute('aria-label') || (pillRoot?.textContent || '').trim(),
                         flashes: window.__quotaEmptyFlashes || [],
                         epRowCount: sr.querySelectorAll('[data-part="ep-row"]').length,
+                        slotCardCount: sr.querySelectorAll('[data-part="slot-card"]').length,
+                        modelCount: (view.snapshot?.models || []).length,
+                        primaryRemPct: (() => {
+                            const p = (view.snapshot?.buckets || []).find((b) => b.bucketKey === 'primary:prod:pool-live')?.remainingPct;
+                            return typeof p === 'number' && Number.isFinite(p) ? Math.round(p) : null;
+                        })(),
                     };
                 })()"""
 
@@ -1444,25 +1452,18 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                 assert "tab=" not in (await ev("location.search")), await ev("location.search")
                 assert "Slot Alpha" in init_slots["text"]
 
-                # Explicitly switch to Models -> emits tab=models and must remain on Models across live SSE updates.
-                await ev("""(() => {
-                    const topBtn = document.querySelector('#pane-topbar [data-part="view-tabs"] [role="tab"][data-tab-id="models"]');
-                    if (topBtn) { topBtn.click(); return; }
-                    const v = document.querySelector('imp-models-quota-view');
-                    const tabs = v.querySelector('[data-part="scope-tabs"]');
-                    const btn = tabs.querySelector('[role="tab"][data-tab-id="models"], [role="tab"][data-value="models"]');
-                    if (btn) btn.click();
-                    else tabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
-                })()""")
+                # Legacy tab=models normalizes to tab=slots and keeps non-slot pools excluded.
+                await ev("window.__impWorkbench.navigateView('quota', { tab: 'models' })")
 
                 init = await wait_for("initial stale quota view", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && !s.contentHidden && location.search.includes('tab=models') && s.text.includes('Primary Live Pool') ? s : null;
+                    return s && !s.contentHidden && location.search.includes('tab=slots') && s.text.includes('Slot Alpha') ? s : null;
                 }})()"""))
+                assert "Primary Live Pool" not in init["text"] and init["epRowCount"] == 0, init["text"][-400:]
                 assert "Stale" in init["text"] or "expired" in init["text"].lower(), (
                     f"expected stale/expired initial state in {init['text'][-400:]}"
                 )
-                assert "62%" not in init["text"], init["text"][-400:]
+                assert init["primaryRemPct"] != 62 and "20%" not in init["text"], (init["primaryRemPct"], init["text"][-400:])
 
                 # Install MutationObserver to prove 0 empty/loading/error flashes across all updates.
                 await ev("""(() => {
@@ -1505,12 +1506,12 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                 # Phase 1: background SSE `quota.updated` streams in without reload or button click.
                 with open(phase_file, "w") as f:
                     f.write("1")
-                after_sse = await wait_for("live SSE quota.updated (80% -> 62%)", lambda: ev(f"""(() => {{
+                after_sse = await wait_for("live SSE quota.updated (10% -> 20%, 80% -> 62%)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.text.includes('62%') && (s.text.toLowerCase().includes('just now') || s.text.includes('0m')) ? s : null;
+                    return s && s.primaryRemPct === 62 && s.text.includes('20%') && (s.text.toLowerCase().includes('just now') || s.text.includes('0m')) ? s : null;
                 }})()"""))
                 assert after_sse["flashes"] == [], f"empty flash during SSE: {after_sse['flashes']}"
-                assert after_sse["epRowCount"] >= 1, "expected model endpoint row rendered"
+                assert after_sse["slotCardCount"] == 1 and after_sse["epRowCount"] == 0, "expected only shared-slot card rendered"
                 assert after_sse["pillLabel"] != init["pillLabel"], (
                     f"topbar quota pill must update live: before={init['pillLabel']!r} after={after_sse['pillLabel']!r}"
                 )
@@ -1548,9 +1549,9 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     f"untagged in-flight quota.updated settled Refresh early: {still_busy!r}"
                 )
 
-                after_click = await wait_for("Refresh click completion (62% -> 45% + partial warning)", lambda: ev(f"""(() => {{
+                after_click = await wait_for("Refresh click completion (20% -> 40%, 62% -> 45% + partial warning)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.refreshBusy === 'false' && s.text.includes('45%') ? s : null;
+                    return s && s.refreshBusy === 'false' && s.primaryRemPct === 45 && s.text.includes('40%') ? s : null;
                 }})()"""))
                 assert not after_click["inlineErrHidden"] and "secondary: upstream partial" in after_click["inlineErrText"], (
                     f"expected non-blocking partial warning banner, got: {after_click['inlineErrText']!r}"
@@ -1581,14 +1582,14 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     return s && s.refreshBusy === 'false' && !s.inlineErrHidden ? s : null;
                 }})()"""))
                 assert "Upstream collector timeout" in after_fail["inlineErrText"], after_fail["inlineErrText"]
-                assert "45%" in after_fail["text"] and not after_fail["contentHidden"]
+                assert "40%" in after_fail["text"] and after_fail["primaryRemPct"] == 45 and not after_fail["contentHidden"]
 
-                # Phase 4: fresher background SSE `quota.updated` (90%) auto-clears the inline banner.
+                # Phase 4: fresher background SSE `quota.updated` (8% slot / 90% pool) auto-clears the inline banner.
                 with open(phase_file, "w") as f:
                     f.write("4")
-                after_recover = await wait_for("recovery SSE update (90%)", lambda: ev(f"""(() => {{
+                after_recover = await wait_for("recovery SSE update (8% / 90%)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.text.includes('90%') && s.inlineErrHidden ? s : null;
+                    return s && s.primaryRemPct === 90 && s.text.includes('8%') && s.inlineErrHidden ? s : null;
                 }})()"""))
 
                 # Phase 5: no active collector responds -> honest non-blocking notice after ACK window, 90% preserved.
@@ -1613,7 +1614,7 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     return s && s.refreshBusy === 'false' && !s.inlineErrHidden ? s : null;
                 }})()"""), timeout_s=10.0)
                 assert "No active quota collector" in after_nocol["inlineErrText"], after_nocol["inlineErrText"]
-                assert "90%" in after_nocol["text"] and not after_nocol["contentHidden"]
+                assert "8%" in after_nocol["text"] and after_nocol["primaryRemPct"] == 90 and not after_nocol["contentHidden"]
 
                 # Phase 6/7 (R1 P1-1 regression): after K >= 3 injected quota deltas advanced
                 # `ingestor.lastTxSeq = seq + K`, go offline, commit 2 Store node deltas within
@@ -1634,24 +1635,24 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     "offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
                 })
                 await ev("window.dispatchEvent(new Event('online'))")
-                # Both offline-lag model rows (`seq + 1`, `seq + 2`) must surface on reconnect (3 model rows).
+                # Both offline-lag model rows (`seq + 1`, `seq + 2`) must surface on reconnect (3 models in catalog snapshot).
                 await wait_for("offline-lag-1 + offline-lag-2 after online reconnect (3 models)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.epRowCount === 3 ? s : null;
+                    return s && s.modelCount === 3 ? s : null;
                 }})()"""))
-                # Pure live SSE delta at `seq + 3 == old lastTxSeq` (no quota.updated) must apply (4 model rows).
+                # Pure live SSE delta at `seq + 3 == old lastTxSeq` (no quota.updated) must apply (4 models).
                 with open(phase_file, "w") as f:
                     f.write("7")
                 await wait_for("post-online live SSE delta seq+3 (4 models, zero dropped deltas)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.epRowCount === 4 ? s : null;
+                    return s && s.modelCount === 4 ? s : null;
                 }})()"""))
-                # Subsequent injected quota table delta on the reconnected stream must also apply (`94%`).
+                # Subsequent injected quota table delta on the reconnected stream must also apply (`6%` slot / `94%` pool).
                 with open(phase_file, "w") as f:
                     f.write("8")
-                after_online = await wait_for("post-online live SSE quota.updated (90% -> 94%)", lambda: ev(f"""(() => {{
+                after_online = await wait_for("post-online live SSE quota.updated (6% / 94%)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.text.includes('94%') && s.inlineErrHidden ? s : null;
+                    return s && s.primaryRemPct === 94 && s.text.includes('6%') && s.inlineErrHidden ? s : null;
                 }})()"""))
 
                 # Phase 9 (task-17): mobile 443x862 in-shell `/?view=quota&tab=slots&window=5m`

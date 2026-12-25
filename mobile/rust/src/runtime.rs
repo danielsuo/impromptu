@@ -6,7 +6,10 @@
 //! bound strictly to `127.0.0.1:0` with a fresh 256-bit per-boot loopback token.
 
 use crate::bundle::{parse_semver, sha256_hex, write_atomic_file, UI_BUNDLE_MANIFEST_FILE};
-use crate::seed::{build_strict_demo_schema_registry, remove_sqlite_sidecars};
+use crate::seed::{
+    build_strict_demo_schema_registry, hydrate_demo_runtime_state, remove_sqlite_sidecars,
+    DEMO_HUMAN_HANDLE,
+};
 use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
 #[cfg(not(split_store_sqlite))]
 use impromptu_store::rpc_server as store_sqlite_rpc;
@@ -23,6 +26,9 @@ use std::sync::{Arc, Once};
 pub const DEMO_AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 pub const DEMO_INSTANCE_NAME: &str = "Impromptu Demo";
 const DEMO_STAMP_FILE: &str = "demo-stamp.json";
+/// Keeps the standing in-process demo agents (`agent:solver`, `agent:reviewer`) live across an
+/// interactive demo session without spawning background heartbeat writers.
+const DEMO_STALE_AFTER_SECS: u64 = 14_400;
 
 const SWARM_CONSUMED: &[&str] = &[
     impromptu_store::EVENT_STORE_COMMIT_BEFORE,
@@ -35,12 +41,21 @@ const SWARM_CONSUMED: &[&str] = &[
 ];
 
 /// Returns compile-time embedded first-party plugin UI asset packs for fallback
-/// when no on-disk `ui_assets_root` overlay is supplied.
+/// when no on-disk `ui_assets_root` overlay is supplied (and Ring 1a trust for
+/// bundled first-party plugin modules including `agents`, `diff`, and `views`).
 pub fn first_party_embedded_plugin_assets() -> Vec<EmbeddedPluginAssetPack> {
     vec![
         EmbeddedPluginAssetPack {
             plugin: impromptu_workbench::PLUGIN_NAME,
             assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+        },
+        EmbeddedPluginAssetPack {
+            plugin: impromptu_agents::PLUGIN_NAME,
+            assets: impromptu_agents::embedded_ui_assets(),
+        },
+        EmbeddedPluginAssetPack {
+            plugin: "diff",
+            assets: impromptu_diff::EMBEDDED_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_speech2text::PLUGIN_NAME,
@@ -62,11 +77,23 @@ pub fn first_party_embedded_plugin_assets() -> Vec<EmbeddedPluginAssetPack> {
             plugin: impromptu_swarm::PLUGIN_NAME,
             assets: impromptu_swarm::embedded_ui_assets(),
         },
+        EmbeddedPluginAssetPack {
+            plugin: "views",
+            assets: impromptu_views::EMBEDDED_UI_ASSETS,
+        },
     ]
 }
 
 fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
+        BuiltinEntry::new(
+            "agents",
+            "impromptu-agents",
+            Some(include_str!("../../../plugins/agents/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+            },
+        ),
         BuiltinEntry::new(
             "diff",
             "impromptu-diff",
@@ -195,6 +222,14 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
                 let cfg = launch.config_path();
                 impromptu_telemetry::run_plugin_io_with_env(r, w, cfg.as_deref(), launch.spec.env)
                     .await
+            },
+        ),
+        BuiltinEntry::new(
+            "views",
+            "impromptu-views",
+            Some(include_str!("../../../plugins/views/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_views::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         BuiltinEntry::new(
@@ -356,6 +391,11 @@ impl DemoStoreManager {
             let _ = fs::remove_file(&store_path);
         }
         remove_sqlite_sidecars(&store_path);
+        let telemetry_path = self.demo_dir.join("telemetry.db");
+        if telemetry_path.exists() {
+            let _ = fs::remove_file(&telemetry_path);
+        }
+        remove_sqlite_sidecars(&telemetry_path);
         write_atomic_file(&store_path, bytes)?;
         remove_sqlite_sidecars(&store_path);
 
@@ -487,7 +527,10 @@ fn resolve_active_ui_version(ui_assets_root: Option<&Path>) -> String {
         .unwrap_or_else(|| "embedded".to_string())
 }
 
-fn ensure_isolated_demo_config(app_support_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn ensure_isolated_demo_config(
+    app_support_dir: &Path,
+    overwrite_config: bool,
+) -> Result<(PathBuf, PathBuf), String> {
     let auth_dir = app_support_dir.join("demo-auth");
     fs::create_dir_all(&auth_dir).map_err(|e| format!("mkdir {}: {e}", auth_dir.display()))?;
     #[cfg(unix)]
@@ -499,18 +542,92 @@ fn ensure_isolated_demo_config(app_support_dir: &Path) -> Result<(PathBuf, PathB
     let cfg_dir = app_support_dir.join("demo-config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("mkdir {}: {e}", cfg_dir.display()))?;
     let cfg_path = cfg_dir.join("config.toml");
-    if !cfg_path.is_file() {
-        let toml = "\
+    // Write default demo config on initial install, app/bundle upgrade (`CopiedUpdated`), and
+    // explicit `Reset Demo Store` (`ResetFromBundle`), while preserving user Settings edits
+    // across ordinary reopens (`ReusedExisting`).
+    if overwrite_config || !cfg_path.is_file() {
+        let toml = format!(
+            "\
 # Isolated offline configuration for the embedded Impromptu mobile Demo Store.
 [store]
 backend = \"sqlite\"
 
+[models]
+default = \"claude-sonnet-4-6\"
+
 [upgrade]
 enabled = false
-";
+
+[plugins.agents]
+enabled = true
+
+[plugins.diff]
+enabled = true
+
+[plugins.flywheel]
+enabled = true
+
+[plugins.flywheel.health]
+enabled = true
+
+[[plugins.flywheel.health.suites]]
+id = \"{suite_id}\"
+label = \"Workspace Checks\"
+description = \"Task ownership, typed blocker edges, and coordination hygiene in #sudoku.\"
+kind = \"static\"
+gate = \"triage\"
+enabled = true
+check_cmd = [\"builtin:coordination_axioms\", \"--no-workspace\"]
+
+[plugins.views]
+enabled = true
+",
+            suite_id = impromptu_flywheel::coordination_health::COORDINATION_AXIOMS_SUITE_ID,
+        );
         write_atomic_file(&cfg_path, toml.as_bytes())?;
     }
     Ok((auth_dir, cfg_path))
+}
+
+/// Collects sorted immediate `<plugins_dir>/<plugin>/` directories that contain a
+/// `plugin.toml` manifest, matching `core::plugin::discovery`'s per-plugin root contract.
+fn collect_bundled_plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("plugin.toml").is_file())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Materializes embedded built-in `plugin.toml` manifests under `<app_support>/demo-plugins/`
+/// when no on-disk `ui_assets_root/plugins/` bundle is supplied (embedded-asset fallback),
+/// so all first-party plugins still resolve identically to bundled/OTA launches.
+fn ensure_fallback_plugin_manifest_roots(app_support_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let base = app_support_dir.join("demo-plugins");
+    let manifests: Vec<(String, &'static str)> = embedded_mobile_builtin_entries()
+        .into_iter()
+        .filter_map(|e| e.manifest_toml.map(|m| (e.name, m)))
+        .collect();
+    let mut roots = Vec::with_capacity(manifests.len());
+    for (name, manifest_toml) in manifests {
+        let dir = base.join(&name);
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let path = dir.join("plugin.toml");
+        let unchanged = fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|cur| cur == manifest_toml);
+        if !unchanged {
+            write_atomic_file(&path, manifest_toml.as_bytes())?;
+        }
+        roots.push(dir);
+    }
+    roots.sort();
+    Ok(roots)
 }
 
 /// Live in-process embedded Impromptu demo server (`127.0.0.1:<port>`).
@@ -546,7 +663,15 @@ impl EmbeddedDemoServer {
         auth_token: String,
     ) -> Result<(ServerHandle, DemoSessionInfo), String> {
         register_embedded_mobile_builtins();
-        let (auth_dir, cfg_path) = ensure_isolated_demo_config(&cfg.app_support_dir)?;
+        let is_fresh_copy = matches!(
+            prepared.action,
+            DemoStoreAction::CopiedInitial
+                | DemoStoreAction::CopiedUpdated
+                | DemoStoreAction::ResetFromBundle
+        );
+        hydrate_demo_runtime_state(&prepared.store_path, is_fresh_copy)?;
+        let (auth_dir, cfg_path) =
+            ensure_isolated_demo_config(&cfg.app_support_dir, is_fresh_copy)?;
         let ui_root = cfg
             .ui_assets_root
             .as_ref()
@@ -556,7 +681,7 @@ impl EmbeddedDemoServer {
         let mut srv_cfg = ServerConfig::new(&prepared.store_path)
             .with_config_path(&cfg_path)
             .with_user_config_path(&cfg_path)
-            .with_human_user("owner")
+            .with_human_user(DEMO_HUMAN_HANDLE)
             .with_embedded_plugin_assets(first_party_embedded_plugin_assets())
             .with_ui_assets_root(ui_root.clone());
         srv_cfg.bind = "127.0.0.1".into();
@@ -566,16 +691,20 @@ impl EmbeddedDemoServer {
         srv_cfg.hot_reload = false;
         srv_cfg.allow_restart = false;
         srv_cfg.device_auth = false;
+        srv_cfg.stale_after_secs = DEMO_STALE_AFTER_SECS;
         srv_cfg.auth_dir = Some(auth_dir);
         srv_cfg.auth_token = Some(auth_token.clone());
         srv_cfg.instance_name = Some(DEMO_INSTANCE_NAME.into());
         srv_cfg.upgrade.enabled = false;
-        if let Some(ref root) = ui_root {
-            let plugins_dir = root.join("plugins");
-            if plugins_dir.is_dir() {
-                srv_cfg.builtin_plugin_roots = vec![plugins_dir];
-            }
-        }
+        let bundled_roots = ui_root
+            .as_ref()
+            .map(|root| collect_bundled_plugin_dirs(&root.join("plugins")))
+            .unwrap_or_default();
+        srv_cfg.builtin_plugin_roots = if bundled_roots.is_empty() {
+            ensure_fallback_plugin_manifest_roots(&cfg.app_support_dir)?
+        } else {
+            bundled_roots
+        };
 
         let handle = start_server(srv_cfg).await?;
         let port = handle.addr().port();

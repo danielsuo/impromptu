@@ -71,6 +71,24 @@ pub fn is_excluded_chat_post_node(n: &Node) -> bool {
     EXCLUDED_CHAT_POST_TAGS.iter().any(|t| n.has_tag(t))
 }
 
+/// Returns `true` when `n` is an isolated `branch` node (defaulting `isolated` to `true`).
+pub fn is_isolated_branch_node(n: &Node) -> bool {
+    n.has_tag(BRANCH_TAG) && n.body["isolated"].as_bool().unwrap_or(true)
+}
+
+/// Returns `true` when `n` is a live read-only `/btw` side-question `branch` node.
+pub fn is_side_question_branch(n: &Node) -> bool {
+    !n.deleted
+        && n.has_tag(BRANCH_TAG)
+        && n.body.get("side_question").and_then(Value::as_bool) == Some(true)
+}
+
+/// Returns `true` when `id` resolves to a live `/btw` side-question `branch` node in `s`.
+pub fn is_side_question_branch_id(s: &Store, id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty() && s.node_get(t).ok().flatten().is_some_and(|n| is_side_question_branch(&n))
+}
+
 pub fn is_chat_message_node(n: &Node) -> bool {
     !n.deleted
         && !is_diff_review_entity_node(n)
@@ -468,6 +486,63 @@ impl ConversationMessage {
     }
 }
 
+const MAX_REPLY_ATTACHMENTS: usize = 32;
+const MAX_BRANCH_LABEL_CHARS: usize = 80;
+
+/// Validated blob attachment metadata carried on UI-originated `POST /api/reply` requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReplyAttachment {
+    #[serde(alias = "blob_id")]
+    pub blob_id: String,
+    pub name: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl ReplyAttachment {
+    fn validate(self) -> Result<Self, StoreError> {
+        let blob_id = self.blob_id.trim().to_string();
+        let b = blob_id.as_bytes();
+        if b.is_empty()
+            || b.len() > 128
+            || !b[0].is_ascii_alphanumeric()
+            || !b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(StoreError::BadRequest(format!("invalid attachment blobId '{blob_id}'")));
+        }
+        let name = validate_clean_text("attachment name", &self.name)?;
+        if name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(StoreError::BadRequest("invalid attachment name".into()));
+        }
+        let mime = validate_clean_text("attachment mime", &self.mime)?;
+        if mime.len() > 128 || mime.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(StoreError::BadRequest("invalid attachment mime".into()));
+        }
+        Ok(Self { blob_id, name, mime, size: self.size, width: self.width, height: self.height })
+    }
+}
+
+fn validate_reply_branch_id(raw: &str) -> Result<String, StoreError> {
+    let bid = validate_id("branch_id", raw).map_err(StoreError::BadRequest)?;
+    if bid.len() > 128
+        || !bid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(StoreError::BadRequest("invalid branch_id".into()));
+    }
+    Ok(bid.to_string())
+}
+
+fn compact_branch_label(raw: &str) -> String {
+    let flat: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    impromptu_store::watcher::truncate_preview_chars(&flat, MAX_BRANCH_LABEL_CHARS).0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplyReq {
@@ -483,6 +558,19 @@ pub struct ReplyReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub source_view: Option<String>,
+    /// When `true` (human-only, hidden from `store_reply` schema), atomically creates an isolated
+    /// read-only `/btw` side-question `branch` and posts `body` as its opening message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    pub side_question: bool,
+    /// Optional caller-minted deterministic ID for a `side_question` branch (offline/idempotency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub branch_id: Option<String>,
+    /// Optional validated blob attachments (hidden from the agent `store_reply` JSON schema).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub attachments: Vec<ReplyAttachment>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub to: Vec<String>,
     /// Canonical wait targets (`human:<id>`, `agent:<id>`, `role:<name>`, `external:<label>`)
@@ -501,6 +589,8 @@ pub struct ReplyReq {
 pub struct ReplyOutcome {
     pub message: Node,
     pub event: StoreEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Node>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -719,9 +809,16 @@ pub fn reply_in_store_with_peers(
             .and_then(|n| walk_to_thread_root(s, n.clone())),
     };
     let thread_id = thread_node.as_ref().map(|n| n.id.clone());
-    let isolated_branch = thread_node
+    let thread_root = thread_node
         .as_ref()
-        .is_some_and(|n| n.has_tag(BRANCH_TAG) && n.body["isolated"].as_bool().unwrap_or(true));
+        .filter(|n| is_valid_thread_parent(n))
+        .and_then(|n| walk_to_thread_root(s, n.clone()));
+    let isolated_branch = req.side_question
+        || thread_node.as_ref().is_some_and(is_isolated_branch_node)
+        || thread_root.as_ref().is_some_and(is_isolated_branch_node);
+    let in_side_question = req.side_question
+        || thread_node.as_ref().is_some_and(is_side_question_branch)
+        || thread_root.as_ref().is_some_and(is_side_question_branch);
     let mut to_handles = Vec::new();
     for raw in &req.to {
         let h = parse_reply_handle(raw)?;
@@ -731,6 +828,45 @@ pub fn reply_in_store_with_peers(
     }
     let desired_waits =
         crate::waiting::parse_waiting_tags(&req.waiting_on).map_err(StoreError::BadRequest)?;
+    if req.branch_id.is_some() && !req.side_question {
+        return Err(StoreError::BadRequest("branch_id requires side_question=true".into()));
+    }
+    if req.side_question && !is_human_principal(&actor) {
+        return Err(StoreError::BadRequest(
+            "side_question may only be created by a human caller".into(),
+        ));
+    }
+    if in_side_question && !desired_waits.is_empty() {
+        return Err(StoreError::BadRequest(
+            "waiting_on must be empty on read-only side-question threads".into(),
+        ));
+    }
+    if req.attachments.len() > MAX_REPLY_ATTACHMENTS {
+        return Err(StoreError::BadRequest(format!(
+            "attachments exceeds maximum of {MAX_REPLY_ATTACHMENTS}"
+        )));
+    }
+    let attachments: Vec<ReplyAttachment> = req
+        .attachments
+        .into_iter()
+        .map(ReplyAttachment::validate)
+        .collect::<Result<_, _>>()?;
+    if req.side_question {
+        return commit_side_question_reply(
+            s,
+            SideQuestionReplySpec {
+                actor,
+                body,
+                source_view,
+                branch_id: req.branch_id,
+                channel: req.channel,
+                target_node,
+                thread_node,
+                to_handles,
+                attachments,
+            },
+        );
+    }
     if !is_human_principal(&actor) {
         let sender_bare = crate::actors::strip_agent_prefix(&actor);
         let spec_peers = if let Some(sender_actor) =
@@ -951,6 +1087,9 @@ pub fn reply_in_store_with_peers(
     if !to_strs.is_empty() {
         node_body["to"] = json!(to_strs);
     }
+    if !attachments.is_empty() {
+        node_body["attachments"] = json!(attachments);
+    }
     let wait_delta =
         crate::waiting::WaitTagDelta::from_sets(&std::collections::BTreeSet::new(), &desired_waits)
             .map_err(StoreError::BadRequest)?;
@@ -1036,6 +1175,9 @@ pub fn reply_in_store_with_peers(
     if !ev_handles.is_empty() {
         pl["handles"] = json!(ev_handles);
     }
+    if in_side_question {
+        pl["side_question"] = json!(true);
+    }
     let mut pre = Vec::new();
     if is_human_principal(&actor) {
         let (clear_pre, clear_ops, _) = crate::waiting_sync::plan_human_reply_clear_sync(
@@ -1101,6 +1243,7 @@ pub fn reply_in_store_with_peers(
             .rev()
             .find(|e| e.kind == EVENT_KIND_MESSAGE)
             .ok_or_else(|| StoreError::Internal("no event".into()))?,
+        branch: None,
     })
 }
 
@@ -1114,6 +1257,290 @@ fn msg_order_key(m: &ConversationMessage) -> (i64, u64, &str) {
 
 fn node_order_key(n: &Node) -> (i64, u64, String) {
     (n.updated_at, node_counter(&n.id), n.id.clone())
+}
+
+struct SideQuestionReplySpec {
+    actor: String,
+    body: String,
+    source_view: Option<String>,
+    branch_id: Option<String>,
+    channel: Option<String>,
+    target_node: Option<Node>,
+    thread_node: Option<Node>,
+    to_handles: Vec<Handle>,
+    attachments: Vec<ReplyAttachment>,
+}
+
+fn snapshot_thread_cutoff(
+    s: &Store,
+    thread_id: &str,
+) -> Result<Option<(i64, u64, String)>, StoreError> {
+    Ok(query_conversation(
+        s,
+        ConversationQuery {
+            thread_id: Some(thread_id.to_string()),
+            limit: Some(500),
+            ..Default::default()
+        },
+    )?
+    .into_iter()
+    .last()
+    .map(|m| (m.created_at, node_counter(&m.id), m.id)))
+}
+
+fn commit_side_question_reply(
+    s: &Store,
+    spec: SideQuestionReplySpec,
+) -> Result<ReplyOutcome, StoreError> {
+    s.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
+    let target_is_work = spec.target_node.as_ref().is_some_and(crate::task_shepherd::is_work_node);
+    let (parent_node, parent_kind, context_thread_id) = if target_is_work {
+        let task = spec.target_node.clone().expect("checked work node");
+        let ctx_tid = spec
+            .thread_node
+            .as_ref()
+            .map(|n| n.id.clone())
+            .or_else(|| {
+                ["discussion_thread_id", "thread_id"]
+                    .iter()
+                    .find_map(|k| opt_trimmed(task.body[*k].as_str()))
+                    .filter(|id| {
+                        s.node_get(id).ok().flatten().is_some_and(|n| !n.deleted)
+                    })
+            })
+            .unwrap_or_else(|| task.id.clone());
+        (Some(task), Some("task"), Some(ctx_tid))
+    } else if let Some(tn) = spec.thread_node.clone() {
+        let root = if is_valid_thread_parent(&tn) {
+            walk_to_thread_root(s, tn.clone()).unwrap_or(tn)
+        } else {
+            tn
+        };
+        let rid = root.id.clone();
+        (Some(root), Some("thread"), Some(rid))
+    } else if let Some(nn) = spec.target_node.clone() {
+        let nid = nn.id.clone();
+        (Some(nn), Some("thread"), Some(nid))
+    } else {
+        (None, None, None)
+    };
+
+    let origin_channel = if opt_trimmed(spec.channel.as_deref()).is_some() {
+        canonical_channel_for_store(s, spec.channel.as_deref())
+            .map_err(|e| StoreError::BadRequest(e.to_string()))?
+    } else {
+        let registered = list_registered_plugin_channels(s).map_err(StoreError::Internal)?;
+        let user_channels = list_registered_user_channels(s).map_err(StoreError::Internal)?;
+        let from_node = |n: &Node| {
+            if is_side_question_branch(n) {
+                if let Some(oc) = opt_trimmed(n.body["origin_channel"].as_str()) {
+                    return Some(oc);
+                }
+            }
+            resolve_node_channel(n, &registered, &user_channels)
+                .or_else(|| resolve_about_tag_plugin_channel(n, &registered, true))
+        };
+        parent_node
+            .as_ref()
+            .and_then(from_node)
+            .or_else(|| spec.thread_node.as_ref().and_then(from_node))
+            .unwrap_or_else(|| MAIN_CHANNEL.to_string())
+    };
+
+    let anchor_cutoff = match context_thread_id.as_deref() {
+        Some(ctid) => snapshot_thread_cutoff(s, ctid)?,
+        None => None,
+    };
+    let parent_label = parent_node.as_ref().and_then(|p| {
+        let keys: &[&str] = if parent_kind == Some("task") {
+            &["title", "subject"]
+        } else {
+            &["title", "subject", "body", "text"]
+        };
+        keys.iter()
+            .find_map(|k| opt_trimmed(p.body[*k].as_str()))
+            .map(|v| compact_branch_label(&v))
+            .filter(|v| !v.is_empty())
+            .or_else(|| (parent_kind == Some("task")).then(|| p.id.clone()))
+    });
+    let title = compact_branch_label(&spec.body);
+    let now_ms = s.now_ms();
+    let msg_id = next_node_id(now_ms);
+    let to_strs: Vec<String> = spec.to_handles.iter().map(Handle::as_str).collect();
+    let mut msg_tags = vec![MESSAGE_TAG.to_string()];
+    if let Some(ref sv) = spec.source_view {
+        msg_tags.push(format!("{VIEW_TAG_PREFIX}{sv}"));
+    }
+
+    let build_ops = |bid: &str| -> Vec<CommitOp> {
+        let branch_handle = Handle::Node(bid.to_string()).as_str();
+        let mut br_body = json!({
+            "isolated": true,
+            "side_question": true,
+            "read_only": true,
+            "origin_channel": origin_channel,
+            "title": title,
+            "created_at": now_ms,
+        });
+        if let Some(ref p) = parent_node {
+            br_body["parent_id"] = json!(p.id);
+            br_body["branch_anchor"] = json!(p.id);
+            if let Some(pk) = parent_kind {
+                br_body["parent_kind"] = json!(pk);
+            }
+            if let Some(ref pl) = parent_label {
+                br_body["parent_label"] = json!(pl);
+            }
+            if let Some(ref ctid) = context_thread_id {
+                if ctid != &p.id {
+                    br_body["context_thread_id"] = json!(ctid);
+                }
+            }
+        }
+        if let Some((at, cnt, id)) = anchor_cutoff.as_ref() {
+            br_body["anchor_cutoff_at"] = json!(at);
+            br_body["anchor_cutoff_counter"] = json!(cnt);
+            br_body["anchor_cutoff_id"] = json!(id);
+        } else {
+            br_body["anchor_cutoff_empty"] = json!(true);
+        }
+        let mut ops = vec![CommitOp::PutNode {
+            id: Some(bid.to_string()),
+            tags: vec![BRANCH_TAG.into()],
+            owner: spec.actor.clone(),
+            body: br_body,
+        }];
+        let mut fork_pl = json!({
+            "kind": THREAD_FORKED_EVENT,
+            "branch_id": bid,
+            "isolated": true,
+            "side_question": true,
+            "read_only": true,
+            "title": title,
+            "handles": [branch_handle.clone()],
+        });
+        if let Some(ref p) = parent_node {
+            fork_pl["parent_id"] = json!(p.id);
+            fork_pl["branch_anchor"] = json!(p.id);
+            ops.push(CommitOp::PutEdge {
+                actor: spec.actor.clone(),
+                src: bid.to_string(),
+                dst: Handle::Node(p.id.clone()),
+                kind: Some(EDGE_KIND_FORKED_FROM.into()),
+            });
+        }
+        ops.push(CommitOp::EmitEvent {
+            kind: THREAD_FORKED_EVENT.into(),
+            actor: spec.actor.clone(),
+            target: branch_handle.clone(),
+            payload: fork_pl,
+        });
+
+        let mut msg_body = json!({
+            "body": spec.body,
+            "created_at": now_ms,
+            "thread_id": bid,
+        });
+        if !to_strs.is_empty() {
+            msg_body["to"] = json!(to_strs);
+        }
+        if !spec.attachments.is_empty() {
+            msg_body["attachments"] = json!(spec.attachments);
+        }
+        ops.push(CommitOp::PutNode {
+            id: Some(msg_id.clone()),
+            tags: msg_tags.clone(),
+            owner: spec.actor.clone(),
+            body: msg_body,
+        });
+        let mut edge_dsts = vec![Handle::Node(bid.to_string())];
+        ops.push(CommitOp::PutEdge {
+            actor: spec.actor.clone(),
+            src: msg_id.clone(),
+            dst: Handle::Node(bid.to_string()),
+            kind: Some(EDGE_KIND_REPLIES_TO.into()),
+        });
+        for h in &spec.to_handles {
+            if !edge_dsts.contains(h) {
+                edge_dsts.push(h.clone());
+                ops.push(CommitOp::PutEdge {
+                    actor: spec.actor.clone(),
+                    src: msg_id.clone(),
+                    dst: h.clone(),
+                    kind: Some(crate::edges::EDGE_KIND_ABOUT.into()),
+                });
+            }
+        }
+        let ev_target = to_strs.first().cloned().unwrap_or_else(|| branch_handle.clone());
+        let mut ev_handles = to_strs.clone();
+        for h in edge_dsts.iter().map(Handle::as_str) {
+            if !ev_handles.contains(&h) {
+                ev_handles.push(h);
+            }
+        }
+        let mut msg_pl = json!({
+            "tags": msg_tags,
+            "message_id": msg_id,
+            "author": spec.actor,
+            "body": spec.body,
+            "thread_id": bid,
+            "side_question": true,
+            "handles": ev_handles,
+        });
+        if let Some(ref sv) = spec.source_view {
+            msg_pl["source_view"] = json!(sv);
+        }
+        if !to_strs.is_empty() {
+            msg_pl["to"] = json!(to_strs);
+        }
+        ops.push(CommitOp::EmitEvent {
+            kind: EVENT_KIND_MESSAGE.into(),
+            actor: spec.actor.clone(),
+            target: ev_target,
+            payload: msg_pl,
+        });
+        ops
+    };
+
+    let (bid, res) = if let Some(raw_bid) = opt_trimmed(spec.branch_id.as_deref()) {
+        let bid = validate_reply_branch_id(&raw_bid)?;
+        let ops = build_ops(&bid);
+        match s.commit_as(
+            &Caller::new(&spec.actor),
+            &[Precondition::NodeVersion { id: bid.clone(), expected: 0 }],
+            &ops,
+        ) {
+            Ok(res) => (bid, res),
+            Err(CommitError::PreconditionFailed(_)) => {
+                return Err(StoreError::BadRequest(format!("branch '{bid}' already exists")));
+            }
+            Err(err) => return Err(StoreError::Internal(err.to_string())),
+        }
+    } else {
+        let existing = s
+            .node_query(NodeQuery {
+                tags: vec![BRANCH_TAG.into()],
+                limit: Some(500),
+                ..Default::default()
+            })
+            .map_err(StoreError::Internal)?;
+        commit_fresh_numbered_result(s, Some(&spec.actor), "branch_", &existing, build_ops)
+            .map_err(StoreError::Internal)?
+    };
+
+    let branch = res.nodes.iter().find(|n| n.id == bid).cloned();
+    let message = res
+        .nodes
+        .into_iter()
+        .find(|n| n.id == msg_id)
+        .ok_or_else(|| StoreError::Internal("no message".into()))?;
+    let event = res
+        .events
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == EVENT_KIND_MESSAGE)
+        .ok_or_else(|| StoreError::Internal("no event".into()))?;
+    Ok(ReplyOutcome { message, event, branch })
 }
 
 struct ForkOpsSpec<'a> {
@@ -1258,17 +1685,7 @@ pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutc
     let anchor_cutoff = if let Some(an) = anchor_node.as_ref().filter(|n| n.id != parent_id) {
         Some(node_order_key(an))
     } else {
-        query_conversation(
-            s,
-            ConversationQuery {
-                thread_id: Some(parent_id.clone()),
-                limit: Some(500),
-                ..Default::default()
-            },
-        )?
-        .into_iter()
-        .last()
-        .map(|m| (m.created_at, node_counter(&m.id), m.id))
+        snapshot_thread_cutoff(s, &parent_id)?
     };
 
     let spec = ForkOpsSpec {
@@ -1386,32 +1803,107 @@ pub fn branch_lineage(s: &Store, branch_id: &str) -> Result<BranchLineage, Store
     Ok(BranchLineage { branch_id: start_id, root_id: cur, hops, inherited_summaries })
 }
 
-fn hop_parent_cutoff(s: &Store, hop: &BranchHop) -> Result<Option<(i64, u64, String)>, StoreError> {
+/// Projects a canonical JSON summary for a `branch` node (shared by `/api/reply`, `/api/feed`,
+/// and `/api/threads/*`).
+pub fn summarize_branch_node_json(node: &Node) -> Value {
+    let b = &node.body;
+    let isolated = b
+        .get("isolated")
+        .or_else(|| b.get("isolated_branch"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let side_question = is_side_question_branch(node);
+    let read_only = side_question || b.get("read_only").and_then(Value::as_bool) == Some(true);
+    json!({
+        "id": node.id,
+        "tags": node.tags,
+        "waiting_on": crate::waiting::project_waiting_on(&node.tags),
+        "node_version": node.version,
+        "owner": node.owner,
+        "parent_id": b.get("parent_id").cloned().unwrap_or(Value::Null),
+        "parent_kind": b.get("parent_kind").cloned().unwrap_or(Value::Null),
+        "parent_label": b.get("parent_label").cloned().unwrap_or(Value::Null),
+        "context_thread_id": b.get("context_thread_id").cloned().unwrap_or(Value::Null),
+        "origin_channel": b.get("origin_channel").cloned().unwrap_or(Value::Null),
+        "branch_anchor": b.get("branch_anchor").cloned().unwrap_or(Value::Null),
+        "title": b.get("title").and_then(Value::as_str).unwrap_or(&node.id),
+        "summary": b.get("summary").cloned().unwrap_or(Value::Null),
+        "wake_targets": b.get("wake_targets").cloned().unwrap_or_else(|| json!([])),
+        "isolated": isolated,
+        "isolated_branch": isolated,
+        "side_question": side_question,
+        "read_only": read_only,
+        "anchor_cutoff_at": b.get("anchor_cutoff_at").cloned().unwrap_or(Value::Null),
+        "anchor_cutoff_counter": b.get("anchor_cutoff_counter").cloned().unwrap_or(Value::Null),
+        "anchor_cutoff_id": b.get("anchor_cutoff_id").cloned().unwrap_or(Value::Null),
+        "anchor_cutoff_empty": b.get("anchor_cutoff_empty").and_then(Value::as_bool).unwrap_or(false),
+        "updated_ms": node.updated_at,
+    })
+}
+
+/// Lists direct live `branch` children linked to `parent_id` via `forked_from`, newest first.
+pub fn list_child_branches_json(store: &Store, parent_id: &str) -> Result<Vec<Value>, String> {
+    let parent_handle = Handle::Node(parent_id.to_string()).as_str();
+    let edges = store.edge_list_kind(None, Some(&parent_handle), Some(EDGE_KIND_FORKED_FROM))?;
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
+    for edge in edges {
+        if !seen.insert(edge.src.clone()) {
+            continue;
+        }
+        if let Some(n) = store.node_get(&edge.src)?.filter(|n| !n.deleted && n.has_tag(BRANCH_TAG)) {
+            nodes.push(n);
+        }
+    }
+    nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(nodes.iter().map(summarize_branch_node_json).collect())
+}
+
+/// Lists all live `branch` nodes whose `branch_lineage` roots at `root_id`, oldest first.
+pub fn collect_tree_branches_json(store: &Store, root_id: &str) -> Result<Vec<Value>, String> {
+    let mut all_branches = store.node_query(NodeQuery {
+        tags: vec![BRANCH_TAG.into()],
+        limit: Some(500),
+        ..Default::default()
+    })?;
+    all_branches.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(all_branches
+        .iter()
+        .filter(|n| branch_lineage(store, &n.id).is_ok_and(|lin| lin.root_id == root_id))
+        .map(summarize_branch_node_json)
+        .collect())
+}
+
+type OrderKey = (i64, u64, String);
+
+fn hop_parent_cutoff(s: &Store, hop: &BranchHop) -> Result<(String, Option<OrderKey>), StoreError> {
     let Some(bnode) = s.node_get(&hop.branch_id).map_err(StoreError::Internal)? else {
-        return Ok(None);
+        return Ok((hop.parent_id.clone(), None));
     };
+    let ctx_tid = opt_trimmed(bnode.body["context_thread_id"].as_str())
+        .unwrap_or_else(|| hop.parent_id.clone());
     if bnode.body["anchor_cutoff_empty"].as_bool() == Some(true) {
-        return Ok(None);
+        return Ok((ctx_tid, None));
     }
     if let (Some(at), Some(cnt), Some(id)) = (
         bnode.body["anchor_cutoff_at"].as_i64(),
         bnode.body["anchor_cutoff_counter"].as_u64(),
         opt_trimmed(bnode.body["anchor_cutoff_id"].as_str()),
     ) {
-        return Ok(Some((at, cnt, id)));
+        return Ok((ctx_tid, Some((at, cnt, id))));
     }
     if hop.branch_anchor != hop.parent_id {
         if let Some(anchor) = s.node_get(&hop.branch_anchor).map_err(StoreError::Internal)? {
-            return Ok(Some(node_order_key(&anchor)));
+            return Ok((ctx_tid, Some(node_order_key(&anchor))));
         }
     }
     if let Some(cutoff_msg_id) = opt_trimmed(bnode.body["anchor_cutoff_msg"].as_str()) {
         if let Some(mnode) = s.node_get(&cutoff_msg_id).map_err(StoreError::Internal)? {
-            return Ok(Some(node_order_key(&mnode)));
+            return Ok((ctx_tid, Some(node_order_key(&mnode))));
         }
-        return Ok(None);
+        return Ok((ctx_tid, None));
     }
-    Ok(None)
+    Ok((ctx_tid, None))
 }
 
 /// Projects [`ConversationMessage`] rows from `"message"`-tagged nodes, filtering on `Node.tags`.
@@ -1440,10 +1932,10 @@ pub fn query_conversation(
             match branch_lineage(s, t) {
                 Ok(lineage) => {
                     for hop in &lineage.hops {
-                        let cutoff = hop_parent_cutoff(s, hop)?;
+                        let (ctx_tid, cutoff) = hop_parent_cutoff(s, hop)?;
                         if let Some(c) = cutoff {
                             allowed_threads
-                                .entry(hop.parent_id.clone())
+                                .entry(ctx_tid)
                                 .and_modify(|prev| {
                                     if prev.as_ref().is_none_or(|p| c < *p) {
                                         *prev = Some(c.clone());
@@ -1511,6 +2003,7 @@ pub fn query_conversation(
     };
 
     let mut msgs: Vec<ConversationMessage> = Vec::new();
+    let mut isolated_cache: BTreeMap<String, bool> = BTreeMap::new();
     for node in &nodes {
         if !filter.tags.is_empty() && !filter.tags.matches(&node.tags) {
             continue;
@@ -1525,6 +2018,30 @@ pub fn query_conversation(
         let Some(m) = ConversationMessage::from_node(node) else {
             continue;
         };
+        if channel_filter.is_some() && allowed_threads.is_empty() {
+            if let Some(mtid) = m.thread_id.as_deref() {
+                let is_iso = match isolated_cache.get(mtid) {
+                    Some(&v) => v,
+                    None => {
+                        let v = s
+                            .node_get(mtid)
+                            .map_err(StoreError::Internal)?
+                            .filter(|n| !n.deleted)
+                            .is_some_and(|n| {
+                                is_isolated_branch_node(&n)
+                                    || (is_valid_thread_parent(&n)
+                                        && walk_to_thread_root(s, n)
+                                            .is_some_and(|r| is_isolated_branch_node(&r)))
+                            });
+                        isolated_cache.insert(mtid.to_string(), v);
+                        v
+                    }
+                };
+                if is_iso {
+                    continue;
+                }
+            }
+        }
         let thread_ok = if allowed_threads.is_empty() {
             true
         } else if let Some(mtid) = m.thread_id.as_deref() {

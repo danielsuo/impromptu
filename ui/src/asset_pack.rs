@@ -5587,14 +5587,63 @@ impl MvpPluginBundle {
     }
 }
 
+/// Strict manifest-declared declarative View entry (`[[ui.views]]` in `plugin.toml`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestUiViewDecl {
+    pub id: String,
+    pub spec_ref: String,
+    #[serde(default)]
+    pub paradigm: Option<String>,
+    #[serde(default)]
+    pub page: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub surfaces: Vec<String>,
+    #[serde(default)]
+    pub default_size_slot: Option<String>,
+}
+
+fn parse_manifest_ui_views(plugin: &str, raw_toml: &str) -> Vec<ManifestUiViewDecl> {
+    #[derive(Default, Deserialize)]
+    struct UiViewsOnly {
+        #[serde(default)]
+        views: Vec<serde_json::Value>,
+    }
+    #[derive(Default, Deserialize)]
+    struct RootViewsOnly {
+        #[serde(default)]
+        ui: UiViewsOnly,
+    }
+    let Ok(root) = impromptu_core::config::parse_toml_str::<RootViewsOnly>(raw_toml) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, item) in root.ui.views.into_iter().take(MAX_DISCOVERED_VIEW_FILES).enumerate() {
+        match serde_json::from_value::<ManifestUiViewDecl>(item) {
+            Ok(decl) => out.push(decl),
+            Err(e) => eprintln!(
+                "[impromptu-ui] warning: skipping invalid [[ui.views]][{idx}] in plugin '{plugin}': {e}"
+            ),
+        }
+    }
+    out
+}
+
 /// Discovered prebuilt view carrier for an enabled plugin (wraps its cached `MvpPluginBundle` plus
-/// any confined `widgets/*.view.json` and inline `mode = "spec"` `[[widgets]]` not in `ui/`).
+/// any confined `widgets/*.view.json`, `[[ui.views]]`, and inline `mode = "spec"` `[[widgets]]`).
 #[derive(Clone)]
 pub(crate) struct DiscoveredPluginViewsSource {
     pub bundle: MvpPluginBundle,
     pub extra_view_files: Vec<(String, String)>,
     pub inline_spec_widgets: Vec<impromptu_core::plugin::WidgetDecl>,
     pub legacy_widget_kinds: BTreeSet<String>,
+    pub declared_views: Vec<ManifestUiViewDecl>,
 }
 
 const MAX_DISCOVERED_VIEW_FILES: usize = 64;
@@ -5758,6 +5807,7 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
         prov: mvp_blocks::PluginProvenance,
         inline: Vec<impromptu_core::plugin::WidgetDecl>,
         legacy_kinds: BTreeSet<String>,
+        declared_views: Vec<ManifestUiViewDecl>,
     }
     let mut dirs_by_name: HashMap<String, DiskViewMeta> = HashMap::new();
     let mut overlay_rejected = BTreeSet::new();
@@ -5806,12 +5856,18 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
         {
             let (inline, legacy_kinds) =
                 extract_legacy_widget_meta(name, v.spec.widgets, v.provenance.widgets_granted);
+            let declared_views = parse_manifest_ui_views(name, &v.raw_toml);
             dirs_by_name.insert(
                 name.to_string(),
-                DiskViewMeta { dir: eff_dir, prov: v.provenance, inline, legacy_kinds },
+                DiskViewMeta { dir: eff_dir, prov: v.provenance, inline, legacy_kinds, declared_views },
             );
         }
     }
+    let emb_declared_views = |pack: &EmbeddedPluginAssetPack| {
+        mvp_blocks::embedded_pack_raw_toml(pack)
+            .map(|raw| parse_manifest_ui_views(pack.plugin, raw))
+            .unwrap_or_default()
+    };
     let emb_widget_meta = |pack: &EmbeddedPluginAssetPack, granted: bool| {
         if !granted {
             return (Vec::new(), BTreeSet::new());
@@ -5835,7 +5891,7 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
     for bundle in bundles {
         seen.insert(bundle.name.clone());
         let allowed = bundle.is_first_party() || bundle.widgets_granted();
-        let (extra_view_files, inline_spec_widgets, legacy_widget_kinds) =
+        let (extra_view_files, inline_spec_widgets, legacy_widget_kinds, declared_views) =
             if let Some(dm) = dirs_by_name.get(&bundle.name) {
                 let files = if allowed {
                     load_cached_plugin_widgets_views(&dm.dir, &bundle.name)
@@ -5847,7 +5903,8 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
                 } else {
                     (Vec::new(), BTreeSet::new())
                 };
-                (files, inl, lk)
+                let dv = if allowed { dm.declared_views.clone() } else { Vec::new() };
+                (files, inl, lk, dv)
             } else if let Some(pack) = lookup.embedded_packs.iter().find(|p| p.plugin == bundle.name)
             {
                 let files = if !allowed {
@@ -5860,15 +5917,17 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
                     collect_embedded_widget_view_specs(pack)
                 };
                 let (inl, lk) = emb_widget_meta(pack, bundle.widgets_granted());
-                (files, inl, lk)
+                let dv = if allowed { emb_declared_views(pack) } else { Vec::new() };
+                (files, inl, lk, dv)
             } else {
-                (Vec::new(), Vec::new(), BTreeSet::new())
+                (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new())
             };
         out.push(DiscoveredPluginViewsSource {
             bundle,
             extra_view_files,
             inline_spec_widgets,
             legacy_widget_kinds,
+            declared_views,
         });
     }
     let tree_has_ui_views = |tree: Option<&CachedPluginTree>| {
@@ -5890,6 +5949,7 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
         if !tree_has_ui_views(tree.as_deref())
             && extra_view_files.is_empty()
             && dm.inline.is_empty()
+            && dm.declared_views.is_empty()
         {
             continue;
         }
@@ -5899,6 +5959,7 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
             extra_view_files,
             inline_spec_widgets: dm.inline,
             legacy_widget_kinds: dm.legacy_kinds,
+            declared_views: dm.declared_views,
         });
     }
     for pack in lookup.embedded_packs {
@@ -5927,9 +5988,11 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
             ),
         };
         let (inline_spec_widgets, legacy_widget_kinds) = emb_widget_meta(pack, prov.widgets_granted);
+        let declared_views = emb_declared_views(pack);
         if !tree_has_ui_views(tree.as_deref())
             && extra_view_files.is_empty()
             && inline_spec_widgets.is_empty()
+            && declared_views.is_empty()
         {
             continue;
         }
@@ -5938,6 +6001,7 @@ pub(crate) fn discover_enabled_plugin_bundles_for_views(
             extra_view_files,
             inline_spec_widgets,
             legacy_widget_kinds,
+            declared_views,
         });
     }
     out.sort_by(|a, b| a.bundle.name.cmp(&b.bundle.name));
@@ -6892,12 +6956,22 @@ fn bundle_from_resolved(
         let boot_url = has("ui/dist/boot.js").then(|| format!("{base}/ui/dist/boot.js"));
         let entry_url = has("ui/dist/index.js").then(|| format!("{base}/ui/dist/index.js"));
         let mut bind_warnings = Vec::new();
-        let pages = crate::mvp_pages::bind_pages_to_tree(
+        let mut pages = crate::mvp_pages::bind_pages_to_tree(
             name,
             &active_sha16,
             entry_url.is_some(),
             &tree.keys,
             meta.pages,
+            &mut bind_warnings,
+        );
+        crate::mvp_pages::stamp_page_aux_provenance(&mut pages, &meta.blocks, true, false);
+        verify_declarative_page_aux_specs(
+            name,
+            provenance,
+            &tree,
+            true,
+            false,
+            &mut pages,
             &mut bind_warnings,
         );
         for w in bind_warnings {
@@ -6959,7 +7033,7 @@ fn bundle_from_resolved(
         declarative_only,
         &mut page_warnings,
     );
-    let pages = match (tree.as_deref(), allowed_pages.is_empty()) {
+    let mut pages = match (tree.as_deref(), allowed_pages.is_empty()) {
         (Some(t), false) => crate::mvp_pages::bind_pages_to_tree(
             name,
             &t.tree_sha16,
@@ -6970,6 +7044,20 @@ fn bundle_from_resolved(
         ),
         _ => Vec::new(),
     };
+    crate::mvp_pages::stamp_page_aux_provenance(&mut pages, &meta.blocks, false, declarative_only);
+    // Verify declarative `aux_views[*].spec_ref` documents fail-closed on non-1P plugins (and
+    // auto-mark tainted when a spec declares `tainted: true`, clamping its capabilities read-only).
+    if let Some(t) = tree.as_deref() {
+        verify_declarative_page_aux_specs(
+            name,
+            provenance,
+            t,
+            false,
+            declarative_only,
+            &mut pages,
+            &mut page_warnings,
+        );
+    }
     for w in page_warnings {
         eprintln!("{w}");
     }
@@ -7642,6 +7730,112 @@ fn is_sha64(s: &str) -> bool {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+fn verify_declarative_page_aux_specs(
+    name: &str,
+    provenance: mvp_blocks::PluginProvenance,
+    tree: &CachedPluginTree,
+    first_party: bool,
+    declarative_only: bool,
+    pages: &mut [crate::mvp_pages::MvpPluginPageDecl],
+    warnings: &mut Vec<String>,
+) {
+    use impromptu_services::contracts::arch_pages::MvpPageAuxParadigm;
+    for page in pages {
+        let pid = page.id.clone();
+        page.aux_views.retain_mut(|aux| {
+            if aux.paradigm == MvpPageAuxParadigm::ImpModuleV1 {
+                return first_party && !declarative_only && !aux.tainted;
+            }
+            let Some(sr) = aux.spec_ref.as_deref() else {
+                return false;
+            };
+            let Some(key) =
+                crate::mvp_pages::resolve_aux_spec_tree_key(sr, |k| tree.files.contains_key(k))
+            else {
+                return false;
+            };
+            let segs: Vec<String> = key.split('/').map(str::to_string).collect();
+            if provenance.check_asset_access(&segs, false).is_err()
+                || strict_asset_mime(key).is_none()
+            {
+                return false;
+            }
+            let Some(entry) = tree.files.get(key) else {
+                return false;
+            };
+            let Ok(raw) = std::str::from_utf8(entry.raw.as_ref()) else {
+                return false;
+            };
+            let mut warn = |reason: &str, aid: &str| {
+                warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{name}' [[ui.pages]] id '{pid}' aux_views '{aid}' ignored: {reason}"
+                ));
+            };
+            match aux.paradigm {
+                MvpPageAuxParadigm::ImpViewV1 => {
+                    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                        warn("invalid ViewSpec JSON", &aux.id);
+                        return false;
+                    };
+                    let spec_tainted = declarative_only
+                        || aux.tainted
+                        || val.get("tainted").and_then(serde_json::Value::as_bool) == Some(true);
+                    if spec_tainted {
+                        crate::views_rpc::clamp_raw_view_spec_for_taint(&mut val);
+                    }
+                    let Ok(enc) = serde_json::to_string(&val) else {
+                        return false;
+                    };
+                    match crate::surface_verify::verify_view_spec_json(&enc, spec_tainted) {
+                        Ok(v) => {
+                            if spec_tainted || v.tainted {
+                                aux.tainted = true;
+                                aux.capabilities
+                                    .retain(|c| crate::mvp_pages::is_read_only_aux_capability(c, true));
+                            }
+                            true
+                        }
+                        Err(_) => {
+                            warn("ViewSpec verification failed", &aux.id);
+                            false
+                        }
+                    }
+                }
+                MvpPageAuxParadigm::ImpDocV1 => {
+                    let Ok(mut doc) =
+                        serde_json::from_str::<crate::view_compiler::UiDocument>(raw)
+                    else {
+                        warn("invalid UiDocument JSON", &aux.id);
+                        return false;
+                    };
+                    let spec_tainted = declarative_only
+                        || aux.tainted
+                        || doc.capabilities.as_ref().and_then(|c| c.tainted) == Some(true);
+                    if spec_tainted {
+                        crate::views_rpc::clamp_doc_read_only(&mut doc);
+                    }
+                    if crate::view_compiler::validate_ui_document(
+                        &doc,
+                        crate::view_compiler::MountMode::Inline,
+                    )
+                    .is_err()
+                    {
+                        warn("UiDocument verification failed", &aux.id);
+                        return false;
+                    }
+                    if spec_tainted {
+                        aux.tainted = true;
+                        aux.capabilities
+                            .retain(|c| crate::mvp_pages::is_read_only_aux_capability(c, true));
+                    }
+                    true
+                }
+                MvpPageAuxParadigm::ImpModuleV1 => false,
+            }
+        });
+    }
 }
 
 pub(crate) fn strict_asset_mime(path: &str) -> Option<&'static str> {

@@ -975,6 +975,7 @@ assets = [
     "ui/dist/provenance.css",
     "ui/dist/waiting.js",
     "ui/dist/search_tags.js",
+    "ui/dist/swarm_aux.js",
     "ui/dist/task_blocker.js",
     "ui/dist/feed.js",
     "ui/dist/feed_read.js",
@@ -1167,6 +1168,16 @@ row_table_tiers = [["message_reactions"], ["models", "quota_profiles", "quota_sn
 row_budget_pct = 25
 edge_budget_pct = 15
 
+[[ui.pages.aux_views]]
+id = "pulse"
+title = "Chat"
+description = "Unread messages, mentions, and active channels."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "swarm.feed"
+size_slot = "sm"
+max_rows = 5
+
 [[ui.pages]]
 id = "agents"
 title = "Agents"
@@ -1212,6 +1223,16 @@ node_tag_tiers = [["actor", "agent"], ["task", "goal"], ["channel"]]
 row_table_tiers = [["models", "quota_profiles", "quota_snapshots", "usage_events"]]
 row_budget_pct = 25
 edge_budget_pct = 15
+
+[[ui.pages.aux_views]]
+id = "roster"
+title = "Agents"
+description = "Live agent roster, attention state, and activity pulse."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "swarm.agents_pet"
+size_slot = "sm"
+max_rows = 5
 
 [[commands]]
 id = "swarm.open_chat"

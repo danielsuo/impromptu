@@ -135,6 +135,10 @@ private enum EmbeddedDemoFFI {
 @MainActor
 protocol EmbeddedDemoControllerDelegate: AnyObject {
     func embeddedDemoDidRequestExternalURL(_ url: URL)
+    func embeddedDemoOpenExternal(_ url: URL) async -> Bool
+    func embeddedDemoShareOut(title: String?, text: String?, url: URL?) async -> Bool
+    func embeddedDemoTriggerHaptic(_ kind: HapticKind)
+    func embeddedDemoDidRequestSwitcher()
     func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus)
 }
 
@@ -142,7 +146,7 @@ protocol EmbeddedDemoControllerDelegate: AnyObject {
 /// `impromptu_store` + `impromptu_ui` server and writable copy of `demo.sqlite`
 /// inside an isolated non-persistent `WKWebView` (`specs/mobile-native.md` §2.5–§2.6).
 @MainActor
-final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate {
+final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     weak var delegate: EmbeddedDemoControllerDelegate?
 
     private let appVersion: String
@@ -150,6 +154,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private weak var hostContainer: UIView?
     private var session: EmbeddedDemoSession?
     private var webView: WKWebView?
+    private var impHostGate: ImpHostGate?
+    private var demoServerURL: NormalizedServerURL?
+    private var eventChannel = ""
+    private var eventToken = ""
     private var snapshotOverlay: UIView?
     private var bootWatchdogTask: Task<Void, Never>?
     private var currentNavigation: WKNavigation?
@@ -220,6 +228,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             didAttemptRollbackForLoad = false
             isActive = true
+            configureImpHostBridge(for: activeSession, in: wv, rotateEventChannel: true)
             wv.isHidden = false
             hostContainer?.bringSubviewToFront(wv)
             loadURL(activeSession.initialURL, in: wv, expectedVersion: activeVersion)
@@ -304,6 +313,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         installSnapshotOverlay(over: wv)
         didAttemptRollbackForLoad = false
+        configureImpHostBridge(for: activeSession, in: wv, rotateEventChannel: true)
         let targetURL = URL(string: preservedPath, relativeTo: activeSession.baseURL)?.absoluteURL
             ?? activeSession.baseURL
         loadURL(targetURL, in: wv, expectedVersion: expectedVersion)
@@ -318,11 +328,18 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         currentLoadCommitted = false
         loadGeneration &+= 1
         isActive = false
+        impHostGate = nil
+        demoServerURL = nil
+        eventChannel = ""
+        eventToken = ""
         clearSnapshotOverlay(animated: false)
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
+            let ucc = wv.configuration.userContentController
+            ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
+            ucc.removeAllUserScripts()
             wv.removeFromSuperview()
             webView = nil
         }
@@ -333,8 +350,81 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func updateInsets(_ insets: SafeInsets) {
+        guard insets != latestInsets else { return }
         latestInsets = insets
+        if let session, let wv = webView {
+            configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
+        }
         applyInsetsIfLoaded()
+    }
+
+    // MARK: - WKScriptMessageHandlerWithReply (imp-host-v1)
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard message.name == ImpromptuConstants.impHostHandlerName,
+              isActive,
+              var gate = impHostGate else {
+            replyHandler(nil, BridgeError.encodeReplyError(code: "unauthorized_frame", message: "Bridge unavailable."))
+            return
+        }
+        let frame = message.frameInfo.makeFrameContext(webViewURL: webView?.url)
+        let request: ImpHostRequest
+        do {
+            request = try gate.authorize(
+                frame: frame,
+                body: message.body,
+                now: ProcessInfo.processInfo.systemUptime,
+                isOnline: false
+            )
+            impHostGate = gate
+        } catch let err as BridgeError {
+            impHostGate = gate
+            replyHandler(nil, BridgeError.encodeReplyError(code: err.code, message: err.description))
+            return
+        } catch {
+            impHostGate = gate
+            replyHandler(nil, BridgeError.encodeReplyError(code: "invalid_envelope", message: "Invalid request."))
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self, self.isActive else {
+                replyHandler(nil, BridgeError.encodeReplyError(code: "bridge_error", message: "Demo closed."))
+                return
+            }
+            do {
+                let reply = try await self.dispatchDemoImpHost(request)
+                try reply.validate(rejectTier1Keys: true)
+                replyHandler(reply.toFoundation(), nil)
+            } catch let err as BridgeError {
+                replyHandler(nil, BridgeError.encodeReplyError(code: err.code, message: err.description))
+            } catch {
+                replyHandler(nil, BridgeError.encodeReplyError(code: "bridge_error", message: error.localizedDescription))
+            }
+        }
+    }
+
+    private func dispatchDemoImpHost(_ request: ImpHostRequest) async throws -> JSONValue {
+        switch request {
+        case .openInstanceSwitcher:
+            delegate?.embeddedDemoDidRequestSwitcher()
+            return .object(["ok": .bool(true)])
+        case let .openExternal(url):
+            let opened = await delegate?.embeddedDemoOpenExternal(url) ?? false
+            return .object(["opened": .bool(opened)])
+        case let .shareOut(title, text, url):
+            let shared = await delegate?.embeddedDemoShareOut(title: title, text: text, url: url) ?? false
+            return .object(["shared": .bool(shared)])
+        case let .hapticsTrigger(kind):
+            delegate?.embeddedDemoTriggerHaptic(kind)
+            return .object(["ok": .bool(true)])
+        default:
+            throw BridgeError.unknownOp("unsupported_in_demo")
+        }
     }
 
     // MARK: - WKNavigationDelegate & WKUIDelegate
@@ -456,6 +546,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 ])
             }
             didAttemptRollbackForLoad = false
+            configureImpHostBridge(for: updated, in: wv, rotateEventChannel: true)
             wv.isHidden = false
             hostContainer?.bringSubviewToFront(wv)
             loadURL(updated.initialURL, in: wv, expectedVersion: activeVersion)
@@ -474,6 +565,13 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         // with Zone A (`capacitor://localhost`) or any paired Zone B server.
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let ucc = WKUserContentController()
+        ucc.addScriptMessageHandler(
+            WeakScriptMessageHandlerWithReply(delegate: self),
+            contentWorld: .page,
+            name: ImpromptuConstants.impHostHandlerName
+        )
+        config.userContentController = ucc
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.translatesAutoresizingMaskIntoConstraints = false
@@ -481,7 +579,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         wv.uiDelegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
-        wv.allowsBackForwardNavigationGestures = true
+        wv.allowsBackForwardNavigationGestures = false
         wv.isOpaque = false
         let bg = UIColor(named: "LaunchBackground") ?? .systemBackground
         wv.backgroundColor = bg
@@ -489,6 +587,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         #if DEBUG
         wv.isInspectable = true
         #endif
+        let touchRecognizer = TouchActivationRecognizer { [weak self] in
+            self?.impHostGate?.recordUserActivation(at: ProcessInfo.processInfo.systemUptime)
+        }
+        wv.addGestureRecognizer(touchRecognizer)
         if let container = hostContainer {
             container.addSubview(wv)
             NSLayoutConstraint.activate([
@@ -638,8 +740,62 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             url.port == session.port
     }
 
+    private func configureImpHostBridge(
+        for session: EmbeddedDemoSession,
+        in webView: WKWebView,
+        rotateEventChannel: Bool
+    ) {
+        guard let serverURL = try? NormalizedServerURL.parse(
+            session.baseURL.absoluteString,
+            requireExplicitScheme: true
+        ) else {
+            return
+        }
+        if demoServerURL != serverURL || impHostGate == nil {
+            demoServerURL = serverURL
+            impHostGate = ImpHostGate(pairedServer: serverURL)
+        }
+        if rotateEventChannel || eventChannel.isEmpty || eventToken.isEmpty {
+            eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            eventToken = "\(UUID().uuidString)\(UUID().uuidString)"
+        }
+        let source = ImpHostScripts.makeBootstrapScript(
+            pairedServer: serverURL,
+            eventChannel: eventChannel,
+            eventToken: eventToken,
+            initialInsets: latestInsets,
+            enableOfflineBootGuard: false,
+            capabilities: ImpromptuConstants.impHostDemoCapabilities
+        )
+        let ucc = webView.configuration.userContentController
+        ucc.removeAllUserScripts()
+        ucc.addUserScript(WKUserScript(
+            source: source,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+    }
+
     private func applyInsetsIfLoaded() {
-        guard let wv = webView, wv.url != nil else { return }
+        guard let wv = webView,
+              let currentURL = wv.url,
+              isSameDemoOrigin(currentURL) else { return }
+        if !eventChannel.isEmpty,
+           !eventToken.isEmpty,
+           let serverURL = demoServerURL,
+           serverURL.allowsImpHost(for: currentURL) {
+            let args: [String: Any] = [
+                "channel": eventChannel,
+                "token": eventToken,
+                "kind": "insets",
+                "payload": latestInsets.toJSONValue().toFoundation(),
+            ]
+            let script = """
+            window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: kind, payload: payload } }));
+            """
+            wv.callAsyncJavaScript(script, arguments: args, in: nil, in: .page, completionHandler: nil)
+            return
+        }
         let script = """
         const root = document.documentElement;
         if (root) {

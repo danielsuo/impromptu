@@ -562,6 +562,7 @@ class CreatePluginSkillTest(unittest.TestCase):
         ("TomlPluginPage", SCAFFOLD.VALID_PAGE_KEYS),
         ("TomlPluginPageSplit", SCAFFOLD.VALID_PAGE_SPLIT_KEYS),
         ("TomlPluginPageAlias", SCAFFOLD.VALID_PAGE_ALIAS_KEYS),
+        ("TomlPluginPageAuxView", SCAFFOLD.VALID_PAGE_AUX_VIEW_KEYS),
         ("TomlPluginPageSearch", SCAFFOLD.VALID_PAGE_SEARCH_KEYS),
         ("TomlPluginPageOffline", SCAFFOLD.VALID_PAGE_OFFLINE_KEYS),
     ):

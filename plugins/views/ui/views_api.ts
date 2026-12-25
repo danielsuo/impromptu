@@ -5,7 +5,7 @@ import { getDefaultImpClient } from '@imp/core/host/client';
 import { mintClientOpId } from '@imp/core/dispatch';
 import { type PurgeTarget, onCrossTabPurge } from '@imp/core/idb';
 import { parseOptionalSourceView } from '@imp/components/omnibox_search';
-import { isPlainObject, unref, type CallActionRequest, type UiState } from '@imp/core/mount';
+import { isPlainObject, unref, type CallActionRequest, type NavPinUndo, type UiState } from '@imp/core/mount';
 import { type ReadonlySignal, effect, signal } from '@imp/core/reactive';
 import {
   ERR_OFFLINE,
@@ -90,7 +90,7 @@ const VIEW_ID_PFX = 'vc_,vi_,vrev_,vann_,vsf_,vrol_,vdel_'.split(',');
 const NOISE_ID_PFX = 'agent:,blob:,lock-,state:'.split(',');
 const METHOD_SEG_RE = /^[a-z][a-z0-9_-]{0,62}$/, PLUGIN_CLASS_ID_RE = /^[a-z][a-z0-9_-]{0,62}\.[a-z][a-z0-9_-]{0,47}$/;
 
-const VIEW_TAG_PFX = 'class,slug,collection,surface,workspace,instance,target'.split(',').map((k) => `view:${k}:`);
+const VIEW_TAG_PFX = 'class,slug,collection,surface,workbench,instance,target'.split(',').map((k) => `view:${k}:`);
 const hasViewTag = (tags: readonly string[]): boolean => tags.some((t) => VIEW_NODE_TAGS.has(t) || VIEW_TAG_PFX.some((p) => t.startsWith(p)));
 const isNoiseId = (id: string): boolean => NOISE_ID_PFX.some((p) => id.startsWith(p));
 const isViewId = (id: string, known?: ReadonlySet<string>): boolean =>
@@ -164,7 +164,7 @@ export interface ViewsApi {
   setTriggerPresence(req: ViewTriggerPresenceReq, sig: AbortSignal, opId?: string): Promise<ViewTriggerPresenceResp>;
   deleteTrigger(req: ViewTriggerDeleteReq, sig: AbortSignal, opId?: string): Promise<ViewTriggerDeleteResp>;
   renderView(req: ViewRenderReq, sig: AbortSignal): Promise<ViewRenderResp>;
-  callWidgetAction(req: CallActionRequest): Promise<unknown>;
+  callWidgetAction(req: CallActionRequest, opts?: { readonly classId?: string; readonly tainted?: boolean; readonly confirmed?: boolean }): Promise<unknown>;
 }
 
 export function createViewsApi(
@@ -228,16 +228,30 @@ export function createViewsApi(
     setTriggerPresence: (r, sig, op) => post('/api/views/triggers/presence', r, sig, op),
     deleteTrigger: (r, sig, op) => post(`/api/views/triggers/${enc(r.trigger_id)}/delete`, r, sig, op),
     renderView: (r, sig) => get('/api/views/render', sig, { ...r }),
-    async callWidgetAction(req) {
+    async callWidgetAction(req, opts) {
+      if (opts?.tainted && req.door !== 'read') throw new ViewsApiError('E_TAINT_BLOCKED', `Tainted view cannot run '${req.commandId}'.`);
       if (req.door === 'one-way' && isOffline()) throw offlineOneWayError(req.commandId);
       const [plugin, kind, ...rest] = req.method.split('.'), action = rest.join('.');
       if (!plugin || !kind || !action || !METHOD_SEG_RE.test(plugin) || !METHOD_SEG_RE.test(kind)) {
         throw new ViewsApiError('E_INVALID_ACTION', `Invalid action '${req.method}'`);
       }
-      const res = await client.json<{ ok?: boolean; state?: unknown; error?: string }>(
-        url(`/api/plugins/widgets/${enc(plugin)}/${enc(kind)}/action`),
-        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, payload: req.args, client_op_id: req.clientOpId }), ...(req.signal && { signal: req.signal }) },
-      );
+      const res = opts?.classId
+        ? await client.json<{ ok?: boolean; state?: unknown; error?: string }>(
+            url('/api/views/action'),
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', 'Idempotency-Key': req.clientOpId },
+              body: JSON.stringify({
+                class_id: opts.classId, method: req.method, door: req.door, args: req.args,
+                client_op_id: req.clientOpId, ...(opts.confirmed && { confirmed: true }), ...(isOffline() && { offline: true }),
+              }),
+              ...(req.signal && { signal: req.signal }),
+            },
+          )
+        : await client.json<{ ok?: boolean; state?: unknown; error?: string }>(
+            url(`/api/plugins/widgets/${enc(plugin)}/${enc(kind)}/action`),
+            { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, payload: req.args, client_op_id: req.clientOpId }), ...(req.signal && { signal: req.signal }) },
+          );
       if (res.ok === false) throw new ViewsApiError('E_ACTION_FAILED', res.error || 'Action failed');
       return res.state ?? res;
     },
@@ -294,9 +308,9 @@ export interface ViewsHub {
 }
 
 function parseCachedPayload(raw: unknown): ViewsCachedPayload | null {
-  if (!isPlainObject(raw) || raw['v'] !== 1 || !Array.isArray(raw['classes']) || !Array.isArray(raw['instances'])) return null;
+  if (!isPlainObject(raw) || raw['v'] !== 2 || !Array.isArray(raw['classes']) || !Array.isArray(raw['instances'])) return null;
   return {
-    v: 1, saved_at_ms: typeof raw['saved_at_ms'] === 'number' ? raw['saved_at_ms'] : 0,
+    v: 2, saved_at_ms: typeof raw['saved_at_ms'] === 'number' ? raw['saved_at_ms'] : 0,
     classes: raw['classes'] as readonly ViewClassRecord[], instances: raw['instances'] as readonly ViewInstanceRecord[],
     rendered: isPlainObject(raw['rendered']) ? (raw['rendered'] as Record<string, ViewRenderResp>) : {},
     details: isPlainObject(raw['details']) ? (raw['details'] as Record<string, ViewClassGetResp>) : {},
@@ -441,7 +455,7 @@ export function scheduleViewsCatalogWarm(host: ViewsWidgetHost, opts?: { readonl
       const [cR, iR] = await fetchPair(doc, sc, api, ac.signal, false);
       if (ac.signal.aborted || isSyncAuth(state) || scopeGen(doc, sc.key) !== gen || resolveScope(getCache(), getSid(), host).key !== sc.key || hubsByDoc.get(doc)?.has(sc.key)) return;
       wrote = sc.key;
-      writeCache(doc, cache, sc, key, { v: 1, saved_at_ms: Date.now(), classes: cR.classes, instances: iR.instances, rendered: {}, details: {} }, false, undefined);
+      writeCache(doc, cache, sc, key, { v: 2, saved_at_ms: Date.now(), classes: cR.classes, instances: iR.instances, rendered: {}, details: {} }, false, undefined);
     } catch (e) {
       if (isAuthErr(e)) { clearScope(doc, sc.key, true); void cache.handleAuthRequired?.().catch(() => {}); }
     }
@@ -524,7 +538,7 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     if (ac.signal.aborted || isSyncAuth(state) || !cur.hydrated || !cacheForStore(cache, sc.storeId)) return;
     lastPersistedSig = cur.stale ? '' : catalogSig(cur.classes, baseInstances);
     writeCache(doc, cache, sc, viewsSnapKey(sc.storeId), {
-      v: 1, saved_at_ms: Date.now(), classes: cur.classes, instances: baseInstances,
+      v: 2, saved_at_ms: Date.now(), classes: cur.classes, instances: baseInstances,
       rendered: trimRecordLru(rendered, MAX_CACHED_RENDERED), details: trimRecordLru(details, MAX_CACHED_DETAILS),
     }, cur.stale, cur.seq > 0 ? cur.seq : undefined);
   };
@@ -727,7 +741,7 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
             if (p?.['lifecycle'] === 'closed' && typeof p['instance_id'] === 'string') {
               purgeDeletedArtifacts({ instanceIds: [p['instance_id']] });
             }
-          } else if (op.eventKind === 'view.class.restored' || op.eventKind === 'view.instance.restored' || op.eventKind === 'view.instance.moved' || op.eventKind === 'view.journal.recovered') {
+          } else if (op.eventKind === 'view.class.restored' || op.eventKind === 'view.instance.restored' || op.eventKind === 'view.instance.moved' || op.eventKind === 'view.journal.recovered' || (op.eventKind === 'view.instance.created' && p?.['surface'] === 'page')) {
             dirtyPages = true;
           }
         }
@@ -793,6 +807,85 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
   };
 }
 
+const OFFLINE_NAV_MSG = 'Unavailable offline. Reconnect to update page navigation.';
+
+/** Promotes a Store-backed View Class (or reuses its live page instance) to `page_nav = "primary"` and returns its Undo. */
+export async function promoteViewToNav(
+  hub: ViewsHub,
+  host: ViewsWidgetHost | undefined,
+  opts: { readonly classId: string; readonly pageSlug: string; readonly workbenchId: string },
+  sig: AbortSignal,
+): Promise<NavPinUndo> {
+  if (hub.isOffline()) throw new ViewsApiError(ERR_OFFLINE, OFFLINE_NAV_MSG);
+  const existing = hub.snapshot.peek().instances.find((r) =>
+    isLiveInstance(r) && !isProjectedPageInstance(r) && !r.instance.detached_snapshot
+    && r.instance.class_id === opts.classId && r.instance.surface === 'page'
+    && r.instance.placement.page_slug === opts.pageSlug);
+  const latestOf = (rec: ViewInstanceRecord): ViewInstanceRecord =>
+    hub.snapshot.peek().instances.find((r) => r.instance.id === rec.instance.id) ?? rec;
+  if (existing) {
+    const prevNav: PageNavMode = existing.instance.placement.page_nav ?? 'none';
+    let cur = existing;
+    if (prevNav === 'none') {
+      try {
+        cur = (await hub.api.moveInstance({
+          instance_id: existing.instance.id, expected_version: existing.node_version,
+          surface: 'page', page_slug: opts.pageSlug, page_nav: 'primary',
+        }, sig)).record;
+      } catch (err) {
+        if (isViewConflictError(err)) void hub.refresh({ force: true });
+        throw err;
+      }
+      hub.upsertInstance(cur);
+    }
+    if (!sig.aborted) await host?.refreshPages?.();
+    return async (usig) => {
+      if (prevNav !== 'none') return;
+      if (hub.isOffline()) throw new ViewsApiError(ERR_OFFLINE, OFFLINE_NAV_MSG);
+      const l = latestOf(cur);
+      const mv = await hub.api.moveInstance({
+        instance_id: l.instance.id, expected_version: l.node_version,
+        surface: 'page', page_slug: opts.pageSlug, page_nav: prevNav,
+      }, usig);
+      hub.upsertInstance(mv.record);
+      if (!usig.aborted) await host?.refreshPages?.();
+    };
+  }
+  let created: ViewInstanceRecord;
+  try {
+    created = await hub.api.createInstance({
+      class_id: opts.classId,
+      workbench_id: opts.workbenchId,
+      surface: 'page',
+      page_slug: opts.pageSlug,
+      page_nav: 'primary',
+      order: hub.snapshot.peek().instances.filter(isLiveInstance).length,
+    }, sig);
+  } catch (err) {
+    if (isViewConflictError(err)) void hub.refresh({ force: true });
+    throw err;
+  }
+  hub.upsertInstance(created);
+  const undo: NavPinUndo = async (usig) => {
+    if (hub.isOffline()) throw new ViewsApiError(ERR_OFFLINE, OFFLINE_NAV_MSG);
+    const l = latestOf(created);
+    if (l.instance.lifecycle === 'closed') return;
+    const del = await hub.api.deleteInstance({
+      instance_id: l.instance.id, expected_version: l.node_version, force_close: true,
+    }, usig);
+    hub.upsertInstance(del.record);
+    if (del.record.instance.lifecycle === 'closed') hub.purgeDeletedArtifacts?.({ instanceIds: [del.record.instance.id] });
+    if (!usig.aborted) await host?.refreshPages?.();
+  };
+  try {
+    if (!sig.aborted) await host?.refreshPages?.();
+  } catch (err) {
+    if (!sig.aborted) { try { await undo(sig); } catch { /* rollback */ } }
+    throw err;
+  }
+  return undo;
+}
+
 /** Syncs a promoted `v_<slug>` instance's server `page_nav` with a Workbench nav pin/unpin toggle. */
 export async function syncNav(
   host: ViewsWidgetHost,
@@ -810,7 +903,7 @@ export async function syncNav(
     ? hub.isOffline()
     : (host.state ? isOfflineNow(host.state, doc) : (doc?.defaultView?.navigator ?? globalThis.navigator)?.onLine === false);
   if (isOff()) {
-    throw new ViewsApiError(ERR_OFFLINE, 'Unavailable offline. Reconnect to update page navigation.');
+    throw new ViewsApiError(ERR_OFFLINE, OFFLINE_NAV_MSG);
   }
   const api = hub?.api ?? createViewsApi(host.client ?? getDefaultImpClient(), getSid, isOff);
   const findPromoted = (list: readonly ViewInstanceRecord[]): ViewInstanceRecord | undefined =>

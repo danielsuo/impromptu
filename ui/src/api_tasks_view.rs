@@ -527,6 +527,32 @@ impl TaskProjectionCtx {
                 max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
                 now_ms,
             });
+            if att.is_none()
+                && !is_container
+                && !impromptu_tasks::is_parked_task(n)
+                && (!sig.has_other_human_wait || sig.has_viewer_wait)
+                && !is_snoozed(n, sig.latest_escalation_ms, now_ms)
+            {
+                let last_prog = impromptu_tasks::last_progress_ms_of(n);
+                if last_prog > 0 {
+                    let stall_at = if sig.has_external_wait {
+                        (tasks_cfg.sla.external_ms > 0).then(|| {
+                            sig.external_wait_since_ms
+                                .unwrap_or(last_prog)
+                                .saturating_add(tasks_cfg.sla.external_ms)
+                        })
+                    } else {
+                        let sla_ms = match status_of_node(n) {
+                            TaskStatus::InProgress => tasks_cfg.sla.in_progress_ms,
+                            TaskStatus::InReview => tasks_cfg.sla.in_review_ms,
+                            TaskStatus::Approved => tasks_cfg.sla.approved_ms,
+                            _ => 0,
+                        };
+                        (sla_ms > 0).then(|| last_prog.saturating_add(sla_ms))
+                    };
+                    record_future_expiry(&mut next_expiry_ms, stall_at, now_ms);
+                }
+            }
             if let Some((since_ms, ask)) = approval_by_task.get(&n.id) {
                 let aod_wait_only = att.as_ref().is_some_and(|a| a.reason == AttentionReason::Decision)
                     && status_of_node(n) != TaskStatus::NeedsDecision

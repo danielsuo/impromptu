@@ -398,7 +398,7 @@ describe('plugins/workbench/ui/pages.ts — declarative [[ui.pages]] registry & 
       aliasParams: { tab: 'guardrails' },
     });
 
-    // 4. Workbench-only (all 4 sibling 1P plugins omitted): `/` and stale deep links land on `settings` with empty-workspace = true.
+    // 4. Workbench-only (all 4 sibling 1P plugins omitted): `/` and stale deep links land on `settings` with empty-workbench = true.
     const wbOnly = make1pRegistry(['swarm', 'tasks', 'flywheel', 'models']);
     assert.equal(wb.hasOnlySettingsPage(wbOnly), true);
     assert.deepEqual(wbOnly.pages.map((p) => p.id), ['settings']);

@@ -76,9 +76,9 @@ export const UI_CONSTRUCT_EVENT_KIND = 'ui.construct';
 export const UI_CONSTRUCT_SSE_EVENT = 'ui_construct';
 export const UI_CONSTRUCT_NODE_KIND = 'ui_construction';
 export const UI_CONSTRUCT_SNAP_KEY = snapPageKey('ui_constructions');
-export const UI_CONSTRUCT_HOST_ID = 'imp-wb-construct';
+const UI_CONSTRUCT_HOST_ID = 'imp-wb-construct';
 export const MAX_UI_CONSTRUCTIONS = 50;
-export const MAX_DISMISSED_CONSTRUCTIONS = 64;
+const MAX_DISMISSED_CONSTRUCTIONS = 64;
 
 export type UiConstructStage = 'shell' | 'skeleton' | 'controls' | 'live' | 'error';
 export type UiConstructTarget = 'split' | 'tab';
@@ -371,22 +371,22 @@ const COMPONENT_LOADERS: Readonly<Record<string, () => Promise<unknown>>> = Obje
 
 const pendingComponentLoads = new Map<string, Promise<void>>();
 
-export function isUiConstructStage(v: unknown): v is UiConstructStage {
+function isUiConstructStage(v: unknown): v is UiConstructStage {
   return v === 'shell' || v === 'skeleton' || v === 'controls' || v === 'live' || v === 'error';
 }
 
-export function isUiConstructTarget(v: unknown): v is UiConstructTarget {
+function isUiConstructTarget(v: unknown): v is UiConstructTarget {
   return v === 'split' || v === 'tab';
 }
 
-export function isValidConstructSessionId(v: unknown): v is string {
+function isValidConstructSessionId(v: unknown): v is string {
   if (typeof v !== 'string') return false;
   const t = v.trim();
   return t.length > 0 && SESSION_ID_RE.test(t) && !isProtoKey(t);
 }
 
 /** Matches `ui/core/mount.ts` `isMethod` and `ui/src/view_compiler.rs` `is_valid_call_method`. */
-export function isValidCallMethod(v: unknown): v is string {
+function isValidCallMethod(v: unknown): v is string {
   return (
     typeof v === 'string'
     && v.length <= 128
@@ -748,7 +748,7 @@ export async function fetchUiConstructionsFromState(
 }
 
 /** Extracts the numeric Store event sequence from an SSE `lastEventId` (scalar or cursor vector). */
-export function parseSseEventSeq(lastEventId: string | undefined, storeId = 'default'): number | undefined {
+function parseSseEventSeq(lastEventId: string | undefined, storeId = 'default'): number | undefined {
   if (!lastEventId || !lastEventId.trim()) return undefined;
   const parsed = parseLastEventId(lastEventId);
   if (parsed.sinceSeq !== undefined) return parsed.sinceSeq;
@@ -780,7 +780,7 @@ export function attachUiConstructSseListener(
 }
 
 /** Compares an incoming `UiConstructSnapshot` against the currently tracked session state. */
-export function classifyConstructUpdate(
+function classifyConstructUpdate(
   current: {
     readonly snapshot: UiConstructSnapshot;
     readonly version?: number | undefined;
@@ -1121,7 +1121,7 @@ function makeSubscribableQuery(
  * Bridges `@imp/core/reactive` `ReadonlySignal` query results (which expose `.value`/`.peek()`
  * without `.subscribe()`) to `mountDocument`'s `.subscribe()` hook for live 0-token redraws.
  */
-export function wrapSubscribableUiState(
+function wrapSubscribableUiState(
   raw: UiState,
   onAfterNotify?: () => void,
 ): UiState {
@@ -1219,7 +1219,7 @@ function findDirectChild(el: HTMLElement, pred: (c: HTMLElement) => boolean): HT
  * `imp-markdown[markdown]`, `imp-row[badge]`, `imp-list[empty-label]`) strictly via `textContent`
  * / sanitized `ImpMarkdown.src`, and applies offline `one-way` + tainted read-only button states.
  */
-export function hydrateDeclarativeDom(
+function hydrateDeclarativeDom(
   box: HTMLElement,
   opts: { readonly offline: boolean; readonly tainted: boolean; readonly stopSkeleton?: boolean },
 ): void {

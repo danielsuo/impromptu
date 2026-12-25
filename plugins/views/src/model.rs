@@ -25,7 +25,11 @@ pub const VIEWS_PLUGIN_TOML: &str = include_str!("../plugin.toml");
 pub const MAX_VIEW_SPEC_BYTES: usize = 32 * 1024;
 pub const MAX_VIEW_ATOMS: usize = 64;
 pub const MAX_VIEW_DEPTH: usize = 5;
-pub const MAX_VIEW_SOURCES: usize = 1;
+pub const MAX_VIEW_SOURCES: usize = 8;
+pub const MAX_VIEW_TABS: usize = 8;
+pub const MAX_ACTION_BAR_ITEMS: usize = 12;
+pub const MAX_SECTION_COLUMNS: u8 = 6;
+pub const MAX_SECTION_NESTING_DEPTH: usize = 2;
 pub const MAX_WIDGET_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_QUERY_LIMIT: usize = 500;
 pub const MAX_SNAPSHOT_READS: usize = 16;
@@ -76,13 +80,18 @@ pub const EDGE_KIND_OWNS_TRIGGER: &str = "owns_trigger";
 pub const EDGE_KIND_ANNOTATES: &str = "annotates";
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
 
+/// Default UI workbench container ID for placed `ViewInstance`s.
+pub const DEFAULT_WORKBENCH_ID: &str = "default";
+
 // Owned & projected Store tag prefixes.
 pub const TAG_PREFIX_VIEW: &str = "view:";
 pub const TAG_PREFIX_VIEW_CLASS: &str = "view:class:";
 pub const TAG_PREFIX_VIEW_SLUG: &str = "view:slug:";
 pub const TAG_PREFIX_VIEW_COLLECTION: &str = "view:collection:";
 pub const TAG_PREFIX_VIEW_SURFACE: &str = "view:surface:";
-pub const TAG_PREFIX_VIEW_WORKSPACE: &str = "view:workspace:";
+pub const TAG_PREFIX_VIEW_WORKBENCH: &str = "view:workbench:";
+/// Pre-rename tag prefix rewritten to [`TAG_PREFIX_VIEW_WORKBENCH`] by `view_recover`.
+pub(crate) const LEGACY_TAG_PREFIX_VIEW_WORKSPACE: &str = "view:workspace:";
 pub const TAG_PREFIX_VIEW_INSTANCE: &str = "view:instance:";
 pub const TAG_PREFIX_VIEW_TARGET: &str = "view:target:";
 pub const TAG_PREFIX_VIEW_ORPHANED: &str = "view_data_orphaned:";
@@ -561,8 +570,33 @@ pub struct ViewPageAliasSpec {
     pub slash: Option<String>,
 }
 
-/// Typed `[[ui.pages]]` + `[[ui.blocks]]` routing, split, parameter, representation, and offline
-/// metadata carried by server-projected built-in and plugin page `ViewClass`es (`specs/views.md` §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageAuxSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub contexts: Vec<String>,
+    pub paradigm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_url: Option<String>,
+    pub size_slot: SizeSlot,
+    pub max_rows: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tainted: bool,
+}
+
+/// Typed `[[ui.pages]]` + `[[ui.blocks]]` routing, split, parameter, representation, auxiliary
+/// sub-view (`aux_views`), and offline metadata carried by server-projected built-in and plugin
+/// page `ViewClass`es (`specs/views.md`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewPageSpec {
@@ -617,6 +651,8 @@ pub struct ViewPageSpec {
     pub offline: Option<ViewPageOfflineSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<ViewPageAliasSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_views: Vec<ViewPageAuxSpec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -796,7 +832,7 @@ impl DeletionJournalPhase {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkspaceScope {
+pub enum WorkbenchScope {
     #[default]
     Personal,
     Shared,
@@ -1296,9 +1332,9 @@ pub struct GridPlacement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewPlacement {
-    pub workspace_id: String,
+    pub workbench_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_scope: Option<WorkspaceScope>,
+    pub workbench_scope: Option<WorkbenchScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1546,8 +1582,8 @@ pub struct LiveInstanceImpact {
     pub id: String,
     pub owner: String,
     pub surface: ViewSurface,
-    pub workspace_id: String,
-    pub workspace_scope: WorkspaceScope,
+    pub workbench_id: String,
+    pub workbench_scope: WorkbenchScope,
     pub pinned: bool,
     pub lifecycle: ViewInstanceLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1874,7 +1910,7 @@ pub struct ViewClassRestoreResp {
 pub struct ViewInstanceListReq {
     pub store: Option<String>,
     pub class_id: Option<String>,
-    pub workspace_id: Option<String>,
+    pub workbench_id: Option<String>,
     pub surface: Option<ViewSurface>,
     pub lifecycle: Option<ViewInstanceLifecycle>,
     pub include_closed: Option<bool>,
@@ -1905,9 +1941,9 @@ pub struct ViewInstanceCreateReq {
     pub pinned_class_version: Option<u32>,
     #[serde(default)]
     pub surface: Option<ViewSurface>,
-    pub workspace_id: String,
+    pub workbench_id: String,
     #[serde(default)]
-    pub workspace_scope: Option<WorkspaceScope>,
+    pub workbench_scope: Option<WorkbenchScope>,
     #[serde(default)]
     pub container_id: Option<String>,
     #[serde(default)]
@@ -1980,9 +2016,9 @@ pub struct ViewInstanceMoveReq {
     #[serde(default)]
     pub surface: Option<ViewSurface>,
     #[serde(default)]
-    pub workspace_id: Option<String>,
+    pub workbench_id: Option<String>,
     #[serde(default)]
-    pub workspace_scope: Option<WorkspaceScope>,
+    pub workbench_scope: Option<WorkbenchScope>,
     #[serde(default)]
     pub container_id: Option<String>,
     #[serde(default)]
@@ -2145,6 +2181,8 @@ pub struct ViewRecoverResp {
     pub pruned_link_instance_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detached_overlay_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrated_instance_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

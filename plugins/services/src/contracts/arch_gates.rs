@@ -1518,6 +1518,71 @@ pub(super) fn check_g8_ui_manifests(
                         }
                     }
                 }
+                for aux in &page.aux_views {
+                    if !ring.is_first_party_plugin()
+                        && aux.paradigm
+                            == crate::contracts::arch_pages::MvpPageAuxParadigm::ImpModuleV1
+                    {
+                        push_g8_error(
+                            counts,
+                            violations,
+                            PageGateFinding {
+                                path: mpath.clone(),
+                                line: None,
+                                subject: format!("ui_page_aux_ring:{}:{}", page.id, aux.id),
+                                summary: format!(
+                                    "[[ui.pages]] `{}` aux_views `{}` in {mpath} uses imp.module@1 outside Ring 1",
+                                    page.id, aux.id
+                                ),
+                                detail: "Non-first-party aux_views must use declarative imp.view@1 or imp.doc@1 with a confined spec_ref.",
+                            },
+                        );
+                    }
+                    if blocks_parsed {
+                        if let Some(ref bk) = aux.block {
+                            if !own_blocks.contains(bk) {
+                                push_g8_error(
+                                    counts,
+                                    violations,
+                                    PageGateFinding {
+                                        path: mpath.clone(),
+                                        line: None,
+                                        subject: format!(
+                                            "ui_page_aux_undeclared_block:{}:{}:{bk}",
+                                            page.id, aux.id
+                                        ),
+                                        summary: format!(
+                                            "[[ui.pages]] `{}` aux_views `{}` block `{bk}` in {mpath} is not declared in [[ui.blocks]]",
+                                            page.id, aux.id
+                                        ),
+                                        detail: "Declare every aux_views block in the owning plugin's [[ui.blocks]].",
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref sr) = aux.spec_ref {
+                        if !plugin_dir.join(sr).is_file() {
+                            push_g8_error(
+                                counts,
+                                violations,
+                                PageGateFinding {
+                                    path: mpath.clone(),
+                                    line: None,
+                                    subject: format!(
+                                        "ui_page_aux_missing_spec:{}:{}:{sr}",
+                                        page.id, aux.id
+                                    ),
+                                    summary: format!(
+                                        "[[ui.pages]] `{}` aux_views `{}` spec_ref `{sr}` in {mpath} is missing on disk",
+                                        page.id, aux.id
+                                    ),
+                                    detail: "Commit the confined declarative .json spec referenced by aux_views.spec_ref.",
+                                },
+                            );
+                        }
+                    }
+                }
                 if plugin_name != WORKBENCH_PLUGIN {
                     sibling_views.insert(page.id.clone());
                     for alias in &page.aliases {

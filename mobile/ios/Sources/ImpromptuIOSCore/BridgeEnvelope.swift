@@ -828,13 +828,14 @@ public enum ImpHostScripts {
         eventToken: String,
         initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
-        bootGeneration: UInt64? = nil
+        bootGeneration: UInt64? = nil,
+        capabilities: [String] = ImpromptuConstants.impHostCapabilities
     ) -> String {
         let originJSON = jsonLiteral(.string(pairedServer.origin.serialized))
         let basePathJSON = jsonLiteral(.string(pairedServer.basePath))
         let channelJSON = jsonLiteral(.string(eventChannel))
         let tokenJSON = jsonLiteral(.string(eventToken))
-        let capsJSON = jsonLiteral(.array(ImpromptuConstants.impHostCapabilities.map(JSONValue.string)))
+        let capsJSON = jsonLiteral(.array(capabilities.map(JSONValue.string)))
         let insetsJSON = jsonLiteral(initialInsets.toJSONValue())
         let guardFlag = enableOfflineBootGuard ? "true" : "false"
         let bootGenJSON = bootGeneration.flatMap {

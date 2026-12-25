@@ -4,21 +4,13 @@ import {attachDrivable as t} from '../core/drivable.js';
 import {getResponderChain as e,isElementInert as i,isElementVisible as r,pushFocusScope as a} from '../core/focus.js';
 import {presence as f} from '../core/motion.js';
 import {attachPress as l} from '../core/press.js';
-import {attachKeyboardScrollAnchor as c,readVisualViewportInsets as h} from './scroll_helpers.js';
+import {TAB_SEL as c,attachKeyboardScrollAnchor as h,createBoolSignal as p,isEsc,readVisualViewportInsets as d,setOverlayScrollLock as n,upgradeProps as v} from './scroll_helpers.js';
 let o=0;
-const p=Symbol.for('imp.overlay.scrollLock');
-const n=(d,e)=>{const m=((globalThis[p])??=new WeakMap());const c=m.get(d);const h=d.documentElement;if(e){if(c)
-c.n++;else m.set(d,{n: 1,ov: h.style.overflow});h.style.overflow='hidden'}else if(c&&--c.n<=0){h.style.overflow=c.ov;m.delete(d);}};
-const v=(e)=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
 const m=(r)=>Array.from(r.ownerDocument.querySelectorAll(':popover-open')).some((p)=>p!==r&&!p.hasAttribute('data-imp-toast-region')&&!p.hasAttribute('data-hud')&&!i(p)&&(r.contains(p)||e(p).includes(r)));
-const d='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 const s=['--_dlg-vv-top','--_dlg-vv-bottom','--_dlg-vv-h'];
-const g=()=>{let v=false;const s=new Set();return{get value(){return v},peek: ()=>v,set(n){if(v!==n){v=n;s.forEach((f)=>f(v));}},subscribe(f){s.add(f);return()=>{s.delete(f);}}}};
-const y=(e,t)=>{const r=e;for(const k of t)
-if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}};
 const u=(p,n)=>{const e=p.moveBefore;if(typeof e==='function'&&n.isConnected){try{e.call(p,n,null);return}catch{}}
 p.appendChild(n);};
-export class ImpDialog extends HTMLElement{static observedAttributes=['open','title','description','size','dismissible','loading'];_dlg=null;_titleEl=null;_descEl=null;_closeBtn=null;_mo=null;_ac=null;_scopeAc=null;_drv=null;_locked=false;_sync=false;_title='';_restoreFocus=true;_afterExit=null;_sig=g();get open(){return this.hasAttribute('open');}
+export class ImpDialog extends HTMLElement{static observedAttributes=['open','title','description','size','dismissible','loading'];_dlg=null;_titleEl=null;_descEl=null;_closeBtn=null;_mo=null;_ac=null;_scopeAc=null;_drv=null;_locked=false;_sync=false;_title='';_restoreFocus=true;_afterExit=null;_sig=p();get open(){return this.hasAttribute('open');}
 set open(v){this._setOpen(Boolean(v),'programmatic',false);}
 get title(){return this._title||(this.getAttribute('title')??'');}
 set title(v){this._title=v??'';if(this.hasAttribute('title'))
@@ -33,7 +25,7 @@ set dismissible(v){this.setAttribute('dismissible',v?'true':'false');}
 get loading(){return this.hasAttribute('loading');}
 set loading(v){this.toggleAttribute('loading',Boolean(v));}
 get dialogElement(){return this._dlg}
-connectedCallback(){y(this,['title','description','size','dismissible','loading','open']);if(this.hasAttribute('title')){this._title=this.getAttribute('title')??'';this.removeAttribute('title');}
+connectedCallback(){v(this,['title','description','size','dismissible','loading','open']);if(this.hasAttribute('title')){this._title=this.getAttribute('title')??'';this.removeAttribute('title');}
 this._ac?.abort();const e=(this._ac=new AbortController());this._buildDom(e.signal);this._sig.set(false);f(this._dlg,this._sig,{keepAlive: true,onExited: ()=>{if(!this.open)
 this._finish();},signal: e.signal});this._drv=t(this._dlg,{kind: 'dialog',label: ()=>this._title||this.getAttribute('aria-label')||'Dialog',state: ()=>({open: this.open,size: this.size,dismissible: this.dismissible,loading: this.loading}),commands: [{id: 'dialog.open',title: 'Open dialog',description: 'Opens modal dialog',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>(this.show(),{value: true,undo: ()=>this.close()})},{id: 'dialog.close',title: 'Close dialog',description: 'Closes modal dialog',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>(this.close(),{value: false,undo: ()=>this.show()})}]},{signal: e.signal});if(this.open)
 this._activate();}
@@ -50,7 +42,7 @@ u(e,n);}
 this._mo?.disconnect();if(typeof MutationObserver==='function'){this._mo=new MutationObserver(()=>{for(const c of Array.from(this.childNodes))
 if(c!==this._dlg)
 u(this._dlg,c);});this._mo.observe(this,{childList: true});}
-const d=this._dlg;d.addEventListener('cancel',(e)=>e.preventDefault(),{signal: e});d.addEventListener('keydown',(e)=>{if(v(e)&&this.open&&this.dismissible&&!i(d)&&!m(d)){e.preventDefault();e.stopPropagation();this.close('escape');}},{signal: e});const n=(e)=>{const r=d.getBoundingClientRect();return e.target===d&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom);};let t=false;d.addEventListener('pointerdown',(e)=>{t=n(e);},{signal: e});d.addEventListener('click',(e)=>{if(t&&this.dismissible&&n(e))
+const d=this._dlg;d.addEventListener('cancel',(e)=>e.preventDefault(),{signal: e});d.addEventListener('keydown',(e)=>{if(isEsc(e)&&this.open&&this.dismissible&&!i(d)&&!m(d)){e.preventDefault();e.stopPropagation();this.close('escape');}},{signal: e});const n=(e)=>{const r=d.getBoundingClientRect();return e.target===d&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom);};let t=false;d.addEventListener('pointerdown',(e)=>{t=n(e);},{signal: e});d.addEventListener('click',(e)=>{if(t&&this.dismissible&&n(e))
 this.close('backdrop');t=false},{signal: e});l(this._closeBtn,{signal: e,disabled: ()=>!this.dismissible,onPress: ()=>this.close('close-button')});this._syncHead();}
 _syncHead(){const[t,h,p,x]=[this._dlg,this._titleEl,this._descEl,this._closeBtn];if(!t||!h||!p||!x)
 return;h.textContent=this._title;h.hidden=!this._title;if(this._title)
@@ -65,7 +57,7 @@ this._activate();else this._deactivate();}
 this._drv?.bumpEpoch();if(n){this.dispatchEvent(new CustomEvent('imp-open-change',{detail: {open: e},bubbles: true,composed: true}));if(!e)
 this.dispatchEvent(new CustomEvent('imp-close',{detail: {reason: t},bubbles: true,composed: true}));}}
 _syncVv(){const[n,r]=[this._dlg,this.ownerDocument];const i=n&&this.isConnected?r.defaultView:null;if(!n||!i)
-return;const t=n.style,e=h(r,i,t.getPropertyValue(s[2])!=='',this);n.toggleAttribute('data-kb-open',e.keyboardOpen);if(e.top>0||e.bottom>0){t.setProperty(s[0],`${e.top}px`);t.setProperty(s[1],`${e.bottom}px`);t.setProperty(s[2],`${e.height}px`);}else for(const k of s)
+return;const t=n.style,e=d(r,i,t.getPropertyValue(s[2])!=='',this);n.toggleAttribute('data-kb-open',e.keyboardOpen);if(e.top>0||e.bottom>0){t.setProperty(s[0],`${e.top}px`);t.setProperty(s[1],`${e.bottom}px`);t.setProperty(s[2],`${e.height}px`);}else for(const k of s)
 t.removeProperty(k);}
 _activate(){const i=this._dlg;if(!i)
 return;this._restoreFocus=true;this._afterExit=null;this._syncVv();if(!this._locked){n(this.ownerDocument,true);this._locked=true}
@@ -75,7 +67,7 @@ this.close('escape');}}:{}),signal: t.signal});n?.addEventListener('resize',r,{p
 n?.visualViewport?.addEventListener(e,r,{passive: true,signal: t.signal});}
 i.hidden=false;if(!i.open){try{i.showModal();}catch{i.setAttribute('open','');}}
 this._sig.set(true);if(s)
-c(i,{signal: s.signal});if(e||!i.contains(this.ownerDocument.activeElement)){const e=i.querySelector('[autofocus]')??Array.from(i.querySelectorAll(d)).find((e)=>e!==this._closeBtn&&e.tabIndex>=0&&r(e))??(this._closeBtn&&!this._closeBtn.hidden?this._closeBtn:i);e.focus({preventScroll: true});}}
+h(i,{signal: s.signal});if(e||!i.contains(this.ownerDocument.activeElement)){const e=i.querySelector('[autofocus]')??Array.from(i.querySelectorAll(c)).find((e)=>e!==this._closeBtn&&e.tabIndex>=0&&r(e))??(this._closeBtn&&!this._closeBtn.hidden?this._closeBtn:i);e.focus({preventScroll: true});}}
 _deactivate(){this._sig.set(false);}
 _finish(){const e=this._scopeAc;this._scopeAc=null;const t=this._afterExit;this._afterExit=null;if(this._dlg){for(const k of s)
 this._dlg.style.removeProperty(k);this._dlg.removeAttribute('data-kb-open');if(this._dlg.open){try{this._dlg.close();}catch{this._dlg.removeAttribute('open');}}}

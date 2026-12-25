@@ -10,14 +10,15 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_store::{human_caller, Handle, Node, NodeQuery, Store, StoreError};
+use impromptu_store::{human_caller, Node, NodeQuery, Store, StoreError};
 use impromptu_swarm::{
-    branch_lineage, fork_conversation, query_conversation, BranchSummary, ConversationQuery,
-    ForkReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM,
+    branch_lineage, collect_tree_branches_json, fork_conversation, is_side_question_branch,
+    list_child_branches_json, query_conversation, summarize_branch_node_json, BranchSummary,
+    ConversationQuery, ForkReq, BRANCH_TAG,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const MAX_BRANCH_LIST_LIMIT: usize = 200;
 const MAX_LINEAGE_MESSAGES: usize = 300;
@@ -49,7 +50,7 @@ fn validate_thread_id(raw: &str) -> Result<String, ApiErr> {
     Ok(trimmed.to_string())
 }
 
-fn map_store_err(err: StoreError) -> ApiErr {
+pub(crate) fn map_store_err(err: StoreError) -> ApiErr {
     match err {
         StoreError::NotFound(msg) => ApiErr::not_found(msg),
         StoreError::BadRequest(msg) => {
@@ -63,41 +64,18 @@ fn map_store_err(err: StoreError) -> ApiErr {
     }
 }
 
-fn summarize_branch_node(node: &Node) -> Value {
-    let b = &node.body;
-    let isolated = b
-        .get("isolated")
-        .or_else(|| b.get("isolated_branch"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    json!({
-        "id": node.id,
-        "tags": node.tags,
-        "waiting_on": project_waiting_on(&node.tags),
-        "node_version": node.version,
-        "owner": node.owner,
-        "parent_id": b.get("parent_id").cloned().unwrap_or(Value::Null),
-        "branch_anchor": b.get("branch_anchor").cloned().unwrap_or(Value::Null),
-        "title": b.get("title").and_then(Value::as_str).unwrap_or(&node.id),
-        "summary": b.get("summary").cloned().unwrap_or(Value::Null),
-        "wake_targets": b.get("wake_targets").cloned().unwrap_or_else(|| json!([])),
-        "isolated": isolated,
-        "isolated_branch": isolated,
-        "anchor_cutoff_at": b.get("anchor_cutoff_at").cloned().unwrap_or(Value::Null),
-        "anchor_cutoff_counter": b.get("anchor_cutoff_counter").cloned().unwrap_or(Value::Null),
-        "anchor_cutoff_id": b.get("anchor_cutoff_id").cloned().unwrap_or(Value::Null),
-        "anchor_cutoff_empty": b.get("anchor_cutoff_empty").and_then(Value::as_bool).unwrap_or(false),
-        "updated_ms": node.updated_at,
-    })
-}
-
 fn format_root_context_message(root_node: &Node, inherited: bool) -> Option<Value> {
-    let root_text = root_node
-        .body
-        .get("text")
-        .or_else(|| root_node.body.get("body"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let b = &root_node.body;
+    let direct = b.get("text").or_else(|| b.get("body")).and_then(Value::as_str).unwrap_or("");
+    let root_text = if !direct.is_empty() {
+        direct.to_string()
+    } else if !root_node.has_tag(BRANCH_TAG) {
+        let t = b.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let d = b.get("description").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        [t, d].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+    } else {
+        String::new()
+    };
     if root_text.is_empty() {
         return None;
     }
@@ -170,48 +148,13 @@ fn format_lineage_messages(
 }
 
 fn direct_child_branches(store: &Store, parent_id: &str) -> Result<Vec<Value>, ApiErr> {
-    let parent_handle = Handle::Node(parent_id.to_string()).as_str();
-    let edges = store
-        .edge_list_kind(None, Some(&parent_handle), Some(EDGE_KIND_FORKED_FROM))
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let mut seen = HashSet::new();
-    let mut nodes = Vec::new();
-    for edge in edges {
-        let child_id = edge.src;
-        if !seen.insert(child_id.clone()) {
-            continue;
-        }
-        if let Some(n) = store
-            .node_get(&child_id)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .filter(|n| !n.deleted && n.has_tag(BRANCH_TAG))
-        {
-            nodes.push(n);
-        }
-    }
-    nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-    Ok(nodes.iter().map(summarize_branch_node).collect())
+    list_child_branches_json(store, parent_id)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 fn collect_tree_branches(store: &Store, root_id: &str) -> Result<Vec<Value>, ApiErr> {
-    let mut all_branches = store
-        .node_query(NodeQuery {
-            tags: vec![BRANCH_TAG.into()],
-            limit: Some(500),
-            ..Default::default()
-        })
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    all_branches.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
-
-    let mut out = Vec::new();
-    for n in &all_branches {
-        if let Ok(lin) = branch_lineage(store, &n.id) {
-            if lin.root_id == root_id {
-                out.push(summarize_branch_node(n));
-            }
-        }
-    }
-    Ok(out)
+    collect_tree_branches_json(store, root_id)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 pub(crate) async fn handle_post_thread_fork(
@@ -270,7 +213,7 @@ pub(crate) async fn handle_post_thread_fork(
             json!({
                 "ok": true,
                 "store_id": target.store_id,
-                "branch": summarize_branch_node(&out.branch),
+                "branch": summarize_branch_node_json(&out.branch),
                 "edge": out.edge,
                 "event": out.event,
                 "lineage": lineage,
@@ -337,7 +280,7 @@ pub(crate) async fn handle_get_thread_lineage(
                 "is_branch": is_branch,
                 "node_version": node.version,
                 "waiting_on": project_waiting_on(&node.tags),
-                "branch": if is_branch { summarize_branch_node(&node) } else { Value::Null },
+                "branch": if is_branch { summarize_branch_node_json(&node) } else { Value::Null },
                 "lineage": lineage,
                 "children": children,
                 "tree_branches": tree_branches,
@@ -350,17 +293,25 @@ pub(crate) async fn handle_get_thread_lineage(
 
 pub(crate) async fn handle_get_thread_branches(
     State(s): State<AppState>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&q, None)?;
     let parent_filter = q.get("parent_id").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let sq_only = q
+        .get("side_question")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let limit = q
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .clamp(1, MAX_BRANCH_LIST_LIMIT);
-
-    run_json_for_store(&s, sid.as_deref(), move |_, target| {
+    let (pf_s, lim_s) = (parent_filter.clone().unwrap_or_default(), limit.to_string());
+    let qp = [("parent", pf_s.as_str()), ("limit", lim_s.as_str()), ("sq", if sq_only { "1" } else { "0" })];
+    crate::rev_table::serve_domain_params(
+        &s, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), "threads", false, false), &qp, move |_, target| {
         let mut nodes = target
             .store
             .node_query(NodeQuery {
@@ -378,7 +329,8 @@ pub(crate) async fn handle_get_thread_branches(
                     continue;
                 }
             }
-            items.push(summarize_branch_node(&node));
+            if sq_only && !is_side_question_branch(&node) { continue; }
+            items.push(summarize_branch_node_json(&node));
             if items.len() >= limit {
                 break;
             }
@@ -399,8 +351,8 @@ pub(crate) async fn handle_get_thread_branches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use impromptu_store::{apply_tags, ApplyTagsReq, Caller, NodePutReq};
-    use impromptu_swarm::{reply_in_store, ReplyReq, MESSAGE_TAG};
+    use impromptu_store::{apply_tags, ApplyTagsReq, Caller, Handle, NodePutReq};
+    use impromptu_swarm::{reply_in_store, ReplyReq, EDGE_KIND_FORKED_FROM, MESSAGE_TAG};
 
     fn unwrap_api<T>(res: Result<T, ApiErr>) -> T {
         res.unwrap_or_else(|e| panic!("unexpected ApiErr ({}): {}", e.0, e.1))

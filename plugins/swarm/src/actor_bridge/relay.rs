@@ -307,9 +307,21 @@ impl ActorBridge {
                             }
                         }
                         let urgent = crate::role_fork::is_urgent_wake_event(wake_ev);
+                        let is_sq = if mid_turn && !urgent {
+                            let st_sq = self.cfg.store.clone();
+                            let pl_sq = wake_ev.payload.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::role_fork::side_question_thread_for_payload(&st_sq, &pl_sq)
+                                    .is_some()
+                            })
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
                         let outbound = if mid_turn && urgent {
                             build_urgent_interrupt_event(wake_ev, &canonical)
-                        } else if mid_turn {
+                        } else if mid_turn && !is_sq {
                             build_mid_turn_preview_event(wake_ev, None)
                         } else if urgent {
                             Event::new(
@@ -340,7 +352,7 @@ impl ActorBridge {
                         last_ok_seq = last_ok_seq.max(wake_ev.seq);
                         self.advance_relayed_seq(&canonical, wake_ev.seq);
                         self.record_relayed_wake(&canonical, wake_ev.seq);
-                        if mid_turn && wake_ev.seq > 0 {
+                        if mid_turn && !is_sq && wake_ev.seq > 0 {
                             self.advance_watcher_cursor_monotonic(&canonical, wake_ev.seq).await;
                         }
                     }

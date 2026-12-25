@@ -5,6 +5,7 @@ import { announce, getResponderChain, isElementInert, isElementVisible, pushFocu
 import { type ChordContinuation, type KeyEngine, type SubscribableSignal, formatChord } from '../core/key';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
+import { TAB_SEL as TAB, createBoolSignal as mkSig, isEsc, isTopEsc, stampEsc, topOff, topOn, upgradeProps as upgrade } from './scroll_helpers';
 
 export type PopoverTrigger = 'click' | 'hover' | 'manual';
 export type PopoverChordSource = SubscribableSignal<ChordContinuation | null> | KeyEngine;
@@ -26,17 +27,8 @@ export function clampPopoverSafeRect(a: Element | null): DOMRectReadOnly {
 
 let seq = 0;
 const uid = (el: HTMLElement, p: string): string => el.id || (el.id = `imp-${p}-${++seq}`);
-const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
-const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
-const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-const ESEQ = Symbol.for('imp.overlay.escSeq');
-const stampEsc = (el: HTMLElement): void => { const g = globalThis as Record<symbol, number | undefined>; el.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); };
-const isTopEsc = (r: HTMLElement): boolean => !isElementInert(r) && !Array.from(r.ownerDocument.querySelectorAll<HTMLElement>('[data-imp-esc]')).some((p) => p !== r && !isElementInert(p) && Number(p.dataset['impEsc']) > Number(r.dataset['impEsc']));
 const s2d = (px: number, py: number, ax: number, ay: number, bx: number, by: number): number => (px - bx) * (ay - by) - (ax - bx) * (py - by);
 const inTri = (px: number, py: number, ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean => { const [a, b, c] = [s2d(px, py, ax, ay, bx, by), s2d(px, py, bx, by, cx, cy), s2d(px, py, cx, cy, ax, ay)]; return !((a < 0 || b < 0 || c < 0) && (a > 0 || b > 0 || c > 0)); };
-const TAB = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 
 export class ImpPopover extends HTMLElement {
   static readonly observedAttributes = ['open', 'anchor', 'placement', 'trigger', 'modal', 'arrow', 'disabled'] as const;

@@ -113,6 +113,8 @@ pub struct AttentionItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub suite_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
@@ -129,6 +131,8 @@ pub struct AutoFixingItem {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -482,6 +486,7 @@ pub fn push_local_lane_attention(
                 primary_action: "reset_breaker",
                 task_id: None,
                 binding_id: None,
+                expected_revision: None,
                 suite_id: None,
                 source_id: None,
                 executor_id: Some(inp.executor_id.to_string()),
@@ -507,6 +512,7 @@ pub fn push_local_lane_attention(
                 primary_action: "resume_dispatch",
                 task_id: None,
                 binding_id: None,
+                expected_revision: None,
                 suite_id: None,
                 source_id: None,
                 executor_id: Some(inp.executor_id.to_string()),
@@ -535,6 +541,7 @@ pub fn push_local_lane_attention(
                 primary_action: "kick_train",
                 task_id: None,
                 binding_id: None,
+                expected_revision: None,
                 suite_id: None,
                 source_id: None,
                 executor_id: Some(inp.executor_id.to_string()),
@@ -570,6 +577,7 @@ pub fn push_local_lane_attention(
                 primary_action: "kick_train",
                 task_id: None,
                 binding_id: None,
+                expected_revision: None,
                 suite_id: None,
                 source_id: None,
                 executor_id: Some(inp.executor_id.to_string()),
@@ -607,6 +615,7 @@ pub fn push_local_lane_attention(
                 primary_action: "kick_train",
                 task_id: None,
                 binding_id: None,
+                expected_revision: None,
                 suite_id: None,
                 source_id: None,
                 executor_id: Some(inp.executor_id.to_string()),

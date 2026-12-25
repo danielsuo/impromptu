@@ -46,6 +46,9 @@ mod multistore;
 mod mvp_pages;
 mod plugin_graph;
 mod plugins;
+mod api_boot;
+mod boot_seed;
+mod rev_table;
 pub mod rpc;
 mod server;
 pub mod services;
@@ -1703,6 +1706,7 @@ pub(crate) fn load_ui_models(
 
 pub(crate) fn init_ui_store(store: &Store) -> Result<(), String> {
     AgentServices::ensure_store_tables(store)?;
+    let _ = impromptu_swarm::ensure_read_marker_table(store);
     AgentServices::cleanup_legacy_nodes(store)?;
     let _ = impromptu_services::blobs::migrate_legacy_blobs_to_files(
         store,

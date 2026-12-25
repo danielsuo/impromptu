@@ -1,5 +1,5 @@
 // plugins/views/ui/views_dashboard.ts — Multi-instance responsive dashboard (`views.dashboard`)
-// with isolated PerTierLayoutDeltas move/resize/reorder, MAX_VIEW_SOURCES = 1 per widget (OD-6(A)),
+// with isolated PerTierLayoutDeltas move/resize/reorder, MAX_VIEW_SOURCES = 8 per view (OD-6(B)),
 // keyboard Alt+Arrow + touch-safe controls, and soft-close instance removal with Undo.
 
 import type { ImpBadge } from '@imp/components/badge';
@@ -30,7 +30,7 @@ import {
 } from './views_dom.js';
 import { type ViewSurfaceHandle, createViewSurface, restoreInstance, softCloseInstance } from './views_host.js';
 import {
-  DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKBENCH_ID,
   MAX_VIEW_SOURCES,
   TIER_COLUMNS,
   VIEW_SURFACES,
@@ -77,7 +77,7 @@ interface TileEntry {
 export interface DashboardPanelHandle {
   readonly el: HTMLElement;
   setSelectedId(id: string): void;
-  setWorkspaceId(id: string): void;
+  setWorkbenchId(id: string): void;
   hasActiveFilter(): boolean;
   clearFilters(): boolean;
   dispose(): void;
@@ -90,7 +90,7 @@ export function createDashboardPanel(opts: {
   readonly host?: ViewsWidgetHost;
   readonly signal: AbortSignal;
   readonly scopeId: string;
-  readonly workspaceId?: string;
+  readonly workbenchId?: string;
   readonly containerId?: string;
   readonly onSelect: (instanceId: string) => void;
   readonly onOpenCatalog?: () => void;
@@ -107,7 +107,7 @@ export function createDashboardPanel(opts: {
   const tierBadge = mkBadge(doc, 'wide', 'neutral', 'outline');
   tierBadge.dataset['part'] = 'tier-badge';
   tierBadge.className = 'vw-wide-only';
-  let workspaceId = opts.workspaceId || DEFAULT_WORKSPACE_ID, surfaceFilter: 'grid' | 'all' | ViewSurface = 'grid';
+  let workbenchId = opts.workbenchId || DEFAULT_WORKBENCH_ID, surfaceFilter: 'grid' | 'all' | ViewSurface = 'grid';
   let addClassId = '', selectedId = '', lastClosed: { rec: ViewInstanceRecord; label: string } | null = null;
   let undoTimer: ReturnType<typeof setTimeout> | null = null, dragId: string | null = null, moving = false;
   const filterActive = signal(false);
@@ -130,7 +130,7 @@ export function createDashboardPanel(opts: {
         syncFilterActive();
       }
       void addDashboardInstance({
-        doc, hub, cls, workspaceId, ...(opts.containerId && { containerId: opts.containerId }),
+        doc, hub, cls, workbenchId, ...(opts.containerId && { containerId: opts.containerId }),
         signal: ac.signal,
         onManifestDirty: () => host?.refreshPages?.().catch(() => {}),
       }).then((r) => {
@@ -209,7 +209,7 @@ export function createDashboardPanel(opts: {
   const visibleOrdered = (): ViewInstanceRecord[] => {
     const snap = hub.snapshot.peek();
     const list = filterDashboardInstances(snap.instances, {
-      workspaceId,
+      workbenchId,
       surface: surfaceFilter,
       ...(opts.containerId ? { containerId: opts.containerId } : {}),
     });
@@ -256,7 +256,7 @@ export function createDashboardPanel(opts: {
   const duplicateInstance = async (e: TileEntry): Promise<void> => {
     const i = e.rec.instance;
     await runner.run(`dup:${i.id}`, `Duplicating ${e.label}\u2026`, async () => {
-      const r = await hub.api.createInstance({ class_id: i.class_id, clone_from_instance_id: i.id, workspace_id: i.placement.workspace_id, surface: i.surface, order: visibleOrdered().length }, ac.signal);
+      const r = await hub.api.createInstance({ class_id: i.class_id, clone_from_instance_id: i.id, workbench_id: i.placement.workbench_id, surface: i.surface, order: visibleOrdered().length }, ac.signal);
       hub.upsertInstance(r);
       return { value: r, toast: { tone: 'ok', message: `Duplicated ${e.label}` } };
     });
@@ -469,10 +469,10 @@ export function createDashboardPanel(opts: {
       selectedId = id;
       for (const [tid, entry] of tiles) setAttr(entry.el, 'data-selected', tid === id ? 'true' : null);
     },
-    setWorkspaceId(id: string) {
-      const next = id.trim() || DEFAULT_WORKSPACE_ID;
-      if (workspaceId === next) return;
-      workspaceId = next;
+    setWorkbenchId(id: string) {
+      const next = id.trim() || DEFAULT_WORKBENCH_ID;
+      if (workbenchId === next) return;
+      workbenchId = next;
       render();
     },
     hasActiveFilter,
@@ -502,7 +502,7 @@ export function mountViewsDashboard(root: HTMLElement, ctx: WidgetContext, host?
     ...(host ? { host } : {}),
     signal: ctx.signal,
     scopeId: ctx.paneId,
-    ...(typeof p0['workspace'] === 'string' && p0['workspace'] ? { workspaceId: p0['workspace'] } : {}),
+    ...(typeof p0['workbench'] === 'string' && p0['workbench'] ? { workbenchId: p0['workbench'] } : {}),
     ...(typeof p0['container'] === 'string' && p0['container'] ? { containerId: p0['container'] } : {}),
     onSelect: (id) => navigate({ view: 'views', tab: 'dashboard', view_id: id }),
     onOpenCatalog: () => navigate({ view: 'views', tab: 'catalog' }),
@@ -511,8 +511,10 @@ export function mountViewsDashboard(root: HTMLElement, ctx: WidgetContext, host?
   wrap.appendChild(scroller);
   syncChildren(root, [wrap]);
   const unsub = ctx.params.subscribe((p) => {
-    if (typeof p['workspace'] === 'string') panel.setWorkspaceId(p['workspace']);
+    if (typeof p['workbench'] === 'string') panel.setWorkbenchId(p['workbench']);
     panel.setSelectedId(typeof p['view_id'] === 'string' ? p['view_id'] : '');
   });
   ctx.signal.addEventListener('abort', () => { unsub(); panel.dispose(); wrap.remove(); }, { once: true });
 }
+
+export { mountViewsDashboard as mount };

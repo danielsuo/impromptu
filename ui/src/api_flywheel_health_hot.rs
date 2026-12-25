@@ -89,6 +89,9 @@ pub(crate) async fn handle_get_flywheel_health(
     let detail_full = q
         .get("detail")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
+    let etag = match crate::rev_table::precheck_flywheel_health(
+        &s, &mounted, (&method, &headers, auth_ctx.as_ref().map(|e| &e.0)), detail_full,
+    ).await? { Ok(e) => e, Err(not_mod) => return Ok(not_mod) };
 
     let now_ms = epoch_now_ms();
     let (slot, needs_refresh) =
@@ -151,7 +154,7 @@ pub(crate) async fn handle_get_flywheel_health(
         spawn_flywheel_bg_refresh(&s.cfg, &mounted.store, &mounted.store_path);
     }
     Ok(build_stripped_health_response(
-        &s.cfg, &method, &headers, auth_ctx.as_ref().map(|e| &e.0), &mounted.store_id, slot, now_ms,
+        &method, &headers, etag, slot, now_ms,
     ))
 }
 

@@ -2013,6 +2013,23 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             bootGeneration: 7
         )
         XCTAssertTrue(script.contains("const BOOT_GENERATION = 7;"))
+
+        let demoServer = try NormalizedServerURL.parse("http://127.0.0.1:45123", requireExplicitScheme: true)
+        let demoScript = ImpHostScripts.makeBootstrapScript(
+            pairedServer: demoServer,
+            eventChannel: "__demo_ch",
+            eventToken: "demo_tok",
+            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
+            enableOfflineBootGuard: false,
+            capabilities: ImpromptuConstants.impHostDemoCapabilities
+        )
+        XCTAssertTrue(demoScript.contains("\"http://127.0.0.1:45123\""))
+        XCTAssertTrue(demoScript.contains("\"insets.v1\""))
+        XCTAssertTrue(demoScript.contains("\"switcher.v1\""))
+        XCTAssertTrue(demoScript.contains("\"haptics.v1\""))
+        XCTAssertTrue(demoScript.contains("\"share.out_v1\""))
+        XCTAssertFalse(demoScript.contains("\"auth.session_v1\""))
+        XCTAssertFalse(demoScript.contains("\"offline.shell_warm_v1\""))
         XCTAssertTrue(script.contains("onMemoryWarning:"))
         XCTAssertTrue(script.contains("kind === 'memoryWarning'"))
         XCTAssertTrue(script.contains("'/widget_frame'"))

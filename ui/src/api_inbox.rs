@@ -1004,7 +1004,9 @@ pub(crate) async fn handle_get_inbox(
         .unwrap_or(100)
         .clamp(1, MAX_INBOX_LIST_LIMIT);
 
-    crate::server::run_conditional_json_for_store(&s, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |_, target| {
+    let (st_s, kd_s, at_s, lm_s) = (status_filter.clone().unwrap_or_default(), kind_filter.clone().unwrap_or_default(), attention_filter.map(|a| format!("{a:?}")).unwrap_or_default(), limit.to_string());
+    let qp = [("status", st_s.as_str()), ("kind", kd_s.as_str()), ("att", at_s.as_str()), ("limit", lm_s.as_str())];
+    crate::rev_table::serve_domain_params(&s, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), "inbox", true, false), &qp, move |_, target| {
         let mut nodes = target
             .store
             .node_query(NodeQuery {

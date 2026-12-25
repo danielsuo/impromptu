@@ -1,6 +1,6 @@
 // Real-server headless Chrome CDP E2E suite for plugin-owned Workbench [[ui.pages]] (task-313):
 // - Individual first-party plugin omission/disablement (swarm, tasks, flywheel, models) and
-//   full workbench-only boot (settings + empty-workspace notice, back/settings + feedback iff enabled).
+//   full workbench-only boot (settings + empty-workbench notice, back/settings + feedback iff enabled).
 // - Command-mode omnibox degradation when swarm is absent (zero swarm.message.send errors/outbox).
 // - Stale deep-link fallback, GET /guardrails 303 redirect, and unowned managed param stripping.
 // - Live Settings plugin disable/enable reconciliation (UI switch + active-page PATCH/SSE) without reload.
@@ -666,7 +666,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
     }
     const fbBtn = document.getElementById('imp-wb-feedback-btn');
     const fbVisible = Boolean(fbBtn && !fbBtn.hidden && getComputedStyle(fbBtn).display !== 'none' && fbBtn.getBoundingClientRect().width > 0);
-    const notice = document.querySelector('[data-part="empty-workspace-notice"]');
+    const notice = document.querySelector('[data-part="empty-workbench-notice"]');
     const noticeVisible = Boolean(notice && !notice.hidden && getComputedStyle(notice).display !== 'none' && notice.getBoundingClientRect().height > 0);
     const inlineEl = document.getElementById('imp-mvp-plugins');
     let inlinePages = null;
@@ -783,7 +783,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
             targets.push({ label: 'topbar:' + (b.id || b.dataset.action || b.getAttribute('aria-label') || b.className), w: hb.w, h: hb.h });
           }
         }
-        const noticeBtn = document.querySelector('[data-part="empty-workspace-notice"] button');
+        const noticeBtn = document.querySelector('[data-part="empty-workbench-notice"] button');
         if (isVis(noticeBtn)) {
           const hb = hitBox(noticeBtn);
           targets.push({ label: 'empty-notice:manage-plugins', w: hb.w, h: hb.h });
@@ -814,7 +814,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       if (opts.checkEmptyNotice) {
         assert.ok(
           audit.targets.some((t) => t.label === 'empty-notice:manage-plugins'),
-          `${tag}: empty-workspace Manage plugins button must be visible`,
+          `${tag}: empty-workbench Manage plugins button must be visible`,
         );
       }
       if (vp.mobile) {
@@ -1087,11 +1087,11 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         );
       }
 
-      // Quota aliases resolve cleanly when models is enabled (models normalizes legacy guardrails tab to slots).
+      // Quota aliases resolve cleanly when models is enabled (legacy guardrails/models aliases normalize to slots).
       for (const [alias, expectedTab] of [
         ['guardrails', 'slots'],
         ['slots', 'slots'],
-        ['models', 'models'],
+        ['models', 'slots'],
       ] as const) {
         await navigateAndSettle(`${srv.baseUrl}/?view=${alias}`, {
           extraReady: `wb.view.peek() === 'quota' && wb.params.peek().tab === ${JSON.stringify(expectedTab)}`,
@@ -1400,14 +1400,14 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
     }
   });
 
-  it('4. workbench-only boot (settings + empty-workspace notice, feedback iff enabled, stale links, 3-viewport audit)', async () => {
+  it('4. workbench-only boot (settings + empty-workbench notice, feedback iff enabled, stale links, 3-viewport audit)', async () => {
     const disabledAll = ['swarm', 'tasks', 'flywheel', ...MODELS_DISABLE_GROUPS, 'gemini', 'agents', 'diff', 'views', 'speech2text', 'feedback'];
     await withServer({ hotReload: true, extraToml: disableToml(disabledAll) }, async (srv) => {
       await setVp(1440, 900, false);
       clearTelemetry();
       await navigateAndSettle(`${srv.baseUrl}/`, {
         waitSettings: true,
-        extraReady: `Boolean(document.querySelector('[data-part="empty-workspace-notice"]:not([hidden])'))`,
+        extraReady: `Boolean(document.querySelector('[data-part="empty-workbench-notice"]:not([hidden])'))`,
       });
 
       const snap = await inspectSurface();
@@ -1424,8 +1424,8 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assert.equal(snap.bareQuery, true);
       assert.equal(snap.hasMentionProvider, false);
       assert.equal(snap.feedbackVisible, false, 'feedback button hidden when feedback plugin is disabled');
-      assert.equal(snap.emptyNoticeVisible, true, 'empty-workspace notice visible in workbench-only mode');
-      assert.match(snap.emptyNoticeText, /No workspace pages are enabled\./);
+      assert.equal(snap.emptyNoticeVisible, true, 'empty-workbench notice visible in workbench-only mode');
+      assert.match(snap.emptyNoticeText, /No workbench pages are enabled\./);
       assert.equal(snap.searchView, 'settings');
 
       for (const exp of [
@@ -1446,9 +1446,9 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       // 3-viewport audit + captures on workbench-only config.
       await auditViewports('workbench_only', ['drafts', 'settings'], { capture: true, checkEmptyNotice: true });
 
-      // Clicking "Manage plugins" in the empty-workspace notice jumps to section=plugins.
+      // Clicking "Manage plugins" in the empty-workbench notice jumps to section=plugins.
       await setVp(1440, 900, false);
-      await ev(`document.querySelector('[data-part="empty-workspace-notice"] [data-action="open-plugins-section"]').click();`);
+      await ev(`document.querySelector('[data-part="empty-workbench-notice"] [data-action="open-plugins-section"]').click();`);
       await waitFor(`window.__impWorkbench.params.peek().section === 'plugins'`, 'Manage plugins opens section=plugins');
 
       // Stale deep links + /guardrails all fall back to settings with unowned params stripped.

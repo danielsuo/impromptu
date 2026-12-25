@@ -1,5 +1,5 @@
 // plugins/views/ui/views_model.ts — Pure Views domain logic (zero DOM, zero I/O, zero `any`).
-// Handles PerTierLayoutDeltas isolation, MAX_VIEW_SOURCES = 1 (OD-6(A)), capability clamping,
+// Handles PerTierLayoutDeltas isolation, MAX_VIEW_SOURCES = 8 (OD-6(B)), capability clamping,
 // parameter/filter binding, detached snapshot classification, and filtering/sorting.
 
 import { type Capability, type CapabilityManifest, clampTaintedManifest, isReadOnlyCapability } from '@imp/core/doors';
@@ -9,14 +9,14 @@ import type {
   PageNavMode, ParamLinkBinding, ParamMigration, SharedSourceRef, UiDocument,
   ViewCapabilityManifest, ViewClassBody, ViewClassLifecycle, ViewClassRecord, ViewInstanceMoveReq,
   ViewInstanceRecord, ViewOrigin, ViewParadigm, ViewParamDef, ViewPerTierLayoutDeltas,
-  ViewPlacement, ViewSurface, ViewportTier,
+  ViewPlacement, ViewSurface, ViewportTier, ViewsAuxViewSnapshot,
 } from './views_types.js';
 
-export const MAX_VIEW_SOURCES = 1;
+export const MAX_VIEW_SOURCES = 8;
 export const MAX_GRID_SPAN = 24;
 export const MAX_DASHBOARD_COLS = 4;
 export const MAX_DASHBOARD_ROWS = 4;
-export const DEFAULT_WORKSPACE_ID = 'default', MAX_PAGE_ID_LEN = 32, DEFAULT_SOFT_CLOSE_TTL_MS = 30_000, MAX_CACHED_RENDERED = 24, MAX_CACHED_DETAILS = 16;
+export const DEFAULT_WORKBENCH_ID = 'default', MAX_PAGE_ID_LEN = 32, DEFAULT_SOFT_CLOSE_TTL_MS = 30_000, MAX_CACHED_RENDERED = 24, MAX_CACHED_DETAILS = 16;
 const RESERVED_PAGE_SLUGS = new Set('settings,default,omnibox,feedback,back,thread,empty,__proto__,prototype,constructor'.split(','));
 
 export const isValidPageSlug = (raw: string): boolean => {
@@ -39,6 +39,7 @@ export const ERR_OFFLINE = 'E_OFFLINE',
   ERR_VIEW_CLASS_IN_USE = 'E_VIEW_CLASS_IN_USE',
   ERR_PLAN_STALE = 'E_PLAN_STALE',
   ERR_MAX_VIEW_SOURCES = 'E_MAX_VIEW_SOURCES',
+  ERR_EMPTY_VIEW_SOURCES = 'E_EMPTY_VIEW_SOURCES',
   ERR_VIEW_LINK_CYCLE = 'E_VIEW_LINK_CYCLE';
 
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,47}$/, ERR_CODE_RE = /\b(E_[A-Z0-9_]{2,40})\b/;
@@ -50,8 +51,8 @@ export const VIEW_PARADIGMS: readonly ViewParadigm[] = Object.freeze(['imp.view@
 
 export const isValidSlug = (raw: string): boolean => { const s = raw.trim(); return SLUG_RE.test(s) && !isProtoKey(s); };
 export const viewsSnapKey = (storeId: string): string => { const s = storeId.trim() || 'default'; return s === 'default' ? 'snap:views_catalog' : `snap:views_catalog:${s}`; };
-export const renderCacheKey = (o: { readonly classId?: string; readonly instanceId?: string; readonly version: number; readonly sha256?: string; readonly mode: string }): string =>
-  o.instanceId ? `i:${o.instanceId}:${o.version}:${o.mode}` : `c:${o.classId ?? ''}:${o.version}:${(o.sha256 ?? '').slice(0, 16)}:${o.mode}`;
+export const renderCacheKey = (o: { readonly classId?: string; readonly instanceId?: string; readonly version: number; readonly sha256?: string; readonly mode: string; readonly params?: string }): string =>
+  (o.instanceId ? `i:${o.instanceId}:${o.version}:${o.mode}` : `c:${o.classId ?? ''}:${o.version}:${(o.sha256 ?? '').slice(0, 16)}:${o.mode}`) + (o.params ? `:${o.params}` : '');
 export const isClassTainted = (c: Pick<ViewClassBody, 'tainted' | 'ring'>): boolean => c.tainted === true || c.ring === 'ring3b';
 export const isDeclarativeParadigm = (p: ViewParadigm): boolean => p === 'imp.view@1' || p === 'imp.doc@1' || p === 'imp.markdown@1';
 export const isPageBackedClass = (c: Pick<ViewClassBody, 'page' | 'paradigm'>): boolean => c.page !== undefined;
@@ -66,6 +67,53 @@ export const isClassInstantiable = (c: Pick<ViewClassBody, 'paradigm' | 'lifecyc
   c.lifecycle === 'active' && !isModuleClass(c) && c.supported_surfaces.includes('grid');
 export const isProjectedPageInstance = (r: ViewInstanceRecord, cls?: ViewClassRecord): boolean =>
   (cls !== undefined && isModuleClass(cls.class)) || r.owner.startsWith('plugin:');
+
+export type ViewNavBlockReason = 'lifecycle' | 'disabled' | 'tainted' | 'read_only' | 'unsupported_surface' | 'offline';
+export interface ViewNavTarget {
+  readonly kind: 'page' | 'promoted' | 'promote' | 'blocked';
+  readonly pageId: string;
+  readonly pinned: boolean;
+  readonly draggable: boolean;
+  readonly reason?: ViewNavBlockReason;
+}
+
+/** Classifies whether a View Class row can be pinned or dragged onto the shared navigation bar. */
+export function resolveViewNavTarget(
+  rec: ViewClassRecord,
+  opts: {
+    readonly promo: ViewInstanceRecord | null;
+    readonly pinned: ReadonlySet<string>;
+    readonly known?: ReadonlySet<string> | null;
+    readonly offline: boolean;
+  },
+): ViewNavTarget {
+  const c = rec.class;
+  const block = (reason: ViewNavBlockReason, pageId = ''): ViewNavTarget =>
+    ({ kind: 'blocked', pageId, pinned: false, draggable: false, reason });
+  if (c.lifecycle !== 'active' && c.lifecycle !== 'deprecated') return block('lifecycle');
+  if (c.page) {
+    const pageId = c.page.page_id.trim().toLowerCase();
+    if (!pageId || isProtoKey(pageId) || (opts.known && !opts.known.has(pageId))) return block('disabled', pageId);
+    return { kind: 'page', pageId, pinned: opts.pinned.has(pageId), draggable: true };
+  }
+  if (isModuleClass(c)) return block('unsupported_surface');
+  if (isClassTainted(c)) return block('tainted');
+  if (rec.owner === 'local:widgets' || rec.owner.startsWith('plugin:')) return block('read_only');
+  const pslug = opts.promo && !opts.promo.instance.detached_snapshot ? opts.promo.instance.placement.page_slug : undefined;
+  if (pslug && isValidPageSlug(pslug)) {
+    const pinned = opts.pinned.has(pslug);
+    return !pinned && opts.offline
+      ? { kind: 'promoted', pageId: pslug, pinned, draggable: false, reason: 'offline' }
+      : { kind: 'promoted', pageId: pslug, pinned, draggable: true };
+  }
+  if (!isClassEditable(c, rec.owner)) return block('read_only');
+  if (!c.supported_surfaces.includes('page')) return block('unsupported_surface');
+  const pageId = defaultPageSlugForClass(c.slug);
+  const pinned = opts.pinned.has(pageId);
+  return !pinned && opts.offline
+    ? { kind: 'promote', pageId, pinned, draggable: false, reason: 'offline' }
+    : { kind: 'promote', pageId, pinned, draggable: true };
+}
 
 const ORIGIN_BADGES = {
   builtin: { label: 'Built-in', tone: 'info' }, plugin: { label: 'Plugin', tone: 'accent' },
@@ -165,10 +213,19 @@ export function buildOpenPageIntent(
 export const countViewSources = (spec: unknown): number =>
   isPlainObject(spec) && isPlainObject(spec['sources']) ? Object.keys(spec['sources']).length : 0;
 
+export const hasRpcViewSources = (spec: unknown): boolean =>
+  isPlainObject(spec) && isPlainObject(spec['sources'])
+  && Object.values(spec['sources']).some((s) => isPlainObject(s) && isPlainObject(s['rpc']));
+
 export function checkViewSourcesLimit(
   paradigm: ViewParadigm, spec: unknown,
 ): { readonly ok: true; readonly count: number } | { readonly ok: false; readonly count: number; readonly message: string } {
-  const count = paradigm === 'imp.view@1' ? countViewSources(spec) : 0;
+  if (paradigm !== 'imp.view@1') return { ok: true, count: 0 };
+  const hasExplicit = isPlainObject(spec) && Object.hasOwn(spec, 'sources') && isPlainObject(spec['sources']);
+  const count = countViewSources(spec);
+  if (hasExplicit && count === 0) {
+    return { ok: false, count: 0, message: `${ERR_EMPTY_VIEW_SOURCES}: explicit sources must declare 1..${MAX_VIEW_SOURCES} sources (omit for static views).` };
+  }
   return count > MAX_VIEW_SOURCES
     ? { ok: false, count, message: `${ERR_MAX_VIEW_SOURCES}: imp.view@1 has ${count} sources (max ${MAX_VIEW_SOURCES}).` }
     : { ok: true, count };
@@ -249,9 +306,9 @@ export const isPendingInstance = (r: ViewInstanceRecord): boolean => r.node_vers
 
 export const filterDashboardInstances = (
   list: readonly ViewInstanceRecord[],
-  o: { readonly workspaceId: string; readonly surface: 'grid' | 'all' | ViewSurface; readonly containerId?: string },
+  o: { readonly workbenchId: string; readonly surface: 'grid' | 'all' | ViewSurface; readonly containerId?: string },
 ): ViewInstanceRecord[] => list.filter((r) =>
-  isLiveInstance(r) && (!o.workspaceId || r.instance.placement.workspace_id === o.workspaceId)
+  isLiveInstance(r) && (!o.workbenchId || r.instance.placement.workbench_id === o.workbenchId)
   && (o.surface === 'all' || r.instance.surface === o.surface) && (!o.containerId || r.instance.placement.container_id === o.containerId));
 
 export type ViewOriginFilter = 'all' | ViewOrigin;
@@ -488,23 +545,26 @@ export function applyInstanceParamsToDoc(doc: UiDocument, paramValues?: JsonObje
   return clean as unknown as UiDocument;
 }
 
-const COMPILED_FILTER_SELECT_ID_RE = /-filter-\d+$/;
+const FILTER_SELECT_ID_RE = /-filter(?:-\d+)?$/;
 
-/** Collects default values for compiled `filter_bar` param-bound `<imp-select>` nodes (excluding sort/form selects). */
+/** Collects default values for param-bound `*-filter` / `*-filter-N` `<imp-select>` nodes (excluding sort/form selects). */
 export function collectDocFilterSelectDefaults(doc: UiDocument): Map<string, string> {
   const out = new Map<string, string>();
+  const rec = doc as unknown as Record<string, unknown>;
+  const params = isPlainObject(rec['params']) ? rec['params'] : null;
   const visit = (raw: unknown): void => {
     if (!isPlainObject(raw)) return;
     const id = typeof raw['id'] === 'string' ? raw['id'] : '';
     const bind = isPlainObject(raw['bind']) ? raw['bind'] : null;
-    if (raw['tag'] === 'imp-select' && COMPILED_FILTER_SELECT_ID_RE.test(id) && bind?.['scope'] === 'param') {
-      const def = bind['default'];
+    if (raw['tag'] === 'imp-select' && FILTER_SELECT_ID_RE.test(id) && bind?.['scope'] === 'param') {
+      const key = typeof bind['key'] === 'string' && !isProtoKey(bind['key']) ? bind['key'] : '';
+      const pDef = key && params && Object.hasOwn(params, key) && isPlainObject(params[key]) ? params[key]['default'] : undefined;
+      const def = bind['default'] ?? pDef;
       out.set(id, def == null ? '' : String(def));
     }
     const kids = raw['children'];
     if (Array.isArray(kids)) for (const k of kids) visit(k);
   };
-  const rec = doc as unknown as Record<string, unknown>;
   visit(rec['root']);
   if (Array.isArray(rec['nodes'])) for (const n of rec['nodes']) visit(n);
   return out;
@@ -699,7 +759,7 @@ export function normalizeReplyChannel(raw: string | null | undefined): string {
 
 export interface BuiltViewClassRequest {
   readonly prompt: string;
-  readonly workspaceId: string;
+  readonly workbenchId: string;
   readonly titleHint?: string;
   readonly slugHint?: string;
   readonly body: string;
@@ -709,18 +769,18 @@ export function buildViewClassRequest(input: {
   readonly prompt: string;
   readonly name?: string;
   readonly slug?: string;
-  readonly workspaceId?: string;
+  readonly workbenchId?: string;
 }): BuiltViewClassRequest | null {
   const prompt = input.prompt.replace(CTRL_RE, '').trim();
   if (!prompt) return null;
   const oneLine = (v: string | undefined): string => (v ?? '').replace(CTRL_RE, '').replace(/\s+/g, ' ').trim();
-  const workspaceId = oneLine(input.workspaceId) || DEFAULT_WORKSPACE_ID;
+  const workbenchId = oneLine(input.workbenchId) || DEFAULT_WORKBENCH_ID;
   const titleHint = oneLine(input.name);
   const rawSlug = oneLine(input.slug);
   const slugHint = (rawSlug && isValidSlug(rawSlug) ? rawSlug : '') || deriveViewSlug(rawSlug || titleHint);
   const body = [
     'Create a new view using the `views` skill, `ui_construct`, and `view_class_save`.',
-    `Workspace: ${workspaceId}`,
+    `Workbench: ${workbenchId}`,
     ...(titleHint ? [`Title: ${titleHint}`] : []),
     ...(slugHint ? [`Slug: ${slugHint}`] : []),
     ...(!titleHint || !slugHint ? ['Derive a concise title and slug when omitted.'] : []),
@@ -729,7 +789,7 @@ export function buildViewClassRequest(input: {
   ].join('\n');
   return {
     prompt,
-    workspaceId,
+    workbenchId,
     ...(titleHint ? { titleHint } : {}),
     ...(slugHint ? { slugHint } : {}),
     body,
@@ -757,5 +817,45 @@ export function starterSpecForParadigm(paradigm: ViewParadigm, slug: string, tit
     v: 1, id, title: label, layout: 'stack', sources: { items: { read: { Nodes: { tags: ['task'], limit: 100 } } } },
     params: {}, actions: {}, capabilities: ['store.read:nodes'],
     atoms: [{ id: 'total', kind: 'metric_chip', source: 'items', label: 'Tasks', agg: 'count', unit: 'tasks', explain: 'Task nodes (up to 100).', empty_label: '0 tasks' }],
+  };
+}
+
+/** Projects a `ViewsSnapshot` into a flat, non-recursive 5-row auxiliary summary. */
+export function buildViewsAuxSnapshot(s: {
+  readonly classes: readonly ViewClassRecord[];
+  readonly instances: readonly ViewInstanceRecord[];
+  readonly loading: boolean;
+  readonly hydrated: boolean;
+  readonly offline: boolean;
+  readonly stale?: boolean;
+  readonly error: string | null;
+}): ViewsAuxViewSnapshot {
+  const b = { title: 'Views', actionLabel: 'Open Views' }, ob = { badge: 'Offline', badgeTone: 'neutral' as const };
+  if (!s.hydrated) {
+    return s.offline ? { ...b, state: 'offline', emptyText: 'Views unavailable offline.' }
+      : s.error && !s.loading ? { ...b, state: 'error', emptyText: 'Could not load views.' }
+      : { ...b, state: 'loading', emptyText: 'Loading views…' };
+  }
+  const ac = s.classes.filter((r) => r.class.lifecycle === 'active'), li = s.instances.filter(isLiveInstance);
+  if (!ac.length && !li.length) return { ...b, state: 'empty', ...(s.offline ? ob : {}), emptyText: 'No active views yet.' };
+  const pin = li.filter((r) => r.instance.placement.pinned).length;
+  const usr = ac.filter((r) => r.class.origin === 'user').length;
+  const stg = ac.filter((r) => typeof r.class.staged_version === 'number').length;
+  const ws = new Set(li.map((r) => r.instance.placement.workbench_id).filter(Boolean)).size;
+  const row = (key: string, label: string, n: number, params: Record<string, string>, tone?: 'accent' | 'warn') => ({
+    key, label, params, ...(n > 0 && tone ? { badge: String(n), tone } : { value: String(n) }),
+  });
+  return {
+    ...b,
+    state: 'ready',
+    ...(stg ? { badge: `${stg} staged`, badgeTone: 'warn' as const } : s.offline ? ob : s.stale ? { badge: 'Cached', badgeTone: 'neutral' as const } : {}),
+    rows: [
+      row('pinned', 'Pinned', pin, { tab: 'dashboard' }, 'accent'),
+      row('active', 'Active instances', li.length, { tab: 'dashboard' }),
+      row('catalog', 'Catalog views', ac.length, { tab: 'catalog', status: 'active' }),
+      row('user', 'User views', usr, { tab: 'catalog', origin: 'user' }),
+      row('staged', 'Staged updates', stg, { tab: 'catalog' }, 'warn'),
+    ],
+    ...(ws ? { meta: `${ws} workbench${ws === 1 ? '' : 'es'}` } : {}),
   };
 }

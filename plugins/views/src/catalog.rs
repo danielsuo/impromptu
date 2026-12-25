@@ -9,7 +9,7 @@
 use crate::lifecycle::{validate_projected_page_class, ProjectedPageValidationInput};
 use crate::model::*;
 use crate::validate::{
-    canonical_spec_sha256, clamp_tainted_manifest, is_confined_rel_path,
+    canonical_spec_sha256, clamp_tainted_manifest, is_confined_rel_path, is_proto_segment,
     is_taint_safe_ui_capability, is_valid_ident, is_valid_page_slug, is_valid_slug,
     is_valid_ui_capability, parse_param_type, validate_spec_for_paradigm, Collector,
 };
@@ -35,7 +35,6 @@ use std::time::UNIX_EPOCH;
 const PLUGINS_TABLE: &str = "plugins";
 const MAX_CATALOG_CACHE: usize = 32;
 const MAX_PAGES_PER_PLUGIN: usize = 16;
-const DEFAULT_WORKSPACE_ID: &str = "default";
 const RESERVED_PAGE_IDS: &[&str] =
     &["default", "omnibox", "feedback", "back", "thread", "empty"];
 
@@ -639,6 +638,29 @@ struct RawUiSection {
     blocks: Vec<RawBlockDecl>,
     #[serde(default)]
     pages: Vec<RawPageDecl>,
+    #[serde(default)]
+    views: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUiViewDecl {
+    id: String,
+    spec_ref: String,
+    #[serde(default)]
+    paradigm: Option<String>,
+    #[serde(default)]
+    page: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    surfaces: Vec<String>,
+    #[serde(default)]
+    default_size_slot: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -734,6 +756,8 @@ struct RawPageDecl {
     #[serde(default)]
     aliases: Vec<RawAliasDecl>,
     #[serde(default)]
+    aux_views: Vec<RawAuxViewDecl>,
+    #[serde(default)]
     slash: Option<String>,
     #[serde(default)]
     slash_arg_param: Option<String>,
@@ -773,6 +797,28 @@ struct RawAliasDecl {
     title: Option<String>,
     #[serde(default)]
     slash: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct RawAuxViewDecl {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    contexts: Vec<String>,
+    #[serde(default)]
+    paradigm: Option<String>,
+    #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
+    spec_ref: Option<String>,
+    #[serde(default)]
+    size_slot: Option<String>,
+    #[serde(default)]
+    max_rows: Option<u8>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -1382,6 +1428,99 @@ fn project_single_page(
             slash: a.slash.clone(),
         })
         .collect();
+    let tainted_page = ring == ViewTrustRing::Ring3b;
+    let first_party_page = ring.is_first_party() && !tainted_page;
+    let mut seen_aux_ids = BTreeSet::new();
+    let mut seen_aux_ctxs = BTreeSet::new();
+    let aux_views: Vec<ViewPageAuxSpec> = page
+        .aux_views
+        .iter()
+        .take(4)
+        .filter_map(|a| {
+            let aid = a.id.trim();
+            if !is_valid_page_id(aid)
+                || is_proto_segment(aid)
+                || !seen_aux_ids.insert(aid.to_string())
+            {
+                return None;
+            }
+            let mut ctxs = Vec::new();
+            for raw_c in &a.contexts {
+                let c = raw_c.trim();
+                if !matches!(c, "hover" | "glance" | "inline") || !seen_aux_ctxs.insert(c.to_string()) {
+                    return None;
+                }
+                ctxs.push(c.to_string());
+            }
+            if ctxs.is_empty() {
+                return None;
+            }
+            let norm_p = plugin.replace('-', "_");
+            let block = match a.block.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(bk) => {
+                    let (pfx, rest) = bk.split_once('.')?;
+                    if rest.is_empty() || rest.contains('.') || (pfx != plugin && pfx != norm_p) {
+                        return None;
+                    }
+                    Some(bk.to_string())
+                }
+                None => None,
+            };
+            let spec_ref = match a.spec_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sr) => {
+                    if !is_confined_rel_path(sr, Some(".json"), false)
+                        || !(sr.starts_with("ui/") || sr.starts_with("assets/"))
+                        || sr.starts_with("ui/dist/")
+                        || sr.starts_with("assets/dist/")
+                        || sr.starts_with("assets/ui/dist/")
+                    {
+                        return None;
+                    }
+                    Some(sr.to_string())
+                }
+                None => None,
+            };
+            let allow_mod = first_party_page && mode == "module";
+            let pdm = match a.paradigm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some("imp.view@1") if spec_ref.is_some() => "imp.view@1",
+                Some("imp.doc@1") if spec_ref.is_some() => "imp.doc@1",
+                Some("imp.module@1") if allow_mod && block.is_some() && spec_ref.is_none() => "imp.module@1",
+                None if spec_ref.is_some() => "imp.view@1",
+                None if allow_mod && block.is_some() => "imp.module@1",
+                _ => return None,
+            };
+            let max_rows = a.max_rows.unwrap_or(5);
+            if !(1..=5).contains(&max_rows) {
+                return None;
+            }
+            let size_slot = match a.size_slot.as_deref().map(str::trim) {
+                Some("md") => SizeSlot::Md,
+                None | Some("") | Some("sm") => SizeSlot::Sm,
+                _ => return None,
+            };
+            let mut caps = BTreeSet::new();
+            caps.insert("ui.read".to_string());
+            for c in &capabilities.capabilities {
+                if is_taint_safe_ui_capability(c) && (first_party_page || !c.ends_with(":*")) {
+                    caps.insert(c.clone());
+                }
+            }
+            Some(ViewPageAuxSpec {
+                id: aid.to_string(),
+                title: a.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                description: a.description.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                contexts: ctxs,
+                paradigm: pdm.to_string(),
+                block,
+                spec_ref,
+                spec_url: None,
+                size_slot,
+                max_rows,
+                capabilities: caps.into_iter().collect(),
+                tainted: tainted_page,
+            })
+        })
+        .collect();
 
     let nav_order = u32::try_from(page.nav_order.max(0)).unwrap_or(0);
     let default_priority = page.default_priority.unwrap_or(match nav {
@@ -1426,6 +1565,7 @@ fn project_single_page(
         representations,
         offline: offline.clone(),
         aliases,
+        aux_views,
     };
 
     let params_schema = build_page_params_schema(
@@ -1526,8 +1666,8 @@ fn project_single_page(
         migration_notice: None,
         surface: ViewSurface::Page,
         placement: ViewPlacement {
-            workspace_id: DEFAULT_WORKSPACE_ID.to_string(),
-            workspace_scope: Some(WorkspaceScope::Shared),
+            workbench_id: DEFAULT_WORKBENCH_ID.to_string(),
+            workbench_scope: Some(WorkbenchScope::Shared),
             container_id: None,
             page_slug: Some(page_id.to_string()),
             page_nav: Some(nav),

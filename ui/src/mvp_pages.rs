@@ -2,8 +2,10 @@
 //! cross-plugin collision resolution over the shared `impromptu_services` manifest parser
 //! (`specs/workbench.md` §7).
 
+use impromptu_services::blocks::BlockKindDecl;
 use impromptu_services::contracts::arch_pages::{
-    MAX_PAGES_PER_PLUGIN, SHELL_RESERVED_PAGE_IDS, SHELL_RESERVED_SLASH_TRIGGERS, WORKBENCH_PLUGIN,
+    MvpPageAuxParadigm, MAX_PAGES_PER_PLUGIN, SHELL_RESERVED_PAGE_IDS,
+    SHELL_RESERVED_SLASH_TRIGGERS, WORKBENCH_PLUGIN,
 };
 pub use impromptu_services::contracts::arch_pages::is_valid_page_id;
 pub(crate) use impromptu_services::contracts::arch_pages::{
@@ -13,29 +15,129 @@ pub(crate) use impromptu_services::contracts::arch_pages::{
 pub(crate) use impromptu_services::contracts::arch_pages::{MvpPageLayout, MvpPageNav};
 use std::collections::{BTreeSet, HashMap};
 
+/// Returns `true` when `cap` is a strictly read-only capability permitted on auxiliary views
+/// (and non-wildcard when `tainted`).
+pub(crate) fn is_read_only_aux_capability(cap: &str, tainted: bool) -> bool {
+    if tainted && cap.ends_with(":*") {
+        return false;
+    }
+    crate::surface_verify::is_taint_safe_capability(cap)
+}
+
+/// Resolves a validated `aux_views[].spec_ref` (`ui/<rel>.json` or `assets/<rel>.json`) to its
+/// canonical key inside a plugin's verified asset tree (`assets/` is indexed unprefixed on disk).
+pub(crate) fn resolve_aux_spec_tree_key(
+    spec_ref: &str,
+    has_key: impl Fn(&str) -> bool,
+) -> Option<&str> {
+    if has_key(spec_ref) {
+        return Some(spec_ref);
+    }
+    spec_ref.strip_prefix("assets/").filter(|k| has_key(k))
+}
+
+/// Stamps server-derived read-only `capabilities` and `tainted` onto every page's `aux_views`
+/// from its paired `[[ui.blocks]]` declaration (enforcing `0` `imp.module@1` outside Ring 1 and
+/// strict read-only clamping on Ring 2/3/tainted surfaces).
+pub(crate) fn stamp_page_aux_provenance(
+    pages: &mut [MvpPluginPageDecl],
+    blocks: &[BlockKindDecl],
+    first_party: bool,
+    tainted: bool,
+) {
+    for page in pages.iter_mut() {
+        let fallback_block = page.widget.as_deref();
+        page.aux_views.retain_mut(|aux| {
+            let eff_tainted = tainted || aux.tainted;
+            if (!first_party || eff_tainted) && aux.paradigm == MvpPageAuxParadigm::ImpModuleV1 {
+                return false;
+            }
+            aux.tainted = eff_tainted;
+            let deny_wildcard = eff_tainted || !first_party;
+            let mut caps = BTreeSet::new();
+            caps.insert("ui.read".to_string());
+            let blk = aux
+                .block
+                .as_deref()
+                .or(fallback_block)
+                .and_then(|kind| blocks.iter().find(|b| b.kind == kind));
+            if let Some(b) = blk {
+                for c in &b.capabilities.capabilities {
+                    if is_read_only_aux_capability(c, deny_wildcard) {
+                        caps.insert(c.clone());
+                    }
+                }
+            } else {
+                for c in &aux.capabilities {
+                    if is_read_only_aux_capability(c, deny_wildcard) {
+                        caps.insert(c.clone());
+                    }
+                }
+            }
+            aux.capabilities = caps.into_iter().collect();
+            true
+        });
+    }
+}
+
 /// Enforces server-derived G1 trust-ring and `Capability::Widgets` gates on parsed `[[ui.pages]]`
 /// (`specs/blocks.md` §2.6 `G1`, §6.1, `OD-5(A)`):
-/// - First-party (`ring1a` / `ring1b`) plugins may publish both `mode = "module"` and `mode = "frame"`.
+/// - First-party (`ring1a` / `ring1b`) plugins may publish both `mode = "module"` and `mode = "frame"`,
+///   plus `imp.module@1`, `imp.view@1`, and `imp.doc@1` `aux_views`.
 /// - Non-first-party plugins require effective `Capability::Widgets`, always strip `mode = "module"`
-///   (no main-frame ESM execution outside Ring 1), and strip `mode = "frame"` when declarative-only
+///   pages and `imp.module@1` `aux_views` (no main-frame ESM execution outside Ring 1), clamp
+///   `aux_views` to read-only capabilities, and strip `mode = "frame"` when declarative-only
 ///   (`ring3b` / tainted).
 pub(crate) fn filter_pages_for_provenance(
     plugin: &str,
     source: &str,
-    pages: Vec<MvpPluginPageDecl>,
+    mut pages: Vec<MvpPluginPageDecl>,
     first_party: bool,
     widgets_granted: bool,
     declarative_only: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<MvpPluginPageDecl> {
-    if first_party || pages.is_empty() {
+    if pages.is_empty() {
+        return pages;
+    }
+    if first_party {
+        if declarative_only {
+            for page in &mut pages {
+                page.aux_views.retain_mut(|aux| {
+                    if aux.paradigm == MvpPageAuxParadigm::ImpModuleV1 {
+                        false
+                    } else {
+                        aux.tainted = true;
+                        aux.capabilities
+                            .retain(|c| is_read_only_aux_capability(c, true));
+                        true
+                    }
+                });
+            }
+        }
         return pages;
     }
     if !widgets_granted {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(pages.len());
-    for page in pages {
+    for mut page in pages {
+        let page_id = page.id.clone();
+        page.aux_views.retain_mut(|aux| {
+            if aux.paradigm == MvpPageAuxParadigm::ImpModuleV1 {
+                warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{page_id}' aux_views '{}' in {source} ignored: paradigm 'imp.module@1' requires first-party trust",
+                    aux.id
+                ));
+                return false;
+            }
+            if declarative_only {
+                aux.tainted = true;
+            }
+            aux.capabilities
+                .retain(|c| is_read_only_aux_capability(c, true));
+            true
+        });
         match page.mode {
             MvpPageMode::Module => warnings.push(format!(
                 "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{}' in {source} ignored: mode = \"module\" requires first-party trust",
@@ -51,10 +153,13 @@ pub(crate) fn filter_pages_for_provenance(
     out
 }
 
-/// Binds parsed `[[ui.pages]]` declarations against the plugin's verified asset tree:
+/// Binds parsed `[[ui.pages]]` (and `aux_views`) against the plugin's verified asset tree:
 /// - `mode = "module"` requires `has_entry` (`ui/dist/index.js` present).
 /// - `mode = "frame"` requires `frame_entry` (and `detail_frame_entry` when split) to exist in
 ///   sorted `tree_keys` and synthesizes `/plugin-assets/<plugin>/<sha16>/<entry>` URLs.
+/// - `aux_views`: `imp.module@1` requires `has_entry`; `imp.view@1` / `imp.doc@1` requires
+///   `spec_ref` in `tree_keys` and stamps `/plugin-assets/<plugin>/<sha16>/<spec_ref>` into
+///   `spec_url` (isolating invalid aux entries without dropping valid pages).
 pub(crate) fn bind_pages_to_tree(
     plugin: &str,
     tree_sha16: &str,
@@ -101,6 +206,33 @@ pub(crate) fn bind_pages_to_tree(
                 }
             }
         }
+        let page_id = page.id.clone();
+        page.aux_views.retain_mut(|aux| match aux.paradigm {
+            MvpPageAuxParadigm::ImpModuleV1 => {
+                if !has_entry {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{page_id}' aux_views '{}' ignored: imp.module@1 requires ui/dist/index.js",
+                        aux.id
+                    ));
+                    return false;
+                }
+                true
+            }
+            MvpPageAuxParadigm::ImpViewV1 | MvpPageAuxParadigm::ImpDocV1 => {
+                let Some(sr) = aux.spec_ref.as_deref() else {
+                    return false;
+                };
+                let Some(key) = resolve_aux_spec_tree_key(sr, has_key) else {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{page_id}' aux_views '{}' ignored: spec_ref '{sr}' missing from verified asset tree",
+                        aux.id
+                    ));
+                    return false;
+                };
+                aux.spec_url = Some(format!("{base}/{key}"));
+                true
+            }
+        });
         out.push(page);
     }
     out

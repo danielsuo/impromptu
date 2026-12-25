@@ -325,7 +325,7 @@ reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents"
 [[ui.pages]]
 id = "quota"
 title = "Quota"
-description = "Open model & shared-slot Quota, guardrails & telemetry view."
+description = "Open shared-slot Quota, guardrails & historical telemetry view."
 icon = "gauge"
 aria_label = "Quota"
 nav = "primary"
@@ -338,7 +338,7 @@ widget = "models.quota"
 detail_widget = "models.quota_detail"
 detail_title = "Quota detail"
 detail_param = "focus"
-params = ["tab", "window", "scope", "focus", "pool", "model", "q"]
+params = ["tab", "window", "scope", "metric", "series", "slot", "focus", "pool", "model", "q"]
 filter_params = ["window"]
 keep_inactive_filters = true
 unwind_params = ["focus", "pool", "model"]
@@ -360,6 +360,16 @@ enabled = true
 label = "Quota"
 placeholder = "Search quota on this page…"
 icon = "gauge"
+
+[[ui.pages.aux_views]]
+id = "caps"
+title = "Quota"
+description = "Tightest model caps, shared slots, and reset proximity."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "models.quota_pill"
+size_slot = "sm"
+max_rows = 5
 
 [ui.pages.offline]
 node_tag_tiers = [["channel", "actor", "agent"]]
@@ -389,17 +399,17 @@ omnibox = true
 
 [[ui.pages.aliases]]
 id = "models"
-params = { tab = "models" }
-title = "Quota: Models"
-description = "Open per-model catalog & endpoints view."
+params = { tab = "slots" }
+title = "Quota: Slots"
+description = "Legacy alias for the shared-slot Quota view."
 icon = "gauge"
 slash = "models"
-omnibox = true
+omnibox = false
 
 [[ui.commands]]
 id = "models.quota.open"
 title = "Quota"
-description = "Inspect model & slot quota pools, guardrails, 429s & freshness."
+description = "Inspect shared-slot quota pools, guardrails, history & freshness."
 door = "read"
 target = "?view=quota"
 aliases = ["quota", "/quota"]

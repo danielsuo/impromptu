@@ -7,13 +7,29 @@ import { type FilterBoxQueryDetail, type FilterBoxToggleDetail, type ImpFilterBo
 import { type PageSearchTag, isPlainEscape, isValidSourceView, registerPageSearch } from '@imp/components/omnibox_search';
 import type { ImpTabs } from '@imp/components/tabs';
 import { attachDrivable } from '@imp/core/drivable';
-import { isEditableElement } from '@imp/core/focus';
+import { announce, isEditableElement } from '@imp/core/focus';
 import { formatCount } from '@imp/core/format';
+import { attachDrag, attachLongPress } from '@imp/core/gesture';
+import { hapticTick } from '@imp/core/motion';
 import { effect, signal, untrack } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
-import { acquireViewsHub, scheduleViewsCatalogWarm } from './views_api.js';
+import { acquireViewsHub, promoteViewToNav, scheduleViewsCatalogWarm } from './views_api.js';
 
 export { scheduleViewsCatalogWarm as warm };
+
+/** Lazily binds the `views` page's declared `aux_views` summary to the shared `ViewsHub`. */
+export function aux(host: ViewsWidgetHost | undefined, ctx: ViewsAuxRenderContext): void {
+  if (ctx.signal.aborted) return;
+  if (!host?.document || !host.state) {
+    ctx.update({ state: 'empty', title: 'Views', emptyText: 'Views catalog unavailable.', actionLabel: 'Open Views' });
+    return;
+  }
+  const hub = acquireViewsHub(host.document, host.state, host, ctx.signal);
+  effect(() => {
+    const snap = buildViewsAuxSnapshot(hub.snapshot.value);
+    untrack(() => ctx.update(snap));
+  }, { signal: ctx.signal });
+}
 import type { DashboardPanelHandle } from './views_dashboard.js';
 import {
   createViewsActionRunner,
@@ -31,13 +47,15 @@ import {
   syncChildren,
 } from './views_dom.js';
 import {
-  DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKBENCH_ID,
   ERR_OFFLINE_ONE_WAY,
+  type ViewNavTarget,
   type ViewOriginFilter,
   type ViewStatusFilter,
   type ViewsFilterState,
   applyViewsFilterShortcut,
   buildOpenPageIntent,
+  buildViewsAuxSnapshot,
   buildViewsFilterShortcuts,
   classRowSig,
   describeNavBadge,
@@ -55,13 +73,17 @@ import {
   isValidPageSlug,
   pageDefaultsStorageKey,
   parseViewsFilterQuery,
+  resolveViewNavTarget,
   resolveViewsFilterParams,
 } from './views_model.js';
 import type {
   JsonObject,
+  NavDropSession,
   ViewClassRecord,
   ViewInstanceRecord,
+  ViewsAuxRenderContext,
   ViewsCatalogTab,
+  ViewsNavPinResult,
   ViewsWidgetHost,
 } from './views_types.js';
 
@@ -92,6 +114,7 @@ interface RowEntry {
   navPageId: string;
   navPinned: boolean;
   navPromo: ViewInstanceRecord | null;
+  navTarget: ViewNavTarget | null;
   sig: string;
 }
 
@@ -108,7 +131,15 @@ const loadHost = (): Promise<typeof import('./views_host.js')> =>
   (hostModP ??= import('./views_host.js').catch((err: unknown) => { hostModP = null; throw err; }));
 
 const MOBILE_VIEWS_BP_PX = 768;
+const DRAG_OS_EDGE_PX = 20;
+const DRAG_LONG_PRESS_MS = 420;
+const DRAG_FINE_SLOP_PX = 6;
+const TOUCH_CTX_SUPPRESS_MS = 800;
 const OFFLINE_TITLE = 'Unavailable offline';
+const inDragOsEdge = (x: number, vw: number): boolean =>
+  Number.isFinite(x) && Number.isFinite(vw) && vw > DRAG_OS_EDGE_PX * 2 && (x <= DRAG_OS_EDGE_PX || x >= vw - DRAG_OS_EDGE_PX);
+const provTitle = (raw: string, fb: string): string =>
+  raw.replace(/\s+/g, ' ').trim().slice(0, 48).trim() || fb;
 const isViewsViewParam = (p: JsonObject): boolean =>
   typeof p['view'] !== 'string' || p['view'] === '' || p['view'] === 'views';
 
@@ -237,7 +268,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
   const searchVersion = signal(0);
   const searchActive = signal(Boolean(filterText || origin !== 'all' || status !== 'active'));
   let selectedId = typeof p0['view_id'] === 'string' ? p0['view_id'].trim() : '';
-  let workspaceId = typeof p0['workspace'] === 'string' && p0['workspace'].trim() ? p0['workspace'].trim() : DEFAULT_WORKSPACE_ID;
+  let workbenchId = typeof p0['workbench'] === 'string' && p0['workbench'].trim() ? p0['workbench'].trim() : DEFAULT_WORKBENCH_ID;
   const win = doc.defaultView;
   let inViews = isViewsViewParam(p0);
   let isMobile = Boolean(win && win.innerWidth < MOBILE_VIEWS_BP_PX);
@@ -291,7 +322,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       doc,
       hub,
       signal: ctx.signal,
-      workspaceId,
+      workbenchId,
       ...(returnFocus && { returnFocus }),
       getChannel: () => host?.getChannel?.() || new URLSearchParams(doc.defaultView?.location.search ?? '').get('channel') || undefined,
       getSourceView: () => { const raw = host?.view?.peek() ?? ctx.params.peek()['view']; return isValidSourceView(raw) ? raw : undefined; },
@@ -495,6 +526,282 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
   syncShortcutsToggle();
 
   const rows = new Map<string, RowEntry>();
+  const knownNavIds = (): Set<string> | null => {
+    const nav = host?.nav;
+    return nav?.unpinned ? new Set([...nav.pinned.peek(), ...nav.unpinned.peek()]) : null;
+  };
+  const pinEntry = (entry: RowEntry, nextPin: boolean, index?: number): ViewsNavPinResult | null => {
+    const pid = entry.navPageId, nav = host?.nav, t = entry.navTarget;
+    if (!pid) return null;
+    if (nav) {
+      const idxOpt = index !== undefined ? { index } : undefined;
+      const c = entry.rec.class;
+      const known = knownNavIds();
+      const needPromote = nextPin && t && !t.pinned
+        && (t.kind === 'promote' || (t.kind === 'promoted' && Boolean(known && !known.has(pid))));
+      if (needPromote) {
+        return nav.setPinned(pid, true, {
+          ...idxOpt,
+          provisional: { title: provTitle(c.title, pid), icon: safeIconName(c.icon), widget: 'views.page' },
+          commit: (sig) => promoteViewToNav(hub, host, { classId: c.id, pageSlug: pid, workbenchId }, sig),
+        });
+      }
+      const res = nav.setPinned(pid, nextPin, idxOpt);
+      if (res.reason === 'unknown' && entry.navPromo && host.refreshPages) {
+        void host.refreshPages().then(() => { if (!ctx.signal.aborted) nav.setPinned(pid, nextPin, idxOpt); }, () => {});
+      }
+      return res;
+    }
+    const promo = entry.navPromo;
+    if (!promo) return null;
+    const nextNav = nextPin ? 'primary' : 'none';
+    void runner.run(`nav:${promo.instance.id}`, `Updating ${pid}\u2026`, async () => {
+      const r = (await hub.api.moveInstance({
+        instance_id: promo.instance.id, expected_version: promo.node_version,
+        surface: 'page', page_slug: pid, page_nav: nextNav,
+      }, ctx.signal)).record;
+      hub.upsertInstance(r); await host?.refreshPages?.().catch(() => {});
+      return { value: r, toast: { tone: 'ok', message: `${nextPin ? 'Pinned' : 'Unpinned'} ${pid}` } };
+    });
+    return null;
+  };
+
+  let syncActiveDrag = (): void => {};
+  let disposeDrag = (): void => {};
+  if (host?.nav?.beginDrop && listEl.style && typeof listEl.getBoundingClientRect === 'function') {
+    const nav = host.nav, ptrTarget: EventTarget = win ?? doc;
+    interface PendingNavDrag {
+      readonly entry: RowEntry;
+      readonly target: ViewNavTarget;
+      readonly pointerId: number;
+      readonly coarse: boolean;
+      readonly touch: boolean;
+      readonly downX: number;
+      readonly downY: number;
+      readonly ac: AbortController;
+      lastX: number;
+      lastY: number;
+      armed: boolean;
+      locked: boolean;
+      ignored: boolean;
+    }
+    interface ActiveNavDrag {
+      readonly entry: RowEntry;
+      readonly target: ViewNavTarget;
+      readonly touch: boolean;
+      readonly rtl: boolean;
+      readonly vw: number;
+      readonly ghost: HTMLElement;
+      readonly session: NavDropSession;
+      readonly ac: AbortController;
+    }
+    let pending: PendingNavDrag | null = null;
+    let active: ActiveNavDrag | null = null;
+    let suppressClick = false;
+    let suppressTimer: ReturnType<typeof setTimeout> | null = null;
+    let suppressCtxUntil = 0;
+    const clearSuppress = (): void => {
+      suppressClick = false;
+      if (suppressTimer !== null) { clearTimeout(suppressTimer); suppressTimer = null; }
+    };
+    const armSuppress = (): void => {
+      clearSuppress();
+      suppressClick = true;
+      suppressTimer = setTimeout(clearSuppress, 400);
+    };
+    const releaseCap = (pid: number): void => {
+      try { if (listEl.hasPointerCapture?.(pid)) listEl.releasePointerCapture(pid); } catch { /* noop */ }
+    };
+    const clearPending = (): void => {
+      const p = pending;
+      pending = null;
+      p?.ac.abort();
+    };
+    const teardownActive = (a: ActiveNavDrag): void => {
+      active = null;
+      a.ac.abort();
+      try { if (a.ghost.matches(':popover-open')) a.ghost.hidePopover?.(); } catch { /* noop */ }
+      a.ghost.remove();
+      delete a.entry.el.dataset['dragging'];
+      delete listEl.dataset['dragging'];
+    };
+    const cancelDrag = (arm = true): void => {
+      const p = pending;
+      if (p) { p.ignored = true; p.ac.abort(); releaseCap(p.pointerId); }
+      const a = active;
+      if (!a) return;
+      teardownActive(a);
+      a.session.cancel();
+      if (arm) armSuppress();
+    };
+    const placeGhost = (a: ActiveNavDrag, x: number, y: number, over: boolean): void => {
+      const maxX = Math.max(8, a.vw - 140);
+      const tx = a.rtl
+        ? Math.min(-8, Math.max(-maxX, Math.round(x - a.vw - 12)))
+        : Math.max(8, Math.min(maxX, Math.round(x + 12)));
+      const ty = Math.max(8, Math.round(y - (a.touch ? 44 : 18)));
+      a.ghost.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      setAttr(a.ghost, 'data-over', over ? 'true' : null);
+    };
+    const moveActive = (x: number, y: number): void => {
+      const a = active;
+      if (!a) return;
+      placeGhost(a, x, y, a.session.move(x, y) !== null);
+    };
+    const beginActive = (p: PendingNavDrag): boolean => {
+      if (active || !doc.body || !nav.beginDrop) return Boolean(active);
+      const dir = win?.getComputedStyle?.(doc.documentElement).direction;
+      const rtl = dir === 'rtl' || (dir !== 'ltr' && doc.documentElement.getAttribute('dir') === 'rtl');
+      const vw = doc.documentElement.clientWidth || win?.innerWidth || 0;
+      const aac = new AbortController();
+      const session = nav.beginDrop(p.target.pageId, aac.signal);
+      if (!session) { aac.abort(); return false; }
+      const c = p.entry.rec.class;
+      const ghost = el(doc, 'div', 'vw-drag-ghost');
+      ghost.dataset['part'] = 'view-drag-preview';
+      ghost.dataset['dragging'] = 'true';
+      ghost.dataset['hud'] = 'true';
+      ghost.setAttribute('popover', 'manual');
+      ghost.setAttribute('aria-hidden', 'true');
+      ghost.inert = true;
+      const lbl = el(doc, 'span');
+      setText(lbl, c.title);
+      ghost.append(mkIcon(doc, safeIconName(c.icon), 'sm'), lbl);
+      const a: ActiveNavDrag = { entry: p.entry, target: p.target, touch: p.touch, rtl, vw, ghost, session, ac: aac };
+      active = a;
+      p.entry.el.dataset['dragging'] = 'true';
+      listEl.dataset['dragging'] = 'true';
+      placeGhost(a, p.lastX, p.lastY, session.move(p.lastX, p.lastY) !== null);
+      doc.body.appendChild(ghost);
+      try { ghost.showPopover?.(); } catch { /* noop */ }
+      doc.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape') return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        cancelDrag();
+      }, { capture: true, signal: aac.signal });
+      return true;
+    };
+    const finishDrag = (x: number, y: number): void => {
+      const a = active;
+      if (!a) { clearPending(); return; }
+      const hit = a.session.drop(x, y);
+      teardownActive(a);
+      clearPending();
+      if (a.touch) suppressCtxUntil = Date.now() + TOUCH_CTX_SUPPRESS_MS;
+      armSuppress();
+      if (!hit) return;
+      const wasPinned = a.target.pinned;
+      const res = pinEntry(a.entry, true, hit.index);
+      if (res?.changed && doc.body) {
+        const where = hit.overflow ? 'More' : `position ${hit.index + 1}`;
+        announce(`${wasPinned ? 'Moved' : 'Pinned'} ${a.entry.rec.class.title} to ${where}`, 'polite', doc);
+      }
+    };
+
+    listEl.addEventListener('pointerdown', clearSuppress, { capture: true, passive: true, signal: ctx.signal });
+    listEl.addEventListener('click', (ev) => {
+      if (!suppressClick || ev.detail === 0) return;
+      clearSuppress();
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, { capture: true, signal: ctx.signal });
+    listEl.addEventListener('contextmenu', (ev) => {
+      if (active || Date.now() < suppressCtxUntil) ev.preventDefault();
+    }, { signal: ctx.signal });
+
+    // Seed pan-y so attachDrag('sortable') keeps idle vertical catalog scrolling native.
+    listEl.style.touchAction = 'pan-y';
+    attachDrag(listEl, {
+      signal: ctx.signal,
+      role: 'sortable',
+      axis: 'both',
+      canStart: (ev) => {
+        if (active) cancelDrag(false);
+        clearPending();
+        const elT = ev.target instanceof Element ? ev.target : null;
+        const main = elT?.closest('.vw-row-main');
+        if (!main || !listEl.contains(main)) return false;
+        const cid = main.closest<HTMLElement>('.vw-row')?.dataset['classId'];
+        const entry = cid ? rows.get(cid) : undefined;
+        const target = entry?.navTarget;
+        if (!entry || !target?.draggable) return false;
+        if (!target.pinned && target.kind !== 'page' && hub.isOffline()) return false;
+        const coarse = ev.pointerType === 'touch' || Boolean(win?.matchMedia?.('(pointer: coarse)').matches);
+        const vw = win ? (win.visualViewport?.width ?? win.innerWidth) : 0;
+        if (coarse && inDragOsEdge(ev.clientX, vw)) return false;
+        const pac = new AbortController();
+        const p: PendingNavDrag = {
+          entry, target, pointerId: ev.pointerId, coarse, touch: ev.pointerType === 'touch',
+          downX: ev.clientX, downY: ev.clientY, lastX: ev.clientX, lastY: ev.clientY,
+          ac: pac, armed: !coarse, locked: false, ignored: false,
+        };
+        pending = p;
+        const po = { passive: true, signal: pac.signal };
+        ptrTarget.addEventListener('pointermove', (me) => {
+          const pe = me as PointerEvent;
+          if (pe.pointerId !== p.pointerId) return;
+          p.lastX = pe.clientX; p.lastY = pe.clientY;
+          if (active && !p.locked) moveActive(p.lastX, p.lastY);
+        }, po);
+        ptrTarget.addEventListener('pointerup', (me) => {
+          const pe = me as PointerEvent;
+          if (pe.pointerId !== p.pointerId) return;
+          p.lastX = pe.clientX; p.lastY = pe.clientY;
+          if (!p.locked) finishDrag(p.lastX, p.lastY);
+        }, po);
+        ptrTarget.addEventListener('pointercancel', (me) => {
+          if ((me as PointerEvent).pointerId === p.pointerId && !p.locked) { cancelDrag(); clearPending(); }
+        }, po);
+        const onBlur = (): void => { if (active || pending === p) { cancelDrag(); clearPending(); } };
+        win?.addEventListener('blur', onBlur, po);
+        doc.addEventListener('visibilitychange', () => { if (doc.hidden) onBlur(); }, po);
+        scroller.addEventListener('scroll', () => { if (!active && p.coarse) { p.ignored = true; clearPending(); } }, po);
+        return true;
+      },
+      onFrame: (f) => {
+        const p = pending;
+        if (f.phase === 'start' || f.phase === 'move') {
+          if (f.phase === 'start' && p) p.locked = true;
+          if (!p || p.ignored || !p.armed) {
+            if (p) { p.ignored = true; releaseCap(p.pointerId); clearPending(); }
+            return;
+          }
+          if (!active) {
+            if (!p.coarse && Math.hypot(p.lastX - p.downX, p.lastY - p.downY) < DRAG_FINE_SLOP_PX) return;
+            if (!beginActive(p)) { p.ignored = true; releaseCap(p.pointerId); clearPending(); }
+            return;
+          }
+          moveActive(p.lastX, p.lastY);
+          return;
+        }
+        if (f.phase === 'cancel') { cancelDrag(); clearPending(); return; }
+        if (!p || p.ignored) { cancelDrag(false); clearPending(); return; }
+        finishDrag(p.lastX, p.lastY);
+      },
+    });
+    attachLongPress(listEl, {
+      signal: ctx.signal,
+      delayMs: DRAG_LONG_PRESS_MS,
+      onLongPress: (ev) => {
+        const p = pending;
+        if (!p || p.ignored || !p.coarse || active) return;
+        p.armed = true;
+        ev.lockScroll(p.ac.signal);
+        suppressCtxUntil = Date.now() + TOUCH_CTX_SUPPRESS_MS;
+        armSuppress();
+        hapticTick('threshold');
+        if (!beginActive(p)) { p.ignored = true; clearPending(); }
+      },
+    });
+    syncActiveDrag = () => {
+      if (active && (tab !== 'catalog' || !inViews || !rows.has(active.entry.rec.class.id) || !active.entry.navTarget?.draggable)) {
+        cancelDrag(false);
+        clearPending();
+      }
+    };
+    disposeDrag = () => { cancelDrag(false); clearPending(); clearSuppress(); };
+  }
 
   const makeRow = (rec: ViewClassRecord): RowEntry => {
     const row = el(doc, 'div', 'vw-row'), mainBtn = Object.assign(el(doc, 'button', 'vw-row-main'), { type: 'button' as const });
@@ -509,30 +816,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
 
     const pinBtn = mkButton(doc, '', {
       variant: 'ghost', icon: 'pin', ariaLabel: `Pin ${rec.class.title} to nav`, action: 'toggle-page-nav',
-      onAction: () => {
-        const pid = entry.navPageId;
-        if (!pid) return;
-        const nextPin = !entry.navPinned;
-        if (host?.nav) {
-          const res = host.nav.setPinned(pid, nextPin);
-          if (res.reason === 'unknown' && entry.navPromo && host.refreshPages) {
-            const nav = host.nav;
-            void host.refreshPages().then(() => { if (!ctx.signal.aborted) nav.setPinned(pid, nextPin); }, () => {});
-          }
-          return;
-        }
-        const promo = entry.navPromo;
-        if (!promo) return;
-        const nextNav = nextPin ? 'primary' : 'none';
-        void runner.run(`nav:${promo.instance.id}`, `Updating ${pid}\u2026`, async () => {
-          const r = (await hub.api.moveInstance({
-            instance_id: promo.instance.id, expected_version: promo.node_version,
-            surface: 'page', page_slug: pid, page_nav: nextNav,
-          }, ctx.signal)).record;
-          hub.upsertInstance(r); await host?.refreshPages?.().catch(() => {});
-          return { value: r, toast: { tone: 'ok', message: `${nextPin ? 'Pinned' : 'Unpinned'} ${pid}` } };
-        });
-      },
+      onAction: () => { pinEntry(entry, !entry.navPinned); },
     });
     const openBtn = mkButton(doc, '', {
       variant: 'ghost', icon: 'arrow-right', ariaLabel: `Open ${rec.class.title} view`, action: 'open-view',
@@ -567,13 +851,13 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     actions.append(pinBtn, openBtn, restoreBtn, delBtn); row.append(mainBtn, actions);
     const entry: RowEntry = {
       el: row, mainBtn, iconWrap, titleEl, metaEl, statusEl, pinBtn, openBtn, delBtn, restoreBtn,
-      rec, navPageId: '', navPinned: false, navPromo: null, sig: '',
+      rec, navPageId: '', navPinned: false, navPromo: null, navTarget: null, sig: '',
     };
     return entry;
   };
 
   const ensureDashboard = (): void => {
-    if (dashPanel) { dashPanel.setSelectedId(selectedId); dashPanel.setWorkspaceId(workspaceId); return; }
+    if (dashPanel) { dashPanel.setSelectedId(selectedId); dashPanel.setWorkbenchId(workbenchId); return; }
     if (dashLoading) return;
     dashLoading = true;
     if (!dashPane.firstChild) { const sk = doc.createElement('imp-skeleton'); sk.setAttribute('lines', '4'); sk.setAttribute('delay', '120'); syncChildren(dashPane, [sk]); }
@@ -581,12 +865,12 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       dashLoading = false;
       if (ctx.signal.aborted || dashPanel) return;
       dashPanel = m.createDashboardPanel({
-        doc, hub, state: ctx.state, ...(host && { host }), signal: ctx.signal, scopeId: `${ctx.paneId}:dash`, workspaceId,
+        doc, hub, state: ctx.state, ...(host && { host }), signal: ctx.signal, scopeId: `${ctx.paneId}:dash`, workbenchId,
         onSelect: (id) => navigate({ view: 'views', tab: 'dashboard', view_id: id }),
         onOpenCatalog: () => { tab = 'catalog'; navigate({ view: 'views', tab: 'catalog' }, true); render(); },
         onFilterChange: syncSearchActive,
       });
-      syncChildren(dashPane, [dashPanel.el]); dashPanel.setSelectedId(selectedId); dashPanel.setWorkspaceId(workspaceId); syncSearchActive(); drv.bumpEpoch();
+      syncChildren(dashPane, [dashPanel.el]); dashPanel.setSelectedId(selectedId); dashPanel.setWorkbenchId(workbenchId); syncSearchActive(); drv.bumpEpoch();
     }).catch((err: unknown) => {
       dashLoading = false;
       if (ctx.signal.aborted || isAbortError(err)) return;
@@ -647,6 +931,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     syncShortcutsToggle();
 
     if (tab === 'dashboard') {
+      syncActiveDrag();
       ensureDashboard();
       drv.bumpEpoch();
       return;
@@ -657,13 +942,15 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     for (const r of liveInstances) {
       counts.set(r.instance.class_id, (counts.get(r.instance.class_id) ?? 0) + 1);
       const slug = r.instance.placement.page_slug;
-      if (r.instance.surface === 'page' && slug && isValidPageSlug(slug) && !isProjectedPageInstance(r, classById.get(r.instance.class_id)) && !promoByClass.has(r.instance.class_id)) {
+      if (r.instance.surface === 'page' && !r.instance.detached_snapshot && slug && isValidPageSlug(slug) && !isProjectedPageInstance(r, classById.get(r.instance.class_id)) && !promoByClass.has(r.instance.class_id)) {
         promoByClass.set(r.instance.class_id, r);
       }
     }
     const navHost = host?.nav;
     const pinnedSet = navHost ? new Set(navHost.pinned.peek()) : null;
+    const knownSet = knownNavIds();
     const canUnpin = navHost ? navHost.canUnpin.peek() : true;
+    const hasDrop = Boolean(navHost?.beginDrop);
     const filtered = filterClasses(snap.classes, { q: filterText, origin, status });
     const keep = new Set(filtered.map((r) => r.class.id));
     for (const id of rows.keys()) {
@@ -671,6 +958,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     }
 
     if (filtered.length === 0) {
+      syncActiveDrag();
       listEl.hidden = true;
       syncChildren(listEl, []);
       emptyEl.hidden = false;
@@ -715,17 +1003,21 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       const isSel = selectedId === c.id || selectedId === c.slug;
       const alive = c.lifecycle !== 'trashed' && c.lifecycle !== 'deleted';
       const promo = alive && !c.page ? (promoByClass.get(c.id) ?? null) : null;
-      const navPageId = !alive
-        ? ''
-        : c.page
-          ? (navHost ? c.page.page_id.trim() : '')
-          : (promo?.instance.placement.page_slug ?? '');
-      const navPinned = navPageId
-        ? (pinnedSet ? pinnedSet.has(navPageId) : (promo?.instance.placement.page_nav ?? 'none') !== 'none')
-        : false;
+      const navTarget = navHost && pinnedSet
+        ? resolveViewNavTarget(rec, { promo, pinned: pinnedSet, known: knownSet, offline: snap.offline })
+        : null;
+      const navPageId = navTarget
+        ? (navTarget.kind === 'blocked' ? '' : navTarget.pageId)
+        : (promo?.instance.placement.page_slug ?? '');
+      const navPinned = navTarget
+        ? navTarget.pinned
+        : (navPageId ? (promo?.instance.placement.page_nav ?? 'none') !== 'none' : false);
+      const needsServer = navTarget ? (navTarget.kind === 'promoted' || navTarget.kind === 'promote') : Boolean(promo);
       const pinLocked = Boolean(navPageId && navPinned && !canUnpin);
-      const pinDisabled = pinLocked || Boolean(promo && snap.offline);
-      const navSig = navPageId ? `${navPageId}:${+navPinned}:${+pinDisabled}:${+pinLocked}:${promo ? 1 : 0}` : '';
+      const pinDisabled = pinLocked || (needsServer && snap.offline);
+      const canDrag = hasDrop && Boolean(navTarget?.draggable);
+      const dragBlocked = hasDrop && navTarget && !navTarget.draggable ? (navTarget.reason ?? '') : '';
+      const navSig = `${navPageId}:${+navPinned}:${+pinDisabled}:${+pinLocked}:${+needsServer}:${+canDrag}:${dragBlocked}`;
       const sig = classRowSig(rec, cnt, isSel, snap.offline, navSig);
       let entry = rows.get(c.id);
       if (!entry) {
@@ -736,9 +1028,12 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       entry.navPageId = navPageId;
       entry.navPinned = navPinned;
       entry.navPromo = promo;
+      entry.navTarget = navTarget;
       if (entry.sig !== sig) {
         entry.sig = sig;
         setAttr(entry.el, 'data-selected', isSel ? 'true' : null);
+        setAttr(entry.el, 'data-nav-draggable', canDrag ? 'true' : null);
+        setAttr(entry.el, 'data-nav-drag-blocked', dragBlocked || null);
         setAttr(entry.mainBtn, 'aria-current', isSel ? 'true' : null);
         syncChildren(entry.iconWrap, [mkIcon(doc, safeIconName(c.icon), 'md')]);
         setText(entry.titleEl, c.title);
@@ -768,7 +1063,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
           setAttr(entry.pinBtn, 'data-page-id', navPageId);
           setBoolAttr(entry.pinBtn, 'disabled', pinDisabled);
           const pinLabel = navPinned ? `Unpin ${c.title} from nav` : `Pin ${c.title} to nav`;
-          const pinTitle = pinLocked ? 'Keep at least one view pinned' : (promo && snap.offline ? OFFLINE_TITLE : pinLabel);
+          const pinTitle = pinLocked ? 'Keep at least one view pinned' : (needsServer && snap.offline ? OFFLINE_TITLE : pinLabel);
           setBtnLabel(entry.pinBtn, pinLabel, pinTitle);
         } else {
           setAttr(entry.pinBtn, 'data-pinned', null);
@@ -783,6 +1078,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       nextEls.push(entry.el);
     }
     syncChildren(listEl, nextEls);
+    syncActiveDrag();
     drv.bumpEpoch();
   };
 
@@ -823,7 +1119,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       untrack(() => { if (filterBox.value !== query) filterBox.value = query; });
     }
     selectedId = typeof p['view_id'] === 'string' ? p['view_id'].trim() : '';
-    workspaceId = typeof p['workspace'] === 'string' ? (p['workspace'].trim() || DEFAULT_WORKSPACE_ID) : DEFAULT_WORKSPACE_ID;
+    workbenchId = typeof p['workbench'] === 'string' ? (p['workbench'].trim() || DEFAULT_WORKBENCH_ID) : DEFAULT_WORKBENCH_ID;
     render();
     // Restore focus to the previously selected catalog row when detail closes.
     if (prevSel && !selectedId && tab === 'catalog') {
@@ -839,11 +1135,11 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     if (selectedId) syncTopbar();
   }, { passive: true, signal: ctx.signal });
   const unsubParams = ctx.params.subscribe(applyParams);
-  let lastPin: unknown = null, lastCanUnpin: unknown = null;
+  let lastPin: unknown = null, lastUnpin: unknown = null, lastCanUnpin: unknown = null;
   const stopSnap = effect(() => {
-    const s = hub.snapshot.value, p = host?.nav?.pinned.value, u = host?.nav?.canUnpin.value;
-    if (s === lastSnap && p === lastPin && u === lastCanUnpin) return;
-    lastPin = p; lastCanUnpin = u;
+    const s = hub.snapshot.value, p = host?.nav?.pinned.value, np = host?.nav?.unpinned?.value, u = host?.nav?.canUnpin.value;
+    if (s === lastSnap && p === lastPin && np === lastUnpin && u === lastCanUnpin) return;
+    lastPin = p; lastUnpin = np; lastCanUnpin = u;
     untrack(render);
   });
   const stopOv = effect(() => {
@@ -854,6 +1150,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
   }, { lane: 'P0' });
 
   ctx.signal.addEventListener('abort', () => {
+    disposeDrag();
     unsubParams();
     stopSnap();
     stopOv();
@@ -863,3 +1160,5 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     page.remove();
   }, { once: true });
 }
+
+export { mountViewsCatalog as mount };

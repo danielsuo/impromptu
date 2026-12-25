@@ -41,7 +41,7 @@
           "tag": "imp-tabs",
           "slot": "main",
           "props": {
-            "variant": "workspace",
+            "variant": "workbench",
             "tablist": "hidden",
             "keepAlive": true,
             "maxKeepAlive": 6,

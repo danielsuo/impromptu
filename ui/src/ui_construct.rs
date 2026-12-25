@@ -61,7 +61,7 @@ impl UiConstructStage {
     }
 }
 
-/// Where the constructing pane should open in the workspace.
+/// Where the constructing pane should open in the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiConstructTarget {
@@ -409,6 +409,7 @@ fn compile_stage_document_and_patches(
         let opts = ViewCompileOptions {
             source_snapshots: snapshot_store_sources(store, verified),
             rpc_payloads: BTreeMap::new(),
+            param_overrides: BTreeMap::new(),
             doc_id_override: Some(doc_id),
             root_id_override: Some("root".to_string()),
         };
@@ -640,7 +641,7 @@ pub struct UiConstructGraduation {
     pub staged_for_approval: bool,
     pub instance_id: String,
     pub surface: String,
-    pub workspace_id: String,
+    pub workbench_id: String,
     pub ring: String,
     pub tainted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,31 +743,7 @@ pub(crate) fn clamp_view_spec_value_read_only(spec: &Value, mark_tainted: bool) 
         });
     }
     if let Some(atoms) = out.get_mut("atoms").and_then(Value::as_array_mut) {
-        atoms.retain_mut(|atom| {
-            let Some(aobj) = atom.as_object_mut() else {
-                return true;
-            };
-            if matches!(
-                aobj.get("kind").and_then(Value::as_str),
-                Some("button" | "confirm_gate")
-            ) {
-                return aobj
-                    .get("action_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| kept_actions.contains(id));
-            }
-            if let Some(ra) = aobj.get_mut("row_actions").and_then(Value::as_array_mut) {
-                ra.retain(|v| v.as_str().is_some_and(|id| kept_actions.contains(id)));
-            }
-            if aobj
-                .get("move_action")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !kept_actions.contains(id))
-            {
-                aobj.remove("move_action");
-            }
-            true
-        });
+        clamp_atoms_read_only(atoms, &kept_actions);
         if atoms.is_empty() {
             atoms.push(json!({
                 "kind": "text",
@@ -777,6 +754,70 @@ pub(crate) fn clamp_view_spec_value_read_only(spec: &Value, mark_tainted: bool) 
         }
     }
     Value::Object(out)
+}
+
+pub(crate) fn clamp_atoms_read_only(atoms: &mut Vec<Value>, kept_actions: &BTreeSet<String>) {
+    atoms.retain_mut(|atom| {
+        let Some(aobj) = atom.as_object_mut() else { return true };
+        match aobj.get("kind").and_then(Value::as_str) {
+            Some("button" | "confirm_gate") => {
+                return aobj
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| kept_actions.contains(id));
+            }
+            Some("action_bar") => {
+                let Some(items) = aobj.get_mut("items").and_then(Value::as_array_mut) else {
+                    return false;
+                };
+                items.retain(|it| {
+                    it.get("action_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| kept_actions.contains(id))
+                });
+                return !items.is_empty();
+            }
+            Some("section") => {
+                let Some(kids) = aobj.get_mut("atoms").and_then(Value::as_array_mut) else {
+                    return false;
+                };
+                clamp_atoms_read_only(kids, kept_actions);
+                return !kids.is_empty();
+            }
+            Some("tabs") => {
+                let Some(tabs) = aobj.get_mut("tabs").and_then(Value::as_array_mut) else {
+                    return false;
+                };
+                tabs.retain_mut(|t| {
+                    let Some(kids) = t.get_mut("atoms").and_then(Value::as_array_mut) else {
+                        return false;
+                    };
+                    clamp_atoms_read_only(kids, kept_actions);
+                    !kids.is_empty()
+                });
+                if tabs.is_empty() {
+                    return false;
+                }
+                let first = tabs[0].get("id").and_then(Value::as_str).map(str::to_string);
+                let ids: BTreeSet<String> = tabs
+                    .iter()
+                    .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                if aobj.get("default_tab").and_then(Value::as_str).is_some_and(|d| !ids.contains(d)) {
+                    if let Some(f) = first { aobj.insert("default_tab".into(), json!(f)); }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(ra) = aobj.get_mut("row_actions").and_then(Value::as_array_mut) {
+            ra.retain(|v| v.as_str().is_some_and(|id| kept_actions.contains(id)));
+        }
+        if aobj.get("move_action").and_then(Value::as_str).is_some_and(|id| !kept_actions.contains(id)) {
+            aobj.remove("move_action");
+        }
+        true
+    });
 }
 
 /// Captures the graduation input for a `stage = "live"` snapshot (if applicable) without
@@ -1235,7 +1276,7 @@ pub fn ui_construct_tool_spec() -> Value {
                 "target": {
                     "type": "string",
                     "enum": ["split", "tab"],
-                    "description": "Open in a split pane alongside current work (`split`, default) or a workspace tab (`tab`)."
+                    "description": "Open in a split pane alongside current work (`split`, default) or a workbench tab (`tab`)."
                 }
             }
         }

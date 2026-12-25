@@ -2,31 +2,20 @@
 // @generated
 import {attachDrivable as u} from '../core/drivable.js';
 import {attachFloating as a,computeFloatingPosition as f,resolveSafeWorkRect as c} from '../core/floating.js';
-import {attachRovingFocus as h,getResponderChain as p,isEditableElement as d,isElementInert as i,isElementVisible as v,pushFocusScope as m,setAnchorOwner as r} from '../core/focus.js';
+import {attachRovingFocus as h,getResponderChain as p,isEditableElement as d,isElementInert as s,isElementVisible as v,pushFocusScope as m,setAnchorOwner as r} from '../core/focus.js';
 import {formatChord as g} from '../core/key.js';
 import {presence as y} from '../core/motion.js';
 import {attachPress as l} from '../core/press.js';
+import {createBoolSignal as t,isEsc,isRtl as i,isTopEsc as b,stampEsc as w,topOff as n,topOn,upgradeProps as k} from './scroll_helpers.js';
 const e=':scope > [role="menuitem"],:scope > [role="menuitemcheckbox"],:scope > [role="menuitemradio"]';
 const o=`:is(${e}):not([disabled])`;
-let b=0;
-const w=(e,p)=>e.id||(e.id=`imp-${p}-${++b}`);
-const k=(e)=>{try{if(e.showPopover&&!e.matches(':popover-open'))
-e.showPopover();}catch{}};
-const n=(e)=>{try{if(e.hidePopover&&e.matches(':popover-open'))
-e.hidePopover();}catch{}};
-const x=(e)=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
-const t=Symbol.for('imp.overlay.escSeq');
-const j=(e)=>{const g=globalThis;e.dataset['impEsc']=String((g[t]=(g[t]??0)+1));};
-const q=(r)=>!i(r)&&!Array.from(r.ownerDocument.querySelectorAll('[data-imp-esc]')).some((p)=>p!==r&&!i(p)&&Number(p.dataset['impEsc'])>Number(r.dataset['impEsc']));
-const s=(e)=>(e.closest('[dir]')?.getAttribute('dir')?.toLowerCase()??e.ownerDocument.defaultView?.getComputedStyle?.(e).direction)==='rtl';
-const z=()=>{let v=false;const s=new Set();return{get value(){return v},peek: ()=>v,set(n){if(v!==n){v=n;s.forEach((f)=>f(v));}},subscribe(f){s.add(f);return()=>{s.delete(f);}}}};
-const E=(e,t)=>{const r=e;for(const k of t)
-if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}};
-const T=(i,s,o)=>{const n=new AbortController(),e={capture: true,signal: n.signal};let r;const t=()=>{clearTimeout(r);n.abort();};o?.addEventListener('abort',t,{once: true,signal: n.signal});i.addEventListener('click',(e)=>{t();if(e.target instanceof Element&&e.target.closest('[data-imp-preserve-overlays]'))
+let x=0;
+const j=(e,p)=>e.id||(e.id=`imp-${p}-${++x}`);
+const q=(i,s,o)=>{const n=new AbortController(),e={capture: true,signal: n.signal};let r;const t=()=>{clearTimeout(r);n.abort();};o?.addEventListener('abort',t,{once: true,signal: n.signal});i.addEventListener('click',(e)=>{t();if(e.target instanceof Element&&e.target.closest('[data-imp-preserve-overlays]'))
 return;e.preventDefault();e.stopImmediatePropagation();},e);i.addEventListener('pointerup',(e)=>{if(e.pointerId===s){e.stopPropagation();clearTimeout(r);r=setTimeout(t,400);}},e);i.addEventListener('pointercancel',(e)=>{if(e.pointerId===s)
 t();},e);i.addEventListener('pointerdown',(e)=>{if(e.isPrimary||e.pointerId===s)
 t();},e);i.addEventListener('keydown',t,e);i.defaultView?.addEventListener('blur',t,{signal: n.signal});};
-export class ImpMenu extends HTMLElement{static observedAttributes=['open','anchor','placement','trigger','disabled','loading'];_items=[];_anchorEl=null;_pt=null;_keys=null;_ac=null;_itemAc=null;_trigAc=null;_scopeAc=null;_floatAc=null;_sub=null;_parent=null;_drv=null;_sync=false;_sig=z();get items(){return this._items}
+export class ImpMenu extends HTMLElement{static observedAttributes=['open','anchor','placement','trigger','disabled','loading'];_items=[];_anchorEl=null;_pt=null;_keys=null;_ac=null;_itemAc=null;_trigAc=null;_scopeAc=null;_floatAc=null;_sub=null;_parent=null;_drv=null;_sync=false;_sig=t();get items(){return this._items}
 set items(v){this._items=Array.isArray(v)?[...v]:[];if(this._ac)
 this._render();this._drv?.bumpEpoch();}
 get open(){return this.hasAttribute('open');}
@@ -51,7 +40,7 @@ get keyEngine(){return this._keys}
 set keyEngine(v){this._keys=v;if(this._ac)
 this._render();}
 get activeSubmenu(){return this._sub?.el??null}
-connectedCallback(){E(this,['items','anchor','contextPoint','keyEngine','placement','trigger','disabled','loading','open']);this._ac?.abort();const t=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','menu');w(this,'menu');if(this.loading)
+connectedCallback(){k(this,['items','anchor','contextPoint','keyEngine','placement','trigger','disabled','loading','open']);this._ac?.abort();const t=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','menu');j(this,'menu');if(this.loading)
 this.setAttribute('aria-busy','true');this._sig.set(false);y(this,this._sig,{keepAlive: true,onExited: ()=>{if(!this.open){this._floatAc?.abort();this._floatAc=null;n(this);if(this._parent)
 this.remove();}},signal: t.signal});h(this,{selector: e,orientation: 'vertical',loop: true,typeahead: true,signal: t.signal});this.addEventListener('keydown',(e)=>this._onKey(e),{signal: t.signal});for(const e of['pointerdown','click'])
 this.addEventListener(e,(e)=>e.stopPropagation(),{signal: t.signal});if(!this._parent)
@@ -115,27 +104,27 @@ if(t.kind==='radio')
 return{list: n.map((x)=>(x.kind==='radio'&&x.group===t.group?{...x,checked: x.id===e}:x)),item: {...t,checked: true}};return{list: [...n],item: t}}}
 return null}
 _openSub(t,n){if(this._sub?.id===t.id&&this._sub.el.open){this._sub.el.querySelector(o)?.focus({preventScroll: true});return}
-this._closeSub();const e=this.ownerDocument.createElement('imp-menu');e._parent=this;e._keys=this._root()._keys;e.placement='end-start';e.setAttribute('aria-label',t.label);if(s(this))
+this._closeSub();const e=this.ownerDocument.createElement('imp-menu');e._parent=this;e._keys=this._root()._keys;e.placement='end-start';e.setAttribute('aria-label',t.label);if(i(this))
 e.setAttribute('dir','rtl');(this.closest('dialog[open]')??this._resolveAnchor()?.closest('dialog[open]')??this.ownerDocument.body).append(e);e.items=t.items;n.setAttribute('aria-expanded','true');n.setAttribute('aria-controls',e.id);this._sub={el: e,btn: n,id: t.id};e.show(n);}
 _closeSub(t=false){if(!this._sub)
 return;const{el: e,btn}=this._sub;this._sub=null;btn.setAttribute('aria-expanded','false');if(t||!e.open){n(e);e.remove();}else e.hide();}
 _onKey(e){if(e.isComposing||e.keyCode===229||e.altKey||e.ctrlKey||e.metaKey)
 return;if(e.key==='Tab'){this._root().hide();return}
 if(e.defaultPrevented)
-return;const[t,n]=s(this)?['ArrowLeft','ArrowRight']:['ArrowRight','ArrowLeft'];if(e.key===t){const n=e.target instanceof HTMLButtonElement?e.target:this.ownerDocument.activeElement;const t=n instanceof HTMLButtonElement&&n.parentElement===this?n:null;const r=t?this._items.find((x)=>x.kind==='submenu'&&x.id===t.dataset['itemId']&&!x.disabled):undefined;if(r&&t){e.preventDefault();e.stopPropagation();this._openSub(r,t);}}else if(e.key===n&&this._parent){e.preventDefault();e.stopPropagation();this._parent._closeSub();}}
+return;const[t,n]=i(this)?['ArrowLeft','ArrowRight']:['ArrowRight','ArrowLeft'];if(e.key===t){const n=e.target instanceof HTMLButtonElement?e.target:this.ownerDocument.activeElement;const t=n instanceof HTMLButtonElement&&n.parentElement===this?n:null;const r=t?this._items.find((x)=>x.kind==='submenu'&&x.id===t.dataset['itemId']&&!x.disabled):undefined;if(r&&t){e.preventDefault();e.stopPropagation();this._openSub(r,t);}}else if(e.key===n&&this._parent){e.preventDefault();e.stopPropagation();this._parent._closeSub();}}
 _place(){this._floatAc?.abort();const[n,t]=[(this._floatAc=new AbortController()),this._resolveAnchor()];if(t)
-r(this,t);if(this._pt){const e=()=>{const{x,y}=this._pt;Object.assign(this.style,{position: 'fixed',inset: 'auto',margin: '0',left: '0px',top: '0px',maxInlineSize: '',maxBlockSize: ''});const p=f({anchorRect: {x,y,width: 0,height: 0,top: y,right: x,bottom: y,left: x},floatingSize: {width: this.offsetWidth,height: this.offsetHeight},safeRect: c(t??this),placement: this.placement,offset: 2,rtl: s(this)});Object.assign(this.style,{left: `${p.x}px`,top: `${p.y}px`,maxInlineSize: `${p.maxWidth}px`,maxBlockSize: `${p.maxHeight}px`});this.style.setProperty('--imp-transform-origin',p.transformOrigin);this.dataset['placement']=p.placement;this.dataset['side']=p.side};e();this.ownerDocument.defaultView?.addEventListener('resize',e,{passive: true,signal: n.signal});}else if(t){if(!this._parent)
+r(this,t);if(this._pt){const e=()=>{const{x,y}=this._pt;Object.assign(this.style,{position: 'fixed',inset: 'auto',margin: '0',left: '0px',top: '0px',maxInlineSize: '',maxBlockSize: ''});const p=f({anchorRect: {x,y,width: 0,height: 0,top: y,right: x,bottom: y,left: x},floatingSize: {width: this.offsetWidth,height: this.offsetHeight},safeRect: c(t??this),placement: this.placement,offset: 2,rtl: i(this)});Object.assign(this.style,{left: `${p.x}px`,top: `${p.y}px`,maxInlineSize: `${p.maxWidth}px`,maxBlockSize: `${p.maxHeight}px`});this.style.setProperty('--imp-transform-origin',p.transformOrigin);this.dataset['placement']=p.placement;this.dataset['side']=p.side};e();this.ownerDocument.defaultView?.addEventListener('resize',e,{passive: true,signal: n.signal});}else if(t){if(!this._parent)
 t.setAttribute('aria-expanded','true');a(t,this,{placement: this.placement,offset: this._parent?4:6,flip: true,shift: true,signal: n.signal});}}
 _setOpen(e,t,n=false){if((e&&this.disabled)||e===this.open)
 return;this._sync=true;this.toggleAttribute('open',e);this._sync=false;if(this._ac){if(e)
 this._activate(n);else this._deactivate();}
 this._drv?.bumpEpoch();if(t){this.dispatchEvent(new CustomEvent('imp-open-change',{detail: {open: e},bubbles: true,composed: true}));if(!e)
 this.dispatchEvent(new CustomEvent('imp-close',{bubbles: true,composed: true}));}}
-_activate(r=false){this._scopeAc?.abort();const t=(this._scopeAc=new AbortController());this.hidden=false;this.inert=false;k(this);this._place();this._sig.set(true);this.style.pointerEvents='';const n=()=>{if(this._parent)
-this._parent._closeSub();else this.hide();};const e=r&&!this._parent&&!this._pt?this._resolveAnchor():null;if(e&&e.tabIndex>=0&&!e.hasAttribute('disabled')&&this.ownerDocument.activeElement!==e&&!i(e)&&!d(e)&&v(e))
-e.focus({preventScroll: true});m(this,{layer: 'popover',trap: false,modal: false,restoreFocus: true,initialFocus: ()=>this.querySelector(o)??this,onDismiss: n,signal: t.signal});j(this);this.ownerDocument.addEventListener('keydown',(e)=>{if(x(e)&&this.open&&!this._sub?.el.open&&q(this)){e.preventDefault();e.stopImmediatePropagation();n();}},{signal: t.signal});if(!this._parent)
+_activate(r=false){this._scopeAc?.abort();const t=(this._scopeAc=new AbortController());this.hidden=false;this.inert=false;topOn(this);this._place();this._sig.set(true);this.style.pointerEvents='';const n=()=>{if(this._parent)
+this._parent._closeSub();else this.hide();};const e=r&&!this._parent&&!this._pt?this._resolveAnchor():null;if(e&&e.tabIndex>=0&&!e.hasAttribute('disabled')&&this.ownerDocument.activeElement!==e&&!s(e)&&!d(e)&&v(e))
+e.focus({preventScroll: true});m(this,{layer: 'popover',trap: false,modal: false,restoreFocus: true,initialFocus: ()=>this.querySelector(o)??this,onDismiss: n,signal: t.signal});w(this);this.ownerDocument.addEventListener('keydown',(e)=>{if(isEsc(e)&&this.open&&!this._sub?.el.open&&b(this)){e.preventDefault();e.stopImmediatePropagation();n();}},{signal: t.signal});if(!this._parent)
 this.ownerDocument.addEventListener('pointerdown',(e)=>{const t=e.target instanceof Element?e.target:null;if(!t||t.closest('[data-imp-preserve-overlays]')||this.contains(t)||this._resolveAnchor()?.contains(t)||p(t).includes(this))
-return;if(!i(this)&&e.button<=0){e.preventDefault();e.stopPropagation();T(this.ownerDocument,e.pointerId,this._ac?.signal??null);}
+return;if(!s(this)&&e.button<=0){e.preventDefault();e.stopPropagation();q(this.ownerDocument,e.pointerId,this._ac?.signal??null);}
 this.hide();},{capture: true,signal: t.signal});}
 _deactivate(){delete this.dataset['impEsc'];this._closeSub();const a=this._resolveAnchor();if(a&&!this._parent)
 a.setAttribute('aria-expanded','false');this._scopeAc?.abort();this._scopeAc=null;this._sig.set(false);}}

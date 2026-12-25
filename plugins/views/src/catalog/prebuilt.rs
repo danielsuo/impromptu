@@ -221,7 +221,7 @@ fn derive_view_spec_metadata(
                     enum_values: None,
                     min: None,
                     max: None,
-                    url: None,
+                    url: pdef.get("url").and_then(Value::as_bool),
                     label: Some(name.replace('_', " ")),
                     description: None,
                 },
@@ -339,31 +339,35 @@ fn derive_view_spec_metadata(
                     description: None,
                 });
                 push_cap("state.read");
-            } else if let Some(method) = src
-                .pointer("/rpc/method")
+            } else if let Some(ep) = src
+                .pointer("/rpc/endpoint")
+                .or_else(|| src.pointer("/rpc/method"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                shared_reads.push(SharedSourceRef {
-                    kind: SharedSourceKind::Rpc,
-                    tags: None,
-                    table: None,
-                    edge_kind: None,
-                    path: None,
-                    endpoint: Some(method.to_string()),
-                    store_id: None,
-                    description: None,
-                });
+                if !shared_reads.iter().any(|sr| sr.kind == SharedSourceKind::Rpc && sr.endpoint.as_deref() == Some(ep)) {
+                    shared_reads.push(SharedSourceRef {
+                        kind: SharedSourceKind::Rpc,
+                        tags: None,
+                        table: None,
+                        edge_kind: None,
+                        path: None,
+                        endpoint: Some(ep.to_string()),
+                        store_id: None,
+                        description: None,
+                    });
+                }
             }
         }
     }
-    if shared_reads.is_empty() {
-        for c in &caps {
-            if let Some(sc) = c.strip_prefix("state.read:") {
-                let sc = sc.trim().trim_end_matches(":*");
-                if !sc.is_empty() && sc != "*" && !reads.iter().any(|r| r == sc) {
-                    reads.push(sc.to_string());
+    let add_shared_from_caps = shared_reads.is_empty();
+    for c in &caps {
+        if let Some(sc) = c.strip_prefix("state.read:") {
+            let sc = sc.trim().trim_end_matches(":*");
+            if !sc.is_empty() && sc != "*" && !reads.iter().any(|r| r == sc) {
+                reads.push(sc.to_string());
+                if add_shared_from_caps {
                     shared_reads.push(SharedSourceRef {
                         kind: SharedSourceKind::Nodes,
                         tags: Some(vec![sc.to_string()]),
@@ -426,28 +430,60 @@ fn clamp_raw_view_spec_for_taint(spec: &mut Value) {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     if let Some(atoms) = obj.get_mut("atoms").and_then(Value::as_array_mut) {
-        atoms.retain(|a| {
-            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-            if matches!(kind, "button" | "confirm_gate") {
-                return a
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| kept.contains(id));
-            }
-            true
-        });
-        for a in atoms.iter_mut() {
-            if let Some(ao) = a.as_object_mut() {
-                if ao
-                    .get("row_action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !kept.contains(id))
-                {
-                    ao.remove("row_action");
-                }
-            }
+        clamp_atoms_for_taint(atoms, &kept);
+        if atoms.is_empty() {
+            atoms.push(json!({
+                "kind": "text",
+                "id": "read-only-notice",
+                "variant": "muted",
+                "template": "Read-only view: mutating actions were removed."
+            }));
         }
     }
+}
+
+fn clamp_atoms_for_taint(atoms: &mut Vec<Value>, kept: &BTreeSet<String>) {
+    atoms.retain_mut(|a| {
+        let Some(ao) = a.as_object_mut() else { return true };
+        match ao.get("kind").and_then(Value::as_str) {
+            Some("button" | "confirm_gate") => {
+                return ao.get("action_id").and_then(Value::as_str).is_some_and(|id| kept.contains(id));
+            }
+            Some("action_bar") => {
+                let Some(items) = ao.get_mut("items").and_then(Value::as_array_mut) else { return false };
+                items.retain(|it| it.get("action_id").and_then(Value::as_str).is_some_and(|id| kept.contains(id)));
+                return !items.is_empty();
+            }
+            Some("section") => {
+                let Some(kids) = ao.get_mut("atoms").and_then(Value::as_array_mut) else { return false };
+                clamp_atoms_for_taint(kids, kept);
+                return !kids.is_empty();
+            }
+            Some("tabs") => {
+                let Some(tabs) = ao.get_mut("tabs").and_then(Value::as_array_mut) else { return false };
+                tabs.retain_mut(|t| {
+                    let Some(kids) = t.get_mut("atoms").and_then(Value::as_array_mut) else { return false };
+                    clamp_atoms_for_taint(kids, kept);
+                    !kids.is_empty()
+                });
+                if tabs.is_empty() { return false; }
+                let first = tabs[0].get("id").and_then(Value::as_str).map(str::to_string);
+                let ids: BTreeSet<String> = tabs.iter().filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+                if ao.get("default_tab").and_then(Value::as_str).is_some_and(|d| !ids.contains(d)) {
+                    if let Some(f) = first { ao.insert("default_tab".into(), json!(f)); }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(ra) = ao.get_mut("row_actions").and_then(Value::as_array_mut) {
+            ra.retain(|v| v.as_str().is_some_and(|id| kept.contains(id)));
+        }
+        if ao.get("move_action").and_then(Value::as_str).is_some_and(|id| !kept.contains(id)) {
+            ao.remove("move_action");
+        }
+        true
+    });
 }
 
 fn verify_and_build_declarative_class(
@@ -604,7 +640,8 @@ fn parse_declarative_file(
     if !rel.ends_with(".json") {
         return Err(format!("declarative spec '{rel}' must be a .json file"));
     }
-    serde_json::from_str::<Value>(&raw).map_err(|e| format!("malformed JSON in '{rel}': {e}"))
+    crate::validate::parse_json_strict_no_dups(&raw)
+        .map_err(|e| format!("malformed JSON in '{rel}': {e}"))
 }
 
 fn collect_confined_view_json_files(
@@ -686,6 +723,137 @@ pub(super) fn project_plugin_prebuilt_views(
     let norm_prefix = format!("{}.", inp.name.trim().to_ascii_lowercase().replace('-', "_"));
     let has_dir = !inp.dir.as_os_str().is_empty();
     let mut consumed_specs = BTreeSet::new();
+
+    // 0. Manifest-declared `[[ui.views]]` (`origin = "plugin"`, `imp.view@1` or `imp.doc@1`).
+    if let Some(ui) = inp.ui {
+        for (idx, raw_decl) in ui.views.iter().take(MAX_PLUGIN_VIEW_FILES).enumerate() {
+            let decl = match serde_json::from_value::<RawUiViewDecl>(raw_decl.clone()) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[impromptu-views] warning: skipping invalid [[ui.views]][{idx}] in '{}': {e}", inp.name);
+                    continue;
+                }
+            };
+            let slug = decl.id.trim();
+            let sref = decl.spec_ref.trim();
+            let pdm = match decl.paradigm.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("imp.view@1") {
+                "imp.view@1" => ViewParadigm::ImpViewV1,
+                "imp.doc@1" => ViewParadigm::ImpDocV1,
+                other => {
+                    eprintln!("[impromptu-views] warning: skipping [[ui.views]] '{slug}' in '{}': unsupported paradigm '{other}'", inp.name);
+                    continue;
+                }
+            };
+            if !is_valid_slug(slug) || sref.is_empty() || !sref.ends_with(".json") {
+                eprintln!("[impromptu-views] warning: skipping invalid [[ui.views]] '{slug}' ('{sref}') in '{}'", inp.name);
+                continue;
+            }
+            let norm_sref = if sref.starts_with("ui/") || sref.starts_with("assets/") || sref.starts_with("widgets/") {
+                sref.to_string()
+            } else {
+                format!("assets/{sref}")
+            };
+            consumed_specs.insert(sref.to_string());
+            consumed_specs.insert(norm_sref.clone());
+            if !has_dir {
+                continue;
+            }
+            let page_target = decl.page.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if page_target == Some(PLUGIN_NAME) && inp.name == PLUGIN_NAME {
+                continue;
+            }
+            let spec = match parse_declarative_file(inp.dir, &norm_sref, pdm, watched) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[impromptu-views] warning: skipping invalid [[ui.views]] '{sref}' in '{}': {e}", inp.name);
+                    continue;
+                }
+            };
+            let mut surfs = Vec::new();
+            for s in &decl.surfaces {
+                let parsed = match s.trim() {
+                    "inline" => Some(ViewSurface::Inline),
+                    "split" => Some(ViewSurface::Split),
+                    "pane" => Some(ViewSurface::Pane),
+                    "grid" => Some(ViewSurface::Grid),
+                    "page" => Some(ViewSurface::Page),
+                    "glance" => Some(ViewSurface::Glance),
+                    _ => None,
+                };
+                if let Some(vs) = parsed {
+                    if !surfs.contains(&vs) { surfs.push(vs); }
+                }
+            }
+            if surfs.is_empty() {
+                surfs = ViewSurface::default_supported().to_vec();
+            }
+            let slot = match decl.default_size_slot.as_deref().map(str::trim) {
+                Some("sm") => SizeSlot::Sm,
+                Some("md") => SizeSlot::Md,
+                Some("lg") => SizeSlot::Lg,
+                _ if page_target.is_some() => SizeSlot::Lg,
+                _ => SizeSlot::Md,
+            };
+            let (cid, eff_slug, page_idx) = if let Some(pid) = page_target {
+                let target_cid = format!("{}.{pid}", inp.name);
+                let Some(i) = classes.iter().position(|r| r.class.id == target_cid && r.class.page.is_some()) else {
+                    eprintln!("[impromptu-views] warning: skipping [[ui.views]] '{slug}' in '{}': unknown page '{pid}'", inp.name);
+                    continue;
+                };
+                (target_cid, pid.to_string(), Some(i))
+            } else {
+                let mut tmp_ids = claimed_ids.clone();
+                let Some((c, s)) = claim_plugin_slug(inp.name, &[Some(slug.to_string())], &mut tmp_ids) else {
+                    continue;
+                };
+                (c, s, None)
+            };
+            let title_ov = spec
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| decl.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            match verify_and_build_declarative_class(DeclarativeClassInput {
+                class_id: &cid,
+                slug: &eff_slug,
+                plugin: Some(inp.name),
+                owner: &owner,
+                origin: ViewOrigin::Plugin,
+                ring: inp.ring,
+                widgets_granted: inp.widgets_granted,
+                paradigm: pdm,
+                spec,
+                title_override: title_ov.as_deref(),
+                description: decl.description.as_deref(),
+                icon: decl.icon.as_deref(),
+                extra_caps: None,
+                disk_mirror_path: None,
+                supported_surfaces: surfs,
+                default_size_slot: slot,
+            }) {
+                Ok(mut rec) => {
+                    if let Some(i) = page_idx {
+                        if let Some(mut pg) = classes[i].class.page.clone() {
+                            let ps = pdm.as_str().to_string();
+                            if !pg.representations.contains(&ps) {
+                                pg.representations.push(ps);
+                            }
+                            rec.class.page = Some(pg);
+                        }
+                        for (k, v) in classes[i].class.params_schema.clone() {
+                            rec.class.params_schema.entry(k).or_insert(v);
+                        }
+                        classes[i] = rec;
+                    } else {
+                        claimed_ids.insert(cid);
+                        classes.push(rec);
+                    }
+                }
+                Err(e) => eprintln!("[impromptu-views] warning: skipping invalid [[ui.views]] '{sref}' in '{}': {e}", inp.name),
+            }
+        }
+    }
 
     // 1. Declarative `spec_ref` representations and standalone non-chrome `[[ui.blocks]]`.
     if let Some(ui) = inp.ui {

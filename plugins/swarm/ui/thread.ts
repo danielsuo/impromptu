@@ -11,7 +11,7 @@ import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
-import { type ImpFeed, defineFeed } from '@imp/components/feed.js';
+import { type FeedScrollState, type ImpFeed, defineFeed } from '@imp/components/feed.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
 import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
@@ -26,6 +26,7 @@ import {
   clearHydratedThreads,
   createHistoryPager,
   createHttpHistoryApi,
+  lookupHydratedNode,
   mergeHistoryEdges,
   mergeHistoryNodes,
   recordHydratedThread,
@@ -102,6 +103,7 @@ import {
   acquireThreadReadStore,
   countUnreadThreadReplies,
   hasAnyActiveTurn,
+  readForkParentHandle,
 } from './message_status.js';
 import {
   acquireActivityPreviewStore,
@@ -113,7 +115,7 @@ import {
   syncMountedFeedActivity,
 } from './activity_preview.js';
 import { bindThreadProvenance } from './provenance.js';
-import { openSurfaceQueries } from './bus.js';
+import { isSideQuestionNode, openSurfaceQueries, resolveBranchReturn } from './bus.js';
 import { bindLiveHistory } from './history_cache.js';
 import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
 import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
@@ -165,6 +167,7 @@ export interface ThreadOmniboxContext {
 
 /** Returns a concise human thread title when explicitly provided on the root node, else `'Thread'`. */
 export function resolveThreadHeaderTitle(rootNode: NodeRecord | null | undefined): string {
+  if (isSideQuestionNode(rootNode)) return 'Side question';
   const body = rootNode?.body;
   if (body && typeof body === 'object' && !Array.isArray(body)) {
     const rec = body as Readonly<Record<string, unknown>>;
@@ -407,6 +410,9 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     let latestKnowledge: ReadonlyMap<string, KnowledgeDoc> = new Map();
     let currentRootId = '';
     let currentRequestedId = '';
+    let currentIsSq = false;
+    let pendingScroll: FeedScrollState | null = null;
+    const savedScrolls = new Map<string, FeedScrollState>();
     let lastOpenedThread = '';
     let lastContextKey = '';
     let lastRowsRef: readonly StreamRow[] | null = null;
@@ -467,7 +473,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     };
 
     const positionOnOpen = (firstUnreadKey: string | null): boolean => {
-      const ok = positionThreadOnOpen(feed, firstUnreadKey, BOTTOM_THRESHOLD_PX);
+      const ok = pendingScroll
+        ? (isPaneVisible() && (feed.restoreScroll(pendingScroll) || positionThreadOnOpen(feed, firstUnreadKey, BOTTOM_THRESHOLD_PX)))
+        : positionThreadOnOpen(feed, firstUnreadKey, BOTTOM_THRESHOLD_PX);
+      if (ok) pendingScroll = null;
       pendingInitialPosition = !ok;
       pendingFirstUnreadKey = ok ? null : firstUnreadKey;
       return ok;
@@ -478,6 +487,16 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const closing = currentRootId || currentRequestedId;
       if (!closing) return '';
       skipAbortRestore = true;
+      const ret = resolveBranchReturn(bus, closing, threadProjection.peek()?.rootNode);
+      if (ret) {
+        bus.restoreFocusTo.value = null;
+        if (ret['view'] && ret['view'] !== 'chat') {
+          void Promise.resolve(ctx.dispatch('workbench.navigate', ret)).catch(() => {});
+        } else {
+          navigateSwarm(doc, bus, ctx, ret);
+        }
+        return closing;
+      }
       if (restoreFocus) bus.restoreFocusTo.value = closing;
       navigateSwarm(doc, bus, ctx, { view: 'chat', thread: '' });
       return closing;
@@ -673,11 +692,14 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const graph = projectStoreGraph(nodes, edges, { outbox, selfId });
       const target = graph.messagesById.get(threadId) ?? null;
       const hydratedRoot = hd.rootId ? (graph.messagesById.get(hd.rootId) ?? null) : null;
-      const rootMsg = target
-        ? (target.rootId ? (graph.messagesById.get(target.rootId) ?? hydratedRoot ?? target) : target)
-        : hydratedRoot;
-      const unresolvedReplyRoot = Boolean(target && target.rootId && !graph.messagesById.has(target.rootId) && !hydratedRoot);
-      const rootNode = rootMsg ? msgNodes.find((n) => n.id === rootMsg.id) : undefined;
+      const cid = target?.rootId || hd.rootId || threadId;
+      const cn = msgNodes.find((n) => n.id === cid) ?? (ctx.state.node?.(cid).value as NodeRecord | undefined) ?? lookupHydratedNode(bus, cid);
+      const brNode = cn && !cn.deleted && cn.tags.includes('branch') ? cn : undefined;
+      const rootMsg = brNode
+        ? (graph.repliesByRoot.get(brNode.id)?.[0] ?? null)
+        : (target ? (target.rootId ? (graph.messagesById.get(target.rootId) ?? hydratedRoot ?? target) : target) : hydratedRoot);
+      const unresolvedReplyRoot = !brNode && Boolean(target && target.rootId && !graph.messagesById.has(target.rootId) && !hydratedRoot);
+      const rootNode = brNode ?? (rootMsg ? msgNodes.find((n) => n.id === rootMsg.id) : undefined);
       return {
         threadId,
         graph,
@@ -706,6 +728,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       if (!proj) {
         return {
           open: false,
+          isSq: false,
           requestedId: '',
           rootId: '',
           rootChannel: activeChannel,
@@ -735,14 +758,24 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const resolvedChannel = rootMsg
         ? resolveMessageChannel(rootMsg, registered, routedAbout, userChannels)
         : (activeChannel || MAIN_CHANNEL);
-      const rootChannel = rootMsg && resolvedChannel === MAIN_CHANNEL && hydratedChannel && hydratedChannel !== MAIN_CHANNEL
+      const isBranch = Boolean(rootNode?.tags.includes('branch'));
+      const isSq = isSideQuestionNode(rootNode);
+      const oc = isBranch && typeof rootNode!.body['origin_channel'] === 'string' ? rootNode!.body['origin_channel'] : '';
+      const rootChannel = oc || (rootMsg && resolvedChannel === MAIN_CHANNEL && hydratedChannel && hydratedChannel !== MAIN_CHANNEL
         ? hydratedChannel
-        : resolvedChannel;
+        : resolvedChannel);
       const isOffline = syncPhase === 'offline' || completeness === 'stale-offline';
-      const rootId = rootMsg?.id ?? threadId;
+      const rootId = isBranch ? rootNode!.id : (rootMsg?.id ?? threadId);
       const title = resolveThreadHeaderTitle(rootNode);
       const rawReplies = graph.repliesByRoot.get(rootId) ?? [];
-      const replies = filterRepliesForRoot(rootChannel, rawReplies, registered);
+      const baseReplies = isBranch ? rawReplies.slice(1) : filterRepliesForRoot(rootChannel, rawReplies, registered);
+      const fold = (m: GraphMessage): GraphMessage => {
+        if (m.authorKind !== 'agent') return m;
+        const a = actorsQuery.value.items.find((n) => n.id === `agent:${m.author}` || n.id === m.author);
+        const p = (a && readForkParentHandle(a)) || /^(?:agent:)?([a-z0-9][a-z0-9_-]*)-f-[0-9a-f]+$/i.exec(m.author)?.[1];
+        return p ? { ...m, author: p } : m;
+      };
+      const replies = isSq ? baseReplies.map(fold) : baseReplies;
       const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
       const canAuto = shouldAutoFetchHistory(hs, queryHasMore, queryNextCursor, completeness === 'complete', stalled)
         || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache);
@@ -761,6 +794,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const streaming = replies.length > 0 && replies[replies.length - 1]!.status === 'streaming';
       return {
         open: true,
+        isSq,
         requestedId: threadId,
         rootId,
         rootChannel,
@@ -897,9 +931,21 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       history.setScope(hScope);
       const vm = viewModel.value;
       if (!inChatSig.value) readStore.setPinnedOpen(pinOwner, '');
+      if (currentRootId && currentRootId !== vm.rootId && vm.open) {
+        const s = !feed.hidden ? feed.saveScroll() : null;
+        if (s) {
+          savedScrolls.set(currentRootId, s);
+          if (savedScrolls.size > 32) savedScrolls.delete(savedScrolls.keys().next().value!);
+        }
+        pendingScroll = currentIsSq ? (savedScrolls.get(vm.rootId) ?? null) : null;
+        if (currentIsSq) savedScrolls.delete(vm.rootId);
+      } else if (!vm.open) {
+        pendingScroll = null;
+      }
       latestKnowledge = vm.knowledge;
       currentRootId = vm.rootId;
       currentRequestedId = vm.requestedId;
+      currentIsSq = vm.isSq;
 
       const ctxKey = vm.open ? vm.rootId : '';
       if (ctxKey !== lastContextKey) {
@@ -1156,7 +1202,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         edges: anyActive
           ? collectGraphEdges(ctx.state, [], actors, undefined, mountOpts.getEdges, live ? bus.liveEdges.value : undefined)
           : [],
-        nodeLists: [taskQuery.value.items, rq ? rq.value.items : []],
+        nodeLists: [taskQuery.value.items, rq ? rq.value.items : [], ...(threadProjection.peek()?.rootNode ? [([threadProjection.peek()!.rootNode!])] : [])],
         state: ctx.state,
         nowMs,
         previousByThread: latestActivityByThread,

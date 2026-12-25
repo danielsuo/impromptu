@@ -1,6 +1,7 @@
 //! Unit tests for `ui/src/api_tasks.rs`.
 
 use super::*;
+use crate::tasks_cache::{TasksCacheKey, TasksValidateInput};
 use crate::device_auth::{
     DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS,
 };
@@ -645,7 +646,7 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(r_sum_hb.status, 304);
     let s2 = stats_for_store(&db_path);
     assert_eq!(s2.builds, 2, "ignorable events must not rebuild: {s2:?}");
-    assert!(s2.event_hits >= s1.event_hits + 2);
+    assert!(s2.fast_hits + s2.event_hits >= s1.fast_hits + s1.event_hits + 2, "s1={s1:?} s2={s2:?}");
 
     // Silent out-of-band SQLite write (same `db_file_stamp` bump with unchanged `head_seq` as a
     // daemon-side `advance_after_cursor`, which `RpcStoreBackend` does not forward over RPC)
@@ -670,10 +671,10 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(r_after.status, 304);
     let s3 = stats_for_store(&db_path);
     assert_eq!(s3.builds, 2, "silent same-head_seq write must not rebuild: {s3:?}");
-    assert!(s3.event_hits > s2.event_hits);
+    assert!(s3.fast_hits + s3.event_hits > s2.fast_hits + s2.event_hits, "s2={s2:?} s3={s3:?}");
 
-    // Watched stall-candidate actor heartbeat rebuilds both `/api/tasks/summary` (304 while
-    // still working so `needs_you_counts.stalled` stays consistent) and `/api/tasks` (200).
+    // Watched stall-candidate actor status/tool change invalidates both `/api/tasks/summary` and
+    // `/api/tasks` (preserving `needs_you_counts.stalled` consistency), settling back to `304`.
     put_node(
         &store,
         "agent:worker-stalled",
@@ -684,7 +685,14 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
         }),
     );
     let r_sum_st = raw_http(addr, "GET", sum_url, &[("If-None-Match", &sum_etag)], None).await;
-    assert_eq!(r_sum_st.status, 304);
+    assert_eq!(r_sum_st.status, 200);
+    let sum_st_etag = header_val(&r_sum_st.headers, "etag").unwrap().to_string();
+    assert_ne!(sum_st_etag, sum_etag);
+    assert_eq!(stats_for_store(&db_path).builds, 3);
+    assert_eq!(
+        raw_http(addr, "GET", sum_url, &[("If-None-Match", &sum_st_etag)], None).await.status,
+        304
+    );
     assert_eq!(stats_for_store(&db_path).builds, 3);
     let r_list_st = raw_http(addr, "GET", list_url, &[("If-None-Match", &list_etag)], None).await;
     assert_eq!(r_list_st.status, 200);

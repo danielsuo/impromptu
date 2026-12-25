@@ -1747,3 +1747,298 @@ async fn r1_fail_clean_fail_preserves_snooze_and_held_open_pending_and_report_co
     let (r9, a9) = run_at(snooze_until + 10_000, 309).await;
     assert_eq!((r9.triage_emitted, r9.triage_resolved, a9.len()), (0, 3, 3));
 }
+
+#[tokio::test]
+async fn views_action_relays_flywheel_triage_cas_external_door_and_multistore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let views_dir = tmp.path().join("views-plugin");
+    let sec_dir = tmp.path().join("secondary");
+    std::fs::create_dir_all(&views_dir).unwrap();
+    std::fs::create_dir_all(&sec_dir).unwrap();
+    std::fs::write(
+        views_dir.join("plugin.toml"),
+        "name = \"views\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"impromptu-views\"]\nscope = \"store\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.views]
+enabled = true
+
+[plugins.flywheel]
+enabled = true
+
+[[plugins.flywheel.executors]]
+id = "impromptu"
+label = "Impromptu"
+kind = "impromptu"
+
+[[plugins.flywheel.executors]]
+id = "ExternalRunner"
+label = "ExternalRunner"
+kind = "external"
+
+[[plugins.flywheel.sources]]
+id = "github_issues"
+label = "GitHub Issues"
+kind = "github_issues"
+repo = "org/repo"
+"#,
+    )
+    .unwrap();
+
+    let sec_db = sec_dir.join("store.db");
+    let sec_store = impromptu_store::open_store_path(&sec_db).unwrap();
+    let s_local = seed_binding(
+        &sec_store,
+        SeedSpec {
+            source_name: "github_issues",
+            source_item_id: "201",
+            item_kind: SourceItemKind::Issue,
+            author: "alice",
+            title: "Secondary local issue",
+            body: "Local fix",
+            url: None,
+            head_sha: None,
+            snapshot_id: None,
+        },
+    );
+    let mut s_ext_pending = seed_binding(
+        &sec_store,
+        SeedSpec {
+            source_name: "github_issues",
+            source_item_id: "202",
+            item_kind: SourceItemKind::Issue,
+            author: "bob",
+            title: "Secondary external pending",
+            body: "External dispatch",
+            url: None,
+            head_sha: None,
+            snapshot_id: None,
+        },
+    );
+    s_ext_pending.executor_name = Some("ExternalRunner".to_string());
+    commit_binding_cas(&sec_store, &Caller::new("flywheel"), &s_ext_pending, None, None).unwrap();
+
+    let mut s_ext_active = seed_binding(
+        &sec_store,
+        SeedSpec {
+            source_name: "github_issues",
+            source_item_id: "203",
+            item_kind: SourceItemKind::Issue,
+            author: "carol",
+            title: "Secondary external active",
+            body: "Already running externally",
+            url: None,
+            head_sha: None,
+            snapshot_id: None,
+        },
+    );
+    s_ext_active.executor_name = Some("ExternalRunner".to_string());
+    s_ext_active.execution_id = Some("ext-run-203".to_string());
+    s_ext_active.triage_state = TriageState::Accepted {
+        accepted_by: "human:owner".to_string(),
+        accepted_at: epoch_now_ms(),
+        accepted_revision: s_ext_active.revision_fingerprint.clone(),
+    };
+    commit_binding_cas(&sec_store, &Caller::new("flywheel"), &s_ext_active, None, None).unwrap();
+
+    let mut p_local = None;
+    let (u, _p_db, p_store) = Ui::start_seeded(
+        "views_fw_triage_primary.db",
+        |s, _| {
+            p_local = Some(seed_binding(
+                s,
+                SeedSpec {
+                    source_name: "github_issues",
+                    source_item_id: "101",
+                    item_kind: SourceItemKind::Issue,
+                    author: "dana",
+                    title: "Primary local issue",
+                    body: "Primary fix",
+                    url: None,
+                    head_sha: None,
+                    snapshot_id: None,
+                },
+            ));
+        },
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.auth_token = Some("views-fw-secret".to_string());
+            cfg.plugin_roots.push(views_dir.clone());
+            cfg = cfg
+                .with_store("secondary", &sec_db)
+                .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "flywheel",
+                    assets: impromptu_flywheel::EMBEDDED_UI_ASSETS,
+                }]);
+            cfg = with_flywheel_plugin(tmp.path(), cfg);
+            let fw_dir = tmp.path().join("flywheel-plugin");
+            cfg.plugin_roots.retain(|p| p != &fw_dir);
+            cfg.builtin_plugin_roots.push(fw_dir);
+            cfg
+        },
+    )
+    .await;
+    let p_local = p_local.unwrap();
+    let orig = format!("http://127.0.0.1:{}", u.addr.port());
+    let get_hdrs = [("Authorization", "Bearer views-fw-secret")];
+    let post_hdrs = [
+        ("Authorization", "Bearer views-fw-secret"),
+        ("Origin", orig.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+
+    // Wait for real flywheel OOP plugin to become ready.
+    for _ in 0..80 {
+        let r = raw_http(u.addr, "GET", "/api/flywheel/triage?store_id=secondary", &get_hdrs, None).await;
+        if r.status == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Real shipped flywheel.view.json renders secondary's expected_revision and binds it on all 4 triage commands.
+    let ren = http_json_with_headers(
+        u.addr,
+        "GET",
+        "/api/views/render?class_id=flywheel.flywheel&store_id=secondary",
+        &get_hdrs,
+        None,
+        200,
+    )
+    .await;
+    let cmds = ren.pointer("/ui_document/commands").and_then(Value::as_array).unwrap();
+    for cid in ["act.triage_accept", "act.triage_defer", "act.triage_reject", "act.triage_reopen"] {
+        let cmd = cmds.iter().find(|c| c["id"] == cid).unwrap_or_else(|| panic!("missing {cid}"));
+        assert_eq!(
+            cmd.pointer("/op/call/args/expected_revision/$ref"),
+            Some(&json!("form.selected.expected_revision")),
+            "{cid} must bind expected_revision: {cmd}",
+        );
+    }
+    let attn = ren.pointer("/ui_document/form/src_attention/default").and_then(Value::as_array).unwrap();
+    let row = attn.iter().find(|r| r["binding_id"] == s_local.binding_id).expect("s_local in secondary render");
+    let rendered_rev = row["expected_revision"].as_str().expect("expected_revision on attention row").to_string();
+    assert_eq!(rendered_rev, s_local.revision_fingerprint);
+
+    // Missing and stale expected_revision fail closed (400 / 409) without server-side auto-fill.
+    let missing = raw_http(
+        u.addr,
+        "POST",
+        "/api/views/action?store_id=secondary",
+        &post_hdrs,
+        Some(&json!({
+            "class_id": "flywheel.flywheel", "method": "flywheel.triage.accept", "door": "two-way",
+            "args": { "binding_id": s_local.binding_id },
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(missing.status, 400, "{}", missing.body());
+    let stale = http_json_with_headers(
+        u.addr,
+        "POST",
+        "/api/views/action?store_id=secondary",
+        &post_hdrs,
+        Some(&json!({
+            "class_id": "flywheel.flywheel", "method": "flywheel.triage.accept", "door": "two-way",
+            "args": { "binding_id": s_local.binding_id, "expected_revision": "stale-rev" },
+        })),
+        409,
+    )
+    .await;
+    assert_eq!(stale["code"], "revision_conflict");
+
+    // All 4 triage actions succeed end-to-end on secondary using the rendered expected_revision.
+    for (act, expect_state) in [
+        ("defer", "deferred"),
+        ("reopen", "pending"),
+        ("reject", "rejected"),
+        ("reopen", "pending"),
+        ("accept", "accepted"),
+    ] {
+        let out = http_json_with_headers(
+            u.addr,
+            "POST",
+            "/api/views/action?store_id=secondary",
+            &post_hdrs,
+            Some(&json!({
+                "class_id": "flywheel.flywheel",
+                "method": format!("flywheel.triage.{act}"),
+                "door": "two-way",
+                "args": { "binding_id": s_local.binding_id, "expected_revision": rendered_rev },
+            })),
+            200,
+        )
+        .await;
+        assert_eq!(out["item"]["triage_status"], expect_state, "{act}: {out}");
+        assert_eq!(
+            load_binding_node(&sec_store, &s_local.binding_id).unwrap().unwrap().1.triage_state.status_str(),
+            expect_state,
+        );
+    }
+    assert_eq!(
+        load_binding_node(&p_store, &p_local.binding_id).unwrap().unwrap().1.triage_state.status_str(),
+        "pending",
+    );
+
+    // External-executor accept and active reject block unconfirmed/offline two-way and succeed when confirmed one-way.
+    for (method, bid, rev, before, after) in [
+        ("flywheel.triage.accept", &s_ext_pending.binding_id, &s_ext_pending.revision_fingerprint, "pending", "accepted"),
+        ("flywheel.triage.reject", &s_ext_active.binding_id, &s_ext_active.revision_fingerprint, "accepted", "rejected"),
+    ] {
+        let off = raw_http(
+            u.addr, "POST", "/api/views/action?store_id=secondary", &post_hdrs,
+            Some(&json!({
+                "class_id": "flywheel.flywheel", "method": method, "door": "two-way", "offline": true,
+                "args": { "binding_id": bid, "expected_revision": rev },
+            }).to_string()),
+        ).await;
+        assert_eq!(off.status, 403, "{method} offline: {}", off.body());
+        assert!(off.body().contains("E_OFFLINE_ONE_WAY"), "{}", off.body());
+
+        let tw = raw_http(
+            u.addr, "POST", "/api/views/action?store_id=secondary", &post_hdrs,
+            Some(&json!({
+                "class_id": "flywheel.flywheel", "method": method, "door": "two-way",
+                "args": { "binding_id": bid, "expected_revision": rev },
+            }).to_string()),
+        ).await;
+        assert_eq!(tw.status, 403, "{method} two-way: {}", tw.body());
+        assert!(tw.body().contains("E_CAPABILITY_DENIED"), "{}", tw.body());
+        assert_eq!(load_binding_node(&sec_store, bid).unwrap().unwrap().1.triage_state.status_str(), before);
+
+        let ok = http_json_with_headers(
+            u.addr, "POST", "/api/views/action?store_id=secondary", &post_hdrs,
+            Some(&json!({
+                "class_id": "flywheel.flywheel", "method": method, "door": "one-way", "confirmed": true,
+                "args": { "binding_id": bid, "expected_revision": rev },
+            })),
+            200,
+        ).await;
+        assert_eq!(ok["receipt"]["door"], "one_way", "{method}: {ok}");
+        assert_eq!(load_binding_node(&sec_store, bid).unwrap().unwrap().1.triage_state.status_str(), after);
+    }
+
+    // Switching active store to secondary still routes explicit ?store_id=default action to primary.
+    let sw = raw_http(
+        u.addr, "POST", "/api/store", &post_hdrs,
+        Some(&json!({ "path": sec_db.to_string_lossy() }).to_string()),
+    ).await;
+    assert_eq!(sw.status, 200, "switch store: {}", sw.body());
+    let p_def = http_json_with_headers(
+        u.addr, "POST", "/api/views/action?store_id=default", &post_hdrs,
+        Some(&json!({
+            "class_id": "flywheel.flywheel", "method": "flywheel.triage.defer", "door": "two-way",
+            "args": { "binding_id": p_local.binding_id, "expected_revision": p_local.revision_fingerprint },
+        })),
+        200,
+    ).await;
+    assert_eq!(p_def["item"]["triage_status"], "deferred");
+    assert_eq!(
+        load_binding_node(&p_store, &p_local.binding_id).unwrap().unwrap().1.triage_state.status_str(),
+        "deferred",
+    );
+}

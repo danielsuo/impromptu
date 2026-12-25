@@ -724,40 +724,70 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(collapsed.hintKeys.length, 1);
     assert.match(collapsed.hintKeys[0]!, /^imp\.wb\.v2:[^:]+:rail$/);
 
-    // Collapsed rail shows end-placed tooltips on hover.
+    // Collapsed rail opens end-placed aux hover popover for views declaring `hover` (suppressing
+    // duplicate tooltip) and keeps end-placed tooltips on hover for slots without a hover aux view.
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 400 });
     await sleep(100);
     await hoverSelector('#imp-wb-btn-settings');
     await sleep(500);
-    const settingsTip = await ev<{
-      open: boolean; placement: string | null; text: string | null;
+    const settingsAux = await ev<{
+      popOpen: boolean; tipOpen: boolean; tipPlacement: string | null; tipText: string | null;
       chord: string | null; kbd: string | null; title: string | null;
       keyShortcuts: string | null; slot: number; left: number; railRight: number;
     }>(`
       const btn = document.getElementById('imp-wb-btn-settings');
       const tip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-btn-settings"]');
-      const tr = tip.getBoundingClientRect();
+      const pop = document.querySelector('#pane-rail imp-popover[data-aux-for="settings"]');
+      const pr = pop ? pop.getBoundingClientRect() : { left: 0 };
       return {
-        open: tip.hasAttribute('open'),
-        placement: tip.getAttribute('placement'),
-        text: tip.getAttribute('text'),
+        popOpen: Boolean(pop && pop.hasAttribute('open')),
+        tipOpen: tip.hasAttribute('open'),
+        tipPlacement: tip.getAttribute('placement'),
+        tipText: tip.getAttribute('text'),
         chord: tip.getAttribute('chord'),
         kbd: tip.querySelector('.imp-tooltip-kbd')?.textContent ?? null,
         title: btn.getAttribute('title'),
         keyShortcuts: btn.getAttribute('aria-keyshortcuts'),
         slot: window.__impWorkbench.nav.pinned.peek().indexOf('settings') + 1,
+        left: pr.left,
+        railRight: document.getElementById('pane-rail').getBoundingClientRect().right,
+      };
+    `);
+    assert.equal(settingsAux.popOpen, true, 'collapsed rail opens Settings hover aux popover');
+    assert.equal(settingsAux.tipOpen, false, 'duplicate Settings tooltip stays suppressed while aux popover is open');
+    assert.equal(settingsAux.tipPlacement, 'end');
+    assert.equal(settingsAux.tipText, 'Settings');
+    assert.equal(settingsAux.chord, `Mod+${settingsAux.slot}`);
+    assert.equal(settingsAux.kbd, `Ctrl+${settingsAux.slot}`);
+    assert.equal(settingsAux.title, null, 'collapsed rail avoids duplicate native title alongside imp-tooltip');
+    assert.equal(settingsAux.keyShortcuts, `Control+${settingsAux.slot}`);
+    assert.ok(settingsAux.left >= settingsAux.railRight - 1, `end aux popover left=${settingsAux.left} railRight=${settingsAux.railRight}`);
+
+    await ev(`
+      window.__unregPlainTip = window.__impWorkbench.registerPlugin({
+        plugin: 'demo-plain',
+        chrome: [{ id: 'demo.plain', plugin: 'demo-plain', region: 'bottom-nav', order: 58, icon: 'bookmark', label: 'Bookmarks', ariaLabel: 'Bookmarks', action: { kind: 'command', commandId: 'workbench.refresh' } }],
+      });
+      await new Promise((r) => requestAnimationFrame(r));
+    `);
+    await hoverSelector('button[data-slot-id="demo.plain"]');
+    await sleep(500);
+    const plainTip = await ev<{ open: boolean; placement: string | null; text: string | null; left: number; railRight: number }>(`
+      const btn = document.querySelector('#pane-rail button[data-slot-id="demo.plain"]');
+      const tip = document.querySelector('#pane-rail imp-tooltip[anchor="' + btn.id + '"]');
+      const tr = tip.getBoundingClientRect();
+      return {
+        open: tip.hasAttribute('open'),
+        placement: tip.getAttribute('placement'),
+        text: tip.getAttribute('text'),
         left: tr.left,
         railRight: document.getElementById('pane-rail').getBoundingClientRect().right,
       };
     `);
-    assert.equal(settingsTip.open, true, 'collapsed rail opens tooltip on hover');
-    assert.equal(settingsTip.placement, 'end');
-    assert.equal(settingsTip.text, 'Settings');
-    assert.equal(settingsTip.chord, `Mod+${settingsTip.slot}`);
-    assert.equal(settingsTip.kbd, `Ctrl+${settingsTip.slot}`);
-    assert.equal(settingsTip.title, null, 'collapsed rail avoids duplicate native title alongside imp-tooltip');
-    assert.equal(settingsTip.keyShortcuts, `Control+${settingsTip.slot}`);
-    assert.ok(settingsTip.left >= settingsTip.railRight - 4, `end tooltip left=${settingsTip.left} railRight=${settingsTip.railRight}`);
+    assert.equal(plainTip.open, true, 'collapsed rail opens tooltip on hover for slot without aux hover');
+    assert.equal(plainTip.placement, 'end');
+    assert.equal(plainTip.text, 'Bookmarks');
+    assert.ok(plainTip.left >= plainTip.railRight - 4, `end tooltip left=${plainTip.left} railRight=${plainTip.railRight}`);
     await shot('collapsed_tooltip_1440x900_dark.png');
 
     await hoverSelector('#imp-wb-rail-toggle');
@@ -778,6 +808,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.ok(Math.abs(toggleTipOpen.gapX - 8) <= 1, `collapsed toggle tooltip gapX=${toggleTipOpen.gapX}`);
     assert.ok(toggleTipOpen.dCy <= 4, `collapsed toggle tooltip dCy=${toggleTipOpen.dCy}`);
     await shot('t372_1440x900_collapsed_toggle_tip_dark.png');
+    await ev(`window.__unregPlainTip?.(); delete window.__unregPlainTip; await new Promise((r) => requestAnimationFrame(r));`);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 400 });
 
     // Persists across view switches.

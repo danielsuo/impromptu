@@ -1,7 +1,14 @@
 // Code-fence-safe message token parsing, aux/artifact resolution & strict-CSP frame payloads.
-import {isInsideUrl, maskCodeAndEmbeds, maskCodeSpans} from './mention_mask.js';
+import {
+  MENTION_RE_SRC,
+  extractMentions,
+  isInsideUrl,
+  maskCodeAndEmbeds,
+  maskCodeSpans,
+  normalizeMentionMatch,
+} from '@imp/components/omnibox_search.js';
 
-export {maskCodeSpans};
+export { extractMentions, maskCodeSpans };
 export {
   type AttachmentThumbWidth,
   type MessageAttachment,
@@ -49,15 +56,9 @@ export function formatAuthorDisplay(raw: string, viewerName?: string): string {
 
 export const MIN_INLINE_FRAME_PX = 48;
 export const MAX_INLINE_FRAME_PX = 720;
-export const MAX_INLINE_HTML_BYTES = 196_608;
+const MAX_INLINE_HTML_BYTES = 196_608;
 export const SWARM_MENTIONS_PROVIDER_ID = 'swarm.omnibox.mentions' as const;
-export const MENTION_TRIGGER_RE = /(?:^|[\s(])@([a-z0-9._:-]*)$/i;
-const MAX_MENTION_LEN = 96;
-const MENTION_LEAD_SRC = '(^|[^a-zA-Z0-9._%+/=:&?#@\\\\-])';
-const MENTION_BODY_SRC = '(role:[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)';
-const MENTION_TAIL_SRC = '(?![a-zA-Z0-9._@-])';
-const MENTION_RE_SRC = `${MENTION_LEAD_SRC}@${MENTION_BODY_SRC}${MENTION_TAIL_SRC}`;
-const TRAILING_MENTION_PUNCT_RE = /[.,;:!?)-]+$/;
+const MENTION_TRIGGER_RE = /(?:^|[\s(])@([a-z0-9._:-]*)$/i;
 
 export type KnowledgeKind =
   | 'doc' | 'report' | 'plot' | 'dataset' | 'snapshot' | 'decision' | 'runbook' | 'note' | 'artifact';
@@ -105,7 +106,7 @@ export type InlineToken =
 const AUX_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 /** Matches raw internal message, post, thread, or Store node IDs hidden from thread titles and footer ref chips. */
-export const RAW_INTERNAL_ID_RE = /^(?:node|msg|post|thread)[-_][a-z0-9._-]+$/i;
+export const RAW_INTERNAL_ID_RE = /^(?:node|msg|post|thread|branch)[-_][a-z0-9._-]+$/i;
 const STYLE_ATTR_RE = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 const ON_ATTR_RE = /\son[a-z][a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi;
 
@@ -309,39 +310,6 @@ export function isSelfMentionTarget(raw: string, selfId?: string): boolean {
     return Boolean(h) && (h === self || isGenericHumanHandle(h));
   }
   return !/[@:]/.test(s) && s.toLowerCase() === self;
-}
-
-function normalizeMentionMatch(
-  raw: string,
-  text: string,
-  endIdx: number,
-): { readonly target: string; readonly isRole: boolean; readonly trail: string } | null {
-  if (raw.length === 4 && raw.toLowerCase() === 'role' && text[endIdx] === ':') return null;
-  const clean = raw.replace(TRAILING_MENTION_PUNCT_RE, '');
-  if (!clean || clean.length > MAX_MENTION_LEN) return null;
-  const isRole = clean.toLowerCase().startsWith('role:');
-  if (isRole && (clean.length <= 5 || !/[a-z0-9]/i.test(clean[5]!))) return null;
-  if (text[endIdx] === ':') {
-    let k = endIdx + 1;
-    while (k < text.length && (text[k] === '.' || text[k] === ':' || text[k] === '-')) k++;
-    if (k < text.length && /[a-z0-9_]/i.test(text[k]!)) return null;
-  }
-  return { target: isRole ? clean.toLowerCase() : clean, isRole, trail: raw.slice(clean.length) };
-}
-
-/** Extracts unique `@agent` and `@role:<name>` targets outside code spans/fences, URLs, HTML `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>`. */
-export function extractMentions(text: string): readonly string[] {
-  if (!text.includes('@')) return [];
-  const masked = maskCodeAndEmbeds(text);
-  if (!masked.includes('@')) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const sp of splitMentionSpans(masked, true)) {
-    if (sp.kind !== 'mention') continue;
-    const key = sp.target.toLowerCase();
-    if (!seen.has(key)) { seen.add(key); out.push(sp.target); }
-  }
-  return out;
 }
 
 /** Extracts unique `aux://<id>` and `artifact://<id>` citations outside code spans/fences and `<html-*>` blocks. */

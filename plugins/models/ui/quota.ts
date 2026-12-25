@@ -1,7 +1,7 @@
-// Capability-driven #/quota view: inline Slots (default) & Models endpoints tabs + <imp-models-quota-drawer>.
+// Capability-driven shared-slot Quota view: compact 5-metric slot cards, historical <imp-plot> & <imp-models-quota-drawer>.
 
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
-import { formatNumber } from '@imp/core/format';
+import { MISSING_VALUE } from '@imp/core/format';
 import { movePaneElement } from '@imp/core/layout';
 import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion';
 import { signal as createSignal, untrack } from '@imp/core/reactive';
@@ -12,6 +12,7 @@ import { defineIcon } from '@imp/components/icon';
 import { type ImpInput, type InputValueDetail, defineInput } from '@imp/components/input';
 import { defineMeter } from '@imp/components/meter';
 import { type PageSearchItem, isPlainEscape, registerPageSearch } from '@imp/components/omnibox_search';
+import { type ImpPlot, definePlot } from '@imp/components/plot';
 import '@imp/components/select';
 import type { ImpSelect, SelectOption } from '@imp/components/select';
 import { defineSkeleton } from '@imp/components/skeleton';
@@ -19,22 +20,9 @@ import { type ImpStateCard, defineStateCard } from '@imp/components/state_card';
 import { type ImpTabs, type TabsChangeDetail, defineTabs } from '@imp/components/tabs';
 import {
   type ImpModelsQuotaDrawer,
-  type ModelSetDefaultDetail,
   acquireQuotaDetailDock,
   defineModelsQuotaDrawer,
 } from './quota_drawer';
-import {
-  type ModelEndpointRow,
-  type ModelEndpointsSummary,
-  type ModelVisibilityFilter,
-  QUOTA_SEARCH_TAGS,
-  collectModelEndpointSearchTags,
-  filterModelEndpoints,
-  modelEndpointsSignature,
-  projectModelEndpoints,
-  renderModelEndpointsPanel,
-  summarizeModelEndpoints,
-} from './quota_endpoints';
 import {
   patchSlotGuardrailsAges,
   renderSlotGuardrailsPanel,
@@ -46,17 +34,30 @@ import {
   type QuotaScopeFilter,
   type QuotaSnapshot,
   type QuotaWindowId,
+  type SlotMetricKey,
   DEFAULT_QUOTA_WINDOW,
+  SLOT_METRIC_KEYS,
+  SLOT_METRIC_META,
   evaluateQuotaRisk,
   normalizeScopeFilter,
   normalizeWindowId,
 } from './quota_model';
 import {
+  type QuotaPlotSpec,
   type QuotaRouteState,
+  type SlotPlotSeriesMode,
+  DEFAULT_SLOT_PLOT_DIM,
+  DEFAULT_SLOT_PLOT_SERIES,
+  QUOTA_SEARCH_TAGS,
+  buildQuotaPlotSpec,
+  collectSlotSearchTags,
   filterQuotaBuckets,
   formatQuotaRoute,
+  normalizeSlotMetricKey,
+  normalizeSlotPlotSeries,
   parseQuotaParams,
   parseQuotaRoute,
+  sortSharedSlotBuckets,
 } from './quota_query';
 import type { QuotaNavigateDetail, QuotaRefreshDetail } from './quota_pill';
 
@@ -65,28 +66,72 @@ export { type QuotaRouteState, formatQuotaRoute, parseQuotaParams, parseQuotaRou
 export const IMP_MODELS_QUOTA_VIEW_TAG = 'imp-models-quota-view' as const;
 const OFF_MSG = 'Unavailable offline';
 
-type FilterEmptyMode = 'clear' | 'show-all' | 'view-models' | 'refresh';
+type FilterEmptyMode = 'clear' | 'refresh';
 
 function cssEsc(v: string): string {
   return typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&');
 }
 
-function normalizeVisibility(raw: unknown): ModelVisibilityFilter {
-  if (raw === 'configured' || raw === 'excluded' || raw === 'all') return raw;
-  return 'usable';
+function hashStr(h: number, s: string): number {
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16_777_619);
+  return h >>> 0;
 }
+
+function hashCol(h: number, col: unknown): number {
+  if (!Array.isArray(col)) return h;
+  h = Math.imul(h ^ col.length, 16_777_619);
+  for (let i = 0; i < col.length; i++) {
+    const v: unknown = col[i];
+    if (typeof v === 'number') {
+      const lo = Math.trunc(v) | 0;
+      const hi = Math.trunc(v / 4_294_967_296) | 0;
+      const fr = Math.round((v - Math.trunc(v)) * 10_000) | 0;
+      h = Math.imul(Math.imul(Math.imul(h ^ lo, 16_777_619) ^ hi, 16_777_619) ^ fr, 16_777_619);
+    } else if (typeof v === 'string') {
+      h = hashStr(h, v);
+    }
+  }
+  return h >>> 0;
+}
+
+function plotSpecSignature(spec: QuotaPlotSpec | null): string {
+  if (!spec) return 'none';
+  let h = 2_166_136_261;
+  for (const m of spec.marks) {
+    h = hashStr(h, `${m.type}\x01${m.label ?? ''}\x01${m.tone ?? ''}\x01${m.gapMs ?? ''}`);
+    const d = m.data as Readonly<Record<string, unknown>>;
+    if (m.x) h = hashCol(h, d[m.x]);
+    if (m.y) h = hashCol(h, d[m.y]);
+    if (m.series) h = hashCol(h, d[m.series]);
+  }
+  const dom = spec.y.domain ? spec.y.domain.join(',') : '';
+  return `${spec.metric}\x01${spec.dim ?? ''}\x01${spec.title}\x01${spec.pointCount}\x01${spec.y.unit ?? ''}\x01${spec.y.label ?? ''}\x01${dom}\x01${spec.marks.length}\x01${h.toString(36)}`;
+}
+
+const SLOT_DIM_TABS = Object.freeze(
+  SLOT_METRIC_KEYS.map((id) => ({ id, label: SLOT_METRIC_META[id].shortLabel })),
+);
 
 export interface QuotaWindowChangeDetail {
   readonly window: QuotaWindowId;
 }
 
-const WINDOW_OPTIONS: readonly SelectOption[] = [
-  { value: '5m', label: '5m' },
-  { value: '1h', label: '1h' },
-  { value: '6h', label: '6h' },
-  { value: '24h', label: '24h' },
-  { value: '7d', label: '7d' },
-];
+export interface QuotaHistoryRequestDetail {
+  readonly window: QuotaWindowId;
+  readonly force: boolean;
+}
+
+interface SlotHistoryRefs {
+  readonly section: HTMLElement;
+  readonly dims: ImpTabs;
+  readonly mode: ImpSelect;
+  readonly slot: ImpSelect;
+  readonly plot: ImpPlot;
+  readonly state: HTMLDivElement;
+  readonly stateText: HTMLSpanElement;
+  readonly retry: ImpButton;
+  readonly note: HTMLParagraphElement;
+}
 
 export class ImpModelsQuotaView extends ImpElement {
   static override readonly props: Readonly<Record<string, PropSpec>> = Object.freeze({
@@ -96,7 +141,9 @@ export class ImpModelsQuotaView extends ImpElement {
     offline: { kind: 'boolean' },
     error: { kind: 'string', default: '' },
     window: { kind: 'string', default: DEFAULT_QUOTA_WINDOW, values: ['5m', '1h', '6h', '24h', '7d'] },
-    scope: { kind: 'string', default: 'shared-slot', values: ['shared-slot', 'models'] },
+    scope: { kind: 'string', default: 'shared-slot', values: ['shared-slot'] },
+    historyLoading: { kind: 'boolean', attr: 'history-loading' },
+    historyError: { kind: 'string', attr: 'history-error', default: '' },
   });
 
   declare loading: boolean;
@@ -106,6 +153,8 @@ export class ImpModelsQuotaView extends ImpElement {
   declare error: string;
   declare window: QuotaWindowId;
   declare scope: QuotaScopeFilter;
+  declare historyLoading: boolean;
+  declare historyError: string;
 
   #snapshot: QuotaSnapshot = evaluateQuotaRisk({});
   #hasData = false;
@@ -113,20 +162,13 @@ export class ImpModelsQuotaView extends ImpElement {
   #loadingTimer: ReturnType<typeof setTimeout> | null = null;
   #revealed = false;
   #query = '';
-  #provider = '';
-  #visibility: ModelVisibilityFilter = 'usable';
-  #collapsedProviders = new Set<string>();
+  #plotDim: SlotMetricKey = DEFAULT_SLOT_PLOT_DIM;
+  #plotSeries: SlotPlotSeriesMode = DEFAULT_SLOT_PLOT_SERIES;
+  #plotSlot = '';
   #highlightedKey: string | null = null;
-  #highlightedModelId: string | null = null;
-  #scopeTabsSig = '';
-  #providerOptsSig = '';
-  #visibilityOptsSig = '';
   #lastInput: QuotaDataInput | null = null;
   #lastNowMs: number | undefined = undefined;
 
-  #epSnap: QuotaSnapshot | null = null;
-  #epRows: readonly ModelEndpointRow[] = [];
-  #epSummary: ModelEndpointsSummary | null = null;
   readonly #searchVersion = createSignal(0);
   readonly #searchFilter = createSignal('');
   readonly #searchActive = createSignal(false);
@@ -135,16 +177,11 @@ export class ImpModelsQuotaView extends ImpElement {
   #hasRendered = false;
   #setupSignal: AbortSignal | null = null;
   #lastViewActionsSig = '';
-  #lastTopbarTabs: { readonly value: string; readonly items: ReadonlyArray<{ readonly id: string; readonly label: string; readonly count?: string }> } | null = null;
   #topbarRefreshBtn: HTMLButtonElement | null = null;
   #barEl: HTMLElement | null = null;
   #barLeadEl: HTMLDivElement | null = null;
   #barControlsEl: HTMLDivElement | null = null;
-  #scopeTabs: ImpTabs | null = null;
   #searchInput: ImpInput | null = null;
-  #providerSelect: ImpSelect | null = null;
-  #visibilitySelect: ImpSelect | null = null;
-  #windowSelect: ImpSelect | null = null;
   #refreshBtn: ImpButton | null = null;
   #refreshLabel: HTMLSpanElement | null = null;
   #inlineErrorEl: HTMLDivElement | null = null;
@@ -157,7 +194,11 @@ export class ImpModelsQuotaView extends ImpElement {
   #stateSecondaryBtn: ImpButton | null = null;
   #contentEl: HTMLDivElement | null = null;
   #slotPanelWrap: HTMLDivElement | null = null;
-  #modelsPanelWrap: HTMLDivElement | null = null;
+  #historyWrap: HTMLDivElement | null = null;
+  #historyRefs: SlotHistoryRefs | null = null;
+  #lastHistoryModeSig = '';
+  #lastHistorySlotSig = '';
+  #lastHistoryPlotSig = '';
   #filterEmpty: ImpStateCard | null = null;
   #filterEmptyBtn: ImpButton | null = null;
   #filterEmptyLabel: HTMLSpanElement | null = null;
@@ -170,8 +211,8 @@ export class ImpModelsQuotaView extends ImpElement {
   #lastDetailCrumbSig = '';
   #lastSlotSnap: QuotaSnapshot | null = null;
   #lastSlotWindow: QuotaWindowId | '' = '';
+  #lastSlotQuery = '';
   #lastSlotSig = '';
-  #lastModelsSig = '';
   #pendingHiddenRender = false;
   #pendingDrawerSync = false;
   #hiddenObs: MutationObserver | null = null;
@@ -200,7 +241,7 @@ export class ImpModelsQuotaView extends ImpElement {
         return;
       }
       const poolReady = !pending.pool || next.buckets.length > 0;
-      const modelReady = !pending.model || next.models.length > 0;
+      const modelReady = !pending.model || (next.models.length > 0 && next.buckets.length > 0);
       if (poolReady && modelReady) this.#pendingDeepLink = null;
     }
     if (unchanged) return;
@@ -233,28 +274,38 @@ export class ImpModelsQuotaView extends ImpElement {
     this.bumpEpoch();
   }
 
-  get provider(): string {
-    return this.#provider;
+  get plotMetric(): SlotMetricKey {
+    return this.#plotDim;
   }
 
-  set provider(next: string) {
-    const v = String(next ?? '').trim();
-    if (this.#provider === v) return;
-    this.#provider = v;
-    if (this.#providerSelect && this.#providerSelect.value !== v) this.#providerSelect.value = v;
+  set plotMetric(next: SlotMetricKey) {
+    const v = normalizeSlotMetricKey(next);
+    if (this.#plotDim === v) return;
+    this.#plotDim = v;
     if (this.isConnected) this.#render();
     this.bumpEpoch();
   }
 
-  get visibility(): ModelVisibilityFilter {
-    return this.#visibility;
+  get plotSeries(): SlotPlotSeriesMode {
+    return this.#plotSeries;
   }
 
-  set visibility(next: ModelVisibilityFilter) {
-    const v = normalizeVisibility(next);
-    if (this.#visibility === v) return;
-    this.#visibility = v;
-    if (this.#visibilitySelect && this.#visibilitySelect.value !== v) this.#visibilitySelect.value = v;
+  set plotSeries(next: SlotPlotSeriesMode) {
+    const v = normalizeSlotPlotSeries(next);
+    if (this.#plotSeries === v) return;
+    this.#plotSeries = v;
+    if (this.isConnected) this.#render();
+    this.bumpEpoch();
+  }
+
+  get plotSlot(): string {
+    return this.#plotSlot;
+  }
+
+  set plotSlot(next: string) {
+    const v = String(next ?? '').trim();
+    if (this.#plotSlot === v) return;
+    this.#plotSlot = v;
     if (this.isConnected) this.#render();
     this.bumpEpoch();
   }
@@ -289,10 +340,11 @@ export class ImpModelsQuotaView extends ImpElement {
     opener: HTMLElement | null = null,
     opts?: { readonly emitRoute?: boolean },
   ): boolean {
-    const target = this.#snapshot.buckets.find((b) => b.bucketKey === bucketKey || b.bucketId === bucketKey);
+    const target = this.#snapshot.buckets.find(
+      (b) => b.scopeCategory === 'shared-slot' && (b.bucketKey === bucketKey || b.bucketId === bucketKey),
+    );
     if (!target) return false;
     this.#highlightedKey = focusModelId ? `model:${target.bucketKey}:${focusModelId}` : `pool:${target.bucketKey}`;
-    this.#highlightedModelId = focusModelId;
     this.#pendingDeepLink = null;
     if (this.isConnected) {
       const active = this.ownerDocument.activeElement;
@@ -300,17 +352,12 @@ export class ImpModelsQuotaView extends ImpElement {
         opener ??
         (active instanceof HTMLElement && this.contains(active) && !this.#drawer?.contains(active) ? active : null);
       this.#render();
-      const bSel = `[data-part="inspect-btn"][data-bucket-key="${cssEsc(target.bucketKey)}"]`;
       const post =
         pre && pre.isConnected
           ? pre
-          : (focusModelId
-              ? this.querySelector<HTMLElement>(`${bSel}[data-model-id="${cssEsc(focusModelId)}"]`) ??
-                this.querySelector<HTMLElement>(`[data-part="model-row-btn"][data-model-id="${cssEsc(focusModelId)}"]`)
-              : null) ??
-            this.querySelector<HTMLElement>(`${bSel}:not([data-model-id])`) ??
-            this.querySelector<HTMLElement>(bSel) ??
-            this.querySelector<HTMLElement>(`[data-part="slot-card"][data-bucket-key="${cssEsc(target.bucketKey)}"] [data-part="slot-title-btn"]`);
+          : this.querySelector<HTMLElement>(
+              `[data-part="slot-card"][data-bucket-key="${cssEsc(target.bucketKey)}"] [data-part="slot-title-btn"]`,
+            );
       this.#drawer?.inspect(this.#snapshot, target.bucketKey, focusModelId, post);
       this.dataset['detailOpen'] = 'true';
       this.#emitDetailBreadcrumb(target, focusModelId);
@@ -337,38 +384,35 @@ export class ImpModelsQuotaView extends ImpElement {
     const q = modelId.trim();
     if (!q) return false;
     const lower = q.toLowerCase();
-    const { rows } = this.#getEndpoints(this.#snapshot);
-    const hit = rows.find((r) => r.model.id === q || r.model.id.toLowerCase() === lower);
-    if (!hit) return false;
-    const m = hit.model;
-    const b = hit.bucket;
+    let hitBucket: ProjectedBucket | null = null;
+    let hitId = '';
+    for (const b of this.#snapshot.visibleBuckets) {
+      if (b.scopeCategory !== 'shared-slot') continue;
+      const m = b.models.find((c) => c.id === q || c.id.toLowerCase() === lower);
+      if (m) {
+        hitBucket = b;
+        hitId = m.id;
+        break;
+      }
+    }
+    if (!hitBucket) return false;
     this.#pendingDeepLink = null;
-    this.scope = 'models';
-    if (this.#provider && this.#provider.toLowerCase() !== m.provider.toLowerCase()) {
-      this.#provider = '';
-    }
-    this.#collapsedProviders.delete(m.provider);
-    if (
-      (this.#visibility === 'usable' && hit.status.isExcluded) ||
-      (this.#visibility === 'configured' && !m.inConfig) ||
-      (this.#visibility === 'excluded' && !hit.status.isExcluded && !hit.status.isDropped)
-    ) {
-      this.#visibility = 'all';
-    }
-    this.#highlightedModelId = m.id;
-    this.#highlightedKey = b ? `model:${b.bucketKey}:${m.id}` : `model:${m.id}`;
+    this.scope = 'shared-slot';
+    this.#highlightedKey = `model:${hitBucket.bucketKey}:${hitId}`;
     if (this.isConnected) {
       this.#render();
-      const rowEl = this.querySelector<HTMLElement>(`[data-part="ep-row"][data-model-id="${cssEsc(m.id)}"]`);
-      rowEl?.scrollIntoView?.({ block: 'nearest' });
-      if (opts?.openDrawer && b) {
-        this.#drawer?.inspect(this.#snapshot, b.bucketKey, m.id);
+      const cardEl = this.querySelector<HTMLElement>(
+        `[data-part="slot-card"][data-bucket-key="${cssEsc(hitBucket.bucketKey)}"]`,
+      );
+      cardEl?.scrollIntoView?.({ block: 'nearest' });
+      if (opts?.openDrawer) {
+        this.#drawer?.inspect(this.#snapshot, hitBucket.bucketKey, hitId);
         this.dataset['detailOpen'] = 'true';
         if (this.#drawer?.dataset['mobileDocked'] === 'true' && this.contains(this.#drawer)) {
           this.scrollTop = 0;
         }
       }
-      if (b) this.#emitDetailBreadcrumb(b, m.id);
+      this.#emitDetailBreadcrumb(hitBucket, hitId);
     }
     this.bumpEpoch();
     return true;
@@ -380,6 +424,9 @@ export class ImpModelsQuotaView extends ImpElement {
       const nextWin = normalizeWindowId(route.window);
       if (nextWin !== this.window) this.#changeWindow(nextWin, false);
     }
+    if (route.metric !== undefined) this.#plotDim = normalizeSlotMetricKey(route.metric);
+    if (route.series !== undefined) this.#plotSeries = normalizeSlotPlotSeries(route.series);
+    if (route.slot !== undefined) this.#plotSlot = route.slot.trim();
     if (route.query !== undefined) {
       this.#query = route.query;
       if (this.#searchInput) this.#searchInput.value = route.query;
@@ -420,7 +467,7 @@ export class ImpModelsQuotaView extends ImpElement {
     }
     if (
       (route.pool && this.#snapshot.buckets.length === 0) ||
-      (route.model && this.#snapshot.models.length === 0)
+      (route.model && (this.#snapshot.models.length === 0 || this.#snapshot.buckets.length === 0))
     ) {
       this.#pendingDeepLink = {
         ...(route.pool ? { pool: route.pool } : {}),
@@ -433,12 +480,17 @@ export class ImpModelsQuotaView extends ImpElement {
 
   clearFilters(opts?: { readonly replace?: boolean }): void {
     this.#query = '';
-    this.#provider = '';
-    this.#visibility = 'usable';
     if (this.#searchInput) this.#searchInput.value = '';
-    if (this.#providerSelect) this.#providerSelect.value = '';
-    if (this.#visibilitySelect) this.#visibilitySelect.value = 'usable';
-    if (this.isConnected) this.#render();
+    if (this.isConnected) {
+      const active = this.ownerDocument.activeElement;
+      const hadSearchFocus = Boolean(active && this.#searchInput?.contains(active));
+      this.#render();
+      if (hadSearchFocus && this.#searchInput?.hidden) {
+        const firstTab = this.querySelector<HTMLElement>('[data-part="slot-window-tabs"] [role="tab"][aria-selected="true"]');
+        if (firstTab) firstTab.focus({ preventScroll: true });
+        else this.#focusRefreshTrigger();
+      }
+    }
     this.#emitRoute(opts?.replace ? { replace: true } : undefined);
     this.bumpEpoch();
   }
@@ -449,6 +501,7 @@ export class ImpModelsQuotaView extends ImpElement {
     defineButton();
     defineInput();
     defineMeter();
+    definePlot();
     defineSkeleton();
     defineStateCard();
     defineTabs();
@@ -473,24 +526,15 @@ export class ImpModelsQuotaView extends ImpElement {
     registerPageSearch(this, {
       id: 'models.quota',
       label: 'Search Quota',
-      placeholder: 'Search quota or #tag\u2026',
+      placeholder: 'Search slots or #tag\u2026',
       version: this.#searchVersion,
       filterActive: this.#searchActive,
-      getTags: () => {
-        const { summary } = this.#getEndpoints(this.#snapshot);
-        if (summary.excluded === 0 && summary.dropped === 0) return QUOTA_SEARCH_TAGS;
-        return QUOTA_SEARCH_TAGS.map((t) =>
-          (t.tag === 'excluded' && summary.excluded > 0) || (t.tag === 'dropped' && summary.dropped > 0)
-            ? { ...t, alwaysShow: true }
-            : t,
-        );
-      },
+      getTags: () => QUOTA_SEARCH_TAGS,
       getFilter: () => this.#searchFilter.value,
       applyFilter: (q) => {
         const next = q.trim();
         this.#query = next;
         if (this.#searchInput) this.#searchInput.value = next;
-        if (next && this.scope !== 'models') this.scope = 'models';
         if (this.isConnected) this.#render();
         this.#emitRoute({ replace: true });
         this.bumpEpoch();
@@ -501,17 +545,11 @@ export class ImpModelsQuotaView extends ImpElement {
       getItems: () => this.#buildSearchItems(),
     }, signal);
 
-    this.#scopeTabs!.addEventListener(
-      'imp-change',
-      (ev) => this.#selectScope((ev as CustomEvent<TabsChangeDetail>).detail.value),
-      { signal },
-    );
-
     this.#searchInput!.addEventListener(
       'keydown',
       (ev) => {
         if (!isPlainEscape(ev, Boolean(this.#searchInput?.composing))) return;
-        if (!this.#query && !this.#provider && this.#visibility === 'usable') return;
+        if (!this.#query) return;
         ev.preventDefault();
         ev.stopPropagation();
         this.clearFilters({ replace: true });
@@ -525,35 +563,6 @@ export class ImpModelsQuotaView extends ImpElement {
         this.#query = (ev as CustomEvent<InputValueDetail>).detail.value;
         this.#render();
         this.bumpEpoch();
-      },
-      { signal },
-    );
-
-    this.#providerSelect!.addEventListener(
-      'imp-change',
-      (ev) => {
-        this.#provider = (ev as CustomEvent<{ value: string }>).detail.value;
-        this.#render();
-        this.bumpEpoch();
-      },
-      { signal },
-    );
-
-    this.#visibilitySelect!.addEventListener(
-      'imp-change',
-      (ev) => {
-        this.#visibility = normalizeVisibility((ev as CustomEvent<{ value: string }>).detail.value);
-        this.#render();
-        this.bumpEpoch();
-      },
-      { signal },
-    );
-
-    this.#windowSelect!.addEventListener(
-      'imp-change',
-      (ev) => {
-        const val = normalizeWindowId((ev as CustomEvent<{ value: string }>).detail.value);
-        this.#changeWindow(val, true);
       },
       { signal },
     );
@@ -612,6 +621,8 @@ export class ImpModelsQuotaView extends ImpElement {
       void this.error;
       void this.window;
       void this.scope;
+      void this.historyLoading;
+      void this.historyError;
       untrack(() => {
         if (this.#drawer) {
           this.#drawer.readOnly = ro;
@@ -635,8 +646,11 @@ export class ImpModelsQuotaView extends ImpElement {
         window: this.window,
         scope: this.scope,
         query: this.#query,
-        provider: this.#provider || null,
-        visibility: this.#visibility,
+        plotMetric: this.#plotDim,
+        plotSeries: this.#plotSeries,
+        plotSlot: this.#plotSlot || null,
+        historyLoading: this.historyLoading,
+        historyError: this.historyError || null,
         slotCount: this.#snapshot.scopes.sharedSlot,
         modelCount: this.#snapshot.models.length,
         poolCount: this.#snapshot.visibleBuckets.length,
@@ -646,8 +660,8 @@ export class ImpModelsQuotaView extends ImpElement {
       commands: [
         {
           id: 'quota.filter',
-          title: 'Filter quota models',
-          description: 'Sets the filter query (free text or provider:/status:/tier:/surface:/pool:/model:/config:/dropped: tokens).',
+          title: 'Filter shared slots',
+          description: 'Sets the shared-slot filter query (free text, #tag, or provider:/status:/pool:/model: tokens).',
           door: 'read',
           capabilities: ['ui.read'],
           argsSchema: {
@@ -663,15 +677,15 @@ export class ImpModelsQuotaView extends ImpElement {
         },
         {
           id: 'quota.set_scope',
-          title: 'Set quota tab',
-          description: 'Switches the Quota tab (shared-slot or models).',
+          title: 'Set quota scope',
+          description: 'Focuses the shared-slot Quota view (legacy scope values normalize to shared-slot).',
           door: 'read',
           capabilities: ['ui.read'],
           argsSchema: {
             type: 'object',
             additionalProperties: false,
             required: ['scope'],
-            properties: { scope: { type: 'string', enum: ['shared-slot', 'models'] } },
+            properties: { scope: { type: 'string', enum: ['shared-slot'] } },
           },
           run: (args) => {
             this.#selectScope(String(args['scope'] ?? ''));
@@ -694,9 +708,33 @@ export class ImpModelsQuotaView extends ImpElement {
           },
         },
         {
+          id: 'quota.set_plot',
+          title: 'Configure slot history plot',
+          description: 'Selects the plotted slot metric, series mode, or focused slot.',
+          door: 'read',
+          capabilities: ['ui.read'],
+          argsSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              metric: { type: 'string', enum: [...SLOT_METRIC_KEYS] },
+              series: { type: 'string', enum: ['guardrail', 'mine', 'pool', 'remaining'] },
+              slot: { type: 'string' },
+            },
+          },
+          run: (args) => {
+            if (args['metric'] !== undefined) this.#plotDim = normalizeSlotMetricKey(args['metric']);
+            if (args['series'] !== undefined) this.#plotSeries = normalizeSlotPlotSeries(args['series']);
+            if (typeof args['slot'] === 'string') this.#plotSlot = args['slot'].trim();
+            if (this.isConnected) this.#render();
+            this.#emitPlotRoute();
+            this.bumpEpoch();
+          },
+        },
+        {
           id: 'quota.inspect',
-          title: 'Inspect quota pool',
-          description: 'Opens the detail drawer for a quota pool (and optional member model).',
+          title: 'Inspect shared slot',
+          description: 'Opens the detail drawer for a shared-slot pool (and optional member model).',
           door: 'read',
           capabilities: ['ui.read'],
           argsSchema: {
@@ -719,7 +757,7 @@ export class ImpModelsQuotaView extends ImpElement {
         {
           id: 'quota.clear_filters',
           title: 'Clear quota filters',
-          description: 'Resets active search query, provider, and visibility filters.',
+          description: 'Resets the active shared-slot search query.',
           door: 'read',
           capabilities: ['ui.read'],
           run: () => {
@@ -751,19 +789,6 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#topbarRefreshBtn = el;
   };
 
-  readonly #onTopbarScopeChange = (id: string): void => {
-    this.#selectScope(id);
-  };
-
-  #getEndpoints(snap: QuotaSnapshot): { readonly rows: readonly ModelEndpointRow[]; readonly summary: ModelEndpointsSummary } {
-    if (this.#epSnap !== snap || !this.#epSummary) {
-      this.#epSnap = snap;
-      this.#epRows = projectModelEndpoints(snap);
-      this.#epSummary = summarizeModelEndpoints(snap, this.#epRows);
-    }
-    return { rows: this.#epRows, summary: this.#epSummary };
-  }
-
   #focusRefreshTrigger(): void {
     const top = this.#topbarRefreshBtn;
     const target = top && top.isConnected && !top.hidden && !top.disabled ? top : this.#refreshBtn;
@@ -772,8 +797,6 @@ export class ImpModelsQuotaView extends ImpElement {
 
   #selectScope(rawValue: string): void {
     const val = normalizeScopeFilter(rawValue);
-    // Single-action tab switching: always clear any prior `&focus=` / open slide-over so
-    // tapping a tab only switches the main Quota tab and never spawns/re-opens a modal.
     this.#pendingDeepLink = null;
     this.#lastAppliedDeepLinkKey = '';
     this.#emitDetailBreadcrumb(null, null);
@@ -785,16 +808,10 @@ export class ImpModelsQuotaView extends ImpElement {
     }
   }
 
-  #emitViewActions(
-    inShell: boolean,
-    busy: boolean,
-    refreshing: boolean,
-    tabs: { readonly value: string; readonly items: ReadonlyArray<{ readonly id: string; readonly label: string; readonly count?: string }> } | null,
-  ): void {
+  #emitViewActions(inShell: boolean, busy: boolean, refreshing: boolean): void {
     if (!inShell || !this.isConnected) return;
     const off = this.offline;
-    const tabsSig = tabs ? `${tabs.value}:${tabs.items.map((t) => `${t.id}=${t.label}#${t.count ?? ''}`).join('|')}` : '';
-    const sig = `${busy ? 1 : 0}:${refreshing ? 1 : 0}:${off ? 1 : 0}:${tabsSig}`;
+    const sig = `${busy ? 1 : 0}:${refreshing ? 1 : 0}:${off ? 1 : 0}`;
     if (sig === this.#lastViewActionsSig) return;
     this.#lastViewActionsSig = sig;
     const label = off ? OFF_MSG : refreshing ? 'Refreshing quota…' : 'Refresh quota';
@@ -817,27 +834,14 @@ export class ImpModelsQuotaView extends ImpElement {
             onTriggerChange: this.#onTopbarRefreshTrigger,
           },
         ],
-        tabs: tabs
-          ? {
-              ariaLabel: 'Quota view tabs',
-              value: tabs.value,
-              items: tabs.items,
-              onChange: this.#onTopbarScopeChange,
-            }
-          : null,
+        tabs: null,
       },
     }));
   }
 
-  #setFilterControlsHidden(hidden: boolean, showProvider = false): void {
-    this.#searchInput!.hidden = hidden;
-    this.#providerSelect!.hidden = hidden || !showProvider;
-    this.#visibilitySelect!.hidden = hidden;
-    this.#windowSelect!.hidden = hidden;
-  }
-
-  #syncTitlebarVisibility(inShell: boolean, hideControlsInShell: boolean): void {
-    if (this.#barControlsEl) this.#barControlsEl.hidden = inShell && hideControlsInShell;
+  #syncTitlebar(inShell: boolean, showSearch: boolean): void {
+    this.#searchInput!.hidden = !showSearch;
+    if (this.#barControlsEl) this.#barControlsEl.hidden = inShell && !showSearch;
     if (this.#barEl) {
       this.#barEl.hidden = Boolean(this.#barLeadEl?.hidden && this.#barControlsEl?.hidden);
     }
@@ -846,6 +850,11 @@ export class ImpModelsQuotaView extends ImpElement {
   #requestRefresh(): void {
     if (this.refreshing || this.offline) return;
     this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'view' });
+  }
+
+  #requestHistory(force: boolean): void {
+    if (this.offline) return;
+    this.emit<QuotaHistoryRequestDetail>('imp-quota-history-request', { window: this.window, force });
   }
 
   #changeWindow(next: QuotaWindowId, emit: boolean): void {
@@ -899,20 +908,25 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#lastDetailCrumbSig = sig;
     this.dispatchEvent(new CustomEvent('imp-workbench-detail', {
       bubbles: true,
-      detail: {
-        view: 'quota',
-        keys,
-        model: cleanModel,
-        segments,
-      },
+      detail: { view: 'quota', keys, model: cleanModel, segments },
     }));
   }
 
+  #emitPlotRoute(): void {
+    const cur = this.#routeHasFocus && this.#drawer?.open ? this.#drawer.currentBucket : null;
+    this.#emitRoute({
+      replace: true,
+      ...(cur ? { focus: cur.bucketKey, model: this.#drawer?.focusedModelId ?? null } : {}),
+    });
+  }
+
   #emitRoute(opts?: { readonly replace?: boolean; readonly focus?: string; readonly model?: string | null }): void {
-    const params: Record<string, string> = { view: 'quota' };
-    params['tab'] = this.scope === 'models' ? 'models' : 'slots';
+    const params: Record<string, string> = { view: 'quota', tab: 'slots' };
     if (this.window !== DEFAULT_QUOTA_WINDOW) params['window'] = this.window;
-    if (this.scope === 'models' && this.#query.trim()) params['q'] = this.#query.trim();
+    if (this.#plotDim !== DEFAULT_SLOT_PLOT_DIM) params['metric'] = this.#plotDim;
+    if (this.#plotSeries !== DEFAULT_SLOT_PLOT_SERIES) params['series'] = this.#plotSeries;
+    if (this.#plotSlot) params['slot'] = this.#plotSlot;
+    if (this.#query.trim()) params['q'] = this.#query.trim();
     if (opts?.focus) params['focus'] = opts.focus;
     if (opts?.model) params['model'] = opts.model;
     const url = `?${new URLSearchParams(params).toString()}`;
@@ -958,17 +972,20 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#filterEmptyBtn!.removeAttribute('aria-label');
   }
 
+  #clearHistory(): void {
+    if (this.#historyWrap) {
+      this.#historyWrap.hidden = true;
+      if (this.#historyWrap.childElementCount) this.#historyWrap.replaceChildren();
+    }
+    this.#historyRefs = null;
+    this.#lastHistoryModeSig = this.#lastHistorySlotSig = this.#lastHistoryPlotSig = '';
+  }
+
   #clearPanels(): void {
     if (this.#slotPanelWrap?.childElementCount) this.#slotPanelWrap.replaceChildren();
-    if (this.#modelsPanelWrap?.childElementCount) this.#modelsPanelWrap.replaceChildren();
-    this.#lastSlotSnap = this.#epSnap = null;
-    this.#epRows = [];
-    this.#epSummary = null;
-    this.#lastSlotWindow = this.#lastSlotSig = this.#lastModelsSig = '';
-    if (this.#providerOptsSig) {
-      this.#providerOptsSig = '';
-      this.#providerSelect!.options = [];
-    }
+    this.#lastSlotSnap = null;
+    this.#lastSlotWindow = this.#lastSlotQuery = this.#lastSlotSig = '';
+    this.#clearHistory();
     this.#hideFilterEmpty();
   }
 
@@ -1006,50 +1023,22 @@ export class ImpModelsQuotaView extends ImpElement {
       return el;
     };
 
-    // Titlebar: heading + Slots/Models tabs (standalone only; hoisted to #pane-topbar in shell)
-    // + Models filter controls + Refresh (standalone only).
+    // Titlebar: standalone heading + Refresh, plus active slot filter input when filtering.
     const bar = mk<HTMLElement>('header', 'titlebar');
     const barLead = mk<HTMLDivElement>('div', 'titlebar-lead');
     const h1 = mk<HTMLHeadingElement>('h1', 'heading');
     h1.textContent = 'Quota';
-
-    const scopeTabs = mk<ImpTabs>('imp-tabs', 'scope-tabs');
-    scopeTabs.variant = 'pill';
-    scopeTabs.tabs = [
-      { id: 'shared-slot', label: 'Slots' },
-      { id: 'models', label: 'Models' },
-    ];
-    scopeTabs.setAttribute('aria-label', 'Quota view tabs');
-    barLead.append(h1, scopeTabs);
+    barLead.append(h1);
 
     const barControls = mk<HTMLDivElement>('div', 'titlebar-controls');
-
     const search = mk<ImpInput>('imp-input', 'search');
     search.type = 'search';
     search.size = 'sm';
     search.clearable = true;
-    search.placeholder = 'Filter models or endpoints…';
-    search.setAttribute('aria-label', 'Filter models and endpoints');
+    search.placeholder = 'Filter shared slots…';
+    search.setAttribute('aria-label', 'Filter shared slots');
     if (this.#query) search.value = this.#query;
     search.hidden = true;
-
-    const mkSel = (part: string, label: string, options: readonly SelectOption[], value: string): ImpSelect => {
-      const s = mk<ImpSelect>('imp-select', part);
-      s.size = 'sm';
-      s.options = options;
-      s.value = value;
-      s.setAttribute('aria-label', label);
-      s.hidden = true;
-      return s;
-    };
-    const provSel = mkSel('provider-select', 'Filter by provider', [{ value: '', label: 'All providers' }], '');
-    const visSel = mkSel('visibility-select', 'Model visibility', [
-      { value: 'usable', label: 'Usable' },
-      { value: 'configured', label: 'In config' },
-      { value: 'excluded', label: 'Excluded' },
-      { value: 'all', label: 'All' },
-    ], this.#visibility);
-    const winSel = mkSel('window-select', 'Time window', WINDOW_OPTIONS, this.window);
 
     const refresh = mk<ImpButton>('imp-button', 'refresh');
     refresh.variant = 'outline';
@@ -1063,7 +1052,7 @@ export class ImpModelsQuotaView extends ImpElement {
     refLabel.textContent = 'Refresh';
     refresh.append(refIcon, refLabel);
 
-    barControls.append(search, provSel, visSel, winSel, refresh);
+    barControls.append(search, refresh);
     bar.append(barLead, barControls);
 
     // Non-blocking inline refresh error notice (shown only when existing telemetry stays visible).
@@ -1125,12 +1114,12 @@ export class ImpModelsQuotaView extends ImpElement {
     });
     stateCard.append(statePrimary, stateSecondary);
 
-    // Main content: Slots panel + Models endpoints panel + per-tab / filtered empty state.
+    // Main content: compact shared-slot cards + historical line plot + empty/filtered state.
     const content = mk<HTMLDivElement>('div', 'content');
     const slotPanelWrap = mk<HTMLDivElement>('div', 'slot-panel-wrap');
     slotPanelWrap.hidden = true;
-    const modelsPanelWrap = mk<HTMLDivElement>('div', 'models-panel-wrap');
-    modelsPanelWrap.hidden = true;
+    const historyWrap = mk<HTMLDivElement>('div', 'slot-history-wrap');
+    historyWrap.hidden = true;
 
     const filterEmpty = mk<ImpStateCard>('imp-state-card', 'tab-empty');
     filterEmpty.kind = 'empty';
@@ -1140,14 +1129,12 @@ export class ImpModelsQuotaView extends ImpElement {
     const filterEmptyLabel = mk<HTMLSpanElement>('span', 'tab-empty-label');
     filterEmptyBtn.append(filterEmptyLabel);
     filterEmptyBtn.addEventListener('imp-action', () => {
-      if (this.#filterEmptyMode === 'show-all') this.visibility = 'all';
-      else if (this.#filterEmptyMode === 'view-models') this.#selectScope('models');
-      else if (this.#filterEmptyMode === 'refresh') this.#requestRefresh();
+      if (this.#filterEmptyMode === 'refresh') this.#requestRefresh();
       else this.clearFilters();
     });
     filterEmpty.append(filterEmptyBtn);
 
-    content.append(slotPanelWrap, modelsPanelWrap, filterEmpty);
+    content.append(slotPanelWrap, historyWrap, filterEmpty);
 
     const drawer = doc.createElement('imp-models-quota-drawer') as ImpModelsQuotaDrawer;
 
@@ -1156,11 +1143,7 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#barEl = bar;
     this.#barLeadEl = barLead;
     this.#barControlsEl = barControls;
-    this.#scopeTabs = scopeTabs;
     this.#searchInput = search;
-    this.#providerSelect = provSel;
-    this.#visibilitySelect = visSel;
-    this.#windowSelect = winSel;
     this.#refreshBtn = refresh;
     this.#refreshLabel = refLabel;
     this.#inlineErrorEl = inlineErr;
@@ -1173,11 +1156,235 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#stateSecondaryBtn = stateSecondary;
     this.#contentEl = content;
     this.#slotPanelWrap = slotPanelWrap;
-    this.#modelsPanelWrap = modelsPanelWrap;
+    this.#historyWrap = historyWrap;
     this.#filterEmpty = filterEmpty;
     this.#filterEmptyBtn = filterEmptyBtn;
     this.#filterEmptyLabel = filterEmptyLabel;
     this.#drawer = drawer;
+  }
+
+  #ensureHistoryDom(): SlotHistoryRefs {
+    if (this.#historyRefs && this.#historyRefs.section.parentElement === this.#historyWrap) {
+      return this.#historyRefs;
+    }
+    const doc = this.ownerDocument;
+    const mk = <T extends HTMLElement>(tag: string, part: string): T => {
+      const el = doc.createElement(tag) as T;
+      el.setAttribute('data-part', part);
+      return el;
+    };
+    const section = mk<HTMLElement>('section', 'slot-history');
+    section.setAttribute('aria-label', 'Shared slot history');
+
+    const head = mk<HTMLDivElement>('div', 'slot-history-head');
+    const dims = mk<ImpTabs>('imp-tabs', 'slot-history-dims');
+    dims.variant = 'pill';
+    dims.tabs = SLOT_DIM_TABS;
+    dims.value = this.#plotDim;
+    dims.setAttribute('aria-label', 'History metric');
+    dims.addEventListener('imp-change', (ev) => {
+      const next = normalizeSlotMetricKey((ev as CustomEvent<TabsChangeDetail>).detail.value);
+      if (next === this.#plotDim) return;
+      this.#plotDim = next;
+      this.#render();
+      this.#emitPlotRoute();
+      this.bumpEpoch();
+    });
+
+    const controls = mk<HTMLDivElement>('div', 'slot-history-controls');
+    const mode = mk<ImpSelect>('imp-select', 'slot-history-mode');
+    mode.size = 'sm';
+    mode.setAttribute('aria-label', 'History series');
+    mode.addEventListener('imp-change', (ev) => {
+      const next = normalizeSlotPlotSeries((ev as CustomEvent<{ value: string }>).detail.value);
+      if (next === this.#plotSeries) return;
+      this.#plotSeries = next;
+      this.#render();
+      this.#emitPlotRoute();
+      this.bumpEpoch();
+    });
+
+    const slot = mk<ImpSelect>('imp-select', 'slot-history-slot');
+    slot.size = 'sm';
+    slot.setAttribute('aria-label', 'History slot');
+    slot.addEventListener('imp-change', (ev) => {
+      const next = String((ev as CustomEvent<{ value: string }>).detail.value ?? '').trim();
+      if (next === this.#plotSlot) return;
+      this.#plotSlot = next;
+      this.#render();
+      this.#emitPlotRoute();
+      this.bumpEpoch();
+    });
+
+    controls.append(mode, slot);
+    head.append(dims, controls);
+
+    const body = mk<HTMLDivElement>('div', 'slot-history-body');
+    const plot = mk<ImpPlot>('imp-plot', 'slot-history-plot');
+    plot.hidden = true;
+
+    const state = mk<HTMLDivElement>('div', 'slot-history-state');
+    state.setAttribute('role', 'status');
+    state.hidden = true;
+    const stateText = mk<HTMLSpanElement>('span', 'slot-history-state-text');
+    const retry = mk<ImpButton>('imp-button', 'slot-history-retry');
+    retry.variant = 'outline';
+    retry.size = 'sm';
+    retry.textContent = 'Retry';
+    retry.setAttribute('aria-label', 'Retry loading slot history');
+    retry.hidden = true;
+    retry.addEventListener('imp-action', () => this.#requestHistory(true));
+    state.append(stateText, retry);
+
+    body.append(plot, state);
+    const note = mk<HTMLParagraphElement>('p', 'slot-history-note');
+    note.hidden = true;
+
+    section.append(head, body, note);
+    this.#historyWrap!.replaceChildren(section);
+    this.#lastHistoryModeSig = this.#lastHistorySlotSig = this.#lastHistoryPlotSig = '';
+    const refs: SlotHistoryRefs = { section, dims, mode, slot, plot, state, stateText, retry, note };
+    this.#historyRefs = refs;
+    return refs;
+  }
+
+  #renderSlotHistory(snap: QuotaSnapshot, slotBuckets: readonly ProjectedBucket[]): void {
+    const sorted = sortSharedSlotBuckets(slotBuckets);
+    const refs = this.#ensureHistoryDom();
+    this.#historyWrap!.hidden = false;
+
+    const selected = this.#plotSlot
+      ? sorted.find((b) => b.bucketKey === this.#plotSlot || b.bucketId === this.#plotSlot) ?? null
+      : null;
+    const activeSlotVal = selected ? selected.bucketKey : '';
+    const target = selected ? [selected] : sorted;
+    const single = target.length === 1;
+    const win = this.window;
+
+    const probe = buildQuotaPlotSpec(snap, target, {
+      metric: this.#plotSeries,
+      dim: this.#plotDim,
+      window: win,
+      strictPct: true,
+      ...(selected ? { focusBucketKey: selected.bucketKey } : {}),
+    });
+    const hasRemaining = Boolean(probe?.availableMetrics.includes('remaining'));
+    const hasAnySlotDim = (probe?.availableDims?.length ?? 0) > 0;
+    let spec = buildQuotaPlotSpec(snap, target, {
+      metric: this.#plotSeries,
+      dim: this.#plotDim,
+      window: win,
+      strictDim: true,
+      strictMetric: true,
+      strictPct: true,
+      ...(selected ? { focusBucketKey: selected.bucketKey } : {}),
+    });
+    if (!spec && !hasAnySlotDim && hasRemaining && this.#plotSeries === 'guardrail') {
+      spec = buildQuotaPlotSpec(snap, target, {
+        metric: 'remaining',
+        window: win,
+        strictMetric: true,
+      });
+    }
+
+    const modeOpts: SelectOption[] = [
+      { value: 'guardrail', label: '% of thr' },
+      { value: 'mine', label: single ? 'Mine vs thr' : 'Mine' },
+      { value: 'pool', label: single ? 'Pool vs thr' : 'Pool' },
+      ...(hasRemaining || this.#plotSeries === 'remaining' ? [{ value: 'remaining', label: 'Remaining %' }] : []),
+    ];
+    const modeSig = modeOpts.map((o) => `${o.value}:${o.label}`).join('|');
+    if (modeSig !== this.#lastHistoryModeSig) {
+      this.#lastHistoryModeSig = modeSig;
+      refs.mode.options = modeOpts;
+    }
+    const activeMode: SlotPlotSeriesMode = spec?.metric === 'remaining' ? 'remaining' : this.#plotSeries;
+    if (refs.mode.value !== activeMode) refs.mode.value = activeMode;
+
+    const showSlotSel = sorted.length > 1;
+    refs.slot.hidden = !showSlotSel;
+    if (showSlotSel) {
+      const slotOpts: SelectOption[] = [
+        { value: '', label: 'All slots' },
+        ...sorted.map((b) => ({ value: b.bucketKey, label: b.displayName })),
+      ];
+      const slotSig = slotOpts.map((o) => `${o.value}:${o.label}`).join('|');
+      if (slotSig !== this.#lastHistorySlotSig) {
+        this.#lastHistorySlotSig = slotSig;
+        refs.slot.options = slotOpts;
+      }
+      if (refs.slot.value !== activeSlotVal) refs.slot.value = activeSlotVal;
+    } else if (this.#lastHistorySlotSig) {
+      this.#lastHistorySlotSig = '';
+      refs.slot.options = [];
+    }
+
+    refs.dims.hidden = activeMode === 'remaining';
+    if (refs.dims.value !== this.#plotDim) refs.dims.value = this.#plotDim;
+
+    const off = this.offline;
+    const hLoad = this.historyLoading;
+    const hErr = this.historyError.trim();
+    const completeness = off ? 'stale-offline' : 'complete';
+    const nextSig = `${plotSpecSignature(spec)}\x02${completeness}\x02${spec ? '' : `${hLoad ? 1 : 0}:${off ? 1 : 0}:${hErr}:${this.#plotDim}:${win}:${activeMode}`}`;
+    if (nextSig === this.#lastHistoryPlotSig) return;
+    this.#lastHistoryPlotSig = nextSig;
+
+    if (spec && spec.pointCount > 0) {
+      refs.state.hidden = true;
+      refs.retry.hidden = true;
+      refs.plot.hidden = false;
+      const singlePt = spec.pointCount === 1;
+      refs.section.toggleAttribute('data-single-point', singlePt);
+      refs.plot.setProps({
+        marks: spec.marks,
+        x: spec.x,
+        y: spec.y,
+        legend: true,
+        title: spec.title,
+        completeness,
+      });
+      if (singlePt) {
+        refs.note.textContent = '1 sample recorded in this window — line appears once 2+ samples arrive.';
+        refs.note.hidden = false;
+      } else {
+        refs.note.textContent = '';
+        refs.note.hidden = true;
+      }
+      return;
+    }
+
+    refs.section.removeAttribute('data-single-point');
+    refs.note.textContent = '';
+    refs.note.hidden = true;
+    refs.plot.hidden = true;
+    refs.state.hidden = false;
+    const winLabel = win === '5m' ? '1h' : win;
+    const dimLabel = SLOT_METRIC_META[this.#plotDim].shortLabel;
+    if (hLoad) {
+      refs.state.dataset['state'] = 'loading';
+      refs.state.setAttribute('aria-busy', 'true');
+      refs.stateText.textContent = 'Loading slot history…';
+      refs.retry.hidden = true;
+    } else if (off) {
+      refs.state.dataset['state'] = 'offline';
+      refs.state.removeAttribute('aria-busy');
+      refs.stateText.textContent = `${MISSING_VALUE} Slot history unavailable offline.`;
+      refs.retry.hidden = true;
+    } else if (hErr) {
+      refs.state.dataset['state'] = 'error';
+      refs.state.removeAttribute('aria-busy');
+      refs.stateText.textContent = `Unable to load slot history: ${hErr}`;
+      refs.retry.hidden = false;
+    } else {
+      refs.state.dataset['state'] = 'empty';
+      refs.state.removeAttribute('aria-busy');
+      refs.stateText.textContent =
+        activeMode === 'remaining'
+          ? `${MISSING_VALUE} No historical quota snapshots (${winLabel}).`
+          : `${MISSING_VALUE} No historical ${dimLabel} samples (${winLabel}).`;
+      refs.retry.hidden = true;
+    }
   }
 
   #syncRefreshUi(emitTopbar = true): void {
@@ -1208,34 +1415,39 @@ export class ImpModelsQuotaView extends ImpElement {
       this.#drawer.offline = off;
     }
     if (emitTopbar && this.#hasRendered) {
-      this.#emitViewActions(this.dataset['inShell'] === 'true', busy, refreshing, this.#lastTopbarTabs);
+      this.#emitViewActions(this.dataset['inShell'] === 'true', busy, refreshing);
     }
   }
 
-  #renderSlotsTab(snap: QuotaSnapshot, inShell: boolean): void {
-    this.#modelsPanelWrap!.hidden = true;
-    // Slots hides the search input, so ignore any Models-tab filter query (e.g. `config:yes`)
-    // and keep rendered slots aligned with the `Slots N` tab badge.
+  #renderSlots(snap: QuotaSnapshot, inShell: boolean): void {
+    const q = this.#query.trim();
+    const totalSlots = snap.scopes.sharedSlot;
     const filtered = filterQuotaBuckets(snap, {
       scope: 'shared-slot',
       includeHidden: false,
+      ...(q ? { query: q } : {}),
     });
     const slotBuckets = filtered.map((f) => f.bucket);
     const hasSlots = slotBuckets.length > 0;
+    const showSearch = this.#query.length > 0 && totalSlots > 0;
     this.toggleAttribute('data-compact-slots', hasSlots);
-    this.#setFilterControlsHidden(true);
-    this.#syncTitlebarVisibility(inShell, true);
+    this.#syncTitlebar(inShell, showSearch);
 
     if (!hasSlots) {
       this.#lastSlotSnap = null;
       this.#lastSlotWindow = '';
+      this.#lastSlotQuery = '';
       this.#lastSlotSig = '';
       this.#slotPanelWrap!.hidden = true;
       this.#slotPanelWrap!.replaceChildren();
-      if (snap.models.length > 0) {
-        this.#showFilterEmpty('gauge', 'No shared slots', 'No shared-slot pools are configured for this workspace.', 'view-models', 'View models');
+      this.#clearHistory();
+      if (totalSlots > 0 && q) {
+        this.#showFilterEmpty('search', 'No matching slots', 'No shared-slot pools match the current filter.', 'clear', 'Clear filters');
       } else {
-        this.#showFilterEmpty('gauge', 'No shared slots', 'No shared-slot pools have been reported yet.', 'refresh', 'Refresh');
+        const desc = snap.models.length > 0
+          ? 'No shared-slot pools are configured for this workspace.'
+          : 'No shared-slot pools have been reported yet.';
+        this.#showFilterEmpty('gauge', 'No shared slots', desc, 'refresh', 'Refresh');
       }
       return;
     }
@@ -1243,236 +1455,79 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#hideFilterEmpty();
     this.#slotPanelWrap!.hidden = false;
     const wrap = this.#slotPanelWrap!;
-    if (this.#lastSlotSnap === snap && this.#lastSlotWindow === this.window && wrap.childElementCount > 0) return;
-    const { sig: slotSig, ages } = slotGuardrailsSignature(snap, slotBuckets, this.window);
-    this.#lastSlotSnap = snap;
-    this.#lastSlotWindow = this.window;
-    if (slotSig === this.#lastSlotSig && wrap.childElementCount > 0) {
-      patchSlotGuardrailsAges(wrap, ages);
-      return;
-    }
-    this.#lastSlotSig = slotSig;
-    const doc = this.ownerDocument;
-    const nextPanel = renderSlotGuardrailsPanel(doc, {
-      snapshot: snap,
-      buckets: slotBuckets,
-      window: this.window,
-      onChangeWindow: (w) => this.#changeWindow(w, true),
-      onInspectPool: (bk, mid, op) => {
-        this.inspectPool(bk, mid ?? null, op ?? null);
-      },
-    });
-    const active = doc.activeElement instanceof HTMLElement && wrap.contains(doc.activeElement)
-      ? doc.activeElement
-      : null;
-    const focusPart = active?.getAttribute('data-part') ?? '';
-    const focusBucket = active?.closest<HTMLElement>('[data-bucket-key]')?.dataset['bucketKey'] ?? '';
-    const focusTabId = active?.getAttribute('role') === 'tab' ? (active.dataset['tabId'] ?? active.textContent?.trim() ?? '') : '';
-    wrap.replaceChildren(nextPanel);
-    if (active) {
-      let restore: HTMLElement | null = null;
-      if (focusTabId) {
-        restore = [...wrap.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-          (t) => (t.dataset['tabId'] ?? t.textContent?.trim() ?? '') === focusTabId,
-        ) ?? null;
-      } else if (focusPart) {
-        const scopeEl = focusBucket
-          ? wrap.querySelector<HTMLElement>(`[data-bucket-key="${cssEsc(focusBucket)}"]`)
-          : wrap;
-        restore = scopeEl?.querySelector<HTMLElement>(`[data-part="${cssEsc(focusPart)}"]`) ?? null;
-      }
-      restore?.focus({ preventScroll: true });
-    }
-  }
-
-  #renderModelsTab(snap: QuotaSnapshot, inShell: boolean): void {
-    this.removeAttribute('data-compact-slots');
-    this.#slotPanelWrap!.hidden = true;
-
-    const { rows: allRows, summary } = this.#getEndpoints(snap);
-    if (summary.total === 0) {
-      this.#setFilterControlsHidden(true);
-      this.#syncTitlebarVisibility(inShell, true);
-      this.#lastModelsSig = '';
-      this.#modelsPanelWrap!.hidden = true;
-      this.#modelsPanelWrap!.replaceChildren();
-      this.#showFilterEmpty('gauge', 'No model endpoints', 'No model endpoints have been discovered yet. Refresh to poll providers.', 'refresh', 'Refresh');
-      return;
-    }
-
-    const showProvider = summary.providers.length > 1;
-    if (this.#provider && !summary.providers.some((p) => p.id.toLowerCase() === this.#provider.toLowerCase())) {
-      this.#provider = '';
-    }
-    if (showProvider) {
-      const pOpts: SelectOption[] = [
-        { value: '', label: 'All providers' },
-        ...summary.providers.map((p) => ({
-          value: p.id,
-          label: `${p.id} (${formatNumber(this.#visibility === 'usable' ? p.usable : p.total)})`,
-        })),
-      ];
-      const pSig = pOpts.map((o) => `${o.value}:${o.label}`).join('|');
-      if (pSig !== this.#providerOptsSig) {
-        this.#providerOptsSig = pSig;
-        this.#providerSelect!.options = pOpts;
-      }
-      if (this.#providerSelect!.value !== this.#provider) this.#providerSelect!.value = this.#provider;
-    }
-
-    const exclCount = allRows.filter((r) => r.status.isExcluded || r.status.isDropped).length;
-    const vOpts: SelectOption[] = [
-      { value: 'usable', label: `Usable (${formatNumber(summary.usable)})` },
-      { value: 'configured', label: `In config (${formatNumber(summary.configured)})` },
-      { value: 'excluded', label: `Excluded (${formatNumber(exclCount)})` },
-      { value: 'all', label: `All (${formatNumber(summary.total)})` },
-    ];
-    const vSig = vOpts.map((o) => `${o.value}:${o.label}`).join('|');
-    if (vSig !== this.#visibilityOptsSig) {
-      this.#visibilityOptsSig = vSig;
-      this.#visibilitySelect!.options = vOpts;
-    }
-    if (this.#visibilitySelect!.value !== this.#visibility) this.#visibilitySelect!.value = this.#visibility;
-
-    this.#setFilterControlsHidden(false, showProvider);
-    this.#syncTitlebarVisibility(inShell, false);
-
-    const filtered = filterModelEndpoints(allRows, {
-      query: this.#query,
-      provider: this.#provider,
-      visibility: this.#visibility,
-    });
-
-    this.#modelsPanelWrap!.hidden = false;
-    const sig = modelEndpointsSignature(filtered, summary, {
-      visibility: this.#visibility,
-      readOnly: this.readOnly,
-      offline: this.offline,
-      highlightedModelId: this.#highlightedModelId,
-      collapsedProviders: this.#collapsedProviders,
-    });
-    const wrap = this.#modelsPanelWrap!;
-    if (sig !== this.#lastModelsSig || wrap.childElementCount === 0) {
-      this.#lastModelsSig = sig;
-      const doc = this.ownerDocument;
-      const active = doc.activeElement instanceof HTMLElement && wrap.contains(doc.activeElement)
-        ? doc.activeElement
-        : null;
-      const focusPart = active?.getAttribute('data-part') ?? '';
-      const focusModel = active?.dataset['modelId'] ?? '';
-      const focusProv = active?.dataset['provider'] ?? '';
-      const panel = renderModelEndpointsPanel(doc, {
-        rows: filtered,
-        summary,
-        visibility: this.#visibility,
-        readOnly: this.readOnly,
-        offline: this.offline,
-        highlightedModelId: this.#highlightedModelId,
-        collapsedProviders: this.#collapsedProviders,
-        onToggleProvider: (prov) => {
-          if (this.#collapsedProviders.has(prov)) this.#collapsedProviders.delete(prov);
-          else this.#collapsedProviders.add(prov);
-          this.#render();
-          this.bumpEpoch();
-        },
-        onInspectModel: (bk, mid, op) => {
-          this.inspectPool(bk, mid, op);
-        },
-        onSetDefaultModel: (modelId) => {
-          if (this.readOnly || this.offline) return;
-          this.emit<ModelSetDefaultDetail>('imp-model-set-default', {
-            modelId,
-            previousModelId: this.#snapshot.defaultModel ?? null,
-          });
-        },
-        onShowUnavailableInConfig: () => {
-          this.#provider = '';
-          this.#visibility = 'excluded';
-          this.#query = 'config:yes';
-          if (this.#searchInput) this.#searchInput.value = this.#query;
-          this.#render();
-          this.#emitRoute();
-          this.bumpEpoch();
-        },
-      });
-      wrap.replaceChildren(panel);
-      if (active && focusPart) {
-        const sel = focusModel
-          ? `[data-part="${cssEsc(focusPart)}"][data-model-id="${cssEsc(focusModel)}"]`
-          : focusProv
-            ? `[data-part="${cssEsc(focusPart)}"][data-provider="${cssEsc(focusProv)}"]`
-            : `[data-part="${cssEsc(focusPart)}"]`;
-        wrap.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true });
-      }
-    }
-
-    if (filtered.length === 0) {
-      const hasNarrowFilter = this.#query.trim().length > 0 || this.#provider.length > 0;
-      const hasActiveFilter = hasNarrowFilter || (this.#visibility !== 'usable' && this.#visibility !== 'all');
-      if (!hasNarrowFilter && this.#visibility === 'usable') {
-        this.#showFilterEmpty(
-          'search',
-          'No usable models',
-          `All ${formatNumber(summary.total)} discovered model endpoints are currently dropped or excluded.`,
-          'show-all',
-          `Show all (${formatNumber(summary.total)})`,
-        );
-      } else if (hasActiveFilter) {
-        this.#showFilterEmpty('search', 'No matching models', 'No model endpoints match the current filter.', 'clear', 'Clear filters');
+    if (
+      this.#lastSlotSnap !== snap ||
+      this.#lastSlotWindow !== this.window ||
+      this.#lastSlotQuery !== q ||
+      wrap.childElementCount === 0
+    ) {
+      const { sig: slotSig, ages } = slotGuardrailsSignature(snap, slotBuckets, this.window);
+      this.#lastSlotSnap = snap;
+      this.#lastSlotWindow = this.window;
+      this.#lastSlotQuery = q;
+      if (slotSig === this.#lastSlotSig && wrap.childElementCount > 0) {
+        patchSlotGuardrailsAges(wrap, ages);
       } else {
-        this.#showFilterEmpty('gauge', 'No model endpoints', 'No model endpoints have been discovered yet. Refresh to poll providers.', 'refresh', 'Refresh');
+        this.#lastSlotSig = slotSig;
+        const doc = this.ownerDocument;
+        const nextPanel = renderSlotGuardrailsPanel(doc, {
+          snapshot: snap,
+          buckets: slotBuckets,
+          window: this.window,
+          onChangeWindow: (w) => this.#changeWindow(w, true),
+          onInspectPool: (bk, mid, op) => {
+            this.inspectPool(bk, mid ?? null, op ?? null);
+          },
+        });
+        const active = doc.activeElement instanceof HTMLElement && wrap.contains(doc.activeElement)
+          ? doc.activeElement
+          : null;
+        const focusPart = active?.getAttribute('data-part') ?? '';
+        const focusBucket = active?.closest<HTMLElement>('[data-bucket-key]')?.dataset['bucketKey'] ?? '';
+        const focusTabId = active?.getAttribute('role') === 'tab' ? (active.dataset['tabId'] ?? active.textContent?.trim() ?? '') : '';
+        wrap.replaceChildren(nextPanel);
+        if (active) {
+          let restore: HTMLElement | null = null;
+          if (focusTabId) {
+            restore = [...wrap.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+              (t) => (t.dataset['tabId'] ?? t.textContent?.trim() ?? '') === focusTabId,
+            ) ?? null;
+          } else if (focusPart) {
+            const scopeEl = focusBucket
+              ? wrap.querySelector<HTMLElement>(`[data-bucket-key="${cssEsc(focusBucket)}"]`)
+              : wrap;
+            restore = scopeEl?.querySelector<HTMLElement>(`[data-part="${cssEsc(focusPart)}"]`) ?? null;
+          }
+          restore?.focus({ preventScroll: true });
+        }
       }
-    } else {
-      this.#hideFilterEmpty();
     }
+
+    this.#renderSlotHistory(snap, slotBuckets);
   }
 
-  #syncSearchState(activeScope: QuotaScopeFilter): void {
-    const inModels = activeScope === 'models';
-    const q = inModels ? this.#query.trim() : '';
-    const active = inModels && (this.#query.length > 0 || this.#provider.length > 0 || this.#visibility !== 'usable');
+  #syncSearchState(): void {
+    const q = this.#query.trim();
+    const active = this.#query.length > 0;
     if (this.#searchFilter.peek() !== q) this.#searchFilter.value = q;
     if (this.#searchActive.peek() !== active) this.#searchActive.value = active;
     this.#searchVersion.value = this.#searchVersion.peek() + 1;
   }
 
   #buildSearchItems(): readonly PageSearchItem[] {
-    const snap = this.#snapshot;
-    const inModels = this.scope === 'models';
     const out: PageSearchItem[] = [];
-    if (!inModels) {
-      for (const f of filterQuotaBuckets(snap, { scope: 'shared-slot', includeHidden: false })) {
-        const b = f.bucket;
-        out.push({
-          id: `quota:slot:${b.bucketKey}`,
-          label: b.displayName || b.bucketId,
-          description: [b.provider, b.freshnessText].filter(Boolean).join(' \u00b7 '),
-          category: 'Quota',
-          icon: 'gauge',
-          badge: 'Slot',
-          keywords: [b.bucketId, b.bucketKey, b.provider],
-          onSelect: () => { this.inspectPool(b.bucketKey); },
-        });
-      }
-    }
-    const { rows } = this.#getEndpoints(snap);
-    const vis = filterModelEndpoints(rows, {
-      provider: inModels ? this.#provider : '',
-      visibility: inModels ? this.#visibility : 'usable',
-      query: inModels ? this.#query : '',
-    });
-    for (const r of vis.slice(0, 200)) {
-      const m = r.model;
+    for (const f of filterQuotaBuckets(this.#snapshot, { scope: 'shared-slot', includeHidden: false })) {
+      const b = f.bucket;
       out.push({
-        id: `quota:model:${m.provider}:${m.id}`,
-        label: m.displayName || m.id,
-        description: [m.provider, r.headroomText, r.poolLabel].filter(Boolean).join(' \u00b7 '),
+        id: `quota:slot:${b.bucketKey}`,
+        label: b.displayName || b.bucketId,
+        description: [b.provider, b.freshnessText].filter(Boolean).join(' \u00b7 '),
         category: 'Quota',
         icon: 'gauge',
-        badge: r.status.label,
-        keywords: [m.id, m.provider, ...m.aliases],
-        tags: collectModelEndpointSearchTags(r),
-        onSelect: () => { this.focusModel(m.id); },
+        badge: 'Slot',
+        keywords: [b.bucketId, b.bucketKey, b.provider, ...b.models.map((m) => m.id)],
+        tags: collectSlotSearchTags(b),
+        onSelect: () => { this.inspectPool(b.bucketKey); },
       });
     }
     return out;
@@ -1494,6 +1549,7 @@ export class ImpModelsQuotaView extends ImpElement {
     const flush = (): void => {
       if (!this.#pendingHiddenRender || this.#isHiddenOrDetached()) return;
       this.#render();
+      if (this.#snapshot.scopes.sharedSlot > 0) this.#requestHistory(false);
     };
     if (typeof MutationObserver === 'function') {
       const obs = new MutationObserver(flush);
@@ -1537,53 +1593,32 @@ export class ImpModelsQuotaView extends ImpElement {
     const snap = this.#snapshot;
     const busy = this.refreshing || this.loading;
     this.#syncRefreshUi(false);
-    if (this.#windowSelect!.value !== this.window) this.#windowSelect!.value = this.window;
 
     const inShell = Boolean(this.closest('[data-widget="workbench.shell"]'));
     this.dataset['inShell'] = inShell ? 'true' : 'false';
     this.#refreshBtn!.hidden = inShell;
-    this.#scopeTabs!.hidden = inShell;
     if (this.#barLeadEl) this.#barLeadEl.hidden = inShell;
 
-    const activeScope: QuotaScopeFilter = this.scope === 'models' ? 'models' : 'shared-slot';
-    this.dataset['scope'] = activeScope;
-    this.#syncSearchState(activeScope);
-    const slotCount = snap.scopes.sharedSlot;
-    const slotCountLabel = slotCount > 0 ? formatNumber(slotCount) : undefined;
-    const tabs = [
-      { id: 'shared-slot', label: slotCountLabel ? `Slots (${slotCountLabel})` : 'Slots' },
-      { id: 'models', label: 'Models' },
-    ];
-    const topbarTabs: Array<{ readonly id: string; readonly label: string; readonly count?: string }> = [
-      { id: 'shared-slot', label: 'Slots', ...(slotCountLabel ? { count: slotCountLabel } : {}) },
-      { id: 'models', label: 'Models' },
-    ];
-    const sig = tabs.map((t) => `${t.id}:${t.label}`).join('|');
-    if (sig !== this.#scopeTabsSig) {
-      this.#scopeTabsSig = sig;
-      this.#scopeTabs!.tabs = tabs;
-    }
-    if (this.#scopeTabs!.value !== activeScope) this.#scopeTabs!.value = activeScope;
+    this.dataset['scope'] = 'shared-slot';
+    this.#syncSearchState();
 
     const hasAnyData = snap.buckets.length > 0 || snap.models.length > 0;
-    const hasActiveData = activeScope === 'models' ? snap.models.length > 0 : snap.buckets.length > 0;
+    const hasActiveData = snap.buckets.length > 0;
     const isInitialLoading = this.loading && (!this.#hasData || !hasActiveData);
     const errMsg = this.error.trim();
 
-    this.#lastTopbarTabs = isInitialLoading && !hasAnyData ? null : { value: activeScope, items: topbarTabs };
     this.#hasRendered = true;
-    this.#emitViewActions(inShell, busy, this.refreshing, this.#lastTopbarTabs);
+    this.#emitViewActions(inShell, busy, this.refreshing);
 
     // State 1: Initial loading (quiet for LOADING_DELAY_MS, then delayed skeleton).
     if (isInitialLoading || !hasAnyData) {
-      this.#setFilterControlsHidden(true);
-      this.#syncTitlebarVisibility(inShell, true);
+      this.#syncTitlebar(inShell, false);
       if (!hasAnyData) this.#clearPanels();
       this.#contentEl!.hidden = this.#inlineErrorEl!.hidden = true;
       if (isInitialLoading) {
         delete this.#contentEl!.dataset['reveal'];
         this.#setState('loading');
-        this.toggleAttribute('data-compact-slots', activeScope === 'shared-slot');
+        this.toggleAttribute('data-compact-slots', true);
         this.#syncLoadingDelay();
         this.#stateCard!.hidden = true;
         return;
@@ -1607,7 +1642,7 @@ export class ImpModelsQuotaView extends ImpElement {
         : 'No model providers configured';
       card.description = isErr
         ? (isOff ? (errMsg || 'Quota telemetry has not been cached on this device yet. Reconnect to load it.') : errMsg)
-        : 'Configure a model provider in Settings, or refresh to check current slots and model endpoints.';
+        : 'Configure a model provider in Settings, or refresh to check current shared slots.';
       this.#statePrimaryLabel!.textContent = isErr ? 'Retry' : 'Refresh';
       const pb = this.#statePrimaryBtn!;
       pb.disabled = isOff;
@@ -1656,11 +1691,7 @@ export class ImpModelsQuotaView extends ImpElement {
     const allUnmetered = snap.visibleBuckets.length > 0 && snap.visibleBuckets.every((b) => b.isUnmetered);
     this.#setState(allUnmetered ? 'unmetered' : snap.kpi.stalePools > 0 ? 'stale' : 'ready');
 
-    if (activeScope === 'models') {
-      this.#renderModelsTab(snap, inShell);
-    } else {
-      this.#renderSlotsTab(snap, inShell);
-    }
+    this.#renderSlots(snap, inShell);
   }
 }
 

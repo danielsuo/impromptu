@@ -1256,14 +1256,26 @@
     }
 
     @media (max-width: 599px) {
+      .df-picker-wrap {
+        padding-inline: var(--imp-space-3);
+      }
+
       .df-picker-row {
         flex-direction: column;
         align-items: stretch;
         justify-content: center;
+        gap: var(--imp-space-1);
+        padding-block: var(--imp-space-2);
       }
 
       .df-picker-row-top {
         flex: 0 0 auto;
+        flex-wrap: wrap;
+        row-gap: var(--imp-space-1);
+      }
+
+      .df-picker-title {
+        flex: 1 1 100%;
       }
 
       .df-picker-meta {

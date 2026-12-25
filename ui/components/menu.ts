@@ -5,6 +5,7 @@ import { attachRovingFocus, getResponderChain, isEditableElement, isElementInert
 import { type KeyEngine, formatChord } from '../core/key';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
+import { createBoolSignal as mkSig, isEsc, isRtl, isTopEsc, stampEsc, topOff, topOn, upgradeProps as upgrade } from './scroll_helpers';
 
 export interface MenuActionItem { readonly kind?: 'action'; readonly id: string; readonly label: string; readonly chord?: string; readonly command?: string; readonly tone?: 'neutral' | 'danger'; readonly disabled?: boolean; readonly onSelect?: () => void; }
 export interface MenuCheckboxItem { readonly kind: 'checkbox'; readonly id: string; readonly label: string; readonly checked: boolean; readonly chord?: string; readonly disabled?: boolean; }
@@ -20,15 +21,6 @@ const SEL = ':scope > [role="menuitem"],:scope > [role="menuitemcheckbox"],:scop
 const EN = `:is(${SEL}):not([disabled])`;
 let seq = 0;
 const uid = (el: HTMLElement, p: string): string => el.id || (el.id = `imp-${p}-${++seq}`);
-const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
-const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
-const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-const ESEQ = Symbol.for('imp.overlay.escSeq');
-const stampEsc = (el: HTMLElement): void => { const g = globalThis as Record<symbol, number | undefined>; el.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); };
-const isTopEsc = (r: HTMLElement): boolean => !isElementInert(r) && !Array.from(r.ownerDocument.querySelectorAll<HTMLElement>('[data-imp-esc]')).some((p) => p !== r && !isElementInert(p) && Number(p.dataset['impEsc']) > Number(r.dataset['impEsc']));
-const isRtl = (el: HTMLElement): boolean => (el.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? el.ownerDocument.defaultView?.getComputedStyle?.(el).direction) === 'rtl';
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 const swallowClick = (doc: Document, pid: number, sig: AbortSignal | null): void => {
   const ac = new AbortController(), opt = { capture: true, signal: ac.signal } as const;
   let tm: ReturnType<typeof setTimeout> | undefined;

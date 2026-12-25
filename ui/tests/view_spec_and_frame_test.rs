@@ -405,7 +405,8 @@ fn view_spec_rpc_sources_chart_atom_and_shortcuts_validation() {
         .unwrap_or_else(|e| panic!("expected valid RPC+chart ViewSpec to pass: {e:?}"));
     assert_eq!(verified.spec.atoms.len(), 2);
 
-    // OD-8(A): ViewSpec strictly caps direct sources at <= 1 (0 and 1 pass; >= 2 fails).
+    // OD-6(B): ViewSpec caps direct sources at <= 8 (omitted, 1, and bounded scoped 2..=8 pass;
+    // explicit empty, unscoped/unbounded multi-source, and >= 9 fail closed).
     let zero_source = json!({
         "v": 1, "id": "zero-src", "title": "Static Note", "layout": "stack",
         "atoms": [{ "kind": "text", "variant": "body", "template": "ready" }]
@@ -421,8 +422,26 @@ fn view_spec_rpc_sources_chart_atom_and_shortcuts_validation() {
         },
         "atoms": [{ "kind": "text", "variant": "body", "template": "fan-in" }]
     });
-    let multi_err = verify_view_spec_json(&two_source.to_string(), false)
-        .expect_err("ViewSpec with > 1 source must be rejected");
+    let unscoped_err = verify_view_spec_json(&two_source.to_string(), false)
+        .expect_err("unbounded/unscoped multi-source ViewSpec must be rejected");
+    assert!(unscoped_err.iter().any(|d| d.code == "unbounded_query"), "{unscoped_err:?}");
+    assert!(unscoped_err.iter().any(|d| d.code == "missing_source_capability"), "{unscoped_err:?}");
+
+    let mut nine_sources = serde_json::Map::new();
+    for i in 0..9 {
+        nine_sources.insert(
+            format!("s{i}"),
+            json!({ "capability": "state.read:state", "rpc": { "endpoint": "/api/state", "limit": 50 } }),
+        );
+    }
+    let nine_spec = json!({
+        "v": 1, "id": "nine-src", "title": "Too Many", "layout": "stack",
+        "capabilities": ["ui.read", "state.read:state"],
+        "sources": nine_sources,
+        "atoms": [{ "kind": "text", "variant": "body", "template": "fan-in" }]
+    });
+    let multi_err = verify_view_spec_json(&nine_spec.to_string(), false)
+        .expect_err("ViewSpec with > 8 sources must be rejected");
     assert!(
         multi_err.iter().any(|d| d.code == "too_many_sources"
             && d.hint.as_deref().is_some_and(|h| h.contains("aggregator block"))),
@@ -1893,7 +1912,9 @@ fn view_compiler_lowers_all_12_atoms_actions_aggregates_rpc_taint_and_caps() {
         assert_eq!(by_id["task-kv"].tag, "imp-section");
         assert_eq!(by_id["task-kv"].props["empty-label"], json!("No details"));
         assert_eq!(by_id["filters"].tag, "imp-toolbar");
+        assert_eq!(by_id["filters"].props["overflow"], json!("false"));
         assert_eq!(by_id["filters-search"].tag, "imp-filter-box");
+        assert_eq!(by_id["filters-search"].props["open"], json!(true));
         assert_eq!(by_id["filters-filter-0"].tag, "imp-select");
         assert_eq!(by_id["banner"].tag, "imp-callout");
         assert_eq!(by_id["banner"].props["tone"], json!("danger"));
@@ -2460,6 +2481,135 @@ console.log('VIEW_COMPILER_MOUNT_JS_OK');
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("VIEW_COMPILER_MOUNT_JS_OK"));
+}
+
+#[test]
+fn validate_ui_document_rejects_broken_authoring_shapes_and_checks_template_children() {
+    use impromptu_ui::{validate_ui_document, MountMode, UiDocument, ViewCompileErrorCode};
+    use serde_json::json;
+
+    let valid = json!({
+        "schemaVersion": 1,
+        "id": "review-queue",
+        "title": "Review Queue",
+        "params": { "relation": { "default": "all", "url": true } },
+        "form": { "note": { "default": "" } },
+        "queries": {
+            "items": {
+                "kind": "nodes",
+                "tags": ["view_record", "view:collection:reviews"],
+                "limit": 50,
+                "orderBy": { "field": "updated_at", "dir": "desc" }
+            }
+        },
+        "capabilities": {
+            "capabilities": ["ui.read", "state.read:view_record", "state.read:view:collection:reviews"],
+            "reads": ["view_record", "view:collection:reviews"],
+            "writes": []
+        },
+        "root": {
+            "id": "root",
+            "tag": "imp-stack",
+            "children": [
+                {
+                    "id": "scope-filter",
+                    "tag": "imp-select",
+                    "bind": { "scope": "param", "key": "relation" },
+                    "props": { "aria-label": "Filter reviews" }
+                },
+                {
+                    "id": "list",
+                    "tag": "imp-stack",
+                    "each": {
+                        "source": { "$ref": "query.items" },
+                        "key": "id",
+                        "template": {
+                            "id": "row",
+                            "tag": "imp-stack",
+                            "when": { "$fn": "eq", "args": [{ "$ref": "param.relation" }, "all"] },
+                            "children": [
+                                { "id": "lnk", "tag": "imp-markdown", "props": { "markdown": { "$ref": "item.body.data.link_md" } } },
+                                { "id": "st", "tag": "imp-badge", "props": { "text": { "$ref": "item.body.data.label" } } }
+                            ]
+                        }
+                    }
+                }
+            ]
+        }
+    });
+    let doc: UiDocument = serde_json::from_value(valid.clone()).expect("valid UiDocument");
+    validate_ui_document(&doc, MountMode::Widget).expect("valid doc passes");
+
+    // Unknown fields on UiParamField / EachBinding fail deserialization.
+    let mut with_as = valid.clone();
+    with_as["root"]["children"][1]["each"]["as"] = json!("row");
+    assert!(serde_json::from_value::<UiDocument>(with_as).is_err(), "each.as must be rejected");
+
+    let mut bare_param = valid.clone();
+    bare_param["params"]["relation"] = json!("all");
+    assert!(serde_json::from_value::<UiDocument>(bare_param).is_err(), "bare param must be rejected");
+
+    let mut extra_param = valid.clone();
+    extra_param["params"]["relation"]["type"] = json!("string");
+    assert!(serde_json::from_value::<UiDocument>(extra_param).is_err(), "extra param key must be rejected");
+
+    let mut obj_key = valid.clone();
+    obj_key["root"]["children"][1]["each"]["key"] = json!({ "$item": "row.id" });
+    assert!(serde_json::from_value::<UiDocument>(obj_key).is_err(), "object each.key must be rejected");
+
+    // Unknown `$*` bindings, extra `$ref`/`$fn` keys, and template child violations fail validation.
+    let check_err = |mut v: serde_json::Value, edit: fn(&mut serde_json::Value), want: ViewCompileErrorCode, label: &str| {
+        edit(&mut v);
+        let d: UiDocument = serde_json::from_value(v).expect(label);
+        let err = validate_ui_document(&d, MountMode::Widget).expect_err(label);
+        assert_eq!(err.code, want, "{label}: {err}");
+    };
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][1]["each"]["template"]["children"][0]["props"]["markdown"] = json!({ "$item": "row.md" });
+    }, ViewCompileErrorCode::InvalidBinding, "template child $item");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][1]["each"]["template"]["children"][1]["tag"] = json!("imp-frame");
+    }, ViewCompileErrorCode::DisallowedTag, "template child disallowed tag");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][1]["each"]["template"]["children"][1]["props"]["text"] = json!({ "$ref": "item.id", "extra": 1 });
+    }, ViewCompileErrorCode::InvalidBinding, "extra $ref key");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][1]["each"]["template"]["when"] = json!({ "$fn": "eq", "args": [1, 1], "x": 1 });
+    }, ViewCompileErrorCode::InvalidBinding, "extra $fn key");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][0]["props"]["aria-label"] = json!({ "$ref": "item.id" });
+    }, ViewCompileErrorCode::InvalidBinding, "item outside each");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][0]["props"]["aria-label"] = json!({ "$ref": "query.items.rows" });
+    }, ViewCompileErrorCode::InvalidBinding, "query.rows subpath");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][0]["props"]["aria-label"] = json!({ "$ref": "query.missing" });
+    }, ViewCompileErrorCode::InvalidBinding, "undeclared query");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][0]["props"]["aria-label"] = json!({ "$ref": "param.missing" });
+    }, ViewCompileErrorCode::InvalidBinding, "undeclared param");
+    check_err(valid.clone(), |v| {
+        v["queries"]["items"]["orderBy"] = json!({ "field": "created_at", "dir": "desc" });
+    }, ViewCompileErrorCode::InvalidDoc, "bad orderBy field");
+    check_err(valid.clone(), |v| {
+        v["capabilities"]["reads"] = json!(["view_record"]);
+    }, ViewCompileErrorCode::CapabilityDenied, "missing reads scope");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][0]["props"] = json!({ "ariaLabel": "Filter" });
+    }, ViewCompileErrorCode::InvalidDoc, "camelCase ariaLabel");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"].as_array_mut().unwrap().push(json!({
+            "id": "empty", "tag": "imp-state-card", "props": { "kind": "empty", "heading": "Clear" }
+        }));
+    }, ViewCompileErrorCode::InvalidDoc, "imp-state-card heading");
+    check_err(valid.clone(), |v| {
+        v["root"]["children"][1]["each"]["template"]["children"][0]["props"] = json!({ "content": "hi" });
+    }, ViewCompileErrorCode::InvalidDoc, "imp-markdown content");
+    check_err(valid, |v| {
+        v["root"]["children"].as_array_mut().unwrap().push(json!({
+            "id": "btn", "tag": "imp-button", "on": { "imp-click": { "command": "q.sync" } }
+        }));
+    }, ViewCompileErrorCode::InvalidBinding, "imp-button imp-click");
 }
 
 

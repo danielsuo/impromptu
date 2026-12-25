@@ -1,5 +1,5 @@
 // Unit & structural tests for plugins/views/ui (OSS-pure, zero cross-plugin imports,
-// <= 12 KiB gz per JS module, <= 4 KiB gz views.css, PerTierLayoutDeltas, OD-6(A), offline gates).
+// <= 12 KiB gz per JS module, <= 4 KiB gz views.css, PerTierLayoutDeltas, OD-6(B), offline gates).
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -112,7 +112,7 @@ function mkInstance(
       upgrade_policy: 'follow_latest',
       surface: 'grid',
       placement: {
-        workspace_id: 'default',
+        workbench_id: 'default',
         order: 0,
         size_slot: 'md',
         pinned: false,
@@ -140,11 +140,15 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     } as never);
     assert.deepEqual(registered, ['views.catalog', 'views.host', 'views.dashboard', 'views.page']);
 
-    let captured: { plugin: string; chrome?: readonly unknown[] } | null = null;
+    let captured: { plugin: string; chrome?: readonly unknown[]; pageHooks?: readonly { id: string; renderAuxView?: unknown }[] } | null = null;
     viewsIdx.registerWorkbenchPlugin({
       registerPlugin(c) { captured = c; return () => {}; },
     });
-    assert.deepEqual(captured, { plugin: 'views', chrome: [] });
+    assert.equal(captured?.plugin, 'views');
+    assert.deepEqual(captured?.chrome, []);
+    assert.equal(captured?.pageHooks?.length, 1);
+    assert.equal(captured?.pageHooks?.[0]?.id, 'views');
+    assert.equal(typeof captured?.pageHooks?.[0]?.renderAuxView, 'function');
 
     const page = wbMod.normalizeWorkbenchPageInput({
       id: 'views',
@@ -160,7 +164,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       widget: 'views.catalog',
       detailWidget: 'views.host',
       detailParam: 'view_id',
-      params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+      params: ['view_id', 'tab', 'section', 'origin', 'status', 'workbench', 'q'],
       filterParams: ['tab', 'origin', 'status', 'q'],
       unwindParams: ['section', 'view_id'],
       slash: 'views',
@@ -334,13 +338,20 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(model.buildResizeMove(a3, 'mobile', 1, 3), null);
   });
 
-  it('4. enforces MAX_VIEW_SOURCES = 1 (OD-6(A)), capability/taint clamping, slug & deletability rules', () => {
-    assert.equal(model.checkViewSourcesLimit('imp.view@1', { sources: {} }).ok, true);
+  it('4. enforces MAX_VIEW_SOURCES = 8 (OD-6(B)), capability/taint clamping, slug & deletability rules', () => {
+    assert.equal(model.checkViewSourcesLimit('imp.view@1', {}).ok, true);
+    const empty = model.checkViewSourcesLimit('imp.view@1', { sources: {} });
+    assert.equal(empty.ok, false);
+    if (!empty.ok) assert.match(empty.message, /E_EMPTY_VIEW_SOURCES/);
     assert.equal(model.checkViewSourcesLimit('imp.view@1', { sources: { a: {} } }).ok, true);
-    const over = model.checkViewSourcesLimit('imp.view@1', { sources: { a: {}, b: {} } });
+    const eight = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`s${i}`, {}]));
+    assert.equal(model.checkViewSourcesLimit('imp.view@1', { sources: eight }).ok, true);
+    const over = model.checkViewSourcesLimit('imp.view@1', { sources: { ...eight, s8: {} } });
     assert.equal(over.ok, false);
     if (!over.ok) assert.match(over.message, /E_MAX_VIEW_SOURCES/);
-    assert.equal(model.checkViewSourcesLimit('imp.doc@1', { sources: { a: {}, b: {} } }).ok, true);
+    assert.equal(model.checkViewSourcesLimit('imp.doc@1', { sources: { ...eight, s8: {} } }).ok, true);
+    assert.equal(model.hasRpcViewSources({ sources: { a: { rpc: { endpoint: '/api/flywheel/dashboard' } } } }), true);
+    assert.equal(model.hasRpcViewSources({ sources: { a: { read: { Nodes: { tags: ['task'], limit: 10 } } } } }), false);
 
     const tainted = model.resolveEffectiveManifest(
       { capabilities: ['ui.read', 'state.read:task', 'state.write:task', 'plugin.action:p.k.a', 'shell'], writes: ['task'] },
@@ -450,14 +461,32 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       () => vapi.callWidgetAction({ clientOpId: 'op1', commandId: 'wipe', method: 'svc.panel.wipe', args: {}, door: 'one-way' }),
       (e: unknown) => (e as { code?: string }).code === 'E_OFFLINE_ONE_WAY',
     );
-    assert.equal(calls.length, 0, 'zero network calls on offline one-way actions');
+    await assert.rejects(
+      () => vapi.callWidgetAction(
+        { clientOpId: 'op2', commandId: 'pause', method: 'flywheel.control.pause_dispatch', args: {}, door: 'two-way' },
+        { classId: 'flywheel.flywheel', tainted: true },
+      ),
+      (e: unknown) => (e as { code?: string }).code === 'E_TAINT_BLOCKED',
+    );
+    assert.equal(calls.length, 0, 'zero network calls on offline one-way or tainted actions');
+    offline = false;
+    await vapi.callWidgetAction(
+      { clientOpId: 'op3', commandId: 'reset_breaker', method: 'flywheel.control.reset_breaker', args: {}, door: 'one-way' },
+      { classId: 'flywheel.flywheel', confirmed: true },
+    );
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!.url, /^\/api\/views\/action\?store_id=proj-b$/);
+    assert.equal((calls[0]!.init?.headers as Record<string, string>)['Idempotency-Key'], 'op3');
+    assert.equal(JSON.parse(String(calls[0]!.init?.body))['confirmed'], true);
+    calls.length = 0;
+    offline = true;
 
     // Offline hub hydrates from partitioned cache without issuing network calls.
     const stored = new Map<string, { payload: unknown; stale?: boolean }>();
     const cachedClass = mkClass({ slug: 'cached-view', title: 'Cached View' });
     stored.set('snap:views_catalog:proj-b', {
       payload: {
-        v: 1,
+        v: 2,
         saved_at_ms: 123,
         classes: [cachedClass],
         instances: [mkInstance('vi_cached', {}, { class_id: cachedClass.class.id })],
@@ -571,14 +600,15 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       prompt: '  [task] Show <img src=x onerror=alert(1)> blocked items\nwith\tfilters\x00  ',
     });
     assert.ok(plain);
-    assert.equal(plain.workspaceId, 'default');
+    assert.equal(model.DEFAULT_WORKBENCH_ID, 'default');
+    assert.equal(plain.workbenchId, 'default');
     assert.equal(plain.titleHint, undefined);
     assert.equal(plain.slugHint, undefined);
     assert.ok(!plain.body.startsWith('[task] ') && !plain.body.startsWith('[goal] '));
     assert.match(plain.body, /`views`/);
     assert.match(plain.body, /`ui_construct`/);
     assert.match(plain.body, /`view_class_save`/);
-    assert.match(plain.body, /Workspace: default/);
+    assert.match(plain.body, /Workbench: default/);
     assert.match(plain.body, /derive a concise title and slug/i);
     assert.ok(plain.body.includes('[task] Show <img src=x onerror=alert(1)> blocked items\nwith\tfilters'));
     assert.ok(!plain.body.includes('\x00'));
@@ -586,23 +616,40 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     const hinted = model.buildViewClassRequest({
       prompt: 'Grid of open deploys',
       name: '  Deploy\nBoard ',
-      workspaceId: '  ops  ',
+      workbenchId: '  ops  ',
     });
     assert.ok(hinted);
     assert.equal(hinted.titleHint, 'Deploy Board');
     assert.equal(hinted.slugHint, 'deploy-board');
-    assert.equal(hinted.workspaceId, 'ops');
+    assert.equal(hinted.workbenchId, 'ops');
     assert.match(hinted.body, /Title: Deploy Board/);
     assert.match(hinted.body, /Slug: deploy-board/);
-    assert.match(hinted.body, /Workspace: ops/);
+    assert.match(hinted.body, /Workbench: ops/);
 
     const explicitSlug = model.buildViewClassRequest({
       prompt: 'Queue table',
       name: 'Queue',
       slug: 'ops_queue',
-      workspaceId: 'team-a',
+      workbenchId: 'team-a',
     });
     assert.equal(explicitSlug?.slugHint, 'ops_queue');
+
+    // Aux snapshot pluralizes workbench/workbenches cleanly (never workspace/s).
+    const auxOne = model.buildViewsAuxSnapshot({
+      classes: [mkClass()],
+      instances: [mkInstance('vi_a', { workbench_id: 'default' })],
+      loading: false, hydrated: true, offline: false, error: null,
+    });
+    assert.equal(auxOne.meta, '1 workbench');
+    const auxTwo = model.buildViewsAuxSnapshot({
+      classes: [mkClass()],
+      instances: [
+        mkInstance('vi_a', { workbench_id: 'default' }),
+        mkInstance('vi_b', { workbench_id: 'ops' }),
+      ],
+      loading: false, hydrated: true, offline: false, error: null,
+    });
+    assert.equal(auxTwo.meta, '2 workbenches');
 
     const key = (over: Partial<KeyboardEvent> = {}) => ({
       key: 'Enter', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
@@ -1054,6 +1101,15 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     }
     assert.deepEqual(leaks, [], `user-facing class copy leaked in plugins/views/ui: ${leaks.join('; ')}`);
 
+    // Exhaustive scan: only `workspace_repo` (repo-checkout origin) may mention `workspace` in plugins/views/ui/*.ts.
+    const wsLeaks: string[] = [];
+    for (const f of readdirSync(VIEWS_UI).filter((n) => n.endsWith('.ts')).sort()) {
+      readFileSync(resolve(VIEWS_UI, f), 'utf8').split('\n').forEach((line, idx) => {
+        if (/workspace/i.test(line.replaceAll('workspace_repo', ''))) wsLeaks.push(`${f}:${idx + 1}: ${line.trim()}`);
+      });
+    }
+    assert.deepEqual(wsLeaks, [], `UI workspace reference leaked in plugins/views/ui: ${wsLeaks.join('; ')}`);
+
     const catSrc = readFileSync(resolve(VIEWS_UI, 'views_catalog.ts'), 'utf8');
     for (const needle of ["'No views yet'", "'Create a view to get started.'", "'new-class'", "'empty-new-class'"]) {
       assert.ok(catSrc.includes(needle), `views_catalog.ts missing ${needle}`);
@@ -1097,7 +1153,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'put_node', node: { id: 'msg-2', tags: ['message', 'view:v_ops'], body: {} } }] }, known), false);
     assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'set_tags', id: 'msg-1', tags: ['message', 'view:tasks'], delta: ['view:tasks'], version: 2, updated_at: 2 }] }, known), false);
     assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'delete_node', id: 'msg-1', tags: ['message', 'view:views'] }] }, known), false);
-    for (const ns of ['class', 'slug', 'collection', 'surface', 'workspace', 'instance', 'target']) {
+    for (const ns of ['class', 'slug', 'collection', 'surface', 'workbench', 'instance', 'target']) {
       assert.equal(isRel({ kind: 'delta', txSeq: 5, lastSeq: 5, ops: [{ kind: 'put_node', node: { id: `node-${ns}`, tags: [`view:${ns}:alpha`], body: {} } }] }, known), true);
     }
     assert.equal(isRel({ kind: 'resync', reason: 'gap_exceeded' }, known), true);
@@ -1285,10 +1341,28 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       e.ac.abort();
     }
 
+    // Legacy v: 1 IDB snapshot (pre-workbench rename) is ignored rather than hydrating stale placement keys.
+    const legacyCached = mkEnv();
+    legacyCached.pages.set('snap:views_catalog', {
+      payload: {
+        v: 1,
+        saved_at_ms: 1,
+        classes: [mkClass({ slug: 'legacy-v1' })],
+        instances: [{ ...mkInstance('vi_old'), instance: { ...mkInstance('vi_old').instance, placement: { workspace_id: 'default', order: 0, size_slot: 'md', pinned: false } } }],
+        rendered: {},
+        details: {},
+      },
+    });
+    const lAc = new AbortController();
+    const lHub = api.acquireViewsHub(legacyCached.doc, legacyCached.state, legacyCached.host as never, lAc.signal);
+    assert.equal(lHub.snapshot.peek().hydrated, false, 'legacy v:1 IDB snapshot ignored');
+    lAc.abort();
+    legacyCached.ac.abort();
+
     // Already cached in IDB -> 0 network GETs, primes L1 for synchronous frame-0 mount.
     const cached = mkEnv();
     cached.pages.set('snap:views_catalog', {
-      payload: { v: 1, saved_at_ms: 1, classes: [mkClass({ slug: 'from-idb' })], instances: [], rendered: {}, details: {} },
+      payload: { v: 2, saved_at_ms: 1, classes: [mkClass({ slug: 'from-idb' })], instances: [], rendered: {}, details: {} },
     });
     warm(cached.host, { delayMs: 5 });
     await new Promise((r) => setTimeout(r, 40));
@@ -1724,12 +1798,12 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       params_schema: {
         view_id: { type: 'string' }, tab: { type: 'string' }, section: { type: 'string' },
         origin: { type: 'string' }, status: { type: 'string', default: 'active' },
-        workspace: { type: 'string' }, q: { type: 'string' },
+        workbench: { type: 'string' }, q: { type: 'string' },
       },
       page: {
         ...viewsSelf.class.page!,
         detail_param: 'view_id',
-        params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+        params: ['view_id', 'tab', 'section', 'origin', 'status', 'workbench', 'q'],
         param_defaults: { status: 'active' },
         filter_params: ['tab', 'origin', 'status', 'q'],
         unwind_params: ['section', 'view_id'],
@@ -1737,18 +1811,18 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     };
     assert.deepEqual(
       model.configurablePageParams(viewsSelf.class).map(([k]) => k),
-      ['tab', 'origin', 'status', 'workspace', 'q'],
+      ['tab', 'origin', 'status', 'workbench', 'q'],
     );
     assert.deepEqual(
       model.buildOpenPageIntent(viewsSelf.class, {
         view_id: 'views.views', section: 'inspect', tab: 'catalog', origin: 'builtin',
-        workspace: 'ops', q: '  glance ', extra: 'drop',
+        workbench: 'ops', q: '  glance ', extra: 'drop',
       }),
-      { view: 'views', tab: 'catalog', origin: 'builtin', status: 'active', workspace: 'ops', q: 'glance', view_id: null, section: null },
+      { view: 'views', tab: 'catalog', origin: 'builtin', status: 'active', workbench: 'ops', q: 'glance', view_id: null, section: null },
     );
     assert.deepEqual(
       model.buildOpenPageIntent(viewsSelf.class),
-      { view: 'views', status: 'active', tab: null, origin: null, workspace: null, q: null, view_id: null, section: null },
+      { view: 'views', status: 'active', tab: null, origin: null, workbench: null, q: null, view_id: null, section: null },
     );
     assert.equal(model.isPageBackedClass(viewsSelf.class), true);
     assert.equal(model.isModuleClass(viewsSelf.class), true);
@@ -2266,7 +2340,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     const pages = new Map<string, { payload: unknown }>();
     pages.set('snap:views_catalog', {
       payload: {
-        v: 1,
+        v: 2,
         saved_at_ms: Date.now(),
         classes: [mkClass({ slug: 'ops' }, 1)],
         instances: [],
@@ -2353,6 +2427,18 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(refreshCount, 4);
     assert.equal(rootState.local('persisted', 'block:vi_other:x', null).peek(), 1);
 
+    // Creating a surface="page" instance refreshes dynamic pages; grid creation does not.
+    deltaCb?.({
+      kind: 'delta', txSeq: 6, lastSeq: 6,
+      ops: [{ kind: 'emit_event', eventKind: 'view.instance.created', target: 'vi_grid', payload: { instance_id: 'vi_grid', surface: 'grid' } }],
+    });
+    assert.equal(refreshCount, 4);
+    deltaCb?.({
+      kind: 'delta', txSeq: 7, lastSeq: 7,
+      ops: [{ kind: 'emit_event', eventKind: 'view.instance.created', target: 'vi_pg', payload: { instance_id: 'vi_pg', surface: 'page', page_slug: 'v_pg' } }],
+    });
+    assert.equal(refreshCount, 5);
+
     ac.abort();
     rootState.dispose();
   });
@@ -2396,7 +2482,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       id: 'vc_page_only', slug: 'page-only', title: 'Page Only',
       supported_surfaces: ['page', 'pane'],
     });
-    const existing = mkInstance('vi_gap', { workspace_id: 'ops', order: 11 }, { class_id: 'vc_grid' }, 1);
+    const existing = mkInstance('vi_gap', { workbench_id: 'ops', order: 11 }, { class_id: 'vc_grid' }, 1);
     let serverInsts: ViewInstanceRecord[] = [existing];
     let listGets = 0;
     const createCalls: Array<{ body: Record<string, unknown>; resolve: (v: unknown) => void; reject: (e: unknown) => void }> = [];
@@ -2415,7 +2501,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
         if (method === 'POST' && /\/api\/views\/instances\/[^/]+\/delete/.test(url)) {
           deleteCalls.push({ url, body: parsed });
           const id = String(parsed['instance_id']);
-          const closed = mkInstance(id, { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid', lifecycle: 'soft_closed' }, 2);
+          const closed = mkInstance(id, { workbench_id: 'ops', order: 12 }, { class_id: 'vc_grid', lifecycle: 'soft_closed' }, 2);
           serverInsts = serverInsts.map((r) => (r.instance.id === id ? closed : r));
           return { record: closed } as T;
         }
@@ -2450,11 +2536,11 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     };
 
     // Non-grid and offline fail closed with 0 POSTs and 0 overlays.
-    assert.equal(await addDash({ doc: fakeDoc, hub, cls: pageOnlyCls, workspaceId: 'ops', signal: ac.signal }), null);
+    assert.equal(await addDash({ doc: fakeDoc, hub, cls: pageOnlyCls, workbenchId: 'ops', signal: ac.signal }), null);
     assert.equal(createCalls.length, 0);
     assert.equal(hub.snapshot.peek().instances.length, 1);
     syncSig.value = { ...syncSig.peek(), phase: 'offline' };
-    assert.equal(await addDash({ doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal }), null);
+    assert.equal(await addDash({ doc: fakeDoc, hub, cls: gridCls, workbenchId: 'ops', signal: ac.signal }), null);
     assert.equal(createCalls.length, 0);
     assert.equal(hub.snapshot.peek().instances.length, 1);
     syncSig.value = { ...syncSig.peek(), phase: 'live' };
@@ -2466,14 +2552,14 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     const ovRev0 = hub.overlayRev.peek();
     assert.equal(ovRev0, 0, 'refresh must not bump overlayRev');
     const p1 = addDash({
-      doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+      doc: fakeDoc, hub, cls: gridCls, workbenchId: 'ops', signal: ac.signal,
       onCreated: (r: ViewInstanceRecord) => createdIds.push(r.instance.id),
       onUndone: (r: ViewInstanceRecord) => undoneIds.push(r.instance.id),
     });
-    const pDup = addDash({ doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal });
-    assert.equal(await pDup, null, 'concurrent add for same workspace+view deduplicates');
+    const pDup = addDash({ doc: fakeDoc, hub, cls: gridCls, workbenchId: 'ops', signal: ac.signal });
+    assert.equal(await pDup, null, 'concurrent add for same workbench+view deduplicates');
     assert.equal(createCalls.length, 1);
-    assert.deepEqual(createCalls[0]!.body, { class_id: 'vc_grid', workspace_id: 'ops', surface: 'grid', order: 12 });
+    assert.deepEqual(createCalls[0]!.body, { class_id: 'vc_grid', workbench_id: 'ops', surface: 'grid', order: 12 });
     const mid = hub.snapshot.peek().instances;
     assert.equal(mid.length, 2, 'pending instance projected at 0ms');
     const pendRec = mid.find((r) => r.instance.id !== 'vi_gap')!;
@@ -2482,7 +2568,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.deepEqual(cachedIds(), ['vi_gap'], 'pending overlay must not persist into IDB');
     assert.equal(hub.overlayRev.peek(), ovRev0 + 1, 'overlay apply bumps overlayRev for P0 flush');
 
-    const committed = mkInstance('vi_real_1', { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid', param_values: { scope: 'all' } }, 1);
+    const committed = mkInstance('vi_real_1', { workbench_id: 'ops', order: 12 }, { class_id: 'vc_grid', param_values: { scope: 'all' } }, 1);
     serverInsts = [existing, committed];
     createCalls.shift()!.resolve(committed);
     assert.equal((await p1)?.instance.id, 'vi_real_1');
@@ -2506,7 +2592,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       const undoN = doors.defaultUndoStack.humanEntries().length;
       let called = false;
       const pf = addDash({
-        doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+        doc: fakeDoc, hub, cls: gridCls, workbenchId: 'ops', signal: ac.signal,
         onCreated: () => { called = true; },
       });
       assert.equal(hub.snapshot.peek().instances.filter(model.isLiveInstance).length, 2, `0ms overlay before ${status}`);
@@ -2653,16 +2739,249 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     let wipeCreated = false;
     const undoPreWipe = doors.defaultUndoStack.humanEntries().length;
     const pWipe = addDash({
-      doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+      doc: fakeDoc, hub, cls: gridCls, workbenchId: 'ops', signal: ac.signal,
       onCreated: () => { wipeCreated = true; },
     });
     syncSig.value = { ...syncSig.peek(), phase: 'paused_auth' };
-    createCalls.shift()!.resolve(mkInstance('vi_stale', { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid' }, 1));
+    createCalls.shift()!.resolve(mkInstance('vi_stale', { workbench_id: 'ops', order: 12 }, { class_id: 'vc_grid' }, 1));
     assert.equal(await pWipe, null);
     assert.equal(wipeCreated, false);
     assert.equal(hub.snapshot.peek().instances.length, 0);
     assert.equal(doors.defaultUndoStack.humanEntries().length, undoPreWipe);
 
+    ac.abort();
+  });
+
+  it('18. collects authored *-filter select defaults from doc.params and projects declarative content idempotently', async () => {
+    const doc = {
+      schemaVersion: 1,
+      id: 'd-rq',
+      params: { relation: { default: 'all', url: true }, sort: { default: 'newest' } },
+      root: {
+        id: 'root',
+        tag: 'imp-stack',
+        children: [
+          { id: 'scope-filter', tag: 'imp-select', bind: { scope: 'param', key: 'relation' } },
+          { id: 'override-filter', tag: 'imp-select', bind: { scope: 'param', key: 'relation', default: 'incoming' } },
+          { id: 'scope-sort', tag: 'imp-select', bind: { scope: 'param', key: 'sort' } },
+          { id: 'form-filter', tag: 'imp-select', bind: { scope: 'form', key: 'relation' } },
+        ],
+      },
+    } as unknown as UiDocument;
+    assert.deepEqual([...model.collectDocFilterSelectDefaults(doc).entries()], [
+      ['scope-filter', 'all'],
+      ['override-filter', 'incoming'],
+    ]);
+
+    const hostMod = await import('../views_host.ts') as { syncDocContent?: (box: HTMLElement) => void };
+    assert.equal(typeof hostMod.syncDocContent, 'function', 'views_host exports syncDocContent');
+
+    class NodeEl {
+      readonly tagName: string;
+      readonly ownerDocument: { createElement: (t: string) => NodeEl };
+      readonly attrs = new Map<string, string>();
+      readonly children: NodeEl[] = [];
+      parentElement: NodeEl | null = null;
+      className = '';
+      textContent = '';
+      hidden = false;
+      src = '';
+      constructor(tag: string, od: { createElement: (t: string) => NodeEl }) { this.tagName = tag.toUpperCase(); this.ownerDocument = od; }
+      get firstChild(): NodeEl | null { return this.children[0] ?? null; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      appendChild(c: NodeEl): NodeEl { c.remove(); c.parentElement = this; this.children.push(c); return c; }
+      insertBefore(c: NodeEl, ref: NodeEl | null): NodeEl {
+        c.remove(); c.parentElement = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c); else this.children.push(c);
+        return c;
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const i = this.parentElement.children.indexOf(this);
+        if (i >= 0) this.parentElement.children.splice(i, 1);
+        this.parentElement = null;
+      }
+      querySelectorAll(sel: string): NodeEl[] {
+        const parts = sel.split(',').map((s) => s.trim());
+        const out: NodeEl[] = [];
+        const walk = (n: NodeEl): void => {
+          for (const c of n.children) {
+            if (parts.some((p) => {
+              const m = /^([a-z0-9-]+)(?:\[([a-z0-9-]+)\])?$/i.exec(p);
+              return Boolean(m && c.tagName === m[1]!.toUpperCase() && (!m[2] || c.hasAttribute(m[2])));
+            })) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+    }
+    const fdoc = { createElement: (t: string) => new NodeEl(t, fdoc) };
+    const box = fdoc.createElement('div');
+    const md = box.appendChild(fdoc.createElement('imp-markdown'));
+    md.setAttribute('markdown', '[#1](https://example.com/1)');
+    const badge = box.appendChild(fdoc.createElement('imp-badge'));
+    badge.setAttribute('text', '0');
+    const btn = box.appendChild(fdoc.createElement('imp-button'));
+    btn.setAttribute('label', 'Refresh');
+    const ov = btn.appendChild(fdoc.createElement('span'));
+    ov.setAttribute('data-part', 'overlay');
+    const callout = box.appendChild(fdoc.createElement('imp-callout'));
+    callout.setAttribute('text', 'Synced now');
+    const cBody = callout.appendChild(fdoc.createElement('div'));
+    cBody.setAttribute('data-part', 'body');
+    const list = box.appendChild(fdoc.createElement('imp-list'));
+    list.setAttribute('empty-label', 'No matching rows');
+    const row = list.appendChild(fdoc.createElement('imp-row'));
+    row.setAttribute('badge', 'P1');
+    row.hidden = true;
+
+    hostMod.syncDocContent!(box as unknown as HTMLElement);
+    hostMod.syncDocContent!(box as unknown as HTMLElement);
+    assert.equal(md.src, '[#1](https://example.com/1)');
+    assert.equal(badge.children.length, 1);
+    assert.equal(badge.children[0]!.textContent, '0');
+    assert.equal(btn.children.length, 2);
+    assert.equal(btn.children[0]!.textContent, 'Refresh');
+    assert.equal(btn.children[1], ov);
+    assert.equal(cBody.children.length, 1);
+    assert.equal(cBody.children[0]!.textContent, 'Synced now');
+    assert.equal(row.children.length, 1);
+    assert.equal(row.children[0]!.tagName, 'IMP-BADGE');
+    assert.equal(row.children[0]!.textContent, 'P1');
+    assert.equal(list.children.length, 2);
+    assert.equal(list.children[1]!.textContent, 'No matching rows');
+
+    // Update badge, remove row badge, and reveal row -> empty hint disappears.
+    badge.setAttribute('text', '3');
+    row.removeAttribute('badge');
+    row.hidden = false;
+    hostMod.syncDocContent!(box as unknown as HTMLElement);
+    assert.equal(badge.children[0]!.textContent, '3');
+    assert.equal(row.children.length, 0);
+    assert.equal(list.children.length, 1);
+  });
+
+  it('19. classifies view nav drag/pin targets and enforces promotable, tainted, read-only, disabled & offline guards (task-411)', () => {
+    const vm = model as unknown as Record<string, unknown>;
+    const resolveTarget = vm['resolveViewNavTarget'] as (
+      rec: ReturnType<typeof mkClass>,
+      opts: {
+        readonly promo: ReturnType<typeof mkInstance> | null;
+        readonly pinned: ReadonlySet<string>;
+        readonly known?: ReadonlySet<string> | null;
+        readonly offline: boolean;
+      },
+    ) => {
+      readonly kind: 'page' | 'promoted' | 'promote' | 'blocked';
+      readonly pageId: string;
+      readonly pinned: boolean;
+      readonly draggable: boolean;
+      readonly reason?: string;
+    };
+    assert.equal(typeof resolveTarget, 'function', 'resolveViewNavTarget exported');
+
+    const known = new Set(['chat', 'diff', 'v_ops']);
+    const pinned = new Set(['chat']);
+    const pageSpec = (page_id: string, nav: 'primary' | 'actions' | 'none') => ({
+      page_id, nav, nav_order: 20, default_priority: 100, mode: 'module' as const, layout: 'pane' as const,
+      params: [], param_defaults: {}, filter_params: [], unwind_params: [], aliases: [], omnibox: true, focus: true,
+    });
+
+    // Built-in / plugin page-backed views (unpinned & pinned work offline; disabled/unknown blocked).
+    const diffRec = { ...mkClass({ id: 'diff.diff', slug: 'diff', origin: 'plugin', ring: 'ring1b', paradigm: 'imp.module@1', page: pageSpec('diff', 'none') }), owner: 'plugin:diff' };
+    assert.deepEqual(resolveTarget(diffRec, { promo: null, pinned, known, offline: false }), { kind: 'page', pageId: 'diff', pinned: false, draggable: true });
+    assert.deepEqual(resolveTarget(diffRec, { promo: null, pinned, known, offline: true }), { kind: 'page', pageId: 'diff', pinned: false, draggable: true });
+    const chatRec = { ...mkClass({ id: 'swarm.chat', slug: 'chat', origin: 'builtin', ring: 'ring1a', paradigm: 'imp.module@1', page: pageSpec('chat', 'primary') }), owner: 'plugin:swarm' };
+    assert.deepEqual(resolveTarget(chatRec, { promo: null, pinned, known, offline: false }), { kind: 'page', pageId: 'chat', pinned: true, draggable: true });
+    const offPlugin = { ...mkClass({ id: 'gone.gone', slug: 'gone', origin: 'plugin', ring: 'ring1b', paradigm: 'imp.module@1', page: pageSpec('gone', 'none') }), owner: 'plugin:gone' };
+    assert.equal(resolveTarget(offPlugin, { promo: null, pinned, known, offline: false }).draggable, false);
+    assert.equal(resolveTarget(offPlugin, { promo: null, pinned, known, offline: false }).reason, 'disabled');
+
+    // Promoted v_<slug>: unpinned blocked offline; already-pinned reorderable offline.
+    const userRec = mkClass({ id: 'vc_ops', slug: 'ops', origin: 'user', ring: 'ring3a', paradigm: 'imp.view@1', supported_surfaces: ['grid', 'page'] });
+    const promo = mkInstance('vi_ops', { page_slug: 'v_ops', page_nav: 'none', order: 0 }, { class_id: 'vc_ops', surface: 'page' });
+    assert.deepEqual(resolveTarget(userRec, { promo, pinned, known, offline: false }), { kind: 'promoted', pageId: 'v_ops', pinned: false, draggable: true });
+    assert.deepEqual(resolveTarget(userRec, { promo, pinned, known, offline: true }), { kind: 'promoted', pageId: 'v_ops', pinned: false, draggable: false, reason: 'offline' });
+    assert.deepEqual(resolveTarget(userRec, { promo, pinned: new Set(['chat', 'v_ops']), known, offline: true }), { kind: 'promoted', pageId: 'v_ops', pinned: true, draggable: true });
+
+    // Unpromoted Store-backed user/declarative View Class.
+    assert.deepEqual(resolveTarget(userRec, { promo: null, pinned, known, offline: false }), { kind: 'promote', pageId: 'v_ops', pinned: false, draggable: true });
+    assert.deepEqual(resolveTarget(userRec, { promo: null, pinned, known, offline: true }), { kind: 'promote', pageId: 'v_ops', pinned: false, draggable: false, reason: 'offline' });
+    const pageOnly = mkClass({ id: 'vc_pg', slug: 'pg', origin: 'user', ring: 'ring3a', paradigm: 'imp.markdown@1', supported_surfaces: ['page'] });
+    assert.equal(resolveTarget(pageOnly, { promo: null, pinned, known, offline: false }).draggable, true);
+
+    // Guards: non-page, tainted/Ring 3b, trashed, standalone module, and projected read-only (local:widgets / plugin).
+    const gridOnly = mkClass({ id: 'vc_grid', slug: 'grid-only', supported_surfaces: ['grid', 'pane'] });
+    assert.equal(resolveTarget(gridOnly, { promo: null, pinned, known, offline: false }).reason, 'unsupported_surface');
+    const tainted = mkClass({ id: 'vc_repo', slug: 'repo', origin: 'workspace_repo', ring: 'ring3b', tainted: true, supported_surfaces: ['grid', 'page'] });
+    assert.equal(resolveTarget(tainted, { promo: null, pinned, known, offline: false }).reason, 'tainted');
+    assert.equal(resolveTarget(tainted, { promo, pinned, known, offline: false }).draggable, false);
+    const trashed = mkClass({ id: 'vc_old', slug: 'old', lifecycle: 'trashed', supported_surfaces: ['page'] });
+    assert.equal(resolveTarget(trashed, { promo: null, pinned, known, offline: false }).reason, 'lifecycle');
+    const modBlk = { ...mkClass({ id: 'ext.blk', slug: 'blk', origin: 'plugin', ring: 'ring1b', paradigm: 'imp.module@1', supported_surfaces: ['page'] }), owner: 'plugin:ext' };
+    assert.equal(resolveTarget(modBlk, { promo: null, pinned, known, offline: false }).draggable, false);
+    const localWidget = { ...mkClass({ id: 'vc_local', slug: 'local', origin: 'user', ring: 'ring3a', supported_surfaces: ['grid', 'page'] }), owner: 'local:widgets' };
+    assert.equal(resolveTarget(localWidget, { promo: null, pinned, known, offline: false }).reason, 'read_only');
+    const pluginDecl = { ...mkClass({ id: 'flywheel.glance', slug: 'glance', origin: 'plugin', ring: 'ring1b', paradigm: 'imp.view@1', supported_surfaces: ['grid', 'page'] }), owner: 'plugin:flywheel' };
+    assert.equal(resolveTarget(pluginDecl, { promo: null, pinned, known, offline: false }).reason, 'read_only');
+  });
+
+  it('20. task-358: bindDocSelection honors imp-list data-row-key and callWidgetAction forwards offline on two-way', async () => {
+    const domMod = await import('../views_dom.ts');
+    const listeners = new Map<string, (ev: unknown) => void>();
+    const box = {
+      ownerDocument: { activeElement: null },
+      contains: () => true,
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => void) => { listeners.set(type, fn); },
+    };
+    const patches: unknown[] = [];
+    const form = {
+      src_attention: {
+        default: [
+          { subject: 'binding:a', meta: { key: 'k-a' }, title: 'Alpha', expected_revision: 'fp-a' },
+          { id: 'row-2', subject: 'binding:b', meta: { key: 'k-b' }, title: 'Beta', expected_revision: 'fp-b' },
+        ],
+      },
+    } as unknown as UiDocument['form'];
+    const ac = new AbortController();
+    domMod.bindDocSelection(box as unknown as HTMLElement, (p) => { patches.push(...p); }, () => form, ac.signal);
+    const clickListRow = (nodeId: string, listRowKey: string | null, itemKey: string): void => {
+      const listEl = {
+        getAttribute: (k: string) => (k === 'data-node-id' ? nodeId : k === 'data-source' ? 'attention' : k === 'data-row-key' ? listRowKey : null),
+      };
+      const rowEl = {
+        getAttribute: (k: string) => (k === 'data-row-key' ? itemKey : null),
+        closest: (sel: string) => (sel === 'imp-list[data-select-as]' ? listEl : sel.includes('imp-row') ? rowEl : null),
+      };
+      listeners.get('click')!({ target: rowEl });
+    };
+    clickListRow('l1', 'subject', 'binding:a');
+    clickListRow('l2', 'meta.key', 'k-b');
+    clickListRow('l3', null, 'row-2');
+    assert.deepEqual(patches, [
+      { op: 'form.set', key: 'selected', value: { subject: 'binding:a', meta: { key: 'k-a' }, title: 'Alpha', expected_revision: 'fp-a' } },
+      { op: 'form.set', key: 'selected', value: { id: 'row-2', subject: 'binding:b', meta: { key: 'k-b' }, title: 'Beta', expected_revision: 'fp-b' } },
+      { op: 'form.set', key: 'selected', value: { id: 'row-2', subject: 'binding:b', meta: { key: 'k-b' }, title: 'Beta', expected_revision: 'fp-b' } },
+    ]);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const vapi = api.createViewsApi(
+      { json: async (_u: string, init?: RequestInit) => { sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>); return { ok: true }; } } as never,
+      () => 'default',
+      () => true,
+    );
+    await vapi.callWidgetAction(
+      { clientOpId: 'op-off-tw', commandId: 'triage_accept', method: 'flywheel.triage.accept', args: { binding_id: 'b1', expected_revision: 'r1' }, door: 'two-way' },
+      { classId: 'flywheel.flywheel' },
+    );
+    assert.equal(sent[0]?.['offline'], true);
     ac.abort();
   });
 });

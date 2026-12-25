@@ -32,43 +32,43 @@ function Ke(t){const e=(t instanceof Error&&t.message.trim())||'Network error wh
 function He(e){if(!e)
 return'';return e.replace(t,(t)=>{const e=t.codePointAt(0);return e===9?'\\t':e===10?'\\n':e===13?'\\r':`\\u{${e.toString(16).toUpperCase()}}`});}
 function De(e){return e.action?.toLowerCase()==='net'||l(e.scope)!==null||Boolean(e.domain);}
-function ot(t,n){const e=Math.max(1,typeof t==='number'&&Number.isFinite(t)?Math.floor(t):i);return n?Math.min(s,e):e}
-function Ge(e,t){return r(ot(e,t)*1000,{maxDecimals: 0});}
+function o(t,n){const e=Math.max(1,typeof t==='number'&&Number.isFinite(t)?Math.floor(t):i);return n?Math.min(s,e):e}
+function Ge(e,t){return r(o(e,t)*1000,{maxDecimals: 0});}
 function Ve(e){return De(e)?e.domain??e.target??(l(e.scope)||e.tool||'network'):e.target??e.scope??e.tool??'tool'}
-function ut(t){const e=t.trim().replace(/^@+/,'').replace(/^agent:/,'');return`@${He(e||'agent')}`}
-function at(e){return n(`/api/inbox?status=pending&kind=${Me}`,'&',e);}
-function ft(e,t){return n(`/api/inbox/${encodeURIComponent(e)}/respond`,'?',t);}
+function ot(t){const e=t.trim().replace(/^@+/,'').replace(/^agent:/,'');return`@${He(e||'agent')}`}
+function ut(e){return n(`/api/inbox?status=pending&kind=${Me}`,'&',e);}
+function at(e,t){return n(`/api/inbox/${encodeURIComponent(e)}/respond`,'?',t);}
 function Xe(u){if(!a(u)||We(u)!==Me)
 return null;const id=f(u,'id','inbox_node_id','node_id');if(!id)
 return null;const s=(k)=>Ce(u[k]);const n=(k)=>c(u[k]);const t=s('scope');const r=l(t)??'';const i=s('action')?.toLowerCase()??(r?'net':null);const o=s('target');const e=n('ttl_secs');return Object.freeze({id,nodeVersion: Math.max(0,n('node_version')??0),status: (s('status')??'pending').toLowerCase(),agent: f(u,'agent','principal')??'agent',tool: s('tool'),scope: t,action: i,target: o,domain: s('domain')??(i==='net'?(r||o):null),command: s('command'),reason: f(u,'reason','prompt')??'',ttlSecs: e!==null&&e>=0?e:null,choices: Object.freeze(Array.isArray(u['choices'])?u['choices'].map(Ce).filter((c)=>c!==null):[]),decision: s('decision'),grantKind: s('grant_kind'),oneShot: typeof u['one_shot']==='boolean'?u['one_shot']:null,grantId: s('grant_id'),expiresAt: n('expires_at'),taskId: s('task_id'),taskTitle: s('task_title'),updatedMs: n('updated_ms')??0});}
-function lt(e){if(!a(e)||!Array.isArray(e['items']))
+function ft(e){if(!a(e)||!Array.isArray(e['items']))
 return Object.freeze([]);const n=new Set();const r=[];for(const t of e['items']){const e=Xe(t);if(!e||e.status!=='pending'||n.has(e.id))
 continue;n.add(e.id);r.push(e);}
 return Object.freeze(r);}
-function ct(e){return e===0||e===408||e===429||e>=500}
-function o(t){if(typeof t!=='object'||t===null||!('status'in t))
+function u(e){return e===0||e===408||e===429||e>=500}
+function h(t){if(typeof t!=='object'||t===null||!('status'in t))
 return 0;const e=t.status;return typeof e==='number'&&Number.isFinite(e)&&e>=0?Math.trunc(e):0}
 const e=new WeakMap();
-async function u(r,i,s){const t={method: 'GET',headers: {accept: 'application/json'},cache: 'no-cache',signal: s};const n=(e,t)=>a(e)&&Array.isArray(e['items'])?{ok: true,status: t,items: lt(e)}:{ok: false,status: t,items: []};try{if(typeof r!=='function')
-return n(await r.json(i,t),200);const e=await r(i,t);return e.ok?n(await e.json().catch(()=>null),e.status):{ok: false,status: e.status,items: []}}catch(e){return{ok: false,status: s.aborted||typeof r==='function'?0:o(e),items: []}}}
-async function dt(i,s){const r={ok: false,status: 0,items: []};if(s.signal.aborted)
-return r;const n=at(s.storeId);let t=e.get(i);if(!t)
-e.set(i,(t=new Map()));let f=t.get(n);if(!f||f.ac.signal.aborted){const ac=new AbortController();const e={ac,n: 0,p: u(i,n,ac.signal).finally(()=>{if(t.get(n)===e)
+async function p(r,i,s){const t={method: 'GET',headers: {accept: 'application/json'},cache: 'no-cache',signal: s};const n=(e,t)=>a(e)&&Array.isArray(e['items'])?{ok: true,status: t,items: ft(e)}:{ok: false,status: t,items: []};try{if(typeof r!=='function')
+return n(await r.json(i,t),200);const e=await r(i,t);return e.ok?n(await e.json().catch(()=>null),e.status):{ok: false,status: e.status,items: []}}catch(e){return{ok: false,status: s.aborted||typeof r==='function'?0:h(e),items: []}}}
+async function ht(i,s){const r={ok: false,status: 0,items: []};if(s.signal.aborted)
+return r;const n=ut(s.storeId);let t=e.get(i);if(!t)
+e.set(i,(t=new Map()));let f=t.get(n);if(!f||f.ac.signal.aborted){const ac=new AbortController();const e={ac,n: 0,p: p(i,n,ac.signal).finally(()=>{if(t.get(n)===e)
 t.delete(n);})};t.set(n,(f=e));}
 f.n+=1;return new Promise((i)=>{let t=false;const e=(r,e)=>{if(t)
 return;t=true;s.signal.removeEventListener('abort',n);if(--f.n<=0&&e)
 f.ac.abort();i(r);};const n=()=>e(r,true);s.signal.addEventListener('abort',n,{once: true});void f.p.then((r)=>e(r,false));});}
-async function vt(o,s){const i={decision: s.decision};if(s.decision==='amend'&&s.amendedTarget!==undefined){i['amended_target']=s.amendedTarget}
+async function pt(o,s){const i={decision: s.decision};if(s.decision==='amend'&&s.amendedTarget!==undefined){i['amended_target']=s.amendedTarget}
 if(typeof s.ttlSecs==='number'&&Number.isFinite(s.ttlSecs)&&s.ttlSecs>=0){i['ttl_secs']=Math.floor(s.ttlSecs);}
-try{const e=await o(ft(s.id,s.storeId),{method: 'POST',headers: {accept: 'application/json','content-type':'application/json'},body: JSON.stringify(i),...(s.signal?{signal: s.signal}:{})});const t=await e.json().catch(()=>null);if(e.ok)
-return{ok: true,item: a(t)?Xe(t['item']):null};const r=a(t)?Ce(t['error'])??Ce(t['message']):null;const n=e.status===409;return{ok: false,status: e.status,conflict: n,retryable: !n&&ct(e.status),error: r??(n?'Already resolved':`Could not submit approval (HTTP ${e.status}).`)}}catch(e){return Ke(e);}}
-function ht(e,t){return(f(t,'inbox_node_id','node_id','id')??Ce(e))?.replace(/^node:/,'')??null}
+try{const e=await o(at(s.id,s.storeId),{method: 'POST',headers: {accept: 'application/json','content-type':'application/json'},body: JSON.stringify(i),...(s.signal?{signal: s.signal}:{})});const t=await e.json().catch(()=>null);if(e.ok)
+return{ok: true,item: a(t)?Xe(t['item']):null};const r=a(t)?Ce(t['error'])??Ce(t['message']):null;const n=e.status===409;return{ok: false,status: e.status,conflict: n,retryable: !n&&u(e.status),error: r??(n?'Already resolved':`Could not submit approval (HTTP ${e.status}).`)}}catch(e){return Ke(e);}}
+function lt(e,t){return(f(t,'inbox_node_id','node_id','id')??Ce(e))?.replace(/^node:/,'')??null}
 function Je(d,i,o,r){const e=He(i);const s=e.length>64?`${e.slice(0,61)}\u2026`:e;const t=r?'\u2026':'';const n=d==='deny'?(r?'Denying':'Denied'):(r?'Allowing':'Allowed');return`${n} ${s}${d==='allow_once'?' once':d==='deny'?'':` for ${o}`}${t}`}
-function pt(e,t,n){return{title: Je(e,t,n,false),tone: e==='deny'?'neutral':'ok'}}
+function ct(e,t,n){return{title: Je(e,t,n,false),tone: e==='deny'?'neutral':'ok'}}
 function Le(e,t){if(e.textContent!==t)
 e.textContent=t}
 function Qe(t,n){const e=t.createElement('imp-icon');e.setAttribute('name',n);e.setAttribute('size','sm');e.setAttribute('aria-hidden','true');return e}
-function mt(Fe){const{doc: h}=Fe;const C=Fe.enabled!==false;const O=new AbortController();const t={signal: O.signal};const se=()=>Ne();Fe.signal.addEventListener('abort',se,{once: true});if(typeof customElements!=='undefined'){Ze();_e();}
+function dt(Fe){const{doc: h}=Fe;const C=Fe.enabled!==false;const O=new AbortController();const t={signal: O.signal};const se=()=>Ne();Fe.signal.addEventListener('abort',se,{once: true});if(typeof customElements!=='undefined'){Ze();_e();}
 const q=Ye(Object.freeze([]));const u=Ye(null);let g=[];const w=new Map();const v=new Map();let B=0;let E=0;let Re=0;let a=null;let c=null;let W=null;let oe=-1;let H=false;let o=false;let P=false;const D=new Set();let f=-1;let l=false;let V=null;let T=false;let z=false;let d=false;const k=()=>(Fe.getStoreId?.()??'default').trim()||'default';const b=$e(h,O.signal,Fe.notify);const ue=(t)=>{if(!d)
 b.emit(t);};const U=(e)=>{if(d||typeof CustomEvent!=='function'||typeof h.dispatchEvent!=='function')
 return;h.dispatchEvent(new CustomEvent(Be,{detail: {...e,storeId: k(),source: 'workbench'}}));};const r=(n,r,t,i=false)=>{const e=h.createElement(n);e.className=`${Pe}-${r}`;if(t)
@@ -90,7 +90,7 @@ return;const r=q.peek();const n=te();const i=n>=0?(r[n]??null):null;const e=p.da
 const t=De(i);const u=Ve(i);const a=He(u);if(V!==i.id)
 qe(i.id,u);p.hidden=false;ne(true);e['approvalId']=i.id;e['action']=t?'net':(i.action??'tool');const f=w.has(i.id);if(f)
 e['busy']='true';else delete e['busy'];Le(K,`${t?'Network':'Tool'} access`);if(!(X.hidden=r.length<=1)){Le(he,`${n+1} of ${r.length}`);J.disabled=n<=0;Q.disabled=n>=r.length-1}
-const l=a.length>rt;Le(pe,(y.title=a));y.setAttribute('aria-expanded',(y.dataset['expanded']=String(T)));y.dataset['expandable']=String(l);y.disabled=!l;Le(ve,ut(i.agent));if(i.taskId){const n=He(i.taskId);const t=i.taskTitle?`${n} \u00b7 ${He(i.taskTitle)}`:n;const e=Boolean(Fe.onOpenTask)&&(Fe.canOpenTask?.()??true);A.hidden=false;N.hidden=!e;M.hidden=e;const r=e?N:M;Le(r,t);r.title=e?`Open ${t}`:t;if(e)
+const l=a.length>rt;Le(pe,(y.title=a));y.setAttribute('aria-expanded',(y.dataset['expanded']=String(T)));y.dataset['expandable']=String(l);y.disabled=!l;Le(ve,ot(i.agent));if(i.taskId){const n=He(i.taskId);const t=i.taskTitle?`${n} \u00b7 ${He(i.taskTitle)}`:n;const e=Boolean(Fe.onOpenTask)&&(Fe.canOpenTask?.()??true);A.hidden=false;N.hidden=!e;M.hidden=e;const r=e?N:M;Le(r,t);r.title=e?`Open ${t}`:t;if(e)
 N.dataset['taskId']=i.taskId}else A.hidden=N.hidden=M.hidden=true;const s=He(i.reason);G.hidden=!s;Le(G,s);const h=(G.dataset['expanded']=String(z));if(!(F.hidden=s.length<=it)){Le(F,`Show ${z?'less':'more'}`);F.setAttribute('aria-expanded',h);}
 Le(Z,!(Z.hidden=!i.command)&&i.command?He(i.command):'');_.hidden=!(t&&i.tool?.toLowerCase()==='run_shell_command');const o=Ge(i.ttlSecs,t);Le($,`Allow ${o}`);L.setAttribute('aria-label',`Allow session (${o})`);L.title=`Allow for session (${o})`;const c=t?'domain':'target';R.hidden=i.choices.length>0&&!i.choices.includes('amend');Le(ee,`Edit ${c}`);m.setAttribute('aria-label',`Amended ${c}`);m.placeholder=t?'api.example.com':'Scoped target';ge.disabled=L.disabled=ye.disabled=m.disabled=be.disabled=f}
 function re(i){const e=q.peek();if(e.length<=1)
@@ -123,7 +123,7 @@ return;const t=De(f);const r=l==='amend'?(c??'').trim():undefined;if(l==='amend'
 if(h.defaultView?.navigator?.onLine===false){ue({title: 'Unavailable offline',description: 'Reconnect to respond to access requests (E_OFFLINE_ONE_WAY).',tone: 'warn',durationMs: 3000});return}
 const s=++Re;const o=E;const u=k();const a=V===f.id;const e=a?[R.open,m.value,T,z]:null;w.set(f.id,s);I();const i=b.open(Je(l,r??Ve(f),Ge(f.ttlSecs,t),true));const n=await Fe.respond({id: f.id,decision: l,...(r!==undefined?{amendedTarget: r}:{}),storeId: u,signal: O.signal}).catch(Ke);if(w.get(f.id)===s)
 w.delete(f.id);if(d||O.signal.aborted||E!==o||k()!==u){b.dismiss(i);return}
-if(n.ok){x(f.id,false,true);const e=n.item??f;const t=n.item?Ve(n.item):(r??Ve(f));b.settle(i,{...pt(l,t,Ge(e.ttlSecs??f.ttlSecs,De(e))),durationMs: 3000});U({kind: 'resolved',id: f.id});return}
+if(n.ok){x(f.id,false,true);const e=n.item??f;const t=n.item?Ve(n.item):(r??Ve(f));b.settle(i,{...ct(l,t,Ge(e.ttlSecs??f.ttlSecs,De(e))),durationMs: 3000});U({kind: 'resolved',id: f.id});return}
 if(n.status===401){b.dismiss(i);Te();return}
 if(n.conflict){x(f.id,false,true);b.settle(i,{title: 'Already resolved',tone: 'neutral',durationMs: 2500});U({kind: 'resolved',id: f.id});void j({invalidate: true});return}
 if(v.has(f.id)){b.dismiss(i);I();return}
@@ -132,7 +132,7 @@ b.settle(i,{title: n.retryable?'Could not send approval':'Approval rejected',des
 function ie(t,n){const e=we();if(!e)
 return Promise.resolve();return ze(e,t,n??(t==='amend'?m.value:undefined));}
 function Oe(t,n,r){if(d)
-return;const e=ht(n,r);if(t===tt){if(e)
+return;const e=lt(n,r);if(t===tt){if(e)
 x(e,true);else{U({kind: 'changed'});void j({invalidate: true});}}else if(t===et){if(e)
 v.delete(e);U({kind: 'requested',...(e?{id: e}:{})});if(C&&!(e&&!l&&Y(e))){void j({forceProbe: true,invalidate: true,...(e?{expectedId: e}:{})});}}}
 function Ue(s){if(d||!s.id)
@@ -155,4 +155,4 @@ return;if(e.storeId&&e.storeId!==k())
 return;if(e.kind==='resolved'&&e.id)
 x(e.id);else if(e.kind==='requested'&&e.id){v.delete(e.id);void j({invalidate: true,expectedId: e.id});}else void j({invalidate: true});},t);if(C){h.addEventListener('visibilitychange',()=>{if(h.visibilityState==='visible'&&(Fe.shouldRefreshOnVisible?.()??true)){void j();}},t);}}
 return{element: p,items: q,activeId: u,refresh: j,handleEvent: Oe,handleNode: Ue,handleNodeDeleted: Ae,reset: Te,syncTaskLink: S,step: re,submit: ie,dispose: Ne}}
-export{Pe as APPROVAL_CARD_ID,Me as TOOL_ACCESS_KIND,et as TOOL_ACCESS_REQUESTED_EVENT,tt as TOOL_ACCESS_RESOLVED_EVENT,Be as WORKBENCH_TOOL_ACCESS_EVENT,i as DEFAULT_APPROVAL_TTL_SECS,s as MAX_NET_APPROVAL_TTL_SECS,nt as SHELL_NET_SCOPE_NOTE,He as escapeApprovalText,De as isNetApproval,ot as effectiveApprovalTtlSecs,Ge as formatApprovalTtl,Ve as approvalSubject,ut as formatApprovalAgent,at as buildPendingApprovalsUrl,ft as buildApprovalRespondUrl,Xe as parseToolAccessApprovalItem,lt as parsePendingApprovalsPayload,ct as isRetryableApprovalStatus,dt as fetchPendingApprovalsHttp,vt as respondApprovalHttp,ht as extractApprovalEventId,pt as formatApprovalToast,mt as createWorkbenchApprovals};
+export{et as TOOL_ACCESS_REQUESTED_EVENT,tt as TOOL_ACCESS_RESOLVED_EVENT,Be as WORKBENCH_TOOL_ACCESS_EVENT,He as escapeApprovalText,Ge as formatApprovalTtl,ot as formatApprovalAgent,ut as buildPendingApprovalsUrl,at as buildApprovalRespondUrl,Xe as parseToolAccessApprovalItem,ft as parsePendingApprovalsPayload,ht as fetchPendingApprovalsHttp,pt as respondApprovalHttp,lt as extractApprovalEventId,dt as createWorkbenchApprovals};

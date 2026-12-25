@@ -4,21 +4,14 @@ import {attachFloating as s} from '../core/floating.js';
 import {isElementInert as i,registerEscapePreemptor as o,setAnchorOwner as u} from '../core/focus.js';
 import {formatChord as a} from '../core/key.js';
 import {WARM_HANDOFF_MS as f,presence as l} from '../core/motion.js';
-const c=400;
-const h=120;
-let[d,n,e]=[0,null,-1e9];
-const t=()=>(typeof performance!=='undefined'?performance.now():Date.now());
-const p=(e,p)=>e.id||(e.id=`imp-${p}-${++d}`);
-const v=(e)=>{try{if(e.showPopover&&!e.matches(':popover-open'))
-e.showPopover();}catch{}};
-const r=(e)=>{try{if(e.hidePopover&&e.matches(':popover-open'))
-e.hidePopover();}catch{}};
-const m=(e)=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
-const g=()=>{let v=false;const s=new Set();return{get value(){return v},peek: ()=>v,set(n){if(v!==n){v=n;s.forEach((f)=>f(v));}},subscribe(f){s.add(f);return()=>{s.delete(f);}}}};
-const y=(e,t)=>{const r=e;for(const k of t)
-if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}};
-function b(){n=null;e=-1e9}
-export class ImpTooltip extends HTMLElement{static observedAttributes=['text','chord','placement','anchor','open','disabled','arrow'];_ac=null;_trigAc=null;_openAc=null;_floatAc=null;_anchorEl=null;_linked=null;_openT;_closeT;_hovA=false;_hovS=false;_focA=false;_sync=false;_sig=g();get text(){return this.getAttribute('text')??''}
+import {createBoolSignal as c,isEsc,topOff as t,topOn,upgradeProps as h} from './scroll_helpers.js';
+const p=400;
+const d=120;
+let[v,n,e]=[0,null,-1e9];
+const r=()=>(typeof performance!=='undefined'?performance.now():Date.now());
+const m=(e,p)=>e.id||(e.id=`imp-${p}-${++v}`);
+function g(){n=null;e=-1e9}
+export class ImpTooltip extends HTMLElement{static observedAttributes=['text','chord','placement','anchor','open','disabled','arrow'];_ac=null;_trigAc=null;_openAc=null;_floatAc=null;_anchorEl=null;_linked=null;_openT;_closeT;_hovA=false;_hovS=false;_focA=false;_sync=false;_sig=c();get text(){return this.getAttribute('text')??''}
 set text(v){this.setAttribute('text',v);}
 get chord(){return this.getAttribute('chord')??''}
 set chord(v){if(v)
@@ -36,11 +29,11 @@ get disabled(){return this.hasAttribute('disabled');}
 set disabled(v){this.toggleAttribute('disabled',Boolean(v));}
 get arrow(){return this.getAttribute('arrow')!=='false'}
 set arrow(v){this.setAttribute('arrow',v?'true':'false');}
-connectedCallback(){y(this,['anchor','text','chord','placement','disabled','arrow','open']);this._ac?.abort();const e=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','tooltip');p(this,'tip');this._render();this._sig.set(false);l(this,this._sig,{keepAlive: true,onExited: ()=>{if(!this.open){this._floatAc?.abort();this._floatAc=null;r(this);}},signal: e.signal});this._bind();if(this.open){if(!this.disabled&&this.text.trim())
+connectedCallback(){h(this,['anchor','text','chord','placement','disabled','arrow','open']);this._ac?.abort();const e=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','tooltip');m(this,'tip');this._render();this._sig.set(false);l(this,this._sig,{keepAlive: true,onExited: ()=>{if(!this.open){this._floatAc?.abort();this._floatAc=null;t(this);}},signal: e.signal});this._bind();if(this.open){if(!this.disabled&&this.text.trim())
 this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}
 connectedMoveCallback(){}
 disconnectedCallback(){clearTimeout(this._openT);clearTimeout(this._closeT);if(n===this)
-n=null;this._unlink();this._openAc?.abort();this._floatAc?.abort();this._trigAc?.abort();this._ac?.abort();this._openAc=this._floatAc=this._trigAc=this._ac=null;r(this);}
+n=null;this._unlink();this._openAc?.abort();this._floatAc?.abort();this._trigAc?.abort();this._ac?.abort();this._openAc=this._floatAc=this._trigAc=this._ac=null;t(this);}
 attributeChangedCallback(n,o,v){if(o===v||!this._ac||this._sync)
 return;if(n==='text'||n==='chord'||n==='arrow'){this._render();if(this.open){if(this.text.trim())
 this._place();else this.hide();}}else if(n==='anchor'){this._bind();if(this.open)
@@ -49,7 +42,7 @@ this._place();else if(n==='disabled'){if(this.disabled)
 this.hide();else this._bind();}else if(n==='open'){if(!this.open)
 this._deactivate();else if(!this.disabled&&this.text.trim())
 this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}
-_isWarm(){return(n!==null&&n!==this)||t()-e<=f}
+_isWarm(){return(n!==null&&n!==this)||r()-e<=f}
 show(e){clearTimeout(this._openT);clearTimeout(this._closeT);if(!this.disabled&&this.text.trim())
 this._setOpen(true,true,Boolean(e?.instant)||this._isWarm());}
 hide(){clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(false,true);}
@@ -63,10 +56,10 @@ return;const e=(a.getAttribute('aria-describedby')??'').split(/\s+/).filter((t)=
 a.setAttribute('aria-describedby',e.join(' '));else a.removeAttribute('aria-describedby');}
 _bind(){this._trigAc?.abort();this._trigAc=null;this._unlink();this._hovA=this._hovS=this._focA=false;const n=this._resolveAnchor();if(!n)
 return;this._linked=n;const t=new Set((n.getAttribute('aria-describedby')??'').split(/\s+/).filter(Boolean));t.add(this.id);n.setAttribute('aria-describedby',[...t].join(' '));const e=(this._trigAc=new AbortController()).signal;const r=()=>{clearTimeout(this._openT);clearTimeout(this._closeT);this._closeT=setTimeout(()=>{if(!i(this)&&!this._hovA&&!this._hovS&&!this._focA)
-this.hide();},h);};n.addEventListener('pointerenter',(e)=>{if(e.pointerType==='touch'||this.disabled||!this.text.trim())
+this.hide();},d);};n.addEventListener('pointerenter',(e)=>{if(e.pointerType==='touch'||this.disabled||!this.text.trim())
 return;this._hovA=true;clearTimeout(this._openT);clearTimeout(this._closeT);if(this._isWarm())
 this._setOpen(true,true,true);else this._openT=setTimeout(()=>{if(this._hovA)
-this._setOpen(true,true,false);},c);},{signal: e});n.addEventListener('pointerleave',(e)=>{if(e.pointerType!=='touch'){this._hovA=false;r();}},{signal: e});n.addEventListener('pointerdown',()=>{clearTimeout(this._openT);if(this.open)
+this._setOpen(true,true,false);},p);},{signal: e});n.addEventListener('pointerleave',(e)=>{if(e.pointerType!=='touch'){this._hovA=false;r();}},{signal: e});n.addEventListener('pointerdown',()=>{clearTimeout(this._openT);if(this.open)
 this.hide();},{signal: e});n.addEventListener('focusin',(e)=>{const t=e.target instanceof Element?e.target:n;if(this.disabled||!this.text.trim()||!t.matches(':focus-visible'))
 return;this._focA=true;clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(true,true,this._isWarm());},{signal: e});n.addEventListener('focusout',(e)=>{if(i(this)||(e.relatedTarget instanceof Element&&e.relatedTarget.closest('[data-imp-preserve-overlays]')))
 return;this._focA=false;if(!this._hovA&&!this._hovS)
@@ -79,9 +72,9 @@ this._activate(n);else this._deactivate();}
 if(t)
 this.dispatchEvent(new CustomEvent('imp-open-change',{detail: {open: e},bubbles: true,composed: true}));}
 _activate(t){if(n&&n!==this)
-n.hide();n=this;this.toggleAttribute('data-warm',t);this._openAc?.abort();const e=(this._openAc=new AbortController());this.hidden=false;v(this);this._place();this._sig.set(true);o(()=>(this.open&&!i(this)?(this.hide(),true):false),e.signal);this.ownerDocument.addEventListener('keydown',(e)=>{if(this.open&&!i(this)&&m(e)){e.preventDefault();e.stopImmediatePropagation();this.hide();}},{capture: true,signal: e.signal});}
-_deactivate(){if(n===this){n=null;e=t();}
+n.hide();n=this;this.toggleAttribute('data-warm',t);this._openAc?.abort();const e=(this._openAc=new AbortController());this.hidden=false;topOn(this);this._place();this._sig.set(true);o(()=>(this.open&&!i(this)?(this.hide(),true):false),e.signal);this.ownerDocument.addEventListener('keydown',(e)=>{if(this.open&&!i(this)&&isEsc(e)){e.preventDefault();e.stopImmediatePropagation();this.hide();}},{capture: true,signal: e.signal});}
+_deactivate(){if(n===this){n=null;e=r();}
 this.removeAttribute('data-warm');this._openAc?.abort();this._openAc=null;this._sig.set(false);}}
 if(typeof customElements!=='undefined'&&!customElements.get('imp-tooltip'))
 customElements.define('imp-tooltip',ImpTooltip);
-export{c as TOOLTIP_COLD_DELAY_MS,b as resetTooltipHandoff};
+export{p as TOOLTIP_COLD_DELAY_MS,g as resetTooltipHandoff};

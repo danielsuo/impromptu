@@ -9,7 +9,8 @@ import {DIRECT_EDGE_SCAN_LIMIT as w,bindSwarmResumeSync as k,hasFullEdges as x,q
 import {TAG_SWARM_WAKE as e} from './message_status.js';
 import {filterAgents as u} from './mood.js';
 import {formatAgentType as q,formatAgentWorkLine as z,resolveAgentTaskWork as E,} from './role_pool.js';
-export {EMPTY_CHAT_SHORTCUTS,buildChatFilterShortcuts,collectWorkingRootIds,countRootAttention,createFeedFilterController,createFeedTopbarSync,createWaitingFilterChip,describeEmptyChatFilter,filterChatMessages,isRootMessageMentionUnread,isRootMessageUnread,parseChatFilter,serializeChatFilter,} from './search_tags.js';
+export {EMPTY_CHAT_SHORTCUTS,buildChatFilterShortcuts,countRootAttention,createFeedFilterController,createFeedTopbarSync,describeEmptyChatFilter,isRootMessageMentionUnread,isRootMessageUnread,parseChatFilter,serializeChatFilter,} from './feed_read.js';
+export {collectWorkingRootIds,createWaitingFilterChip,filterChatMessages,} from './search_tags.js';
 export {isActiveWorkNode} from './waiting.js';
 const T=new Set(['assigned_to','review_by','working_on','claims']);
 function te(t){const e=t.trim().replace(/^@/,'').replace(/^agent:/i,'').trim().toLowerCase();return e?`agent:${e}`:''}

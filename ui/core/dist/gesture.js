@@ -97,7 +97,9 @@ return;let g=E(0,o.delayMs??500),r=v.ownerDocument,l=r.defaultView,s=l??r,t=null
 n=-1;a=!1;d=null;r?.abort();if(s&&e)
 o.onCancel?.();};D(v,'pointerdown',(f)=>{let e=f;if(n!==-1||!e.isPrimary||Q(e))
 return;let i=J(e.pointerType);if(i==='touch'&&Y(e.clientX,G(v)))
-return;let u=e.clientX,p=e.clientY,b=i==='touch'?10:4,m=d=new AbortController(),c={passive: !0,signal: m.signal};n=e.pointerId;a=!1;t=setTimeout(()=>{t=null;a=!0;o.onLongPress({target: v,clientX: u,clientY: p,pointerType: i});h(!1);},g);D(s,'pointermove',(t)=>{let e=t;if(e.pointerId===n&&M(e.clientX-u,e.clientY-p)>b)
+return;let u=e.clientX,p=e.clientY,b=i==='touch'?10:4,m=d=new AbortController(),c={passive: !0,signal: m.signal};n=e.pointerId;a=!1;t=setTimeout(()=>{t=null;a=!0;o.onLongPress({target: v,clientX: u,clientY: p,pointerType: i,lockScroll(q){let w=o.signal;if(i!=='touch'||q.aborted||w.aborted)
+return;let k=new AbortController(),x=()=>k.abort(),s={passive: !0,signal: k.signal},z={once: !0,signal: k.signal};D(v,'touchmove',(v)=>{if(v.cancelable)
+v.preventDefault();},{passive: false,signal: k.signal});D(v,'touchend',x,s);D(v,'touchcancel',x,s);D(q,'abort',x,z);D(w,'abort',x,z);R(l,r,k.signal,x);}});h(!1);},g);D(s,'pointermove',(t)=>{let e=t;if(e.pointerId===n&&M(e.clientX-u,e.clientY-p)>b)
 h(!0);},c);D(s,'pointerup',(e)=>{if(e.pointerId===n)
 h(!0);},c);D(s,'scroll',(t)=>{let e=t.target;if(e===r||e===l||(e instanceof Node&&e.contains(v)))
 h(!0);},{capture: !0,...c});W(s,v,l,r,m.signal,(e)=>e===n,()=>h(!0));},{passive: !0,signal: e});D(e,'abort',()=>h(!1),{once: !0});}

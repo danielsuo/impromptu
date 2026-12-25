@@ -5,26 +5,18 @@ import {resolveSafeWorkRect as f} from '../core/floating.js';
 import {attachDrag as l,projectSnap as c} from '../core/gesture.js';
 import {hapticTick as e,isReducedMotion as s,presence as h,spring} from '../core/motion.js';
 import {attachPress as t} from '../core/press.js';
+import {createBoolSignal as r,isEsc,isRtl as o,topOff as n,topOn,upgradeProps as g} from './scroll_helpers.js';
 export const[DEFAULT_TOAST_DURATION_MS,MIN_TOAST_DURATION_MS,MAX_TOAST_DURATION_MS,MAX_VISIBLE_TOASTS]=[6000,150,60_000,3];
 function d(e){const n=typeof e==='number'?e:typeof e==='string'&&e.trim()!==''?Number(e):NaN;if(n===0||n===Number.POSITIVE_INFINITY)
 return 0;return!Number.isFinite(n)||n<0?DEFAULT_TOAST_DURATION_MS:Math.min(MAX_TOAST_DURATION_MS,Math.max(MIN_TOAST_DURATION_MS,Math.round(n)));}
-const r=new Set(['neutral','info','ok','warn','danger']);
+const y=new Set(['neutral','info','ok','warn','danger']);
 const i=new WeakMap();
-const g=(e)=>{try{if(e.showPopover&&!e.matches(':popover-open'))
-e.showPopover();}catch{}};
-const n=(e)=>{try{if(e.hidePopover&&e.matches(':popover-open'))
-e.hidePopover();}catch{}};
-const y=(e)=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
-const o=(e)=>(e.closest('[dir]')?.getAttribute('dir')?.toLowerCase()??e.ownerDocument.defaultView?.getComputedStyle?.(e).direction)==='rtl';
 const b=(p,e)=>{if(p?.hasAttribute('data-imp-toast-region')&&!p.querySelector('imp-toast')){i.get(e)?.ac.abort();i.delete(e);n(p);p.remove();}};
 const u=(i)=>{const[t,r,n]=[i.ownerDocument.defaultView,f(i),o(i)];const[w,s,e]=[t?.innerWidth??r.right,n?(t?.innerWidth??r.right)-r.right:r.left,n?r.left:(t?.innerWidth??r.right)-r.right];i.style.setProperty('--_toast-t',`${Math.max(0,Math.round(r.top))}px`);i.style.setProperty('--_toast-s',`${Math.max(0,Math.round(Math.min(w,s)))}px`);i.style.setProperty('--_toast-e',`${Math.max(0,Math.round(Math.min(w,e)))}px`);};
 function p(r){let s=i.get(r);if(!s||!s.el.isConnected){s?.ac.abort();const[e,ac]=[r.createElement('div'),new AbortController()];e.className='imp-toast-region';e.setAttribute('popover','manual');e.setAttribute('role','region');e.setAttribute('aria-label','Notifications');e.setAttribute('data-imp-toast-region','');e.setAttribute('data-focus-live','toast');e.dataset['focusLayer']='toast';r.body.appendChild(e);const t=()=>u(e),n={passive: true,signal: ac.signal};r.addEventListener('imp-safe-rect-change',t,n);r.defaultView?.addEventListener('resize',t,n);r.defaultView?.visualViewport?.addEventListener('resize',t,n);s={el: e,ac};i.set(r,s);}
 u(s.el);if(!s.el.contains(r.activeElement))
-n(s.el);g(s.el);return s.el}
-const w=()=>{let v=false;const s=new Set();return{get value(){return v},peek: ()=>v,set(n){if(v!==n){v=n;s.forEach((f)=>f(v));}},subscribe(f){s.add(f);return()=>{s.delete(f);}}}};
-const k=(e,t)=>{const r=e;for(const k of t)
-if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}};
-export class ImpToast extends HTMLElement{static observedAttributes=['tone','action','undo','duration','message','description'];_els=null;_onAct=null;_onUndo=null;_undoLbl='Undo';_dur=DEFAULT_TOAST_DURATION_MS;_rem=DEFAULT_TOAST_DURATION_MS;_t0=0;_reps=1;_hov=false;_foc=false;_done=false;_sync=false;_ac=null;_drv=null;_tm=null;_prior=null;_reg=null;_sig=w();get tone(){const t=this.getAttribute('tone')??'neutral';return r.has(t)?t:'neutral'}
+n(s.el);topOn(s.el);return s.el}
+export class ImpToast extends HTMLElement{static observedAttributes=['tone','action','undo','duration','message','description'];_els=null;_onAct=null;_onUndo=null;_undoLbl='Undo';_dur=DEFAULT_TOAST_DURATION_MS;_rem=DEFAULT_TOAST_DURATION_MS;_t0=0;_reps=1;_hov=false;_foc=false;_done=false;_sync=false;_ac=null;_drv=null;_tm=null;_prior=null;_reg=null;_sig=r();get tone(){const t=this.getAttribute('tone')??'neutral';return y.has(t)?t:'neutral'}
 set tone(v){this.setAttribute('tone',v);}
 get message(){return this.getAttribute('message')??''}
 set message(v){this.setAttribute('message',v??'');}
@@ -48,7 +40,7 @@ this.undo=true;this._syncUi();}
 get repeatCount(){return this._reps}
 get dismissed(){return this._done}
 get paused(){return this._hov||this._foc||this.contains(this.ownerDocument.activeElement);}
-connectedCallback(){k(this,['tone','message','description','action','undo','undoLabel','duration','onAction','onUndo']);if(this.hasAttribute('duration'))
+connectedCallback(){g(this,['tone','message','description','action','undo','undoLabel','duration','onAction','onUndo']);if(this.hasAttribute('duration'))
 this._dur=d(this.getAttribute('duration'));this._ac?.abort();const e=(this._ac=new AbortController());this._done=false;this.dataset['focusLayer']='toast';this._reg=this.parentElement?.hasAttribute('data-imp-toast-region')?this.parentElement:null;this._buildDom(e.signal);let r=null;const i=spring(0,{preset: 'snappy',root: this,signal: e.signal,effects: ()=>{const[s,y]=[o(this)?-1:1,r==='y'];return[{element: this,transform: (v)=>y?`translate3d(0, ${Math.round(v*100)/100}px, 0)`:`translate3d(${Math.round(s*v*100)/100}px, 0, 0)`}]},onUpdate: (v)=>{const y=r==='y';this.style.setProperty(y?'--_toast-y':'--_toast-x',`${Math.round((y||!o(this)?v:-v)*100)/100}px`);this.style.setProperty(y?'--_toast-x':'--_toast-y','0px');}});l(this,{signal: e.signal,role: 'sortable',axis: 'both',canStart: (e)=>!(e.target instanceof Element&&e.target.closest('button')),onFrame: (f)=>{if(this._done)
 return;if(f.phase==='start'){r=Math.abs(f.vy)>Math.abs(f.vx)?'y':Math.abs(f.vx)>Math.abs(f.vy)?'x':null;this._pause();i.stop();i.set(0);this.dataset['dragging']='';return}
 if(f.phase==='move'){r??=Math.abs(f.dy)>Math.abs(f.dx)?'y':'x';i.set(r==='y'?(f.dy<0?f.dy:f.dy*0.25):f.inlineDx);return}
@@ -58,7 +50,7 @@ e(-Math.max(h+24,96),f.vy);this.dismiss('swipe');}else{e(0,f.vy);this._arm();}
 return}
 const[w,t]=[Math.max(180,this.offsetWidth||280),o(this)?-f.vx:f.vx];const n=c(f.inlineDx,t,[-w,0,w]);if(n!==0&&(Math.abs(f.inlineDx)>w*0.3||Math.abs(t)>0.5)){if(!s(this))
 e(n,t);this.dismiss('swipe');}else{e(0,t);this._arm();}}});this.addEventListener('pointerenter',()=>{this._hov=true;this._pause();},{signal: e.signal});this.addEventListener('pointerleave',()=>{this._hov=false;this._arm();},{signal: e.signal});this.addEventListener('focusin',(e)=>{if(!this._foc&&e.relatedTarget instanceof HTMLElement)
-this._prior=e.relatedTarget;this._foc=true;this._pause();},{signal: e.signal});this.addEventListener('focusout',(e)=>{if(!(e.relatedTarget instanceof Node&&this.contains(e.relatedTarget))){this._foc=false;this._arm();}},{signal: e.signal});this.addEventListener('keydown',(e)=>{if(y(e)){e.preventDefault();e.stopPropagation();this.dismiss();}},{signal: e.signal});this._sig.set(false);h(this,this._sig,{keepAlive: true,signal: e.signal,onExited: ()=>{if(this._done)
+this._prior=e.relatedTarget;this._foc=true;this._pause();},{signal: e.signal});this.addEventListener('focusout',(e)=>{if(!(e.relatedTarget instanceof Node&&this.contains(e.relatedTarget))){this._foc=false;this._arm();}},{signal: e.signal});this.addEventListener('keydown',(e)=>{if(isEsc(e)){e.preventDefault();e.stopPropagation();this.dismiss();}},{signal: e.signal});this._sig.set(false);h(this,this._sig,{keepAlive: true,signal: e.signal,onExited: ()=>{if(this._done)
 this.remove();}});this._drv=a(this,{kind: 'toast',label: ()=>this.message||'Notification',state: ()=>({tone: this.tone,paused: this.paused,duration: this._dur,repeatCount: this._reps,hasUndo: this.undo,hasAction: Boolean(this.action)}),commands: [{id: 'toast.dismiss',title: 'Dismiss toast',description: 'Dismisses notification',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>{this.dismiss();return{value: true}}},{id: 'toast.undo',title: 'Undo',description: 'Runs toast undo action',door: 'two-way',capabilities: ['ui.select'],run: ()=>({value: this.triggerUndo()})}]},{signal: e.signal});this._sig.set(true);this._rem=this._dur;this._arm();}
 connectedMoveCallback(){}
 disconnectedCallback(){this._stop();this._ac?.abort();this._ac=null;const r=this._reg;this._reg=null;b(r,this.ownerDocument);}
@@ -94,8 +86,8 @@ n.duration=i};
 function m(h){const[o,e]=[typeof h==='string'?{title: h}:h,(typeof h==='string'?undefined:h.document)??document];const[t,u,a,f]=[p(e),o.title??o.message??'',o.description??'',o.tone??'neutral'];const l=typeof o.action==='object'&&o.action?o.action.label:(o.action??''),s=o.durationMs!==undefined?o.durationMs:o.duration;const n=Array.from(t.querySelectorAll('imp-toast')).filter((t)=>!t.dismissed);const r=!o.undo&&!o.undoStack&&!l?n.find((t)=>t.tone===f&&t.message===u&&t.description===a&&!t.undo&&!t.action):undefined;if(r){r.bumpDuplicate(s);return r}
 const c=Number.isFinite(o.maxVisible)?Math.max(1,Math.floor(o.maxVisible)):MAX_VISIBLE_TOASTS;while(n.length>=c)
 n.shift()?.dismiss('evict');const i=e.createElement('imp-toast');v(i,o,s,false);(t.isConnected?t:p(e)).appendChild(i);return i}
-const x=m;
-function j(l,f,c){const r=new Map();let n=false;const s=(e)=>{if(!e.dismissed)
+const w=m;
+function k(l,f,c){const r=new Map();let n=false;const s=(e)=>{if(!e.dismissed)
 try{e.dismiss();}catch{}};const o=(e)=>{if(f&&n!==e){n=e;if(e)
 f.addEventListener('abort',t,{once: true});else f.removeEventListener('abort',t);}};const t=()=>{for(const e of r.keys())
 s(e);r.clear();o(false);};const u=(e)=>{const c=r.get(e)??0;if(c<=1){r.delete(e);if(!r.size)
@@ -111,9 +103,9 @@ i(o);return}
 if(n.repeatCount>1){s(n);i(o);return}
 try{v(n,o,o.durationMs??o.duration??DEFAULT_TOAST_DURATION_MS,true);}catch{i(o);}};return{emit: i,open: e,settle: a,dismiss: (e)=>{if(e&&!u(e))
 s(e);},clear: t}}
-function q(t=document){const e=t.querySelector('[data-imp-toast-region]');if(!e)
+function x(t=document){const e=t.querySelector('[data-imp-toast-region]');if(!e)
 return;for(const t of Array.from(e.querySelectorAll('imp-toast')))
 t.dismiss();i.get(t)?.ac.abort();i.delete(t);n(e);e.remove();}
 if(typeof customElements!=='undefined'&&!customElements.get('imp-toast'))
 customElements.define('imp-toast',ImpToast);
-export{d as clampToastDuration,m as toast,x as showToast,j as createWorkingToasts,q as clearToasts};
+export{d as clampToastDuration,m as toast,w as showToast,k as createWorkingToasts,x as clearToasts};

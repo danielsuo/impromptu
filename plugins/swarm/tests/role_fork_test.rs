@@ -1225,7 +1225,9 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
     assert!(!seen2.iter().any(|m| m.content.contains("trunk-s1-q3")));
 
     rep3.send("trunk-s1-a3".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), trunk1).await.unwrap().unwrap().unwrap();
+    // Allow headroom past `PluginChildHandle::send_async`'s 5s timeout when `oop.reap`'s
+    // trailing `trace.callback` races `RpcPeer` shutdown (see `core/src/plugin/supervisor.rs`).
+    tokio::time::timeout(Duration::from_secs(15), trunk1).await.unwrap().unwrap().unwrap();
     std::fs::write(gate.join("release-all"), "go").unwrap();
     wait_until("s1 forks drained", Duration::from_secs(5), || {
         bridge1.role_fork().active_fork_count("lead") == 0
@@ -1314,7 +1316,7 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
     assert!(!seen3.iter().any(|m| m.content.contains("trunk-s2-q2")));
 
     s2_rep2.send("trunk-s2-a2".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), trunk2).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), trunk2).await.unwrap().unwrap().unwrap();
     std::fs::write(gate.join("release-all"), "go").unwrap();
     wait_until("s2 fork drained", Duration::from_secs(5), || {
         bridge2.role_fork().active_fork_count("lead") == 0
@@ -2529,7 +2531,8 @@ async fn busy_trunk_mid_turn_watcher_and_relay_xor_single_reply_and_task_e2e() {
     })
     .await;
 
-    // Pump tool steps until `StoreWatcher` delivers `w_t2_cap` (highest seq in the batch).
+    // Pump tool steps until `StoreWatcher` delivers `w_t2_cap` (highest seq in the batch),
+    // alternating `idle` so >= 4 polls do not trip the identical-tool-batch spin guard.
     let mut step_no = 0usize;
     let mut latest_msgs = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2537,7 +2540,13 @@ async fn busy_trunk_mid_turn_watcher_and_relay_xor_single_reply_and_task_e2e() {
         assert!(Instant::now() < deadline, "timed out waiting for w_t2_cap steer");
         tokio::time::sleep(Duration::from_millis(80)).await;
         step_no += 1;
-        reply_tx.send(reply_calls(vec![tc(&format!("s{step_no}"), "agent_list", json!({}))])).unwrap();
+        reply_tx
+            .send(reply_calls(vec![tc(
+                &format!("s{step_no}"),
+                "agent_list",
+                json!({"idle": step_no.is_multiple_of(2)}),
+            )]))
+            .unwrap();
         let (msgs, next_tx) =
             tokio::time::timeout(Duration::from_secs(5), entered_rx.recv()).await.unwrap().unwrap();
         latest_msgs = msgs;
@@ -2623,7 +2632,13 @@ async fn busy_trunk_mid_turn_watcher_and_relay_xor_single_reply_and_task_e2e() {
         assert!(Instant::now() < deadline2, "timed out waiting for w_t2_fu steer");
         tokio::time::sleep(Duration::from_millis(80)).await;
         step_no += 1;
-        reply_tx.send(reply_calls(vec![tc(&format!("s{step_no}"), "agent_list", json!({}))])).unwrap();
+        reply_tx
+            .send(reply_calls(vec![tc(
+                &format!("s{step_no}"),
+                "agent_list",
+                json!({"idle": step_no.is_multiple_of(2)}),
+            )]))
+            .unwrap();
         let (_msgs, next_tx) =
             tokio::time::timeout(Duration::from_secs(5), entered_rx.recv()).await.unwrap().unwrap();
         reply_tx = next_tx;
@@ -2744,7 +2759,13 @@ async fn busy_trunk_mid_turn_watcher_and_relay_xor_single_reply_and_task_e2e() {
         assert!(Instant::now() < fdeadline, "failed-fork wake was dropped instead of reaching trunk");
         tokio::time::sleep(Duration::from_millis(50)).await;
         fstep += 1;
-        freply.send(reply_calls(vec![tc(&format!("f{fstep}"), "agent_list", json!({}))])).unwrap();
+        freply
+            .send(reply_calls(vec![tc(
+                &format!("f{fstep}"),
+                "agent_list",
+                json!({"idle": fstep.is_multiple_of(2)}),
+            )]))
+            .unwrap();
         let (_m, next_tx) =
             tokio::time::timeout(Duration::from_secs(5), frx.recv()).await.unwrap().unwrap();
         freply = next_tx;
@@ -3753,4 +3774,341 @@ async fn prefix_fork_single_owner_records_consumed_and_recovers_aborted_fork_acr
         watcher_cursor_get(&store, "agent:lead").unwrap().unwrap_or(0) >= recovery_seq,
         "cursor must advance past all wakes after live orphan fork completes"
     );
+}
+
+#[tokio::test]
+async fn btw_side_question_forces_idle_and_busy_fork_and_enforces_read_only_guard() {
+    use impromptu_core::{CancellationToken, Event, Func, Output};
+    use impromptu_swarm::{
+        check_side_question_tool_call, is_retired_actor, reply_in_store, ReplyReq,
+        ENV_FORK_READ_ONLY, FORK_FOLLOWUP_SOURCE, SIDE_QUESTION_BOUNDARY_TAG,
+    };
+    use impromptu_turn::{
+        ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt, Message, ToolAuthorizer, ToolCall,
+        TurnState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(&tmp.path().join("bin"), &gate);
+    let tape = tmp.path().join("state/impromptu/tapes/sess-1.jsonl");
+    write_tape(&tape, "sess-1:turn-1");
+
+    let store = new_store();
+    seed_trunk(&store, "lead", "lead", None, None);
+    put_post(&store, "t-parent", "human:owner", "Main work thread");
+
+    let btw1 = reply_in_store(
+        &store,
+        &Caller::new("human:owner"),
+        ReplyReq {
+            body: "Side question one?".into(),
+            thread_id: Some("t-parent".into()),
+            side_question: true,
+            branch_id: Some("branch-sq-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(1));
+    let mut h = build_harness(store.clone(), "lead", bin.clone(), tmp.path().join("sd"), cfg);
+
+    // 1. Cold (no checkpoint) falls back cleanly to trunk with NoCommittedTurn (not TrunkIdle!).
+    let w_cold = emit_wake(
+        &store,
+        "lead",
+        "human:owner",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": btw1.message.id, "summary": "Side question one?"}),
+    );
+    let d_cold = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "lead", &w_cold, Some(false), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(d_cold, WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::NoCommittedTurn });
+
+    // Record verified checkpoint while trunk remains IDLE.
+    assert!(record_actor_turn_checkpoint(
+        &store,
+        "lead",
+        &TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-1".into()),
+            tape_path: Some(tape.display().to_string()),
+            trace_id: Some("imp-1".into()),
+            prefix_path: None,
+        },
+    )
+    .unwrap());
+
+    // Normal post while idle still returns TrunkIdle.
+    let w_norm = emit_wake(
+        &store,
+        "lead",
+        "human:owner",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": "t-parent", "summary": "hi"}),
+    );
+    assert_eq!(
+        h.bridge.role_fork().route_wake(&store, &h.spawn, "lead", &w_norm, Some(false), 1_100).await.unwrap(),
+        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::TrunkIdle }
+    );
+
+    // 2. /btw while trunk is IDLE spawns a one-shot prefix fork with read-only + headless env & tail reminder.
+    let w_idle = emit_wake(
+        &store,
+        "lead",
+        "human:owner",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": btw1.message.id, "summary": "Side question one?"}),
+    );
+    let d_idle = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "lead", &w_idle, Some(false), 1_200)
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: fp1, origin_thread: ot1, .. } = d_idle else {
+        panic!("expected idle /btw to fork, got {d_idle:?}");
+    };
+    assert_eq!(ot1, "branch-sq-1");
+    wait_until("fp1 started", Duration::from_secs(5), || gate.join(format!("started-{fp1}")).exists()).await;
+    let env_txt = std::fs::read_to_string(gate.join(format!("env-{fp1}"))).unwrap();
+    assert!(env_txt.contains(&format!("{ENV_FORK_READ_ONLY}=1")), "env={env_txt}");
+    assert!(env_txt.contains("IMP_HEADLESS=1"), "env={env_txt}");
+    let prompt_txt = std::fs::read_to_string(gate.join(format!("argv-{fp1}"))).unwrap();
+    let q_pos = prompt_txt.find("Side question one?").expect("question in argv prompt");
+    let b_pos = prompt_txt.find(SIDE_QUESTION_BOUNDARY_TAG).expect("boundary in argv prompt");
+    assert!(b_pos > q_pos, "boundary must be strictly at prompt tail: {prompt_txt}");
+    assert_eq!(actor_get(&store, &fp1).unwrap().unwrap().meta["fork_read_only"], true);
+
+    // 3. At max_forks=1 cap, a second /btw falls back cleanly with MaxForksReached.
+    let btw2 = reply_in_store(
+        &store,
+        &Caller::new("human:owner"),
+        ReplyReq {
+            body: "Side question two?".into(),
+            thread_id: Some("t-parent".into()),
+            side_question: true,
+            branch_id: Some("branch-sq-2".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_cap = emit_wake(
+        &store,
+        "lead",
+        "human:owner",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": btw2.message.id, "summary": "Side question two?"}),
+    );
+    assert_eq!(
+        h.bridge.role_fork().route_wake(&store, &h.spawn, "lead", &w_cap, Some(false), 1_300).await.unwrap(),
+        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::MaxForksReached }
+    );
+
+    // Release fp1 and verify FORK_FOLLOWUP_SOURCE re-forks while trunk is BUSY on parent `t-parent`.
+    std::fs::write(gate.join(format!("release-{fp1}")), "").unwrap();
+    wait_until("fp1 exited", Duration::from_secs(5), || {
+        !h.spawn.is_running(&fp1)
+            && h.bridge.role_fork().active_fork_count("lead") == 0
+            && actor_get(&store, &fp1).ok().flatten().is_none_or(|a| is_retired_actor(&a))
+    })
+    .await;
+    set_trunk_busy(&store, "lead", "t-parent");
+    let w_fu = emit_wake(
+        &store,
+        "lead",
+        impromptu_store::STORE_PRINCIPAL,
+        json!({
+            "source": FORK_FOLLOWUP_SOURCE,
+            "reason": "human_post",
+            "actor": "human:owner",
+            "node_id": btw1.message.id,
+            "summary": "Follow-up on B"
+        }),
+    );
+    let d_fu = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "lead", &w_fu, Some(true), 1_400)
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: fp2, origin_thread: ot2, .. } = d_fu else {
+        panic!("expected busy-parent /btw followup to fork, got {d_fu:?}");
+    };
+    assert_eq!(ot2, "branch-sq-1");
+    std::fs::write(gate.join(format!("release-{fp2}")), "").unwrap();
+    wait_until("fp2 exited", Duration::from_secs(5), || !h.spawn.is_running(&fp2)).await;
+
+    // FORK_RECOVERY_SOURCE still falls back to trunk (no infinite crash-fork loop).
+    let w_rec = emit_wake(
+        &store,
+        "lead",
+        impromptu_store::STORE_PRINCIPAL,
+        json!({
+            "source": FORK_RECOVERY_SOURCE,
+            "reason": "human_post",
+            "actor": "human:owner",
+            "node_id": btw1.message.id,
+            "summary": "Recover B"
+        }),
+    );
+    assert_eq!(
+        h.bridge.role_fork().route_wake(&store, &h.spawn, "lead", &w_rec, Some(false), 1_500).await.unwrap(),
+        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::InternalWake }
+    );
+
+    // Unforkable (empty imp_binary) falls back with UnsupportedRuntime.
+    let h_nobin = build_harness(
+        store.clone(),
+        "lead",
+        PathBuf::new(),
+        tmp.path().join("sd2"),
+        RoleForkConfig::default().with_role("lead", RoleForkPolicy::with_max_forks(1)),
+    );
+    let w_nb = emit_wake(
+        &store,
+        "lead",
+        "human:owner",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": btw2.message.id}),
+    );
+    assert_eq!(
+        h_nobin.bridge.role_fork().route_wake(&store, &h_nobin.spawn, "lead", &w_nb, Some(false), 1_600).await.unwrap(),
+        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::UnsupportedRuntime }
+    );
+
+    // 4. Pure tool-guard matrix.
+    assert!(check_side_question_tool_call("branch-sq-1", "read_file", DoorClass::Read, &json!({})).is_ok());
+    assert!(check_side_question_tool_call("branch-sq-1", "task_get", DoorClass::Read, &json!({})).is_ok());
+    assert!(check_side_question_tool_call("branch-sq-1", "store_conversation", DoorClass::Read, &json!({})).is_ok());
+    assert!(check_side_question_tool_call("branch-sq-1", "store_reply", DoorClass::TwoWay, &json!({"thread_id": "branch-sq-1", "body": "ok", "waiting_on": []})).is_ok());
+    assert!(check_side_question_tool_call("branch-sq-1", "store_reply", DoorClass::TwoWay, &json!({"thread_id": "branch-sq-1", "body": "ok"})).is_ok());
+    for (name, door, args) in [
+        ("get_input", DoorClass::Read, json!({"prompt": "ok?"})),
+        ("request_tool_access", DoorClass::Read, json!({"tool": "edit_file"})),
+        ("wait", DoorClass::Read, json!({"commands": ["echo hi"]})),
+        ("wait", DoorClass::OneWay, json!({})),
+        ("edit_file", DoorClass::TwoWay, json!({})),
+        ("run_shell_command", DoorClass::OneWay, json!({"command": "ls"})),
+        ("task_create", DoorClass::TwoWay, json!({})),
+        ("node_put", DoorClass::TwoWay, json!({})),
+        ("edge_put", DoorClass::TwoWay, json!({})),
+        ("agent_spawn", DoorClass::OneWay, json!({})),
+        ("agent_send", DoorClass::OneWay, json!({})),
+        ("emit_event", DoorClass::TwoWay, json!({})),
+        ("tool_execute", DoorClass::TwoWay, json!({})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "t-parent", "body": "leak"})),
+        ("store_reply", DoorClass::TwoWay, json!({"body": "root leak"})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "waiting_on": ["human:owner"]})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "to": ["agent:worker"]})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "node_id": "t-parent"})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "channel": "main"})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "store": "other"})),
+        ("store_reply", DoorClass::TwoWay, json!({"thread_id": "branch-sq-1", "body": "w", "side_question": true})),
+    ] {
+        assert!(
+            check_side_question_tool_call("branch-sq-1", name, door, &args).is_err(),
+            "expected deny for {name} {args}"
+        );
+    }
+
+    // 5. Fallback turn on trunk: byte-identical system_prompt & tool_specs, tail reminder on step.start,
+    //    fail-closed tool.call guard, step.done pre-abort on interactive confirmation, and clean reset.
+    let ctx = &mut h._ctx;
+    let mk_tool = |name: &'static str, door: DoorClass| {
+        Func::tool(json!({"name": name, "description": name, "parameters": {"type": "object"}}), move |_| async move {
+            Ok(Output::text("ok"))
+        })
+        .with_door(door)
+    };
+    ctx.tool(mk_tool("read_file", DoorClass::Read));
+    ctx.tool(mk_tool("get_input", DoorClass::Read));
+    ctx.tool(mk_tool("edit_file", DoorClass::TwoWay));
+    ctx.tool(mk_tool("run_shell_command", DoorClass::OneWay));
+    ctx.tool(mk_tool("store_reply", DoorClass::TwoWay));
+    ctx.update_turn_state(|s| {
+        s.system_prompt = "EXACT_SYSTEM_PREFIX".into();
+        s.messages = Arc::new(vec![Message::user("prior-turn")]);
+    });
+    let sys_before = ctx.turn_state().system_prompt.clone();
+    let tools_before = serde_json::to_vec(&ctx.turn_state().tool_specs).unwrap();
+    let q = EventQueue::default();
+    let stop = CancellationToken::new();
+
+    let wake_ui = format!(
+        "[store seq=99 kind=wake.deliver by store target=agent:lead] {}",
+        json!({"reason": "human_post", "actor": "human:owner", "node_id": btw1.message.id})
+    );
+    ctx.dispatch_turn_event(
+        Event::new("turn.start", json!({"turn": 2, "user_input": wake_ui})),
+        2,
+        &q,
+        &stop,
+    )
+    .await
+    .unwrap();
+    ctx.update_turn_state(|s| Arc::make_mut(&mut s.messages).push(Message::user(&wake_ui)));
+    ctx.dispatch_turn_event(Event::new("step.start", json!({"turn": 2, "step": 1})), 2, &q, &stop)
+        .await
+        .unwrap();
+    let st_after = ctx.turn_state();
+    assert_eq!(st_after.system_prompt, sys_before);
+    assert_eq!(serde_json::to_vec(&st_after.tool_specs).unwrap(), tools_before);
+    assert_eq!(st_after.messages[0].content, "prior-turn");
+    assert_eq!(st_after.messages[1].content, wake_ui);
+    assert!(st_after.messages.last().unwrap().content.contains(SIDE_QUESTION_BOUNDARY_TAG));
+
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "read_file", "args": {}})), 2, &q, &stop).await.is_ok());
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "store_reply", "args": {"thread_id": "branch-sq-1", "body": "ans", "waiting_on": []}})), 2, &q, &stop).await.is_ok());
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "edit_file", "args": {}})), 2, &q, &stop).await.is_err());
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "get_input", "args": {}})), 2, &q, &stop).await.is_err());
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "unknown_tool", "args": {}})), 2, &q, &stop).await.is_err());
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "store_reply", "args": {"thread_id": "t-parent", "body": "leak"}})), 2, &q, &stop).await.is_err());
+
+    struct PromptingAuth(Arc<AtomicUsize>);
+    impl ToolAuthorizer for PromptingAuth {
+        fn filter_tool_names(&self, _: &TurnState, _: &BTreeMap<String, DoorClass>) -> Option<Vec<String>> { None }
+        fn check_call<'a>(&'a self, _: &'a TurnState, _: &'a ToolCall, _: DoorClass) -> impromptu_core::RefFut<'a, Result<(), String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn check_call_dry_run<'a>(&'a self, _: &'a TurnState, c: &'a ToolCall, d: DoorClass) -> impromptu_core::RefFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                if d == DoorClass::OneWay {
+                    Err(format!("one-way door tool '{}' requires interactive confirmation", c.name))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+    let live_prompts = Arc::new(AtomicUsize::new(0));
+    let auth: Arc<dyn ToolAuthorizer> = Arc::new(PromptingAuth(Arc::clone(&live_prompts)));
+    ctx.extensions.insert(auth);
+    let sd = ctx
+        .dispatch_turn_event(
+            Event::new("step.done", json!({"turn": 2, "step": 1, "calls": [{"id": "c1", "name": "run_shell_command", "args": {}}]})),
+            2,
+            &q,
+            &stop,
+        )
+        .await;
+    assert!(sd.is_err(), "one-way call requiring interactive confirmation must abort before prompting");
+    assert_eq!(live_prompts.load(Ordering::SeqCst), 0);
+
+    // End side-question turn; next normal turn regains edit_file.
+    ctx.dispatch_turn_event(Event::new("turn.done", json!({"turn": 2, "status": "completed"})), 2, &q, &stop)
+        .await
+        .unwrap();
+    ctx.dispatch_turn_event(
+        Event::new("turn.start", json!({"turn": 3, "user_input": json!({"node_id": "t-parent"}).to_string()})),
+        3,
+        &q,
+        &stop,
+    )
+    .await
+    .unwrap();
+    assert!(ctx.dispatch_turn_event(Event::new("tool.call", json!({"name": "edit_file", "args": {}})), 3, &q, &stop).await.is_ok());
 }

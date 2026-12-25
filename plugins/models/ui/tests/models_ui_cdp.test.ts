@@ -630,10 +630,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       settingsNav: string;
       unmetered: {
         state: string;
-        tabIds: string[];
-        scopeTabsHidden: boolean;
+        hasScopeTabs: boolean;
+        scopeAfterLegacy: string;
         slotsEmptyTitle: string;
-        modelsEmptyTitle: string;
         hasLegacyPlot: boolean;
         hasLegacyKpi: boolean;
       };
@@ -674,13 +673,11 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const scopeTabs = view.querySelector('[data-part="scope-tabs"]');
       const slotsEmptyTitle = view.querySelector('[data-part="tab-empty"]')?.title ?? '';
       view.scope = 'models';
-      const modelsEmptyTitle = view.querySelector('[data-part="tab-empty"]')?.title ?? '';
       const unmetered = {
         state: view.dataset.state,
-        tabIds: (scopeTabs.tabs ?? []).map((t) => t.id),
-        scopeTabsHidden: scopeTabs.hidden,
+        hasScopeTabs: Boolean(scopeTabs),
+        scopeAfterLegacy: view.scope,
         slotsEmptyTitle,
-        modelsEmptyTitle,
         hasLegacyPlot: Boolean(view.querySelector('[data-part="plot-section"]')),
         hasLegacyKpi: Boolean(view.querySelector('imp-kpi')),
       };
@@ -702,10 +699,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     assert.equal(res.settingsNav, '?view=settings&section=models');
     assert.deepEqual(res.unmetered, {
       state: 'unmetered',
-      tabIds: ['shared-slot', 'models'],
-      scopeTabsHidden: false,
+      hasScopeTabs: false,
+      scopeAfterLegacy: 'shared-slot',
       slotsEmptyTitle: 'No shared slots',
-      modelsEmptyTitle: 'No model endpoints',
       hasLegacyPlot: false,
       hasLegacyKpi: false,
     });
@@ -948,19 +944,19 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const legacyAllScope = view.scope;
       const slotCardCount = view.querySelectorAll('[data-part="slot-card"][data-compact]').length;
 
-      // Deep-link param.q = 'gemini-2.5-pro' opens Models tab and filters straight to that endpoint
-      mountedView.setParams({ q: 'gemini-2.5-pro', model: 'gemini:gemini-2.5-pro' });
+      // Deep-link param.q filters shared slots (matching member model, excluding non-slot models)
+      mountedView.setParams({ q: 'gamma:slot-m1', model: 'gamma:slot-m1' });
       await new Promise((r) => requestAnimationFrame(r));
-      const deepLinkFilteredModels = [...view.querySelectorAll('[data-part="ep-row"][data-model-id]')].map((el) => el.dataset.modelId);
-      const deepLinkHighlighted = Boolean(view.querySelector('[data-part="ep-row"][data-model-id="gemini:gemini-2.5-pro"][data-highlighted]'));
+      const deepLinkFilteredModels = [...view.querySelectorAll('[data-part="slot-card"][data-bucket-key]')].map((el) => el.dataset.bucketKey);
+      const deepLinkHighlighted = view.highlightedKey === 'model:slot:shared-1:gamma:slot-m1';
 
-      // Switch cleanly to unfiltered Models tab
+      // Legacy tab=models normalizes cleanly to unfiltered shared-slot view with zero endpoint rows
       mountedView.setParams({ tab: 'models' });
       await new Promise((r) => requestAnimationFrame(r));
-      const summaryText = view.querySelector('[data-part="ep-summary-text"]')?.textContent?.trim() ?? '';
-      const providerGroups = [...view.querySelectorAll('[data-part="ep-group-title"]')].map((el) => el.textContent.trim());
+      const summaryText = view.scope;
+      const providerGroups = [...view.querySelectorAll('[data-part="ep-row"]')].map((el) => el.textContent.trim());
 
-      // Refresh action on Models tab
+      // Refresh action on Quota view
       view.querySelector('[data-part="refresh"]').click();
       await new Promise((r) => setTimeout(r, 20));
 
@@ -968,8 +964,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const prov = omnibox.providers.find((p) => p.id === 'models.omnibox.models');
       const omniModels = prov.query({ trigger: '/', query: 'model', target: null, signal: viewAc.signal }).map((i) => i.label);
 
-      // Focus slot model inspect button and click to open <imp-drawer side="end">
-      const slotInspect = view.querySelector('[data-part="inspect-btn"][data-model-id="gamma:slot-m1"]');
+      // Focus slot title button and click to open <imp-drawer side="end">
+      const slotInspect = view.querySelector('[data-part="slot-card"][data-bucket-key="slot:shared-1"] [data-part="slot-title-btn"]');
       slotInspect.focus();
       slotInspect.click();
       await new Promise((r) => requestAnimationFrame(r));
@@ -1024,17 +1020,16 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const host = active?.closest?.('imp-button') ?? active;
       return {
         closed: !view.drawerElement.open,
-        restoredLabel: host?.getAttribute?.('aria-label') ?? null,
+        restoredLabel: host?.getAttribute?.('aria-label') ?? host?.textContent?.trim() ?? null,
       };
     `);
 
     assert.equal(res.pillSeverity, 'warn');
     assert.equal(res.legacyAllScope, 'shared-slot');
     assert.equal(res.slotCardCount, 1);
-    assert.match(res.summaryText, /4 usable/);
-    assert.match(res.summaryText, /3 \/ 4 pools fresh/);
-    assert.deepEqual(res.providerGroups, ['alpha', 'gamma']);
-    assert.deepEqual(res.deepLinkFilteredModels, ['gemini:gemini-2.5-pro']);
+    assert.equal(res.summaryText, 'shared-slot');
+    assert.deepEqual(res.providerGroups, []);
+    assert.deepEqual(res.deepLinkFilteredModels, ['slot:shared-1']);
     assert.equal(res.deepLinkHighlighted, true);
     assert.equal(res.drawerOpen, true);
     assert.equal(res.dimCount, 3);
@@ -1052,7 +1047,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     assert.equal(res.refreshCount, 1);
     assert.equal(res.taintedHasSetDefault, false);
     assert.equal(escCheck.closed, true);
-    assert.equal(escCheck.restoredLabel, 'Inspect Gamma Slot Model');
+    assert.equal(escCheck.restoredLabel, 'Shared Compute Slot 1');
   });
 
   it('craft matrix: 3 themes x light/dark x contrast=more, RTL, forced-colors, reduced-motion, >=44px coarse targets & <=1px overflow (2560..320px)', async () => {
@@ -1122,9 +1117,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
             };
 
             const heading = document.querySelector('imp-models-quota-view [data-part="heading"]');
-            const epId = document.querySelector('imp-models-quota-view [data-part="ep-id"]');
-            const epMeta = document.querySelector('imp-models-quota-view [data-part="ep-meta"]');
-            const cell = document.querySelector('imp-models-quota-view [data-part="cell-num"]');
+            const epId = document.querySelector('imp-models-quota-view [data-part="slot-title-btn"]');
+            const epMeta = document.querySelector('imp-models-quota-view [data-part="slot-compact-lbl"]');
+            const cell = document.querySelector('imp-models-quota-view [data-part="slot-compact-num"]:not([data-muted])');
             const pill = document.querySelector('imp-models-quota-pill [data-part="trigger"]');
             const tabular =
               getComputedStyle(epMeta).fontVariantNumeric.includes('tabular-nums') &&
@@ -1208,8 +1203,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     await cdp.setViewport(390, 844, true);
     const touch = await cdp.eval<{ pillW: number; pillH: number; toggleH: number; inspectW: number; inspectH: number }>(`
       const r = document.querySelector('imp-models-quota-pill [data-part="trigger"]').getBoundingClientRect();
-      const t = document.querySelector('imp-models-quota-view [data-part="ep-group-head"]').getBoundingClientRect();
-      const i = document.querySelector('imp-models-quota-view [data-part="inspect-btn"]').getBoundingClientRect();
+      const t = document.querySelector('imp-models-quota-view [data-part="slot-history-dims"] [role="tab"]').getBoundingClientRect();
+      const i = document.querySelector('imp-models-quota-view [data-part="slot-title-btn"]').getBoundingClientRect();
       return {
         pillW: Math.round(r.width),
         pillH: Math.round(r.height),
@@ -1375,6 +1370,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         items: [
           { id: 'gemini:gemini-2.5-pro', display_name: 'Gemini 2.5 Pro', provider: 'gemini', bucket_id: 'pro', available: true, status: 'live', meta: { in_config: true } },
           { id: 'gemini:gemini-2.5-flash', display_name: 'Gemini 2.5 Flash', provider: 'gemini', bucket_id: 'flash', available: true, status: 'live', meta: { in_config: true } },
+          { id: 'router:slot-m1', display_name: 'Slot Model 1', provider: 'router', bucket_id: 's1', available: true, status: 'live', meta: { in_config: true, slot_id: 's1' } },
+          { id: 'router:slot-m2', display_name: 'Slot Model 2', provider: 'router', bucket_id: 's1', available: true, status: 'live', meta: { in_config: true, slot_id: 's1' } },
         ],
       });
       const tables = {
@@ -1491,7 +1488,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       // Seed stale tab + focus in pill's URL state, then select /quota via omnibox -> clears both!
       localMap.set('url:widget:models.quota_pill:tab', signal('slots'));
       localMap.set('url:widget:models.quota_pill:focus', signal('slot:s1'));
-      await selectInOmnibox('/quota', 'Open model & slot quota view');
+      await selectInOmnibox('/quota', 'Open shared-slot quota view');
       const afterQuotaOmni = readUrlState('models.quota_pill');
       const pillOnlyOpenQuotaUrl =
         afterQuotaOmni.view === 'quota' && afterQuotaOmni.tab === undefined && afterQuotaOmni.focus === undefined
@@ -1513,13 +1510,13 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const viewAc = new AbortController();
       const mountedView = await registry.mount({
         kind: 'models.quota', paneId: 'p-view', root: main, signal: viewAc.signal,
-        params: { focus: 'gemini:api:flash' },
+        params: { focus: 'slot:s1' },
       });
       await new Promise((r) => setTimeout(r, 25));
       bucketsSig.value = { completeness: 'complete', items: liveBuckets };
       await new Promise((r) => setTimeout(r, 30));
       const view = main.querySelector('imp-models-quota-view');
-      const pendingDeepLinkOpened = view.drawerElement.open && view.drawerElement.bucketKey === 'gemini:api:flash';
+      const pendingDeepLinkOpened = view.drawerElement.open && view.drawerElement.bucketKey === 'slot:s1';
 
       // P1-7: All 3 drivable() specs expose real WebMCP commands.
       const drivableCounts = {
@@ -1528,16 +1525,19 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         drawer: view.drawerElement.drivable().commands?.length ?? 0,
       };
 
-      // P3-2: Switch to Models tab and confirm Gemini Flash endpoint row renders with provider group count.
+      // P3-2: Legacy scope='models' stays shared-slot-only and excludes non-slot pools/endpoint rows.
       view.scope = 'models';
       await new Promise((r) => setTimeout(r, 20));
-      const flashRow = view.querySelector('[data-part="ep-row"][data-bucket-key="gemini:api:flash"]');
-      const constrainedShowsModelCount = Boolean(flashRow) && Number(view.querySelector('[data-part="ep-group-count"]')?.textContent?.trim() ?? '0') >= 1;
+      const constrainedShowsModelCount =
+        view.scope === 'shared-slot' &&
+        Boolean(view.querySelector('[data-part="slot-card"][data-bucket-key="slot:s1"]')) &&
+        view.querySelectorAll('[data-part="slot-card"]').length === 1 &&
+        !view.querySelector('[data-part="ep-row"]');
 
       // 3. P1-3: Transient error on set_default surfaces danger toast and NEVER latches view.readOnly;
       // models.set_default is exclusively owned by plugins/models (no legacy workbench.model.set fallback).
       failNext = true;
-      view.inspectPool('gemini:api:pro');
+      view.inspectPool('slot:s1');
       await new Promise((r) => setTimeout(r, 25));
       view.drawerElement.querySelector('[data-part="set-default"]').click();
       await new Promise((r) => setTimeout(r, 40));
@@ -1562,40 +1562,40 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         },
         wbAc.signal,
       );
-      view.inspectPool('gemini:api:pro');
+      view.inspectPool('slot:s1');
       await new Promise((r) => setTimeout(r, 25));
       view.drawerElement.querySelector('[data-part="set-default"]').click();
       await new Promise((r) => setTimeout(r, 35));
       view.drawerElement.close();
       await new Promise((r) => setTimeout(r, 25));
 
-      // 4. P2-2: Click inspect button, force live snapshot re-render while open, close drawer -> focus restores to [data-bucket-key][data-part="inspect-btn"].
-      const flashInspect = view.querySelector('[data-bucket-key="gemini:api:flash"][data-part="inspect-btn"]');
-      flashInspect.focus();
-      flashInspect.click();
+      // 4. P2-2: Click slot title button, force live snapshot re-render while open, close drawer -> focus restores to slot-title-btn.
+      const slotInspect = view.querySelector('[data-part="slot-card"][data-bucket-key="slot:s1"] [data-part="slot-title-btn"]');
+      slotInspect.focus();
+      slotInspect.click();
       await new Promise((r) => setTimeout(r, 25));
       bucketsSig.value = { completeness: 'complete', items: liveBuckets.map((b) => ({ ...b })) };
       await new Promise((r) => setTimeout(r, 25));
       view.drawerElement.close();
       await new Promise((r) => setTimeout(r, 30));
       const restoredAfterLiveRerender =
-        document.activeElement?.getAttribute?.('data-bucket-key') === 'gemini:api:flash' ||
-        document.activeElement?.closest?.('[data-bucket-key="gemini:api:flash"][data-part="inspect-btn"]') !== null;
+        document.activeElement?.getAttribute?.('data-part') === 'slot-title-btn' &&
+        document.activeElement?.closest?.('[data-part="slot-card"][data-bucket-key="slot:s1"]') !== null;
 
-      // 5. P1-4: Switching Models -> Slots -> Models & clearFilters() & pill click clears absent quota URL keys!
-      const clickScopeTab = (id) => {
-        const btn = view.querySelector('[data-part="scope-tabs"] [role="tab"][data-tab-id="' + id + '"]')
-          ?? [...view.querySelectorAll('imp-tabs [role="tab"]')].find((b) => b.dataset.tabId === id || b.dataset.value === id);
-        if (!btn) throw new Error('missing scope tab: ' + id);
+      // 5. P1-4: Switching window 1h -> 5m, clearFilters() & pill click clears absent quota URL keys!
+      const clickWinTab = (label) => {
+        const btn = [...view.querySelectorAll('[data-part="slot-window-tabs"] [role="tab"]')].find((b) => b.textContent?.trim() === label);
+        if (!btn) throw new Error('missing window tab: ' + label);
         btn.click();
       };
+      localMap.set('url:widget:models.quota:scope', signal('models'));
       const filterInput = view.querySelector('[data-part="filter-input"] input, imp-input input');
-      filterInput.value = 'gemini';
+      filterInput.value = 'slot';
       filterInput.dispatchEvent(new Event('input', { bubbles: true }));
-      clickScopeTab('shared-slot');
+      clickWinTab('1h');
       await new Promise((r) => setTimeout(r, 20));
       const urlAfterSlots = readUrlState('models.quota');
-      clickScopeTab('models');
+      clickWinTab('5m');
       await new Promise((r) => setTimeout(r, 20));
       const urlAfterPerUser = readUrlState('models.quota');
       const urlAfterAll = urlAfterPerUser;
@@ -1605,14 +1605,15 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       pill.triggerElement.click();
       const urlAfterPillClick = readUrlState('models.quota_pill');
 
-      // 6. P1-6: Tainted mount WITHOUT onSetDefaultModel clamps view.readOnly, drawer, endpoint row, omnibox, AND dynamic setTainted(true)!
-      view.scope = 'models';
+      // 6. P1-6: Tainted mount WITHOUT onSetDefaultModel clamps view.readOnly, drawer, omnibox, AND dynamic setTainted(true)!
+      view.inspectPool('slot:s1');
       await new Promise((r) => setTimeout(r, 15));
-      const untaintedHasRowSetDefault = Boolean(view.querySelector('[data-part="row-set-default"]'));
+      const untaintedHasRowSetDefault = Boolean(view.drawerElement.querySelector('[data-part="set-default"]'));
       mountedView.setTainted(true);
       await new Promise((r) => setTimeout(r, 25));
-      const dynamicTaintClamped = untaintedHasRowSetDefault && view.readOnly === true && !view.querySelector('[data-part="row-set-default"]');
+      const dynamicTaintClamped = untaintedHasRowSetDefault && view.readOnly === true && !view.drawerElement.querySelector('[data-part="set-default"]');
       mountedView.setTainted(false);
+      view.drawerElement.close();
       await new Promise((r) => setTimeout(r, 25));
 
       const taintHost = document.createElement('div');
@@ -1620,7 +1621,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const taintAc = new AbortController();
       await registry.mount({
         kind: 'models.quota', paneId: 'p-taint', root: taintHost, signal: taintAc.signal,
-        tainted: true, params: { tab: 'models', focus: 'gemini:api:flash' },
+        tainted: true, params: { tab: 'models', focus: 'slot:s1' },
       });
       await new Promise((r) => setTimeout(r, 25));
       const taintView = taintHost.querySelector('imp-models-quota-view');
@@ -1672,16 +1673,18 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
     assert.deepEqual(res.pillOnlySelectModel, ['gemini:gemini-2.5-flash']);
     assert.equal(res.pillOnlyOpenQuotaUrl, '?view=quota');
-    assert.deepEqual(res.workbenchFallbackModels, ['gemini:gemini-2.5-pro']);
+    assert.deepEqual(res.workbenchFallbackModels, ['router:slot-m1']);
     assert.equal(res.readOnlyAfterTransientErr, false);
     assert.equal(res.errorToastShown, true);
-    // P1-4: URL params never leave stale scope/tab/q/focus keys behind.
-    assert.equal(res.urlAfterPerUser['tab'], 'models');
+    // P1-4: URL params never leave stale scope/tab/window/q/focus keys behind.
+    assert.equal(res.urlAfterPerUser['tab'], 'slots');
     assert.equal(res.urlAfterPerUser['scope'], undefined);
-    assert.equal(res.urlAfterPerUser['q'], 'gemini');
+    assert.equal(res.urlAfterPerUser['window'], undefined);
+    assert.equal(res.urlAfterPerUser['q'], 'slot');
     assert.equal(res.urlAfterSlots['tab'], 'slots');
+    assert.equal(res.urlAfterSlots['window'], '1h');
     assert.equal(res.urlAfterSlots['scope'], undefined);
-    assert.equal(res.urlAfterAll['tab'], 'models');
+    assert.equal(res.urlAfterAll['tab'], 'slots');
     assert.equal(res.urlAfterAll['scope'], undefined);
     assert.equal(res.urlAfterClear['q'], undefined);
     assert.deepEqual(res.urlAfterPillClick, {
@@ -2554,21 +2557,23 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         }
       }
 
-      // Slot-only config (0 per-user pools, default scope='all'): selects Shared slots tab AND shows slot panel.
+      // Slot-only config (0 per-user pools, legacy scope='all'): stays shared-slot (no scope-tabs) AND shows slot panel.
       const slotOnly = (await cdp.eval(`
         const v = globalThis.__task6185View;
         v.scope = 'all';
         globalThis.__task6185Tables.quota_profiles.value = { completeness: 'complete', items: [] };
         await new Promise((r) => setTimeout(r, 40));
         return {
-          tabVal: v.querySelector('[data-part="scope-tabs"]').value,
+          tabVal: v.scope,
+          hasScopeTabs: Boolean(v.querySelector('[data-part="scope-tabs"]')),
           slotPanelVisible: !v.querySelector('[data-part="slot-panel-wrap"]').hidden,
         };
       `)) as Record<string, unknown>;
       assert.equal(slotOnly['tabVal'], 'shared-slot');
+      assert.equal(slotOnly['hasScopeTabs'], false);
       assert.equal(slotOnly['slotPanelVisible'], true);
 
-      // Pure per-user OSS config: remove shared-slot models -> Slots shows concise empty state with "View models", Models shows endpoint row.
+      // Pure per-user OSS config: remove shared-slot models -> concise "No shared slots" empty state with Refresh CTA, zero non-slot rows.
       const ossClean = (await cdp.eval(`
         globalThis.__task6185Tables.quota_profiles.value = {
           completeness: 'complete',
@@ -2582,23 +2587,30 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const v = globalThis.__task6185View;
         const slotPanelHidden = v.querySelector('[data-part="slot-panel-wrap"]').hidden;
         const slotsEmptyTitle = v.querySelector('[data-part="tab-empty"]')?.title ?? '';
+        const ctaLabel = v.querySelector('[data-part="tab-empty-label"]')?.textContent?.trim() ?? '';
+        let refreshed = false;
+        v.addEventListener('imp-quota-refresh', () => { refreshed = true; }, { once: true });
         v.querySelector('[data-part="tab-empty"] imp-button')?.click();
         await new Promise((r) => setTimeout(r, 30));
         const out = {
-          tabIds: (v.querySelector('[data-part="scope-tabs"]').tabs ?? []).map((t) => t.id),
+          hasScopeTabs: Boolean(v.querySelector('[data-part="scope-tabs"]')),
           slotPanelHidden,
           slotsEmptyTitle,
+          ctaLabel,
+          refreshed,
           afterCtaScope: v.scope,
-          modelsVisible: !v.querySelector('[data-part="models-panel-wrap"]').hidden && v.querySelectorAll('[data-part="ep-row"]').length === 1,
+          modelsVisible: Boolean(v.querySelector('[data-part="models-panel-wrap"], [data-part="ep-row"]')),
         };
         globalThis.__task6185Cleanup();
         return out;
       `)) as Record<string, unknown>;
-      assert.deepEqual(ossClean['tabIds'], ['shared-slot', 'models']);
+      assert.equal(ossClean['hasScopeTabs'], false);
       assert.equal(ossClean['slotPanelHidden'], true);
       assert.equal(ossClean['slotsEmptyTitle'], 'No shared slots');
-      assert.equal(ossClean['afterCtaScope'], 'models');
-      assert.equal(ossClean['modelsVisible'], true);
+      assert.equal(ossClean['ctaLabel'], 'Refresh');
+      assert.equal(ossClean['refreshed'], true);
+      assert.equal(ossClean['afterCtaScope'], 'shared-slot');
+      assert.equal(ossClean['modelsVisible'], false);
       assert.deepEqual(cdp.consoleErrors, []);
       assert.deepEqual(cdp.pageErrors, []);
     } finally {
@@ -3108,16 +3120,15 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         globalThis.__ctx6268 = { host, ac, navLog, registry };
       `);
 
-      // (1) Verify all 4 Quota tabs switch cleanly with ZERO slide-over open and ZERO focus= param!
+      // (1) Verify quota.set_scope (including legacy 'models') closes the slide-over and clears &focus=!
       const tabResults = await cdp.eval<Array<{ tab: string; drawerOpen: boolean; lastUrl: string }>>(`
         const { host, navLog } = globalThis.__ctx6268;
         const view = host.querySelector('imp-models-quota-view');
         const drawer = view.querySelector('imp-models-quota-drawer');
+        const setScope = view.drivable().commands.find((c) => c.id === 'quota.set_scope');
         const out = [];
         for (const tabVal of ['models', 'shared-slot']) {
-          const btn = view.querySelector('imp-tabs [role="tab"][data-value="' + tabVal + '"], imp-tabs button[data-value="' + tabVal + '"]');
-          if (btn) btn.click();
-          else view.querySelector('imp-tabs')?.dispatchEvent(new CustomEvent('imp-change', { detail: { value: tabVal }, bubbles: true }));
+          setScope.run({ scope: tabVal });
           await new Promise((r) => setTimeout(r, 25));
           out.push({
             tab: tabVal,
@@ -3160,7 +3171,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const top = view.scrollTop;
         const maxScroll = Math.max(0, view.scrollHeight - view.clientHeight);
         view.scrollTop = maxScroll;
-        const rows = view.querySelectorAll('[data-part="inspect-btn"]');
+        const rows = view.querySelectorAll('[data-part="slot-card"], [data-part="slot-history"]');
         const lastRect = rows.length ? rows[rows.length - 1].getBoundingClientRect() : { bottom: 0 };
         const viewRect = view.getBoundingClientRect();
         return { top, maxScroll, lastRowBottom: lastRect.bottom, viewBottom: viewRect.bottom };
@@ -3550,8 +3561,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         await new Promise((r) => requestAnimationFrame(r));
         const view = viewWrap.querySelector('imp-models-quota-view');
         const initialDefaultScope = view.scope;
-        const initialTabValue = view.querySelector('[data-part="scope-tabs"]')?.value ?? '';
-        // Explicit ?tab=all / ?tab=guardrails / ?scope=per-user still work.
+        const initialTabValue = view.querySelector('[data-part="scope-tabs"]') ? 'present' : 'none';
+        // Legacy ?tab=all / ?tab=guardrails / ?scope=per-user / ?tab=models all normalize to shared-slot.
         const checkExplicit = async (params) => {
           const tmp = document.createElement('div');
           const tmpAc = new AbortController();
@@ -3566,12 +3577,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const explicitAll = await checkExplicit({ view: 'quota', tab: 'all' });
         const explicitGuardrails = await checkExplicit({ view: 'quota', tab: 'guardrails' });
         const explicitPerUser = await checkExplicit({ view: 'quota', scope: 'per-user' });
+        navLog.length = 0;
         const explicitModels = await checkExplicit({ view: 'quota', tab: 'models' });
-        // Also verify switching to Models emits ?view=quota&tab=models.
-        const scopeTabs = view.querySelector('[data-part="scope-tabs"]');
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
         const switchToAllUrl = navLog.at(-1)?.url ?? '';
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'shared-slot' }, bubbles: true }));
         globalThis.__ctx6313 = { host, strip, view, ac, navLog, dialClickUrl, initialDefaultScope, initialTabValue, explicitAll, explicitGuardrails, explicitPerUser, explicitModels, switchToAllUrl };
         await new Promise((r) => setTimeout(r, 80));
       `);
@@ -3674,7 +3682,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const winLabels = [...winTabs.querySelectorAll('[role="tab"]')].map((t) => t.textContent.trim());
         const base = {
           winTabsCount: winTabsAll.length,
-          winSelectHidden: Boolean(view.querySelector('[data-part="window-select"]')?.hidden),
+          winSelectHidden: !view.querySelector('[data-part="window-select"]'),
           winAriaLabel: winTabs.getAttribute('aria-label'),
           winLabels,
           winAboveGrid: wr.bottom <= gr.top + 1,
@@ -3694,12 +3702,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const r6h = await clickWin('6h');
         const r24h = await clickWin('24h');
         const r5m = await clickWin('5m');
-        // Round-trip through Models and back to Slots; hidden slot pools stay excluded and Rules stays removed.
-        const scopeTabs = view.querySelector('[data-part="scope-tabs"]');
-        const hasRulesTab = [...scopeTabs.querySelectorAll('[role="tab"]')].some((t) => /rules|guardrails/i.test(t.textContent || ''));
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
-        await new Promise((r) => requestAnimationFrame(r));
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'shared-slot' }, bubbles: true }));
+        // Scope switcher (Models/Rules) is removed; hidden slot pools stay excluded after legacy route normalization.
+        const hasRulesTab = Boolean(view.querySelector('[data-part="scope-tabs"]'));
+        view.applyRoute({ scope: 'models' });
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         return {
           ...base,
@@ -3789,12 +3794,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       `);
       assert.equal(routeCheck.dialClickUrl, '?view=quota');
       assert.equal(routeCheck.initialDefaultScope, 'shared-slot', 'bare ?view=quota must default to shared-slot when slots exist');
-      assert.equal(routeCheck.initialTabValue, 'shared-slot');
+      assert.equal(routeCheck.initialTabValue, 'none');
       assert.equal(routeCheck.explicitAll, 'shared-slot');
       assert.equal(routeCheck.explicitGuardrails, 'shared-slot');
       assert.equal(routeCheck.explicitPerUser, 'shared-slot');
-      assert.equal(routeCheck.explicitModels, 'models');
-      assert.equal(routeCheck.switchToAllUrl, '?view=quota&tab=models');
+      assert.equal(routeCheck.explicitModels, 'shared-slot');
+      assert.equal(routeCheck.switchToAllUrl, '?view=quota&tab=slots');
 
       assert.deepEqual(mob.dialTexts, ['—', '0%', '7%', '16%', '64%', '99%', '120%', '100%']);
       for (const df of mob.dialFits) assert.ok(df.fits, `default light dial text clipped: ${JSON.stringify(df)}`);
@@ -3994,7 +3999,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const afterBackToBareScope = view.scope;
       const afterBackToBareWindow = view.window + ':' + (view.querySelector('[data-part="slot-window-tabs"]')?.value ?? '');
 
-      // models.quota.open({ scope: 'models' }) emits explicit tab=models while {} stays bare ?view=quota.
+      // Legacy models.quota.open({ scope: 'models' }) normalizes to tab=slots while {} stays bare ?view=quota.
       const caller = { source: 'omnibox', target: view };
       const openAllRes = await dispatcher.dispatch('models.quota.open', { scope: 'models' }, caller);
       if (!openAllRes.ok) throw new Error('models.quota.open(models) failed: ' + JSON.stringify(openAllRes));
@@ -4011,7 +4016,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       await new Promise((r) => requestAnimationFrame(r));
       const queryDeepLinkScope = view.scope;
 
-      // Plain model-kind shared_pool (no slot/guardrail) falls back to Models on bare ?view=quota when models exist.
+      // Plain model-kind shared_pool (no slot/guardrail) is excluded from Quota and shows "No shared slots".
       bucketsSig.value = {
         completeness: 'complete',
         items: [
@@ -4022,9 +4027,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       mw.setParams({ view: 'quota' });
       await new Promise((r) => requestAnimationFrame(r));
       const plainSharedScope = view.scope;
-      view.querySelector('[data-part="scope-tabs"]').dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'shared-slot' }, bubbles: true }));
-      view.querySelector('[data-part="scope-tabs"]').dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
-      const plainSharedSwitchAllUrl = navLog.at(-1)?.url ?? '';
+      const plainSharedSwitchAllUrl =
+        view.querySelectorAll('[data-part="slot-card"]').length + ':' + (view.querySelector('[data-part="tab-empty"]')?.title ?? '');
 
       ac.abort();
       host.remove();
@@ -4064,7 +4068,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     assert.equal(res.titleBtnTextOverflow, 'ellipsis');
     assert.equal(res.titleBtnTextAlign, 'start');
     assert.equal(res.titleBtnTextLeftClipped, false, 'narrow 375px compact slot title must not clip leading text');
-    assert.equal(res.afterAllUpdateScope, 'models');
+    assert.equal(res.afterAllUpdateScope, 'shared-slot');
     assert.equal(res.afterAllInputValue, 'Alpha');
     assert.equal(res.afterBackToBareScope, 'shared-slot');
     assert.equal(res.hydratedWindow, '5m');
@@ -4073,12 +4077,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
     assert.equal(res.afterInvalidWindow, '5m:5m');
     assert.equal(res.after24hWindow, '24h:24h');
     assert.equal(res.afterBackToBareWindow, '5m:5m');
-    assert.equal(res.openAllUrl, '?view=quota&tab=models');
+    assert.equal(res.openAllUrl, '?view=quota&tab=slots');
     assert.equal(res.openBareUrl, '?view=quota');
-    assert.equal(res.explicitModelsScope, 'models');
-    assert.equal(res.queryDeepLinkScope, 'models');
-    assert.equal(res.plainSharedScope, 'models');
-    assert.equal(res.plainSharedSwitchAllUrl, '?view=quota&tab=models');
+    assert.equal(res.explicitModelsScope, 'shared-slot');
+    assert.equal(res.queryDeepLinkScope, 'shared-slot');
+    assert.equal(res.plainSharedScope, 'shared-slot');
+    assert.equal(res.plainSharedSwitchAllUrl, '0:No shared slots');
     assert.deepEqual(cdp.consoleErrors, []);
     assert.deepEqual(cdp.pageErrors, []);
   });
@@ -4422,8 +4426,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       // 5. Activate inline Retry with Space -> shows spinner overlay, recovers, restores focus to Refresh.
       await cdp.eval(`globalThis.__t17.view.querySelector('[data-part="inline-retry"]').focus();`);
       await cdp.pressKey(' ', 'Space', 32);
-      await new Promise((r) => setTimeout(r, 240));
+      await new Promise((r) => setTimeout(r, 320));
       const retryBusy = await cdp.eval<{ calls: number; retry: Record<string, unknown> }>(`
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const t = globalThis.__t17;
         return { calls: t.getCalls(), retry: t.inspectBtn(t.view.querySelector('[data-part="inline-retry"]')) };
       `);
@@ -4632,49 +4637,42 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       assert.equal(inShellRes.inViewHidden, true);
       assert.equal(inShellRes.initLoading, false);
       assert.equal(inShellRes.initDisabled, null);
-      assert.equal(inShellRes.initTabValue, 'shared-slot');
+      assert.equal(inShellRes.initTabValue, '');
       assert.equal(inShellRes.busyLoading, true, 'in-shell refreshing must emit loading:true without full re-render');
       assert.equal(inShellRes.busyDisabled, null, 'in-shell refreshing must not pass disabled:true');
       assert.equal(inShellRes.busyLabel, 'Refreshing quota…');
-      assert.equal(inShellRes.busyTabValue, 'shared-slot', 'in-shell refresh sync must preserve topbar tabs');
+      assert.equal(inShellRes.busyTabValue, '', 'in-shell refresh sync must keep topbar scope tabs omitted');
       assert.equal(inShellRes.sameCard, true, 'in-shell refreshing must preserve slot card DOM node');
       assert.equal(inShellRes.callsAfterActivate, 10, 'duplicate topbar onActivate must be single-flight');
       assert.equal(inShellRes.doneLoading, false);
       assert.equal(inShellRes.restoredToTopbar, true, 'in-shell inline-error recovery must return focus to topbar Refresh');
 
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
       await cdp.eval(`
         document.documentElement.style.colorScheme = '';
         globalThis.__t17?.ac.abort();
         globalThis.__t17?.host.remove();
         delete globalThis.__t17;
-      `);
-      assert.deepEqual(cdp.consoleErrors, []);
-      assert.deepEqual(cdp.pageErrors, []);
-    } finally {
+      `).catch(() => {});
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
       await cdp.send('Emulation.clearDeviceMetricsOverride');
     }
   });
 
-  it('task-6418: two-tab Slots + Models endpoints view, legacy URL normalization, audit chip, collapse, Refresh & 390/443/1280 zero overflow', async () => {
+  it('task-6418: shared-slot-only in-shell view, legacy URL normalization, Refresh & 390/443/1280 zero overflow', async () => {
     cdp.consoleErrors.length = 0;
     cdp.pageErrors.length = 0;
     try {
       const res = await cdp.eval<{
         topbarTabIds: string[];
-        topbarTabLabels: string[];
         legacyRedirects: Array<{ input: string; scope: string; url: string; replace: boolean }>;
-        usableIds: string[];
-        summaryText: string;
-        auditChipText: string;
-        auditIds: string[];
-        fallbackText: string;
-        droppedFromText: string;
-        collapsedRows: number;
+        hasModelsUi: boolean;
         refreshCount: number;
         sameRowOnRefresh: boolean;
-        slotsAfterAuditChip: number;
-        slotsAfterAuditUrl: string;
+        slotsAfterClear: number;
+        slotsAfterClearUrl: string;
       }>(`
         const { modelsUi, createWidgetRegistry, createDispatcher, signal } = globalThis.__test;
         const NOW = Date.now();
@@ -4746,10 +4744,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         await new Promise((r) => requestAnimationFrame(r));
         const view = shell.querySelector('imp-models-quota-view');
         const topbarTabIds = (lastActions?.tabs?.items ?? []).map((t) => t.id);
-        const topbarTabLabels = (lastActions?.tabs?.items ?? []).map((t) => t.count ? t.label + ' ' + t.count : t.label);
 
         const legacyRedirects = [];
-        for (const tab of ['all', 'user', 'per-user', 'rules', 'guardrails', 'buckets', 'bucket']) {
+        for (const tab of ['models', 'model', 'endpoints', 'endpoint', 'all', 'user', 'per-user', 'rules', 'guardrails', 'buckets', 'bucket']) {
           navLog.length = 0;
           mw.setParams({ view: 'quota', tab });
           await new Promise((r) => setTimeout(r, 10));
@@ -4757,70 +4754,39 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           legacyRedirects.push({ input: tab, scope: view.scope, url: hit?.url ?? '', replace: Boolean(hit?.replace) });
         }
 
-        mw.setParams({ view: 'quota', tab: 'models' });
-        await new Promise((r) => requestAnimationFrame(r));
-        const usableIds = [...view.querySelectorAll('[data-part="ep-row"]')].map((e) => e.dataset.modelId);
-        const summaryText = view.querySelector('[data-part="ep-summary-text"]')?.textContent?.trim() ?? '';
-        const droppedFromText = view.querySelector('[data-part="ep-dropped-from"]')?.textContent?.trim() ?? '';
-        const auditChip = view.querySelector('[data-part="ep-audit-chip"]');
-        const auditChipText = auditChip?.textContent?.trim() ?? '';
+        const hasModelsUi = Boolean(view.querySelector('[data-part="scope-tabs"], [data-part="models-panel-wrap"], [data-part="ep-row"]'));
 
-        // Trigger topbar Refresh on Models tab and verify row DOM stability.
-        const firstRow = view.querySelector('[data-part="ep-row"]');
+        // Trigger topbar Refresh and verify slot-card DOM stability.
+        const firstCard = view.querySelector('[data-part="slot-card"][data-compact]');
         const refreshAction = lastActions?.actions?.find((a) => a.id === 'refresh');
         refreshAction?.onActivate?.();
         await new Promise((r) => setTimeout(r, 5));
-        const sameRowOnRefresh = view.querySelector('[data-part="ep-row"]') === firstRow;
+        const sameRowOnRefresh = Boolean(firstCard) && view.querySelector('[data-part="slot-card"][data-compact]') === firstCard;
         await new Promise((r) => setTimeout(r, 35));
 
-        // Click audit chip -> reveals only alpha:pro-1 with fallback target alpha:pro-2.
-        auditChip.click();
-        await new Promise((r) => requestAnimationFrame(r));
-        const auditIds = [...view.querySelectorAll('[data-part="ep-row"]')].map((e) => e.dataset.modelId);
-        const fallbackText = view.querySelector('[data-part="ep-fallback"]')?.textContent?.trim() ?? '';
-
-        // Switching to Slots while Models has q=config:yes must still render all slots and emit a clean URL.
-        const scopeTabs = view.querySelector('[data-part="scope-tabs"]');
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'shared-slot' }, bubbles: true }));
-        await new Promise((r) => requestAnimationFrame(r));
-        const slotsAfterAuditChip = view.querySelectorAll('[data-part="slot-card"][data-compact]').length;
-        const slotsAfterAuditUrl = navLog.at(-1)?.url ?? '';
-        scopeTabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
-        await new Promise((r) => requestAnimationFrame(r));
-
-        // Clear filters & collapse first provider group.
+        // Incoming legacy ?tab=models&q=alpha:pro-2 clears cleanly back to all shared slots.
+        mw.setParams({ view: 'quota', tab: 'models', q: 'alpha:pro-2' });
+        await new Promise((r) => setTimeout(r, 10));
         view.clearFilters();
         await new Promise((r) => requestAnimationFrame(r));
-        view.querySelector('[data-part="ep-group-head"]').click();
-        await new Promise((r) => requestAnimationFrame(r));
-        const collapsedRows = view.querySelectorAll('[data-part="ep-row"]').length;
-        view.querySelector('[data-part="ep-group-head"]').click();
-        await new Promise((r) => requestAnimationFrame(r));
+        const slotsAfterClear = view.querySelectorAll('[data-part="slot-card"][data-compact]').length;
+        const slotsAfterClearUrl = navLog.at(-1)?.url ?? '';
 
         globalThis.__ctx6418 = { ac, shell, view };
-        return { topbarTabIds, topbarTabLabels, legacyRedirects, usableIds, summaryText, auditChipText, auditIds, fallbackText, droppedFromText, collapsedRows, refreshCount, sameRowOnRefresh, slotsAfterAuditChip, slotsAfterAuditUrl };
+        return { topbarTabIds, legacyRedirects, hasModelsUi, refreshCount, sameRowOnRefresh, slotsAfterClear, slotsAfterClearUrl };
       `);
 
-      assert.deepEqual(res.topbarTabIds, ['shared-slot', 'models']);
-      assert.deepEqual(res.topbarTabLabels, ['Slots 1', 'Models']);
+      assert.deepEqual(res.topbarTabIds, []);
       for (const r of res.legacyRedirects) {
         assert.equal(r.scope, 'shared-slot', `legacy tab=${r.input} scope`);
         assert.equal(r.url, '?view=quota&tab=slots', `legacy tab=${r.input} url`);
         assert.equal(r.replace, true, `legacy tab=${r.input} must replaceState`);
       }
-      assert.deepEqual(res.usableIds, ['alpha:pro-2', 'local:coder', 'router:slot-fast']);
-      assert.match(res.summaryText, /3 usable/);
-      assert.match(res.summaryText, /1 dropped/);
-      assert.match(res.summaryText, /1 excluded/);
-      assert.match(res.auditChipText, /1 unavailable in config/);
-      assert.deepEqual(res.auditIds, ['alpha:pro-1']);
-      assert.match(res.fallbackText, /alpha:pro-2/);
-      assert.ok(res.droppedFromText.length > 0, 'expected dropped_from indicator on alpha:pro-2');
-      assert.equal(res.collapsedRows, 2);
+      assert.equal(res.hasModelsUi, false);
       assert.equal(res.refreshCount, 1);
       assert.equal(res.sameRowOnRefresh, true);
-      assert.equal(res.slotsAfterAuditChip, 1, 'Slots tab must ignore Models filter query (config:yes)');
-      assert.equal(res.slotsAfterAuditUrl, '?view=quota&tab=slots');
+      assert.equal(res.slotsAfterClear, 1);
+      assert.equal(res.slotsAfterClearUrl, '?view=quota&tab=slots');
 
       for (const [w, h] of [[1280, 800], [443, 862], [390, 844]] as const) {
         await cdp.setViewport(w, h, w < 768);
@@ -5103,35 +5069,26 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           const allExclLabel = v.querySelector('[data-part="tab-empty-label"]').textContent || '';
           const allExclHasClear = /Clear filter/i.test(v.textContent || '');
 
-          v.setData({
-            profiles: [],
-            models: [
-              { id: 'alpha:one', display_name: 'Alpha One', provider: 'alpha', available: true, status: 'live' },
-              { id: 'alpha:two', display_name: 'Alpha Two', provider: 'alpha', available: true, status: 'live' },
-            ],
-          }, { nowMs: NOW });
-          v.query = 'no-such-model';
+          const twoSlots = [
+            { bucket_key: 'slot:alpha-one', bucket_id: 'alpha-one', display_name: 'Alpha One', provider: 'alpha', sharing_scope: 'shared_pool', updated_ms: NOW - 1000, meta: { poolKind: 'slot' } },
+            { bucket_key: 'slot:alpha-two', bucket_id: 'alpha-two', display_name: 'Alpha Two', provider: 'alpha', sharing_scope: 'shared_pool', updated_ms: NOW - 1000, meta: { poolKind: 'slot' } },
+          ];
+          v.setData({ profiles: twoSlots, models: [] }, { nowMs: NOW });
+          v.query = 'no-such-slot';
           const filteredVisible = !tabEmpty.hidden && !v.querySelector('[data-part="tab-empty-action"]').hidden;
           const filteredLabel = v.querySelector('[data-part="tab-empty-label"]').textContent || '';
           v.querySelector('[data-part="tab-empty-action"]').click();
           await raf();
-          const afterClearRows = v.querySelectorAll('[data-part="ep-row"]').length;
+          const afterClearRows = v.querySelectorAll('[data-part="slot-card"]').length;
           const afterClearHidden = tabEmpty.hidden;
           const afterClearHasClear = /Clear filter/i.test(v.textContent || '');
 
           const v2 = document.createElement('imp-models-quota-view');
-          v2.scope = 'models';
           v2.query = 'Alpha Two';
-          v2.setData({
-            profiles: [],
-            models: [
-              { id: 'alpha:one', display_name: 'Alpha One', provider: 'alpha', available: true, status: 'live' },
-              { id: 'alpha:two', display_name: 'Alpha Two', provider: 'alpha', available: true, status: 'live' },
-            ],
-          }, { nowMs: NOW });
+          v2.setData({ profiles: twoSlots, models: [] }, { nowMs: NOW });
           host.replaceChildren(v2);
           const seededSearchVal = v2.querySelector('[data-part="search"]').value;
-          const seededRows = v2.querySelectorAll('[data-part="ep-row"]').length;
+          const seededRows = v2.querySelectorAll('[data-part="slot-card"]').length;
 
           return {
             t0State, t0LoadingHidden, t0LoadingShown, t0StateCardHidden, t0ContentHidden, t0HasClear,
@@ -5160,7 +5117,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       assert.equal(states.emptyState, 'empty');
       assert.equal(states.emptyHasClear, false);
       assert.equal(states.emptyTabHidden, true);
-      assert.equal(states.allExclLabel, 'Show all (1)');
+      assert.equal(states.allExclLabel, 'Refresh');
       assert.equal(states.allExclHasClear, false);
       assert.equal(states.filteredVisible, true);
       assert.equal(states.filteredLabel, 'Clear filters');
@@ -5483,8 +5440,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const syncSig = signal({ storeId: 'default', phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, authRequired: false });
         const localMap = new Map();
         const mkPool = (id, name) => ({
-          bucket_key: 'alpha:api:' + id, bucket_id: id, display_name: name, provider: 'alpha',
-          pool_kind: 'model', updated_ms: NOW - 1000,
+          bucket_key: 'slot:' + id, bucket_id: id, display_name: name, provider: 'alpha',
+          pool_kind: 'slot', sharing_scope: 'shared_pool', updated_ms: NOW - 1000,
           constraints: [{ id: 'rpm', kind: 'rate_ceiling', window_ms: 60000, remaining_fraction: 0.8, as_of_ms: NOW - 1000 }],
         });
         let serverDefault = 'alpha:m1';
@@ -5544,14 +5501,14 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
             return () => {};
           },
         });
-        const mv = await reg.mount({ kind: 'models.quota', paneId: 't365-v', root: main, params: { view: 'quota', tab: 'models' }, signal: viewAc.signal });
+        const mv = await reg.mount({ kind: 'models.quota', paneId: 't365-v', root: main, params: { view: 'quota', tab: 'slots' }, signal: viewAc.signal });
         await sleep(40);
         const view = main.querySelector('imp-models-quota-view');
         const btnText = () => view.drawerElement.querySelector('[data-part="set-default"]')?.textContent?.trim() ?? '';
         const btnDisabled = () => Boolean(view.drawerElement.querySelector('[data-part="set-default"]')?.disabled);
 
         // 1. Drawer click -> 0ms Active + working toast (info, duration 0) -> ok + Undo (same element) -> Undo works.
-        view.inspectPool('alpha:api:m2');
+        view.inspectPool('slot:m2');
         await sleep(20);
         const beforeText = btnText();
         view.drawerElement.querySelector('[data-part="set-default"]').click();
@@ -6119,6 +6076,377 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         setUserPrefs({ scheme: 'light', contrast: 'normal' });
         document.documentElement.dataset.theme = 'default';
         document.documentElement.dataset.scheme = 'light';
+      `).catch(() => {});
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
+  });
+
+  it('task-fw-15c64f614c06084a: shared-slot-only Quota, legacy tab=models normalization & interactive historical <imp-plot> across viewports/RTL/themes', async () => {
+    cdp.consoleErrors.length = 0;
+    cdp.pageErrors.length = 0;
+    const shotDir = process.env['QUOTA_SCREENSHOT_DIR'];
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    try {
+      await cdp.setViewport(1440, 900, false);
+      const core = await cdp.eval<Record<string, unknown>>(`
+        const { rawModelsUi, createWidgetRegistry, signal } = globalThis.__test;
+        const NOW = 1_800_000_000_000;
+        const MIN = 60_000;
+        const HR = 3_600_000;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const mkSlot = (i, includeUnc = true) => ({
+          bucket_key: 'slot:shared-slot-' + i,
+          bucket_id: 'shared-slot-' + i,
+          display_name: 'shared-slot-' + i,
+          provider: 'router',
+          surface: 'slot',
+          pool_kind: 'slot',
+          sharing_scope: 'shared_pool',
+          updated_ms: NOW - 30_000,
+          constraints: [{
+            kind: 'shared_pool_guardrail', id: 'shared_guardrail', pool_id: 'shared-slot-' + i,
+            window_ms: 300_000, sample_ts_ms: NOW - 30_000, require_overload: true,
+            endpoint_overloaded: false, volume_floor_met: true, would_trigger: false,
+            axes: [
+              { axis: 'qps', limit_share: 0.25, min_floor: 1, account_mine: { origin: 'reported', value: 0.3 * i }, pool_total: { origin: 'reported', value: 20 } },
+              { axis: 'input_tps', limit_share: 0.25, min_floor: 25000, account_mine: { origin: 'reported', value: 12000 * i }, pool_total: { origin: 'reported', value: 400000 } },
+              { axis: 'output_tps', limit_share: 0.25, min_floor: 500, account_mine: { origin: 'reported', value: 150 * i }, pool_total: { origin: 'reported', value: 12000 } },
+            ],
+          }],
+          meta: {
+            slot_id: 'shared-slot-' + i,
+            guardrail_bounds: {
+              status: 'ok', updated_ms: NOW - 30_000,
+              bounds: { window_seconds: 300, max_qps: 1, max_qps_share: 0.25, max_input_tps: 25000, max_input_tps_share: 0.25, max_output_tps: 500, max_output_tps_share: 0.25 },
+              series_24h: Array.from({ length: 72 }, (_, k) => ({
+                ts_ms: NOW - (71 - k) * 5 * MIN,
+                mine_qps: +(0.15 * i + 0.1 * Math.sin(k / 4 + i)).toFixed(3),
+                endpoint_qps: 18 + (k % 5),
+                mine_input_tps: Math.round((8000 + 3500 * Math.sin(k / 5 + i)) * i),
+                endpoint_input_tps: 400000 + (k % 6) * 20000,
+                ...(includeUnc ? { mine_uncached_input_tps: 900 * i + k * 20, endpoint_uncached_input_tps: 100000 } : {}),
+                mine_output_tps: 100 * i + (k % 7) * 15,
+                endpoint_output_tps: 12000,
+              })),
+            },
+            slot_telemetry: {
+              slot_id: 'shared-slot-' + i, status: 'ok',
+              series_7d: Array.from({ length: 48 }, (_, k) => ({
+                ts_ms: NOW - (47 - k) * HR,
+                ...(k === 12 ? {} : {
+                  user_requests: 400 * i,
+                  user_tokens_in: 36000000 * i,
+                  ...(includeUnc ? { user_tokens_uncached_in: 3600000 * i } : {}),
+                  user_tokens_out: 360000 * i,
+                }),
+                pool_requests: 36000,
+                pool_tokens_in: 1440000000,
+                pool_orig_prefill_tokens: 1000000000,
+                pool_cache_hit_tokens: 640000000,
+                pool_tokens_out: 36000000,
+              })),
+            },
+          },
+        });
+        const nonSlotProfiles = [
+          {
+            bucket_key: 'prov:prod:non-slot-shared', bucket_id: 'non-slot-shared', display_name: 'NonSlotSharedPool',
+            provider: 'prov', surface: 'prod', pool_kind: 'model', sharing_scope: 'shared_pool', updated_ms: NOW - 30_000,
+            constraints: [{ kind: 'rolling_budget', id: 'daily', window_ms: 86400000, unit: 'tokens', remaining_fraction: 0.6 }],
+          },
+          {
+            bucket_key: 'prov:prod:non-slot-iso', bucket_id: 'non-slot-iso', display_name: 'NonSlotIsoPool',
+            provider: 'prov', surface: 'prod', pool_kind: 'model', sharing_scope: 'isolated', updated_ms: NOW - 30_000,
+            constraints: [{ kind: 'rate_limit', id: 'rpm', axes: [] }],
+          },
+        ];
+        const mkInput = (includeUnc = true) => ({
+          profiles: [mkSlot(1, includeUnc), mkSlot(2, includeUnc), mkSlot(3, includeUnc), mkSlot(4, includeUnc), ...nonSlotProfiles],
+          models: [
+            { id: 'router:slot-2-high', display_name: 'Slot 2 High', provider: 'router', available: true, status: 'live', meta: { slot_id: 'shared-slot-2', in_config: true } },
+            { id: 'prov:other-model', display_name: 'NonSlotOtherModel', provider: 'prov', available: true, status: 'live', meta: { bucket_key: 'prov:prod:non-slot-shared' } },
+          ],
+          snapshots: [
+            { bucket_key: 'slot:shared-slot-1', constraint_id: 'shared_guardrail', ts_ms: NOW - 20 * MIN, remaining_fraction: 0.85 },
+            { bucket_key: 'slot:shared-slot-1', constraint_id: 'shared_guardrail', ts_ms: NOW - 10 * MIN, remaining_fraction: 0.82 },
+          ],
+        });
+
+        const shell = document.createElement('div');
+        shell.dataset.widget = 'workbench.shell';
+        shell.style.cssText = 'position:fixed;inset:0;z-index:999;background:var(--imp-bg);display:flex;flex-direction:column;';
+        const pane = document.createElement('div');
+        pane.style.cssText = 'flex:1 1 auto;min-block-size:0;min-inline-size:0;overflow:hidden;';
+        shell.append(pane);
+        document.body.append(shell);
+        const viewActions = [];
+        const navs = [];
+        const retries = [];
+        shell.addEventListener('imp-workbench-view-actions', (e) => viewActions.push(e.detail));
+        const view = document.createElement('imp-models-quota-view');
+        view.addEventListener('imp-quota-navigate', (e) => navs.push(e.detail));
+        view.addEventListener('imp-quota-history-request', (e) => retries.push(e.detail));
+        pane.append(view);
+        view.setData(mkInput(true), { nowMs: NOW, window: '5m' });
+        await raf2();
+
+        const cardKeys = [...view.querySelectorAll('[data-part="slot-card"]')].map((c) => c.dataset.bucketKey);
+        const hasScopeTabs = Boolean(view.querySelector('[data-part="scope-tabs"]'));
+        const hasModelsPanel = Boolean(view.querySelector('[data-part="models-panel-wrap"], [data-part="ep-row"]'));
+        const leaksNonSlot = /NonSlotSharedPool|NonSlotIsoPool|NonSlotOtherModel/.test(view.textContent || '');
+        const topbarTabs = viewActions.at(-1)?.tabs ?? null;
+        const plot0 = view.querySelector('[data-part="slot-history-plot"]');
+        const hist0 = view.querySelector('[data-part="slot-history"]');
+        const dimLabels = [...view.querySelectorAll('[data-part="slot-history-dims"] [role="tab"]')].map((t) => t.textContent.trim());
+        const plot0Title = plot0?.title ?? '';
+        const plot0Gap = plot0?.marks?.[0]?.gapMs ?? null;
+        const legendCount = plot0 ? plot0.querySelectorAll('.lg button[data-series]').length : 0;
+
+        // Age tick preserves <imp-plot> identity with 0 createElement calls.
+        const tickSnap = rawModelsUi.evaluateQuotaRisk(mkInput(true), { nowMs: NOW + 2000, window: '5m' });
+        const origCreate = document.createElement;
+        let tickCreates = 0;
+        document.createElement = function (...a) { tickCreates++; return origCreate.apply(this, a); };
+        try { view.snapshot = tickSnap; } finally { document.createElement = origCreate; }
+        const samePlotOnTick = view.querySelector('[data-part="slot-history-plot"]') === plot0;
+
+        // Switch metric, mode, slot, and window -> updates plot & emits URL params.
+        const qpsTab = [...view.querySelectorAll('[data-part="slot-history-dims"] [role="tab"]')].find((t) => t.textContent.trim() === 'QPS');
+        qpsTab?.click();
+        await raf2();
+        const qpsUrl = navs.at(-1)?.url ?? '';
+        const modeSel = view.querySelector('[data-part="slot-history-mode"]');
+        const modeVals = (modeSel?.options ?? []).map((o) => o.value);
+        if (modeSel) { modeSel.value = 'mine'; modeSel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'mine' }, bubbles: true })); }
+        const slotSel = view.querySelector('[data-part="slot-history-slot"]');
+        if (slotSel) { slotSel.value = 'slot:shared-slot-2'; slotSel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'slot:shared-slot-2' }, bubbles: true })); }
+        await raf2();
+        const singleMineUrl = navs.at(-1)?.url ?? '';
+        const singleMineMarks = plot0?.marks?.length ?? 0;
+
+        // Switch to 7d & All slots & guardrail -> gapMs=5_400_000, missing hour omitted (4 * 47 = 188).
+        view.applyRoute({ scope: 'shared-slot', window: '7d', metric: 'input_tps', series: 'guardrail', slot: '' });
+        await raf2();
+        const p7dGap = plot0?.marks?.[0]?.gapMs ?? null;
+        const p7dPts = plot0?.marks?.[0]?.data?.t?.length ?? 0;
+        const samePlotAfterSwitch = view.querySelector('[data-part="slot-history-plot"]') === plot0;
+
+        // Pointer & keyboard scrubbing + legend toggle + accessible table toggle.
+        const stg = plot0?.querySelector('.st');
+        const tp = plot0?.querySelector('.tp');
+        let kbTipShown = false, escTipHidden = false, ptrTipShown = false, legToggled = false, tblToggled = false;
+        if (stg && tp) {
+          const r = stg.getBoundingClientRect();
+          stg.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * 0.6, clientY: r.top + r.height * 0.5, bubbles: true, pointerType: 'touch' }));
+          ptrTipShown = !tp.hidden && (tp.textContent || '').trim().length > 0;
+          stg.focus();
+          stg.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+          kbTipShown = !tp.hidden;
+          stg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          escTipHidden = tp.hidden;
+        }
+        const legBtns = () => [...(plot0?.querySelectorAll('.lg button[data-series]') ?? [])];
+        if (legBtns().length >= 2) {
+          const before = legBtns()[1].getAttribute('aria-pressed');
+          legBtns()[0].click();
+          const mid = legBtns()[1].getAttribute('aria-pressed');
+          legBtns()[0].click();
+          legToggled = before === 'true' && mid === 'false' && legBtns()[1].getAttribute('aria-pressed') === 'true';
+        }
+        const tblBtn = plot0?.querySelector('button[data-action="table"]');
+        if (tblBtn) {
+          tblBtn.click();
+          const open = tblBtn.getAttribute('aria-expanded') === 'true';
+          tblBtn.click();
+          tblToggled = open && tblBtn.getAttribute('aria-expanded') === 'false';
+        }
+
+        // Legacy tab=models + filter query + Escape clear + non-matching Clear filters.
+        view.applyRoute(rawModelsUi.parseQuotaRoute('?view=quota&tab=models&q=slot-2'));
+        await raf2();
+        const filteredCards = view.querySelectorAll('[data-part="slot-card"]').length;
+        const searchEl = view.querySelector('[data-part="search"]');
+        searchEl?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await raf2();
+        const afterEscCards = view.querySelectorAll('[data-part="slot-card"]').length;
+        view.query = 'no-such-slot';
+        await raf2();
+        const noMatchTitle = view.querySelector('[data-part="tab-empty"]')?.title ?? '';
+        view.querySelector('[data-part="tab-empty-action"]')?.click();
+        await raf2();
+
+        // Slot drawer open & close unwind; non-slot inspect rejected.
+        const nonSlotInspect = view.inspectPool('prov:prod:non-slot-shared');
+        const slotInspect = view.inspectPool('slot:shared-slot-1');
+        await raf2();
+        const drawerOpened = Boolean(view.drawerElement?.open);
+        view.drawerElement?.close();
+        await raf2();
+
+        // 0-point empty, loading, error+retry, offline, and 1-point states.
+        const bareSlot = { ...mkSlot(1, false), meta: { slot_id: 'shared-slot-1' } };
+        view.setData({ profiles: [bareSlot], models: [] }, { nowMs: NOW, window: '5m' });
+        await raf2();
+        const stEl = () => view.querySelector('[data-part="slot-history-state"]');
+        const emptyState = { s: stEl()?.dataset.state, t: stEl()?.textContent?.trim() ?? '' };
+        view.historyLoading = true;
+        await raf2();
+        const loadingState = stEl()?.dataset.state ?? '';
+        view.historyLoading = false;
+        view.historyError = 'History 503';
+        await raf2();
+        const errorState = stEl()?.dataset.state ?? '';
+        retries.length = 0;
+        view.querySelector('[data-part="slot-history-retry"]')?.click();
+        const retryFired = retries.some((r) => r?.force === true);
+        view.historyError = '';
+        view.offline = true;
+        await raf2();
+        const offlineState = stEl()?.dataset.state ?? '';
+        view.offline = false;
+        await raf2();
+        const beforeRemBody = view.querySelector('[data-part="slot-history-body"]').getBoundingClientRect();
+        const beforeRemMode = view.querySelector('[data-part="slot-history-mode"]').getBoundingClientRect();
+        view.setData({
+          profiles: [bareSlot],
+          snapshots: [{ bucket_key: 'slot:shared-slot-1', constraint_id: 'shared_guardrail', ts_ms: NOW - 10 * MIN, remaining_fraction: 0.9 }],
+        }, { nowMs: NOW, window: '5m' });
+        await raf2();
+        const afterRemBody = view.querySelector('[data-part="slot-history-body"]').getBoundingClientRect();
+        const afterRemMode = view.querySelector('[data-part="slot-history-mode"]').getBoundingClientRect();
+        const remFallbackShift = {
+          bodyDy: Math.abs(afterRemBody.top - beforeRemBody.top),
+          modeDx: Math.abs(afterRemMode.right - beforeRemMode.right),
+          modeDy: Math.abs(afterRemMode.top - beforeRemMode.top),
+          dimsHidden: Boolean(view.querySelector('[data-part="slot-history-dims"]')?.hidden),
+        };
+        const singlePt = view.querySelector('[data-part="slot-history"]')?.hasAttribute('data-single-point') ?? false;
+
+        // 0-slot workspace shows calm "No shared slots" state card.
+        view.setData({ profiles: nonSlotProfiles, models: mkInput().models }, { nowMs: NOW, window: '5m' });
+        await raf2();
+        const zeroSlotTitle = view.querySelector('[data-part="tab-empty"]')?.title ?? '';
+        const zeroSlotLeaks = /NonSlotSharedPool|NonSlotOtherModel/.test(view.textContent || '');
+
+        // Restore full 4-slot 6h dataset for responsive/RTL/theme checks.
+        view.setData(mkInput(true), { nowMs: NOW, window: '6h' });
+        view.applyRoute({ scope: 'shared-slot', window: '6h', metric: 'input_tps', series: 'guardrail', slot: '' });
+        await raf2();
+        globalThis.__slotHistCtx = { shell, view };
+        return {
+          cardKeys, hasScopeTabs, hasModelsPanel, leaksNonSlot, topbarTabs,
+          hasHist: Boolean(hist0), dimLabels, plot0Title, plot0Gap, legendCount,
+          tickCreates, samePlotOnTick, qpsUrl, modeVals, singleMineUrl, singleMineMarks,
+          p7dGap, p7dPts, samePlotAfterSwitch,
+          ptrTipShown, kbTipShown, escTipHidden, legToggled, tblToggled,
+          filteredCards, afterEscCards, noMatchTitle,
+          nonSlotInspect, slotInspect, drawerOpened,
+          emptyState, loadingState, errorState, retryFired, offlineState, singlePt, remFallbackShift,
+          zeroSlotTitle, zeroSlotLeaks,
+        };
+      `);
+
+      assert.deepEqual(core['cardKeys'], ['slot:shared-slot-1', 'slot:shared-slot-2', 'slot:shared-slot-3', 'slot:shared-slot-4']);
+      assert.equal(core['hasScopeTabs'], false);
+      assert.equal(core['hasModelsPanel'], false);
+      assert.equal(core['leaksNonSlot'], false);
+      assert.equal(core['topbarTabs'], null);
+      assert.equal(core['hasHist'], true);
+      assert.deepEqual(core['dimLabels'], ['QPS', 'Input', 'Uncached', 'Output', 'Total']);
+      assert.match(String(core['plot0Title']), /1h · 5m bins/);
+      assert.equal(core['plot0Gap'], 450_000);
+      assert.equal(core['legendCount'], 4);
+      assert.equal(core['tickCreates'], 0);
+      assert.equal(core['samePlotOnTick'], true);
+      assert.match(String(core['qpsUrl']), /metric=qps/);
+      assert.deepEqual(core['modeVals'], ['guardrail', 'mine', 'pool', 'remaining']);
+      assert.match(String(core['singleMineUrl']), /series=mine.*slot=slot%3Ashared-slot-2/);
+      assert.equal(core['singleMineMarks'], 2);
+      assert.equal(core['p7dGap'], 5_400_000);
+      assert.equal(core['p7dPts'], 188);
+      assert.equal(core['samePlotAfterSwitch'], true);
+      assert.equal(core['ptrTipShown'], true);
+      assert.equal(core['kbTipShown'], true);
+      assert.equal(core['escTipHidden'], true);
+      assert.equal(core['legToggled'], true);
+      assert.equal(core['tblToggled'], true);
+      assert.equal(core['filteredCards'], 1);
+      assert.equal(core['afterEscCards'], 4);
+      assert.equal(core['noMatchTitle'], 'No matching slots');
+      assert.equal(core['nonSlotInspect'], false);
+      assert.equal(core['slotInspect'], true);
+      assert.equal(core['drawerOpened'], true);
+      assert.equal((core['emptyState'] as { s: string; t: string }).s, 'empty');
+      assert.match((core['emptyState'] as { s: string; t: string }).t, /—/);
+      assert.equal(core['loadingState'], 'loading');
+      assert.equal(core['errorState'], 'error');
+      assert.equal(core['retryFired'], true);
+      assert.equal(core['offlineState'], 'offline');
+      assert.equal(core['singlePt'], true);
+      const rfs = core['remFallbackShift'] as { bodyDy: number; modeDx: number; modeDy: number; dimsHidden: boolean };
+      assert.equal(rfs.dimsHidden, true, 'Remaining % fallback hides metric dim tabs');
+      assert.ok(rfs.bodyDy <= 1 && rfs.modeDx <= 1 && rfs.modeDy <= 1, `Remaining % fallback shifted header/body: ${JSON.stringify(rfs)}`);
+      assert.equal(core['zeroSlotTitle'], 'No shared slots');
+      assert.equal(core['zeroSlotLeaks'], false);
+
+      for (const vp of [
+        { w: 375, h: 812, mobile: true, theme: 'default', scheme: 'light', dir: 'ltr' },
+        { w: 443, h: 862, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', dir: 'ltr' },
+        { w: 443, h: 862, mobile: true, theme: 'default', scheme: 'light', dir: 'rtl' },
+        { w: 1024, h: 768, mobile: false, theme: 'default', scheme: 'light', dir: 'ltr' },
+        { w: 1440, h: 900, mobile: false, theme: 'terminal-one-dark', scheme: 'dark', dir: 'ltr' },
+      ] as const) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
+        await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
+        const geo = await cdp.eval<{ ov: number; plotW: number; plotH: number; smallHits: string[] }>(`
+          const { setTheme } = globalThis.__test;
+          const { view } = globalThis.__slotHistCtx;
+          document.documentElement.setAttribute('dir', '${vp.dir}');
+          setTheme({ theme: '${vp.theme}', scheme: '${vp.scheme}', contrast: 'normal' }, { persist: false });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const hist = view.querySelector('[data-part="slot-history"]');
+          const plot = view.querySelector('[data-part="slot-history-plot"]');
+          const pr = plot.getBoundingClientRect();
+          const smallHits = [];
+          if (${vp.mobile}) {
+            for (const el of hist.querySelectorAll('[role="tab"], imp-select, button')) {
+              if (el.hidden || el.closest('[hidden]')) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 && r.height === 0) continue;
+              if (r.width < 43.5 || r.height < 43.5) {
+                smallHits.push((el.getAttribute('aria-label') || el.textContent || el.tagName).trim() + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+              }
+            }
+          }
+          return {
+            ov: Math.max(view.scrollWidth - view.clientWidth, document.documentElement.scrollWidth - window.innerWidth),
+            plotW: Math.round(pr.width),
+            plotH: Math.round(pr.height),
+            smallHits,
+          };
+        `);
+        const tag = `${vp.w}x${vp.h}_${vp.scheme}_${vp.dir}`;
+        assert.ok(geo.ov <= 0, `${tag} overflow=${geo.ov}`);
+        assert.ok(geo.plotW > 200 && geo.plotH >= 160, `${tag} plot=${geo.plotW}x${geo.plotH}`);
+        assert.deepEqual(geo.smallHits, [], `${tag} small coarse hit targets`);
+        if (shotDir && (tag === '443x862_dark_ltr' || tag === '1440x900_dark_ltr' || tag === '375x812_light_ltr')) {
+          if (vp.mobile) {
+            await cdp.eval(`globalThis.__slotHistCtx.view.querySelector('[data-part="slot-history"]').scrollIntoView({ block: 'end' }); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+          }
+          const s = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+          writeFileSync(join(shotDir, `slot_hist_${tag}.png`), Buffer.from(s.data, 'base64'));
+        }
+      }
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
+      await cdp.eval(`
+        const { setTheme } = globalThis.__test;
+        globalThis.__slotHistCtx?.shell?.remove();
+        delete globalThis.__slotHistCtx;
+        document.documentElement.removeAttribute('dir');
+        setTheme({ theme: 'default', scheme: 'light', contrast: 'normal' }, { persist: false });
       `).catch(() => {});
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await cdp.send('Emulation.clearDeviceMetricsOverride');

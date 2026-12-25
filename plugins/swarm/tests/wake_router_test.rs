@@ -3513,4 +3513,335 @@ async fn source_view_tag_routes_wakes_and_enforces_commit_before_contract() {
     assert_no_after_errors(&st);
 }
 
+#[tokio::test]
+async fn btw_side_question_atomic_branch_cutoff_waits_and_wake_isolation() {
+    use impromptu_store::{Handle, NodePutReq, TagPredicate};
+    use impromptu_swarm::activity::resolve_thread_root_id;
+    use impromptu_swarm::{
+        branch_lineage, is_side_question_branch, list_child_branches_json, query_conversation,
+        reply_in_store, ConversationQuery, ReplyAttachment, ReplyReq, BRANCH_TAG,
+        EDGE_KIND_FORKED_FROM,
+    };
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&impromptu_swarm::Swarm {
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            deliver_leading_edge: true,
+        },
+        ..impromptu_swarm::Swarm::default()
+    })
+    .unwrap();
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker", &["worker"], None);
+    register_agent(&st, "watcher", &["observer"], Some(json!({ "wake_mode": "hybrid" })));
+    let alice = human("alice");
+    let lead = agent("lead");
+    let watcher = agent("watcher");
+
+    // Subscribe `watcher` to both channel:main and parent thread `t-parent`.
+    st.edge_put_kind(&watcher, "agent:watcher", &Handle::Node("channel:main".into()), "subscribes")
+        .unwrap();
+    let parent = reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "Parent root discussion".into(),
+            waiting_on: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pid = parent.message.id.clone();
+    st.edge_put_kind(&watcher, "agent:watcher", &Handle::Node(pid.clone()), "subscribes").unwrap();
+    let m1 = reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "Before cutoff reply".into(),
+            thread_id: Some(pid.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(st.node_get(&pid).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    // Reject non-human side_question, branch_id without side_question, and non-empty waiting_on.
+    assert!(reply_in_store(
+        &st,
+        &lead,
+        ReplyReq { body: "nope".into(), side_question: true, ..Default::default() },
+    )
+    .is_err());
+    assert!(reply_in_store(
+        &st,
+        &alice,
+        ReplyReq { body: "nope".into(), branch_id: Some("branch-x".into()), ..Default::default() },
+    )
+    .is_err());
+    assert!(reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "nope".into(),
+            side_question: true,
+            waiting_on: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // 1. Atomic /btw from open parent thread with view:<slug>, attachment, and P0 text (non-urgent).
+    let before = st.events_since(0, None).unwrap().last().map_or(0, |e| e.seq);
+    let blob = "a".repeat(64);
+    let btw = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "P0 quick question?\nline 2".into(),
+            thread_id: Some(pid.clone()),
+            source_view: Some("chat".into()),
+            side_question: true,
+            branch_id: Some("branch-btw-1".into()),
+            attachments: vec![ReplyAttachment {
+                blob_id: blob.clone(),
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                size: Some(42),
+                width: Some(10),
+                height: Some(20),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let br = btw.branch.expect("side_question must return created branch");
+    assert_eq!(br.id, "branch-btw-1");
+    assert_eq!(br.tags, vec![BRANCH_TAG.to_string()]);
+    assert!(is_side_question_branch(&br));
+    assert_eq!(br.body["isolated"], true);
+    assert_eq!(br.body["read_only"], true);
+    assert_eq!(br.body["origin_channel"], "main");
+    assert_eq!(br.body["parent_id"], pid);
+    assert_eq!(br.body["anchor_cutoff_id"], m1.message.id);
+    assert_eq!(btw.message.body["thread_id"], "branch-btw-1");
+    assert_eq!(btw.message.body["attachments"][0]["blobId"], blob);
+    assert!(btw.message.has_tag("view:chat"));
+    assert!(!btw.message.tags.iter().any(|t| t.starts_with("channel:")));
+    let fork_edges = st.edge_list_kind(Some("branch-btw-1"), None, Some(EDGE_KIND_FORKED_FROM)).unwrap();
+    assert_eq!(fork_edges.len(), 1);
+    assert_eq!(fork_edges[0].dst, format!("node:{pid}"));
+
+    // Parent waiting:* untouched; activity root stops at branch-btw-1 (never parent).
+    assert!(st.node_get(&pid).unwrap().unwrap().has_tag("waiting:human:alice"));
+    assert_eq!(resolve_thread_root_id(&st, "branch-btw-1").as_deref(), Some("branch-btw-1"));
+    assert_eq!(resolve_thread_root_id(&st, &btw.message.id).as_deref(), Some("branch-btw-1"));
+
+    // Wakes strictly lead (non-urgent), NEVER channel/parent subscriber `watcher`.
+    let evs = st.events_since(before, None).unwrap();
+    let targets = delivered_targets(&evs);
+    assert_eq!(targets, vec!["agent:lead".to_string()], "evs={evs:?}");
+    for ev in evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER) {
+        assert_ne!(ev.payload["urgent"], true, "/btw must never emit urgent wake: {ev:?}");
+        let wake_tid = ev.payload["thread_id"]
+            .as_str()
+            .or_else(|| ev.payload.pointer("/items/0/thread_id").and_then(|v| v.as_str()));
+        assert_eq!(
+            wake_tid,
+            Some("branch-btw-1"),
+            "/btw wake thread_id must stop at branch, never parent {pid}: {ev:?}"
+        );
+    }
+
+    // Duplicate branch_id fails closed.
+    assert!(reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "dup".into(),
+            side_question: true,
+            branch_id: Some("branch-btw-1".into()),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // Later parent reply does NOT leak into B's ancestor lineage; B excluded from channel="main".
+    let _m2 = reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "After cutoff secret".into(),
+            thread_id: Some(pid.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let with_anc = query_conversation(
+        &st,
+        ConversationQuery {
+            thread_id: Some("branch-btw-1".into()),
+            include_ancestors: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bodies: Vec<&str> = with_anc.iter().map(|m| m.body.as_str()).collect();
+    assert!(bodies.contains(&"Before cutoff reply"), "{bodies:?}");
+    assert!(bodies.contains(&"P0 quick question?\nline 2"), "{bodies:?}");
+    assert!(!bodies.contains(&"After cutoff secret"), "{bodies:?}");
+    let main_msgs = query_conversation(
+        &st,
+        ConversationQuery { channel: Some("main".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(!main_msgs.iter().any(|m| m.id == btw.message.id), "btw leaked into channel=main");
+    let by_view = query_conversation(
+        &st,
+        ConversationQuery {
+            tags: TagPredicate { all: vec!["view:chat".into()], ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(by_view.iter().any(|m| m.id == btw.message.id));
+
+    // Non-human reply into B rejects non-empty waiting_on; empty waiting_on succeeds.
+    assert!(reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "Should I proceed?".into(),
+            thread_id: Some("branch-btw-1".into()),
+            waiting_on: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .is_err());
+    let ans = reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "Because of caching.".into(),
+            thread_id: Some("branch-btw-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!ans.message.tags.iter().any(|t| t.starts_with("channel:")));
+
+    // Human follow-up in B wakes strictly lead, not watcher, and leaves parent wait intact.
+    let before_fu = st.events_since(0, None).unwrap().last().map_or(0, |e| e.seq);
+    reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "One more follow-up".into(),
+            thread_id: Some("branch-btw-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fu_evs = st.events_since(before_fu, None).unwrap();
+    assert_eq!(delivered_targets(&fu_evs), vec!["agent:lead".to_string()]);
+    assert!(st.node_get(&pid).unwrap().unwrap().has_tag("waiting:human:alice"));
+
+    // 2. @mention in /btw wakes @worker once (branch title must not double-wake) and not lead/watcher.
+    let before_m = st.events_since(0, None).unwrap().last().map_or(0, |e| e.seq);
+    let btw_m = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "@worker how does this parse?".into(),
+            thread_id: Some("branch-btw-1".into()),
+            side_question: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m_evs = st.events_since(before_m, None).unwrap();
+    assert_eq!(delivered_targets(&m_evs), vec!["agent:worker".to_string()], "evs={m_evs:?}");
+    let nested_lin = branch_lineage(&st, &btw_m.branch.unwrap().id).unwrap();
+    assert_eq!(nested_lin.root_id, pid);
+    assert_eq!(nested_lin.hops.len(), 2);
+
+    // 3. /btw from task node links forked_from -> task and inherits task thread up to cutoff.
+    st.node_put(
+        &alice,
+        NodePutReq {
+            id: Some("task-99".into()),
+            tags: vec!["task".into(), "status:in_progress".into(), "waiting:human:alice".into()],
+            body: json!({ "title": "Fix cache", "thread_id": pid }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let btw_task = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "Why is TTL 60s?".into(),
+            node_id: Some("task-99".into()),
+            thread_id: Some(pid.clone()),
+            channel: Some("main".into()),
+            source_view: Some("tasks".into()),
+            side_question: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tbr = btw_task.branch.unwrap();
+    assert_eq!(tbr.body["parent_id"], "task-99");
+    assert_eq!(tbr.body["parent_kind"], "task");
+    assert_eq!(tbr.body["context_thread_id"], pid);
+    assert!(btw_task.message.body.get("node_id").is_none());
+    assert!(st.node_get("task-99").unwrap().unwrap().has_tag("waiting:human:alice"));
+    let task_anc = query_conversation(
+        &st,
+        ConversationQuery {
+            thread_id: Some(tbr.id.clone()),
+            include_ancestors: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(task_anc.iter().any(|m| m.body == "After cutoff secret"));
+
+    // 4. Standalone /btw from non-Chat view has no parent_id / forked_from edge.
+    let btw_solo = reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "What is the default timeout?".into(),
+            channel: Some("main".into()),
+            source_view: Some("settings".into()),
+            side_question: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sbr = btw_solo.branch.unwrap();
+    assert!(sbr.body.get("parent_id").is_none());
+    assert!(st.edge_list_kind(Some(&sbr.id), None, Some(EDGE_KIND_FORKED_FROM)).unwrap().is_empty());
+    let solo_lin = branch_lineage(&st, &sbr.id).unwrap();
+    assert_eq!(solo_lin.root_id, sbr.id);
+    assert!(solo_lin.hops.is_empty());
+    assert_eq!(list_child_branches_json(&st, &pid).unwrap().len(), 1);
+
+    // 5. store_reply JSON schema stays byte-clean (hides side_question, branch_id, attachments).
+    {
+        let mut tctx = impromptu_core::Context::new();
+        let router = impromptu_store::StoreRouter::new(st.clone(), lead.clone());
+        impromptu_swarm::register_swarm_domain_tools(&mut tctx, &router);
+        let reply_fn = tctx.funcs.iter().find(|f| f.name == "store_reply").expect("store_reply");
+        let props = reply_fn.meta["tool_schema"]["parameters"]["properties"].as_object().unwrap();
+        for hidden in ["source_view", "side_question", "branch_id", "attachments"] {
+            assert!(!props.contains_key(hidden), "ReplyReq schema leaked {hidden}");
+        }
+    }
+    assert_no_after_errors(&st);
+}
+
 

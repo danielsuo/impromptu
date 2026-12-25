@@ -25,9 +25,9 @@ pub(super) fn ensure_instance_caller_access(
     }
     let scope = inst
         .placement
-        .workspace_scope
-        .unwrap_or(WorkspaceScope::Personal);
-    if scope == WorkspaceScope::Personal {
+        .workbench_scope
+        .unwrap_or(WorkbenchScope::Personal);
+    if scope == WorkbenchScope::Personal {
         if is_privileged_caller(caller) && !is_human_principal(&node.owner) {
             return Ok(());
         }
@@ -100,8 +100,8 @@ impl ViewsEngine {
                     continue;
                 }
             }
-            if let Some(ref ws) = req.workspace_id {
-                if rec.instance.placement.workspace_id != ws.trim() {
+            if let Some(ref ws) = req.workbench_id {
+                if rec.instance.placement.workbench_id != ws.trim() {
                     continue;
                 }
             }
@@ -133,8 +133,8 @@ impl ViewsEngine {
             {
                 continue;
             }
-            if let Some(ref ws) = req.workspace_id {
-                if rec.instance.placement.workspace_id != ws.trim() {
+            if let Some(ref ws) = req.workbench_id {
+                if rec.instance.placement.workbench_id != ws.trim() {
                     continue;
                 }
             }
@@ -415,8 +415,8 @@ impl ViewsEngine {
             req.page_nav
         };
         let placement = ViewPlacement {
-            workspace_id: req.workspace_id.trim().to_string(),
-            workspace_scope: req.workspace_scope,
+            workbench_id: req.workbench_id.trim().to_string(),
+            workbench_scope: req.workbench_scope,
             container_id: req.container_id.clone(),
             page_slug,
             page_nav,
@@ -492,7 +492,7 @@ impl ViewsEngine {
             put_edge_op(
                 &caller.principal,
                 &instance_id,
-                &inst_body.placement.workspace_id,
+                &inst_body.placement.workbench_id,
                 EDGE_KIND_PLACED_IN,
             ),
         ];
@@ -531,7 +531,7 @@ impl ViewsEngine {
                 "instance_id": instance_id,
                 "class_id": cls.id,
                 "surface": surface.as_str(),
-                "workspace_id": inst_body.placement.workspace_id,
+                "workbench_id": inst_body.placement.workbench_id,
                 "page_slug": inst_body.placement.page_slug,
             }),
         ));
@@ -991,7 +991,7 @@ impl ViewsEngine {
             )));
         }
 
-        let prev_workspace = inst.placement.workspace_id.clone();
+        let prev_workbench = inst.placement.workbench_id.clone();
         let prev_page_slug = inst.placement.page_slug.clone();
         let prev_surface = inst.surface;
         let next_surface = req.surface.unwrap_or(inst.surface);
@@ -1040,11 +1040,11 @@ impl ViewsEngine {
         }
 
         inst.surface = next_surface;
-        if let Some(ref ws) = req.workspace_id {
-            inst.placement.workspace_id = ws.trim().to_string();
+        if let Some(ref ws) = req.workbench_id {
+            inst.placement.workbench_id = ws.trim().to_string();
         }
-        if let Some(scope) = req.workspace_scope {
-            inst.placement.workspace_scope = Some(scope);
+        if let Some(scope) = req.workbench_scope {
+            inst.placement.workbench_scope = Some(scope);
         }
         if req.clear_container_id.unwrap_or(false) {
             inst.placement.container_id = None;
@@ -1128,17 +1128,17 @@ impl ViewsEngine {
         };
 
         let mut ops = vec![typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?];
-        if prev_workspace != inst.placement.workspace_id {
+        if prev_workbench != inst.placement.workbench_id {
             ops.push(del_edge_op(
                 &caller.principal,
                 &inst.id,
-                &prev_workspace,
+                &prev_workbench,
                 EDGE_KIND_PLACED_IN,
             ));
             ops.push(put_edge_op(
                 &caller.principal,
                 &inst.id,
-                &inst.placement.workspace_id,
+                &inst.placement.workbench_id,
                 EDGE_KIND_PLACED_IN,
             ));
         }
@@ -1149,7 +1149,7 @@ impl ViewsEngine {
             json!({
                 "instance_id": inst.id,
                 "surface": inst.surface.as_str(),
-                "workspace_id": inst.placement.workspace_id,
+                "workbench_id": inst.placement.workbench_id,
                 "registered_page_slug": registered_page_slug,
                 "deregistered_page_slug": deregistered_page_slug,
             }),
@@ -1565,7 +1565,7 @@ impl ViewsEngine {
         ops.push(del_edge_op(
             actor,
             &ctx.inst.id,
-            &ctx.inst.placement.workspace_id,
+            &ctx.inst.placement.workbench_id,
             EDGE_KIND_PLACED_IN,
         ));
         let io = self.append_instance_cross_app_cleanup_ops(&ctx, ops)?;

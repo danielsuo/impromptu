@@ -17,10 +17,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod grammar;
+pub use grammar::{is_scoped_state_read_cap, parse_json_no_duplicate_keys};
+
 pub const MAX_VIEW_SPEC_BYTES: usize = 32 * 1024;
 pub const MAX_VIEW_ATOMS: usize = 64;
 pub const MAX_VIEW_DEPTH: usize = 5;
-pub const MAX_VIEW_SOURCES: usize = 1;
+pub const MAX_VIEW_SOURCES: usize = 8;
+pub const MAX_VIEW_QUERY_LIMIT: usize = 500;
+pub const MAX_VIEW_TABS: usize = 8;
+pub const MAX_ACTION_BAR_ITEMS: usize = 12;
+pub const MAX_SECTION_COLUMNS: u8 = 6;
+pub const MAX_SECTION_NESTING_DEPTH: usize = 2;
 pub const MAX_WIDGET_SOURCE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TSC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TSC_OUTPUT_BYTES: usize = 64 * 1024;
@@ -159,6 +167,8 @@ pub struct RpcSourceSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_ms: Option<u64>,
 }
 
@@ -169,11 +179,13 @@ pub struct StoreReadFilter {
     pub read: Option<StoreRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<RpcSourceSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub r#where: Vec<FilterClause>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<SortSpec>,
 }
 
@@ -184,6 +196,8 @@ pub struct ParamDef {
     pub param_type: ParamType,
     #[serde(default)]
     pub default: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,7 +294,9 @@ pub struct FilterBarItem {
     pub label: String,
     #[serde(default)]
     pub options: Vec<LabeledOption>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_source_field: Option<String>,
 }
 
@@ -331,7 +347,41 @@ pub struct ChartSeriesSpec {
     pub tone: Option<String>,
 }
 
-/// Closed 12-atom discriminated union for declarative zero-JS `ViewSpec`.
+fn default_section_open() -> bool { true }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionLayout {
+    #[default]
+    Stack,
+    Grid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewTabSpec {
+    pub id: String,
+    pub label: String,
+    pub atoms: Vec<ViewAtom>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionBarItemSpec {
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<ConfirmSpec>,
+}
+
+/// Closed 15-atom discriminated union for declarative zero-JS `ViewSpec`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewAtom {
@@ -507,6 +557,10 @@ pub enum ViewAtom {
         title: Option<String>,
         #[serde(default)]
         tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_path: Option<String>,
     },
     Button {
         #[serde(default)]
@@ -538,6 +592,40 @@ pub enum ViewAtom {
         #[serde(default)]
         tone: Option<String>,
     },
+    Section {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        region: Option<ViewRegion>,
+        title: String,
+        #[serde(default = "default_section_open")]
+        open: bool,
+        #[serde(default)]
+        layout: SectionLayout,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        columns: Option<u8>,
+        atoms: Vec<ViewAtom>,
+    },
+    Tabs {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        region: Option<ViewRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        param: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_tab: Option<String>,
+        tabs: Vec<ViewTabSpec>,
+    },
+    ActionBar {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        region: Option<ViewRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        items: Vec<ActionBarItemSpec>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,7 +637,7 @@ pub struct ViewSpec {
     pub title: String,
     #[serde(default)]
     pub layout: ViewLayout,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, StoreReadFilter>,
     #[serde(default)]
     pub params: BTreeMap<String, ParamDef>,
@@ -913,18 +1001,20 @@ fn scan_json_value(v: &Value, path: &str, depth: usize, diags: &mut Vec<VerifyDi
 fn validate_store_read(
     read: &StoreRead,
     path: &str,
+    require_limit: bool,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
     match read {
-        StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => {
+        StoreRead::TableGet { table, .. } => {
             if let Err(e) = validate_identifier("table", table) {
-                diags.push(VerifyDiagnostic::new(
-                    format!("{path}.table"),
-                    "invalid_identifier",
-                    e,
-                    None,
-                ));
+                diags.push(VerifyDiagnostic::new(format!("{path}.table"), "invalid_identifier", e, None));
             }
+        }
+        StoreRead::TableQuery { table, query } => {
+            if let Err(e) = validate_identifier("table", table) {
+                diags.push(VerifyDiagnostic::new(format!("{path}.table"), "invalid_identifier", e, None));
+            }
+            grammar::check_query_limit(query.limit, require_limit, &format!("{path}.query.limit"), diags);
         }
         StoreRead::Node { id } => {
             if id.trim().is_empty() {
@@ -939,14 +1029,7 @@ fn validate_store_read(
         StoreRead::Nodes { limit, .. }
         | StoreRead::EventsSince { limit, .. }
         | StoreRead::NodeTagEntries { limit, .. } => {
-            if limit.is_some_and(|n| n > 1000) {
-                diags.push(VerifyDiagnostic::new(
-                    format!("{path}.limit"),
-                    "limit_too_large",
-                    "StoreRead limit must be <= 1000",
-                    None,
-                ));
-            }
+            grammar::check_query_limit(*limit, require_limit, &format!("{path}.limit"), diags);
         }
         StoreRead::Snapshot { reads } => {
             if reads.len() > impromptu_store::MAX_SNAPSHOT_READS {
@@ -969,7 +1052,7 @@ fn validate_store_read(
                         None,
                     ));
                 } else {
-                    validate_store_read(sub, &format!("{path}.reads[{idx}]"), diags);
+                    validate_store_read(sub, &format!("{path}.reads[{idx}]"), require_limit, diags);
                 }
             }
         }
@@ -1003,6 +1086,7 @@ fn validate_rpc_source(
     rpc: &RpcSourceSpec,
     path: &str,
     tainted: bool,
+    require_limit: bool,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
     let has_endpoint = rpc.endpoint.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -1092,6 +1176,7 @@ fn validate_rpc_source(
             ));
         }
     }
+    grammar::check_query_limit(rpc.limit, require_limit, &format!("{path}.limit"), diags);
     if let Some(ms) = rpc.poll_ms {
         if !(1_000..=3_600_000).contains(&ms) {
             diags.push(VerifyDiagnostic::new(
@@ -1136,9 +1221,12 @@ fn validate_view_sources_and_actions(
                 "ViewSpec declares {} sources; maximum is {MAX_VIEW_SOURCES}",
                 spec.sources.len()
             ),
-            Some("Use a single source per ViewSpec, or introduce an aggregator block for multi-source fan-in."),
+            Some("Keep at most 8 bounded sources per ViewSpec, or introduce an aggregator block for larger fan-in."),
         ));
     }
+    let multi_source = spec.sources.len() > 1;
+    let declared_caps: std::collections::BTreeSet<&str> =
+        spec.capabilities.iter().map(|c| c.trim()).collect();
     for (name, src) in &spec.sources {
         let p = format!("$.sources.{name}");
         if let Err(e) = validate_identifier("source", name) {
@@ -1155,8 +1243,8 @@ fn validate_view_sources_and_actions(
             }
         }
         match (&src.read, &src.rpc) {
-            (Some(read), None) => validate_store_read(read, &format!("{p}.read"), diags),
-            (None, Some(rpc)) => validate_rpc_source(rpc, &format!("{p}.rpc"), tainted, diags),
+            (Some(read), None) => validate_store_read(read, &format!("{p}.read"), multi_source, diags),
+            (None, Some(rpc)) => validate_rpc_source(rpc, &format!("{p}.rpc"), tainted, multi_source, diags),
             (Some(_), Some(_)) => diags.push(VerifyDiagnostic::new(
                 &p,
                 "ambiguous_source",
@@ -1170,6 +1258,7 @@ fn validate_view_sources_and_actions(
                 None,
             )),
         }
+        grammar::validate_source_capability(name, src, &declared_caps, multi_source, &p, diags);
         for (i, clause) in src.r#where.iter().enumerate() {
             check_path_field(&clause.path, &format!("{p}.where[{i}].path"), diags);
         }
@@ -1527,6 +1616,9 @@ fn validate_control_atom(
                         None,
                     ));
                 }
+                if let Some(fs) = &item.source {
+                    require_source(spec, fs, &format!("{p}.filters[{fi}].source"), diags);
+                }
                 if let Some(field) = &item.from_source_field {
                     check_path_field(field, &format!("{p}.filters[{fi}].from_source_field"), diags);
                 }
@@ -1592,14 +1684,11 @@ pub fn verify_view_spec_json(
             Some("Reduce atoms/fields or split into separate views."),
         )]);
     }
-    let raw_val: Value = serde_json::from_str(raw_json).map_err(|e| {
-        vec![VerifyDiagnostic::new(
-            "$",
-            "invalid_json",
-            format!("malformed ViewSpec JSON: {e}"),
-            None,
-        )]
-    })?;
+    let raw_val = grammar::parse_json_no_duplicate_keys(raw_json)?;
+    let explicit_empty_sources = raw_val
+        .get("sources")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty);
     let mut diags = Vec::new();
     scan_json_value(&raw_val, "$", 0, &mut diags);
 
@@ -1610,7 +1699,7 @@ pub fn verify_view_spec_json(
                 "$",
                 "schema_error",
                 format!("ViewSpec schema violation: {e}"),
-                Some("Allowed atom kinds: list, feed, table, board, kv, sparkline, chart, filter_bar, metric_chip, text, button, confirm_gate."),
+                Some("Allowed atom kinds: list, feed, table, board, kv, sparkline, chart, filter_bar, metric_chip, text, button, confirm_gate, section, tabs, action_bar."),
             ));
             return Err(diags);
         }
@@ -1625,27 +1714,19 @@ pub fn verify_view_spec_json(
         ));
     }
     require_non_empty(&spec.title, "$.title", "empty_field", "ViewSpec title is required", &mut diags);
-    if spec.atoms.is_empty() {
-        diags.push(VerifyDiagnostic::new("$.atoms", "empty_atoms", "ViewSpec must contain at least 1 atom", None));
-    } else if spec.atoms.len() > MAX_VIEW_ATOMS {
+    if explicit_empty_sources {
         diags.push(VerifyDiagnostic::new(
-            "$.atoms",
-            "too_many_atoms",
-            format!("ViewSpec has {} atoms; maximum is {MAX_VIEW_ATOMS}", spec.atoms.len()),
-            None,
+            "$.sources",
+            "empty_sources",
+            format!("explicit ViewSpec 'sources' must declare 1..={MAX_VIEW_SOURCES} sources"),
+            Some("Omit 'sources' for static text/glance views, or declare at least 1 source."),
         ));
     }
 
     let surface_tainted = tainted_override || spec.tainted || spec.surface_tainted;
     validate_capabilities(&spec.capabilities, "$.capabilities", &mut diags);
     validate_view_sources_and_actions(&spec, surface_tainted, &mut diags);
-
-    for (i, atom) in spec.atoms.iter().enumerate() {
-        let p = format!("$.atoms[{i}]");
-        validate_collection_atom(&spec, &p, atom, &mut diags);
-        validate_detail_and_metric_atom(&spec, &p, atom, &mut diags);
-        validate_control_atom(&spec, &p, atom, &mut diags);
-    }
+    grammar::validate_atom_tree(&spec, &mut diags);
 
     if !diags.is_empty() {
         return Err(diags);

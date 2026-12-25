@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Deterministic, zero-network scaffolder for Impromptu View Classes and specs.
 
-Generates self-validated starter bundles across six canonical archetypes
+Generates self-validated starter bundles across seven canonical archetypes
 (`kpi-dashboard`, `worklist-detail`, `feed-pulse`, `table-explorer`,
-`board-kanban`, `markdown-brief`) and six data-modeling paths (`read-only`,
-`single-table`, `multi-table`, `view-owned`, `markdown`, `ingested`) using only
-the Python 3 standard library.
+`board-kanban`, `ops-console`, `markdown-brief`) and six data-modeling paths
+(`read-only`, `single-table`, `multi-table`, `view-owned`, `markdown`,
+`ingested`) using only the Python 3 standard library.
 """
 
 from __future__ import annotations
@@ -76,6 +76,16 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "description": (
             "Status-grouped Kanban board with filter bar, headline count, and"
             " empty-lane cues."
+        ),
+    },
+    "ops-console": {
+        "icon": "activity",
+        "default_data_path": "read-only",
+        "default_surface": "page",
+        "default_size_slot": "lg",
+        "description": (
+            "Multi-source operational imp.view@1 view with KPI section, tabbed"
+            " tables, split-detail inspector, and door-gated action bar."
         ),
     },
     "markdown-brief": {
@@ -391,9 +401,32 @@ def _build_source_and_ownership(
       src,
       ownership,
       ["store.read:nodes"],
-      ["ui.read", "state.read:nodes", f"state.read:{tbl}"],
+      list(
+          dict.fromkeys(
+              ["ui.read", f"state.read:{source_tag}", f"state.read:{tbl}"]
+          )
+      ),
       triggers,
   )
+
+
+def _source_read_scopes(src: dict[str, Any]) -> list[str]:
+  """Extracts concrete state.read scopes referenced by a StoreReadFilter."""
+  read = src.get("read")
+  if isinstance(read, dict):
+    nodes = read.get("Nodes")
+    if isinstance(nodes, dict):
+      out: list[str] = []
+      for k in ("tags", "any_tags"):
+        for t in nodes.get(k) or []:
+          if isinstance(t, str) and t.strip():
+            out.append(t.strip())
+      return out
+    for tk in ("TableQuery", "TableGet"):
+      tbl = read.get(tk)
+      if isinstance(tbl, dict) and isinstance(tbl.get("table"), str):
+        return [tbl["table"].strip()]
+  return []
 
 
 def _build_view_spec(
@@ -405,10 +438,14 @@ def _build_view_spec(
     view_caps: list[str],
     tainted: bool,
     limit: int,
+    secondary_tag: str = "actor",
 ) -> dict[str, Any]:
   """Builds a starter imp.view@1 ViewSpec for the requested template."""
   params: dict[str, Any] = {"q": {"type": "string", "default": ""}}
   src = dict(source_filter)
+  extra_sources: dict[str, Any] = {}
+  actions: dict[str, Any] = {}
+  extra_caps: list[str] = []
   layout = "stack"
   atoms: list[dict[str, Any]]
 
@@ -739,6 +776,170 @@ def _build_view_spec(
         },
     ]
 
+  elif template == "ops-console":
+    layout = "split"
+    params = {
+        "q": {"type": "string", "default": "", "url": True},
+        "tab": {"type": "string", "default": "items", "url": True},
+    }
+    src["where"] = [
+        {"path": "$row.body.title", "op": "contains", "value": "$params.q"}
+    ]
+    primary_scopes = _source_read_scopes(src)
+    if primary_scopes:
+      src["capability"] = f"state.read:{primary_scopes[0]}"
+    sec_src: dict[str, Any] = {
+        "capability": f"state.read:{secondary_tag}",
+        "read": {"Nodes": {"tags": [secondary_tag], "limit": limit}},
+    }
+    if "store_id" in src:
+      sec_src["store_id"] = src["store_id"]
+    extra_sources["secondary"] = sec_src
+    extra_caps = [
+        f"state.read:{sc}" for sc in (*primary_scopes, secondary_tag)
+    ]
+    actions = {
+        "inspect": {
+            "label": "Inspect",
+            "door": "read",
+            "capability": "ui.read",
+            "target": "ui.inspect",
+            "args": {"id": "$selected.id"},
+        }
+    }
+    atoms = [
+        {
+            "kind": "filter_bar",
+            "id": "filters",
+            "region": "main",
+            "search_param": "q",
+            "placeholder": f"Filter {title.lower()}",
+        },
+        {
+            "kind": "section",
+            "id": "overview",
+            "region": "main",
+            "title": "Overview",
+            "open": True,
+            "layout": "grid",
+            "atoms": [
+                {
+                    "kind": "metric_chip",
+                    "id": "items_kpi",
+                    "label": "Primary",
+                    "source": "items",
+                    "agg": "count",
+                    "unit": "items",
+                    "explain": (
+                        f"Matching primary records (bounded to {limit} rows)"
+                    ),
+                    "empty_label": "0",
+                },
+                {
+                    "kind": "metric_chip",
+                    "id": "secondary_kpi",
+                    "label": secondary_tag.replace("_", " ").title(),
+                    "source": "secondary",
+                    "agg": "count",
+                    "unit": "records",
+                    "explain": (
+                        f"Records tagged '{secondary_tag}' (bounded to {limit}"
+                        " rows)"
+                    ),
+                    "empty_label": "0",
+                },
+            ],
+        },
+        {
+            "kind": "tabs",
+            "id": "bands",
+            "region": "main",
+            "param": "tab",
+            "default_tab": "items",
+            "tabs": [
+                {
+                    "id": "items",
+                    "label": "Items",
+                    "atoms": [
+                        {
+                            "kind": "table",
+                            "id": "items_table",
+                            "source": "items",
+                            "row_key": "$row.id",
+                            "select_as": "selected",
+                            "empty_label": "No matching items",
+                            "columns": [
+                                {
+                                    "key": "title",
+                                    "label": "Title",
+                                    "path": "$row.body.title",
+                                    "empty_label": "—",
+                                },
+                                {
+                                    "key": "owner",
+                                    "label": "Owner",
+                                    "path": "$row.owner",
+                                    "empty_label": "—",
+                                },
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "id": "secondary",
+                    "label": secondary_tag.replace("_", " ").title(),
+                    "atoms": [
+                        {
+                            "kind": "table",
+                            "id": "secondary_table",
+                            "source": "secondary",
+                            "row_key": "$row.id",
+                            "select_as": "selected",
+                            "empty_label": f"No {secondary_tag} records",
+                            "columns": [
+                                {
+                                    "key": "id",
+                                    "label": "ID",
+                                    "path": "$row.id",
+                                    "empty_label": "—",
+                                },
+                                {
+                                    "key": "owner",
+                                    "label": "Owner",
+                                    "path": "$row.owner",
+                                    "empty_label": "—",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+        },
+        {
+            "kind": "kv",
+            "id": "detail",
+            "region": "detail",
+            "bind": "$selected",
+            "title": "Selected",
+            "empty_label": "Select a row to inspect",
+            "fields": [
+                {"label": "ID", "path": "$selected.id", "empty_label": "—"},
+                {
+                    "label": "Owner",
+                    "path": "$selected.owner",
+                    "empty_label": "—",
+                },
+            ],
+        },
+        {
+            "kind": "action_bar",
+            "id": "controls",
+            "region": "detail",
+            "label": "Controls",
+            "items": [{"action_id": "inspect", "variant": "secondary"}],
+        },
+    ]
+
   else:
     # Fallback ViewSpec for `markdown-brief` when `--format view-spec` is used.
     params = {}
@@ -757,19 +958,23 @@ def _build_view_spec(
         },
     ]
 
+  eff_caps = (
+      ["ui.read"]
+      if template == "markdown-brief"
+      else list(dict.fromkeys([*view_caps, *extra_caps]))
+  )
   out: dict[str, Any] = {
       "v": 1,
       "id": slug,
       "title": title,
       "layout": layout,
-      "sources": {} if template == "markdown-brief" else {"items": src},
       "params": params,
-      "actions": {},
-      "capabilities": (
-          ["ui.read"] if template == "markdown-brief" else view_caps
-      ),
+      "actions": actions,
+      "capabilities": eff_caps,
       "atoms": atoms,
   }
+  if template != "markdown-brief":
+    out["sources"] = {"items": src, **extra_sources}
   if tainted:
     out["tainted"] = True
   return out
@@ -788,7 +993,10 @@ def _build_multi_table_doc(
 ) -> dict[str, Any]:
   """Builds a multi-query imp.doc@1 UiDocument for multi-table views."""
   sid_extra: dict[str, Any] = {"storeId": store_id} if store_id else {}
-  mf: dict[str, Any] = {"capabilities": ui_caps}
+  mf: dict[str, Any] = {
+      "capabilities": ui_caps,
+      "reads": list(dict.fromkeys([source_tag, source_table])),
+  }
   if tainted:
     mf["tainted"] = True
   return {
@@ -831,7 +1039,7 @@ def _build_multi_table_doc(
                       "unit": "nodes",
                       "value": {
                           "$fn": "count",
-                          "args": [{"$ref": "query.entities.rows"}],
+                          "args": [{"$ref": "query.entities"}],
                       },
                   },
               },
@@ -841,7 +1049,7 @@ def _build_multi_table_doc(
                   "props": {
                       "row-key": "id",
                       "empty-label": f"No rows in {source_table}",
-                      "rows": {"$ref": "query.samples.rows"},
+                      "rows": {"$ref": "query.samples"},
                   },
               },
           ],
@@ -864,7 +1072,7 @@ def scaffold(
     markdown_path: str | None = None,
     store_id: str | None = None,
     limit: int = 100,
-    workspace_id: str = "ws_default",
+    workbench_id: str = "default",
 ) -> dict[str, Any]:
   """Builds and self-validates a ViewSpec, ViewClass, or ViewBundle payload."""
   if template not in TEMPLATES:
@@ -930,6 +1138,19 @@ def scaffold(
       )
   )
 
+  secondary_tag = "actor" if source_tag != "actor" else "task"
+  if template == "ops-console" and resolved_dp not in (
+      "markdown",
+      "multi-table",
+  ):
+    sec_cap = f"state.read:{secondary_tag}"
+    if sec_cap not in ui_caps:
+      ui_caps = [*ui_caps, sec_cap]
+    sec_ref: dict[str, Any] = {"kind": "nodes", "tags": [secondary_tag]}
+    if store_id:
+      sec_ref["store_id"] = store_id
+    ownership["shared_reads"] = [*ownership["shared_reads"], sec_ref]
+
   if output_format == "view-spec":
     payload = _build_view_spec(
         template=template,
@@ -939,6 +1160,7 @@ def scaffold(
         view_caps=view_caps,
         tainted=tainted,
         limit=limit,
+        secondary_tag=secondary_tag,
     )
     res = validator.validate_payload(payload, kind="view-spec", tainted=tainted)
     if not res.is_ok(strict_warnings=True):
@@ -981,14 +1203,21 @@ def scaffold(
         view_caps=view_caps,
         tainted=tainted,
         limit=limit,
+        secondary_tag=secondary_tag,
     )
     params_schema = {"q": {"type": "string", "default": "", "url": True}}
+    if template == "ops-console":
+      params_schema["tab"] = {"type": "string", "default": "items", "url": True}
 
   supported = ["inline", "split", "pane", "grid", "page"]
   if resolved_surface not in supported:
     supported.append(resolved_surface)
 
   cap_manifest: dict[str, Any] = {"capabilities": ui_caps}
+  if resolved_dp == "multi-table":
+    cap_manifest["reads"] = list(
+        dict.fromkeys([source_tag, source_table or "metric_samples"])
+    )
   if tainted:
     cap_manifest["tainted"] = True
 
@@ -1030,7 +1259,7 @@ def scaffold(
     return view_class
 
   placement: dict[str, Any] = {
-      "workspace_id": workspace_id,
+      "workbench_id": workbench_id,
       "order": 0,
       "size_slot": meta["default_size_slot"],
       "pinned": False,

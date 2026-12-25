@@ -326,7 +326,7 @@ expected_version = { type = ["integer", "null"], minimum = 0 }
 
 [[tools]]
 name = "view_instance_list"
-description = "List placed View Instances filtered by class, workspace, surface, or lifecycle (read-only)."
+description = "List placed View Instances filtered by class, workbench, surface, or lifecycle (read-only)."
 door = "read"
 
 [tools.parameters]
@@ -336,7 +336,7 @@ additionalProperties = false
 [tools.parameters.properties]
 store = { type = ["string", "null"] }
 class_id = { type = ["string", "null"] }
-workspace_id = { type = ["string", "null"] }
+workbench_id = { type = ["string", "null"] }
 surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
 lifecycle = { anyOf = [{ type = "string", enum = ["constructing", "active", "soft_closed", "closed"] }, { type = "null" }] }
 include_closed = { type = ["boolean", "null"] }
@@ -344,13 +344,13 @@ limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
 
 [[tools]]
 name = "view_instance_create"
-description = "Instantiate or clone a View Instance on a target workspace/surface with schema-validated param_values and cycle-checked link_bindings."
+description = "Instantiate or clone a View Instance on a target workbench/surface with schema-validated param_values and cycle-checked link_bindings."
 door = "two_way"
 
 [tools.parameters]
 type = "object"
 additionalProperties = false
-required = ["class_id", "workspace_id"]
+required = ["class_id", "workbench_id"]
 
 [tools.parameters.properties]
 store = { type = ["string", "null"] }
@@ -361,8 +361,8 @@ title_override = { type = ["string", "null"] }
 upgrade_policy = { anyOf = [{ type = "string", enum = ["follow_latest", "pin_version"] }, { type = "null" }] }
 pinned_class_version = { type = ["integer", "null"], minimum = 1 }
 surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
-workspace_id = { type = "string", minLength = 1 }
-workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
+workbench_id = { type = "string", minLength = 1 }
+workbench_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
 container_id = { type = ["string", "null"] }
 page_slug = { type = ["string", "null"] }
 page_nav = { anyOf = [{ type = "string", enum = ["primary", "actions", "none"] }, { type = "null" }] }
@@ -417,8 +417,8 @@ required = ["instance_id"]
 store = { type = ["string", "null"] }
 instance_id = { type = "string", minLength = 1 }
 surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
-workspace_id = { type = ["string", "null"] }
-workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
+workbench_id = { type = ["string", "null"] }
+workbench_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
 container_id = { type = ["string", "null"] }
 clear_container_id = { type = ["boolean", "null"] }
 page_slug = { type = ["string", "null"] }
@@ -927,7 +927,7 @@ widget = "views.catalog"
 detail_widget = "views.host"
 detail_title = "View"
 detail_param = "view_id"
-params = ["view_id", "tab", "section", "origin", "status", "workspace", "q"]
+params = ["view_id", "tab", "section", "origin", "status", "workbench", "q"]
 param_defaults = { status = "active" }
 filter_params = ["tab", "origin", "status", "q"]
 keep_inactive_filters = true
@@ -958,6 +958,17 @@ node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_recor
 row_table_tiers = []
 row_budget_pct = 20
 edge_budget_pct = 15
+
+[[ui.pages.aux_views]]
+id = "summary"
+title = "Views"
+description = "Pinned, active, and catalog view counts across workbenches."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.view@1"
+block = "views.catalog"
+spec_ref = "ui/summary.view.json"
+size_slot = "sm"
+max_rows = 5
 
 [[ui.layouts]]
 id = "views"

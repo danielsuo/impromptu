@@ -29,12 +29,12 @@ use crate::server::{
     weak_content_etag, ApiErr, AppState,
 };
 use crate::services::{db_file_stamp, path_lstat_stamp, DbFileStamp, PathMetaStamp};
-use crate::surface_verify::{clamp_tainted_manifest, is_taint_safe_capability, verify_view_spec_json};
+use crate::surface_verify::verify_view_spec_json;
 use crate::tasks_cache::{encode_json_payload, TasksConfigStamp};
 use crate::ui_construct::{snapshot_store_sources, ui_assets_dir_for_config};
 use crate::view_compiler::{
     compile_view_spec_with_options, sanitize_doc_id, validate_ui_document, MountMode, UiDocument,
-    UiNode, UiRoot, ViewCompileOptions,
+    ViewCompileOptions,
 };
 use crate::ServerConfig;
 use axum::body::Bytes;
@@ -69,6 +69,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 #[path = "views_overlays.rs"]
 mod overlays;
+#[path = "views_render.rs"]
+mod render;
 
 const VIEWS_PLUGIN: &str = "views";
 const VIEWS_DEFAULT_BIN: &str = "impromptu-views";
@@ -103,6 +105,7 @@ pub(crate) fn views_routes() -> Router<AppState> {
         .route("/api/views/instances/{id}/move", post(handle_move_instance).layer(lim()))
         .route("/api/views/instances/{id}/delete", post(handle_delete_instance).layer(lim()))
         .route("/api/views/render", get(handle_render))
+        .route("/api/views/action", post(render::handle_view_action).layer(lim()))
         .merge(overlays::overlay_routes())
 }
 
@@ -404,6 +407,7 @@ struct ViewsCfgKey {
 #[derive(Clone)]
 struct ViewsCfgEntry {
     cfg_stamp: TasksConfigStamp,
+    rev_fence: Option<crate::rev_table::RelayPluginFence>,
     active_db: ViewsDbStamp,
     target_db: ViewsDbStamp,
     active_row: Option<ViewsRowStamp>,
@@ -554,7 +558,7 @@ fn is_valid_empty_list_query(kind: ViewsListKind, params: &Map<String, Value>) -
                     .get("class_id")
                     .is_none_or(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
                 && params
-                    .get("workspace_id")
+                    .get("workbench_id")
                     .is_none_or(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
         }
     }
@@ -686,11 +690,13 @@ struct ViewsCfgInput {
     active_path: PathBuf,
     target_store: Store,
     target_path: PathBuf,
+    rev_fence: Option<crate::rev_table::RelayPluginFence>,
     cold: bool,
 }
 
 impl ViewsCfgInput {
     fn from_state(s: &AppState, target: &MountedStore) -> Self {
+        let rev_fence = crate::rev_table::fresh_relay_plugin_fence(s, target);
         let (active_store, active_path) = {
             let act = s.active.borrow();
             (act.store.clone(), act.store_path.clone())
@@ -702,6 +708,7 @@ impl ViewsCfgInput {
             active_path,
             target_store: target.store.clone(),
             target_path: target.store_path.clone(),
+            rev_fence,
             cold: s.plugin_host.statuses().is_empty(),
         }
     }
@@ -745,19 +752,22 @@ impl CfgStamps {
 fn lookup_cfg_tier1(
     key: &ViewsCfgKey,
     st: &CfgStamps,
+    rev_fence: Option<crate::rev_table::RelayPluginFence>,
     cold: bool,
 ) -> Option<Option<ResolvedViewsCfg>> {
-    if st.active_db.is_none() || st.target_db.is_none() {
-        return None;
-    }
     let entry = lock_or_recover(views_cfg_cache()).get(key).cloned()?;
-    if entry.active_db == st.active_db
-        && entry.target_db == st.target_db
-        && entry.base_valid(&st.cfg_stamp, cold, st.now)
-    {
-        return Some(
-            entry.cfg.map(|cfg| ResolvedViewsCfg { cfg, same_startup_path: entry.same_startup_path }),
-        );
+    let fence_match = rev_fence.is_some() && entry.rev_fence == rev_fence;
+    let db_match = st.active_db.is_some()
+        && st.target_db.is_some()
+        && entry.active_db == st.active_db
+        && entry.target_db == st.target_db;
+    if (fence_match || db_match) && entry.base_valid(&st.cfg_stamp, cold, st.now) {
+        if !fence_match && rev_fence.is_some() {
+            if let Some(cur) = lock_or_recover(views_cfg_cache()).get_mut(key) {
+                if cur.cached_at == entry.cached_at { cur.rev_fence = rev_fence; }
+            }
+        }
+        return Some(entry.cfg.map(|cfg| ResolvedViewsCfg { cfg, same_startup_path: entry.same_startup_path }));
     }
     None
 }
@@ -799,6 +809,7 @@ fn resolve_views_config_with_rows(
             let mut g = lock_or_recover(views_cfg_cache());
             if let Some(cur) = g.get_mut(&key) {
                 if cur.cached_at == entry.cached_at {
+                    cur.rev_fence = inp.rev_fence;
                     cur.active_db = st.active_db;
                     cur.target_db = st.target_db;
                 }
@@ -902,6 +913,7 @@ fn resolve_views_config_with_rows(
         && canonical_or_clean(&inp.target_path) == canonical_or_clean(&inp.server_cfg.store_path);
     let entry = ViewsCfgEntry {
         cfg_stamp: st.cfg_stamp,
+        rev_fence: inp.rev_fence,
         active_db: st.active_db,
         target_db: st.target_db,
         active_row: active_row.as_ref().map(ViewsRowStamp::from_row),
@@ -921,7 +933,7 @@ fn resolve_views_config_with_rows(
 
 fn load_views_config_sync(inp: &ViewsCfgInput) -> Result<Option<ResolvedViewsCfg>, ApiErr> {
     let st = CfgStamps::capture(inp);
-    if let Some(hit) = lookup_cfg_tier1(&inp.cache_key(), &st, inp.cold) {
+    if let Some(hit) = lookup_cfg_tier1(&inp.cache_key(), &st, inp.rev_fence, inp.cold) {
         return Ok(hit);
     }
     let active_row = inp
@@ -942,8 +954,7 @@ pub(crate) async fn load_views_config(
     s: &AppState,
     target: &MountedStore,
 ) -> Result<Option<ViewsRelayConfig>, ApiErr> {
-    let inp = ViewsCfgInput::from_state(s, target);
-    Ok(blocking(move || load_views_config_sync(&inp)).await?.map(|r| r.cfg))
+    Ok(load_resolved_views_config(s, target).await?.map(|r| r.cfg))
 }
 
 async fn load_resolved_views_config(
@@ -951,6 +962,19 @@ async fn load_resolved_views_config(
     target: &MountedStore,
 ) -> Result<Option<ResolvedViewsCfg>, ApiErr> {
     let inp = ViewsCfgInput::from_state(s, target);
+    if inp.rev_fence.is_some() {
+        let hit = {
+            let entry = lock_or_recover(views_cfg_cache()).get(&inp.cache_key()).cloned();
+            entry.and_then(|e| {
+                (e.rev_fence == inp.rev_fence
+                    && e.base_valid(&TasksConfigStamp::capture(&inp.server_cfg), inp.cold, Instant::now()))
+                .then(|| e.cfg.map(|cfg| ResolvedViewsCfg { cfg, same_startup_path: e.same_startup_path }))
+            })
+        };
+        if let Some(resolved) = hit {
+            return Ok(resolved);
+        }
+    }
     blocking(move || load_views_config_sync(&inp)).await
 }
 
@@ -966,11 +990,11 @@ struct ListPrepReq {
 
 enum ListPrep {
     Disabled,
-    Hit { store_uid: String, payload: EncodedPayload },
+    Hit { payload: EncodedPayload },
     Miss {
         resolved: ResolvedViewsCfg,
         probe: ViewsListProbe,
-        target_db: ViewsDbStamp,
+        target_db: Box<ViewsDbStamp>,
         pre_epoch: u64,
     },
 }
@@ -989,7 +1013,7 @@ fn prepare_views_list_sync(req: &ListPrepReq) -> Result<ListPrep, ApiErr> {
     let now = st.now;
     let target_db = st.target_db;
     let kind = req.list_key.kind;
-    let tier1 = lookup_cfg_tier1(&inp.cache_key(), &st, inp.cold);
+    let tier1 = lookup_cfg_tier1(&inp.cache_key(), &st, inp.rev_fence, inp.cold);
     if let Some(ref hit) = tier1 {
         let Some(res) = hit else { return Ok(ListPrep::Disabled) };
         if req.fast_ok && res.cfg.store_backed && target_db.is_some() {
@@ -1000,7 +1024,6 @@ fn prepare_views_list_sync(req: &ListPrepReq) -> Result<ListPrep, ApiErr> {
                     && now.duration_since(entry.cached_at) < VIEWS_LIST_CACHE_TTL
                 {
                     return Ok(ListPrep::Hit {
-                        store_uid: entry.store_uid.clone(),
                         payload: entry.payload.clone(),
                     });
                 }
@@ -1049,7 +1072,6 @@ fn prepare_views_list_sync(req: &ListPrepReq) -> Result<ListPrep, ApiErr> {
                         entry.db_stamp = target_db;
                         entry.write_epoch = pre_epoch;
                         return Ok(ListPrep::Hit {
-                            store_uid: entry.store_uid.clone(),
                             payload: entry.payload.clone(),
                         });
                     }
@@ -1074,24 +1096,12 @@ fn prepare_views_list_sync(req: &ListPrepReq) -> Result<ListPrep, ApiErr> {
                         },
                     );
                 }
-                return Ok(ListPrep::Hit { store_uid: probe.store_uid, payload });
+                return Ok(ListPrep::Hit { payload });
             }
         }
     }
 
-    Ok(ListPrep::Miss { resolved, probe, target_db, pre_epoch })
-}
-
-fn views_etag_response(
-    method: &Method,
-    headers: &HeaderMap,
-    store_id: &str,
-    store_uid: &str,
-    viewer_scope: &str,
-    payload: EncodedPayload,
-) -> Response {
-    let etag = weak_content_etag("views", viewer_scope, &[store_id, store_uid], &payload.raw);
-    build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip)
+    Ok(ListPrep::Miss { resolved, probe, target_db: Box::new(target_db), pre_epoch })
 }
 
 struct ReqCtx<'a> {
@@ -1223,13 +1233,23 @@ fn is_multi_user_config(cfg_path: Option<&Path>) -> bool {
     check_multi_user_config(cfg_path).unwrap_or(true)
 }
 
+/// Reads a persisted `view_instance` node's `placement.workbench_scope`, falling back to legacy
+/// `workspace_scope` only when the canonical key is absent (fail-closed) before `view_recover` runs.
+fn stored_instance_workbench_scope(body: &Value) -> Option<&str> {
+    let pl = body.get("placement")?.as_object()?;
+    match pl.get("workbench_scope") {
+        Some(v) => v.as_str(),
+        None => pl.get("workspace_scope").and_then(Value::as_str),
+    }
+}
+
 fn is_instance_visible_to_principal(
     owner: &str,
-    workspace_scope: Option<&str>,
+    workbench_scope: Option<&str>,
     viewer_principal: &str,
     multi_user: bool,
 ) -> bool {
-    if workspace_scope == Some("shared") || owner == viewer_principal {
+    if workbench_scope == Some("shared") || owner == viewer_principal {
         return true;
     }
     if impromptu_store::is_human_principal(owner) {
@@ -1258,6 +1278,8 @@ pub(crate) use graduate::{
     collect_promoted_view_pages, maybe_graduate_http_ui_construct,
     maybe_graduate_tool_ui_construct, read_mvp_plugins_stamp,
 };
+pub(crate) use pages::clamp_raw_view_spec_for_taint;
+pub(crate) use render::clamp_doc_read_only;
 #[cfg(test)]
 use graduate::{infer_graduation_metadata, read_promoted_view_pages_stamp};
 
@@ -1304,7 +1326,12 @@ fn map_rpc_err(err: String, from_tool: bool) -> ApiErr {
                 return ApiErr(StatusCode::CONFLICT, err);
             }
         }
-        for code in ["E_CONFIRM_REQUIRED", "E_VIEW_LINK_CYCLE", "E_UNSAFE_PATH"] {
+        for code in [
+            "E_CONFIRM_REQUIRED", "E_VIEW_LINK_CYCLE", "E_UNSAFE_PATH", "E_UNSAFE_URL",
+            "E_INVALID_DOC", "E_INVALID_BINDING", "E_DISALLOWED_TAG", "E_PROTO_KEY",
+            "E_SIZE_LIMIT", "E_MAX_NODES", "E_MAX_DEPTH", "E_DUPLICATE_ID",
+            "E_DANGLING_CHILD", "E_CYCLE",
+        ] {
             if err.contains(code) {
                 return ApiErr::bad(err);
             }
@@ -1497,7 +1524,7 @@ async fn run_write_op(
                     for iid in check_ids {
                         if let Some(n) = st.node_get(&iid).map_err(ApiErr::from)? {
                             if !n.deleted && n.has_tag("view_instance") {
-                                let scope = n.body.pointer("/placement/workspace_scope").and_then(Value::as_str);
+                                let scope = stored_instance_workbench_scope(&n.body);
                                 if !is_instance_visible_to_principal(&n.owner, scope, &viewer, true) {
                                     return Err(forbidden(format!(
                                         "permission denied: caller '{viewer}' cannot access personal view_instance '{iid}'"
@@ -1514,6 +1541,7 @@ async fn run_write_op(
     }
     // Defense-in-depth G1 / OD-5(A) + `E_VIEW_CLASS_BUILTIN` guard at the HTTP boundary before RPC.
     if op.method == "views/class_save" {
+        render::reject_duplicate_save_keys(&op.bytes)?;
         if let Some(orig) = body.get("origin").and_then(Value::as_str) {
             if matches!(orig, "builtin" | "plugin") {
                 return Err(forbidden(format!(
@@ -1629,7 +1657,7 @@ fn build_list_params(
             put_q_u64(q, &mut p, "limit")?;
         }
         ViewsListKind::Instances => {
-            for k in ["class_id", "workspace_id", "surface", "lifecycle"] {
+            for k in ["class_id", "workbench_id", "surface", "lifecycle"] {
                 put_q_str(q, &mut p, k);
             }
             put_q_bool(q, &mut p, "include_closed")?;
@@ -1669,8 +1697,30 @@ async fn handle_list_common(
     let proj_cache = s.read_cache.clone();
     let proj_cfg = s.cfg.clone();
     let proj_ov = s.cfg.ui_asset_overlay();
+    let _ = crate::rev_table::ensure_rev_table_fresh(s, &target, false, true).await?;
     let Some(pre_resolved) = load_resolved_views_config(s, &target).await? else {
         return Ok(disabled_resp());
+    };
+    let use_domain_rev = pre_resolved.cfg.store_backed;
+    let query_params = params.clone();
+    let query_canon = canonical_params_key(&params);
+    let kind_s = match kind { ViewsListKind::Classes => "classes", ViewsListKind::Instances => "instances" };
+    let (wep_s, mu_s) = (VIEWS_WRITE_EPOCH.load(Ordering::Acquire).to_string(), if vc.multi_user { "1" } else { "0" });
+    let qparams = [("kind", kind_s), ("mu", mu_s), ("p", vc.caller.principal.as_str()), ("q", &query_canon), ("wep", &wep_s)];
+    let rev_spec = crate::rev_table::DomainRevQuery {
+        domain: "views", extra_domains: &["shell"], params: &qparams,
+        check_cfg: true, fence_plugins: true, ..crate::rev_table::DomainRevQuery::simple("views")
+    };
+    let stamp = if use_domain_rev && fast_ok {
+        match crate::rev_table::precheck_domain_rev(s, &target, method, headers, auth, &rev_spec).await? {
+            crate::rev_table::DomainRevCheck::NotModified(resp) => return Ok(resp),
+            crate::rev_table::DomainRevCheck::Proceed { stamp, .. } => Some(stamp),
+        }
+    } else if use_domain_rev {
+        let tbl = crate::rev_table::ensure_rev_table_fresh(s, &target, false, true).await?;
+        Some(crate::rev_table::snapshot_domain_rev_stamp(&tbl, &s.cfg, headers, auth, &rev_spec))
+    } else {
+        None
     };
     let proj_ui_dir = pre_resolved
         .cfg
@@ -1678,16 +1728,10 @@ async fn handle_list_common(
         .or_else(|| ui_assets_dir_for_config(s.cfg.config_path.as_deref()));
     let projected = blocking(move || {
         Ok(pages::project_enabled_page_views(
-            &proj_store,
-            &proj_path,
-            &proj_cache,
-            &proj_cfg,
-            &proj_ov,
-            proj_ui_dir.as_deref(),
+            &proj_store, &proj_path, &proj_cache, &proj_cfg, &proj_ov, proj_ui_dir.as_deref(),
         ))
     })
     .await?;
-    let query_params = params.clone();
     let list_key = ViewsListKey {
         boot_id: s.boot_id.clone(),
         store_path: target.store_path.clone(),
@@ -1697,7 +1741,7 @@ async fn handle_list_common(
         viewer_scope: viewer_scope.clone(),
         principal: vc.caller.principal.clone(),
         projected_digest: projected.digest.clone(),
-        query: canonical_params_key(&params),
+        query: query_canon,
     };
     let prep_req = ListPrepReq {
         cfg_inp: ViewsCfgInput::from_state(s, &target),
@@ -1710,10 +1754,14 @@ async fn handle_list_common(
     };
     match blocking(move || prepare_views_list_sync(&prep_req)).await? {
         ListPrep::Disabled => Ok(disabled_resp()),
-        ListPrep::Hit { store_uid, payload } => Ok(views_etag_response(
-            method, headers, &target.store_id, &store_uid, &viewer_scope, payload,
-        )),
+        ListPrep::Hit { payload } => {
+            let etag = stamp.map(|st| st.etag).unwrap_or_else(|| {
+                weak_content_etag("views", &viewer_scope, &[&target.store_id], &payload.raw)
+            });
+            Ok(build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip))
+        }
         ListPrep::Miss { resolved, probe, target_db, pre_epoch } => {
+            let target_db = *target_db;
             let ctx = ReqCtx::from_resolved(s, vc, target, resolved);
             ctx.set_store(&mut params);
             let mut val = ctx.call(kind.method(), kind.tool(), Value::Object(params)).await?;
@@ -1723,7 +1771,7 @@ async fn handle_list_common(
                     arr.retain(|rec| {
                         let owner = rec.get("owner").and_then(Value::as_str).unwrap_or("");
                         let scope = rec
-                            .pointer("/instance/placement/workspace_scope")
+                            .pointer("/instance/placement/workbench_scope")
                             .and_then(Value::as_str);
                         is_instance_visible_to_principal(owner, scope, viewer, multi_user)
                     });
@@ -1763,9 +1811,10 @@ async fn handle_list_common(
                 })
                 .await;
             }
-            Ok(views_etag_response(
-                method, headers, &ctx.target.store_id, &probe.store_uid, &viewer_scope, payload,
-            ))
+            let etag = stamp.map(|st| st.etag).unwrap_or_else(|| {
+                weak_content_etag("views", &viewer_scope, &[&ctx.target.store_id, &probe.store_uid], &payload.raw)
+            });
+            Ok(build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip))
         }
     }
 }
@@ -2080,36 +2129,6 @@ fn read_confined_ui_file(
     Ok((text, ext))
 }
 
-fn strip_node_commands(node: &mut UiNode, keep: &BTreeSet<String>) {
-    node.on.retain(|_, b| keep.contains(&b.command));
-    if let Some(ref mut children) = node.children {
-        for ch in children {
-            strip_node_commands(ch, keep);
-        }
-    }
-    if let Some(ref mut each) = node.each {
-        strip_node_commands(&mut each.template, keep);
-    }
-}
-
-fn clamp_doc_read_only(doc: &mut UiDocument) {
-    doc.commands.retain(|c| {
-        c.door == "read"
-            && !c.op.contains_key("call")
-            && c.capabilities.iter().all(|cap| is_taint_safe_capability(cap))
-    });
-    let keep: BTreeSet<String> = doc.commands.iter().map(|c| c.id.clone()).collect();
-    if let UiRoot::Node(ref mut root) = doc.root {
-        strip_node_commands(root, &keep);
-    }
-    for n in &mut doc.nodes {
-        strip_node_commands(n, &keep);
-    }
-    if let Some(mf) = doc.capabilities.take() {
-        doc.capabilities = Some(clamp_tainted_manifest(&mf, true));
-    }
-}
-
 struct RenderInput {
     doc_id: String,
     paradigm: String,
@@ -2121,6 +2140,8 @@ struct RenderInput {
     frozen: bool,
     mode: MountMode,
     ui_dir: Option<PathBuf>,
+    rpc_payloads: BTreeMap<String, Value>,
+    param_overrides: BTreeMap<String, Value>,
 }
 
 fn compile_render_payload(store: &Store, mut inp: RenderInput) -> Result<Value, ApiErr> {
@@ -2144,7 +2165,8 @@ fn compile_render_payload(store: &Store, mut inp: RenderInput) -> Result<Value, 
             })?;
             let opts = ViewCompileOptions {
                 source_snapshots: snapshot_store_sources(store, &verified),
-                rpc_payloads: BTreeMap::new(),
+                rpc_payloads: inp.rpc_payloads,
+                param_overrides: inp.param_overrides,
                 doc_id_override: Some(sanitize_doc_id(&inp.doc_id, "view")),
                 root_id_override: Some("root".to_string()),
             };
@@ -2309,10 +2331,7 @@ async fn handle_render(
         let Some(node) = node.filter(|n| !n.deleted && n.tags.iter().any(|t| t == "view_instance")) else {
             return Err(ApiErr::not_found(format!("view_instance '{iid}' not found")));
         };
-        let scope = node
-            .body
-            .pointer("/placement/workspace_scope")
-            .and_then(Value::as_str);
+        let scope = stored_instance_workbench_scope(&node.body);
         if !is_instance_visible_to_principal(
             &node.owner,
             scope,
@@ -2341,6 +2360,8 @@ async fn handle_render(
                 frozen: true,
                 mode,
                 ui_dir,
+                rpc_payloads: BTreeMap::new(),
+                param_overrides: BTreeMap::new(),
             };
             let out = blocking(move || compile_render_payload(&st, inp)).await?;
             return Ok(private_json(StatusCode::OK, out));
@@ -2432,6 +2453,14 @@ async fn handle_render(
             }
         }
     }
+    let (rpc_payloads, param_overrides) = if paradigm == "imp.view@1" {
+        render::prepare_view_render_inputs(
+            &ctx, &headers, auth.as_ref(), &spec, cls.get("granted_manifest"),
+            q.get("params").map(String::as_str), class_tainted || ctx.vc.read_only,
+        ).await?
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
     let slug = cls.get("slug").and_then(Value::as_str).unwrap_or("view").to_string();
     let st = ctx.target.store.clone();
     let inp = RenderInput {
@@ -2445,6 +2474,8 @@ async fn handle_render(
         frozen: false,
         mode,
         ui_dir,
+        rpc_payloads,
+        param_overrides,
     };
     let out = blocking(move || compile_render_payload(&st, inp)).await?;
     Ok(private_json(StatusCode::OK, out))

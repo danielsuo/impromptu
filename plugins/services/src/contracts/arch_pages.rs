@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_PAGE_ID_LEN: usize = 32;
 pub const MAX_PAGES_PER_PLUGIN: usize = 8;
 pub const MAX_ALIASES_PER_PAGE: usize = 8;
+pub const MAX_AUX_VIEWS_PER_PAGE: usize = 4;
+pub const MAX_AUX_VIEW_ROWS: u8 = 5;
+pub const DEFAULT_AUX_VIEW_ROWS: u8 = 5;
 pub const MAX_PARAMS_PER_PAGE: usize = 16;
 const MAX_TITLE_CHARS: usize = 48;
 const MAX_DESCRIPTION_CHARS: usize = 160;
@@ -275,6 +278,129 @@ pub struct MvpPageSearchDecl {
     pub detail_action_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MvpPageAuxContext {
+    #[default]
+    Hover,
+    Glance,
+    Inline,
+}
+
+impl MvpPageAuxContext {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hover => "hover",
+            Self::Glance => "glance",
+            Self::Inline => "inline",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MvpPageAuxParadigm {
+    #[default]
+    #[serde(rename = "imp.view@1")]
+    ImpViewV1,
+    #[serde(rename = "imp.doc@1")]
+    ImpDocV1,
+    #[serde(rename = "imp.module@1")]
+    ImpModuleV1,
+}
+
+impl MvpPageAuxParadigm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ImpViewV1 => "imp.view@1",
+            Self::ImpDocV1 => "imp.doc@1",
+            Self::ImpModuleV1 => "imp.module@1",
+        }
+    }
+
+    pub const fn is_declarative(self) -> bool {
+        matches!(self, Self::ImpViewV1 | Self::ImpDocV1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MvpPageAuxSizeSlot {
+    #[default]
+    Sm,
+    Md,
+}
+
+impl MvpPageAuxSizeSlot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sm => "sm",
+            Self::Md => "md",
+        }
+    }
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Validated plugin-owned `[[ui.pages.aux_views]]` auxiliary sub-view declaration reusable across
+/// `hover`, `glance`, and `inline` contexts (`specs/workbench.md`, `specs/views.md`).
+/// `spec_url`, `capabilities`, and `tainted` are server-derived during provenance filtering and
+/// asset-tree binding and are never self-asserted in `plugin.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MvpPageAuxViewDecl {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub contexts: Vec<MvpPageAuxContext>,
+    pub paradigm: MvpPageAuxParadigm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_url: Option<String>,
+    pub size_slot: MvpPageAuxSizeSlot,
+    pub max_rows: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tainted: bool,
+}
+
+/// Validates a confined plugin-relative declarative `aux_views[].spec_ref` path
+/// (`ui/<rel>.json` or `assets/<rel>.json`, outside `dist/`; zero traversal, dotfile,
+/// scheme, proto segment, or executable extension). Only `ui/` and `assets/` are indexed in
+/// plugin asset trees and servable via `/plugin-assets/<plugin>/<sha16>/*`.
+pub fn validate_aux_spec_ref_path(raw: &str, field: &str) -> Result<String, String> {
+    if !crate::blocks::is_valid_block_rel_path(raw) {
+        return Err(format!(
+            "{field} '{raw}' must be a confined relative path without traversal or dotfiles"
+        ));
+    }
+    let allowed_root = raw.starts_with("ui/") || raw.starts_with("assets/");
+    if !allowed_root
+        || raw.starts_with("ui/dist/")
+        || raw.starts_with("assets/dist/")
+        || raw.starts_with("assets/ui/dist/")
+    {
+        return Err(format!(
+            "{field} '{raw}' must reside under ui/ or assets/ (outside dist/)"
+        ));
+    }
+    if !raw.ends_with(".json") {
+        return Err(format!("{field} '{raw}' must end with .json"));
+    }
+    let leaf = raw.rsplit('/').next().unwrap_or("");
+    if leaf.strip_suffix(".json").unwrap_or("").is_empty() {
+        return Err(format!("{field} '{raw}' must have a non-empty filename"));
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MvpPageOfflineDecl {
@@ -334,6 +460,8 @@ pub struct MvpPluginPageDecl {
     pub unwind_params: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<MvpPageAliasDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_views: Vec<MvpPageAuxViewDecl>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,7 +474,7 @@ pub struct MvpPluginPageDecl {
 }
 
 impl MvpPluginPageDecl {
-    /// Returns a copy with `frame_url` and `detail_frame_url` prefixed by `base_path`.
+    /// Returns a copy with `frame_url`, `detail_frame_url`, and `aux_views[*].spec_url` prefixed by `base_path`.
     pub fn for_wire(&self, base_path: &str) -> Self {
         let prefix = |u: &str| {
             if base_path.is_empty() {
@@ -358,6 +486,9 @@ impl MvpPluginPageDecl {
         let mut out = self.clone();
         out.frame_url = out.frame_url.as_deref().map(prefix);
         out.detail_frame_url = out.detail_frame_url.as_deref().map(prefix);
+        for aux in &mut out.aux_views {
+            aux.spec_url = aux.spec_url.as_deref().map(prefix);
+        }
         out
     }
 }
@@ -416,6 +547,27 @@ struct TomlPluginPageSearch {
     detail_placeholder: Option<String>,
     #[serde(default)]
     detail_action_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlPluginPageAuxView {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    contexts: Vec<MvpPageAuxContext>,
+    #[serde(default)]
+    paradigm: Option<MvpPageAuxParadigm>,
+    #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
+    spec_ref: Option<String>,
+    #[serde(default)]
+    size_slot: MvpPageAuxSizeSlot,
+    #[serde(default)]
+    max_rows: Option<u8>,
 }
 
 #[derive(Default, Deserialize)]
@@ -481,6 +633,8 @@ struct TomlPluginPage {
     unwind_params: Vec<String>,
     #[serde(default)]
     aliases: Vec<TomlPluginPageAlias>,
+    #[serde(default)]
+    aux_views: Vec<TomlPluginPageAuxView>,
     #[serde(default)]
     slash: Option<String>,
     #[serde(default)]
@@ -1130,6 +1284,145 @@ fn parse_single_page(
         });
     }
 
+    let mut aux_views = Vec::with_capacity(raw.aux_views.len());
+    if raw.aux_views.len() > MAX_AUX_VIEWS_PER_PAGE {
+        return Err(format!(
+            "page '{id}' declares {} aux_views (max {MAX_AUX_VIEWS_PER_PAGE})",
+            raw.aux_views.len()
+        ));
+    }
+    let mut seen_aux_ids = BTreeSet::new();
+    let mut seen_aux_contexts = BTreeSet::new();
+    for (aidx, aux) in raw.aux_views.into_iter().enumerate() {
+        let subj = format!("page '{id}' aux_views[{aidx}]");
+        if !is_valid_page_id(&aux.id) || crate::blocks::is_proto_segment(&aux.id) {
+            return Err(format!(
+                "{subj} id '{}' must match ^[a-z][a-z0-9_-]{{0,31}}$",
+                aux.id
+            ));
+        }
+        if !seen_aux_ids.insert(aux.id.clone()) {
+            return Err(format!("{subj} duplicates aux_views id '{}'", aux.id));
+        }
+        if aux.contexts.is_empty() || aux.contexts.len() > 3 {
+            return Err(format!(
+                "{subj} ('{}') contexts must list 1..=3 of hover, glance, inline",
+                aux.id
+            ));
+        }
+        let mut entry_ctx = BTreeSet::new();
+        for ctx in &aux.contexts {
+            if !entry_ctx.insert(*ctx) {
+                return Err(format!(
+                    "{subj} ('{}') duplicates context '{}'",
+                    aux.id,
+                    ctx.as_str()
+                ));
+            }
+            if !seen_aux_contexts.insert(*ctx) {
+                return Err(format!(
+                    "{subj} ('{}') claims context '{}' already declared on page '{id}'",
+                    aux.id,
+                    ctx.as_str()
+                ));
+            }
+        }
+        let aux_title = match aux.title {
+            Some(t) => Some(validate_single_line_text(
+                &t,
+                MAX_TITLE_CHARS,
+                &format!("{subj} title"),
+            )?),
+            None => None,
+        };
+        let aux_desc = match aux.description {
+            Some(d) => Some(validate_single_line_text(
+                &d,
+                MAX_DESCRIPTION_CHARS,
+                &format!("{subj} description"),
+            )?),
+            None => None,
+        };
+        let block = match aux.block {
+            Some(b) => Some(validate_owned_widget_kind(
+                plugin,
+                &b,
+                &format!("{subj} block"),
+            )?),
+            None => None,
+        };
+        let spec_ref = match aux.spec_ref {
+            Some(sr) => Some(validate_aux_spec_ref_path(
+                &sr,
+                &format!("{subj} spec_ref"),
+            )?),
+            None => None,
+        };
+        let paradigm = match aux.paradigm {
+            Some(p) => p,
+            None if spec_ref.is_some() => MvpPageAuxParadigm::ImpViewV1,
+            None if block.is_some() => MvpPageAuxParadigm::ImpModuleV1,
+            None => {
+                return Err(format!(
+                    "{subj} ('{}') must declare spec_ref or owned block",
+                    aux.id
+                ));
+            }
+        };
+        match paradigm {
+            MvpPageAuxParadigm::ImpModuleV1 => {
+                if raw.mode != MvpPageMode::Module {
+                    return Err(format!(
+                        "{subj} ('{}') paradigm 'imp.module@1' requires page mode = \"module\"",
+                        aux.id
+                    ));
+                }
+                if block.is_none() {
+                    return Err(format!(
+                        "{subj} ('{}') paradigm 'imp.module@1' requires an owned block",
+                        aux.id
+                    ));
+                }
+                if spec_ref.is_some() {
+                    return Err(format!(
+                        "{subj} ('{}') paradigm 'imp.module@1' cannot set spec_ref",
+                        aux.id
+                    ));
+                }
+            }
+            MvpPageAuxParadigm::ImpViewV1 | MvpPageAuxParadigm::ImpDocV1 => {
+                if spec_ref.is_none() {
+                    return Err(format!(
+                        "{subj} ('{}') paradigm '{}' requires a confined spec_ref",
+                        aux.id,
+                        paradigm.as_str()
+                    ));
+                }
+            }
+        }
+        let max_rows = aux.max_rows.unwrap_or(DEFAULT_AUX_VIEW_ROWS);
+        if !(1..=MAX_AUX_VIEW_ROWS).contains(&max_rows) {
+            return Err(format!(
+                "{subj} ('{}') max_rows ({max_rows}) must be in 1..={MAX_AUX_VIEW_ROWS}",
+                aux.id
+            ));
+        }
+        aux_views.push(MvpPageAuxViewDecl {
+            id: aux.id,
+            title: aux_title,
+            description: aux_desc,
+            contexts: aux.contexts,
+            paradigm,
+            block,
+            spec_ref,
+            spec_url: None,
+            size_slot: aux.size_slot,
+            max_rows,
+            capabilities: Vec::new(),
+            tainted: false,
+        });
+    }
+
     let search = validate_search(
         &id,
         &title,
@@ -1171,6 +1464,7 @@ fn parse_single_page(
         keep_inactive_filters: raw.keep_inactive_filters,
         unwind_params,
         aliases,
+        aux_views,
         slash,
         slash_arg_param,
         omnibox: raw.omnibox,
@@ -2074,4 +2368,119 @@ pub(super) fn scan_workbench_page_isolation(
         }
     }
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_toml_pages(plugin: &str, raw: &str) -> Result<Vec<MvpPluginPageDecl>, String> {
+        let tv: toml::Value = impromptu_core::config::parse_toml_str(raw).expect("valid TOML");
+        let jv = serde_json::to_value(tv).expect("to json");
+        let pages = jv
+            .pointer("/ui/pages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        parse_plugin_pages_checked(plugin, pages)
+    }
+
+    #[test]
+    fn aux_views_parser_enforces_strict_schema_and_servable_spec_refs() {
+        let ok = parse_toml_pages(
+            "beta",
+            r#"
+[ui]
+[[ui.pages]]
+id = "beta"
+title = "Beta"
+icon = "file"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+
+[[ui.pages.aux_views]]
+id = "peek"
+title = "Beta Peek"
+contexts = ["hover", "glance"]
+spec_ref = "assets/peek.view.json"
+max_rows = 4
+
+[[ui.pages.aux_views]]
+id = "doc"
+contexts = ["inline"]
+paradigm = "imp.doc@1"
+spec_ref = "ui/peek.doc.json"
+size_slot = "md"
+"#,
+        )
+        .expect("valid aux_views");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].aux_views.len(), 2);
+        assert_eq!(ok[0].aux_views[0].paradigm, MvpPageAuxParadigm::ImpViewV1);
+        assert_eq!(ok[0].aux_views[0].max_rows, 4);
+        assert_eq!(ok[0].aux_views[1].size_slot, MvpPageAuxSizeSlot::Md);
+        assert_eq!(ok[0].aux_views[1].max_rows, 5);
+        assert!(ok[0].aux_views[0].capabilities.is_empty());
+        assert!(!ok[0].aux_views[0].tainted);
+
+        let mut wired_src = ok[0].clone();
+        wired_src.aux_views[0].spec_url =
+            Some("/plugin-assets/beta/0123456789abcdef/peek.view.json".into());
+        let wired = wired_src.for_wire("/sub");
+        assert_eq!(
+            wired.aux_views[0].spec_url.as_deref(),
+            Some("/sub/plugin-assets/beta/0123456789abcdef/peek.view.json")
+        );
+
+        let cases = [
+            (
+                "dup context",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"hover\"]\nspec_ref = \"ui/a.json\"\n[[ui.pages.aux_views]]\nid = \"b\"\ncontexts = [\"hover\"]\nspec_ref = \"ui/b.json\"\n",
+                "claims context 'hover' already declared",
+            ),
+            (
+                "max_rows > 5",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"hover\"]\nspec_ref = \"ui/a.json\"\nmax_rows = 6\n",
+                "max_rows (6) must be in 1..=5",
+            ),
+            (
+                "module on frame",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"hover\"]\nparadigm = \"imp.module@1\"\nblock = \"beta.panel\"\n",
+                "requires page mode = \"module\"",
+            ),
+            (
+                "unservable widgets/",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"glance\"]\nspec_ref = \"widgets/peek.view.json\"\n",
+                "must reside under ui/ or assets/",
+            ),
+            (
+                "dist/ rejected",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"glance\"]\nspec_ref = \"ui/dist/peek.json\"\n",
+                "must reside under ui/ or assets/",
+            ),
+            (
+                "self-asserted caps",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"hover\"]\nspec_ref = \"ui/a.json\"\ncapabilities = [\"state.write\"]\n",
+                "unknown field `capabilities`",
+            ),
+            (
+                "self-asserted tainted",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"hover\"]\nspec_ref = \"ui/a.json\"\ntainted = false\n",
+                "unknown field `tainted`",
+            ),
+            (
+                "foreign block",
+                "[[ui.pages.aux_views]]\nid = \"a\"\ncontexts = [\"inline\"]\nblock = \"alpha.panel\"\nspec_ref = \"ui/a.json\"\n",
+                "beta",
+            ),
+        ];
+        for (label, extra, needle) in cases {
+            let raw = format!(
+                "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n{extra}"
+            );
+            let err = parse_toml_pages("beta", &raw)
+                .expect_err(&format!("{label} must fail"));
+            assert!(err.contains(needle), "{label}: expected {needle:?} in {err}");
+        }
+    }
 }

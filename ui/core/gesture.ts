@@ -56,6 +56,8 @@ export interface LongPressEvent {
   readonly clientX: number;
   readonly clientY: number;
   readonly pointerType: 'mouse' | 'touch' | 'pen';
+  /** Arms an element-scoped touchmove scroll lock for the active touch gesture until `signal` aborts or touch ends. */
+  lockScroll(signal: AbortSignal): void;
 }
 
 export interface LongPressOptions {
@@ -358,7 +360,7 @@ export function attachOverscroll(el: HTMLElement, o: OverscrollOptions): void {
   on(t, 'abort', () => { if (n !== null) { clearTimeout(n); n = null; } r = 0; u.reset(); dis(); el.removeAttribute('data-refreshing'); }, { once: !0 });
 }
 
-/** Long-press recognizer with pointer-type move-slop cancel and zero non-passive touch listeners. */
+/** Long-press recognizer with pointer-type move-slop cancel and zero resting non-passive touch listeners. */
 export function attachLongPress(el: HTMLElement, o: LongPressOptions): void {
   let e = o.signal;
   if (e.aborted) return;
@@ -377,7 +379,20 @@ export function attachLongPress(el: HTMLElement, o: LongPressOptions): void {
     if (i === 'touch' && isInOsEdgeGuard(e.clientX, vwOf(el))) return;
     let u = e.clientX, p = e.clientY, b = i === 'touch' ? 10 : 4, m = d = new AbortController(), c = { passive: !0, signal: m.signal };
     n = e.pointerId; a = !1;
-    t = setTimeout(() => { t = null; a = !0; o.onLongPress({ target: el, clientX: u, clientY: p, pointerType: i }); clr(!1); }, g);
+    t = setTimeout(() => {
+      t = null; a = !0;
+      o.onLongPress({
+        target: el, clientX: u, clientY: p, pointerType: i,
+        lockScroll(q) {
+          let w = o.signal;
+          if (i !== 'touch' || q.aborted || w.aborted) return;
+          let k = new AbortController(), x = () => k.abort(), s = { passive: !0, signal: k.signal }, z = { once: !0, signal: k.signal };
+          on(el, 'touchmove', (v) => { if (v.cancelable) v.preventDefault(); }, { passive: false, signal: k.signal });
+          on(el, 'touchend', x, s); on(el, 'touchcancel', x, s); on(q, 'abort', x, z); on(w, 'abort', x, z); bWin(l, r, k.signal, x);
+        },
+      });
+      clr(!1);
+    }, g);
     on(s, 'pointermove', (t) => { let e = t as PointerEvent; if (e.pointerId === n && hy(e.clientX - u, e.clientY - p) > b) clr(!0); }, c);
     on(s, 'pointerup', (e) => { if ((e as PointerEvent).pointerId === n) clr(!0); }, c);
     on(s, 'scroll', (t) => { let e = t.target; if (e === r || e === l || (e instanceof Node && e.contains(el))) clr(!0); }, { capture: !0, ...c });

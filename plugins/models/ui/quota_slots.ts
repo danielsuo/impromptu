@@ -410,13 +410,30 @@ function parsePoint5m(
   const p = (v: unknown): number | null => (poolOk ? nonNegNum(v) : null);
   return {
     tsMs,
-    mineQps: u(pick(entry, 'mineQps', 'mine_qps')),
+    mineQps: u(entry['accountMineQps'] ?? entry['localMineQps'] ?? pick(entry, 'mineQps', 'mine_qps')),
     poolQps: p(entry['poolQps'] ?? entry['endpoint_qps'] ?? entry['pool_qps']),
-    mineInTps: u(entry['mineInTps'] ?? entry['mine_input_tps'] ?? entry['mine_in_tps']),
+    mineInTps: u(
+      entry['accountMineInTps'] ??
+        entry['localMineInTps'] ??
+        entry['mineInTps'] ??
+        entry['mine_input_tps'] ??
+        entry['mine_in_tps'],
+    ),
     poolInTps: p(entry['poolInTps'] ?? entry['endpoint_input_tps'] ?? entry['pool_in_tps']),
-    mineUncachedInTps: u(entry['mineUncachedInTps'] ?? entry['mine_uncached_input_tps']),
+    mineUncachedInTps: u(
+      entry['accountMineUncachedInTps'] ??
+        entry['localMineUncachedInTps'] ??
+        entry['mineUncachedInTps'] ??
+        entry['mine_uncached_input_tps'],
+    ),
     poolUncachedInTps: p(entry['poolUncachedInTps'] ?? entry['endpoint_uncached_input_tps']),
-    mineOutTps: u(entry['mineOutTps'] ?? entry['mine_output_tps'] ?? entry['mine_out_tps']),
+    mineOutTps: u(
+      entry['accountMineOutTps'] ??
+        entry['localMineOutTps'] ??
+        entry['mineOutTps'] ??
+        entry['mine_output_tps'] ??
+        entry['mine_out_tps'],
+    ),
     poolOutTps: p(entry['poolOutTps'] ?? entry['endpoint_output_tps'] ?? entry['pool_out_tps']),
     overloadErrorRate: cleanUnitFraction(pick(entry, 'overloadErrorRate', 'overload_error_rate')),
     endpointOverloaded: boolOf(pick(entry, 'endpointOverloaded', 'endpoint_overloaded')) === true,
@@ -594,6 +611,7 @@ export function parseSlotTelemetryDetail(opts: {
   readonly slotTelemetry?: unknown;
   readonly slotDetail?: unknown;
   readonly guardrail?: QuotaGuardrail | null;
+  readonly rawSeries24h?: unknown;
 }): SlotTelemetryDetail | null {
   const gb = isRecord(opts.guardrailBounds) ? opts.guardrailBounds : null;
   const st = isRecord(opts.slotTelemetry) ? opts.slotTelemetry : null;
@@ -705,9 +723,11 @@ export function parseSlotTelemetryDetail(opts: {
     }
   }
 
+  const nonEmptyArr = (v: unknown): unknown => (Array.isArray(v) && v.length > 0 ? v : undefined);
   const series5m = parseSeries5m(
-    (gb ? pick(gb, 'series24h', 'series_24h') : undefined) ??
-      (sd ? sd['series5m'] ?? pick(sd, 'series24h', 'series_24h') : undefined) ??
+    nonEmptyArr(gb ? pick(gb, 'series24h', 'series_24h') : undefined) ??
+      nonEmptyArr(sd ? sd['series5m'] ?? pick(sd, 'series24h', 'series_24h') : undefined) ??
+      nonEmptyArr(opts.rawSeries24h) ??
       gr?.series24h,
     userOk,
     poolOk,
@@ -1320,6 +1340,9 @@ export function resolveBucketSlotDetail(
   const sd = metaRaw['slotDetail'] ?? metaRaw['slot_detail'];
   const gb = metaRaw['guardrailBounds'] ?? metaRaw['guardrail_bounds'];
   const st = metaRaw['slotTelemetry'] ?? metaRaw['slot_telemetry'];
+  const rawSeries24h =
+    pick(metaRaw, 'series24h', 'series_24h') ??
+    (isRecord(metaRaw['guardrail']) ? pick(metaRaw['guardrail'], 'series24h', 'series_24h') : undefined);
   if (!sd && !gb && !st) {
     if (!guardrail) return modelFallback ?? null;
     const fromGuardrail = parseSlotTelemetryDetail({
@@ -1327,6 +1350,7 @@ export function resolveBucketSlotDetail(
       slotLabel: modelFallback?.label ?? null,
       slotTier: modelFallback?.tier ?? null,
       guardrail,
+      rawSeries24h,
     });
     if (!modelFallback) return fromGuardrail;
     if (!fromGuardrail) return modelFallback;
@@ -1347,6 +1371,9 @@ export function resolveBucketSlotDetail(
         series5m: mergeSeries5mUncached(modelFallback.series5m, fromGuardrail.series5m),
       };
     }
+    if (modelFallback.series5m.length === 0 && fromGuardrail.series5m.length > 0 && isSlotUserTelemetryKnown(modelFallback)) {
+      return { ...modelFallback, series5m: fromGuardrail.series5m };
+    }
     return modelFallback;
   }
   const slotId =
@@ -1364,6 +1391,7 @@ export function resolveBucketSlotDetail(
     slotTelemetry: st,
     slotDetail: sd,
     guardrail,
+    rawSeries24h,
   });
   if (!parsed) return modelFallback ?? null;
   if (!modelFallback) return parsed;

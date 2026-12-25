@@ -4256,8 +4256,16 @@ fn store_hooks_drop_releases_backend_synchronously() {
         )
         .unwrap();
 
-    // Neither `run_after_worker` nor the parked `cron.tick` loop may retain a strong `Arc` to the
-    // backend past `drop(store)` (which would defer SQLite close/WAL checkpoint asynchronously).
+    assert_eq!(
+        weak.strong_count(),
+        1,
+        "commit_sync retained a strong Arc<dyn StoreBackend> after returning"
+    );
+    store.replay_after_cursor_sync().unwrap();
+
+    // Neither `run_after_worker`, the sync bridges, nor the parked `cron.tick` loop may retain a
+    // strong `Arc` to the backend past `drop(store)` (which would defer SQLite close/WAL
+    // checkpoint asynchronously).
     drop(store);
     assert!(
         weak.upgrade().is_none(),

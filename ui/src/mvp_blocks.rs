@@ -908,6 +908,12 @@ fn sanitize_meta_for_provenance(
         declarative_only,
         &mut warnings,
     );
+    crate::mvp_pages::stamp_page_aux_provenance(
+        &mut meta.pages,
+        &meta.blocks,
+        provenance.is_first_party() && !declarative_only,
+        declarative_only,
+    );
     for w in warnings {
         eprintln!("{w}");
     }

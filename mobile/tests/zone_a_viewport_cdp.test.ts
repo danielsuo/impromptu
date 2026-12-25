@@ -833,6 +833,64 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         writeFileSync(join(SHOT_DIR, 'real_demo_tasks_375x812_dark.png'), Buffer.from(shot.data, 'base64'));
       }
 
+      // Verify Quota shared-slot cards + history plot selects, and Diff tour detail @ 375x812 (0 truncation, 0px overflow).
+      await cdp.send('Page.navigate', { url: `${started.base_url}/?view=quota` });
+      await waitFor(
+        `(() => /Claude Messages/i.test(document.body?.innerText || '') && Boolean(document.querySelector('[data-part="slot-history-mode"] .imp-select-value')))()`,
+        'Quota shared-slot cards & history selects hydrated',
+      );
+      const quotaAudit = await cdp.eval<{
+        truncated: string[];
+        hasMetrics: boolean;
+        scrollW: number;
+        innerW: number;
+        errs: string[];
+      }>(`(() => {
+        const truncated = [];
+        for (const el of document.querySelectorAll('imp-select')) {
+          if (!(el instanceof HTMLElement) || el.offsetParent === null) continue;
+          const v = el.querySelector('.imp-select-value');
+          if (!v || v.scrollWidth > v.clientWidth + 1) {
+            truncated.push((el.getAttribute('data-part') || 'select') + ':' + (v?.textContent || '').trim());
+          }
+        }
+        return {
+          truncated,
+          hasMetrics: /0\\.14/.test(document.body?.innerText || '') && /Gemini Pro/i.test(document.body?.innerText || ''),
+          scrollW: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+          innerW: window.innerWidth,
+          errs: (window.__zaErrs || []).slice(),
+        };
+      })()`);
+      assert.deepEqual(quotaAudit.truncated, [], 'Quota selects must not truncate @ 375x812');
+      assert.equal(quotaAudit.hasMetrics, true, 'Quota slot cards must render populated 5m guardrail metrics');
+      assert.ok(quotaAudit.scrollW <= quotaAudit.innerW, `Quota overflow: ${quotaAudit.scrollW} > ${quotaAudit.innerW}`);
+      assert.deepEqual(quotaAudit.errs, [], 'zero errors on Quota view');
+
+      await cdp.send('Page.navigate', { url: `${started.base_url}/?view=diff` });
+      await waitFor(
+        `(() => /next_hint/i.test(document.body?.innerText || ''))()`,
+        'Diff review inbox hydrated',
+      );
+      await cdp.eval(`(() => {
+        for (const el of document.querySelectorAll('.df-picker-row, [role="option"], [role="row"], [tabindex="0"]')) {
+          if (/next_hint/i.test(el.textContent || '')) { el.click(); return true; }
+        }
+        return false;
+      })()`);
+      await waitFor(
+        `(() => /Core implementation/i.test(document.body?.innerText || ''))()`,
+        'Diff tour detail hydrated',
+      );
+      const diffAudit = await cdp.eval<{ overflow: number; errs: string[] }>(`(() => {
+        let overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const dv = document.querySelector('.diff-view');
+        if (dv) overflow = Math.max(overflow, dv.scrollWidth - dv.clientWidth);
+        return { overflow, errs: (window.__zaErrs || []).slice() };
+      })()`);
+      assert.ok(diffAudit.overflow <= 1, `Diff tour detail horizontal overflow @ 375x812: ${diffAudit.overflow}px`);
+      assert.deepEqual(diffAudit.errs, [], 'zero errors on Diff tour detail');
+
       // Verify live offline mutation against the writable Application Support copy of demo.sqlite.
       const createRes = await fetch(`${started.base_url}/api/tasks`, {
         method: 'POST',

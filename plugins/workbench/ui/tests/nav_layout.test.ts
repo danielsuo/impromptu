@@ -576,4 +576,101 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
       /offline/i,
     );
   });
+
+  it('5. setWorkbenchNavPinned inserts/reorders at exact index & resolveNavDropSlot matches LTR/RTL/in-bar/external (task-411)', () => {
+    const resolveNav = wbApi['resolveWorkbenchNav'] as <T extends NavItem>(items: readonly T[], layout: NavLayout | null) => ResolvedNav<T>;
+    const setPinned = wbApi['setWorkbenchNavPinned'] as (
+      items: readonly NavItem[], layout: NavLayout | null, id: string, pinned: boolean, index?: number,
+    ) => NavMutation;
+    const resolveSlot = wbApi['resolveNavDropSlot'] as (
+      boxes: readonly { readonly start: number; readonly end: number; readonly center: number }[],
+      coord: number,
+      rtl: boolean,
+      fromIdx?: number,
+    ) => { readonly slot: number; readonly index: number };
+
+    assert.equal(typeof resolveSlot, 'function', 'resolveNavDropSlot exported');
+
+    // Default pinned: alpha(0), drafts(1), beta(2), gamma(3), delta(4), settings(5).
+    const base = ids(resolveNav(BASE_PAGES, null).pinned);
+    assert.deepEqual(base, ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'settings']);
+
+    // Pin unpinned at index 0, middle, end, and clamped out-of-bounds.
+    const at0 = setPinned(BASE_PAGES, null, 'review', true, 0);
+    assert.equal(at0.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, at0.layout).pinned), ['review', 'alpha', 'drafts', 'beta', 'gamma', 'delta', 'settings']);
+
+    const at2 = setPinned(BASE_PAGES, null, 'review', true, 2);
+    assert.equal(at2.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, at2.layout).pinned), ['alpha', 'drafts', 'review', 'beta', 'gamma', 'delta', 'settings']);
+
+    const atEnd = setPinned(BASE_PAGES, null, 'review', true, 99);
+    assert.equal(atEnd.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, atEnd.layout).pinned), ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'settings', 'review']);
+
+    const atNeg = setPinned(BASE_PAGES, null, 'review', true, -5);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, atNeg.layout).pinned), ['review', 'alpha', 'drafts', 'beta', 'gamma', 'delta', 'settings']);
+
+    // Re-pin an explicitly unpinned default page at a chosen slot (not its default slot).
+    const unp = setPinned(BASE_PAGES, null, 'gamma', false);
+    const repin = setPinned(BASE_PAGES, unp.layout, 'gamma', true, 1);
+    assert.equal(repin.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, repin.layout).pinned), ['alpha', 'gamma', 'drafts', 'beta', 'delta', 'settings']);
+
+    // Reorder an already-pinned page to exact resulting index with zero duplicates; same index is unchanged.
+    const mvFwd = setPinned(BASE_PAGES, null, 'alpha', true, 2);
+    assert.equal(mvFwd.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, mvFwd.layout).pinned), ['drafts', 'beta', 'alpha', 'gamma', 'delta', 'settings']);
+
+    const mvBack = setPinned(BASE_PAGES, null, 'settings', true, 1);
+    assert.equal(mvBack.changed, true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, mvBack.layout).pinned), ['alpha', 'settings', 'drafts', 'beta', 'gamma', 'delta']);
+
+    const mvSame = setPinned(BASE_PAGES, null, 'beta', true, 2);
+    assert.equal(mvSame.changed, false);
+    assert.equal(mvSame.reason, 'unchanged');
+
+    // Non-finite index falls back to default pin behavior (unchanged if already pinned).
+    const mvNan = setPinned(BASE_PAGES, null, 'beta', true, Number.NaN);
+    assert.equal(mvNan.changed, false);
+
+    // Unknown ID rejected cleanly.
+    const unk = setPinned(BASE_PAGES, null, 'missing', true, 0);
+    assert.deepEqual({ changed: unk.changed, reason: unk.reason }, { changed: false, reason: 'unknown' });
+
+    // Shared slot resolver: LTR / vertical ascending boxes.
+    const ltr = [
+      { start: 0, end: 40, center: 20 },
+      { start: 40, end: 80, center: 60 },
+      { start: 80, end: 120, center: 100 },
+    ];
+    assert.deepEqual(resolveSlot([], 10, false), { slot: 0, index: 0 });
+    assert.deepEqual(resolveSlot(ltr, 5, false), { slot: 0, index: 0 });
+    assert.deepEqual(resolveSlot(ltr, 19, false), { slot: 0, index: 0 });
+    assert.deepEqual(resolveSlot(ltr, 40, false), { slot: 1, index: 1 });
+    assert.deepEqual(resolveSlot(ltr, 80, false), { slot: 2, index: 2 });
+    assert.deepEqual(resolveSlot(ltr, 110, false), { slot: 3, index: 3 });
+
+    // Already-pinned / in-bar adjustment (fromIdx = 0 and fromIdx = 2).
+    assert.deepEqual(resolveSlot(ltr, 20, false, 0), { slot: 1, index: 0 });
+    assert.deepEqual(resolveSlot(ltr, 59, false, 0), { slot: 1, index: 0 });
+    assert.deepEqual(resolveSlot(ltr, 60, false, 0), { slot: 2, index: 1 });
+    assert.deepEqual(resolveSlot(ltr, 100, false, 0), { slot: 3, index: 2 });
+    assert.deepEqual(resolveSlot(ltr, 100, false, 2), { slot: 3, index: 2 });
+    assert.deepEqual(resolveSlot(ltr, 60, false, 2), { slot: 1, index: 1 });
+    assert.deepEqual(resolveSlot(ltr, 20, false, 2), { slot: 0, index: 0 });
+
+    // RTL horizontal descending boxes.
+    const rtl = [
+      { start: 80, end: 120, center: 100 },
+      { start: 40, end: 80, center: 60 },
+      { start: 0, end: 40, center: 20 },
+    ];
+    assert.deepEqual(resolveSlot(rtl, 115, true), { slot: 0, index: 0 });
+    assert.deepEqual(resolveSlot(rtl, 80, true), { slot: 1, index: 1 });
+    assert.deepEqual(resolveSlot(rtl, 40, true), { slot: 2, index: 2 });
+    assert.deepEqual(resolveSlot(rtl, 10, true), { slot: 3, index: 3 });
+    assert.deepEqual(resolveSlot(rtl, 60, true, 0), { slot: 2, index: 1 });
+    assert.deepEqual(resolveSlot(rtl, 60, true, 2), { slot: 1, index: 1 });
+  });
 });

@@ -54,7 +54,7 @@ struct ChromeSummaryCached<'a> {
 /// Single-flight, event-validated compact chrome summary for `/api/events` `event: chrome_summary`.
 /// Returns `(raw_json_bytes_without_seq, watched_node_ids)` so callers deduplicate identical
 /// snapshots in `O(1)` byte comparison and skip unrelated Store commits without spawning tasks.
-async fn compute_chrome_summary_cached(
+pub(crate) async fn compute_chrome_summary_cached(
     cfg: &ServerConfig,
     read_cache: &UiReadCache,
     store_path: &std::path::Path,
@@ -1141,6 +1141,9 @@ struct SseLoopCtx {
     fe_rx: watch::Receiver<u64>,
     upd_rx: watch::Receiver<crate::upgrade::UpdateStatus>,
     upg_ev_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    rev_hub: Arc<crate::rev_table::DomainRevHub>,
+    rev_rx: broadcast::Receiver<crate::rev_table::DomainRevDelta>,
+    rev_viewer: (String, String),
     trace_rx: Option<broadcast::Receiver<TraceEntry>>,
     trace_filter: SseTraceFilter,
     plugin_host: std::sync::Arc<impromptu_services::plugin_host::PluginHost>,
@@ -1168,6 +1171,11 @@ struct SseLoopCtx {
     hello: serde_json::Value,
     ready: serde_json::Value,
     active_gen: u64,
+}
+
+async fn send_rev_frames(frames: Vec<String>, tx: &mpsc::Sender<Result<Event, Infallible>>) -> Result<(), ()> {
+    for data in frames { tx.send(Ok(Event::default().event("domain_rev").data(data))).await.map_err(|_| ())?; }
+    Ok(())
 }
 
 async fn run_sse_loop(
@@ -1227,6 +1235,11 @@ async fn run_sse_loop(
             Some(frame) = c.drive_rx.recv() => {
                 sse_send(&tx, None, crate::api_ui_drive::UI_DRIVE_SSE_EVENT, &frame).await?;
             }
+            rev_ev = c.rev_rx.recv() => match rev_ev {
+                Ok(d) => send_rev_frames(crate::rev_table::drain_sse_domain_rev_frames(d, &c.rev_hub, &mut c.rev_rx, c.stores_filter.as_deref(), (&c.rev_viewer.0, &c.rev_viewer.1)), &tx).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => send_rev_frames(crate::rev_table::lagged_sse_domain_rev_frames(&c.rev_hub, c.stores_filter.as_deref(), (&c.rev_viewer.0, &c.rev_viewer.1)), &tx).await?,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
             res = c.rx.changed() => {
                 if res.is_err() { break; }
                 let next = c.rx.borrow_and_update().clone();
@@ -1395,8 +1408,11 @@ fn sse_fallback_poll(entries: &[SseStoreCursor], configured: Duration) -> Durati
 pub(crate) async fn handle_get_events(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
+    let vp = crate::rev_table::resolve_viewer_principal(&state.cfg, &headers, auth.as_ref().map(|e| &e.0));
+    let rev_viewer = (vp.clone(), crate::rev_table::viewer_principal_hash(&vp));
     let hf = parse_sse_handles(&q)?;
     let wf = parse_sse_watch_filter(&q)?;
     let emit_chrome_summary = match q.get("chrome_summary").map(|s| s.trim()) {
@@ -1585,6 +1601,9 @@ pub(crate) async fn handle_get_events(
         fe_rx,
         upd_rx,
         upg_ev_rx: state.upgrade_events.subscribe(),
+        rev_hub: Arc::clone(&state.rev_hub),
+        rev_rx: state.rev_hub.subscribe(),
+        rev_viewer,
         trace_rx,
         trace_filter,
         plugin_host: std::sync::Arc::clone(&state.plugin_host),

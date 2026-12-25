@@ -16,10 +16,11 @@ use crate::actors::{
     mark_actor_retired_as, strip_agent_prefix, Actor, META_LIFECYCLE, TAG_ACTOR, TAG_AGENT,
     TAG_EPHEMERAL, TAG_OFFLINE, TAG_PREFIX_MODEL, TAG_PREFIX_ROLE, TAG_RETIRED, TAG_USER_CREATED,
 };
+use crate::conversation::is_side_question_branch_id;
 use crate::process::opt_trimmed as trimmed;
 pub use crate::process::{
     ENV_FORK_OF, ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH, ENV_FORK_PRINCIPAL,
-    ENV_FORK_TURN_ID,
+    ENV_FORK_READ_ONLY, ENV_FORK_TURN_ID,
 };
 use crate::role_pool::{parse_role_pools_from_root, RoleLifecycle, RolePoolConfig, MAX_ENV_PROMPT_BYTES};
 use crate::spawn::{parse_emit_scheme, AgentSpawnArgs, ChildExitInfo, ChildSpec, SpawnHandle, PROC_SCHEME, STDIO_SCHEME};
@@ -28,11 +29,14 @@ use crate::edges::is_urgent_event;
 use crate::wake_router::{is_auto_audit_feedback, is_automated_feedback_label, WAKE_REASON_FEEDBACK_PROMOTED};
 use crate::wake_router_mode::strip_prefix_ci;
 use impromptu_core::config::{load_config_json, match_role_iter, state_dir, trace_id, write_file_atomic_mode};
-use impromptu_core::Context;
+use impromptu_core::{Context, Func, Input, Output, RefFut};
 use impromptu_store::backend::{Caller, Node, StoreEvent};
 use impromptu_store::watcher::truncate_preview_chars;
-use impromptu_store::{Store, STORE_PRINCIPAL};
-use impromptu_turn::{ContextTurnExt, Message, TurnDirective, TurnMutation, TurnState};
+use impromptu_store::{Store, DEFAULT_STORE_ALIAS, STORE_PRINCIPAL};
+use impromptu_turn::{
+    ContextTurnExt, DoorClass, FuncToolExt, Message, OutputTurnExt, StatePatch, ToolAuthorizer,
+    ToolCall, TurnDirective, TurnMutation, TurnState,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -47,6 +51,7 @@ pub const META_FORK_OF: &str = "fork_of";
 pub const META_FORK_ORIGIN_THREAD: &str = "fork_origin_thread";
 pub const META_FORK_ORIGIN_NODE: &str = "fork_origin_node";
 pub const META_FORK_WAKE_SEQ: &str = "fork_wake_seq";
+pub const META_FORK_READ_ONLY: &str = "fork_read_only";
 pub const META_RECOVERED_WAKE_SEQ: &str = "recovered_wake_seq";
 pub const META_FORKED_FROM_TURN_ID: &str = "forked_from_turn_id";
 pub const META_LAST_COMMITTED_TURN_ID: &str = "last_committed_turn_id";
@@ -57,6 +62,7 @@ pub const META_SESSION_ID: &str = "session_id";
 pub const META_LAST_TURN_STATUS: &str = "last_turn_status";
 pub const ENV_SWARM_AGENT: &str = "SWARM_AGENT";
 pub const FORK_WAKE_PREFIX: &str = "[prefix-fork]";
+pub const SIDE_QUESTION_BOUNDARY_TAG: &str = "[side-question-boundary]";
 pub const FORK_RECOVERY_SOURCE: &str = "fork_recovery";
 pub const FORK_FOLLOWUP_SOURCE: &str = "fork_followup";
 pub const FORK_PREFIX_SNAPSHOT_VERSION: u32 = 1;
@@ -551,10 +557,9 @@ impl RoleForkCoordinator {
         ev: &StoreEvent, mid_turn_hint: Option<bool>, now_ms: i64,
     ) -> Result<WakeForkDecision, String> {
         let skip = |reason| Ok(WakeForkDecision::DeliverToTrunk { reason });
-        let is_replay_src = matches!(
-            ev.payload.get("source").and_then(Value::as_str),
-            Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)
-        );
+        let src = ev.payload.get("source").and_then(Value::as_str);
+        let is_recovery_src = src == Some(FORK_RECOVERY_SOURCE);
+        let is_followup_src = src == Some(FORK_FOLLOWUP_SOURCE);
         let recovered_seq = ev
             .payload
             .get(META_RECOVERED_WAKE_SEQ)
@@ -566,9 +571,9 @@ impl RoleForkCoordinator {
             store.clone(), trunk_bare.to_string(), ev.payload.clone(), ev.actor.clone(),
             self.config.clone(), ev.seq,
         );
-        let (trunk, origin, fallback_thread, persisted, meta_threads, verified) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (trunk, origin, fallback_thread, persisted, meta_threads, verified, is_side_question) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let Some(t) = actor_get(&st_c, &tb_c)? else {
-                return Ok((None, Err(ForkSkipReason::RoleDisabled), None, PersistedForkState::None, BTreeSet::new(), None));
+                return Ok((None, Err(ForkSkipReason::RoleDisabled), None, PersistedForkState::None, BTreeSet::new(), None, false));
             };
             if (wake_seq > 0 && crate::activity::actor_fork_consumed_contains(&t, wake_seq))
                 || recovered_seq.is_some_and(|rs| crate::activity::actor_fork_consumed_contains(&t, rs))
@@ -580,12 +585,39 @@ impl RoleForkCoordinator {
                     PersistedForkState::Consumed { needs_trunk_record: false },
                     BTreeSet::new(),
                     None,
+                    false,
                 ));
             }
-            if is_replay_src || urgent {
-                return Ok((Some(t), Err(ForkSkipReason::InternalWake), None, PersistedForkState::None, BTreeSet::new(), None));
+            if is_recovery_src || urgent {
+                return Ok((Some(t), Err(ForkSkipReason::InternalWake), None, PersistedForkState::None, BTreeSet::new(), None, false));
             }
-            let orig = extract_wake_origin(&st_c, &pl_c, &ev_actor);
+            let followup_sq = is_followup_src
+                && resolve_single_payload_thread(&st_c, &pl_c)
+                    .is_some_and(|th| is_side_question_branch_id(&st_c, &th));
+            if is_followup_src && !followup_sq {
+                return Ok((Some(t), Err(ForkSkipReason::InternalWake), None, PersistedForkState::None, BTreeSet::new(), None, false));
+            }
+            let orig = if followup_sq {
+                let mut stripped = pl_c.clone();
+                if let Some(obj) = stripped.as_object_mut() {
+                    obj.remove("source");
+                }
+                let actor_bare = strip_agent_prefix(&ev_actor).trim();
+                let trusted_replay_actor = ev_actor == STORE_PRINCIPAL
+                    || actor_bare == tb_c
+                    || actor_get(&st_c, actor_bare)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| fork_parent_of_actor(&a))
+                        .is_some_and(|p| strip_agent_prefix(&p).trim() == tb_c);
+                let eff_actor = if trusted_replay_actor { STORE_PRINCIPAL } else { ev_actor.as_str() };
+                extract_wake_origin(&st_c, &stripped, eff_actor)
+            } else {
+                extract_wake_origin(&st_c, &pl_c, &ev_actor)
+            };
+            let is_sq = orig
+                .as_ref()
+                .is_ok_and(|(th, _)| is_side_question_branch_id(&st_c, th));
             let fb_thread = match &orig {
                 Ok((th, _)) => Some(th.clone()),
                 Err(_) if is_flywheel_source_reply_wake(&st_c, &pl_c) => {
@@ -614,7 +646,7 @@ impl RoleForkCoordinator {
             let ckpt = eligible
                 .then(|| verify_committed_checkpoint(&t, local_sess.as_ref()))
                 .flatten();
-            Ok((Some(t), orig, fb_thread, pstate, mth, ckpt))
+            Ok((Some(t), orig, fb_thread, pstate, mth, ckpt, is_sq))
         }).await.map_err(|e| e.to_string())??;
         let Some(trunk) = trunk else { return skip(ForkSkipReason::RoleDisabled) };
         match persisted {
@@ -624,7 +656,7 @@ impl RoleForkCoordinator {
             }
             _ => {}
         }
-        if is_replay_src {
+        if is_recovery_src || (is_followup_src && !is_side_question) {
             return skip(ForkSkipReason::InternalWake);
         }
         if urgent {
@@ -671,7 +703,7 @@ impl RoleForkCoordinator {
                 return Ok(WakeForkDecision::QueuedOnFork { fork_principal: fp.clone(), origin_thread });
             }
             let local_th = st.local_threads.get(trunk_bare);
-            if !(mid_turn_hint.unwrap_or(false) || local_th.is_some_and(|s| !s.is_empty()) || actor_meta_in_turn(&trunk)) {
+            if !(is_side_question || mid_turn_hint.unwrap_or(false) || local_th.is_some_and(|s| !s.is_empty()) || actor_meta_in_turn(&trunk)) {
                 return skip(ForkSkipReason::TrunkIdle);
             }
             if meta_threads.contains(&origin_thread) || local_th.is_some_and(|s| s.contains(&origin_thread)) {
@@ -697,7 +729,7 @@ impl RoleForkCoordinator {
             let fp = next_fork_principal(trunk_bare, st.counter);
             let (args, pending) = build_fork_spawn_args(
                 policy, &trunk, (&fp, &ckpt.turn_id, &ckpt.tape_path),
-                custom_cmd.as_deref(), (&origin_thread, origin_node.as_deref()), ev, now_ms,
+                custom_cmd.as_deref(), (&origin_thread, origin_node.as_deref(), is_side_question), ev, now_ms,
             );
             st.pending_launches.insert(fp.clone(), pending);
             st.active.insert(fp.clone(), ActiveFork {
@@ -1433,11 +1465,16 @@ pub fn format_fork_wake_prompt(
 
 fn build_fork_spawn_args(
     policy: &RoleForkPolicy, trunk: &Actor, (fork_principal, turn_id, tape_path): (&str, &str, &str),
-    custom_cmd: Option<&[String]>, (origin_thread, origin_node): (&str, Option<&str>),
+    custom_cmd: Option<&[String]>, (origin_thread, origin_node, read_only): (&str, Option<&str>, bool),
     wake: &StoreEvent, now_ms: i64,
 ) -> (AgentSpawnArgs, PendingForkLaunch) {
     let trunk_bare = strip_agent_prefix(&trunk.id).trim();
-    let prompt = format_fork_wake_prompt(wake, origin_thread, origin_node, trunk_bare, fork_principal, turn_id);
+    let base_prompt = format_fork_wake_prompt(wake, origin_thread, origin_node, trunk_bare, fork_principal, turn_id);
+    let boundary = read_only.then(|| format_side_question_boundary(origin_thread));
+    let prompt = match &boundary {
+        Some(b) => format!("{base_prompt}\n\n{b}"),
+        None => base_prompt.clone(),
+    };
     let spec_list = |k: &str| trunk.spec.get(k).and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
     let fork_arg = format!("{tape_path}@{turn_id}");
     let mut tags = BTreeSet::from([TAG_EPHEMERAL.to_string(), fork_of_tag(trunk_bare)]);
@@ -1463,13 +1500,21 @@ fn build_fork_spawn_args(
             (META_FORK_WAKE_SEQ.into(), json!(wake.seq)),
         ]);
     }
+    if read_only {
+        meta.insert(META_FORK_READ_ONLY.into(), json!(true));
+    }
     let mut env = policy.env.clone();
     env.remove(ENV_FORK_PREFIX_PATH);
+    env.remove(ENV_FORK_READ_ONLY);
     env.extend([
         (ENV_FORK_OF.into(), trunk_bare.into()), (ENV_FORK_PRINCIPAL.into(), fork_principal.into()),
         (ENV_FORK_TURN_ID.into(), turn_id.into()), (ENV_FORK_ORIGIN_THREAD.into(), origin_thread.into()),
         (ENV_SWARM_AGENT.into(), fork_principal.into()), ("IMP_SESSION_ID".into(), fork_principal.into()),
     ]);
+    if read_only {
+        env.insert(ENV_FORK_READ_ONLY.into(), "1".into());
+        env.insert("IMP_HEADLESS".into(), "1".into());
+    }
     if let Some(h) = derive_state_home_from_tape_path(Path::new(tape_path)) {
         env.entry("XDG_STATE_HOME".into()).or_insert_with(|| h.to_string_lossy().into_owned());
     }
@@ -1480,7 +1525,14 @@ fn build_fork_spawn_args(
     tail_args.extend(["--fork".into(), fork_arg]);
     let (cmd, extra_args) = match custom_cmd {
         Some(base) => {
-            env.insert("IMP_PROMPT".into(), truncate_preview_chars(&prompt, MAX_ENV_PROMPT_BYTES).0);
+            let env_prompt = match &boundary {
+                Some(b) => {
+                    let cap = MAX_ENV_PROMPT_BYTES.saturating_sub(b.len() + 2);
+                    format!("{}\n\n{b}", truncate_preview_chars(&base_prompt, cap).0)
+                }
+                None => truncate_preview_chars(&prompt, MAX_ENV_PROMPT_BYTES).0,
+            };
+            env.insert("IMP_PROMPT".into(), env_prompt);
             (Some(base.iter().cloned().chain(tail_args).collect()), Vec::new())
         }
         None => {
@@ -2020,4 +2072,403 @@ pub(crate) fn load_fork_prefix_snapshot_for_actor(actor: Option<&Actor>) -> Opti
     let turn_id = std::env::var(ENV_FORK_TURN_ID).ok().and_then(|v| trimmed(Some(&v)))
         .or_else(|| actor.and_then(|a| trimmed(a.meta.get(META_FORKED_FROM_TURN_ID).and_then(Value::as_str))))?;
     load_fork_prefix_snapshot(Path::new(&path), &trunk, &turn_id).ok()
+}
+
+fn env_flag_true(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
+pub(crate) fn read_only_fork_env_branch() -> Option<String> {
+    env_flag_true(ENV_FORK_READ_ONLY).then(|| {
+        std::env::var(ENV_FORK_ORIGIN_THREAD)
+            .ok()
+            .and_then(|v| trimmed(Some(&v)))
+            .unwrap_or_default()
+    })
+}
+
+/// Formats the tail-only `/btw` boundary reminder appended after the wake/user message so
+/// `system_prompt`, `tool_specs`, and prior turns stay byte-identical for prompt-cache reuse.
+pub fn format_side_question_boundary(branch_id: &str) -> String {
+    let bid = branch_id.trim();
+    format!(
+        "{SIDE_QUESTION_BOUNDARY_TAG} This is an isolated, read-only /btw side-question turn on \
+         thread '{bid}'. Answer ONLY this side question; do NOT continue, resume, or mutate parent \
+         tasks or work. Use only read-only inspection tools (for example \
+         store_conversation(thread_id=\"{bid}\", include_ancestors=true) for parent context up to \
+         the fork cutoff). All mutating, shell, task-edit, spawn, send, and interactive approval \
+         or input tools are blocked. Reply strictly via \
+         store_reply(thread_id=\"{bid}\", body=..., waiting_on=[]) with no `to`, `node_id`, \
+         `channel`, or `store`."
+    )
+}
+
+fn is_absent_or_empty_str(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn is_absent_or_empty_array(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Fail-closed tool-call guard for read-only `/btw` side-question turns.
+/// Permits `DoorClass::Read` inspection tools (excluding interactive `get_input`,
+/// `request_tool_access`, and `wait` with `commands`) plus `store_reply` scoped strictly to
+/// `branch_id` with empty `waiting_on` and no cross-thread/cross-store routing fields.
+pub fn check_side_question_tool_call(
+    branch_id: &str,
+    tool_name: &str,
+    door: DoorClass,
+    args: &Value,
+) -> Result<(), String> {
+    let name = tool_name.trim();
+    let bid = branch_id.trim();
+    let deny = |why: &str| {
+        Err(format!("read-only /btw side-question turn denied tool '{name}': {why}"))
+    };
+    if name == "store_reply" {
+        if bid.is_empty() {
+            return deny("missing side-question branch_id");
+        }
+        let Some(obj) = args.as_object() else {
+            return deny("store_reply arguments must be an object");
+        };
+        let tid = obj.get("thread_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if tid != bid {
+            return deny(&format!("store_reply must target strictly thread_id='{bid}'"));
+        }
+        if !is_absent_or_empty_array(obj.get("waiting_on")) {
+            return deny("store_reply waiting_on must be empty");
+        }
+        if !is_absent_or_empty_array(obj.get("to")) {
+            return deny("store_reply to must be empty");
+        }
+        if !is_absent_or_empty_str(obj.get("node_id"))
+            || !is_absent_or_empty_str(obj.get("channel"))
+        {
+            return deny("store_reply may not set node_id or channel");
+        }
+        let store_ok = match obj.get("store") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty() || s.trim() == DEFAULT_STORE_ALIAS,
+            Some(_) => false,
+        };
+        if !store_ok {
+            return deny("store_reply may not target another store");
+        }
+        if !matches!(obj.get("side_question"), None | Some(Value::Null) | Some(Value::Bool(false)))
+            || !is_absent_or_empty_str(obj.get("branch_id"))
+            || !is_absent_or_empty_array(obj.get("attachments"))
+        {
+            return deny("store_reply may not set side_question, branch_id, or attachments");
+        }
+        return Ok(());
+    }
+    if matches!(name, "get_input" | "request_tool_access") {
+        return deny("interactive input and approval tools are disabled");
+    }
+    if door != DoorClass::Read {
+        return deny(&format!("only read-only tools are permitted (got door={})", door.as_str()));
+    }
+    if name == "wait" && !is_absent_or_empty_array(args.get("commands")) {
+        return deny("wait commands are disabled");
+    }
+    Ok(())
+}
+
+fn fork_header_thread(payload: &Value) -> Option<String> {
+    let first = payload.get("user_input").and_then(Value::as_str)?.trim_start().lines().next()?;
+    let rest = first.strip_prefix(FORK_WAKE_PREFIX)?;
+    rest.split_whitespace().find_map(|tok| trimmed(tok.strip_prefix("thread=")))
+}
+
+pub(crate) fn side_question_thread_for_payload(store: &Store, payload: &Value) -> Option<String> {
+    extract_turn_active_threads(store, payload)
+        .into_iter()
+        .find(|t| is_side_question_branch_id(store, t))
+}
+
+fn resolve_turn_side_question_thread(
+    store: &Store,
+    bare: &str,
+    payload: &Value,
+    is_inproc_child: bool,
+) -> Option<String> {
+    if !is_inproc_child {
+        if let Some(bid) = read_only_fork_env_branch() {
+            return Some(bid);
+        }
+    }
+    let actor = actor_get(store, bare).ok().flatten();
+    if let Some(ref a) = actor {
+        if a.meta.get(META_FORK_READ_ONLY).and_then(Value::as_bool) == Some(true) {
+            return Some(
+                trimmed(a.meta.get(META_FORK_ORIGIN_THREAD).and_then(Value::as_str))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    let is_fork = (!is_inproc_child && is_fork_process_env())
+        || actor.as_ref().is_some_and(is_fork_actor);
+    if !is_inproc_child {
+        if let Some(ot) = std::env::var(ENV_FORK_ORIGIN_THREAD).ok().and_then(|v| trimmed(Some(&v))) {
+            if is_side_question_branch_id(store, &ot) {
+                return Some(ot);
+            }
+        }
+    }
+    side_question_thread_for_payload(store, payload).or_else(|| {
+        is_fork
+            .then(|| fork_header_thread(payload))
+            .flatten()
+            .filter(|t| is_side_question_branch_id(store, t))
+    })
+}
+
+#[derive(Clone, Debug)]
+struct SideQuestionTurn {
+    branch_id: String,
+    reminder_injected: bool,
+}
+
+/// Shared per-actor `/btw` side-question turn state installed once in [`Context::extensions`].
+#[derive(Clone, Default)]
+pub(crate) struct SideQuestionGuard {
+    active: Arc<Mutex<BTreeMap<String, SideQuestionTurn>>>,
+}
+
+impl SideQuestionGuard {
+    pub(crate) fn active_branch(&self, actor_id: &str) -> Option<String> {
+        let key = agent_principal(actor_id);
+        impromptu_core::lock_or_recover(&self.active)
+            .get(&key)
+            .map(|t| t.branch_id.clone())
+    }
+
+    pub(crate) fn active_for_ctx(ctx: Option<&Context>, fallback: &str) -> Option<String> {
+        let is_child = ctx.is_some_and(|c| c.trusted().contains_key("spawn_id"));
+        let bare = guard_actor_bare(ctx, fallback);
+        ctx.and_then(|c| c.extensions.get::<Self>())
+            .and_then(|g| g.active_branch(&bare))
+            .or_else(|| (!is_child).then(read_only_fork_env_branch).flatten())
+    }
+
+    fn set(&self, bare: &str, turn: Option<SideQuestionTurn>) {
+        let key = agent_principal(bare);
+        let mut map = impromptu_core::lock_or_recover(&self.active);
+        match turn {
+            Some(t) => { map.insert(key, t); }
+            None => { map.remove(&key); }
+        }
+    }
+
+    fn take_pending_reminder(&self, bare: &str) -> Option<String> {
+        let key = agent_principal(bare);
+        let mut map = impromptu_core::lock_or_recover(&self.active);
+        let entry = map.get_mut(&key)?;
+        if entry.reminder_injected {
+            return None;
+        }
+        entry.reminder_injected = true;
+        Some(entry.branch_id.clone())
+    }
+}
+
+fn guard_actor_bare(ctx: Option<&Context>, fallback: &str) -> String {
+    let from_ctx = ctx.and_then(|c| {
+        let t = c.trusted();
+        t.get("spawn_id")
+            .or_else(|| t.get("principal"))
+            .and_then(Value::as_str)
+            .and_then(|s| trimmed(Some(s)))
+    });
+    strip_agent_prefix(from_ctx.as_deref().unwrap_or(fallback)).trim().to_string()
+}
+
+fn lookup_tool_door_fail_closed(ctx: Option<&Context>, name: &str) -> DoorClass {
+    ctx.and_then(|c| c.funcs.iter().find(|f| f.is_tool() && f.name == name))
+        .map_or(DoorClass::TwoWay, FuncToolExt::door)
+}
+
+struct SideQuestionAuthorizer {
+    inner: Arc<dyn ToolAuthorizer>,
+    guard: SideQuestionGuard,
+    actor_bare: String,
+}
+
+impl ToolAuthorizer for SideQuestionAuthorizer {
+    fn filter_tool_names(&self, s: &TurnState, d: &BTreeMap<String, DoorClass>) -> Option<Vec<String>> {
+        self.inner.filter_tool_names(s, d)
+    }
+    fn filter_visible_tool_names(&self, s: &TurnState, d: &BTreeMap<String, DoorClass>) -> Option<Vec<String>> {
+        self.inner.filter_visible_tool_names(s, d)
+    }
+    fn check_call<'a>(&'a self, s: &'a TurnState, c: &'a ToolCall, d: DoorClass) -> RefFut<'a, Result<(), String>> {
+        if let Some(bid) = self.guard.active_branch(&self.actor_bare).or_else(read_only_fork_env_branch) {
+            if let Err(err) = check_side_question_tool_call(&bid, &c.name, d, &c.args) {
+                return Box::pin(async move { Err(err) });
+            }
+        }
+        self.inner.check_call(s, c, d)
+    }
+    fn check_call_dry_run<'a>(&'a self, s: &'a TurnState, c: &'a ToolCall, d: DoorClass) -> RefFut<'a, Result<(), String>> {
+        if let Some(bid) = self.guard.active_branch(&self.actor_bare).or_else(read_only_fork_env_branch) {
+            if let Err(err) = check_side_question_tool_call(&bid, &c.name, d, &c.args) {
+                return Box::pin(async move { Err(err) });
+            }
+        }
+        self.inner.check_call_dry_run(s, c, d)
+    }
+}
+
+pub(crate) fn wrap_side_question_authorizer(ctx: &mut Context, guard: &SideQuestionGuard, principal: &str) {
+    if let Some(existing) = ctx.extensions.get::<Arc<dyn ToolAuthorizer>>() {
+        let wrapped: Arc<dyn ToolAuthorizer> = Arc::new(SideQuestionAuthorizer {
+            inner: Arc::clone(&existing),
+            guard: guard.clone(),
+            actor_bare: strip_agent_prefix(principal).trim().to_string(),
+        });
+        ctx.extensions.insert(wrapped);
+    }
+}
+
+async fn handle_side_question_guard(
+    guard: SideQuestionGuard,
+    default_store: Store,
+    fallback: String,
+    inp: Input,
+) -> Result<Output, String> {
+    let ctx = inp.ctx.as_deref();
+    let is_child = ctx.is_some_and(|c| c.trusted().contains_key("spawn_id"));
+    let bare = guard_actor_bare(ctx, &fallback);
+    if bare.is_empty() {
+        return Ok(Output::default());
+    }
+    match inp.event.kind.as_str() {
+        "turn.start" => {
+            let store = ctx
+                .and_then(|c| c.extensions.get::<impromptu_store::AttachedStore>())
+                .map_or(default_store, |a| a.store.clone());
+            let pl = inp.event.payload.clone();
+            let bare_c = bare.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                resolve_turn_side_question_thread(&store, &bare_c, &pl, is_child)
+            })
+            .await
+            .map_err(|e| format!("side-question guard lookup failed: {e}"))?;
+            let turn = found.map(|branch_id| {
+                let boundary = format_side_question_boundary(&branch_id);
+                let already = inp
+                    .event
+                    .payload
+                    .get("user_input")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.trim_end().ends_with(&boundary));
+                SideQuestionTurn { branch_id, reminder_injected: already }
+            });
+            guard.set(&bare, turn);
+            Ok(Output::default())
+        }
+        "step.start" => {
+            let Some(bid) = guard.take_pending_reminder(&bare) else {
+                return Ok(Output::default());
+            };
+            Ok(Output::default().with_patch(StatePatch {
+                append_messages: vec![Message::user(format_side_question_boundary(&bid))],
+                ..Default::default()
+            }))
+        }
+        "step.done" => {
+            if env_flag_true("IMP_HEADLESS") {
+                return Ok(Output::default());
+            }
+            let Some(bid) = guard
+                .active_branch(&bare)
+                .or_else(|| (!is_child).then(read_only_fork_env_branch).flatten())
+            else {
+                return Ok(Output::default());
+            };
+            let Some(c) = ctx else { return Ok(Output::default()); };
+            let Some(auth) = c.extensions.get::<Arc<dyn ToolAuthorizer>>() else {
+                return Ok(Output::default());
+            };
+            let calls_val = inp
+                .event
+                .payload
+                .get("calls")
+                .or_else(|| inp.event.payload.pointer("/reply/calls"))
+                .and_then(Value::as_array);
+            let Some(calls) = calls_val else { return Ok(Output::default()); };
+            let st = c.turn_state();
+            for raw in calls {
+                let Ok(tc) = serde_json::from_value::<ToolCall>(raw.clone()) else { continue };
+                let door = lookup_tool_door_fail_closed(Some(c), &tc.name);
+                let Err(deny) = check_side_question_tool_call(&bid, &tc.name, door, &tc.args) else {
+                    continue;
+                };
+                if let Err(reason) = auth.check_call_dry_run(&st, &tc, door).await {
+                    if reason.contains("interactive confirmation")
+                        || reason.contains("explicit confirmation")
+                    {
+                        return Err(deny);
+                    }
+                }
+            }
+            Ok(Output::default())
+        }
+        "tool.call" => {
+            let Some(bid) = guard
+                .active_branch(&bare)
+                .or_else(|| (!is_child).then(read_only_fork_env_branch).flatten())
+            else {
+                return Ok(Output::default());
+            };
+            let name = inp.event.payload.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = inp.event.payload.get("args").unwrap_or(&Value::Null);
+            let door = lookup_tool_door_fail_closed(ctx, name);
+            check_side_question_tool_call(&bid, name, door, args)?;
+            Ok(Output::default())
+        }
+        "turn.error" | "turn.done" => {
+            guard.set(&bare, None);
+            Ok(Output::default())
+        }
+        _ => Ok(Output::default()),
+    }
+}
+
+/// Idempotently installs the fail-closed `/btw` side-question read-only guard on `ctx`.
+pub(crate) fn install_side_question_guard(
+    ctx: &mut Context,
+    store: Store,
+    fallback_principal: &str,
+) -> SideQuestionGuard {
+    if let Some(existing) = ctx.extensions.get::<SideQuestionGuard>() {
+        return (*existing).clone();
+    }
+    let guard = SideQuestionGuard::default();
+    ctx.extensions.insert(guard.clone());
+    let g = guard.clone();
+    let fb = fallback_principal.to_string();
+    ctx.func(
+        Func::on(
+            "actor_bridge.side_question_guard",
+            ["turn.start", "step.start", "step.done", "tool.call", "turn.error", "turn.done"],
+            move |inp, _| {
+                handle_side_question_guard(g.clone(), store.clone(), fb.clone(), inp)
+            },
+        )
+        .with_priority(i32::MIN),
+    );
+    guard
 }

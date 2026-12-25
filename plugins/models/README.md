@@ -40,6 +40,15 @@ and normalized Store catalog/quota ORM (`models`, `quota_profiles`,
     (`[models].cmd`, `"echo"`, virtual-model routing, `advisor`, `CatalogDelta`
     callbacks) and `quota_guard`, plus `[[objects]]` omnibox projection for
     `models`. Gemini Developer API transport lives in peer `plugins/gemini/`.
+-   **Shared-Slot Quota UI (`ui/`)**: `models.quota` (`/?view=quota`) scopes
+    exclusively to shared-slot / guardrail pools (`scopeCategory ===
+    'shared-slot'`, excluding non-slot `pool_kind = 'model'` pools and
+    normalizing legacy `?tab=models` / `?scope=models` links to `tab=slots`),
+    pairing compact 5-metric slot cards with an interactive historical
+    `<imp-plot>` (`5m`/`1h`/`6h`/`24h`/`7d`, `QPS`/`Input`/`Uncached`/`Output`/
+    `Total`, lazily hydrated via `GET /api/usage/series?slots_only=1`), docked
+    `models.quota_detail`, `models.quota_pill`, and `/model` +
+    `models.set_default` (model routing stays in Settings).
 -   **Build & Tests (`BUILD`, `Cargo.toml`, `tests/`)**: Library target
     `:impromptu_models`, binary `:impromptu-models`, integration/RPC/Store tests
     (`tests/models_test.rs`, `tests/quota_test.rs`, `tests/wire_test.rs`,

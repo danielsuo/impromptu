@@ -1449,6 +1449,10 @@ pub fn wire_store_agent_lifecycle(
         );
     }
 
+    if let (Some(primary), Some(p)) = (pri, primary_principal.as_ref()) {
+        let _ = crate::role_fork::install_side_question_guard(ctx, primary.store.clone(), p);
+    }
+
     let life_stores = wired.clone();
     let life_cursors = Arc::clone(&cursors);
     let life_turn_active = Arc::clone(&turn_active);
@@ -2249,6 +2253,9 @@ async fn run_fork_aware_watcher(
                             out_batch.push(sev);
                         }
                     }
+                    ForkSuppress::DeferTurn(turn_ev) => {
+                        out_batch.push(*turn_ev);
+                    }
                     ForkSuppress::HoldForFork => {
                         if let (Some(ref cursor), true) = (&spec.cursor, seq > 0) {
                             cursor.hold_for_fork(seq);
@@ -2306,8 +2313,69 @@ const EVENT_KIND_INTERRUPT: &str = "interrupt";
 
 enum ForkSuppress {
     Deliver { priority: i32 },
+    DeferTurn(Box<Event>),
     HoldForFork,
     AckNow,
+}
+
+fn build_deferred_store_turn_event(ev: &StoreEvent, raw_alias: &str, priority: i32) -> Event {
+    let alias = opt_trimmed(Some(raw_alias));
+    let d = ev.payload.as_str().map_or_else(|| ev.payload.to_string(), str::to_string);
+    let text = match alias {
+        Some(ref a) => format!(
+            "[store:{a} seq={} kind={} by {} target={}] {d}",
+            ev.seq, ev.kind, ev.actor, ev.target
+        ),
+        None => format!(
+            "[store seq={} kind={} by {} target={}] {d}",
+            ev.seq, ev.kind, ev.actor, ev.target
+        ),
+    };
+    let source = alias.as_deref().map_or_else(
+        || format!("store:{}", ev.target),
+        |a| format!("store:{a}:{}", ev.target),
+    );
+    let mut pl = json!({
+        "source": source,
+        "text": text,
+        "turn": true,
+        "seq": ev.seq,
+        "kind": ev.kind,
+        "actor": ev.actor,
+        "target": ev.target,
+        "payload": ev.payload,
+    });
+    if let Some(ref a) = alias {
+        pl["store"] = json!(a);
+        pl["store_alias"] = json!(a);
+    }
+    let out = Event::new(DEFAULT_STORE_EVENT_KIND, pl);
+    if priority > out.priority { out.with_priority(priority) } else { out }
+}
+
+async fn maybe_defer_side_question_steer(
+    spec: &ForkAwareWatcherSpec,
+    ev: &Event,
+    sev: &StoreEvent,
+    priority: i32,
+) -> Option<ForkSuppress> {
+    if ev.kind != STEER_EVENT_KIND {
+        return None;
+    }
+    let st = spec.store.clone();
+    let pl = sev.payload.clone();
+    let is_sq = tokio::task::spawn_blocking(move || {
+        crate::role_fork::side_question_thread_for_payload(&st, &pl).is_some()
+    })
+    .await
+    .unwrap_or(false);
+    is_sq.then(|| {
+        ForkSuppress::DeferTurn(Box::new(build_deferred_store_turn_event(
+            sev,
+            &spec.alias,
+            priority,
+        )))
+    })
 }
 
 async fn load_store_event_by_seq(store: &Store, seq: u64) -> Option<StoreEvent> {
@@ -2527,6 +2595,9 @@ async fn should_suppress_for_fork(
     };
     let effective_prio = if ev.kind == DEFAULT_STORE_EVENT_KIND { priority } else { 0 };
     let Some(bridge) = bridge_opt else {
+        if let Some(deferred) = maybe_defer_side_question_steer(spec, ev, &sev, priority).await {
+            return deferred;
+        }
         return ForkSuppress::Deliver { priority: effective_prio };
     };
     match bridge.decide_self_wake(&sev).await {
@@ -2557,6 +2628,9 @@ async fn should_suppress_for_fork(
             ForkSuppress::HoldForFork
         }
         Ok(WakeForkDecision::DeliverToTrunk { reason }) => {
+            if let Some(deferred) = maybe_defer_side_question_steer(spec, ev, &sev, priority).await {
+                return deferred;
+            }
             if ev.kind == STEER_EVENT_KIND && tracks_mid_turn_trunk_thread(reason, &sev) {
                 let epoch = bridge.role_fork.local_turn_epoch(self_canon);
                 if turn_active.load(Ordering::Acquire) {
@@ -2579,14 +2653,22 @@ async fn should_suppress_for_fork(
         }
         Err(err) => {
             eprintln!("[role_fork] watcher wake routing failed for {self_canon}: {err}");
-            claim_trunk_or_ack(
+            let res = claim_trunk_or_ack(
                 &bridge,
                 self_canon,
                 sev.seq,
                 ForkSkipReason::ActiveThreadConflict,
                 effective_prio,
             )
-            .await
+            .await;
+            if matches!(res, ForkSuppress::Deliver { .. }) {
+                if let Some(deferred) =
+                    maybe_defer_side_question_steer(spec, ev, &sev, priority).await
+                {
+                    return deferred;
+                }
+            }
+            res
         }
     }
 }
@@ -3450,6 +3532,41 @@ mod tests {
             .await,
             ForkSuppress::Deliver { .. }
         ));
+
+        // Mid-turn fallback wake on a `/btw` side-question branch defers to a standalone
+        // turn-triggering `store.event` instead of steering into the active parent turn.
+        let btw = crate::conversation::reply_in_store(
+            &store,
+            &Caller::new("human:owner"),
+            crate::conversation::ReplyReq {
+                body: "Mid-turn fallback aside?".into(),
+                side_question: true,
+                branch_id: Some("branch-defer-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let w_sq = emit(&btw.message.id, false);
+        let sq_steer = build_mid_turn_preview_event(&w_sq, Some("default"));
+        for s in [&fail_slot, &RoleForkWatcherSlot::default()] {
+            let ForkSuppress::DeferTurn(turn_ev) = should_suppress_for_fork(
+                &spec,
+                s,
+                "agent:lead",
+                &sq_steer,
+                &turn_active,
+                0,
+                &stop,
+            )
+            .await
+            else {
+                panic!("expected DeferTurn for mid-turn /btw fallback steer");
+            };
+            assert_eq!(turn_ev.kind, DEFAULT_STORE_EVENT_KIND);
+            assert_eq!(turn_ev.payload["turn"], true);
+            assert_eq!(turn_ev.payload["seq"], w_sq.seq);
+            assert_eq!(turn_ev.priority, WAKE_PRIORITY_HUMAN);
+        }
 
         std::fs::write(gate.join("release"), "go").unwrap();
         handle.shutdown_all().await;

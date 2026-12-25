@@ -1089,7 +1089,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         leadingIcon: 'play',
         testId: 'try-demo-btn',
       }),
-      el(doc, 'span', 'imp-za-dock-hint', 'Offline · nothing saved'),
+      el(doc, 'span', 'imp-za-dock-hint', 'Offline · local sample store'),
     );
     dock.append(
       dockStart,

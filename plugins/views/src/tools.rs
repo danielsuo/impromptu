@@ -705,7 +705,7 @@ pub fn build_views_tools(slot: &ViewsStoreSlot) -> Vec<Func> {
         tools.push(finalize_tool(
             Func::tool_typed(
                 TOOL_VIEW_INSTANCE_LIST,
-                "List placed View Instances filtered by class, workspace, surface, or lifecycle (read-only).",
+                "List placed View Instances filtered by class, workbench, surface, or lifecycle (read-only).",
                 move |req: ViewInstanceListReq, _inp: Input| {
                     let s = s.clone();
                     run_blocking_tool(move || {
@@ -723,7 +723,7 @@ pub fn build_views_tools(slot: &ViewsStoreSlot) -> Vec<Func> {
         tools.push(finalize_tool(
             Func::tool_typed(
                 TOOL_VIEW_INSTANCE_CREATE,
-                "Instantiate or clone a View Instance on a target workspace/surface with schema-validated param_values and cycle-checked link_bindings.",
+                "Instantiate or clone a View Instance on a target workbench/surface with schema-validated param_values and cycle-checked link_bindings.",
                 move |req: ViewInstanceCreateReq, inp: Input| {
                     let s = s.clone();
                     run_blocking_tool(move || {

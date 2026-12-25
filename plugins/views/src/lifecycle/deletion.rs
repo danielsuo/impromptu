@@ -42,11 +42,11 @@ impl ViewsEngine {
                     id: inst.id.clone(),
                     owner: inode.owner.clone(),
                     surface: inst.surface,
-                    workspace_id: inst.placement.workspace_id.clone(),
-                    workspace_scope: inst
+                    workbench_id: inst.placement.workbench_id.clone(),
+                    workbench_scope: inst
                         .placement
-                        .workspace_scope
-                        .unwrap_or(WorkspaceScope::Personal),
+                        .workbench_scope
+                        .unwrap_or(WorkbenchScope::Personal),
                     pinned: inst.placement.pinned,
                     lifecycle: inst.lifecycle,
                     page_slug: inst.placement.page_slug.clone(),
@@ -1765,7 +1765,11 @@ impl ViewsEngine {
             }
         }
 
-        // 6. Sweep pre-existing orphaned `view:*` tags, closed/deleted index tags, and dangling
+        // 6. Migrate legacy persisted `view_instance` placement fields and `view:workspace:*` tags
+        //    to canonical `workbench_id`/`workbench_scope` and `view:workbench:*` before sweeping.
+        self.migrate_legacy_view_instances(caller, privileged, &mut resp)?;
+
+        // 7. Sweep pre-existing orphaned `view:*` tags, closed/deleted index tags, and dangling
         //    cross-instance `link_bindings` / `follows_selection` edges idempotently.
         if privileged {
             self.sweep_orphaned_view_references(caller, ui_dir, &mut resp)?;

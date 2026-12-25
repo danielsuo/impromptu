@@ -11,7 +11,7 @@ use crate::flywheel_index::EncodedPayload;
 use crate::multistore::{extract_store_id_param, resolve_target_store};
 use crate::server::{
     blocking, build_private_weak_etag_response, compute_viewer_etag_scope, req_str,
-    weak_content_etag, ApiErr, AppState,
+    ApiErr, AppState,
 };
 use crate::services::{db_file_stamp, rw_read, rw_write, DbFileStamp};
 use axum::body::Bytes;
@@ -343,7 +343,6 @@ pub(crate) struct FeedHeadCacheKey {
 
 #[derive(Clone)]
 pub(crate) struct FeedHeadCachedResponse {
-    pub(crate) etag: String,
     pub(crate) payload: EncodedPayload,
 }
 
@@ -934,27 +933,13 @@ impl FeedHeadCache {
         let post_meta = store.sync_meta().ok();
         let raw = Bytes::from(serde_json::to_vec(&val).map_err(|e| internal_err(e.to_string()))?);
         let gzip = crate::asset_pack::gzip_bytes(&raw, flate2::Compression::default());
-        if let Some(obj) = val.as_object_mut() {
-            obj.remove("head_ts");
-        }
-        let etag_bytes = serde_json::to_vec(&val).map_err(|e| internal_err(e.to_string()))?;
-        let (store_uid, schema_ver, cacheable_pre) = match (pre_meta, post_meta) {
+        let (schema_ver, cacheable_pre) = match (pre_meta, post_meta) {
             (Some(pre), Some(post)) if pre.store_uid == post.store_uid => {
-                (pre.store_uid.clone(), post.schema_version, Some(pre))
+                (post.schema_version, Some(pre))
             }
-            (Some(pre), _) => (pre.store_uid, pre.schema_version, None),
-            (None, Some(post)) => (post.store_uid, post.schema_version, None),
-            (None, None) => (String::new(), 0, None),
+            _ => (0, None),
         };
-        let schema_str = schema_ver.to_string();
-        let etag = weak_content_etag(
-            "feed",
-            &key.viewer_scope,
-            &[&key.store_id, &store_uid, &schema_str],
-            &etag_bytes,
-        );
         let resp = FeedHeadCachedResponse {
-            etag,
             payload: EncodedPayload { raw, gzip },
         };
         #[cfg(test)]
@@ -1085,16 +1070,57 @@ pub(crate) async fn serve_cached_feed_head(
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
+    let table = match crate::rev_table::ensure_rev_table_fresh(st, &target, false, false).await {
+        Ok(tbl) => tbl,
+        Err(e) => return e.into_response(),
+    };
+    let norm_ch = normalize_requested_channel(channel);
+    let eff_ch = table.resolve_effective_channel(&norm_ch);
+    let domain_key = crate::rev_table::feed_domain(&eff_ch);
+    let include_read_markers = !crate::auth::is_http_untrusted(headers);
+    let lim_s = limit.to_string();
+    let qparams = [
+        ("ch", norm_ch.as_str()),
+        ("limit", lim_s.as_str()),
+        ("rxv", viewer.as_deref().unwrap_or("")),
+        ("rm", if include_read_markers { "1" } else { "0" }),
+    ];
+    let vdoms_rm = [domain_key.as_str(), "channels"];
+    let vdoms_plain = [domain_key.as_str()];
+    let spec = crate::rev_table::DomainRevQuery {
+        domain: &domain_key,
+        viewer_domains: if include_read_markers && viewer.is_some() {
+            &vdoms_rm
+        } else {
+            &vdoms_plain
+        },
+        params: &qparams,
+        fence_channel_registry: true,
+        ..crate::rev_table::DomainRevQuery::simple(&domain_key)
+    };
     let key = FeedHeadCacheKey {
         cache_scope: Arc::as_ptr(&st.read_cache) as usize,
-        store_path: target.store_path,
-        store_id: target.store_id,
-        channel: normalize_requested_channel(channel),
+        store_path: target.store_path.clone(),
+        store_id: target.store_id.clone(),
+        channel: norm_ch.clone(),
         limit,
         stale_after_secs: st.cfg.stale_after_secs,
         viewer_scope: compute_viewer_etag_scope(&st.cfg, headers, auth_ref),
-        viewer_actor: viewer,
-        include_read_markers: !crate::auth::is_http_untrusted(headers),
+        viewer_actor: viewer.clone(),
+        include_read_markers,
+    };
+    let (_table, stamp) = match crate::rev_table::precheck_domain_rev(
+        st, &target, method, headers, auth_ref, &spec,
+    )
+    .await
+    {
+        Ok(crate::rev_table::DomainRevCheck::NotModified(resp)) => {
+            #[cfg(test)]
+            global_feed_head_cache().bump_stat(&key, |s| s.fast_hits += 1);
+            return resp;
+        }
+        Ok(crate::rev_table::DomainRevCheck::Proceed { table, stamp }) => (table, stamp),
+        Err(e) => return e.into_response(),
     };
     match global_feed_head_cache()
         .get_or_build(key, target.store)
@@ -1103,7 +1129,7 @@ pub(crate) async fn serve_cached_feed_head(
         Ok(hit) => build_private_weak_etag_response(
             method,
             headers,
-            hit.etag,
+            stamp.etag,
             hit.payload.raw,
             hit.payload.gzip,
         ),

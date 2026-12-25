@@ -90,6 +90,7 @@ export interface MessageRootRef {
 
 /** Minimal non-message Store node record used when walking linked tasks/reviews. */
 export interface NodeLookupRef {
+  readonly tags?: readonly string[];
   readonly body?: unknown;
   readonly deleted?: unknown;
 }
@@ -500,6 +501,11 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
           targetCache.set(start, null);
           return null;
         }
+        if (node.tags?.includes('branch')) {
+          const hit: ResolvedTarget = { messageId: curId, rootId: curId };
+          targetCache.set(start, hit);
+          return hit;
+        }
         const b = asObj(node.body);
         if (b) {
           const bodyThread = normalizeNodeRef(b['thread_id'] ?? b['threadId']);
@@ -597,7 +603,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
     }
     if (!wakeable) continue;
 
-    const handle = rawHandle;
+    const handle = forkParent && meta?.['fork_read_only'] === true ? forkParent : rawHandle;
     const canonicalId = `agent:${rawHandle}`;
     const isReviewer = hasRole(node, body, meta, spec, rawHandle, 'reviewer')
       || (forkParent !== null && hasRole(node, body, meta, spec, forkParent, 'reviewer'));
@@ -806,7 +812,7 @@ export const THREAD_READ_STORAGE_KEY = 'swarm.thread.read' as const;
 export const MAX_TRACKED_THREADS = 512;
 
 /** Upper bound on same-`seq` message IDs retained per cursor before promoting to a floor. */
-export const MAX_THREAD_HEAD_IDS = 32;
+const MAX_THREAD_HEAD_IDS = 32;
 
 // Matches `graph.ts` `MONOTONIC_SEQ_MAX` to distinguish monotonic `body.seq` from epoch-ms timestamps.
 const THREAD_MONOTONIC_SEQ_MAX = 1e11;

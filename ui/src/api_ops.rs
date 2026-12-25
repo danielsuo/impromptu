@@ -1189,6 +1189,9 @@ fn reject_if_builtin_plugin(store: &crate::Store, name: &str) -> Result<(), ApiE
 
 pub(crate) async fn handle_get_plugins(
     State(state): State<AppState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let store_id = plugin_store_param(&q)?;
@@ -1203,41 +1206,18 @@ pub(crate) async fn handle_get_plugins(
             )));
         }
     }
-    let target = resolve_target_store(&state, store_id.as_deref())?;
-    let cfg_path = state.cfg.config_path.clone();
-    let roots = state.cfg.plugin_roots.clone();
-    let builtin_roots = state.cfg.builtin_plugin_roots.clone();
-    let statuses = state.plugin_host.statuses();
-    let lock_held = state.plugin_host.lock_held();
-    let active_id = state.active.borrow().store_id.clone();
-    let include_store_inproc = scope_filter.as_deref() == Some("store");
-    let (mut rows, mut graph) = blocking(move || {
-        let records = crate::plugins::seed_and_list_plugins_with_builtins(
-            &target.store,
-            cfg_path.as_deref(),
-            &roots,
-            &builtin_roots,
-        )?;
-        let merge_runtime = target.store_id == active_id;
-        Ok(crate::plugin_graph::build_enriched_plugins_and_graph_with_store(
-            Some(&target.store),
-            &records,
-            cfg_path.as_deref(),
-            &statuses,
-            lock_held,
-            merge_runtime,
-            include_store_inproc,
-        ))
-    })
-    .await?;
-    if let Some(ref sc) = scope_filter {
-        filter_plugin_rows_by_scope(&mut rows, sc);
-        filter_plugin_graph(&mut graph, Some(sc.as_str()), false);
-    }
-    Ok(json_ok(
-        StatusCode::OK,
-        json!({ "ok": true, "plugins": rows, "graph": graph, "lock_held": lock_held }),
-    ))
+    crate::rev_table::serve_plugins_cached(
+        &state, (&method, &headers, auth.as_ref().map(|e| &e.0)), store_id.as_deref(), scope_filter,
+    ).await
+}
+
+pub(crate) fn apply_plugins_scope_filter(
+    mut rows: Value,
+    mut graph: crate::plugin_graph::PluginGraphPayload,
+    scope: Option<&str>,
+) -> (Value, crate::plugin_graph::PluginGraphPayload) {
+    if let Some(sc) = scope { filter_plugin_rows_by_scope(&mut rows, sc); filter_plugin_graph(&mut graph, Some(sc), false); }
+    (rows, graph)
 }
 
 pub(crate) async fn handle_post_plugins(

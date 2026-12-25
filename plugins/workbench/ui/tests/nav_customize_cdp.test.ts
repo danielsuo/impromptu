@@ -620,7 +620,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       slug: 'nav-ops', title: 'Nav Ops', paradigm: 'imp.markdown@1', spec: { title: 'Ops', content: 'Hello' },
     });
     const created = await apiJson('POST', '/api/views/instances', {
-      class_id: 'vc_nav-ops', workspace_id: 'default', surface: 'page', page_slug: 'v_nav-ops', page_nav: 'none',
+      class_id: 'vc_nav-ops', workbench_id: 'default', surface: 'page', page_slug: 'v_nav-ops', page_nav: 'none',
     });
     const instId = String((created['instance'] as Record<string, unknown>)['id']);
     await ev(`await window.__impWorkbench.refreshPluginManifest();`);

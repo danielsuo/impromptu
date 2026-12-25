@@ -12,7 +12,7 @@ use crate::model::{
     NODE_KIND_VIEW_REVISION, NODE_KIND_VIEW_ROLLUP, NODE_KIND_VIEW_SAVED_FILTER,
     TAG_PREFIX_VIEW_CLASS, TAG_PREFIX_VIEW_COLLECTION, TAG_PREFIX_VIEW_INSTANCE,
     TAG_PREFIX_VIEW_SLUG, TAG_PREFIX_VIEW_SURFACE, TAG_PREFIX_VIEW_TARGET,
-    TAG_PREFIX_VIEW_WORKSPACE,
+    TAG_PREFIX_VIEW_WORKBENCH,
 };
 use crate::validate::{is_mutating_capability, PROTECTED_DOMAIN_KINDS};
 use impromptu_store::{
@@ -479,6 +479,37 @@ impl TypedNode for ViewRevisionBody {
     }
 }
 
+pub(crate) const LEGACY_PLACEMENT_WORKSPACE_ID: &str = "workspace_id";
+pub(crate) const LEGACY_PLACEMENT_WORKSPACE_SCOPE: &str = "workspace_scope";
+
+/// Returns `true` when a persisted `view_instance` body still carries pre-rename
+/// `placement.workspace_id` or `placement.workspace_scope` keys.
+pub(crate) fn has_legacy_instance_placement(body: &Value) -> bool {
+    body.get("placement")
+        .and_then(Value::as_object)
+        .is_some_and(|pl| {
+            pl.contains_key(LEGACY_PLACEMENT_WORKSPACE_ID)
+                || pl.contains_key(LEGACY_PLACEMENT_WORKSPACE_SCOPE)
+        })
+}
+
+/// Rewrites pre-rename `placement.{workspace_id,workspace_scope}` into canonical
+/// `workbench_id`/`workbench_scope` at the persisted-Store read boundary. Canonical keys
+/// always win when present (including `null` or malformed values, failing closed).
+fn normalize_legacy_instance_placement(body: &mut Value) {
+    let Some(pl) = body.get_mut("placement").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (legacy, canonical) in [
+        (LEGACY_PLACEMENT_WORKSPACE_ID, "workbench_id"),
+        (LEGACY_PLACEMENT_WORKSPACE_SCOPE, "workbench_scope"),
+    ] {
+        if let Some(old) = pl.remove(legacy) {
+            pl.entry(canonical).or_insert(old);
+        }
+    }
+}
+
 impl TypedNode for ViewInstanceBody {
     const KIND: &'static str = NODE_KIND_VIEW_INSTANCE;
 
@@ -493,12 +524,26 @@ impl TypedNode for ViewInstanceBody {
         let mut tags = vec![
             self.lifecycle.status_tag(),
             format!("{TAG_PREFIX_VIEW_SURFACE}{}", self.surface.as_str()),
-            format!("{TAG_PREFIX_VIEW_WORKSPACE}{}", self.placement.workspace_id),
+            format!("{TAG_PREFIX_VIEW_WORKBENCH}{}", self.placement.workbench_id),
         ];
         if self.detached_snapshot.is_none() {
             tags.insert(1, format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id));
         }
         tags
+    }
+
+    fn from_node(node: &Node) -> Result<Self, String> {
+        let kind = Self::kind()?;
+        if !node.has_tag(kind.as_str()) {
+            return Err(format!(
+                "node '{}' does not carry required kind tag '{kind}'",
+                node.id
+            ));
+        }
+        let mut body = node.body.clone();
+        normalize_legacy_instance_placement(&mut body);
+        serde_json::from_value(body)
+            .map_err(|e| format!("deserialize typed node '{kind}' ('{}'): {e}", node.id))
     }
 }
 

@@ -244,7 +244,7 @@ Validated by both `ui/core/mount.ts` (`mode: 'layout'`) and Rust
           "tag": "imp-tabs",
           "slot": "main",
           "props": {
-            "variant": "workspace",
+            "variant": "workbench",
             "tablist": "hidden",
             "keepAlive": true,
             "maxKeepAlive": 4,
@@ -445,7 +445,7 @@ visible window-control buttons at rest):
     active primary view filter (cleared at `0 ms` via `PageSearchSource` /
     `<imp-filter-box>`, or `collectPageEscapeFilterKeys` fallback when no
     controller is mounted, using `history.replaceState` and preserving `view`,
-    `channel`, `tab`, `workspace`, `change`, `rev`, `base`, and `window`) →
+    `channel`, `tab`, `workbench`, `change`, `rev`, `base`, and `window`) →
     blurring an empty focused `<imp-omnibox>` / `<imp-composer>` input at root →
     no-op. Detail unwind restores focus to the originating row or trigger;
     filter clear recovers focus to the cleared pane container whenever a focused
@@ -484,7 +484,7 @@ pass, and `attachDrivable` WebMCP schema + CDP tests) before `W2` starts:
 | 2 | `<imp-split>` (`split`) | `<imp-pane>`, `<imp-error-boundary>` | `chat`, all layout slots | `chrome="none" \| "quiet"`, `1 px` hairline (`12 px` grab / `44 px` touch), double-click reset, drag-collapse + `8 px` edge-peek, hover/focus grab pill to split/swap/float/re-dock (`two-way` `layout.*`), fault isolation |
 | 3 | `<imp-nav-stack>` (`nav_stack`) | — | `chat` (`< 768 px`) | Live-child push/pop, `24 px` left-edge swipe-back, `popstate` sync, spring push transition |
 | 4 | `<imp-scroll>` (`scroll`) | — | `channels`, `feed`, `thread`, `quota`, `agents`, `settings` | Native 60fps scroll, `<= 28 px` GPU rubber-band (`transform: none` at rest), opt-in PTR, `pin="bottom"` + unseen pill |
-| 5 | `<imp-tabs>` (`tabs`) | — | Root view deck (`workspace`), Quota `Models`/`Slots & Pools` (`underline`) | `keepAlive` + `lazy`, spring sliding indicator (`glide` in `ui/core/motion.ts`), horizontal roving focus |
+| 5 | `<imp-tabs>` (`tabs`) | — | Root view deck (`workbench`), Quota `Models`/`Slots & Pools` (`underline`) | `keepAlive` + `lazy`, spring sliding indicator (`glide` in `ui/core/motion.ts`), horizontal roving focus |
 | 6 | `<imp-button>` (`button`) | — | All widgets (`topbar`, `omnibox` send, `Reset`, filters, modals) | `solid`/`soft`/`outline`/`ghost`, tones, `press.ts` (`>= 0.97` active scale), loading state, mandatory icon-only `aria-label` |
 | 7 | `<imp-icon>` (`icon`) | — | All widgets | Crisp `24×24` stroke SVG registry, optical sizing (`14/16/18/20 px`), `aria-hidden="true"` default |
 | 8 | `<imp-badge>` (`badge`) | `<imp-dot>` | `topbar` `quota-pill`, `omnibox` target chip, unreads, Settings provenance/restart, agent/model status | Read-only & `removable` (`×`) variants, CVD-safe shape + color `<imp-dot>`, `tabular-nums` counts |
@@ -686,10 +686,17 @@ so every hit area stays `>= 44×44 px` with `0 px` overflow; excess pinned views
 fold into `#imp-wb-nav-customize` as `More` (`more-horizontal`, active highlight
 plus aggregated unread/mention/indicator badge or pip), opening a lazy
 `<imp-sheet>` (or `<imp-popover>` on desktop) with `<imp-row>` items and a
-`Customize navigation` entry. Plugins consume the same `0 ms` pin/unpin state
-through `wb.nav` / `pluginHost.nav` (with owner-scoped `onPin` so dynamic page
-owners such as `plugins/views` sync server `page_nav` on `v_<slug>` toggles and
-roll back on failure without cross-plugin UI imports).
+`Customize navigation` entry. Plugins consume the same `0 ms` pin/unpin and
+cross-surface drag-to-nav contract (`NavHost` in `ui/core/mount.ts`) through
+`wb.nav` / `pluginHost.nav`: `beginDrop(pageId, signal?)` shares
+`resolveNavDropSlot` with in-bar reorder to highlight the active `#pane-rail` or
+`#pane-bottombar` and paint a live `translate3d` insertion-slot indicator (LTR
+and RTL, vertical and horizontal, plus trailing mobile `More` drop), while
+`setPinned(pageId, pinned, { index, provisional, commit, silent })` atomically
+pins or reorders at an exact slot with optional optimistic provisional page
+placement, owner-scoped `onPin` server `page_nav` sync, `Undo` restoring the
+exact prior layout and promotion/`page_nav`, and rollback on failure without
+cross-plugin UI imports.
 
 **Standardized CRUD creation actions (`#pane-topbar`):** Every CRUD page
 publishes its primary create control into `#pane-topbar` via
@@ -798,6 +805,16 @@ sign-out, auth expiry, store-UID rotation, and `purgeInstance`.
     `resolveAuxPlacement` (`end-start` on start rail, `start-start` on end
     rail, `top` on bottombar, `bottom-end` on topbar), with at most one
     non-nested nav popover open at a time (`attachExclusivePopovers`).
+    Declarative `[[ui.pages.aux_views]]` (§7.2) mount through the single lazy,
+    domain-free `plugins/workbench/ui/aux_views.ts` host (`mountAuxView`,
+    excluded from `boot.js`/`index.js` for `0 B` / `0` requests on cold root
+    boot), enforcing `max-inline-size: 20rem` across `hover`, `glance`, and
+    `inline`, `<= 5` keyed `preserveDom` rows, `'—'` honesty, warm handoff
+    (`140 ms` when a sibling nav popover is open, `220 ms` cold, coexisting with
+    `80 ms` nav-chunk dwell prefetch), inline-end arrow open (`ArrowRight` LTR /
+    `ArrowLeft` RTL on vertical rail, `ArrowDown` horizontal), instant dismiss
+    on click/`Escape`/pointer-leave, and non-recursive `[data-imp-aux-host]`
+    guards.
 
 ### 2.3 `workbench.omnibox` — Deterministic Omni/Thread Targeting, Drafts, `@`/`/` & Optimistic Send
 
@@ -914,7 +931,14 @@ hardcoded sibling page IDs), then resolves the target and outbound route with
         `/contrast [normal|more]`, `/density [compact|default|comfortable]`,
         `/model [<spec>]` (sets active/default model), `/layout [reset]`,
         `/refresh` (refreshes active surface / triggers `models.refresh`),
-        `/mark-read`, `/undo`, `/redo`
+        `/mark-read`, `/btw <question>` (isolated read-only side-question
+        thread; see `specs/btw-command.md`), `/undo`, `/redo`
+    -   Compose slash aliases (`SlashAliasSpec.{compose,multiline,emptyHint}`):
+        stay transient across newlines so the parent target's unsent draft is
+        preserved, keep focus with `emptyHint` when invoked bare, forward
+        active target/channel/`sourceView`/attachments (including deferred
+        uploads), and restore the raw `/cmd …` draft on failure without
+        posting literal slash text.
     -   Guard against accidental chat leak: Pressing `Enter` on an unrecognized
         `/foo` does NOT post `/foo` to Omni-Chat; it shows a subtle inline hint
         (`Unknown command /foo — Shift+Enter for newline or leading space to
@@ -998,7 +1022,7 @@ hardcoded sibling page IDs), then resolves the target and outbound route with
         matching `^[a-z](?:[a-z0-9_-]{0,30}[a-z0-9_])?$` including promoted
         `v_<slug>` pages; excluding JS prototype keys, trailing `-`, and
         two-colon `plugins/views` namespaces
-        `view:{class,slug,collection,surface,workspace,instance,target}:*`)
+        `view:{class,slug,collection,surface,workbench,instance,target}:*`)
         synchronously — preserved across deferred-upload `pendingSendByKey`
         flushes, `tasks.reply`, fallback `reply.send` (`POST /api/reply`), and
         offline outbox replay. `plugins/swarm` persists it strictly as a single
@@ -1775,85 +1799,53 @@ A bucket `b` participates in the topbar rollup **iff** all four hold:
     (`7% left · ~42m at 10%/h · resets 3h 10m` or
     `Slot 3 · 0.91× input tok/s cap`), active agent count, sample age
     (`Updated 2m ago` or `Stale · 26m ago`), and a `Refresh now` footer action
-    when stale. Clicking any row opens
-    `?view=quota&tab=<models|slots>&focus=<bucket_key>`.
+    when stale. Clicking a shared-slot row opens
+    `?view=quota&tab=slots&focus=<bucket_key>` (non-slot rows open
+    `?view=quota&tab=slots`).
 
 ### 4.4 `models.quota` Page (`plugins/models/ui/quota.{ts,css}`)
 
-1.  **Page header (single row, zero clutter):** `<imp-tabs variant="underline">`
-    with two tabs — **`Models`** (`param.tab = 'models'`) and
-    **`Slots & Pools`** (`param.tab = 'slots'`) — plus trailing time-window
-    buttons (`1h`, `6h`, `24h`, `7d` bound to `param.window`), live freshness
-    caption (`Updated 1m ago` or amber `Stale · 19m ago`), and icon `Refresh`
-    `<imp-button>` (dispatches `models.refresh`, `door: 'two-way'`, non-blocking
-    inline loading state).
-2.  **`Models` tab (catalog, routing & per-model usage):**
-    -   **3-tile `<imp-kpi>` strip:** (a) *Active Default & Routing* (effective
-        default model, configured fallback count, healthy/cooldown status); (b)
-        *Window Usage* (total requests, total tokens with
-        uncached/cached/output/thought breakdown, cache-hit %, or honest
-        `0 reqs` with `"No completions recorded in 24h"` — never fake failure);
-        (c) *Tightest Active Pool* (worst active pool headroom + reset
-        countdown, or `All clear` / `Unmetered` / `Stale`).
-    -   **Burn & usage `<imp-plot>` (`height: 200 px`):** Layered `line`/`area`
-        over `param.window` with compact metric `<imp-select>` (`Tokens/min`,
-        `Requests/min`, `Quota remaining %`, `429 rate %`, `Cache hit %`,
-        `p95 latency`) and group `<imp-select>` (`Model`, `Pool`, `Agent`,
-        `Token type`). Linked brush filters the table below; `t` toggles
-        accessible table view; zero-data state renders a calm 1-line
-        `<imp-state-card state="empty">` (never an indefinite `"Loading..."`
-        label).
-    -   **Filterable virtualized `<imp-table>`:** Instant `<imp-input>` filter
-        (`param.q`, supports free text and `status:issues`,
-        `regime:windowed_pool`, `provider:<id>`, `agent:<id>`) + `Configured`
-        toggle (default on when configured models exist, `All (N)` one click
-        away). Columns (`tabular-nums` right-aligned numerics, honest `—`
-        nulls): `Model` (display name, default/fallback/virtual badge), `Status`
-        (`<imp-dot>` + `live` / `cooldown 4m` / `unavailable`), `Pool`
-        (bucket/slot display name + sharing scope), `Headroom` (inline
-        `<imp-meter>` + `%` or `prox` or `— (unmetered)`), `Burn · Reset`
-        (`-3.8%/h · 4h 12m`, ticking every `30 s`), `Usage` (window reqs + SI
-        tokens + cache %), `429 %` (`—` when untracked), `Agents` (active count;
-        click opens `?view=agents&q=<model>`). Row click opens
-        `<imp-drawer placement="end">` with endpoints, aliases, context/output
-        limits, cost weights, virtual fallback chain, probe/error detail, and
-        `[Set as Default]` (`two-way` sparse write to `models.default`).
-3.  **`Slots & Pools` tab (shared-slot / LSP headroom, reset countdowns & burn
-    curves):**
-    -   Filter bar (`<imp-input>` bound to `param.q` + `Active only` toggle
-        defaulting to `true`, with `Show idle/unused (N)` toggle so all
-        discovered buckets remain inspectable without clutter).
-    -   **Shared-Slot / LSP Pools section (`regime === 'shared_guardrail'` or
-        `poolKind === 'slot'`):**
-        -   Virtualized comparison `<imp-table>` across all slots:
-            `Slot / Pool`, `Verdict` (`Normal` | `Approaching` | `Pool errors` |
-            `Throttled`), `QPS`, `Input tok/s`, `Output tok/s` (each cell
-            renders inline `<imp-meter>` of `mine / effectiveCeiling` +
-            `tabular-nums` value and `floor` tag when protected by minimum
-            floor), `Your Share` (vs fair-share %), `Cache Hit`, `429 %`,
-            `Agents`, `Freshness`.
-        -   Focused-slot `<imp-plot>` (`height: 220 px`, synced with
-            `param.focus`): plots user rate (`line` + soft `area`), fair-share
-            reference (`ruleY`/dashed `line`), effective guardrail ceiling
-            (`line`), and pool-overload spans (subtle `--imp-warn` translucent
-            `rect` band) across `1h / 6h / 24h / 7d`, with dimension switcher
-            (`QPS` | `Input tok/s` | `Output tok/s`), hover readout explaining
-            exact numerator/denominator (`"18.4k / 24.0k tok/s (0.77× cap)"`),
-            and optional provenance links when supplied in `sourceLinks`.
-    -   **Windowed & Rate-Ceiling Quota Pools section
-        (`regime ∈ {'windowed_pool', 'rate_ceiling'}`):**
-        -   Multi-pool headroom `<imp-plot>` (`0..100%` Y-axis): solid
-            historical `remaining_pct` curves from `quota_samples`, horizontal
-            `25%` (`warn`) and `10%` (`danger`) `ruleY` guides, dashed linear
-            burn projection to each focused pool's `reset_time_ms` vertical
-            `ruleX`, and zero-clutter direct end-labels.
-        -   Virtualized `<imp-table>`: `Pool`, `Scope` (`Isolated` | `Shared`),
-            `Window` (`4h`, `5h`, `20h`, `24h`, `7d`, `1m`), `Headroom`
-            (`<imp-meter>` with pace tick + `%` + remaining/capacity units when
-            known), `Burn (1h)` (`%/h` + projected ETA or `Steady`), `Resets In`
-            (live countdown + exact local timestamp tooltip), `429 (1h)`,
-            `Agents`, `Models` (member count, click filters `Models` tab),
-            `Updated`.
+`/?view=quota` is scoped capability-generically to shared-slot / guardrail
+pools (`scopeCategory === 'shared-slot'`: `poolKind === 'slot'`, a
+`shared_pool_guardrail` constraint, or attached slot telemetry). Non-slot
+`pool_kind = 'model'` pools (even with `sharing_scope = 'shared_pool'`) and
+the former `Models` endpoints tab / `Slots | Models` switcher are excluded;
+legacy `?tab=models|all|user|per-user|rules|guardrails|buckets` and
+`?scope=models` links normalize via `replaceState` to `tab=slots`. Model
+default/fallback configuration remains in Settings, `/model` omnibox, and
+`models.set_default`.
+
+1.  **Header & window bar:** Inside the Workbench shell, Quota registers only
+    the `Refresh` topbar action (`tabs: null`, reclaiming the in-body titlebar
+    unless an active `param.q` filter input is shown; `Escape` clears `q` via
+    `replaceState`). Above the slot grid sits `<imp-tabs variant="pill">` for
+    `5m`, `1h`, `6h`, `24h`, and `7d` (`param.window`) plus the active local
+    time-range caption.
+2.  **Compact shared-slot cards:** Each visible shared slot renders a dense
+    5-metric table (`QPS`, `Input`, `Uncached`, `Output`, `Total` across
+    `Total`, `Thr`, `Mine`, `My %` with `tabular-nums`, honest `—` nulls, and
+    inline threshold bars), enforcement/overload badges, and live freshness
+    patched in place on age ticks (`preserveDom`). Clicking a slot title opens
+    `models.quota_detail` (`<imp-models-quota-drawer>`, with member models,
+    `?view=agents&q=model:<id>`, `Use default`, and `sourceLinks`). Zero
+    shared-slot pools render a calm `<imp-state-card>` (`No shared slots`, or
+    `No model providers configured` when both pools and models are empty).
+3.  **Historical line plots (`[data-part="slot-history"]`):** A persistent
+    `<imp-plot>` (`preserveDom`, zero-`JSON.stringify` signature, reserved
+    height for `CLS <= 0.01`) renders shared-slot history across the active
+    window (`5m` plots trailing `1h` in 5m bins; `1h`/`6h`/`24h` use 5m
+    `series5m`/`series24h`; `7d` uses hourly `series1h`/`series_7d`, with
+    `quota_snapshots` fallback for `Remaining %`). Controls sync to URL params:
+    metric `<imp-tabs>` (`param.metric`: `qps`, `input_tps`,
+    `uncached_input_tps`, `output_tps`, `total_tps`), series `<imp-select>`
+    (`param.series`: `guardrail` `% of thr`, `mine`, `pool`, `remaining`), and
+    slot `<imp-select>` (`param.slot`: all slots or one slot). Missing samples
+    are never coerced to `0` (`gapMs` at `1.5×` cadence, honest `—` empty,
+    1-sample note, loading, offline, and error+Retry states). Full series
+    hydrate lazily via single-flight, viewer/store-partitioned
+    `GET /api/usage/series?window=<24h|7d>&slots_only=1` only when
+    `/?view=quota` is visibly open with `>= 1` shared slot (zero cold `/`
+    requests; wiped on scope change or sign-out).
 
 --------------------------------------------------------------------------------
 
@@ -2097,7 +2089,7 @@ bucket.)*
         `attention` (`429 cooldown · 1m 40s`, `Stale · 4m`, error snippet)
     -   `Model`: effective model slug + subtle pool risk dot when its
         `bucket_key` is in `warn`/`danger` (click model opens
-        `?view=quota&tab=models&q=<model>`)
+        `?view=quota&tab=slots&q=<model>`; legacy `tab=models` normalizes)
     -   `Current Work`: single-line `active_form` / summary + linked `#thread`
         badge (honest `—` when idle)
     -   `Last Seen`: live relative timestamp (`tabular-nums`, full local
@@ -2364,6 +2356,7 @@ and `frame_entry = "ui/dist/page.js"` (and optional `detail_frame_entry` when
 | `keep_inactive_filters` | `bool` (`true`) | When `true`, keep-alive widgets on this page retain their remembered `filter_params` while inactive (preventing background reload/reset churn); when `false`, inactive widgets receive clean default filter values. |
 | `unwind_params` | `string[]` (`[]`, `⊆ params`) | Ordered detail/drill-down keys cleared on `←` Back (`workbench.nav.back`), base-layer `Escape`, and root-breadcrumb activation when `navStack` is empty (`detail_param` is prepended automatically for `"split"` if omitted). Any non-default value enables `canGoBack` and appends a fallback detail breadcrumb until an `imp-workbench-breadcrumb` override for `view === id` arrives. |
 | `aliases` | `table[]` (`[]`, `<= 8`) | Owned route and sub-layout aliases: `{ id, params = {}, title?, description?, icon?, slash?, slash_arg_param?, omnibox = true }`. `/?view=<alias.id>` resolves to `view = <page.id>`, merges `alias.params` for keys absent in the URL, and canonicalizes the URL via `replace`. When `omnibox = true` (and `[ui.omnibox].enabled = true`), registers a `?` layout entry and `/focus <alias.id>` target; when `slash` is set, registers `/<alias.slash>`. |
+| `aux_views` | `table[]` (`[]`, `<= 4`) | Reusable auxiliary sub-views (`deny_unknown_fields`): `{ id, title?, description?, contexts, paradigm?, block?, spec_ref?, size_slot = "sm", max_rows = 5 }`. `id` matches `^[a-z][a-z0-9_-]{0,31}$` (non-proto, unique per page); `contexts` lists `1..=3` of `"hover" \| "glance" \| "inline"` (each context claimed at most once per page); `paradigm` is `"imp.view@1" \| "imp.doc@1" \| "imp.module@1"` (inferred as `"imp.view@1"` when `spec_ref` is set, else `"imp.module@1"` when `block` is set). `"imp.module@1"` requires compiled Ring 1, `mode = "module"`, an owned `[[ui.blocks]]` `block`, and no `spec_ref`; `"imp.view@1"` / `"imp.doc@1"` require a confined, verified `spec_ref` under `ui/` or `assets/` (outside `dist/`, `.json`). `size_slot` is `"sm" \| "md"`; `max_rows` is `1..=5`. `specUrl`, `capabilities` (strictly read-only `ui.read` / `state.read[:<scope>]`, wildcards stripped on non-Ring-1 and tainted entries), and `tainted` are server-derived (never self-asserted); non-Ring-1 entries require `Capability::Widgets`, strip `"imp.module@1"`, and drop immediately on plugin disable. |
 | `slash` | `string?` (`id`) | Optional `/<slash>` trigger (`^[a-z][a-z0-9_-]{0,31}$`; set `""` to disable) dispatching `workbench.view.<id>`. Never overrides shell-reserved slash verbs (§7.5). |
 | `slash_arg_param` | `string?` (`none`) | Key in `params` populated from a bare trailing argument in `/<slash> <arg>` (e.g. `/tasks task-42` -> `{ focus: "task-42" }`, `/notes auth` -> `{ q: "auth" }`). |
 | `omnibox` | `bool` (`true`) | When `true` and `[ui.omnibox].enabled = true`, projects the page into `workbench.omnibox.layouts` (`?` trigger) and `workbench.omnibox.go` (`>` Go trigger), and exposes `workbench.view.<id>` in `/` command autocomplete. |
@@ -2390,6 +2383,14 @@ export interface WorkbenchPageRuntimeHook {
     readonly mentions?: number;
   }>;
   readonly renderPopover?: ChromeSlotContribution['renderPopover'];
+  readonly auxData?: ReadonlySignal<WorkbenchAuxViewSnapshot | null>;
+  readonly getAuxData?: (
+    ctx: WorkbenchAuxViewContext,
+  ) => WorkbenchAuxViewSnapshot | null;
+  readonly renderAuxView?: (
+    container: HTMLElement,
+    ctx: WorkbenchAuxRenderContext,
+  ) => void | (() => void);
   readonly parseSlashArgs?: (
     raw: string,
   ) => Readonly<Record<string, string>> | null;
@@ -2443,9 +2444,9 @@ union on `ChromeSlotContribution.id` with validated lowercase slugs.
 | `plugins/swarm` | `agents` | `primary` · `40` (`cat`, `nav_widget = "swarm.agents_pet"`) | `40` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "swarm.agents.split"`): `swarm.agents` + `swarm.agent_detail` on `detail_param = "agent"` (also docks `human` and `focus` in Workbench) | `params = ["agent", "human", "focus", "status", "q"]`, `param_defaults = { status = "all" }`, `filter_params = ["status", "q"]`, `keep_inactive_filters = false`, `unwind_params = ["human", "agent", "focus"]`, `slash = "agents"`, `slash_arg_param = "status"`, `offline` actor/task/channel tiers; runtime `onUnwindDetail` jumping to `chat` when unwinding `human` |
 | `plugins/tasks` | `tasks` | `primary` · `30` (`check-square`) | `20` | `split` (`[0.58, 0.42]`, `[340, 320]`, `persist_key = "tasks.split"`): `tasks.board` + `tasks.detail` on `detail_param = "task"` | `params = ["task", "tab", "scope", "focus", "status", "q"]`, `param_defaults = { status = "all" }`, `filter_params = ["tab", "scope", "status", "q"]`, `unwind_params = ["task", "focus"]`, `slash = "tasks"`, `slash_arg_param = "focus"`, `offline` task/goal/actor tiers; runtime `indicator` (`watcher.indicator` preset + secondary blocked badge) & parent `subtask_of` `onUnwindDetail` |
 | `plugins/flywheel` | `flywheel` | `primary` · `35` (`pinwheel`) | `30` | `pane`: `flywheel.dashboard` | `params = ["tab", "window", "scope", "executor", "source", "focus"]`, `filter_params = ["window", "executor", "source"]`, `unwind_params = ["focus", "scope", "executor", "source"]`, `slash = "flywheel"`, `slash_arg_param = "scope"`; runtime `indicator` (`sharedBadgeIndicator` health/bottleneck badge) & `parseSlashArgs` (`6h\|24h\|4d\|7d` -> `window`, else `scope`). Retained as `plugins/flywheel`'s first-class page for repo-generic Project Health suites, monotonic ratchets, triage, and merge/promote-train telemetry |
-| `plugins/models` | `quota` | `primary` · `50` (`gauge`, `nav_widget = "models.quota_pill"`) | `50` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "models.quota.split"`): `models.quota` + `models.quota_detail` on `detail_param = "focus"` (also docks `pool` via `isDetailOpen`) | `params = ["tab", "window", "scope", "focus", "pool", "model", "q"]`, `filter_params = ["window"]`, `unwind_params = ["focus", "pool", "model"]`, `slash = "quota"`, `slash_arg_param = "tab"`, `offline` (`row_budget_pct = 75`, `edge_budget_pct = 5`, `models`/`quota_buckets`/`quota_samples`/`usage` tier 0); `aliases`: `guardrails` (`{ tab = "guardrails" }`, `slash = "guardrails"`, `slash_arg_param = "focus"`, `icon = "shield-alert"`), `slots` (`{ tab = "slots" }`, `slash = "slots"`, `slash_arg_param = "focus"`), `models` (`{ tab = "models" }`, `slash = "models"`); owns `models.set_default` (`/model`) & `models.refresh` |
+| `plugins/models` | `quota` | `primary` · `50` (`gauge`, `nav_widget = "models.quota_pill"`) | `50` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "models.quota.split"`): `models.quota` + `models.quota_detail` on `detail_param = "focus"` (also docks `pool` via `isDetailOpen`) | `params = ["tab", "window", "scope", "metric", "series", "slot", "focus", "pool", "model", "q"]`, `filter_params = ["window"]`, `unwind_params = ["focus", "pool", "model"]`, `slash = "quota"`, `slash_arg_param = "tab"`, `offline` (`row_budget_pct = 75`, `edge_budget_pct = 5`, `models`/`quota_buckets`/`quota_samples`/`usage` tier 0); `aliases`: `guardrails` (`{ tab = "guardrails" }`, `slash = "guardrails"`, `slash_arg_param = "focus"`, `icon = "shield-alert"`), `slots` (`{ tab = "slots" }`, `slash = "slots"`, `slash_arg_param = "focus"`), `models` (`{ tab = "slots" }`, `slash = "models"`, `omnibox = false`); owns `models.set_default` (`/model`) & `models.refresh` |
 | `plugins/workbench` | `settings` | `actions` · `100` (`settings`) | `1000` | `pane`: `workbench.settings` | `params = ["section", "q", "modified"]`, `filter_params = ["q", "modified"]`, `keep_inactive_filters = false`, `unwind_params = ["section"]`, `slash = "settings"`, `slash_arg_param = "section"`, `search.placeholder = "Search settings, keys, values…"`; shell also owns non-page `back` (`order = 10`), `feedback` (`order = 90`, gated on `plugins/feedback`), topbar, rail/bottombar, omnibox, and calm empty-state fallback |
-| `plugins/workbench` | `drafts` | `primary` · `22` (`edit`) | `999` *(ranked after `settings` as shell-secondary fallback)* | `pane`: `workbench.drafts` *(lazy `ui/dist/drafts.js`)* | `params = ["q"]`, `filter_params = ["q"]`, `keep_inactive_filters = false`, `slash = "drafts"`, `slash_arg_param = "q"`, `search.placeholder = "Search drafts…"`; local-first Omnibox drafts list (most-recent-first, `<= 40px` desktop / `<= 56px` mobile rows, click/`Enter` flushes active draft and resumes exact sanitized originating view/params + `chipDismissedToOmni` + text/attachments/caret, or falls back to the default view with a warning toast when unavailable; `0 ms` reversible `Discard` + `Undo`; shell-owned runtime `indicator` page hook rendering a live tabular saved-draft corner count badge capped at `99+`, hidden at `0`, hydrated on cold boot when saved drafts exist, and cleared on sign-out/principal/store switch, with no topbar or omnibox trigger; excluded from `default.layout.json` and `hasOnlySettingsPage` empty-workspace counting) |
+| `plugins/workbench` | `drafts` | `primary` · `22` (`edit`) | `999` *(ranked after `settings` as shell-secondary fallback)* | `pane`: `workbench.drafts` *(lazy `ui/dist/drafts.js`)* | `params = ["q"]`, `filter_params = ["q"]`, `keep_inactive_filters = false`, `slash = "drafts"`, `slash_arg_param = "q"`, `search.placeholder = "Search drafts…"`; local-first Omnibox drafts list (most-recent-first, `<= 40px` desktop / `<= 56px` mobile rows, click/`Enter` flushes active draft and resumes exact sanitized originating view/params + `chipDismissedToOmni` + text/attachments/caret, or falls back to the default view with a warning toast when unavailable; `0 ms` reversible `Discard` + `Undo`; shell-owned runtime `indicator` page hook rendering a live tabular saved-draft corner count badge capped at `99+`, hidden at `0`, hydrated on cold boot when saved drafts exist, and cleared on sign-out/principal/store switch, with no topbar or omnibox trigger; excluded from `default.layout.json` and `hasOnlySettingsPage` empty-workbench counting) |
 | `plugins/speech2text` *(and other non-page plugins)* | *(none)* | — | — | `speech2text.mic` omnibox control only | Zero `[[ui.pages]]`, zero panes, zero nav slots, zero `workbench.view.*` routes |
 | OOP / 3P plugin in `plugin_roots` | `<slug>` (`1..=8` pages) | `primary` \| `actions` \| `none` at declared `nav_order` | Declared `default_priority` (default `500` / `900`) | `mode = "module"` (`<prefix>.<kind>`) or `mode = "frame"` (`ui/dist/<page>.js`), `pane` or `split` | Full page container, rail/bottombar icon, `/?view=<id>` + aliases, breadcrumb & `←` Back/`Escape` unwind, `workbench.view.<id>`, `/<slash>`, `?` layout & `/focus`, page search, and optional `offline` ranking — zero `workbench`/`ui` edits |
 
@@ -2497,7 +2498,7 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
         `models` + `workbench` are active, an OOP page (`500`) when only an OOP
         plugin + `workbench` are active, and `settings` (`1000`) when zero
         non-`settings` pages are enabled. When zero non-`settings` pages exist,
-        `/?` renders `settings` cleanly with a calm single-line empty-workspace
+        `/?` renders `settings` cleanly with a calm single-line empty-workbench
         notice linking `section=plugins` (and if `#views` ever has zero
         mountable pages — e.g. a minimal host omitting `settings` — it renders a
         single domain-free `<imp-empty data-part="no-pages">` card with an
@@ -2687,7 +2688,7 @@ validated `pages` array (camelCase on the wire, omitted when empty). Inline
     `layouts` / `aliases` / `paramDefaults` / `unwindParams`, and
     `collect_plugin_precache_urls` includes every `ui/dist/*.{js,mjs}` entry so
     module and frame assets precache together. `[[ui.layouts]]` remains strictly
-    for non-page workspace layout actions (such as `workbench`'s `default`
+    for non-page workbench layout actions (such as `workbench`'s `default`
     reset) and drops `requires_plugin`.
 -   **Zero-RTT inline & cold offline boot (`snap:mvp_plugins`):** On cold
     `GET /`, `readInlinePluginManifest` hydrates `enabled[*].pages` (including

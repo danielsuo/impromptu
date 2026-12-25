@@ -52,6 +52,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
     ("ui/bottombar.css", include_bytes!("../ui/bottombar.css")),
     ("ui/dist/approvals.js", include_bytes!("../ui/dist/approvals.js")),
+    ("ui/dist/aux_views.js", include_bytes!("../ui/dist/aux_views.js")),
     ("ui/dist/boot.js", include_bytes!("../ui/dist/boot.js")),
     ("ui/dist/bottombar.js", include_bytes!("../ui/dist/bottombar.js")),
     ("ui/dist/construct_host.js", include_bytes!("../ui/dist/construct_host.js")),

@@ -82,7 +82,7 @@ return'bad_vary';const e=u(r.headers.get('content-type'));if(i){if(e!=='text/htm
 return'bad_content_type'}else if(e==='text/html'||e==='application/xhtml+xml'){return'sso_html'}
 const t=r.headers.get('content-length')?.trim();if(t&&/^\d+$/.test(t)&&Number(t)>ce)
 return'asset_too_large';return null}
-function Re(s){const e=/<head(?:\s[^>]*)?>([\s\S]*?)<\/head\s*>/i.exec(s);if(!e)
+function a(s){const e=/<head(?:\s[^>]*)?>([\s\S]*?)<\/head\s*>/i.exec(s);if(!e)
 return null;const t=e[1].replace(/<!--[\s\S]*?-->/g,'').replace(/<(script|style|noscript|template|title)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi,'');const n=new Map();const i=/<meta\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi;const r=/([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;for(let m=i.exec(t);m!==null;m=i.exec(t)){let e=null;let t=null;r.lastIndex=0;for(let a=r.exec(m[1]);a!==null;a=r.exec(m[1])){const k=a[1].toLowerCase();const v=f(a[2]??a[3]??a[4]??'');if(k==='name')
 e=v.trim().toLowerCase();else if(k==='content')
 t=v.trim();}
@@ -90,13 +90,13 @@ if(!e||t===null)
 continue;if(e.startsWith('imp-')&&n.has(e)&&n.get(e)!==t)
 return null;n.set(e,t);}
 return n}
-function Ie(s,i){const e=Re(s);if(!e)
+function Re(s,i){const e=a(s);if(!e)
 return'sso_html';const t=e.get('imp-instance-id');const n=e.get('imp-ui-build-id');const r=e.get('imp-asset-manifest');if(t===undefined&&n===undefined&&r===undefined)
 return'sso_html';if(!i.instanceId||t!==i.instanceId)
 return'meta_mismatch';if(!i.uiVersion||n!==i.uiVersion)
 return'meta_mismatch';if(!i.assetManifestHash||r!==i.assetManifestHash)
 return'meta_mismatch';return null}
-function Se(i,n,r){const e=globalThis.performance;if(!e||typeof e.getEntriesByName!=='function')
+function Ie(i,n,r){const e=globalThis.performance;if(!e||typeof e.getEntriesByName!=='function')
 return n;try{const t=e.getEntriesByName(i,'resource');for(let i=t.length-1;i>=0;i--){const e=t[i];if(r>0&&typeof e.startTime==='number'&&e.startTime+1<r)
 continue;if(typeof e.transferSize!=='number'||!Number.isFinite(e.transferSize)||e.transferSize<0)
 continue;if(e.transferSize===0&&n>0&&!(e.decodedBodySize>0||e.encodedBodySize>0)){return n}
@@ -106,7 +106,7 @@ const de=()=>typeof globalThis.performance?.now==='function'?globalThis.performa
 const he=(t)=>{const e=[];for(const v of t){if(v&&!e.includes(v))
 e.push(v);}
 return e.slice(-2);};
-function Ae(se){const{platform: P,origin: te,instanceId,liveUiVersion: W}=se;const ne=U(se.basePath);const a=se.hotReload===true;const o=P.capabilities.has(A);const k=P.kind!=='web';const h=se.isOnline??(()=>globalThis.navigator?.onLine!==false);const J=se.now??Date.now;const p=se.setTimer??((e,t)=>setTimeout(e,t));const x=se.clearTimer??((h)=>clearTimeout(h));const re=se.getTransferSize??Se;const d=signal(Object.freeze({phase: !o||a?'disabled':'idle',warmedUiVersion: null,...(a&&o?{reason: 'hot_reload'}:{})}));let C=false;let G=false;let t=null;let n=null;let K=0;let u=null;let c=false;let Q=null;let B=0;let M=0;let $=null;let D=null;let Y=null;let ee=false;let Z=null;let v=false;let m=false;let s=false;let _=false;let X=false;let r=null;let i=null;let g=null;const V=(e)=>{if(!C)
+function Se(se){const{platform: P,origin: te,instanceId,liveUiVersion: W}=se;const ne=U(se.basePath);const a=se.hotReload===true;const o=P.capabilities.has(A);const k=P.kind!=='web';const h=se.isOnline??(()=>globalThis.navigator?.onLine!==false);const J=se.now??Date.now;const p=se.setTimer??((e,t)=>setTimeout(e,t));const x=se.clearTimer??((h)=>clearTimeout(h));const re=se.getTransferSize??Ie;const d=signal(Object.freeze({phase: !o||a?'disabled':'idle',warmedUiVersion: null,...(a&&o?{reason: 'hot_reload'}:{})}));let C=false;let G=false;let t=null;let n=null;let K=0;let u=null;let c=false;let Q=null;let B=0;let M=0;let $=null;let D=null;let Y=null;let ee=false;let Z=null;let v=false;let m=false;let s=false;let _=false;let X=false;let r=null;let i=null;let g=null;const V=(e)=>{if(!C)
 d.value=Object.freeze(e);};const f=()=>{if(u!==null){x(u);u=null}
 c=false};const y=()=>{if(r!==null){x(r);r=null}};const l=()=>{K+=1;const e=t;t=null;e?.abort();};const ie=async(n,r,t)=>{if(!o||C||t===null||!Number.isSafeInteger(n)||n<=t){return false}
 const e=`${r??''}:${t}:${n}`;if(Z===e)
@@ -170,7 +170,7 @@ if(U())
 return{status: 'aborted',reason: 'cancelled'};const u=y.byteLength;if(u>ce)
 return H('asset_too_large',O);const z=Math.max(0,Math.trunc(re(m,u,S)));if(f+u>ae)
 return H('decoded_budget_exceeded',O);if(h+z>d)
-return H('transfer_budget_exceeded',O);f+=u;h+=z;const E=Ie(ze.decode(y),{instanceId,uiVersion: e,assetManifestHash: v});if(E)
+return H('transfer_budget_exceeded',O);f+=u;h+=z;const E=Re(ze.decode(y),{instanceId,uiVersion: e,assetManifestHash: v});if(E)
 return H(E,O);const b=Math.max(1,Math.trunc(se.getSchemaVersion()||1));let a=false;try{a=await se.persistManifest(n,{priorWarmedVersion: r,liveVersion: W,schemaVersion: b});}catch{a=false}
 if(U()){if(a&&!C&&se.pruneManifests){await Promise.resolve(se.pruneManifests(he([W,r]))).catch(()=>{});}
 return{status: 'aborted',reason: 'cancelled'}}
@@ -204,13 +204,13 @@ if(e===g){y();i=null;return}
 if(r===null){r=p(j,qe);}};const O=()=>{w();D=null;Y=null;Q=null;B=0;M=0;_=false;X=false;V({phase: !o||a?'disabled':'idle',warmedUiVersion: null});};const e=()=>{if(C)
 return;C=true;f();y();l();se.signal?.removeEventListener('abort',e);};if(se.signal?.aborted)
 e();else se.signal?.addEventListener('abort',e,{once: true});return Object.freeze({enabled: o,state: d,schedule: q,runNow: b,cancel: w,pause: z,resume: E,reportReady: T,reportFailed: N,reportNeedsRewarm: R,reportSchemaVersion: I,reportQueuedCount: S,resetAfterClear: O,dispose: e});}
-function Fe(t){let e=null;return()=>{if(e)
+function Oe(t){let e=null;return()=>{if(e)
 return e;const p=Promise.resolve().then(()=>t()).finally(()=>{if(e===p)
 e=null});e=p;return p}}
-function Oe(i,t){if(!i)
+function z(i,t){if(!i)
 return false;const e=[['--imp-inset-top',t.top],['--imp-inset-right',t.right],['--imp-inset-bottom',t.bottom],['--imp-inset-left',t.left],['--imp-inset-kb',t.keyboard]];let r=false;for(const[n,t]of e){const e=`${Number.isFinite(t)&&t>0?t:0}px`;if(i.getPropertyValue(n).trim()!==e){i.setProperty(n,e);r=true}}
 return r}
-function Ue(r){if(!r||typeof r.view!=='string')
+function E(r){if(!r||typeof r.view!=='string')
 return null;const e=r.view.trim().toLowerCase();if(!o.test(e))
 return null;let t;if(r.channel!==undefined){if(typeof r.channel!=='string')
 return null;const e=r.channel.trim();if(e){if(!i.test(e))
@@ -219,14 +219,14 @@ let n;if(r.thread!==undefined){if(typeof r.thread!=='string')
 return null;const e=r.thread.trim();if(e){if(!i.test(e))
 return null;n=e}}
 return Object.freeze({view: e,...(t!==undefined?{channel: t}:{}),...(n!==undefined?{thread: n}:{})});}
-function Le(s,o,a,i,f){const e=s.trim();if(!e||e.startsWith('#')||a||!i)
+function Ue(s,o,a,i,f){const e=s.trim();if(!e||e.startsWith('#')||a||!i)
 return{action: 'allow'};const t=U(f);let u;try{u=new URL(e,`${i}${t}/`);}catch{return{action: 'block'}}
 if(u.protocol!=='http:'&&u.protocol!=='https:')
 return{action: 'block'};const r=u.origin===i&&c(u.pathname,t)!==null;if(r&&o.trim().toLowerCase()!=='_blank')
 return{action: 'allow'};const n=p(/^[a-z][a-z0-9+.-]*:/i.test(e)?e:u.href);return n?{action: 'open',url: n}:{action: 'block'}}
-function Ce(g){const{platform: o,warmer: r}=g;if(o.kind==='web'||g.signal?.aborted){return Object.freeze({markReady: ()=>{},dispose: ()=>{}});}
+function Ae(g){const{platform: o,warmer: r}=g;if(o.kind==='web'||g.signal?.aborted){return Object.freeze({markReady: ()=>{},dispose: ()=>{}});}
 const h=g.now??Date.now;const p=g.setTimer??((e,t)=>setTimeout(e,t));const d=g.clearTimer??((h)=>clearTimeout(h));const v=o.capabilities.has(b)&&typeof g.refreshSession==='function';let s=false;let i=false;let a=false;let u=0;let e=null;const n=[];const t=[];const f=()=>{if(e!==null){d(e);e=null}};if(o.capabilities.has(w)&&g.rootStyle){let i='';const e=(r)=>{if(s)
-return;const t=Oe(g.rootStyle,r);const e=`${r.top},${r.right},${r.bottom},${r.left},${r.keyboard}`;const n=i!==''?e!==i:e!=='0,0,0,0,0';i=e;if(t||n)
+return;const t=z(g.rootStyle,r);const e=`${r.top},${r.right},${r.bottom},${r.left},${r.keyboard}`;const n=i!==''?e!==i:e!=='0,0,0,0,0';i=e;if(t||n)
 g.onInsetsApplied?.(r);};e(o.insets.get());t.push(o.insets.onChange(e));}
 const c=(e)=>{if(s||i)
 return;if(!e&&!g.isOnline())
@@ -241,7 +241,7 @@ g.onPauseSse?.();},k);}}));t.push(o.lifecycle.onResume(()=>{if(s)
 return;i=false;f();r.resume();c(false);}));t.push(o.lifecycle.onNetworkChange((e)=>{if(s)
 return;if(!e){u+=1;r.cancel();g.onNetworkState(false);return}
 c(true);}));t.push(o.lifecycle.onDeepLink((t)=>{if(s)
-return;const e=Ue(t);if(!e)
+return;const e=E(t);if(!e)
 return;if(!a){if(n.length>=j)
 n.shift();n.push(e);return}
 g.onDeepLink(e);}));t.push(o.lifecycle.onMemoryWarning(()=>{if(s)
@@ -250,4 +250,4 @@ return;a=true;const t=n.splice(0,n.length);for(const e of t){if(s)
 break;g.onDeepLink(e);}};const l=()=>{if(s)
 return;s=true;u+=1;f();n.length=0;for(const u of t){try{u();}catch{}}
 t.length=0;g.signal?.removeEventListener('abort',l);};g.signal?.addEventListener('abort',l,{once: true});return Object.freeze({markReady: m,dispose: l});}
-export{A as SHELL_WARM_CAPABILITY,b as AUTH_SESSION_CAPABILITY,e as SWITCHER_CAPABILITY,w as INSETS_CAPABILITY,le as MAX_WARM_ASSETS,ce as MAX_WARM_ASSET_BYTES,ae as MAX_WARM_DECODED_BYTES,ve as MAX_WARM_TRANSFER_BYTES,me as MAX_WARM_EXPENSIVE_TRANSFER_BYTES,ge as WARM_CONCURRENCY,ye as WARM_EXPENSIVE_CONCURRENCY,F as WARM_IDLE_DELAY_MS,be as WARM_RECHECK_INTERVAL_MS,L as WARM_DEBOUNCE_MS,we as WARM_COOLDOWN_MS,ke as WARM_BACKOFF_BASE_MS,xe as WARM_BACKOFF_MAX_MS,je as MAX_QUEUED_OUTBOX_COUNT,qe as QUEUED_COUNT_DEBOUNCE_MS,k as SSE_PAUSE_GRACE_MS,x as SESSION_REFRESH_LEEWAY_MS,Ee as classifyWarmAssetUrl,Te as resolveWarmShellUrl,Ne as collectWarmAssets,pe as validateWarmResponse,Re as parseShellHeadMeta,Ie as verifyShellHtml,Ae as createIosShellWarmer,Fe as createSingleFlightRefresh,Oe as applySafeInsets,Ue as resolveDeepLinkPatch,Le as classifyNativeLinkClick,Ce as attachNativePlatformBridge};
+export{A as SHELL_WARM_CAPABILITY,b as AUTH_SESSION_CAPABILITY,e as SWITCHER_CAPABILITY,ce as MAX_WARM_ASSET_BYTES,k as SSE_PAUSE_GRACE_MS,Ee as classifyWarmAssetUrl,Te as resolveWarmShellUrl,Ne as collectWarmAssets,Se as createIosShellWarmer,Oe as createSingleFlightRefresh,Ue as classifyNativeLinkClick,Ae as attachNativePlatformBridge};

@@ -17,12 +17,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1627"
+version = "0.0.1639"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
 
 [workspace.dependencies]
+impromptu_agents = { path = "../../plugins/agents" }
 impromptu_core = { path = "../../core" }
 impromptu_diff = { path = "../../plugins/diff" }
 impromptu_feedback = { path = "../../plugins/feedback" }
@@ -40,6 +41,7 @@ impromptu_telemetry = { path = "../../plugins/telemetry" }
 impromptu_turn = { path = "../../plugins/turn" }
 impromptu_ui = { path = "../../ui" }
 impromptu_ui_assets = { path = "../../ui/embedded_assets" }
+impromptu_views = { path = "../../plugins/views" }
 impromptu_workbench = { path = "../../plugins/workbench" }
 agent_test_common = { path = "../../imp/tests/common" }
 impromptu_cron = { path = "../../plugins/cron" }
@@ -106,6 +108,7 @@ path = "tests/mobile_demo_test.rs"
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+impromptu_agents.workspace = true
 impromptu_core.workspace = true
 impromptu_diff.workspace = true
 impromptu_feedback.workspace = true
@@ -122,6 +125,7 @@ impromptu_tasks.workspace = true
 impromptu_telemetry.workspace = true
 impromptu_ui.workspace = true
 impromptu_ui_assets.workspace = true
+impromptu_views.workspace = true
 impromptu_workbench.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

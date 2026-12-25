@@ -27,7 +27,10 @@ from typing import Any
 MAX_VIEW_SPEC_BYTES = 32 * 1024
 MAX_VIEW_ATOMS = 64
 MAX_VIEW_DEPTH = 5
-MAX_VIEW_SOURCES = 1
+MAX_VIEW_SOURCES = 8
+MAX_VIEW_TABS = 8
+MAX_ACTION_BAR_ITEMS = 12
+MAX_SECTION_COLUMNS = 6
 MAX_WIDGET_SOURCE_BYTES = 64 * 1024
 MAX_QUERY_LIMIT = 500
 MAX_SNAPSHOT_READS = 16
@@ -279,6 +282,7 @@ PROTECTED_DOMAIN_KINDS = frozenset({
     "knowledge",
     "review",
     "feedback",
+    "workbench",
     "workspace",
     "view_class",
     "view_revision",
@@ -318,6 +322,7 @@ TRUST_RINGS = frozenset({"ring1a", "ring1b", "ring2", "ring3a", "ring3b"})
 FIRST_PARTY_RINGS = frozenset({"ring1a", "ring1b"})
 VIEW_SURFACES = frozenset({"inline", "split", "pane", "grid", "page", "glance"})
 SIZE_SLOTS = frozenset({"sm", "md", "lg"})
+WORKBENCH_SCOPES = frozenset({"personal", "shared"})
 CLASS_LIFECYCLES = frozenset({"active", "deprecated", "trashed", "deleted"})
 INSTANCE_LIFECYCLES = frozenset(
     {"constructing", "active", "soft_closed", "closed"}
@@ -986,7 +991,12 @@ def _validate_store_read(
 
 
 def _validate_rpc_source(
-    rpc: Any, path: str, tainted: bool, col: _Collector
+    rpc: Any,
+    path: str,
+    tainted: bool,
+    col: _Collector,
+    *,
+    require_limit: bool = False,
 ) -> None:
   """Validates a read-only RpcSourceSpec and taint restrictions."""
   if not isinstance(rpc, dict):
@@ -1002,6 +1012,7 @@ def _validate_rpc_source(
           "action",
           "payload",
           "rows_path",
+          "limit",
           "poll_ms",
       }),
       path,
@@ -1092,6 +1103,9 @@ def _validate_rpc_source(
       col.err(
           f"{path}.rows_path", "invalid_rows_path", f"invalid rows_path {rp!r}"
       )
+  lim = rpc.get("limit")
+  if require_limit or lim is not None:
+    _check_bounded_limit(lim, f"{path}.limit", col)
   if "poll_ms" in rpc and rpc["poll_ms"] is not None:
     ms = rpc["poll_ms"]
     if not _is_int(ms) or not (MIN_RPC_POLL_MS <= ms <= MAX_RPC_POLL_MS):
@@ -1101,6 +1115,145 @@ def _validate_rpc_source(
           f"rpc poll_ms {ms!r} must be an integer in"
           f" {MIN_RPC_POLL_MS}..={MAX_RPC_POLL_MS}",
       )
+
+
+def _is_scoped_state_read_cap(raw: Any) -> bool:
+  """Returns True for a concrete, non-wildcard state.read:<scope> capability."""
+  if not isinstance(raw, str):
+    return False
+  cap = raw.strip()
+  if not cap.startswith("state.read:") or cap.endswith(":*"):
+    return False
+  scope = cap[len("state.read:") :]
+  return bool(scope) and scope != "*" and _is_valid_ui_capability(cap)
+
+
+def _collect_read_scopes(read: Any, out: set[str]) -> None:
+  """Collects required state.read scopes from a StoreRead object."""
+  if not isinstance(read, dict):
+    return
+  nodes = read.get("Nodes")
+  if isinstance(nodes, dict):
+    for key in ("tags", "any_tags"):
+      arr = nodes.get(key)
+      if isinstance(arr, list):
+        for tag in arr:
+          if isinstance(tag, str) and tag.strip():
+            out.add(tag.strip())
+    return
+  nte = read.get("NodeTagEntries")
+  if isinstance(nte, dict):
+    tag = nte.get("tag")
+    if isinstance(tag, str) and tag.strip():
+      out.add(tag.strip())
+    return
+  for tkey in ("TableQuery", "TableGet"):
+    tbl_obj = read.get(tkey)
+    if isinstance(tbl_obj, dict):
+      tbl = tbl_obj.get("table")
+      if isinstance(tbl, str) and tbl.strip():
+        out.add(tbl.strip())
+      return
+  if "EventsSince" in read:
+    out.add("events")
+  elif "Edges" in read:
+    out.add("edges")
+  elif isinstance(read.get("Snapshot"), dict):
+    reads = read["Snapshot"].get("reads")
+    if isinstance(reads, list):
+      for sub in reads:
+        if isinstance(sub, dict) and "Snapshot" not in sub:
+          _collect_read_scopes(sub, out)
+
+
+def _validate_source_capability(
+    sname: str,
+    sdef: dict[str, Any],
+    declared_caps: set[str],
+    multi_source: bool,
+    sp: str,
+    col: _Collector,
+) -> None:
+  """Enforces per-source concrete state.read:<scope> capability declarations."""
+  cap_val = sdef.get("capability")
+  if cap_val is not None:
+    if not _is_scoped_state_read_cap(cap_val):
+      col.err(
+          f"{sp}.capability",
+          "invalid_source_capability",
+          f"source '{sname}' capability must be a concrete"
+          " 'state.read:<scope>'",
+      )
+    elif cap_val.strip() not in declared_caps:
+      col.err(
+          f"{sp}.capability",
+          "missing_source_capability",
+          f"source '{sname}' capability '{cap_val.strip()}' must also be"
+          " listed in $.capabilities",
+      )
+  if not multi_source:
+    return
+  scopes: set[str] = set()
+  if sdef.get("read") is not None:
+    _collect_read_scopes(sdef["read"], scopes)
+  elif isinstance(sdef.get("rpc"), dict):
+    rpc = sdef["rpc"]
+    ep = rpc.get("endpoint")
+    pl = rpc.get("plugin")
+    if isinstance(ep, str) and ep.strip().startswith("/api/"):
+      seg = ep.strip()[len("/api/") :].split("/", 1)[0]
+      if seg:
+        scopes.add(seg)
+    elif isinstance(pl, str) and pl.strip():
+      scopes.add(pl.strip())
+  if not scopes:
+    if cap_val is None:
+      col.err(
+          f"{sp}.capability",
+          "missing_source_capability",
+          f"multi-source '{sname}' requires an explicit 'state.read:<scope>'"
+          " capability",
+      )
+    return
+  for scope in sorted(scopes):
+    req = f"state.read:{scope}"
+    if not _is_scoped_state_read_cap(req) or req not in declared_caps:
+      col.err(
+          f"{sp}.capability",
+          "missing_source_capability",
+          f"multi-source '{sname}' requires '{req}' in $.capabilities",
+      )
+
+
+def _validate_confirm_spec(
+    cfm: Any, path: str, label: str, col: _Collector
+) -> None:
+  """Validates a ConfirmSpec object for one_way actions and action_bar items."""
+  if not isinstance(cfm, dict):
+    col.err(
+        path,
+        "missing_confirm",
+        f"one_way action '{label}' must declare confirm metadata",
+        "Add confirm: { title, summary, blast_radius, confirm_label } and a"
+        " confirm_gate or action_bar item.",
+    )
+    return
+  _check_exact_keys(
+      cfm,
+      frozenset({
+          "title",
+          "summary",
+          "blast_radius",
+          "confirm_label",
+          "cancel_label",
+          "tone",
+      }),
+      path,
+      col,
+      required=frozenset({"title", "summary", "blast_radius", "confirm_label"}),
+  )
+  for ck in ("title", "summary", "blast_radius", "confirm_label"):
+    _require_str(cfm, ck, path, col)
 
 
 def _validate_view_spec(
@@ -1202,11 +1355,17 @@ def _validate_view_spec(
         continue
       _check_exact_keys(
           pdef,
-          frozenset({"type", "default"}),
+          frozenset({"type", "default", "url"}),
           pp,
           col,
           required=frozenset({"type"}),
       )
+      if (
+          "url" in pdef
+          and pdef["url"] is not None
+          and not _is_bool(pdef["url"])
+      ):
+        col.err(f"{pp}.url", "invalid_type", "'url' must be a boolean")
       ptype = pdef.get("type")
       if ptype not in PARAM_TYPES:
         col.err(
@@ -1252,22 +1411,34 @@ def _validate_view_spec(
             " class with human approval.",
         )
 
-  # Sources
+  # Sources (bounded 1..=MAX_VIEW_SOURCES when declared; omit for static views)
+  declared_caps = {c.strip() for c in caps}
+  has_explicit_sources = "sources" in spec
   sources = spec.get("sources", {})
   store_ids: set[str] = set()
   if not isinstance(sources, dict):
     col.err(f"{path}.sources", "invalid_type", "'sources' must be an object")
     sources = {}
   else:
-    if len(sources) > MAX_VIEW_SOURCES:
+    if has_explicit_sources and not sources:
+      col.err(
+          f"{path}.sources",
+          "empty_sources",
+          f"explicit ViewSpec 'sources' must declare 1..={MAX_VIEW_SOURCES}"
+          " sources",
+          "Omit 'sources' for static text/glance views, or declare at least 1"
+          " source.",
+      )
+    elif len(sources) > MAX_VIEW_SOURCES:
       col.err(
           f"{path}.sources",
           "too_many_sources",
           f"ViewSpec declares {len(sources)} sources; maximum is"
           f" {MAX_VIEW_SOURCES}",
-          "Compose multiple single-source View Instances in a dashboard, use"
-          " imp.doc@1, or read a Store rollup.",
+          "Keep at most 8 bounded sources per ViewSpec, or use an aggregator"
+          " block / imp.doc@1.",
       )
+    multi_source = len(sources) > 1
     for sname, sdef in sources.items():
       sp = f"{path}.sources.{sname}"
       if not _is_ident(sname):
@@ -1276,7 +1447,10 @@ def _validate_view_spec(
         col.err(sp, "invalid_type", "source definition must be an object")
         continue
       _check_exact_keys(
-          sdef, frozenset({"read", "rpc", "store_id", "where", "sort"}), sp, col
+          sdef,
+          frozenset({"read", "rpc", "capability", "store_id", "where", "sort"}),
+          sp,
+          col,
       )
       sid = sdef.get("store_id")
       if sid is not None:
@@ -1307,7 +1481,12 @@ def _validate_view_spec(
       elif has_read:
         _validate_store_read(sdef["read"], f"{sp}.read", col)
       else:
-        _validate_rpc_source(sdef["rpc"], f"{sp}.rpc", tainted, col)
+        _validate_rpc_source(
+            sdef["rpc"], f"{sp}.rpc", tainted, col, require_limit=multi_source
+        )
+      _validate_source_capability(
+          sname, sdef, declared_caps, multi_source, sp, col
+      )
 
       where = sdef.get("where", [])
       if not isinstance(where, list):
@@ -1483,773 +1662,1053 @@ def _validate_view_spec(
   filter_bars_by_region: dict[str, int] = {}
   primary_focal_count = 0
   seen_atom_ids: set[str] = set()
+  total_atoms = 0
+
+  def _walk_atoms(
+      atom_list: list[Any],
+      prefix: str,
+      depth: int,
+      section_depth: int,
+      region_scope: str,
+  ) -> None:
+    nonlocal primary_focal_count, total_atoms
+    if depth > MAX_VIEW_DEPTH:
+      col.err(
+          prefix,
+          "depth_exceeded",
+          f"ViewSpec atom nesting depth {depth} exceeds maximum"
+          f" {MAX_VIEW_DEPTH}",
+      )
+      return
+    for idx, atom in enumerate(atom_list):
+      ap = f"{prefix}[{idx}]"
+      total_atoms += 1
+      if not isinstance(atom, dict):
+        col.err(ap, "invalid_type", "atom must be an object")
+        continue
+      kind = atom.get("kind")
+      region = atom.get("region")
+      if region is not None and region not in VIEW_REGIONS:
+        col.err(
+            f"{ap}.region",
+            "invalid_region",
+            f"region {region!r} must be in {sorted(VIEW_REGIONS)}",
+        )
+      reg_key = region_scope or str(region or "main")
+      aid = atom.get("id")
+      if aid is not None:
+        if not _is_ident(aid):
+          col.err(
+              f"{ap}.id",
+              "invalid_identifier",
+              f"atom id {aid!r} must match [A-Za-z0-9_-]{{1,64}}",
+          )
+        elif aid in seen_atom_ids:
+          col.err(f"{ap}.id", "E_DUPLICATE_ID", f"duplicate atom id '{aid}'")
+        else:
+          seen_atom_ids.add(aid)
+
+      def _req_src(
+          field: str = "source",
+          cur_atom: dict[str, Any] = atom,
+          atom_path: str = ap,
+      ) -> None:
+        """Verifies that an atom references a declared source."""
+        s = cur_atom.get(field)
+        if not isinstance(s, str) or s not in sources:
+          col.err(
+              f"{atom_path}.{field}",
+              "unknown_source",
+              f"unknown source {s!r}",
+              "Declare the source in $.sources first.",
+          )
+
+      if kind == "metric_chip":
+        kpis_by_region[reg_key] = kpis_by_region.get(reg_key, 0) + 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "label",
+                "source",
+                "agg",
+                "value_path",
+                "unit",
+                "explain",
+                "tone",
+                "empty_label",
+            }),
+            ap,
+            col,
+            required=frozenset({
+                "kind",
+                "label",
+                "source",
+                "agg",
+                "unit",
+                "explain",
+                "empty_label",
+            }),
+        )
+        _req_src()
+        _require_str(atom, "label", ap, col)
+        agg = atom.get("agg")
+        if agg not in METRIC_AGGS:
+          col.err(
+              f"{ap}.agg",
+              "invalid_agg",
+              f"agg {agg!r} must be in {sorted(METRIC_AGGS)}",
+          )
+        elif agg != "count":
+          if atom.get("value_path") is None:
+            col.err(
+                f"{ap}.value_path",
+                "missing_value_path",
+                f"agg '{agg}' requires value_path",
+            )
+          else:
+            _check_binding_path(
+                atom.get("value_path"), f"{ap}.value_path", col, params=params
+            )
+        elif atom.get("value_path") is not None:
+          _check_binding_path(
+              atom.get("value_path"), f"{ap}.value_path", col, params=params
+          )
+        _require_str(
+            atom,
+            "unit",
+            ap,
+            col,
+            code="missing_unit",
+            hint="State the exact unit (e.g. 'tasks', 'ms', '%').",
+        )
+        _require_str(
+            atom,
+            "explain",
+            ap,
+            col,
+            code="missing_explain",
+            hint="State the formula, filter, and window (explain-the-number).",
+        )
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+
+      elif kind == "sparkline":
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "value_path",
+                "label",
+                "unit",
+                "explain",
+                "tone",
+                "fill",
+                "show_min_max",
+                "empty_label",
+            }),
+            ap,
+            col,
+            required=frozenset({
+                "kind",
+                "source",
+                "value_path",
+                "label",
+                "unit",
+                "explain",
+                "empty_label",
+            }),
+        )
+        _req_src()
+        _check_binding_path(
+            atom.get("value_path"), f"{ap}.value_path", col, params=params
+        )
+        _require_str(atom, "label", ap, col)
+        _require_str(atom, "unit", ap, col, code="missing_unit")
+        _require_str(atom, "explain", ap, col, code="missing_explain")
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+
+      elif kind == "chart":
+        primary_focal_count += 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "label",
+                "unit",
+                "explain",
+                "chart_type",
+                "x_path",
+                "y_path",
+                "series_path",
+                "series",
+                "y_scale",
+                "empty_label",
+            }),
+            ap,
+            col,
+            required=frozenset({
+                "kind",
+                "source",
+                "label",
+                "unit",
+                "explain",
+                "x_path",
+                "empty_label",
+            }),
+        )
+        _req_src()
+        _require_str(atom, "label", ap, col)
+        _require_str(atom, "unit", ap, col, code="missing_unit")
+        _require_str(atom, "explain", ap, col, code="missing_explain")
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+        _check_binding_path(
+            atom.get("x_path"), f"{ap}.x_path", col, params=params
+        )
+        ctype = atom.get("chart_type", "line")
+        if isinstance(ctype, str) and ctype.lower() in ANTIPATTERN_CHART_TYPES:
+          col.err(
+              f"{ap}.chart_type",
+              "chart_antipattern",
+              f"chart_type '{ctype}' is a rejected perceptual encoding"
+              " (Cleveland"
+              " & McGill / Few)",
+              "Use 'bar' (zero baseline), 'line', or 'area' on a common aligned"
+              " scale.",
+          )
+        elif ctype not in CHART_TYPES:
+          col.err(
+              f"{ap}.chart_type",
+              "invalid_chart_type",
+              f"chart_type must be in {sorted(CHART_TYPES)}",
+          )
+        yscale = atom.get("y_scale", "linear")
+        if yscale not in CHART_Y_SCALES:
+          col.err(
+              f"{ap}.y_scale",
+              "invalid_y_scale",
+              "y_scale must be 'linear' or 'log'",
+          )
+        if atom.get("series_path") is not None:
+          _check_binding_path(
+              atom.get("series_path"), f"{ap}.series_path", col, params=params
+          )
+        series = atom.get("series", [])
+        if not isinstance(series, list):
+          col.err(f"{ap}.series", "invalid_type", "'series' must be an array")
+          series = []
+        if atom.get("y_path") is not None:
+          _check_binding_path(
+              atom.get("y_path"), f"{ap}.y_path", col, params=params
+          )
+        elif not series:
+          col.err(
+              ap,
+              "missing_chart_series",
+              "chart requires either 'y_path' or non-empty 'series'",
+          )
+        if len(series) > MAX_CHART_SERIES:
+          col.err(
+              f"{ap}.series",
+              "too_many_chart_series",
+              f"chart declares {len(series)} series; maximum is"
+              f" {MAX_CHART_SERIES}",
+              "Collapse tail categories into 'Other' (--imp-chart-8) or facet"
+              " into small multiples.",
+          )
+        for si, sitem in enumerate(series):
+          sp = f"{ap}.series[{si}]"
+          if not isinstance(sitem, dict):
+            col.err(sp, "invalid_type", "series entry must be an object")
+            continue
+          _check_exact_keys(
+              sitem,
+              frozenset({"key", "label", "value_path", "tone"}),
+              sp,
+              col,
+              required=frozenset({"key", "label", "value_path"}),
+          )
+          _require_str(sitem, "key", sp, col)
+          _require_str(sitem, "label", sp, col)
+          _check_binding_path(
+              sitem.get("value_path"), f"{sp}.value_path", col, params=params
+          )
+
+      elif kind == "table":
+        primary_focal_count += 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "row_key",
+                "columns",
+                "select_as",
+                "empty_label",
+            }),
+            ap,
+            col,
+            required=frozenset(
+                {"kind", "source", "row_key", "columns", "empty_label"}
+            ),
+        )
+        _req_src()
+        _check_binding_path(
+            atom.get("row_key"), f"{ap}.row_key", col, params=params
+        )
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+        cols = atom.get("columns")
+        if not isinstance(cols, list) or not cols:
+          col.err(
+              f"{ap}.columns",
+              "empty_columns",
+              "table must declare at least 1 column",
+          )
+        else:
+          for ci, cdef in enumerate(cols):
+            cp = f"{ap}.columns[{ci}]"
+            if not isinstance(cdef, dict):
+              col.err(cp, "invalid_type", "column must be an object")
+              continue
+            _check_exact_keys(
+                cdef,
+                frozenset(
+                    {"key", "label", "path", "format", "numeric", "empty_label"}
+                ),
+                cp,
+                col,
+                required=frozenset({"key", "label", "path"}),
+            )
+            _require_str(cdef, "key", cp, col)
+            _require_str(cdef, "label", cp, col)
+            _check_binding_path(
+                cdef.get("path"), f"{cp}.path", col, params=params
+            )
+            fmt = cdef.get("format")
+            if fmt is not None and fmt not in VALUE_FORMATS:
+              col.err(
+                  f"{cp}.format",
+                  "invalid_format",
+                  f"format must be in {sorted(VALUE_FORMATS)}",
+              )
+            elif fmt in NUMERIC_FORMATS and not _is_true(cdef.get("numeric")):
+              col.warn(
+                  f"{cp}.numeric",
+                  "numeric_alignment",
+                  f"column with numeric format '{fmt}' should set numeric: true"
+                  " for right-aligned tabular-nums",
+              )
+
+      elif kind == "feed":
+        primary_focal_count += 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "row_key",
+                "author",
+                "avatar_text",
+                "timestamp",
+                "body",
+                "role",
+                "chips",
+                "unread",
+                "empty_label",
+                "select_as",
+            }),
+            ap,
+            col,
+            required=frozenset(
+                {"kind", "source", "row_key", "author", "body", "empty_label"}
+            ),
+        )
+        _req_src()
+        for pk in ("row_key", "author", "body"):
+          _check_binding_path(atom.get(pk), f"{ap}.{pk}", col, params=params)
+        for optk in ("avatar_text", "timestamp", "role", "unread"):
+          if atom.get(optk) is not None:
+            _check_binding_path(
+                atom.get(optk), f"{ap}.{optk}", col, params=params
+            )
+        feed_chips = atom.get("chips", [])
+        if (
+            isinstance(feed_chips, list)
+            and len(feed_chips) > MAX_FEED_CHIPS_WARN
+        ):
+          col.warn(
+              f"{ap}.chips",
+              "row_chip_sprawl",
+              f"feed declares {len(feed_chips)} chips per row; recommended"
+              f" ceiling is {MAX_FEED_CHIPS_WARN} (move extra metadata to"
+              " detail/disclosure)",
+          )
+        for ci, chip in enumerate(feed_chips):
+          _check_binding_path(chip, f"{ap}.chips[{ci}]", col, params=params)
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+
+      elif kind == "list":
+        primary_focal_count += 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "row_key",
+                "primary",
+                "secondary",
+                "badge",
+                "empty_label",
+                "select_as",
+                "row_actions",
+            }),
+            ap,
+            col,
+            required=frozenset(
+                {"kind", "source", "row_key", "primary", "empty_label"}
+            ),
+        )
+        _req_src()
+        _check_binding_path(
+            atom.get("row_key"), f"{ap}.row_key", col, params=params
+        )
+        _check_binding_path(
+            atom.get("primary"), f"{ap}.primary", col, params=params
+        )
+        for optk in ("secondary", "badge"):
+          if atom.get(optk) is not None:
+            _check_binding_path(
+                atom.get(optk), f"{ap}.{optk}", col, params=params
+            )
+        _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
+        row_actions = atom.get("row_actions", [])
+        if (
+            isinstance(row_actions, list)
+            and len(row_actions) > MAX_LIST_ROW_ACTIONS
+        ):
+          col.err(
+              f"{ap}.row_actions",
+              "row_actions_overflow",
+              f"list declares {len(row_actions)} inline row_actions; maximum is"
+              f" {MAX_LIST_ROW_ACTIONS} to keep rows <="
+              f" {MAX_DESKTOP_ROW_HEIGHT_PX}px desktop / <="
+              f" {MAX_MOBILE_ROW_HEIGHT_PX}px mobile",
+              "Keep <= 2 primary inline row actions (<= 1 on mobile) and move"
+              " secondary actions into the detail drawer/sheet.",
+          )
+        for ri, raid in enumerate(row_actions):
+          if raid not in actions:
+            col.err(
+                f"{ap}.row_actions[{ri}]",
+                "unknown_action",
+                f"unknown action {raid!r}",
+            )
+          elif raid in one_way_actions:
+            col.err(
+                f"{ap}.row_actions[{ri}]",
+                "unconfirmed_one_way",
+                f"one_way action '{raid}' must be invoked via confirm_gate, not"
+                " bare list row_actions",
+            )
+
+      elif kind == "board":
+        primary_focal_count += 1
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "row_key",
+                "lane_path",
+                "lanes",
+                "card_title",
+                "card_meta",
+                "move_action",
+                "select_as",
+                "empty_lane_label",
+            }),
+            ap,
+            col,
+            required=frozenset(
+                {
+                    "kind",
+                    "source",
+                    "row_key",
+                    "lane_path",
+                    "lanes",
+                    "card_title",
+                }
+            ),
+        )
+        _req_src()
+        for pk in ("row_key", "lane_path", "card_title"):
+          _check_binding_path(atom.get(pk), f"{ap}.{pk}", col, params=params)
+        if atom.get("card_meta") is not None:
+          _check_binding_path(
+              atom.get("card_meta"), f"{ap}.card_meta", col, params=params
+          )
+        lanes = atom.get("lanes")
+        if not isinstance(lanes, list) or not lanes:
+          col.err(
+              f"{ap}.lanes", "empty_lanes", "board must declare at least 1 lane"
+          )
+        else:
+          if len(lanes) > MAX_BOARD_LANES:
+            col.warn(
+                f"{ap}.lanes",
+                "too_many_lanes",
+                f"board has {len(lanes)} lanes; keep <= {MAX_BOARD_LANES}",
+            )
+          for li, lane in enumerate(lanes):
+            lp = f"{ap}.lanes[{li}]"
+            if not isinstance(lane, dict):
+              col.err(lp, "invalid_type", "lane must be an object")
+              continue
+            _check_exact_keys(
+                lane,
+                frozenset({"id", "label", "tone"}),
+                lp,
+                col,
+                required=frozenset({"id", "label"}),
+            )
+            _require_str(lane, "id", lp, col)
+            _require_str(lane, "label", lp, col)
+        if not _is_non_empty_str(atom.get("empty_lane_label")):
+          col.warn(
+              f"{ap}.empty_lane_label",
+              "missing_empty_label",
+              "set empty_lane_label for empty board lanes",
+          )
+        maid = atom.get("move_action")
+        if maid is not None:
+          if maid not in actions:
+            col.err(
+                f"{ap}.move_action",
+                "unknown_action",
+                f"unknown move_action {maid!r}",
+            )
+          elif actions[maid].get("door") != "two_way":
+            col.err(
+                f"{ap}.move_action",
+                "door_mismatch",
+                f"board move_action '{maid}' must be two_way",
+            )
+
+      elif kind == "kv":
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "bind",
+                "title",
+                "fields",
+                "empty_label",
+            }),
+            ap,
+            col,
+            required=frozenset({"kind", "fields"}),
+        )
+        if atom.get("source") is not None:
+          _req_src()
+        elif atom.get("bind") is not None:
+          _check_binding_path(
+              atom.get("bind"), f"{ap}.bind", col, params=params
+          )
+        else:
+          col.err(
+              ap,
+              "missing_binding",
+              "kv atom requires either 'source' or 'bind'",
+          )
+        fields = atom.get("fields")
+        if not isinstance(fields, list) or not fields:
+          col.err(
+              f"{ap}.fields",
+              "empty_field",
+              "kv atom requires non-empty 'fields'",
+          )
+        else:
+          for fi, fld in enumerate(fields):
+            fp = f"{ap}.fields[{fi}]"
+            if not isinstance(fld, dict):
+              col.err(fp, "invalid_type", "kv field must be an object")
+              continue
+            _check_exact_keys(
+                fld,
+                frozenset({"label", "path", "format", "empty_label"}),
+                fp,
+                col,
+                required=frozenset({"label", "path"}),
+            )
+            _require_str(fld, "label", fp, col)
+            _check_binding_path(
+                fld.get("path"), f"{fp}.path", col, params=params
+            )
+            if (
+                fld.get("format") is not None
+                and fld.get("format") not in VALUE_FORMATS
+            ):
+              col.err(
+                  f"{fp}.format",
+                  "invalid_format",
+                  f"format must be in {sorted(VALUE_FORMATS)}",
+              )
+        if not _is_non_empty_str(atom.get("empty_label")):
+          col.warn(
+              f"{ap}.empty_label",
+              "missing_empty_label",
+              "set empty_label for unselected/empty kv state",
+          )
+
+      elif kind == "filter_bar":
+        filter_bars_by_region[reg_key] = (
+            filter_bars_by_region.get(reg_key, 0) + 1
+        )
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "source",
+                "search_param",
+                "placeholder",
+                "filters",
+                "sort_param",
+                "sort_options",
+            }),
+            ap,
+            col,
+        )
+        if atom.get("source") is not None:
+          _req_src()
+        for pkey in ("search_param", "sort_param"):
+          pv = atom.get(pkey)
+          if pv is not None and pv not in params:
+            col.err(f"{ap}.{pkey}", "unknown_param", f"unknown {pkey} {pv!r}")
+        bar_filters = atom.get("filters", [])
+        if (
+            isinstance(bar_filters, list)
+            and len(bar_filters) > MAX_FILTERS_PER_BAR_WARN
+        ):
+          col.warn(
+              f"{ap}.filters",
+              "filter_bar_sprawl",
+              f"filter_bar declares {len(bar_filters)} filters; recommended"
+              f" ceiling is {MAX_FILTERS_PER_BAR_WARN} to stay on a single row",
+          )
+        for fi, fitem in enumerate(bar_filters):
+          fp = f"{ap}.filters[{fi}]"
+          if not isinstance(fitem, dict):
+            col.err(fp, "invalid_type", "filter item must be an object")
+            continue
+          _check_exact_keys(
+              fitem,
+              frozenset(
+                  {"param", "label", "options", "source", "from_source_field"}
+              ),
+              fp,
+              col,
+              required=frozenset({"param", "label"}),
+          )
+          if fitem.get("param") not in params:
+            col.err(
+                f"{fp}.param",
+                "unknown_param",
+                f"unknown filter param {fitem.get('param')!r}",
+            )
+          _require_str(fitem, "label", fp, col)
+          if fitem.get("source") is not None:
+            _req_src("source", fitem, fp)
+          if fitem.get("from_source_field") is not None:
+            _check_binding_path(
+                fitem.get("from_source_field"),
+                f"{fp}.from_source_field",
+                col,
+                params=params,
+            )
+
+      elif kind == "text":
+        _check_exact_keys(
+            atom,
+            frozenset(
+                {
+                    "kind",
+                    "id",
+                    "region",
+                    "variant",
+                    "template",
+                    "title",
+                    "tone",
+                    "source",
+                    "value_path",
+                }
+            ),
+            ap,
+            col,
+            required=frozenset({"kind", "variant", "template"}),
+        )
+        if atom.get("variant") not in TEXT_VARIANTS:
+          col.err(
+              f"{ap}.variant",
+              "invalid_variant",
+              f"text variant must be in {sorted(TEXT_VARIANTS)}",
+          )
+        _require_str(atom, "template", ap, col)
+        t_src, t_vp = atom.get("source"), atom.get("value_path")
+        if t_src is not None and t_vp is not None:
+          _req_src()
+          _check_binding_path(t_vp, f"{ap}.value_path", col, params=params)
+        elif t_src is not None or t_vp is not None:
+          col.err(
+              ap,
+              "missing_binding",
+              "text atom must specify both 'source' and 'value_path' together",
+          )
+
+      elif kind == "button":
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "label",
+                "action_id",
+                "args",
+                "variant",
+                "icon",
+            }),
+            ap,
+            col,
+            required=frozenset({"kind", "label", "action_id"}),
+        )
+        _require_str(atom, "label", ap, col)
+        baid = atom.get("action_id")
+        if baid not in actions:
+          col.err(
+              f"{ap}.action_id", "unknown_action", f"unknown action_id {baid!r}"
+          )
+        elif baid in one_way_actions:
+          col.err(
+              f"{ap}.action_id",
+              "unconfirmed_one_way",
+              f"one_way action '{baid}' cannot bind to a plain button; use"
+              " confirm_gate",
+              "Replace kind: 'button' with kind: 'confirm_gate' for"
+              " irreversible"
+              " actions.",
+          )
+        if str(atom.get("variant", "")).strip().lower() == "primary":
+          primary_btns_by_region[reg_key] = (
+              primary_btns_by_region.get(reg_key, 0) + 1
+          )
+
+      elif kind == "confirm_gate":
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "action_id",
+                "trigger_label",
+                "title",
+                "summary",
+                "blast_radius",
+                "confirm_label",
+                "cancel_label",
+                "tone",
+            }),
+            ap,
+            col,
+            required=frozenset({
+                "kind",
+                "action_id",
+                "trigger_label",
+                "title",
+                "summary",
+                "blast_radius",
+                "confirm_label",
+            }),
+        )
+        for ck in (
+            "trigger_label",
+            "title",
+            "summary",
+            "blast_radius",
+            "confirm_label",
+        ):
+          _require_str(atom, ck, ap, col)
+        caid = atom.get("action_id")
+        if caid not in actions:
+          col.err(
+              f"{ap}.action_id",
+              "unknown_action",
+              f"unknown confirm_gate action_id {caid!r}",
+          )
+        elif actions[caid].get("door") != "one_way":
+          col.err(
+              f"{ap}.action_id",
+              "door_mismatch",
+              f"confirm_gate action '{caid}' must be one_way",
+          )
+        else:
+          gated_one_way.add(caid)
+
+      elif kind == "section":
+        _check_exact_keys(
+            atom,
+            frozenset({
+                "kind",
+                "id",
+                "region",
+                "title",
+                "open",
+                "layout",
+                "columns",
+                "atoms",
+            }),
+            ap,
+            col,
+            required=frozenset({"kind", "title", "atoms"}),
+        )
+        _require_str(atom, "title", ap, col)
+        if "open" in atom and not _is_bool(atom["open"]):
+          col.err(f"{ap}.open", "invalid_type", "'open' must be a boolean")
+        if "layout" in atom and atom["layout"] not in ("stack", "grid"):
+          col.err(
+              f"{ap}.layout",
+              "invalid_layout",
+              "section layout must be 'stack' or 'grid'",
+          )
+        cols = atom.get("columns")
+        if cols is not None and (
+            not _is_int(cols) or not (1 <= cols <= MAX_SECTION_COLUMNS)
+        ):
+          col.err(
+              f"{ap}.columns",
+              "invalid_columns",
+              f"section columns must be in 1..={MAX_SECTION_COLUMNS}",
+          )
+        next_sec = section_depth + 1
+        if next_sec > MAX_SECTION_NESTING_DEPTH:
+          col.err(
+              ap,
+              "nested_section_depth",
+              f"section nesting depth {next_sec} exceeds maximum"
+              f" {MAX_SECTION_NESTING_DEPTH}",
+          )
+        kids = atom.get("atoms")
+        if not isinstance(kids, list) or not kids:
+          col.err(
+              f"{ap}.atoms",
+              "empty_atoms",
+              "section must contain at least 1 atom",
+          )
+        else:
+          _walk_atoms(kids, f"{ap}.atoms", depth + 1, next_sec, region_scope)
+
+      elif kind == "tabs":
+        _check_exact_keys(
+            atom,
+            frozenset({"kind", "id", "region", "param", "default_tab", "tabs"}),
+            ap,
+            col,
+            required=frozenset({"kind", "tabs"}),
+        )
+        tparam = atom.get("param")
+        if tparam is not None and (
+            not isinstance(tparam, str) or tparam not in params
+        ):
+          col.err(
+              f"{ap}.param", "unknown_param", f"unknown tabs param {tparam!r}"
+          )
+        tab_list = atom.get("tabs")
+        seen_tabs: set[str] = set()
+        if not isinstance(tab_list, list) or not tab_list:
+          col.err(
+              f"{ap}.tabs",
+              "empty_tabs",
+              "tabs atom must declare at least 1 tab",
+          )
+        else:
+          if len(tab_list) > MAX_VIEW_TABS:
+            col.err(
+                f"{ap}.tabs",
+                "too_many_tabs",
+                f"tabs atom declares {len(tab_list)} tabs; maximum is"
+                f" {MAX_VIEW_TABS}",
+            )
+          base_focal = primary_focal_count
+          max_tab_focal = 0
+          for ti, tab in enumerate(tab_list):
+            tp = f"{ap}.tabs[{ti}]"
+            if not isinstance(tab, dict):
+              col.err(tp, "invalid_type", "tab must be an object")
+              continue
+            _check_exact_keys(
+                tab,
+                frozenset({"id", "label", "atoms"}),
+                tp,
+                col,
+                required=frozenset({"id", "label", "atoms"}),
+            )
+            tid_raw = tab.get("id")
+            if not _is_ident(tid_raw):
+              col.err(f"{tp}.id", "invalid_identifier", "invalid tab id")
+              tid = f"tab_{ti}"
+            else:
+              tid = str(tid_raw)
+              if tid in seen_tabs:
+                col.err(
+                    f"{tp}.id", "duplicate_tab", f"duplicate tab id '{tid}'"
+                )
+              else:
+                seen_tabs.add(tid)
+            _require_str(tab, "label", tp, col)
+            tkids = tab.get("atoms")
+            if not isinstance(tkids, list) or not tkids:
+              col.err(
+                  f"{tp}.atoms",
+                  "empty_atoms",
+                  "tab must contain at least 1 atom",
+              )
+            else:
+              primary_focal_count = 0
+              _walk_atoms(
+                  tkids,
+                  f"{tp}.atoms",
+                  depth + 1,
+                  section_depth,
+                  f"{reg_key}:tab:{tid}",
+              )
+              max_tab_focal = max(max_tab_focal, primary_focal_count)
+          primary_focal_count = base_focal + max_tab_focal
+        dtab = atom.get("default_tab")
+        if dtab is not None and (
+            not isinstance(dtab, str) or dtab not in seen_tabs
+        ):
+          col.err(
+              f"{ap}.default_tab",
+              "unknown_tab",
+              f"default_tab {dtab!r} does not match any tab id",
+          )
+
+      elif kind == "action_bar":
+        _check_exact_keys(
+            atom,
+            frozenset({"kind", "id", "region", "label", "items"}),
+            ap,
+            col,
+            required=frozenset({"kind", "items"}),
+        )
+        if atom.get("label") is not None and not isinstance(atom["label"], str):
+          col.err(f"{ap}.label", "invalid_type", "'label' must be a string")
+        ab_items = atom.get("items")
+        if not isinstance(ab_items, list) or not ab_items:
+          col.err(
+              f"{ap}.items",
+              "empty_actions",
+              "action_bar must declare at least 1 item",
+          )
+        else:
+          if len(ab_items) > MAX_ACTION_BAR_ITEMS:
+            col.err(
+                f"{ap}.items",
+                "too_many_actions",
+                f"action_bar declares {len(ab_items)} items; maximum is"
+                f" {MAX_ACTION_BAR_ITEMS}",
+            )
+          for ii, item in enumerate(ab_items):
+            ip = f"{ap}.items[{ii}]"
+            if not isinstance(item, dict):
+              col.err(ip, "invalid_type", "action_bar item must be an object")
+              continue
+            _check_exact_keys(
+                item,
+                frozenset({
+                    "action_id",
+                    "label",
+                    "args",
+                    "variant",
+                    "icon",
+                    "confirm",
+                }),
+                ip,
+                col,
+                required=frozenset({"action_id"}),
+            )
+            if item.get("label") is not None:
+              _require_str(item, "label", ip, col)
+            if item.get("args") is not None and not isinstance(
+                item["args"], dict
+            ):
+              col.err(f"{ip}.args", "invalid_type", "'args' must be an object")
+            iaid = item.get("action_id")
+            if not isinstance(iaid, str) or iaid not in actions:
+              col.err(
+                  f"{ip}.action_id",
+                  "unknown_action",
+                  f"unknown action_id {iaid!r}",
+              )
+            elif actions[iaid].get("door") == "one_way":
+              if item.get("confirm") is not None:
+                _validate_confirm_spec(
+                    item["confirm"], f"{ip}.confirm", iaid, col
+                )
+              gated_one_way.add(iaid)
+            elif item.get("confirm") is not None:
+              col.err(
+                  f"{ip}.confirm",
+                  "door_mismatch",
+                  f"confirm override is only valid on one_way actions"
+                  f" ('{iaid}')",
+              )
+            if str(item.get("variant", "")).strip().lower() == "primary":
+              primary_btns_by_region[reg_key] = (
+                  primary_btns_by_region.get(reg_key, 0) + 1
+              )
+
+      else:
+        col.err(
+            f"{ap}.kind",
+            "schema_error",
+            f"unknown ViewAtom kind {kind!r}",
+            "Allowed kinds: list, feed, table, board, kv, sparkline, chart,"
+            " filter_bar, metric_chip, text, button, confirm_gate, section,"
+            " tabs, action_bar.",
+        )
 
   if not isinstance(atoms, list) or not atoms:
     col.err(
         f"{path}.atoms", "empty_atoms", "ViewSpec must contain at least 1 atom"
     )
-    atoms = []
-  elif len(atoms) > MAX_VIEW_ATOMS:
-    col.err(
-        f"{path}.atoms",
-        "too_many_atoms",
-        f"ViewSpec declares {len(atoms)} atoms; maximum is {MAX_VIEW_ATOMS}",
-    )
-
-  for idx, atom in enumerate(atoms):
-    ap = f"{path}.atoms[{idx}]"
-    if not isinstance(atom, dict):
-      col.err(ap, "invalid_type", "atom must be an object")
-      continue
-    kind = atom.get("kind")
-    region = atom.get("region")
-    if region is not None and region not in VIEW_REGIONS:
+  else:
+    _walk_atoms(atoms, f"{path}.atoms", 1, 0, "")
+    if total_atoms > MAX_VIEW_ATOMS:
       col.err(
-          f"{ap}.region",
-          "invalid_region",
-          f"region {region!r} must be in {sorted(VIEW_REGIONS)}",
-      )
-    reg_key = str(region or "main")
-    aid = atom.get("id")
-    if aid is not None:
-      if not _is_ident(aid):
-        col.err(
-            f"{ap}.id",
-            "invalid_identifier",
-            f"atom id {aid!r} must match [A-Za-z0-9_-]{{1,64}}",
-        )
-      elif aid in seen_atom_ids:
-        col.err(f"{ap}.id", "E_DUPLICATE_ID", f"duplicate atom id '{aid}'")
-      else:
-        seen_atom_ids.add(aid)
-
-    def _req_src(
-        field: str = "source",
-        cur_atom: dict[str, Any] = atom,
-        atom_path: str = ap,
-    ) -> None:
-      """Verifies that an atom references a declared source."""
-      s = cur_atom.get(field)
-      if not isinstance(s, str) or s not in sources:
-        col.err(
-            f"{atom_path}.{field}",
-            "unknown_source",
-            f"unknown source {s!r}",
-            "Declare the source in $.sources first.",
-        )
-
-    if kind == "metric_chip":
-      kpis_by_region[reg_key] = kpis_by_region.get(reg_key, 0) + 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "label",
-              "source",
-              "agg",
-              "value_path",
-              "unit",
-              "explain",
-              "tone",
-              "empty_label",
-          }),
-          ap,
-          col,
-          required=frozenset({
-              "kind",
-              "label",
-              "source",
-              "agg",
-              "unit",
-              "explain",
-              "empty_label",
-          }),
-      )
-      _req_src()
-      _require_str(atom, "label", ap, col)
-      agg = atom.get("agg")
-      if agg not in METRIC_AGGS:
-        col.err(
-            f"{ap}.agg",
-            "invalid_agg",
-            f"agg {agg!r} must be in {sorted(METRIC_AGGS)}",
-        )
-      elif agg != "count":
-        if atom.get("value_path") is None:
-          col.err(
-              f"{ap}.value_path",
-              "missing_value_path",
-              f"agg '{agg}' requires value_path",
-          )
-        else:
-          _check_binding_path(
-              atom.get("value_path"), f"{ap}.value_path", col, params=params
-          )
-      elif atom.get("value_path") is not None:
-        _check_binding_path(
-            atom.get("value_path"), f"{ap}.value_path", col, params=params
-        )
-      _require_str(
-          atom,
-          "unit",
-          ap,
-          col,
-          code="missing_unit",
-          hint="State the exact unit (e.g. 'tasks', 'ms', '%').",
-      )
-      _require_str(
-          atom,
-          "explain",
-          ap,
-          col,
-          code="missing_explain",
-          hint="State the formula, filter, and window (explain-the-number).",
-      )
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-
-    elif kind == "sparkline":
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "value_path",
-              "label",
-              "unit",
-              "explain",
-              "tone",
-              "fill",
-              "show_min_max",
-              "empty_label",
-          }),
-          ap,
-          col,
-          required=frozenset({
-              "kind",
-              "source",
-              "value_path",
-              "label",
-              "unit",
-              "explain",
-              "empty_label",
-          }),
-      )
-      _req_src()
-      _check_binding_path(
-          atom.get("value_path"), f"{ap}.value_path", col, params=params
-      )
-      _require_str(atom, "label", ap, col)
-      _require_str(atom, "unit", ap, col, code="missing_unit")
-      _require_str(atom, "explain", ap, col, code="missing_explain")
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-
-    elif kind == "chart":
-      primary_focal_count += 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "label",
-              "unit",
-              "explain",
-              "chart_type",
-              "x_path",
-              "y_path",
-              "series_path",
-              "series",
-              "y_scale",
-              "empty_label",
-          }),
-          ap,
-          col,
-          required=frozenset({
-              "kind",
-              "source",
-              "label",
-              "unit",
-              "explain",
-              "x_path",
-              "empty_label",
-          }),
-      )
-      _req_src()
-      _require_str(atom, "label", ap, col)
-      _require_str(atom, "unit", ap, col, code="missing_unit")
-      _require_str(atom, "explain", ap, col, code="missing_explain")
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-      _check_binding_path(
-          atom.get("x_path"), f"{ap}.x_path", col, params=params
-      )
-      ctype = atom.get("chart_type", "line")
-      if isinstance(ctype, str) and ctype.lower() in ANTIPATTERN_CHART_TYPES:
-        col.err(
-            f"{ap}.chart_type",
-            "chart_antipattern",
-            f"chart_type '{ctype}' is a rejected perceptual encoding (Cleveland"
-            " & McGill / Few)",
-            "Use 'bar' (zero baseline), 'line', or 'area' on a common aligned"
-            " scale.",
-        )
-      elif ctype not in CHART_TYPES:
-        col.err(
-            f"{ap}.chart_type",
-            "invalid_chart_type",
-            f"chart_type must be in {sorted(CHART_TYPES)}",
-        )
-      yscale = atom.get("y_scale", "linear")
-      if yscale not in CHART_Y_SCALES:
-        col.err(
-            f"{ap}.y_scale",
-            "invalid_y_scale",
-            "y_scale must be 'linear' or 'log'",
-        )
-      if atom.get("series_path") is not None:
-        _check_binding_path(
-            atom.get("series_path"), f"{ap}.series_path", col, params=params
-        )
-      series = atom.get("series", [])
-      if not isinstance(series, list):
-        col.err(f"{ap}.series", "invalid_type", "'series' must be an array")
-        series = []
-      if atom.get("y_path") is not None:
-        _check_binding_path(
-            atom.get("y_path"), f"{ap}.y_path", col, params=params
-        )
-      elif not series:
-        col.err(
-            ap,
-            "missing_chart_series",
-            "chart requires either 'y_path' or non-empty 'series'",
-        )
-      if len(series) > MAX_CHART_SERIES:
-        col.err(
-            f"{ap}.series",
-            "too_many_chart_series",
-            f"chart declares {len(series)} series; maximum is"
-            f" {MAX_CHART_SERIES}",
-            "Collapse tail categories into 'Other' (--imp-chart-8) or facet"
-            " into small multiples.",
-        )
-      for si, sitem in enumerate(series):
-        sp = f"{ap}.series[{si}]"
-        if not isinstance(sitem, dict):
-          col.err(sp, "invalid_type", "series entry must be an object")
-          continue
-        _check_exact_keys(
-            sitem,
-            frozenset({"key", "label", "value_path", "tone"}),
-            sp,
-            col,
-            required=frozenset({"key", "label", "value_path"}),
-        )
-        _require_str(sitem, "key", sp, col)
-        _require_str(sitem, "label", sp, col)
-        _check_binding_path(
-            sitem.get("value_path"), f"{sp}.value_path", col, params=params
-        )
-
-    elif kind == "table":
-      primary_focal_count += 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "row_key",
-              "columns",
-              "select_as",
-              "empty_label",
-          }),
-          ap,
-          col,
-          required=frozenset(
-              {"kind", "source", "row_key", "columns", "empty_label"}
-          ),
-      )
-      _req_src()
-      _check_binding_path(
-          atom.get("row_key"), f"{ap}.row_key", col, params=params
-      )
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-      cols = atom.get("columns")
-      if not isinstance(cols, list) or not cols:
-        col.err(
-            f"{ap}.columns",
-            "empty_columns",
-            "table must declare at least 1 column",
-        )
-      else:
-        for ci, cdef in enumerate(cols):
-          cp = f"{ap}.columns[{ci}]"
-          if not isinstance(cdef, dict):
-            col.err(cp, "invalid_type", "column must be an object")
-            continue
-          _check_exact_keys(
-              cdef,
-              frozenset(
-                  {"key", "label", "path", "format", "numeric", "empty_label"}
-              ),
-              cp,
-              col,
-              required=frozenset({"key", "label", "path"}),
-          )
-          _require_str(cdef, "key", cp, col)
-          _require_str(cdef, "label", cp, col)
-          _check_binding_path(
-              cdef.get("path"), f"{cp}.path", col, params=params
-          )
-          fmt = cdef.get("format")
-          if fmt is not None and fmt not in VALUE_FORMATS:
-            col.err(
-                f"{cp}.format",
-                "invalid_format",
-                f"format must be in {sorted(VALUE_FORMATS)}",
-            )
-          elif fmt in NUMERIC_FORMATS and not _is_true(cdef.get("numeric")):
-            col.warn(
-                f"{cp}.numeric",
-                "numeric_alignment",
-                f"column with numeric format '{fmt}' should set numeric: true"
-                " for right-aligned tabular-nums",
-            )
-
-    elif kind == "feed":
-      primary_focal_count += 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "row_key",
-              "author",
-              "avatar_text",
-              "timestamp",
-              "body",
-              "role",
-              "chips",
-              "unread",
-              "empty_label",
-              "select_as",
-          }),
-          ap,
-          col,
-          required=frozenset(
-              {"kind", "source", "row_key", "author", "body", "empty_label"}
-          ),
-      )
-      _req_src()
-      for pk in ("row_key", "author", "body"):
-        _check_binding_path(atom.get(pk), f"{ap}.{pk}", col, params=params)
-      for optk in ("avatar_text", "timestamp", "role", "unread"):
-        if atom.get(optk) is not None:
-          _check_binding_path(
-              atom.get(optk), f"{ap}.{optk}", col, params=params
-          )
-      feed_chips = atom.get("chips", [])
-      if isinstance(feed_chips, list) and len(feed_chips) > MAX_FEED_CHIPS_WARN:
-        col.warn(
-            f"{ap}.chips",
-            "row_chip_sprawl",
-            f"feed declares {len(feed_chips)} chips per row; recommended"
-            f" ceiling is {MAX_FEED_CHIPS_WARN} (move extra metadata to"
-            " detail/disclosure)",
-        )
-      for ci, chip in enumerate(feed_chips):
-        _check_binding_path(chip, f"{ap}.chips[{ci}]", col, params=params)
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-
-    elif kind == "list":
-      primary_focal_count += 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "row_key",
-              "primary",
-              "secondary",
-              "badge",
-              "empty_label",
-              "select_as",
-              "row_actions",
-          }),
-          ap,
-          col,
-          required=frozenset(
-              {"kind", "source", "row_key", "primary", "empty_label"}
-          ),
-      )
-      _req_src()
-      _check_binding_path(
-          atom.get("row_key"), f"{ap}.row_key", col, params=params
-      )
-      _check_binding_path(
-          atom.get("primary"), f"{ap}.primary", col, params=params
-      )
-      for optk in ("secondary", "badge"):
-        if atom.get(optk) is not None:
-          _check_binding_path(
-              atom.get(optk), f"{ap}.{optk}", col, params=params
-          )
-      _require_str(atom, "empty_label", ap, col, code="missing_empty_label")
-      row_actions = atom.get("row_actions", [])
-      if (
-          isinstance(row_actions, list)
-          and len(row_actions) > MAX_LIST_ROW_ACTIONS
-      ):
-        col.err(
-            f"{ap}.row_actions",
-            "row_actions_overflow",
-            f"list declares {len(row_actions)} inline row_actions; maximum is"
-            f" {MAX_LIST_ROW_ACTIONS} to keep rows <="
-            f" {MAX_DESKTOP_ROW_HEIGHT_PX}px desktop / <="
-            f" {MAX_MOBILE_ROW_HEIGHT_PX}px mobile",
-            "Keep <= 2 primary inline row actions (<= 1 on mobile) and move"
-            " secondary actions into the detail drawer/sheet.",
-        )
-      for ri, raid in enumerate(row_actions):
-        if raid not in actions:
-          col.err(
-              f"{ap}.row_actions[{ri}]",
-              "unknown_action",
-              f"unknown action {raid!r}",
-          )
-        elif raid in one_way_actions:
-          col.err(
-              f"{ap}.row_actions[{ri}]",
-              "unconfirmed_one_way",
-              f"one_way action '{raid}' must be invoked via confirm_gate, not"
-              " bare list row_actions",
-          )
-
-    elif kind == "board":
-      primary_focal_count += 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "row_key",
-              "lane_path",
-              "lanes",
-              "card_title",
-              "card_meta",
-              "move_action",
-              "select_as",
-              "empty_lane_label",
-          }),
-          ap,
-          col,
-          required=frozenset(
-              {"kind", "source", "row_key", "lane_path", "lanes", "card_title"}
-          ),
-      )
-      _req_src()
-      for pk in ("row_key", "lane_path", "card_title"):
-        _check_binding_path(atom.get(pk), f"{ap}.{pk}", col, params=params)
-      if atom.get("card_meta") is not None:
-        _check_binding_path(
-            atom.get("card_meta"), f"{ap}.card_meta", col, params=params
-        )
-      lanes = atom.get("lanes")
-      if not isinstance(lanes, list) or not lanes:
-        col.err(
-            f"{ap}.lanes", "empty_lanes", "board must declare at least 1 lane"
-        )
-      else:
-        if len(lanes) > MAX_BOARD_LANES:
-          col.warn(
-              f"{ap}.lanes",
-              "too_many_lanes",
-              f"board has {len(lanes)} lanes; keep <= {MAX_BOARD_LANES}",
-          )
-        for li, lane in enumerate(lanes):
-          lp = f"{ap}.lanes[{li}]"
-          if not isinstance(lane, dict):
-            col.err(lp, "invalid_type", "lane must be an object")
-            continue
-          _check_exact_keys(
-              lane,
-              frozenset({"id", "label", "tone"}),
-              lp,
-              col,
-              required=frozenset({"id", "label"}),
-          )
-          _require_str(lane, "id", lp, col)
-          _require_str(lane, "label", lp, col)
-      if not _is_non_empty_str(atom.get("empty_lane_label")):
-        col.warn(
-            f"{ap}.empty_lane_label",
-            "missing_empty_label",
-            "set empty_lane_label for empty board lanes",
-        )
-      maid = atom.get("move_action")
-      if maid is not None:
-        if maid not in actions:
-          col.err(
-              f"{ap}.move_action",
-              "unknown_action",
-              f"unknown move_action {maid!r}",
-          )
-        elif actions[maid].get("door") != "two_way":
-          col.err(
-              f"{ap}.move_action",
-              "door_mismatch",
-              f"board move_action '{maid}' must be two_way",
-          )
-
-    elif kind == "kv":
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "bind",
-              "title",
-              "fields",
-              "empty_label",
-          }),
-          ap,
-          col,
-          required=frozenset({"kind", "fields"}),
-      )
-      if atom.get("source") is not None:
-        _req_src()
-      elif atom.get("bind") is not None:
-        _check_binding_path(atom.get("bind"), f"{ap}.bind", col, params=params)
-      else:
-        col.err(
-            ap, "missing_binding", "kv atom requires either 'source' or 'bind'"
-        )
-      fields = atom.get("fields")
-      if not isinstance(fields, list) or not fields:
-        col.err(
-            f"{ap}.fields", "empty_field", "kv atom requires non-empty 'fields'"
-        )
-      else:
-        for fi, fld in enumerate(fields):
-          fp = f"{ap}.fields[{fi}]"
-          if not isinstance(fld, dict):
-            col.err(fp, "invalid_type", "kv field must be an object")
-            continue
-          _check_exact_keys(
-              fld,
-              frozenset({"label", "path", "format", "empty_label"}),
-              fp,
-              col,
-              required=frozenset({"label", "path"}),
-          )
-          _require_str(fld, "label", fp, col)
-          _check_binding_path(fld.get("path"), f"{fp}.path", col, params=params)
-          if (
-              fld.get("format") is not None
-              and fld.get("format") not in VALUE_FORMATS
-          ):
-            col.err(
-                f"{fp}.format",
-                "invalid_format",
-                f"format must be in {sorted(VALUE_FORMATS)}",
-            )
-      if not _is_non_empty_str(atom.get("empty_label")):
-        col.warn(
-            f"{ap}.empty_label",
-            "missing_empty_label",
-            "set empty_label for unselected/empty kv state",
-        )
-
-    elif kind == "filter_bar":
-      filter_bars_by_region[reg_key] = filter_bars_by_region.get(reg_key, 0) + 1
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "source",
-              "search_param",
-              "placeholder",
-              "filters",
-              "sort_param",
-              "sort_options",
-          }),
-          ap,
-          col,
-      )
-      if atom.get("source") is not None:
-        _req_src()
-      for pkey in ("search_param", "sort_param"):
-        pv = atom.get(pkey)
-        if pv is not None and pv not in params:
-          col.err(f"{ap}.{pkey}", "unknown_param", f"unknown {pkey} {pv!r}")
-      bar_filters = atom.get("filters", [])
-      if (
-          isinstance(bar_filters, list)
-          and len(bar_filters) > MAX_FILTERS_PER_BAR_WARN
-      ):
-        col.warn(
-            f"{ap}.filters",
-            "filter_bar_sprawl",
-            f"filter_bar declares {len(bar_filters)} filters; recommended"
-            f" ceiling is {MAX_FILTERS_PER_BAR_WARN} to stay on a single row",
-        )
-      for fi, fitem in enumerate(bar_filters):
-        fp = f"{ap}.filters[{fi}]"
-        if not isinstance(fitem, dict):
-          col.err(fp, "invalid_type", "filter item must be an object")
-          continue
-        _check_exact_keys(
-            fitem,
-            frozenset({"param", "label", "options", "from_source_field"}),
-            fp,
-            col,
-            required=frozenset({"param", "label"}),
-        )
-        if fitem.get("param") not in params:
-          col.err(
-              f"{fp}.param",
-              "unknown_param",
-              f"unknown filter param {fitem.get('param')!r}",
-          )
-        _require_str(fitem, "label", fp, col)
-        if fitem.get("from_source_field") is not None:
-          _check_binding_path(
-              fitem.get("from_source_field"),
-              f"{fp}.from_source_field",
-              col,
-              params=params,
-          )
-
-    elif kind == "text":
-      _check_exact_keys(
-          atom,
-          frozenset(
-              {"kind", "id", "region", "variant", "template", "title", "tone"}
-          ),
-          ap,
-          col,
-          required=frozenset({"kind", "variant", "template"}),
-      )
-      if atom.get("variant") not in TEXT_VARIANTS:
-        col.err(
-            f"{ap}.variant",
-            "invalid_variant",
-            f"text variant must be in {sorted(TEXT_VARIANTS)}",
-        )
-      _require_str(atom, "template", ap, col)
-
-    elif kind == "button":
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "label",
-              "action_id",
-              "args",
-              "variant",
-              "icon",
-          }),
-          ap,
-          col,
-          required=frozenset({"kind", "label", "action_id"}),
-      )
-      _require_str(atom, "label", ap, col)
-      baid = atom.get("action_id")
-      if baid not in actions:
-        col.err(
-            f"{ap}.action_id", "unknown_action", f"unknown action_id {baid!r}"
-        )
-      elif baid in one_way_actions:
-        col.err(
-            f"{ap}.action_id",
-            "unconfirmed_one_way",
-            f"one_way action '{baid}' cannot bind to a plain button; use"
-            " confirm_gate",
-            "Replace kind: 'button' with kind: 'confirm_gate' for irreversible"
-            " actions.",
-        )
-      if str(atom.get("variant", "")).strip().lower() == "primary":
-        primary_btns_by_region[reg_key] = (
-            primary_btns_by_region.get(reg_key, 0) + 1
-        )
-
-    elif kind == "confirm_gate":
-      _check_exact_keys(
-          atom,
-          frozenset({
-              "kind",
-              "id",
-              "region",
-              "action_id",
-              "trigger_label",
-              "title",
-              "summary",
-              "blast_radius",
-              "confirm_label",
-              "cancel_label",
-              "tone",
-          }),
-          ap,
-          col,
-          required=frozenset({
-              "kind",
-              "action_id",
-              "trigger_label",
-              "title",
-              "summary",
-              "blast_radius",
-              "confirm_label",
-          }),
-      )
-      for ck in (
-          "trigger_label",
-          "title",
-          "summary",
-          "blast_radius",
-          "confirm_label",
-      ):
-        _require_str(atom, ck, ap, col)
-      caid = atom.get("action_id")
-      if caid not in actions:
-        col.err(
-            f"{ap}.action_id",
-            "unknown_action",
-            f"unknown confirm_gate action_id {caid!r}",
-        )
-      elif actions[caid].get("door") != "one_way":
-        col.err(
-            f"{ap}.action_id",
-            "door_mismatch",
-            f"confirm_gate action '{caid}' must be one_way",
-        )
-      else:
-        gated_one_way.add(caid)
-
-    else:
-      col.err(
-          f"{ap}.kind",
-          "schema_error",
-          f"unknown ViewAtom kind {kind!r}",
-          "Allowed kinds: list, feed, table, board, kv, sparkline, chart,"
-          " filter_bar, metric_chip, text, button, confirm_gate.",
+          f"{path}.atoms",
+          "too_many_atoms",
+          f"ViewSpec declares {total_atoms} atoms; maximum is {MAX_VIEW_ATOMS}",
       )
 
   for reg_key, count in sorted(kpis_by_region.items()):
@@ -2304,7 +2763,7 @@ def _validate_view_spec(
   )
   return {
       "bytes": byte_len,
-      "atoms": len(atoms),
+      "atoms": total_atoms,
       "sources": len(sources),
       "actions": len(actions),
       "tainted": tainted,
@@ -2411,52 +2870,307 @@ def _is_safe_url(raw: str) -> bool:
   return True
 
 
-def _is_valid_binding_or_lit(val: Any, depth: int) -> bool:
-  """Validates a bounded depth-3 UiDocument BindingExpr or literal."""
-  if isinstance(val, float) and not math.isfinite(val):
+BINDING_HINT = (
+    'Use {"$ref": "<scope>.<path>"}'
+    " (query|node|item|form|param|local|args|event|sync) or"
+    ' {"$fn": "eq|ne|gt|gte|lt|lte|in|and|or|not|if|coalesce|count|get",'
+    ' "args": [...]}.'
+)
+CALL_METHOD_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+$"
+)
+REF_KEYS = frozenset({"$ref", "fallback", "format", "unit", "tz"})
+FN_KEYS = frozenset({"$fn", "args"})
+SCALAR_FILTER_OPS = frozenset({"eq", "ne", "lt", "lte", "gt", "gte", "like"})
+
+
+def _is_valid_call_method(method: Any) -> bool:
+  return (
+      isinstance(method, str)
+      and len(method) <= 128
+      and bool(CALL_METHOD_RE.fullmatch(method))
+      and all(seg not in PROTO_SEGMENTS for seg in method.split("."))
+  )
+
+
+def _ok_dotted_path(raw: Any, max_segs: int, *, require_scope: bool) -> bool:
+  if not isinstance(raw, str) or not raw:
     return False
-  if not isinstance(val, dict):
-    if isinstance(val, list):
-      return depth <= 8 and all(
-          _is_valid_binding_or_lit(x, depth + 1) for x in val
-      )
+  segs = raw.split(".")
+  return (
+      (2 if require_scope else 1) <= len(segs) <= max_segs
+      and (not require_scope or segs[0] in BINDING_SCOPES)
+      and all(bool(s) and s not in PROTO_SEGMENTS for s in segs)
+  )
+
+
+def _is_valid_node_order_field(field: Any) -> bool:
+  if not isinstance(field, str):
+    return False
+  if field in ("updated_at", "id"):
     return True
-  if any(k in PROTO_SEGMENTS for k in val):
-    return False
+  return field.startswith("body.") and all(
+      bool(s) and s not in PROTO_SEGMENTS for s in field.split(".")
+  )
+
+
+def _is_sql_scalar(val: Any) -> bool:
+  if val is None or isinstance(val, (bool, str, int)):
+    return True
+  return isinstance(val, float) and math.isfinite(val)
+
+
+def _is_camel_aria_prop(key: str) -> bool:
+  return len(key) > 4 and key.startswith("aria") and "A" <= key[4] <= "Z"
+
+
+def _is_binding_expr(val: Any) -> bool:
+  return isinstance(val, dict) and ("$ref" in val or "$fn" in val)
+
+
+def _check_doc_literal(
+    val: Any,
+    depth: int,
+    *,
+    queries: set[str],
+    params: set[str],
+    in_each: bool,
+    allow_nested: bool,
+) -> tuple[str, str] | None:
+  """Validates a literal JSON value inside a UiDocument prop or arg map."""
+  if depth > 8:
+    return ("literal exceeds max nesting depth 8", BINDING_HINT)
+  if isinstance(val, float) and not math.isfinite(val):
+    return ("non-finite number in binding or prop", BINDING_HINT)
+  def _step(child: Any) -> tuple[str, str] | None:
+    if allow_nested and _is_binding_expr(child):
+      return _check_binding_or_lit(
+          child,
+          0,
+          queries=queries,
+          params=params,
+          in_each=in_each,
+          allow_nested=allow_nested,
+      )
+    return _check_doc_literal(
+        child,
+        depth + 1,
+        queries=queries,
+        params=params,
+        in_each=in_each,
+        allow_nested=allow_nested,
+    )
+
+  if isinstance(val, list):
+    for item in val:
+      err = _step(item)
+      if err is not None:
+        return err
+    return None
+  if isinstance(val, dict):
+    for k, v in val.items():
+      if k in PROTO_SEGMENTS:
+        return (f"prototype key '{k}' is forbidden", BINDING_HINT)
+      if isinstance(k, str) and k.startswith("$"):
+        msg = (
+            f"nested binding key '{k}' is not evaluated inside literal props"
+            if k in ("$ref", "$fn")
+            else f"unknown binding operator '{k}'"
+        )
+        return (msg, BINDING_HINT)
+      err = _step(v)
+      if err is not None:
+        return err
+  return None
+
+
+def _check_binding_or_lit(
+    val: Any,
+    depth: int,
+    *,
+    queries: set[str],
+    params: set[str],
+    in_each: bool,
+    allow_nested: bool = False,
+) -> tuple[str, str] | None:
+  """Returns (message, hint) if a UiDocument BindingExpr or literal is bad."""
+  if not _is_binding_expr(val):
+    return _check_doc_literal(
+        val,
+        0,
+        queries=queries,
+        params=params,
+        in_each=in_each,
+        allow_nested=allow_nested,
+    )
   has_ref = "$ref" in val
   has_fn = "$fn" in val
-  if not has_ref and not has_fn:
-    return depth <= 8 and all(
-        _is_valid_binding_or_lit(v, depth + 1) for v in val.values()
-    )
   if has_ref and has_fn:
-    return False
+    return ("binding cannot combine '$ref' and '$fn'", BINDING_HINT)
   if has_ref:
+    if depth > MAX_BINDING_DEPTH:
+      return ("binding exceeds max depth 3", BINDING_HINT)
+    extra = [k for k in val if k not in REF_KEYS]
+    if extra:
+      return (
+          f"unknown '$ref' field '{extra[0]}'",
+          "Allowed '$ref' keys: $ref, fallback, format, unit, tz.",
+      )
     ref = val.get("$ref")
-    if depth > MAX_BINDING_DEPTH or not isinstance(ref, str):
-      return False
+    if not _ok_dotted_path(ref, MAX_BINDING_SEGMENTS, require_scope=True):
+      return ("invalid '$ref' path", BINDING_HINT)
     segs = ref.split(".")
-    if (
-        len(segs) < 2
-        or len(segs) > MAX_BINDING_SEGMENTS
-        or segs[0] not in BINDING_SCOPES
-        or any(not s or s in PROTO_SEGMENTS for s in segs)
-    ):
-      return False
-    return all(
-        val.get(k) is None or isinstance(val.get(k), str)
-        for k in ("format", "unit", "tz")
+    if segs[0] == "query":
+      qname = segs[1]
+      if qname not in queries:
+        return (
+            f"binding references undeclared query '{qname}'",
+            f"Declare 'queries.{qname}' or fix the '$ref' name.",
+        )
+      if len(segs) > 2 and not (segs[2].isascii() and segs[2].isdigit()):
+        return (
+            f"'query.{qname}' is an array of items, not an object"
+            f" (got '.{segs[2]}')",
+            f"Use 'query.{qname}' directly (or a numeric index like"
+            f" 'query.{qname}.0').",
+        )
+    elif segs[0] == "param":
+      rest = ref[len("param.") :]
+      if segs[1] not in params and rest not in params:
+        return (
+            f"binding references undeclared param '{segs[1]}'",
+            f'Declare \'params.{segs[1]}\': {{"default": ""}}.',
+        )
+    elif segs[0] == "item" and not in_each:
+      return (
+          f"'item.*' binding '{ref}' is only valid inside each.template",
+          (
+              "Move the binding inside 'each.template' or bind"
+              " 'query.<name>.0.*'."
+          ),
+      )
+    if "fallback" in val:
+      fb_err = _check_doc_literal(
+          val["fallback"],
+          0,
+          queries=queries,
+          params=params,
+          in_each=in_each,
+          allow_nested=False,
+      )
+      if fb_err is not None:
+        return fb_err
+    for k in ("format", "unit", "tz"):
+      if k in val and not isinstance(val[k], str):
+        return (f"'$ref' field '{k}' must be a string", BINDING_HINT)
+    return None
+  extra = [k for k in val if k not in FN_KEYS]
+  if extra:
+    return (
+        f"unknown '$fn' field '{extra[0]}'",
+        "Allowed '$fn' keys: $fn, args.",
     )
   fn_name = val.get("$fn")
   args = val.get("args")
+  if not isinstance(fn_name, str) or not isinstance(args, list):
+    return ("'$fn' requires string '$fn' and array 'args'", BINDING_HINT)
+  if depth >= MAX_BINDING_DEPTH:
+    return ("binding exceeds max depth 3", BINDING_HINT)
+  if fn_name not in BINDING_FNS:
+    return (f"unknown binding function '{fn_name}'", BINDING_HINT)
+  if len(args) > MAX_BINDING_ARGS:
+    return (
+        f"'$fn' args length {len(args)} exceeds {MAX_BINDING_ARGS}",
+        BINDING_HINT,
+    )
+  for arg in args:
+    err = _check_binding_or_lit(
+        arg,
+        depth + 1,
+        queries=queries,
+        params=params,
+        in_each=in_each,
+        allow_nested=False,
+    )
+    if err is not None:
+      return err
+  return None
+
+
+def _scope_matches(pat: str, scope: str) -> bool:
   return (
-      depth < MAX_BINDING_DEPTH
-      and isinstance(fn_name, str)
-      and fn_name in BINDING_FNS
-      and isinstance(args, list)
-      and len(args) <= MAX_BINDING_ARGS
-      and all(_is_valid_binding_or_lit(a, depth + 1) for a in args)
+      pat == "*"
+      or pat == scope
+      or (pat.endswith(":*") and scope.startswith(pat[:-1]))
   )
+
+
+def _validate_query_read_scopes(
+    mf: Any,
+    scopes: set[str],
+    path: str,
+    col: _Collector,
+    *,
+    derive_missing_reads: bool,
+) -> None:
+  """Ensures a CapabilityManifest grants read access to every query scope."""
+  if not isinstance(mf, dict) or not scopes:
+    return
+  raw_caps = mf.get("capabilities")
+  caps = (
+      [c for c in raw_caps if isinstance(c, str)]
+      if isinstance(raw_caps, list)
+      else []
+  )
+  raw_reads = mf.get("reads")
+  reads = (
+      [r for r in raw_reads if isinstance(r, str)]
+      if isinstance(raw_reads, list)
+      else None
+  )
+  for scope in sorted(scopes):
+    cap_ok = any(
+        c == "state.read"
+        or (
+            c.startswith("state.read:")
+            and _scope_matches(c[len("state.read:") :], scope)
+        )
+        for c in caps
+    )
+    reads_ok = (
+        any(_scope_matches(p, scope) for p in reads)
+        if reads is not None
+        else (derive_missing_reads and cap_ok)
+    )
+    if not cap_ok or not reads_ok:
+      cap_hint = "state.read" if scope == "*" else f"state.read:{scope}"
+      col.err(
+          f"{path}.reads",
+          "E_CAPABILITY_DENIED",
+          f"capabilities do not grant read scope '{scope}' required by queries",
+          f"Add '{cap_hint}' to capabilities and '{scope}' to"
+          " capabilities.reads.",
+      )
+
+
+def _validate_confirm_intent(
+    cfm: dict[str, Any], cpath: str, col: _Collector
+) -> None:
+  """Validates a UiDocument command UiConfirmIntent object."""
+  _check_exact_keys(
+      cfm,
+      frozenset({"title", "summary", "target", "actionLabel", "tone"}),
+      cpath,
+      col,
+      required=frozenset({"title", "summary"}),
+  )
+  _require_str(cfm, "title", cpath, col)
+  _require_str(cfm, "summary", cpath, col)
+  for opt in ("target", "actionLabel", "tone"):
+    if cfm.get(opt) is not None and not isinstance(cfm[opt], str):
+      col.err(
+          f"{cpath}.{opt}", "E_INVALID_DOC", f"confirm '{opt}' must be a string"
+      )
 
 
 def _validate_capability_manifest(
@@ -2594,6 +3308,8 @@ def _validate_ui_document(
         "E_INVALID_DOC",
         f"invalid UiDocument id {doc.get('id')!r}",
     )
+  if doc.get("title") is not None and not isinstance(doc["title"], str):
+    col.err(f"{path}.title", "E_INVALID_DOC", "'title' must be a string")
 
   tainted = tainted_override
   if doc.get("capabilities") is not None:
@@ -2606,7 +3322,29 @@ def _validate_ui_document(
 
   # Queries
   queries = doc.get("queries", {})
+  query_names: set[str] = set()
+  query_scopes: set[str] = set()
   store_ids: set[str] = set()
+
+  def _check_tag_list(qspec: dict[str, Any], key: str, qp: str) -> list[str]:
+    if key not in qspec:
+      return []
+    raw = qspec[key]
+    if not isinstance(raw, list):
+      col.err(f"{qp}.{key}", "E_INVALID_DOC", f"'{key}' must be a string array")
+      return []
+    out: list[str] = []
+    for ti, item in enumerate(raw):
+      if isinstance(item, str) and item and item not in PROTO_SEGMENTS:
+        out.append(item)
+      else:
+        col.err(
+            f"{qp}.{key}[{ti}]",
+            "E_INVALID_DOC",
+            f"'{key}' entries must be non-empty non-prototype strings",
+        )
+    return out
+
   if not isinstance(queries, dict):
     col.err(f"{path}.queries", "E_INVALID_DOC", "'queries' must be an object")
     queries = {}
@@ -2622,6 +3360,8 @@ def _validate_ui_document(
       qp = f"{path}.queries.{qname}"
       if not qname or qname in PROTO_SEGMENTS or not _is_ident(qname):
         col.err(qp, "E_INVALID_DOC", f"invalid query name {qname!r}")
+      else:
+        query_names.add(qname)
       if not isinstance(qspec, dict):
         col.err(qp, "E_INVALID_DOC", "query spec must be an object")
         continue
@@ -2642,6 +3382,50 @@ def _validate_ui_document(
             qp,
             col,
         )
+        if qspec.get("owner") is not None and not isinstance(
+            qspec["owner"], str
+        ):
+          col.err(f"{qp}.owner", "E_INVALID_DOC", "'owner' must be a string")
+        qtags = _check_tag_list(qspec, "tags", qp)
+        qany = _check_tag_list(qspec, "anyTags", qp)
+        _check_tag_list(qspec, "excludeTags", qp)
+        if qtags or qany:
+          query_scopes.update(qtags)
+          query_scopes.update(qany)
+        elif all(
+            k not in qspec or (isinstance(qspec[k], list) and not qspec[k])
+            for k in ("tags", "anyTags")
+        ):
+          query_scopes.add("*")
+        ob = qspec.get("orderBy")
+        if ob is not None:
+          if not isinstance(ob, dict):
+            col.err(
+                f"{qp}.orderBy",
+                "E_INVALID_DOC",
+                "nodes orderBy must be {field, dir}",
+            )
+          else:
+            _check_exact_keys(
+                ob,
+                frozenset({"field", "dir"}),
+                f"{qp}.orderBy",
+                col,
+                required=frozenset({"field", "dir"}),
+            )
+            if not _is_valid_node_order_field(ob.get("field")):
+              col.err(
+                  f"{qp}.orderBy.field",
+                  "E_INVALID_DOC",
+                  "nodes orderBy.field must be 'updated_at', 'id', or"
+                  " 'body.<path>'",
+              )
+            if ob.get("dir") not in SORT_DIRS:
+              col.err(
+                  f"{qp}.orderBy.dir",
+                  "E_INVALID_DOC",
+                  "orderBy.dir must be 'asc' or 'desc'",
+              )
         _check_bounded_limit(qspec.get("limit"), f"{qp}.limit", col)
       elif qkind == "table":
         _check_exact_keys(
@@ -2659,17 +3443,94 @@ def _validate_ui_document(
               "E_INVALID_DOC",
               f"invalid query table {qspec.get('table')!r}",
           )
+        else:
+          query_scopes.add(qspec["table"])
         _check_bounded_limit(qspec.get("limit"), f"{qp}.limit", col)
-        for fi, flt in enumerate(qspec.get("filters", [])):
-          if (
-              not isinstance(flt, dict)
-              or flt.get("op") not in UI_TABLE_FILTER_OPS
-          ):
+        if "filters" in qspec:
+          flts = qspec["filters"]
+          if not isinstance(flts, list):
             col.err(
-                f"{qp}.filters[{fi}]",
-                "E_INVALID_DOC",
-                "invalid UiTableFilter op",
+                f"{qp}.filters", "E_INVALID_DOC", "'filters' must be an array"
             )
+          else:
+            for fi, flt in enumerate(flts):
+              fp = f"{qp}.filters[{fi}]"
+              if (
+                  not isinstance(flt, dict)
+                  or flt.get("op") not in UI_TABLE_FILTER_OPS
+              ):
+                col.err(fp, "E_INVALID_DOC", "invalid UiTableFilter op")
+                continue
+              fop = flt["op"]
+              if fop in SCALAR_FILTER_OPS:
+                req = frozenset({"op", "col", "val"})
+                _check_exact_keys(flt, req, fp, col, required=req)
+                if "val" in flt and not _is_sql_scalar(flt["val"]):
+                  col.err(
+                      f"{fp}.val",
+                      "E_INVALID_DOC",
+                      "filter 'val' must be a scalar",
+                  )
+              elif fop == "in":
+                req = frozenset({"op", "col", "vals"})
+                _check_exact_keys(flt, req, fp, col, required=req)
+                vals = flt.get("vals")
+                if not isinstance(vals, list) or not all(
+                    _is_sql_scalar(v) for v in vals
+                ):
+                  col.err(
+                      f"{fp}.vals",
+                      "E_INVALID_DOC",
+                      "filter 'vals' must be an array of scalars",
+                  )
+              else:
+                req = frozenset({"op", "col"})
+                _check_exact_keys(flt, req, fp, col, required=req)
+              fc = flt.get("col")
+              if not isinstance(fc, str) or not fc or fc in PROTO_SEGMENTS:
+                col.err(
+                    f"{fp}.col",
+                    "E_INVALID_DOC",
+                    "filter 'col' must be a non-empty string",
+                )
+        if "orderBy" in qspec:
+          tob = qspec["orderBy"]
+          if not isinstance(tob, list):
+            col.err(
+                f"{qp}.orderBy",
+                "E_INVALID_DOC",
+                "table orderBy must be an array of {col, dir}",
+            )
+          else:
+            for oi, item in enumerate(tob):
+              ip = f"{qp}.orderBy[{oi}]"
+              if not isinstance(item, dict):
+                col.err(
+                    ip,
+                    "E_INVALID_DOC",
+                    "table orderBy entry must be {col, dir}",
+                )
+                continue
+              _check_exact_keys(
+                  item,
+                  frozenset({"col", "dir"}),
+                  ip,
+                  col,
+                  required=frozenset({"col", "dir"}),
+              )
+              oc = item.get("col")
+              if not isinstance(oc, str) or not oc or oc in PROTO_SEGMENTS:
+                col.err(
+                    f"{ip}.col",
+                    "E_INVALID_DOC",
+                    "orderBy.col must be a non-empty string",
+                )
+              if item.get("dir") not in SORT_DIRS:
+                col.err(
+                    f"{ip}.dir",
+                    "E_INVALID_DOC",
+                    "orderBy.dir must be 'asc' or 'desc'",
+                )
       else:
         col.err(
             f"{qp}.kind",
@@ -2687,23 +3548,113 @@ def _validate_ui_document(
       else:
         store_ids.add("primary")
 
+  if doc.get("capabilities") is not None:
+    _validate_query_read_scopes(
+        doc["capabilities"],
+        query_scopes,
+        f"{path}.capabilities",
+        col,
+        derive_missing_reads=False,
+    )
+
+  param_names: set[str] = set()
   for mkey in ("form", "params"):
     mval = doc.get(mkey, {})
     if not isinstance(mval, dict):
       col.err(f"{path}.{mkey}", "E_INVALID_DOC", f"'{mkey}' must be an object")
-    else:
-      for k in mval:
-        segs = k.split(".")
-        if (
-            not k
-            or len(segs) > MAX_KEY_SEGMENTS
-            or any(not s or s in PROTO_SEGMENTS for s in segs)
+      continue
+    for k, fval in mval.items():
+      fp = f"{path}.{mkey}.{k}"
+      if not _ok_dotted_path(k, MAX_KEY_SEGMENTS, require_scope=False):
+        col.err(fp, "E_INVALID_BINDING", f"invalid {mkey} key '{k}'")
+      elif mkey == "params":
+        param_names.add(k)
+      if mkey == "form":
+        if not isinstance(fval, dict):
+          col.err(
+              fp,
+              "E_INVALID_DOC",
+              "UiDocument form field must be an object"
+              ' {"default": <value>, "schema"?: {...}}',
+              'Wrap bare values as {"default": <value>}.',
+          )
+          continue
+        _check_exact_keys(
+            fval,
+            frozenset({"default", "schema"}),
+            fp,
+            col,
+            required=frozenset({"default"}),
+        )
+        if fval.get("schema") is not None and not isinstance(
+            fval["schema"], dict
         ):
           col.err(
-              f"{path}.{mkey}.{k}",
-              "E_INVALID_BINDING",
-              f"invalid {mkey} key '{k}'",
+              f"{fp}.schema", "E_INVALID_DOC", "form 'schema' must be an object"
           )
+      else:
+        if not isinstance(fval, dict):
+          col.err(
+              fp,
+              "E_INVALID_DOC",
+              "UiDocument param must be a UiParamField object"
+              ' {"default": "<string>", "url"?: bool}',
+              'Replace bare scalar with {"default": "...", "url": true}'
+              " (keep 'type'/'enum' in ViewClass.params_schema).",
+          )
+          continue
+        _check_exact_keys(
+            fval,
+            frozenset({"default", "url"}),
+            fp,
+            col,
+            required=frozenset({"default"}),
+        )
+        if "default" in fval and not isinstance(fval["default"], str):
+          col.err(
+              f"{fp}.default",
+              "E_INVALID_DOC",
+              "UiParamField 'default' must be a string",
+              'Encode UiDocument param defaults as strings (e.g. "all").',
+          )
+        if fval.get("url") is not None and not _is_bool(fval["url"]):
+          col.err(
+              f"{fp}.url",
+              "E_INVALID_DOC",
+              "UiParamField 'url' must be a boolean",
+          )
+
+  def _require_binding(
+      val: Any, bpath: str, label: str, *, in_each: bool
+  ) -> None:
+    if not _is_binding_expr(val):
+      lerr = _check_doc_literal(
+          val,
+          0,
+          queries=query_names,
+          params=param_names,
+          in_each=in_each,
+          allow_nested=False,
+      )
+      if lerr is not None:
+        msg = f"invalid {label} binding: {lerr[0]}"
+      else:
+        msg = (
+            f"{label} must be a BindingExpr object ('$ref' or '$fn'),"
+            " not a literal"
+        )
+      col.err(bpath, "E_INVALID_BINDING", msg, BINDING_HINT)
+      return
+    berr = _check_binding_or_lit(
+        val, 0, queries=query_names, params=param_names, in_each=in_each
+    )
+    if berr is not None:
+      col.err(
+          bpath,
+          "E_INVALID_BINDING",
+          f"invalid {label} binding: {berr[0]}",
+          berr[1],
+      )
 
   # Commands
   commands = doc.get("commands", [])
@@ -2726,6 +3677,7 @@ def _validate_ui_document(
               "description",
               "door",
               "capabilities",
+              "argsSchema",
               "op",
               "confirm",
           }),
@@ -2757,6 +3709,12 @@ def _validate_ui_document(
             f"{cp}.description",
             "E_INVALID_DOC",
             "description exceeds 200 UTF-16 units or has control chars",
+        )
+      if "argsSchema" in cmd and not isinstance(cmd["argsSchema"], dict):
+        col.err(
+            f"{cp}.argsSchema",
+            "E_INVALID_DOC",
+            "command argsSchema must be an object",
         )
       door = cmd.get("door")
       if door not in DOC_DOORS:
@@ -2827,6 +3785,44 @@ def _validate_ui_document(
               "op.call must be sole key with non-empty 'method'",
           )
         else:
+          _check_exact_keys(
+              call,
+              frozenset({"method", "args"}),
+              f"{cp}.op.call",
+              col,
+              required=frozenset({"method"}),
+          )
+          if not _is_valid_call_method(method):
+            col.err(
+                f"{cp}.op.call.method",
+                "E_INVALID_DOC",
+                f"invalid op.call method {method!r}",
+                "Use dotted alpha-leading segments like 'plugin.kind.action'.",
+            )
+          if "args" in call:
+            cargs = call["args"]
+            if not isinstance(cargs, dict) or _is_binding_expr(cargs):
+              col.err(
+                  f"{cp}.op.call.args",
+                  "E_INVALID_DOC",
+                  "op.call.args must be a plain object",
+              )
+            else:
+              aerr = _check_doc_literal(
+                  cargs,
+                  0,
+                  queries=query_names,
+                  params=param_names,
+                  in_each=False,
+                  allow_nested=True,
+              )
+              if aerr is not None:
+                col.err(
+                    f"{cp}.op.call.args",
+                    "E_INVALID_BINDING",
+                    f"invalid call.args: {aerr[0]}",
+                    aerr[1],
+                )
           want = f"plugin.action:{method}"
           if (
               not _is_valid_ui_capability(want)
@@ -2848,14 +3844,24 @@ def _validate_ui_document(
               " summary })",
           )
         else:
-          _require_str(cfm, "title", f"{cp}.confirm", col)
-          _require_str(cfm, "summary", f"{cp}.confirm", col)
+          _validate_confirm_intent(cfm, f"{cp}.confirm", col)
+      elif cmd.get("confirm") is not None:
+        if not isinstance(cmd["confirm"], dict):
+          col.err(
+              f"{cp}.confirm",
+              "E_INVALID_DOC",
+              "command confirm must be an object",
+          )
+        else:
+          _validate_confirm_intent(cmd["confirm"], f"{cp}.confirm", col)
 
   # Nodes & DAG
   nodes_map: dict[str, dict[str, Any]] = {}
   tmpl_depths: dict[str, int] = {}
 
-  def _validate_node_common(node: dict[str, Any], npath: str) -> int:
+  def _validate_node_common(
+      node: dict[str, Any], npath: str, *, in_each: bool = False
+  ) -> int:
     """Validates one UiNode and returns any extra each-template depth."""
     _check_exact_keys(
         node,
@@ -2909,20 +3915,34 @@ def _validate_ui_document(
               "E_INVALID_DOC",
               f"disallowed prop key '{pk}'",
           )
-        elif not _is_valid_binding_or_lit(pv, 0):
+        elif _is_camel_aria_prop(pk):
           col.err(
               f"{npath}.props.{pk}",
-              "E_INVALID_BINDING",
-              f"invalid binding expression on '{pk}'",
+              "E_INVALID_DOC",
+              f"camelCase ARIA prop '{pk}' is ignored as an HTML attribute",
+              f"Use kebab-case 'aria-{pk[4:].lower()}' (mountDocument writes"
+              " scalar props via setAttribute).",
           )
-        elif (
-            _is_url_prop_key(pk)
-            and isinstance(pv, str)
-            and not _is_safe_url(pv)
-        ):
-          col.err(
-              f"{npath}.props.{pk}", "E_UNSAFE_URL", f"unsafe URL on '{pk}'"
+        else:
+          berr = _check_binding_or_lit(
+              pv, 0, queries=query_names, params=param_names, in_each=in_each
           )
+          if berr is not None:
+            col.err(
+                f"{npath}.props.{pk}",
+                "E_INVALID_BINDING",
+                f"invalid binding on '{pk}': {berr[0]}",
+                berr[1],
+            )
+          elif (
+              not _is_binding_expr(pv)
+              and _is_url_prop_key(pk)
+              and pv is not None
+              and (not isinstance(pv, str) or not _is_safe_url(pv))
+          ):
+            col.err(
+                f"{npath}.props.{pk}", "E_UNSAFE_URL", f"unsafe URL on '{pk}'"
+            )
 
     # Dashboard UX checks on data-viz components
     if tag == "imp-kpi":
@@ -2979,6 +3999,20 @@ def _validate_ui_document(
               f"Set {rh_key} <= {MAX_DESKTOP_ROW_HEIGHT_PX} or omit it for the"
               " adaptive 34px desktop / 44px coarse-pointer default.",
           )
+    elif tag == "imp-state-card" and "heading" in props:
+      col.err(
+          f"{npath}.props.heading",
+          "E_INVALID_DOC",
+          "<imp-state-card> does not support prop 'heading'",
+          "Rename 'heading' to 'title'.",
+      )
+    elif tag == "imp-markdown" and "content" in props:
+      col.err(
+          f"{npath}.props.content",
+          "E_INVALID_DOC",
+          "<imp-markdown> in imp.doc@1 does not support prop 'content'",
+          "Rename 'content' to 'markdown' (avoid 'src', which is URL-checked).",
+      )
     for cls_key in ("class", "className"):
       cls_val = props.get(cls_key)
       if isinstance(cls_val, str) and KICKER_CLASS_RE.search(cls_val):
@@ -2990,48 +4024,178 @@ def _validate_ui_document(
             " stacking a kicker line above headings.",
         )
 
-    if node.get("when") is not None and not _is_valid_binding_or_lit(
-        node["when"], 0
-    ):
-      col.err(f"{npath}.when", "E_INVALID_BINDING", "invalid 'when' binding")
+    if node.get("when") is not None:
+      _require_binding(node["when"], f"{npath}.when", "'when'", in_each=in_each)
+    if node.get("skeleton") is not None and not _is_bool(node["skeleton"]):
+      col.err(
+          f"{npath}.skeleton", "E_INVALID_DOC", "'skeleton' must be a boolean"
+      )
     if node.get("bind") is not None:
       b = node["bind"]
-      if (
-          not isinstance(b, dict)
-          or b.get("scope") not in ("form", "param", "local")
-          or not _is_non_empty_str(b.get("key"))
-      ):
+      bp = f"{npath}.bind"
+      if not isinstance(b, dict):
         col.err(
-            f"{npath}.bind",
+            bp,
             "E_INVALID_BINDING",
             "bind requires scope in form|param|local and non-empty key",
         )
+      else:
+        _check_exact_keys(
+            b,
+            frozenset({"scope", "key", "default", "debounceMs"}),
+            bp,
+            col,
+            required=frozenset({"scope", "key"}),
+        )
+        if b.get("scope") not in (
+            "form",
+            "param",
+            "local",
+        ) or not _ok_dotted_path(
+            b.get("key"), MAX_KEY_SEGMENTS, require_scope=False
+        ):
+          col.err(
+              bp,
+              "E_INVALID_BINDING",
+              "bind requires scope in form|param|local and valid dotted key",
+          )
+        dm = b.get("debounceMs")
+        if dm is not None and (not _is_int(dm) or dm < 0):
+          col.err(
+              f"{bp}.debounceMs",
+              "E_INVALID_BINDING",
+              "bind.debounceMs must be a non-negative integer",
+          )
+    if node.get("on") is not None:
+      on_map = node["on"]
+      if not isinstance(on_map, dict):
+        col.err(f"{npath}.on", "E_INVALID_BINDING", "on must be an object")
+      else:
+        for ev_name, act in on_map.items():
+          ep = f"{npath}.on.{ev_name}"
+          if (
+              not isinstance(ev_name, str)
+              or not ev_name.startswith("imp-")
+              or len(ev_name) <= 4
+          ):
+            col.err(
+                ep,
+                "E_INVALID_BINDING",
+                f"event '{ev_name}' must start with 'imp-'",
+                "Use component events such as 'imp-action' or 'imp-change'.",
+            )
+          elif tag == "imp-button" and ev_name == "imp-click":
+            col.err(
+                ep,
+                "E_INVALID_BINDING",
+                "<imp-button> emits 'imp-action', not 'imp-click'",
+                "Rename 'on.imp-click' to 'on.imp-action'.",
+            )
+          if not isinstance(act, dict):
+            col.err(
+                ep,
+                "E_INVALID_BINDING",
+                'action binding must be {"command": "...", "args"?: {...}}',
+            )
+            continue
+          _check_exact_keys(
+              act,
+              frozenset({"command", "args"}),
+              ep,
+              col,
+              required=frozenset({"command"}),
+          )
+          acmd = act.get("command")
+          if not isinstance(acmd, str) or not acmd or acmd in PROTO_SEGMENTS:
+            col.err(
+                f"{ep}.command",
+                "E_INVALID_BINDING",
+                "action 'command' must be a non-empty string",
+            )
+          if "args" in act:
+            aargs = act["args"]
+            if not isinstance(aargs, dict) or _is_binding_expr(aargs):
+              col.err(
+                  f"{ep}.args",
+                  "E_INVALID_BINDING",
+                  "action 'args' must be a plain object",
+              )
+            else:
+              aerr = _check_doc_literal(
+                  aargs,
+                  0,
+                  queries=query_names,
+                  params=param_names,
+                  in_each=in_each,
+                  allow_nested=True,
+              )
+              if aerr is not None:
+                col.err(
+                    f"{ep}.args",
+                    "E_INVALID_BINDING",
+                    f"invalid action args: {aerr[0]}",
+                    aerr[1],
+                )
     extra_depth = 0
     if node.get("each") is not None:
       each = node["each"]
-      if not isinstance(each, dict) or not isinstance(
-          each.get("template"), dict
-      ):
+      ep = f"{npath}.each"
+      if not isinstance(each, dict):
         col.err(
-            f"{npath}.each",
-            "E_INVALID_BINDING",
-            "each requires source and template node",
+            ep, "E_INVALID_BINDING", "each requires source and template node"
         )
       else:
-        if not _is_valid_binding_or_lit(each.get("source"), 0):
-          col.err(
-              f"{npath}.each.source",
-              "E_INVALID_BINDING",
-              "invalid each.source binding",
-          )
-        extra_depth = _measure_template(
-            each["template"],
-            f"{npath}.each.template",
-            1,
-            in_row=tag in ("imp-row", "imp-list"),
-            in_card=tag == "imp-state-card",
-            sec_depth=1 if tag == "imp-section" else 0,
+        _check_exact_keys(
+            each,
+            frozenset({"source", "key", "template"}),
+            ep,
+            col,
+            required=frozenset({"source", "template"}),
         )
+        if "as" in each:
+          for i in range(len(col.errors) - 1, -1, -1):
+            if col.errors[i].path == f"{ep}.as":
+              col.errors[i] = dataclasses.replace(
+                  col.errors[i],
+                  hint=(
+                      "Remove 'each.as'; each.template always binds the current"
+                      ' element under \'item.*\' (e.g. {"$ref": "item.id"}).'
+                  ),
+              )
+              break
+        if "source" in each:
+          _require_binding(
+              each["source"],
+              f"{ep}.source",
+              "'each.source'",
+              in_each=in_each,
+          )
+        if each.get("key") is not None and not _ok_dotted_path(
+            each["key"], MAX_BINDING_SEGMENTS, require_scope=False
+        ):
+          col.err(
+              f"{ep}.key",
+              "E_INVALID_BINDING",
+              "each.key must be a plain dotted field-path string (not a"
+              " binding object)",
+              'Use e.g. "key": "id" or "key": "body.id".',
+          )
+        tmpl = each.get("template")
+        if isinstance(tmpl, dict):
+          extra_depth = _measure_template(
+              tmpl,
+              f"{ep}.template",
+              1,
+              in_row=tag in ("imp-row", "imp-list"),
+              in_card=tag == "imp-state-card",
+              sec_depth=1 if tag == "imp-section" else 0,
+          )
+        elif "template" in each:
+          col.err(
+              f"{ep}.template",
+              "E_INVALID_BINDING",
+              "each.template must be a UiNode object",
+          )
     return extra_depth
 
   def _check_density_context(
@@ -3092,12 +4256,16 @@ def _validate_ui_document(
           f"template exceeds '{mode}' max depth {limits['max_depth']}",
       )
       return d
-    sub_extra = _validate_node_common(tmpl, tpath)
+    sub_extra = _validate_node_common(tmpl, tpath, in_each=True)
     nr, nc, ns = _check_density_context(
         tmpl, tpath, in_row=in_row, in_card=in_card, sec_depth=sec_depth
     )
     best = d + sub_extra
-    for ci, ch in enumerate(tmpl.get("children") or []):
+    tkids = tmpl.get("children")
+    if tkids is not None and not isinstance(tkids, list):
+      col.err(f"{tpath}.children", "E_INVALID_DOC", "children must be an array")
+      tkids = []
+    for ci, ch in enumerate(tkids or []):
       if isinstance(ch, dict):
         best = max(
             best,
@@ -3109,6 +4277,10 @@ def _validate_ui_document(
                 in_card=nc,
                 sec_depth=ns,
             ),
+        )
+      else:
+        col.err(
+            f"{tpath}.children[{ci}]", "E_INVALID_DOC", "node must be an object"
         )
     return best
 
@@ -3277,6 +4449,7 @@ def _validate_ui_document(
       "write_commands": write_cmd_count,
       "tainted": tainted,
       "store_ids": sorted(store_ids),
+      "query_scopes": sorted(query_scopes),
       "has_write_actions": write_cmd_count > 0,
   }
 
@@ -3833,8 +5006,17 @@ def _validate_view_class(
     doc_mode = mode
     if mode == "widget" and vc.get("supported_surfaces") == ["page"]:
       doc_mode = "layout"
+    elif mode == "widget" and vc.get("supported_surfaces") == ["inline"]:
+      doc_mode = "inline"
     spec_summary = _validate_ui_document(
         spec, col, path=f"{path}.spec", mode=doc_mode, tainted_override=tainted
+    )
+    _validate_query_read_scopes(
+        vc.get("capabilities"),
+        set(spec_summary.get("query_scopes", ())),
+        f"{path}.capabilities",
+        col,
+        derive_missing_reads=True,
     )
   elif paradigm == "imp.markdown@1":
     if not isinstance(spec, dict):
@@ -4009,12 +5191,15 @@ def _validate_view_class(
               "max",
               "required",
               "url",
+              "label",
               "description",
           }),
           pp,
           col,
           required=frozenset({"type"}),
       )
+      if pdef.get("label") is not None and not isinstance(pdef["label"], str):
+        col.err(f"{pp}.label", "invalid_type", "param 'label' must be a string")
       ptype = pdef.get("type")
       if ptype not in PARAM_TYPES:
         col.err(
@@ -4205,7 +5390,8 @@ def _validate_view_instance(
     _check_exact_keys(
         pl,
         frozenset({
-            "workspace_id",
+            "workbench_id",
+            "workbench_scope",
             "container_id",
             "page_slug",
             "page_nav",
@@ -4217,9 +5403,18 @@ def _validate_view_instance(
         }),
         f"{path}.placement",
         col,
-        required=frozenset({"workspace_id", "order", "size_slot", "pinned"}),
+        required=frozenset({"workbench_id", "order", "size_slot", "pinned"}),
     )
-    _require_str(pl, "workspace_id", f"{path}.placement", col)
+    _require_str(pl, "workbench_id", f"{path}.placement", col)
+    wb_scope = pl.get("workbench_scope")
+    if wb_scope is not None and (
+        not isinstance(wb_scope, str) or wb_scope not in WORKBENCH_SCOPES
+    ):
+      col.err(
+          f"{path}.placement.workbench_scope",
+          "invalid_workbench_scope",
+          "workbench_scope must be personal|shared",
+      )
     if not _is_int(pl.get("order")) or pl["order"] < 0:
       col.err(
           f"{path}.placement.order",

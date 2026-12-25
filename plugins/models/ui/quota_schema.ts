@@ -48,8 +48,8 @@ export type QuotaHealth = 'blocked' | 'exhausted' | 'danger' | 'warn' | 'stale' 
 export type QuotaMarker = 'none' | 'ring' | 'triangle' | 'dot' | 'blocked';
 export type QuotaChromeGlyph = 'dot' | 'triangle' | 'ring';
 export type QuotaTone = 'neutral' | 'ok' | 'warn' | 'danger';
-/** Active scope tab in the simplified two-tab Quota view (`Slots` or `Models`). */
-export type QuotaScopeFilter = 'shared-slot' | 'models';
+/** Active scope in the shared-slot-only Quota view. */
+export type QuotaScopeFilter = 'shared-slot';
 export type QuotaWindowId = '5m' | '1h' | '6h' | '24h' | '7d';
 export const DEFAULT_QUOTA_WINDOW: QuotaWindowId = '5m';
 export type GuardrailDimKey = 'qps' | 'input_tps' | 'output_tps';
@@ -1045,6 +1045,7 @@ export function normalizeWindowId(raw: unknown): QuotaWindowId {
 
 const LEGACY_QUOTA_TABS = new Set([
   'all', 'user', 'per-user', 'per_user', 'rules', 'rule', 'guardrails', 'guardrail', 'buckets', 'bucket',
+  'models', 'model', 'endpoints', 'endpoint',
 ]);
 
 /** Returns true for removed Quota tab/scope bookmark values that normalize to `slots`. */
@@ -1052,9 +1053,7 @@ export function isLegacyQuotaTab(raw: unknown): boolean {
   return LEGACY_QUOTA_TABS.has(strOf(raw).toLowerCase());
 }
 
-export function normalizeScopeFilter(raw: unknown): QuotaScopeFilter {
-  const s = strOf(raw).toLowerCase();
-  if (s === 'models' || s === 'model' || s === 'endpoints' || s === 'endpoint') return 'models';
+export function normalizeScopeFilter(_raw: unknown): QuotaScopeFilter {
   return 'shared-slot';
 }
 
@@ -1953,7 +1952,7 @@ export function buildPluginWiredPill(
   nowMs: number,
 ): QuotaPillState {
   const ordered = [...sourceBuckets].sort(comparePluginDialBuckets);
-  const popoverBuckets = ordered.slice(0, 6);
+  const popoverBuckets = ordered.slice(0, 5);
   const eligibleCount = ordered.length;
   const fresh = ordered.filter((b) => b.dial !== null && b.dial.isFresh && b.dial.proximityPct !== null);
   const stale = ordered.filter((b) => b.dial?.state === 'stale');
@@ -2120,7 +2119,7 @@ export function resolveConfiguredPillOverride(
     });
   }
   if (nonHidden.length > 0 && nonHidden.every((b) => b.isUnmetered)) {
-    const topPools = [...nonHidden].sort(compareBucketsByRisk).slice(0, 6);
+    const topPools = [...nonHidden].sort(compareBucketsByRisk).slice(0, 5);
     return makePillState({
       health: 'unmetered',
       dialSource,

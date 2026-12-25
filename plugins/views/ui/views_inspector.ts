@@ -199,7 +199,7 @@ export function createLinkingControls(opts: {
   const fOpts: SelectOption[] = [{ value: '', label: 'None' }];
   for (const s of snap.instances) {
     const si = s.instance;
-    if (si.id !== i.id && isLiveInstance(s) && si.placement.workspace_id === i.placement.workspace_id) {
+    if (si.id !== i.id && isLiveInstance(s) && si.placement.workbench_id === i.placement.workbench_id) {
       fOpts.push({ value: si.id, label: `${si.title_override || titles.get(si.class_id) || si.class_id} (${si.id.slice(0, 10)})` });
     }
   }

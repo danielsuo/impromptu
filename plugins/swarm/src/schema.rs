@@ -112,7 +112,8 @@ impl TypedNode for MessageGraphNode {
 /// Strongly typed `branch` conversation-fork node payload (`KIND = "branch"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BranchGraphNode {
-    pub parent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_anchor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

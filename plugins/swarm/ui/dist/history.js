@@ -7,7 +7,7 @@ import {THREAD_READ_STORAGE_KEY as de,acquireThreadReadStore as l,countUnreadThr
 import {addUnreadMessage as G,addUnreadReplies as w,addWaitingCount as k,clearHydratedThreads,consumeFreshWarmThread as ge,countUnreadSummaryEntries as ye,cursorCovers as q,getRawUnreadCount as x,getUnreadMentions as be,hasCountData as we,isCommittedMsg as S,lookupHydratedNode,lookupHydratedThreadChannel,peekWarmThread as ke,recordHydratedThread,retainWarmThreadLru as xe,} from './mentions.js';
 import {normalizeUserHandle as X} from './tokens.js';
 export{clearHydratedThreads,lookupHydratedNode,lookupHydratedThreadChannel,recordHydratedThread};
-export {SWARM_BLOB_IO_ROOT_MARGIN,bindClientImage,bindHistoryScopeGuard,buildFeedPageUrl,canShowWarmChannel,createHttpHistoryApi,createOfflineOlderNote,getSharedOfflineCache,historyScopeKey,loadOlderHistory,markAttachmentOffline,parseFeedCursor,parseFeedNode,parseReplySummaries,scheduleHistoryBackfill,setThreadMissingCard,shouldAutoReadCachedHistory,} from './history_cache.js';
+export {SWARM_BLOB_IO_ROOT_MARGIN,bindClientImage,bindHistoryScopeGuard,canShowWarmChannel,createHttpHistoryApi,createOfflineOlderNote,getSharedOfflineCache,historyScopeKey,loadOlderHistory,markAttachmentOffline,parseReplySummaries,scheduleHistoryBackfill,setThreadMissingCard,shouldAutoReadCachedHistory,} from './history_cache.js';
 const J=75;
 const je=6;
 const L=Object.freeze([]);
@@ -72,7 +72,7 @@ u(b);}};const O=(t)=>{const e=D(t);if(!e)
 return;a.delete(e);if(e===m){i();r.delete(e);g.value=F(e,true);return}
 r.add(e);};A.signal.addEventListener('abort',()=>{i();r.clear();},{once: true});const z=(v,p,d,h,m=0)=>{if(v!==b||A.signal.aborted||w()||h.notFound||V(p,h))
 return false;const e=g.peek();if(e.scopeKey!==d)
-return false;const c=h.root?[h.root,...h.items]:h.items;N(h,m);const o=K(e.nodes,c,A.getKnownNodes?.());const u=he(e.edges,h.edges);let i=e.replySummaries;if(h.replySummaries){const n=new Map(i);let r=false;for(const[e,t]of h.replySummaries)
+return false;const c=h.root||h.childBranches?[...(h.root?[h.root]:[]),...h.items,...(h.childBranches??[])]:h.items;N(h,m);const o=K(e.nodes,c,A.getKnownNodes?.());const u=he(e.edges,h.edges);let i=e.replySummaries;if(h.replySummaries){const n=new Map(i);let r=false;for(const[e,t]of h.replySummaries)
 if(!pe(n.get(e),t)){n.set(e,t);r=true}
 if(r)
 i=n}
@@ -288,4 +288,4 @@ if(S(m)&&m.seq===t&&m.id)
 e.add(m.id);b.set(s,t);w.set(s,e);}
 g?.markChannelRead(s,r);}
 return o(i,n,e,false);};return{update: o,markChannelRead: e}}
-export{J as DEFAULT_HISTORY_PAGE_SIZE,h as EMPTY_HISTORY_DATA,qe as toHistoryDataSlice,ze as sameHistoryDataSlice,He as selectHistoryData,Pe as resolveHistoryStoreId,Ee as scopedHistory,Te as resolveHistoryHasMore,Ne as shouldAutoFetchHistory,De as resolveFeedHydration,Ve as mergeHistoryNodes,Me as mergeHistoryEdges,Ge as createHistoryPager,Ie as CHANNEL_READ_STORAGE_KEY,e as FEED_LAST_READ_STORAGE_KEY,Q as acquireChannelReadStore,Ae as acquireFeedUnreadOwners,Ye as resolveReadSeedGate,Be as sameReadSeedGate,We as setBusReadSeedGate,Ke as pauseBusReadSeedGate,Xe as clearBusUnreadCache,Fe as collectSummarySeedMarkers,Z as markBusChannelRead,Je as createPersistedUnreadTracker,te as isRootReadByThread,Qe as getBusReplySummary,Ze as setBusChannelUnread,_e as getBusChannelUnread,$e as getBusChannelMentions,et as getBusChannelRawUnread,Le as countThreadUnread,tt as markThreadReadWithSummary,Ce as markSummariesRead,nt as createChannelUnreadTrackerCore};
+export{J as DEFAULT_HISTORY_PAGE_SIZE,qe as toHistoryDataSlice,ze as sameHistoryDataSlice,He as selectHistoryData,Pe as resolveHistoryStoreId,Ee as scopedHistory,Te as resolveHistoryHasMore,Ne as shouldAutoFetchHistory,De as resolveFeedHydration,Ve as mergeHistoryNodes,Me as mergeHistoryEdges,Ge as createHistoryPager,Ie as CHANNEL_READ_STORAGE_KEY,e as FEED_LAST_READ_STORAGE_KEY,Q as acquireChannelReadStore,Ae as acquireFeedUnreadOwners,Ye as resolveReadSeedGate,Be as sameReadSeedGate,We as setBusReadSeedGate,Ke as pauseBusReadSeedGate,Xe as clearBusUnreadCache,Fe as collectSummarySeedMarkers,Z as markBusChannelRead,Je as createPersistedUnreadTracker,te as isRootReadByThread,Qe as getBusReplySummary,Ze as setBusChannelUnread,_e as getBusChannelUnread,$e as getBusChannelMentions,et as getBusChannelRawUnread,Le as countThreadUnread,tt as markThreadReadWithSummary,Ce as markSummariesRead,nt as createChannelUnreadTrackerCore};

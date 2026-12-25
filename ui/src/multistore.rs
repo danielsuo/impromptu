@@ -109,27 +109,36 @@ pub(crate) fn register_or_find_switched_store(
     state: &AppState,
     store: &Store,
     path: &Path,
-) -> String {
+) -> (String, Store) {
     let canon = canonical_or_clean(path);
     let mut assigned = String::new();
+    let mut out_store = store.clone();
     state.mounted.send_modify(|list| {
         if let Some(existing) = list.iter_mut().find(|m| canonical_or_clean(&m.store_path) == canon)
         {
-            existing.store = store.clone();
+            let sid = existing.store_id.clone();
+            let tbl = state.rev_hub.get_or_register(&sid, path);
+            let wrapped = crate::rev_table::wrap_store_with_rev_table(store, std::sync::Arc::clone(&tbl));
+            existing.store = wrapped.clone();
             existing.store_path = path.to_path_buf();
-            assigned = existing.store_id.clone();
+            assigned = sid;
+            out_store = wrapped;
             return;
         }
         let sid = derive_store_id(path, list);
+        let (wrapped, _) = state
+            .rev_hub
+            .wrap_and_seed_store(&sid, path, store, Some(&state.cfg));
         list.push(MountedStore {
             store_id: sid.clone(),
-            store: store.clone(),
+            store: wrapped.clone(),
             store_path: path.to_path_buf(),
             is_primary: false,
         });
         assigned = sid;
+        out_store = wrapped;
     });
-    assigned
+    (assigned, out_store)
 }
 
 pub(crate) fn mounted_stores_json(mounted: &[MountedStore], active_id: &str) -> Vec<Value> {
@@ -890,14 +899,20 @@ pub(crate) async fn handle_post_store(
         Ok((p, s, sp, snap))
     })
     .await?;
-    let store_id = register_or_find_switched_store(&state, &store, &path);
+    let (store_id, store) = register_or_find_switched_store(&state, &store, &path);
     {
-        let cfg_p = state.cfg.config_path.clone();
-        let roots = state.cfg.plugin_roots.clone();
+        let cfg_c = state.cfg.clone();
         let st = store.clone();
+        let tbl = state.rev_hub.get_or_register(&store_id, &path);
         blocking(move || {
-            crate::plugins::ensure_active_plugin_tables(&st, cfg_p.as_deref(), &roots)
-                .map_err(ApiErr::bad)
+            crate::plugins::ensure_active_plugin_tables(
+                &st,
+                cfg_c.config_path.as_deref(),
+                &cfg_c.plugin_roots,
+            )
+            .map_err(ApiErr::bad)?;
+            tbl.reconcile_store_sync(&st, Some(&cfg_c));
+            Ok(())
         })
         .await?;
     }

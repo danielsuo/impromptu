@@ -23,5 +23,5 @@ pub use runtime::{
 };
 pub use seed::{
     build_strict_demo_schema_registry, seed_demo_store, verify_seeded_demo_store, DemoManifest,
-    DemoSeedCounts, DEMO_BASE_EPOCH_MS, DEMO_SEED_VERSION,
+    DemoSeedCounts, DEMO_BASE_EPOCH_MS, DEMO_HUMAN_HANDLE, DEMO_SEED_VERSION,
 };

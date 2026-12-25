@@ -758,6 +758,16 @@ row_table_tiers = []
 row_budget_pct = 25
 edge_budget_pct = 15
 
+[[ui.pages.aux_views]]
+id = "pulse"
+title = "Tasks"
+description = "Needs-you queue, in-progress work, review, and blocked pulse."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "tasks.board"
+size_slot = "sm"
+max_rows = 5
+
 [[ui.commands]]
 id = "tasks.open"
 title = "Tasks"

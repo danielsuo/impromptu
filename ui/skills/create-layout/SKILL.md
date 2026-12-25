@@ -116,6 +116,17 @@ or `ui/`:
     header `New <x>` / refresh buttons inside `workbench.shell` (no icon+text
     header CTA), and keep standalone headers ordered `[plus, refresh]`
     icon-only (`specs/workbench.md`).
+4.  **Reusable auxiliary views (`[[ui.pages.aux_views]]`)**: Declare up to `4`
+    typed sub-views per page (`contexts` subset of `hover | glance | inline`,
+    each claimed once; `max_rows` `1..=5`; `size_slot` `sm | md`) backed by a
+    verified `imp.view@1`/`imp.doc@1` `spec_ref` (`ui/` or `assets/`, outside
+    `dist/`) or, for compiled Ring 1 `mode = "module"` pages only, an owned
+    `[[ui.blocks]]` `block` enriched via `pageHooks` (`auxData`, `getAuxData`,
+    or `renderAuxView` calling `ctx.update`). Workbench's lazy `mountAuxView`
+    (`plugins/workbench/ui/aux_views.ts`) renders them uniformly on
+    `[data-imp-aux="hover|glance|inline"]` (`<= 20rem`, `0 B` cold boot,
+    `preserveDom`, `'—'` honesty, non-recursive, suppressed on coarse mobile
+    touch hover, read-only clamped with `Capability::Widgets` on Ring 2/3).
 
 ### Out-of-Process Plugin Blocks (`plugin.toml` + `<imp-frame>`)
 

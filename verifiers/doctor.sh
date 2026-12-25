@@ -4217,11 +4217,22 @@ _WB_VALID_PAGE_KEYS = frozenset({
     "detail_widget", "frame_entry", "detail_frame_entry", "detail_title",
     "detail_param", "split", "params", "param_defaults", "scope_param",
     "filter_params", "keep_inactive_filters", "unwind_params", "aliases",
-    "slash", "slash_arg_param", "omnibox", "focus", "search", "offline",
+    "aux_views", "slash", "slash_arg_param", "omnibox", "focus", "search",
+    "offline",
 })
 _WB_VALID_ALIAS_KEYS = frozenset({
     "id", "params", "title", "description", "icon", "slash", "slash_arg_param",
     "omnibox",
+})
+_WB_VALID_AUX_KEYS = frozenset({
+    "id", "title", "description", "contexts", "paradigm", "block", "spec_ref",
+    "size_slot", "max_rows",
+})
+_WB_AUX_CONTEXTS = frozenset({"hover", "glance", "inline"})
+_WB_AUX_PARADIGMS = frozenset({"imp.view@1", "imp.doc@1", "imp.module@1"})
+_WB_AUX_PROTO_SEGS = frozenset({
+    "__proto__", "prototype", "constructor", "toString", "valueOf",
+    "hasOwnProperty",
 })
 _WB_SIBLING_PREFIXES = frozenset({"swarm", "tasks", "flywheel", "models"})
 _WB_SIBLING_VIEWS_BASE = frozenset({
@@ -4546,6 +4557,78 @@ def _wb_check_pages_and_isolation() -> None:
                             alias_pages.append((mrel, pid_label, aid, asl))
                             if pname != "workbench":
                                 sibling_views.add(aid)
+                aux_views = pg.get("aux_views", [])
+                if not isinstance(aux_views, list) or len(aux_views) > 4:
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `aux_views` must be a list of <= 4 tables")
+                else:
+                    seen_aux_ids: set[str] = set()
+                    seen_aux_ctxs: set[str] = set()
+                    for ax in aux_views:
+                        if not isinstance(ax, dict):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views entry must be a TOML table")
+                            continue
+                        xunk = sorted(set(ax) - _WB_VALID_AUX_KEYS)
+                        if xunk:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views has unknown field(s): {', '.join(xunk)}")
+                        xid = ax.get("id")
+                        if not isinstance(xid, str) or not _WB_PAGE_ID_RE.fullmatch(xid) or xid in _WB_AUX_PROTO_SEGS:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` invalid aux_views `id` {xid!r}")
+                        elif xid in seen_aux_ids:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` duplicates aux_views `id` `{xid}`")
+                        else:
+                            seen_aux_ids.add(xid)
+                        ctxs = ax.get("contexts")
+                        if not isinstance(ctxs, list) or not (1 <= len(ctxs) <= 3):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `contexts` must list 1..=3 of hover, glance, inline")
+                        else:
+                            for cx in ctxs:
+                                if not isinstance(cx, str) or cx not in _WB_AUX_CONTEXTS:
+                                    fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` invalid context {cx!r}")
+                                elif cx in seen_aux_ctxs:
+                                    fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` duplicates context `{cx}`")
+                                else:
+                                    seen_aux_ctxs.add(cx)
+                        for tf, tmax in (("title", 48), ("description", 160)):
+                            if tf in ax:
+                                tv = ax[tf]
+                                if not isinstance(tv, str) or _wb_has_ctrl(tv) or not (1 <= len(tv.strip()) <= tmax):
+                                    fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` invalid `{tf}`")
+                        xbk = ax.get("block")
+                        if xbk is not None:
+                            if not _wb_owned_widget_ok(pname, xbk):
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `block` {xbk!r} must be owned by `{pname}`")
+                            elif xbk not in own_blocks:
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `block` `{xbk}` is not declared in [[ui.blocks]]")
+                        xsr = ax.get("spec_ref")
+                        if xsr is not None:
+                            sr_ok = (
+                                isinstance(xsr, str)
+                                and (xsr.startswith("ui/") or xsr.startswith("assets/"))
+                                and not xsr.startswith(("ui/dist/", "assets/dist/", "assets/ui/dist/"))
+                                and xsr.endswith(".json")
+                                and not any(c in xsr for c in ("\\", ":", "?", "#"))
+                                and all(s and not s.startswith(".") and s not in _WB_AUX_PROTO_SEGS and _WB_FRAME_SEG_RE.fullmatch(s) for s in xsr.split("/"))
+                                and bool(xsr.rsplit("/", 1)[-1][:-5])
+                            )
+                            if not sr_ok:
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` invalid `spec_ref` {xsr!r}")
+                            elif not (pdir / xsr).is_file():
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `spec_ref` `{xsr}` is missing on disk")
+                        xpdm = ax.get("paradigm")
+                        if xpdm is None:
+                            xpdm = "imp.view@1" if xsr is not None else ("imp.module@1" if xbk is not None else None)
+                        if xpdm not in _WB_AUX_PARADIGMS:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` requires valid `paradigm` and `spec_ref` or `block`")
+                        elif xpdm == "imp.module@1":
+                            if mode != "module" or xbk is None or xsr is not None:
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `imp.module@1` requires page mode='module', owned `block`, and no `spec_ref`")
+                        elif xsr is None:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `{xpdm}` requires confined `spec_ref`")
+                        if ax.get("size_slot", "sm") not in ("sm", "md"):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `size_slot` must be 'sm' or 'md'")
+                        xmr = ax.get("max_rows", 5)
+                        if isinstance(xmr, bool) or not isinstance(xmr, int) or not (1 <= xmr <= 5):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` aux_views `{xid}` `max_rows` must be an int in 1..=5")
 
     id_owners: dict[str, str] = {}
     for mrel, pid, _ in primary_pages:

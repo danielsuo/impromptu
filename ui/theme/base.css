@@ -202,6 +202,16 @@
       min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
       min-inline-size: var(--imp-touch-min);
     }
+
+    :where(.imp-hit-slop) {
+      position: relative;
+    }
+
+    :where(.imp-hit-slop)::before {
+      content: '';
+      position: absolute;
+      inset: min(0px, calc((100% - var(--imp-touch-min)) / 2 - var(--imp-border-width)));
+    }
   }
 
   /* Donut-scoped prose rhythm: never bleeds into embedded components. */

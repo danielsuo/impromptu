@@ -365,9 +365,14 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       assert.ok(toml.includes(`[[ui.blocks]]\nkind = "${kind}"`), `plugin.toml missing [[ui.blocks]] kind = "${kind}"`);
     }
     assert.equal(
-      Array.from(toml.matchAll(/^paradigm\s*=\s*"imp\.module@1"$/gm)).length,
+      Array.from(toml.matchAll(/^\[\[ui\.blocks\.representations\]\]\nparadigm\s*=\s*"imp\.module@1"$/gm)).length,
       5,
       'every swarm [[ui.blocks]] entry must declare an imp.module@1 representation',
+    );
+    assert.equal(
+      Array.from(toml.matchAll(/^\[\[ui\.pages\.aux_views\]\]$/gm)).length,
+      2,
+      'chat and agents pages each declare an aux_views entry',
     );
     assert.ok(toml.includes(`id = "${SWARM_MENTIONS_PROVIDER_ID}"`), 'plugin.toml missing swarm.omnibox.mentions');
     assert.ok(!toml.includes('swarm.channels'), 'plugin.toml must not register swarm.channels in MVP');
@@ -18771,6 +18776,195 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
       distIdx.createSwarmAgentsFactory()({} as HTMLElement, { signal: aborted.signal } as never),
       undefined,
     );
+  });
+
+  it('[task-407] registers /btw, posts/queues swarm.btw.send with dependsOn, isolates branch replies & unwinds, and folds read-only fork handles', async () => {
+    const { createImpClient } = await import('@imp/core/host/client.js');
+    const { signal } = await import('@imp/core/reactive.js');
+    const { queryNodes } = await import('../bus.ts');
+    const hist = await import('../history.ts');
+    const tok = await import('../tokens.ts');
+    const now = Date.now();
+
+    // 1. Branch IDs are hidden, side-question header title is 'Side question', and read-only fork activity stops at branch & folds to trunk.
+    assert.equal(tok.RAW_INTERNAL_ID_RE.test('branch-019abc'), true);
+    assert.equal(tok.RAW_INTERNAL_ID_RE.test('branch_12'), true);
+    const brNode: NodeRecord = {
+      id: 'branch-u1',
+      tags: ['branch'],
+      owner: 'human:alice',
+      body: { isolated: true, side_question: true, read_only: true, parent_id: 'm-ops', parent_kind: 'thread', parent_label: 'Ops root', origin_channel: 'ops', title: 'Quick aside' },
+      version: 1,
+      updated_at: now,
+    };
+    assert.equal(swarm.resolveThreadHeaderTitle(brNode), 'Side question');
+    const roFork: NodeRecord = {
+      id: 'agent:lead-f-99',
+      tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'],
+      owner: 'system',
+      body: { role: 'lead', meta: { liveness: 'online', fork_of: 'lead', fork_read_only: true, active_turn: true, active_phase: 'thinking', active_thread: 'branch-u1', heartbeat_ms: now } },
+      version: 1,
+      updated_at: now,
+    };
+    const act = msgStatus.projectThreadActivity({
+      actors: [roFork],
+      wakeNodes: [],
+      messagesById: new Map([['m-ops', { id: 'm-ops', rootId: null }]]),
+      lookupNode: (id) => (id === 'branch-u1' ? brNode : undefined),
+      nowMs: now,
+    });
+    assert.deepEqual(act.byThread.get('branch-u1'), { phase: 'thinking', agents: ['lead'] });
+    assert.equal(act.byThread.has('m-ops'), false, 'branch activity must not leak onto parent thread');
+
+    // 2. History API ingests child_branches into snapshot nodes without inflating page.items.
+    const hAc = new AbortController();
+    const hApi = hist.createHttpHistoryApi({
+      fetchFn: (async () => new Response(JSON.stringify({
+        ok: true,
+        channel: 'ops',
+        thread_root_id: 'm-ops',
+        root: { id: 'm-ops', tags: ['message', 'channel:ops'], owner: 'human:alice', body: { body: 'Ops root' }, version: 1, updated_at: 10 },
+        replies: [],
+        edges: [],
+        has_more: false,
+        next_cursor: null,
+        child_branches: [{ id: 'branch-u1', tags: ['branch'], node_version: 1, owner: 'human:alice', updated_ms: 20, parent_id: 'm-ops', side_question: true, read_only: true, title: 'Quick aside' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+    });
+    const pager = hist.createHistoryPager({ api: hApi, signal: hAc.signal });
+    pager.setScope({ kind: 'thread', threadRootId: 'm-ops' });
+    await pager.loadMore();
+    assert.equal(pager.state.peek().nodes.some((n) => n.id === 'branch-u1' && n.tags.includes('branch') && n.body['side_question'] === true), true);
+    hAc.abort();
+
+    // 3. /btw slash alias, live send, HTTP 500 rejection (no queue/nav), offline queue + follow-up dependsOn + zero channel bleed + onUnwindDetail.
+    const transport = createMemoryTransport({ storeId: 'default' });
+    await transport.commit({
+      storeId: 'default',
+      clientOpId: 'seed-t407',
+      preconditions: [],
+      ops: [
+        { PutNode: { id: 'channel:ops', tags: ['channel', 'user_channel', 'channel:ops'], body: { name: 'ops', label: 'ops', source: 'user' } } },
+        { PutNode: { id: 'm-ops', tags: ['message', 'channel:ops'], body: { body: 'Ops root', channel: 'ops', author: 'human:alice', created_at: now - 1000 } } },
+      ],
+    }, new AbortController().signal);
+    const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 5 });
+    const ac = new AbortController();
+    const docStub = { defaultView: null, addEventListener: () => {}, dispatchEvent: () => true } as unknown as Document;
+    const viewSig = signal('chat');
+    const dispatcher = createDispatcher();
+    const reg = createWidgetRegistry({ dispatcher });
+    const navs: Record<string, unknown>[] = [];
+    const calls: Record<string, unknown>[] = [];
+    let mode: 'ok' | 'err500' | 'offline' = 'ok';
+    let seq = 0;
+    const client = createImpClient({
+      fetch: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (mode === 'offline') throw new TypeError('Failed to fetch');
+        if (mode === 'err500') return new Response(JSON.stringify({ error: 'server boom' }), { status: 500, headers: { 'content-type': 'application/json' } });
+        calls.push(body);
+        const bid = String(body['branch_id'] ?? `branch-${++seq}`);
+        const mid = `node-btw-${++seq}`;
+        const r = await transport.commit({
+          storeId: 'default',
+          clientOpId: `srv-${String(body['client_op_id'])}`,
+          preconditions: [],
+          ops: [
+            { PutNode: { id: bid, tags: ['branch'], body: { isolated: true, side_question: true, read_only: true, origin_channel: 'ops', parent_id: 'm-ops', parent_kind: 'thread', title: String(body['body']) } } },
+            { PutNode: { id: mid, tags: ['message'], body: { body: String(body['body']), thread_id: bid, created_at: now + seq } } },
+          ],
+        }, ac.signal);
+        return new Response(JSON.stringify({
+          ok: true,
+          deduped: false,
+          branch: { id: bid, tags: ['branch'], node_version: 1, owner: 'human:alice', updated_ms: now + seq, isolated: true, side_question: true, read_only: true, origin_channel: 'ops', parent_id: 'm-ops', parent_kind: 'thread', title: String(body['body']) },
+          message: { id: mid, tags: ['message'], version: 1, owner: 'human:alice', updated_at: now + seq, body: { body: String(body['body']), thread_id: bid, created_at: now + seq } },
+          event: { seq: r.ok ? r.headSeq : 1, kind: 'message' },
+        }), { status: 201, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    let captured: {
+      slashAliases?: readonly Record<string, unknown>[];
+      pageHooks?: readonly { id: string; onUnwindDetail?: (p: Record<string, string>, c?: { state?: unknown }) => Record<string, string> | null }[];
+    } | null = null;
+    const disposeWb = swarm.registerWorkbenchPlugin({
+      document: docStub,
+      navigateView: () => {},
+      registerPlugin: (c) => { captured = c as never; return () => {}; },
+    });
+    swarm.registerWidgets(reg, {
+      state,
+      client,
+      document: docStub,
+      signal: ac.signal,
+      view: viewSig,
+      getViewerUserName: () => 'alice',
+      navigate: (next) => { navs.push({ ...next }); },
+      registerCommand: (spec, sig) => dispatcher.registerCommand(null, spec, sig ?? ac.signal),
+    });
+    const bus = msgBody.acquireSwarmBus(docStub, ac.signal);
+    const msgs = queryNodes(state, undefined, ac.signal, ['message', 'branch']);
+    try {
+      for (let i = 0; i < 40 && msgs.peek().items.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+      const btwAlias = captured?.slashAliases?.find((a) => a['slash'] === 'btw');
+      assert.equal(btwAlias?.['commandId'], 'swarm.message.btw');
+      assert.equal(btwAlias?.['compose'], true);
+      assert.equal(btwAlias?.['multiline'], true);
+      assert.equal(btwAlias?.['emptyHint'], 'Enter a question after /btw.');
+
+      bus.activeChannel.value = 'ops';
+      mode = 'err500';
+      const rErr = await dispatcher.dispatch('swarm.message.btw', { body: 'fail me', replyTo: 'm-ops', sourceView: 'chat' }, { source: 'omnibox' });
+      assert.equal(rErr.ok, false);
+      assert.equal(navs.length, 0);
+      assert.equal(state.outbox.peek().length, 0);
+
+      mode = 'ok';
+      const rLive = await dispatcher.dispatch('swarm.message.btw', {
+        body: 'why?\nline 2',
+        replyTo: 'm-ops',
+        sourceView: 'chat',
+        clientOpId: 'op-btw-live',
+        mentions: ['lead'],
+        attachments: [{ blobId: 'a'.repeat(64), name: 'f.txt', mime: 'text/plain', size: 3 }],
+        returnTo: { view: 'chat', channel: 'ops', thread: 'm-ops' },
+      }, { source: 'omnibox' });
+      assert.equal(rLive.ok, true);
+      assert.equal(calls[0]?.['side_question'], true);
+      assert.equal(calls[0]?.['branch_id'], 'branch-op-btw-live');
+      assert.equal(calls[0]?.['thread_id'], 'm-ops');
+      assert.equal(calls[0]?.['source_view'], 'chat');
+      assert.deepEqual(calls[0]?.['to'], ['lead']);
+      assert.equal(navs[0]?.['thread'], 'branch-op-btw-live');
+      const chatHook = captured?.pageHooks?.find((h) => h.id === 'chat');
+      assert.deepEqual(chatHook?.onUnwindDetail?.({ view: 'chat', thread: 'branch-op-btw-live' }, { state }), { view: 'chat', channel: 'ops', thread: 'm-ops' });
+
+      // Follow-up reply on branch stays free of parent #ops channel bleed.
+      const rFu = await dispatcher.dispatch('swarm.message.send', { id: 'm-fu-1', body: 'more?', replyTo: 'branch-op-btw-live', sourceView: 'chat' }, { source: 'omnibox' });
+      assert.equal(rFu.ok, true);
+      assert.equal(state.node('m-fu-1').peek()?.body['channel'], undefined);
+      assert.equal(state.node('m-fu-1').peek()?.tags.some((t) => t.startsWith('channel:')), false);
+
+      // Offline /btw queues swarm.btw.send and follow-up dependsOn it, then drains cleanly.
+      mode = 'offline';
+      transport.setFaults({ offline: true });
+      const rOff = await dispatcher.dispatch('swarm.message.btw', { body: 'offline q', replyTo: 'm-ops', sourceView: 'chat', clientOpId: 'op-btw-off' }, { source: 'omnibox' });
+      assert.equal(rOff.ok, true);
+      const rOffFu = await dispatcher.dispatch('swarm.message.send', { id: 'm-fu-off', body: 'offline fu', replyTo: 'branch-op-btw-off', clientOpId: 'op-fu-off' }, { source: 'omnibox' });
+      assert.equal(rOffFu.ok, true);
+      const fuEntry = state.outbox.peek().find((e) => e.clientOpId === 'op-fu-off');
+      assert.equal(fuEntry?.dependsOn.includes('op-btw-off'), true, 'follow-up must depend on queued swarm.btw.send');
+      mode = 'ok';
+      transport.clearFaults();
+      for (let i = 0; i < 80 && !state.outbox.peek().every((e) => e.status === 'acked'); i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(calls.some((c) => c['client_op_id'] === 'op-btw-off'), true);
+      assert.equal(state.outbox.peek().every((e) => e.status === 'acked'), true);
+    } finally {
+      disposeWb();
+      ac.abort();
+      state.dispose();
+    }
   });
 });
 

@@ -17,7 +17,7 @@ use crate::multistore::{extract_and_strip_store_id, extract_store_id_param, Moun
 use crate::server::etag_cache::{
     get_or_build_catalog, serve_cached_model_catalog, CatalogRevTracker, MAX_PLUGIN_MODEL_ROWS,
 };
-use crate::server::{parse_req_json, run_conditional_json_for_store_normalized, ApiErr, AppState};
+use crate::server::{parse_req_json, ApiErr, AppState};
 use crate::{resolve_ui_preferred_default_model, ServerConfig};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -780,13 +780,14 @@ pub(crate) async fn handle_get_agents(
     auth: Option<axum::Extension<crate::auth::AuthContext>>, Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&query, None)?;
-    run_conditional_json_for_store_normalized(
-        &state, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(),
-        |jv| {
-            if let Some(arr) = jv.get_mut("agents").and_then(Value::as_array_mut) {
-                for obj in arr.iter_mut().filter_map(Value::as_object_mut) { obj.remove("last_seen_age_secs"); }
-            }
-        },
+    let spec = crate::rev_table::DomainRevQuery {
+        domain: "agents",
+        extra_domains: &["settings"],
+        check_cfg: true,
+        ..crate::rev_table::DomainRevQuery::simple("agents")
+    };
+    crate::rev_table::domain_rev_json(
+        &state, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), &spec,
         move |cfg, m| {
             let now_ms = now_epoch_ms();
             let rows = agent_list(&m.store, None, None)?;

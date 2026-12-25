@@ -89,7 +89,6 @@ export {
   type SwarmOfflineCacheLike,
   bindClientImage,
   bindHistoryScopeGuard,
-  buildFeedPageUrl,
   canShowWarmChannel,
   createHttpHistoryApi,
   createOfflineOlderNote,
@@ -97,8 +96,6 @@ export {
   historyScopeKey,
   loadOlderHistory,
   markAttachmentOffline,
-  parseFeedCursor,
-  parseFeedNode,
   parseReplySummaries,
   scheduleHistoryBackfill,
   setThreadMissingCard,
@@ -179,7 +176,7 @@ export interface HistoryDataSlice {
   readonly channel: string;
 }
 
-export const EMPTY_HISTORY_DATA: HistoryDataSlice = Object.freeze({
+const EMPTY_HISTORY_DATA: HistoryDataSlice = Object.freeze({
   nodes: EMPTY_NODES,
   edges: EMPTY_EDGES,
   replySummaries: EMPTY_REPLY_SUMMARIES,
@@ -569,7 +566,9 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     if (myGen !== gen || opts.signal.aborted || isBlocked() || page.notFound || isMismatchedChannelPage(myScope, page)) return false;
     const cur = state.peek();
     if (cur.scopeKey !== myKey) return false;
-    const incoming = page.root ? [page.root, ...page.items] : page.items;
+    const incoming = page.root || page.childBranches
+      ? [...(page.root ? [page.root] : []), ...page.items, ...(page.childBranches ?? [])]
+      : page.items;
     emitRx(page, reqSeq);
     const nextNodes = mergeRevalidatedNodes(cur.nodes, incoming, opts.getKnownNodes?.());
     const nextEdges = mergeRevalidatedEdges(cur.edges, page.edges);

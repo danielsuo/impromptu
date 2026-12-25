@@ -23,6 +23,12 @@ import {
   type ChromeSummarySnapshot,
   type EdgeItem,
   type JsonObject,
+  type NavDropSession,
+  type NavHost,
+  type NavPinHandler,
+  type NavPinOptions,
+  type NavPinResult,
+  type NavPinUndo,
   type PluginUiState,
   type UiState,
   createPluginSyncSignal,
@@ -219,7 +225,6 @@ import {
 } from './frame_host';
 import {
   type MentionCandidate,
-  extractMentions,
   normalizeMentionCandidates,
 } from './mentions';
 import type {
@@ -336,6 +341,7 @@ import {
   SETTINGS_PAGE_DESCRIPTOR,
   SETTINGS_PAGE_ID,
   WORKBENCH_VIEW_LIFECYCLE_EVENT,
+  type WorkbenchAuxViewContext,
   type WorkbenchComposerContribution,
   type WorkbenchFieldDraftSnapshot,
   type WorkbenchNavLayout,
@@ -1371,35 +1377,28 @@ export function isAgentQuotaRelevantEvent(eventKind: string): boolean {
   return true;
 }
 
-export type WorkbenchNavPinHandler = (
-  pageId: string,
-  pinned: boolean,
-  signal: AbortSignal,
-) => Promise<unknown> | void;
+export type WorkbenchNavPinHandler = NavPinHandler;
 
 export interface WorkbenchNavMutationOptions {
   readonly silent?: boolean;
 }
 
-export interface WorkbenchNavPinResult {
-  readonly changed: boolean;
-  readonly pinned: boolean;
-  readonly reason?: 'unchanged' | 'last_pinned' | 'unknown';
-  readonly settled?: Promise<boolean>;
-}
+export type WorkbenchNavPinOptions = NavPinOptions;
+export type WorkbenchNavPinResult = NavPinResult;
 
-export interface WorkbenchNavController {
+export interface WorkbenchNavController extends NavHost {
   readonly layout: ReadonlySignal<WorkbenchNavLayout | null>;
   readonly pinned: ReadonlySignal<readonly string[]>;
   readonly unpinned: ReadonlySignal<readonly string[]>;
   readonly customized: ReadonlySignal<boolean>;
   readonly canUnpin: ReadonlySignal<boolean>;
-  setPinned(pageId: string, pinned: boolean, opts?: WorkbenchNavMutationOptions): WorkbenchNavPinResult;
+  setPinned(pageId: string, pinned: boolean, opts?: WorkbenchNavPinOptions): WorkbenchNavPinResult;
   move(pageId: string, toIndex: number, opts?: WorkbenchNavMutationOptions): boolean;
   step(pageId: string, delta: -1 | 1, opts?: WorkbenchNavMutationOptions): boolean;
   reorder(order: readonly string[], opts?: WorkbenchNavMutationOptions): boolean;
   reset(opts?: WorkbenchNavMutationOptions): boolean;
   openCustomize(anchor?: HTMLElement | null): Promise<boolean>;
+  beginDrop(pageId: string, signal?: AbortSignal): NavDropSession | null;
   onPin(fn: WorkbenchNavPinHandler, signal?: AbortSignal): () => void;
 }
 
@@ -1447,6 +1446,17 @@ export interface WorkbenchHandle {
   registerWidget(widgetId: string, mount: WorkbenchWidgetMount): () => void;
   registerChromeSlot(slot: ChromeSlotContribution): () => void;
   registerPlugin(contribution: WorkbenchPluginContribution): () => void;
+  mountAuxView(
+    container: HTMLElement,
+    pageId: string,
+    context: WorkbenchAuxViewContext,
+    opts?: {
+      readonly signal?: AbortSignal;
+      readonly close?: () => void;
+      readonly hideFooter?: boolean;
+      readonly onLayout?: () => void;
+    },
+  ): () => void;
   readonly chromeSummary: ReadonlySignal<ChromeSummarySnapshot | null>;
   subscribeStoreDelta: SubscribeStoreDelta;
   subscribeScopedDelta: SubscribeScopedDelta;
@@ -1920,7 +1930,7 @@ export function collectPageEscapeUnwindKeys(
 }
 
 const ESCAPE_NON_FILTER_PARAMS = new Set([
-  'view', 'layout', 'channel', 'tab', 'workspace', 'change', 'rev', 'base', 'window',
+  'view', 'layout', 'channel', 'tab', 'workbench', 'change', 'rev', 'base', 'window',
 ]);
 
 /** Returns active clearable route filter keys for a `[[ui.pages]]` route, preserving navigation/window context. */
@@ -3008,131 +3018,115 @@ function readActionLayoutScopes(raw: unknown): Record<string, JsonObject> {
   return out;
 }
 
-/**
- * Manages per-view `#pane-topbar` action placement/order preferences partitioned by
- * `(instanceId, principalHash, storeId)` in `state.local('persisted', ...)` plus a
- * synchronous `wbStorageKey(instanceId, 'actions:<ph>:<sid>')` boot hint wiped on `purgeInstance`.
- */
-export function createWorkbenchActionLayoutStore(
+function putBoundedRecord<V>(rec: Record<string, V>, key: string, val: V, max: number): void {
+  delete rec[key];
+  const keys = Object.keys(rec);
+  while (keys.length >= max) delete rec[keys.shift()!];
+  rec[key] = val;
+}
+
+function createScopedLayoutStore<T>(
   opts: WorkbenchActionLayoutStoreOptions,
-): WorkbenchActionLayoutStore {
-  const persisted = opts.state.local<JsonValue>('persisted', WORKBENCH_ACTION_LAYOUT_KEY, null);
+  storageKey: string,
+  hintPrefix: string,
+  empty: T,
+  parse: (raw: unknown) => T,
+  same: (a: T, b: T) => boolean,
+  toJson: (val: T) => JsonObject | null,
+  markHydrating = false,
+) {
+  const persisted = opts.state.local<JsonValue>('persisted', storageKey, null);
   const iid = normalizeInstanceId(opts.instanceId ?? 'default');
   const ph = encodeURIComponent((opts.principalHash ?? '').trim() || 'anon').slice(0, 64);
   const sid = encodeURIComponent((opts.storeId ?? '').trim() || 'default').slice(0, 64);
   const scopeKey = `${encodeURIComponent(iid)}:${ph}:${sid}`;
-  const hintKey = wbStorageKey(iid, `actions:${ph}:${sid}`);
+  const hintKey = wbStorageKey(iid, `${hintPrefix}:${ph}:${sid}`);
 
-  const readScope = (raw: JsonValue): { readonly has: boolean; readonly map: WorkbenchActionLayoutMap } => {
+  const readScope = (raw: JsonValue): { readonly has: boolean; readonly value: T } => {
     const scopes = readActionLayoutScopes(raw);
-    if (!Object.hasOwn(scopes, scopeKey)) return { has: false, map: EMPTY_ACTION_LAYOUTS };
-    return { has: true, map: parseActionLayoutMap(scopes[scopeKey]) };
+    return Object.hasOwn(scopes, scopeKey)
+      ? { has: true, value: parse(scopes[scopeKey]) }
+      : { has: false, value: empty };
   };
-  const readHint = (): WorkbenchActionLayoutMap => {
-    const raw = readStorageKey(opts.bootStorage, hintKey);
-    if (!raw) return EMPTY_ACTION_LAYOUTS;
-    try { return parseActionLayoutMap(JSON.parse(raw)); } catch { return EMPTY_ACTION_LAYOUTS; }
+  const parseHint = (raw: string | null): T => {
+    if (!raw) return empty;
+    try { return parse(JSON.parse(raw)); } catch { return empty; }
   };
-  const syncHint = (map: WorkbenchActionLayoutMap): void => {
-    if (Object.keys(map).length === 0) removeStorageKey(opts.bootStorage, hintKey);
-    else writeStorageKey(opts.bootStorage, hintKey, JSON.stringify(map));
+  const syncHint = (val: T): void => {
+    if (!toJson(val)) removeStorageKey(opts.bootStorage, hintKey);
+    else writeStorageKey(opts.bootStorage, hintKey, JSON.stringify(val));
   };
-  const writeScope = (map: WorkbenchActionLayoutMap): void => {
+  const writeScope = (val: T): void => {
     const scopes = readActionLayoutScopes(persisted.peek());
-    const empty = Object.keys(map).length === 0;
-    if (empty) {
+    const encoded = toJson(val);
+    if (!encoded) {
       if (!Object.hasOwn(scopes, scopeKey)) return;
       delete scopes[scopeKey];
     } else {
-      delete scopes[scopeKey];
-      const keys = Object.keys(scopes);
-      while (keys.length >= MAX_ACTION_LAYOUT_SCOPES) delete scopes[keys.shift()!];
-      scopes[scopeKey] = map as unknown as JsonObject;
+      putBoundedRecord(scopes, scopeKey, encoded, MAX_ACTION_LAYOUT_SCOPES);
     }
     persisted.value = Object.keys(scopes).length === 0 ? null : { v: 1, scopes };
   };
 
   const seeded = readScope(persisted.peek());
-  const layouts = signal<WorkbenchActionLayoutMap>(seeded.has ? seeded.map : readHint());
+  const sig = signal<T>(seeded.has ? seeded.value : parseHint(readStorageKey(opts.bootStorage, hintKey)));
   let hydrated = false;
   let touchedBeforeHydrate = false;
   let clearedBeforeHydrate = false;
 
+  const setIfChanged = (next: T, hydrating = false): void => {
+    if (same(sig.peek(), next)) return;
+    if (hydrating) withHydrating(() => { sig.value = next; });
+    else sig.value = next;
+  };
+
   const stopSync = effect(() => {
     const val = persisted.value;
     if (!hydrated) return;
-    const next = readScope(val).map;
-    if (!sameActionLayoutMap(layouts.peek(), next)) layouts.value = next;
+    const next = readScope(val).value;
+    setIfChanged(next);
     syncHint(next);
   });
 
-  const commit = (next: WorkbenchActionLayoutMap): void => {
+  const commit = (next: T): void => {
     clearedBeforeHydrate = false;
     if (!hydrated) touchedBeforeHydrate = true;
-    if (!sameActionLayoutMap(layouts.peek(), next)) layouts.value = next;
+    setIfChanged(next);
     syncHint(next);
     if (hydrated) writeScope(next);
   };
 
   return {
     hintKey,
-    layouts,
+    sig,
+    commit,
+    parseHint,
+    setIfChanged,
     hydrate(): void {
       if (hydrated) return;
       hydrated = true;
-      if (clearedBeforeHydrate) {
-        clearedBeforeHydrate = false;
-        writeScope(EMPTY_ACTION_LAYOUTS);
-        syncHint(EMPTY_ACTION_LAYOUTS);
-        return;
-      }
-      if (touchedBeforeHydrate) {
-        touchedBeforeHydrate = false;
-        const cur = layouts.peek();
+      if (clearedBeforeHydrate || touchedBeforeHydrate) {
+        const cur = clearedBeforeHydrate ? empty : sig.peek();
+        if (clearedBeforeHydrate) clearedBeforeHydrate = false;
+        else touchedBeforeHydrate = false;
         writeScope(cur);
         syncHint(cur);
         return;
       }
       const stored = readScope(persisted.peek());
       if (stored.has) {
-        if (!sameActionLayoutMap(layouts.peek(), stored.map)) layouts.value = stored.map;
-        syncHint(stored.map);
-      } else if (Object.keys(layouts.peek()).length > 0) {
-        writeScope(layouts.peek());
+        setIfChanged(stored.value, markHydrating);
+        syncHint(stored.value);
+      } else if (toJson(sig.peek())) {
+        writeScope(sig.peek());
       }
-    },
-    get(viewId: string): TopbarActionLayout | null {
-      return isSafeActionLayoutKey(viewId) && Object.hasOwn(layouts.peek(), viewId)
-        ? (layouts.peek()[viewId] ?? null)
-        : null;
-    },
-    set(viewId: string, next: TopbarActionLayout | null): boolean {
-      if (!isSafeActionLayoutKey(viewId) || !isValidPageId(viewId)) return false;
-      const cur = layouts.peek();
-      const prev = Object.hasOwn(cur, viewId) ? (cur[viewId] ?? null) : null;
-      const clean = normalizeTopbarActionLayout(next);
-      if (sameTopbarActionLayout(prev, clean)) return false;
-      const copy: Record<string, TopbarActionLayout> = { ...cur };
-      if (!clean) {
-        delete copy[viewId];
-      } else {
-        delete copy[viewId];
-        const keys = Object.keys(copy);
-        while (keys.length >= MAX_ACTION_LAYOUT_VIEWS) delete copy[keys.shift()!];
-        copy[viewId] = clean;
-      }
-      commit(Object.keys(copy).length === 0 ? EMPTY_ACTION_LAYOUTS : Object.freeze(copy));
-      return true;
-    },
-    replaceAll(next: WorkbenchActionLayoutMap): void {
-      commit(parseActionLayoutMap(next));
     },
     clear(clearOpts?: { readonly persist?: boolean }): void {
-      layouts.value = EMPTY_ACTION_LAYOUTS;
+      sig.value = empty;
       touchedBeforeHydrate = false;
-      syncHint(EMPTY_ACTION_LAYOUTS);
+      syncHint(empty);
       if (clearOpts?.persist !== false) {
-        if (hydrated) writeScope(EMPTY_ACTION_LAYOUTS);
+        if (hydrated) writeScope(empty);
         else clearedBeforeHydrate = true;
       } else if (!hydrated) {
         hydrated = true;
@@ -3141,6 +3135,52 @@ export function createWorkbenchActionLayoutStore(
     dispose(): void {
       stopSync();
     },
+  };
+}
+
+/**
+ * Manages per-view `#pane-topbar` action placement/order preferences partitioned by
+ * `(instanceId, principalHash, storeId)` in `state.local('persisted', ...)` plus a
+ * synchronous `wbStorageKey(instanceId, 'actions:<ph>:<sid>')` boot hint wiped on `purgeInstance`.
+ */
+export function createWorkbenchActionLayoutStore(
+  opts: WorkbenchActionLayoutStoreOptions,
+): WorkbenchActionLayoutStore {
+  const s = createScopedLayoutStore<WorkbenchActionLayoutMap>(
+    opts,
+    WORKBENCH_ACTION_LAYOUT_KEY,
+    'actions',
+    EMPTY_ACTION_LAYOUTS,
+    parseActionLayoutMap,
+    sameActionLayoutMap,
+    (m) => (Object.keys(m).length ? (m as unknown as JsonObject) : null),
+  );
+  return {
+    hintKey: s.hintKey,
+    layouts: s.sig,
+    hydrate: s.hydrate,
+    get(viewId: string): TopbarActionLayout | null {
+      return isSafeActionLayoutKey(viewId) && Object.hasOwn(s.sig.peek(), viewId)
+        ? (s.sig.peek()[viewId] ?? null)
+        : null;
+    },
+    set(viewId: string, next: TopbarActionLayout | null): boolean {
+      if (!isSafeActionLayoutKey(viewId) || !isValidPageId(viewId)) return false;
+      const cur = s.sig.peek();
+      const prev = Object.hasOwn(cur, viewId) ? (cur[viewId] ?? null) : null;
+      const clean = normalizeTopbarActionLayout(next);
+      if (sameTopbarActionLayout(prev, clean)) return false;
+      const copy: Record<string, TopbarActionLayout> = { ...cur };
+      if (!clean) delete copy[viewId];
+      else putBoundedRecord(copy, viewId, clean, MAX_ACTION_LAYOUT_VIEWS);
+      s.commit(Object.keys(copy).length === 0 ? EMPTY_ACTION_LAYOUTS : Object.freeze(copy));
+      return true;
+    },
+    replaceAll(next: WorkbenchActionLayoutMap): void {
+      s.commit(parseActionLayoutMap(next));
+    },
+    clear: s.clear,
+    dispose: s.dispose,
   };
 }
 
@@ -3174,115 +3214,31 @@ export interface WorkbenchNavLayoutStore {
 export function createWorkbenchNavLayoutStore(
   opts: WorkbenchNavLayoutStoreOptions,
 ): WorkbenchNavLayoutStore {
-  const persisted = opts.state.local<JsonValue>('persisted', WORKBENCH_NAV_LAYOUT_KEY, null);
-  const iid = normalizeInstanceId(opts.instanceId ?? 'default');
-  const ph = encodeURIComponent((opts.principalHash ?? '').trim() || 'anon').slice(0, 64);
-  const sid = encodeURIComponent((opts.storeId ?? '').trim() || 'default').slice(0, 64);
-  const scopeKey = `${encodeURIComponent(iid)}:${ph}:${sid}`;
-  const hintKey = wbStorageKey(iid, `nav:${ph}:${sid}`);
-
-  const readScope = (raw: JsonValue): { readonly has: boolean; readonly value: WorkbenchNavLayout | null } => {
-    const scopes = readActionLayoutScopes(raw);
-    if (!Object.hasOwn(scopes, scopeKey)) return { has: false, value: null };
-    return { has: true, value: normalizeWorkbenchNavLayout(scopes[scopeKey]) };
-  };
-  const parseHint = (raw: string | null): WorkbenchNavLayout | null => {
-    if (!raw) return null;
-    try { return normalizeWorkbenchNavLayout(JSON.parse(raw)); } catch { return null; }
-  };
-  const syncHint = (val: WorkbenchNavLayout | null): void => {
-    if (!val) removeStorageKey(opts.bootStorage, hintKey);
-    else writeStorageKey(opts.bootStorage, hintKey, JSON.stringify(val));
-  };
-  const writeScope = (val: WorkbenchNavLayout | null): void => {
-    const scopes = readActionLayoutScopes(persisted.peek());
-    if (!val) {
-      if (!Object.hasOwn(scopes, scopeKey)) return;
-      delete scopes[scopeKey];
-    } else {
-      delete scopes[scopeKey];
-      const keys = Object.keys(scopes);
-      while (keys.length >= MAX_ACTION_LAYOUT_SCOPES) delete scopes[keys.shift()!];
-      scopes[scopeKey] = { pinned: [...val.pinned], unpinned: [...val.unpinned] };
-    }
-    persisted.value = Object.keys(scopes).length === 0 ? null : { v: 1, scopes };
-  };
-
-  const seeded = readScope(persisted.peek());
-  const layout = signal<WorkbenchNavLayout | null>(
-    seeded.has ? seeded.value : parseHint(readStorageKey(opts.bootStorage, hintKey)),
+  const s = createScopedLayoutStore<WorkbenchNavLayout | null>(
+    opts,
+    WORKBENCH_NAV_LAYOUT_KEY,
+    'nav',
+    null,
+    normalizeWorkbenchNavLayout,
+    sameWorkbenchNavLayout,
+    (v) => (v ? { pinned: [...v.pinned], unpinned: [...v.unpinned] } : null),
+    true,
   );
-  let hydrated = false;
-  let touchedBeforeHydrate = false;
-  let clearedBeforeHydrate = false;
-
-  const stopSync = effect(() => {
-    const val = persisted.value;
-    if (!hydrated) return;
-    const next = readScope(val).value;
-    if (!sameWorkbenchNavLayout(layout.peek(), next)) layout.value = next;
-    syncHint(next);
-  });
-
   return {
-    hintKey,
-    layout,
-    hydrate(): void {
-      if (hydrated) return;
-      hydrated = true;
-      if (clearedBeforeHydrate) {
-        clearedBeforeHydrate = false;
-        writeScope(null);
-        syncHint(null);
-        return;
-      }
-      if (touchedBeforeHydrate) {
-        touchedBeforeHydrate = false;
-        const cur = layout.peek();
-        writeScope(cur);
-        syncHint(cur);
-        return;
-      }
-      const stored = readScope(persisted.peek());
-      if (stored.has) {
-        if (!sameWorkbenchNavLayout(layout.peek(), stored.value)) {
-          withHydrating(() => { layout.value = stored.value; });
-        }
-        syncHint(stored.value);
-      } else if (layout.peek() !== null) {
-        writeScope(layout.peek());
-      }
-    },
+    hintKey: s.hintKey,
+    layout: s.sig,
+    hydrate: s.hydrate,
     set(next: WorkbenchNavLayout | null): boolean {
       const clean = normalizeWorkbenchNavLayout(next);
-      if (sameWorkbenchNavLayout(layout.peek(), clean)) return false;
-      clearedBeforeHydrate = false;
-      if (!hydrated) touchedBeforeHydrate = true;
-      layout.value = clean;
-      syncHint(clean);
-      if (hydrated) writeScope(clean);
+      if (sameWorkbenchNavLayout(s.sig.peek(), clean)) return false;
+      s.commit(clean);
       return true;
     },
     applyExternalHint(raw: string | null): void {
-      const next = parseHint(raw);
-      if (!sameWorkbenchNavLayout(layout.peek(), next)) {
-        withHydrating(() => { layout.value = next; });
-      }
+      s.setIfChanged(s.parseHint(raw), true);
     },
-    clear(clearOpts?: { readonly persist?: boolean }): void {
-      layout.value = null;
-      touchedBeforeHydrate = false;
-      syncHint(null);
-      if (clearOpts?.persist !== false) {
-        if (hydrated) writeScope(null);
-        else clearedBeforeHydrate = true;
-      } else if (!hydrated) {
-        hydrated = true;
-      }
-    },
-    dispose(): void {
-      stopSync();
-    },
+    clear: s.clear,
+    dispose: s.dispose,
   };
 }
 
@@ -5485,6 +5441,7 @@ type LazyFeedbackModule = typeof import('./feedback');
 type LazySettingsModule = typeof import('./settings');
 type LazyProviderOnboardingModule = typeof import('./provider_onboarding');
 type LazyDraftsModule = typeof import('./drafts');
+type LazyAuxViewsModule = typeof import('./aux_views');
 
 let lazyFeedbackModulePromise: Promise<LazyFeedbackModule> | null = null;
 let loadedFeedbackModule: LazyFeedbackModule | null = null;
@@ -5493,6 +5450,8 @@ let loadedSettingsModule: LazySettingsModule | null = null;
 let lazyProviderModulePromise: Promise<LazyProviderOnboardingModule> | null = null;
 let loadedProviderModule: LazyProviderOnboardingModule | null = null;
 let lazyDraftsModulePromise: Promise<LazyDraftsModule> | null = null;
+let auxModP: Promise<LazyAuxViewsModule> | null = null;
+let auxMod: LazyAuxViewsModule | null = null;
 
 function loadDraftsModule(): Promise<LazyDraftsModule> {
   if (!lazyDraftsModulePromise) {
@@ -6738,18 +6697,7 @@ export function parseFeedMessage(raw: unknown, viewerUserName?: string): FeedMes
   return item;
 }
 
-const MAX_TRACKED_UNREAD_IDS = 2048;
-
-function addBoundedId(set: Set<string>, id: string): void {
-  if (!id || set.has(id)) return;
-  if (set.size >= MAX_TRACKED_UNREAD_IDS) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
-  }
-  set.add(id);
-}
-
-/** Minimal Store message node inspected by the shell-level fallback unread tracker. */
+/** Minimal Store node inspected by shell-level live agent-mention updates. */
 export interface ShellUnreadNodeInput {
   readonly id: string;
   readonly tags: readonly string[];
@@ -6757,203 +6705,6 @@ export interface ShellUnreadNodeInput {
   readonly owner?: string;
   readonly version?: number;
   readonly deleted?: boolean;
-}
-
-/** Shell-level unread message tracker used before a Chat widget publishes `imp-workbench-view-unread` (e.g. cold boot off-Chat or fallback feed). */
-export interface ShellUnreadTracker {
-  readonly count: number;
-  readonly mentionCount: number;
-  noteOutbound(clientOpId?: string, messageId?: string): number;
-  observe(node: ShellUnreadNodeInput, ctx: {
-    readonly activeChannel: string;
-    readonly activeThread?: string;
-    readonly viewerUserName?: string;
-    readonly isReadingAtBottom: boolean;
-    readonly alreadyExisted?: boolean;
-    readonly isChannelVisible?: (channel: string) => boolean;
-  }): number;
-  remove(id: string): number;
-  clearChannel(channel: string, activeThread?: string): number;
-  clear(): number;
-  reset(): number;
-}
-
-function isOwnUnreadAuthor(rawAuthor: string, viewerUserName?: string): boolean {
-  const trimmed = rawAuthor.trim();
-  if (/^(?:agent|system|store):/i.test(trimmed)) return false;
-  const resolved = resolveFeedMessageAuthor(trimmed, viewerUserName);
-  if (resolved.isGenericHuman) return true;
-  return resolved.author.toLowerCase() === resolveViewerAuthorFallback(viewerUserName).toLowerCase();
-}
-
-function resolveShellUnreadChannel(tags: readonly string[], body: Readonly<Record<string, unknown>>): string {
-  let tagCh = '';
-  for (const t of tags) {
-    if (!t.toLowerCase().startsWith('channel:')) continue;
-    const name = t.slice('channel:'.length).trim().toLowerCase();
-    if (name.startsWith('imp::')) { tagCh = name; break; }
-    if (!tagCh && name) tagCh = name;
-  }
-  const bodyCh = typeof body['channel'] === 'string' ? body['channel'].trim().toLowerCase() : '';
-  const ch = tagCh.startsWith('imp::') ? tagCh : (bodyCh.startsWith('imp::') ? bodyCh : (tagCh || bodyCh));
-  return ch || 'main';
-}
-
-function resolveShellUnreadReplyRoot(id: string, body: Readonly<Record<string, unknown>>): string {
-  for (const k of ['reply_to', 'replyTo', 'parent_id', 'parentId', 'thread_id', 'threadId'] as const) {
-    const v = body[k];
-    if (typeof v !== 'string') continue;
-    const ref = v.trim().replace(/^node:/, '');
-    if (ref && ref !== id) return ref;
-  }
-  return '';
-}
-
-function isShellSelfMentionTarget(raw: string, selfLower: string): boolean {
-  const s = raw.trim().replace(/^@+/, '').trim();
-  if (!selfLower || !s || /^(?:agent|role|system|store|node):/i.test(s)) return false;
-  if (/^human:/i.test(s)) {
-    const h = (s.slice(6).trim().replace(/^@+/, '').split('@')[0] ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
-    return Boolean(h) && (h === selfLower || GENERIC_HUMAN_AUTHORS.has(h));
-  }
-  return !/[@:]/.test(s) && s.toLowerCase() === selfLower;
-}
-
-function isShellDirectMention(
-  tags: readonly string[],
-  body: Readonly<Record<string, unknown>>,
-  rawAuthor: string,
-  text: string,
-  viewerUserName?: string,
-): boolean {
-  if (/^(?:system|store)(?::|$)/i.test(rawAuthor.trim())) return false;
-  if (body['audit'] === true || body['kind'] === 'audit') return false;
-  if (tags.some((t) => t === 'audit' || t === 'system' || t === 'lifecycle')) return false;
-  const selfLower = resolveViewerAuthorFallback(viewerUserName).toLowerCase();
-  if (Array.isArray(body['to'])) {
-    for (const t of body['to']) {
-      if (typeof t === 'string' && isShellSelfMentionTarget(t, selfLower)) return true;
-    }
-  }
-  if (!text.includes('@')) return false;
-  return extractMentions(text).some((m) => isShellSelfMentionTarget(m, selfLower));
-}
-
-/** Creates a deduplicating, bounded unread message tracker for live SSE arrivals outside a mounted Chat widget. */
-export function createShellUnreadTracker(): ShellUnreadTracker {
-  const unread = new Set<string>();
-  const unreadMentions = new Set<string>();
-  const unreadMeta = new Map<string, { readonly ch: string; readonly replyRoot: string }>();
-  const seen = new Set<string>();
-  const ownIds = new Set<string>();
-  const ownOps = new Set<string>();
-  const dropUnread = (id: string): void => {
-    unread.delete(id);
-    unreadMentions.delete(id);
-    unreadMeta.delete(id);
-  };
-  return {
-    get count() { return unread.size; },
-    get mentionCount() { return unreadMentions.size; },
-    noteOutbound(clientOpId, messageId) {
-      if (clientOpId) addBoundedId(ownOps, clientOpId);
-      if (messageId) {
-        addBoundedId(ownIds, messageId);
-        addBoundedId(seen, messageId);
-        dropUnread(messageId);
-      }
-      return unread.size;
-    },
-    observe(node, ctx) {
-      const id = node.id.trim();
-      if (!id) return unread.size;
-      const isMsg = node.tags.includes('message') || node.tags.includes('post');
-      if (node.deleted || !isMsg) {
-        dropUnread(id);
-        return unread.size;
-      }
-      if (seen.has(id) || ownIds.has(id) || ctx.alreadyExisted) {
-        addBoundedId(seen, id);
-        return unread.size;
-      }
-      if (typeof node.version === 'number' && node.version > 1) {
-        addBoundedId(seen, id);
-        return unread.size;
-      }
-      const body = isRecord(node.body) ? node.body : {};
-      const status = typeof body['status'] === 'string' ? body['status'] : '';
-      if (status === 'failed' || body['pending'] === true) return unread.size;
-      const text =
-        (typeof body['body'] === 'string' && body['body']) ||
-        (typeof body['text'] === 'string' && body['text']) ||
-        (typeof body['content'] === 'string' && body['content']) ||
-        '';
-      const hasAttachments = Array.isArray(body['attachments']) && body['attachments'].length > 0;
-      if (!text.trim() && !hasAttachments) return unread.size;
-      const opId =
-        (typeof body['client_op_id'] === 'string' && body['client_op_id'].trim()) ||
-        (typeof body['clientOpId'] === 'string' && body['clientOpId'].trim()) ||
-        '';
-      if (opId && ownOps.has(opId)) {
-        addBoundedId(ownIds, id);
-        addBoundedId(seen, id);
-        return unread.size;
-      }
-      const rawAuthor =
-        (typeof body['from'] === 'string' && body['from'].trim()) ||
-        (typeof body['author'] === 'string' && body['author'].trim()) ||
-        (typeof node.owner === 'string' && node.owner.trim()) ||
-        'user';
-      addBoundedId(seen, id);
-      if (isOwnUnreadAuthor(rawAuthor, ctx.viewerUserName)) return unread.size;
-      const ch = resolveShellUnreadChannel(node.tags, body);
-      if (ctx.isChannelVisible && !ctx.isChannelVisible(ch)) return unread.size;
-      const want = ctx.activeChannel.trim().toLowerCase() || 'main';
-      const replyRoot = resolveShellUnreadReplyRoot(id, body);
-      const readingThis = ctx.isReadingAtBottom
-        && (replyRoot ? (ctx.activeThread ?? '').trim() === replyRoot : ch === want);
-      if (readingThis) return unread.size;
-      const prevOldest = unread.values().next().value;
-      const prevSize = unread.size;
-      addBoundedId(unread, id);
-      if (prevOldest !== undefined && unread.size === prevSize && !unread.has(prevOldest)) {
-        unreadMentions.delete(prevOldest);
-        unreadMeta.delete(prevOldest);
-      }
-      unreadMeta.set(id, { ch, replyRoot });
-      if (isShellDirectMention(node.tags, body, rawAuthor, text, ctx.viewerUserName)) {
-        unreadMentions.add(id);
-      }
-      return unread.size;
-    },
-    remove(id) {
-      if (id) dropUnread(id);
-      return unread.size;
-    },
-    clearChannel(channel, activeThread) {
-      const want = channel.trim().toLowerCase() || 'main';
-      const wantThread = (activeThread ?? '').trim();
-      for (const [id, meta] of unreadMeta) {
-        if (meta.replyRoot ? (wantThread && meta.replyRoot === wantThread) : meta.ch === want) {
-          dropUnread(id);
-        }
-      }
-      return unread.size;
-    },
-    clear() {
-      unread.clear();
-      unreadMentions.clear();
-      unreadMeta.clear();
-      return 0;
-    },
-    reset() {
-      unread.clear();
-      unreadMentions.clear();
-      unreadMeta.clear();
-      seen.clear();
-      return 0;
-    },
-  };
 }
 
 const httpBackendClients = new WeakMap<object, ImpClient>();
@@ -7679,7 +7430,7 @@ const CORE_SLASH_ALIASES: readonly SlashAliasSpec[] = [
     slash: 'layout',
     title: '/layout reset',
     commandId: 'workbench.layout.command',
-    description: 'Manage workspace layout (reset, swap, float, rail)',
+    description: 'Manage workbench layout (reset, swap, float, rail)',
     icon: 'edit',
     parseArgs: (raw: string) => {
       const t = raw.trim().toLowerCase();
@@ -7946,7 +7697,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     computePageRegistry(manifestPages.peek(), runtimeRegisteredPages.peek(), disabledPlugins.peek()),
   );
   const enabledPages = computed<readonly WorkbenchPageDescriptor[]>(() => pageRegistry.value.pages);
-  const emptyWorkspace = computed<boolean>(
+  const emptyWorkbench = computed<boolean>(
     () => manifestHydrated.value && hasOnlySettingsPage(pageRegistry.value),
   );
   const configuredDefaultView = signal<string>(
@@ -8932,6 +8683,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const settingsVersion = signal<number>(0);
   const quotaVersion = signal<number>(0);
   const catalogVersion = signal<number>(0);
+  const failedPluginNames = signal<readonly string[]>(Object.freeze([]));
   const themeSig = signal<ResolvedTheme>(getResolvedTheme());
   const stopThemeSub = onThemeChange((next) => {
     themeSig.value = next;
@@ -10516,6 +10268,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 op.kind === 'emit_event' &&
                 (op.eventKind === 'view.class.deleted' ||
                   op.eventKind === 'view.class.restored' ||
+                  (op.eventKind === 'view.instance.created' && isRecord(op.payload) && op.payload['surface'] === 'page') ||
                   op.eventKind === 'view.instance.deleted' ||
                   op.eventKind === 'view.instance.restored' ||
                   op.eventKind === 'view.instance.moved' ||
@@ -11242,7 +10995,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     storeId,
     bootStorage: liveSync ? safeLocalStorage : null,
   });
-  const resolvedNav = computed(() => resolveWorkbenchNav(enabledPages.value, navLayouts.layout.value));
+  const navPending = signal<readonly WorkbenchPageDescriptor[]>([]);
+  const navPages = computed<readonly WorkbenchPageDescriptor[]>(() => {
+    const base = enabledPages.value, pend = navPending.value;
+    return pend.length ? [...base, ...pend.filter((p) => !base.some((b) => b.id === p.id))] : base;
+  });
+  const setNavLayout = (next: WorkbenchNavLayout | null): boolean => runP0(() => navLayouts.set(next));
+  const resolvedNav = computed(() => resolveWorkbenchNav(navPages.value, navLayouts.layout.value));
   const navPinnedIds = computed<readonly string[]>(() => Object.freeze(resolvedNav.value.pinned.map((p) => p.id)));
   const navUnpinnedIds = computed<readonly string[]>(() => Object.freeze(resolvedNav.value.unpinned.map((p) => p.id)));
   const navCustomized = computed<boolean>(() => resolvedNav.value.customized);
@@ -11251,11 +11010,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const navPinHandlers = new Map<string, Set<WorkbenchNavPinHandler>>();
   const navPinFlights = new Map<string, AbortController>();
   const navPinSeq = new Map<string, number>();
+  const navRemoving = new Set<string>();
   let navScopeEpoch = 0;
   const abortNavPinFlights = (): void => {
     navScopeEpoch += 1;
     for (const fl of navPinFlights.values()) fl.abort();
     navPinFlights.clear();
+    navRemoving.clear();
+    if (navPending.peek().length) runP0(() => { navPending.value = []; });
   };
   const railPrefs = createWorkbenchRailPrefStore({
     state,
@@ -14038,10 +13800,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     next: WorkbenchNavLayout | null,
     silent = false,
   ): boolean => {
-    if (!navLayouts.set(next)) return false;
+    if (!setNavLayout(next)) return false;
     if (!silent) {
-      const undo = (): void => { navLayouts.set(prev); };
-      const redo = (): void => { navLayouts.set(next); };
+      const undo = (): void => { setNavLayout(prev); };
+      const redo = (): void => { setNavLayout(next); };
       pushNavUndo(commandId, label, undo, redo);
       navToasts.emit({ title: label, tone: 'neutral', durationMs: 4000, undo, undoLabel: 'Undo' });
     }
@@ -14075,31 +13837,55 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const applyNavSetPinned = (
     pageId: string,
     pinned: boolean,
-    opts?: WorkbenchNavMutationOptions & { readonly restoreLayout?: WorkbenchNavLayout | null },
+    opts?: WorkbenchNavPinOptions & { readonly restoreLayout?: WorkbenchNavLayout | null; readonly undoFn?: () => void },
+    owner?: string | null,
   ): WorkbenchNavPinResult => {
     const cleanId = typeof pageId === 'string' ? pageId.trim().toLowerCase() : '';
-    const pages = enabledPages.peek();
     const prev = navLayouts.layout.peek();
-    const mut = setWorkbenchNavPinned(pages, prev, cleanId, pinned);
     const silent = opts?.silent === true;
+    const commit = opts?.commit;
+    const prov = opts?.provisional;
+    const provPage = pinned && commit && prov && !(owner && disabledPlugins.peek().includes(owner))
+      && !enabledPages.peek().some((p) => p.id === cleanId)
+      ? normalizeWorkbenchPageInput({
+          id: cleanId, ...(owner ? { plugin: owner } : {}),
+          title: prov.title, icon: prov.icon, widget: prov.widget,
+          nav: 'none', navOrder: 80, defaultPriority: 920,
+        })
+      : null;
+    const dropProv = (): void => {
+      if (provPage && navPending.peek().includes(provPage)) {
+        navPending.value = navPending.peek().filter((p) => p !== provPage);
+      }
+    };
+    const curPages = navPages.peek();
+    const pages = provPage && !curPages.some((p) => p.id === cleanId) ? [...curPages, provPage] : curPages;
+    const wasPinned = navPinnedIds.peek().includes(cleanId);
+    const mut = setWorkbenchNavPinned(pages, prev, cleanId, pinned, opts?.index);
     if (!mut.changed) {
       if (mut.reason === 'last_pinned' && !silent) {
         navToasts.emit({ title: 'Keep at least one view pinned', tone: 'warn', durationMs: 3000 });
       }
-      return {
-        changed: false,
-        pinned: navPinnedIds.peek().includes(cleanId),
-        ...(mut.reason ? { reason: mut.reason } : {}),
-      };
+      return { changed: false, pinned: wasPinned, ...(mut.reason ? { reason: mut.reason } : {}) };
     }
     const page = pages.find((p) => p.id === cleanId)!;
-    const targetLayout = opts && 'restoreLayout' in opts
-      ? compactWorkbenchNavLayout(pages, opts.restoreLayout ?? null)
-      : mut.layout;
-    const applied = resolveWorkbenchNav(pages, targetLayout).pinned.some((p) => p.id === cleanId) === pinned
-      ? targetLayout
-      : mut.layout;
-    navLayouts.set(applied);
+    if (commit && owner && page.plugin !== owner) return { changed: false, pinned: wasPinned, reason: 'unknown' };
+    const hasRestore = Boolean(opts && 'restoreLayout' in opts);
+    if (pinned && wasPinned && !commit && !hasRestore) {
+      commitNavLayout('workbench.nav.move', `Moved ${page.title}`, prev, mut.layout, silent);
+      return { changed: true, pinned: true };
+    }
+    let applied = mut.layout;
+    if (hasRestore) {
+      const target = compactWorkbenchNavLayout(pages, opts!.restoreLayout ?? null);
+      applied = resolveWorkbenchNav(pages, target).pinned.some((p) => p.id === cleanId) === pinned
+        ? target
+        : setWorkbenchNavPinned(pages, target, cleanId, pinned).layout;
+    }
+    runP0(() => batch(() => {
+      if (provPage) navPending.value = [...navPending.peek().filter((p) => p.id !== cleanId), provPage];
+      navLayouts.set(applied);
+    }));
 
     navPinFlights.get(cleanId)?.abort();
     navPinFlights.delete(cleanId);
@@ -14110,16 +13896,24 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const onShellAbort = (): void => fac.abort();
     ac.signal.addEventListener('abort', onShellAbort, { once: true });
 
+    let customUndo: NavPinUndo | undefined;
     const doneLabel = pinned ? `Pinned ${page.title} to nav` : `Unpinned ${page.title} from nav`;
-    const undo = (): void => { applyNavSetPinned(cleanId, !pinned, { restoreLayout: prev }); };
-    const redo = (): void => { applyNavSetPinned(cleanId, pinned, { restoreLayout: applied }); };
+    const redo = (): void => {
+      applyNavSetPinned(cleanId, pinned, { ...(prov ? { provisional: prov } : {}), ...(commit ? { commit } : {}), restoreLayout: applied }, owner);
+    };
+    const undo = opts?.undoFn ?? ((): void => {
+      applyNavSetPinned(cleanId, !pinned, { restoreLayout: prev, ...(customUndo ? { commit: customUndo, undoFn: redo } : {}) }, owner);
+    });
 
-    const needLazyOwner = page.mode === 'module'
+    const needLazyOwner = !commit
+      && page.mode === 'module'
       && page.plugin !== 'workbench'
       && cleanId.startsWith('v_')
       && Boolean(ensurePluginLoadedRef)
       && !(isPluginLoadedRef?.(page.plugin) ?? true);
-    const syncTasks = needLazyOwner ? [] : invokeNavPinHandlers(page.plugin, cleanId, pinned, fac.signal);
+    const syncTasks = commit
+      ? [Promise.resolve().then(() => commit(fac.signal)).then((u) => { if (typeof u === 'function') customUndo = u; })]
+      : (needLazyOwner ? [] : invokeNavPinHandlers(page.plugin, cleanId, pinned, fac.signal));
     if (!needLazyOwner && syncTasks.length === 0) {
       ac.signal.removeEventListener('abort', onShellAbort);
       if (!silent) {
@@ -14129,6 +13923,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       return { changed: true, pinned };
     }
 
+    if (!pinned && commit) navRemoving.add(cleanId);
+    else navRemoving.delete(cleanId);
     navPinFlights.set(cleanId, fac);
     const wt = silent ? null : navToasts.open(`${pinned ? 'Pinning' : 'Unpinning'} ${page.title}\u2026`);
     const isCurrent = (): boolean =>
@@ -14143,9 +13939,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           navToasts.dismiss(wt);
           return false;
         }
-        const cur = navLayouts.layout.peek();
-        const compacted = compactWorkbenchNavLayout(enabledPages.peek(), cur);
-        if (!sameWorkbenchNavLayout(cur, compacted)) navLayouts.set(compacted);
+        if (provPage && !enabledPages.peek().some((p) => p.id === cleanId)) {
+          try { await customUndo?.(fac.signal); } catch { /* rollback below */ }
+          throw new Error(`Could not add ${page.title} to navigation`);
+        }
+        runP0(() => batch(() => {
+          dropProv();
+          const cur = navLayouts.layout.peek();
+          const compacted = compactWorkbenchNavLayout(enabledPages.peek(), cur);
+          if (!sameWorkbenchNavLayout(cur, compacted)) navLayouts.set(compacted);
+        }));
         if (!silent) {
           pushNavUndo('workbench.nav.set_pinned', doneLabel, undo, redo);
           navToasts.settle(wt, { title: doneLabel, tone: 'ok', durationMs: 4000, undo, undoLabel: 'Undo' });
@@ -14156,11 +13959,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           navToasts.dismiss(wt);
           return false;
         }
-        const cur = navLayouts.layout.peek();
-        const rollback = sameWorkbenchNavLayout(cur, applied)
-          ? prev
-          : setWorkbenchNavPinned(enabledPages.peek(), cur, cleanId, !pinned).layout;
-        navLayouts.set(rollback);
+        runP0(() => batch(() => {
+          const cur = navLayouts.layout.peek();
+          const rollback = sameWorkbenchNavLayout(cur, applied)
+            ? prev
+            : setWorkbenchNavPinned(navPages.peek(), cur, cleanId, !pinned).layout;
+          dropProv();
+          navLayouts.set(rollback);
+        }));
         if (!silent) {
           const rec = isRecord(err) ? err : null;
           const code = typeof rec?.['code'] === 'string' ? rec['code'] : '';
@@ -14176,36 +13982,33 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         return false;
       } finally {
         ac.signal.removeEventListener('abort', onShellAbort);
-        if (navPinFlights.get(cleanId) === fac) navPinFlights.delete(cleanId);
+        if (navPinFlights.get(cleanId) === fac) {
+          navPinFlights.delete(cleanId);
+          navRemoving.delete(cleanId);
+        }
+        if (provPage) runP0(dropProv);
       }
     })();
     return { changed: true, pinned, settled };
   };
 
-  const applyNavMove = (pageId: string, toIndex: number, opts?: WorkbenchNavMutationOptions): boolean => {
-    const pages = enabledPages.peek();
+  const applyNavShift = (pageId: string, arg: number, isStep: boolean, opts?: WorkbenchNavMutationOptions): boolean => {
+    const pages = navPages.peek();
     const prev = navLayouts.layout.peek();
     const cleanId = typeof pageId === 'string' ? pageId.trim().toLowerCase() : '';
-    const mut = moveWorkbenchNavItem(pages, prev, cleanId, toIndex);
+    const mut = isStep ? stepWorkbenchNavItem(pages, prev, cleanId, arg as -1 | 1) : moveWorkbenchNavItem(pages, prev, cleanId, arg);
     if (!mut.changed) return false;
     const title = pages.find((p) => p.id === cleanId)?.title ?? cleanId;
     return commitNavLayout('workbench.nav.move', `Moved ${title}`, prev, mut.layout, opts?.silent);
   };
-
-  const applyNavStep = (pageId: string, delta: -1 | 1, opts?: WorkbenchNavMutationOptions): boolean => {
-    const pages = enabledPages.peek();
-    const prev = navLayouts.layout.peek();
-    const cleanId = typeof pageId === 'string' ? pageId.trim().toLowerCase() : '';
-    const mut = stepWorkbenchNavItem(pages, prev, cleanId, delta);
-    if (!mut.changed) return false;
-    const title = pages.find((p) => p.id === cleanId)?.title ?? cleanId;
-    return commitNavLayout('workbench.nav.move', `Moved ${title}`, prev, mut.layout, opts?.silent);
-  };
+  const applyNavMove = (pageId: string, toIndex: number, opts?: WorkbenchNavMutationOptions): boolean =>
+    applyNavShift(pageId, toIndex, false, opts);
+  const applyNavStep = (pageId: string, delta: -1 | 1, opts?: WorkbenchNavMutationOptions): boolean =>
+    applyNavShift(pageId, delta, true, opts);
 
   const applyNavReorder = (order: readonly string[], opts?: WorkbenchNavMutationOptions): boolean => {
-    const pages = enabledPages.peek();
     const prev = navLayouts.layout.peek();
-    const mut = reorderWorkbenchNav(pages, prev, order);
+    const mut = reorderWorkbenchNav(navPages.peek(), prev, order);
     if (!mut.changed) return false;
     return commitNavLayout('workbench.nav.reorder', 'Navigation reordered', prev, mut.layout, opts?.silent);
   };
@@ -14226,12 +14029,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     unpinned: navUnpinnedIds,
     customized: navCustomized,
     canUnpin: navCanUnpin,
-    setPinned: (pageId, pinned, opts) => applyNavSetPinned(pageId, pinned, opts),
+    setPinned: (pageId, pinned, opts) => applyNavSetPinned(pageId, pinned, opts, owner),
     move: applyNavMove,
     step: applyNavStep,
     reorder: applyNavReorder,
     reset: applyNavReset,
     openCustomize: (anchor) => (bottombarRef ? bottombarRef.openCustomize(anchor) : Promise.resolve(false)),
+    beginDrop: (pageId, sig) => {
+      if (defaultSig?.aborted) return null;
+      const s = bottombarRef?.beginDrop(pageId, sig ?? defaultSig) ?? null;
+      if (s && defaultSig && sig && sig !== defaultSig) {
+        defaultSig.addEventListener('abort', () => s.cancel(), { once: true, signal: sig });
+      }
+      return s;
+    },
     onPin: (fn, sig) => {
       const off = registerNavPinHandler(owner, fn, sig ?? defaultSig);
       trackCleanup?.(off);
@@ -14586,16 +14397,51 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     },
   });
 
+  const mountAuxView: WorkbenchHandle['mountAuxView'] = (container, pageId, context, o) => {
+    const os = o?.signal;
+    if (ac.signal.aborted || os?.aborted || container.closest?.('[data-imp-aux-host]')) return () => {};
+    const mac = new AbortController(), s = mac.signal, stop = (): void => mac.abort();
+    ac.signal.addEventListener('abort', stop, { once: true, signal: s });
+    os?.addEventListener('abort', stop, { once: true, signal: s });
+    const run = (m: LazyAuxViewsModule): void => {
+      if (!s.aborted) m.mountWorkbenchAuxView({
+        ...o, container, pageId, context, pages: enabledPages, pageHooks, disabledPlugins, syncPhase, client, signal: s,
+        navigate: (id, ex) => { if (isWorkbenchViewId(id, pageRegistry.peek())) navigateView(id, ex as Partial<WorkbenchParams> | undefined); },
+        ensurePlugin: (id) => { promotePluginForView?.(id); },
+        settingsSignals: { theme: themeSig, entries: manifestEntries, failed: failedPluginNames, snap: settingsSnapshot, restart: pendingRestartCount },
+        isFirstPartyPlugin: (p) => { const e = manifestEntries.peek().find((x) => x.name === p); return p === 'workbench' || !e || isFirstPartyPluginEntry(e); },
+      });
+    };
+    if (auxMod) run(auxMod);
+    else {
+      const pg = pageRegistry.peek().byId.get(pageId), ph = doc.createElement('div'), em = doc.createElement('p');
+      ph.dataset['impAux'] = context === 'hover' ? '' : context;
+      ph.dataset['auxState'] = 'loading';
+      em.dataset['aux'] = 'empty';
+      em.textContent = `Loading ${pg?.title || pageId}…`;
+      ph.append(em);
+      container.replaceChildren(ph);
+      void (auxModP ??= import('./aux_views').then((m) => (auxMod = m), (e: unknown) => { auxModP = null; throw e; })).then(run, () => {
+        if (s.aborted) return;
+        const off = isClientOffline();
+        ph.dataset['auxState'] = off ? 'offline' : 'error';
+        em.textContent = off ? 'Unavailable offline.' : 'Unavailable.';
+      });
+    }
+    return stop;
+  };
+
   const bottombar = mountWorkbenchBottombar(bottombarPane, {
     view,
     pendingRestartCount,
     keyboardOpen,
-    pages: enabledPages,
+    pages: navPages,
     pageHooks,
     pageUnread,
     pageChords,
     resolveNavWidget: (kind, pg) => resolveNavWidgetImpl(kind, pg),
     navWidgetsVersion,
+    renderPageAuxHover: (pg) => (h, c) => { mountAuxView(h, pg.id, 'hover', c); },
     slots: chromeSlots,
     navLayout: {
       layout: navLayouts.layout,
@@ -15253,7 +15099,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const slot = typeof rawSlot === 'number' ? rawSlot : Number(rawSlot);
     if (!Number.isInteger(slot) || slot < 1) return { switched: false, view: curView };
     const slotPage = resolvedNav.peek().pinned[slot - 1];
-    if (!slotPage || slotPage.id === curView) return { switched: false, view: curView };
+    if (!slotPage || slotPage.id === curView || !pageRegistry.peek().byId.has(slotPage.id)) return { switched: false, view: curView };
     closeTransientOmniboxPopup();
     navigateView(slotPage.id);
     return { switched: params.peek().view === slotPage.id, view: params.peek().view };
@@ -15394,7 +15240,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       run: async (args) => {
         const id = typeof args['pageId'] === 'string' ? args['pageId'] : (typeof args['id'] === 'string' ? args['id'] : '');
         const pinned = args['pinned'] !== false;
-        const res = applyNavSetPinned(id, pinned, { silent: args['silent'] === true });
+        const res = applyNavSetPinned(id, pinned, {
+          silent: args['silent'] === true,
+          ...(typeof args['index'] === 'number' ? { index: args['index'] } : {}),
+        });
         const ok = res.settled ? await res.settled : res.changed;
         return { changed: res.changed, pinned: navPinnedIds.peek().includes(id.trim().toLowerCase()), ok, ...(res.reason ? { reason: res.reason } : {}) };
       },
@@ -16430,20 +16279,24 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       for (const pg of prevReg.pages) {
         if (!nextReg.byId.has(pg.id) && !disabledNow.includes(pg.plugin)) {
           removedIds.add(pg.id);
-          navPinFlights.get(pg.id)?.abort();
-          navPinFlights.delete(pg.id);
+          if (!navRemoving.has(pg.id)) {
+            navPinFlights.get(pg.id)?.abort();
+            navPinFlights.delete(pg.id);
+          }
           if (actionLayouts.get(pg.id) !== null) actionLayouts.set(pg.id, null);
         }
       }
       const curNav = navLayouts.layout.peek();
       if (curNav) {
         const dropOrphanPromoted = manifestHydrated.peek() && disabledNow.length === 0;
+        const pend = navPending.peek();
         const dropId = (id: string): boolean =>
-          removedIds.has(id) || (dropOrphanPromoted && id.startsWith('v_') && !nextReg.byId.has(id));
-        if (curNav.pinned.some(dropId) || curNav.unpinned.some(dropId)) {
+          removedIds.has(id) || (dropOrphanPromoted && id.startsWith('v_') && !nextReg.byId.has(id) && !pend.some((p) => p.id === id));
+        const dropUnpin = (id: string): boolean => dropId(id) || nextReg.byId.get(id)?.nav === 'none';
+        if (curNav.pinned.some(dropId) || curNav.unpinned.some(dropUnpin)) {
           const pruned = compactWorkbenchNavLayout(nextReg.pages, {
             pinned: curNav.pinned.filter((id) => !dropId(id)),
-            unpinned: curNav.unpinned.filter((id) => !dropId(id)),
+            unpinned: curNav.unpinned.filter((id) => !dropUnpin(id)),
           });
           if (!sameWorkbenchNavLayout(curNav, pruned)) navLayouts.set(pruned);
         }
@@ -17653,6 +17506,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     registerWidget,
     registerChromeSlot,
     registerPlugin,
+    mountAuxView,
     chromeSummary,
     subscribeStoreDelta,
     subscribeScopedDelta,
@@ -18893,7 +18747,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             syncPhase,
             drivables,
             defaultViewOptions,
-            emptyWorkspace,
+            emptyWorkbench,
           initialLoad,
           offline: settingsOffline,
           versions: {
@@ -19717,6 +19571,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     getViewerUserName: () => viewerUserName.peek(),
     frameBridge,
     nav: navController,
+    mountAuxView,
     navigate(next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }): void {
       const args: Record<string, unknown> = { ...next };
       if (opts?.replace === true) args['replace'] = true;
@@ -20055,11 +19910,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (!cur || disabledPlugins.peek().includes(entry.name)) { maybeFinalizeAllPluginsSettled(); return true; }
         if (loadedPlugins.has(entry.name)) return true;
         batch(() => {
+          const fp = failedPluginNames.peek(), hasFp = fp.includes(entry.name);
           if (err !== null) {
             anyPluginFailed = true;
+            if (!hasFp) failedPluginNames.value = [...fp, entry.name];
             pushError(`plugin ${entry.name}: ${err instanceof Error ? err.message : String(err)}`);
             void iosWarmer?.reportNeedsRewarm('missing_asset');
           } else {
+            if (hasFp) failedPluginNames.value = fp.filter((n) => n !== entry.name);
             loadedPlugins.add(entry.name);
             loadedPluginUrls.set(entry.name, entry.entryUrl);
             if (isRecord(mod)) registerLoadedPluginModule(entry, mod);
@@ -20205,25 +20063,43 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     };
 
     let manifestRefreshSeq = 0;
-    refreshPluginManifestImpl = async (): Promise<void> => {
-      if (ac.signal.aborted || isClientOffline()) return;
+    let manifestAppliedSeq = 0;
+    let latestRefreshedManifest: WorkbenchPluginManifest | null = null;
+    let manifestRefreshLatest: Promise<void> | null = null;
+    refreshPluginManifestImpl = (): Promise<void> => {
+      if (ac.signal.aborted || isClientOffline()) return Promise.resolve();
       const seq = ++manifestRefreshSeq;
-      const mf = await backend.fetchPluginManifest();
-      if (ac.signal.aborted || seq !== manifestRefreshSeq || mf.ok === false) return;
-      const rotated = applyLoadedManifest(mf, false);
-      syncCssRecoveryManifest(mf, rotated);
-      void persistPluginManifest(mf, true);
-      latestManifestOk = true;
-      const loadRes = await loadAndRegisterEntries(mf.enabled, mf.disabled, undefined, rotated);
-      syncCssRecoveryManifest(mf);
-      if (!ac.signal.aborted) {
-        activePluginsSettled.value = true;
-        if (loadRes.deferredCount > 0) scheduleDeferredSiblings(mf.enabled, disabledPlugins.peek());
-        else {
-          maybeFinalizeAllPluginsSettled();
-          pluginsSettled.value = true;
+      const run = (async (): Promise<void> => {
+        try {
+          const mf = await backend.fetchPluginManifest();
+          if (ac.signal.aborted) return;
+          if (seq !== manifestRefreshSeq) {
+            if (manifestRefreshLatest) await manifestRefreshLatest;
+            return;
+          }
+          if (mf.ok === false) return;
+          const rotated = applyLoadedManifest(mf, false);
+          syncCssRecoveryManifest(mf, rotated);
+          manifestAppliedSeq = seq;
+          latestRefreshedManifest = mf;
+          void persistPluginManifest(mf, true);
+          latestManifestOk = true;
+          const loadRes = await loadAndRegisterEntries(mf.enabled, mf.disabled, undefined, rotated);
+          syncCssRecoveryManifest(mf);
+          if (!ac.signal.aborted) {
+            activePluginsSettled.value = true;
+            if (loadRes.deferredCount > 0) scheduleDeferredSiblings(mf.enabled, disabledPlugins.peek());
+            else {
+              maybeFinalizeAllPluginsSettled();
+              pluginsSettled.value = true;
+            }
+          }
+        } finally {
+          if (seq === manifestRefreshSeq) manifestRefreshLatest = null;
         }
-      }
+      })();
+      if (seq === manifestRefreshSeq) manifestRefreshLatest = run;
+      return run;
     };
     reconcileManifestRef = async (): Promise<void> => {
       try {
@@ -20256,6 +20132,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     };
     const ensureSwAndPrecache = async (seed: WorkbenchPluginManifest | null, forceFetch = false): Promise<void> => {
       if (!liveSync || !win || signedOut || ac.signal.aborted || authRequiredSig.peek()) return;
+      let preAppliedSeq = manifestAppliedSeq;
       if (isNativeZoneAOrigin(win.location?.origin)) {
         swShellState.value = { phase: 'skipped', uiVersion: null, reason: 'unsupported' };
         return;
@@ -20304,6 +20181,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       let mf = !forceFetch && seed?.uiAssets?.length ? seed : null;
       if (!mf) {
         if (isClientOffline()) { await restoreOfflineSw(); return; }
+        preAppliedSeq = manifestAppliedSeq;
         const fetched = await backend.fetchPluginManifest();
         if (signedOut || ac.signal.aborted || fetched.ok === false || !fetched.uiAssets?.length) return;
         mf = fetched;
@@ -20317,7 +20195,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const ok = await swHandle.precache(ver, assets, shellUrl, isCurrent);
       if (ok && !signedOut && !ac.signal.aborted) {
         swShellState.value = { phase: 'ready', uiVersion: isCurrent ? ver : (swShellState.peek().uiVersion ?? ver) };
-        await persistPluginManifest(mf, isCurrent);
+        if (!isCurrent || preAppliedSeq === manifestAppliedSeq) await persistPluginManifest(mf, isCurrent);
       } else if (!ok && !signedOut && !ac.signal.aborted) {
         swShellState.value = { phase: 'failed', uiVersion: swShellState.peek().uiVersion, reason: 'error' };
       }
@@ -20383,7 +20261,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         if (liveSync && win && !ac.signal.aborted) {
           const schedule = (): void => {
-            void ensureSwAndPrecache(manifest, false);
+            void ensureSwAndPrecache(latestRefreshedManifest ?? manifest, false);
             iosWarmer?.schedule({
               reason: 'idle',
               manifest,

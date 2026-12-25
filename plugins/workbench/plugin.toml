@@ -56,7 +56,7 @@ description = "Maximum number of non-empty per-target Omnibox drafts persisted l
 name = "default"
 path = "ui/layouts/default.layout.json"
 title = "Default layout"
-description = "Reset workspace split ratio, dock order, and floating state."
+description = "Reset workbench split ratio, dock order, and floating state."
 
 [ui]
 entry = "ui/dist/index.js"
@@ -235,6 +235,16 @@ enabled = true
 label = "Settings"
 placeholder = "Search settings, keys, values…"
 icon = "settings"
+
+[[ui.pages.aux_views]]
+id = "summary"
+title = "Settings"
+description = "Active theme, sync mode, pending changes, and plugin health."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "workbench.settings"
+size_slot = "sm"
+max_rows = 5
 
 [[ui.pages]]
 id = "drafts"

@@ -852,6 +852,10 @@ impl StoreHooks {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 self.runtime.handle.spawn(async move {
                     let res = this.commit_async(&backend, &caller, &pre, &ops, meta).await;
+                    // Release cloned strong refs before signaling `rx.recv()` so a caller
+                    // dropping the last `Store` right after `commit` closes synchronously.
+                    drop(this);
+                    drop(backend);
                     let _ = tx.send(res);
                 });
                 rx.recv()
@@ -933,7 +937,12 @@ impl StoreHooks {
                 let backend = Arc::clone(backend);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 self.runtime.handle.spawn(async move {
-                    let _ = tx.send(this.replay_after_cursor(&backend).await);
+                    let res = this.replay_after_cursor(&backend).await;
+                    // Release cloned strong refs before signaling `rx.recv()` so a caller
+                    // dropping the last `Store` right after replay closes synchronously.
+                    drop(this);
+                    drop(backend);
+                    let _ = tx.send(res);
                 });
                 rx.recv().map_err(|e| format!("store hook worker stopped: {e}"))?
             }

@@ -1734,7 +1734,7 @@ export interface WorkbenchSettingsOptions {
   /** Live enabled `[[ui.pages]]` options for `plugins.workbench.default_view` (excluding `""` Automatic). */
   readonly defaultViewOptions?: ReadonlySignal<readonly SettingsDefaultViewOption[]>;
   /** True when zero non-`settings` pages are currently enabled (`specs/workbench.md` §7.3 #2). */
-  readonly emptyWorkspace?: ReadonlySignal<boolean>;
+  readonly emptyWorkbench?: ReadonlySignal<boolean>;
   readonly setQuery: (q: string) => void;
   readonly setModifiedOnly: (on: boolean) => void;
   readonly setSection?: (section: string) => void;
@@ -2397,24 +2397,24 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const body = doc.createElement('div');
   body.className = 'imp-wb-settings-body';
 
-  const emptyWorkspaceNotice = doc.createElement('div');
-  emptyWorkspaceNotice.className = 'imp-wb-settings-empty-workspace';
-  emptyWorkspaceNotice.dataset['part'] = 'empty-workspace-notice';
-  emptyWorkspaceNotice.setAttribute('role', 'status');
-  emptyWorkspaceNotice.hidden = true;
-  const emptyWorkspaceText = doc.createElement('span');
-  emptyWorkspaceText.textContent = 'No workspace pages are enabled.';
-  const emptyWorkspaceLink = doc.createElement('button');
-  emptyWorkspaceLink.type = 'button';
-  emptyWorkspaceLink.className = 'imp-wb-settings-empty-workspace-link';
-  emptyWorkspaceLink.dataset['action'] = 'open-plugins-section';
-  emptyWorkspaceLink.textContent = 'Manage plugins';
-  emptyWorkspaceLink.addEventListener('click', () => {
+  const emptyWorkbenchNotice = doc.createElement('div');
+  emptyWorkbenchNotice.className = 'imp-wb-settings-empty-workbench';
+  emptyWorkbenchNotice.dataset['part'] = 'empty-workbench-notice';
+  emptyWorkbenchNotice.setAttribute('role', 'status');
+  emptyWorkbenchNotice.hidden = true;
+  const emptyWorkbenchText = doc.createElement('span');
+  emptyWorkbenchText.textContent = 'No workbench pages are enabled.';
+  const emptyWorkbenchLink = doc.createElement('button');
+  emptyWorkbenchLink.type = 'button';
+  emptyWorkbenchLink.className = 'imp-wb-settings-empty-workbench-link';
+  emptyWorkbenchLink.dataset['action'] = 'open-plugins-section';
+  emptyWorkbenchLink.textContent = 'Manage plugins';
+  emptyWorkbenchLink.addEventListener('click', () => {
     opts.setQuery('');
     opts.setModifiedOnly(false);
     opts.setSection?.('plugins');
   }, { signal: opts.signal });
-  emptyWorkspaceNotice.append(emptyWorkspaceText, emptyWorkspaceLink);
+  emptyWorkbenchNotice.append(emptyWorkbenchText, emptyWorkbenchLink);
 
   const conflictBanner = doc.createElement('imp-callout') as ImpCallout;
   conflictBanner.tone = 'warning';
@@ -3075,9 +3075,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let inSettingsRender = false;
 
   if (offlineShellSection) {
-    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content, offlineShellSection);
+    body.append(emptyWorkbenchNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content, offlineShellSection);
   } else {
-    body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content);
+    body.append(emptyWorkbenchNotice, conflictBanner, devicesSection, versionsSection, providersSection, loadingEl, content);
   }
   page.append(head, body);
   // Keep page display:none across synchronous initial connect + first render so
@@ -7191,9 +7191,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     inSettingsRender = true;
     try { syncVersions(); syncProviders(); } finally { inSettingsRender = false; }
 
-    const showEmptyWorkspace =
-      Boolean(opts.emptyWorkspace?.peek()) && !q && !modOnly && !secFilter;
-    emptyWorkspaceNotice.hidden = !showEmptyWorkspace;
+    const showEmptyWorkbench =
+      Boolean(opts.emptyWorkbench?.peek()) && !q && !modOnly && !secFilter;
+    emptyWorkbenchNotice.hidden = !showEmptyWorkbench;
 
     if (!snap) {
       lastFilteredCount = -1;
@@ -8128,7 +8128,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       void opts.modifiedOnly.value;
       void opts.section.value;
       void opts.defaultViewOptions?.value;
-      void opts.emptyWorkspace?.value;
+      void opts.emptyWorkbench?.value;
       const offNow = opts.offline?.value === true;
       const offChanged = offNow !== lastOfflineFlag;
       lastOfflineFlag = offNow;

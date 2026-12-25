@@ -3,7 +3,7 @@
 
 Exercises positive and negative fixtures across `imp.view@1` (`ViewSpec`),
 `imp.doc@1` (`UiDocument`), `imp.markdown@1`, `imp.frame@1`, `ViewClass`,
-`ViewBundle`, all 6 starter templates and 6 data-modeling paths (read-only,
+`ViewBundle`, all 7 starter templates and 6 data-modeling paths (read-only,
 single-table, multi-table/typed graph, view-owned state, Markdown, and
 Store-first ingestion), dashboard UX lints, Ring 3b/tainted read-only clamping,
 3-phase `ClassDeletionPlan` safety, CLI exit codes/determinism, and skill budget
@@ -160,13 +160,14 @@ class ViewsSkillPositiveTests(unittest.TestCase):
   """Positive fixtures across starter templates and data-modeling paths."""
 
   def test_all_templates_and_formats_validate_cleanly(self) -> None:
-    """Checks all 6 templates across view-spec, view-class, and view-bundle."""
+    """Checks all 7 templates across view-spec, view-class, and view-bundle."""
     expected_templates = {
         "kpi-dashboard",
         "worklist-detail",
         "feed-pulse",
         "table-explorer",
         "board-kanban",
+        "ops-console",
         "markdown-brief",
     }
     self.assertEqual(set(SCAFFOLD.TEMPLATES), expected_templates)
@@ -432,7 +433,7 @@ class ViewsSkillNegativeTests(unittest.TestCase):
     self.assertIn("schema_error", _codes(VALIDATE.validate_payload(bad_atom)))
 
   def test_unbounded_sources_and_multi_source_view_spec_rejected(self) -> None:
-    """Rejects missing/excess limits, unbounded edges, and >1 ViewSpec source."""
+    """Rejects bad limits, unbounded edges, and empty/unscoped/>8 sources."""
     no_limit = self._spec()
     del no_limit["sources"]["items"]["read"]["Nodes"]["limit"]
     self.assertIn(
@@ -459,13 +460,147 @@ class ViewsSkillNegativeTests(unittest.TestCase):
         "unbounded_query", _codes(VALIDATE.validate_payload(unbounded_tbl))
     )
 
+    empty_src = {
+        "v": 1,
+        "title": "Empty",
+        "sources": {},
+        "atoms": [{"kind": "text", "variant": "body", "template": "hi"}],
+    }
+    self.assertIn(
+        "empty_sources", _codes(VALIDATE.validate_payload(empty_src))
+    )
+
     two_src = self._spec()
     two_src["sources"]["extra"] = {
         "read": {"Nodes": {"tags": ["actor"], "limit": 20}}
     }
     self.assertIn(
-        "too_many_sources", _codes(VALIDATE.validate_payload(two_src))
+        "missing_source_capability", _codes(VALIDATE.validate_payload(two_src))
     )
+    two_src["capabilities"] = ["ui.read", "state.read:task", "state.read:actor"]
+    self.assertTrue(VALIDATE.validate_payload(two_src).is_ok())
+
+    eight_src = {
+        "v": 1,
+        "title": "Eight",
+        "capabilities": ["ui.read", "state.read:task"],
+        "sources": {
+            f"s{i}": {
+                "capability": "state.read:task",
+                "read": {"Nodes": {"tags": ["task"], "limit": 500}},
+            }
+            for i in range(8)
+        },
+        "atoms": [{"kind": "text", "variant": "body", "template": "ok"}],
+    }
+    self.assertTrue(VALIDATE.validate_payload(eight_src).is_ok())
+    eight_src["sources"]["s8"] = {
+        "capability": "state.read:task",
+        "read": {"Nodes": {"tags": ["task"], "limit": 501}},
+    }
+    nine_codes = _codes(VALIDATE.validate_payload(eight_src))
+    self.assertIn("too_many_sources", nine_codes)
+    self.assertIn("limit_out_of_range", nine_codes)
+
+    with self.assertRaises(ValueError):
+      VALIDATE.parse_strict_json(
+          '{"v":1,"title":"Dup","sources":{"a":{},"a":{}},"atoms":[]}'
+      )
+
+  def test_composite_atoms_and_tainted_action_bar(self) -> None:
+    """Validates section, tabs, action_bar, text binding, and taint clamping."""
+    spec = {
+        "v": 1,
+        "id": "ops",
+        "title": "Ops",
+        "layout": "split",
+        "params": {"tab": {"type": "string", "default": "a", "url": True}},
+        "capabilities": [
+            "ui.read",
+            "state.read:flywheel",
+            "plugin.action:flywheel.control.pause_dispatch",
+            "plugin.action:flywheel.control.reset_breaker",
+        ],
+        "sources": {
+            "verdict": {
+                "capability": "state.read:flywheel",
+                "rpc": {
+                    "endpoint": "/api/flywheel/dashboard",
+                    "rows_path": "verdict",
+                    "limit": 1,
+                },
+            },
+            "suites": {
+                "capability": "state.read:flywheel",
+                "rpc": {
+                    "endpoint": "/api/flywheel/health",
+                    "rows_path": "suites",
+                    "limit": 100,
+                },
+            },
+        },
+        "actions": {
+            "pause": {
+                "label": "Pause",
+                "door": "two_way",
+                "capability": "plugin.action:flywheel.control.pause_dispatch",
+                "target": "rpc:flywheel:control:pause_dispatch",
+            },
+            "reset": {
+                "label": "Reset",
+                "door": "one_way",
+                "capability": "plugin.action:flywheel.control.reset_breaker",
+                "target": "rpc:flywheel:control:reset_breaker",
+                "confirm": {
+                    "title": "Reset?",
+                    "summary": "Resets breaker.",
+                    "blast_radius": "Active store.",
+                    "confirm_label": "Reset",
+                },
+            },
+        },
+        "atoms": [
+            {
+                "kind": "text",
+                "variant": "banner",
+                "source": "verdict",
+                "value_path": "$row.headline",
+                "template": "Ready",
+            },
+            {
+                "kind": "tabs",
+                "param": "tab",
+                "default_tab": "a",
+                "tabs": [{
+                    "id": "a",
+                    "label": "Main",
+                    "atoms": [{
+                        "kind": "section",
+                        "title": "Controls",
+                        "layout": "grid",
+                        "columns": 2,
+                        "atoms": [{
+                            "kind": "action_bar",
+                            "label": "Ops",
+                            "items": [
+                                {"action_id": "pause", "variant": "primary"},
+                                {"action_id": "reset", "variant": "danger"},
+                            ],
+                        }],
+                    }],
+                }],
+            },
+        ],
+    }
+    res = VALIDATE.validate_payload(spec)
+    self.assertTrue(res.is_ok(strict_warnings=True), res.to_dict())
+    self.assertEqual(res.summary["atoms"], 4)
+    self.assertIn(
+        "E_TAINT_BLOCKED",
+        _codes(VALIDATE.validate_payload(spec, tainted=True)),
+    )
+    del spec["sources"]["suites"]["rpc"]["limit"]
+    self.assertIn("unbounded_query", _codes(VALIDATE.validate_payload(spec)))
 
   def test_dashboard_ux_violations_rejected(self) -> None:
     # Missing KPI unit, explain, empty_label.
@@ -854,6 +989,63 @@ class ViewsSkillNegativeTests(unittest.TestCase):
     self.assertIn("E_VIEW_LINK_CYCLE", cyc_codes)
     self.assertIn("invalid_page_slug", cyc_codes)
 
+  def test_workbench_placement_and_protected_kinds(self) -> None:
+    """Enforces canonical workbench placement keys and protected kinds."""
+    default_bundle = SCAFFOLD.scaffold(
+        template="table-explorer",
+        slug="wb-default",
+        data_path="single-table",
+        output_format="view-bundle",
+    )
+    pl = default_bundle["instances"][0]["placement"]
+    self.assertEqual(pl["workbench_id"], "default")
+    self.assertNotIn("workspace_id", pl)
+
+    custom_bundle = SCAFFOLD.scaffold(
+        template="table-explorer",
+        slug="wb-ops",
+        data_path="single-table",
+        output_format="view-bundle",
+        workbench_id="ops",
+    )
+    self.assertEqual(
+        custom_bundle["instances"][0]["placement"]["workbench_id"], "ops"
+    )
+    for scope in ("personal", "shared"):
+      scoped = copy.deepcopy(custom_bundle)
+      scoped["instances"][0]["placement"]["workbench_scope"] = scope
+      self.assertTrue(
+          VALIDATE.validate_payload(scoped).is_ok(strict_warnings=True), scope
+      )
+
+    for invalid_scope in ("public", ["shared"], 42):
+      bad_scope = copy.deepcopy(custom_bundle)
+      bad_scope["instances"][0]["placement"]["workbench_scope"] = invalid_scope
+      self.assertIn(
+          "invalid_workbench_scope",
+          _codes(VALIDATE.validate_payload(bad_scope)),
+          invalid_scope,
+      )
+
+    legacy = copy.deepcopy(custom_bundle)
+    del legacy["instances"][0]["placement"]["workbench_id"]
+    legacy["instances"][0]["placement"]["workspace_id"] = "ops"
+    legacy["instances"][0]["placement"]["workspace_scope"] = "shared"
+    legacy_codes = _codes(VALIDATE.validate_payload(legacy))
+    self.assertIn("missing_field", legacy_codes)
+    self.assertIn("unknown_field", legacy_codes)
+
+    for kind in ("workbench", "workspace"):
+      bad_own = copy.deepcopy(default_bundle["view_class"])
+      bad_own["data_ownership"]["owned_data"]["record_collections"][0][
+          "name"
+      ] = kind
+      self.assertIn(
+          "E_SHARED_DATA_PROTECTED",
+          _codes(VALIDATE.validate_payload(bad_own)),
+          kind,
+      )
+
   def test_unsafe_class_deletion_plans_rejected(self) -> None:
     # 1. Active instance with block_if_active -> E_VIEW_CLASS_IN_USE.
     """Rejects unsafe builtin, active, shared-purge, offline, or stale plans."""
@@ -1011,6 +1203,527 @@ class ViewsSkillCliAndParityTests(unittest.TestCase):
       self.assertFalse(rep["ok"])
       self.assertEqual(rep["diagnostics"][0]["code"], "missing_unit")
       self.assertTrue(rep["diagnostics"][0].get("hint"))
+
+  def test_ui_document_rejects_unrenderable_authoring_mistakes(self) -> None:
+    """Rejects broken imp.doc@1 wire shapes and accepts the canonical fix."""
+    tags = [
+        "view_record",
+        "view:class:vc_review-queue",
+        "view:collection:reviews",
+    ]
+    caps: dict[str, Any] = {
+        "capabilities": ["ui.read", *(f"state.read:{t}" for t in tags)],
+        "reads": list(tags),
+        "writes": [],
+    }
+    broken_spec: dict[str, Any] = {
+        "schemaVersion": 1,
+        "id": "review-queue",
+        "title": "Review Queue",
+        "params": {"relation": "all"},
+        "queries": {
+            "items": {
+                "kind": "nodes",
+                "tags": list(tags),
+                "limit": 100,
+                "orderBy": {"field": "updated_at", "dir": "desc"},
+            }
+        },
+        "capabilities": copy.deepcopy(caps),
+        "root": {
+            "id": "root",
+            "tag": "imp-stack",
+            "props": {"direction": "column", "gap": "3"},
+            "children": [
+                {
+                    "id": "toolbar",
+                    "tag": "imp-stack",
+                    "props": {"direction": "row", "gap": "2"},
+                    "children": [
+                        {
+                            "id": "scope-filter",
+                            "tag": "imp-select",
+                            "bind": {"scope": "param", "key": "relation"},
+                            "props": {
+                                "ariaLabel": "Filter reviews",
+                                "size": "sm",
+                                "options": [
+                                    {"value": "all", "label": "All"},
+                                    {"value": "incoming", "label": "Incoming"},
+                                    {"value": "authored", "label": "Authored"},
+                                ],
+                            },
+                        },
+                        {
+                            "id": "total-badge",
+                            "tag": "imp-badge",
+                            "props": {
+                                "tone": "warn",
+                                "text": {
+                                    "$op": "len",
+                                    "args": [{"$query": "items"}],
+                                },
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "empty-state",
+                    "tag": "imp-state-card",
+                    "when": {
+                        "$op": "eq",
+                        "args": [
+                            {"$op": "len", "args": [{"$query": "items"}]},
+                            0,
+                        ],
+                    },
+                    "props": {
+                        "kind": "empty",
+                        "heading": "Queue clear",
+                        "description": "No pending reviews need attention.",
+                    },
+                },
+                {
+                    "id": "item-list",
+                    "tag": "imp-stack",
+                    "each": {
+                        "source": {"$query": "items"},
+                        "as": "row",
+                        "key": {"$item": "row.id"},
+                        "template": {
+                            "id": "item-row",
+                            "tag": "imp-stack",
+                            "when": {
+                                "$op": "or",
+                                "args": [
+                                    {
+                                        "$op": "eq",
+                                        "args": [{"$param": "relation"}, "all"],
+                                    },
+                                    {
+                                        "$op": "eq",
+                                        "args": [
+                                            {"$param": "relation"},
+                                            {"$item": "row.body.data.relation"},
+                                        ],
+                                    },
+                                ],
+                            },
+                            "children": [
+                                {
+                                    "id": "item-link",
+                                    "tag": "imp-markdown",
+                                    "props": {
+                                        "markdown": {
+                                            "$item": "row.body.data.link_md"
+                                        }
+                                    },
+                                },
+                                {
+                                    "id": "item-status",
+                                    "tag": "imp-badge",
+                                    "props": {
+                                        "tone": {
+                                            "$item": "row.body.data.status_tone"
+                                        },
+                                        "text": {
+                                            "$item": (
+                                                "row.body.data.status_label"
+                                            )
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            ],
+        },
+    }
+
+    def _wrap_vc(spec: dict[str, Any]) -> dict[str, Any]:
+      return {
+          "kind": "view_class",
+          "id": "vc_review-queue",
+          "slug": "review-queue",
+          "title": "Review Queue",
+          "description": "Pending reviews requiring attention.",
+          "icon": "code",
+          "origin": "user",
+          "paradigm": "imp.doc@1",
+          "class_version": 1,
+          "lkg_version": 1,
+          "spec": spec,
+          "spec_sha256": VALIDATE.canonical_spec_sha256(spec),
+          "params_schema": {
+              "relation": {
+                  "type": "string",
+                  "default": "all",
+                  "enum": ["all", "incoming", "authored"],
+                  "url": True,
+                  "label": "Scope",
+                  "description": "Filter by review relation.",
+              }
+          },
+          "capabilities": copy.deepcopy(caps),
+          "data_ownership": {
+              "shared_reads": [],
+              "owned_data": {
+                  "record_collections": [{
+                      "name": "reviews",
+                      "schema_version": 1,
+                      "max_rows": 200,
+                      "fields": {
+                          "relation": {"type": "string", "required": True},
+                          "link_md": {"type": "string", "required": True},
+                          "status_label": {"type": "string", "required": True},
+                          "status_tone": {"type": "string", "required": True},
+                      },
+                  }]
+              },
+              "ephemeral_keys": ["filter_relation"],
+          },
+          "supported_surfaces": ["inline", "split", "pane", "grid", "page"],
+          "default_size_slot": "lg",
+          "ring": "ring3a",
+          "trust": "sandboxed",
+          "tainted": False,
+          "lifecycle": "active",
+      }
+
+    bad = VALIDATE.validate_payload(_wrap_vc(broken_spec))
+    self.assertFalse(bad.is_ok())
+    bad_paths = {d.path for d in bad.diagnostics}
+    self.assertNotIn("$.params_schema.relation.label", bad_paths)
+    for expected in (
+        "$.spec.params.relation",
+        "$.spec.root.children[0].children[0].props.ariaLabel",
+        "$.spec.root.children[0].children[1].props.text",
+        "$.spec.root.children[1].when",
+        "$.spec.root.children[1].props.heading",
+        "$.spec.root.children[2].each.as",
+        "$.spec.root.children[2].each.key",
+        "$.spec.root.children[2].each.source",
+        "$.spec.root.children[2].each.template.when",
+        "$.spec.root.children[2].each.template.children[0].props.markdown",
+        "$.spec.root.children[2].each.template.children[1].props.tone",
+        "$.spec.root.children[2].each.template.children[1].props.text",
+    ):
+      self.assertIn(expected, bad_paths, f"missing diagnostic for {expected}")
+
+    fixed_spec = copy.deepcopy(broken_spec)
+    fixed_spec["params"] = {"relation": {"default": "all", "url": True}}
+    sel_props = fixed_spec["root"]["children"][0]["children"][0]["props"]
+    sel_props["aria-label"] = sel_props.pop("ariaLabel")
+    fixed_spec["root"]["children"][0]["children"][1]["props"]["text"] = {
+        "$fn": "count",
+        "args": [{"$ref": "query.items"}],
+    }
+    empty = fixed_spec["root"]["children"][1]
+    empty["when"] = {
+        "$fn": "eq",
+        "args": [{"$fn": "count", "args": [{"$ref": "query.items"}]}, 0],
+    }
+    empty["props"]["title"] = empty["props"].pop("heading")
+    each = fixed_spec["root"]["children"][2]["each"]
+    each.pop("as")
+    each["key"] = "id"
+    each["source"] = {"$ref": "query.items"}
+    tmpl = each["template"]
+    tmpl["when"] = {
+        "$fn": "or",
+        "args": [
+            {"$fn": "eq", "args": [{"$ref": "param.relation"}, "all"]},
+            {
+                "$fn": "eq",
+                "args": [
+                    {"$ref": "param.relation"},
+                    {"$ref": "item.body.data.relation"},
+                ],
+            },
+        ],
+    }
+    tmpl["children"][0]["props"]["markdown"] = {
+        "$ref": "item.body.data.link_md"
+    }
+    tmpl["children"][1]["props"] = {
+        "tone": {"$ref": "item.body.data.status_tone"},
+        "text": {"$ref": "item.body.data.status_label"},
+    }
+    ok = VALIDATE.validate_payload(_wrap_vc(fixed_spec))
+    self.assertTrue(ok.is_ok(), [d.format_line() for d in ok.diagnostics])
+
+    # Numeric index into query array is valid.
+    indexed = copy.deepcopy(fixed_spec)
+    indexed["root"]["children"][0]["children"][1]["props"]["text"] = {
+        "$ref": "query.items.0.id"
+    }
+    self.assertTrue(VALIDATE.validate_payload(indexed).is_ok())
+
+    # Targeted single-defect mutations must each fail closed.
+    def _mutate(fn: Any) -> dict[str, Any]:
+      d = copy.deepcopy(fixed_spec)
+      fn(d)
+      return d
+
+    mutations: list[tuple[str, Any]] = [
+        ("bare_form", lambda d: d.__setitem__("form", {"draft": "hi"})),
+        (
+            "non_str_param_default",
+            lambda d: d["params"].__setitem__("relation", {"default": 5}),
+        ),
+        (
+            "bad_param_url",
+            lambda d: d["params"].__setitem__(
+                "relation", {"default": "all", "url": "yes"}
+            ),
+        ),
+        (
+            "extra_param_key",
+            lambda d: d["params"].__setitem__(
+                "relation", {"default": "all", "type": "string"}
+            ),
+        ),
+        (
+            "literal_when",
+            lambda d: d["root"]["children"][1].__setitem__("when", True),
+        ),
+        (
+            "literal_each_source",
+            lambda d: d["root"]["children"][2]["each"].__setitem__(
+                "source", []
+            ),
+        ),
+        (
+            "undeclared_query",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__("text", {"$ref": "query.missing"}),
+        ),
+        (
+            "query_rows_subpath",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__("text", {"$ref": "query.items.rows"}),
+        ),
+        (
+            "undeclared_param",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__("text", {"$ref": "param.missing"}),
+        ),
+        (
+            "item_outside_each",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__("text", {"$ref": "item.id"}),
+        ),
+        (
+            "extra_ref_key",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__("text", {"$ref": "query.items", "extra": 1}),
+        ),
+        (
+            "extra_fn_key",
+            lambda d: d["root"]["children"][0]["children"][1][
+                "props"
+            ].__setitem__(
+                "text",
+                {"$fn": "count", "args": [{"$ref": "query.items"}], "x": 1},
+            ),
+        ),
+        (
+            "markdown_content_prop",
+            lambda d: d["root"]["children"][2]["each"]["template"]["children"][
+                0
+            ].__setitem__("props", {"content": "hello"}),
+        ),
+        (
+            "button_imp_click",
+            lambda d: d["root"]["children"].append({
+                "id": "btn",
+                "tag": "imp-button",
+                "props": {"label": "Sync"},
+                "on": {"imp-click": {"command": "queue.sync"}},
+            }),
+        ),
+        (
+            "non_imp_event",
+            lambda d: d["root"]["children"].append({
+                "id": "btn",
+                "tag": "imp-button",
+                "props": {"label": "Sync"},
+                "on": {"click": {"command": "queue.sync"}},
+            }),
+        ),
+        (
+            "bad_bind_debounce",
+            lambda d: d["root"]["children"][0]["children"][0][
+                "bind"
+            ].__setitem__("debounceMs", -1),
+        ),
+        (
+            "bad_bind_extra",
+            lambda d: d["root"]["children"][0]["children"][0][
+                "bind"
+            ].__setitem__("mode", "live"),
+        ),
+        (
+            "bad_skeleton",
+            lambda d: d["root"].__setitem__("skeleton", "yes"),
+        ),
+        (
+            "bad_order_by_field",
+            lambda d: d["queries"]["items"].__setitem__(
+                "orderBy", {"field": "created_at", "dir": "desc"}
+            ),
+        ),
+        (
+            "bad_tags_type",
+            lambda d: d["queries"]["items"].__setitem__("tags", "view_record"),
+        ),
+        (
+            "bad_url_prop_type",
+            lambda d: d["root"]["children"].append(
+                {"id": "lnk", "tag": "imp-button", "props": {"href": 123}}
+            ),
+        ),
+        (
+            "missing_reads_scope",
+            lambda d: d["capabilities"].__setitem__("reads", ["view_record"]),
+        ),
+        (
+            "bad_table_filters",
+            lambda d: (
+                d["capabilities"]["capabilities"].append("state.read:runs"),
+                d["capabilities"]["reads"].append("runs"),
+                d["queries"].__setitem__(
+                    "runs",
+                    {
+                        "kind": "table",
+                        "table": "runs",
+                        "limit": 10,
+                        "filters": [{"op": "eq", "col": "id"}],
+                    },
+                ),
+            ),
+        ),
+        (
+            "bad_table_order_by",
+            lambda d: (
+                d["capabilities"]["capabilities"].append("state.read:runs"),
+                d["capabilities"]["reads"].append("runs"),
+                d["queries"].__setitem__(
+                    "runs",
+                    {
+                        "kind": "table",
+                        "table": "runs",
+                        "limit": 10,
+                        "orderBy": {"col": "id", "dir": "asc"},
+                    },
+                ),
+            ),
+        ),
+        (
+            "bad_confirm_extra",
+            lambda d: (
+                d["capabilities"]["capabilities"].append(
+                    "plugin.action:queue.purge"
+                ),
+                d.__setitem__(
+                    "commands",
+                    [{
+                        "id": "queue.purge",
+                        "title": "Purge",
+                        "description": "Purge item",
+                        "door": "one-way",
+                        "capabilities": ["plugin.action:queue.purge"],
+                        "op": {"call": {"method": "queue.purge"}},
+                        "confirm": {
+                            "title": "Purge?",
+                            "summary": "Removes item.",
+                            "blast_radius": "1 item",
+                        },
+                    }],
+                ),
+            ),
+        ),
+        (
+            "bad_call_args_binding",
+            lambda d: (
+                d["capabilities"]["capabilities"].append(
+                    "plugin.action:queue.sync"
+                ),
+                d.__setitem__(
+                    "commands",
+                    [{
+                        "id": "queue.sync",
+                        "title": "Sync",
+                        "description": "Sync items",
+                        "door": "read",
+                        "capabilities": ["plugin.action:queue.sync"],
+                        "op": {
+                            "call": {
+                                "method": "queue.sync",
+                                "args": {"rel": {"$param": "relation"}},
+                            }
+                        },
+                    }],
+                ),
+            ),
+        ),
+        (
+            "bad_call_method",
+            lambda d: (
+                d["capabilities"]["capabilities"].append("plugin.action:sync"),
+                d.__setitem__(
+                    "commands",
+                    [{
+                        "id": "queue.sync",
+                        "title": "Sync",
+                        "description": "Sync items",
+                        "door": "read",
+                        "capabilities": ["plugin.action:sync"],
+                        "op": {"call": {"method": "sync"}},
+                    }],
+                ),
+            ),
+        ),
+        (
+            "template_child_disallowed_tag",
+            lambda d: d["root"]["children"][2]["each"]["template"][
+                "children"
+            ].append({"id": "bad-f", "tag": "imp-frame"}),
+        ),
+    ]
+    for name, fn in mutations:
+      res = VALIDATE.validate_payload(_mutate(fn))
+      self.assertFalse(res.is_ok(), f"expected mutation {name!r} to fail")
+
+    # Multi-table scaffold emits direct query array refs and matching reads.
+    mt = SCAFFOLD.scaffold(
+        template="table-explorer",
+        slug="mt-check",
+        data_path="multi-table",
+        source_tag="task",
+        source_table="metric_samples",
+    )
+    mt_res = VALIDATE.validate_payload(mt)
+    self.assertTrue(
+        mt_res.is_ok(), [d.format_line() for d in mt_res.diagnostics]
+    )
+    mt_json = json.dumps(mt["spec"])
+    self.assertNotIn("query.entities.rows", mt_json)
+    self.assertNotIn("query.samples.rows", mt_json)
+    self.assertEqual(
+        set(mt["spec"]["capabilities"].get("reads", [])),
+        {"task", "metric_samples"},
+    )
+    self.assertEqual(
+        set(mt["capabilities"].get("reads", [])),
+        {"task", "metric_samples"},
+    )
 
   def test_skill_budgets_zero_network_and_cem_tag_parity(self) -> None:
     """Verifies SKILL.md budgets, references, zero network imports, and CEM tags."""

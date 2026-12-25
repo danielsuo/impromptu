@@ -15,19 +15,24 @@ import { defineSkeleton } from '@imp/components/skeleton';
 import { type ImpStateCard, type StateCardKind, defineStateCard } from '@imp/components/state_card';
 import { defineTabs } from '@imp/components/tabs';
 import type { ImpTextarea } from '@imp/components/textarea';
+import type { ImpMarkdown } from '@imp/components/markdown';
 import { type ToastOptions, createWorkingToasts } from '@imp/components/toast';
+import { type Dispatcher, createDispatcher } from '@imp/core/dispatch';
+import { createConfirmSeal, defaultUndoStack } from '@imp/core/doors';
 import { isEditableElement } from '@imp/core/focus';
 import {
   isPlainObject,
+  isProtoKey,
   type NodeQuerySpec,
   type QueryResult,
   type ReadonlySignal,
   type TableQuerySpec,
   type UiDocument,
+  type UiPatch,
   type UiState,
 } from '@imp/core/mount';
 import { effect } from '@imp/core/reactive';
-import { formatErrorMessage, isAbortError, isViewConflictError, viewErrorStatus } from './views_model.js';
+import { ERR_OFFLINE_ONE_WAY, ERR_TAINT_BLOCKED, formatErrorMessage, isAbortError, isViewConflictError, viewErrorStatus } from './views_model.js';
 import type { JsonValue } from './views_types.js';
 
 let defined = false;
@@ -337,4 +342,209 @@ export function applyOfflineCompleteness(box: HTMLElement, offline: boolean): vo
       else if (n.dataset['vwPrevComp'] !== undefined) { const p = n.dataset['vwPrevComp']; delete n.dataset['vwPrevComp']; setAttr(n, 'completeness', p || null); }
     }
   }
+}
+
+const directChild = (p: Element, pred: (c: HTMLElement) => boolean): HTMLElement | null => {
+  for (const c of p.children) if (pred(c as HTMLElement)) return c as HTMLElement;
+  return null;
+};
+
+const syncSlotText = (
+  parent: HTMLElement,
+  attr: string,
+  tag: string,
+  text: string | null,
+  prepend?: boolean,
+  init?: (n: HTMLElement) => void,
+): void => {
+  let cur = directChild(parent, (c) => c.getAttribute(attr) === '1');
+  if (text === null || text.length === 0) { cur?.remove(); return; }
+  if (!cur) {
+    cur = parent.ownerDocument.createElement(tag);
+    cur.setAttribute(attr, '1');
+    init?.(cur);
+    if (prepend && parent.firstChild) parent.insertBefore(cur, parent.firstChild);
+    else parent.appendChild(cur);
+  }
+  setText(cur, text);
+};
+
+/** Projects declarative `imp.doc@1` scalar content attributes onto Light-DOM `@imp/components`. */
+export function syncDocContent(box: HTMLElement): void {
+  for (const n of box.querySelectorAll<HTMLElement>('imp-markdown[markdown],imp-badge,imp-button,imp-callout,imp-row,imp-list')) {
+    const t = n.tagName;
+    if (t === 'IMP-MARKDOWN') {
+      const raw = n.getAttribute('markdown'), md = n as ImpMarkdown;
+      if (raw !== null && !md.hasAttribute('src') && md.src !== raw) md.src = raw;
+    } else if (t === 'IMP-BADGE') {
+      syncSlotText(n, 'data-vw-text', 'span', n.getAttribute('text') ?? n.getAttribute('label'));
+    } else if (t === 'IMP-BUTTON') {
+      syncSlotText(n, 'data-vw-text', 'span', n.hasAttribute('icon-only') ? null : n.getAttribute('label'), true);
+    } else if (t === 'IMP-CALLOUT') {
+      const body = directChild(n, (c) => c.getAttribute('data-part') === 'body') ?? n;
+      syncSlotText(body, 'data-vw-text', 'p', n.getAttribute('text'));
+    } else if (t === 'IMP-ROW') {
+      syncSlotText(n, 'data-vw-badge', 'imp-badge', n.getAttribute('badge'), false, (b) => {
+        b.setAttribute('data-slot', 'trailing');
+        b.setAttribute('size', 'sm');
+      });
+    } else if (t === 'IMP-LIST') {
+      const empty = n.getAttribute('empty-label');
+      const hasRow = directChild(n, (c) => c.tagName === 'IMP-ROW' && !c.hidden && !c.hasAttribute('hidden')) !== null;
+      syncSlotText(n, 'data-vw-empty', 'div', hasRow ? null : empty, false, (d) => { d.className = 'vw-muted'; });
+    }
+  }
+}
+
+/** Reuses the host-sealed `Dispatcher` (or creates a scoped one) with offline `E_OFFLINE_ONE_WAY` cues. */
+export function createDocDispatcher(
+  doc: Document,
+  isOffline: () => boolean,
+  signal: AbortSignal,
+  hostDispatcher?: Dispatcher,
+  cmdIds?: ReadonlyMap<string, string>,
+): { readonly dispatcher: Dispatcher; readonly toasts: ReturnType<typeof createWorkingToasts> } {
+  const toasts = createWorkingToasts(doc, signal);
+  let dispatcher = hostDispatcher;
+  if (!dispatcher) {
+    const seal = createConfirmSeal();
+    seal.seal(async (intent, sig) => {
+      const { confirmGate, CONFIRM_GUARD_MS } = await import('@imp/components/confirm_gate');
+      return confirmGate({
+        title: intent.title,
+        description: intent.target ? `${intent.summary} (${intent.target})` : intent.summary,
+        ...(intent.actionLabel && { confirmLabel: intent.actionLabel }),
+        ...(intent.tone && { tone: intent.tone }),
+        reversibility: 'one-way',
+        intent,
+        signal: sig,
+        requireTrusted: true,
+        guardMs: CONFIRM_GUARD_MS,
+        ...(doc.body && { host: doc.body }),
+      });
+    });
+    dispatcher = createDispatcher({ confirmSeal: seal, isOffline, undoStack: defaultUndoStack });
+  }
+  dispatcher.onDispatch((ev) => {
+    if (ev.phase !== 'after' || ev.result.ok) return;
+    if (hostDispatcher && (ev.source !== 'mount' || (cmdIds && !cmdIds.has(ev.commandId)))) return;
+    if (ev.result.code === 'E_OFFLINE_ONE_WAY') {
+      toasts.emit({ tone: 'warn', title: 'Unavailable offline', description: `${ERR_OFFLINE_ONE_WAY}: reconnect to run '${ev.commandId}'.`, durationMs: 4000 });
+    } else if (ev.result.code === 'E_TAINT_BLOCKED') {
+      toasts.emit({ tone: 'danger', message: `${ERR_TAINT_BLOCKED}: blocked on read-only view.`, durationMs: 4000 });
+    }
+  }, signal);
+  return { dispatcher, toasts };
+}
+
+const readPath = (obj: unknown, path: string): unknown => {
+  let cur = obj;
+  for (const seg of path.split('.')) {
+    if (!seg || isProtoKey(seg) || !isPlainObject(cur)) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+};
+
+const findByNodeId = (box: HTMLElement, sel: string, id: string): HTMLElement | null => {
+  for (const n of box.querySelectorAll<HTMLElement>(sel)) if (n.getAttribute('data-node-id') === id) return n;
+  return null;
+};
+
+/** Applies `UiPatch`es while preserving open `<imp-section>`/`<imp-tabs>` state, focus, and bridged props. */
+export function applyDocPatches(box: HTMLElement, apply: (p: readonly UiPatch[]) => unknown, patches: readonly UiPatch[]): void {
+  if (!patches.length) return;
+  const openSecs = new Map<string, boolean>(), tabVals = new Map<string, string>();
+  for (const s of box.querySelectorAll<HTMLElement>('imp-section[data-node-id]')) {
+    openSecs.set(s.getAttribute('data-node-id')!, s.hasAttribute('open'));
+  }
+  for (const t of box.querySelectorAll<HTMLElement>('imp-tabs[data-node-id]')) {
+    const v = (t as HTMLElement & { value?: string }).value ?? t.getAttribute('value');
+    if (v) tabVals.set(t.getAttribute('data-node-id')!, v);
+  }
+  const active = box.ownerDocument.activeElement;
+  const focusHost = active && box.contains(active) ? active.closest<HTMLElement>('[data-node-id]')?.getAttribute('data-node-id') : null;
+  const isInp = (x: unknown): x is HTMLInputElement => typeof HTMLInputElement !== 'undefined' && x instanceof HTMLInputElement;
+  const inp = isInp(active) ? { s: active.selectionStart, e: active.selectionEnd } : null;
+  apply(patches);
+  for (const [id, open] of openSecs) {
+    const s = findByNodeId(box, 'imp-section[data-node-id]', id);
+    if (s) setBoolAttr(s, 'open', open);
+  }
+  for (const [id, val] of tabVals) {
+    const t = findByNodeId(box, 'imp-tabs[data-node-id]', id) as (HTMLElement & { value?: string }) | null;
+    if (t && t.value !== val) t.value = val;
+  }
+  syncDocContent(box);
+  if (focusHost) {
+    const host = findByNodeId(box, '[data-node-id]', focusHost);
+    const target = (inp ? host?.querySelector<HTMLInputElement>('input') : null) ?? host;
+    target?.focus({ preventScroll: true });
+    if (inp && isInp(target) && inp.s !== null) {
+      try { target.setSelectionRange(inp.s, inp.e ?? inp.s); } catch { /* non-text input */ }
+    }
+  }
+}
+
+/** Collects `form.set` (`src_*`) and static `imp-kpi` `value` patches from a refreshed `UiDocument`. */
+export function buildRpcRefreshPatches(next: UiDocument, prev?: UiDocument): UiPatch[] {
+  const patches: UiPatch[] = [];
+  for (const [k, f] of Object.entries(next.form ?? {})) {
+    if (!k.startsWith('src_') || isProtoKey(k)) continue;
+    if (prev?.form?.[k] && JSON.stringify(prev.form[k]!.default) === JSON.stringify(f.default)) continue;
+    patches.push({ op: 'form.set', key: k, value: f.default });
+  }
+  const kpis = (d?: UiDocument): Map<string, JsonValue> => {
+    const m = new Map<string, JsonValue>();
+    const walk = (n: unknown): void => {
+      if (!isPlainObject(n)) return;
+      if (n['tag'] === 'imp-kpi' && typeof n['id'] === 'string' && isPlainObject(n['props'])) {
+        const v = n['props']['value'];
+        if (v !== undefined && !isPlainObject(v)) m.set(n['id'], v as JsonValue);
+      }
+      if (Array.isArray(n['children'])) for (const c of n['children']) walk(c);
+    };
+    if (d) { walk(d.root); for (const n of d.nodes ?? []) walk(n); }
+    return m;
+  };
+  const oldK = kpis(prev);
+  for (const [id, v] of kpis(next)) {
+    if (oldK.get(id) !== v) patches.push({ op: 'node.props', id, props: { value: v } });
+  }
+  return patches;
+}
+
+/** Wires `imp-table` / `imp-list` `[data-select-as]` clicks into `form.selected` for split-detail `kv` atoms. */
+export function bindDocSelection(
+  box: HTMLElement, apply: (p: readonly UiPatch[]) => unknown, getForm: () => UiDocument['form'], signal: AbortSignal,
+): void {
+  let lastKey = '';
+  const pick = (host: HTMLElement, key: string | undefined, rowKey: string, rows: unknown): void => {
+    const list = Array.isArray(rows) ? rows : (isPlainObject(rows) && Array.isArray(rows['items']) ? rows['items'] : []);
+    const row = key ? list.find((r) => isPlainObject(r) && String(readPath(r, rowKey) ?? '') === key) : undefined;
+    const tag = `${host.getAttribute('data-node-id') ?? ''}:${key ?? ''}`;
+    if (tag === lastKey) return;
+    lastKey = tag;
+    applyDocPatches(box, apply, [{ op: 'form.set', key: 'selected', value: (isPlainObject(row) ? row : {}) as JsonValue }]);
+    const nid = host.getAttribute('data-node-id');
+    if (nid && key) {
+      const next = findByNodeId(box, 'imp-table[data-node-id]', nid) as (HTMLElement & { selectedKeys?: readonly string[] }) | null;
+      if (next) next.selectedKeys = [key];
+    }
+  };
+  box.addEventListener('imp-select', (ev) => {
+    const tbl = (ev.target as Element | null)?.closest<HTMLElement>('imp-table[data-select-as]');
+    if (!tbl || !box.contains(tbl)) return;
+    const keys = (ev as CustomEvent<{ keys?: readonly string[] }>).detail?.keys;
+    const rows = (tbl as HTMLElement & { rows?: unknown }).rows;
+    pick(tbl, keys?.[0], tbl.getAttribute('row-key') || 'id', rows);
+  }, { signal });
+  box.addEventListener('click', (ev) => {
+    const rowEl = (ev.target as Element | null)?.closest<HTMLElement>('imp-list[data-select-as] imp-row[data-row-key]');
+    const listEl = rowEl?.closest<HTMLElement>('imp-list[data-select-as]');
+    if (!rowEl || !listEl || !box.contains(listEl)) return;
+    const src = listEl.getAttribute('data-source') ?? '';
+    const formRows = getForm()?.[`src_${src}`]?.default;
+    pick(listEl, rowEl.getAttribute('data-row-key') ?? undefined, listEl.getAttribute('data-row-key') || 'id', formRows);
+  }, { signal });
 }

@@ -15,6 +15,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod containers;
+
 pub const UI_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_DOC_ID_LEN: usize = 96;
 pub const MAX_NODE_ID_LEN: usize = 64;
@@ -149,11 +151,12 @@ impl fmt::Display for ViewCompileError {
 
 impl std::error::Error for ViewCompileError {}
 
-/// Optional server-side compilation inputs (pre-fetched Store/RPC snapshots and ID overrides).
+/// Optional server-side compilation inputs (pre-fetched Store/RPC snapshots, params, and ID overrides).
 #[derive(Debug, Clone, Default)]
 pub struct ViewCompileOptions {
     pub source_snapshots: BTreeMap<String, Vec<Value>>,
     pub rpc_payloads: BTreeMap<String, Value>,
+    pub param_overrides: BTreeMap<String, Value>,
     pub doc_id_override: Option<String>,
     pub root_id_override: Option<String>,
 }
@@ -161,9 +164,11 @@ pub struct ViewCompileOptions {
 // --- Typed `UiDocument` & `UiPatch` wire structs (`ui/core/mount.ts` 1:1) ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeOrderBy { pub field: String, pub dir: String }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableOrderBy { pub col: String, pub dir: String }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,27 +209,30 @@ pub enum UiQuerySpec {
 pub struct UiFormField { pub default: Value, }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiParamField {
     pub default: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub url: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TwoWayBinding {
     pub scope: String,
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub default: Option<Value>,
-    #[serde(rename = "debounceMs", default, skip_serializing_if = "Option::is_none")]
-    pub debounce_ms: Option<u64>,
+    #[serde(rename = "debounceMs", default, skip_serializing_if = "Option::is_none")] pub debounce_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionBinding {
     pub command: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub args: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EachBinding {
     pub source: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub key: Option<String>,
@@ -232,6 +240,7 @@ pub struct EachBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiNode {
     pub id: String,
     pub tag: String,
@@ -268,12 +277,12 @@ impl UiNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiConfirmIntent {
     pub title: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub target: Option<String>,
-    #[serde(rename = "actionLabel", default, skip_serializing_if = "Option::is_none")]
-    pub action_label: Option<String>,
+    #[serde(rename = "actionLabel", default, skip_serializing_if = "Option::is_none")] pub action_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub tone: Option<String>,
 }
 
@@ -294,6 +303,7 @@ pub struct DeclarativeCommand {
 pub enum UiRoot { Node(Box<UiNode>), Id(String) }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiDocument {
     #[serde(rename = "schemaVersion")] pub schema_version: u32,
     pub id: String,
@@ -587,32 +597,61 @@ fn ok_dotted_path(raw: &str, max_segs: usize, require_scope: bool) -> bool {
         && segs.iter().all(|s| !s.is_empty() && !is_proto_segment(s))
 }
 
+#[derive(Clone, Copy)]
+struct BindCtx<'a> { doc: &'a UiDocument, in_each: bool, nested: bool }
+
 fn is_binding_expr(val: &Value) -> bool {
     val.as_object().is_some_and(|m| m.contains_key("$ref") || m.contains_key("$fn"))
 }
 
-fn is_valid_binding_or_lit(val: &Value, depth: usize) -> bool {
-    let Some(obj) = val.as_object() else { return !has_proto_or_deep(val, 0, 8) };
-    let (has_ref, has_fn) = (obj.contains_key("$ref"), obj.contains_key("$fn"));
-    if !has_ref && !has_fn { return !has_proto_or_deep(val, 0, 8); }
-    if (has_ref && has_fn) || obj.keys().any(|k| is_proto_segment(k)) { return false; }
-    if has_ref {
-        return depth <= MAX_BINDING_DEPTH
-            && obj.get("$ref").and_then(Value::as_str).is_some_and(|r| ok_dotted_path(r, MAX_BINDING_SEGMENTS, true))
-            && obj.get("fallback").is_none_or(|v| !has_proto_or_deep(v, 0, 8))
-            && obj.get("format").is_none_or(Value::is_string)
-            && obj.get("unit").is_none_or(Value::is_string)
-            && obj.get("tz").is_none_or(Value::is_string);
+fn ok_lit(val: &Value, depth: usize, ctx: BindCtx<'_>) -> bool {
+    if depth > 8 { return false; }
+    let step = |x: &Value| if ctx.nested && is_binding_expr(x) { ok_bind(x, 0, ctx) } else { ok_lit(x, depth + 1, ctx) };
+    match val {
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        Value::Array(a) => a.iter().all(step),
+        Value::Object(m) => m.iter().all(|(k, v)| !is_proto_segment(k) && !k.starts_with('$') && step(v)),
+        _ => true,
     }
-    let (Some(fn_name), Some(args)) =
-        (obj.get("$fn").and_then(Value::as_str), obj.get("args").and_then(Value::as_array))
-    else {
-        return false;
-    };
-    depth < MAX_BINDING_DEPTH
-        && BINDING_FNS.contains(&fn_name)
-        && args.len() <= MAX_BINDING_ARGS
-        && args.iter().all(|a| is_valid_binding_or_lit(a, depth + 1))
+}
+
+fn ok_ref_scope(raw: &str, ctx: BindCtx<'_>) -> bool {
+    let segs: Vec<&str> = raw.split('.').collect();
+    match segs[0] {
+        "query" => ctx.doc.queries.contains_key(segs[1]) && segs.get(2).is_none_or(|s| s.bytes().all(|b| b.is_ascii_digit())),
+        "param" => ctx.doc.params.contains_key(segs[1]) || ctx.doc.params.contains_key(&raw[6..]),
+        "item" => ctx.in_each,
+        _ => true,
+    }
+}
+
+fn ok_bind(val: &Value, depth: usize, ctx: BindCtx<'_>) -> bool {
+    let Some(obj) = val.as_object().filter(|m| m.contains_key("$ref") || m.contains_key("$fn")) else { return ok_lit(val, 0, ctx) };
+    let flat = BindCtx { nested: false, ..ctx };
+    if obj.contains_key("$ref") {
+        return depth <= MAX_BINDING_DEPTH
+            && obj.keys().all(|k| matches!(k.as_str(), "$ref" | "fallback" | "format" | "unit" | "tz"))
+            && obj.get("$ref").and_then(Value::as_str).is_some_and(|r| ok_dotted_path(r, MAX_BINDING_SEGMENTS, true) && ok_ref_scope(r, ctx))
+            && obj.get("fallback").is_none_or(|v| ok_lit(v, 0, flat))
+            && ["format", "unit", "tz"].iter().all(|k| obj.get(*k).is_none_or(Value::is_string));
+    }
+    let (Some(fn_name), Some(args)) = (obj.get("$fn").and_then(Value::as_str), obj.get("args").and_then(Value::as_array)) else { return false };
+    depth < MAX_BINDING_DEPTH && obj.keys().all(|k| matches!(k.as_str(), "$fn" | "args"))
+        && BINDING_FNS.contains(&fn_name) && args.len() <= MAX_BINDING_ARGS
+        && args.iter().all(|a| ok_bind(a, depth + 1, flat))
+}
+
+fn scope_match(p: &str, s: &str) -> bool {
+    p == "*" || p == s || p.strip_suffix('*').is_some_and(|x| x.ends_with(':') && s.starts_with(x))
+}
+
+fn can_read_scope(mf: &CapabilityManifest, s: &str) -> bool {
+    let cap = mf.capabilities.iter().any(|c| c == "state.read" || c.strip_prefix("state.read:").is_some_and(|p| scope_match(p, s)));
+    cap && mf.reads.as_ref().is_some_and(|rs| rs.iter().any(|p| scope_match(p, s)))
+}
+
+fn ok_node_order_field(f: &str) -> bool {
+    matches!(f, "updated_at" | "id") || (f.starts_with("body.") && f.split('.').all(|s| !s.is_empty() && !is_proto_segment(s)))
 }
 
 /// Validates a [`UiDocument`] against every `ui/core/mount.ts` `MODES` cap and structural rule.
@@ -628,46 +667,56 @@ pub fn validate_ui_document(doc: &UiDocument, mode: MountMode) -> Result<(), Vie
     }
     let bytes = serde_json::to_string(&doc_val).map_err(|e| ViewCompileError::new(E::InvalidDoc, e.to_string()))?.len();
     if bytes > limits.max_bytes {
-        return Err(ViewCompileError::new(
-            E::SizeLimit,
-            format!("UiDocument {bytes} B exceeds {} cap {} B", mode.as_str(), limits.max_bytes),
-        ));
+        return Err(ViewCompileError::new(E::SizeLimit, format!("UiDocument {bytes} B exceeds {} cap {} B", mode.as_str(), limits.max_bytes)));
     }
     if let Some(ref mf) = doc.capabilities { validate_manifest(mf)?; }
     if doc.queries.len() > limits.max_queries {
-        return Err(ViewCompileError::new(
-            E::MaxQueries,
-            format!("{} queries exceeds {} cap {}", doc.queries.len(), mode.as_str(), limits.max_queries),
-        ));
+        return Err(ViewCompileError::new(E::MaxQueries, format!("{} queries exceeds {} cap {}", doc.queries.len(), mode.as_str(), limits.max_queries)));
     }
     for (name, q) in &doc.queries {
         if name.is_empty() || is_proto_segment(name) {
-            let code = if is_proto_segment(name) { E::ProtoKey } else { E::InvalidDoc };
-            return Err(ViewCompileError::new(code, format!("invalid query name '{name}'")));
+            return Err(ViewCompileError::new(if is_proto_segment(name) { E::ProtoKey } else { E::InvalidDoc }, format!("invalid query name '{name}'")));
         }
-        if let UiQuerySpec::Table { table, .. } = q {
-            if table.is_empty() || is_proto_segment(table) {
-                let code = if is_proto_segment(table) { E::ProtoKey } else { E::InvalidDoc };
-                return Err(ViewCompileError::new(code, format!("invalid query table '{table}'")));
+        let scopes: Vec<&str> = match q {
+            UiQuerySpec::Nodes { tags, any_tags, exclude_tags, order_by, .. } => {
+                if tags.iter().chain(any_tags).chain(exclude_tags).any(|t| t.is_empty() || is_proto_segment(t)) {
+                    return Err(ViewCompileError::new(E::InvalidDoc, format!("invalid tag in query '{name}'")));
+                }
+                if order_by.as_ref().is_some_and(|o| !ok_node_order_field(&o.field) || !matches!(o.dir.as_str(), "asc" | "desc")) {
+                    return Err(ViewCompileError::new(E::InvalidDoc, format!("invalid orderBy in query '{name}'")));
+                }
+                let s: Vec<&str> = tags.iter().chain(any_tags).map(String::as_str).collect();
+                if s.is_empty() { vec!["*"] } else { s }
+            }
+            UiQuerySpec::Table { table, order_by, .. } => {
+                if table.is_empty() || is_proto_segment(table) {
+                    return Err(ViewCompileError::new(if is_proto_segment(table) { E::ProtoKey } else { E::InvalidDoc }, format!("invalid query table '{table}'")));
+                }
+                if order_by.iter().any(|o| o.col.is_empty() || is_proto_segment(&o.col) || !matches!(o.dir.as_str(), "asc" | "desc")) {
+                    return Err(ViewCompileError::new(E::InvalidDoc, format!("invalid orderBy in query '{name}'")));
+                }
+                vec![table.as_str()]
+            }
+        };
+        if let Some(ref mf) = doc.capabilities {
+            if let Some(s) = scopes.into_iter().find(|s| !can_read_scope(mf, s)) {
+                return Err(ViewCompileError::new(E::CapabilityDenied, format!("query '{name}' missing read scope '{s}' in capabilities/reads")));
             }
         }
     }
     for key in doc.form.keys().chain(doc.params.keys()) {
         if !ok_dotted_path(key, MAX_KEY_SEGMENTS, false) {
-            let code = if key.split('.').any(is_proto_segment) { E::ProtoKey } else { E::InvalidBinding };
-            return Err(ViewCompileError::new(code, format!("invalid form/param key '{key}'")));
+            return Err(ViewCompileError::new(if key.split('.').any(is_proto_segment) { E::ProtoKey } else { E::InvalidBinding }, format!("invalid form/param key '{key}'")));
         }
     }
     let tainted = doc.capabilities.as_ref().and_then(|m| m.tainted).unwrap_or(false);
-    for cmd in &doc.commands { validate_command(cmd, tainted)?; }
+    let bctx = BindCtx { doc, in_each: false, nested: false };
+    for cmd in &doc.commands { validate_command(cmd, tainted, bctx)?; }
     let (mut nodes, mut tmpl_depths) = (BTreeMap::new(), BTreeMap::new());
-    for n in &doc.nodes { register_node(n, mode, limits.max_nodes, &mut nodes, &mut tmpl_depths)?; }
+    for n in &doc.nodes { register_node(n, mode, limits.max_nodes, bctx, &mut nodes, &mut tmpl_depths)?; }
     let root_id = match &doc.root {
         UiRoot::Id(id) => id.clone(),
-        UiRoot::Node(r) => {
-            register_node(r, mode, limits.max_nodes, &mut nodes, &mut tmpl_depths)?;
-            r.id.clone()
-        }
+        UiRoot::Node(r) => { register_node(r, mode, limits.max_nodes, bctx, &mut nodes, &mut tmpl_depths)?; r.id.clone() }
     };
     if !nodes.contains_key(&root_id) {
         return Err(ViewCompileError::with_node(E::DanglingChild, root_id, "missing root node"));
@@ -697,7 +746,7 @@ fn validate_manifest(mf: &CapabilityManifest) -> Result<(), ViewCompileError> {
     Ok(())
 }
 
-fn validate_command(cmd: &DeclarativeCommand, tainted: bool) -> Result<(), ViewCompileError> {
+fn validate_command(cmd: &DeclarativeCommand, tainted: bool, bctx: BindCtx<'_>) -> Result<(), ViewCompileError> {
     use ViewCompileErrorCode as E;
     if !is_valid_command_id(&cmd.id) || !matches!(cmd.door.as_str(), "read" | "two-way" | "one-way") {
         let code = if is_proto_segment(&cmd.id) { E::ProtoKey } else { E::InvalidDoc };
@@ -736,8 +785,8 @@ fn validate_command(cmd: &DeclarativeCommand, tainted: bool) -> Result<(), ViewC
             return Err(ViewCompileError::new(E::CapabilityDenied, format!("command '{}' missing '{want}'", cmd.id)));
         }
         if let Some(args) = call.get("args") {
-            let map = args.as_object().ok_or_else(|| ViewCompileError::new(E::InvalidDoc, "call.args must be object"))?;
-            if map.values().any(|v| !is_valid_binding_or_lit(v, 0)) {
+            if !args.is_object() || is_binding_expr(args) { return Err(ViewCompileError::new(E::InvalidDoc, "call.args must be object")); }
+            if !ok_lit(args, 0, BindCtx { in_each: false, nested: true, ..bctx }) {
                 return Err(ViewCompileError::new(E::InvalidBinding, format!("invalid binding in '{}' call.args", cmd.id)));
             }
         }
@@ -745,79 +794,68 @@ fn validate_command(cmd: &DeclarativeCommand, tainted: bool) -> Result<(), ViewC
     Ok(())
 }
 
-fn validate_single_node(node: &UiNode, mode: MountMode) -> Result<usize, ViewCompileError> {
+fn validate_single_node(node: &UiNode, mode: MountMode, ctx: BindCtx<'_>, td: usize) -> Result<usize, ViewCompileError> {
     use ViewCompileErrorCode as E;
+    if td > mode.limits().max_depth { return Err(ViewCompileError::with_node(E::MaxDepth, &node.id, "template depth exceeds cap")); }
     if !is_valid_node_id(&node.id) || (node.children.is_some() && node.child_ids.is_some()) {
         return Err(ViewCompileError::with_node(E::InvalidDoc, &node.id, "invalid node id or dual children/childIds"));
     }
-    if node.slot.as_deref().is_some_and(is_proto_segment) {
-        return Err(ViewCompileError::with_node(E::ProtoKey, &node.id, "proto slot"));
-    }
+    if node.slot.as_deref().is_some_and(is_proto_segment) { return Err(ViewCompileError::with_node(E::ProtoKey, &node.id, "proto slot")); }
     if !mode.allows_tag(&node.tag) {
-        return Err(ViewCompileError::with_node(
-            E::DisallowedTag,
-            &node.id,
-            format!("tag '{}' disallowed in {} mode", node.tag, mode.as_str()),
-        ));
+        return Err(ViewCompileError::with_node(E::DisallowedTag, &node.id, format!("tag '{}' disallowed in {} mode", node.tag, mode.as_str())));
     }
     for (k, v) in &node.props {
-        if !is_valid_prop_key(k) {
-            return Err(ViewCompileError::with_node(E::ProtoKey, &node.id, format!("disallowed prop '{k}'")));
+        if !is_valid_prop_key(k) { return Err(ViewCompileError::with_node(E::ProtoKey, &node.id, format!("disallowed prop '{k}'"))); }
+        if (k.len() > 4 && k.starts_with("aria") && k.as_bytes()[4].is_ascii_uppercase())
+            || matches!((node.tag.as_str(), k.as_str()), ("imp-state-card", "heading") | ("imp-markdown", "content"))
+        {
+            return Err(ViewCompileError::with_node(E::InvalidDoc, &node.id, format!("unsupported prop '{k}' on '{}'", node.tag)));
         }
-        if is_binding_expr(v) {
-            if !is_valid_binding_or_lit(v, 0) {
-                return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, format!("bad binding on '{k}'")));
-            }
-        } else if has_proto_or_deep(v, 0, 8) {
+        if !is_binding_expr(v) && has_proto_or_deep(v, 0, 8) {
             return Err(ViewCompileError::with_node(E::ProtoKey, &node.id, format!("bad value on '{k}'")));
-        } else if is_url_prop_key(k) && !v.is_null() && !v.as_str().is_some_and(is_safe_url) {
+        } else if !ok_bind(v, 0, ctx) {
+            return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, format!("bad binding on '{k}'")));
+        } else if !is_binding_expr(v) && is_url_prop_key(k) && !v.is_null() && !v.as_str().is_some_and(is_safe_url) {
             return Err(ViewCompileError::with_node(E::UnsafeUrl, &node.id, format!("unsafe URL on '{k}'")));
         }
     }
-    if node.when.as_ref().is_some_and(|w| !is_binding_expr(w) || !is_valid_binding_or_lit(w, 0)) {
+    if node.when.as_ref().is_some_and(|w| !is_binding_expr(w) || !ok_bind(w, 0, ctx)) {
         return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, "invalid when binding"));
     }
-    if let Some(ref tb) = node.bind {
-        if !matches!(tb.scope.as_str(), "form" | "param" | "local") || !ok_dotted_path(&tb.key, MAX_KEY_SEGMENTS, false) {
-            return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, "invalid TwoWayBinding"));
-        }
+    if node.bind.as_ref().is_some_and(|tb| !matches!(tb.scope.as_str(), "form" | "param" | "local") || !ok_dotted_path(&tb.key, MAX_KEY_SEGMENTS, false)) {
+        return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, "invalid TwoWayBinding"));
     }
+    let actx = BindCtx { nested: true, ..ctx };
     for (ev, act) in &node.on {
-        if !ev.starts_with("imp-")
-            || act.command.is_empty()
-            || is_proto_segment(&act.command)
-            || act.args.values().any(|x| is_binding_expr(x) && !is_valid_binding_or_lit(x, 0))
+        if !ev.starts_with("imp-") || ev.len() <= 4 || (node.tag == "imp-button" && ev == "imp-click")
+            || act.command.is_empty() || is_proto_segment(&act.command)
+            || act.args.iter().any(|(k, x)| is_proto_segment(k) || k.starts_with('$') || !ok_bind(x, 0, actx))
         {
             return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, format!("invalid on['{ev}']")));
         }
     }
-    match &node.each {
-        None => Ok(0),
-        Some(each) if !is_binding_expr(&each.source) || !is_valid_binding_or_lit(&each.source, 0) => {
-            Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, "invalid each.source"))
-        }
-        Some(each) => Ok(1 + validate_single_node(&each.template, mode)?),
+    let mut extra = match &node.each {
+        None => 0,
+        Some(e) if !is_binding_expr(&e.source) || !ok_bind(&e.source, 0, ctx)
+            || e.key.as_deref().is_some_and(|k| !ok_dotted_path(k, MAX_BINDING_SEGMENTS, false)) =>
+        { return Err(ViewCompileError::with_node(E::InvalidBinding, &node.id, "invalid each binding")); }
+        Some(e) => 1 + validate_single_node(&e.template, mode, BindCtx { in_each: true, ..ctx }, td + 1)?,
+    };
+    if td > 0 {
+        for ch in node.children.iter().flatten() { extra = extra.max(1 + validate_single_node(ch, mode, ctx, td + 1)?); }
     }
+    Ok(extra)
 }
 
 fn register_node(
-    node: &UiNode,
-    mode: MountMode,
-    max_nodes: usize,
-    nodes: &mut BTreeMap<String, Vec<String>>,
-    tmpl_depths: &mut BTreeMap<String, usize>,
+    node: &UiNode, mode: MountMode, max_nodes: usize, ctx: BindCtx<'_>,
+    nodes: &mut BTreeMap<String, Vec<String>>, tmpl_depths: &mut BTreeMap<String, usize>,
 ) -> Result<(), ViewCompileError> {
     use ViewCompileErrorCode as E;
-    let extra = validate_single_node(node, mode)?;
-    if nodes.contains_key(&node.id) {
-        return Err(ViewCompileError::with_node(E::DuplicateId, &node.id, "duplicate node id"));
-    }
+    let extra = validate_single_node(node, mode, ctx, 0)?;
+    if nodes.contains_key(&node.id) { return Err(ViewCompileError::with_node(E::DuplicateId, &node.id, "duplicate node id")); }
     if nodes.len() >= max_nodes {
-        return Err(ViewCompileError::with_node(
-            E::MaxNodes,
-            &node.id,
-            format!("node count exceeds {} cap {max_nodes}", mode.as_str()),
-        ));
+        return Err(ViewCompileError::with_node(E::MaxNodes, &node.id, format!("node count exceeds {} cap {max_nodes}", mode.as_str())));
     }
     let cids = match (&node.children, &node.child_ids) {
         (Some(ch), _) => ch.iter().map(|c| c.id.clone()).collect(),
@@ -827,9 +865,7 @@ fn register_node(
     };
     nodes.insert(node.id.clone(), cids);
     if extra > 0 { tmpl_depths.insert(node.id.clone(), extra); }
-    for child in node.children.iter().flatten() {
-        register_node(child, mode, max_nodes, nodes, tmpl_depths)?;
-    }
+    for child in node.children.iter().flatten() { register_node(child, mode, max_nodes, ctx, nodes, tmpl_depths)?; }
     Ok(())
 }
 
@@ -887,10 +923,14 @@ pub fn extract_rpc_snapshot_rows(rpc: &RpcSourceSpec, payload: &Value) -> Result
         }
         Some(rp) => match lookup_rel_path(payload, rp) { Some(v) => v, None => return Ok(Vec::new()) },
     };
-    Ok(target.as_array().map(|a| a.iter().map(|v| scrub_snapshot_value(v, 0)).collect()).unwrap_or_default())
+    Ok(match target {
+        Value::Array(a) => a.iter().map(|v| scrub_snapshot_value(v, 0)).collect(),
+        Value::Object(_) => vec![scrub_snapshot_value(target, 0)],
+        _ => Vec::new(),
+    })
 }
 
-/// Applies `StoreReadFilter.where` and `StoreReadFilter.sort` deterministically to snapshot rows.
+/// Applies `StoreReadFilter.where`, `sort`, and bounded `limit` deterministically to snapshot rows.
 pub fn apply_source_filter_and_sort(
     rows: &[Value],
     filter: &StoreReadFilter,
@@ -906,6 +946,9 @@ pub fn apply_source_filter_and_sort(
             let ord = compare_json_values(lookup_rel_path(a, rel), lookup_rel_path(b, rel));
             if dir == SortDir::Desc { ord.reverse() } else { ord }
         });
+    }
+    if let Some(lim) = filter.rpc.as_ref().and_then(|r| r.limit) {
+        out.truncate(lim.min(crate::surface_verify::MAX_VIEW_QUERY_LIMIT));
     }
     out
 }
@@ -924,7 +967,8 @@ fn eval_filter_clause(row: &Value, clause: &FilterClause, params: &BTreeMap<Stri
         FilterOp::In => rhs.as_array().is_some_and(|a| a.iter().any(|x| x == lhs)),
         FilterOp::Contains => match (lhs, rhs) {
             (Value::Array(a), x) => a.iter().any(|i| i == x),
-            (Value::String(s), Value::String(sub)) => s.contains(sub.as_str()),
+            (_, Value::String(sub)) if sub.is_empty() => true,
+            (Value::String(s), Value::String(sub)) => s.to_ascii_lowercase().contains(&sub.to_ascii_lowercase()),
             _ => false,
         },
     }
@@ -1201,8 +1245,10 @@ impl<'a> Compiler<'a> {
             if !ok_dotted_path(name, MAX_KEY_SEGMENTS, false) {
                 return Err(ViewCompileError::new(ViewCompileErrorCode::ProtoKey, format!("invalid param '{name}'")));
             }
-            self.param_defaults.insert(name.clone(), scrub_snapshot_value(&def.default, 0));
-            self.params.insert(name.clone(), UiParamField { default: param_default_string(def), url: None });
+            let eff = scrub_snapshot_value(self.opts.param_overrides.get(name).unwrap_or(&def.default), 0);
+            let eff_def = ParamDef { param_type: def.param_type, default: eff.clone(), url: def.url };
+            self.param_defaults.insert(name.clone(), eff);
+            self.params.insert(name.clone(), UiParamField { default: param_default_string(&eff_def), url: def.url });
         }
         Ok(())
     }
@@ -1221,6 +1267,11 @@ impl<'a> Compiler<'a> {
         for (name, src) in &self.spec.sources {
             if name.is_empty() || is_proto_segment(name) {
                 return Err(ViewCompileError::new(E::ProtoKey, format!("invalid source '{name}'")));
+            }
+            if let Some(scope) = src.capability.as_deref().map(str::trim).and_then(|c| c.strip_prefix("state.read:")) {
+                if !scope.is_empty() && scope != "*" && !scope.ends_with(":*") {
+                    self.grant_read_scope(scope);
+                }
             }
             let snap = if let Some(rows) = self.opts.source_snapshots.get(name) {
                 Some(apply_source_filter_and_sort(rows, src, &self.param_defaults))
@@ -1565,10 +1616,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn lower_atom(&mut self, idx: usize, atom: &ViewAtom) -> Result<UiNode, ViewCompileError> {
-        let fb = format!("atom-{idx}");
+        self.lower_atom_with_fb(&format!("atom-{idx}"), atom)
+    }
+
+    fn lower_atom_with_fb(&mut self, fb: &str, atom: &ViewAtom) -> Result<UiNode, ViewCompileError> {
         match atom {
             ViewAtom::List { id, source, row_key, primary, secondary, badge, empty_label, select_as, row_actions, .. } => {
-                let (nid, src) = (self.alloc_id(id.as_deref(), &fb), self.source_binding(source)?);
+                let (nid, src) = (self.alloc_id(id.as_deref(), fb), self.source_binding(source)?);
                 let key_expr = self.path_to_ref(row_key, ArgContext::Item, None, None)?;
                 let mut row = UiNode::new(sanitize_node_id(&format!("{nid}-row"), "list-row"), "imp-row");
                 row.prop("title", self.path_to_ref(primary, ArgContext::Item, None, None)?);
@@ -1586,6 +1640,12 @@ impl<'a> Compiler<'a> {
                 let mut list = UiNode::new(nid, "imp-list");
                 list.prop("empty-label", json!(empty_label));
                 list.prop("selection", json!(if select_as.is_some() { "single" } else { "none" }));
+                if let Some(sel) = select_as.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    list.prop("data-select-as", json!(sanitize_node_id(sel, "selected")));
+                    list.prop("data-source", json!(source));
+                    if let Some(rk) = strip_row_prefix(row_key) { list.prop("data-row-key", json!(rk)); }
+                    row.prop("data-row-key", self.path_to_ref(row_key, ArgContext::Item, None, None)?);
+                }
                 list.bind = self.make_select_bind(select_as.as_deref())?;
                 list.each = Some(EachBinding {
                     source: src.ref_expr(),
@@ -1595,7 +1655,7 @@ impl<'a> Compiler<'a> {
                 Ok(list)
             }
             ViewAtom::Feed { id, source, row_key, author, avatar_text, timestamp, body, role, chips, unread, empty_label, select_as, .. } => {
-                let (nid, src) = (self.alloc_id(id.as_deref(), &fb), self.source_binding(source)?);
+                let (nid, src) = (self.alloc_id(id.as_deref(), fb), self.source_binding(source)?);
                 let mut msg = UiNode::new(sanitize_node_id(&format!("{nid}-msg"), "feed-msg"), "imp-message");
                 msg.prop("author", self.path_to_ref(author, ArgContext::Item, None, None)?);
                 msg.prop("body", self.path_to_ref(body, ArgContext::Item, None, None)?);
@@ -1627,7 +1687,7 @@ impl<'a> Compiler<'a> {
                 Ok(feed)
             }
             ViewAtom::Table { id, source, row_key, columns, select_as, empty_label, .. } => {
-                let (nid, src) = (self.alloc_id(id.as_deref(), &fb), self.source_binding(source)?);
+                let (nid, src) = (self.alloc_id(id.as_deref(), fb), self.source_binding(source)?);
                 let mut cols = Vec::with_capacity(columns.len());
                 for col in columns {
                     let mut m = Map::from_iter([
@@ -1651,13 +1711,17 @@ impl<'a> Compiler<'a> {
                 table.prop("row-key", json!(validated_rel_path(row_key)?));
                 table.prop("empty-label", json!(empty_label));
                 table.prop("selection", json!(if select_as.is_some() { "single" } else { "none" }));
+                if let Some(sel) = select_as.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    table.prop("data-select-as", json!(sanitize_node_id(sel, "selected")));
+                    table.prop("data-source", json!(source));
+                }
                 table.bind = self.make_select_bind(select_as.as_deref())?;
                 Ok(table)
             }
-            ViewAtom::Board { .. } => self.lower_board(&fb, atom),
-            ViewAtom::Kv { .. } => self.lower_kv(&fb, atom),
+            ViewAtom::Board { .. } => self.lower_board(fb, atom),
+            ViewAtom::Kv { .. } => self.lower_kv(fb, atom),
             ViewAtom::Sparkline { id, source, value_path, label, unit, explain, tone, fill, show_min_max, empty_label, .. } => {
-                let nid = self.alloc_id(id.as_deref(), &fb);
+                let nid = self.alloc_id(id.as_deref(), fb);
                 let _ = self.source_binding(source)?;
                 let rel = validated_rel_path(value_path)?;
                 let values = self
@@ -1677,10 +1741,10 @@ impl<'a> Compiler<'a> {
                 if *show_min_max { node.prop("show-min-max", json!(true)); }
                 Ok(node)
             }
-            ViewAtom::Chart { .. } => self.lower_chart(&fb, atom),
-            ViewAtom::FilterBar { .. } => self.lower_filter_bar(&fb, atom),
+            ViewAtom::Chart { .. } => self.lower_chart(fb, atom),
+            ViewAtom::FilterBar { .. } => self.lower_filter_bar(fb, atom),
             ViewAtom::MetricChip { id, label, source, agg, value_path, unit, explain, tone, empty_label, .. } => {
-                let (nid, src) = (self.alloc_id(id.as_deref(), &fb), self.source_binding(source)?);
+                let (nid, src) = (self.alloc_id(id.as_deref(), fb), self.source_binding(source)?);
                 if let Some(vp) = value_path { let _ = validated_rel_path(vp)?; }
                 let mut kpi = UiNode::new(nid, "imp-kpi");
                 kpi.prop("label", json!(label));
@@ -1714,30 +1778,12 @@ impl<'a> Compiler<'a> {
                 } else { kpi.prop("value", json!(empty_label)); }
                 Ok(kpi)
             }
-            ViewAtom::Text { id, variant, template, title, tone, .. } => {
-                let nid = self.alloc_id(id.as_deref(), &fb);
-                if *variant == TextVariant::Banner {
-                    let mut c = UiNode::new(nid, "imp-callout");
-                    c.prop("tone", json!(normalize_callout_tone(tone.as_deref())));
-                    c.prop("text", json!(template));
-                    if let Some(t) = title { c.prop("title", json!(t)); }
-                    return Ok(c);
-                }
-                let (vname, md) = match variant {
-                    TextVariant::Heading => ("heading", format!("## {template}")),
-                    TextVariant::Body => ("body", template.clone()),
-                    TextVariant::Muted => ("muted", template.clone()),
-                    TextVariant::Banner => unreachable!(),
-                };
-                let mut node = UiNode::new(nid, "imp-markdown");
-                node.prop("variant", json!(vname));
-                node.prop("markdown", json!(md));
-                if let Some(t) = title { node.prop("title", json!(t)); }
-                if let Some(t) = tone { node.prop("tone", json!(normalize_tone(t))); }
-                Ok(node)
-            }
+            ViewAtom::Text { .. } => self.lower_text(fb, atom),
+            ViewAtom::Section { .. } => self.lower_section(fb, atom),
+            ViewAtom::Tabs { .. } => self.lower_tabs(fb, atom),
+            ViewAtom::ActionBar { .. } => self.lower_action_bar(fb, atom),
             ViewAtom::Button { id, label, action_id, args, variant, icon, .. } => {
-                let nid = self.alloc_id(id.as_deref(), &fb);
+                let nid = self.alloc_id(id.as_deref(), fb);
                 let act = self.spec.actions.get(action_id).ok_or_else(|| {
                     ViewCompileError::with_node(ViewCompileErrorCode::InvalidBinding, &nid, format!("unknown action '{action_id}'"))
                 })?;
@@ -1752,7 +1798,7 @@ impl<'a> Compiler<'a> {
                 } else { btn.prop("disabled", json!(true)); }
                 Ok(btn)
             }
-            ViewAtom::ConfirmGate { .. } => self.lower_confirm_gate(&fb, atom),
+            ViewAtom::ConfirmGate { .. } => self.lower_confirm_gate(fb, atom),
         }
     }
 
@@ -1936,6 +1982,8 @@ impl<'a> Compiler<'a> {
             let ph = placeholder.as_deref().unwrap_or("Filter…");
             fbox.prop("placeholder", json!(ph));
             fbox.prop("aria-label", json!(ph));
+            fbox.prop("open", json!(true));
+            fbox.prop("data-param", json!(sp));
             let def = self.params.get(sp).map(|p| p.default.clone()).unwrap_or_default();
             fbox.bind = Some(TwoWayBinding { scope: "param".into(), key: sp.clone(), default: Some(json!(def)), debounce_ms: Some(120) });
             controls.push(fbox);
@@ -1943,7 +1991,7 @@ impl<'a> Compiler<'a> {
         for (fi, item) in filters.iter().enumerate() {
             let mut opts: Vec<Value> = item.options.iter().map(|o| json!({ "value": o.id, "label": o.label })).collect();
             let mut seen: BTreeSet<String> = item.options.iter().map(|o| o.id.clone()).collect();
-            if let (Some(sn), Some(fp)) = (source.as_deref(), item.from_source_field.as_deref()) {
+            if let (Some(sn), Some(fp)) = (item.source.as_deref().or(source.as_deref()), item.from_source_field.as_deref()) {
                 let rel = validated_rel_path(fp)?;
                 for s in self.source_rows.get(sn).into_iter().flatten().filter_map(|r| lookup_rel_path(r, &rel)).filter_map(scalar_opt_str) {
                     if seen.insert(s.clone()) { opts.push(json!({ "value": s, "label": s })); }
@@ -1960,10 +2008,12 @@ impl<'a> Compiler<'a> {
             let ph = placeholder.as_deref().unwrap_or("Filter…");
             fbox.prop("placeholder", json!(ph));
             fbox.prop("aria-label", json!(ph));
+            fbox.prop("open", json!(true));
             return Ok(fbox);
         }
         let mut bar = UiNode::new(nid, "imp-toolbar");
         bar.prop("gap", json!("xs"));
+        bar.prop("overflow", json!("false"));
         bar.prop("label", json!(placeholder.as_deref().unwrap_or("Filters")));
         bar.children = Some(controls);
         Ok(bar)
@@ -1974,6 +2024,7 @@ impl<'a> Compiler<'a> {
         sel.prop("aria-label", json!(label));
         sel.prop("placeholder", json!(label));
         sel.prop("options", Value::Array(opts));
+        sel.prop("data-param", json!(param));
         let def = self.params.get(param).map(|p| p.default.clone()).unwrap_or_default();
         sel.bind = Some(TwoWayBinding { scope: "param".into(), key: param.into(), default: Some(json!(def)), debounce_ms: None });
         sel
@@ -2037,7 +2088,8 @@ fn atom_region(atom: &ViewAtom) -> Option<ViewRegion> {
         ViewAtom::List { region, .. } | ViewAtom::Feed { region, .. } | ViewAtom::Table { region, .. }
         | ViewAtom::Board { region, .. } | ViewAtom::Kv { region, .. } | ViewAtom::Sparkline { region, .. }
         | ViewAtom::Chart { region, .. } | ViewAtom::FilterBar { region, .. } | ViewAtom::MetricChip { region, .. }
-        | ViewAtom::Text { region, .. } | ViewAtom::Button { region, .. } | ViewAtom::ConfirmGate { region, .. } => *region,
+        | ViewAtom::Text { region, .. } | ViewAtom::Button { region, .. } | ViewAtom::ConfirmGate { region, .. }
+        | ViewAtom::Section { region, .. } | ViewAtom::Tabs { region, .. } | ViewAtom::ActionBar { region, .. } => *region,
     }
 }
 
@@ -2122,9 +2174,7 @@ fn sort_dir_str(dir: SortDir) -> &'static str { if dir == SortDir::Desc { "desc"
 
 fn lower_node_order_by(sort: &SortSpec) -> Option<NodeOrderBy> {
     let rel = strip_row_prefix(&sort.path)?;
-    let ok = matches!(rel, "updated_at" | "id")
-        || (rel.starts_with("body.") && rel.split('.').all(|s| !s.is_empty() && !is_proto_segment(s)));
-    ok.then(|| NodeOrderBy { field: rel.into(), dir: sort_dir_str(sort.dir).into() })
+    ok_node_order_field(rel).then(|| NodeOrderBy { field: rel.into(), dir: sort_dir_str(sort.dir).into() })
 }
 
 fn table_col_from_path(path: &str) -> Option<String> {

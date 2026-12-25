@@ -36,9 +36,8 @@ use crate::plugins::{
 };
 use crate::server::{blocking, json_ok, parse_req_json, ApiErr, AppState};
 use crate::tasks_cache::{
-    canonical_query_pairs, encode_json_payload, record_watched_if_prefixed, tasks_etag_response,
-    TasksBuildResult, TasksCacheKey, TasksCacheMeta, TasksEndpoint, TasksPreBuildStamp,
-    TasksValidateInput,
+    canonical_query_pairs, encode_json_payload, record_watched_if_prefixed,
+    TasksBuildResult, TasksCacheMeta, TasksEndpoint, TasksPreBuildStamp,
 };
 use crate::ServerConfig;
 use axum::body::Bytes;
@@ -341,77 +340,38 @@ pub(crate) async fn handle_get_tasks_summary(
     };
 
     let target = resolve_target_store(&s, sid.as_deref())?;
-    let cache_key = TasksCacheKey {
-        store_path: target.store_path.clone(),
-        store_id: target.store_id.clone(),
-        endpoint: TasksEndpoint::Summary,
-        viewer: viewer.cache_key(),
-        query: canonical_query_pairs(q.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-    };
-    let viewer_scope =
-        crate::server::compute_viewer_etag_scope(&s.cfg, &headers, auth.as_ref().map(|e| &e.0));
-    let store_id = target.store_id.clone();
-    let (payload, store_uid) = s
-        .read_cache
-        .tasks
-        .get_or_build_scoped(
-            cache_key,
-            || TasksValidateInput {
-                cfg: s.cfg.clone(),
-                store: target.store.clone(),
-                store_path: target.store_path.clone(),
-                flywheel_running: false,
-            },
-            || {
-                let cfg = s.cfg.clone();
-                let target = target.clone();
-                let viewer = viewer.clone();
+    let canonical_q = canonical_query_pairs(q.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    crate::rev_table::serve_tasks_cached(
+        &s, &target, (&method, &headers, auth.as_ref().map(|e| &e.0)),
+        (TasksEndpoint::Summary, canonical_q, viewer.cache_key(), None),
+        || {
+                let (cfg, target, viewer, hub) = (s.cfg.clone(), target.clone(), viewer.clone(), std::sync::Arc::clone(&s.rev_hub));
                 blocking(move || {
                     let pre = TasksPreBuildStamp::capture(&cfg, &target.store, &target.store_path)?;
                     let mut tasks_cfg = load_tasks_config_from_server(&cfg)
                         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-                    if let Some(p) = preset_override {
-                        tasks_cfg.badge.preset = p;
-                    }
-                    if let Some(sc) = scope_override {
-                        tasks_cfg.badge.scope = sc;
-                    }
-                    if let Some(t) = tone_override {
-                        tasks_cfg.badge.tone = t;
-                    }
-                    if let Some(c) = cap_override {
-                        tasks_cfg.badge.cap = c;
-                    }
-                    if let Some(ip) = include_proposals_override {
-                        tasks_cfg.badge.include_proposals = ip;
-                    }
-                    if let Some(iob) = include_owner_blocked_override {
-                        tasks_cfg.badge.include_owner_blocked = iob;
-                    }
+                    if let Some(p) = preset_override { tasks_cfg.badge.preset = p; }
+                    if let Some(sc) = scope_override { tasks_cfg.badge.scope = sc; }
+                    if let Some(t) = tone_override { tasks_cfg.badge.tone = t; }
+                    if let Some(c) = cap_override { tasks_cfg.badge.cap = c; }
+                    if let Some(ip) = include_proposals_override { tasks_cfg.badge.include_proposals = ip; }
+                    if let Some(iob) = include_owner_blocked_override { tasks_cfg.badge.include_owner_blocked = iob; }
+                    let sid_rev = target.store_id.clone();
                     let computed = compute_tasks_summary_with_ctx(
-                        &target.store,
-                        target.store_id,
-                        &tasks_cfg,
-                        max_entries,
-                        cfg.config_path.as_deref(),
-                        &viewer,
-                        pre.now_ms,
-                    )
-                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                        &target.store, target.store_id, &tasks_cfg, max_entries, cfg.config_path.as_deref(), &viewer, pre.now_ms,
+                    ).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
                     let payload = encode_json_payload(&computed.envelope)?;
                     let meta = computed.cacheable.then_some(TasksCacheMeta {
-                        pre,
-                        plugins_stamp: computed.plugins_stamp,
-                        watched_node_ids: computed.watched_node_ids,
-                        next_expiry_ms: computed.next_expiry_ms,
-                        invalidate_when_flywheel_running: false,
+                        pre, plugins_stamp: computed.plugins_stamp, watched_node_ids: computed.watched_node_ids,
+                        next_expiry_ms: computed.next_expiry_ms, invalidate_when_flywheel_running: false,
                     });
+                    if let (Some(tbl), Some(m)) = (hub.get(&sid_rev), meta.as_ref()) {
+                        tbl.set_watched_stalled_actors(m.watched_node_ids.iter().cloned());
+                    }
                     Ok(TasksBuildResult { payload, meta })
                 })
-            },
-        )
-        .await?;
-    Ok(tasks_etag_response(&method, &headers, &store_id, &store_uid, &viewer_scope, payload))
+        },
+    ).await
 }
 
 fn extract_store_query(q: &HashMap<String, String>) -> Result<Option<String>, ApiErr> {
@@ -737,6 +697,7 @@ async fn build_tasks_list(
     query: TaskListQuery,
 ) -> Result<TasksBuildResult, ApiErr> {
     let cfg = state.cfg.clone();
+    let rev_store_id = target.store_id.clone();
     let triage_store = target.store.clone();
     let triage_store_path = target.store_path.clone();
     let (stage, mut meta) = blocking(move || -> Result<_, ApiErr> {
@@ -925,6 +886,9 @@ async fn build_tasks_list(
             .await?
         }
     };
+    if let (Some(tbl), Some(m)) = (state.rev_hub.get(&rev_store_id), meta.as_ref()) {
+        tbl.set_watched_stalled_actors(m.watched_node_ids.iter().cloned());
+    }
     Ok(TasksBuildResult { payload, meta })
 }
 
@@ -950,20 +914,11 @@ pub(crate) async fn handle_get_tasks(
         let _ = matches_wait_filter(wf, &[], |w| viewer.matches_wait(w)).map_err(ApiErr::bad)?;
     }
 
-    let cache_key = TasksCacheKey {
-        store_path: target.store_path.clone(),
-        store_id: target.store_id.clone(),
-        endpoint: TasksEndpoint::List,
-        viewer: viewer.cache_key(),
-        query: query_key,
-    };
-    let (viewer_scope, store_id) = (crate::server::compute_viewer_etag_scope(&state.cfg, &headers, auth.as_ref().map(|e| &e.0)), target.store_id.clone());
-    let (payload, store_uid) = state.read_cache.tasks.get_or_build_scoped(
-        cache_key,
-        || TasksValidateInput { cfg: state.cfg.clone(), store: target.store.clone(), store_path: target.store_path.clone(), flywheel_running: is_flywheel_running(&state) },
+    crate::rev_table::serve_tasks_cached(
+        &state, &target, (&method, &headers, auth.as_ref().map(|e| &e.0)),
+        (TasksEndpoint::List, query_key, viewer.cache_key(), Some(is_flywheel_running(&state))),
         || build_tasks_list(state.clone(), target.clone(), viewer.clone(), query.clone()),
-    ).await?;
-    Ok(tasks_etag_response(&method, &headers, &store_id, &store_uid, &viewer_scope, payload))
+    ).await
 }
 
 pub(crate) async fn handle_get_task(
@@ -973,7 +928,8 @@ pub(crate) async fn handle_get_task(
 ) -> Result<Response, ApiErr> {
     let (task_id, sid) = (validate_task_id(&raw_id).map_err(ApiErr::bad)?, extract_store_query(&q)?);
     let viewer = ViewerIdentity::from_request(&state.cfg, &headers);
-    crate::server::run_conditional_json_for_store(&state, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |cfg, target| {
+    let id_param = task_id.clone();
+    crate::rev_table::serve_task_item_cached(&state, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), &id_param, &viewer.cache_key()), move |cfg, target| {
         let cfg_path = cfg.config_path.as_deref();
         let disabled = disabled_plugin_names_or_warn(&target.store, cfg_path);
         if disabled.contains(PLUGIN_NAME) {

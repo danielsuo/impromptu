@@ -3,17 +3,13 @@ import { type Placement, attachFloating } from '../core/floating';
 import { isElementInert, registerEscapePreemptor, setAnchorOwner } from '../core/focus';
 import { formatChord } from '../core/key';
 import { WARM_HANDOFF_MS, presence } from '../core/motion';
+import { createBoolSignal as mkSig, isEsc, topOff, topOn, upgradeProps as upgrade } from './scroll_helpers';
 
 export const TOOLTIP_COLD_DELAY_MS = 400;
 const BRIDGE_MS = 120;
 let [seq, activeTip, lastClosedAt]: [number, ImpTooltip | null, number] = [0, null, -1e9];
 const clk = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const uid = (el: HTMLElement, p: string): string => el.id || (el.id = `imp-${p}-${++seq}`);
-const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
-const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
-const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 export function resetTooltipHandoff(): void { activeTip = null; lastClosedAt = -1e9; }
 
 export class ImpTooltip extends HTMLElement {

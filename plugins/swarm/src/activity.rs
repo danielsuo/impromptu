@@ -21,7 +21,7 @@ use crate::actors::{
     strip_agent_prefix, Actor, ActorLifecycle, TAG_ACTOR, TAG_AGENT,
 };
 use crate::attention_cap::EVENT_WAKE_DELIVER;
-use crate::conversation::{is_reply_edge_for_walk, BODY_PARENT_REF_KEYS, MESSAGE_TAG};
+use crate::conversation::{is_reply_edge_for_walk, BODY_PARENT_REF_KEYS, BRANCH_TAG, MESSAGE_TAG};
 use crate::edges::{is_non_post_node, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_WORKING_ON};
 use crate::process::{now_epoch_ms, opt_trimmed};
 use crate::store_util::sanitize_state_segment;
@@ -569,6 +569,9 @@ fn resolve_message_target_cached(
     let mut last_post = first_post.clone();
 
     for _ in 0..MAX_THREAD_ROOT_HOPS {
+        if cur.has_tag(BRANCH_TAG) {
+            break;
+        }
         let body_thread = cur
             .body
             .get("thread_id")
@@ -629,7 +632,11 @@ fn resolve_message_target_cached(
         cur = parent;
     }
 
-    let root = if is_feed_post_node(&cur) { Some(cur.id) } else { last_post };
+    let root = if is_feed_post_node(&cur) || cur.has_tag(BRANCH_TAG) {
+        Some(cur.id)
+    } else {
+        last_post
+    };
     let resolved = root.map(|root_id| ResolvedMessageTarget {
         message_id: first_post.unwrap_or_else(|| root_id.clone()),
         root_id,

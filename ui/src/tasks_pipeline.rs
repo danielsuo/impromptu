@@ -25,9 +25,12 @@ use crate::flywheel_rpc::{
 };
 use crate::multistore::{extract_store_id_param, resolve_target_store};
 use crate::plugins::{disabled_plugin_names_or_warn, try_read_plugin_records};
-use crate::server::{blocking, compute_viewer_etag_scope, parse_req_json, ApiErr, AppState};
+use crate::server::{
+    blocking, build_private_weak_etag_response, compute_viewer_etag_scope, parse_req_json,
+    weak_content_etag, ApiErr, AppState,
+};
 use crate::services::resolved_config_stamp;
-use crate::tasks_cache::{encode_json_payload, tasks_etag_response};
+use crate::tasks_cache::encode_json_payload;
 use axum::body::{to_bytes, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -457,23 +460,45 @@ pub(crate) async fn handle_get_tasks_pipeline(
         parse_tz_offset_min(q.get("tz_offset_min").map(String::as_str)).map_err(ApiErr::bad)?;
     let sid = extract_pipeline_store_id(&q, None)?;
     let mounted = resolve_target_store(&s, sid.as_deref())?;
-    let viewer_scope = compute_viewer_etag_scope(&s.cfg, &headers, auth.as_ref().map(|e| &e.0));
-    let can_write = require_flywheel_write_caller(
-        &s.cfg,
-        &mounted.store,
-        &headers,
-        auth.as_ref().map(|e| &e.0),
-    )
-    .is_ok();
+    let auth_ref = auth.as_ref().map(|e| &e.0);
+    let viewer_scope = compute_viewer_etag_scope(&s.cfg, &headers, auth_ref);
     let fw_state = s.plugin_host.status("flywheel").map(|st| st.state);
     let flywheel_running = fw_state == Some(PluginRunState::Running);
+    let tz_s = tz_offset_min.to_string();
+    let fw_s = format!("{fw_state:?}");
+    let exec_s = executor.clone().unwrap_or_else(|| "all".to_string());
+    let src_s = source.clone().unwrap_or_else(|| "all".to_string());
+    let qparams = [
+        ("window", window.as_str()),
+        ("executor", exec_s.as_str()),
+        ("source", src_s.as_str()),
+        ("tz", tz_s.as_str()),
+        ("fw", fw_s.as_str()),
+    ];
+    let spec = crate::rev_table::DomainRevQuery {
+        domain: "tasks",
+        extra_domains: &["flywheel", "plugins", "settings"],
+        params: &qparams,
+        check_cfg: true,
+        fence_plugins: true,
+        ..crate::rev_table::DomainRevQuery::simple("tasks")
+    };
+    let (_table, stamp) =
+        match crate::rev_table::precheck_domain_rev(&s, &mounted, &method, &headers, auth_ref, &spec)
+            .await?
+        {
+            crate::rev_table::DomainRevCheck::NotModified(resp) => return Ok(resp),
+            crate::rev_table::DomainRevCheck::Proceed { table, stamp } => (table, stamp),
+        };
+    let can_write =
+        require_flywheel_write_caller(&s.cfg, &mounted.store, &headers, auth_ref).is_ok();
     let active_store = s.active.borrow().store.clone();
     let cfg_path = s.cfg.config_path.clone();
     let store = mounted.store.clone();
     let store_path = mounted.store_path.clone();
     let store_id = mounted.store_id.clone();
 
-    let (payload, store_uid, needs_refresh) = blocking(move || {
+    let (payload, store_uid, needs_refresh, warming) = blocking(move || {
         let disabled = disabled_plugin_names_or_warn(&store, cfg_path.as_deref());
         if disabled.contains(PLUGIN_NAME) {
             return Err(ApiErr::not_found("tasks plugin is disabled"));
@@ -505,7 +530,7 @@ pub(crate) async fn handle_get_tasks_pipeline(
             caps_bits: caps.bits(),
         };
         if let Some(hit) = lookup_pipeline_cache(&cache_key) {
-            return Ok::<_, ApiErr>((hit, store_uid, false));
+            return Ok::<_, ApiErr>((hit, store_uid, false, false));
         }
         let now_ms = epoch_now_ms();
         let (snap, need_bg) = load_tasks_pipeline_snapshot_bounded(
@@ -538,20 +563,29 @@ pub(crate) async fn handle_get_tasks_pipeline(
         if !snap.warming {
             store_pipeline_cache(cache_key, encoded.clone());
         }
-        Ok::<_, ApiErr>((encoded, store_uid, need_bg))
+        Ok::<_, ApiErr>((encoded, store_uid, need_bg, snap.warming))
     })
     .await?;
 
     if needs_refresh {
         spawn_flywheel_bg_refresh(&s.cfg, &mounted.store, &mounted.store_path);
     }
-    Ok(tasks_etag_response(
+    let etag = if warming {
+        weak_content_etag(
+            "tasks-pipeline",
+            &viewer_scope,
+            &[mounted.store_id.as_str(), store_uid.as_str()],
+            payload.raw.as_ref(),
+        )
+    } else {
+        stamp.etag
+    };
+    Ok(build_private_weak_etag_response(
         &method,
         &headers,
-        &mounted.store_id,
-        &store_uid,
-        &viewer_scope,
-        payload,
+        etag,
+        payload.raw,
+        payload.gzip,
     ))
 }
 

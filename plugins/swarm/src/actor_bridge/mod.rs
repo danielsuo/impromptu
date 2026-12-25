@@ -132,6 +132,7 @@ struct ActorTurnRecord {
     last_turn_ms: Option<i64>,
     briefed: bool,
     last_turn_was_nudge: bool,
+    last_turn_was_side_question: bool,
     nudged_tasks: BTreeSet<String>,
     nudge_streak: u32,
     nudge_backoff_until: Option<Instant>,
@@ -678,6 +679,7 @@ impl ActorBridge {
                 rec.turn_active = None;
                 rec.briefed = false;
                 rec.last_turn_was_nudge = false;
+                rec.last_turn_was_side_question = false;
             }
         }
         self.role_fork.clear_local_active_threads(actor_id);
@@ -951,20 +953,29 @@ impl ActorBridge {
                         self.role_fork.add_local_active_threads(&actor_id, threads);
                     }
                 }
+                let is_side_question = crate::role_fork::SideQuestionGuard::active_for_ctx(
+                    inp.ctx.as_deref(),
+                    &bare,
+                )
+                .is_some();
                 let (should_brief, has_nudged) = {
                     let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let rec = st.actors.entry(actor_id.clone()).or_default();
                     rec.stamp_turn(true);
                     rec.last_turn_was_nudge = is_nudge;
-                    let brief = !is_nudge && (!rec.briefed || is_resume);
-                    rec.briefed = true;
+                    rec.last_turn_was_side_question = is_side_question;
+                    let brief = !is_nudge && !is_side_question && (!rec.briefed || is_resume);
+                    if !is_side_question {
+                        rec.briefed = true;
+                    }
                     (brief, !rec.nudged_tasks.is_empty())
                 };
                 if is_inproc_child {
                     self.persist_inproc_turn_start(&store, &bare, &actor_id, &inp.event.payload)
                         .await;
                 }
-                if is_fork_process_env() || self.role_fork.is_tracked_fork(&bare) {
+                if is_side_question || is_fork_process_env() || self.role_fork.is_tracked_fork(&bare)
+                {
                     return Output::default();
                 }
                 if !should_brief && !has_nudged {
@@ -1002,7 +1013,13 @@ impl ActorBridge {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                if matches!(reason, "model_retry" | "tool_retry") {
+                if matches!(reason, "model_retry" | "tool_retry")
+                    || crate::role_fork::SideQuestionGuard::active_for_ctx(
+                        inp.ctx.as_deref(),
+                        &bare,
+                    )
+                    .is_some()
+                {
                     return Output::default();
                 }
                 let cards = match load_in_progress_cards(&store, &actor_id).await {
@@ -1031,16 +1048,20 @@ impl ActorBridge {
             }
             "turn.done" => {
                 self.role_fork.clear_local_active_threads(&actor_id);
-                let (was_nudge, has_nudged) = {
+                let (was_nudge, was_sq, has_nudged) = {
                     let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let rec = st.actors.entry(actor_id.clone()).or_default();
                     rec.stamp_turn(false);
-                    (rec.last_turn_was_nudge, !rec.nudged_tasks.is_empty())
+                    (
+                        rec.last_turn_was_nudge,
+                        rec.last_turn_was_side_question,
+                        !rec.nudged_tasks.is_empty(),
+                    )
                 };
                 if is_inproc_child {
                     self.persist_inproc_turn_end(&store, &bare).await;
                 }
-                if is_fork_process_env() || self.role_fork.is_tracked_fork(&bare) {
+                if was_sq || is_fork_process_env() || self.role_fork.is_tracked_fork(&bare) {
                     return Output::default();
                 }
                 let completed =
@@ -1183,6 +1204,11 @@ impl ActorBridge {
                 }
                 let need_snapshot =
                     !is_inproc_child && self.role_fork.claim_first_turn_hydration(&actor_id);
+                let is_side_question = crate::role_fork::SideQuestionGuard::active_for_ctx(
+                    inp.ctx.as_deref(),
+                    &bare,
+                )
+                .is_some();
                 let st = store.clone();
                 let bare_c = bare.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -1216,7 +1242,7 @@ impl ActorBridge {
                                 || crate::role_fork::fork_parent_of_actor(a)
                                     .is_some_and(|p| strip_agent_prefix(&p).eq_ignore_ascii_case("lead"))
                         });
-                    let pm_index = if is_lead_actor {
+                    let pm_index = if is_lead_actor && !is_side_question {
                         match crate::task_shepherd::list_active_pm_tasks(
                             &st,
                             crate::task_shepherd::MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES,
@@ -1480,6 +1506,14 @@ impl Plugin for ActorBridge {
             &[],
             &["spawn", "store://"],
         ));
+
+        let self_principal = self.cfg.spawn.config().self_principal.clone();
+        let sq_guard = crate::role_fork::install_side_question_guard(
+            ctx,
+            self.cfg.store.clone(),
+            &self_principal,
+        );
+        crate::role_fork::wrap_side_question_authorizer(ctx, &sq_guard, &self_principal);
 
         // Separate per-actor `turn.*` hook so forked `inproc://` children inherit active-turn
         // tracking and `[in_progress_card]` briefings without inheriting parent supervisor logic.

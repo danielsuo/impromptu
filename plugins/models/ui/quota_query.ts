@@ -1,6 +1,11 @@
 // Pure filtering, route parsing, conditional telemetry <imp-plot> series & models.omnibox.models provider (specs/workbench.md).
 
 import type { OmniboxItem, OmniboxProvider, OmniboxProviderContext } from '@imp/components/omnibox';
+import {
+  type PageSearchTag,
+  isSearchTagBody,
+  sanitizeNodeSearchTag,
+} from '@imp/components/omnibox_search';
 import type { AxisSpec, PlotMark } from '@imp/components/plot';
 import { formatNumber } from '@imp/core/format';
 import {
@@ -55,7 +60,36 @@ export function sortSharedSlotBuckets(buckets: readonly ProjectedBucket[]): read
   });
 }
 
-export type QuotaPlotMetric = 'remaining' | 'guardrail' | 'pool' | 'usage' | 'errors429';
+export type QuotaPlotMetric = 'remaining' | 'guardrail' | 'mine' | 'pool' | 'usage' | 'errors429';
+export type SlotPlotSeriesMode = 'guardrail' | 'mine' | 'pool' | 'remaining';
+
+export const DEFAULT_SLOT_PLOT_DIM: SlotMetricKey = 'input_tps';
+export const DEFAULT_SLOT_PLOT_SERIES: SlotPlotSeriesMode = 'guardrail';
+
+export function normalizeSlotMetricKey(raw: unknown): SlotMetricKey {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return (SLOT_METRIC_KEYS as readonly string[]).includes(s) ? (s as SlotMetricKey) : DEFAULT_SLOT_PLOT_DIM;
+}
+
+export function normalizeSlotPlotSeries(raw: unknown): SlotPlotSeriesMode {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return s === 'guardrail' || s === 'mine' || s === 'pool' || s === 'remaining' ? s : DEFAULT_SLOT_PLOT_SERIES;
+}
+
+/** Declared `#<tag>` facets surfaced by `models.quota` in omnibox `#` and `?` search. */
+export const QUOTA_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
+  { tag: 'healthy', description: 'Healthy shared slots', icon: 'check-circle', alwaysShow: true },
+  { tag: 'configured', description: 'Slots with configured models', icon: 'settings', alwaysShow: true },
+  { tag: 'warn', description: 'Warning guardrail or headroom', icon: 'alert-triangle', alwaysShow: true },
+  { tag: 'danger', description: 'Critical, throttled, or blocked', icon: 'x-circle', alwaysShow: true },
+  { tag: 'stale', description: 'Stale or expired telemetry', icon: 'alert-circle' },
+  { tag: 'blocked', description: 'Blocked or circuit-open slots', icon: 'x-circle' },
+  { tag: 'throttled', description: 'Guardrail-throttled slots', icon: 'alert-triangle' },
+  { tag: 'overloaded', description: 'Overloaded shared pools', icon: 'alert-triangle' },
+  { tag: 'partial', description: 'Partial telemetry sources', icon: 'alert-circle' },
+  { tag: 'unavailable', description: 'Unavailable telemetry sources', icon: 'eye-off' },
+  { tag: 'pool:slot', description: 'Shared-slot pools', icon: 'gauge' },
+]);
 
 interface ExtractedSlotPointMetric {
   readonly mine: number | null;
@@ -213,7 +247,27 @@ function modelMatchesTerm(m: ProjectedModel, term: string): boolean {
   );
 }
 
-/** Filters sorted buckets by free text, `pool:`, `provider:`, `regime:`, `status:`, `model:`, and deep-linked model IDs. */
+/** Collects canonical lowercase `#` search tags for a projected shared-slot bucket. */
+export function collectSlotSearchTags(b: ProjectedBucket): readonly string[] {
+  const out = new Set<string>();
+  const enf = summarizeGuardrailEnforcement(b).state;
+  if (matchesStatusToken(b, 'healthy')) out.add('healthy');
+  if (b.isDefaultOrFallback || b.models.some((m) => m.inConfig)) out.add('configured');
+  if (b.health === 'warn' || enf === 'warn') out.add('warn');
+  if (b.severity === 'danger') out.add('danger');
+  if (b.isStale || b.windowExpired) out.add('stale');
+  if (matchesStatusToken(b, 'blocked')) out.add('blocked');
+  if (matchesStatusToken(b, 'throttled')) out.add('throttled');
+  if (b.guardrail?.endpointOverloaded === true) out.add('overloaded');
+  if (b.slotDetail?.sourceStatus === 'partial') out.add('partial');
+  if (matchesStatusToken(b, 'unavailable')) out.add('unavailable');
+  if (b.scopeCategory === 'shared-slot') out.add('pool:slot');
+  const prov = sanitizeNodeSearchTag(`provider:${b.provider}`);
+  if (prov) out.add(prov);
+  return [...out];
+}
+
+/** Filters sorted buckets by free text, `#tag`, `pool:`, `provider:`, `status:`, `constraint:`, `model:`, and model IDs. */
 export function filterQuotaBuckets(
   snapshot: QuotaSnapshot,
   opts?: QuotaFilterOptions,
@@ -226,7 +280,17 @@ export function filterQuotaBuckets(
   const filters: Array<(b: ProjectedBucket) => boolean> = [];
 
   for (const tok of tokens) {
-    const lower = tok.toLowerCase();
+    let lower = tok.toLowerCase();
+    if (lower.startsWith('#') && lower.length > 1) {
+      const body = lower.slice(1);
+      if (isSearchTagBody(body)) {
+        if (!body.includes(':')) {
+          filters.push((b) => collectSlotSearchTags(b).includes(body));
+          continue;
+        }
+        lower = body;
+      }
+    }
     const colon = lower.indexOf(':');
     if (colon > 0 && colon < lower.length - 1) {
       const prefix = lower.slice(0, colon);
@@ -301,14 +365,48 @@ interface ExtractedSlotPoint {
   readonly shareFraction: number | null;
 }
 
-function downsamplePoints<T>(pts: readonly T[], maxPts: number): readonly T[] {
-  if (pts.length <= maxPts || maxPts < 2) return pts;
+const MAX_SLOT_PLOT_POINTS = 288;
+const HOUR_MS = 3_600_000;
+const STEP_5M_MS = 300_000;
+
+interface ExtractedSlotSeries {
+  readonly pts: readonly ExtractedSlotPoint[];
+  readonly stepMs: number;
+}
+
+function downsamplePoints<T>(pts: readonly T[], maxPts: number): { readonly pts: readonly T[]; readonly stride: number } {
+  if (pts.length <= maxPts || maxPts < 2) return { pts, stride: 1 };
   const stride = Math.ceil(pts.length / maxPts);
   const out: T[] = [];
   for (let i = 0; i < pts.length; i += stride) out.push(pts[i]!);
   const last = pts[pts.length - 1]!;
   if (out[out.length - 1] !== last) out.push(last);
-  return out;
+  return { pts: out, stride };
+}
+
+function roundRate(v: number): number {
+  return v > 0 && v < 1 ? Math.round(v * 1000) / 1000 : round2(v);
+}
+
+function pointPctOfCeiling(p: ExtractedSlotPoint): number | null {
+  if (p.mine === null) return null;
+  if (p.ceiling !== null && p.ceiling > 0) return round2((p.mine / p.ceiling) * 100);
+  if (p.ceiling === 0) return p.shareFraction === 0 ? 100 : p.mine === 0 ? 0 : null;
+  return p.shareFraction !== null && p.shareFraction > 0 && p.pool === 0 && p.mine === 0 ? 0 : null;
+}
+
+function inferSnapshotGapMs(pts: ReadonlyArray<{ readonly bucket_key: string; readonly constraint_id: string; readonly ts_ms: number }>): number {
+  const prev = new Map<string, number>();
+  const deltas: number[] = [];
+  for (const p of pts) {
+    const k = `${p.bucket_key}\0${p.constraint_id}`;
+    const last = prev.get(k);
+    if (last !== undefined && p.ts_ms > last) deltas.push(p.ts_ms - last);
+    prev.set(k, p.ts_ms);
+  }
+  if (deltas.length === 0) return 900_000;
+  deltas.sort((a, b) => a - b);
+  return Math.max(450_000, Math.round(deltas[Math.floor(deltas.length / 2)]! * 2.5));
 }
 
 function extractBucketSlotSeries(
@@ -317,9 +415,10 @@ function extractBucketSlotSeries(
   cutoff: number,
   nowMs: number,
   preferHourly: boolean,
-): readonly ExtractedSlotPoint[] {
+): ExtractedSlotSeries {
   const detail = b.slotDetail;
   const bounds = detail?.bounds ?? null;
+  const step5m = bounds?.windowSeconds ? Math.max(60_000, Math.round(bounds.windowSeconds * 1000)) : STEP_5M_MS;
   const fallbackShare =
     bounds?.defaultShareFraction ?? detail?.fairShareFraction ?? b.guardrail?.dims.input_tps.shareFraction ?? null;
   const fromHourly = (): readonly ExtractedSlotPoint[] => {
@@ -368,11 +467,11 @@ function extractBucketSlotSeries(
   };
   if (preferHourly) {
     const h = fromHourly();
-    if (h.length > 0) return h;
+    if (h.length > 0) return { pts: h, stepMs: HOUR_MS };
   }
   const f = from5m();
-  if (f.length > 0) return f;
-  return preferHourly ? [] : fromHourly();
+  if (f.length > 0) return { pts: f, stepMs: step5m };
+  return preferHourly ? { pts: [], stepMs: HOUR_MS } : { pts: fromHourly(), stepMs: HOUR_MS };
 }
 
 /** Builds a real telemetry `<imp-plot>` spec for visible buckets, or returns `null` when zero real series points exist. */
@@ -383,19 +482,27 @@ export function buildQuotaPlotSpec(
     readonly metric?: QuotaPlotMetric;
     readonly dim?: SlotMetricKey;
     readonly focusBucketKey?: string | null;
+    readonly window?: QuotaWindowId;
+    readonly strictDim?: boolean;
+    readonly strictMetric?: boolean;
+    readonly strictPct?: boolean;
   },
 ): QuotaPlotSpec | null {
   if (visibleBuckets.length === 0) return null;
-  const winMs = WINDOW_MS[snapshot.windowId];
+  const winId = opts?.window ?? snapshot.windowId;
+  const winMs = WINDOW_MS[winId];
   const cutoff = snapshot.nowMs - winMs;
-  const preferHourly = snapshot.windowId === '7d';
+  const preferHourly = winId === '7d';
   const visibleMap = new Map(visibleBuckets.map((b) => [b.bucketKey, b]));
   const visibleModelIds = new Set(visibleBuckets.flatMap((b) => b.models.map((m) => m.id)));
 
+  const slotWinSpanMs = winId === '5m' ? Math.max(winMs, HOUR_MS) : winMs;
+  const allSharedSlots = visibleBuckets.every((b) => b.scopeCategory === 'shared-slot');
+  const remCutoff = winId === '5m' && allSharedSlots ? snapshot.nowMs - slotWinSpanMs : cutoff;
   const remPts = snapshot.snapshots
     .filter((s) => {
       const b = visibleMap.get(s.bucket_key);
-      return b !== undefined && !b.noLimit && s.remaining_fraction != null && s.ts_ms >= cutoff && s.ts_ms <= snapshot.nowMs;
+      return b !== undefined && !b.noLimit && s.remaining_fraction != null && s.ts_ms >= remCutoff && s.ts_ms <= snapshot.nowMs;
     })
     .sort((a, b) => a.ts_ms - b.ts_ms);
 
@@ -406,12 +513,11 @@ export function buildQuotaPlotSpec(
   const targetSlots =
     focusCandidate && visibleBuckets.length === 1 ? [focusCandidate] : slotCandidates;
 
-  const slotWinSpanMs = snapshot.windowId === '5m' ? Math.max(winMs, 3_600_000) : winMs;
   let slotEndMs = snapshot.nowMs;
   let slotCutoff = snapshot.nowMs - slotWinSpanMs;
   let slotAnchoredStale = false;
   let availableDims = SLOT_METRIC_KEYS.filter((k) =>
-    targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).length > 0),
+    targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).pts.length > 0),
   );
   if (availableDims.length === 0 && targetSlots.length > 0) {
     let latestTs = 0;
@@ -428,19 +534,28 @@ export function buildQuotaPlotSpec(
       slotCutoff = latestTs - slotWinSpanMs;
       slotAnchoredStale = true;
       availableDims = SLOT_METRIC_KEYS.filter((k) =>
-        targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).length > 0),
+        targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).pts.length > 0),
       );
     }
   }
-  const reqDim = opts?.dim ?? 'input_tps';
-  const dim: SlotMetricKey = availableDims.includes(reqDim) ? reqDim : availableDims[0] ?? 'input_tps';
+  const reqDim = opts?.dim ?? DEFAULT_SLOT_PLOT_DIM;
+  const dim: SlotMetricKey = opts?.strictDim
+    ? reqDim
+    : availableDims.includes(reqDim)
+      ? reqDim
+      : availableDims[0] ?? DEFAULT_SLOT_PLOT_DIM;
 
-  const slotSeriesEntries: Array<{ readonly bucket: ProjectedBucket; readonly pts: readonly ExtractedSlotPoint[] }> = [];
+  const slotSeriesEntries: Array<{
+    readonly bucket: ProjectedBucket;
+    readonly pts: readonly ExtractedSlotPoint[];
+    readonly stepMs: number;
+  }> = [];
   for (const b of targetSlots) {
-    const pts = extractBucketSlotSeries(b, dim, slotCutoff, slotEndMs, preferHourly);
-    if (pts.length > 0) slotSeriesEntries.push({ bucket: b, pts });
+    const ext = extractBucketSlotSeries(b, dim, slotCutoff, slotEndMs, preferHourly);
+    if (ext.pts.length > 0) slotSeriesEntries.push({ bucket: b, pts: ext.pts, stepMs: ext.stepMs });
   }
   const hasSlotMine = slotSeriesEntries.some((e) => e.pts.some((p) => p.mine !== null));
+  const hasSlotPct = slotSeriesEntries.some((e) => e.pts.some((p) => pointPctOfCeiling(p) !== null));
   const hasSlotPool = slotSeriesEntries.some((e) => e.pts.some((p) => p.pool !== null));
 
   const trackedModelIds = new Set<string>();
@@ -467,13 +582,15 @@ export function buildQuotaPlotSpec(
 
   const availableMetrics: QuotaPlotMetric[] = [];
   if (remPts.length > 0) availableMetrics.push('remaining');
-  if (hasSlotMine) availableMetrics.push('guardrail');
+  if (opts?.strictPct ? hasSlotPct : hasSlotMine) availableMetrics.push('guardrail');
+  if (hasSlotMine) availableMetrics.push('mine');
   if (hasSlotPool && slotSeriesEntries.length > 0) availableMetrics.push('pool');
   if (usagePts.length > 0) availableMetrics.push('usage');
   if (has429Series) availableMetrics.push('errors429');
   if (availableMetrics.length === 0) return null;
 
   const requested = opts?.metric;
+  if (opts?.strictMetric && requested && !availableMetrics.includes(requested)) return null;
   const metric = requested && availableMetrics.includes(requested) ? requested : availableMetrics[0]!;
 
   if (metric === 'remaining') {
@@ -500,12 +617,14 @@ export function buildQuotaPlotSpec(
           : b.displayName,
       );
     }
+    const remLabel = winId === '5m' && allSharedSlots ? '1h' : winId;
     return {
       metric,
       availableMetrics,
-      title: `Quota remaining (${snapshot.windowId})`,
+      ...(targetSlots.length > 0 ? { availableDims } : {}),
+      title: `Quota remaining (${remLabel})`,
       marks: [
-        { type: 'line', data: { t: xs, pct: ys, pool: series }, x: 't', y: 'pct', series: 'pool', curve: 'monotone' },
+        { type: 'line', data: { t: xs, pct: ys, pool: series }, x: 't', y: 'pct', series: 'pool', curve: 'monotone', gapMs: inferSnapshotGapMs(remPts) },
         { type: 'rule', data: { y: [25] }, y: 'y', tone: 'warn', label: '25% warn' },
         { type: 'rule', data: { y: [10] }, y: 'y', tone: 'danger', label: '10% critical' },
       ],
@@ -516,86 +635,31 @@ export function buildQuotaPlotSpec(
   }
 
   const dimMeta = SLOT_METRIC_META[dim];
-  const baseWinLabel = snapshot.windowId === '5m' ? '1h · 5m bins' : snapshot.windowId;
+  const baseWinLabel = winId === '5m' ? '1h · 5m bins' : winId;
   const plotWinLabel = slotAnchoredStale ? `last ${baseWinLabel} captured` : baseWinLabel;
-
-  if (metric === 'guardrail' && slotSeriesEntries.length > 0) {
-    if (slotSeriesEntries.length > 1) {
-      const xs: number[] = [];
-      const ys: number[] = [];
-      const series: string[] = [];
-      let maxY = 0;
-      const maxPerSlot = Math.max(48, Math.floor(384 / slotSeriesEntries.length));
-      for (const entry of slotSeriesEntries) {
-        for (const p of downsamplePoints(entry.pts, maxPerSlot)) {
-          if (p.mine === null) continue;
-          const pct =
-            p.ceiling !== null && p.ceiling > 0
-              ? round2((p.mine / p.ceiling) * 100)
-              : p.ceiling === 0
-                ? p.shareFraction === 0
-                  ? 100
-                  : p.mine === 0
-                    ? 0
-                    : null
-                : p.shareFraction !== null && p.shareFraction > 0 && p.pool === 0 && p.mine === 0
-                  ? 0
-                  : null;
-          if (pct === null) continue;
-          xs.push(p.tsMs);
-          ys.push(pct);
-          series.push(entry.bucket.displayName);
-          if (pct > maxY) maxY = pct;
-        }
-      }
-      const marks: PlotMark[] = [
-        { type: 'line', data: { t: xs, pct: ys, slot: series }, x: 't', y: 'pct', series: 'slot', curve: 'monotone' },
-      ];
-      const topDomain =
-        maxY > 100 ? Math.ceil(maxY / 10) * 10 : maxY <= 35 ? Math.max(10, Math.ceil((maxY * 1.2) / 5) * 5) : 100;
-      if (topDomain >= 100) {
-        if (maxY >= 50) {
-          marks.push({ type: 'rule', data: { y: [USAGE_5M_WARN_PCT] }, y: 'y', tone: 'warn', label: `${USAGE_5M_WARN_PCT}% warn` });
-        }
-        marks.push({ type: 'rule', data: { y: [100] }, y: 'y', tone: 'danger', label: '100% ceiling' });
-      }
-      return {
-        metric,
-        availableMetrics,
-        availableDims,
-        dim,
-        title: `Shared slots · ${dimMeta.label} % of ceiling (${plotWinLabel})`,
-        marks,
-        x: { type: 'time', grid: false },
-        y: { type: 'linear', domain: [0, topDomain], unit: '%', label: '% of ceiling', grid: true },
-        pointCount: xs.length,
-      };
-    }
-
-    const only = slotSeriesEntries[0]!;
-    const pts = downsamplePoints(
-      only.pts.filter((p) => p.mine !== null),
-      144,
-    );
-    const xs = pts.map((p) => p.tsMs);
-    const mine = pts.map((p) => p.mine ?? 0);
+  const buildSingleMine = (only: (typeof slotSeriesEntries)[number], m: 'guardrail' | 'mine'): QuotaPlotSpec => {
+    const ds = downsamplePoints(only.pts.filter((p) => p.mine !== null), MAX_SLOT_PLOT_POINTS);
+    const gapMs = Math.round(only.stepMs * ds.stride * 1.5);
+    const xs = ds.pts.map((p) => p.tsMs);
+    const mine = ds.pts.map((p) => roundRate(p.mine!));
     const marks: PlotMark[] = [
-      { type: 'area', data: { t: xs, v: mine }, x: 't', y: 'v', tone: 'accent', label: 'Your rate', curve: 'monotone' },
+      { type: m === 'mine' ? 'line' : 'area', data: { t: xs, v: mine }, x: 't', y: 'v', tone: 'accent', label: 'Your rate', curve: 'monotone', gapMs },
     ];
-    const ceilPts = pts.filter((p) => p.ceiling !== null);
+    const ceilPts = ds.pts.filter((p) => p.ceiling !== null);
     if (ceilPts.length > 0) {
       marks.push({
         type: 'line',
-        data: { t: ceilPts.map((p) => p.tsMs), v: ceilPts.map((p) => p.ceiling!) },
+        data: { t: ceilPts.map((p) => p.tsMs), v: ceilPts.map((p) => roundRate(p.ceiling!)) },
         x: 't',
         y: 'v',
         tone: 'warn',
         label: 'Guardrail ceiling',
         curve: 'monotone',
+        gapMs,
       });
     }
     return {
-      metric,
+      metric: m,
       availableMetrics,
       availableDims,
       dim,
@@ -605,32 +669,140 @@ export function buildQuotaPlotSpec(
       y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: dimMeta.label, grid: true },
       pointCount: xs.length,
     };
+  };
+
+  if (metric === 'guardrail' && slotSeriesEntries.length > 0) {
+    if (slotSeriesEntries.length > 1 || opts?.strictPct) {
+      const xs: number[] = [];
+      const ys: number[] = [];
+      const series: string[] = [];
+      let maxY = 0;
+      let gapMs = 0;
+      for (const entry of slotSeriesEntries) {
+        const ds = downsamplePoints(entry.pts, MAX_SLOT_PLOT_POINTS);
+        gapMs = Math.max(gapMs, Math.round(entry.stepMs * ds.stride * 1.5));
+        for (const p of ds.pts) {
+          const pct = pointPctOfCeiling(p);
+          if (pct === null) continue;
+          xs.push(p.tsMs);
+          ys.push(pct);
+          series.push(entry.bucket.displayName);
+          if (pct > maxY) maxY = pct;
+        }
+      }
+      if (xs.length === 0) return null;
+      const marks: PlotMark[] = [
+        { type: 'line', data: { t: xs, pct: ys, slot: series }, x: 't', y: 'pct', series: 'slot', curve: 'monotone', gapMs },
+      ];
+      const topDomain =
+        maxY > 100 ? Math.ceil(maxY / 10) * 10 : maxY <= 35 ? Math.max(10, Math.ceil((maxY * 1.2) / 5) * 5) : 100;
+      if (topDomain >= 100) {
+        if (maxY >= 50) {
+          marks.push({ type: 'rule', data: { y: [USAGE_5M_WARN_PCT] }, y: 'y', tone: 'warn', label: `${USAGE_5M_WARN_PCT}% warn` });
+        }
+        marks.push({ type: 'rule', data: { y: [100] }, y: 'y', tone: 'danger', label: '100% ceiling' });
+      }
+      const prefix = slotSeriesEntries.length > 1 ? 'Shared slots' : slotSeriesEntries[0]!.bucket.displayName;
+      return {
+        metric,
+        availableMetrics,
+        availableDims,
+        dim,
+        title: `${prefix} · ${dimMeta.label} % of ceiling (${plotWinLabel})`,
+        marks,
+        x: { type: 'time', grid: false },
+        y: { type: 'linear', domain: [0, topDomain], unit: '%', label: '% of ceiling', grid: true },
+        pointCount: xs.length,
+      };
+    }
+    return buildSingleMine(slotSeriesEntries[0]!, 'guardrail');
   }
 
-  if (metric === 'pool' && slotSeriesEntries.length > 0) {
+  if (metric === 'mine' && slotSeriesEntries.length > 0) {
+    if (slotSeriesEntries.length === 1) return buildSingleMine(slotSeriesEntries[0]!, 'mine');
     const xs: number[] = [];
     const ys: number[] = [];
     const series: string[] = [];
-    const maxPerSlot = Math.max(48, Math.floor(384 / slotSeriesEntries.length));
+    let gapMs = 0;
     for (const entry of slotSeriesEntries) {
-      for (const p of downsamplePoints(entry.pts, maxPerSlot)) {
-        if (p.pool === null) continue;
+      const ds = downsamplePoints(entry.pts, MAX_SLOT_PLOT_POINTS);
+      gapMs = Math.max(gapMs, Math.round(entry.stepMs * ds.stride * 1.5));
+      for (const p of ds.pts) {
+        if (p.mine === null) continue;
         xs.push(p.tsMs);
-        ys.push(round2(p.pool));
+        ys.push(roundRate(p.mine));
         series.push(entry.bucket.displayName);
       }
     }
+    if (xs.length === 0) return null;
     return {
       metric,
       availableMetrics,
       availableDims,
       dim,
-      title:
-        slotSeriesEntries.length > 1
-          ? `Global slot throughput · ${dimMeta.label} (${plotWinLabel})`
-          : `${slotSeriesEntries[0]!.bucket.displayName} · Pool ${dimMeta.label} (${plotWinLabel})`,
+      title: `Shared slots · My ${dimMeta.label} (${plotWinLabel})`,
       marks: [
-        { type: 'line', data: { t: xs, v: ys, slot: series }, x: 't', y: 'v', series: 'slot', curve: 'monotone' },
+        { type: 'line', data: { t: xs, v: ys, slot: series }, x: 't', y: 'v', series: 'slot', curve: 'monotone', gapMs },
+      ],
+      x: { type: 'time', grid: false },
+      y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: `Mine ${dimMeta.unit}`, grid: true },
+      pointCount: xs.length,
+    };
+  }
+
+  if (metric === 'pool' && slotSeriesEntries.length > 0) {
+    if (slotSeriesEntries.length === 1) {
+      const only = slotSeriesEntries[0]!;
+      const ds = downsamplePoints(only.pts, MAX_SLOT_PLOT_POINTS);
+      const gapMs = Math.round(only.stepMs * ds.stride * 1.5);
+      const poolPts = ds.pts.filter((p) => p.pool !== null);
+      if (poolPts.length === 0) return null;
+      const marks: PlotMark[] = [
+        { type: 'line', data: { t: poolPts.map((p) => p.tsMs), v: poolPts.map((p) => roundRate(p.pool!)) }, x: 't', y: 'v', tone: 'info', label: 'Pool', curve: 'monotone', gapMs },
+      ];
+      const ceilPts = ds.pts.filter((p) => p.ceiling !== null);
+      if (ceilPts.length > 0) {
+        marks.push({ type: 'line', data: { t: ceilPts.map((p) => p.tsMs), v: ceilPts.map((p) => roundRate(p.ceiling!)) }, x: 't', y: 'v', tone: 'warn', label: 'Threshold', curve: 'monotone', gapMs });
+      }
+      const minePts = ds.pts.filter((p) => p.mine !== null);
+      if (minePts.length > 0) {
+        marks.push({ type: 'line', data: { t: minePts.map((p) => p.tsMs), v: minePts.map((p) => roundRate(p.mine!)) }, x: 't', y: 'v', tone: 'accent', label: 'Your rate', curve: 'monotone', gapMs });
+      }
+      return {
+        metric,
+        availableMetrics,
+        availableDims,
+        dim,
+        title: `${only.bucket.displayName} · Pool ${dimMeta.label} (${plotWinLabel})`,
+        marks,
+        x: { type: 'time', grid: false },
+        y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: dimMeta.unit, grid: true },
+        pointCount: poolPts.length,
+      };
+    }
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const series: string[] = [];
+    let gapMs = 0;
+    for (const entry of slotSeriesEntries) {
+      const ds = downsamplePoints(entry.pts, MAX_SLOT_PLOT_POINTS);
+      gapMs = Math.max(gapMs, Math.round(entry.stepMs * ds.stride * 1.5));
+      for (const p of ds.pts) {
+        if (p.pool === null) continue;
+        xs.push(p.tsMs);
+        ys.push(roundRate(p.pool));
+        series.push(entry.bucket.displayName);
+      }
+    }
+    if (xs.length === 0) return null;
+    return {
+      metric,
+      availableMetrics,
+      availableDims,
+      dim,
+      title: `Global slot throughput · ${dimMeta.label} (${plotWinLabel})`,
+      marks: [
+        { type: 'line', data: { t: xs, v: ys, slot: series }, x: 't', y: 'v', series: 'slot', curve: 'monotone', gapMs },
       ],
       x: { type: 'time', grid: false },
       y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: `Pool ${dimMeta.unit}`, grid: true },
@@ -849,7 +1021,7 @@ export function createModelsOmniboxProvider(
         const quotaItem: OmniboxItem = {
           id: 'models.cmd:quota',
           label: '/quota',
-          description: `Open model & slot quota view (${snap.pill.tooltip})`,
+          description: `Open shared-slot quota view (${snap.pill.tooltip})`,
           category: 'Navigation',
           icon: 'gauge',
           keywords: ['quota', 'models', 'pools', 'slots', 'limits', 'usage', '429'],
@@ -892,9 +1064,9 @@ export function createModelsOmniboxProvider(
         cmds.push(refreshItem);
         if (ctx.trigger === '?') {
           for (const b of snap.buckets) {
-            if (b.hidden) continue;
-            const scope: QuotaScopeFilter = b.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
-            const badge = b.guardrail ? 'Guardrail' : b.sharingScope === 'shared_pool' ? 'Slot' : 'Pool';
+            if (b.hidden || b.scopeCategory !== 'shared-slot') continue;
+            const scope: QuotaScopeFilter = 'shared-slot';
+            const badge = b.guardrail ? 'Guardrail' : 'Slot';
             const statusTxt = b.remainingPct !== null ? `${formatPct1(b.remainingPct)} left` : b.freshnessText;
             cmds.push({
               id: `models.bucket:${b.bucketKey}`,
@@ -938,6 +1110,9 @@ export function createModelsOmniboxProvider(
 export interface QuotaRouteState {
   readonly scope?: QuotaScopeFilter;
   readonly window?: QuotaWindowId;
+  readonly metric?: SlotMetricKey;
+  readonly series?: SlotPlotSeriesMode;
+  readonly slot?: string;
   readonly query?: string;
   readonly pool?: string | null;
   readonly model?: string | null;
@@ -960,6 +1135,9 @@ export function parseQuotaParams(params: Readonly<Record<string, unknown>>): Quo
           ? 'shared-slot'
           : undefined;
   const rawWin = str('window');
+  const rawMetric = str('metric');
+  const rawSeries = str('series');
+  const rawSlot = str('slot')?.trim() || null;
   const rawStatus = str('status');
   const baseQ = str('q') ?? '';
   const query =
@@ -971,6 +1149,9 @@ export function parseQuotaParams(params: Readonly<Record<string, unknown>>): Quo
   return {
     ...(scope !== undefined ? { scope } : {}),
     ...(rawWin !== null ? { window: normalizeWindowId(rawWin) } : {}),
+    ...(rawMetric !== null ? { metric: normalizeSlotMetricKey(rawMetric) } : {}),
+    ...(rawSeries !== null ? { series: normalizeSlotPlotSeries(rawSeries) } : {}),
+    ...(rawSlot ? { slot: rawSlot } : {}),
     ...(query ? { query } : {}),
     ...(pool ? { pool } : {}),
     ...(model ? { model } : {}),
@@ -1010,9 +1191,11 @@ export function parseQuotaRoute(urlOrHash: string): QuotaRouteState | null {
 export function formatQuotaRoute(route: QuotaRouteState): string {
   const params = new URLSearchParams();
   params.set('view', 'quota');
-  if (route.scope === 'models') params.set('tab', 'models');
-  else if (route.scope === 'shared-slot') params.set('tab', 'slots');
+  if (route.scope) params.set('tab', 'slots');
   if (route.window && route.window !== DEFAULT_QUOTA_WINDOW) params.set('window', route.window);
+  if (route.metric && route.metric !== DEFAULT_SLOT_PLOT_DIM) params.set('metric', route.metric);
+  if (route.series && route.series !== DEFAULT_SLOT_PLOT_SERIES) params.set('series', route.series);
+  if (route.slot?.trim()) params.set('slot', route.slot.trim());
   if (route.query?.trim()) params.set('q', route.query.trim());
   if (route.pool) params.set('focus', route.pool);
   if (route.model) params.set('model', route.model);

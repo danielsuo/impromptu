@@ -62,5 +62,6 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/views_inspector.js", include_bytes!("../ui/dist/views_inspector.js")),
     ("ui/dist/views_model.js", include_bytes!("../ui/dist/views_model.js")),
     ("ui/dist/views_types.js", include_bytes!("../ui/dist/views_types.js")),
+    ("ui/summary.view.json", include_bytes!("../ui/summary.view.json")),
     ("ui/views.css", include_bytes!("../ui/views.css")),
 ];

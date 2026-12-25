@@ -32,7 +32,7 @@ fn make_store(with_mutable_view_prefixes: bool) -> Arc<Store> {
     let mut reg = GraphSchemaRegistry::new()
         .with_enforce_registered_schemas(true)
         .with_require_non_empty_edge_kinds(true);
-    for kind in ["task", "message", "doc", "channel", "workspace", "cron_trigger"] {
+    for kind in ["task", "message", "doc", "channel", "workbench", "cron_trigger"] {
         reg.register_node(NodeSchema::new(NodeKind::new(kind).unwrap()))
             .unwrap();
     }
@@ -161,8 +161,8 @@ fn inst_req(class_id: &str, ws: &str) -> ViewInstanceCreateReq {
         upgrade_policy: None,
         pinned_class_version: None,
         surface: Some(ViewSurface::Grid),
-        workspace_id: ws.into(),
-        workspace_scope: Some(WorkspaceScope::Shared),
+        workbench_id: ws.into(),
+        workbench_scope: Some(WorkbenchScope::Shared),
         container_id: None,
         page_slug: None,
         page_nav: None,
@@ -247,8 +247,8 @@ fn purge_now_cleans_exact_tags_links_edges_with_zero_residue_and_stale_plan_guar
     let owner = Caller::new("human:owner");
     let tmp = TempDir::new().unwrap();
 
-    put_node(&store, &owner, "ws-ops", &["workspace"], json!({ "name": "ops" }));
-    put_node(&store, &owner, "ws-keep", &["workspace"], json!({ "name": "keep" }));
+    put_node(&store, &owner, "ws-ops", &["workbench"], json!({ "name": "ops" }));
+    put_node(&store, &owner, "ws-keep", &["workbench"], json!({ "name": "keep" }));
 
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("ops")).unwrap();
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("ops-2")).unwrap();
@@ -539,7 +539,7 @@ fn purge_now_cleans_exact_tags_links_edges_with_zero_residue_and_stale_plan_guar
         itag1.as_str(),
         itag2.as_str(),
         "view:surface:page",
-        "view:workspace:ws-ops",
+        "view:workbench:ws-ops",
         "view:collection:entries",
     ] {
         assert!(!tags.contains(gone), "stale tag leaked in TagCounts: {gone} ({tags:?})");
@@ -550,7 +550,7 @@ fn purge_now_cleans_exact_tags_links_edges_with_zero_residue_and_stale_plan_guar
         "view:class:vc_ops-2",
         "view:class:vc_ops_2",
         "view:surface:grid",
-        "view:workspace:ws-keep",
+        "view:workbench:ws-keep",
     ] {
         assert!(tags.contains(kept), "expected tag preserved: {kept}");
     }
@@ -710,7 +710,7 @@ fn trash_export_restore_roundtrip_ttl_reap_and_retain_policy() {
 
     // data_policy = "retain": keeps view_data_orphaned:<cid> queryable while stripping dead
     // cross-app view:<slug> / view:slug:<slug> tags and sibling links.
-    put_node(&store, &owner, "ws-r", &["workspace"], json!({}));
+    put_node(&store, &owner, "ws-r", &["workbench"], json!({}));
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("keep-data")).unwrap();
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("peer")).unwrap();
     let i_kd = eng.instance_create(&owner, &inst_req("vc_keep-data", "ws-r")).unwrap().instance.id;
@@ -806,8 +806,8 @@ fn soft_close_instance_undo_roundtrip_and_expiry_reap() {
     let owner = Caller::new("human:owner");
     let tmp = TempDir::new().unwrap();
 
-    put_node(&store, &owner, "ws-1", &["workspace"], json!({}));
-    put_node(&store, &owner, "ws-2", &["workspace"], json!({}));
+    put_node(&store, &owner, "ws-1", &["workbench"], json!({}));
+    put_node(&store, &owner, "ws-2", &["workbench"], json!({}));
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("dash")).unwrap();
     let mut src_req = inst_req("vc_dash", "ws-1");
     src_req.surface = Some(ViewSurface::Page);
@@ -959,7 +959,7 @@ fn soft_close_instance_undo_roundtrip_and_expiry_reap() {
     let tags = view_tag_set(&store);
     assert!(!tags.contains(&itag));
     assert!(!tags.contains("view:v_dash"));
-    assert!(!tags.contains("view:workspace:ws-1"));
+    assert!(!tags.contains("view:workbench:ws-1"));
     assert_eq!(store.node_get("msg-dash").unwrap().unwrap().tags, vec!["message"]);
     assert!(store.node_get(&sf_id).unwrap().is_some(), "surviving overlay preserved");
     assert!(store.node_get(&format!("vdel_inst_{i_src}")).unwrap().is_none());
@@ -1029,7 +1029,7 @@ fn over_500_tagged_nodes_crash_replay_orphan_sweep_and_slug_reuse() {
     assert!(r2.pruned_link_instance_ids.is_empty());
 
     // Inject pre-existing orphaned view:* tags, tombstone tag, and stale link_binding -> swept.
-    put_node(&store, &owner, "ws-o", &["workspace"], json!({}));
+    put_node(&store, &owner, "ws-o", &["workbench"], json!({}));
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("alive")).unwrap();
     let mut orphan_link_req = inst_req("vc_alive", "ws-o");
     orphan_link_req.link_bindings = Some(vec![ParamLinkBinding {
@@ -1129,7 +1129,7 @@ fn multi_user_and_default_protected_writes_tag_source_safety() {
     let store_caller = Caller::store();
     let tmp = TempDir::new().unwrap();
 
-    put_node(&store, &owner, "ws-p", &["workspace"], json!({}));
+    put_node(&store, &owner, "ws-p", &["workbench"], json!({}));
     eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("sec")).unwrap();
     let i_ag = eng.instance_create(&agent, &inst_req("vc_sec", "ws-p")).unwrap().instance.id;
     let itag = format!("view:instance:{i_ag}");
@@ -1224,4 +1224,449 @@ fn multi_user_and_default_protected_writes_tag_source_safety() {
         .unwrap();
     assert!(store.node_get(&rev_id).unwrap().is_none());
     assert!(view_tag_set(&store).is_empty());
+}
+
+#[test]
+fn legacy_view_instance_workbench_migration_and_reserved_prefix() {
+    let store = make_store(false);
+    let eng = ViewsEngine::new(Arc::clone(&store));
+    let cfg = ViewsConfig::default();
+    let owner = Caller::new("human:owner");
+    let alice = Caller::new("human:alice");
+    let agent = Caller::agent("worker-1").unwrap();
+    let store_caller = Caller::store();
+    let tmp = TempDir::new().unwrap();
+
+    assert_eq!(DEFAULT_WORKBENCH_ID, "default");
+    assert_eq!(TAG_PREFIX_VIEW_WORKBENCH, "view:workbench:");
+
+    // Both `workbench` and `workspace` remain protected domain kinds.
+    for kind in ["workbench", "workspace"] {
+        let mut bad = class_req(&format!("own-{kind}"));
+        bad.data_ownership = Some(
+            serde_json::from_value(json!({
+                "owned_data": {
+                    "record_collections": [{
+                        "name": kind,
+                        "schema_version": 1,
+                        "fields": { "note": { "type": "string" } }
+                    }]
+                }
+            }))
+            .unwrap(),
+        );
+        let err = eng.class_save(&owner, &cfg, Some(tmp.path()), &bad).unwrap_err();
+        assert!(
+            err.to_string().contains(ERR_SHARED_DATA_PROTECTED),
+            "expected {ERR_SHARED_DATA_PROTECTED} for {kind}, got {err}"
+        );
+    }
+
+    // Strict canonical request/body schemas reject legacy workspace_id / workspace_scope.
+    assert!(serde_json::from_value::<ViewInstanceListReq>(json!({ "workspace_id": "a" })).is_err());
+    assert!(serde_json::from_value::<ViewInstanceCreateReq>(
+        json!({ "class_id": "vc_mig", "workspace_id": "a" })
+    )
+    .is_err());
+    assert!(serde_json::from_value::<ViewInstanceMoveReq>(
+        json!({ "instance_id": "vi_1", "workspace_scope": "shared" })
+    )
+    .is_err());
+
+    // CRUD + move + force-close cleans up `view:workbench:*` and `placed_in` edges.
+    eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("mig")).unwrap();
+    let mut create = inst_req("vc_mig", "wb-a");
+    create.workbench_scope = Some(WorkbenchScope::Personal);
+    let created = eng.instance_create(&owner, &create).unwrap();
+    let cid = created.instance.id.clone();
+    assert_eq!(created.instance.placement.workbench_id, "wb-a");
+    assert_eq!(created.instance.placement.workbench_scope, Some(WorkbenchScope::Personal));
+    assert!(store.node_get(&cid).unwrap().unwrap().has_tag("view:workbench:wb-a"));
+    assert!(!view_tag_set(&store).iter().any(|t| t.starts_with("view:workspace:")));
+
+    let moved = eng
+        .instance_move(
+            &owner,
+            &ViewInstanceMoveReq {
+                store: None,
+                instance_id: cid.clone(),
+                surface: None,
+                workbench_id: Some("wb-b".into()),
+                workbench_scope: Some(WorkbenchScope::Shared),
+                container_id: None,
+                clear_container_id: None,
+                page_slug: None,
+                page_nav: None,
+                order: None,
+                grid: None,
+                clear_grid: None,
+                split_ratio: None,
+                size_slot: None,
+                pinned: None,
+                tier_deltas: None,
+                clear_tier: None,
+                expected_version: Some(created.node_version),
+            },
+        )
+        .unwrap();
+    assert_eq!(moved.record.instance.placement.workbench_id, "wb-b");
+    assert_eq!(moved.record.instance.placement.workbench_scope, Some(WorkbenchScope::Shared));
+    assert!(!view_tag_set(&store).contains("view:workbench:wb-a"));
+    assert!(view_tag_set(&store).contains("view:workbench:wb-b"));
+    let placed: Vec<String> = store
+        .edge_list_kind(Some(&cid), None, Some(EDGE_KIND_PLACED_IN))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(placed, vec![Handle::Node("wb-b".into()).to_string()]);
+    eng.instance_delete(
+        &owner,
+        &cfg,
+        &ViewInstanceDeleteReq {
+            store: None,
+            instance_id: cid,
+            undoable_ttl_ms: None,
+            force_close: Some(true),
+            restore: None,
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    assert!(!view_tag_set(&store).contains("view:workbench:wb-b"));
+
+    // ViewsPolicy rejects direct writes containing legacy placement keys.
+    let legacy_body = |id: &str, class_id: &str, lifecycle: &str, placement: Value| {
+        json!({
+            "id": id,
+            "class_id": class_id,
+            "upgrade_policy": "follow_latest",
+            "surface": "grid",
+            "placement": placement,
+            "param_values": { "status_filter": "open" },
+            "filter_state": {},
+            "lifecycle": lifecycle,
+        })
+    };
+    let policy_err = ViewsPolicy::default().validate_ops_on_store(
+        &store,
+        &owner.principal,
+        &[CommitOp::PutNode {
+            id: Some("vi_reject".into()),
+            tags: vec!["view_instance".into(), "status:active".into()],
+            owner: owner.principal.clone(),
+            body: legacy_body(
+                "vi_reject",
+                "vc_mig",
+                "active",
+                json!({ "workspace_id": "default", "order": 0, "size_slot": "md", "pinned": false }),
+            ),
+        }],
+    );
+    assert!(policy_err.is_err(), "ViewsPolicy must reject legacy placement.workspace_id");
+
+    // Malformed canonical `workbench_scope` fails closed instead of falling back to legacy `shared`.
+    let bad_store = make_store(false);
+    put_node(
+        &bad_store,
+        &owner,
+        "vi_bad_scope",
+        &["view_instance", "status:active"],
+        legacy_body(
+            "vi_bad_scope",
+            "vc_mig",
+            "active",
+            json!({
+                "workbench_id": "wb-x",
+                "workbench_scope": 42,
+                "workspace_scope": "shared",
+                "order": 0,
+                "size_slot": "md",
+                "pinned": false,
+            }),
+        ),
+    );
+    assert!(
+        ViewInstanceBody::from_node(&bad_store.node_get("vi_bad_scope").unwrap().unwrap()).is_err()
+    );
+
+    // Seed legacy persisted `view_instance` nodes directly in Store (bypassing ViewsPolicy).
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_human",
+        &["view_instance", "status:active", "view:class:vc_mig", "view:surface:grid", "view:workspace:ops-team"],
+        legacy_body(
+            "vi_leg_human",
+            "vc_mig",
+            "active",
+            json!({ "workspace_id": "Ops-Team", "workspace_scope": "shared", "order": 1, "size_slot": "lg", "pinned": true }),
+        ),
+    );
+    put_node(
+        &store,
+        &agent,
+        "vi_leg_agent",
+        &["view_instance", "status:active", "view:class:vc_mig", "view:surface:grid", "view:workspace:default"],
+        legacy_body(
+            "vi_leg_agent",
+            "vc_mig",
+            "active",
+            json!({ "workspace_id": "default", "order": 2, "size_slot": "md", "pinned": false }),
+        ),
+    );
+    put_node(
+        &store,
+        &agent,
+        "vi_leg_agent_ht",
+        &["view_instance", "status:active", "view:class:vc_mig", "view:surface:grid"],
+        legacy_body(
+            "vi_leg_agent_ht",
+            "vc_mig",
+            "active",
+            json!({ "workspace_id": "wb-ht", "order": 3, "size_slot": "md", "pinned": false }),
+        ),
+    );
+    add_tags(&store, &owner, "vi_leg_agent_ht", &["view:workspace:wb-ht"]);
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_both",
+        &["view_instance", "status:active", "view:class:vc_mig", "view:surface:grid", "view:workspace:wb-old"],
+        legacy_body(
+            "vi_leg_both",
+            "vc_mig",
+            "active",
+            json!({
+                "workbench_id": "wb-new",
+                "workspace_id": "wb-old",
+                "workbench_scope": "personal",
+                "workspace_scope": "shared",
+                "order": 4,
+                "size_slot": "sm",
+                "pinned": false,
+            }),
+        ),
+    );
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_null",
+        &["view_instance", "status:active", "view:class:vc_mig", "view:surface:grid", "view:workspace:wb-null"],
+        legacy_body(
+            "vi_leg_null",
+            "vc_mig",
+            "active",
+            json!({
+                "workbench_id": "wb-null",
+                "workbench_scope": null,
+                "workspace_scope": "shared",
+                "order": 5,
+                "size_slot": "sm",
+                "pinned": false,
+            }),
+        ),
+    );
+    let mut soft_body = legacy_body(
+        "vi_leg_soft",
+        "vc_mig",
+        "soft_closed",
+        json!({ "workspace_id": "wb-soft", "order": 6, "size_slot": "md", "pinned": false }),
+    );
+    soft_body["soft_close_expires_ms"] = json!(now_unix_ms() + 600_000);
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_soft",
+        &["view_instance", "status:soft_closed", "view:class:vc_mig", "view:surface:grid", "view:workspace:wb-soft"],
+        soft_body,
+    );
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_closed",
+        &["view_instance", "status:closed", "view:workspace:wb-closed"],
+        legacy_body(
+            "vi_leg_closed",
+            "vc_mig",
+            "closed",
+            json!({ "workspace_id": "wb-closed", "workspace_scope": "personal", "order": 7, "size_slot": "md", "pinned": false }),
+        ),
+    );
+    let mut det_body = legacy_body(
+        "vi_leg_det",
+        "vc_gone",
+        "active",
+        json!({ "workspace_id": "wb-det", "order": 8, "size_slot": "md", "pinned": false }),
+    );
+    det_body["detached_snapshot"] = json!({
+        "captured_at_ms": 1,
+        "source_class_id": "vc_gone",
+        "source_class_version": 1,
+        "badge": "Snapshot",
+        "frozen_document": { "title": "Frozen", "content": "ok" },
+    });
+    put_node(
+        &store,
+        &owner,
+        "vi_leg_det",
+        &["view_instance", "status:active", "view:class:vc_gone", "view:surface:grid", "view:workspace:wb-det"],
+        det_body,
+    );
+    put_node(
+        &store,
+        &alice,
+        "vi_leg_priv",
+        &["view_instance", "status:active", "visibility:private", "view:class:vc_mig", "view:surface:grid", "view:workspace:wb-priv"],
+        legacy_body(
+            "vi_leg_priv",
+            "vc_mig",
+            "active",
+            json!({ "workspace_id": "wb-priv", "workspace_scope": "personal", "order": 9, "size_slot": "md", "pinned": false }),
+        ),
+    );
+    put_node(
+        &store,
+        &owner,
+        "task-stray-ws",
+        &["task", "view:workspace:ghost", "view:workbench:custom"],
+        json!({ "title": "keep" }),
+    );
+
+    // Pre-recovery read path returns canonical fields with zero duplicate legacy keys.
+    let pre_list = eng
+        .instance_list(&ViewInstanceListReq {
+            workbench_id: Some("Ops-Team".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pre_list.instances.len(), 1);
+    assert_eq!(pre_list.instances[0].instance.id, "vi_leg_human");
+    assert_eq!(pre_list.instances[0].instance.placement.workbench_scope, Some(WorkbenchScope::Shared));
+    let pre_json = serde_json::to_value(&pre_list.instances[0].instance.placement).unwrap();
+    assert!(pre_json.get("workspace_id").is_none());
+    assert!(pre_json.get("workspace_scope").is_none());
+    let both_pre = ViewInstanceBody::from_node(&store.node_get("vi_leg_both").unwrap().unwrap()).unwrap();
+    assert_eq!(both_pre.placement.workbench_id, "wb-new");
+    assert_eq!(both_pre.placement.workbench_scope, Some(WorkbenchScope::Personal));
+    let null_pre = ViewInstanceBody::from_node(&store.node_get("vi_leg_null").unwrap().unwrap()).unwrap();
+    assert_eq!(null_pre.placement.workbench_scope, None);
+
+    // Non-privileged agent `view_recover` migrates only its own instances without aborting on
+    // a human-sourced legacy tag, and repeats idempotently with zero version bump.
+    let human_v0 = store.node_get("vi_leg_human").unwrap().unwrap().version;
+    let r_ag1 = eng.recover(&agent, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    assert_eq!(r_ag1.migrated_instance_ids, vec!["vi_leg_agent", "vi_leg_agent_ht"]);
+    assert_eq!(store.node_get("vi_leg_human").unwrap().unwrap().version, human_v0);
+    let ag_node = store.node_get("vi_leg_agent").unwrap().unwrap();
+    assert!(ag_node.has_tag("view:workbench:default") && !ag_node.has_tag("view:workspace:default"));
+    let ht_node = store.node_get("vi_leg_agent_ht").unwrap().unwrap();
+    assert!(ht_node.has_tag("view:workbench:wb-ht") && ht_node.has_tag("view:workspace:wb-ht"));
+    let r_ag2 = eng.recover(&agent, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    assert!(r_ag2.migrated_instance_ids.is_empty());
+    assert_eq!(store.node_get("vi_leg_agent_ht").unwrap().unwrap().version, ht_node.version);
+
+    // Human `owner` migrates all visible legacy instances (and strips the human-sourced legacy tag
+    // + stray external `view:workspace:ghost`) while skipping Alice's `visibility:private` node.
+    let priv_v0 = store.node_get("vi_leg_priv").unwrap().unwrap().version;
+    let r_owner = eng.recover(&owner, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    assert!(r_owner.migrated_instance_ids.contains(&"vi_leg_human".to_string()));
+    assert!(r_owner.migrated_instance_ids.contains(&"vi_leg_agent_ht".to_string()));
+    assert!(r_owner.migrated_instance_ids.contains(&"vi_leg_closed".to_string()));
+    assert!(!r_owner.migrated_instance_ids.contains(&"vi_leg_priv".to_string()));
+    assert_eq!(store.node_get("vi_leg_priv").unwrap().unwrap().version, priv_v0);
+
+    // `store` recovery finishes migrating Alice's private instance -> zero `view:workspace:*`.
+    let r_store = eng.recover(&store_caller, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    assert_eq!(r_store.migrated_instance_ids, vec!["vi_leg_priv"]);
+    let all_ids = [
+        "vi_leg_human",
+        "vi_leg_agent",
+        "vi_leg_agent_ht",
+        "vi_leg_both",
+        "vi_leg_null",
+        "vi_leg_soft",
+        "vi_leg_closed",
+        "vi_leg_det",
+        "vi_leg_priv",
+    ];
+    let mut versions = BTreeMap::new();
+    for id in all_ids {
+        let n = store.node_get(id).unwrap().unwrap();
+        let pl = n.body.get("placement").unwrap().as_object().unwrap();
+        assert!(pl.contains_key("workbench_id"), "{id} missing workbench_id");
+        assert!(!pl.contains_key("workspace_id"), "{id} kept workspace_id");
+        assert!(!pl.contains_key("workspace_scope"), "{id} kept workspace_scope");
+        assert!(!n.tags.iter().any(|t| t.starts_with("view:workspace:")), "{id}: {:?}", n.tags);
+        versions.insert(id, n.version);
+    }
+    let human_n = store.node_get("vi_leg_human").unwrap().unwrap();
+    assert_eq!(human_n.body.pointer("/placement/workbench_id"), Some(&json!("Ops-Team")));
+    assert_eq!(human_n.body.pointer("/placement/workbench_scope"), Some(&json!("shared")));
+    assert!(human_n.has_tag("view:workbench:ops-team"));
+    let both_n = store.node_get("vi_leg_both").unwrap().unwrap();
+    assert_eq!(both_n.body.pointer("/placement/workbench_id"), Some(&json!("wb-new")));
+    assert_eq!(both_n.body.pointer("/placement/workbench_scope"), Some(&json!("personal")));
+    assert!(both_n.has_tag("view:workbench:wb-new"));
+    assert!(store.node_get("vi_leg_null").unwrap().unwrap().body.pointer("/placement/workbench_scope").is_none());
+    assert!(store.node_get("vi_leg_soft").unwrap().unwrap().has_tag("view:workbench:wb-soft"));
+    let closed_n = store.node_get("vi_leg_closed").unwrap().unwrap();
+    assert!(!closed_n.tags.iter().any(|t| t.starts_with("view:")), "closed tags: {:?}", closed_n.tags);
+    let det_n = store.node_get("vi_leg_det").unwrap().unwrap();
+    assert!(det_n.has_tag("view:workbench:wb-det") && !det_n.has_tag("view:class:vc_gone"));
+    let priv_n = store.node_get("vi_leg_priv").unwrap().unwrap();
+    assert!(priv_n.has_tag("visibility:private") && priv_n.has_tag("view:workbench:wb-priv"));
+    assert_eq!(priv_n.owner, "human:alice");
+    let stray = store.node_get("task-stray-ws").unwrap().unwrap();
+    assert_eq!(stray.body, json!({ "title": "keep" }));
+    assert_eq!(stray.tags, vec!["task", "view:workbench:custom"]);
+
+    let tags = view_tag_set(&store);
+    assert!(!tags.iter().any(|t| t.starts_with("view:workspace:")), "stale tags: {tags:?}");
+    let summaries = list_tag_summaries(&store, Some("view:workspace:")).unwrap();
+    assert!(summaries.is_empty(), "stale tag summaries: {summaries:?}");
+
+    // Second `store` recovery is strictly idempotent (zero writes, zero version bumps).
+    let r_store2 = eng.recover(&store_caller, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    assert!(r_store2.migrated_instance_ids.is_empty());
+    assert!(r_store2.cleaned_tag_node_ids.is_empty());
+    for (id, v) in versions {
+        assert_eq!(store.node_get(id).unwrap().unwrap().version, v, "{id} version bumped");
+    }
+
+    // Reserved prefix guard: bare slug `workbench` and even a forged `workbench:custom` slug never
+    // strip `view:workbench:custom`.
+    eng.class_save(&owner, &cfg, Some(tmp.path()), &class_req("workbench")).unwrap();
+    add_tags(&store, &owner, "task-stray-ws", &["view:workbench"]);
+    let wb_plan = plan_for(
+        &eng,
+        &cfg,
+        tmp.path(),
+        "vc_workbench",
+        InstanceDeletionPolicy::BlockIfActive,
+        DataDeletionPolicy::PurgeNow,
+    );
+    eng.class_delete(
+        &owner,
+        &cfg,
+        Some(tmp.path()),
+        &del_req(
+            "vc_workbench",
+            &wb_plan.plan_hash,
+            InstanceDeletionPolicy::BlockIfActive,
+            DataDeletionPolicy::PurgeNow,
+            Some("workbench"),
+        ),
+    )
+    .unwrap();
+    let mut forged = store.node_get("vc_mig").unwrap().unwrap().body;
+    forged["id"] = json!("vc_forged_wb");
+    forged["slug"] = json!("workbench:custom");
+    forged["lifecycle"] = json!("deleted");
+    forged.as_object_mut().unwrap().remove("disk_mirror_path");
+    put_node(&store, &owner, "vc_forged_wb", &["view_class", "status:deleted"], forged);
+    eng.recover(&store_caller, &cfg, Some(tmp.path()), &ViewRecoverReq::default()).unwrap();
+    let stray_after = store.node_get("task-stray-ws").unwrap().unwrap();
+    assert!(!stray_after.has_tag("view:workbench"));
+    assert!(stray_after.has_tag("view:workbench:custom"));
 }

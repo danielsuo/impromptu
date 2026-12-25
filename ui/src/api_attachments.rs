@@ -167,13 +167,9 @@ pub(crate) async fn handle_get_recent_attachments(
     };
     let sid = extract_blob_store_id(&q)?;
     let owner = caller.principal;
-    crate::server::run_conditional_json_for_store(
-        &s,
-        &method,
-        &hdrs,
-        auth.as_ref().map(|e| &e.0),
-        sid.as_deref(),
-        move |cfg, target| {
+    let own_s = owner.clone();
+    crate::rev_table::serve_attachments_cached(
+        &s, (&method, &hdrs, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), limit, &own_s), move |cfg, target| {
             let blobs = list_recent_blobs_for_owner(&target.store, &owner, limit)
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let items: Vec<_> =

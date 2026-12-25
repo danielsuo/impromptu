@@ -353,6 +353,22 @@ fn door_class_boundary_one_source_cap_tone_hint_and_imp_frame_rules() {
     let ok0 = verify_view_spec_json(&zero_src.to_string(), false).expect("0-source ViewSpec");
     assert_eq!(ok0.spec.actions["inspect"].door, DoorClass::Read);
 
+    let empty_src = json!({
+        "v": 1,
+        "title": "Explicit Empty",
+        "sources": {},
+        "atoms": [{ "kind": "text", "variant": "body", "template": "hi" }]
+    });
+    let empty_errs = verify_view_spec_json(&empty_src.to_string(), false).unwrap_err();
+    assert!(empty_errs.iter().any(|d| d.code == "empty_sources"), "{empty_errs:?}");
+
+    let dup_errs = verify_view_spec_json(
+        r#"{"v":1,"title":"Dup","sources":{"a":{"read":{"Nodes":{"tags":["task"],"limit":10}}},"a":{"read":{"Nodes":{"tags":["task"],"limit":10}}}},"atoms":[{"kind":"text","variant":"body","template":"hi"}]}"#,
+        false,
+    )
+    .unwrap_err();
+    assert!(dup_errs.iter().any(|d| d.code == "duplicate_source"), "{dup_errs:?}");
+
     let two_src = json!({
         "v": 1,
         "title": "Two Sources",
@@ -363,14 +379,38 @@ fn door_class_boundary_one_source_cap_tone_hint_and_imp_frame_rules() {
         "atoms": [{ "kind": "text", "variant": "body", "template": "hi" }]
     });
     let src_errs = verify_view_spec_json(&two_src.to_string(), false).unwrap_err();
-    let too_many = src_errs
+    assert!(src_errs.iter().any(|d| d.code == "unbounded_query"), "{src_errs:?}");
+    assert!(src_errs.iter().any(|d| d.code == "missing_source_capability"), "{src_errs:?}");
+
+    let mut sources = serde_json::Map::new();
+    for i in 0..8 {
+        sources.insert(
+            format!("s{i}"),
+            json!({ "capability": "state.read:task", "read": { "Nodes": { "tags": ["task"], "limit": 500 } } }),
+        );
+    }
+    let mut eight_src = json!({
+        "v": 1,
+        "title": "Eight Sources",
+        "capabilities": ["ui.read", "state.read:task"],
+        "sources": sources,
+        "atoms": [{ "kind": "text", "variant": "body", "template": "hi" }]
+    });
+    verify_view_spec_json(&eight_src.to_string(), false).expect("8 bounded scoped sources");
+    eight_src["sources"]["s8"] = json!({
+        "capability": "state.read:task",
+        "read": { "Nodes": { "tags": ["task"], "limit": 501 } }
+    });
+    let nine_errs = verify_view_spec_json(&eight_src.to_string(), false).unwrap_err();
+    let too_many = nine_errs
         .iter()
         .find(|d| d.code == "too_many_sources")
-        .unwrap_or_else(|| panic!("expected too_many_sources, got {src_errs:?}"));
+        .unwrap_or_else(|| panic!("expected too_many_sources, got {nine_errs:?}"));
     assert!(
         too_many.hint.as_deref().is_some_and(|h| h.contains("aggregator block")),
         "expected aggregator block hint: {too_many:?}"
     );
+    assert!(nine_errs.iter().any(|d| d.code == "limit_too_large"), "{nine_errs:?}");
 
     // ViewActionSpec rejects kebab-case and unknown door strings fail-closed.
     for bad_door in ["two-way", "one-way", "bogus"] {

@@ -1,12 +1,12 @@
 {
-  "asset_manifest_hash": "a756c0ef2742a59b",
+  "asset_manifest_hash": "06e169c46010c89a",
   "assets": {
     "ui/boot.css": {
-      "bytes": 8537,
-      "gzip_bytes": 2487,
+      "bytes": 8717,
+      "gzip_bytes": 2559,
       "mime": "text/css; charset=utf-8",
-      "sha16": "200af1c5c2c44c18",
-      "sha256": "200af1c5c2c44c189c23fd518601d194e5024926065737cc6c3ad59d94a1e91f"
+      "sha16": "dd1639a0beebf148",
+      "sha256": "dd1639a0beebf1488a01b45f88003883b3b780ed05b248dd8ef95badf3a94d4a"
     },
     "ui/boot.js": {
       "bytes": 67765,
@@ -163,11 +163,11 @@
       "sha256": "c93cfc8891a5dc30141076ff8445f48c20a7d4194b8d15808643e38eec9d2948"
     },
     "ui/components/dialog.js": {
-      "bytes": 9619,
-      "gzip_bytes": 3427,
+      "bytes": 8813,
+      "gzip_bytes": 3051,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "1452161a6c023a94",
-      "sha256": "1452161a6c023a94e92f0b137e1fbc4c50c8b4b4e2ae3659ec0a84e8847c3100"
+      "sha16": "978208e7b530ba08",
+      "sha256": "978208e7b530ba088fbbff3a96a2fdd714917633f971e04a370ec1d12495680b"
     },
     "ui/components/diff_view.css": {
       "bytes": 19573,
@@ -394,11 +394,11 @@
       "sha256": "46bb76da24e48d931cdac66fcde5f3f53fd84708efaf8f2dd547ec7e9e9e0003"
     },
     "ui/components/menu.js": {
-      "bytes": 16471,
-      "gzip_bytes": 5235,
+      "bytes": 15566,
+      "gzip_bytes": 4879,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "67ab7b916bfdca89",
-      "sha256": "67ab7b916bfdca89c4b68a420fd8496b6e385280a3e08008fef0633fc6575098"
+      "sha16": "468fd34671985d55",
+      "sha256": "468fd34671985d55444fa9b68ca1064456025ecde9ef0f3a01330291999bc5e2"
     },
     "ui/components/message.css": {
       "bytes": 14944,
@@ -478,11 +478,11 @@
       "sha256": "491a44bafe3b7d212df317c37824b0e1722280c5f5e7166afe8c70e303a0ba96"
     },
     "ui/components/omnibox_search.js": {
-      "bytes": 15129,
-      "gzip_bytes": 5827,
+      "bytes": 21448,
+      "gzip_bytes": 8264,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "4b423ee09f526a27",
-      "sha256": "4b423ee09f526a2766f76dfba672bc4177dcfafb888fd4a7ab3b1eec75785bef"
+      "sha16": "e37cbdfe84b94c1f",
+      "sha256": "e37cbdfe84b94c1fd5629f7a7f95d602160b5f727af7a82962b20acc7fc24d80"
     },
     "ui/components/pane.css": {
       "bytes": 7202,
@@ -513,18 +513,18 @@
       "sha256": "7474a4226fc08b4d227ecdb7d50c9682f450667e83e3755ee92dff6384a54be7"
     },
     "ui/components/popover.css": {
-      "bytes": 8792,
-      "gzip_bytes": 1834,
+      "bytes": 8822,
+      "gzip_bytes": 1838,
       "mime": "text/css; charset=utf-8",
-      "sha16": "b1bc1db9d187ea27",
-      "sha256": "b1bc1db9d187ea272d7933a83dbf088755f15129f226bb3f22ba7566276b8b66"
+      "sha16": "21a7bc4c6be1fcff",
+      "sha256": "21a7bc4c6be1fcffd605bdef01861a735c016094b21f868d7f86932aeec3e5c0"
     },
     "ui/components/popover.js": {
-      "bytes": 16143,
-      "gzip_bytes": 5371,
+      "bytes": 15216,
+      "gzip_bytes": 5002,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "8b83a14e645d0fd0",
-      "sha256": "8b83a14e645d0fd0f44b5342689c3da55169d93c7950fc06a84c85b29a31bc05"
+      "sha16": "8db7824efba05c49",
+      "sha256": "8db7824efba05c4914d5e25ed90e94cbf32402878ac27c9768f35849080bf746"
     },
     "ui/components/progress.css": {
       "bytes": 2760,
@@ -576,11 +576,11 @@
       "sha256": "247c088f861d879960cb15b8bf5989214172cce1843fd1829adca2b26f01bbd6"
     },
     "ui/components/scroll_helpers.js": {
-      "bytes": 27878,
-      "gzip_bytes": 9399,
+      "bytes": 28707,
+      "gzip_bytes": 9732,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "f0ece1b7a701b3e7",
-      "sha256": "f0ece1b7a701b3e7f31fd6fd0c048e19e9448a44329e352030d9e21a3ebc1706"
+      "sha16": "988bda68be6bd463",
+      "sha256": "988bda68be6bd46392ba796940d651e162b37d81317d62274e7eebd23270639c"
     },
     "ui/components/section.css": {
       "bytes": 5551,
@@ -800,11 +800,11 @@
       "sha256": "67596872a99ff2a874867f3971f728716d8a047eca866b2444df691ac968e0fa"
     },
     "ui/components/toast.js": {
-      "bytes": 14348,
-      "gzip_bytes": 5085,
+      "bytes": 13706,
+      "gzip_bytes": 4819,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "aaea43ae08d379bb",
-      "sha256": "aaea43ae08d379bb61cde2d69eb344ac80d1909c0d2eb9854b78ab65991ce9bf"
+      "sha16": "b412efe1304349e9",
+      "sha256": "b412efe1304349e9510de49118705fee38f64a8aa7f2ae5276be134d7a0dbbd8"
     },
     "ui/components/toolbar.css": {
       "bytes": 4888,
@@ -828,11 +828,11 @@
       "sha256": "f213274f7ab59f15d1e7356627d9e40c87b04ec5765c1817aab094457324e5d8"
     },
     "ui/components/tooltip.js": {
-      "bytes": 8270,
-      "gzip_bytes": 2748,
+      "bytes": 7758,
+      "gzip_bytes": 2517,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "c6b54e1196600c37",
-      "sha256": "c6b54e1196600c37e260ee7da51350d5abd09debc953b03c22ca22c2e1b9de0b"
+      "sha16": "0430f8c029801659",
+      "sha256": "0430f8c0298016593402acfd22b0323b31f00151486fd1467d5f08c4a35feb82"
     },
     "ui/core/dispatch.js": {
       "bytes": 10105,
@@ -877,11 +877,11 @@
       "sha256": "08b085c8d1117a44f0b4f92dd13518466b7427eb447e8a4220e90072b5844e62"
     },
     "ui/core/gesture.js": {
-      "bytes": 10238,
-      "gzip_bytes": 4456,
+      "bytes": 10611,
+      "gzip_bytes": 4561,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "06749b8e7e50e471",
-      "sha256": "06749b8e7e50e4714f43d9406a3d5551c74e7fc91162df407741b16c0f4ba7a1"
+      "sha16": "3366a56ae5b7ef4a",
+      "sha256": "3366a56ae5b7ef4abe5528189f549f80eeda1a045f769961ab8e5b2516f1e38e"
     },
     "ui/core/host/client.js": {
       "bytes": 9117,
@@ -891,11 +891,11 @@
       "sha256": "a0217db30ce6c4fec6b54165c3bb732fd67f54bbbaba608ea880fab2d9135c3d"
     },
     "ui/core/host/platform.js": {
-      "bytes": 7459,
-      "gzip_bytes": 3419,
+      "bytes": 7507,
+      "gzip_bytes": 3428,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "4ed31f3f89e05783",
-      "sha256": "4ed31f3f89e0578320fca71410c4304cc812bdcff9a660cb18034ea95eead0d2"
+      "sha16": "74033d46ca049313",
+      "sha256": "74033d46ca04931304dd085c0919dd2035b5e1b1189c4ec9679d2be305bc2c69"
     },
     "ui/core/host/sse_worker.js": {
       "bytes": 16487,
@@ -954,11 +954,11 @@
       "sha256": "c00af262b98523fc7211b6c428c4e2946010208cbbbb008e0cc41300d0109fd9"
     },
     "ui/core/mount.js": {
-      "bytes": 23884,
-      "gzip_bytes": 8857,
+      "bytes": 25862,
+      "gzip_bytes": 9518,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "d97bcb993c17f58b",
-      "sha256": "d97bcb993c17f58bb8ff3e98a15125befc9b367401e7e949aea347cd29e54d49"
+      "sha16": "229b95b87e91729a",
+      "sha256": "229b95b87e91729a8bb61ed682a5027bd7cdfa4feaecf63ba16f8f91d2bc3439"
     },
     "ui/core/plot_math.js": {
       "bytes": 11436,
@@ -1066,11 +1066,11 @@
       "sha256": "fcab7bf6ebabf7aedbd23bc46f8b03b3b920fb1bab00cab665a5c6cb3b0144a1"
     },
     "ui/theme/base.css": {
-      "bytes": 9372,
-      "gzip_bytes": 2716,
+      "bytes": 9611,
+      "gzip_bytes": 2790,
       "mime": "text/css; charset=utf-8",
-      "sha16": "bced5827ae7563e5",
-      "sha256": "bced5827ae7563e526f48d937cb2ad4d67e386a38759ffc6ea6ee1906b7eb71a"
+      "sha16": "67d6744201a0b422",
+      "sha256": "67d6744201a0b4223f398d6298b8ad9c2771c5a4d7fc458202164e302b8f02cb"
     },
     "ui/theme/index.css": {
       "bytes": 406,
@@ -1168,5 +1168,5 @@
   },
   "schema_version": 1,
   "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "a756c0ef2742a59b"
+  "ui_version": "06e169c46010c89a"
 }

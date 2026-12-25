@@ -1,4 +1,4 @@
-//! Paradigm-specific payload validators (`imp.view@1` `ViewSpec` + 12-atom UX gates,
+//! Paradigm-specific payload validators (`imp.view@1` `ViewSpec` + 15-atom UX gates,
 //! `imp.doc@1` `UiDocument`, `imp.markdown@1`, and `imp.frame@1`).
 
 use super::*;
@@ -9,6 +9,7 @@ pub struct SpecValidationMeta {
     pub has_write_actions: bool,
     pub has_one_way_actions: bool,
     pub store_ids: BTreeSet<String>,
+    pub query_scopes: BTreeSet<String>,
 }
 
 /// Validates an `imp.view@1` declarative `ViewSpec` (1:1 parity with `validate_view.py`).
@@ -113,7 +114,12 @@ pub fn validate_view_spec(
                         col.err(&pp, "invalid_type", "param definition must be an object", None);
                         continue;
                     };
-                    check_exact_keys(pdef, &["type", "default"], &["type"], &pp, col);
+                    check_exact_keys(pdef, &["type", "default", "url"], &["type"], &pp, col);
+                    if let Some(uv) = pdef.get("url").filter(|v| !v.is_null()) {
+                        if !uv.is_boolean() {
+                            col.err(format!("{pp}.url"), "invalid_type", "'url' must be a boolean", None);
+                        }
+                    }
                     match pdef.get("type").and_then(Value::as_str).and_then(parse_param_type) {
                         Some(pt) => {
                             if let Some(def) = pdef.get("default").filter(|v| !v.is_null()) {
@@ -141,6 +147,7 @@ pub fn validate_view_spec(
     }
 
     // Capabilities
+    let mut declared_caps = BTreeSet::new();
     if let Some(caps_val) = obj.get("capabilities") {
         match caps_val.as_array() {
             Some(arr) => {
@@ -150,6 +157,7 @@ pub fn validate_view_spec(
                         col.err(&cp, "invalid_type", "capability entry must be a string", None);
                         continue;
                     };
+                    declared_caps.insert(cap.trim().to_string());
                     if is_denied_surface_capability(cap) {
                         col.err(
                             &cp,
@@ -176,12 +184,19 @@ pub fn validate_view_spec(
         }
     }
 
-    // Sources (`MAX_VIEW_SOURCES = 1`, `OD-6(A)`)
+    // Sources (bounded `1..=MAX_VIEW_SOURCES` when declared; omit for static views)
     let mut source_names = BTreeSet::new();
     if let Some(sources_val) = obj.get("sources") {
         match sources_val.as_object() {
             Some(smap) => {
-                if smap.len() > MAX_VIEW_SOURCES {
+                if smap.is_empty() {
+                    col.err(
+                        format!("{path}.sources"),
+                        "empty_sources",
+                        format!("explicit ViewSpec 'sources' must declare 1..={MAX_VIEW_SOURCES} sources"),
+                        Some("Omit 'sources' for static text/glance views, or declare at least 1 source."),
+                    );
+                } else if smap.len() > MAX_VIEW_SOURCES {
                     col.err(
                         format!("{path}.sources"),
                         "too_many_sources",
@@ -189,9 +204,10 @@ pub fn validate_view_spec(
                             "ViewSpec declares {} sources; maximum is {MAX_VIEW_SOURCES}",
                             smap.len()
                         ),
-                        Some("Compose multiple single-source ViewInstances or use imp.doc@1."),
+                        Some("Keep at most 8 bounded sources per ViewSpec, or use an aggregator block / imp.doc@1."),
                     );
                 }
+                let multi_source = smap.len() > 1;
                 for (sname, sdef_val) in smap {
                     let sp = format!("{path}.sources.{sname}");
                     if !is_valid_ident(sname) {
@@ -205,7 +221,7 @@ pub fn validate_view_spec(
                     };
                     check_exact_keys(
                         sdef,
-                        &["read", "rpc", "store_id", "where", "sort"],
+                        &["read", "rpc", "capability", "store_id", "where", "sort"],
                         &[],
                         &sp,
                         col,
@@ -241,8 +257,9 @@ pub fn validate_view_spec(
                             None,
                         ),
                         (Some(r), None) => validate_store_read(r, &format!("{sp}.read"), false, col),
-                        (None, Some(rpc)) => validate_rpc_source(rpc, &format!("{sp}.rpc"), tainted, col),
+                        (None, Some(rpc)) => validate_rpc_source(rpc, &format!("{sp}.rpc"), tainted, multi_source, col),
                     }
+                    containers::validate_source_capability(sname, sdef, &declared_caps, multi_source, &sp, col);
                     if let Some(w_val) = sdef.get("where") {
                         match w_val.as_array() {
                             Some(clauses) => {
@@ -387,44 +404,38 @@ pub fn validate_view_spec(
         }
     }
 
-    // Atoms (12-atom vocabulary + dashboard UX lint rules)
+    // Atoms (15-atom vocabulary + dashboard UX lint rules)
     let mut gated_one_way = BTreeSet::new();
     let mut kpis_by_region: BTreeMap<String, usize> = BTreeMap::new();
     let mut primary_btns_by_region: BTreeMap<String, usize> = BTreeMap::new();
     let mut primary_focal_count = 0usize;
     let mut seen_atom_ids = BTreeSet::new();
+    let mut total_atoms = 0usize;
 
     match obj.get("atoms").and_then(Value::as_array) {
         Some(atoms) if !atoms.is_empty() => {
-            if atoms.len() > MAX_VIEW_ATOMS {
+            let mut scan_ctx = AtomScanCtx {
+                sources: &source_names,
+                params: &param_names,
+                action_doors: &action_doors,
+                one_way_actions: &one_way_actions,
+                gated_one_way: &mut gated_one_way,
+                kpis_by_region: &mut kpis_by_region,
+                primary_btns_by_region: &mut primary_btns_by_region,
+                primary_focal_count: &mut primary_focal_count,
+                seen_atom_ids: &mut seen_atom_ids,
+                total_atoms: &mut total_atoms,
+                depth: 1,
+                section_depth: 0,
+                region_scope: String::new(),
+            };
+            containers::validate_atom_list(atoms, &format!("{path}.atoms"), &mut scan_ctx, col);
+            if total_atoms > MAX_VIEW_ATOMS {
                 col.err(
                     format!("{path}.atoms"),
                     "too_many_atoms",
-                    format!("ViewSpec declares {} atoms; maximum is {MAX_VIEW_ATOMS}", atoms.len()),
+                    format!("ViewSpec declares {total_atoms} atoms; maximum is {MAX_VIEW_ATOMS}"),
                     None,
-                );
-            }
-            for (idx, aval) in atoms.iter().enumerate() {
-                let ap = format!("{path}.atoms[{idx}]");
-                let Some(atom) = aval.as_object() else {
-                    col.err(&ap, "invalid_type", "atom must be an object", None);
-                    continue;
-                };
-                validate_view_atom(
-                    atom,
-                    &ap,
-                    AtomScanCtx {
-                        sources: &source_names,
-                        params: &param_names,
-                        action_doors: &action_doors,
-                        one_way_actions: &one_way_actions,
-                        gated_one_way: &mut gated_one_way,
-                        kpis_by_region: &mut kpis_by_region,
-                        primary_btns_by_region: &mut primary_btns_by_region,
-                        primary_focal_count: &mut primary_focal_count,
-                        seen_atom_ids: &mut seen_atom_ids,
-                    },
-                    col,
                 );
             }
         }
@@ -477,7 +488,7 @@ pub fn validate_view_spec(
     meta
 }
 
-fn validate_confirm_object(val: Option<&Value>, path: &str, col: &mut Collector) {
+pub(super) fn validate_confirm_object(val: Option<&Value>, path: &str, col: &mut Collector) {
     let Some(cfm) = val.and_then(Value::as_object) else {
         col.err(
             path,
@@ -506,16 +517,20 @@ fn validate_confirm_object(val: Option<&Value>, path: &str, col: &mut Collector)
     }
 }
 
-struct AtomScanCtx<'a> {
-    sources: &'a BTreeSet<String>,
-    params: &'a BTreeSet<String>,
-    action_doors: &'a BTreeMap<String, String>,
-    one_way_actions: &'a BTreeSet<String>,
-    gated_one_way: &'a mut BTreeSet<String>,
-    kpis_by_region: &'a mut BTreeMap<String, usize>,
-    primary_btns_by_region: &'a mut BTreeMap<String, usize>,
-    primary_focal_count: &'a mut usize,
-    seen_atom_ids: &'a mut BTreeSet<String>,
+pub(super) struct AtomScanCtx<'a> {
+    pub(super) sources: &'a BTreeSet<String>,
+    pub(super) params: &'a BTreeSet<String>,
+    pub(super) action_doors: &'a BTreeMap<String, String>,
+    pub(super) one_way_actions: &'a BTreeSet<String>,
+    pub(super) gated_one_way: &'a mut BTreeSet<String>,
+    pub(super) kpis_by_region: &'a mut BTreeMap<String, usize>,
+    pub(super) primary_btns_by_region: &'a mut BTreeMap<String, usize>,
+    pub(super) primary_focal_count: &'a mut usize,
+    pub(super) seen_atom_ids: &'a mut BTreeSet<String>,
+    pub(super) total_atoms: &'a mut usize,
+    pub(super) depth: usize,
+    pub(super) section_depth: usize,
+    pub(super) region_scope: String,
 }
 
 fn require_declared_source(
@@ -538,10 +553,10 @@ fn require_declared_source(
     }
 }
 
-fn validate_view_atom(
+pub(super) fn validate_view_atom(
     atom: &Map<String, Value>,
     ap: &str,
-    ctx: AtomScanCtx<'_>,
+    ctx: &mut AtomScanCtx<'_>,
     col: &mut Collector,
 ) {
     let reg_key = match atom.get("region").filter(|v| !v.is_null()) {
@@ -554,6 +569,7 @@ fn validate_view_atom(
         },
         None => "main".into(),
     };
+    let reg_key = if ctx.region_scope.is_empty() { reg_key } else { ctx.region_scope.clone() };
     if let Some(aid_val) = atom.get("id").filter(|v| !v.is_null()) {
         match aid_val.as_str() {
             Some(aid) if is_valid_ident(aid) => {
@@ -1039,7 +1055,7 @@ fn validate_view_atom(
                     };
                     check_exact_keys(
                         fm,
-                        &["param", "label", "options", "from_source_field"],
+                        &["param", "label", "options", "source", "from_source_field"],
                         &["param", "label"],
                         &fp,
                         col,
@@ -1048,6 +1064,9 @@ fn validate_view_atom(
                         col.err(format!("{fp}.param"), "unknown_param", "unknown filter param", None);
                     }
                     require_non_empty_str(fm, "label", &fp, "empty_field", col);
+                    if fm.get("source").filter(|v| !v.is_null()).is_some() {
+                        require_declared_source(fm, &fp, ctx.sources, col);
+                    }
                     if let Some(fsf) = fm.get("from_source_field").filter(|v| !v.is_null()) {
                         check_binding_path(Some(fsf), &format!("{fp}.from_source_field"), ctx.params, col);
                     }
@@ -1057,11 +1076,27 @@ fn validate_view_atom(
         "text" => {
             check_exact_keys(
                 atom,
-                &["kind", "id", "region", "variant", "template", "title", "tone"],
+                &["kind", "id", "region", "variant", "template", "title", "tone", "source", "value_path"],
                 &["kind", "variant", "template"],
                 ap,
                 col,
             );
+            match (
+                atom.get("source").filter(|v| !v.is_null()),
+                atom.get("value_path").filter(|v| !v.is_null()),
+            ) {
+                (Some(_), Some(vp)) => {
+                    require_declared_source(atom, ap, ctx.sources, col);
+                    check_binding_path(Some(vp), &format!("{ap}.value_path"), ctx.params, col);
+                }
+                (Some(_), None) | (None, Some(_)) => col.err(
+                    ap,
+                    "missing_binding",
+                    "text atom must specify both 'source' and 'value_path' together",
+                    None,
+                ),
+                (None, None) => {}
+            }
             if !atom
                 .get("variant")
                 .and_then(Value::as_str)
@@ -1154,6 +1189,7 @@ fn validate_view_atom(
                 ),
             }
         }
+        _ if containers::validate_container_atom(kind, atom, ap, &reg_key, ctx, col) => {}
         _ => col.err(
             format!("{ap}.kind"),
             "schema_error",
@@ -1161,937 +1197,6 @@ fn validate_view_atom(
             None,
         ),
     }
-}
-
-struct ModeLimits {
-    max_bytes: usize,
-    max_nodes: usize,
-    max_depth: usize,
-    max_queries: usize,
-    denied_tags: &'static [&'static str],
-}
-
-fn mount_mode_limits(mode: MountMode) -> ModeLimits {
-    match mode {
-        MountMode::Inline => ModeLimits {
-            max_bytes: 32_768,
-            max_nodes: 64,
-            max_depth: 8,
-            max_queries: 4,
-            denied_tags: &[
-                "imp-shell",
-                "imp-pane",
-                "imp-split",
-                "imp-grid",
-                "imp-frame",
-                "imp-confirm-gate",
-            ],
-        },
-        MountMode::Widget => ModeLimits {
-            max_bytes: 98_304,
-            max_nodes: 256,
-            max_depth: 12,
-            max_queries: 12,
-            denied_tags: &["imp-shell", "imp-pane", "imp-frame", "imp-confirm-gate"],
-        },
-        MountMode::Layout => ModeLimits {
-            max_bytes: 262_144,
-            max_nodes: 1024,
-            max_depth: 16,
-            max_queries: 24,
-            denied_tags: &["imp-frame", "imp-confirm-gate"],
-        },
-    }
-}
-
-fn is_valid_doc_node_id(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_NODE_ID_LEN
-        && !is_proto_segment(raw)
-        && bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn is_valid_doc_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= MAX_DOC_ID_LEN
-        && !is_proto_segment(raw)
-        && raw.split('.').all(is_valid_doc_node_id)
-}
-
-fn is_valid_command_id(raw: &str) -> bool {
-    if is_proto_segment(raw) || matches!(raw, "ui.inspect" | "ui.act" | "ui.call") {
-        return false;
-    }
-    let segs: Vec<&str> = raw.split('.').collect();
-    if segs.len() < 2 {
-        return false;
-    }
-    for seg in &segs {
-        let bytes = seg.as_bytes();
-        if bytes.is_empty()
-            || is_proto_segment(seg)
-            || !bytes[0].is_ascii_lowercase()
-            || !bytes[1..]
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-        {
-            return false;
-        }
-    }
-    let tool_len = raw.len() + (segs.len() - 1);
-    (2..=64).contains(&tool_len)
-}
-
-fn is_valid_doc_prop_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    if bytes.is_empty()
-        || is_proto_segment(key)
-        || !bytes[0].is_ascii_alphabetic()
-        || !bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return false;
-    }
-    let low = key.to_ascii_lowercase();
-    if low.len() > 2
-        && low.starts_with("on")
-        && low.as_bytes()[2..].iter().all(u8::is_ascii_alphabetic)
-    {
-        return false;
-    }
-    !DISALLOWED_PROP_KEYS.contains(&low.as_str())
-}
-
-fn has_non_empty_doc_prop(props: Option<&Map<String, Value>>, key: &str) -> bool {
-    props
-        .and_then(|m| m.get(key))
-        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
-}
-
-/// Validates an `imp.doc@1` declarative `UiDocument` against `MountMode`, sandbox, taint, and UX rules.
-pub fn validate_ui_document(
-    doc: &Value,
-    path: &str,
-    mode: MountMode,
-    tainted_override: bool,
-    sandboxed: bool,
-    col: &mut Collector,
-) -> SpecValidationMeta {
-    let mut meta = SpecValidationMeta {
-        tainted: tainted_override,
-        ..Default::default()
-    };
-    let Some(obj) = doc.as_object() else {
-        col.err(path, "E_INVALID_DOC", "UiDocument must be a JSON object", None);
-        return meta;
-    };
-    let limits = mount_mode_limits(mode);
-    let byte_len = canonical_json_bytes(doc).len();
-    if byte_len > limits.max_bytes {
-        col.err(
-            path,
-            "E_SIZE_LIMIT",
-            format!(
-                "UiDocument {byte_len} B exceeds '{}' mode cap {} B",
-                mode.as_str(),
-                limits.max_bytes
-            ),
-            None,
-        );
-    }
-    scan_tree(doc, path, 0, 48, false, false, col);
-    check_exact_keys(
-        obj,
-        &[
-            "schemaVersion",
-            "id",
-            "title",
-            "capabilities",
-            "queries",
-            "form",
-            "params",
-            "commands",
-            "root",
-            "nodes",
-        ],
-        &["schemaVersion", "id", "root"],
-        path,
-        col,
-    );
-    if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        col.err(format!("{path}.schemaVersion"), "E_INVALID_DOC", "schemaVersion must be 1", None);
-    }
-    if !obj.get("id").and_then(Value::as_str).is_some_and(is_valid_doc_id) {
-        col.err(format!("{path}.id"), "E_INVALID_DOC", "invalid UiDocument id", None);
-    }
-    if let Some(caps_val) = obj.get("capabilities").filter(|v| !v.is_null()) {
-        match serde_json::from_value::<ViewCapabilityManifest>(caps_val.clone()) {
-            Ok(mf) => {
-                meta.tainted = validate_capability_manifest(
-                    &mf,
-                    &format!("{path}.capabilities"),
-                    meta.tainted,
-                    sandboxed,
-                    col,
-                );
-            }
-            Err(e) => col.err(
-                format!("{path}.capabilities"),
-                "invalid_type",
-                format!("invalid capabilities: {e}"),
-                None,
-            ),
-        }
-    }
-    if let Some(queries_val) = obj.get("queries") {
-        match queries_val.as_object() {
-            Some(qmap) => {
-                if qmap.len() > limits.max_queries {
-                    col.err(
-                        format!("{path}.queries"),
-                        "E_SIZE_LIMIT",
-                        format!("query count {} exceeds cap {}", qmap.len(), limits.max_queries),
-                        None,
-                    );
-                }
-                for (qname, qval) in qmap {
-                    let qp = format!("{path}.queries.{qname}");
-                    if !is_valid_ident(qname) {
-                        col.err(&qp, "invalid_identifier", format!("invalid query key '{qname}'"), None);
-                    }
-                    if let Some(qm) = qval.as_object() {
-                        if let Some(sid) = qm.get("store_id").or_else(|| qm.get("storeId")).filter(|v| !v.is_null()) {
-                            match sid.as_str() {
-                                Some(s) if is_valid_ident(s) => {
-                                    meta.store_ids.insert(s.to_string());
-                                }
-                                _ => col.err(format!("{qp}.store_id"), "invalid_identifier", "invalid query store_id", None),
-                            }
-                        } else {
-                            meta.store_ids.insert("primary".into());
-                        }
-                        if let Some(read) = qm.get("read") {
-                            validate_store_read(read, &format!("{qp}.read"), false, col);
-                        } else if matches!(
-                            qm.get("kind").and_then(Value::as_str),
-                            Some("nodes" | "table" | "events" | "node_tag_entries")
-                        ) {
-                            check_bounded_limit(qm.get("limit"), &format!("{qp}.limit"), MAX_QUERY_LIMIT, col);
-                        }
-                    } else {
-                        col.err(&qp, "invalid_type", "query definition must be an object", None);
-                    }
-                }
-            }
-            None => col.err(format!("{path}.queries"), "invalid_type", "'queries' must be an object", None),
-        }
-    }
-    if let Some(cmds_val) = obj.get("commands") {
-        validate_doc_commands(cmds_val, path, &mut meta, col);
-    }
-
-    let mut graph = DocGraphCtx {
-        mode,
-        limits: &limits,
-        nodes: BTreeMap::new(),
-        tmpl_depths: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-        memo: BTreeMap::new(),
-    };
-    if let Some(nodes_val) = obj.get("nodes") {
-        match nodes_val.as_array() {
-            Some(arr) => {
-                for (ni, nval) in arr.iter().enumerate() {
-                    register_doc_node(nval, &format!("{path}.nodes[{ni}]"), 1, &mut graph, col);
-                }
-            }
-            None => col.err(
-                format!("{path}.nodes"),
-                "E_INVALID_DOC",
-                "'nodes' must be an array",
-                None,
-            ),
-        }
-    }
-    let root_id = match obj.get("root") {
-        Some(Value::String(rid)) => Some(rid.clone()),
-        Some(root @ Value::Object(rm)) => {
-            register_doc_node(root, &format!("{path}.root"), 1, &mut graph, col);
-            rm.get("id").and_then(Value::as_str).map(str::to_string)
-        }
-        Some(_) => {
-            col.err(
-                format!("{path}.root"),
-                "E_INVALID_DOC",
-                "root must be a node object or root node id string",
-                None,
-            );
-            None
-        }
-        None => None,
-    };
-    if let Some(ref rid) = root_id {
-        if !graph.nodes.contains_key(rid) {
-            col.err(
-                format!("{path}.root"),
-                "E_DANGLING_CHILD",
-                format!("missing root node '{rid}'"),
-                None,
-            );
-        } else {
-            walk_doc_dag(rid, 1, path, &mut graph, col);
-        }
-    }
-    let all_ids: Vec<String> = graph.nodes.keys().cloned().collect();
-    for nid in all_ids {
-        if !graph.memo.contains_key(&nid) {
-            walk_doc_dag(&nid, 1, path, &mut graph, col);
-        }
-    }
-    meta
-}
-
-fn validate_doc_commands(
-    cmds_val: &Value,
-    path: &str,
-    meta: &mut SpecValidationMeta,
-    col: &mut Collector,
-) {
-    let Some(arr) = cmds_val.as_array() else {
-        col.err(
-            format!("{path}.commands"),
-            "E_INVALID_DOC",
-            "'commands' must be an array",
-            None,
-        );
-        return;
-    };
-    let mut seen_cmds = BTreeSet::new();
-    for (ci, cval) in arr.iter().enumerate() {
-        let cp = format!("{path}.commands[{ci}]");
-        let Some(cm) = cval.as_object() else {
-            col.err(&cp, "E_INVALID_DOC", "command must be an object", None);
-            continue;
-        };
-        check_exact_keys(
-            cm,
-            &[
-                "id",
-                "title",
-                "description",
-                "door",
-                "capabilities",
-                "argsSchema",
-                "op",
-                "confirm",
-            ],
-            &["id", "title", "description", "door", "capabilities", "op"],
-            &cp,
-            col,
-        );
-        let cid = cm.get("id").and_then(Value::as_str).unwrap_or("");
-        if !is_valid_command_id(cid) {
-            col.err(
-                format!("{cp}.id"),
-                "E_INVALID_DOC",
-                format!("invalid command id '{cid}'"),
-                None,
-            );
-        } else if !seen_cmds.insert(cid.to_string()) {
-            col.err(
-                format!("{cp}.id"),
-                "E_DUPLICATE_ID",
-                format!("duplicate command id '{cid}'"),
-                None,
-            );
-        }
-        require_non_empty_str(cm, "title", &cp, "empty_field", col);
-        match cm.get("description").and_then(Value::as_str) {
-            Some(desc) if !desc.trim().is_empty() => {
-                if desc.encode_utf16().count() > 200
-                    || desc.chars().any(|c| (c as u32) <= 0x1f || (c as u32) == 0x7f)
-                {
-                    col.err(
-                        format!("{cp}.description"),
-                        "E_INVALID_DOC",
-                        "description exceeds 200 UTF-16 units or has control chars",
-                        None,
-                    );
-                }
-            }
-            _ => col.err(
-                format!("{cp}.description"),
-                "empty_field",
-                "command description is required",
-                None,
-            ),
-        }
-        if let Some(schema) = cm.get("argsSchema") {
-            if !schema.is_object() {
-                col.err(
-                    format!("{cp}.argsSchema"),
-                    "E_INVALID_DOC",
-                    "command argsSchema must be an object",
-                    None,
-                );
-            }
-        }
-        let door = cm.get("door").and_then(Value::as_str).unwrap_or("");
-        if !matches!(door, "read" | "two-way" | "one-way") {
-            col.err(
-                format!("{cp}.door"),
-                "E_INVALID_DOC",
-                format!(
-                    "UiDocument command door '{door}' must be kebab-case: 'read', 'two-way', or 'one-way'"
-                ),
-                None,
-            );
-        } else if door != "read" {
-            meta.has_write_actions = true;
-            if meta.tainted {
-                col.err(
-                    format!("{cp}.door"),
-                    ERR_TAINT_BLOCKED,
-                    format!(
-                        "command '{cid}' with door '{door}' is blocked on tainted / Ring 3b UiDocument"
-                    ),
-                    None,
-                );
-            }
-        }
-        let mut ccaps: Vec<&str> = Vec::new();
-        match cm.get("capabilities").and_then(Value::as_array) {
-            Some(raw_caps) if raw_caps.iter().all(Value::is_string) => {
-                for cap in raw_caps.iter().filter_map(Value::as_str) {
-                    ccaps.push(cap);
-                    if !is_valid_ui_capability(cap)
-                        || DISALLOWED_CMD_CAPS.contains(&cap)
-                        || cap.ends_with(":*")
-                        || (door == "read"
-                            && !is_taint_safe_ui_capability(cap)
-                            && !cap.starts_with("plugin.action:"))
-                    {
-                        col.err(
-                            format!("{cp}.capabilities"),
-                            ERR_CAPABILITY_DENIED,
-                            format!("disallowed capability '{cap}' on '{cid}'"),
-                            None,
-                        );
-                    } else if meta.tainted && !is_taint_safe_ui_capability(cap) {
-                        col.err(
-                            format!("{cp}.capabilities"),
-                            ERR_TAINT_BLOCKED,
-                            format!("capability '{cap}' blocked on tainted command '{cid}'"),
-                            None,
-                        );
-                    }
-                }
-            }
-            _ => col.err(
-                format!("{cp}.capabilities"),
-                "E_INVALID_DOC",
-                "command capabilities must be a string array",
-                None,
-            ),
-        }
-        match cm.get("op").and_then(Value::as_object) {
-            Some(op) if !op.is_empty() => {
-                if let Some(call_val) = op.get("call") {
-                    let call_obj = call_val.as_object();
-                    let method = call_obj
-                        .and_then(|c| c.get("method"))
-                        .and_then(Value::as_str)
-                        .filter(|m| !m.trim().is_empty());
-                    if op.len() != 1 || method.is_none() {
-                        col.err(
-                            format!("{cp}.op.call"),
-                            "E_INVALID_DOC",
-                            "op.call must be sole key with non-empty 'method'",
-                            None,
-                        );
-                    } else if let Some(method) = method {
-                        let want = format!("plugin.action:{method}");
-                        if meta.tainted {
-                            col.err(
-                                format!("{cp}.op.call"),
-                                ERR_TAINT_BLOCKED,
-                                format!("op.call is blocked on tainted command '{cid}'"),
-                                None,
-                            );
-                        }
-                        if !is_valid_ui_capability(&want)
-                            || want.ends_with(":*")
-                            || !ccaps.contains(&want.as_str())
-                        {
-                            col.err(
-                                format!("{cp}.capabilities"),
-                                ERR_CAPABILITY_DENIED,
-                                format!("command '{cid}' missing '{want}'"),
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            _ => col.err(
-                format!("{cp}.op"),
-                "E_INVALID_DOC",
-                "command op must be a non-empty object",
-                None,
-            ),
-        }
-        if door == "one-way" {
-            meta.has_one_way_actions = true;
-            let cpath = format!("{cp}.confirm");
-            match cm.get("confirm").and_then(Value::as_object) {
-                Some(cfm) => {
-                    require_non_empty_str(cfm, "title", &cpath, "empty_field", col);
-                    require_non_empty_str(cfm, "summary", &cpath, "empty_field", col);
-                }
-                None => col.err(
-                    cpath,
-                    "missing_confirm",
-                    format!("one-way command '{cid}' must declare confirm intent ({{ title, summary }})"),
-                    None,
-                ),
-            }
-        } else if let Some(cfm) = cm.get("confirm") {
-            if !cfm.is_object() {
-                col.err(
-                    format!("{cp}.confirm"),
-                    "E_INVALID_DOC",
-                    "command confirm must be an object",
-                    None,
-                );
-            }
-        }
-    }
-}
-
-struct DocGraphCtx<'a> {
-    mode: MountMode,
-    limits: &'a ModeLimits,
-    nodes: BTreeMap<String, &'a Map<String, Value>>,
-    tmpl_depths: BTreeMap<String, usize>,
-    visiting: BTreeSet<String>,
-    memo: BTreeMap<String, usize>,
-}
-
-fn validate_doc_node_common(
-    node: &Map<String, Value>,
-    npath: &str,
-    tmpl_depth: usize,
-    mode: MountMode,
-    limits: &ModeLimits,
-    col: &mut Collector,
-) -> usize {
-    check_exact_keys(
-        node,
-        &[
-            "id", "tag", "slot", "props", "bind", "on", "when", "skeleton", "each", "children",
-            "childIds",
-        ],
-        &["id", "tag"],
-        npath,
-        col,
-    );
-    if !node
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(is_valid_doc_node_id)
-    {
-        let raw = node.get("id").and_then(Value::as_str).unwrap_or("");
-        col.err(
-            format!("{npath}.id"),
-            "E_INVALID_DOC",
-            format!("invalid node id '{raw}'"),
-            None,
-        );
-    }
-    let has_children = node.get("children").is_some_and(|v| !v.is_null());
-    let has_child_ids = node.get("childIds").is_some_and(|v| !v.is_null());
-    if has_children && has_child_ids {
-        col.err(
-            npath,
-            "E_INVALID_DOC",
-            "node cannot specify both 'children' and 'childIds'",
-            None,
-        );
-    }
-    if let Some(children) = node.get("children").filter(|v| !v.is_null()) {
-        if !children.is_array() {
-            col.err(
-                format!("{npath}.children"),
-                "E_INVALID_DOC",
-                "children must be an array",
-                None,
-            );
-        }
-    }
-    if let Some(cids) = node.get("childIds").filter(|v| !v.is_null()) {
-        match cids.as_array() {
-            Some(arr)
-                if arr
-                    .iter()
-                    .all(|v| v.as_str().is_some_and(is_valid_doc_node_id)) => {}
-            _ => col.err(
-                format!("{npath}.childIds"),
-                "E_INVALID_DOC",
-                "childIds must be an array of valid node id strings",
-                None,
-            ),
-        }
-    }
-    if let Some(slot) = node.get("slot").filter(|v| !v.is_null()) {
-        if slot.as_str().is_none_or(is_proto_segment) {
-            col.err(
-                format!("{npath}.slot"),
-                "E_INVALID_DOC",
-                "slot must be a non-prototype string",
-                None,
-            );
-        }
-    }
-    let tag = node.get("tag").and_then(Value::as_str).unwrap_or("");
-    if limits.denied_tags.contains(&tag) || !KNOWN_IMP_TAGS.contains(&tag) {
-        col.err(
-            format!("{npath}.tag"),
-            "E_DISALLOWED_TAG",
-            format!("tag '{tag}' is disallowed or unknown in '{}' mode", mode.as_str()),
-            None,
-        );
-    }
-    let props = match node.get("props") {
-        None => None,
-        Some(Value::Object(pm)) => {
-            for pk in pm.keys() {
-                if !is_valid_doc_prop_key(pk) {
-                    col.err(
-                        format!("{npath}.props.{pk}"),
-                        "E_INVALID_DOC",
-                        format!("disallowed prop key '{pk}'"),
-                        None,
-                    );
-                }
-            }
-            Some(pm)
-        }
-        Some(_) => {
-            col.err(
-                format!("{npath}.props"),
-                "E_INVALID_DOC",
-                "props must be an object",
-                None,
-            );
-            None
-        }
-    };
-    match tag {
-        "imp-kpi" => {
-            if !has_non_empty_doc_prop(props, "label") {
-                col.err(
-                    format!("{npath}.props.label"),
-                    "empty_field",
-                    "<imp-kpi> requires non-empty label",
-                    None,
-                );
-            }
-            if !has_non_empty_doc_prop(props, "unit") {
-                col.err(
-                    format!("{npath}.props.unit"),
-                    "missing_unit",
-                    "<imp-kpi> requires explicit unit",
-                    None,
-                );
-            }
-        }
-        "imp-plot" => {
-            if !has_non_empty_doc_prop(props, "title") {
-                col.err(
-                    format!("{npath}.props.title"),
-                    "empty_field",
-                    "<imp-plot> requires non-empty title",
-                    None,
-                );
-            }
-        }
-        "imp-table"
-            if !has_non_empty_doc_prop(props, "empty-label")
-                && !has_non_empty_doc_prop(props, "emptyLabel") =>
-        {
-            col.err(
-                format!("{npath}.props.emptyLabel"),
-                "missing_empty_label",
-                "<imp-table> requires empty-label/emptyLabel",
-                None,
-            );
-        }
-        _ => {}
-    }
-    if let Some(bind) = node.get("bind").filter(|v| !v.is_null()) {
-        let valid = bind.as_object().is_some_and(|b| {
-            matches!(
-                b.get("scope").and_then(Value::as_str),
-                Some("form" | "param" | "local")
-            ) && b
-                .get("key")
-                .and_then(Value::as_str)
-                .is_some_and(|k| !k.trim().is_empty())
-        });
-        if !valid {
-            col.err(
-                format!("{npath}.bind"),
-                "E_INVALID_BINDING",
-                "bind requires scope in form|param|local and non-empty key",
-                None,
-            );
-        }
-    }
-    if let Some(on_val) = node.get("on").filter(|v| !v.is_null()) {
-        if !on_val.is_object() {
-            col.err(
-                format!("{npath}.on"),
-                "E_INVALID_BINDING",
-                "on must be an object",
-                None,
-            );
-        }
-    }
-    if let Some(each) = node.get("each").filter(|v| !v.is_null()) {
-        match each
-            .as_object()
-            .filter(|e| e.contains_key("source"))
-            .and_then(|e| e.get("template").and_then(Value::as_object))
-        {
-            Some(tmpl) => {
-                return measure_doc_template(
-                    tmpl,
-                    &format!("{npath}.each.template"),
-                    tmpl_depth + 1,
-                    mode,
-                    limits,
-                    col,
-                )
-                .saturating_sub(tmpl_depth);
-            }
-            None => col.err(
-                format!("{npath}.each"),
-                "E_INVALID_BINDING",
-                "each requires source and template node",
-                None,
-            ),
-        }
-    }
-    0
-}
-
-fn measure_doc_template(
-    tmpl: &Map<String, Value>,
-    tpath: &str,
-    depth: usize,
-    mode: MountMode,
-    limits: &ModeLimits,
-    col: &mut Collector,
-) -> usize {
-    if depth > limits.max_depth {
-        col.err(
-            tpath,
-            "E_MAX_DEPTH",
-            format!("template exceeds '{}' max depth {}", mode.as_str(), limits.max_depth),
-            None,
-        );
-        return depth;
-    }
-    let sub_extra = validate_doc_node_common(tmpl, tpath, depth, mode, limits, col);
-    let mut best = depth + sub_extra;
-    if let Some(children) = tmpl.get("children").and_then(Value::as_array) {
-        for (ci, ch) in children.iter().enumerate() {
-            if let Some(cm) = ch.as_object() {
-                best = best.max(measure_doc_template(
-                    cm,
-                    &format!("{tpath}.children[{ci}]"),
-                    depth + 1,
-                    mode,
-                    limits,
-                    col,
-                ));
-            } else {
-                col.err(
-                    format!("{tpath}.children[{ci}]"),
-                    "E_INVALID_DOC",
-                    "node must be an object",
-                    None,
-                );
-            }
-        }
-    }
-    best
-}
-
-fn register_doc_node<'a>(
-    node_val: &'a Value,
-    npath: &str,
-    inline_depth: usize,
-    graph: &mut DocGraphCtx<'a>,
-    col: &mut Collector,
-) {
-    if inline_depth > 64 {
-        col.err(
-            npath,
-            "E_MAX_DEPTH",
-            format!(
-                "node depth exceeds '{}' max depth {}",
-                graph.mode.as_str(),
-                graph.limits.max_depth
-            ),
-            None,
-        );
-        return;
-    }
-    let Some(node) = node_val.as_object() else {
-        col.err(npath, "E_INVALID_DOC", "node must be an object", None);
-        return;
-    };
-    let extra = validate_doc_node_common(node, npath, 0, graph.mode, graph.limits, col);
-    let nid_opt = node.get("id").and_then(Value::as_str);
-    if let Some(nid) = nid_opt {
-        if graph.nodes.contains_key(nid) {
-            col.err(
-                format!("{npath}.id"),
-                "E_DUPLICATE_ID",
-                format!("duplicate node id '{nid}'"),
-                None,
-            );
-            return;
-        }
-        if graph.nodes.len() + 1 > graph.limits.max_nodes {
-            col.err(
-                npath,
-                "E_MAX_NODES",
-                format!(
-                    "node count exceeds '{}' cap {}",
-                    graph.mode.as_str(),
-                    graph.limits.max_nodes
-                ),
-                None,
-            );
-            return;
-        }
-        graph.nodes.insert(nid.to_string(), node);
-        graph.tmpl_depths.insert(nid.to_string(), extra);
-    }
-    if let Some(children) = node.get("children").and_then(Value::as_array) {
-        let kpi_children = children
-            .iter()
-            .filter(|ch| ch.get("tag").and_then(Value::as_str) == Some("imp-kpi"))
-            .count();
-        if kpi_children > MAX_KPIS_PER_STRIP {
-            col.err(
-                format!("{npath}.children"),
-                "kpi_strip_overflow",
-                format!(
-                    "container '{}' has {kpi_children} <imp-kpi> children; maximum is {MAX_KPIS_PER_STRIP}",
-                    nid_opt.unwrap_or("")
-                ),
-                None,
-            );
-        }
-        for (ci, ch) in children.iter().enumerate() {
-            register_doc_node(ch, &format!("{npath}.children[{ci}]"), inline_depth + 1, graph, col);
-        }
-    }
-}
-
-fn walk_doc_dag(
-    nid: &str,
-    depth: usize,
-    path: &str,
-    graph: &mut DocGraphCtx<'_>,
-    col: &mut Collector,
-) {
-    if graph.visiting.contains(nid) {
-        col.err(
-            format!("{path}.root"),
-            "E_CYCLE",
-            format!("cycle detected at node '{nid}'"),
-            None,
-        );
-        return;
-    }
-    let extra = graph.tmpl_depths.get(nid).copied().unwrap_or(0);
-    if depth + extra > graph.limits.max_depth {
-        col.err(
-            format!("{path}.root"),
-            "E_MAX_DEPTH",
-            format!(
-                "node '{nid}' exceeds '{}' max depth {}",
-                graph.mode.as_str(),
-                graph.limits.max_depth
-            ),
-            None,
-        );
-        return;
-    }
-    if graph.memo.get(nid).copied().unwrap_or(0) >= depth {
-        return;
-    }
-    graph.memo.insert(nid.to_string(), depth);
-    let Some(node) = graph.nodes.get(nid).copied() else {
-        return;
-    };
-    let cids: Vec<String> = if let Some(arr) = node.get("childIds").and_then(Value::as_array) {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(|c| c.as_str().map(str::to_string))
-            .collect();
-        let kpi_c = ids
-            .iter()
-            .filter(|cid| {
-                graph
-                    .nodes
-                    .get(cid.as_str())
-                    .and_then(|n| n.get("tag"))
-                    .and_then(Value::as_str)
-                    == Some("imp-kpi")
-            })
-            .count();
-        if kpi_c > MAX_KPIS_PER_STRIP {
-            col.err(
-                path,
-                "kpi_strip_overflow",
-                format!(
-                    "container '{nid}' has {kpi_c} <imp-kpi> children; maximum is {MAX_KPIS_PER_STRIP}"
-                ),
-                None,
-            );
-        }
-        ids
-    } else if let Some(arr) = node.get("children").and_then(Value::as_array) {
-        arr.iter()
-            .filter_map(|ch| ch.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    graph.visiting.insert(nid.to_string());
-    for cid in &cids {
-        if !graph.nodes.contains_key(cid) {
-            col.err(
-                path,
-                "E_DANGLING_CHILD",
-                format!("node '{nid}' references missing child '{cid}'"),
-                None,
-            );
-        } else {
-            walk_doc_dag(cid, depth + 1, path, graph, col);
-        }
-    }
-    graph.visiting.remove(nid);
 }
 
 /// Validates `spec` for the given `paradigm`, trust ring, mount mode, and taint state.

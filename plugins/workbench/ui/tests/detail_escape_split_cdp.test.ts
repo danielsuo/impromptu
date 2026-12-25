@@ -329,6 +329,14 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
       const profiles = [
         { bucket_key: 'acme:api:alpha-pool', bucket_id: 'alpha-pool', display_name: 'Acme Alpha Pool', rem: 740, frac: 0.74, members: alphaMembers },
         { bucket_key: 'acme:api:beta-pool', bucket_id: 'beta-pool', display_name: 'Acme Beta Pool', rem: 380, frac: 0.38, members: betaMembers },
+        ...Array.from({ length: 6 }, (_, idx) => ({
+          bucket_key: `acme:api:slot-${idx + 3}`,
+          bucket_id: `slot-${idx + 3}`,
+          display_name: `Acme Slot ${idx + 3}`,
+          rem: 800,
+          frac: 0.8,
+          members: [] as string[],
+        })),
       ];
       for (const p of profiles) {
         const row: Record<string, string | number> = {
@@ -337,8 +345,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
           surface: 'api',
           bucket_id: p.bucket_id,
           display_name: p.display_name,
-          pool_kind: 'model',
-          sharing_scope: 'isolated',
+          pool_kind: 'slot',
+          sharing_scope: 'shared_pool',
           stale_after_ms: 900_000,
           errors_429_tracked: 1,
           constraints: JSON.stringify([{
@@ -363,7 +371,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     const qsRes = await fetch(`${baseUrl}/api/quota/summary?force=1`);
     assert.equal(qsRes.status, 200);
     const qsJson = (await qsRes.json()) as { quota_profiles?: unknown[] };
-    assert.equal(qsJson.quota_profiles?.length, 2, `expected 2 seeded quota_profiles, got ${JSON.stringify(qsJson)}`);
+    assert.equal(qsJson.quota_profiles?.length, 8, `expected 8 seeded quota_profiles, got ${JSON.stringify(qsJson)}`);
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-des-c-'));
@@ -669,8 +677,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
 
   it('2. docks Quota detail side by side at 1440, drawer at 1024, stack at 443/375 with swap, scroll, Escape, resize persistence & swipe-back', async () => {
     await setVp(1440, 900, false);
-    await navigate('/?view=quota&tab=models');
-    await waitFor(`Boolean(document.querySelector('#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:alpha-pool"]')) && Boolean(document.querySelector('#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:beta-pool"]'))`, 'quota models ready');
+    await navigate('/?view=quota&tab=slots');
+    await waitFor(`Boolean(document.querySelector('#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:alpha-pool"] [data-part="slot-title-btn"]')) && Boolean(document.querySelector('#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:beta-pool"] [data-part="slot-title-btn"]'))`, 'quota slots ready');
 
     const closed = await measureSplit('#quota', '#pane-quota', '#pane-quota-detail');
     assert.equal(closed.hidden, true);
@@ -683,7 +691,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
       new PerformanceObserver((list) => {
         for (const e of list.getEntries()) if (!e.hadRecentInput) window.__t334Cls += e.value;
       }).observe({ type: 'layout-shift', buffered: false });
-      const btn = document.querySelector('#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:alpha-pool"]');
+      const btn = document.querySelector('#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:alpha-pool"] [data-part="slot-title-btn"]');
       btn.scrollIntoView({ block: 'center' });
       const r = btn.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
@@ -753,7 +761,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     assert.deepEqual(relayCounts, [1, 1], 'docked drawer event relays once to owner view without double-bubbling');
 
     // Clicking pool B in main list swaps detail in place; inner popover + 2nd Escape closes in 1 step (not back to A) & restores focus.
-    await clickEl('#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:beta-pool"]');
+    await clickEl('#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:beta-pool"] [data-part="slot-title-btn"]');
     await waitFor(`document.querySelector('#pane-quota-detail imp-models-quota-drawer [data-part="title"]')?.textContent?.trim() === 'Acme Beta Pool'`, 'quota swapped to beta');
     await ev(`window.__impWorkbench.setParams({ q: 'acme' }, { history: 'replace' });`);
     await openTempPopover('#pane-quota-detail imp-drawer');
@@ -769,16 +777,16 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
         dw: Math.round(document.getElementById('pane-quota-detail').getBoundingClientRect().width),
         q: window.__impWorkbench.params.peek().q,
         tab: window.__impWorkbench.params.peek().tab,
-        focusedBucket: document.activeElement?.closest?.('[data-part="inspect-btn"]')?.getAttribute('data-bucket-key') ?? null,
+        focusedBucket: document.activeElement?.getAttribute('data-part') === 'slot-title-btn' ? (document.activeElement.closest('[data-part="slot-card"]')?.getAttribute('data-bucket-key') ?? null) : null,
       };
     `);
-    assert.deepEqual(afterQuotaEsc, { dw: 0, q: 'acme', tab: 'models', focusedBucket: 'acme:api:beta-pool' });
+    assert.deepEqual(afterQuotaEsc, { dw: 0, q: 'acme', tab: 'slots', focusedBucket: 'acme:api:beta-pool' });
 
     // List-focus Escape & forwarded imp-frame-key Escape both close Quota detail.
-    const alphaBtnSel = '#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:alpha-pool"]';
+    const alphaBtnSel = '#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:alpha-pool"] [data-part="slot-title-btn"]';
     await clickEl(alphaBtnSel);
     await waitFor(`Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer[data-pane-docked="true"]')?.open)`, 'quota reopened for list Esc');
-    await ev(`document.querySelector('#pane-quota [data-part="inspect-btn"][data-bucket-key="acme:api:alpha-pool"]').focus();`);
+    await ev(`document.querySelector('#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:alpha-pool"] [data-part="slot-title-btn"]').focus();`);
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().focus && document.getElementById('pane-quota-detail')?.hidden === true`, 'quota list-focus Escape');
 
@@ -855,7 +863,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().focus && document.getElementById('pane-quota-detail')?.hidden === true`, 'mobile Escape closes quota');
     assert.equal(
-      await ev<string | null>(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return document.activeElement?.closest?.('[data-part="inspect-btn"]')?.getAttribute('data-bucket-key') ?? null;`),
+      await ev<string | null>(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return document.activeElement?.getAttribute('data-part') === 'slot-title-btn' ? (document.activeElement.closest('[data-part="slot-card"]')?.getAttribute('data-bucket-key') ?? null) : null;`),
       'acme:api:alpha-pool',
       'mobile Escape restores focus to quota trigger',
     );
@@ -1074,15 +1082,15 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`!window.__impWorkbench.params.peek().tag`, 'dynamic notes tag cleared via fallback');
     await ev(`window.__t392Unreg?.(); delete window.__t392Unreg;`);
 
-    // --- 5. Views: catalog origin/status/q (unfocused + focused) & dashboard surface filter, keeping tab & workspace ---
-    await navigate('/?view=views&tab=catalog&workspace=ws-1&origin=plugin&status=trashed&q=zzz');
+    // --- 5. Views: catalog origin/status/q (unfocused + focused) & dashboard surface filter, keeping tab & workbench ---
+    await navigate('/?view=views&tab=catalog&workbench=wb-1&origin=plugin&status=trashed&q=zzz');
     await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'views filtered empty ready');
     const vwHist = await ev<number>(`document.querySelector('[data-action="clear-filters"]').focus(); return history.length;`);
     await pressEscape();
     await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && Boolean(document.querySelector('.vw-row'))`, 'views catalog cleared');
     assert.deepEqual(
-      await ev<{ tab: string; ws: string; d: number }>(`const u = new URLSearchParams(location.search); return { tab: u.get('tab') ?? '', ws: u.get('workspace') ?? '', d: history.length - ${vwHist} };`),
-      { tab: 'catalog', ws: 'ws-1', d: 0 },
+      await ev<{ tab: string; wb: string; d: number }>(`const u = new URLSearchParams(location.search); return { tab: u.get('tab') ?? '', wb: u.get('workbench') ?? '', d: history.length - ${vwHist} };`),
+      { tab: 'catalog', wb: 'wb-1', d: 0 },
     );
     await assertValidFocus('views catalog clear');
     await ev(`
@@ -1094,8 +1102,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`document.querySelector('[data-part="catalog-search"]')?.active === true`, 'views focused filter active');
     await pressEscape();
     await waitFor(`document.querySelector('[data-part="catalog-search"]')?.value === '' && !new URLSearchParams(location.search).get('origin')`, 'views focused Escape cleared');
-    // Dashboard surface filter resets to grid keeping tab & workspace.
-    await ev(`window.__impWorkbench.setParams({ view: 'views', tab: 'dashboard', workspace: 'ws-1' }, { history: 'replace' });`);
+    // Dashboard surface filter resets to grid keeping tab & workbench.
+    await ev(`window.__impWorkbench.setParams({ view: 'views', tab: 'dashboard', workbench: 'wb-1' }, { history: 'replace' });`);
     await waitFor(`Boolean(document.querySelector('[data-part="dash-surface-filter"]'))`, 'views dashboard ready');
     await ev(`
       const sel = document.querySelector('[data-part="dash-surface-filter"]');
@@ -1106,35 +1114,30 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`document.querySelector('[data-part="dash-surface-filter"]')?.value === 'grid'`, 'views dashboard surface reset to grid');
     assert.equal(await ev<string>('return window.__impWorkbench.params.peek().tab;'), 'dashboard');
-    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().workspace;'), 'ws-1');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().workbench;'), 'wb-1');
 
-    // --- 6. Quota: unfocused & focused query + provider + visibility reset (replaceState) ---
+    // --- 6. Quota: legacy tab=models normalization + unfocused & focused query reset (replaceState) ---
     await navigate('/?view=quota&tab=models&q=alpha');
-    await waitFor(`Boolean(document.querySelector('#pane-quota imp-models-quota-view[data-scope="models"] [data-part="search"]'))`, 'quota models ready');
+    await waitFor(`window.__impWorkbench.params.peek().tab === 'slots' && Boolean(document.querySelector('#pane-quota imp-models-quota-view[data-scope="shared-slot"] [data-part="search"]:not([hidden])'))`, 'quota slots filtered ready');
     const qHist = await ev<number>(`
-      const v = document.querySelector('#pane-quota imp-models-quota-view');
-      v.provider = 'acme';
-      v.visibility = 'all';
       document.activeElement?.blur?.();
       return history.length;
     `);
     await pressEscape();
-    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.visibility === 'usable' && document.querySelector('#pane-quota imp-models-quota-view')?.provider === ''`, 'quota unfocused cleared');
+    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.query === ''`, 'quota unfocused cleared');
     assert.deepEqual(
       await ev<{ tab: string; d: number }>(`return { tab: window.__impWorkbench.params.peek().tab, d: history.length - ${qHist} };`),
-      { tab: 'models', d: 0 },
+      { tab: 'slots', d: 0 },
     );
     await ev(`
-      window.__impWorkbench.setParams({ view: 'quota', tab: 'models', q: 'beta' }, { history: 'replace' });
+      window.__impWorkbench.setParams({ view: 'quota', tab: 'slots', q: 'beta' }, { history: 'replace' });
       const v = document.querySelector('#pane-quota imp-models-quota-view');
-      v.provider = 'acme';
-      v.visibility = 'excluded';
       v.querySelector('[data-part="search"] input').focus();
     `);
     await pressEscape(8); // Shift+Escape must not clear <imp-input type="search">
     assert.equal(await ev<string>(`return document.querySelector('#pane-quota imp-models-quota-view').query;`), 'beta', 'Shift+Escape ignored in quota search');
     await pressEscape();
-    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.query === '' && document.querySelector('#pane-quota imp-models-quota-view')?.provider === '' && document.querySelector('#pane-quota imp-models-quota-view')?.visibility === 'usable'`, 'quota focused cleared all');
+    await waitFor(`!new URLSearchParams(location.search).get('q') && document.querySelector('#pane-quota imp-models-quota-view')?.query === ''`, 'quota focused cleared');
 
     // --- 7. Settings: q + modifiedOnly clear (unfocused + focused) restoring pre-filter collapse state ---
     await navigate('/?view=settings');
@@ -1206,11 +1209,11 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`!new URLSearchParams(location.search).get('q')`, 'mobile drafts cleared');
     await assertValidFocus('mobile drafts clear', true);
 
-    await navigate('/?view=views&tab=catalog&workspace=ws-1&origin=plugin&status=trashed&q=mob-zzz');
+    await navigate('/?view=views&tab=catalog&workbench=wb-1&origin=plugin&status=trashed&q=mob-zzz');
     await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'mobile views filtered');
     await ev(`document.querySelector('[data-action="clear-filters"]').focus();`);
     await pressEscape();
-    await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && Boolean(document.querySelector('.vw-row'))`, 'mobile views cleared');
+    await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('workbench') === 'wb-1' && Boolean(document.querySelector('.vw-row'))`, 'mobile views cleared');
     await assertValidFocus('mobile views clear', true);
 
     assert.deepEqual(errors.slice(errStart), [], `unexpected runtime/HTTP errors: ${errors.slice(errStart).join('; ')}`);

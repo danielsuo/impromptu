@@ -8,8 +8,6 @@ import type { Capability, CapabilityManifest } from '@imp/core/doors';
 import { type PurgeTarget, onCrossTabPurge } from '@imp/core/idb';
 import type {
   ChromeSummarySnapshot,
-  ContributionContext,
-  ContributionSpec,
   JsonObject,
   QueryResult,
   ReadonlySignal,
@@ -37,21 +35,31 @@ import {
   type QuotaSnapshot,
   type QuotaWindowId,
   type RoutingContext,
+  type SlotMetricKey,
   DEFAULT_QUOTA_WINDOW,
   evaluateQuotaRisk,
-  hasSharedSlotDefault,
   isLegacyQuotaTab,
   isRecord,
   isSafeRecordKey,
   normalizeScopeFilter,
   normalizeWindowId,
 } from './quota_model';
-import { createModelsOmniboxProvider, formatQuotaRoute, parseQuotaParams } from './quota_query';
+import {
+  type SlotPlotSeriesMode,
+  DEFAULT_SLOT_PLOT_DIM,
+  DEFAULT_SLOT_PLOT_SERIES,
+  createModelsOmniboxProvider,
+  formatQuotaRoute,
+  parseQuotaParams,
+} from './quota_query';
 import {
   IMP_MODELS_QUOTA_PILL_TAG,
   ImpModelsQuotaPill,
+  type QuotaAuxViewRow,
+  type QuotaAuxViewSnapshot,
   type QuotaNavigateDetail,
   type QuotaRefreshDetail,
+  buildQuotaAuxSnapshot,
   buildQuotaViewUrl,
   defineModelsQuotaPill,
   formatDialPctNumber,
@@ -59,12 +67,14 @@ import {
 import {
   IMP_MODELS_QUOTA_VIEW_TAG,
   ImpModelsQuotaView,
+  type QuotaHistoryRequestDetail,
   type QuotaWindowChangeDetail,
   defineModelsQuotaView,
 } from './quota';
 
 export * from './quota_model';
 export * from './quota_query';
+export { type QuotaAuxViewRow, type QuotaAuxViewSnapshot, buildQuotaAuxSnapshot };
 export {
   IMP_MODELS_QUOTA_DRAWER_TAG,
   IMP_MODELS_QUOTA_PILL_TAG,
@@ -132,6 +142,9 @@ export const MODELS_QUOTA_PARAMS_SCHEMA: JsonSchema = Object.freeze({
     tab: STR_PROP,
     scope: STR_PROP,
     window: STR_PROP,
+    metric: STR_PROP,
+    series: STR_PROP,
+    slot: STR_PROP,
     status: STR_PROP,
     focus: STR_PROP,
     pool: STR_PROP,
@@ -156,7 +169,7 @@ export const MODELS_QUOTA_VIEW_MANIFEST: WidgetManifest = Object.freeze({
   schemaVersion: 1,
   kind: MODELS_QUOTA_VIEW_ID,
   title: 'Quota',
-  description: 'Unified model and shared-slot quota, guardrail, reset-countdown, verified-429, and freshness view.',
+  description: 'Shared-slot quota, guardrail, historical line-plot, and freshness view.',
   icon: 'gauge',
   mode: 'module',
   slot: 'main',
@@ -999,20 +1012,6 @@ export interface ModelsQuotaController {
   dispose(): void;
 }
 
-export interface ModelsQuotaContributionOptions {
-  readonly readOnly?: boolean;
-  readonly id?: string;
-  readonly transport?: QuotaTransport;
-  readonly omnibox?: ImpOmnibox | null;
-  readonly now?: () => number;
-  readonly initialWindow?: QuotaWindowId;
-  readonly tickMs?: number;
-  readonly onNavigate?: (detail: QuotaNavigateDetail) => void;
-  readonly onRefresh?: () => Promise<void> | void;
-  readonly onSetDefaultModel?: (modelId: string, previousModelId: string | null) => Promise<void> | void;
-  readonly notify?: boolean;
-}
-
 /** Reactive chrome-slot indicator shape matching `specs/workbench.md` §2.2 for passive top-right `quota` slot. */
 export interface QuotaChromeIndicator {
   readonly severity: QuotaSeverity;
@@ -1028,11 +1027,14 @@ interface StateFeed {
   readonly offline: ReadonlySignal<boolean>;
   readonly window: Signal<QuotaWindowId>;
   readonly optDefault: DefaultOverlay;
+  readonly historyLoading?: ReadonlySignal<boolean>;
+  readonly historyError?: ReadonlySignal<string>;
   setRefreshError(message: string): void;
   recompute(): QuotaSnapshot;
   reloadNow?(): Promise<void>;
   onAuthRequired?(): void;
-  ensureBucketHistory?(bucketKey: string, window: QuotaWindowId): Promise<void>;
+  ensureBucketHistory?(bucketKey: string, window: QuotaWindowId, slotsOnly?: boolean): Promise<void>;
+  ensureSlotsHistory?(window: QuotaWindowId, force?: boolean): Promise<void>;
 }
 
 function isSyncAuthRequired(sync: unknown): boolean {
@@ -1123,6 +1125,9 @@ interface HttpQuotaFeedSource {
   readonly models: Signal<readonly Record<string, unknown>[]>;
   readonly historySamples: Signal<readonly Record<string, unknown>[]>;
   readonly historyBuckets: Signal<readonly Record<string, unknown>[]>;
+  readonly historyRollups: Signal<readonly Record<string, unknown>[]>;
+  readonly historyLoading: Signal<boolean>;
+  readonly historyError: Signal<string>;
   readonly defaultModel: Signal<string | null>;
   readonly optDefault: DefaultOverlay;
   readonly hasLoaded: Signal<boolean>;
@@ -1134,7 +1139,8 @@ interface HttpQuotaFeedSource {
   handleAuthRequired(): void;
   syncScopeAndLoad(): void;
   waitReady(signal?: AbortSignal): Promise<void>;
-  ensureBucketHistory(bucketKey: string, window: QuotaWindowId): Promise<void>;
+  ensureBucketHistory(bucketKey: string, window: QuotaWindowId, slotsOnly?: boolean): Promise<void>;
+  ensureSlotsHistory(window: QuotaWindowId, force?: boolean): Promise<void>;
   isActive(): boolean;
   retain(): () => void;
 }
@@ -1176,21 +1182,40 @@ function createHttpQuotaFeedSource(opts: {
   const modelsSig = signal<readonly Record<string, unknown>[]>([]);
   const historySamplesSig = signal<readonly Record<string, unknown>[]>([]);
   const historyBucketsSig = signal<readonly Record<string, unknown>[]>([]);
+  const historyRollupsSig = signal<readonly Record<string, unknown>[]>([]);
+  const historyLoadingSig = signal<boolean>(false);
+  const historyErrorSig = signal<string>('');
   const defaultModelSig = signal<string | null>(null);
   const optDefault = createDefaultOverlay();
   const hasLoadedSig = signal<boolean>(false);
   const loadingSig = signal<boolean>(true);
   const fetchErrorSig = signal<string>('');
 
+  const SLOTS_HISTORY_KEY = '\0slots';
   const historyByBucket = new Map<
     string,
     {
       readonly key: string;
       readonly samples: readonly Record<string, unknown>[];
       readonly bucketRows: readonly Record<string, unknown>[];
+      readonly rollups: readonly Record<string, unknown>[];
     }
   >();
   const historyInFlight = new Map<string, Promise<void>>();
+  let seriesTail: Promise<void> | null = null;
+  let slotsHistoryActive: { readonly key: string; readonly promise: Promise<void> } | null = null;
+  let slotsHistoryPending: { readonly win: QuotaWindowId; readonly force: boolean } | null = null;
+  let slotsHistoryFailedKey = '';
+  const enqueueSeries = (fn: () => Promise<void>): Promise<void> => {
+    const prev = seriesTail;
+    const next = prev ? prev.then(fn, fn) : fn();
+    const settled = next.then(() => undefined, () => undefined);
+    seriesTail = settled;
+    void settled.then(() => {
+      if (seriesTail === settled) seriesTail = null;
+    });
+    return next;
+  };
   const visDoc = opts.document !== undefined
     ? opts.document
     : (typeof document !== 'undefined' ? document : null);
@@ -1279,14 +1304,41 @@ function createHttpQuotaFeedSource(opts: {
 
   const rebuildHistorySignals = (): void => {
     const samples: Record<string, unknown>[] = [];
-    const buckets: Record<string, unknown>[] = [];
-    for (const entry of historyByBucket.values()) {
-      for (const s of entry.samples) samples.push(s);
-      for (const b of entry.bucketRows) buckets.push(b);
+    const seenSamples = new Set<string>();
+    const bucketsByKey = new Map<string, Record<string, unknown>>();
+    const rollupsBySlot = new Map<string, Record<string, unknown>>();
+    const ordered = [
+      ...(historyByBucket.has(SLOTS_HISTORY_KEY) ? [historyByBucket.get(SLOTS_HISTORY_KEY)!] : []),
+      ...[...historyByBucket.entries()].filter(([k]) => k !== SLOTS_HISTORY_KEY).map(([, v]) => v),
+    ];
+    for (const entry of ordered) {
+      for (const s of entry.samples) {
+        const bk = trimStr(s['bucket_key']);
+        const cid = trimStr(s['constraint_id']);
+        const ts = typeof s['ts_ms'] === 'number' ? String(s['ts_ms']) : '';
+        const sid = trimStr(s['id']);
+        const pk = bk && ts ? `${bk}\0${cid}\0${ts}` : sid ? `id\0${sid}` : '';
+        if (pk) {
+          if (seenSamples.has(pk)) continue;
+          seenSamples.add(pk);
+        }
+        samples.push(s);
+      }
+      for (const b of entry.bucketRows) {
+        const k = trimStr(b['bucket_key']);
+        if (!k) continue;
+        const prev = bucketsByKey.get(k);
+        bucketsByKey.set(k, prev ? mergeBucketHistoryDetails(prev, b) : b);
+      }
+      for (const sr of entry.rollups) {
+        const sid = trimStr(sr['slot_id']);
+        if (sid) rollupsBySlot.set(sid, sr);
+      }
     }
     batch(() => {
       historySamplesSig.value = samples;
-      historyBucketsSig.value = buckets;
+      historyBucketsSig.value = [...bucketsByKey.values()];
+      historyRollupsSig.value = [...rollupsBySlot.values()];
     });
   };
 
@@ -1303,6 +1355,10 @@ function createHttpQuotaFeedSource(opts: {
     const prevHist = historyAc;
     historyAc = null;
     historyInFlight.clear();
+    seriesTail = null;
+    slotsHistoryActive = null;
+    slotsHistoryPending = null;
+    slotsHistoryFailedKey = '';
     prevHist?.abort();
     historyByBucket.clear();
     ocPersistedRef = null;
@@ -1322,6 +1378,9 @@ function createHttpQuotaFeedSource(opts: {
       if (modelsSig.peek().length > 0) modelsSig.value = [];
       if (historySamplesSig.peek().length > 0) historySamplesSig.value = [];
       if (historyBucketsSig.peek().length > 0) historyBucketsSig.value = [];
+      if (historyRollupsSig.peek().length > 0) historyRollupsSig.value = [];
+      historyLoadingSig.value = false;
+      historyErrorSig.value = '';
       defaultModelSig.value = null;
       optDefault.clear();
       hasLoadedSig.value = false;
@@ -1693,7 +1752,11 @@ function createHttpQuotaFeedSource(opts: {
         if (catalog) lastCatalogDefault = trimStr(catalog['default_model']);
         const nextDefault = lastSummaryDefault || lastCatalogDefault || null;
         const clearHist = Boolean(summary) && (qVer !== lastQuotaVersion || force) && historyByBucket.size > 0;
-        if (clearHist) historyByBucket.clear();
+        if (clearHist) {
+          const keptSlots = historyByBucket.get(SLOTS_HISTORY_KEY);
+          historyByBucket.clear();
+          if (keptSlots) historyByBucket.set(SLOTS_HISTORY_KEY, keptSlots);
+        }
         if (summary) {
           hasLoadedSummary = true;
           lastSummaryKey = summaryKey;
@@ -1715,10 +1778,7 @@ function createHttpQuotaFeedSource(opts: {
             : null;
         const loadedFresh = (summary !== null && !summaryFromL1) || (catalog !== null && !catalogFromL1);
         batch(() => {
-          if (clearHist) {
-            historySamplesSig.value = [];
-            historyBucketsSig.value = [];
-          }
+          if (clearHist) rebuildHistorySignals();
           if (summary) bucketsSig.value = nextBuckets;
           if (catalog) modelsSig.value = nextModels;
           defaultModelSig.value = nextDefault;
@@ -1830,40 +1890,133 @@ function createHttpQuotaFeedSource(opts: {
     return promise;
   };
 
-  const ensureBucketHistory = (bucketKey: string, win: QuotaWindowId): Promise<void> => {
+  const ensureBucketHistory = (bucketKey: string, win: QuotaWindowId, slotsOnly = false): Promise<void> => {
     const clean = bucketKey.trim();
     if (!clean || disposed || isOffline()) return Promise.resolve();
     syncScopeAndLoad();
+    if (disposed || isOffline()) return Promise.resolve();
     const { scope, cache } = readCtx();
     const qVer = opts.quotaVersion?.peek() ?? 0;
     const curGen = getScopeGen(st, scope);
-    const cacheKey = `${scope.key}\0${curGen}\0${clean}\0${win}\0${qVer}`;
+    const cacheKey = `${scope.key}\0${curGen}\0${clean}\0${win}\0${qVer}\0${slotsOnly ? 1 : 0}`;
     if (historyByBucket.get(clean)?.key === cacheKey) return Promise.resolve();
     const existing = historyInFlight.get(cacheKey);
     if (existing) return existing;
     if (!historyAc || historyAc.signal.aborted) historyAc = new AbortController();
     const hSig = historyAc.signal;
     const myEpoch = epoch;
-    const url = withStoreQuery('/api/usage/series', { window: win, bucket: clean }, scope.storeId);
-    const job = singleFlightGet(opts.client, scope, url, 'GET /api/usage/series', { signal: hSig, cache })
-      .then((data) => {
-        if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq()) return;
-        if (getScopeGen(st, scope) !== curGen) return;
-        historyByBucket.set(clean, {
-          key: cacheKey,
-          samples: recordList(data['quota_snapshots']),
-          bucketRows: recordList(data['quota_profiles']),
+    const url = withStoreQuery(
+      '/api/usage/series',
+      { window: win, bucket: clean, ...(slotsOnly ? { slots_only: '1' } : {}) },
+      scope.storeId,
+    );
+    const job = enqueueSeries(() => {
+      if (disposed || hSig.aborted || myEpoch !== epoch || isOffline() || isAuthReq()) {
+        return Promise.resolve();
+      }
+      return singleFlightGet(opts.client, scope, url, 'GET /api/usage/series', { signal: hSig, cache })
+        .then((data) => {
+          if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq()) return;
+          if (getScopeGen(st, scope) !== curGen) return;
+          historyByBucket.set(clean, {
+            key: cacheKey,
+            samples: recordList(data['quota_snapshots']),
+            bucketRows: recordList(data['quota_profiles']),
+            rollups: recordList(data['slot_rollups']),
+          });
+          rebuildHistorySignals();
+        })
+        .catch((err: unknown) => {
+          if (!disposed && myEpoch === epoch && isAuthError(err)) handleAuthRequired();
+          // Non-fatal otherwise: drawer still renders without trend chart if history endpoint fails.
         });
-        rebuildHistorySignals();
-      })
-      .catch((err: unknown) => {
-        if (!disposed && myEpoch === epoch && isAuthError(err)) handleAuthRequired();
-        // Non-fatal otherwise: drawer still renders without trend chart if history endpoint fails.
-      })
-      .finally(() => {
-        if (historyInFlight.get(cacheKey) === job) historyInFlight.delete(cacheKey);
-      });
+    }).finally(() => {
+      if (historyInFlight.get(cacheKey) === job) historyInFlight.delete(cacheKey);
+    });
     historyInFlight.set(cacheKey, job);
+    return job;
+  };
+
+  const ensureSlotsHistory = (win: QuotaWindowId, force = false): Promise<void> => {
+    if (disposed || isOffline()) return Promise.resolve();
+    syncScopeAndLoad();
+    if (disposed || isOffline()) return Promise.resolve();
+    const histWin: QuotaWindowId = win === '7d' ? '7d' : '24h';
+    const { scope, cache } = readCtx();
+    const qVer = opts.quotaVersion?.peek() ?? 0;
+    let slotStamp = 0;
+    for (const b of bucketsSig.peek()) {
+      const u = b['updated_ms'];
+      if (typeof u === 'number' && u > slotStamp) slotStamp = u;
+    }
+    const myEpoch = epoch;
+    // Key on epoch (bumped by every scope/viewer/auth/purge wipeLocal) + qVer + slotStamp so
+    // default-model switches and 409 reloads do not re-fetch unchanged slot history.
+    const mkKey = (w: QuotaWindowId): string => `${scope.key}\0${myEpoch}\0slots\0${w}\0${qVer}\0${slotStamp}`;
+    const cacheKey = mkKey(histWin);
+    if (!force) {
+      const curKey = historyByBucket.get(SLOTS_HISTORY_KEY)?.key;
+      if (curKey === cacheKey || (histWin === '24h' && curKey === mkKey('7d'))) return Promise.resolve();
+      if (slotsHistoryFailedKey === cacheKey) return Promise.resolve();
+    }
+    if (slotsHistoryActive) {
+      if (slotsHistoryActive.key !== cacheKey) slotsHistoryPending = { win, force };
+      return slotsHistoryActive.promise;
+    }
+    if (!historyAc || historyAc.signal.aborted) historyAc = new AbortController();
+    const hSig = historyAc.signal;
+    slotsHistoryFailedKey = '';
+    const url = withStoreQuery('/api/usage/series', { window: histWin, slots_only: '1' }, scope.storeId);
+    const job = enqueueSeries(() => {
+      if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq() || isOffline()) {
+        if (!disposed && myEpoch === epoch) historyLoadingSig.value = false;
+        return Promise.resolve();
+      }
+      return singleFlightGet(opts.client, scope, url, 'GET /api/usage/series', { signal: hSig, cache })
+        .then((data) => {
+          if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq()) return;
+          if (activeScope.key !== scope.key) {
+            historyLoadingSig.value = false;
+            return;
+          }
+          historyByBucket.set(SLOTS_HISTORY_KEY, {
+            key: cacheKey,
+            samples: recordList(data['quota_snapshots']),
+            bucketRows: recordList(data['quota_profiles']),
+            rollups: recordList(data['slot_rollups']),
+          });
+          batch(() => {
+            historyLoadingSig.value = false;
+            historyErrorSig.value = '';
+            rebuildHistorySignals();
+          });
+        })
+        .catch((err: unknown) => {
+          if (disposed || hSig.aborted || myEpoch !== epoch) return;
+          if (isAuthError(err)) {
+            handleAuthRequired();
+            return;
+          }
+          slotsHistoryFailedKey = cacheKey;
+          batch(() => {
+            historyLoadingSig.value = false;
+            historyErrorSig.value = errMsgOf(err);
+          });
+        });
+    }).finally(() => {
+      if (slotsHistoryActive?.promise !== job) return;
+      slotsHistoryActive = null;
+      const next = slotsHistoryPending;
+      slotsHistoryPending = null;
+      if (next && !disposed && myEpoch === epoch && refCount > 0 && !isOffline()) {
+        void ensureSlotsHistory(next.win, next.force);
+      }
+    });
+    slotsHistoryActive = { key: cacheKey, promise: job };
+    batch(() => {
+      historyLoadingSig.value = true;
+      historyErrorSig.value = '';
+    });
     return job;
   };
 
@@ -2053,6 +2206,9 @@ function createHttpQuotaFeedSource(opts: {
     models: modelsSig,
     historySamples: historySamplesSig,
     historyBuckets: historyBucketsSig,
+    historyRollups: historyRollupsSig,
+    historyLoading: historyLoadingSig,
+    historyError: historyErrorSig,
     defaultModel: defaultModelSig,
     optDefault,
     hasLoaded: hasLoadedSig,
@@ -2068,6 +2224,7 @@ function createHttpQuotaFeedSource(opts: {
     syncScopeAndLoad,
     waitReady,
     ensureBucketHistory,
+    ensureSlotsHistory,
     isActive: () => refCount > 0 && !disposed,
     retain,
   };
@@ -2088,10 +2245,18 @@ export function mergeBucketHistoryDetails(
     'mechanics',
     'top_models',
     'aggregate_samples',
+    'series24h',
+    'series_24h',
     'slot_telemetry',
     'guardrail_bounds',
   ] as const) {
     if (key in hMeta && hMeta[key] !== undefined) nextMeta[key] = hMeta[key];
+  }
+  if (isRecord(hMeta['windows'])) {
+    nextMeta['windows'] = {
+      ...hMeta['windows'],
+      ...(isRecord(sMeta['windows']) ? sMeta['windows'] : {}),
+    };
   }
   const sGuard = isRecord(sMeta['guardrail']) ? sMeta['guardrail'] : null;
   const hGuard = isRecord(hMeta['guardrail']) ? hMeta['guardrail'] : null;
@@ -2115,6 +2280,25 @@ export function mergeBucketHistoryDetails(
       : {}),
     meta: nextMeta,
   };
+}
+
+function slotRollupHistoryRow(sr: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const meta: Record<string, unknown> = {};
+  if (isRecord(sr['guardrail_bounds'])) meta['guardrail_bounds'] = sr['guardrail_bounds'];
+  if (isRecord(sr['slot_telemetry'])) meta['slot_telemetry'] = sr['slot_telemetry'];
+  if (Array.isArray(sr['source_links']) && sr['source_links'].length > 0) meta['source_links'] = sr['source_links'];
+  return { meta };
+}
+
+function bucketSlotId(row: Readonly<Record<string, unknown>>): string {
+  const meta = isRecord(row['meta']) ? row['meta'] : null;
+  const gr = meta && isRecord(meta['guardrail']) ? meta['guardrail'] : null;
+  const explicit =
+    (meta ? trimStr(meta['slot_id']) || trimStr(meta['slotId']) : '') ||
+    (gr ? trimStr(gr['slotId']) || trimStr(gr['slot_id']) : '');
+  if (explicit) return explicit;
+  const bk = trimStr(row['bucket_key']);
+  return bk.startsWith('slot:') ? bk.slice(5) : '';
 }
 
 function createStateFeed(
@@ -2242,7 +2426,14 @@ function createStateFeed(
       });
       const summaryBuckets = http.buckets.value;
       const histBuckets = http.historyBuckets.value;
-      if (histBuckets.length > 0) {
+      const histRollups = http.historyRollups.value;
+      const rollupsBySlot = new Map<string, Readonly<Record<string, unknown>>>();
+      for (const sr of histRollups) {
+        const sid = trimStr(sr['slot_id']);
+        if (sid) rollupsBySlot.set(sid, sr);
+      }
+      const matchedRollups = new Set<string>();
+      if (histBuckets.length > 0 || rollupsBySlot.size > 0) {
         const byKey = new Map<string, Readonly<Record<string, unknown>>>();
         for (const hb of histBuckets) {
           const k = typeof hb['bucket_key'] === 'string' ? hb['bucket_key'] : '';
@@ -2251,12 +2442,35 @@ function createStateFeed(
         buckets = summaryBuckets.map((sb) => {
           const k = typeof sb['bucket_key'] === 'string' ? sb['bucket_key'] : '';
           const hb = k ? byKey.get(k) : undefined;
-          return hb ? mergeBucketHistoryDetails(sb, hb) : sb;
+          let out: Readonly<Record<string, unknown>> = hb ? mergeBucketHistoryDetails(sb, hb) : sb;
+          if (rollupsBySlot.size > 0) {
+            const sid = bucketSlotId(out);
+            const sr = sid ? rollupsBySlot.get(sid) : undefined;
+            if (sr) {
+              matchedRollups.add(sid);
+              out = mergeBucketHistoryDetails(out, slotRollupHistoryRow(sr));
+            }
+          }
+          return out;
         });
       } else {
         buckets = summaryBuckets;
       }
-      models = http.models.value;
+      const rawModels = http.models.value;
+      if (rollupsBySlot.size > matchedRollups.size) {
+        const attached = new Set<string>(matchedRollups);
+        models = rawModels.map((m) => {
+          const mm = isRecord(m['meta']) ? m['meta'] : null;
+          const sid = mm ? trimStr(mm['slot_id']) || trimStr(mm['slot_family']) : '';
+          if (!sid || attached.has(sid)) return m;
+          const sr = rollupsBySlot.get(sid);
+          if (!sr) return m;
+          attached.add(sid);
+          return mergeBucketHistoryDetails(m, slotRollupHistoryRow(sr));
+        });
+      } else {
+        models = rawModels;
+      }
       samples = http.historySamples.value;
       usage = [];
       const hasRows = buckets.length > 0 || models.length > 0;
@@ -2415,10 +2629,14 @@ function createStateFeed(
     recompute: compute,
     ...(http
       ? {
+          historyLoading: http.historyLoading,
+          historyError: http.historyError,
           reloadNow: () => http.reload({ window: syncHttpWin ? winSig.peek() : http.window.peek(), includeCatalog: true }),
           onAuthRequired: () => http.handleAuthRequired(),
-          ensureBucketHistory: (bucketKey: string, window: QuotaWindowId) =>
-            http.ensureBucketHistory(bucketKey, window),
+          ensureBucketHistory: (bucketKey: string, window: QuotaWindowId, slotsOnly?: boolean) =>
+            http.ensureBucketHistory(bucketKey, window, slotsOnly),
+          ensureSlotsHistory: (window: QuotaWindowId, force?: boolean) =>
+            http.ensureSlotsHistory(window, force),
         }
       : {}),
   };
@@ -2707,6 +2925,9 @@ const QUOTA_OWNED_URL_KEYS: readonly string[] = Object.freeze([
   'tab',
   'scope',
   'window',
+  'metric',
+  'series',
+  'slot',
   'status',
   'focus',
   'pool',
@@ -2721,12 +2942,17 @@ function buildQuotaNavDetail(opts: {
   readonly model?: string;
   readonly q?: string;
   readonly window?: QuotaWindowId;
+  readonly metric?: SlotMetricKey;
+  readonly series?: SlotPlotSeriesMode;
+  readonly slot?: string;
   readonly replace?: boolean;
 }): QuotaNavigateDetail {
   const params: Record<string, string> = { view: 'quota' };
-  if (opts.scope === 'models') params['tab'] = 'models';
-  else if (opts.scope === 'shared-slot') params['tab'] = 'slots';
+  if (opts.scope) params['tab'] = 'slots';
   if (opts.window && opts.window !== DEFAULT_QUOTA_WINDOW) params['window'] = opts.window;
+  if (opts.metric && opts.metric !== DEFAULT_SLOT_PLOT_DIM) params['metric'] = opts.metric;
+  if (opts.series && opts.series !== DEFAULT_SLOT_PLOT_SERIES) params['series'] = opts.series;
+  if (opts.slot) params['slot'] = opts.slot;
   if (opts.q) params['q'] = opts.q;
   if (opts.focus) params['focus'] = opts.focus;
   if (opts.model) params['model'] = opts.model;
@@ -2734,6 +2960,9 @@ function buildQuotaNavDetail(opts: {
     url: formatQuotaRoute({
       ...(opts.scope ? { scope: opts.scope } : {}),
       ...(opts.window ? { window: opts.window } : {}),
+      ...(opts.metric ? { metric: opts.metric } : {}),
+      ...(opts.series ? { series: opts.series } : {}),
+      ...(opts.slot ? { slot: opts.slot } : {}),
       ...(opts.q ? { query: opts.q } : {}),
       ...(opts.focus ? { pool: opts.focus } : {}),
       ...(opts.model ? { model: opts.model } : {}),
@@ -3179,6 +3408,7 @@ export interface ModelsWorkbenchHost {
     readonly plugin: 'models';
     readonly pageHooks: readonly [{
       readonly id: 'quota';
+      readonly auxData?: ReadonlySignal<QuotaAuxViewSnapshot | null>;
       readonly parseSlashArgs: (raw: string) => Readonly<Record<string, string>> | null;
       readonly isDetailOpen: (params: Readonly<Record<string, string>>) => boolean;
       readonly onUnwindDetail: (params: Readonly<Record<string, string>>) => Readonly<Record<string, string>> | null;
@@ -3205,11 +3435,19 @@ const MODELS_QUOTA_SYNC_TABLES: readonly string[] = Object.freeze([
   'usage_events',
 ]);
 
+const latestQuotaSnapByDoc = new WeakMap<Document, Signal<QuotaSnapshot | null>>();
+function getQuotaAuxSnapSignal(doc: Document): Signal<QuotaSnapshot | null> {
+  let s = latestQuotaSnapByDoc.get(doc);
+  if (!s) { s = signal<QuotaSnapshot | null>(null); latestQuotaSnapByDoc.set(doc, s); }
+  return s;
+}
+
 /** Parses `/quota <arg>` into `{ tab }` (`specs/workbench.md` §7.3). */
 export function parseQuotaSlashArgs(raw: string): Readonly<Record<string, string>> {
   const arg = raw.trim().toLowerCase();
-  if (arg === 'models' || arg === 'all' || arg === 'slots' || arg === 'guardrails') return { tab: arg };
-  if (arg === 'guardrail') return { tab: 'guardrails' };
+  if (arg === 'models' || arg === 'all' || arg === 'slots' || arg === 'guardrails' || arg === 'guardrail') {
+    return { tab: 'slots' };
+  }
   return {};
 }
 
@@ -3236,6 +3474,7 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
   const reloadSources = (sid: string): Promise<void> =>
     Promise.all(sourcesFor(sid).map((s) => s.reloadFromHost())).then(() => undefined);
   const wipeWbAuth = (sid: string): void => {
+    if (doc) getQuotaAuxSnapSignal(doc).value = null;
     const rawCache = getModelsOfflineCache(wb.offlineCache);
     wipeClientAuth(client, resolveModelsScope(client, rawCache, { getStoreId: () => sid }), rawCache);
   };
@@ -3489,11 +3728,19 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
     return job;
   };
 
+  const quotaAuxSig = doc ? getQuotaAuxSnapSignal(doc) : null;
+  const quotaAuxData = computed<QuotaAuxViewSnapshot>(() =>
+    buildQuotaAuxSnapshot(quotaAuxSig ? quotaAuxSig.value : null, {
+      offline: Boolean(wb.isOffline?.()) || isModelsSyncOffline(wb.state?.sync.value),
+    }),
+  );
+
   const unregister = wb.registerPlugin({
     plugin: 'models',
     pageHooks: [
       {
         id: 'quota',
+        auxData: quotaAuxData,
         parseSlashArgs: parseQuotaSlashArgs,
         isDetailOpen: (p) => p['view'] === 'quota' && Boolean((p['focus'] ?? '') || (p['pool'] ?? '')),
         onUnwindDetail: (p) => (
@@ -3669,6 +3916,8 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       const env = mkEnv(root, ctx, feed, taint.forceTaintClamp);
 
       const pill = root.ownerDocument.createElement(IMP_MODELS_QUOTA_PILL_TAG) as ImpModelsQuotaPill;
+      const auxSig = getQuotaAuxSnapSignal(root.ownerDocument);
+      let lastPublishedSnap: QuotaSnapshot | null = null;
       const stop = effect(() => {
         const snap = feed.snapshot.value;
         const isRefreshing = refreshing.value;
@@ -3677,6 +3926,8 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
           pill.snapshot = snap;
           pill.refreshing = isRefreshing;
           pill.offline = isOffline;
+          lastPublishedSnap = snap;
+          auxSig.value = snap;
         }));
       });
       root.replaceChildren(pill);
@@ -3684,6 +3935,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         'abort',
         () => {
           stop();
+          if (auxSig.peek() === lastPublishedSnap) auxSig.value = null;
           pill.closePopover();
           root.replaceChildren();
         },
@@ -3730,6 +3982,9 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
     factory(root, ctx) {
       defineModelsQuotaView();
       const initRoute = parseQuotaParams(ctx.params.value);
+      const isViewHidden = (): boolean =>
+        root.ownerDocument?.visibilityState === 'hidden'
+        || (typeof root.closest === 'function' && Boolean(root.closest('[hidden],[data-pane-inactive="true"]')));
       const feed = createStateFeed(ctx.state, ctx.signal, {
         now,
         tickMs,
@@ -3738,9 +3993,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
         httpSource,
         optDefault: sharedOpt,
-        isHidden: () =>
-          root.ownerDocument?.visibilityState === 'hidden'
-          || (typeof root.closest === 'function' && Boolean(root.closest('[hidden],[data-pane-inactive="true"]'))),
+        isHidden: isViewHidden,
       });
       const refreshing = signal(false);
 
@@ -3750,35 +4003,23 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       });
       const env = mkEnv(root, ctx, feed, taint.forceTaintClamp);
 
-      let explicitRouteScope: QuotaScopeFilter | undefined = initRoute.scope;
-      let routeHasFilterOrFocus = Boolean(initRoute.query || initRoute.pool || initRoute.model);
-      let appliedSlotDefault = false;
-      let appliedModelsDefault = false;
-      let userSelectedScope = initRoute.scope !== undefined;
-      const defaultScopeFor = (
-        snap: QuotaSnapshot,
-        route: { readonly query?: string; readonly pool?: string | null; readonly model?: string | null },
-        isLoading: boolean,
-      ): QuotaScopeFilter => {
-        if (route.model) return 'models';
-        if (route.pool) {
-          const hit = snap.buckets.find((b) => b.bucketKey === route.pool || b.bucketId === route.pool);
-          if (hit) return hit.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
-        }
-        if (route.query) return 'models';
-        if (hasSharedSlotDefault(snap)) return 'shared-slot';
-        if (!isLoading && snap.models.length > 0) return 'models';
-        return 'shared-slot';
+      const isSharedSlotKey = (key: string): boolean =>
+        feed.snapshot.peek().buckets.some(
+          (b) => b.scopeCategory === 'shared-slot' && (b.bucketKey === key || b.bucketId === key),
+        );
+      const maybeLoadSlotsHistory = (win: QuotaWindowId, force = false): void => {
+        if (!feed.ensureSlotsHistory || ctx.signal.aborted || isViewHidden()) return;
+        if (feed.loading.peek() || feed.offline.peek()) return;
+        if (feed.snapshot.peek().scopes.sharedSlot <= 0) return;
+        void feed.ensureSlotsHistory(win, force);
       };
 
-      // Seed initial route scope/query and frame-0 snapshot before connecting so setup() renders once with 0 flash.
-      const initSnap = feed.snapshot.peek();
-      const initLoading = feed.loading.peek();
-      const initScope = initRoute.scope ?? defaultScopeFor(initSnap, initRoute, initLoading);
-      appliedSlotDefault = initRoute.scope === undefined && !routeHasFilterOrFocus && hasSharedSlotDefault(initSnap);
-      appliedModelsDefault = initRoute.scope === undefined && !routeHasFilterOrFocus && initScope === 'models';
-      view.scope = initScope;
+      // Seed initial route scope/query/plot state and frame-0 snapshot before connecting so setup() renders once with 0 flash.
+      view.scope = 'shared-slot';
       if (initRoute.query) view.query = initRoute.query;
+      if (initRoute.metric) view.plotMetric = initRoute.metric;
+      if (initRoute.series) view.plotSeries = initRoute.series;
+      if (initRoute.slot) view.plotSlot = initRoute.slot;
 
       const stopSync = effect(() => {
         const snap = feed.snapshot.value;
@@ -3787,29 +4028,29 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         const isOffline = feed.offline.value;
         const err = feed.error.value;
         const win = feed.window.value;
-        untrack(() => batch(() => {
-          view.refreshing = isRefreshing;
-          view.offline = isOffline;
-          view.error = err;
-          view.window = win;
-          if (explicitRouteScope === undefined && !routeHasFilterOrFocus && !userSelectedScope) {
-            if (!appliedSlotDefault && hasSharedSlotDefault(snap)) {
-              appliedSlotDefault = true;
-              view.scope = 'shared-slot';
-            } else if (!appliedSlotDefault && !appliedModelsDefault && !isLoading && snap.models.length > 0) {
-              appliedModelsDefault = true;
-              view.scope = 'models';
+        const hLoading = feed.historyLoading?.value ?? false;
+        const hErr = feed.historyError?.value ?? '';
+        untrack(() => {
+          batch(() => {
+            view.refreshing = isRefreshing;
+            view.offline = isOffline;
+            view.error = err;
+            view.window = win;
+            view.historyLoading = hLoading;
+            view.historyError = hErr;
+            // Populate snapshot before clearing `loading` so initial hydration never flashes `empty`.
+            if (isLoading) {
+              view.loading = true;
+              view.snapshot = snap;
+            } else {
+              view.snapshot = snap;
+              view.loading = false;
             }
+          });
+          if (!isLoading && !isOffline && snap.scopes.sharedSlot > 0) {
+            maybeLoadSlotsHistory(win, false);
           }
-          // Populate snapshot before clearing `loading` so initial hydration never flashes `empty`.
-          if (isLoading) {
-            view.loading = true;
-            view.snapshot = snap;
-          } else {
-            view.snapshot = snap;
-            view.loading = false;
-          }
-        }));
+        });
       });
       root.replaceChildren(view);
 
@@ -3817,31 +4058,29 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       const applyParams = (params: JsonObject): void => {
         httpSource?.syncScopeAndLoad();
         const route = parseQuotaParams(params);
-        explicitRouteScope = route.scope;
-        routeHasFilterOrFocus = Boolean(route.query || route.pool || route.model);
-        const snap = feed.snapshot.value;
-        const isLoading = feed.loading.value;
-        const nextScope = route.scope ?? defaultScopeFor(snap, route, isLoading);
-        userSelectedScope = route.scope !== undefined;
-        appliedSlotDefault = route.scope === undefined && !routeHasFilterOrFocus && hasSharedSlotDefault(snap);
-        appliedModelsDefault = route.scope === undefined && !routeHasFilterOrFocus && nextScope === 'models';
         const nextWindow = route.window ?? DEFAULT_QUOTA_WINDOW;
         if (nextWindow !== feed.window.value) feed.window.value = nextWindow;
         if (route.pool) {
           activeBucketKey = route.pool;
-          void feed.ensureBucketHistory?.(route.pool, nextWindow);
+          void feed.ensureBucketHistory?.(route.pool, nextWindow, isSharedSlotKey(route.pool));
         }
         view.applyRoute({
-          scope: nextScope,
+          scope: 'shared-slot',
           window: nextWindow,
+          metric: route.metric ?? DEFAULT_SLOT_PLOT_DIM,
+          series: route.series ?? DEFAULT_SLOT_PLOT_SERIES,
+          slot: route.slot ?? '',
           query: route.query ?? '',
           ...(route.pool ? { pool: route.pool } : {}),
           ...(route.model ? { model: route.model } : {}),
         });
         if (isLegacyQuotaTab(params['tab']) || isLegacyQuotaTab(params['scope']) || params['view'] === 'guardrails') {
           const normalized = buildQuotaNavDetail({
-            scope: nextScope,
+            scope: 'shared-slot',
             ...(route.window ? { window: route.window } : {}),
+            ...(route.metric ? { metric: route.metric } : {}),
+            ...(route.series ? { series: route.series } : {}),
+            ...(route.slot ? { slot: route.slot } : {}),
             ...(route.query ? { q: route.query } : {}),
             ...(route.pool ? { focus: route.pool } : {}),
             ...(route.model ? { model: route.model } : {}),
@@ -3864,26 +4103,12 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         applyParams(initParams);
       }
       const unsubParams = ctx.params.subscribe(applyParams);
-      view.addEventListener(
-        'imp-quota-navigate',
-        (ev) => {
-          const detail = (ev as CustomEvent<QuotaNavigateDetail>).detail;
-          if (detail.view === 'quota') {
-            const parsed = parseQuotaParams(detail.params);
-            if (parsed.scope !== undefined) {
-              explicitRouteScope = parsed.scope;
-              userSelectedScope = true;
-            }
-          }
-        },
-        { signal: ctx.signal },
-      );
 
       try {
         ctx.registerCommand<{ scope?: string; q?: string; focus?: string }>({
           id: 'models.quota.open',
           title: 'Open Quota',
-          description: 'Open the Quota view (Slots & Models)',
+          description: 'Open the shared-slot Quota view',
           door: 'read',
           capabilities: ['ui.navigate'],
           argsSchema: {
@@ -3988,7 +4213,17 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       view.addEventListener(
         'imp-quota-refresh',
         () => {
-          void runDispatchRefresh(ctx, refreshing, feed, opts);
+          void runDispatchRefresh(ctx, refreshing, feed, opts).then(() => {
+            maybeLoadSlotsHistory(feed.window.peek(), true);
+          });
+        },
+        { signal: ctx.signal },
+      );
+      view.addEventListener(
+        'imp-quota-history-request',
+        (ev) => {
+          const d = (ev as CustomEvent<QuotaHistoryRequestDetail>).detail;
+          maybeLoadSlotsHistory(normalizeWindowId(d?.window ?? feed.window.peek()), Boolean(d?.force));
         },
         { signal: ctx.signal },
       );
@@ -3998,7 +4233,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
           const d = (ev as CustomEvent<{ readonly bucketKey: string; readonly window: QuotaWindowId }>).detail;
           if (d?.bucketKey) {
             activeBucketKey = d.bucketKey;
-            void feed.ensureBucketHistory?.(d.bucketKey, d.window ?? feed.window.value);
+            void feed.ensureBucketHistory?.(d.bucketKey, d.window ?? feed.window.value, isSharedSlotKey(d.bucketKey));
           }
         },
         { signal: ctx.signal },
@@ -4009,7 +4244,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
           const nextWin = normalizeWindowId((ev as CustomEvent<QuotaWindowChangeDetail>).detail.window);
           feed.window.value = nextWin;
           if (view.dataset['detailOpen'] === 'true' && activeBucketKey) {
-            void feed.ensureBucketHistory?.(activeBucketKey, nextWin);
+            void feed.ensureBucketHistory?.(activeBucketKey, nextWin, isSharedSlotKey(activeBucketKey));
           }
         },
         { signal: ctx.signal },
@@ -4251,183 +4486,6 @@ export function createModelsQuotaController(opts: ModelsQuotaControllerOptions):
     dispose(): void {
       loadAc?.abort();
       lifeAc.abort();
-    },
-  };
-}
-
-/** Creates a capability-checked `ContributionSpec` compatible with `ui/core/mount.ts`. */
-export function createModelsQuotaContribution(opts?: ModelsQuotaContributionOptions): ContributionSpec {
-  const id = opts?.id ?? MODELS_QUOTA_VIEW_ID;
-  const now = opts?.now ?? Date.now;
-  const tickMs = opts?.tickMs ?? MODELS_QUOTA_TICK_MS;
-
-  return {
-    id,
-    manifest: MODELS_QUOTA_CAPABILITIES,
-    trust: 'first-party',
-    mount(ctx: ContributionContext): void {
-      if (typeof document === 'undefined') return;
-      defineModelsQuotaPill();
-      defineModelsQuotaView();
-
-      const tryMount = (slots: readonly string[], el: HTMLElement): boolean => {
-        for (const s of slots) {
-          try {
-            ctx.mountSlot(s, el);
-            return true;
-          } catch {
-            // Try next slot alias.
-          }
-        }
-        return false;
-      };
-
-      if (opts?.transport) {
-        const ctrl = createModelsQuotaController({
-          transport: opts.transport,
-          now,
-          ...(opts.initialWindow ? { initialWindow: opts.initialWindow } : {}),
-          ...(opts.onNavigate ? { onNavigate: opts.onNavigate } : {}),
-          ...(opts.onSetDefaultModel ? { onSetDefaultModel: opts.onSetDefaultModel } : {}),
-          ...(opts.notify !== undefined ? { notify: opts.notify } : {}),
-        });
-        ctx.signal.addEventListener('abort', () => ctrl.dispose(), { once: true });
-
-        const pill = document.createElement(IMP_MODELS_QUOTA_PILL_TAG) as ImpModelsQuotaPill;
-        if (tryMount(['top-status', 'topbar.actions'], pill)) ctrl.bindPill(pill, ctx.signal);
-
-        const view = document.createElement(IMP_MODELS_QUOTA_VIEW_TAG) as ImpModelsQuotaView;
-        if (tryMount(['main', 'route.quota'], view)) ctrl.bindView(view, ctx.signal);
-
-        registerOmniboxOnMount(opts.omnibox, ctrl.omniboxProvider, ctx.signal);
-        void ctrl.reload();
-        return;
-      }
-
-      if (!ctx.state) return;
-      const state = ctx.state;
-      const feed = createStateFeed(state, ctx.signal, {
-        now,
-        tickMs,
-        ...(opts?.initialWindow ? { initialWindow: opts.initialWindow } : {}),
-      });
-      const refreshing = signal(false);
-      const bridge = { dispatch: ctx.dispatch.bind(ctx), state, signal: ctx.signal };
-
-      const pill = document.createElement(IMP_MODELS_QUOTA_PILL_TAG) as ImpModelsQuotaPill;
-      if (tryMount(['top-status', 'topbar.actions'], pill)) {
-        const stop = effect(() => {
-          pill.snapshot = feed.snapshot.value;
-          pill.refreshing = refreshing.value;
-          pill.offline = feed.offline.value;
-        });
-        pill.addEventListener(
-          'imp-quota-refresh',
-          () => void runDispatchRefresh(bridge, refreshing, feed, opts),
-          { signal: ctx.signal },
-        );
-        pill.addEventListener(
-          'imp-quota-navigate',
-          (ev) => applyNavigationToState(state, (ev as CustomEvent<QuotaNavigateDetail>).detail, opts?.onNavigate),
-          { signal: ctx.signal },
-        );
-        ctx.signal.addEventListener(
-          'abort',
-          () => {
-            stop();
-            pill.closePopover();
-          },
-          { once: true },
-        );
-      }
-
-      const view = document.createElement(IMP_MODELS_QUOTA_VIEW_TAG) as ImpModelsQuotaView;
-      view.readOnly = Boolean(opts?.readOnly);
-      const env: DefaultChangeEnv = {
-        ctx: bridge,
-        feed,
-        opts,
-        toasts: createWorkingToasts(document, ctx.signal),
-        onTaintBlocked: () => { view.readOnly = true; },
-      };
-      if (tryMount(['main', 'route.quota'], view)) {
-        if (view.parentElement) {
-          watchRootTaint(view.parentElement, Boolean(opts?.readOnly), ctx.signal, (ro) => {
-            view.readOnly = ro;
-          });
-        }
-        const stop = effect(() => {
-          const snap = feed.snapshot.value;
-          const isLoading = feed.loading.value;
-          view.refreshing = refreshing.value;
-          view.offline = feed.offline.value;
-          view.error = feed.error.value;
-          view.window = feed.window.value;
-          if (isLoading) {
-            view.loading = true;
-            view.snapshot = snap;
-          } else {
-            view.snapshot = snap;
-            view.loading = false;
-          }
-        });
-        view.addEventListener(
-          'imp-quota-refresh',
-          () => void runDispatchRefresh(bridge, refreshing, feed, opts),
-          { signal: ctx.signal },
-        );
-        view.addEventListener(
-          'imp-quota-window-change',
-          (ev) => {
-            feed.window.value = normalizeWindowId((ev as CustomEvent<QuotaWindowChangeDetail>).detail.window);
-          },
-          { signal: ctx.signal },
-        );
-        view.addEventListener(
-          'imp-quota-navigate',
-          (ev) => applyNavigationToState(state, (ev as CustomEvent<QuotaNavigateDetail>).detail, opts?.onNavigate),
-          { signal: ctx.signal },
-        );
-        view.addEventListener(
-          'imp-model-set-default',
-          (ev) => {
-            if (view.readOnly) return;
-            const d = (ev as CustomEvent<ModelSetDefaultDetail>).detail;
-            runDefaultModelChangeSafely(d.modelId, d.previousModelId, env);
-          },
-          { signal: ctx.signal },
-        );
-        ctx.signal.addEventListener(
-          'abort',
-          () => {
-            stop();
-            view.drawerElement?.close();
-          },
-          { once: true },
-        );
-      }
-
-      const provider = createModelsOmniboxProvider(() => feed.snapshot.value, {
-        isReadOnly: () => view.readOnly,
-        onSelectModel: (modelId) => {
-          if (view.readOnly) return;
-          runDefaultModelChangeSafely(modelId, feed.snapshot.value.defaultModel, env);
-        },
-        onOpenQuota: (scope, focus) => {
-          applyNavigationToState(
-            state,
-            buildQuotaNavDetail({
-              ...(scope ? { scope } : {}),
-              ...(focus ? { focus } : {}),
-            }),
-            opts?.onNavigate,
-          );
-        },
-        onRefresh: () => {
-          void runDispatchRefresh(bridge, refreshing, feed, opts);
-        },
-      });
-      registerOmniboxOnMount(opts?.omnibox, provider, ctx.signal);
     },
   };
 }

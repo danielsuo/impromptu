@@ -79,7 +79,9 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
         enabled secondary pages like `diff` / `runtimes`, while Ring 2 OOP
         `mode = "frame"` pages with effective `Capability::Widgets` project as
         `imp.frame@1`), every enabled plugin's prebuilt declarative views
-        (`[[ui.blocks]]` `spec_ref` such as
+        (`[[ui.views]]` manifest-declared `imp.view@1` / `imp.doc@1` views such
+        as `plugins/flywheel/ui/views/flywheel.view.json` -> `flywheel.flywheel`
+        with `origin = "plugin"`, `[[ui.blocks]]` `spec_ref` such as
         `plugins/flywheel/ui/glance.view.json` -> `flywheel.glance`, confined
         `ui/views/*.view.json` & `widgets/*.view.json`, and `mode = "spec"`
         `[[widgets]]`, all verified fail-closed with `<= 32 KiB` / symlink /
@@ -97,7 +99,7 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
         stamp/tree caching, 1:1 HTTP-vs-tool parity, 1-click `view_class_fork`
         and `view_instance_create` on prebuilt declarative views, structural
         non-recursive guard on `views.views` (renders summary, inspector, and
-        configure card and applies `tab`/`origin`/`status`/`workspace`/`q`
+        configure card and applies `tab`/`origin`/`status`/`workbench`/`q`
         defaults while clearing `view_id`, never mounting nested `views.catalog`
         or embedding into `grid`/`split`/`inline`), immutable
         `E_VIEW_CLASS_BUILTIN` protection on delete/save/revert/restore for
@@ -137,7 +139,7 @@ Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
 
 | Capability | Verified `@HEAD` Substrate | Gap Closed by `specs/views.md` (`plugins/views`) |
 |---|---|---|
-| **Declarative View IR & verifier** | `ui/src/surface_verify.rs` (`ViewSpec` 12 atoms, `MAX_VIEW_SPEC_BYTES = 32 KiB`, `MAX_VIEW_ATOMS = 64`, `MAX_VIEW_DEPTH = 5`, `MAX_VIEW_SOURCES = 1`, `verify_view_spec_json`, `verify_widget_spec`) | Formalizes visual/data/logic grammar, dashboard UX lint rules, parameter schemas/migrations, and explicit `data_ownership` metadata. |
+| **Declarative View IR & verifier** | `ui/src/surface_verify.rs` (`ViewSpec` 15 atoms, `MAX_VIEW_SPEC_BYTES = 32 KiB`, `MAX_VIEW_ATOMS = 64`, `MAX_VIEW_DEPTH = 5`, `MAX_VIEW_SOURCES = 8`, `MAX_VIEW_QUERY_LIMIT = 500`, `verify_view_spec_json`, `verify_widget_spec`) | Formalizes visual/data/logic grammar, bounded multi-source queries, dashboard UX lint rules, parameter schemas/migrations, and explicit `data_ownership` metadata. |
 | **Rust compiler & web renderer** | `ui/src/view_compiler.rs` (`compile_view_spec_with_options`, `transition_document_patches`, `UiDocument`/`UiPatch`) + `ui/core/mount.ts` (`mountDocument`, `MODES` `inline`/`widget`/`layout`, `E_OFFLINE_ONE_WAY`) | Keeps `mount.ts` as the single web declarative renderer (`0 B` added to `@imp/core`); adds multi-instance dashboard composition and class/instance binding. |
 | **Live construction chrome** | `ui/src/ui_construct.rs` (`UI_CONSTRUCT_TOOL_NAME`, `UI_CONSTRUCT_NODE_KIND = "ui_construction"`, `UI_CONSTRUCT_EVENT_KIND = "ui.construct"`, 4 stages + `error`, atomic save to `<ui_dir>/widgets/<id>.view.json`) + `ui/src/sse.rs` | Graduates `ui_construct` from one-off widget creation into the live authoring front-end for versioned `ViewClass` + `ViewInstance` creation and live editing. |
 | **Sandboxed escape hatch** | `ui/src/frame.rs` (`/api/frame` + single-use 128-bit `/api/frame/{cap}`, `FrameProtocol::{Imp, McpApps}`, `FrameAssetScope`) + `ui/components/frame.ts` + `ui/src/widget_sandbox.d.ts` (`window.impFrame`) | Defines the exact progressive escalation ladder from `imp.view@1` -> `imp.doc@1` -> `imp.frame@1` -> full `Plugin`, with Ring 3b taint clamping (`0` JS). |
@@ -408,7 +410,7 @@ owned** (Data), and **how data transforms, links, and mutates** (Logic).
 
 #### 4.1.1 Canonical Atom & Component Mapping
 
-Declarative Views (`imp.view@1`) compose from the closed 12-atom `ViewAtom`
+Declarative Views (`imp.view@1`) compose from the closed 15-atom `ViewAtom`
 vocabulary (`ui/src/surface_verify.rs`) lowered in Rust
 (`ui/src/view_compiler.rs`) to canonical `@imp/components` tags rendered by
 `ui/core/mount.ts`. Richer `imp.doc@1` Views may directly address additional
@@ -428,10 +430,13 @@ read-safe `@imp/components` primitives subject to `MountMode` budgets.
 | **Structured List** | `list` | `<imp-list>` + `<imp-row>` (`list.ts`, `row.ts`) | Keyed rows (`0` nested interactives), `primary`/`secondary`/`badge`, `row_actions`, `select_as`, `empty_label`. |
 | **Kanban / Grouped Board** | `board` | `<imp-grid>` + `<imp-section>` + `<imp-list>` (`<imp-stack>` in `inline` mode) | Grouped by `lane_path` over explicit `BoardLaneSpec[]`; optional reversible `move_action` (`two_way`). |
 | **Key-Value Inspector** | `kv` | `<imp-section>` + `<imp-grid>` + `<imp-row>` (`<imp-stack>` in `inline` mode) | Detail inspector bound to `$selected` (`bind`) or single-row `source`; explicit `format` and `empty_label`. |
-| **Narrative / Callout** | `text` | `<imp-markdown>` (`markdown.ts`) or `<imp-callout>` (`callout.ts`) | `heading \| body \| muted \| banner`; sanitized GFM via `isSafeUrl`; never raw `innerHTML`. |
-| **Search & Filter Controls** | `filter_bar` | `<imp-filter-box>`, `<imp-toolbar>`, `<imp-select>`, `<imp-chip>` | Two-way bound to `params` (`search_param`, `filters[]`, `sort_param`); debounced; two-stage `Escape` (clear -> close). |
+| **Narrative / Callout** | `text` | `<imp-markdown>` (`markdown.ts`) or `<imp-callout>` (`callout.ts`) | `heading \| body \| muted \| banner`; optional paired `source` + `value_path` binding row `0` with `template` fallback; sanitized GFM via `isSafeUrl`; never raw `innerHTML`. |
+| **Search & Filter Controls** | `filter_bar` | `<imp-filter-box>`, `<imp-toolbar>`, `<imp-select>`, `<imp-chip>` | Two-way bound to `params` (`search_param`, `filters[]` with optional per-item `source`, `sort_param`); debounced; two-stage `Escape` (clear -> close). |
 | **Action Trigger** | `button` | `<imp-button>` (`button.ts`) | Bound to declared `ViewActionSpec` (`read` or `two_way`); `<= 1` solid `--imp-accent` primary CTA per toolbar. |
-| **One-Way Safety Gate** | `confirm_gate` | `<imp-button door="one-way">` -> host-sealed `<imp-confirm-gate>` (`confirm_gate.ts`) | Required for every `one_way` action; `mount.ts` denies raw `<imp-confirm-gate>` tags in untrusted trees and routes through the write-once host `ConfirmSeal` (`isTrusted`). |
+| **One-Way Safety Gate** | `confirm_gate` | `<imp-button door="one-way">` -> host-sealed `<imp-confirm-gate>` (`confirm_gate.ts`) | Required for every `one_way` action (or via `action_bar` with `ConfirmSpec`); `mount.ts` denies raw `<imp-confirm-gate>` tags in untrusted trees and routes through the write-once host `ConfirmSeal` (`isTrusted`). |
+| **Collapsible Section** | `section` | `<imp-section>` + `<imp-stack>` / `<imp-grid>` (`<imp-stack>` in `inline` mode) | Groups non-empty `atoms[]` with `title`, `open` (default `true`), `layout` (`stack \| grid`), optional `columns` (`1..=6`); nesting depth `<= 2` (`MAX_SECTION_NESTING_DEPTH`). |
+| **Tabbed Overview** | `tabs` | `<imp-tabs>` + `[data-panel]` `<imp-stack>` (`tabs.ts`) | `1..=8` (`MAX_VIEW_TABS`) uniquely keyed `{ id, label, atoms[] }` panels; optional `param` binding and `default_tab`; scopes KPI/CTA/focal budgets per tab. |
+| **Door-Gated Action Bar** | `action_bar` | `<imp-stack role="group">` + `<imp-button>`s (`stack.ts`, `button.ts`) | `1..=12` (`MAX_ACTION_BAR_ITEMS`) `read` / `two_way` / confirmed `one_way` items (`ConfirmSpec` on action or item override); routes `one_way` through host-sealed `<imp-confirm-gate>` (`E_OFFLINE_ONE_WAY` offline) and disables/strips mutating items when tainted. |
 | **Extended `imp.doc@1` Atoms** | *(compiled / direct `imp.doc@1`)* | `<imp-meter>`, `<imp-progress>`, `<imp-code-block>`, `<imp-diff-view>`, `<imp-tabs>`, `<imp-badge>`, `<imp-avatar>`, `<imp-state-card>`, `<imp-skeleton>` | Subject to `MountMode` tag deny lists and node/depth/byte caps (`ui/core/mount.ts`). |
 
 <!-- mdformat on -->
@@ -612,13 +617,34 @@ the entity shape, cardinality, concurrency, and lifecycle:
         functions `eq | ne | gt | gte | lt | lte | in | and | or | not | if |
         coalesce | count | get`; locale-safe `FormatKind` formatters in
         `ui/core/format.ts`).
--   **1-source-per-widget discipline vs. multi-source dashboards:** Glanceable
-    `imp.view@1` views retain `MAX_VIEW_SOURCES = 1`
-    (`ui/src/surface_verify.rs`, [`blocks.md`](blocks.md) `OD-8(A)`) so
-    capability badges stay transparent. Multi-source dashboards either compose
-    multiple single-source `ViewInstance` tiles inside `views.dashboard`, use
-    `imp.doc@1` (`<= 12` widget / `<= 24` layout queries), or read a dedicated
-    Store rollup written by an explicit aggregator block/plugin.
+-   **Bounded multi-source `imp.view@1` dashboards (`OD-6(B)`):** `imp.view@1`
+    supports up to `MAX_VIEW_SOURCES = 8` named Store or read-only RPC sources
+    (`ui/src/surface_verify.rs`, `1..=8` when `sources` is explicitly declared;
+    omit `sources` for static/glance views). Explicit empty `sources: {}`,
+    duplicate source keys, undeclared source references, and `> 8` sources fail
+    closed. Multi-source specs (`>= 2` sources) require an explicit bounded
+    `limit` in `1..=500` (`MAX_VIEW_QUERY_LIMIT`) on every row/RPC source and a
+    concrete, non-wildcard `state.read:<scope>` declaration in `$.capabilities`
+    (plus optional per-source `capability`). `MountMode::Inline` still caps live
+    Store queries at `4`; larger fan-in composes `ViewInstance` tiles inside
+    `views.dashboard`, uses `imp.doc@1` (`<= 12` widget / `<= 24` layout
+    queries), or reads an aggregator rollup.
+-   **Plugin-shipped declarative Views (`[[ui.views]]`):** Plugins may declare
+    strict `deny_unknown_fields` `[[ui.views]]` entries in `plugin.toml` (`id`,
+    `spec_ref` confined `*.json` in the plugin asset tree, optional `paradigm`
+    `imp.view@1 | imp.doc@1`, optional `page` binding onto a sibling
+    `[[ui.pages]]` entry, `title`, `description`, `icon`, `surfaces`,
+    `default_size_slot`). Verified entries project as `origin = "plugin"` in
+    both `ui/src/views_pages.rs` and `plugins/views/src/catalog/prebuilt.rs`,
+    render live via `GET /api/views/render` (`ui/src/views_render.rs` hydrates
+    allowlisted read-only `rpc.endpoint` sources + `?params=` overrides into
+    `compile_view_spec_with_options` -> `mountDocument`), dispatch door-gated
+    actions via `POST /api/views/action` (enforcing `granted_manifest`,
+    `E_TAINT_BLOCKED`, `E_OFFLINE_ONE_WAY`, and confirmed `one-way`), support
+    1-click `view_class_fork` into an editable Ring 3a `vc_<new_slug>` copy
+    (leaving the plugin source untouched; later widening stages for approval),
+    reject save/delete/revert/restore with `E_VIEW_CLASS_BUILTIN`, and disappear
+    automatically when the owning plugin is disabled.
 
 #### 4.3.2 Parameters, Cross-Filtering & Selection Sync
 
@@ -674,10 +700,32 @@ the entity shape, cardinality, concurrency, and lifecycle:
         gesture), and MUST fail closed offline with **`E_OFFLINE_ONE_WAY`** and
         in tainted/Ring 3b contexts with **`E_TAINT_BLOCKED`**.
 -   **Progressive Escape Hatch Ladder (stay on the highest rung that fits):**
-    1.  *Rung 1 — `imp.view@1` (default):* 12 atoms, `0` JS, `<= 32 KiB`, Ring
-        1–3b safe, native iOS/Android widget portable.
+    1.  *Rung 1 — `imp.view@1` (default):* 15 atoms, `<= 8` bounded sources,
+        `0` JS, `<= 32 KiB`, Ring 1–3b safe, native iOS/Android widget portable.
     2.  *Rung 2 — `imp.doc@1`:* full safe `@imp/components` catalog, up to
         `12`/`24` queries, depth-3 `BindingExpr`, `0` JS, Ring 1–3b safe.
+        Save-time (`plugins/views/src/validate/doc.rs`), render-time
+        (`ui/src/view_compiler.rs`), and CLI
+        (`ui/skills/views/scripts/validate_view.py`) enforce fail-closed wire
+        parity: `params` as `UiParamField`
+        (`{ default: string, url?: boolean }`), `form` as
+        `{ default, schema? }`, `queries` (`nodes | table`) with matching
+        `capabilities` + `capabilities.reads` scopes and direct array
+        `query.<name>` refs (no `.rows`/`.items`), strict `$ref`/`$fn`
+        `BindingExpr` (rejecting unknown `$*` keys, literal `when` or
+        `each.source`, undeclared `query`/`param`, and `item.*` outside `each`),
+        `each` as `{ source, key?: string, template }` (no `as`, recursively
+        validated `template.children`), kebab-case `aria-*`,
+        `imp-state-card.title` (not `heading`), `imp-markdown.markdown` (not
+        `content`), and `imp-button` `on["imp-action"]` (not `imp-click`).
+        Component-agnostic `mountDocument` (`ui/core/mount.ts`) enforces the
+        structural `params`/`form`/`each`/`when`/strict-`$ref`/`$fn` and
+        `canRead` checks, validates and renders `each.template.children`, and
+        applies `TwoWayBinding` `imp-change` updates in place (keeping tainted
+        `param` updates in memory); `views_host.ts` projects scalar content
+        attrs (`markdown`, `text`, `label`, `badge`, `empty-label`), resets
+        `*-filter` selects on `Escape`, and forwards the host-sealed dispatcher
+        so `one-way` commands open `<imp-confirm-gate>`.
     3.  *Rung 3 — `imp.frame@1` (`<imp-frame>`):* custom interactive `@imp/*`
         ESM module verified via `surface_verify::verify_widget_spec` (bounded
         `tsc --strict`, `<= 64 KiB`), served under `/api/frame/{cap}` with
@@ -707,7 +755,7 @@ feeding Slice 2:
 |---|---|---|---|---|
 | **Chat** (`swarm.chat`) | `primary` (`20`) · `split` `swarm.feed` + `swarm.thread` (`?thread=`, `64/36`) | `params`: `channel, thread, focus, q, filter`; `filters`: `q, filter`; offline `channel, actor, agent, message, task, goal` + `message_reactions` | Chronological feed/list query, search/filter binding, thread selection param, basic message rendering (`<imp-feed>`, `<imp-message>`, `<imp-markdown>`). | Streaming token deltas, multimodal attachment picker + speech-to-text `<imp-composer>`, emoji reactions, slash/mention autocomplete, virtualized scrollback + unread anchor, offline causal message outbox. |
 | **Tasks** (`tasks.tasks`) | `primary` (`30`) · `split` `tasks.board` + `tasks.detail` (`?task=`, `58/42`) | `params`: `task, tab, scope, focus, status, filter, q` (`status=all`); `filters`: `tab, scope, status, filter, q`; `tasks:*`, `sync:*` | Filtered table/Kanban board lanes, status/priority badges, KPI counts, `select_as` detail `Kv`, two-way status transitions. | Interactive workstream DAG graph, hierarchical container rollup/tree expand, decision-queue triage actions + review verdict quorum flow, inline origin/diff jump links, optimistic `0 ms` drag/lane overlays with CAS undo. |
-| **Flywheel** (`flywheel.flywheel`) | `primary` (`35`) · `pane` `flywheel.dashboard` (`imp.module@1` + `imp.view@1` `ui/glance.view.json`) | `params`: `tab, window, scope, executor, source, section, focus`; `filters`: `window, executor, source`; reads/writes `tasks, flywheel` + `plugin.action:flywheel` | KPI strip (`<imp-kpi>` + unit/explain), sparkline/time-series `<imp-plot>`, filtered stage/executor tables, glance summary (`ui/glance.view.json`). | **Primary Slice 2 target:** multi-source RPC/rollup binding (`MAX_VIEW_SOURCES` / named rollup sources), tabbed multi-section layout (`tab`/`window`/`executor` URL bindings), stage dwell/queue-pressure histograms & cross-filtered `<imp-plot syncKey>`, and door-gated `plugin.action:flywheel` control actions so Flywheel ships as an inspectable, forkable declarative View Class. |
+| **Flywheel** (`flywheel.flywheel`) | `primary` (`35`) · `pane` `flywheel.dashboard` (`[[ui.views]]` `imp.view@1` `ui/views/flywheel.view.json`, `origin = "plugin"` + `imp.module@1` + `ui/glance.view.json`) | `params`: `tab, window, scope, executor, source, section, focus, drawer`; `filters`: `window, executor, source`; reads `state.read:flywheel` + scoped `plugin.action:flywheel.*` | **Shipped in Slice 2 (`imp.view@1`, 7 bounded RPC sources, forkable):** live verdict banner, 6 overview KPIs (`unit`/`explain`/`empty_label`), `filter_bar` (`scope`/`window`/`source`/`executor`), tabbed Triaging / Auto-Fixing / Health / Sources & Executors (`section` + `table`), split-detail `kv` (`$selected`), and door-gated `action_bar` (`two_way` + confirmed `one_way` `reset_breaker`). | `/?view=flywheel` retains its `imp.module@1` shell for swipe-to-snooze, inline finding/ratchet drawers, and legacy pipeline deep-link forwarding to `/?view=tasks&tab=pipeline` (pipeline bands live in Tasks). |
 | **Agents** (`swarm.agents`) | `primary` (`40`) · `split` `swarm.agents` + `swarm.agent_detail` (`?agent=`, `nav_widget = swarm.agents_pet`) | `params`: `agent, human, focus, status, q` (`status=all`); `filters`: `status, q`; reads `*` (`actor, agent` + activity stream) | Roster list/table with status filter + search, presence/role badges, selection-linked detail `Kv` + recent activity list. | Live animated `swarm.agents_pet` mood/nav indicator, real-time turn/tool trace tailing, direct `agent_send` / wake / pause controls, and merged human+agent presence timeline. |
 | **Quota** (`models.quota`) | `primary` (`50`) · `split` `models.quota` + `models.quota_detail` (`?focus=`, `60/40`, `nav_widget = models.quota_pill`, aliases `guardrails, slots, models`) | `params`: `tab, window, scope, focus, pool, model, q`; `filters`: `window`; tables `models, quota_profiles, quota_snapshots, usage_events` + `plugin.action:models` | Meter/progress bars, per-bucket utilization tables, windowed usage `<imp-plot>` series, threshold warning badges, split detail `Kv`. | Multi-table join (`models` + `quota_profiles` + `quota_snapshots` + `usage_events`) / materialized rollup source, live `models.quota_pill` nav chrome, route aliases (`guardrails`, `slots`, `models`), and guardrail/refresh `plugin.action:models` mutations. |
 | **Settings** (`workbench.settings`) | `actions` (`100`) · `pane` `workbench.settings` | `params`: `section, q, modified`; `filters`: `q, modified`; reads/writes `config` | Sectioned key/value display, search + `modified`-only filter, basic `<imp-form>` controls (`<imp-input>`, `<imp-select>`, `<imp-switch>`). | Dynamic JSON-Schema-driven form generation across all installed plugins' `config_schema` (`x-section`, `x-reload` hot/restart badges, sparse diff-only CAS patch, secret redaction), plugin enable/disable toggles, and theme/device-auth controls. |
@@ -748,7 +796,7 @@ export interface ViewClassBody {                // TypedNode: NodeKind = 'view_c
   readonly capabilities: CapabilityManifest;    // declared capabilities
   readonly granted_manifest: CapabilityManifest;// human/server-only (ProtectedWrites)
   readonly data_ownership: DataOwnershipSpec;   // shared_reads vs. owned_data vs. ephemeral_keys
-  readonly page?: ViewPageSpec;                 // typed [[ui.pages]] + [[ui.blocks]] metadata (server-projected only)
+  readonly page?: ViewPageSpec; // server-projected page/blocks/aux_views meta
   readonly supported_surfaces: readonly ViewSurface[];
   readonly default_size_slot: 'sm' | 'md' | 'lg';
   readonly ring: 'ring1a' | 'ring1b' | 'ring2' | 'ring3a' | 'ring3b'; // server-assigned, ProtectedWrites
@@ -765,6 +813,18 @@ via `revision_of` -> `view_class`, capped to the latest `20` revisions plus
 `lkg_version` and any `pinned_class_version` referenced by a live instance) so
 reverts and LKG-pinned instances never lose their exact verified spec.
 
+Projected page `ViewClass`es also carry `page.aux_views?: ViewPageAuxSpec[]`
+(`id`, `title?`, `description?`, `contexts: ('hover' | 'glance' | 'inline')[]`,
+`paradigm`, `block?`, `spec_ref?`, `spec_url?`, `size_slot: 'sm' | 'md'`,
+`max_rows: 1..=5`, server-clamped read-only `capabilities`, `tainted`) mirrored
+from `[[ui.pages.aux_views]]` (`specs/workbench.md` §7.2). `views.host` surfaces
+declared `aux_views` in Preview (`[data-part="page-aux-preview"]`, mounting the
+`glance` or `inline` entry via Workbench's `mountAuxView` with strict
+`[data-imp-aux-host]` non-recursion, never mounting a nested `views.catalog` or
+`<iframe>`) and lists them in Inspect; `imp.module@1` stays Ring-1-only, Ring
+2/3 entries require `Capability::Widgets` and stay read-only, and disabling a
+plugin omits its `aux_views` immediately.
+
 ### 5.2 `ViewInstance` (`NodeKind = "view_instance"`)
 
 ```ts
@@ -779,7 +839,8 @@ export interface ViewInstanceBody {             // TypedNode: NodeKind = 'view_i
   readonly pinned_class_version?: number;       // required when pin_version or LKG-pinned on breaking update
   readonly surface: ViewSurface;
   readonly placement: {
-    readonly workspace_id: string;
+    readonly workbench_id: string;              // default 'default'
+    readonly workbench_scope?: 'personal' | 'shared';
     readonly container_id?: string;             // dashboard ID, split ID, thread/message ID, or page slug
     readonly page_slug?: string;                // 'v_<slug>' when promoted (or '<page_id>' for projected pages)
     readonly page_nav?: 'primary' | 'actions' | 'none'; // 'actions' reserved for built-in pages; default 'none'
@@ -818,7 +879,7 @@ into `GraphSchemaRegistry` inside `ProtectedWrites`:
     -   `revision_of` (`view_revision -> view_class`)
     -   `owned_by_class` (`view_record | view_annotation | view_saved_filter |
         view_rollup -> view_class`)
-    -   `placed_in` (`view_instance -> workspace`)
+    -   `placed_in` (`view_instance -> workbench`)
     -   `follows_selection` (`view_instance -> view_instance`)
     -   `owns_trigger` (`view_class | view_instance -> cron_trigger`)
     -   `annotates` (`view_annotation -> node`)
@@ -828,6 +889,16 @@ into `GraphSchemaRegistry` inside `ProtectedWrites`:
     mutating `ring`, `trust`, `granted_manifest`, or clearing `tainted` on
     `view_class` nodes (`403` / `CommitError::Validation`), matching
     [`blocks.md`](blocks.md) §6.1.
+-   **Workbench vs. workspace boundary & migration:** `workbench`
+    (`plugins/workbench`, `workbench_id`, `workbench_scope`,
+    `view:workbench:<id>`, `?workbench=`) names the UI container grouping placed
+    views, pages, and pane layouts; `workspace` (`plugins/workspace`,
+    `origin = "workspace_repo"`) stays strictly reserved for code checkouts.
+    `ViewInstanceBody::from_node` normalizes pre-rename persisted
+    `placement.{workspace_id,workspace_scope}` on read (canonical keys win,
+    fail-closed), and `view_recover` idempotently rewrites those fields and
+    `view:workspace:<id>` tags to canonical `workbench_id`/`workbench_scope` and
+    `view:workbench:<id>` (leaving zero stale `view:workspace:*` tags).
 
 --------------------------------------------------------------------------------
 
@@ -874,7 +945,7 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
     `ViewClass` validates `param_values` against `params_schema`, applies
     defaults, allocates a unique `vi_<uuidv7>` ID with isolated
     `block:${instanceId}:*` `local.persisted` storage, and places it atomically
-    in the target workspace/surface (`placed_in` edge + `workspace` CAS patch).
+    in the target workbench/surface (`placed_in` edge + `workbench` CAS patch).
     Catalog rows omit a per-row `+` button (reserving the topbar `+` for
     `New view` and keeping row actions focused on inspect, pin, open, restore,
     and delete). Dashboard placement lives behind an explicit label-only
@@ -920,6 +991,21 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
             pin to primary nav), registers `/v_<page_key>` if not
             shell-reserved or already claimed (`ui/src/mvp_pages.rs`), and
             projects into the omnibox.
+        -   *Drag to nav (`views.catalog`):* Rows in `/?view=views` may be
+            dragged onto `#pane-rail` or `#pane-bottombar` via `attachDrag` +
+            `attachLongPress` (`6 px` fine-pointer threshold, `420 ms`
+            touch/coarse long-press with scoped `lockScroll`, `<= 20 px` OS edge
+            guard, `translate3d` preview, `Escape`/`pointercancel`/blur/outside
+            cancel) using `host.nav.beginDrop` and `setPinned(..., { index })`.
+            Page-backed and promoted `v_<slug>` views pin or reorder at the
+            exact slot; unpromoted Store-backed classes supporting `page`
+            auto-promote to `surface = "page"`, `page_nav = "primary"` (reusing
+            any live page instance) with `0 ms` provisional placement,
+            `refreshPages()`, rollback on error, and one `Undo` reversing both
+            the nav layout and promotion (force-closing newly created
+            instances). Row `Pin to nav` buttons keep single-pointer/keyboard
+            parity (WCAG 2.5.7); non-page, tainted/Ring 3b, projected/read-only,
+            disabled, trashed, and offline-unpinned custom rows stay blocked.
         -   *Demote from page to split/grid/inline:* Atomically deregisters the
             dynamic `/?view=v_<slug>` page entry and re-attaches the instance in
             the target split/dashboard with zero data loss.
@@ -972,7 +1058,7 @@ with different `DoorClass` tiers, blast radii, and data-ownership guarantees.
 2.  **Soft-close undo window:** Transitions `lifecycle: active -> soft_closed`
     (`soft_close_expires_ms = now + undoable_ttl_ms`, default `30_000 ms`,
     capped `<= 300_000 ms`), pauses any instance-scoped `owns_trigger` cron
-    jobs, removes the tile/pane from the visible workspace (recording a
+    jobs, removes the tile/pane from the visible workbench (recording a
     `ClosedPaneEntry`), and shows a reversible `[Undo]` toast. Restoring before
     expiry recovers the exact placement, `param_values`, and `filter_state`.
 3.  **Final cleanup on expiry (or explicit `force_close`):** Transitions
@@ -1002,7 +1088,7 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
     snapshot + CAS `plan_hash`:
     -   `live_instances[]`: every `active` / `constructing` / `soft_closed`
         `ViewInstance` referencing `class_id`, tagged with `pinned`,
-        `workspace_scope` (`personal | shared`), and `owner`.
+        `workbench_scope` (`personal | shared`), and `owner`.
     -   `owned_triggers[]`: every `CronTriggerNode` linked via `owns_trigger`.
     -   `owned_data_summary`: exact counts and byte estimates of `view_owned`
         Store records (`view_record`, `view_annotation`, `view_saved_filter`,
@@ -1011,7 +1097,7 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
     -   `cross_app_impact`: symmetric enumeration (included in `plan_hash`) of
         every cross-app Store reference created under `owns_tags = ["view:",
         "view_data_orphaned:"]` — external nodes tagged `view:<slug>` (never
-        colliding with reserved `view:class|slug|collection|surface|workspace|
+        colliding with reserved `view:class|slug|collection|surface|workbench|
         instance|target:*`), `view:slug:<slug>`, `view:class:<class_id>`, or
         `view:instance:<instance_id>`, plus inbound sibling `link_bindings` /
         `follows_selection` edges and instance-scoped overlay bindings.
@@ -1132,7 +1218,7 @@ Server provenance assigns `TrustRing` and `BrowserTrust` at load/save time
 
 ### 7.3 Multi-User (`TenancyMode::MultiUser`) & `DeviceScope`
 
--   Personal workspaces, personal `ViewInstance`s, and `local.persisted` IDB
+-   Personal workbenches, personal `ViewInstance`s, and `local.persisted` IDB
     keys are strictly scoped per authenticated principal (`human:<id>`).
 -   Shared dashboards project per-actor offers through `StageAFilter`
     (`plugins/services/src/blocks.rs`): `DeviceScope::ReadOnly`
@@ -1192,7 +1278,8 @@ Under `ui/skills/views/`:
 -   **`scripts/scaffold_view.py`** *(stdlib Python 3, zero network, zero
     external deps)*: Scaffolds validated starter View Class bundles
     (`kpi-dashboard`, `worklist-detail`, `feed-pulse`, `table-explorer`,
-    `board-kanban`, `markdown-brief`) with compliant `unit`/`explain`/
+    `board-kanban`, `ops-console`, `markdown-brief`) with compliant
+    `unit`/`explain`/
     `empty_label`, bounded `limit`, and explicit `data_ownership`.
 -   **`scripts/validate_view.py`** *(stdlib Python 3, zero network, zero
     external deps)*: Deterministically audits a `ViewSpec` / `ViewClass` JSON
@@ -1255,7 +1342,7 @@ Every milestone maintains **`0 LOC` in `core/` and `imp/`**, **`0 B` added to
 | **OD-3** | **Default Workbench nav placement for Views Catalog** | (A) `nav = "none"` (accessed via `/views`, omnibox, and inline `+ Add view`; user-pinnable). (B) `nav = "primary"` icon in the main rail/bottombar. | **(B).** Exposes Views as a first-class declarative `[[ui.pages]]` tab (`nav = "primary"`, `nav_order = 45`, between `agents` `40` and `quota` `50`, `default_priority = 910`) in the bottom bar and side rail ([`workbench.md`](workbench.md)); dynamically promoted `v_*` pages stay `nav = "none"` by default until explicitly pinned. |
 | **OD-4** | **Default `view_class_delete` policies** | (A) Fail-safe defaults: `instance_policy = "block_if_active"`, `data_policy = "retain"`. (B) Auto-cascade instances and auto-purge owned data. | **(A).** Zero accidental data loss; destructive `cascade_remove` / `trash_then_purge` / `purge_now` always require explicit opt-in and `<imp-confirm-gate>`. |
 | **OD-5** | **User-authored tabular storage without a Rust plugin** | (A) Schema-validated `view_record` `TypedNode`s in Store (`<= 5,000` rows), escalating to plugin `[[tables]]` for high-volume SQL workloads. (B) Runtime dynamic `CREATE TABLE` DDL from user JSON. | **(A).** Preserves `GraphSchemaRegistry` O(1) validation, single-owner `[[tables]]` governance (`arch_gates.rs`), and zero runtime DDL migration hazards. |
-| **OD-6** | **Multi-source dashboards vs. `MAX_VIEW_SOURCES = 1`** | (A) Keep `MAX_VIEW_SOURCES = 1` on `imp.view@1`; compose multi-source dashboards via `views.dashboard`, `imp.doc@1` (`<= 12`/`24` queries), or aggregator rollups ([`blocks.md`](blocks.md) `OD-8(A)`). (B) Raise `MAX_VIEW_SOURCES` on `imp.view@1`. | **(A).** Keeps single-widget capability badges transparent and aligns 1:1 with `ui/src/surface_verify.rs` and [`blocks.md`](blocks.md). |
+| **OD-6** | **Multi-source dashboards vs. `MAX_VIEW_SOURCES`** | (A) Keep `MAX_VIEW_SOURCES = 1` on `imp.view@1`; compose multi-source dashboards via `views.dashboard`, `imp.doc@1` (`<= 12`/`24` queries), or aggregator rollups. (B) Raise `MAX_VIEW_SOURCES` to a strict bounded ceiling (`8`) with per-source `limit <= 500` and concrete `state.read:<scope>` declarations. | **(B) (updated in Slice 2).** Lets operational views like Flywheel ship as inspectable, forkable `imp.view@1` Views while keeping capability scoping, duplicate/empty rejection, and `MountMode` query budgets strict (`0 B` added to `@imp/core`). |
 | **OD-7** | **Trash retention TTL for `trash_then_purge`** | (A) `7 days` (`604_800_000 ms`, configurable via `[plugins.views].trash_ttl_ms`) with manual `one_way` empty-trash command. (B) `24 hours`. (C) Permanent retain until manual purge. | **(A).** Long enough to recover from mistaken class deletions across a workweek without accumulating unbounded orphan storage. |
 | **OD-8** | **Companion skill home (`ui/skills/views/` vs. `plugins/views/skills/views/`)** | (A) Land `ui/skills/views/` immediately in the sequenced skills slice (bundled via `BUNDLED_UI_SKILLS` so `impromptu-ui` always ships it), keeping `plugins/views` wired cleanly at M1. (B) Wait for M1 to create `plugins/views/skills/views/`. | **(A).** Unblocks immediate agent authoring quality on top of existing `ui_construct`/`ViewSpec`/`view_compiler` today, with zero dead paths. |
 

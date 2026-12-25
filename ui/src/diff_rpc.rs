@@ -478,6 +478,7 @@ impl StorePluginsStamp {
 struct CatalogCacheEntry {
     cfg_stamp: ConfigFileStamp,
     overlay_stamp: Option<ConfigFileStamp>,
+    rev_fence: Option<crate::rev_table::RelayPluginFence>,
     active: StorePluginsStamp,
     target: Option<StorePluginsStamp>,
     watch_paths: Vec<PathBuf>,
@@ -506,11 +507,12 @@ struct CatalogLoadInput {
     key: CatalogKey,
     active_store: Store,
     target_store: Store,
+    rev_fence: Option<crate::rev_table::RelayPluginFence>,
     cold: bool,
 }
 
 fn load_diff_catalog_sync(inp: CatalogLoadInput) -> Result<Option<DiffCatalog>, ApiErr> {
-    let CatalogLoadInput { key, active_store, target_store, cold } = inp;
+    let CatalogLoadInput { key, active_store, target_store, rev_fence, cold } = inp;
     let same_store = key.target_path == key.active_path;
     let cp = key.cfg_path.as_deref();
     let cfg_stamp = config_content_stamp(cp);
@@ -648,7 +650,7 @@ fn load_diff_catalog_sync(inp: CatalogLoadInput) -> Result<Option<DiffCatalog>, 
                 g.clear();
             }
             g.insert(key, Arc::new(CatalogCacheEntry {
-                cfg_stamp, overlay_stamp, active, target: target_stamp, watch_paths,
+                cfg_stamp, overlay_stamp, rev_fence, active, target: target_stamp, watch_paths,
                 watch_hash, active_manifests, missing_diff, catalog: catalog.clone(),
             }));
         }
@@ -657,6 +659,8 @@ fn load_diff_catalog_sync(inp: CatalogLoadInput) -> Result<Option<DiffCatalog>, 
 }
 
 async fn load_diff_catalog(s: &AppState, target: &MountedStore) -> Result<Option<DiffCatalog>, ApiErr> {
+    let _ = crate::rev_table::ensure_rev_table_fresh(s, target, false, true).await?;
+    let rev_fence = crate::rev_table::fresh_relay_plugin_fence(s, target);
     let (active_store, active_path) = {
         let act = s.active.borrow();
         (act.store.clone(), act.store_path.clone())
@@ -665,13 +669,23 @@ async fn load_diff_catalog(s: &AppState, target: &MountedStore) -> Result<Option
     let user_overlay = crate::api_settings::resolve_settings_paths(&s.cfg)
         .user_path
         .filter(|up| cfg_path.as_ref() != Some(up));
-    let inp = CatalogLoadInput {
-        key: CatalogKey {
-            boot_id: s.boot_id.clone(), active_path, target_path: target.store_path.clone(),
-            cfg_path, user_overlay, roots: s.cfg.plugin_roots.clone(), builtins: s.cfg.builtin_plugin_roots.clone(),
-        },
-        active_store, target_store: target.store.clone(), cold: s.plugin_host.statuses().is_empty(),
+    let key = CatalogKey {
+        boot_id: s.boot_id.clone(), active_path, target_path: target.store_path.clone(),
+        cfg_path, user_overlay, roots: s.cfg.plugin_roots.clone(), builtins: s.cfg.builtin_plugin_roots.clone(),
     };
+    let cold = s.plugin_host.statuses().is_empty();
+    if rev_fence.is_some() {
+        if let Some(e) = CATALOG_CACHE.get().and_then(|c| lock_or_recover(c).get(&key).cloned()).filter(|e| {
+            !(cold && e.missing_diff) && e.rev_fence == rev_fence
+                && e.cfg_stamp == config_content_stamp(key.cfg_path.as_deref())
+                && e.overlay_stamp == key.user_overlay.as_deref().map(|p| config_content_stamp(Some(p)))
+                && hash_plugin_registry_paths(&e.watch_paths) == e.watch_hash
+                && e.active_manifests.iter().all(|(p, st)| config_content_stamp(Some(p)) == *st)
+        }) {
+            return Ok(e.catalog.clone());
+        }
+    }
+    let inp = CatalogLoadInput { key, active_store, target_store: target.store.clone(), rev_fence, cold };
     blocking(move || load_diff_catalog_sync(inp)).await
 }
 
@@ -1161,6 +1175,8 @@ fn snapshot_etag_hash<'a>(val: &'a Value, ptr: &str) -> Option<&'a str> {
 struct DiffEtagOpts<'a> {
     snapshot_hash: Option<&'a str>,
     extra: &'a [&'a str],
+    pre_stamp: Option<crate::rev_table::DomainRevStamp>,
+    include_waiting: bool,
     bounded: bool,
     sandbox_csp: bool,
 }
@@ -1180,35 +1196,15 @@ async fn diff_snapshot_etag_resp(
     let Some(sh) = opts.snapshot_hash.map(str::trim).filter(|s| !s.is_empty()) else {
         return raw_json_no_store(enc, opts.sandbox_csp);
     };
-    let store_uid = match ctx.cat.target_store_uid.as_deref() {
-        Some(uid) => uid.to_string(),
-        None => {
-            let store = ctx.target.store.clone();
-            blocking(move || Ok(store.sync_meta().ok().map(|m| m.store_uid).unwrap_or_default())).await?
-        }
-    };
-    let viewer =
-        crate::server::compute_viewer_etag_scope(&ctx.s.cfg, headers, auth.map(|e| &e.0));
     let mut parts = Vec::with_capacity(opts.extra.len() + 3);
     parts.push(ctx.target.store_id.as_str());
-    parts.push(store_uid.as_str());
+    parts.push(ctx.cat.target_store_uid.as_deref().unwrap_or(""));
     parts.push(sh);
     parts.extend_from_slice(opts.extra);
-    let etag = crate::server::weak_content_etag("diff", &viewer, &parts, &enc);
-    let mut resp = crate::server::build_private_weak_etag_response(
-        method,
-        headers,
-        etag,
-        Bytes::from(enc),
-        None,
-    );
-    resp.headers_mut()
-        .insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
-    if opts.sandbox_csp {
-        resp.headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("sandbox"));
-    }
-    Ok(resp)
+    crate::rev_table::finish_diff_etag_resp(
+        ctx.s, &ctx.target, (method, headers, auth.map(|e| &e.0)), opts.pre_stamp,
+        (opts.include_waiting, opts.sandbox_csp, &parts, enc),
+    ).await
 }
 
 fn raw_json_no_store(enc: Vec<u8>, sandbox_csp: bool) -> Result<Response, ApiErr> {
@@ -1578,15 +1574,10 @@ async fn handle_get_changes(
         }
     }
     let body = project_changes_waits(&ctx.target.store, resp).await?;
-    crate::server::build_store_json_etag_response(
-        &s,
-        &ctx.target,
-        &method,
-        &headers,
-        auth.as_ref().map(|e| &e.0),
-        &body,
-    )
-    .await
+    diff_snapshot_etag_resp(
+        &ctx, &method, &headers, auth.as_ref(), &body,
+        DiffEtagOpts { snapshot_hash: Some("changes"), extra: &["changes"], pre_stamp: None, include_waiting: true, bounded: false, sandbox_csp: false },
+    ).await
 }
 
 async fn handle_get_snapshot(
@@ -1598,8 +1589,24 @@ async fn handle_get_snapshot(
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
     let (raw_ref, rev, base, scope) = (q_req(&q, "change_ref")?, q_str(&q, "rev"), q_str(&q, "base"), q_str(&q, "scope"));
+    let repo_root = q_str(&q, "repo_root");
+    let store_pinned = parse_change_ref(&raw_ref).ok().filter(|p| {
+        p.route_key == "patch"
+            || (rev.as_deref().is_some_and(crate::rev_table::is_pinned_diff_hash)
+                && base.as_deref().is_none_or(|b| b == "last_seen" || crate::rev_table::is_pinned_diff_hash(b)))
+    });
+    let pre_stamp = if let Some(ref p) = store_pinned {
+        let qp = [
+            ("ep", "snapshot"), ("cr", p.canonical.as_str()), ("rev", rev.as_deref().unwrap_or("")),
+            ("base", base.as_deref().unwrap_or("")), ("scope", scope.as_deref().unwrap_or("")),
+            ("rr", repo_root.as_deref().unwrap_or("")), ("ro", if ctx.dc.read_only { "1" } else { "0" }),
+        ];
+        match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth.as_ref().map(|e| &e.0)), false, &qp).await? {
+            Ok(st) => Some(st), Err(not_mod) => return Ok(not_mod),
+        }
+    } else { None };
     let tbl = discover_providers(&ctx, false).await?;
-    let rt = resolve_diff_target(&ctx, &tbl, &raw_ref, q_str(&q, "repo_root")).await?;
+    let rt = resolve_diff_target(&ctx, &tbl, &raw_ref, repo_root).await?;
     let snap = if rt.provider.builtin_diff {
         let mut p = ctx.store_map();
         p.insert("change_ref".into(), json!(rt.change_ref));
@@ -1655,15 +1662,8 @@ async fn handle_get_snapshot(
     let sh = snapshot_etag_hash(&snap, "/rev/snapshot_hash");
     let from_sh = snapshot_etag_hash(&snap, "/interdiff/from_snapshot_hash").unwrap_or("");
     let to_sh = snapshot_etag_hash(&snap, "/interdiff/to_snapshot_hash").unwrap_or("");
-    diff_snapshot_etag_resp(
-        &ctx,
-        &method,
-        &headers,
-        auth.as_ref(),
-        &snap,
-        DiffEtagOpts { snapshot_hash: sh, extra: &[from_sh, to_sh], bounded: false, sandbox_csp: false },
-    )
-    .await
+    diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &snap,
+        DiffEtagOpts { snapshot_hash: sh, extra: &[from_sh, to_sh], pre_stamp, include_waiting: false, bounded: false, sandbox_csp: false }).await
 }
 
 #[derive(Deserialize)]
@@ -1814,10 +1814,30 @@ async fn handle_get_file(
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
     let (raw_ref, path) = (q_req(&q, "change_ref")?, validate_rel_path(&q_req(&q, "path")?)?);
-    let kind = q_str(&q, "kind").unwrap_or_else(|| "diff".into());
-    let snap_hash = q_str(&q, "snapshot_hash");
+    let (kind, snap_hash, repo_root) = (q_str(&q, "kind").unwrap_or_else(|| "diff".into()), q_str(&q, "snapshot_hash"), q_str(&q, "repo_root"));
+    let ro_s = if ctx.dc.read_only { "1" } else { "0" };
+    let auth_ref = auth.as_ref().map(|e| &e.0);
+    let cref_key = parse_change_ref(&raw_ref).map(|p| p.canonical).unwrap_or_else(|_| raw_ref.clone());
+    let pre_stamp = match (kind.as_str(), snap_hash.as_deref()) {
+        ("diff", Some(sh)) => {
+            let (ws, cur, lim) = (if q_bool(&q, "ignore_whitespace")?.unwrap_or(false) { "1" } else { "0" }, q_str(&q, "cursor"), q_usize(&q, "limit")?.map(|n| n.to_string()).unwrap_or_default());
+            let qp = [("ep", "file"), ("k", "diff"), ("cr", &cref_key), ("sh", sh), ("p", &path), ("ws", ws), ("c", cur.as_deref().unwrap_or("")), ("l", &lim), ("rr", repo_root.as_deref().unwrap_or("")), ("ro", ro_s)];
+            match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth_ref), false, &qp).await? { Ok(st) => Some(st), Err(nm) => return Ok(nm) }
+        }
+        ("context" | "blame", Some(sh)) => {
+            let (side, start, end) = (parse_diff_side(q.get("side").map(String::as_str))?, q_u32(&q, "start")?, q_u32(&q, "end")?);
+            let max_span = if kind == "context" { MAX_CONTEXT_LINES } else { MAX_BLAME_LINES };
+            if start == 0 || end < start || end - start + 1 > max_span {
+                return Err(ApiErr::bad(format!("invalid {kind} range {start}..={end} (max {max_span} lines)")));
+            }
+            let rng = format!("{side}:{start}:{end}");
+            let qp = [("ep", "file"), ("k", &kind), ("cr", &cref_key), ("sh", sh), ("p", &path), ("r", &rng), ("rr", repo_root.as_deref().unwrap_or("")), ("ro", ro_s)];
+            match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth_ref), false, &qp).await? { Ok(st) => Some(st), Err(nm) => return Ok(nm) }
+        }
+        _ => None,
+    };
     let tbl = discover_providers(&ctx, false).await?;
-    let rt = resolve_diff_target(&ctx, &tbl, &raw_ref, q_str(&q, "repo_root")).await?;
+    let rt = resolve_diff_target(&ctx, &tbl, &raw_ref, repo_root).await?;
 
     match kind.as_str() {
         "diff" => {
@@ -1851,20 +1871,10 @@ async fn handle_get_file(
             let sh = snapshot_etag_hash(&val, "/snapshot_hash").or(snap_hash.as_deref());
             let ws_s = if ig_ws.unwrap_or(false) { "1" } else { "0" };
             let lim_s = limit.map(|n| n.to_string()).unwrap_or_default();
-            diff_snapshot_etag_resp(
-                &ctx,
-                &method,
-                &headers,
-                auth.as_ref(),
-                &val,
-                DiffEtagOpts {
-                    snapshot_hash: sh,
-                    extra: &[&kind, &path, ws_s, cursor.as_deref().unwrap_or(""), &lim_s],
-                    bounded: true,
-                    sandbox_csp: false,
-                },
-            )
-            .await
+            diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &val, DiffEtagOpts {
+                snapshot_hash: sh, extra: &[&kind, &path, ws_s, cursor.as_deref().unwrap_or(""), &lim_s],
+                pre_stamp, include_waiting: false, bounded: true, sandbox_csp: false,
+            }).await
         }
         "context" | "blame" => {
             let side = parse_diff_side(q.get("side").map(String::as_str))?;
@@ -1889,15 +1899,8 @@ async fn handle_get_file(
                 require_schema_v1(rpc_method, &val)?;
             }
             let range = format!("{side}:{start}:{end}");
-            diff_snapshot_etag_resp(
-                &ctx,
-                &method,
-                &headers,
-                auth.as_ref(),
-                &val,
-                DiffEtagOpts { snapshot_hash: Some(sh.as_str()), extra: &[&kind, &path, &range], bounded: true, sandbox_csp: false },
-            )
-            .await
+            diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &val,
+                DiffEtagOpts { snapshot_hash: Some(sh.as_str()), extra: &[&kind, &path, &range], pre_stamp, include_waiting: false, bounded: true, sandbox_csp: false }).await
         }
         "blob" => {
             let side = parse_diff_side(q.get("side").map(String::as_str))?;
@@ -1997,26 +2000,21 @@ async fn handle_get_tour(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
-    let base_sh = q_str(&q, "base_snapshot_hash");
+    let (change_ref, snap_hash, base_sh, repo_root) = (q_req(&q, "change_ref")?, q_str(&q, "snapshot_hash"), q_str(&q, "base_snapshot_hash"), q_str(&q, "repo_root"));
+    let pre_stamp = if let Some(ref sh) = snap_hash {
+        let cref_key = parse_change_ref(&change_ref).map(|p| p.canonical).unwrap_or_else(|_| change_ref.clone());
+        let ro_s = if ctx.dc.read_only { "1" } else { "0" };
+        let qp = [("ep", "tour"), ("cr", &cref_key), ("sh", sh), ("bsh", base_sh.as_deref().unwrap_or("")), ("rr", repo_root.as_deref().unwrap_or("")), ("ro", ro_s)];
+        match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth.as_ref().map(|e| &e.0)), false, &qp).await? { Ok(st) => Some(st), Err(nm) => return Ok(nm) }
+    } else { None };
     let (tour, mutable_unpinned) = run_tour_value(&ctx, TourBody {
-        change_ref: q_req(&q, "change_ref")?,
-        snapshot_hash: q_str(&q, "snapshot_hash"),
-        base_snapshot_hash: base_sh.clone(),
-        candidate: None,
-        force_rebuild: None,
-        repo_root: q_str(&q, "repo_root"),
-    })
-    .await?;
+        change_ref, snapshot_hash: snap_hash, base_snapshot_hash: base_sh.clone(), candidate: None, force_rebuild: None, repo_root,
+    }).await?;
     let sh = (!mutable_unpinned).then(|| snapshot_etag_hash(&tour, "/snapshot_hash")).flatten();
     diff_snapshot_etag_resp(
-        &ctx,
-        &method,
-        &headers,
-        auth.as_ref(),
-        &tour,
-        DiffEtagOpts { snapshot_hash: sh, extra: &["tour", base_sh.as_deref().unwrap_or("")], bounded: false, sandbox_csp: false },
-    )
-    .await
+        &ctx, &method, &headers, auth.as_ref(), &tour,
+        DiffEtagOpts { snapshot_hash: sh, extra: &["tour", base_sh.as_deref().unwrap_or("")], pre_stamp, include_waiting: false, bounded: false, sandbox_csp: false },
+    ).await
 }
 
 async fn handle_post_tour(
@@ -2045,6 +2043,15 @@ async fn handle_get_review(
     let parsed = parse_change_ref(&q_req(&q, "change_ref")?)?;
     let (snap_hash, unresolved_only) = (q_str(&q, "snapshot_hash"), q_bool(&q, "unresolved_only")?);
     let (kind, author_kind) = (q_str(&q, "kind"), q_str(&q, "author_kind"));
+    let unres_s = match unresolved_only { Some(true) => "1", Some(false) => "0", None => "" };
+    let ro_s = if ctx.dc.read_only { "1" } else { "0" };
+    let qp = [
+        ("ep", "review"), ("cr", parsed.canonical.as_str()), ("sh", snap_hash.as_deref().unwrap_or("")),
+        ("unres", unres_s), ("kind", kind.as_deref().unwrap_or("")), ("ak", author_kind.as_deref().unwrap_or("")), ("ro", ro_s),
+    ];
+    let pre_stamp = match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth.as_ref().map(|e| &e.0)), true, &qp).await? {
+        Ok(st) => st, Err(not_mod) => return Ok(not_mod),
+    };
     let mut p = ctx.store_map();
     p.insert("change_ref".into(), json!(parsed.canonical));
     put_opt(&mut p, "snapshot_hash", snap_hash.as_deref());
@@ -2053,12 +2060,7 @@ async fn handle_get_review(
     put_opt(&mut p, "author_kind", author_kind.as_deref());
     let resp = ctx.diff("diff/review", "diff_review", Value::Object(p)).await?;
     let projected = project_review_waits(&ctx.target.store, resp).await?;
-    let unres_s = match unresolved_only { Some(true) => "1", Some(false) => "0", None => "" };
-    let extra = [
-        "review", parsed.canonical.as_str(), snap_hash.as_deref().unwrap_or(""),
-        unres_s, kind.as_deref().unwrap_or(""), author_kind.as_deref().unwrap_or(""),
-    ];
-    let opts = DiffEtagOpts { snapshot_hash: Some("review"), extra: &extra, bounded: false, sandbox_csp: false };
+    let opts = DiffEtagOpts { snapshot_hash: Some("review"), extra: &[], pre_stamp: Some(pre_stamp), include_waiting: true, bounded: false, sandbox_csp: false };
     diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &projected, opts).await
 }
 
@@ -2139,19 +2141,26 @@ async fn handle_post_sync(
 
 async fn handle_get_progress(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
     let parsed = parse_change_ref(&q_req(&q, "change_ref")?)?;
+    let qp = [("ep", "progress"), ("cr", parsed.canonical.as_str()), ("ro", if ctx.dc.read_only { "1" } else { "0" })];
+    let pre_stamp = match crate::rev_table::precheck_diff_store_get(&s, &ctx.target, (&method, &headers, auth.as_ref().map(|e| &e.0)), false, &qp).await? {
+        Ok(st) => st, Err(not_mod) => return Ok(not_mod),
+    };
     let rv = ctx.read_review(&parsed.canonical).await?;
-    Ok(json_ok(StatusCode::OK, json!({
+    let body = json!({
         "schema_version": SCHEMA_V1,
         "change_ref": rv.get("change_ref").cloned().unwrap_or_else(|| json!(parsed.canonical)),
         "change_key": rv.get("change_key").cloned().unwrap_or(Value::Null),
         "progress": rv.get("progress").cloned().unwrap_or(Value::Null),
-    })))
+    });
+    let opts = DiffEtagOpts { snapshot_hash: Some("progress"), extra: &[], pre_stamp: Some(pre_stamp), include_waiting: false, bounded: false, sandbox_csp: false };
+    diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &body, opts).await
 }
 
 async fn handle_post_progress(
@@ -2428,7 +2437,7 @@ mod tests {
                     target_path: tmp.path().join(tp), cfg_path: Some(cfg.clone()),
                     user_overlay: None, roots: roots.clone(), builtins: Vec::new(),
                 },
-                active_store: active.clone(), target_store: ts.clone(), cold,
+                active_store: active.clone(), target_store: ts.clone(), rev_fence: None, cold,
             }))
         };
 

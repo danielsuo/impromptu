@@ -4,17 +4,14 @@
 use crate::api_settings::resolve_settings_paths;
 use crate::flywheel_index::{EncodedPayload, BINDING_TAG, HEALTH_SNAPSHOT_TAG};
 use crate::plugins::{hash_plugin_table_rows, read_plugins_table_stamp, DisabledPluginsStamp};
-use crate::server::{
-    build_private_weak_etag_response, weak_content_etag, ApiErr,
-};
+use crate::server::ApiErr;
 use crate::services::{
     config_content_stamp, db_file_stamp, hash_plugin_registry_paths, rw_read, rw_write,
     ConfigFileStamp, DbFileStamp,
 };
 use crate::ServerConfig;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::Response;
+use axum::http::StatusCode;
 use impromptu_core::lock_or_recover;
 use impromptu_models::QUOTA_UPDATED_EVENT;
 use impromptu_services::inbox::INBOX_NODE_KIND;
@@ -161,18 +158,6 @@ pub(crate) fn encode_json_payload(val: &impl Serialize) -> Result<EncodedPayload
     );
     let gzip = crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast());
     Ok(EncodedPayload { raw, gzip })
-}
-
-pub(crate) fn tasks_etag_response(
-    method: &Method,
-    headers: &HeaderMap,
-    store_id: &str,
-    store_uid: &str,
-    viewer_scope: &str,
-    payload: EncodedPayload,
-) -> Response {
-    let etag = weak_content_etag("tasks", viewer_scope, &[store_id, store_uid], &payload.raw);
-    build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip)
 }
 
 /// Records `id` in `watched` when it lives under a normally-ignorable node-ID prefix so later
@@ -326,6 +311,11 @@ pub(crate) struct TasksCacheStats {
 }
 
 #[cfg(test)]
+pub(crate) fn record_prequery_fast_hit(store_path: &Path) {
+    bump_store_stat(store_path, |s| s.fast_hits += 1);
+}
+
+#[cfg(test)]
 static STORE_STATS: std::sync::OnceLock<Mutex<HashMap<PathBuf, TasksCacheStats>>> =
     std::sync::OnceLock::new();
 
@@ -351,6 +341,8 @@ pub(crate) struct TasksReadCache {
     inflight: Mutex<HashMap<TasksCacheKey, InflightEntry>>,
     entries: RwLock<HashMap<TasksCacheKey, TasksCacheSlot>>,
     store_epochs: Mutex<HashMap<PathBuf, u64>>,
+    deadlines: Mutex<HashMap<PathBuf, BTreeSet<i64>>>,
+    min_deadline_ms: std::sync::atomic::AtomicI64,
     global_epoch: AtomicU64,
     next_id: AtomicU64,
     ttl: Duration,
@@ -377,6 +369,8 @@ impl TasksReadCache {
             inflight: Mutex::new(HashMap::new()),
             entries: RwLock::new(HashMap::new()),
             store_epochs: Mutex::new(HashMap::new()),
+            deadlines: Mutex::new(HashMap::new()),
+            min_deadline_ms: std::sync::atomic::AtomicI64::new(i64::MAX),
             global_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             ttl: TASKS_CACHE_TTL,
@@ -387,6 +381,54 @@ impl TasksReadCache {
         let global = self.global_epoch.load(Ordering::Acquire);
         let local = lock_or_recover(&self.store_epochs).get(store_path).copied().unwrap_or(0);
         (global, local)
+    }
+
+    pub(crate) fn arm_deadline(&self, store_path: &Path, exp_ms: i64) {
+        if exp_ms <= 0 || exp_ms == i64::MAX {
+            return;
+        }
+        {
+            let mut g = lock_or_recover(&self.deadlines);
+            let set = g.entry(store_path.to_path_buf()).or_default();
+            if set.len() < MAX_TASKS_CACHE_ENTRIES || set.last().is_some_and(|&last| exp_ms < last)
+            {
+                if set.len() >= MAX_TASKS_CACHE_ENTRIES {
+                    set.pop_last();
+                }
+                set.insert(exp_ms);
+                self.min_deadline_ms.fetch_min(exp_ms, Ordering::Release);
+            }
+        }
+    }
+
+    /// Consumes any due in-memory task snooze / deferred-triage / stall-SLA deadline for
+    /// `store_path` in `O(1)` (`0` SQLite reads; single atomic load when no deadline is due).
+    pub(crate) fn consume_due_expiry(&self, store_path: &Path, now_ms: i64) -> bool {
+        if now_ms < self.min_deadline_ms.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut g = lock_or_recover(&self.deadlines);
+        let fired = if let Some(set) = g.get_mut(store_path) {
+            if set.first().is_some_and(|&d| now_ms >= d) {
+                let rest = set.split_off(&(now_ms.saturating_add(1)));
+                *set = rest;
+                if set.is_empty() {
+                    g.remove(store_path);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let next_min = g
+            .values()
+            .filter_map(|s| s.first().copied())
+            .min()
+            .unwrap_or(i64::MAX);
+        self.min_deadline_ms.store(next_min, Ordering::Release);
+        fired
     }
 
     pub(crate) fn invalidate(&self) {
@@ -443,6 +485,9 @@ impl TasksReadCache {
             {
                 entries.remove(&oldest);
             }
+        }
+        if let Some(exp) = meta.next_expiry_ms.filter(|&e| e > meta.pre.now_ms) {
+            self.arm_deadline(&key.store_path, exp);
         }
         let ttl_ms = meta.pre.now_ms.saturating_add(self.ttl.as_millis() as i64);
         let expires_at_ms = meta.next_expiry_ms.map_or(ttl_ms, |e| e.min(ttl_ms));

@@ -1,0 +1,513 @@
+{
+  "v": 1,
+  "id": "flywheel",
+  "title": "Flywheel",
+  "layout": "split",
+  "params": {
+    "tab": { "type": "string", "default": "triage", "url": true },
+    "window": { "type": "string", "default": "24h", "url": true },
+    "scope": { "type": "string", "default": "", "url": true },
+    "executor": { "type": "string", "default": "all", "url": true },
+    "source": { "type": "string", "default": "all", "url": true },
+    "section": { "type": "string", "default": "", "url": true },
+    "focus": { "type": "string", "default": "", "url": true },
+    "drawer": { "type": "string", "default": "", "url": true }
+  },
+  "capabilities": [
+    "ui.read",
+    "ui.select",
+    "state.read:flywheel",
+    "plugin.action:flywheel.health.run",
+    "plugin.action:flywheel.control.pause_dispatch",
+    "plugin.action:flywheel.control.resume_dispatch",
+    "plugin.action:flywheel.control.reset_breaker",
+    "plugin.action:flywheel.triage.accept",
+    "plugin.action:flywheel.triage.defer",
+    "plugin.action:flywheel.triage.reject",
+    "plugin.action:flywheel.triage.reopen"
+  ],
+  "sources": {
+    "verdict": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "verdict",
+        "limit": 1
+      }
+    },
+    "summary": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "summary",
+        "limit": 1
+      }
+    },
+    "attention": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "attention_items",
+        "limit": 100
+      },
+      "where": [
+        { "path": "$row.title", "op": "contains", "value": "$params.scope" }
+      ]
+    },
+    "auto_fixing": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "auto_fixing",
+        "limit": 100
+      },
+      "where": [
+        { "path": "$row.title", "op": "contains", "value": "$params.scope" }
+      ]
+    },
+    "suites": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/health",
+        "rows_path": "suites",
+        "limit": 100
+      },
+      "where": [
+        { "path": "$row.label", "op": "contains", "value": "$params.scope" }
+      ]
+    },
+    "intake_sources": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "sources",
+        "limit": 100
+      }
+    },
+    "executors": {
+      "capability": "state.read:flywheel",
+      "rpc": {
+        "endpoint": "/api/flywheel/dashboard",
+        "query": {
+          "window": "$params.window",
+          "executor": "$params.executor",
+          "source": "$params.source"
+        },
+        "rows_path": "executors",
+        "limit": 100
+      }
+    }
+  },
+  "actions": {
+    "run_health": {
+      "label": "Run health",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.health.run",
+      "target": "rpc:flywheel:health:run",
+      "args": { "suite_id": "$selected.suite_id" }
+    },
+    "pause_dispatch": {
+      "label": "Pause dispatch",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.control.pause_dispatch",
+      "target": "rpc:flywheel:control:pause_dispatch",
+      "undo": { "action": "resume_dispatch" }
+    },
+    "resume_dispatch": {
+      "label": "Resume dispatch",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.control.resume_dispatch",
+      "target": "rpc:flywheel:control:resume_dispatch",
+      "undo": { "action": "pause_dispatch" }
+    },
+    "reset_breaker": {
+      "label": "Reset breaker",
+      "door": "one_way",
+      "capability": "plugin.action:flywheel.control.reset_breaker",
+      "target": "rpc:flywheel:control:reset_breaker",
+      "confirm": {
+        "title": "Reset Flywheel circuit breaker?",
+        "summary": "Clears the tripped dispatch circuit breaker and resumes autonomous task dispatch immediately.",
+        "blast_radius": "All eligible queued tasks in the active store may start dispatching.",
+        "confirm_label": "Reset breaker",
+        "cancel_label": "Cancel",
+        "tone": "danger"
+      }
+    },
+    "triage_accept": {
+      "label": "Accept",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.triage.accept",
+      "target": "rpc:flywheel:triage:accept",
+      "args": { "binding_id": "$selected.binding_id", "expected_revision": "$selected.expected_revision" },
+      "undo": { "action": "reopen" }
+    },
+    "triage_defer": {
+      "label": "Snooze",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.triage.defer",
+      "target": "rpc:flywheel:triage:defer",
+      "args": { "binding_id": "$selected.binding_id", "expected_revision": "$selected.expected_revision" },
+      "undo": { "action": "reopen" }
+    },
+    "triage_reject": {
+      "label": "Dismiss",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.triage.reject",
+      "target": "rpc:flywheel:triage:reject",
+      "args": { "binding_id": "$selected.binding_id", "expected_revision": "$selected.expected_revision" },
+      "undo": { "action": "reopen" }
+    },
+    "triage_reopen": {
+      "label": "Reopen",
+      "door": "two_way",
+      "capability": "plugin.action:flywheel.triage.reopen",
+      "target": "rpc:flywheel:triage:reopen",
+      "args": { "binding_id": "$selected.binding_id", "expected_revision": "$selected.expected_revision" }
+    }
+  },
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "verdict_banner",
+      "region": "main",
+      "variant": "banner",
+      "title": "Flywheel status",
+      "tone": "info",
+      "source": "verdict",
+      "value_path": "$row.headline",
+      "template": "Healthy · awaiting live snapshot"
+    },
+    {
+      "kind": "filter_bar",
+      "id": "filters",
+      "region": "main",
+      "search_param": "scope",
+      "placeholder": "Filter Flywheel…",
+      "filters": [
+        {
+          "param": "window",
+          "label": "Window",
+          "options": [
+            { "id": "6h", "label": "6h" },
+            { "id": "24h", "label": "24h" },
+            { "id": "4d", "label": "4d" },
+            { "id": "7d", "label": "7d" }
+          ]
+        },
+        {
+          "param": "source",
+          "label": "Source",
+          "source": "intake_sources",
+          "from_source_field": "$row.id",
+          "options": [
+            { "id": "all", "label": "All sources" }
+          ]
+        },
+        {
+          "param": "executor",
+          "label": "Executor",
+          "source": "executors",
+          "from_source_field": "$row.id",
+          "options": [
+            { "id": "all", "label": "All executors" }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "overview_kpis",
+      "region": "main",
+      "title": "Overview",
+      "open": true,
+      "layout": "grid",
+      "atoms": [
+        {
+          "kind": "metric_chip",
+          "id": "kpi_needs_you",
+          "label": "Needs you",
+          "source": "verdict",
+          "agg": "sum",
+          "value_path": "$row.needs_you_count",
+          "unit": "items",
+          "explain": "Deduplicated blocking and action-needed items awaiting human action now.",
+          "tone": "warn",
+          "empty_label": "—"
+        },
+        {
+          "kind": "metric_chip",
+          "id": "kpi_triage",
+          "label": "To triage",
+          "source": "summary",
+          "agg": "sum",
+          "value_path": "$row.pending_triage_count",
+          "unit": "items",
+          "explain": "Pending intake bindings awaiting accept, snooze, or dismiss.",
+          "empty_label": "—"
+        },
+        {
+          "kind": "metric_chip",
+          "id": "kpi_auto_fixing",
+          "label": "Auto-fixing",
+          "source": "verdict",
+          "agg": "sum",
+          "value_path": "$row.auto_fixing_count",
+          "unit": "tasks",
+          "explain": "Accepted source items and conflict peels actively being repaired.",
+          "tone": "accent",
+          "empty_label": "—"
+        },
+        {
+          "kind": "metric_chip",
+          "id": "kpi_active_wip",
+          "label": "Active WIP",
+          "source": "summary",
+          "agg": "sum",
+          "value_path": "$row.active_wip",
+          "unit": "tasks",
+          "explain": "Active scoped tasks across the selected window, source, and executor.",
+          "empty_label": "—"
+        },
+        {
+          "kind": "metric_chip",
+          "id": "kpi_clean_suites",
+          "label": "Clean suites",
+          "source": "verdict",
+          "agg": "sum",
+          "value_path": "$row.clean_suites_count",
+          "unit": "suites",
+          "explain": "Configured project health suites currently passing with clean ratchets.",
+          "tone": "ok",
+          "empty_label": "—"
+        },
+        {
+          "kind": "metric_chip",
+          "id": "kpi_sources",
+          "label": "Sources",
+          "source": "intake_sources",
+          "agg": "count",
+          "unit": "sources",
+          "explain": "Configured stack-layered intake sources visible in this snapshot (up to 100).",
+          "empty_label": "0"
+        }
+      ]
+    },
+    {
+      "kind": "tabs",
+      "id": "bands",
+      "region": "main",
+      "param": "tab",
+      "default_tab": "triage",
+      "tabs": [
+        {
+          "id": "triage",
+          "label": "Triaging",
+          "atoms": [
+            {
+              "kind": "table",
+              "id": "triage_table",
+              "source": "attention",
+              "row_key": "$row.subject",
+              "select_as": "selected",
+              "empty_label": "Healthy · nothing needs you",
+              "columns": [
+                { "key": "title", "label": "Item", "path": "$row.title", "empty_label": "—" },
+                { "key": "kind", "label": "Kind", "path": "$row.kind", "empty_label": "—" },
+                { "key": "severity", "label": "Severity", "path": "$row.severity", "empty_label": "—" },
+                { "key": "source_id", "label": "Source", "path": "$row.source_id", "empty_label": "—" },
+                { "key": "age_ms", "label": "Age", "path": "$row.age_ms", "format": "duration", "numeric": true, "empty_label": "—" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "auto_fixing",
+          "label": "Auto-Fixing",
+          "atoms": [
+            {
+              "kind": "table",
+              "id": "auto_fixing_table",
+              "source": "auto_fixing",
+              "row_key": "$row.subject",
+              "select_as": "selected",
+              "empty_label": "No active auto-fixes",
+              "columns": [
+                { "key": "title", "label": "Item", "path": "$row.title", "empty_label": "—" },
+                { "key": "task_id", "label": "Task", "path": "$row.task_id", "empty_label": "—" },
+                { "key": "task_status", "label": "Status", "path": "$row.task_status", "empty_label": "—" },
+                { "key": "change_ref", "label": "Change", "path": "$row.change_ref", "empty_label": "—" },
+                { "key": "age_ms", "label": "Age", "path": "$row.age_ms", "format": "duration", "numeric": true, "empty_label": "—" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "health",
+          "label": "Health",
+          "atoms": [
+            {
+              "kind": "table",
+              "id": "suites_table",
+              "source": "suites",
+              "row_key": "$row.suite_id",
+              "select_as": "selected",
+              "empty_label": "No health suites configured",
+              "columns": [
+                { "key": "label", "label": "Suite", "path": "$row.label", "empty_label": "—" },
+                { "key": "display_status", "label": "Status", "path": "$row.display_status", "empty_label": "—" },
+                { "key": "open_violations_count", "label": "Findings", "path": "$row.open_violations_count", "format": "compact", "numeric": true, "empty_label": "—" },
+                { "key": "open_triage_count", "label": "Triage", "path": "$row.open_triage_count", "format": "compact", "numeric": true, "empty_label": "—" },
+                { "key": "last_duration_ms", "label": "Duration", "path": "$row.last_duration_ms", "format": "duration", "numeric": true, "empty_label": "—" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sources",
+          "label": "Sources",
+          "atoms": [
+            {
+              "kind": "section",
+              "id": "sources_section",
+              "title": "Intake sources",
+              "open": true,
+              "atoms": [
+                {
+                  "kind": "table",
+                  "id": "sources_table",
+                  "source": "intake_sources",
+                  "row_key": "$row.id",
+                  "select_as": "selected",
+                  "empty_label": "No intake sources configured",
+                  "columns": [
+                    { "key": "label", "label": "Source", "path": "$row.label", "empty_label": "—" },
+                    { "key": "kind", "label": "Kind", "path": "$row.kind", "empty_label": "—" },
+                    { "key": "triage", "label": "Policy", "path": "$row.triage", "empty_label": "—" },
+                    { "key": "executor", "label": "Executor", "path": "$row.executor", "empty_label": "—" },
+                    { "key": "stack_layer", "label": "Layer", "path": "$row.stack_layer", "empty_label": "—" },
+                    { "key": "active_count", "label": "Active", "path": "$row.active_count", "format": "compact", "numeric": true, "empty_label": "—" }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "section",
+              "id": "executors_section",
+              "title": "Executors",
+              "open": false,
+              "atoms": [
+                {
+                  "kind": "table",
+                  "id": "executors_table",
+                  "source": "executors",
+                  "row_key": "$row.id",
+                  "select_as": "selected",
+                  "empty_label": "No executors configured",
+                  "columns": [
+                    { "key": "label", "label": "Executor", "path": "$row.label", "empty_label": "—" },
+                    { "key": "kind", "label": "Kind", "path": "$row.kind", "empty_label": "—" },
+                    { "key": "stack_layer", "label": "Layer", "path": "$row.stack_layer", "empty_label": "—" },
+                    { "key": "active_count", "label": "Active", "path": "$row.active_count", "format": "compact", "numeric": true, "empty_label": "—" },
+                    { "key": "landed_count", "label": "Landed", "path": "$row.landed_count", "format": "compact", "numeric": true, "empty_label": "—" }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "operator_controls",
+      "region": "main",
+      "title": "Operator controls",
+      "open": true,
+      "atoms": [
+        {
+          "kind": "action_bar",
+          "id": "operator_actions",
+          "label": "Operator controls",
+          "items": [
+            { "action_id": "run_health", "variant": "primary" },
+            { "action_id": "pause_dispatch", "variant": "secondary" },
+            { "action_id": "resume_dispatch", "variant": "secondary" },
+            { "action_id": "reset_breaker", "variant": "danger" }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "kv",
+      "id": "status_kv",
+      "region": "detail",
+      "source": "verdict",
+      "title": "Live status",
+      "empty_label": "—",
+      "fields": [
+        { "label": "State", "path": "$row.state", "empty_label": "—" },
+        { "label": "Severity", "path": "$row.severity", "empty_label": "—" },
+        { "label": "Active suites", "path": "$row.active_suites_count", "format": "compact", "empty_label": "—" },
+        { "label": "Promoted rev", "path": "$row.live_promoted_rev", "empty_label": "—" }
+      ]
+    },
+    {
+      "kind": "kv",
+      "id": "selected_detail",
+      "region": "detail",
+      "bind": "$selected",
+      "title": "Selected item",
+      "empty_label": "Select a row to inspect",
+      "fields": [
+        { "label": "Title", "path": "$selected.title", "empty_label": "—" },
+        { "label": "Label", "path": "$selected.label", "empty_label": "—" },
+        { "label": "Kind", "path": "$selected.kind", "empty_label": "—" },
+        { "label": "Detail", "path": "$selected.detail", "empty_label": "—" },
+        { "label": "Source", "path": "$selected.source_id", "empty_label": "—" },
+        { "label": "Task", "path": "$selected.task_id", "empty_label": "—" },
+        { "label": "Binding", "path": "$selected.binding_id", "empty_label": "—" },
+        { "label": "Suite", "path": "$selected.suite_id", "empty_label": "—" },
+        { "label": "Layer", "path": "$selected.stack_layer", "empty_label": "—" },
+        { "label": "Change", "path": "$selected.change_ref", "empty_label": "—" }
+      ]
+    },
+    {
+      "kind": "action_bar",
+      "id": "triage_actions",
+      "region": "detail",
+      "label": "Triage actions",
+      "items": [
+        { "action_id": "triage_accept", "variant": "secondary" },
+        { "action_id": "triage_defer", "variant": "ghost" },
+        { "action_id": "triage_reject", "variant": "ghost" },
+        { "action_id": "triage_reopen", "variant": "ghost" }
+      ]
+    }
+  ]
+}

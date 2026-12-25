@@ -219,9 +219,20 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
             move |a, inp| {
                 let reg = reg.clone();
                 let trusted = inp.ctx().map(|c| c.trusted().clone());
+                let raw_args = inp.payload().clone();
+                let sq_ctx_guard = inp
+                    .ctx()
+                    .and_then(|c| c.extensions.get::<crate::role_fork::SideQuestionGuard>())
+                    .map(|g| (*g).clone());
                 let waiting_on_explicit =
-                    inp.payload().get("waiting_on").is_some_and(|v| !v.is_null());
+                    raw_args.get("waiting_on").is_some_and(|v| !v.is_null());
                 async move {
+                    if a.side_question || a.branch_id.is_some() || !a.attachments.is_empty() {
+                        return Err(
+                            "store_reply does not accept UI-only side_question, branch_id, or attachments"
+                                .into(),
+                        );
+                    }
                     let ctx_peers = match trusted.as_deref() {
                         Some(t) => crate::spawn::read_trusted_allowed_peers(t)?,
                         None => None,
@@ -238,6 +249,23 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
                             )
                         },
                     );
+                    let is_child = trusted.as_deref().is_some_and(|t| t.contains_key("spawn_id"));
+                    if let Some(bid) = sq_ctx_guard
+                        .as_ref()
+                        .and_then(|g| g.active_branch(&c.principal))
+                        .or_else(|| {
+                            (!is_child)
+                                .then(crate::role_fork::read_only_fork_env_branch)
+                                .flatten()
+                        })
+                    {
+                        crate::role_fork::check_side_question_tool_call(
+                            &bid,
+                            "store_reply",
+                            DoorClass::TwoWay,
+                            &raw_args,
+                        )?;
+                    }
                     let s = slot.store;
                     let out = tokio::task::spawn_blocking(move || {
                         reject_store_principal(&c)?;

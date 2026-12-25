@@ -2,7 +2,7 @@
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { attachFloating, resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
-import { isValidSourceView, parseOptionalSourceView } from '@imp/components/omnibox_search';
+import { extractMentions, isValidSourceView, parseOptionalSourceView } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
 import { presence, tierDurationMs } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
@@ -74,11 +74,8 @@ import {
 import {
   type MentionCandidate,
   type NormalizedMentionPrincipal,
-  extractMentions,
   normalizeMentionCandidates,
   normalizeMentionPrincipal,
-  resolveAgentMentionPrefill,
-  stripCodeSpans,
 } from './mentions';
 import {
   AttachmentSourceError,
@@ -128,17 +125,22 @@ export {
   normalizeMentionCandidates,
   normalizeMentionPrincipal,
   parseAttachmentSourceDescriptor,
-  resolveAgentMentionPrefill,
   resolveOmniboxTarget,
-  stripCodeSpans,
   targetKey,
 };
+
+/** Returns the canonical `@<handle> ` omnibox prefill for a routable agent detail param, or `''`. */
+export function resolveAgentMentionPrefill(rawAgent: string): string {
+  const norm = normalizeMentionPrincipal(rawAgent);
+  if (!norm || norm.kind !== 'agent' || norm.token.includes(':') || /^(?:system|store)$/i.test(norm.token)) return '';
+  return extractMentions(`@${norm.token}`)[0] === norm.token ? `@${norm.token} ` : '';
+}
 
 export const MAX_DRAFT_BYTES = 64 * 1024;
 export const MAX_DRAFT_ATTACHMENTS = 16;
 export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
 export const MAX_WARM_RECENT_PREVIEWS = 12;
-export const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
+const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
 import {
   ACTION_BLOB_UPLOAD,
   ACTION_REPLY_SEND,
@@ -428,11 +430,14 @@ export interface SlashAliasSpec {
   readonly description: string;
   readonly icon?: string;
   readonly requiresPlugin?: string;
+  readonly compose?: boolean;
+  readonly multiline?: boolean;
+  readonly emptyHint?: string;
   readonly parseArgs?: (arg: string) => Readonly<Record<string, unknown>> | null;
 }
 
 /** Container MIME types allowed for client-side `blob:` `<video>` first-frame thumbnails. */
-export const SAFE_PREVIEW_VIDEO_MIMES: ReadonlySet<string> = new Set([
+const SAFE_PREVIEW_VIDEO_MIMES: ReadonlySet<string> = new Set([
   'video/mp4',
   'video/webm',
   'video/quicktime',
@@ -605,10 +610,10 @@ function scoreMentionMatch(handle: string, role: string, q: string): number {
   return -1;
 }
 
-export function parseSlashCommand(text: string): ParsedSlashCommand | null {
-  if (!text.startsWith('/') || text.includes('\n')) return null;
+export function parseSlashCommand(text: string, allowMultiline = false): ParsedSlashCommand | null {
+  if (!text.startsWith('/') || (!allowMultiline && text.includes('\n'))) return null;
   const body = text.slice(1);
-  if (body.startsWith('/')) return null;
+  if (body.startsWith('/') || (allowMultiline && /^[ \t]*[\r\n]/.test(body))) return null;
   const trimmed = body.trim();
   if (!trimmed) return { raw: '/', name: '', arg: '' };
   const sp = trimmed.search(/\s/);
@@ -618,6 +623,16 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
     name: trimmed.slice(0, sp).toLowerCase(),
     arg: trimmed.slice(sp + 1).trim(),
   };
+}
+
+export function matchSlashCommand(
+  text: string,
+  lookup: (name: string) => Pick<SlashAliasSpec, 'multiline'> | undefined,
+): ParsedSlashCommand | null {
+  const single = parseSlashCommand(text);
+  if (single || !text.includes('\n')) return single;
+  const multi = parseSlashCommand(text, true);
+  return multi && multi.name && lookup(multi.name)?.multiline ? multi : null;
 }
 
 const CHANNEL_TARGET_ITEM_PREFIX = 'workbench.target:channel:';
@@ -787,7 +802,7 @@ export function normalizeDraftOrigin(raw: unknown, allowed?: ReadonlySet<string>
   });
 }
 
-export function isTransientCommandText(val: string): boolean {
+function isTransientCommandText(val: string): boolean {
   return parseSlashCommand(val) !== null
     || ((val.startsWith('?') || val.startsWith('>')) && !val.includes('\n'))
     || isLeadingTagQuery(val);
@@ -811,26 +826,28 @@ function isDraftEmpty(d: OmniboxDraft): boolean {
   return d.text.length === 0 && d.attachments.length === 0;
 }
 
+function parseDraftAttachments(raw: unknown): readonly OmniboxAttachment[] {
+  const out: OmniboxAttachment[] = [];
+  if (Array.isArray(raw)) {
+    for (const a of raw) {
+      if (!isPlainRecord(a) || typeof a['blobId'] !== 'string' || !a['blobId'] || typeof a['name'] !== 'string') continue;
+      out.push(Object.freeze({
+        blobId: a['blobId'],
+        name: a['name'],
+        mime: typeof a['mime'] === 'string' ? a['mime'] : 'application/octet-stream',
+        size: typeof a['size'] === 'number' && Number.isFinite(a['size']) ? Math.max(0, a['size']) : 0,
+      }));
+    }
+  }
+  return Object.freeze(out);
+}
+
 export function normalizeDraft(raw: unknown): OmniboxDraft | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   if (typeof r['text'] !== 'string') return null;
   const text = clampDraftText(r['text']);
-  const atts: OmniboxAttachment[] = [];
-  if (Array.isArray(r['attachments'])) {
-    for (const a of r['attachments']) {
-      if (!a || typeof a !== 'object') continue;
-      const ar = a as Record<string, unknown>;
-      if (typeof ar['blobId'] === 'string' && ar['blobId'] && typeof ar['name'] === 'string') {
-        atts.push({
-          blobId: ar['blobId'],
-          name: ar['name'],
-          mime: typeof ar['mime'] === 'string' ? ar['mime'] : 'application/octet-stream',
-          size: typeof ar['size'] === 'number' && Number.isFinite(ar['size']) ? Math.max(0, ar['size']) : 0,
-        });
-      }
-    }
-  }
+  const atts = parseDraftAttachments(r['attachments']);
   const selStart = typeof r['selectionStart'] === 'number' && Number.isFinite(r['selectionStart'])
     ? Math.max(0, Math.min(text.length, Math.trunc(r['selectionStart'])))
     : text.length;
@@ -841,7 +858,7 @@ export function normalizeDraft(raw: unknown): OmniboxDraft | null {
   const origin = normalizeDraftOrigin(r['origin']);
   const channelOverride = normalizeChannelId(r['channelOverride']) ?? undefined;
   const draft: OmniboxDraft = {
-    text, attachments: Object.freeze(atts), selectionStart: selStart, selectionEnd: selEnd, updatedMs,
+    text, attachments: atts, selectionStart: selStart, selectionEnd: selEnd, updatedMs,
     ...(origin ? { origin } : {}),
     ...(channelOverride ? { channelOverride } : {}),
   };
@@ -905,20 +922,7 @@ function normalizeReplyPayload(
     return null;
   }
   const mentions = Array.isArray(r['mentions']) ? r['mentions'].filter((m): m is string => typeof m === 'string') : [];
-  const attachments: OmniboxAttachment[] = [];
-  if (Array.isArray(r['attachments'])) {
-    for (const a of r['attachments']) {
-      if (!a || typeof a !== 'object' || Array.isArray(a)) continue;
-      const ar = a as Record<string, unknown>;
-      if (typeof ar['blobId'] !== 'string' || !ar['blobId'] || typeof ar['name'] !== 'string') continue;
-      attachments.push(Object.freeze({
-        blobId: ar['blobId'],
-        name: ar['name'],
-        mime: typeof ar['mime'] === 'string' ? ar['mime'] : 'application/octet-stream',
-        size: typeof ar['size'] === 'number' && Number.isFinite(ar['size']) ? Math.max(0, ar['size']) : 0,
-      }));
-    }
-  }
+  const attachments = parseDraftAttachments(r['attachments']);
   let channel: string | undefined;
   if (r['channel'] !== undefined && r['channel'] !== null) {
     if (!isCanonicalChannelId(r['channel'])) return null;
@@ -934,7 +938,7 @@ function normalizeReplyPayload(
     target,
     body: r['body'],
     mentions: Object.freeze(mentions),
-    attachments: Object.freeze(attachments),
+    attachments,
     ...(channel !== undefined ? { channel } : {}),
     ...(sourceView !== undefined ? { sourceView } : {}),
     createdMs,
@@ -1198,7 +1202,7 @@ function isUnackedBlobUploadFor(entry: OutboxEntry, blobId: string): boolean {
 }
 
 /** Finds unacked `blob.upload` op IDs and matching pinned blob IDs for `blobIds`. */
-export function findPendingBlobUploads(
+function findPendingBlobUploads(
   outbox: readonly OutboxEntry[],
   blobIds: readonly string[],
 ): { readonly opIds: readonly string[]; readonly blobRefs: readonly string[] } {
@@ -1219,7 +1223,7 @@ export function findPendingBlobUploads(
 }
 
 /** Ensures a single active `blob.upload` outbox entry exists for a staged attachment. */
-export async function ensureBlobUploadOp(
+async function ensureBlobUploadOp(
   state: Pick<StateController, 'outbox' | 'enqueue'>,
   att: OmniboxAttachment,
 ): Promise<OutboxEntry> {
@@ -1613,18 +1617,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   box.dataset['preserveDraft'] = 'true';
   box.setAttribute('aria-label', 'Omnibox');
 
-  const meta = doc.createElement('div');
-  meta.className = 'imp-wb-omnibox-meta';
+  const meta = mkOmniEl(doc, 'div', 'imp-wb-omnibox-meta');
   meta.hidden = true;
 
-  const filesEl = doc.createElement('div');
-  filesEl.className = 'imp-wb-omnibox-files';
-  filesEl.dataset['part'] = 'attachments';
+  const filesEl = mkOmniEl(doc, 'div', 'imp-wb-omnibox-files', 'attachments');
   filesEl.hidden = true;
 
-  const hintEl = doc.createElement('span');
-  hintEl.className = 'imp-wb-omnibox-hint';
-  hintEl.dataset['part'] = 'command-hint';
+  const hintEl = mkOmniEl(doc, 'span', 'imp-wb-omnibox-hint', 'command-hint');
   hintEl.setAttribute('role', 'status');
   hintEl.hidden = true;
 
@@ -1635,18 +1634,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   queueBadge.tone = 'warn';
   queueBadge.hidden = true;
 
-  const sendWaitEl = doc.createElement('span');
-  sendWaitEl.className = 'imp-wb-send-pending';
-  sendWaitEl.dataset['part'] = 'send-pending';
+  const sendWaitEl = mkOmniEl(doc, 'span', 'imp-wb-send-pending', 'send-pending');
   sendWaitEl.setAttribute('role', 'status');
   sendWaitEl.setAttribute('aria-live', 'polite');
   sendWaitEl.hidden = true;
-  const sendWaitLabel = doc.createElement('span');
-  sendWaitLabel.className = 'imp-wb-send-pending-label';
-  const sendWaitCancel = doc.createElement('button');
-  sendWaitCancel.type = 'button';
-  sendWaitCancel.className = 'imp-wb-send-pending-cancel';
-  sendWaitCancel.dataset['part'] = 'send-pending-cancel';
+  const sendWaitLabel = mkOmniEl(doc, 'span', 'imp-wb-send-pending-label');
+  const sendWaitCancel = mkOmniEl(doc, 'button', 'imp-wb-send-pending-cancel', 'send-pending-cancel');
   sendWaitCancel.setAttribute('aria-label', 'Cancel pending send');
   sendWaitCancel.textContent = 'Cancel';
   sendWaitEl.append(sendWaitLabel, sendWaitCancel);
@@ -1812,6 +1805,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     target: WorkbenchOmniboxTarget;
     readonly taskReplyCommandId?: string;
     readonly sourceView?: string;
+    readonly returnTo?: Readonly<Record<string, string>>;
+    composeSlash?: boolean;
     channel?: string;
     channelOverride?: string;
     rawValue: string;
@@ -1827,6 +1822,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   const pendingFilesByKey = new Map<string, File[]>();
   const readyOrderByKey = new Map<string, Map<string, number>>();
   const pendingSendByKey = new Map<string, PendingSend>();
+  const failedComposeByKey = new Map<string, string>();
+  const composeInFlightKeys = new Set<string>();
   const chipNodes = new Map<string, ChipNode>();
   let attachPickerRef: AttachmentPickerHandle | null = null;
   let flushPendingSendRef: ((key: string) => void) | null = null;
@@ -1917,12 +1914,20 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const comp = peekComposer();
     return Boolean(comp && findKnownChannel(dir.channel, readKnownChannels(comp)));
   };
+  const matchSlash = (val: string): ParsedSlashCommand | null => matchSlashCommand(val, findSlashAlias);
+  const isComposeSlashText = (val: string): boolean => {
+    if (isCommandsOnlyMode() || box.hasAttribute('data-page-search')) return false;
+    const s = matchSlash(val);
+    return Boolean(s && s.name && findSlashAlias(s.name)?.compose);
+  };
   const sendBtn = box.querySelector<HTMLButtonElement>('[data-part="send"]');
   const syncSendForAttachments = (): void => {
     if (!sendBtn) return;
-    const bareGoAtt = box.value.trim().length > 0 && isBareKnownGoWithAttachment();
-    if (box.value.trim().length > 0 && !bareGoAtt) return;
-    const ready = !box.loading && hasSendableAttachments() && (!box.popupOpen || bareGoAtt);
+    const hasText = box.value.trim().length > 0;
+    const bareGoAtt = hasText && isBareKnownGoWithAttachment();
+    const composeSlash = hasText && box.popupOpen && isComposeSlashText(box.value);
+    if (hasText && !bareGoAtt && !composeSlash) return;
+    const ready = !box.loading && (composeSlash || (hasSendableAttachments() && (!box.popupOpen || bareGoAtt)));
     if (sendBtn.disabled === ready) sendBtn.disabled = !ready;
     if (sendBtn.hasAttribute('data-ready') !== ready) sendBtn.toggleAttribute('data-ready', ready);
   };
@@ -1989,9 +1994,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     el.size = 'sm';
     el.tone = 'neutral';
 
-    const thumb = doc.createElement('span');
-    thumb.className = 'imp-wb-attach-chip-thumb';
-    thumb.dataset['part'] = 'attachment-thumb';
+    const thumb = mkOmniEl(doc, 'span', 'imp-wb-attach-chip-thumb', 'attachment-thumb');
     thumb.setAttribute('aria-hidden', 'true');
     const thumbIcon = createIconEl(doc, 'file', 'sm');
     thumbIcon.className = 'imp-wb-attach-chip-icon';
@@ -2004,20 +2007,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     spinner.hidden = true;
     thumb.append(thumbIcon, spinner);
 
-    const label = doc.createElement('span');
-    label.className = 'imp-wb-attach-chip-label';
+    const label = mkOmniEl(doc, 'span', 'imp-wb-attach-chip-label');
 
-    const retryBtn = doc.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'imp-wb-chip-retry';
-    retryBtn.dataset['part'] = 'attachment-retry';
+    const retryBtn = mkOmniEl(doc, 'button', 'imp-wb-chip-retry', 'attachment-retry');
     retryBtn.hidden = true;
     retryBtn.appendChild(createIconEl(doc, 'refresh-cw', 'sm'));
 
-    const rm = doc.createElement('button');
-    rm.type = 'button';
-    rm.className = 'imp-wb-chip-remove';
-    rm.dataset['part'] = 'attachment-remove';
+    const rm = mkOmniEl(doc, 'button', 'imp-wb-chip-remove', 'attachment-remove');
     rm.textContent = '\u00d7';
 
     el.append(thumb, label, retryBtn, rm);
@@ -2581,7 +2577,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       });
   };
 
-  const isTransientCommand = isTransientCommandText;
+  const isTransientCommand = (val: string): boolean => isTransientCommandText(val) || matchSlash(val) !== null;
 
   const currentProseText = (): string => {
     const val = box.value;
@@ -2761,7 +2757,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (!queued) return;
     const comp = peekComposer();
     if (nextOv) {
-      queued.target = OMNI_TARGET;
+      if (!queued.composeSlash) queued.target = OMNI_TARGET;
       queued.channel = nextOv;
       queued.channelOverride = nextOv;
       return;
@@ -2826,7 +2822,16 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       if (inp) {
         pendingDraftSel = doc.activeElement === inp ? null : [d.selectionStart, d.selectionEnd];
       }
-      wrap.dataset['commandMode'] = 'false';
+      const failedCompose = failedComposeByKey.get(key);
+      if (failedCompose !== undefined) {
+        failedComposeByKey.delete(key);
+        preSlashText = d.text;
+        box.value = failedCompose;
+        inp?.setSelectionRange(failedCompose.length, failedCompose.length);
+        wrap.dataset['commandMode'] = 'true';
+      } else {
+        wrap.dataset['commandMode'] = 'false';
+      }
       setHint('');
       renderAttachments();
     } finally {
@@ -2844,25 +2849,23 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     inpEl.dispatchEvent(new Event('input', { bubbles: true }));
   };
 
-  const THEME_STEP_CHOICES: readonly { readonly value: string; readonly desc: string }[] = [
-    { value: 'default', desc: 'Default crisp theme' },
-    { value: 'warm-paper', desc: 'Warm Paper editorial theme' },
-    { value: 'terminal', desc: 'Terminal monospace theme' },
-    { value: 'terminal-one-dark', desc: 'Terminal One Dark monospace theme (default)' },
-    { value: 'light', desc: 'Light color scheme' },
-    { value: 'dark', desc: 'Dark color scheme' },
-    { value: 'system', desc: 'Follow OS color scheme' },
+  const THEME_STEP_CHOICES: readonly (readonly [string, string])[] = [
+    ['default', 'Default crisp theme'],
+    ['warm-paper', 'Warm Paper editorial theme'],
+    ['terminal', 'Terminal monospace theme'],
+    ['terminal-one-dark', 'Terminal One Dark monospace theme (default)'],
+    ['light', 'Light color scheme'],
+    ['dark', 'Dark color scheme'],
+    ['system', 'Follow OS color scheme'],
   ];
-
-  const DEFAULT_FOCUS_STEP_CHOICES: readonly FocusStepChoice[] = [
-    { target: 'settings', desc: 'Focus Settings view' },
-    { target: 'omnibox', desc: 'Focus Omnibox input' },
+  const DEFAULT_FOCUS_STEP_CHOICES: readonly (readonly [string, string])[] = [
+    ['settings', 'Focus Settings view'],
+    ['omnibox', 'Focus Omnibox input'],
   ];
-
-  const MOTION_STEP_CHOICES: readonly { readonly value: string; readonly desc: string }[] = [
-    { value: 'system', desc: 'Follow OS reduced-motion setting' },
-    { value: 'reduce', desc: 'Collapse animations to instant transitions' },
-    { value: 'full', desc: 'Enable full 120 Hz compositor motion' },
+  const MOTION_STEP_CHOICES: readonly (readonly [string, string])[] = [
+    ['system', 'Follow OS reduced-motion setting'],
+    ['reduce', 'Collapse animations to instant transitions'],
+    ['full', 'Enable full 120 Hz compositor motion'],
   ];
 
   const slashProvider: OmniboxProvider = {
@@ -2874,91 +2877,49 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       const sp = trimmed.search(/\s/);
       const head = (sp < 0 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
       const arg = sp < 0 ? '' : trimmed.slice(sp + 1).trim();
-      const items: OmniboxItem[] = [];
-      if (trigger === '/' && hasSpace && head === 'theme') {
-        const aq = arg.toLowerCase();
-        for (const ch of THEME_STEP_CHOICES) {
-          if (aq && !ch.value.includes(aq) && !ch.desc.toLowerCase().includes(aq)) continue;
-          items.push({
-            id: `slash:theme:${ch.value}`,
-            label: `/theme ${ch.value}`,
-            description: ch.desc,
-            commandId: 'workbench.theme.set',
-            args: { value: ch.value },
-            category: 'Appearance',
-            icon: 'sun',
-            scoreBoost: ch.value.startsWith(aq) ? 260 : 120,
-          });
-        }
-        return items;
-      }
-      if (trigger === '/' && hasSpace && head === 'focus') {
-        const aq = arg.toLowerCase();
-        const choices = opts.focusChoices ? opts.focusChoices.peek() : DEFAULT_FOCUS_STEP_CHOICES;
-        for (const ch of choices) {
-          if (aq && !ch.target.includes(aq) && !ch.desc.toLowerCase().includes(aq)) continue;
-          items.push({
-            id: `slash:focus:${ch.target}`,
-            label: `/focus ${ch.target}`,
-            description: ch.desc,
-            commandId: 'workbench.focus.set',
-            args: { target: ch.target },
-            category: 'Navigation',
-            icon: 'eye',
-            scoreBoost: ch.target.startsWith(aq) ? 260 : 120,
-          });
-        }
-        return items;
-      }
-      if (trigger === '/' && hasSpace && head === 'motion') {
-        const aq = arg.toLowerCase();
-        for (const ch of MOTION_STEP_CHOICES) {
-          if (aq && !ch.value.includes(aq) && !ch.desc.toLowerCase().includes(aq)) continue;
-          items.push({
-            id: `slash:motion:${ch.value}`,
-            label: `/motion ${ch.value}`,
-            description: ch.desc,
-            commandId: 'workbench.motion.set',
-            args: { value: ch.value },
-            category: 'Appearance',
-            icon: 'refresh-cw',
-            scoreBoost: ch.value.startsWith(aq) ? 260 : 120,
-          });
-        }
-        return items;
-      }
       const exactSlashMode = trigger === '/';
+      const items: OmniboxItem[] = [];
+      const isStep = (s: string): boolean => s === 'theme' || s === 'focus' || s === 'motion';
+      if (exactSlashMode && hasSpace && isStep(head)) {
+        const aq = arg.toLowerCase();
+        const isFocus = head === 'focus';
+        const list = head === 'theme' ? THEME_STEP_CHOICES
+          : isFocus ? (opts.focusChoices ? opts.focusChoices.peek().map((c) => [c.target, c.desc] as const) : DEFAULT_FOCUS_STEP_CHOICES)
+          : MOTION_STEP_CHOICES;
+        const icon = head === 'theme' ? 'sun' : isFocus ? 'eye' : 'refresh-cw';
+        for (const [v, d] of list) {
+          if (aq && !v.includes(aq) && !d.toLowerCase().includes(aq)) continue;
+          items.push({
+            id: `slash:${head}:${v}`,
+            label: `/${head} ${v}`,
+            description: d,
+            commandId: `workbench.${head}.set`,
+            args: isFocus ? { target: v } : { value: v },
+            category: isFocus ? 'Navigation' : 'Appearance',
+            icon,
+            scoreBoost: v.startsWith(aq) ? 260 : 120,
+          });
+        }
+        return items;
+      }
       for (const spec of untrack(readSlashAliases)) {
+        const sl = spec.slash;
         if (spec.requiresPlugin && opts.isPluginDisabled?.(spec.requiresPlugin)) continue;
         if (exactSlashMode && hasSpace && spec.slash !== head) continue;
-        const parsed = exactSlashMode && arg && spec.parseArgs ? spec.parseArgs(arg) : undefined;
-        if (exactSlashMode && arg && !spec.parseArgs) continue;
-        if (exactSlashMode && arg && parsed === null) continue;
-        if ((!exactSlashMode || !arg) && (spec.slash === 'theme' || spec.slash === 'focus' || spec.slash === 'motion')) {
-          items.push({
-            id: `slash:${spec.slash}`,
-            label: `/${spec.slash}`,
-            description: spec.description,
-            insertText: `/${spec.slash} `,
-            category: spec.slash === 'focus' ? 'Navigation' : 'Appearance',
-            icon: spec.icon ?? (spec.slash === 'focus' ? 'eye' : 'sun'),
-            keywords: [spec.slash, spec.title, spec.description],
-            scoreBoost: spec.slash === head ? 240 : 80,
-            onSelect: () => openCommandStep(`/${spec.slash} `),
-          });
-          continue;
-        }
-        items.push({
-          id: `slash:${spec.slash}${exactSlashMode && arg ? `:${arg}` : ''}`,
-          label: `/${spec.slash}${exactSlashMode && arg ? ` ${arg}` : ''}`,
+        if (exactSlashMode && hasSpace && spec.compose) continue;
+        const parsed = !spec.compose && exactSlashMode && arg && spec.parseArgs ? spec.parseArgs(arg) : undefined;
+        if (!spec.compose && exactSlashMode && arg && (!spec.parseArgs || parsed === null)) continue;
+        const step = !spec.compose && (!exactSlashMode || !arg) && isStep(sl);
+        const base = {
           description: spec.description,
-          commandId: spec.commandId,
-          category: 'Commands',
-          icon: spec.icon ?? 'terminal',
-          keywords: [spec.slash, spec.title, spec.description],
-          scoreBoost: spec.slash === head ? 240 : 80,
-          ...(parsed ? { args: parsed } : {}),
-        });
+          category: step ? (sl === 'focus' ? 'Navigation' : 'Appearance') : 'Commands',
+          icon: spec.icon ?? (step ? (sl === 'focus' ? 'eye' : 'sun') : 'terminal'),
+          keywords: [sl, spec.title, spec.description],
+          scoreBoost: sl === head ? 240 : 80,
+        };
+        items.push(spec.compose || step
+          ? { ...base, id: `slash:${sl}`, label: `/${sl}`, insertText: `/${sl} `, onSelect: () => openCommandStep(`/${sl} `) }
+          : { ...base, id: `slash:${sl}${exactSlashMode && arg ? `:${arg}` : ''}`, label: `/${sl}${exactSlashMode && arg ? ` ${arg}` : ''}`, commandId: spec.commandId, ...(parsed ? { args: parsed } : {}) });
       }
       return items;
     },
@@ -3179,7 +3140,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const changed = key !== activeKey;
     if (changed) {
       const queued = pendingSendByKey.get(activeKey);
-      if (queued && !isTransientCommand(box.value)) queued.rawValue = currentProseText();
+      if (queued && !queued.composeSlash && !isTransientCommand(box.value)) queued.rawValue = currentProseText();
       saveCurrentDraft();
       activeKey = key;
     } else if (
@@ -3272,6 +3233,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     stopQueue();
     pendingSendByKey.clear();
     pendingFilesByKey.clear();
+    failedComposeByKey.clear();
+    composeInFlightKeys.clear();
     for (const list of pendingByKey.values()) {
       for (const entry of list) {
         entry.cancelled = true;
@@ -3292,7 +3255,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (isTransientCommand(val) || (isCommandsOnlyMode() && val.trim().length > 0)) {
       if (preSlashText === null) preSlashText = isCommandsOnlyMode() ? '' : (opts.drafts.get(activeKey).text || activePrefill);
       const queued = pendingSendByKey.get(activeKey);
-      if (queued?.awaiting && parseChannelDirective(val, desiredPrefill())?.hasSpace) queued.rawValue = val;
+      if (queued?.composeSlash || (queued?.awaiting && parseChannelDirective(val, desiredPrefill())?.hasSpace)) queued.rawValue = val;
       wrap.dataset['commandMode'] = !isCommandsOnlyMode() && (val.startsWith('>') || val.startsWith('#')) && !box.popupOpen ? 'false' : 'true';
       setHint('');
       return;
@@ -3305,7 +3268,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       return;
     }
     const queued = pendingSendByKey.get(activeKey);
-    if (queued) queued.rawValue = val;
+    if (queued) { queued.rawValue = val; delete queued.composeSlash; }
     setHint('');
     saveCurrentDraft();
   }, { signal: opts.signal });
@@ -3320,9 +3283,205 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }
   }, { signal: opts.signal });
 
-  const runDirectSlash = async (slash: ParsedSlashCommand): Promise<boolean> => {
+  type SendOutcome =
+    | { readonly ok: true; readonly value: unknown }
+    | { readonly ok: false; readonly message: string };
+  const withSync = (fn: () => void): void => {
+    syncingTarget = true;
+    try { fn(); } finally { syncingTarget = false; }
+  };
+  const replyToOf = (t: WorkbenchOmniboxTarget): string =>
+    t.kind === 'thread' ? t.threadId : (t.kind === 'task' ? (t.threadId ?? '') : '');
+  const parkPendingSend = (key: string, entry: PendingSend): false => {
+    attachPickerRef?.close(false);
+    pendingSendByKey.set(key, entry);
+    setHint('');
+    syncSendWaitUi();
+    return false;
+  };
+  const rejectFailedAtts = (key: string): boolean =>
+    countFailedForKey(key) > 0 && (setHint('Retry or remove failed attachments before sending.'), true);
+  const runSendDispatch = async (
+    atts: readonly OmniboxAttachment[],
+    key: string,
+    send: () => Promise<SendOutcome>,
+    onFail: () => void,
+  ): Promise<boolean> => {
+    let reason: string | null = null;
+    try {
+      if (atts.length && opts.onPrepareSendAttachments) await opts.onPrepareSendAttachments(atts, key);
+      const res = await send();
+      if (!res.ok) reason = res.message;
+      else if (isPlainRecord(res.value) && res.value['status'] === 'failed') reason = 'message rejected';
+      else { if (atts.length) opts.onSentAttachments?.(atts, key); return true; }
+    } catch (err: unknown) {
+      reason = err instanceof Error ? err.message : String(err);
+    }
+    if (!opts.signal.aborted) {
+      onFail();
+      toast({ title: `Send failed: ${reason || 'rejected'}`, tone: 'danger', durationMs: 5000, document: doc });
+    }
+    return false;
+  };
+
+  const dispatchComposeSlash = async (
+    spec: SlashAliasSpec,
+    body: string,
+    rawInput: string,
+    curTarget: WorkbenchOmniboxTarget,
+    curKey: string,
+    restore: string,
+    sentAttachments: readonly OmniboxAttachment[],
+    sourceView?: string,
+    channel?: string,
+    sentChannelOverride?: string,
+    returnTo?: Readonly<Record<string, string>>,
+  ): Promise<boolean> => {
+    const parsed = spec.parseArgs ? spec.parseArgs(body) : { body };
+    if (parsed === null) {
+      if (activeKey === curKey) setHint(spec.emptyHint ?? `Enter text after /${spec.slash}.`);
+      return false;
+    }
+    composeInFlightKeys.add(curKey);
+    const replyTo = replyToOf(curTarget);
+    const args: Record<string, unknown> = {
+      ...parsed,
+      body,
+      mentions: [...extractMentions(body)],
+      attachments: [...sentAttachments],
+      ...(replyTo ? { replyTo } : {}),
+      ...(curTarget.kind === 'task' ? { taskId: curTarget.taskId } : {}),
+      ...(channel ? { channel } : {}),
+      ...(sourceView ? { sourceView } : {}),
+      ...(returnTo ? { returnTo } : {}),
+    };
+    try {
+      const ok = await runSendDispatch(
+        sentAttachments,
+        curKey,
+        () => opts.dispatcher.dispatch(spec.commandId, args, { source: 'omnibox', target: box }),
+        () => {
+          if (sentAttachments.length) opts.onRestoreAttachments?.(sentAttachments, curKey);
+          if (activeKey === curKey) {
+            if (sentAttachments.length) {
+              const seen = new Set(attachments.map((a) => a.blobId));
+              attachments = [...sentAttachments.filter((a) => !seen.has(a.blobId)), ...attachments];
+            }
+            if (sentChannelOverride && channelOverride === null) channelOverride = sentChannelOverride;
+            preSlashText = restore;
+            withSync(() => {
+              const n = rawInput.length;
+              syncChannelTargetUi(target.peek(), opts.composer?.peek(), true, rawInput, [n, n]);
+              if (box.value !== rawInput) box.value = rawInput;
+              box.inputElement?.setSelectionRange(n, n);
+            });
+            wrap.dataset['commandMode'] = 'true';
+            saveCurrentDraft();
+            renderAttachments();
+          } else {
+            failedComposeByKey.set(curKey, rawInput);
+            if (sentAttachments.length || sentChannelOverride) {
+              opts.drafts.set(curKey, mergeRestoredDraft(opts.drafts.get(curKey), '', sentAttachments, Date.now(), opts.getDraftOrigin?.(curTarget, curKey), sentChannelOverride));
+            }
+          }
+        },
+      );
+      if (ok && !opts.signal.aborted && activeKey === curKey && box.value === rawInput) {
+        preSlashText = null;
+        withSync(() => { box.value = restore; });
+        wrap.dataset['commandMode'] = 'false';
+        setHint('');
+      }
+      return ok;
+    } finally {
+      composeInFlightKeys.delete(curKey);
+    }
+  };
+
+  const runComposeSlash = async (
+    spec: SlashAliasSpec,
+    slash: ParsedSlashCommand,
+    rawInput: string,
+    capturedSourceView?: string | null,
+    capturedChannelOverride?: string | null,
+    capturedReturnTo?: Readonly<Record<string, string>>,
+  ): Promise<boolean> => {
+    const body = slash.arg.trim();
+    if (!body || (spec.parseArgs && spec.parseArgs(body) === null)) {
+      setHint(spec.emptyHint ?? `Enter text after /${spec.slash}.`);
+      box.inputElement?.focus({ preventScroll: true });
+      return false;
+    }
+    const comp = peekComposer();
+    if (!comp) return false;
+    const curKey = activeKey;
+    if (composeInFlightKeys.has(curKey)) return false;
+    const rawView = capturedSourceView === undefined ? opts.view.peek() : capturedSourceView;
+    const sourceView = isValidSourceView(rawView) ? rawView : undefined;
+    const routeView = typeof rawView === 'string' ? rawView : opts.view.peek();
+    const onCompPage = Boolean(comp.targetPageId) && routeView === comp.targetPageId;
+    const rawTarget = target.peek();
+    const curTarget = rawTarget.kind === 'thread' && !onCompPage ? OMNI_TARGET : rawTarget;
+    const known = readKnownChannels(comp);
+    const rawOv = (capturedChannelOverride !== undefined ? capturedChannelOverride : channelOverride)?.trim() ?? '';
+    let validOv: string | undefined;
+    if (rawOv) {
+      const found = findKnownChannel(normalizeChannelId(rawOv), known);
+      if (!found) {
+        setHint(unknownChannelHint(rawOv));
+        return false;
+      }
+      validOv = found.id;
+    }
+    const defCh = peekDefaultChannel();
+    const channel = validOv
+      ?? (curTarget.kind === 'omni'
+        ? (onCompPage ? (findKnownChannel(defCh, known) ? defCh : undefined) : DEFAULT_COMPOSER_CHANNEL)
+        : undefined);
+    const orig = capturedReturnTo ? undefined : opts.getDraftOrigin?.(curTarget, curKey);
+    const returnTo = capturedReturnTo ?? (orig ? { view: orig.view, ...orig.params } : undefined);
+    if (rejectFailedAtts(curKey)) return false;
+    if (countUploadingForKey(curKey) > 0) {
+      return parkPendingSend(curKey, {
+        target: curTarget,
+        composeSlash: true,
+        ...(sourceView ? { sourceView } : {}),
+        ...(channel ? { channel } : {}),
+        ...(validOv ? { channelOverride: validOv } : {}),
+        ...(returnTo ? { returnTo } : {}),
+        rawValue: rawInput,
+      });
+    }
+    const restore = preSlashText ?? opts.drafts.get(curKey).text;
+    const sentAttachments = [...attachments];
+    const hadChip = box.target !== null;
+    pendingSendByKey.delete(curKey);
+    pendingOverrideByKey.delete(curKey);
+    box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
+    attachPickerRef?.close(false);
+    preSlashText = restore;
+    attachments = [];
+    readyOrderByKey.delete(curKey);
+    channelOverride = null;
+    saveCurrentDraft();
+    if (hadChip) syncChannelTargetUi(rawTarget, comp, true, rawInput, [rawInput.length, rawInput.length]);
+    renderAttachments();
+    setHint('');
+    return dispatchComposeSlash(spec, body, rawInput, curTarget, curKey, restore, sentAttachments, sourceView, channel, validOv, returnTo);
+  };
+
+  const runDirectSlash = async (
+    slash: ParsedSlashCommand,
+    rawInput = box.value,
+    capturedSourceView?: string | null,
+    capturedChannelOverride?: string | null,
+    capturedReturnTo?: Readonly<Record<string, string>>,
+  ): Promise<boolean> => {
     if (!slash.name) return false;
     const spec = findSlashAlias(slash.name);
+    if (spec?.compose) {
+      return runComposeSlash(spec, slash, rawInput, capturedSourceView, capturedChannelOverride, capturedReturnTo);
+    }
     if (spec) {
       const args = spec.parseArgs ? spec.parseArgs(slash.arg) : (slash.arg ? null : undefined);
       if (args !== null) {
@@ -3448,15 +3607,19 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       }
       const action = resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(doc.defaultView), composing: inpComposing });
       if (ev.key === 'Enter' && (plain || action === 'submit')) {
-        const slash = parseSlashCommand(inp.value);
+        const slash = matchSlash(inp.value);
         if (slash !== null) {
           const spec = findSlashAlias(slash.name);
-          const hasExactWithArg = Boolean(spec && slash.arg && spec.parseArgs && spec.parseArgs(slash.arg) !== null);
-          const hasSelectedOption = box.popupOpen && inp.hasAttribute('aria-activedescendant');
-          if ((hasExactWithArg && (action === 'submit' || box.popupOpen)) || (action === 'submit' && !hasSelectedOption)) {
+          const hasExactWithArg = Boolean(spec && slash.arg && (spec.compose || (spec.parseArgs && spec.parseArgs(slash.arg) !== null)));
+          const activeId = box.popupOpen ? inp.getAttribute('aria-activedescendant') : null;
+          const hasSelectedOption = Boolean(activeId);
+          const activeItemId = activeId ? (doc.getElementById(activeId)?.dataset['itemId'] ?? '') : '';
+          const hasInlinePick = Boolean(spec?.compose && slash.arg && activeId && !activeItemId.startsWith('slash:') && !activeItemId.startsWith('cmd:'));
+          const isComposeEmpty = Boolean(spec?.compose && !slash.arg && action === 'submit');
+          if (!hasInlinePick && (isComposeEmpty || (hasExactWithArg && (action === 'submit' || (box.popupOpen && !spec?.compose))) || (action === 'submit' && !hasSelectedOption))) {
             ev.preventDefault();
             ev.stopImmediatePropagation();
-            void runDirectSlash(slash);
+            void runDirectSlash(slash, inp.value);
           }
           return;
         }
@@ -3583,7 +3746,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     box.addEventListener('imp-input', syncSendForAttachments, { signal: opts.signal });
     if (typeof MutationObserver === 'function') {
       const sendObs = new MutationObserver(() => {
-        if (hasSendableAttachments()) syncSendForAttachments();
+        if (hasSendableAttachments() || isComposeSlashText(box.value)) syncSendForAttachments();
       });
       sendObs.observe(sendBtn, { attributes: true, attributeFilter: ['disabled', 'data-ready'] });
       opts.signal.addEventListener('abort', () => sendObs.disconnect(), { once: true });
@@ -3594,11 +3757,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     sendBtn.addEventListener('click', (ev) => {
       const emptyAtt = box.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen;
       const bareGoAtt = !emptyAtt && isBareKnownGoWithAttachment();
-      if (!box.loading && (emptyAtt || bareGoAtt)) {
+      const composeSlash = !emptyAtt && !bareGoAtt && box.popupOpen && isComposeSlashText(box.value);
+      if (!box.loading && (emptyAtt || bareGoAtt || composeSlash)) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
         const keep = (takeAttFocus() && ev.detail > 0) || (box.inputElement !== null && doc.activeElement === box.inputElement);
-        if (submitMessage(bareGoAtt ? box.value : '', keep) && box.value !== '') {
+        if (submitMessage(bareGoAtt || composeSlash ? box.value : '', keep) && box.value !== '') {
           syncingTarget = true;
           try { box.value = ''; } finally { syncingTarget = false; }
           syncSendForAttachments();
@@ -3623,20 +3787,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const body = rawValue.startsWith(' /') ? rawValue.slice(1) : trimmed;
     const mentions = extractMentions(body);
 
-    const onDispatchFailure = (reason: string): void => {
-      if (opts.signal.aborted) return;
-      restoreDraftIntoTarget(restoreTarget, body, sentAttachments, curKey, sentChannelOverride);
-      toast({
-        title: `Send failed: ${reason || 'rejected'}`,
-        tone: 'danger',
-        durationMs: 5000,
-        document: doc,
-      });
-    };
-
-    type SendOutcome =
-      | { readonly ok: true; readonly value: unknown }
-      | { readonly ok: false; readonly message: string };
     const sendDispatch = (): Promise<SendOutcome> => {
       if (curTarget.kind === 'task') {
         const replyCmd = taskReplyCommandId.trim();
@@ -3662,9 +3812,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           ).then((entry) => ({ ok: true, value: { clientOpId: entry.clientOpId, status: entry.status } }));
         }
       }
-      const replyTo = curTarget.kind === 'thread'
-        ? curTarget.threadId
-        : (curTarget.kind === 'task' ? (curTarget.threadId ?? '') : '');
+      const replyTo = replyToOf(curTarget);
       return opts.dispatcher.dispatch(
         comp.commandId,
         {
@@ -3678,25 +3826,9 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         { source: 'omnibox', target: box },
       );
     };
-    const dispatched = sentAttachments.length > 0 && opts.onPrepareSendAttachments
-      ? opts.onPrepareSendAttachments(sentAttachments, curKey).then(sendDispatch)
-      : sendDispatch();
-    void dispatched
-      .then((res) => {
-        if (!res.ok) {
-          onDispatchFailure(res.message);
-          return;
-        }
-        const val = res.value;
-        if (typeof val === 'object' && val !== null && (val as Record<string, unknown>)['status'] === 'failed') {
-          onDispatchFailure('message rejected');
-          return;
-        }
-        if (sentAttachments.length > 0) opts.onSentAttachments?.(sentAttachments, curKey);
-      })
-      .catch((err: unknown) => {
-        onDispatchFailure(err instanceof Error ? err.message : String(err));
-      });
+    void runSendDispatch(sentAttachments, curKey, sendDispatch, () =>
+      restoreDraftIntoTarget(restoreTarget, body, sentAttachments, curKey, sentChannelOverride),
+    );
 
     const onCompNow = opts.view.peek() === comp.targetPageId;
     const redirectedOnComp = onCompNow
@@ -3773,10 +3905,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     capturedChannelOverride?: string | null,
     channelsChecked = false,
     goFallback = false,
+    capturedReturnTo?: Readonly<Record<string, string>>,
   ): boolean => {
-    const slash = parseSlashCommand(rawValue);
+    const slash = matchSlash(rawValue);
     if (slash !== null) {
-      void runDirectSlash(slash);
+      void runDirectSlash(slash, rawValue, capturedSourceView, capturedChannelOverride, capturedReturnTo);
       return false;
     }
     const baseTarget = target.peek();
@@ -3793,12 +3926,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       if (rawValue.trim().length === 0 && !hasAtt) return false;
       const dir = parseChannelDirective(rawValue, prefill);
       if (dir && dir.syntax === 'go' && !dir.hasSpace && !hasAtt) return false;
-      if (countFailedForKey(curKey) > 0) {
-        setHint('Retry or remove failed attachments before sending.');
-        return false;
-      }
-      attachPicker.close(false);
-      pendingSendByKey.set(curKey, {
+      if (rejectFailedAtts(curKey)) return false;
+      parkPendingSend(curKey, {
         target: baseTarget,
         ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
         ...(sourceView ? { sourceView } : {}),
@@ -3807,8 +3936,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         awaiting: 'composer',
         ...(goFallback ? { goFallback: true } : {}),
       });
-      setHint('');
-      syncSendWaitUi();
       requestComposer();
       return false;
     }
@@ -3845,10 +3972,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       return false;
     }
     if (route.kind === 'empty') return false;
-    if (countFailedForKey(curKey) > 0) {
-      setHint('Retry or remove failed attachments before sending.');
-      return false;
-    }
+    if (rejectFailedAtts(curKey)) return false;
     if (countUploadingForKey(curKey) > 0) {
       if (route.channelOverride && (channelOverride !== route.channelOverride || route.rawBody !== rawValue)) {
         applyChannelOverride(route.channelOverride, route.rawBody, [route.rawBody.length, route.rawBody.length]);
@@ -3856,8 +3980,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       const defCh = peekDefaultChannel();
       const queuedChannel = route.channel
         ?? (route.target.kind === 'omni' && findKnownChannel(defCh, known) ? defCh : undefined);
-      attachPicker.close(false);
-      pendingSendByKey.set(curKey, {
+      return parkPendingSend(curKey, {
         target: route.target,
         ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
         ...(sourceView ? { sourceView } : {}),
@@ -3865,9 +3988,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         ...(route.channelOverride ? { channelOverride: route.channelOverride } : {}),
         rawValue: route.rawBody,
       });
-      setHint('');
-      syncSendWaitUi();
-      return false;
     }
     const wasFocused = keepFocus || (box.inputElement !== null && doc.activeElement === box.inputElement);
     pendingSendByKey.delete(curKey);
@@ -3942,7 +4062,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       syncSendWaitUi();
       const val = isTransientCommand(box.value) ? queued.rawValue : box.value;
       const wasFocused = box.inputElement !== null && doc.activeElement === box.inputElement;
-      if (submitMessage(val, false, queued.sourceView ?? null, channelOverride ?? queued.channelOverride ?? null, queued.channelsChecked === true, queued.goFallback === true)) {
+      if (submitMessage(val, false, queued.sourceView ?? null, channelOverride ?? queued.channelOverride ?? null, queued.channelsChecked === true, queued.goFallback === true, queued.returnTo)) {
         syncingTarget = true;
         try {
           if (box.value !== '') box.value = '';
@@ -3957,6 +4077,44 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const comp = peekComposer();
     if (!comp) return;
     const draft = opts.drafts.get(key);
+    if (queued.composeSlash) {
+      const slash = matchSlash(queued.rawValue);
+      const spec = slash ? findSlashAlias(slash.name) : undefined;
+      const qBody = slash?.arg.trim() ?? '';
+      if (!slash || !spec?.compose || !qBody || (spec.parseArgs && spec.parseArgs(qBody) === null)) {
+        failedComposeByKey.set(key, queued.rawValue);
+        return;
+      }
+      const sentAttachments = [...draft.attachments];
+      readyOrderByKey.delete(key);
+      pendingOverrideByKey.delete(key);
+      if (draft.text.length > 0) {
+        opts.drafts.set(key, {
+          text: draft.text,
+          attachments: [],
+          selectionStart: draft.selectionStart,
+          selectionEnd: draft.selectionEnd,
+          updatedMs: Date.now(),
+          ...(draft.origin ? { origin: draft.origin } : {}),
+        });
+      } else {
+        opts.drafts.clear(key);
+      }
+      void dispatchComposeSlash(
+        spec,
+        slash.arg.trim(),
+        queued.rawValue,
+        queued.target,
+        key,
+        draft.text,
+        sentAttachments,
+        queued.sourceView,
+        queued.channel,
+        queued.channelOverride,
+        queued.returnTo,
+      );
+      return;
+    }
     const val = parseChannelDirective(queued.rawValue)?.hasSpace ? queued.rawValue : (draft.text || queued.rawValue);
     const sentAttachments = [...draft.attachments];
     const route = resolveOmniboxSendRoute({
@@ -4244,6 +4402,14 @@ const CODE_EXTS = new Set([
   'toml', 'yaml', 'yml', 'sql', 'proto', 'bzl', 'sky', 'diff', 'patch',
 ]);
 const DOWNSCALE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function mkOmniEl<K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K, cls: string, part?: string): HTMLElementTagNameMap[K] {
+  const el = doc.createElement(tag);
+  if (tag === 'button') (el as HTMLButtonElement).type = 'button';
+  el.className = cls;
+  if (part !== undefined) el.dataset['part'] = part;
+  return el;
+}
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -4742,7 +4908,7 @@ export function createConcurrencyLimiter(maxConcurrent: number): {
 }
 
 /** Best-effort client-side downscale for oversized raster photos (`8..=24 MiB`) into `maxBytes`. */
-export async function maybeDownscaleOversizedImage(
+async function maybeDownscaleOversizedImage(
   file: File,
   opts?: {
     readonly maxBytes?: number;
@@ -5066,29 +5232,22 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   pickerEl.hidden = true;
 
   // Single-row horizontal attachment tray: scrollable square recents + trailing icon actions.
-  const trayEl = doc.createElement('div');
-  trayEl.className = 'imp-wb-attach-tray';
-  trayEl.dataset['part'] = 'attach-tray';
+  const trayEl = mkOmniEl(doc, 'div', 'imp-wb-attach-tray', 'attach-tray');
   trayEl.setAttribute('role', 'toolbar');
   trayEl.setAttribute('aria-label', 'Attachments');
   trayEl.setAttribute('aria-orientation', 'horizontal');
   trayEl.hidden = true;
 
-  const recentsEl = doc.createElement('div');
-  recentsEl.className = 'imp-wb-attach-recents';
-  recentsEl.dataset['part'] = 'attach-recents';
+  const recentsEl = mkOmniEl(doc, 'div', 'imp-wb-attach-recents', 'attach-recents');
   recentsEl.setAttribute('role', 'group');
   recentsEl.setAttribute('aria-label', 'Recent files');
   recentsEl.hidden = true;
 
-  const dividerEl = doc.createElement('span');
-  dividerEl.className = 'imp-wb-attach-divider';
+  const dividerEl = mkOmniEl(doc, 'span', 'imp-wb-attach-divider');
   dividerEl.setAttribute('aria-hidden', 'true');
   dividerEl.hidden = true;
 
-  const trayActionsEl = doc.createElement('div');
-  trayActionsEl.className = 'imp-wb-attach-actions';
-  trayActionsEl.dataset['part'] = 'attach-actions';
+  const trayActionsEl = mkOmniEl(doc, 'div', 'imp-wb-attach-actions', 'attach-actions');
   trayActionsEl.setAttribute('role', 'group');
   trayActionsEl.setAttribute('aria-label', 'Attachment actions');
 
@@ -5096,10 +5255,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     readonly btn: HTMLButtonElement;
     readonly icon: ImpIcon;
   } => {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
-    btn.className = 'imp-wb-attach-action';
-    btn.dataset['part'] = part;
+    const btn = mkOmniEl(doc, 'button', 'imp-wb-attach-action', part);
     btn.setAttribute('aria-label', label);
     btn.title = label;
     const icon = createIconEl(doc, iconName, 'lg');
@@ -5124,37 +5280,26 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   });
 
   // Source menu & browser view chrome (hidden while `data-view="tray"`).
-  const headerEl = doc.createElement('div');
-  headerEl.className = 'imp-wb-attach-header';
+  const headerEl = mkOmniEl(doc, 'div', 'imp-wb-attach-header');
 
-  const backBtn = doc.createElement('button');
-  backBtn.type = 'button';
-  backBtn.className = 'imp-wb-attach-icon-btn';
-  backBtn.dataset['part'] = 'attach-back';
+  const backBtn = mkOmniEl(doc, 'button', 'imp-wb-attach-icon-btn', 'attach-back');
   backBtn.setAttribute('aria-label', 'Back');
   backBtn.hidden = true;
   backBtn.appendChild(createIconEl(doc, 'arrow-left', 'sm'));
 
-  const titleEl = doc.createElement('span');
-  titleEl.className = 'imp-wb-attach-title';
+  const titleEl = mkOmniEl(doc, 'span', 'imp-wb-attach-title');
   const titleIcon = createIconEl(doc, 'paperclip', 'sm');
-  const titleText = doc.createElement('span');
-  titleText.className = 'imp-wb-attach-title-text';
-  titleText.dataset['part'] = 'attach-title';
+  const titleText = mkOmniEl(doc, 'span', 'imp-wb-attach-title-text', 'attach-title');
   titleText.textContent = 'Attach';
   titleEl.append(titleIcon, titleText);
 
-  const closeBtn = doc.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'imp-wb-attach-icon-btn';
-  closeBtn.dataset['part'] = 'attach-close';
+  const closeBtn = mkOmniEl(doc, 'button', 'imp-wb-attach-icon-btn', 'attach-close');
   closeBtn.setAttribute('aria-label', 'Close attachment picker');
   closeBtn.appendChild(createIconEl(doc, 'x', 'sm'));
 
   headerEl.append(backBtn, titleEl, closeBtn);
 
-  const searchWrap = doc.createElement('div');
-  searchWrap.className = 'imp-wb-attach-search-wrap';
+  const searchWrap = mkOmniEl(doc, 'div', 'imp-wb-attach-search-wrap');
   searchWrap.hidden = true;
   const searchInput = doc.createElement('input');
   searchInput.type = 'search';
@@ -5166,39 +5311,25 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   searchInput.spellcheck = false;
   searchWrap.append(createIconEl(doc, 'search', 'sm'), searchInput);
 
-  const pathBar = doc.createElement('div');
-  pathBar.className = 'imp-wb-attach-path';
-  pathBar.dataset['part'] = 'attach-path';
+  const pathBar = mkOmniEl(doc, 'div', 'imp-wb-attach-path', 'attach-path');
   pathBar.hidden = true;
-  const upBtn = doc.createElement('button');
-  upBtn.type = 'button';
-  upBtn.className = 'imp-wb-attach-up';
-  upBtn.dataset['part'] = 'attach-up';
+  const upBtn = mkOmniEl(doc, 'button', 'imp-wb-attach-up', 'attach-up');
   upBtn.setAttribute('aria-label', 'Parent folder');
   upBtn.append(createIconEl(doc, 'arrow-up', 'sm'), doc.createTextNode('Up'));
-  const pathLabel = doc.createElement('span');
-  pathLabel.className = 'imp-wb-attach-path-label';
+  const pathLabel = mkOmniEl(doc, 'span', 'imp-wb-attach-path-label');
   pathBar.append(upBtn, pathLabel);
 
-  const errorEl = doc.createElement('div');
-  errorEl.className = 'imp-wb-attach-error';
-  errorEl.dataset['part'] = 'attach-error';
+  const errorEl = mkOmniEl(doc, 'div', 'imp-wb-attach-error', 'attach-error');
   errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
 
-  const listEl = doc.createElement('div');
-  listEl.className = 'imp-wb-attach-list';
-  listEl.dataset['part'] = 'attach-list';
+  const listEl = mkOmniEl(doc, 'div', 'imp-wb-attach-list', 'attach-list');
   listEl.setAttribute('role', 'listbox');
   attachKeyboardScrollAnchor(listEl, { signal: rootSignal });
 
-  const footerEl = doc.createElement('div');
-  footerEl.className = 'imp-wb-attach-footer';
+  const footerEl = mkOmniEl(doc, 'div', 'imp-wb-attach-footer');
   footerEl.hidden = true;
-  const uploadBtn = doc.createElement('button');
-  uploadBtn.type = 'button';
-  uploadBtn.className = 'imp-wb-attach-upload-btn';
-  uploadBtn.dataset['part'] = 'attach-upload';
+  const uploadBtn = mkOmniEl(doc, 'button', 'imp-wb-attach-upload-btn', 'attach-upload');
   uploadBtn.append(createIconEl(doc, 'upload', 'sm'), doc.createTextNode('Upload from device'));
   footerEl.appendChild(uploadBtn);
 
@@ -5631,9 +5762,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   };
 
   const renderEmpty = (message: string): void => {
-    const empty = doc.createElement('div');
-    empty.className = 'imp-wb-attach-empty';
-    empty.dataset['part'] = 'attach-empty';
+    const empty = mkOmniEl(doc, 'div', 'imp-wb-attach-empty', 'attach-empty');
     empty.textContent = message;
     listEl.replaceChildren(empty);
     syncFloat();
@@ -5759,31 +5888,23 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   };
 
   const createTileNode = (item: OmniboxRecentAttachment): RecentTileNode => {
-    const el = doc.createElement('button');
-    el.type = 'button';
-    el.className = 'imp-wb-attach-tile';
-    el.dataset['part'] = 'attach-recent';
+    const el = mkOmniEl(doc, 'button', 'imp-wb-attach-tile', 'attach-recent');
     el.dataset['blobId'] = item.blobId;
     el.tabIndex = -1;
 
-    const fallback = doc.createElement('span');
-    fallback.className = 'imp-wb-attach-tile-fallback';
+    const fallback = mkOmniEl(doc, 'span', 'imp-wb-attach-tile-fallback');
     const icon = createIconEl(doc, resolveAttachmentIcon(item.mime, item.name), 'md');
     icon.className = 'imp-wb-attach-tile-icon';
-    const extEl = doc.createElement('span');
-    extEl.className = 'imp-wb-attach-tile-ext';
-    const nameEl = doc.createElement('span');
-    nameEl.className = 'imp-wb-attach-tile-name';
+    const extEl = mkOmniEl(doc, 'span', 'imp-wb-attach-tile-ext');
+    const nameEl = mkOmniEl(doc, 'span', 'imp-wb-attach-tile-name');
     fallback.append(icon, extEl, nameEl);
 
-    const playBadge = doc.createElement('span');
-    playBadge.className = 'imp-wb-attach-tile-play';
+    const playBadge = mkOmniEl(doc, 'span', 'imp-wb-attach-tile-play');
     playBadge.setAttribute('aria-hidden', 'true');
     playBadge.hidden = true;
     playBadge.appendChild(createIconEl(doc, 'play', 'sm'));
 
-    const checkBadge = doc.createElement('span');
-    checkBadge.className = 'imp-wb-attach-tile-check';
+    const checkBadge = mkOmniEl(doc, 'span', 'imp-wb-attach-tile-check');
     checkBadge.setAttribute('aria-hidden', 'true');
     checkBadge.hidden = true;
     checkBadge.appendChild(createIconEl(doc, 'check', 'sm'));
@@ -6333,25 +6454,19 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       }
       const frag = doc.createDocumentFragment();
       for (const item of res.items) {
-        const row = doc.createElement('button');
-        row.type = 'button';
-        row.className = 'imp-wb-attach-row';
-        row.dataset['part'] = 'attach-item';
+        const row = mkOmniEl(doc, 'button', 'imp-wb-attach-row', 'attach-item');
         row.dataset['itemId'] = item.id;
         row.dataset['itemKind'] = item.kind;
         row.setAttribute('role', 'option');
         row.setAttribute('aria-selected', 'false');
         row.appendChild(createIconEl(doc, item.kind === 'dir' ? 'folder' : 'file', 'sm'));
 
-        const body = doc.createElement('span');
-        body.className = 'imp-wb-attach-row-body';
-        const lbl = doc.createElement('span');
-        lbl.className = 'imp-wb-attach-row-label';
+        const body = mkOmniEl(doc, 'span', 'imp-wb-attach-row-body');
+        const lbl = mkOmniEl(doc, 'span', 'imp-wb-attach-row-label');
         lbl.textContent = item.label;
         body.appendChild(lbl);
         if (item.subtitle && item.subtitle !== item.label) {
-          const sub = doc.createElement('span');
-          sub.className = 'imp-wb-attach-row-sub';
+          const sub = mkOmniEl(doc, 'span', 'imp-wb-attach-row-sub');
           sub.textContent = item.subtitle;
           body.appendChild(sub);
         }
@@ -6360,8 +6475,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         if (item.kind === 'dir') {
           row.appendChild(createIconEl(doc, 'chevron-right', 'sm'));
         } else if (typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)) {
-          const meta = doc.createElement('span');
-          meta.className = 'imp-wb-attach-row-meta';
+          const meta = mkOmniEl(doc, 'span', 'imp-wb-attach-row-meta');
           meta.textContent = formatAttachmentSize(item.sizeBytes);
           row.appendChild(meta);
         }
@@ -6380,8 +6494,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         frag.appendChild(row);
       }
       if (res.truncated) {
-        const note = doc.createElement('div');
-        note.className = 'imp-wb-attach-empty';
+        const note = mkOmniEl(doc, 'div', 'imp-wb-attach-empty');
         note.textContent = 'Showing first results — refine your search to narrow down.';
         frag.appendChild(note);
       }
@@ -6428,10 +6541,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     const off = isOfflineNow();
     for (const src of currentSources) {
       const srcOff = isSourceOfflineDisabled(src, off);
-      const row = doc.createElement('button');
-      row.type = 'button';
-      row.className = 'imp-wb-attach-row';
-      row.dataset['part'] = 'attach-source';
+      const row = mkOmniEl(doc, 'button', 'imp-wb-attach-row', 'attach-source');
       row.dataset['sourceKey'] = src.key;
       row.dataset['plugin'] = src.plugin;
       row.setAttribute('role', 'option');
@@ -6444,16 +6554,13 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       }
       row.appendChild(createIconEl(doc, src.icon, 'md'));
 
-      const body = doc.createElement('span');
-      body.className = 'imp-wb-attach-row-body';
-      const lbl = doc.createElement('span');
-      lbl.className = 'imp-wb-attach-row-label';
+      const body = mkOmniEl(doc, 'span', 'imp-wb-attach-row-body');
+      const lbl = mkOmniEl(doc, 'span', 'imp-wb-attach-row-label');
       lbl.textContent = src.label;
       body.appendChild(lbl);
       const subText = srcOff ? UNAVAILABLE_OFFLINE_LABEL : src.description;
       if (subText) {
-        const sub = doc.createElement('span');
-        sub.className = 'imp-wb-attach-row-sub';
+        const sub = mkOmniEl(doc, 'span', 'imp-wb-attach-row-sub');
         sub.textContent = subText;
         body.appendChild(sub);
       }
@@ -8399,14 +8506,10 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
       }
       if (activeQuery && (curSource?.applyFilter || filterBox)) {
         if (!queryChip) {
-          const btn = doc.createElement('button');
-          btn.type = 'button';
-          btn.className = 'imp-wb-page-search-chip imp-wb-page-search-query';
-          btn.dataset['part'] = 'page-filter-query';
+          const btn = mkOmniEl(doc, 'button', 'imp-wb-page-search-chip imp-wb-page-search-query', 'page-filter-query');
           btn.dataset['action'] = 'clear-page-query';
           btn.setAttribute('data-active', '');
-          const lbl = doc.createElement('span');
-          lbl.className = 'imp-wb-page-search-query-label';
+          const lbl = mkOmniEl(doc, 'span', 'imp-wb-page-search-query-label');
           btn.append(lbl, createIconEl(doc, 'x', 'sm'));
           btn.addEventListener('click', (ev) => {
             ev.preventDefault();
@@ -8434,13 +8537,10 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
         keep.add(s.id);
         let entry = chipMap.get(s.id);
         if (!entry) {
-          const btn = doc.createElement('button');
-          btn.type = 'button';
-          btn.className = 'imp-wb-page-search-chip';
+          const btn = mkOmniEl(doc, 'button', 'imp-wb-page-search-chip');
           btn.dataset['shortcutId'] = s.id;
           const lbl = doc.createElement('span');
-          const cnt = doc.createElement('span');
-          cnt.className = 'imp-wb-page-search-chip-count';
+          const cnt = mkOmniEl(doc, 'span', 'imp-wb-page-search-chip-count');
           btn.append(lbl, cnt);
           btn.addEventListener('click', (ev) => {
             ev.preventDefault();
@@ -8957,19 +9057,14 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
       let pill = pillMap.get(sc.id);
       if (!pill) {
         defineIcon();
-        const wrap = doc.createElement('span');
-        wrap.className = 'imp-wb-active-filter';
-        wrap.dataset['part'] = 'active-filter';
+        const wrap = mkOmniEl(doc, 'span', 'imp-wb-active-filter', 'active-filter');
         wrap.dataset['scopeId'] = sc.id;
-        const edit = doc.createElement('button');
-        edit.type = 'button';
-        edit.className = 'imp-wb-active-filter-edit';
+        const edit = mkOmniEl(doc, 'button', 'imp-wb-active-filter-edit');
         edit.dataset['action'] = 'edit-active-filter';
         edit.dataset['scopeId'] = sc.id;
         edit.setAttribute('aria-haspopup', 'listbox');
         edit.setAttribute('aria-expanded', 'false');
-        const label = doc.createElement('span');
-        label.className = 'imp-wb-active-filter-label';
+        const label = mkOmniEl(doc, 'span', 'imp-wb-active-filter-label');
         edit.append(createIconEl(doc, 'filter', 'sm'), label);
         edit.addEventListener('click', (ev) => {
           ev.preventDefault();
@@ -8986,9 +9081,7 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
             syncTriggerAria: true,
           });
         }, { signal: opts.signal });
-        const clear = doc.createElement('button');
-        clear.type = 'button';
-        clear.className = 'imp-wb-active-filter-clear';
+        const clear = mkOmniEl(doc, 'button', 'imp-wb-active-filter-clear');
         clear.dataset['action'] = 'clear-active-filter';
         clear.dataset['scopeId'] = sc.id;
         clear.appendChild(createIconEl(doc, 'x', 'sm'));

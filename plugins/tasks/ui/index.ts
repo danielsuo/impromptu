@@ -3,6 +3,7 @@
 // Zero cross-plugin imports: depends only on `@imp/core/*`, `@imp/components/*`, and structural Workbench host interfaces.
 
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
+import { MISSING_VALUE } from '@imp/core/format';
 import type { ImpClient } from '@imp/core/host/client';
 import { parseOptionalSourceView } from '@imp/components/omnibox_search';
 import type { ChromeSummarySnapshot, PluginSyncStatus, QueryResult } from '@imp/core/mount';
@@ -204,9 +205,34 @@ export interface TasksPageUnwindContext {
   };
 }
 
+export type TasksAuxTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface TasksAuxViewRow {
+  readonly key: string;
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly value?: string;
+  readonly badge?: string;
+  readonly tone?: TasksAuxTone;
+  readonly params?: Readonly<Record<string, string>>;
+}
+
+export interface TasksAuxViewSnapshot {
+  readonly state: 'ready' | 'loading' | 'empty' | 'offline';
+  readonly title: string;
+  readonly badge?: string;
+  readonly badgeTone?: TasksAuxTone;
+  readonly rows?: readonly TasksAuxViewRow[];
+  readonly emptyText?: string;
+  readonly meta?: string;
+  readonly actionLabel: string;
+}
+
 export interface TasksPageRuntimeHook {
   readonly id: 'tasks';
   readonly indicator: ReadonlySignal<TasksChromeIndicator | null>;
+  readonly auxData?: ReadonlySignal<TasksAuxViewSnapshot | null>;
+  readonly renderAuxView?: (container: HTMLElement, ctx: { readonly signal: AbortSignal }) => void;
   readonly parseSlashArgs?: (raw: string) => Readonly<Record<string, string>> | null;
   readonly onUnwindDetail?: (
     params: Readonly<Record<string, string>>,
@@ -1230,6 +1256,40 @@ function matchSummaryWatcher(
   return ref.watcher;
 }
 
+const safeCnt = (v: number | null | undefined): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null;
+
+/** Projects `TasksSummarySnapshot` into a 5-row auxiliary view (`'—'` for missing counts, never fake `0`). */
+export function buildTasksAuxSnapshot(
+  s: TasksSummarySnapshot | null,
+  opts?: { readonly offline?: boolean },
+): TasksAuxViewSnapshot {
+  const off = !!opts?.offline, base = { title: 'Tasks', actionLabel: 'Open Tasks' };
+  if (!s) return { ...base, state: off ? 'offline' : 'loading', emptyText: off ? 'Tasks unavailable offline.' : 'Loading tasks…' };
+  const sc = s.stageCounts, ny = safeCnt(s.needsYouCounts?.total) ?? safeCnt(s.attentionCount) ?? safeCnt(s.needsDecisionCount);
+  const bl = safeCnt(sc?.blocked) ?? safeCnt(s.blockedCount), op = safeCnt(s.openCount), dn = safeCnt(s.done24hCount);
+  const row = (key: string, label: string, n: number | null, tone: TasksAuxTone | null, status = key, filter = ''): TasksAuxViewRow => ({
+    key, label, params: { tab: 'global', status, filter },
+    ...(n === null ? { value: MISSING_VALUE } : n > 0 && tone ? { badge: String(n), tone } : { value: String(n) }),
+  });
+  const mp = [op !== null ? `${op} open` : '', dn !== null ? `${dn} done 24h` : ''].filter(Boolean).join(' · ');
+  return {
+    ...base,
+    state: 'ready',
+    ...(ny ? { badge: `${ny} need you`, badgeTone: 'warn' as const }
+      : bl ? { badge: `${bl} blocked`, badgeTone: 'danger' as const }
+      : off ? { badge: 'Offline', badgeTone: 'neutral' as const } : {}),
+    rows: [
+      row('needs_you', 'Needs you', ny, 'warn', 'all', 'needs_you'),
+      row('in_progress', 'In progress', safeCnt(sc?.in_progress) ?? safeCnt(s.inProgressCount), 'accent'),
+      row('in_review', 'In review', safeCnt(sc?.in_review), 'accent'),
+      row('blocked', 'Blocked', bl, 'danger'),
+      row('todo', 'To do', safeCnt(sc?.todo) ?? safeCnt(s.todoReadyCount), null),
+    ],
+    ...(mp ? { meta: mp } : {}),
+  };
+}
+
 /** Builds and registers the eager `tasks` bottom-nav chrome slot (`order: 30`, `icon: 'check-square'`). */
 export function createTasksNavPlugin(
   wb: TasksWorkbenchHost,
@@ -1242,12 +1302,24 @@ export function createTasksNavPlugin(
   latestTasksSettingsSnapshot = settingsSnap;
   latestTasksSubscribeDelta = subDelta;
 
+  const auxData = computed<TasksAuxViewSnapshot>(() =>
+    buildTasksAuxSnapshot(watcher.summary.value, {
+      offline: merged.state?.sync.value.phase === 'offline',
+    }),
+  );
+
   const unregister = wb.registerPlugin({
     plugin: 'tasks',
     pageHooks: [
       {
         id: TASKS_NAV_SLOT_ID,
         indicator: watcher.indicator,
+        auxData,
+        renderAuxView: () => {
+          if (watcher.summary.peek() === null && merged.state?.sync.peek().phase !== 'offline') {
+            void watcher.refresh();
+          }
+        },
         parseSlashArgs: parseTasksSlashArgs,
         onUnwindDetail: unwindTasksPageDetail,
         detailReplyCommandId: 'tasks.reply',

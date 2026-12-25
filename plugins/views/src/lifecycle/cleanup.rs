@@ -13,7 +13,7 @@ const RESERVED_VIEW_TAG_PREFIXES: &[&str] = &[
     TAG_PREFIX_VIEW_SLUG,
     TAG_PREFIX_VIEW_COLLECTION,
     TAG_PREFIX_VIEW_SURFACE,
-    TAG_PREFIX_VIEW_WORKSPACE,
+    TAG_PREFIX_VIEW_WORKBENCH,
     TAG_PREFIX_VIEW_INSTANCE,
     TAG_PREFIX_VIEW_TARGET,
 ];
@@ -717,6 +717,99 @@ impl ViewsEngine {
         Ok(())
     }
 
+    /// Idempotently rewrites legacy persisted `view_instance` nodes carrying
+    /// `placement.{workspace_id,workspace_scope}` or `view:workspace:<id>` tags into canonical
+    /// `workbench_id`/`workbench_scope` and `view:workbench:<id>` (omitting `view:workbench:<id>`
+    /// on finalized `closed` instances). Preserves owner, unrelated body fields, and non-`view:`
+    /// tags, and never aborts on unremovable privileged tags or foreign private nodes.
+    pub(super) fn migrate_legacy_view_instances(
+        &self,
+        caller: &Caller,
+        privileged: bool,
+        resp: &mut ViewRecoverResp,
+    ) -> Result<(), ViewsError> {
+        let mut nodes = self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_INSTANCE], &[])?;
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        for inode in nodes {
+            if (!privileged && inode.owner != caller.principal)
+                || !can_caller_mutate_node_tags(caller, &inode)
+            {
+                continue;
+            }
+            let has_legacy_body = crate::schema::has_legacy_instance_placement(&inode.body);
+            let legacy_tags: Vec<String> = inode
+                .tags
+                .iter()
+                .filter(|t| t.starts_with(LEGACY_TAG_PREFIX_VIEW_WORKSPACE))
+                .cloned()
+                .collect();
+            if !has_legacy_body && legacy_tags.is_empty() {
+                continue;
+            }
+            let Ok(inst) = ViewInstanceBody::from_node(&inode) else {
+                continue;
+            };
+            let mut ops = Vec::new();
+            if has_legacy_body {
+                let scope_val = match inst.placement.workbench_scope {
+                    Some(scope) => serde_json::to_value(scope)
+                        .map_err(|e| ViewsError::Internal(e.to_string()))?,
+                    None => Value::Null,
+                };
+                let mut pl_patch = serde_json::Map::new();
+                pl_patch.insert("workbench_id".into(), json!(inst.placement.workbench_id));
+                pl_patch.insert("workbench_scope".into(), scope_val);
+                pl_patch.insert(crate::schema::LEGACY_PLACEMENT_WORKSPACE_ID.into(), Value::Null);
+                pl_patch.insert(
+                    crate::schema::LEGACY_PLACEMENT_WORKSPACE_SCOPE.into(),
+                    Value::Null,
+                );
+                ops.push(CommitOp::PatchNode {
+                    id: inode.id.clone(),
+                    patch: json!({ "placement": pl_patch }),
+                    actor: caller.principal.clone(),
+                });
+            }
+            if inst.lifecycle != ViewInstanceLifecycle::Closed {
+                if let Ok(wb_tag) = normalize_tag(&format!(
+                    "{TAG_PREFIX_VIEW_WORKBENCH}{}",
+                    inst.placement.workbench_id
+                )) {
+                    if !inode.has_tag(&wb_tag) {
+                        ops.push(CommitOp::AddTags {
+                            id: inode.id.clone(),
+                            tags: vec![wb_tag],
+                            actor: caller.principal.clone(),
+                        });
+                    }
+                }
+            }
+            let removable_legacy: Vec<String> = legacy_tags
+                .into_iter()
+                .filter(|t| self.can_caller_remove_view_tag(caller, &inode, t))
+                .collect();
+            if !removable_legacy.is_empty() {
+                ops.push(CommitOp::RemoveTags {
+                    id: inode.id.clone(),
+                    tags: removable_legacy,
+                    actor: caller.principal.clone(),
+                });
+            }
+            if ops.is_empty() {
+                continue;
+            }
+            let pre = [Precondition::NodeVersion {
+                id: inode.id.clone(),
+                expected: inode.version,
+            }];
+            commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
+            if !resp.migrated_instance_ids.contains(&inode.id) {
+                resp.migrated_instance_ids.push(inode.id);
+            }
+        }
+        Ok(())
+    }
+
     /// Reconciles pre-existing / orphaned `view:*` tags, closed/deleted artifact index tags,
     /// completed soft-close stash journals, and dangling `link_bindings` / `follows_selection`
     /// edges during privileged `view_recover` runs (100% idempotent; never touches active classes,
@@ -972,6 +1065,8 @@ impl ViewsEngine {
                     dead_inst_tags.insert(iid.to_string());
                     stale_external_tags.insert(tc.tag);
                 }
+            } else if tc.tag.starts_with(LEGACY_TAG_PREFIX_VIEW_WORKSPACE) {
+                stale_external_tags.insert(tc.tag);
             } else if let Some(ps) = tc.tag.strip_prefix(TAG_PREFIX_VIEW) {
                 if crate::validate::is_valid_page_slug(ps)
                     && !live_page_slugs.contains(ps)

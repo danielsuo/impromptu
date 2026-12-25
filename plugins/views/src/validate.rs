@@ -2,11 +2,13 @@
 //! and link-cycle validator aligned 1:1 with `specs/views.md`, `specs/blocks.md`, and
 //! `ui/skills/views/scripts/validate_view.py`.
 
+mod containers;
+mod doc;
 mod spec;
 
-pub use spec::{
-    validate_spec_for_paradigm, validate_ui_document, validate_view_spec, SpecValidationMeta,
-};
+pub use containers::parse_json_strict_no_dups;
+pub use doc::{validate_query_read_scopes, validate_ui_document};
+pub use spec::{validate_spec_for_paradigm, validate_view_spec, SpecValidationMeta};
 
 use crate::model::{
     DataOwnershipSpec, GridPlacement, MountMode, OwnedCollectionSpec, ParamLinkBinding,
@@ -14,11 +16,12 @@ use crate::model::{
     RollupSourceQuery, SharedSourceKind, ViewCapabilityManifest, ViewDiagnostic, ViewOrigin,
     ViewParadigm, ViewParamDef, ViewPlacement, ViewSurface, ViewTriggerBudget, ViewTrustRing,
     ViewValidationReport, ERR_CAPABILITY_DENIED, ERR_SHARED_DATA_PROTECTED, ERR_TAINT_BLOCKED,
-    ERR_VIEW_LINK_CYCLE, MAX_BOARD_LANES, MAX_CHART_SERIES, MAX_DOC_ID_LEN, MAX_KPIS_PER_STRIP,
-    MAX_NODE_ID_LEN, MAX_OWNED_COLLECTION_ROWS, MAX_PAGE_ID_LEN, MAX_PRIMARY_REGIONS_WARN,
-    MAX_QUERY_LIMIT, MAX_ROLLUP_METRICS, MAX_RPC_POLL_MS, MAX_SLUG_LEN, MAX_SNAPSHOT_READS,
+    ERR_VIEW_LINK_CYCLE, MAX_ACTION_BAR_ITEMS, MAX_BOARD_LANES, MAX_CHART_SERIES, MAX_DOC_ID_LEN,
+    MAX_KPIS_PER_STRIP, MAX_NODE_ID_LEN, MAX_OWNED_COLLECTION_ROWS, MAX_PAGE_ID_LEN,
+    MAX_PRIMARY_REGIONS_WARN, MAX_QUERY_LIMIT, MAX_ROLLUP_METRICS, MAX_RPC_POLL_MS,
+    MAX_SECTION_COLUMNS, MAX_SECTION_NESTING_DEPTH, MAX_SLUG_LEN, MAX_SNAPSHOT_READS,
     MAX_SPLIT_RATIO, MAX_TRIGGER_RUNS_PER_DAY, MAX_TRIGGER_TOKENS_PER_RUN, MAX_VIEW_ATOMS,
-    MAX_VIEW_DEPTH, MAX_VIEW_SOURCES, MAX_VIEW_SPEC_BYTES, MAX_WIDGET_SOURCE_BYTES,
+    MAX_VIEW_DEPTH, MAX_VIEW_SOURCES, MAX_VIEW_SPEC_BYTES, MAX_VIEW_TABS, MAX_WIDGET_SOURCE_BYTES,
     MIN_RPC_POLL_MS, MIN_SPLIT_RATIO, MIN_TRIGGER_INTERVAL_MS,
 };
 use serde_json::{Map, Value};
@@ -65,6 +68,7 @@ pub(crate) const PROTECTED_DOMAIN_KINDS: &[&str] = &[
     "knowledge",
     "review",
     "feedback",
+    "workbench",
     "workspace",
     "view_class",
     "view_revision",
@@ -198,13 +202,25 @@ impl Collector {
     }
 
     pub fn first_error_summary(&self) -> Option<String> {
-        let first = self.errors.first()?;
-        let suffix = if self.errors.len() > 1 {
-            format!(" (+{} more)", self.errors.len() - 1)
+        const MAX_SHOWN: usize = 5;
+        if self.errors.is_empty() {
+            return None;
+        }
+        let shown: Vec<String> = self
+            .errors
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|d| match d.hint.as_deref() {
+                Some(h) => format!("{}: {} ({}) [hint: {h}]", d.code, d.message, d.path),
+                None => format!("{}: {} ({})", d.code, d.message, d.path),
+            })
+            .collect();
+        let suffix = if self.errors.len() > MAX_SHOWN {
+            format!(" (+{} more)", self.errors.len() - MAX_SHOWN)
         } else {
             String::new()
         };
-        Some(format!("{}: {} ({}){suffix}", first.code, first.message, first.path))
+        Some(format!("{}{suffix}", shown.join("; ")))
     }
 }
 
@@ -1244,7 +1260,13 @@ fn validate_store_read(read: &Value, path: &str, in_snapshot: bool, col: &mut Co
     }
 }
 
-fn validate_rpc_source(rpc: &Value, path: &str, tainted: bool, col: &mut Collector) {
+fn validate_rpc_source(
+    rpc: &Value,
+    path: &str,
+    tainted: bool,
+    require_limit: bool,
+    col: &mut Collector,
+) {
     let Some(map) = rpc.as_object() else {
         col.err(path, "invalid_type", "rpc source must be an object", None);
         return;
@@ -1259,6 +1281,7 @@ fn validate_rpc_source(rpc: &Value, path: &str, tainted: bool, col: &mut Collect
             "action",
             "payload",
             "rows_path",
+            "limit",
             "poll_ms",
         ],
         &[],
@@ -1308,6 +1331,10 @@ fn validate_rpc_source(rpc: &Value, path: &str, tainted: bool, col: &mut Collect
             col.err(format!("{path}.kind"), "invalid_identifier", "invalid rpc.kind", None);
         }
         require_non_empty_str(map, "action", path, "empty_field", col);
+    }
+    let lim_opt = map.get("limit").filter(|v| !v.is_null());
+    if require_limit || lim_opt.is_some() {
+        check_bounded_limit(lim_opt, &format!("{path}.limit"), MAX_QUERY_LIMIT, col);
     }
     if let Some(poll) = map.get("poll_ms").filter(|v| !v.is_null()) {
         match poll.as_u64() {
@@ -1649,10 +1676,10 @@ pub fn validate_tier_deltas(deltas: &PerTierLayoutDeltas) -> Result<(), String> 
 }
 
 pub fn validate_placement(surface: ViewSurface, placement: &ViewPlacement) -> Result<(), String> {
-    if !is_valid_ident(&placement.workspace_id) {
+    if !is_valid_ident(&placement.workbench_id) {
         return Err(format!(
-            "invalid_identifier: workspace_id '{}' must match [A-Za-z0-9_-]{{1,64}}",
-            placement.workspace_id
+            "invalid_identifier: workbench_id '{}' must match [A-Za-z0-9_-]{{1,64}}",
+            placement.workbench_id
         ));
     }
     if let Some(ref cid) = placement.container_id {

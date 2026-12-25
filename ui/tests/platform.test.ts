@@ -366,12 +366,48 @@ describe('PlatformAdapter (ui/core/host/platform.ts)', () => {
     p.openInstanceSwitcher();
     assert.equal(fake.calls.some((c) => c.op === 'openInstanceSwitcher'), true);
 
-    // Missing capabilities gate warm & switcher cleanly.
+    // Missing capabilities gate warm & switcher cleanly, and hosts without lifecycle.v1
+    // (such as embedded Demo Mode's impHostDemoCapabilities) fall back to DOM visibility/network events.
     const limited = makeFakeHost(['auth.session_v1']);
-    const lp = createPlatformAdapter({ host: limited.host, navigator: nav });
+    const demoEvents = new Map<string, Set<() => void>>();
+    const demoDoc = {
+      visibilityState: 'visible',
+      addEventListener(type: string, fn: () => void) {
+        let s = demoEvents.get(type);
+        if (!s) { s = new Set(); demoEvents.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) { demoEvents.get(type)?.delete(fn); },
+    } as unknown as Document;
+    const winEvents = new Map<string, Set<() => void>>();
+    const demoWin = {
+      addEventListener(type: string, fn: () => void) {
+        let s = winEvents.get(type);
+        if (!s) { s = new Set(); winEvents.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) { winEvents.get(type)?.delete(fn); },
+    } as unknown as Window;
+    const lp = createPlatformAdapter({ host: limited.host, navigator: nav, document: demoDoc, window: demoWin });
     lp.openInstanceSwitcher();
     await lp.offline.reportShellState({ status: 'ready', uiVersion: 'v1' });
     assert.equal(limited.calls.length, 0);
+    let paused = 0;
+    let resumed = 0;
+    const netStates: boolean[] = [];
+    const offPause = lp.lifecycle.onPause(() => { paused += 1; });
+    const offResume = lp.lifecycle.onResume(() => { resumed += 1; });
+    const offNet = lp.lifecycle.onNetworkChange((on) => netStates.push(on));
+    (demoDoc as unknown as { visibilityState: string }).visibilityState = 'hidden';
+    for (const fn of demoEvents.get('visibilitychange') ?? []) fn();
+    (demoDoc as unknown as { visibilityState: string }).visibilityState = 'visible';
+    for (const fn of demoEvents.get('visibilitychange') ?? []) fn();
+    for (const fn of winEvents.get('offline') ?? []) fn();
+    for (const fn of winEvents.get('online') ?? []) fn();
+    assert.equal(paused, 1);
+    assert.equal(resumed, 1);
+    assert.deepEqual(netStates, [false, true]);
+    offPause(); offResume(); offNet();
 
     // shell_boot native failure helper maps reasons cleanly and ignores non-warm hosts.
     assert.equal(reportNativeShellFailed('no_session', 'v1', fake.host), true);

@@ -1,7 +1,8 @@
 // Shared Store queries, edge/outbox bindings, URL navigation & offline-safe message send (WORKBENCH.md).
 
 import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
-import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
+import { MAX_SOURCE_VIEW_LEN, parseOptionalSourceView } from '@imp/components/omnibox_search.js';
+import { type CommandContext, type CommandSpec, type JsonSchema, mintClientOpId } from '@imp/core/dispatch.js';
 import type { ImpClient } from '@imp/core/host/client.js';
 import type { JsonObject, QueryResult, TableQuerySpec, UiState as MountUiState } from '@imp/core/mount.js';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
@@ -23,6 +24,7 @@ import {
   type StreamRow,
   buildSendMessageOps,
   extractAuxRefs,
+  formatHumanPrincipal,
   resolveAuxRef,
 } from './graph.js';
 import {
@@ -94,7 +96,7 @@ export interface SwarmChannelOverlay {
   readonly deletes: ReadonlyMap<string, SwarmChannelDeleteMark>;
 }
 
-export const EMPTY_SWARM_CHANNEL_OVERLAY: SwarmChannelOverlay = Object.freeze({
+const EMPTY_SWARM_CHANNEL_OVERLAY: SwarmChannelOverlay = Object.freeze({
   upserts: new Map<string, NodeRecord>(),
   deletes: new Map<string, SwarmChannelDeleteMark>(),
 });
@@ -362,16 +364,12 @@ export function hasFullEdges(s: AnyUiState): s is FullUiState {
   return typeof (s as Partial<FullUiState>).edges === 'function';
 }
 
-export function hasFullOutbox(s: AnyUiState): s is FullUiState {
+function hasFullOutbox(s: AnyUiState): s is FullUiState {
   return Boolean((s as Partial<FullUiState>).outbox);
 }
 
-export function hasDismissOp(s: AnyUiState): s is FullUiState {
-  return typeof (s as Partial<FullUiState>).dismissOp === 'function';
-}
-
 /** True only for unguarded `StateController` instances (lifecycle `dispose` is never forwarded by `guardState`). */
-export function isUnguardedState(s: AnyUiState): s is FullUiState {
+function isUnguardedState(s: AnyUiState): s is FullUiState {
   return typeof (s as { readonly dispose?: unknown }).dispose === 'function';
 }
 
@@ -1397,7 +1395,7 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
   if (sig.aborted) return () => {};
   const pend = new Map<string, number>(), edges = new Map<string, EdgeRecord>();
   const buckets = [
-    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('message') || t.includes('post'), 512, true, bus.liveMessages],
+    [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('message') || t.includes('post') || t.includes('branch'), 512, true, bus.liveMessages],
     [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('swarm_wake'), 256, false, bus.liveWakes],
     [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('task'), 256, false, bus.liveTasks],
     [new Map<string, NodeRecord>(), (t: readonly string[]) => t.includes('goal'), 256, false, bus.liveGoals],
@@ -1537,11 +1535,122 @@ export function openSurfaceQueries(
   const knQuery = knL ? knL.query : q(knTags);
   const taskLazy = useLive && lazyTask ? lazyQueryNodes(state, undefined, sig, ['task'], { ...rec, fallback: bus.liveTasks }) : null;
   return {
-    msgQuery: useLive ? bus.liveMessages : q(['message', 'post']),
+    msgQuery: useLive ? bus.liveMessages : q(['message', 'post', 'branch']),
     knQuery,
     wakesQuery: useLive ? bus.liveWakes : q([wakeTag]),
     taskQuery: taskLazy ? taskLazy.query : useLive ? bus.liveTasks : q(['task']),
     taskLazy,
     resolveKn: (m: readonly NodeRecord[]) => (knL ? resolveVisibleKnowledgeNodes(state, m, knL) : knQuery.value.items),
+  };
+}
+
+export const branchReturns = new WeakMap<object, Map<string, Readonly<Record<string, string>>>>();
+
+/** True for a live read-only `/btw` side-question `branch` node. */
+export const isSideQuestionNode = (n: NodeRecord | null | undefined): boolean =>
+  Boolean(n && !n.deleted && n.tags.includes('branch') && n.body?.['side_question'] === true);
+
+/** Pops a recorded return route for a side-question branch, or derives one from its `branch` node. */
+export function resolveBranchReturn(bus: object, id: string, n?: NodeRecord | null): Readonly<Record<string, string>> | null {
+  const m = branchReturns.get(bus), hit = m?.get(id);
+  if (hit) { m!.delete(id); return hit; }
+  if (!n || !isSideQuestionNode(n)) return null;
+  const b = n.body, pid = typeof b['parent_id'] === 'string' ? b['parent_id'] : '';
+  if (pid && b['parent_kind'] === 'task') return { view: 'tasks', task: pid };
+  const oc = typeof b['origin_channel'] === 'string' && b['origin_channel'] !== 'main' ? b['origin_channel'] : '';
+  return { view: 'chat', channel: oc, thread: pid };
+}
+
+const frz = Object.freeze;
+const strSchema = (maxLength: number) => frz({ type: 'string', maxLength });
+const strArrSchema = (maxItems: number, maxLength: number) => frz({ type: 'array', maxItems, items: strSchema(maxLength) });
+const numSchema = (minimum: number) => frz({ type: 'number', minimum });
+
+export const SWARM_SEND_ARGS_SCHEMA: JsonSchema = frz({
+  type: 'object',
+  additionalProperties: false,
+  properties: frz({
+    text: strSchema(196_608),
+    body: strSchema(196_608),
+    replyTo: strSchema(128),
+    channel: strSchema(64),
+    sourceView: strSchema(MAX_SOURCE_VIEW_LEN),
+    author: strSchema(64),
+    clientOpId: strSchema(128),
+    id: strSchema(128),
+    createdAt: frz({ type: 'number' }),
+    mentions: strArrSchema(64, 64),
+    about: strArrSchema(16, 128),
+    tags: strArrSchema(16, 64),
+    attachments: frz({
+      type: 'array',
+      maxItems: 16,
+      items: frz({
+        type: 'object',
+        additionalProperties: false,
+        required: frz(['blobId', 'name', 'mime']),
+        properties: frz({
+          blobId: strSchema(128),
+          name: strSchema(160),
+          mime: strSchema(96),
+          size: numSchema(0),
+          width: numSchema(1),
+          height: numSchema(1),
+        }),
+      }),
+    }),
+  }),
+});
+
+export const SWARM_SEND_CMD_META = {
+  id: 'swarm.message.send',
+  title: 'Send message',
+  description: 'Posts a message or thread reply to the shared Store graph with optimistic offline queueing.',
+  category: 'Chat',
+  icon: 'send',
+  door: 'two-way',
+  capabilities: ['state.write'],
+  argsSchema: SWARM_SEND_ARGS_SCHEMA,
+  expose: { omnibox: false, webmcp: 'direct' },
+} as const;
+
+export interface ParsedSwarmSend {
+  readonly text: string;
+  readonly attachments: readonly { blobId: string; name: string; mime: string; size?: number; width?: number; height?: number }[];
+  readonly sourceView: string | undefined;
+  readonly replyTo: string | null;
+  readonly rawChannel: string | null;
+  readonly createdAt: number;
+  readonly clientOpId: string;
+  readonly msgId: string;
+  readonly author: string;
+  readonly about?: readonly string[];
+  readonly tags?: readonly string[];
+}
+
+export function parseSwarmSendArgs(
+  args: Readonly<Record<string, unknown>>,
+  cmdCtx: Pick<CommandContext, 'clientOpId'>,
+  viewer?: string,
+): ParsedSwarmSend {
+  const tr = (k: string): string => (typeof args[k] === 'string' ? args[k].trim() : '');
+  const text = typeof args['text'] === 'string' ? args['text'] : (typeof args['body'] === 'string' ? args['body'] : '');
+  const attachments = Array.isArray(args['attachments']) ? (args['attachments'] as ParsedSwarmSend['attachments']) : [];
+  if (!text.trim() && attachments.length === 0) throw new Error('Message text or attachment required');
+  const sourceView = parseOptionalSourceView(args['sourceView']);
+  const createdAt = typeof args['createdAt'] === 'number' && Number.isFinite(args['createdAt']) ? args['createdAt'] : Date.now();
+  const clientOpId = (tr('clientOpId') || cmdCtx.clientOpId)?.trim() || mintClientOpId(createdAt);
+  return {
+    text,
+    attachments,
+    sourceView,
+    replyTo: tr('replyTo') || null,
+    rawChannel: typeof args['channel'] === 'string' ? args['channel'] : null,
+    createdAt,
+    clientOpId,
+    msgId: tr('id') || `msg-${clientOpId}`,
+    author: formatHumanPrincipal(typeof args['author'] === 'string' ? args['author'] : undefined, viewer),
+    ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
+    ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
   };
 }

@@ -854,7 +854,7 @@ const OFFLINE_HARNESS_HTML = `<!doctype html>
       bridgeVersion: 1,
       protocol: 'imp-host-v1',
       version: 1,
-      capabilities: ['lifecycle'],
+      capabilities: ['lifecycle.v1'],
       lifecycle: {
         onResume(fn) { resumeCbs.add(fn); return () => resumeCbs.delete(fn); },
         onPause(fn) { pauseCbs.add(fn); return () => pauseCbs.delete(fn); },

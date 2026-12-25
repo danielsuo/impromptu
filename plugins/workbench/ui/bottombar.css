@@ -511,12 +511,72 @@
     outline-offset: -2px;
   }
 
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-nav[data-dragging='true'] > [data-drag-shift='true'] {
+  .imp-wb-nav[data-drop-target] {
+    position: relative;
+  }
+
+  .imp-wb-nav[data-drop-target='ready'] {
+    outline: var(--imp-border-width) dashed var(--imp-border-strong);
+    outline-offset: -2px;
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-wb-nav[data-drop-target='over'] {
+    outline: 2px solid var(--imp-accent);
+    outline-offset: -2px;
+    border-radius: var(--imp-radius-md);
+    background-color: var(--imp-state-hover);
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'][data-drop-target] {
+    outline-offset: 0;
+  }
+
+  .imp-wb-nav-customize[data-drop-over='true'] {
+    outline: 2px solid var(--imp-accent);
+    outline-offset: -2px;
+    background-color: var(--imp-state-selected);
+  }
+
+  .imp-wb-nav-drop-ind[data-dragging='true'] {
+    position: absolute;
+    z-index: 3;
+    border-radius: var(--imp-radius-full);
+    background-color: var(--imp-accent);
+    pointer-events: none;
+    will-change: transform;
+    transition: transform var(--imp-duration-fast) var(--imp-ease-standard);
+  }
+
+  .imp-wb-nav[data-orientation='vertical'] > .imp-wb-nav-drop-ind {
+    inset-block-start: 0;
+    inset-inline: var(--imp-space-1);
+    block-size: 2px;
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] > .imp-wb-nav-drop-ind {
+    inset-block: var(--imp-space-1);
+    inset-inline-start: 0;
+    inline-size: 2px;
+  }
+
+  @media (forced-colors: active) {
+    .imp-wb-nav-drop-ind[data-dragging='true'] {
+      background-color: Highlight;
+    }
+
+    .imp-wb-nav[data-drop-target='over'],
+    .imp-wb-nav-customize[data-drop-over='true'] {
+      outline-color: Highlight;
+    }
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) :is(.imp-wb-nav[data-dragging='true'] > [data-drag-shift='true'], .imp-wb-nav-drop-ind) {
     transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    :root:not([data-motion='full']) .imp-wb-nav[data-dragging='true'] > [data-drag-shift='true'] {
+    :root:not([data-motion='full']) :is(.imp-wb-nav[data-dragging='true'] > [data-drag-shift='true'], .imp-wb-nav-drop-ind) {
       transition: none;
     }
   }

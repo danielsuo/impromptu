@@ -378,6 +378,7 @@ pub(crate) struct BindingSnapshotEntry {
     pub(crate) suite_id: Option<String>,
     pub(crate) executor_id: Option<String>,
     pub(crate) execution_id: Option<String>,
+    pub(crate) expected_revision: Option<String>,
     pub(crate) execution_terminal: bool,
     pub(crate) priority: i64,
     pub(crate) created_at_ms: i64,
@@ -632,6 +633,10 @@ struct StoreEntry {
     refresh_queued: bool,
     invalidated_epoch: u64,
     health_invalidated_epoch: u64,
+    /// Unconsumed `flywheel_binding` defer deadlines awaiting a `DomainRevTable` `flywheel` bump;
+    /// preserved across background `refresh_snapshot_bounded` passes so a 2s warmer refreshing
+    /// just after `exp` cannot silently swallow the ETag rotation.
+    rev_defer_deadlines: BTreeSet<i64>,
     #[cfg(test)]
     event_pages_read: usize,
     #[cfg(test)]
@@ -791,31 +796,20 @@ fn merge_ui_id_entries(
     }
 }
 
-fn collect_stack_layer_paths(path: &Path, root: &Value) -> (Vec<(String, PathBuf)>, CfgStamp) {
+fn try_collect_stack_layer_paths(
+    path: &Path,
+    root: &Value,
+) -> Result<(Vec<(String, PathBuf)>, CfgStamp), String> {
     let stack_env = std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok();
-    let entries = match impromptu_core::stack::parse_stack_entries(root, path.parent()) {
-        Ok(decl)
-            if decl.is_empty()
-                && stack_env.as_deref().map(str::trim).is_none_or(str::is_empty) =>
-        {
-            Vec::new()
-        }
-        Ok(decl) => match impromptu_core::stack::resolve_bootstrap_stack(
-            None,
-            stack_env.as_deref(),
-            None,
-            &decl,
-        ) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                eprintln!("[ui/flywheel] failed to resolve [[stack]] for '{}': {e}", path.display());
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            eprintln!("[ui/flywheel] failed to parse [[stack]] in '{}': {e}", path.display());
-            Vec::new()
-        }
+    let decl = impromptu_core::stack::parse_stack_entries(root, path.parent())
+        .map_err(|e| format!("failed to parse [[stack]] in '{}': {e}", path.display()))?;
+    let entries = if decl.is_empty()
+        && stack_env.as_deref().map(str::trim).is_none_or(str::is_empty)
+    {
+        Vec::new()
+    } else {
+        impromptu_core::stack::resolve_bootstrap_stack(None, stack_env.as_deref(), None, &decl)
+            .map_err(|e| format!("failed to resolve [[stack]] for '{}': {e}", path.display()))?
     };
     let root_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut layer_files = Vec::new();
@@ -835,7 +829,156 @@ fn collect_stack_layer_paths(path: &Path, root: &Value) -> (Vec<(String, PathBuf
         }
     }
     stamp.push((path.to_path_buf(), file_len_mtime(path)));
-    (layer_files, stamp)
+    Ok((layer_files, stamp))
+}
+
+fn collect_stack_layer_paths(path: &Path, root: &Value) -> (Vec<(String, PathBuf)>, CfgStamp) {
+    match try_collect_stack_layer_paths(path, root) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[ui/flywheel] {e}");
+            (Vec::new(), vec![(path.to_path_buf(), file_len_mtime(path))])
+        }
+    }
+}
+
+/// Strictly loads merged Flywheel executor and source routing across `[[stack]]` layers,
+/// `cfg_path`, and (when no `[[stack]]` layers apply) `user_overlay`, failing closed on
+/// malformed config or stack resolution errors for door-class enforcement.
+pub(crate) fn load_flywheel_routing_strict(
+    cfg_path: Option<&Path>,
+    user_overlay: Option<&Path>,
+) -> Result<(Vec<ConfiguredExecutor>, Vec<ConfiguredSource>), String> {
+    let mut docs: Vec<(Option<String>, Value)> = Vec::new();
+    let mut has_stack_layers = false;
+    if let Some(path) = cfg_path.filter(|p| p.exists()) {
+        let root = load_config_json(path)
+            .map_err(|e| format!("failed to load flywheel config '{}': {e}", path.display()))?;
+        let (stack_files, _) = try_collect_stack_layer_paths(path, &root)?;
+        has_stack_layers = !stack_files.is_empty();
+        for (lbl, lpath) in stack_files {
+            let doc = load_config_json(&lpath).map_err(|e| {
+                format!("failed to load stack layer '{lbl}' ('{}'): {e}", lpath.display())
+            })?;
+            docs.push((Some(lbl), doc));
+        }
+        docs.push((Some("config".to_string()), root));
+    }
+    if let Some(up) = user_overlay.filter(|p| p.exists() && cfg_path != Some(*p)) {
+        let doc = load_config_json(up)
+            .map_err(|e| format!("failed to load user config overlay '{}': {e}", up.display()))?;
+        if !has_stack_layers {
+            docs.push((Some("user".to_string()), doc));
+        }
+    }
+    let (mut exec_acc, mut exec_idx) = (Vec::new(), HashMap::new());
+    let (mut src_acc, mut src_idx) = (Vec::new(), HashMap::new());
+    for (lbl, doc) in &docs {
+        for fw_val in [doc.get("flywheel"), doc.get("plugins").and_then(|p| p.get("flywheel"))]
+            .into_iter()
+            .flatten()
+        {
+            let Some(fw) = fw_val.as_object() else { continue };
+            if let Some(arr) = fw.get("executors").and_then(Value::as_array) {
+                merge_ui_id_entries(&mut exec_acc, &mut exec_idx, lbl.as_deref(), arr, false);
+            }
+            if let Some(arr) = fw.get("sources").and_then(Value::as_array) {
+                merge_ui_id_entries(&mut src_acc, &mut src_idx, lbl.as_deref(), arr, true);
+            }
+        }
+    }
+    Ok(build_executors_and_sources(exec_acc, src_acc))
+}
+
+fn build_executors_and_sources(
+    exec_acc: Vec<UiMergedIdEntry>,
+    src_acc: Vec<UiMergedIdEntry>,
+) -> (Vec<ConfiguredExecutor>, Vec<ConfiguredSource>) {
+    let mut executors = Vec::with_capacity(exec_acc.len());
+    for (id_lc, obj, stack_layer, shadowed_layers) in exec_acc {
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("impromptu")
+            .to_ascii_lowercase();
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| title_case_id(&id_lc));
+        executors.push(ConfiguredExecutor {
+            id: id_lc,
+            label,
+            kind,
+            enabled,
+            stack_layer,
+            shadowed_layers,
+        });
+    }
+    let default_exec = executors
+        .iter()
+        .find(|e| e.enabled && (e.kind == DEFAULT_LOCAL_EXECUTOR_ID || e.id == DEFAULT_LOCAL_EXECUTOR_ID))
+        .or_else(|| executors.iter().find(|e| e.enabled))
+        .map(|e| e.id.clone())
+        .unwrap_or_else(|| DEFAULT_LOCAL_EXECUTOR_ID.to_string());
+    let mut sources = Vec::with_capacity(src_acc.len());
+    for (id_lc, obj, stack_layer, shadowed_layers) in src_acc {
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("store_channel")
+            .to_ascii_lowercase();
+        let triage = obj
+            .get("triage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("manual")
+            .to_ascii_lowercase();
+        let executor = obj
+            .get("executor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| default_exec.clone());
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("repo"))
+            .or_else(|| obj.get("channel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| title_case_id(&id_lc));
+        let channel = obj
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        sources.push(ConfiguredSource {
+            id: id_lc,
+            label,
+            kind,
+            triage,
+            executor,
+            enabled,
+            stack_layer,
+            shadowed_layers,
+            channel,
+        });
+    }
+    (executors, sources)
 }
 
 fn stamps_fresh(stamp: &CfgStamp) -> bool {
@@ -926,89 +1069,9 @@ fn load_cached_config(cfg_path: Option<&Path>) -> Arc<ParsedFlywheelConfig> {
         }
         parsed.worker_pool_max = resolve_worker_pool_max_from_config(&merged_root);
 
-        for (id_lc, obj, stack_layer, shadowed_layers) in exec_acc {
-            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let kind = obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("impromptu")
-                .to_ascii_lowercase();
-            let label = obj
-                .get("label")
-                .or_else(|| obj.get("display_name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| title_case_id(&id_lc));
-            parsed.executors.push(ConfiguredExecutor {
-                id: id_lc,
-                label,
-                kind,
-                enabled,
-                stack_layer,
-                shadowed_layers,
-            });
-        }
-        let default_exec = parsed
-            .executors
-            .iter()
-            .find(|e| e.enabled && (e.kind == DEFAULT_LOCAL_EXECUTOR_ID || e.id == DEFAULT_LOCAL_EXECUTOR_ID))
-            .or_else(|| parsed.executors.iter().find(|e| e.enabled))
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| DEFAULT_LOCAL_EXECUTOR_ID.to_string());
-        for (id_lc, obj, stack_layer, shadowed_layers) in src_acc {
-            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let kind = obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("store_channel")
-                .to_ascii_lowercase();
-            let triage = obj
-                .get("triage")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("manual")
-                .to_ascii_lowercase();
-            let executor = obj
-                .get("executor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| default_exec.clone());
-            let label = obj
-                .get("label")
-                .or_else(|| obj.get("repo"))
-                .or_else(|| obj.get("channel"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| title_case_id(&id_lc));
-            let channel = obj
-                .get("channel")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            parsed.sources.push(ConfiguredSource {
-                id: id_lc,
-                label,
-                kind,
-                triage,
-                executor,
-                enabled,
-                stack_layer,
-                shadowed_layers,
-                channel,
-            });
-        }
+        let (executors, sources) = build_executors_and_sources(exec_acc, src_acc);
+        parsed.executors = executors;
+        parsed.sources = sources;
 
         let mut fw_enabled = true;
         let mut health_enabled = true;
@@ -2040,6 +2103,24 @@ fn next_binding_defer_expiry_ms(
         .min()
 }
 
+static MIN_DEFER_EXPIRY_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(i64::MAX);
+
+/// Records `exp` in `entry.rev_defer_deadlines` (bounded to 64 earliest deadlines) and lowers
+/// `MIN_DEFER_EXPIRY_MS`. Must be called while holding `lock_cache()`.
+fn note_defer_expiry_ms_locked(deadlines: &mut BTreeSet<i64>, exp: Option<i64>) {
+    const CAP: usize = 64;
+    if let Some(ms) = exp.filter(|&v| v > 0 && v < i64::MAX) {
+        if deadlines.len() < CAP || deadlines.last().is_some_and(|&last| ms < last) {
+            if deadlines.len() >= CAP {
+                deadlines.pop_last();
+            }
+            deadlines.insert(ms);
+            MIN_DEFER_EXPIRY_MS.fetch_min(ms, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 fn next_health_defer_expiry_ms(
     bindings: &BTreeMap<String, BindingSummary>,
     now_ms: i64,
@@ -2057,6 +2138,63 @@ fn next_health_defer_expiry_ms(
             _ => None,
         })
         .min()
+}
+
+/// Consumes any due in-memory `flywheel_binding` defer deadline for `store_path` in `O(1)`
+/// (`0` SQLite reads; single atomic load when no deadline is due).
+pub(crate) fn consume_due_defer_expiry(store_path: &Path, now_ms: i64) -> bool {
+    use std::sync::atomic::Ordering;
+    if now_ms < MIN_DEFER_EXPIRY_MS.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut g = lock_cache();
+    let mut fired = false;
+    if let Some(entry) = g.stores.get_mut(store_path) {
+        if entry
+            .rev_defer_deadlines
+            .first()
+            .is_some_and(|&exp| now_ms >= exp)
+        {
+            entry.rev_defer_deadlines =
+                entry.rev_defer_deadlines.split_off(&now_ms.saturating_add(1));
+            fired = true;
+        }
+        if entry
+            .health
+            .as_ref()
+            .and_then(|h| h.next_defer_expiry_ms)
+            .is_some_and(|exp| now_ms >= exp)
+        {
+            entry.health = None;
+            fired = true;
+        }
+        if entry
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.next_defer_expiry_ms)
+            .is_some_and(|exp| now_ms >= exp)
+        {
+            entry.snapshot = None;
+            entry.checked_at = None;
+            fired = true;
+        }
+    }
+    let next_min = g
+        .stores
+        .values()
+        .flat_map(|e| {
+            [
+                e.rev_defer_deadlines.first().copied(),
+                e.health.as_ref().and_then(|h| h.next_defer_expiry_ms),
+                e.snapshot.as_ref().and_then(|s| s.next_defer_expiry_ms),
+            ]
+        })
+        .flatten()
+        .filter(|&exp| exp > 0 && exp < i64::MAX)
+        .min()
+        .unwrap_or(i64::MAX);
+    MIN_DEFER_EXPIRY_MS.store(next_min, Ordering::Release);
+    fired
 }
 
 /// Canonical operator-stopped task predicate shared between `summary.stopped`,
@@ -3132,8 +3270,10 @@ pub(crate) fn seed_dashboard_snapshot_bounded(
         entry.db_stamp = db_stamp;
         entry.mark_checked(Instant::now());
         entry.binding_gen = entry.binding_gen.wrapping_add(1);
+        note_defer_expiry_ms_locked(&mut entry.rev_defer_deadlines, snap.next_defer_expiry_ms);
         entry.snapshot = Some(Arc::clone(&snap));
         if entry.health.is_none() && entry.health_invalidated_epoch == health_inv_epoch {
+            note_defer_expiry_ms_locked(&mut entry.rev_defer_deadlines, health_next_defer_expiry_ms);
             entry.health = Some(CachedHealth {
                 checked_at: Instant::now(),
                 next_defer_expiry_ms: health_next_defer_expiry_ms,
@@ -3504,9 +3644,11 @@ pub(crate) fn refresh_flywheel_snapshot_sync(
         {
             entry.binding_gen = entry.binding_gen.wrapping_add(1);
         }
+        note_defer_expiry_ms_locked(&mut entry.rev_defer_deadlines, snap.next_defer_expiry_ms);
         entry.snapshot = Some(Arc::clone(&snap));
         if entry.health_invalidated_epoch == h_inv_epoch {
             if let Some(slim) = health_slim {
+                note_defer_expiry_ms_locked(&mut entry.rev_defer_deadlines, health_next_defer_expiry_ms);
                 entry.health = Some(CachedHealth {
                     checked_at: Instant::now(),
                     next_defer_expiry_ms: health_next_defer_expiry_ms,
@@ -3652,6 +3794,7 @@ pub(crate) fn refresh_health_snapshot_bounded(
     if entry.health_invalidated_epoch == h_inv_epoch {
         let now_inst = Instant::now();
         entry.last_touched = Some(now_inst);
+        note_defer_expiry_ms_locked(&mut entry.rev_defer_deadlines, slim_built.next_defer_expiry_ms);
         entry.health = Some(CachedHealth {
             checked_at: now_inst,
             next_defer_expiry_ms: slim_built.next_defer_expiry_ms,

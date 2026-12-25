@@ -196,7 +196,8 @@ ${swCss}
     const seedExtra = qp.get('extra') === '1';
     const seedScroll72 = qp.get('scroll72') === '1';
     const strictEdges = qp.get('strictEdges') === '1';
-    const targetMode = qp.get('targeting') === '1';
+    const btwMode = qp.get('btw') === '1';
+    const targetMode = qp.get('targeting') === '1' || btwMode;
     const sourceViewMode = qp.get('sourceView') === '1' || targetMode;
     const legacyIdbName = qp.get('legacyIdb') || '';
     const baseTransport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
@@ -374,6 +375,68 @@ ${swCss}
 
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6342', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
+
+    if (btwMode) {
+      const btwCalls = [];
+      const btwByOp = new Map();
+      window.__btw = { calls: btwCalls, nextError: null, offline: false };
+      await transport.commit({
+        storeId: 'default',
+        clientOpId: 'seed-btw-task',
+        preconditions: [],
+        ops: [
+          { PutNode: { id: 'task-42', tags: ['task', 'status:in_progress'], body: { title: 'Cache rollout', thread_id: 'msg-one' } } },
+          { PutNode: { id: 'msg-wait', tags: ['message', 'waiting:human:jdoe'], body: { author: 'lead', text: 'Waiting parent thread', seq: ++seq, created_at: baseTs + 31 * 60_000 } } },
+          { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { role: 'lead', meta: { liveness: 'online', active_turn: true, active_phase: 'working', active_thread: 'msg-many', heartbeat_ms: Date.now() } } } },
+          { PutNode: { id: 'agent:lead-f-9', tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'], body: { role: 'lead', meta: { liveness: 'online', fork_of: 'lead', fork_read_only: true, active_turn: false, heartbeat_ms: Date.now() } } } },
+        ],
+      }, pageAc.signal);
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (!url.includes('/api/reply')) return origFetch(input, init);
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const opId = body.client_op_id || 'op-' + (++seq);
+        if (window.__btw.offline) throw new TypeError('Failed to fetch');
+        if (window.__btw.nextError) {
+          const err = window.__btw.nextError;
+          window.__btw.nextError = null;
+          return new Response(JSON.stringify({ error: err.message }), { status: err.status, headers: { 'content-type': 'application/json' } });
+        }
+        btwCalls.push({ ...body });
+        if (btwByOp.has(opId)) return new Response(JSON.stringify({ ...btwByOp.get(opId), deduped: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+        const bid = body.branch_id || ('branch-' + (++seq));
+        const mid = 'node-btw-' + (++seq);
+        const pid = body.node_id || body.thread_id || null;
+        const pKind = body.node_id ? 'task' : (pid ? 'thread' : null);
+        const pLabel = pid === 'task-42' ? 'Cache rollout' : (pid === 'msg-many' ? 'High-traffic architecture thread' : (pid === 'msg-wait' ? 'Waiting parent thread' : null));
+        const now = Date.now() + seq;
+        const brBody = {
+          isolated: true, side_question: true, read_only: true,
+          origin_channel: body.channel || 'main',
+          title: body.body.replace(/\s+/g, ' ').trim().slice(0, 80),
+          created_at: now,
+          ...(pid ? { parent_id: pid, branch_anchor: pid, parent_kind: pKind, ...(pLabel ? { parent_label: pLabel } : {}) } : {}),
+        };
+        const msgTags = body.source_view ? ['message', 'view:' + body.source_view] : ['message'];
+        const msgBody = { body: body.body, author: 'human:jdoe', created_at: now, thread_id: bid, ...(body.attachments?.length ? { attachments: body.attachments } : {}) };
+        const cOps = [
+          { PutNode: { id: bid, tags: ['branch'], body: brBody } },
+          ...(pid ? [{ PutEdge: { src: bid, kind: 'forked_from', dst: 'node:' + pid } }] : []),
+          { PutNode: { id: mid, tags: msgTags, body: msgBody } },
+          { PutEdge: { src: mid, kind: 'replies_to', dst: 'node:' + bid } },
+        ];
+        const r = await baseTransport.commit({ storeId: 'default', clientOpId: 'srv-' + opId, preconditions: [], ops: cOps }, pageAc.signal);
+        const resp = {
+          ok: true, deduped: false, store_id: 'default',
+          branch: { id: bid, tags: ['branch'], node_version: 1, owner: 'human:jdoe', updated_ms: now, ...brBody },
+          message: { id: mid, tags: msgTags, version: 1, owner: 'human:jdoe', updated_at: now, body: msgBody },
+          event: { seq: r.ok ? r.headSeq : seq, kind: 'message' },
+        };
+        btwByOp.set(opId, resp);
+        return new Response(JSON.stringify(resp), { status: 201, headers: { 'content-type': 'application/json' } });
+      };
+    }
 
     const commits = [];
     const widgetErrors = [];
@@ -4980,6 +5043,183 @@ describe(
       assert.deepEqual(liveFailures, [], `live failures:\n${liveFailures.join('\n')}`);
       assert.deepEqual(stageFailures, [], `stage failures:\n${stageFailures.join('\n')}`);
       assert.deepEqual(errors.slice(errBefore), [], `page/console errors: ${JSON.stringify(errors.slice(errBefore))}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
+    });
+
+    it('[task-407] runs /btw as an isolated side-question thread across thread/task/channel/non-Chat, preserves draft/scroll/waits, handles bare/multiline/error/attachment/offline, and fits 1440/443/375', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}; errors=${JSON.stringify(errors)}`);
+      };
+      const pressEnter = async (): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+        await waitFrames(cdp!, 3);
+      };
+      const setInput = async (val: string): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const inp = window.__t6342.wb.omnibox.element.inputElement;
+          inp.focus();
+          inp.value = ${JSON.stringify(val)};
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFrames(cdp!, 3);
+      };
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.send('Page.navigate', { url: `${origin}/?strictEdges=1&btw=1` });
+      await waitUntil(`Boolean(window.__t6342 && document.querySelector('.swarm-feed article[data-message-id="msg-many"]'))`, 'btw boot');
+      const feedCount0 = await cdp!.eval<number>(`document.querySelectorAll('.swarm-feed article.swarm-entry').length`);
+
+      // 1. Open msg-many (mid-turn), scroll mid-way, save unsent draft, check autocomplete & bare /btw.
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: 'msg-many' })`);
+      await waitUntil(`Boolean(document.querySelector('.swarm-thread[data-open="true"] article.swarm-entry'))`, 'msg-many open');
+      await waitFrames(cdp!, 4);
+      const savedTop = await cdp!.eval<number>(`(() => {
+        const sc = document.querySelector('.swarm-thread imp-feed').scrollerElement;
+        sc.scrollTop = 600;
+        sc.dispatchEvent(new Event('scroll'));
+        return sc.scrollTop;
+      })()`);
+      assert.ok(savedTop > 100, `expected scrolled parent thread, got ${savedTop}`);
+      await setInput('parent unsent draft');
+      await setInput('/bt');
+      assert.equal(await cdp!.eval<boolean>(`Boolean(document.querySelector('#workbench-omnibox [data-item-id="slash:btw"]'))`), true, '/btw in autocomplete');
+      await setInput('/btw   ');
+      await pressEnter();
+      const bare = await cdp!.eval<{ hint: string; focused: boolean; calls: number; sent: number }>(`(() => {
+        const h = document.querySelector('[data-widget="workbench.omnibox"] [data-part="command-hint"]');
+        return { hint: h && !h.hidden ? h.textContent.trim() : '', focused: document.activeElement === window.__t6342.wb.omnibox.element.inputElement, calls: window.__btw.calls.length, sent: window.__t6342.sentArgs.length };
+      })()`);
+      assert.equal(bare.hint, 'Enter a question after /btw.');
+      assert.equal(bare.focused, true);
+      assert.equal(bare.calls, 0);
+      assert.equal(bare.sent, 0);
+
+      // 2. RPC error preserves /btw draft and never leaks literal /btw into parent thread.
+      await cdp!.eval(`window.__btw.nextError = { status: 500, message: 'boom' }`);
+      await setInput('/btw should stay on error');
+      await pressEnter();
+      await waitFrames(cdp!, 5);
+      assert.equal(await cdp!.eval<string>(`window.__t6342.wb.omnibox.element.inputElement.value`), '/btw should stay on error');
+      assert.equal(await cdp!.eval<number>(`window.__t6342.sentArgs.length`), 0);
+      assert.equal(await cdp!.eval<string>(`window.__t6342.wb.params.peek().thread`), 'msg-many');
+
+      // 3. Multiline /btw + deferred attachment opens isolated side-question pane (not in feed).
+      await setInput('/btw why cache?\nline two');
+      await cdp!.eval(`(() => {
+        const dt = new DataTransfer();
+        dt.items.add(new File(['hi'], 'note.txt', { type: 'text/plain' }));
+        document.querySelector('.imp-wb-omnibox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      })()`);
+      await waitFrames(cdp!, 2);
+      await pressEnter();
+      assert.equal(await cdp!.eval<number>(`window.__btw.calls.length`), 0, 'waits for upload');
+      await cdp!.eval(`window.__pendingUploads.shift()?.resolve({ blobId: 'a'.repeat(64), name: 'note.txt', mime: 'text/plain', size: 2 })`);
+      await waitUntil(`window.__btw.calls.length === 1 && (window.__t6342.wb.params.peek().thread || '').startsWith('branch-')`, 'btw opened');
+      await waitUntil(`document.querySelector('.swarm-thread-title')?.textContent === 'Side question'`, 'side title');
+      const b1 = await cdp!.eval<string>(`window.__t6342.wb.params.peek().thread`);
+      const call1 = await cdp!.eval<Record<string, unknown>>(`window.__btw.calls[0]`);
+      assert.equal(call1['body'], 'why cache?\nline two');
+      assert.equal(call1['thread_id'], 'msg-many');
+      assert.equal(call1['source_view'], 'chat');
+      assert.equal((call1['attachments'] as unknown[]).length, 1);
+      assert.equal(await cdp!.eval<number>(`document.querySelectorAll('.swarm-feed article.swarm-entry').length`), feedCount0);
+      const originTxt = await cdp!.eval<string>(`document.querySelector('.swarm-thread [data-part="origin-link"]')?.textContent?.trim() ?? ''`);
+      assert.match(originTxt, /Started from/);
+      assert.doesNotMatch(originTxt, /branch-|lead-f-/);
+
+      // 4. Follow-up inside B stays isolated; active read-only fork shows @lead (0 leaked fork handles).
+      await setInput('follow-up inside btw');
+      await pressEnter();
+      await waitUntil(`window.__t6342.sentArgs.some((a) => a.body === 'follow-up inside btw' && a.replyTo === ${JSON.stringify(b1)})`, 'follow-up sent');
+      await cdp!.eval(`window.__t6342.baseTransport.commit({ storeId: 'default', clientOpId: 'btw-fk-on', preconditions: [], ops: [{ PutNode: { id: 'agent:lead-f-9', tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'], body: { role: 'lead', meta: { liveness: 'online', fork_of: 'lead', fork_read_only: true, fork_origin_thread: ${JSON.stringify(b1)}, active_turn: true, active_phase: 'thinking', active_thread: ${JSON.stringify(b1)}, heartbeat_ms: Date.now() } } } }] })`);
+      await waitFrames(cdp!, 4);
+      assert.doesNotMatch(await cdp!.eval<string>(`document.querySelector('.swarm-thread')?.textContent ?? ''`), /lead-f-9|branch-/);
+
+      // 5. Close restores parent msg-many, unsent draft, and scroll; reopen link opens B again.
+      await cdp!.eval(`document.querySelector('.swarm-thread [data-action="close-thread"]').click()`);
+      await waitUntil(`window.__t6342.wb.params.peek().thread === 'msg-many'`, 'returned to msg-many');
+      await waitFrames(cdp!, 5);
+      assert.equal(await cdp!.eval<string>(`window.__t6342.wb.omnibox.element.inputElement.value`), 'parent unsent draft');
+      const restoredTop = await cdp!.eval<number>(`document.querySelector('.swarm-thread imp-feed').scrollerElement.scrollTop`);
+      assert.ok(Math.abs(restoredTop - savedTop) < 120, `scroll not restored: ${restoredTop} vs ${savedTop}`);
+      await waitUntil(`Boolean(document.querySelector('.swarm-thread [data-part="side-questions"]:not([hidden])'))`, 'reopen link visible');
+      await cdp!.eval(`document.querySelector('.swarm-thread [data-part="side-questions"]').click()`);
+      await waitUntil(`window.__t6342.wb.params.peek().thread === ${JSON.stringify(b1)}`, 'reopened b1');
+
+      // 6. Viewport geometry (1440x900, 443x862, 375x812): 0px overflow, density & >=44x44 coarse hit box.
+      for (const [w, h, coarse] of [[1440, 900, false], [443, 862, true], [375, 812, true]] as const) {
+        await setViewport(cdp!, w, h, coarse);
+        await waitFrames(cdp!, 3);
+        const g = await cdp!.eval<{ ov: number; barH: number; hitW: number; hitH: number }>(`(() => {
+          const el = document.querySelector('.swarm-thread [data-part="origin-link"]');
+          const bar = document.querySelector('.swarm-thread [data-part="thread-provenance"]');
+          const r = el.getBoundingClientRect();
+          const ps = getComputedStyle(el, '::before');
+          const pw = ps.content && ps.content !== 'none' ? parseFloat(ps.width) || 0 : 0;
+          const ph = ps.content && ps.content !== 'none' ? parseFloat(ps.height) || 0 : 0;
+          return { ov: document.documentElement.scrollWidth - window.innerWidth, barH: bar.getBoundingClientRect().height, hitW: Math.max(r.width, pw), hitH: Math.max(r.height, ph) };
+        })()`);
+        assert.ok(g.ov <= 0, `${w}x${h} overflow=${g.ov}`);
+        assert.ok(g.barH <= (coarse ? 56 : 40), `${w}x${h} barH=${g.barH}`);
+        if (coarse) assert.ok(g.hitW >= 44 && g.hitH >= 44, `${w}x${h} hit=${g.hitW}x${g.hitH}`);
+      }
+      await setViewport(cdp!, 1440, 900, false);
+
+      // 7. Waiting parent stays waiting; open task (?task=task-42), channel root, non-Chat + offline replay, and leading-space literal.
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: 'msg-wait' })`);
+      await waitFrames(cdp!, 3);
+      await setInput('/btw check wait');
+      await pressEnter();
+      await waitUntil(`window.__btw.calls.length === 2`, 'wait btw');
+      assert.equal(await cdp!.eval<boolean>(`window.__t6342.memState.node('msg-wait').peek().tags.includes('waiting:human:jdoe')`), true);
+
+      await cdp!.eval(`window.__t6342.wb.navigateView('tasks', { task: 'task-42' })`);
+      await waitFrames(cdp!, 3);
+      await setInput('/btw task aside');
+      await pressEnter();
+      await waitUntil(`window.__btw.calls.length === 3 && window.__t6342.wb.params.peek().view === 'chat'`, 'task btw');
+      assert.equal(await cdp!.eval<string>(`window.__btw.calls[2].node_id`), 'task-42');
+      assert.equal(await cdp!.eval<string>(`window.__btw.calls[2].source_view`), 'tasks');
+      await cdp!.eval(`document.querySelector('.swarm-thread [data-action="close-thread"]').click()`);
+      await waitUntil(`window.__t6342.wb.params.peek().view === 'tasks' && window.__t6342.wb.params.peek().task === 'task-42'`, 'returned to task-42');
+
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'ops', thread: '' })`);
+      await waitFrames(cdp!, 3);
+      await setInput('/btw ops root aside');
+      await pressEnter();
+      await waitUntil(`window.__btw.calls.length === 4`, 'ops root btw');
+      assert.equal(await cdp!.eval<string>(`window.__btw.calls[3].channel`), 'ops');
+      assert.equal(await cdp!.eval<unknown>(`window.__btw.calls[3].thread_id ?? null`), null);
+
+      await cdp!.eval(`window.__t6342.wb.navigateView('flywheel')`);
+      await waitFrames(cdp!, 3);
+      await cdp!.eval(`window.__btw.offline = true; window.__t6342.baseTransport.setFaults({ offline: true });`);
+      await waitFrames(cdp!, 2);
+      await setInput('/btw offline aside');
+      await pressEnter();
+      await waitUntil(`window.__t6342.memState.outbox.peek().some((e) => e.action?.kind === 'swarm.btw.send' && e.status !== 'acked')`, 'btw queued offline');
+      assert.equal(await cdp!.eval<number>(`window.__btw.calls.length`), 4);
+      await cdp!.eval(`window.__btw.offline = false; window.__t6342.baseTransport.clearFaults();`);
+      await waitUntil(`window.__btw.calls.length === 5 && window.__t6342.memState.outbox.peek().every((e) => e.status === 'acked')`, 'btw drained');
+      assert.equal(await cdp!.eval<string>(`window.__btw.calls[4].source_view`), 'flywheel');
+      assert.equal(await cdp!.eval<string>(`window.__btw.calls[4].channel`), 'main');
+
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: '', thread: '' })`);
+      await waitFrames(cdp!, 3);
+      assert.equal(await cdp!.eval<number>(`document.querySelectorAll('.swarm-feed article.swarm-entry').length`), feedCount0);
+      await setInput(' /btw literal text');
+      await pressEnter();
+      await waitUntil(`window.__t6342.sentArgs.some((a) => a.body === '/btw literal text')`, 'literal sent');
+
+      assert.deepEqual(await cdp!.eval<string[]>('window.__t6342.widgetErrors'), []);
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
       await cdp!.send('Page.navigate', { url: 'about:blank' });
     });
   },

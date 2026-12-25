@@ -108,11 +108,16 @@ Q1: Does the canonical data ALREADY live in Store (tasks, messages, actors, know
     `EventsSince`, and `TableQuery` source MUST declare `limit` in `1..=500`
     (default `100`) and paginate via cursors; every `Edges` read MUST bound at
     least one of `src`, `dst`, or `kind`.
--   **Single-source `imp.view@1` vs. multi-source dashboards:** `imp.view@1`
-    enforces `MAX_VIEW_SOURCES = 1` (`ui/src/surface_verify.rs`) so capability
-    badges stay transparent. When a dashboard spans multiple sources, either:
-    1.  Place multiple single-source `ViewInstance` tiles in a grid dashboard
-        linked by `follows_selection` or `link_param`,
+-   **Bounded multi-source `imp.view@1` vs. larger dashboards:** `imp.view@1`
+    enforces `MAX_VIEW_SOURCES = 8` (`ui/src/surface_verify.rs`, `1..=8` when
+    `sources` is declared; omit `sources` for static/glance views, and reject
+    duplicate or undeclared source names). Multi-source specs (`>= 2` sources)
+    require an explicit `limit` in `1..=500` on every row/RPC source and a
+    concrete, non-wildcard `state.read:<scope>` in `$.capabilities` (plus
+    optional per-source `capability`). Note `inline` mount mode still caps live
+    Store queries at `4`. Above `8` sources (or for independent tiles):
+    1.  Place multiple `ViewInstance` tiles in a grid dashboard linked by
+        `follows_selection` or `link_param`,
     2.  Use `imp.doc@1` (`<= 4` `inline`, `<= 12` `widget`, `<= 24` `layout`
         bounded queries in `ui/src/view_compiler.rs`), or
     3.  Materialize a canonical `view_rollup` / plugin rollup table and bind

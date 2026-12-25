@@ -26,6 +26,9 @@ pub const ENV_FORK_PRINCIPAL: &str = "IMP_FORK_PRINCIPAL";
 /// Environment variable pointing a spawned prefix fork at the trunk's committed
 /// `ForkPrefixSnapshot` file (injected strictly via host-only launch overrides).
 pub const ENV_FORK_PREFIX_PATH: &str = "IMP_FORK_PREFIX_PATH";
+/// Environment marker enforcing fail-closed read-only `/btw` side-question tool execution on a
+/// spawned prefix fork (`"1"`).
+pub const ENV_FORK_READ_ONLY: &str = "IMP_FORK_READ_ONLY";
 /// Environment variable carrying the per-agent/per-tape sticky prefix-cache routing affinity key.
 /// Standing trunks, prefix forks (`lead-f-*`), and scoped workers each receive their own isolated
 /// key so concurrent branches never collide on the same upstream session affinity bucket.
@@ -55,6 +58,7 @@ const SCRUBBED_FORK_ENV: &[&str] = &[
     ENV_FORK_ORIGIN_THREAD,
     ENV_FORK_ORIGIN_NODE,
     ENV_FORK_PREFIX_PATH,
+    ENV_FORK_READ_ONLY,
 ];
 
 /// Strict ambient environment allowlist inherited by `proc://` / `stdio://` children when present

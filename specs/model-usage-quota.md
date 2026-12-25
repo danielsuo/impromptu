@@ -269,7 +269,10 @@ Seven orthogonal `QuotaConstraint` variants:
     USD, `requests_429_tracked`, `errors_other` (`<15ms`).
   - `GET /api/usage/series?window=&bucket=` & `GET /api/usage/events?task_id=`:
     On-demand time-series buckets and indexed task/session drilldowns
-    (`<30ms`).
+    (`<30ms`). Passing `slots_only=1` on `/api/usage/series` skips the
+    `usage_events` / rollup scan and returns only shared-slot
+    `quota_profiles`, per-slot indexed `quota_snapshots`, and `slot_rollups`
+    under a distinct SWR cache key.
 
 ## 8. Ordered Migration Plan
 

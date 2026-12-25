@@ -15,8 +15,10 @@ View Instance** lifecycle recipes aligned with `specs/blocks.md`,
 ### 1.1 Rung 1 — Declarative `imp.view@1` (`ViewSpec`, Default)
 
 Top-level shape (`ui/src/surface_verify.rs`, strict `deny_unknown_fields`;
-`MAX_VIEW_SPEC_BYTES = 32 KiB`, `MAX_VIEW_ATOMS = 64`, `MAX_VIEW_DEPTH = 5`,
-`MAX_VIEW_SOURCES = 1`):
+`MAX_VIEW_SPEC_BYTES = 32 KiB`, `MAX_VIEW_ATOMS = 64` recursive,
+`MAX_VIEW_DEPTH = 5`, `MAX_VIEW_SOURCES = 8`, `MAX_VIEW_QUERY_LIMIT = 500`,
+`MAX_VIEW_TABS = 8`, `MAX_ACTION_BAR_ITEMS = 12`,
+`MAX_SECTION_NESTING_DEPTH = 2`):
 
 ```json
 {
@@ -60,7 +62,7 @@ Top-level shape (`ui/src/surface_verify.rs`, strict `deny_unknown_fields`;
 }
 ```
 
-Closed 12-atom vocabulary (optional `id`, `region: "nav" | "main" | "detail"` on
+Closed 15-atom vocabulary (optional `id`, `region: "nav" | "main" | "detail"` on
 all atoms):
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -77,10 +79,13 @@ all atoms):
 | `list` | `source`, `row_key`, `primary`, `empty_label` | `secondary`, `badge`, `select_as`, `row_actions[]` | `<imp-list>` + `<imp-row>` |
 | `board` | `source`, `row_key`, `lane_path`, non-empty `lanes[]` (`{id,label,tone?}`), `card_title` | `card_meta`, `move_action` (must be `two_way`), `select_as`, `empty_lane_label` (always set) | `<imp-grid>` + `<imp-section>` + `<imp-list>` |
 | `kv` | `source` or `bind`, `fields[]` (`{label,path,format?,empty_label?}`) | `title`, `empty_label` (always set) | `<imp-section>` + `<imp-row>` |
-| `text` | `variant` (`heading\|body\|muted\|banner`), `template` | `title`, `tone` | `<imp-markdown>` / `<imp-callout>` |
-| `filter_bar` | *(at least one search/filter/sort control)* | `source`, `search_param`, `placeholder`, `filters[]` (`{param,label,options?,from_source_field?}`), `sort_param`, `sort_options[]` | `<imp-filter-box>`, `<imp-toolbar>`, `<imp-select>`, `<imp-chip>` |
+| `text` | `variant` (`heading\|body\|muted\|banner`), `template` | `title`, `tone`, paired `source` + `value_path` (binds row `0` with `template` fallback) | `<imp-markdown>` / `<imp-callout>` |
+| `filter_bar` | *(at least one search/filter/sort control)* | `source`, `search_param`, `placeholder`, `filters[]` (`{param,label,options?,source?,from_source_field?}`), `sort_param`, `sort_options[]` | `<imp-filter-box>`, `<imp-toolbar>`, `<imp-select>`, `<imp-chip>` |
 | `button` | `label`, `action_id` (`read` or `two_way` only) | `args`, `variant` (`primary\|secondary\|outline\|ghost\|danger`), `icon` | `<imp-button>` |
 | `confirm_gate` | `action_id` (must be `one_way`), `trigger_label`, `title`, `summary`, `blast_radius`, `confirm_label` | `cancel_label`, `tone` (`warn\|danger`) | `<imp-button>` -> host-sealed `<imp-confirm-gate>` |
+| `section` | `title`, non-empty `atoms[]` | `open` (default `true`), `layout` (`stack\|grid`), `columns` (`1..=6`); nesting depth `<= 2` | `<imp-section>` + `<imp-stack>` / `<imp-grid>` |
+| `tabs` | non-empty `tabs[]` (`{id,label,atoms[]}`, `1..=8`, unique `id`) | `param` (bound to declared `params`), `default_tab` | `<imp-tabs>` + `[data-panel]` `<imp-stack>` |
+| `action_bar` | non-empty `items[]` (`{action_id,label?,args?,variant?,icon?,confirm?}`, `1..=12`) | `label`; `one_way` items require `ConfirmSpec` (on action or item override) | `<imp-stack role="group">` + door-gated `<imp-button>`s |
 
 <!-- mdformat on -->
 
@@ -89,12 +94,27 @@ all atoms):
 -   **Binding paths:** Dotted `$row.*`, `$params.*`, `$selected` /
     `$selected.*`, `$arg.*`, `$prev.*` (`[A-Za-z0-9_.-]+`, zero prototype keys,
     zero JS expressions).
--   **Sources (`StoreReadFilter`):** XOR `read` (`Node`, `Nodes`, `TagCounts`,
-    `NodeTagEntries`, `Edges`, `EventsSince`, `Snapshot`, `TableGet`,
-    `TableQuery` with explicit `limit: 1..=500` on row queries) vs. `rpc` (clean
-    same-origin `/api/...` `endpoint` XOR `plugin`+`kind`+`action`, optional
-    `rows_path`, `poll_ms: 1000..=3600000`), plus optional `store_id`, `where[]`
-    (`eq|neq|in|contains`), and `sort` (`asc|desc`).
+-   **Sources (`StoreReadFilter`, `1..=8` when declared; omit for static
+    views):** XOR `read` (`Node`, `Nodes`, `TagCounts`, `NodeTagEntries`,
+    `Edges`, `EventsSince`, `Snapshot`, `TableGet`, `TableQuery` with explicit
+    `limit: 1..=500` on row queries) vs. `rpc` (clean same-origin `/api/...`
+    `endpoint` XOR `plugin`+`kind`+`action`, optional `rows_path`, `limit:
+    1..=500` required on multi-source specs, `poll_ms: 1000..=3600000`), plus
+    optional `capability` (concrete `state.read:<scope>`), `store_id`, `where[]`
+    (`eq|neq|in|contains`), and `sort` (`asc|desc`). Duplicate source keys and
+    explicit empty `sources: {}` fail closed; multi-source specs (`>= 2`) must
+    list every source's `state.read:<scope>` in `$.capabilities`. `ParamDef`
+    accepts optional `url: bool`.
+-   **Plugin-shipped declarative Views (`[[ui.views]]`):** Declare
+    `id`, `spec_ref` (confined `*.json` in the plugin asset tree), optional
+    `paradigm` (`imp.view@1` default or `imp.doc@1`), `page` (binds onto an
+    existing `[[ui.pages]]` entry, preserving `Open view` & URL params),
+    `title`, `description`, `icon`, `surfaces`, and `default_size_slot` in
+    `plugin.toml` (strict `deny_unknown_fields`). Exposed as `origin = "plugin"`
+    (immutable, `E_VIEW_CLASS_BUILTIN` on save/delete, omitted when the plugin
+    is disabled, live-rendered via `compile_view_spec_with_options` ->
+    `mountDocument`, and 1-click forkable via `view_class_fork` into a Ring 3a
+    `vc_<new_slug>` copy).
 
 ### 1.2 Rung 2 (`imp.doc@1`), Markdown (`imp.markdown@1`) & Rungs 3–4
 
@@ -107,17 +127,175 @@ all atoms):
         `12`, `12` queries; denies `imp-shell`, `imp-pane`, `imp-frame`,
         `imp-confirm-gate`); `layout` (`256 KiB`, `1024` nodes, depth `16`, `24`
         queries; denies `imp-frame`, `imp-confirm-gate`).
-    -   `BindingExpr` (`max depth 3`):
+    -   `BindingExpr` (`max depth 3`, strict keys):
         `{ "$ref": "<scope>.<path>", fallback?, format?, unit?, tz? }` across
         `query | node | item | form | param | local | args | event | sync`, or
         `{ "$fn": "eq|ne|gt|gte|lt|lte|in|and|or|not|if|coalesce|count|get",
-        "args": [...] }`.
+        "args": [...] }`. Any other `$*` key (e.g. `$op`, `$query`, `$param`,
+        `$item`), nested `$ref`/`$fn` inside literal props, or literal
+        `when`/`each.source` fails closed (`E_INVALID_BINDING`). Use `count`
+        (not `len`).
+    -   **Strict `imp.doc@1` wire shapes** (enforced by `validate_view.py`,
+        `plugins/views/src/validate/doc.rs`, and `ui/src/view_compiler.rs`, with
+        structural `params`/`form`/`each`/`when`/`$ref`/`$fn`/`canRead` checks
+        also enforced in component-agnostic `ui/core/mount.ts`):
+        -   `params`: `{ "<key>": { "default": "<string>", "url"?: bool } }`
+            (`UiParamField`; never a bare string like `"all"`, and never `type`
+            or `enum` — keep those in `ViewClass.params_schema`). Every
+            `param.<k>` reference must name a declared key.
+        -   `form`: `{ "<key>": { "default": <json>, "schema"?: {...} } }`
+            (never a bare scalar).
+        -   `queries`: `kind: "nodes"` (`owner?`, `tags?`, `anyTags?`,
+            `excludeTags?`, `orderBy?: { field: "updated_at"|"id"|"body.<p>",
+            dir: "asc"|"desc" }`, `limit: 1..=500`, `storeId?`) or
+            `kind: "table"` (`table`, `filters?`, `orderBy?: [{ col, dir }]`,
+            `limit: 1..=500`, `storeId?`). `query.<name>` resolves directly to
+            the items **array** (never `query.<name>.rows` or `.items`; use a
+            numeric index like `query.<name>.0.id` for one row). Grant every
+            queried tag/table (or `*` when untagged) in both
+            `capabilities.capabilities` (`state.read:<scope>` or `state.read`)
+            and `capabilities.reads`.
+        -   `each`: `{ "source": <BindingExpr>, "key"?: "<dotted-path>",
+            "template": <UiNode> }` — **no `as` alias** and **no binding object
+            in `key`** (use `"key": "id"`). `template` (including nested
+            `template.children`) always binds the current element as `item.*`;
+            `item.*` outside `each.template` is rejected.
+        -   `bind`: `{ "scope": "form"|"param"|"local", "key": "<dotted>",
+            "default"?: <json>, "debounceMs"?: <uint> }`. `mountDocument`
+            updates `when`, dynamic `props`, and `each` in place on
+            `imp-change` (preserving focus/DOM identity; tainted mounts keep
+            `param` changes in memory without writing `url`/`persisted` state).
+            Name param-bound filter `<imp-select>` IDs `*-filter` (or
+            `*-filter-<n>`) so `Escape` resets them to their default.
+        -   `props` & `on`: scalar props map via `setAttribute`, so use
+            kebab-case `aria-*` (never `ariaLabel`). Use `imp-state-card`
+            `title` (not `heading`), `imp-markdown` `markdown` (not `content`
+            or URL-checked `src`), `imp-badge` `text`/`label`, `imp-callout`
+            `text`, `imp-row` `badge`, `imp-list` `empty-label`, and
+            `imp-button` `label` + `on: { "imp-action": { "command", "args"? }
+            }` (never `imp-click` or `click`).
     -   `commands[]`: dotted lowercase `id` (`ns.verb`), strict kebab-case
         `door` (`"read" | "two-way" | "one-way"`), scoped `capabilities[]`
         (`ui.read`, `ui.navigate`, `ui.select`, `state.read[:scope]`,
-        `state.write[:scope]`, `plugin.action:<method>`), `op`, and mandatory
-        `confirm` (`{ title, summary, target?, actionLabel?, tone? }`) on
-        `"one-way"`.
+        `state.write[:scope]`, `plugin.action:<method>`), `op` (`op.call` must
+        be `{ "method": "plugin.kind.action", "args"?: {...} }` matching
+        `plugin.action:<method>`), and mandatory `confirm`
+        (`{ title, summary, target?, actionLabel?, tone? }`) on `"one-way"`.
+        `views_host.ts` routes commands through the host-sealed dispatcher so
+        `"one-way"` buttons open `<imp-confirm-gate>`.
+
+    Minimal verified `imp.doc@1` filtered list over `view_record` rows:
+
+    ```json
+    {
+      "schemaVersion": 1,
+      "id": "review-queue",
+      "title": "Review Queue",
+      "params": { "relation": { "default": "all", "url": true } },
+      "queries": {
+        "items": {
+          "kind": "nodes",
+          "tags": ["view_record", "view:collection:reviews"],
+          "orderBy": { "field": "updated_at", "dir": "desc" },
+          "limit": 100
+        }
+      },
+      "capabilities": {
+        "capabilities": [
+          "ui.read",
+          "state.read:view_record",
+          "state.read:view:collection:reviews"
+        ],
+        "reads": ["view_record", "view:collection:reviews"],
+        "writes": []
+      },
+      "root": {
+        "id": "root",
+        "tag": "imp-stack",
+        "props": { "direction": "column", "gap": "3" },
+        "children": [
+          {
+            "id": "scope-filter",
+            "tag": "imp-select",
+            "bind": { "scope": "param", "key": "relation" },
+            "props": {
+              "aria-label": "Filter reviews",
+              "options": [
+                { "value": "all", "label": "All" },
+                { "value": "incoming", "label": "Incoming" }
+              ]
+            }
+          },
+          {
+            "id": "total-badge",
+            "tag": "imp-badge",
+            "props": {
+              "text": { "$fn": "count", "args": [{ "$ref": "query.items" }] }
+            }
+          },
+          {
+            "id": "empty-state",
+            "tag": "imp-state-card",
+            "when": {
+              "$fn": "eq",
+              "args": [
+                { "$fn": "count", "args": [{ "$ref": "query.items" }] },
+                0
+              ]
+            },
+            "props": {
+              "kind": "empty",
+              "title": "Queue clear",
+              "description": "No pending items."
+            }
+          },
+          {
+            "id": "item-list",
+            "tag": "imp-stack",
+            "each": {
+              "source": { "$ref": "query.items" },
+              "key": "id",
+              "template": {
+                "id": "item-row",
+                "tag": "imp-stack",
+                "props": { "direction": "row", "gap": "2", "wrap": true },
+                "when": {
+                  "$fn": "or",
+                  "args": [
+                    {
+                      "$fn": "eq",
+                      "args": [{ "$ref": "param.relation" }, "all"]
+                    },
+                    {
+                      "$fn": "eq",
+                      "args": [
+                        { "$ref": "param.relation" },
+                        { "$ref": "item.body.data.relation" }
+                      ]
+                    }
+                  ]
+                },
+                "children": [
+                  {
+                    "id": "item-link",
+                    "tag": "imp-markdown",
+                    "props": {
+                      "markdown": { "$ref": "item.body.data.link_md" }
+                    }
+                  },
+                  {
+                    "id": "item-status",
+                    "tag": "imp-badge",
+                    "props": { "text": { "$ref": "item.body.data.label" } }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+    ```
 -   **`imp.markdown@1`:** Sanitized GFM via `<imp-markdown>` (`path` to confined
     relative `*.md` or inline `content`, zero `<script>`/`javascript:`).
 -   **Rung 3 — `imp.frame@1` (`<imp-frame>`):** Verified strict-TS `@imp/*` ESM
@@ -201,8 +379,9 @@ all atoms):
     `class_id` (`instance_of`), optional `block_id`, `title_override`,
     `upgrade_policy` (`follow_latest | pin_version`), `pinned_class_version`,
     `surface` (`inline | split | pane | grid | page | glance`), `placement`
-    (`workspace_id`, `container_id?`, `page_slug?`, `page_nav?`, `order`,
-    `grid?`, `split_ratio?` `0.20..=0.80`, `size_slot`, `pinned`),
+    (`workbench_id`, `workbench_scope?` `personal | shared`, `container_id?`,
+    `page_slug?`, `page_nav?`, `order`, `grid?`, `split_ratio?` `0.20..=0.80`,
+    `size_slot`, `pinned`),
     `param_values`, `filter_state`, `link_bindings?`, `detached_snapshot?`
     (read-only `UiDocument`, `0` mutating commands), and `lifecycle`
     (`constructing | active | soft_closed | closed`).
@@ -322,10 +501,46 @@ all atoms):
         `view:<class>:*` / `{block,widget}:views.<slug>:*` /
         `views:page_defaults:*` while keeping drafts), moves files, completes.
 
-## 4. Helper Script CLI Quick Reference
+## 4. Mandatory Pre-Completion Verification Gate & CLI Reference
+
+Run all three stages before telling a user a created or edited view is ready:
+
+1.  **Static schema + server render check:** Run `validate_view.py` (exit `0`)
+    on the spec or `ViewClass` JSON, save via `view_class_save` (or
+    `ui_construct(stage="live")`), and verify
+    `GET /api/views/render?class_id=<id>&mode=widget` (or `layout`/`inline`)
+    returns HTTP `200` with a valid `ui_document` (never `400`).
+2.  **Headless browser render + visual screenshot inspection:** Navigate to
+    `/?view=views&view_id=<id>&tab=catalog` (plus any placed dashboard tile or
+    `/?view=v_<slug>`) in headless Chrome at **desktop (`1440x900`)** and
+    **mobile (`443x862`)** in both **empty** and **populated** states. Assert
+    `[data-part="view-surface"][data-state="live"]`, `0` console/page errors,
+    `0` HTTP `>= 400` responses, and `scrollWidth <= innerWidth` (`0 px`
+    horizontal overflow). Capture PNGs (`Page.captureScreenshot`) and inspect
+    each image directly (`read_file`) to catch error cards, blank
+    badges/buttons/rows, missing titles, unrendered Markdown, or clipping.
+3.  **Interactive control testing with mocks & cleanup:** When live data is
+    empty, external, or unsafe to mutate, seed temporary fixture/mock records
+    (prefer an isolated temporary Store, or `view_record_save` with distinct
+    `vrec_mock_*` IDs) and intercept action RPCs
+    (`/api/views/action`, `/api/plugins/widgets/<plugin>/<kind>/action`, or
+    `/api/commit`) via CDP
+    `Fetch.enable` or dry-run handlers. Exercise every control:
+    -   Every `<imp-select>` / `<imp-filter-box>` filter option (confirm visible
+        rows/counts change in place and `Escape` resets `*-filter` selects).
+    -   Every tab (`Preview` / `Configure` / `Inspect` and in-view
+        `<imp-tabs>`) and link (verify rendered `<a>` text and safe `href`,
+        preventing external navigation during the click check).
+    -   Every `<imp-button>` action: confirm `read`/`two-way` dispatches the
+        expected mocked payload (including live `param.*` args), and `one-way`
+        opens `<imp-confirm-gate>` (`Cancel` sends `0` calls; `Confirm` sends
+        `1` mocked call).
+    -   **Cleanup:** Delete every temporary mock record (`view_record_delete` or
+        temp-Store teardown) and verify the empty state or original row count is
+        restored before finishing.
 
 ```bash
-# List starter templates (kpi-dashboard, worklist-detail, feed-pulse, table-explorer, board-kanban, markdown-brief)
+# List starter templates (kpi-dashboard, worklist-detail, feed-pulse, table-explorer, board-kanban, ops-console, markdown-brief)
 python3 ui/skills/views/scripts/scaffold_view.py --list-templates
 
 # Scaffold a ViewClass, standalone ViewSpec (.view.json), or class+instance ViewBundle

@@ -170,7 +170,7 @@ export interface ClassEditorDialogOpts {
   readonly hub: ViewsHub;
   readonly signal: AbortSignal;
   readonly existing?: ViewClassRecord;
-  readonly workspaceId?: string;
+  readonly workbenchId?: string;
   readonly getChannel?: () => string | undefined;
   readonly getSourceView?: () => string | undefined;
   readonly initialPrompt?: string;
@@ -268,7 +268,7 @@ export function openClassEditorDialog(opts: ClassEditorDialogOpts): void {
       const raw = promptTa.value;
       const built = buildViewClassRequest({
         prompt: raw, name: titleInp.value, slug: slugInp.value,
-        ...(opts.workspaceId !== undefined && { workspaceId: opts.workspaceId }),
+        ...(opts.workbenchId !== undefined && { workbenchId: opts.workbenchId }),
       });
       if (!built) { syncReq(); return; }
       if (hub.isOffline()) {
@@ -657,7 +657,7 @@ export interface AddDashboardInstanceOpts {
   readonly doc: Document;
   readonly hub: ViewsHub;
   readonly cls: ViewClassRecord;
-  readonly workspaceId: string;
+  readonly workbenchId: string;
   readonly containerId?: string;
   readonly signal: AbortSignal;
   readonly onCreated?: (rec: ViewInstanceRecord) => void;
@@ -668,7 +668,7 @@ export interface AddDashboardInstanceOpts {
 
 /** Places a grid-capable view on the dashboard with a 0 ms overlay, dedup, Undo, and rollback. */
 export async function addDashboardInstance(opts: AddDashboardInstanceOpts): Promise<ViewInstanceRecord | null> {
-  const { doc, hub, cls, workspaceId, containerId, signal } = opts;
+  const { doc, hub, cls, workbenchId, containerId, signal } = opts;
   if (signal.aborted) return null;
   const c = cls.class, label = c.title || c.slug, toasts = createWorkingToasts(doc, signal);
   if (!isClassInstantiable(c)) {
@@ -679,12 +679,12 @@ export async function addDashboardInstance(opts: AddDashboardInstanceOpts): Prom
     toasts.emit({ tone: 'warn', title: 'Unavailable offline', description: 'Reconnect to update views.', durationMs: 3000 });
     return null;
   }
-  const key = `add:${workspaceId}\0${containerId ?? ''}\0${c.id}`, set = busySet(hub);
+  const key = `add:${workbenchId}\0${containerId ?? ''}\0${c.id}`, set = busySet(hub);
   if (set.has(key)) return null;
   set.add(key);
   const ep = hub.scopeEpoch();
   const curGrid = filterDashboardInstances(hub.snapshot.peek().instances, {
-    workspaceId, surface: 'grid', ...(containerId && { containerId }),
+    workbenchId, surface: 'grid', ...(containerId && { containerId }),
   });
   const order = curGrid.reduce((m, r) => Math.max(m, r.instance.placement.order + 1), curGrid.length);
   const defaults: Record<string, JsonValue> = {};
@@ -696,7 +696,7 @@ export async function addDashboardInstance(opts: AddDashboardInstanceOpts): Prom
     node_version: 0, owner: '', updated_at_ms: Date.now(),
     instance: {
       id: pendingId, class_id: c.id, upgrade_policy: 'follow_latest', surface: 'grid',
-      placement: { workspace_id: workspaceId, ...(containerId && { container_id: containerId }), order, size_slot: c.default_size_slot, pinned: false },
+      placement: { workbench_id: workbenchId, ...(containerId && { container_id: containerId }), order, size_slot: c.default_size_slot, pinned: false },
       param_values: defaults, filter_state: {}, lifecycle: 'constructing',
     },
   };
@@ -704,7 +704,7 @@ export async function addDashboardInstance(opts: AddDashboardInstanceOpts): Prom
   const wt = toasts.open(`Adding ${label} to dashboard\u2026`);
   try {
     const r = await hub.api.createInstance({
-      class_id: c.id, workspace_id: workspaceId, surface: 'grid',
+      class_id: c.id, workbench_id: workbenchId, surface: 'grid',
       ...(containerId && { container_id: containerId }), order,
     }, signal);
     if (signal.aborted || hub.scopeEpoch() !== ep) { ov.rollback(); toasts.dismiss(wt); return null; }
@@ -866,7 +866,7 @@ export function openDeleteClassDialog(opts: {
         const item = el(doc, 'li', 'vw-impact-item');
         item.append(
           el(doc, 'span', 'vw-mono', li.id), mkBadge(doc, li.surface, 'neutral', 'outline'),
-          mkBadge(doc, li.workspace_scope, 'neutral', 'outline'), el(doc, 'span', 'vw-muted', li.owner),
+          mkBadge(doc, li.workbench_scope, 'neutral', 'outline'), el(doc, 'span', 'vw-muted', li.owner),
           ...(li.pinned ? [mkBadge(doc, 'pinned', 'warn')] : []),
         );
         list.appendChild(item);
@@ -932,6 +932,7 @@ export function buildPageViewCard(
     const navB = describeNavBadge(pg.nav);
     if (navB) kv('Navigation', `${navB.label} · ${pg.nav_order}${pg.slash ? ` · /${pg.slash}` : ''}`);
     if (pg.params?.length) kv('URL params', pg.params.join(', '), true);
+    if (pg.aux_views?.length) kv('Aux views', pg.aux_views.map((a) => `${a.id} (${a.contexts.join('/')})`).join(', '), true);
   } else if (c.supported_surfaces.length) {
     kv('Surfaces', c.supported_surfaces.join(', '), true);
   }
@@ -966,6 +967,7 @@ export function appendInspectDetails(
     if (pg.filter_params?.length) kv('Filter params', pg.filter_params.join(', '), true);
     if (pg.representations?.length) kv('Representations', pg.representations.join(', '), true);
     if (pg.aliases?.length) kv('Aliases', pg.aliases.map((a) => a.id).join(', '), true);
+    if (pg.aux_views?.length) kv('Aux views', pg.aux_views.map((a) => `${a.id} · ${a.paradigm} (${a.contexts.join('/')})`).join(', '), true);
   }
   kv('Versions', `v${c.class_version} · LKG v${c.lkg_version}${c.prev_version ? ` · prev v${c.prev_version}` : ''}${c.staged_version ? ` · staged v${c.staged_version}` : ''}`, true);
   if (c.paradigm === 'imp.view@1') kv('Sources', `${countViewSources(c.spec)} / ${MAX_VIEW_SOURCES}`, true);

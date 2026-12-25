@@ -1295,6 +1295,32 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
       assert.match(rootVc, new RegExp(`--imp-inset-${key}`), `RootViewController must sync --imp-inset-${key} to Zone A`);
     }
     assert.match(rootVc, /scrollView\.bounces\s*=\s*false/);
+    assert.equal(
+      /\bescapeButton\b/.test(rootVc),
+      false,
+      'RootViewController must not float a native escapeButton over real Workbench topbar actions',
+    );
+    assert.match(
+      rootVc,
+      /UIScreenEdgePanGestureRecognizer/,
+      'RootViewController must retain non-spoofable native left-edge escape gesture',
+    );
+    assert.match(
+      rootVc,
+      /override\s+func\s+accessibilityPerformEscape\(\)\s*->\s*Bool/,
+      'RootViewController must support VoiceOver accessibilityPerformEscape back to Zone A',
+    );
+    const demoSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/EmbeddedDemoServer.swift'), 'utf8');
+    assert.match(demoSwift, /ImpHostScripts\.makeBootstrapScript/, 'EmbeddedDemoServer must install canonical ImpHost bootstrap');
+    assert.match(demoSwift, /impHostDemoCapabilities/, 'EmbeddedDemoServer must scope ImpHost to demo capabilities');
+    assert.match(demoSwift, /injectionTime:\s*\.atDocumentStart/, 'EmbeddedDemoServer must inject ImpHost/insets at document start');
+    assert.match(demoSwift, /removeScriptMessageHandler/, 'EmbeddedDemoServer must remove script message handler on close');
+    const constantsSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/Constants.swift'), 'utf8');
+    const demoCapsMatch = constantsSwift.match(/impHostDemoCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
+    assert.ok(demoCapsMatch, 'Constants.swift must declare impHostDemoCapabilities');
+    assert.match(demoCapsMatch[1], /"insets\.v1"/);
+    assert.match(demoCapsMatch[1], /"switcher\.v1"/);
+    assert.equal(/auth\.session_v1|offline\.shell_warm_v1/.test(demoCapsMatch[1]), false);
     for (const swiftFile of ['RootViewController.swift', 'InstanceViewManager.swift', 'EmbeddedDemoServer.swift']) {
       const swiftSrc = readFileSync(resolve(MOBILE_DIR, 'ios/App', swiftFile), 'utf8');
       assert.match(

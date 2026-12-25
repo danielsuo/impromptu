@@ -16,7 +16,8 @@ use impromptu_telemetry::views::{
     round4, UsageEventsFilter, UsageQuery,
 };
 use impromptu_telemetry::{
-    apply_reset_epoch_burn, QuotaConstraint, QuotaSnapshot, QUOTA_BURN_WINDOW_MS,
+    apply_reset_epoch_burn, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot,
+    QUOTA_BURN_WINDOW_MS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -34,6 +35,7 @@ pub(crate) struct UsageQueryParams<'a> {
     pub(crate) rank_by: Option<&'a str>,
     pub(crate) since_override: Option<i64>,
     pub(crate) until_override: Option<i64>,
+    pub(crate) slots_only: bool,
 }
 
 fn downsample_constraint_snapshots(
@@ -206,6 +208,19 @@ pub(crate) fn collect_usage_events_json(
     }))
 }
 
+fn is_shared_slot_profile(rec: &QuotaProfile) -> bool {
+    const KEYS: [&str; 7] = [
+        "guardrail", "guardrail_bounds", "guardrailBounds",
+        "slot_telemetry", "slotTelemetry", "slotDetail", "slot_detail",
+    ];
+    rec.pool_kind == QuotaPoolKind::Slot
+        || rec.constraints.iter().any(|c| matches!(c, QuotaConstraint::SharedPoolGuardrail { .. }))
+        || rec.meta.as_ref().and_then(Value::as_object).is_some_and(|m| {
+            m.get("poolKind").and_then(Value::as_str) == Some("slot")
+                || KEYS.iter().any(|k| m.get(*k).is_some_and(Value::is_object))
+        })
+}
+
 pub(crate) fn collect_usage_series_json(
     cfg: &ServerConfig,
     m: &MountedStore,
@@ -214,23 +229,12 @@ pub(crate) fn collect_usage_series_json(
 ) -> Result<Value, String> {
     let since_ms = p.since_override.map(|s| s.max(0))
         .unwrap_or_else(|| p.win.duration_ms().map_or(0, |d| (now_ms - d).max(0)));
-    let raw_snapshots =
-        query_quota_snapshots_since_readonly(&m.store, p.bucket, since_ms, p.until_override)?;
-    let earliest_sample_ms = raw_snapshots.iter().map(|s| s.ts_ms).min();
-    let mut by_constraint: BTreeMap<(String, String), Vec<QuotaSnapshot>> = BTreeMap::new();
-    for s in raw_snapshots {
-        by_constraint.entry((s.bucket_key.clone(), s.constraint_id.clone())).or_default().push(s);
-    }
-    let per_series_cap = if p.bucket.is_some() {
-        180
+    let (agents, usage_agents) = if p.slots_only {
+        (Vec::new(), Vec::new())
     } else {
-        (750 / by_constraint.len().max(1)).clamp(45, 140)
+        collect_observatory_agents(&m.store, cfg.stale_after_secs, now_ms)?
     };
-    let (agents, usage_agents) =
-        collect_observatory_agents(&m.store, cfg.stale_after_secs, now_ms)?;
-    let cached_obs = cfg
-        .caches
-        .as_ref()
+    let cached_obs = cfg.caches.as_ref()
         .and_then(|c| c.0.try_get_observatory(&m.store, &m.store_path));
     let (models, default_model) = match cached_obs.as_ref() {
         Some(obs) => (obs.models.clone(), obs.default_model.clone()),
@@ -247,23 +251,38 @@ pub(crate) fn collect_usage_series_json(
         .into_iter()
         .filter(|r| {
             p.bucket.is_none_or(|want| r.record.bucket_key == want || r.record.bucket_id == want)
+                && (!p.slots_only || is_shared_slot_profile(&r.record))
         })
         .collect();
+    let raw_snapshots = if p.slots_only {
+        let mut out = Vec::new();
+        for r in &profile_rows {
+            out.extend(query_quota_snapshots_since_readonly(
+                &m.store, Some(&r.record.bucket_key), since_ms, p.until_override,
+            )?);
+        }
+        out
+    } else {
+        query_quota_snapshots_since_readonly(&m.store, p.bucket, since_ms, p.until_override)?
+    };
+    let earliest_sample_ms = raw_snapshots.iter().map(|s| s.ts_ms).min();
+    let mut by_constraint: BTreeMap<(String, String), Vec<QuotaSnapshot>> = BTreeMap::new();
+    for s in raw_snapshots {
+        by_constraint.entry((s.bucket_key.clone(), s.constraint_id.clone())).or_default().push(s);
+    }
+    let per_series_cap = if p.bucket.is_some() { 180 }
+        else { (750 / by_constraint.len().max(1)).clamp(45, 140) };
     let prefer_derived = p.since_override.is_none()
         && p.win.duration_ms().is_none_or(|d| d >= QUOTA_BURN_WINDOW_MS);
-    if prefer_derived && p.until_override.is_none() {
+    if !p.slots_only && prefer_derived && p.until_override.is_none() {
         // Hydrate reset-epoch burn directly from the already-fetched `by_constraint` snapshots,
         // and overlay local `usage_rollups_1m` onto `SharedPoolGuardrail` `local_mine`.
         for row in &mut profile_rows {
             let bkey = row.record.bucket_key.clone();
             for c in &mut row.record.constraints {
                 if let QuotaConstraint::RollingBudget {
-                    id,
-                    burn_pct_per_hr,
-                    eta_to_exhaust_ms,
-                    ..
-                } = c
-                {
+                    id, burn_pct_per_hr, eta_to_exhaust_ms, ..
+                } = c {
                     if let Some(list) = by_constraint.get(&(bkey.clone(), id.clone())) {
                         let _ = apply_reset_epoch_burn(c, list, now_ms);
                     } else {
@@ -280,15 +299,9 @@ pub(crate) fn collect_usage_series_json(
                 row.record = hydrated;
             }
         }
-    } else {
+    } else if !p.slots_only {
         hydrate_profile_rows_readonly(
-            cfg,
-            &m.store,
-            &m.store_path,
-            &mut profile_rows,
-            None,
-            false,
-            now_ms,
+            cfg, &m.store, &m.store_path, &mut profile_rows, None, false, now_ms,
         )?;
     }
     let mut snapshot_vals = Vec::new();
@@ -300,66 +313,45 @@ pub(crate) fn collect_usage_series_json(
     }
     snapshot_vals.sort_by_key(|v| v.get("ts_ms").and_then(Value::as_i64).unwrap_or(0));
     let quota_profiles = enrich_sorted_quota_profiles(
-        &profile_rows,
-        &agents,
-        &models,
-        default_model.as_deref(),
-        now_ms,
+        &profile_rows, &agents, &models, default_model.as_deref(), now_ms,
     );
-    let agent_models = agent_model_map(&usage_agents);
-    let model_lookup = ModelMetaLookup::from_models_and_profiles(&models, &quota_profiles);
-    let trace_report = query_usage_series(UsageQuery {
-        store: &m.store,
-        since_ms,
-        until_ms: p.until_override,
-        now_ms,
-        is_all: p.win == QuotaWindow::WAll && p.since_override.is_none(),
-        is_peak_hour: p.win == QuotaWindow::PeakHour,
-        fixed_step_ms: p.win.fixed_step_ms(),
-        endpoint_filter: p.endpoint,
-        bucket_filter: p.bucket,
-        agent_filter: p.agent,
-        model_filter: p.model,
-        slot_filter: p.slot,
-        query_filter: p.query,
-        group_by: p.group_by,
-        group_focus: p.focus,
-        rank_by: p.rank_by,
-        fallback_earliest_ms: earliest_sample_ms,
-        agent_models: &agent_models,
-        model_lookup: &model_lookup,
-    })?;
+    let trace_report = if p.slots_only {
+        None
+    } else {
+        let agent_models = agent_model_map(&usage_agents);
+        let model_lookup = ModelMetaLookup::from_models_and_profiles(&models, &quota_profiles);
+        Some(query_usage_series(UsageQuery {
+            store: &m.store, since_ms, until_ms: p.until_override, now_ms,
+            is_all: p.win == QuotaWindow::WAll && p.since_override.is_none(),
+            is_peak_hour: p.win == QuotaWindow::PeakHour,
+            fixed_step_ms: p.win.fixed_step_ms(),
+            endpoint_filter: p.endpoint, bucket_filter: p.bucket, agent_filter: p.agent,
+            model_filter: p.model, slot_filter: p.slot, query_filter: p.query,
+            group_by: p.group_by, group_focus: p.focus, rank_by: p.rank_by,
+            fallback_earliest_ms: earliest_sample_ms,
+            agent_models: &agent_models, model_lookup: &model_lookup,
+        })?)
+    };
     let typed_profiles: Vec<_> = profile_rows.iter().map(|r| r.record.clone()).collect();
+    let empty_summary = json!({});
     let mut rollups = build_slot_and_endpoint_rollups_with_profiles(
-        &models,
-        &trace_report.summary,
-        &typed_profiles,
-        p.endpoint,
+        &models, trace_report.as_ref().map_or(&empty_summary, |t| &t.summary),
+        &typed_profiles, p.endpoint,
     );
     if let Some(obs) = cached_obs.as_ref() {
         for sr in &mut rollups.slot_rollups {
-            let Some(sid) = sr.get("slot_id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let Some(full_sr) = obs
-                .slot_rollups
-                .iter()
+            let Some(sid) = sr.get("slot_id").and_then(Value::as_str).map(str::to_string)
+            else { continue; };
+            let Some(full_sr) = obs.slot_rollups.iter()
                 .find(|r| r.get("slot_id").and_then(Value::as_str) == Some(sid.as_str()))
-            else {
-                continue;
-            };
+            else { continue; };
             if let Some(obj) = sr.as_object_mut() {
-                if let Some(gb) = full_sr.get("guardrail_bounds") {
-                    obj.insert("guardrail_bounds".into(), gb.clone());
+                for key in ["guardrail_bounds", "slot_telemetry"] {
+                    if let Some(v) = full_sr.get(key) {
+                        obj.insert(key.into(), v.clone());
+                    }
                 }
-                if let Some(st) = full_sr.get("slot_telemetry") {
-                    obj.insert("slot_telemetry".into(), st.clone());
-                }
-                let missing_links = obj
-                    .get("source_links")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
-                if missing_links {
+                if obj.get("source_links").and_then(Value::as_array).is_none_or(Vec::is_empty) {
                     if let Some(links) = full_sr.get("source_links") {
                         obj.insert("source_links".into(), links.clone());
                     }
@@ -367,6 +359,14 @@ pub(crate) fn collect_usage_series_json(
             }
         }
     }
+    let Some(trace_report) = trace_report else {
+        return Ok(json!({
+            "ok": true, "slots_only": true, "store_id": m.store_id, "window": p.win.as_str(),
+            "since_ms": since_ms, "until_ms": p.until_override, "now_ms": now_ms,
+            "bucket": p.bucket, "quota_profiles": quota_profiles,
+            "quota_snapshots": snapshot_vals, "slot_rollups": rollups.slot_rollups,
+        }));
+    };
     let mut out = json!({
         "ok": true, "store_id": m.store_id, "window": p.win.as_str(),
         "rollup_tier": trace_report.rollup_tier,
@@ -394,6 +394,7 @@ pub(crate) fn collect_usage_series_json(
 #[derive(Debug, Clone)]
 pub(crate) struct OwnedUsageQueryParams {
     pub include_series: bool,
+    pub slots_only: bool,
     pub win: QuotaWindow,
     pub endpoint: Option<String>,
     pub bucket: Option<String>,
@@ -412,6 +413,7 @@ impl OwnedUsageQueryParams {
     pub(crate) fn default_24h() -> Self {
         Self {
             include_series: true,
+            slots_only: false,
             win: QuotaWindow::W24h,
             endpoint: None,
             bucket: None,
@@ -441,6 +443,7 @@ impl OwnedUsageQueryParams {
             rank_by: self.rank_by.as_deref(),
             since_override: self.since_override,
             until_override: self.until_override,
+            slots_only: self.slots_only,
         }
     }
 
@@ -449,6 +452,7 @@ impl OwnedUsageQueryParams {
             store_path: m.store_path.clone(),
             store_id: m.store_id.clone(),
             include_series: self.include_series,
+            slots_only: self.slots_only,
             window: self.win.as_str().to_string(),
             endpoint: self.endpoint.clone(),
             bucket: self.bucket.clone(),

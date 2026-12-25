@@ -30,7 +30,7 @@ fn strict_store() -> Arc<Store> {
     let mut reg = GraphSchemaRegistry::new()
         .with_enforce_registered_schemas(true)
         .with_require_non_empty_edge_kinds(true);
-    for kind in ["task", "message", "workspace", "cron_trigger"] {
+    for kind in ["task", "message", "workbench", "cron_trigger"] {
         reg.register_node(NodeSchema::new(NodeKind::new(kind).unwrap()))
             .unwrap();
     }
@@ -143,7 +143,7 @@ fn base_class_req(slug: &str) -> ViewClassSaveReq {
     }
 }
 
-fn inst_req(class_id: &str, scope: WorkspaceScope) -> ViewInstanceCreateReq {
+fn inst_req(class_id: &str, scope: WorkbenchScope) -> ViewInstanceCreateReq {
     ViewInstanceCreateReq {
         store: None,
         class_id: class_id.into(),
@@ -153,8 +153,8 @@ fn inst_req(class_id: &str, scope: WorkspaceScope) -> ViewInstanceCreateReq {
         upgrade_policy: None,
         pinned_class_version: None,
         surface: Some(ViewSurface::Grid),
-        workspace_id: "ws-m3".into(),
-        workspace_scope: Some(scope),
+        workbench_id: "ws-m3".into(),
+        workbench_scope: Some(scope),
         container_id: None,
         page_slug: None,
         page_nav: None,
@@ -245,13 +245,13 @@ fn m3_cross_view_selection_and_combined_link_cycle_rejection() {
     let cls = eng.class_save(&alice, &cfg, None, &base_class_req("link-hub")).unwrap();
     let cid = cls.record.class.id;
 
-    let a = eng.instance_create(&alice, &inst_req(&cid, WorkspaceScope::Shared)).unwrap();
-    let mut b_req = inst_req(&cid, WorkspaceScope::Shared);
+    let a = eng.instance_create(&alice, &inst_req(&cid, WorkbenchScope::Shared)).unwrap();
+    let mut b_req = inst_req(&cid, WorkbenchScope::Shared);
     b_req.follows_selection_of = Some(a.instance.id.clone());
     let b = eng.instance_create(&alice, &b_req).unwrap();
     assert_eq!(b.follows_selection_of.as_deref(), Some(a.instance.id.as_str()));
 
-    let mut c_req = inst_req(&cid, WorkspaceScope::Shared);
+    let mut c_req = inst_req(&cid, WorkbenchScope::Shared);
     c_req.link_bindings = Some(vec![ParamLinkBinding {
         from_instance: Some(b.instance.id.clone()),
         source_key: "status_filter".into(),
@@ -396,7 +396,7 @@ fn m3_cross_view_selection_and_combined_link_cycle_rejection() {
         ),
         Err(ViewsError::Invalid(_))
     ));
-    let priv_inst = eng.instance_create(&alice, &inst_req(&cid, WorkspaceScope::Personal)).unwrap();
+    let priv_inst = eng.instance_create(&alice, &inst_req(&cid, WorkbenchScope::Personal)).unwrap();
     assert!(matches!(
         eng.instance_select(
             &bob,
@@ -429,7 +429,7 @@ fn m3_overlays_crud_cas_materialization_taint_and_delete_cleanup() {
 
     let cls = eng.class_save(&owner, &cfg, Some(tmp.path()), &base_class_req("ov-hub")).unwrap();
     let cid = cls.record.class.id;
-    let inst = eng.instance_create(&owner, &inst_req(&cid, WorkspaceScope::Personal)).unwrap();
+    let inst = eng.instance_create(&owner, &inst_req(&cid, WorkbenchScope::Personal)).unwrap();
     let iid = inst.instance.id;
 
     // 1. view_annotation CRUD + edges + CAS + missing target.
@@ -732,7 +732,7 @@ fn m3_overlays_crud_cas_materialization_taint_and_delete_cleanup() {
         ephemeral_keys: None,
     });
     let t_cid = eng.class_save(&owner, &cfg, None, &t_req).unwrap().record.class.id;
-    let t_inst = eng.instance_create(&owner, &inst_req(&t_cid, WorkspaceScope::Personal)).unwrap();
+    let t_inst = eng.instance_create(&owner, &inst_req(&t_cid, WorkbenchScope::Personal)).unwrap();
     let assert_tainted = |err: ViewsError| {
         assert!(
             matches!(&err, ViewsError::Forbidden(m) if m.contains(ERR_TAINT_BLOCKED)),
@@ -939,8 +939,8 @@ fn m3_owns_trigger_budget_auto_sleep_multi_client_soft_close_and_crash_reap() {
         .record
         .class
         .id;
-    let i1 = eng.instance_create(&owner, &inst_req(&cid, WorkspaceScope::Personal)).unwrap();
-    let i2 = eng.instance_create(&owner, &inst_req(&cid, WorkspaceScope::Personal)).unwrap();
+    let i1 = eng.instance_create(&owner, &inst_req(&cid, WorkbenchScope::Personal)).unwrap();
+    let i2 = eng.instance_create(&owner, &inst_req(&cid, WorkbenchScope::Personal)).unwrap();
 
     let mk_trg = |name: &str, iid: Option<String>| ViewTriggerSaveReq {
         store: None,
@@ -1308,15 +1308,15 @@ fn m3_param_migrations_lkg_pin_rebind_and_staged_widening_approval() {
     let v1 = eng.class_save(&owner, &cfg, Some(tmp.path()), &v1_req).unwrap();
     let cid = v1.record.class.id;
 
-    let mut ok_req = inst_req(&cid, WorkspaceScope::Personal);
+    let mut ok_req = inst_req(&cid, WorkbenchScope::Personal);
     ok_req.param_values = Some(obj(json!({ "legacy_mode": "fast", "obsolete": "x" })));
     let i_ok = eng.instance_create(&owner, &ok_req).unwrap();
 
-    let mut bad_req = inst_req(&cid, WorkspaceScope::Personal);
+    let mut bad_req = inst_req(&cid, WorkbenchScope::Personal);
     bad_req.param_values = Some(obj(json!({ "legacy_mode": "custom", "obsolete": "x" })));
     let i_bad = eng.instance_create(&owner, &bad_req).unwrap();
 
-    let mut pin_req = inst_req(&cid, WorkspaceScope::Personal);
+    let mut pin_req = inst_req(&cid, WorkbenchScope::Personal);
     pin_req.upgrade_policy = Some(UpgradePolicy::PinVersion);
     pin_req.pinned_class_version = Some(1);
     pin_req.param_values = Some(obj(json!({ "legacy_mode": "fast", "obsolete": "y" })));

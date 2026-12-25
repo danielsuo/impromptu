@@ -7,14 +7,14 @@ import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import { type ToastOptions, createWorkingToasts } from '@imp/components/toast';
 
-export const APPROVAL_CARD_ID = 'imp-wb-approval' as const;
-export const TOOL_ACCESS_KIND = 'tool_access_request' as const;
+const APPROVAL_CARD_ID = 'imp-wb-approval' as const;
+const TOOL_ACCESS_KIND = 'tool_access_request' as const;
 export const TOOL_ACCESS_REQUESTED_EVENT = 'tool_access.requested' as const;
 export const TOOL_ACCESS_RESOLVED_EVENT = 'tool_access.resolved' as const;
 export const WORKBENCH_TOOL_ACCESS_EVENT = 'imp-tool-access-sync' as const;
-export const DEFAULT_APPROVAL_TTL_SECS = 1800;
-export const MAX_NET_APPROVAL_TTL_SECS = 14400;
-export const SHELL_NET_SCOPE_NOTE =
+const DEFAULT_APPROVAL_TTL_SECS = 1800;
+const MAX_NET_APPROVAL_TTL_SECS = 14400;
+const SHELL_NET_SCOPE_NOTE =
   'Lifts shell network isolation for matching commands (other sandbox guards stay on).';
 
 const DOMAIN_EXPAND_THRESHOLD = 48;
@@ -176,11 +176,11 @@ export function escapeApprovalText(raw: string): string {
   });
 }
 
-export function isNetApproval(item: Pick<ToolAccessApprovalItem, 'action' | 'scope' | 'domain'>): boolean {
+function isNetApproval(item: Pick<ToolAccessApprovalItem, 'action' | 'scope' | 'domain'>): boolean {
   return item.action?.toLowerCase() === 'net' || netScope(item.scope) !== null || Boolean(item.domain);
 }
 
-export function effectiveApprovalTtlSecs(ttlSecs: number | null | undefined, isNet: boolean): number {
+function effectiveApprovalTtlSecs(ttlSecs: number | null | undefined, isNet: boolean): number {
   const raw = Math.max(1, typeof ttlSecs === 'number' && Number.isFinite(ttlSecs) ? Math.floor(ttlSecs) : DEFAULT_APPROVAL_TTL_SECS);
   return isNet ? Math.min(MAX_NET_APPROVAL_TTL_SECS, raw) : raw;
 }
@@ -189,7 +189,7 @@ export function formatApprovalTtl(ttlSecs: number | null | undefined, isNet: boo
   return formatDuration(effectiveApprovalTtlSecs(ttlSecs, isNet) * 1000, { maxDecimals: 0 });
 }
 
-export function approvalSubject(item: ToolAccessApprovalItem): string {
+function approvalSubject(item: ToolAccessApprovalItem): string {
   return isNetApproval(item)
     ? item.domain ?? item.target ?? (netScope(item.scope) || item.tool || 'network')
     : item.target ?? item.scope ?? item.tool ?? 'tool';
@@ -257,7 +257,7 @@ export function parsePendingApprovalsPayload(raw: unknown): readonly ToolAccessA
   return Object.freeze(out);
 }
 
-export function isRetryableApprovalStatus(status: number): boolean {
+function isRetryableApprovalStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
@@ -362,7 +362,7 @@ function decisionPhrase(d: ApprovalDecision, subj: string, ttl: string, ing: boo
   return `${verb} ${s}${d === 'allow_once' ? ' once' : d === 'deny' ? '' : ` for ${ttl}`}${end}`;
 }
 
-export function formatApprovalToast(
+function formatApprovalToast(
   decision: ApprovalDecision,
   subject: string,
   ttlLabel: string,

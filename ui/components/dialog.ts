@@ -3,26 +3,15 @@ import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { getResponderChain, isElementInert, isElementVisible, pushFocusScope } from '../core/focus';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
-import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers';
+import { TAB_SEL as TAB, attachKeyboardScrollAnchor, createBoolSignal as mkSig, isEsc, readVisualViewportInsets, setOverlayScrollLock as setLock, upgradeProps as upgrade } from './scroll_helpers';
 
 export type DialogSize = 'sm' | 'md' | 'lg';
 export type DialogCloseReason = 'escape' | 'backdrop' | 'close-button' | 'programmatic';
 export interface DialogCloseOptions { readonly restoreFocus?: boolean; readonly onExited?: () => void; }
 
-type LockMap = WeakMap<Document, { n: number; ov: string }>;
 let seq = 0;
-const LOCK = Symbol.for('imp.overlay.scrollLock');
-const setLock = (d: Document, on: boolean): void => {
-  const m = (((globalThis as Record<symbol, LockMap | undefined>)[LOCK]) ??= new WeakMap()); const c = m.get(d); const h = d.documentElement;
-  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow }); h.style.overflow = 'hidden'; }
-  else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
-};
-const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 const hasSubPop = (r: HTMLElement): boolean => Array.from(r.ownerDocument.querySelectorAll<HTMLElement>(':popover-open')).some((p) => p !== r && !p.hasAttribute('data-imp-toast-region') && !p.hasAttribute('data-hud') && !isElementInert(p) && (r.contains(p) || getResponderChain(p).includes(r)));
-const TAB = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 const VV_KEYS = ['--_dlg-vv-top', '--_dlg-vv-bottom', '--_dlg-vv-h'] as const;
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 const place = (p: HTMLElement, n: Node): void => {
   const mv = (p as HTMLElement & { moveBefore?: (a: Node, b: Node | null) => void }).moveBefore;
   if (typeof mv === 'function' && n.isConnected) { try { mv.call(p, n, null); return; } catch { /* fallback */ } }

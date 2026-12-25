@@ -88,6 +88,7 @@ return n||t.id};const z=(n)=>{const i=P(n);if(!i)
 return null;const e=u.get(i);if(e!==undefined)
 return e;const t=E.get(i);if(t){const e={messageId: t.id,rootId: h(t)};u.set(i,e);return e}
 const o=new Set([i]);let s=i;for(let e=0;e<W;e++){const e=l?.(s);let t=null;if(!e){const e=a?.get(s);if(e&&e!==s){t=e}else{c.add(s);u.set(i,null);return null}}else{if(e.deleted===true){u.set(i,null);return null}
+if(e.tags?.includes('branch')){const e={messageId: s,rootId: s};u.set(i,e);return e}
 const b=g(e.body);if(b){const e=P(b['thread_id']??b['threadId']);for(const k of te){const e=P(b[k]);if(e&&e!==s){t=e;break}}
 if(!t&&e&&e!==s)
 t=e;if(!t&&!e){const e=P(b['node_id']);if(e&&e!==s)
@@ -106,7 +107,7 @@ r.set(n,t);};const U=(r,n,i,s)=>{const e=`agent:${r}`;const t=o.get(e)??[];t.pus
 continue;const{online: s,wakeable: u,heartbeatExpiryMs: x,body: g,meta: m,spec: e}=t;const b=M(q.id);if(!b)
 continue;const y=se(q);const w=G(F(g,m,L.consumedWakeSeq));const k=D(F(g,m,L.lastTurnDoneMs))??0;const n=F(g,m,L.activeTurn)===true||F(g,m,'activeTurn')===true;if(y&&!n){const e=H(m?.[L.lastTurnStatus]);const n=e!==null&&_.has(e);const r=k>0||e==='completed';const t=Math.max(k,D(m?.['retired_at_ms'])??0);if(!n&&r&&(w>0||t>0)){U(y,m,w,t);}}
 if(!u)
-continue;const handle=b;const r=`agent:${b}`;const j=K(q,g,m,e,b,'reviewer')||(y!==null&&K(q,g,m,e,y,'reviewer'));const i=new Set();const o=F(g,m,L.forkConsumedSeqs);if(Array.isArray(o)){for(const s of o){const n=G(s);if(n>0)
+continue;const handle=y&&m?.['fork_read_only']===true?y:b;const r=`agent:${b}`;const j=K(q,g,m,e,b,'reviewer')||(y!==null&&K(q,g,m,e,y,'reviewer'));const i=new Set();const o=F(g,m,L.forkConsumedSeqs);if(Array.isArray(o)){for(const s of o){const n=G(s);if(n>0)
 i.add(n);}}
 if(s&&n){const p=ie(g,m);const c=[];for(const t of p){const e=z(t);if(e)
 c.push(e);}
@@ -298,4 +299,4 @@ r.value=''}},isPinnedOpen(t){const e=t.trim();return e.length>0&&r.peek()===e}}}
 const I=new WeakMap();
 function qe(t){let e=I.get(t);if(!e){e=de();I.set(t,e);}
 return e}
-export{ve as TAG_SWARM_WAKE,B as DEFAULT_ACTIVITY_STALE_AFTER_SECS,Z as DEFAULT_PENDING_WAKE_TTL_MS,C as ACTIVITY_PHASE,L as ACTIVITY_META_KEYS,M as stripAgentHandle,ne as parseActivityPhase,P as normalizeNodeRef,se as readForkParentHandle,me as isActorWakeableNode,ge as projectThreadActivity,ye as hasAnyActiveTurn,be as threadActivityEquals,we as formatThreadActivity,ke as THREAD_READ_STORAGE_KEY,p as MAX_TRACKED_THREADS,u as MAX_THREAD_HEAD_IDS,Y as cursorEquals,pe as parsePersistedThreadReadState,Q as isSelfReplyAuthor,xe as isThreadReplyUnread,je as countUnreadThreadReplies,de as createThreadReadStore,qe as acquireThreadReadStore};
+export{ve as TAG_SWARM_WAKE,B as DEFAULT_ACTIVITY_STALE_AFTER_SECS,Z as DEFAULT_PENDING_WAKE_TTL_MS,C as ACTIVITY_PHASE,L as ACTIVITY_META_KEYS,M as stripAgentHandle,ne as parseActivityPhase,P as normalizeNodeRef,se as readForkParentHandle,me as isActorWakeableNode,ge as projectThreadActivity,ye as hasAnyActiveTurn,be as threadActivityEquals,we as formatThreadActivity,ke as THREAD_READ_STORAGE_KEY,p as MAX_TRACKED_THREADS,Y as cursorEquals,pe as parsePersistedThreadReadState,Q as isSelfReplyAuthor,xe as isThreadReplyUnread,je as countUnreadThreadReplies,de as createThreadReadStore,qe as acquireThreadReadStore};

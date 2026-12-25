@@ -73,10 +73,20 @@ fn split_tag_csv(raw: Option<&str>) -> Vec<String> {
 
 pub(crate) async fn handle_get_tags(
     State(s): State<AppState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<TagsQueryParams>,
 ) -> Result<Response, ApiErr> {
     let sid = q.store_id.clone();
-    run_json_for_store(&s, sid.as_deref(), move |_, target| {
+    let (tg, ex, mm, nd, px, lm) = (
+        q.tags.clone().unwrap_or_default(), q.exclude_tags.clone().unwrap_or_default(),
+        q.match_mode.clone().unwrap_or_default(), q.node_id.clone().unwrap_or_default(),
+        q.prefix.clone().unwrap_or_default(), q.limit.map(|n| n.to_string()).unwrap_or_default(),
+    );
+    let qp = [("tags", tg.as_str()), ("excl", ex.as_str()), ("match", mm.as_str()), ("nid", nd.as_str()), ("pfx", px.as_str()), ("limit", lm.as_str())];
+    crate::rev_table::serve_domain_params(
+        &s, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), "tags", false, false), &qp, move |_, target| {
         let tags = split_tag_csv(q.tags.as_deref());
         let exclude_tags = split_tag_csv(q.exclude_tags.as_deref());
         let match_all = !matches!(

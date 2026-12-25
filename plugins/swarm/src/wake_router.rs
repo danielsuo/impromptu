@@ -12,8 +12,9 @@ use crate::actor_bridge::watchdog::{
 };
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN};
 use crate::conversation::{
-    is_diff_review_entity_node, is_reply_edge_kind, BODY_FIELD_REPLY_TO, BODY_PARENT_REF_KEYS,
-    BRANCH_TAG, DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, MESSAGE_TAG,
+    is_diff_review_entity_node, is_isolated_branch_node, is_reply_edge_kind,
+    is_side_question_branch, BODY_FIELD_REPLY_TO, BODY_PARENT_REF_KEYS, BRANCH_TAG,
+    DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, MESSAGE_TAG,
 };
 use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE};
 use crate::task_shepherd::{
@@ -425,13 +426,15 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let scopes = resolve_node_scopes(&node, sf).await?;
+        let (scopes, side_question_branch) = resolve_node_scopes_with_branch(&node, sf).await?;
         let text = extract_text(&node.body);
         let mentions = extract_mention_sources(&text, &node.body);
-        let urgent = is_urgent_signal(&node.tags, &node.body);
+        let urgent = side_question_branch.is_none()
+            && !is_side_question_branch(&node)
+            && is_urgent_signal(&node.tags, &node.body);
         let summary = summarize_text(&text, &node.id);
         let is_human_author = is_human_principal(&ev.actor);
-        let shepherd = if is_isolated_branch(&node) {
+        let shepherd = if is_isolated_branch(&node) || side_question_branch.is_some() {
             None
         } else {
             resolve_active_pm_for_node_state(&node.id, false, sf).await?
@@ -452,7 +455,8 @@ impl WakeRouter {
         //    human feedback item delivers one canonical `feedback_promoted` wake (instead of
         //    repeating across open/triaged/resolved/hook/auto-goal writes or fighting
         //    `TaskDispatcher` when feedback text happens to name `@lead` or a worker).
-        let skip_prose_mentions = suppresses_prose_mentions(&node, &ev.actor);
+        let skip_prose_mentions = suppresses_prose_mentions(&node, &ev.actor)
+            || (side_question_branch.is_some() && !is_human_author);
         for raw in &mentions.explicit_direct {
             for target in resolve_actor_ref(raw, sf).await? {
                 has_resolved_target |= !is_same_actor(&target, &ev.actor);
@@ -564,6 +568,29 @@ impl WakeRouter {
                 // Option B direct thread ownership: unmentioned human follow-ups on a thread owned
                 // by an active `pm-<id>` wake strictly that shepherd instead of the channel lead.
                 out.push(ctx.wake(s.pm_id.clone(), "human_post", CandidateOrigin::ChannelLead));
+            } else if let Some(ref sq) = side_question_branch {
+                // Side-question (`/btw`) branches keep `channel:*` out of `scopes` so channel and
+                // parent subscribers never wake, while routing unmentioned human turns/follow-ups
+                // strictly to the branch's explicit `wake_targets` or origin channel responder.
+                let mut sq_targets = BTreeSet::new();
+                if let Some(arr) = sq.body.get("wake_targets").and_then(Value::as_array) {
+                    for raw in arr.iter().filter_map(Value::as_str) {
+                        for target in resolve_actor_ref(raw, sf).await? {
+                            sq_targets.insert(target);
+                        }
+                    }
+                }
+                if sq_targets.is_empty() {
+                    let ch_scope = body_str(&sq.body, "origin_channel")
+                        .and_then(normalize_channel_scope)
+                        .unwrap_or_else(|| PRIMARY_CHANNEL_SCOPE.to_string());
+                    for target in resolve_channel_human_post_targets(&ch_scope, sf).await? {
+                        sq_targets.insert(target);
+                    }
+                }
+                for target in sq_targets {
+                    out.push(ctx.wake(target, "human_post", CandidateOrigin::ChannelLead));
+                }
             } else {
                 let mut channel_targets = BTreeSet::new();
                 for ch_scope in scopes.iter().filter(|s| s.starts_with("channel:")) {
@@ -1115,7 +1142,8 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let text = extract_text(&ev.payload);
-        let urgent = is_urgent_signal(&[], &ev.payload);
+        let urgent = ev.payload.get("side_question").and_then(Value::as_bool) != Some(true)
+            && is_urgent_signal(&[], &ev.payload);
         let summary = summarize_text(&text, &ev.kind);
         let ref_node_id = ["node_id", "task_id", "goal_id", "scope_id", "thread_id", "message_id"]
             .into_iter()
@@ -1587,6 +1615,9 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
     let mut seen = BTreeSet::from([cur.id.clone()]);
     let mut last_post: Option<String> = None;
     for _ in 0..MAX_HOPS {
+        if has_tag(&cur.tags, BRANCH_TAG) {
+            break;
+        }
         let body_thread = body_str(&cur.body, "thread_id")
             .or_else(|| body_str(&cur.body, "threadId"))
             .and_then(crate::activity::normalize_node_ref);
@@ -1619,6 +1650,10 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
         let Some(parent) = read_node(sf, &nid).await?.filter(|n| !n.deleted) else {
             break;
         };
+        if has_tag(&parent.tags, BRANCH_TAG) {
+            last_post = Some(parent.id.clone());
+            break;
+        }
         if !is_non_post_node(&parent)
             && (has_tag(&parent.tags, MESSAGE_TAG) || has_tag(&parent.tags, "post"))
         {
@@ -1630,6 +1665,9 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
 }
 
 fn node_scopes(node: &Node) -> Vec<String> {
+    if is_isolated_branch(node) {
+        return vec![node.id.clone()];
+    }
     let mut out = vec![node.id.clone()];
     let mut has_thread_ref = false;
     for key in ["thread_id", "parent_id", BODY_FIELD_REPLY_TO] {
@@ -1660,9 +1698,20 @@ fn node_scopes(node: &Node) -> Vec<String> {
 /// `thread_id` or `channel` still match thread/channel subscriptions, sticky opt-outs, and
 /// channel-lead routing.
 async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, String> {
+    Ok(resolve_node_scopes_with_branch(node, sf).await?.0)
+}
+
+async fn resolve_node_scopes_with_branch(
+    node: &Node,
+    sf: &StateFn,
+) -> Result<(Vec<String>, Option<Node>), String> {
+    if is_isolated_branch(node) {
+        return Ok((vec![node.id.clone()], None));
+    }
     let mut out = node_scopes(node);
     let mut has_channel = out.iter().any(|s| s.starts_with("channel:"));
-    let mut in_isolated_branch = is_isolated_branch(node);
+    let mut in_isolated_branch = false;
+    let mut side_question_branch: Option<Node> = None;
     let mut extra_roots = Vec::new();
     let mut visited = BTreeSet::from([node.id.clone()]);
 
@@ -1686,6 +1735,9 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
         };
         if is_isolated_branch(&anchor) {
             in_isolated_branch = true;
+            if side_question_branch.is_none() && is_side_question_branch(&anchor) {
+                side_question_branch = Some(anchor);
+            }
             continue;
         }
         if let Some(tid) = body_str(&anchor.body, "thread_id").and_then(normalize_scope) {
@@ -1709,6 +1761,9 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
             if let Some(root) = read_node(sf, &root_id).await?.filter(|n| !n.deleted) {
                 if is_isolated_branch(&root) {
                     in_isolated_branch = true;
+                    if side_question_branch.is_none() && is_side_question_branch(&root) {
+                        side_question_branch = Some(root);
+                    }
                     continue;
                 }
                 if !has_channel {
@@ -1730,11 +1785,11 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
     if in_isolated_branch {
         out.retain(|s| !s.starts_with("channel:"));
     }
-    Ok(out)
+    Ok((out, side_question_branch))
 }
 
 fn is_isolated_branch(node: &Node) -> bool {
-    has_tag(&node.tags, BRANCH_TAG) && node.body["isolated"].as_bool().unwrap_or(true)
+    is_isolated_branch_node(node)
 }
 
 fn is_human_post_node(node: &Node, text: &str, event_version: u64) -> bool {
@@ -1799,6 +1854,7 @@ fn suppresses_prose_mentions(node: &Node, actor: &str) -> bool {
         || is_diff_review_entity_node(node)
         || node.id.starts_with("channel:")
         || has_tag(&node.tags, "channel")
+        || is_side_question_branch(node)
         || is_human_feedback_task(node)
         || (actor == STORE_PRINCIPAL
             && has_tag(&node.tags, "goal")
@@ -1963,6 +2019,9 @@ async fn is_task_thread_reply(
             continue;
         }
         if let Some(anchor) = read_node(sf, &aid).await?.filter(|n| !n.deleted) {
+            if is_isolated_branch(&anchor) {
+                continue;
+            }
             if is_task_or_task_linked_node(&anchor, sf).await? {
                 return Ok(true);
             }

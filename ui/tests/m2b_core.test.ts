@@ -1958,4 +1958,149 @@ describe('R2 Security, Correctness & SPEC Regression Oracles (Findings #1-#9 + P
 
     ac.abort();
   });
+
+  it('mountDocument: rejects malformed params/form/each/when/$* bindings, renders each.template.children, and updates TwoWayBinding in place', () => {
+    const doc = new FakeDocument();
+    const ac = new AbortController();
+    const disp = createDispatcher();
+    const { state, locals } = makeFakeState();
+    const rows: JsonObject[] = [
+      { id: 'r1', body: { data: { relation: 'incoming', link_md: '[#101](https://example.com/101)', tone: 'warn', label: 'Needs review' } } },
+      { id: 'r2', body: { data: { relation: 'authored', link_md: '[#102](https://example.com/102)', tone: 'ok', label: 'Approved' } } },
+    ];
+    const qState: UiState = {
+      ...state,
+      query: () => ({ value: { items: rows, completeness: 'complete' }, peek: () => ({ items: rows, completeness: 'complete' }) }),
+    };
+    const mf = { capabilities: ['ui.read', 'state.read:review'], reads: ['review'] };
+    const tryMount = (d: Record<string, unknown>, m = mf) => mountDocument(
+      asEl(doc.createElement('div')),
+      { schemaVersion: 1, id: 'rq.chk', root: { id: 'r', tag: 'imp-stack' }, ...d } as unknown as UiDocument,
+      { state: qState, manifest: m, scopeId: 'rq', mode: 'widget', signal: ac.signal, dispatcher: disp },
+    );
+    const expectFail = (d: Record<string, unknown>, code: string, label: string) => {
+      const r = tryMount(d);
+      assert.equal(r.ok, false, `${label} must fail`);
+      if (!r.ok) assert.equal(r.diagnostics[0]?.code, code, label);
+    };
+
+    expectFail({ params: [] }, 'E_INVALID_DOC', 'params array');
+    expectFail({ params: { relation: 'all' } }, 'E_INVALID_DOC', 'bare string param');
+    expectFail({ params: { relation: { default: 7 } } }, 'E_INVALID_DOC', 'numeric param default');
+    expectFail({ params: { relation: { default: 'all', url: 'yes' } } }, 'E_INVALID_DOC', 'non-bool param url');
+    expectFail({ params: { relation: { default: 'all', type: 'string' } } }, 'E_INVALID_DOC', 'extra param key');
+    expectFail({ form: [] }, 'E_INVALID_DOC', 'form array');
+    expectFail({ form: { draft: 'hi' } }, 'E_INVALID_DOC', 'bare string form');
+    expectFail({ form: { draft: {} } }, 'E_INVALID_DOC', 'form missing default');
+    expectFail({ root: { id: 'r', tag: 'imp-badge', props: { text: { $op: 'len', args: [{ $query: 'items' }] } } } }, 'E_INVALID_BINDING', 'unknown $op prop');
+    expectFail({ root: { id: 'r', tag: 'imp-badge', props: { text: { $ref: 'param.x', extra: 1 } } } }, 'E_INVALID_BINDING', 'extra $ref key');
+    expectFail({ root: { id: 'r', tag: 'imp-badge', props: { text: { $fn: 'eq', args: [1, 1], extra: 1 } } } }, 'E_INVALID_BINDING', 'extra $fn key');
+    expectFail({ root: { id: 'r', tag: 'imp-badge', when: true } }, 'E_INVALID_BINDING', 'literal when');
+    expectFail({ root: { id: 'r', tag: 'imp-badge', when: { $op: 'eq', args: [1, 1] } } }, 'E_INVALID_BINDING', 'unknown $op when');
+    expectFail({ root: { id: 'r', tag: 'imp-stack', each: { source: [], template: { id: 't', tag: 'imp-row' } } } }, 'E_INVALID_BINDING', 'literal each.source');
+    expectFail({ root: { id: 'r', tag: 'imp-stack', each: { source: { $ref: 'form.xs' }, as: 'row', template: { id: 't', tag: 'imp-row' } } } }, 'E_INVALID_BINDING', 'each.as');
+    expectFail({ root: { id: 'r', tag: 'imp-stack', each: { source: { $ref: 'form.xs' }, key: { $ref: 'item.id' }, template: { id: 't', tag: 'imp-row' } } } }, 'E_INVALID_BINDING', 'object each.key');
+    expectFail({ root: { id: 'r', tag: 'imp-stack', each: { source: { $ref: 'form.xs' }, key: 'id', template: { id: 't', tag: 'imp-stack', children: [{ id: 'bad', tag: 'imp-frame' }] } } } }, 'E_DISALLOWED_TAG', 'disallowed tag in template child');
+    expectFail({ root: { id: 'r', tag: 'imp-stack', each: { source: { $ref: 'form.xs' }, key: 'id', template: { id: 't', tag: 'imp-stack', children: [{ id: 'bad', tag: 'imp-markdown', props: { markdown: { $item: 'row.md' } } }] } } } }, 'E_INVALID_BINDING', 'bad binding in template child');
+
+    // Canonical imp.doc@1 with url-synced param, each.template.children, and reactive when/props/each.
+    const box = doc.createElement('div');
+    doc.body.appendChild(box);
+    const queueDoc: UiDocument = {
+      schemaVersion: 1,
+      id: 'rq.live',
+      params: { relation: { default: 'all', url: true } },
+      form: {
+        bucket: { default: 'a' },
+        a: { default: [{ id: 'a1', label: 'One' }] },
+        b: { default: [{ id: 'b1', label: 'Two' }, { id: 'b2', label: 'Three' }] },
+      },
+      queries: { items: { kind: 'nodes', tags: ['review'], limit: 50 } },
+      root: {
+        id: 'root',
+        tag: 'imp-stack',
+        children: [
+          { id: 'scope-filter', tag: 'imp-select', bind: { scope: 'param', key: 'relation' } },
+          { id: 'bucket-filter', tag: 'imp-select', bind: { scope: 'form', key: 'bucket' } },
+          { id: 'active-badge', tag: 'imp-badge', props: { text: { $ref: 'param.relation' }, dot: { $fn: 'ne', args: [{ $ref: 'param.relation' }, 'all'] } } },
+          {
+            id: 'list',
+            tag: 'imp-stack',
+            each: {
+              source: { $ref: 'query.items' },
+              key: 'id',
+              template: {
+                id: 'row',
+                tag: 'imp-stack',
+                when: { $fn: 'or', args: [{ $fn: 'eq', args: [{ $ref: 'param.relation' }, 'all'] }, { $fn: 'eq', args: [{ $ref: 'param.relation' }, { $ref: 'item.body.data.relation' }] }] },
+                children: [
+                  { id: 'lnk', tag: 'imp-markdown', props: { markdown: { $ref: 'item.body.data.link_md' } } },
+                  { id: 'st', tag: 'imp-badge', props: { tone: { $ref: 'item.body.data.tone' }, text: { $ref: 'item.body.data.label' } } },
+                ],
+              },
+            },
+          },
+          {
+            id: 'dyn',
+            tag: 'imp-stack',
+            each: {
+              source: { $fn: 'if', args: [{ $fn: 'eq', args: [{ $ref: 'form.bucket' }, 'a'] }, { $ref: 'form.a' }, { $ref: 'form.b' }] },
+              key: 'id',
+              template: { id: 'drow', tag: 'imp-badge', props: { text: { $ref: 'item.label' } } },
+            },
+          },
+        ],
+      },
+    };
+    const res = mountDocument(asEl(box), queueDoc, { state: qState, manifest: mf, scopeId: 'rq', mode: 'widget', signal: ac.signal, dispatcher: disp });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    const root = box.children[0]!;
+    const [sel, bSel, badge, list, dyn] = root.children;
+    assert.equal(list!.children.length, 2);
+    assert.equal(list!.children[0]!.children.length, 2);
+    assert.equal(list!.children[0]!.children[0]!.getAttribute('markdown'), '[#101](https://example.com/101)');
+    assert.equal(list!.children[0]!.children[1]!.getAttribute('text'), 'Needs review');
+    assert.equal(list!.children[0]!.hidden, false);
+    assert.equal(list!.children[1]!.hidden, false);
+    assert.equal(badge!.getAttribute('text'), 'all');
+    assert.equal(badge!.getAttribute('dot'), null);
+    assert.equal(dyn!.children.length, 1);
+
+    // In-place update preserves root, select, and row element identity (focus/caret safe).
+    const row0 = list!.children[0]!;
+    sel!.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'authored' } }));
+    assert.equal(box.children[0], root);
+    assert.equal(root.children[0], sel);
+    assert.equal(list!.children[0], row0);
+    assert.equal(list!.children[0]!.hidden, true);
+    assert.equal(list!.children[1]!.hidden, false);
+    assert.equal(badge!.getAttribute('text'), 'authored');
+    assert.equal(badge!.getAttribute('dot'), '');
+    assert.equal(locals.get('url:doc:rq:relation'), 'authored');
+
+    sel!.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'all' } }));
+    assert.equal(list!.children[0]!.hidden, false);
+    assert.equal(badge!.getAttribute('dot'), null);
+
+    // Dynamic each.source re-renders only when the evaluated array changes.
+    bSel!.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'b' } }));
+    assert.equal(dyn!.children.length, 2);
+    assert.equal(dyn!.children[1]!.getAttribute('text'), 'Three');
+    assert.equal(root.children[1], bSel);
+
+    // Tainted mount still filters in memory without mutating the url local signal.
+    const tBox = doc.createElement('div');
+    doc.body.appendChild(tBox);
+    const tRes = mountDocument(asEl(tBox), queueDoc, { state: qState, manifest: { ...mf, tainted: true }, scopeId: 'rqt', mode: 'widget', signal: ac.signal, dispatcher: disp });
+    assert.equal(tRes.ok, true);
+    const tSel = tBox.children[0]!.children[0]!;
+    const tList = tBox.children[0]!.children[3]!;
+    tSel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'incoming' } }));
+    assert.equal(locals.get('url:doc:rqt:relation'), 'all');
+    assert.equal(tList.children[0]!.hidden, false);
+    assert.equal(tList.children[1]!.hidden, true);
+
+    ac.abort();
+  });
 });

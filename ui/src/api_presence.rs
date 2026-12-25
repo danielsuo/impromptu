@@ -308,6 +308,9 @@ pub(crate) fn reply_payload_hash(store_id: &str, req: &ReplyReq) -> String {
         "body": req.body,
     });
     if let Some(ref sv) = req.source_view { payload["source_view"] = json!(sv); }
+    if req.side_question { payload["side_question"] = json!(true); }
+    if let Some(ref bid) = req.branch_id { payload["branch_id"] = json!(bid); }
+    if !req.attachments.is_empty() { payload["attachments"] = json!(req.attachments); }
     sha256_hex_json(&payload)
 }
 
@@ -359,6 +362,18 @@ mod tests {
         let r6 = ReplyReq { source_view: Some("v_ops".into()), ..r1.clone() };
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r5));
         assert_ne!(reply_payload_hash("default", &r5), reply_payload_hash("default", &r6));
+        let r7 = ReplyReq { side_question: true, ..r1.clone() };
+        let r8 = ReplyReq { branch_id: Some("branch-1".into()), ..r7.clone() };
+        let att = |id: &str| impromptu_swarm::ReplyAttachment {
+            blob_id: id.into(), name: "a.txt".into(), mime: "text/plain".into(),
+            size: Some(1), width: None, height: None,
+        };
+        let r9 = ReplyReq { attachments: vec![att("blob1")], ..r8.clone() };
+        let r10 = ReplyReq { attachments: vec![att("blob2")], ..r8.clone() };
+        assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("default", &r7));
+        assert_ne!(reply_payload_hash("default", &r7), reply_payload_hash("default", &r8));
+        assert_ne!(reply_payload_hash("default", &r8), reply_payload_hash("default", &r9));
+        assert_ne!(reply_payload_hash("default", &r9), reply_payload_hash("default", &r10));
         assert_ne!(reply_payload_hash("default", &r1), reply_payload_hash("other", &r1));
     }
 }

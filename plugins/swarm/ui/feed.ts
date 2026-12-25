@@ -1,10 +1,9 @@
 // swarm.feed — virtualized Omni-Chat stream + swarm.omnibox.mentions.
 
 import type { ImpClient } from '@imp/core/host/client.js';
-import { type CommandSpec, type JsonSchema, mintClientOpId } from '@imp/core/dispatch.js';
+import type { CommandSpec, JsonSchema } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
-import { MAX_SOURCE_VIEW_LEN, parseOptionalSourceView } from '@imp/components/omnibox_search.js';
 import { computed, createScope, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
@@ -51,6 +50,7 @@ import {
   clearBusUnreadCache,
   clearHydratedThreads,
   createHistoryPager,
+  lookupHydratedNode,
   mergeHistoryEdges,
   mergeHistoryNodes,
   pauseBusReadSeedGate,
@@ -75,7 +75,6 @@ import {
   type StoreGraphProjection,
   type StreamRow,
   buildOmniRows,
-  formatHumanPrincipal,
   normalizePrincipal,
   projectAgents,
   projectStoreGraph,
@@ -120,6 +119,7 @@ import {
   hasAnyActiveTurn,
 } from './message_status.js';
 import {
+  type ActivityPreviewStore,
   acquireActivityPreviewStore,
   applyRowActivityWhenConnected,
   projectLiveActivity,
@@ -128,7 +128,15 @@ import {
   syncMountedFeedActivity,
 } from './activity_preview.js';
 import type { DerivedWorkRef, PaneProvenanceOptions } from './provenance.js';
-import { bindBusLocalReady, openSurfaceQueries } from './bus.js';
+import {
+  type ParsedSwarmSend,
+  SWARM_SEND_ARGS_SCHEMA,
+  SWARM_SEND_CMD_META,
+  type SwarmSharedBus,
+  bindBusLocalReady,
+  openSurfaceQueries,
+  parseSwarmSendArgs,
+} from './bus.js';
 import {
   applyEmbeddedReactionPage,
   bindLiveHistory,
@@ -154,7 +162,7 @@ const loadRxMod = (): Promise<ReactionsMod> => cachedRxMod
 
 export const SWARM_FEED_KIND = 'swarm.feed' as const;
 
-export const SWARM_FEED_PARAMS_SCHEMA: JsonSchema = Object.freeze({
+const SWARM_FEED_PARAMS_SCHEMA: JsonSchema = Object.freeze({
   type: 'object',
   additionalProperties: true,
   properties: Object.freeze({
@@ -189,41 +197,52 @@ export const SWARM_FEED_MANIFEST: WidgetManifest = Object.freeze({
   }),
 });
 
-export const SWARM_SEND_ARGS_SCHEMA: JsonSchema = Object.freeze({
-  type: 'object',
-  additionalProperties: false,
-  properties: Object.freeze({
-    text: Object.freeze({ type: 'string', maxLength: 196_608 }),
-    body: Object.freeze({ type: 'string', maxLength: 196_608 }),
-    replyTo: Object.freeze({ type: 'string', maxLength: 128 }),
-    channel: Object.freeze({ type: 'string', maxLength: 64 }),
-    sourceView: Object.freeze({ type: 'string', maxLength: MAX_SOURCE_VIEW_LEN }),
-    author: Object.freeze({ type: 'string', maxLength: 64 }),
-    clientOpId: Object.freeze({ type: 'string', maxLength: 128 }),
-    id: Object.freeze({ type: 'string', maxLength: 128 }),
-    createdAt: Object.freeze({ type: 'number' }),
-    mentions: Object.freeze({ type: 'array', maxItems: 64, items: Object.freeze({ type: 'string', maxLength: 64 }) }),
-    about: Object.freeze({ type: 'array', maxItems: 16, items: Object.freeze({ type: 'string', maxLength: 128 }) }),
-    tags: Object.freeze({ type: 'array', maxItems: 16, items: Object.freeze({ type: 'string', maxLength: 64 }) }),
-    attachments: Object.freeze({
-      type: 'array',
-      maxItems: 16,
-      items: Object.freeze({
-        type: 'object',
-        additionalProperties: false,
-        required: Object.freeze(['blobId', 'name', 'mime']),
-        properties: Object.freeze({
-          blobId: Object.freeze({ type: 'string', maxLength: 128 }),
-          name: Object.freeze({ type: 'string', maxLength: 160 }),
-          mime: Object.freeze({ type: 'string', maxLength: 96 }),
-          size: Object.freeze({ type: 'number', minimum: 0 }),
-          width: Object.freeze({ type: 'number', minimum: 1 }),
-          height: Object.freeze({ type: 'number', minimum: 1 }),
-        }),
-      }),
-    }),
-  }),
-});
+export { SWARM_SEND_ARGS_SCHEMA };
+
+export async function submitSwarmSend(
+  state: AnyUiState,
+  bus: SwarmSharedBus,
+  previewStore: ActivityPreviewStore | null,
+  p: ParsedSwarmSend,
+  channel: string,
+  rootId: string,
+  actors: readonly NodeRecord[],
+  sentAtMs: number,
+  extra?: { readonly staleAfterSecs?: number | undefined; readonly messagesById?: ReadonlyMap<string, GraphMessage> },
+) {
+  const { text, attachments, sourceView, replyTo, createdAt, clientOpId, msgId, author, about, tags } = p;
+  recordLiveOptimisticSend(previewStore, {
+    isLive: canRecordOptimisticWake(state, author, { clientOpId, replyTo, channel, attachments }),
+    actors,
+    messageId: msgId,
+    text,
+    replyTo,
+    rootId,
+    sentAtMs,
+    ...extra,
+  });
+  let entry: Awaited<ReturnType<typeof enqueueSwarmMessage>>;
+  try {
+    entry = await enqueueSwarmMessage(state, bus, {
+      text,
+      replyTo,
+      ...(channel !== MAIN_CHANNEL ? { channel } : {}),
+      ...(sourceView ? { sourceView } : {}),
+      createdAt,
+      clientOpId,
+      author,
+      id: msgId,
+      ...(attachments.length ? { attachments } : {}),
+      ...(about ? { about } : {}),
+      ...(tags ? { tags } : {}),
+    });
+  } catch (err) {
+    previewStore?.clearOptimisticSend(msgId);
+    throw err;
+  }
+  if (entry.status !== 'acked') previewStore?.clearOptimisticSend(msgId);
+  return entry;
+}
 
 const STATE_TONE: Readonly<Record<AgentState | 'role', BadgeTone>> = {
   error: 'danger', throttled: 'danger', blocked: 'warn', stale: 'warn',
@@ -1224,77 +1243,27 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     }, { signal: sig, owner: ctx.owner });
 
     const sendCmd: CommandSpec = {
-      id: 'swarm.message.send',
-      title: 'Send message',
-      description: 'Posts a message or thread reply to the shared Store graph with optimistic offline queueing.',
-      category: 'Chat',
-      icon: 'send',
-      door: 'two-way',
-      capabilities: ['state.write'],
-      argsSchema: SWARM_SEND_ARGS_SCHEMA,
-      expose: { omnibox: false, webmcp: 'direct' },
+      ...SWARM_SEND_CMD_META,
       run: async (args, cmdCtx) => {
-        const text = typeof args['text'] === 'string'
-          ? args['text']
-          : (typeof args['body'] === 'string' ? args['body'] : '');
-        const attachments = Array.isArray(args['attachments'])
-          ? (args['attachments'] as { blobId: string; name: string; mime: string; size?: number; width?: number; height?: number }[])
-          : [];
-        if (!text.trim() && attachments.length === 0) {
-          throw new Error('Message text or attachment required');
-        }
-        const sourceView = parseOptionalSourceView(args['sourceView']);
-        const replyTo = typeof args['replyTo'] === 'string' && args['replyTo'].trim() ? args['replyTo'].trim() : null;
-        const createdAt = typeof args['createdAt'] === 'number' && Number.isFinite(args['createdAt']) ? args['createdAt'] : Date.now();
-        const opId = typeof args['clientOpId'] === 'string' && args['clientOpId'].trim() ? args['clientOpId'].trim() : cmdCtx.clientOpId;
-        const author = formatHumanPrincipal(
-          typeof args['author'] === 'string' ? args['author'] : undefined,
-          selfIdSig.peek(),
-        );
-        const rawExplicit = typeof args['channel'] === 'string' && args['channel'].trim() ? args['channel'] : null;
+        const p = parseSwarmSendArgs(args, cmdCtx, selfIdSig.peek());
+        const { replyTo, sourceView } = p;
+        const rawExplicit = p.rawChannel?.trim() || null;
         const sendView = sourceView ?? readRouteParam(paramsSig.peek(), bus.route.peek(), 'view', 'chat').trim().toLowerCase();
-        const targetChannel = ch.resolveSend(
-          replyTo,
-          rawExplicit ?? (!replyTo && sendView && sendView !== 'chat' ? MAIN_CHANNEL : null),
-        );
-        const preSendRoots = !replyTo && targetChannel === ch.active.peek() ? latestChannelMsgs : [];
-        const clientOpId = opId?.trim() || mintClientOpId(createdAt);
-        const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
         const curMsgs = replyTo
           ? (latestMessagesById.size > 0 ? latestMessagesById : projection.peek().graph.messagesById)
           : latestMessagesById;
         const parent = replyTo ? curMsgs.get(replyTo) : undefined;
-        recordLiveOptimisticSend(previewStore, {
-          isLive: canRecordOptimisticWake(ctx.state, author, { clientOpId, replyTo, channel: targetChannel, attachments }),
-          actors: actorsQuery.peek().items,
-          messageId: msgId,
-          text,
+        const rootId = replyTo ? (parent?.rootId ?? parent?.id ?? replyTo) : p.msgId;
+        const repNode = replyTo ? (ctx.state.node?.(rootId).peek() ?? lookupHydratedNode(bus, rootId)) : null;
+        const targetChannel = Array.isArray(repNode?.tags) && repNode.tags.includes('branch') ? MAIN_CHANNEL : ch.resolveSend(
           replyTo,
-          rootId: replyTo ? (parent?.rootId ?? parent?.id ?? replyTo) : msgId,
-          sentAtMs: nowFn(),
-          staleAfterSecs: mountOpts.staleAfterSecs,
-          messagesById: curMsgs,
-        });
-        let entry: Awaited<ReturnType<typeof enqueueSwarmMessage>>;
-        try {
-          entry = await enqueueSwarmMessage(ctx.state, bus, {
-            text,
-            replyTo,
-            ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
-            ...(sourceView ? { sourceView } : {}),
-            createdAt,
-            clientOpId,
-            author,
-            id: msgId,
-            ...(attachments.length ? { attachments } : {}),
-            ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
-            ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
-          });
-        } catch (err) {
-          previewStore.clearOptimisticSend(msgId);
-          throw err;
-        }
-        if (entry.status !== 'acked') previewStore.clearOptimisticSend(msgId);
+          rawExplicit ?? (!replyTo && sendView && sendView !== 'chat' ? MAIN_CHANNEL : null),
+        );
+        const preSendRoots = !replyTo && targetChannel === ch.active.peek() ? latestChannelMsgs : [];
+        const entry = await submitSwarmSend(
+          ctx.state, bus, previewStore, p, targetChannel, rootId, actorsQuery.peek().items, nowFn(),
+          { staleAfterSecs: mountOpts.staleAfterSecs, messagesById: curMsgs },
+        );
         if (entry.status === 'failed' || entry.status === 'conflict') {
           const reason = entry.error?.message
             ?? entry.conflict?.reason

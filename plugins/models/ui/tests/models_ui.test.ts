@@ -73,7 +73,6 @@ const {
 } = await import('../dist/quota_model.js');
 const {
   collectGuardrailTransitions,
-  computeSlotScopeKpis,
 } = await import('../dist/quota_guardrails.js');
 const {
   buildQuotaPlotSpec,
@@ -468,8 +467,8 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     assert.equal(unk.errors429Text, '—');
     assert.equal(unk.topbarEligible, false);
 
-    // Quota exposes only the two simplified tabs (Slots + Models); topbar stays quiet 'ok' with zero glyph.
-    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot', 'models']);
+    // Quota exposes only the shared-slot scope; topbar stays quiet 'ok' with zero glyph.
+    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot']);
     assert.equal(snap.pill.severity, 'ok');
     assert.equal(snap.pill.marker, 'none');
     assert.equal(snap.pill.glyph, undefined);
@@ -478,12 +477,12 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     assert.equal(snap.kpi.verified429Count1h, null);
   });
 
-  it('always exposes only Slots and Models scope tabs even for single-scope workspaces', () => {
+  it('always exposes only the shared-slot scope even for single-scope workspaces', () => {
     const single = evaluateQuotaRisk(
       { profiles: [{ bucket_key: 'a:one', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN }] },
       { nowMs: NOW },
     );
-    assert.deepEqual(single.scopes.availableFilters, ['shared-slot', 'models']);
+    assert.deepEqual(single.scopes.availableFilters, ['shared-slot']);
   });
 });
 
@@ -1103,9 +1102,9 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
         query: 'gemini-2.5-pro status:low',
       },
     );
-    assert.equal(formatQuotaRoute({ scope: 'all', window: '5m' }), '?view=quota');
-    assert.equal(formatQuotaRoute({ scope: 'all', window: '6h' }), '?view=quota&window=6h');
-    assert.equal(formatQuotaRoute({ scope: 'all', window: '24h' }), '?view=quota&window=24h');
+    assert.equal(formatQuotaRoute({ window: '5m' }), '?view=quota');
+    assert.equal(formatQuotaRoute({ window: '6h' }), '?view=quota&window=6h');
+    assert.equal(formatQuotaRoute({ window: '24h' }), '?view=quota&window=24h');
     assert.equal(
       formatQuotaRoute({ scope: 'shared-slot', window: '1h', pool: 'slot:a', query: 'gemini' }),
       '?view=quota&tab=slots&window=1h&q=gemini&focus=slot%3Aa',
@@ -1727,7 +1726,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
     );
 
     assert.equal(({} as Record<string, unknown>)['severity'], undefined);
-    assert.equal(parseQuotaRoute('?view=quota&__proto__=polluted&tab=models')?.scope, 'models');
+    assert.equal(parseQuotaRoute('?view=quota&__proto__=polluted&tab=models')?.scope, 'shared-slot');
     assert.equal(({} as Record<string, unknown>)['__proto__'] !== 'polluted', true);
 
     assert.equal(snap.pill.hasStale, true);
@@ -2818,15 +2817,15 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
       { nowMs: NOW, window: '5m' },
     );
 
-    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot', 'models']);
+    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot']);
     assert.equal(snap.scopes.perUser, 1);
     assert.equal(snap.scopes.sharedSlot, 3);
     assert.equal(snap.scopes.guardrails, 3);
     assert.equal(snap.buckets.length, 4);
 
-    // Bucket filter: shared-slot returns the 3 slot pools; models/unscoped leaves all 4 visible.
+    // Bucket filter: shared-slot returns the 3 slot pools; unscoped leaves all 4 visible.
     assert.equal(filterQuotaBuckets(snap, { scope: 'shared-slot' }).length, 3);
-    assert.equal(filterQuotaBuckets(snap, { scope: 'models' }).length, 4);
+    assert.equal(filterQuotaBuckets(snap, {}).length, 4);
 
     const slot1 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-1')!;
     assert.ok(slot1);
@@ -3026,11 +3025,8 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     assert.equal(slots[0]!.bucketKey, 'slot:shared-slot-1'); // blocked sorts first
     assert.equal(slots[1]!.bucketKey, 'slot:shared-slot-trip'); // throttled second
 
-    const kpis = computeSlotScopeKpis(snap, slots, '5m', 'guardrails');
-    assert.equal(kpis.statusTone, 'danger');
-    assert.equal(kpis.statusValue, '1 blocked');
-    assert.match(kpis.statusDetail, /throttled/);
-    assert.match(kpis.blocksValue, /active/);
+    assert.equal(slots.filter((b) => summarizeGuardrailEnforcement(b, evaluateSlotMetrics(b, '5m')).state === 'blocked').length, 1);
+    assert.ok(slots.some((b) => summarizeGuardrailEnforcement(b, evaluateSlotMetrics(b, '5m')).state === 'throttled'));
 
     const transitions = collectGuardrailTransitions(slots, [], NOW);
     const kinds = new Set(transitions.map((t) => t.kind));
@@ -3040,19 +3036,18 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     assert.ok(kinds.has('quota_429'));
   });
 
-  it('keeps pure per-user OSS setups clean and normalizes legacy ?tab=all|user|per-user|rules|guardrails to slots', async () => {
+  it('keeps pure per-user OSS setups clean and normalizes legacy ?tab=models|all|user|per-user|rules|guardrails to slots', async () => {
     const { formatQuotaRoute, hasSharedSlotDefault, isLegacyQuotaTab, parseQuotaParams, parseQuotaRoute } = await import('../dist/index.js');
     assert.equal(parseQuotaParams({ view: 'quota' }).scope, undefined);
     assert.equal(parseQuotaParams({ view: 'quota', tab: '' }).scope, undefined);
-    assert.equal(parseQuotaParams({ view: 'quota', tab: 'models' }).scope, 'models');
+    assert.equal(parseQuotaParams({ view: 'quota', tab: 'models' }).scope, 'shared-slot');
     assert.equal(parseQuotaParams({ view: 'quota', tab: 'slots' }).scope, 'shared-slot');
-    for (const legacy of ['all', 'user', 'per-user', 'rules', 'guardrails', 'buckets', 'bucket']) {
+    for (const legacy of ['models', 'model', 'endpoints', 'endpoint', 'all', 'user', 'per-user', 'rules', 'guardrails', 'buckets', 'bucket']) {
       assert.equal(isLegacyQuotaTab(legacy), true, `expected ${legacy} to be flagged legacy`);
       assert.equal(parseQuotaParams({ view: 'quota', tab: legacy }).scope, 'shared-slot', `tab=${legacy}`);
       assert.equal(parseQuotaParams({ view: 'quota', scope: legacy }).scope, 'shared-slot', `scope=${legacy}`);
     }
     assert.equal(isLegacyQuotaTab('slots'), false);
-    assert.equal(isLegacyQuotaTab('models'), false);
     assert.equal(isLegacyQuotaTab(''), false);
     const parsed = parseQuotaParams({ view: 'quota', tab: 'guardrails', window: '24h', focus: 'slot:shared-slot-1' });
     assert.equal(parsed.scope, 'shared-slot');
@@ -3065,7 +3060,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     const route24h = formatQuotaRoute({ scope: 'shared-slot', window: '24h', pool: 'slot:shared-slot-1' });
     assert.equal(route24h, '?view=quota&tab=slots&window=24h&focus=slot%3Ashared-slot-1');
     assert.equal(parseQuotaRoute(route24h).window, '24h');
-    assert.equal(formatQuotaRoute({ scope: 'models', query: 'alpha' }), '?view=quota&tab=models&q=alpha');
+    assert.equal(formatQuotaRoute({ scope: 'models', query: 'alpha' }), '?view=quota&tab=slots&q=alpha');
 
     const ossOnly = evaluateQuotaRisk(
       {
@@ -3076,12 +3071,12 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
       },
       { nowMs: NOW },
     );
-    assert.deepEqual(ossOnly.scopes.availableFilters, ['shared-slot', 'models']);
+    assert.deepEqual(ossOnly.scopes.availableFilters, ['shared-slot']);
     assert.equal(ossOnly.scopes.sharedSlot, 0);
     assert.equal(ossOnly.scopes.guardrails, 0);
     assert.equal(hasSharedSlotDefault(ossOnly), false);
 
-    // Plain model-kind shared_pool buckets do not trigger the compact Slots default.
+    // Plain model-kind shared_pool buckets are excluded from shared-slot pools and do not trigger the Slots default.
     const plainSharedModel = evaluateQuotaRisk(
       {
         profiles: [
@@ -3091,7 +3086,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
       },
       { nowMs: NOW },
     );
-    assert.equal(plainSharedModel.scopes.sharedSlot, 1);
+    assert.equal(plainSharedModel.scopes.sharedSlot, 0);
     assert.equal(hasSharedSlotDefault(plainSharedModel), false);
 
     // Hidden slot buckets do not trigger the default; visible slot/guardrail buckets do.
@@ -3183,10 +3178,11 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     assert.equal(snapUnavail.pill.gaugeFraction, null);
     assert.equal(snapUnavail.pill.metricLabel, null);
     assert.equal(snapUnavail.pill.headlineText, '\u2014');
-    const unavailKpis = computeSlotScopeKpis(snapUnavail, snapUnavail.buckets, '5m');
-    assert.equal(unavailKpis.statusValue, 'Unavailable', 'all-unavailable slots never report All clear');
-    assert.equal(unavailKpis.statusTone, 'neutral');
-    assert.equal(unavailKpis.hasStale, false, 'fresh partial/unavailable slots are not mislabeled stale');
+    for (const b of snapUnavail.buckets) {
+      const enf = summarizeGuardrailEnforcement(b, evaluateSlotMetrics(b, '5m'));
+      assert.ok(enf.label === 'Unavailable' || enf.label === 'Error', `${b.bucketKey} must report Unavailable/Error, got ${enf.label}`);
+      assert.equal(b.isStale || (b.hasStale5m && b.maxMetric5m === null), false, 'fresh partial/unavailable slots are not mislabeled stale');
+    }
 
     // w1h-only slot (no 5m series or latest point) does not fabricate a fresh 0% 5m reading.
     const w1hOnlySnap = evaluateQuotaRisk(
@@ -3412,10 +3408,12 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     const mergeSnap = evaluateQuotaRisk({ models: [staleLong, freshShort] }, { nowMs: NOW, window: '24h' });
     const bMerge = mergeSnap.buckets[0]!;
     assert.equal(evaluateSlotMetrics(bMerge, '5m').find((e) => e.key === 'input_tps')!.pctOfLevel, 90);
-    const kpi24 = computeSlotScopeKpis(mergeSnap, [bMerge], '24h');
-    assert.equal(kpi24.statusValue, '1 warning', 'live 5m warning is not hidden by 24h average window');
-    assert.equal(kpi24.peakLabel, 'Top vs ceiling (24h avg)');
-    assert.match(kpi24.peakValue, /of ceiling$/);
+    assert.equal(
+      summarizeGuardrailEnforcement(bMerge, evaluateSlotMetrics(bMerge, '5m')).state,
+      'warn',
+      'live 5m warning is not hidden by 24h average window',
+    );
+    assert.equal(evaluateSlotMetrics(bMerge, '24h').find((e) => e.key === 'input_tps')!.pctOfLevel, 4);
 
     for (const metric of ['guardrail', 'pool'] as const) {
       const spec = buildQuotaPlotSpec(mergeSnap, [bMerge], { metric, dim: 'input_tps' });
@@ -4061,8 +4059,8 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.equal(snap.pill.targetUrl, '?view=quota');
     assert.doesNotMatch(snap.pill.targetUrl, /[?&]focus=/);
     // Explicit focus only appears when caller passes pool directly.
-    assert.equal(formatQuotaRoute({ scope: 'all', window: '5m' }), '?view=quota');
-    assert.equal(formatQuotaRoute({ scope: 'all', window: '5m', pool: 'slot:live-1' }), '?view=quota&focus=slot%3Alive-1');
+    assert.equal(formatQuotaRoute({ window: '5m' }), '?view=quota');
+    assert.equal(formatQuotaRoute({ window: '5m', pool: 'slot:live-1' }), '?view=quota&focus=slot%3Alive-1');
   });
 
   it('Item 2: live aligned-5m bin stays fresh while collector is healthy, but expires strictly when collector stalls', () => {
@@ -4165,277 +4163,6 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.doesNotMatch(quotaTs, /#statePrimaryBtn!\.textContent\s*=/);
     assert.doesNotMatch(quotaTs, /#refreshBtn!\.textContent\s*=/);
     assert.doesNotMatch(drawerTs, /#refreshBtn!\.textContent\s*=/);
-  });
-
-  it('task-6418: projects, summarizes & filters model endpoints (rewrites, dropped_from, probe_detail arrow, transient errors, staleInConfig)', async () => {
-    const { projectModelEndpoints, summarizeModelEndpoints, filterModelEndpoints } = await import('../dist/quota_endpoints.js');
-    const snap = evaluateQuotaRisk(
-      {
-        profiles: [
-          { bucket_key: 'alpha:pro', bucket_id: 'pro', display_name: 'Alpha Pro Pool', provider: 'alpha', remaining_fraction: 0.72, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
-          { bucket_key: 'beta:free', bucket_id: 'free', display_name: 'Beta Free', provider: 'beta', no_limit: true, updated_ms: NOW - MIN },
-        ],
-        models: [
-          {
-            id: 'alpha:pro-2',
-            display_name: 'Alpha Pro 2',
-            provider: 'alpha',
-            tier: 'frontier',
-            context_tokens: 1_000_000,
-            available: true,
-            status: 'live',
-            last_error: 'connection dropped by peer',
-            meta: {
-              bucket_key: 'alpha:pro',
-              surface: 'api',
-              in_config: true,
-              aliases: ['pro'],
-              dropped_from: ['alpha:pro-1'],
-              serving_path: 'router/pro-2',
-              aggregate_rpm: 42,
-              aggregate_throttle_pct: 1.5,
-              endpoints: [{ surface: 'api', backing_model: 'pro-2-001', transport: 'grpc' }],
-            },
-          },
-          {
-            id: 'alpha:pro-1',
-            display_name: 'Alpha Pro 1',
-            provider: 'alpha',
-            available: false,
-            status: 'deprecated',
-            meta: { in_config: true, rewrites: ['alpha:pro-2'] },
-          },
-          {
-            id: 'alpha:legacy-arrow',
-            display_name: 'Alpha Legacy Arrow',
-            provider: 'alpha',
-            available: false,
-            status: 'unsupported',
-            probe_detail: 'dropped fallback -> alpha:pro-2',
-            meta: { in_config: false },
-          },
-          {
-            id: 'beta:exhausted-cfg',
-            display_name: 'Beta Exhausted',
-            provider: 'beta',
-            available: false,
-            status: 'exhausted',
-            meta: { bucket_key: 'beta:free', in_config: true },
-          },
-          {
-            id: 'beta:embed',
-            display_name: 'Beta Embed',
-            provider: 'beta',
-            available: false,
-            status: 'non_agent',
-            meta: { in_config: false },
-          },
-        ],
-        routing: { defaultModel: 'alpha:pro-2' },
-      },
-      { nowMs: NOW },
-    );
-
-    const rows = projectModelEndpoints(snap);
-    const byId = new Map(rows.map((r) => [r.model.id, r]));
-    // Transient "connection dropped by peer" must NOT flag a live model as dropped.
-    const pro2 = byId.get('alpha:pro-2')!;
-    assert.equal(pro2.status.kind, 'live');
-    assert.equal(pro2.status.isDropped, false);
-    assert.equal(pro2.bucket?.bucketKey, 'alpha:pro');
-    assert.deepEqual(pro2.model.endpoint?.droppedFrom, ['alpha:pro-1']);
-    assert.equal(pro2.throttleText, '1.5% 429');
-
-    // Explicit rewrites & generic probe_detail arrow both produce dropped status + fallbackTarget.
-    const pro1 = byId.get('alpha:pro-1')!;
-    assert.equal(pro1.status.kind, 'dropped');
-    assert.equal(pro1.status.isDropped, true);
-    assert.equal(pro1.fallbackTarget, 'alpha:pro-2');
-    assert.equal(pro1.staleInConfig, true);
-
-    const legacy = byId.get('alpha:legacy-arrow')!;
-    assert.equal(legacy.status.isDropped, true);
-    assert.equal(legacy.fallbackTarget, 'alpha:pro-2');
-    assert.equal(legacy.staleInConfig, false);
-
-    // Temporarily exhausted configured model stays usable (not excluded) and is not flagged staleInConfig.
-    const exh = byId.get('beta:exhausted-cfg')!;
-    assert.equal(exh.status.kind, 'exhausted');
-    assert.equal(exh.status.isExcluded, false);
-    assert.equal(exh.staleInConfig, false);
-
-    const summary = summarizeModelEndpoints(snap, rows);
-    assert.equal(summary.total, 5);
-    assert.equal(summary.usable, 2);
-    assert.equal(summary.configured, 3);
-    assert.equal(summary.dropped, 2);
-    assert.equal(summary.excluded, 3);
-    assert.equal(summary.unavailableInConfig, 1);
-    assert.equal(summary.freshnessText, '2 / 2 pools fresh');
-
-    // Audit chip filter (excluded + config:yes) matches unavailableInConfig 1:1.
-    const auditRows = filterModelEndpoints(rows, { visibility: 'excluded', query: 'config:yes' });
-    assert.deepEqual(auditRows.map((r) => r.model.id), ['alpha:pro-1']);
-    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'usable' }).map((r) => r.model.id), ['alpha:pro-2', 'beta:exhausted-cfg']);
-    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'usable', query: 'status:dropped' }).map((r) => r.model.id), ['alpha:pro-1', 'alpha:legacy-arrow']);
-    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'all', provider: 'beta' }).map((r) => r.model.id), ['beta:exhausted-cfg', 'beta:embed']);
-  });
-
-  it('task-6418: prefers slot:<slotId> over unmetered/unknown base bucket (even with no_limit), keeps metered pools, and tracks droppedExcluded', async () => {
-    const { projectModelEndpoints, summarizeModelEndpoints } = await import('../dist/quota_endpoints.js');
-    const snap = evaluateQuotaRisk(
-      {
-        profiles: [
-          { bucket_key: 'router:base-unmetered', bucket_id: 'base-unmetered', display_name: 'Base Unmetered', provider: 'router', no_limit: true, updated_ms: NOW - MIN },
-          { bucket_key: 'cli:base-unknown', bucket_id: 'base-unknown', display_name: 'Base Unknown', provider: 'cli', no_limit: false, remaining_fraction: null, updated_ms: NOW - MIN },
-          { bucket_key: 'alpha:metered', bucket_id: 'metered', display_name: 'Alpha Metered Pool', provider: 'alpha', no_limit: false, remaining_fraction: 0.65, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
-          {
-            bucket_key: 'slot:s-warn',
-            bucket_id: 's-warn',
-            display_name: 'shared-slot-warn',
-            provider: 'router',
-            sharing_scope: 'shared_pool',
-            no_limit: false,
-            updated_ms: NOW - 20_000,
-            meta: {
-              poolKind: 'slot',
-              regime: 'shared_guardrail',
-              metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 800, level: 1000, pool: 4000, unit: 'tok/s', shareLimit: 0.25, tsMs: NOW - 20_000 }],
-              guardrail: { slotId: 's-warn', endpointOverloaded: false, updatedMs: NOW - 20_000, dims: {} },
-            },
-          },
-          {
-            bucket_key: 'slot:s-blocked',
-            bucket_id: 's-blocked',
-            display_name: 'shared-slot-blocked',
-            provider: 'router',
-            sharing_scope: 'shared_pool',
-            no_limit: false,
-            updated_ms: NOW - 20_000,
-            meta: {
-              poolKind: 'slot',
-              regime: 'shared_guardrail',
-              metrics5m: [{ id: 'qps', label: 'QPS', usage: 5, level: 4, pool: 16, unit: 'req/s', shareLimit: 0.25, tsMs: NOW - 20_000 }],
-              guardrail: {
-                slotId: 's-blocked',
-                endpointOverloaded: true,
-                updatedMs: NOW - 20_000,
-                dims: { qps: { active: true, blocked: true, tripped: true, usage: 5, limit: 4 } },
-              },
-            },
-          },
-        ],
-        models: [
-          {
-            id: 'router:direct-warn',
-            provider: 'router',
-            available: true,
-            status: 'live',
-            no_limit: true,
-            bucket_id: 'base-unmetered',
-            meta: { bucket_key: 'router:base-unmetered', slot_id: 's-warn', in_config: true },
-          },
-          {
-            id: 'router:direct-blocked',
-            provider: 'router',
-            available: true,
-            status: 'live',
-            no_limit: true,
-            bucket_id: 'base-unmetered',
-            meta: { bucket_key: 'router:base-unmetered', slot_id: 's-blocked', in_config: true },
-          },
-          {
-            id: 'cli:wrapped-warn',
-            provider: 'cli',
-            available: true,
-            status: 'live',
-            no_limit: false,
-            bucket_id: 'base-unknown',
-            meta: { bucket_key: 'cli:base-unknown', slot_id: 's-warn', in_config: true },
-          },
-          {
-            id: 'alpha:metered-with-slot',
-            provider: 'alpha',
-            available: true,
-            status: 'live',
-            no_limit: false,
-            bucket_id: 'metered',
-            meta: { bucket_key: 'alpha:metered', slot_id: 's-warn', in_config: true },
-          },
-          {
-            id: 'router:plain-unmetered',
-            provider: 'router',
-            available: true,
-            status: 'live',
-            no_limit: true,
-            bucket_id: 'base-unmetered',
-            meta: { bucket_key: 'router:base-unmetered' },
-          },
-          {
-            id: 'alpha:dropped-still-available',
-            provider: 'alpha',
-            available: true,
-            status: 'live',
-            meta: { rewrites: ['alpha:metered-with-slot'] },
-          },
-          {
-            id: 'alpha:embed-excluded',
-            provider: 'alpha',
-            available: false,
-            status: 'non_agent',
-          },
-        ],
-      },
-      { nowMs: NOW },
-    );
-
-    const rows = projectModelEndpoints(snap);
-    const byId = new Map(rows.map((r) => [r.model.id, r]));
-
-    // (1) Unmetered base bucket + no_limit: true + slot_id -> warn shared_guardrail slot (not Unmetered / Live).
-    const directWarn = byId.get('router:direct-warn')!;
-    assert.equal(directWarn.bucket?.bucketKey, 'slot:s-warn');
-    assert.equal(directWarn.poolLabel, 'shared-slot-warn');
-    assert.equal(directWarn.headroomMode, 'usage5m');
-    assert.equal(directWarn.headroomPct, 80);
-    assert.equal(directWarn.headroomTone, 'warn');
-    assert.notEqual(directWarn.headroomText, 'Unmetered');
-    assert.equal(directWarn.status.kind, 'low');
-
-    // (1b) Unmetered base bucket + no_limit: true + slot_id -> blocked/danger shared_guardrail slot.
-    const directBlocked = byId.get('router:direct-blocked')!;
-    assert.equal(directBlocked.bucket?.bucketKey, 'slot:s-blocked');
-    assert.equal(directBlocked.headroomMode, 'usage5m');
-    assert.equal(directBlocked.headroomPct, 100);
-    assert.equal(directBlocked.headroomTone, 'danger');
-    assert.ok(directBlocked.status.kind === 'blocked' || directBlocked.status.kind === 'danger', `got ${directBlocked.status.kind}`);
-
-    // (2) Unknown base bucket + no_limit: false + slot_id -> shared_guardrail slot.
-    const wrappedWarn = byId.get('cli:wrapped-warn')!;
-    assert.equal(wrappedWarn.bucket?.bucketKey, 'slot:s-warn');
-    assert.equal(wrappedWarn.poolLabel, 'shared-slot-warn');
-    assert.equal(wrappedWarn.headroomMode, 'usage5m');
-    assert.equal(wrappedWarn.headroomPct, 80);
-    assert.equal(wrappedWarn.status.kind, 'low');
-
-    // (3) Explicit metered windowed_pool bucket is preserved even when slot_id is set.
-    const metered = byId.get('alpha:metered-with-slot')!;
-    assert.equal(metered.bucket?.bucketKey, 'alpha:metered');
-    assert.equal(metered.headroomMode, 'remaining');
-    assert.equal(metered.headroomPct, 65);
-
-    // (4) Plain unmetered model without slot_id remains Unmetered.
-    const plain = byId.get('router:plain-unmetered')!;
-    assert.equal(plain.bucket?.bucketKey, 'router:base-unmetered');
-    assert.equal(plain.headroomMode, 'unmetered');
-    assert.equal(plain.headroomText, 'Unmetered');
-
-    // (5) Available-but-dropped model counts in `dropped` without subtracting from non-dropped `excluded`.
-    const summary = summarizeModelEndpoints(snap, rows);
-    assert.equal(summary.dropped, 1);
-    assert.equal(summary.droppedExcluded, 0);
-    assert.equal(summary.excluded, 1);
-    assert.equal(summary.excluded - summary.droppedExcluded, 1);
   });
 
   it('task-20: Quota Slots omits hidden pools disclosure and Guardrails button, and places window tabs above slot cards', () => {
@@ -5834,42 +5561,40 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
     ]);
   });
 
-  it('projects Quota # search tags and filters model endpoints by #tag tokens (task-317)', async () => {
-    const epMod = await import('../dist/quota_endpoints.js');
-    const tags = epMod.QUOTA_SEARCH_TAGS.map((t: { tag: string }) => t.tag);
-    for (const want of ['healthy', 'configured', 'warn', 'danger', 'stale', 'fallback', 'excluded', 'dropped', 'pool:slot', 'pool:per-user']) {
+  it('projects Quota # search tags and filters shared slots by #tag tokens (task-317)', async () => {
+    const qMod = await import('../dist/quota_query.js');
+    const tags = qMod.QUOTA_SEARCH_TAGS.map((t: { tag: string }) => t.tag);
+    for (const want of ['healthy', 'configured', 'warn', 'danger', 'stale', 'blocked', 'throttled', 'overloaded', 'partial', 'unavailable', 'pool:slot']) {
       assert.ok(tags.includes(want), `missing Quota tag ${want}`);
     }
     const snap = evaluateQuotaRisk(
       {
-        default_model: 'alpha:ok',
+        routing: { defaultModel: 'alpha:ok' },
+        profiles: [
+          { bucket_key: 'slot:alpha-1', bucket_id: 'alpha-1', display_name: 'Alpha Slot 1', provider: 'alpha', sharing_scope: 'shared_pool', updated_ms: NOW - MIN, meta: { poolKind: 'slot', guardrail: { slotId: 'alpha-1', updatedMs: NOW - MIN, dims: { qps: { mine: 0.2, pool: 10, minFloor: 1, shareFraction: 0.1 } } } } },
+          { bucket_key: 'slot:beta-2', bucket_id: 'beta-2', display_name: 'Beta Slot 2', provider: 'beta', sharing_scope: 'shared_pool', updated_ms: NOW - 30 * MIN, meta: { poolKind: 'slot', guardrail: { slotId: 'beta-2', updatedMs: NOW - 30 * MIN, endpointOverloaded: true, dims: { qps: { mine: 0.2, pool: 10, minFloor: 1, shareFraction: 0.1 } } } } },
+          { bucket_key: 'gamma:model-pool', bucket_id: 'model-pool', display_name: 'Gamma Model', provider: 'gamma', sharing_scope: 'shared_pool', remaining_fraction: 0.9, updated_ms: NOW - MIN, meta: { poolKind: 'model' } },
+        ],
         models: [
-          { id: 'alpha:ok', provider: 'alpha', display_name: 'Alpha OK', status: 'available', healthy: true, in_config: true, is_default: true },
-          { id: 'beta:drop', provider: 'beta', display_name: 'Beta Dropped', status: 'unavailable', available: false, healthy: false, in_config: false, probe_detail: 'dropped model' },
-          { id: 'gamma:old', provider: 'gamma', display_name: 'Gamma Old', status: 'deprecated', available: false, healthy: false, in_config: false },
+          { id: 'alpha:ok', provider: 'alpha', display_name: 'Alpha OK', bucket_id: 'alpha-1', status: 'available', meta: { in_config: true, slot_id: 'alpha-1' } },
         ],
       },
       { nowMs: NOW },
     );
-    const rows = epMod.projectModelEndpoints(snap);
-    const okRow = rows.find((r: { model: { id: string } }) => r.model.id === 'alpha:ok')!;
-    const okTags = epMod.collectModelEndpointSearchTags(okRow);
-    assert.ok(okTags.includes('healthy') && okTags.includes('configured') && okTags.includes('provider:alpha'));
+    const okSlot = snap.buckets.find((b: { bucketKey: string }) => b.bucketKey === 'slot:alpha-1')!;
+    const okTags = qMod.collectSlotSearchTags(okSlot);
+    assert.ok(okTags.includes('healthy') && okTags.includes('configured') && okTags.includes('pool:slot') && okTags.includes('provider:alpha'));
     assert.deepEqual(
-      epMod.filterModelEndpoints(rows, { query: '#healthy #configured #provider:alpha' }).map((r: { model: { id: string } }) => r.model.id),
-      ['alpha:ok'],
+      filterQuotaBuckets(snap, { scope: 'shared-slot', query: '#healthy #configured #provider:alpha' }).map((r: { bucket: { bucketKey: string } }) => r.bucket.bucketKey),
+      ['slot:alpha-1'],
     );
     assert.deepEqual(
-      epMod.filterModelEndpoints(rows, { query: '#provider:beta' }).map((r: { model: { id: string } }) => r.model.id),
+      filterQuotaBuckets(snap, { scope: 'shared-slot', query: '#stale #overloaded #provider:beta' }).map((r: { bucket: { bucketKey: string } }) => r.bucket.bucketKey),
+      ['slot:beta-2'],
+    );
+    assert.deepEqual(
+      filterQuotaBuckets(snap, { scope: 'shared-slot', query: '#provider:gamma' }).map((r: { bucket: { bucketKey: string } }) => r.bucket.bucketKey),
       [],
-    );
-    assert.deepEqual(
-      epMod.filterModelEndpoints(rows, { query: '#dropped' }).map((r: { model: { id: string } }) => r.model.id),
-      ['beta:drop'],
-    );
-    assert.deepEqual(
-      epMod.filterModelEndpoints(rows, { query: '#excluded' }).map((r: { model: { id: string } }) => r.model.id).sort(),
-      ['beta:drop', 'gamma:old'],
     );
   });
 
@@ -7036,5 +6761,417 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
     mhv.unmount();
     disposeWb();
     hac.abort();
+  });
+
+  it('task-fw-15c64f614c06084a: hydrates slots_only=1 lazily, merges slot_rollups & meta.series24h, retries errors, and wipes on scope/auth change', async () => {
+    const mkSlotProfile = (id: string, name: string) => ({
+      bucket_key: `slot:${id}`,
+      bucket_id: id,
+      display_name: name,
+      provider: 'router',
+      surface: 'slot',
+      pool_kind: 'slot',
+      sharing_scope: 'shared_pool',
+      updated_ms: NOW - 15_000,
+      constraints: [{
+        kind: 'shared_pool_guardrail',
+        id: 'shared_guardrail',
+        pool_id: id,
+        window_ms: 300_000,
+        sample_ts_ms: NOW - 15_000,
+        require_overload: true,
+        endpoint_overloaded: false,
+        volume_floor_met: false,
+        would_trigger: false,
+        axes: [
+          { axis: 'qps', limit_share: 0.25, min_floor: 1, account_mine: { origin: 'reported', value: 0.5 }, pool_total: { origin: 'reported', value: 20 } },
+          { axis: 'input_tps', limit_share: 0.25, min_floor: 25_000, account_mine: { origin: 'reported', value: 10_000 }, pool_total: { origin: 'reported', value: 200_000 } },
+          { axis: 'output_tps', limit_share: 0.25, min_floor: 500, account_mine: { origin: 'reported', value: 100 }, pool_total: { origin: 'reported', value: 10_000 } },
+        ],
+      }],
+      meta: { slot_id: id, windows: { w5m: { mineRequests: 150, poolRequests: 6000, mineTokensIn: 3_000_000, poolTokensIn: 60_000_000, mineTokensOut: 30_000, poolTokensOut: 3_000_000 } } },
+    });
+    const calls: string[] = [];
+    let failSeries = true;
+    let viewer = 'alice';
+    let seriesGate: ReturnType<typeof mkDeferred<void>> | null = null;
+    const client = mkClient(async (url) => {
+      calls.push(url);
+      if (url.startsWith('/api/quota/summary')) {
+        return {
+          ok: true,
+          default_model: 'router:s1-high',
+          quota_profiles: [
+            mkSlotProfile('s1', `${viewer}-slot-1`),
+            mkProfile({ bucket_key: 'router:prod:shared-m', display_name: 'Shared Model', provider: 'router', sharing_scope: 'shared_pool', remaining_fraction: 0.5, updated_ms: NOW - MIN, meta: { poolKind: 'model' } }),
+          ],
+        };
+      }
+      if (url.startsWith('/api/models/catalog')) {
+        return {
+          default_model: 'router:s1-high',
+          models: [
+            { id: 'router:s1-high', provider: 'router', available: true, meta: { slot_id: 's1' } },
+            { id: 'router:s2-synth', provider: 'router', available: true, meta: { slot_family: 's2', slot_label: 'Synth Slot 2', guardrail_bounds: { status: 'ok', updated_ms: NOW - 15_000 } } },
+          ],
+        };
+      }
+      if (url.startsWith('/api/usage/series')) {
+        if (seriesGate) await seriesGate.promise;
+        if (failSeries) throw new Error('series backend 503');
+        const snapRow = { id: 'snap-1', bucket_key: 'slot:s1', constraint_id: 'shared_guardrail', ts_ms: NOW - 10 * MIN, remaining_fraction: 0.8 };
+        return {
+          ok: true,
+          slots_only: true,
+          quota_profiles: [{
+            bucket_key: 'slot:s1',
+            meta: {
+              slot_id: 's1',
+              series24h: [
+                { tsMs: NOW - 10 * MIN, accountMineQps: 0.4, poolQps: 16, accountMineInTps: 8_000, poolInTps: 160_000, accountMineOutTps: 80, poolOutTps: 8_000 },
+                { tsMs: NOW - 5 * MIN, accountMineQps: 0.5, poolQps: 20, accountMineInTps: 10_000, poolInTps: 200_000, accountMineOutTps: 100, poolOutTps: 10_000 },
+              ],
+              windows: { w1h: { mineRequests: 900, poolRequests: 36_000, mineTokensIn: 18_000_000, poolTokensIn: 360_000_000, mineTokensOut: 180_000, poolTokensOut: 18_000_000 } },
+            },
+          }],
+          quota_snapshots: [snapRow],
+          slot_rollups: [
+            {
+              slot_id: 's1',
+              guardrail_bounds: {
+                status: 'partial',
+                user_source: 'local',
+                endpoint_source: 'remote',
+                updated_ms: NOW - 15_000,
+                bounds: { window_seconds: 300, max_qps: 1, max_qps_share: 0.25, max_input_tps: 25_000, max_input_tps_share: 0.25, max_output_tps: 500, max_output_tps_share: 0.25 },
+                series_24h: [
+                  { ts_ms: NOW - 10 * MIN, mine_qps: 0.4, endpoint_qps: 16, mine_input_tps: 8_000, endpoint_input_tps: 160_000, mine_uncached_input_tps: 400, endpoint_uncached_input_tps: 20_000, mine_output_tps: 80, endpoint_output_tps: 8_000 },
+                  { ts_ms: NOW - 5 * MIN, mine_qps: 0.5, endpoint_qps: 20, mine_input_tps: 10_000, endpoint_input_tps: 200_000, mine_uncached_input_tps: 500, endpoint_uncached_input_tps: 25_000, mine_output_tps: 100, endpoint_output_tps: 10_000 },
+                ],
+              },
+              slot_telemetry: {
+                slot_id: 's1',
+                status: 'ok',
+                series_7d: [
+                  { ts_ms: NOW - 3 * HR, user_requests: 100, pool_requests: 4_000, user_tokens_in: 36_000_000, pool_tokens_in: 720_000_000, user_tokens_out: 360_000, pool_tokens_out: 36_000_000 },
+                  { ts_ms: NOW - 2 * HR, pool_requests: 4_100, pool_tokens_in: 730_000_000, pool_tokens_out: 37_000_000 },
+                  { ts_ms: NOW - HR, user_requests: 120, pool_requests: 4_200, user_tokens_in: 40_000_000, pool_tokens_in: 740_000_000, user_tokens_out: 400_000, pool_tokens_out: 38_000_000 },
+                ],
+              },
+            },
+            {
+              slot_id: 's2',
+              guardrail_bounds: {
+                status: 'ok',
+                updated_ms: NOW - 15_000,
+                series_24h: [
+                  { ts_ms: NOW - 5 * MIN, mine_qps: 0.1, endpoint_qps: 10, mine_input_tps: 1_000, endpoint_input_tps: 100_000, mine_output_tps: 20, endpoint_output_tps: 2_000 },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    }, 'inst_slots_hist');
+
+    const env = mkState();
+    const ac = new AbortController();
+    const reg = createWidgetRegistry({ state: env.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(reg, {
+      now: () => NOW, tickMs: 0, signal: ac.signal, client, offlineCache: null,
+      getStoreId: () => 'default', getViewerUserName: () => viewer,
+    });
+
+    // Pill alone issues 0 /api/usage/series requests (cold non-Quota view safety).
+    const pillH = mkHost();
+    const mp = await reg.mount({ kind: 'models.quota_pill', paneId: 'sh-pill', root: pillH.root, signal: ac.signal });
+    await flush();
+    assert.equal(calls.filter((u) => u.includes('/api/usage/series')).length, 0);
+
+    // Hidden quota view issues 0 /api/usage/series requests until revealed.
+    const viewH = mkHost();
+    let hidden = true;
+    (viewH.root as unknown as { closest: (sel: string) => unknown }).closest = (sel) =>
+      hidden && sel.includes('[hidden]') ? viewH.root : null;
+    const mv = await reg.mount({ kind: 'models.quota', paneId: 'sh-view', root: viewH.root, params: { view: 'quota' }, signal: ac.signal });
+    await flush();
+    assert.equal(calls.filter((u) => u.includes('/api/usage/series')).length, 0);
+
+    // Reveal triggers 1 slots_only=1 fetch; failure records historyError without retry loop.
+    hidden = false;
+    viewH.emit('imp-quota-history-request', { window: '5m', force: false });
+    await flush();
+    assert.deepEqual(calls.filter((u) => u.includes('/api/usage/series')), ['/api/usage/series?window=24h&slots_only=1']);
+    assert.match(String(viewH.el['historyError'] ?? ''), /503/);
+    viewH.emit('imp-quota-history-request', { window: '5m', force: false });
+    await flush();
+    assert.equal(calls.filter((u) => u.includes('/api/usage/series')).length, 1, 'failed fetch must not loop');
+
+    // Forced retry is single-flight and hydrates both slot:s1 and synthesized slot:s2.
+    calls.length = 0;
+    failSeries = false;
+    seriesGate = mkDeferred<void>();
+    viewH.emit('imp-quota-history-request', { window: '5m', force: true });
+    viewH.emit('imp-quota-history-request', { window: '5m', force: false });
+    assert.equal(viewH.el['historyLoading'], true);
+    seriesGate.resolve();
+    seriesGate = null;
+    await flush();
+    assert.deepEqual(calls.filter((u) => u.includes('/api/usage/series')), ['/api/usage/series?window=24h&slots_only=1']);
+    assert.equal(viewH.el['historyLoading'], false);
+    assert.equal(viewH.el['historyError'], '');
+    const s1 = viewH.snap.buckets.find((b) => b.bucketKey === 'slot:s1') as unknown as {
+      slotDetail?: { series5m: unknown[]; series1h: Array<{ mineTokensIn: number | null }> };
+    };
+    const s2 = viewH.snap.buckets.find((b) => b.bucketKey === 'slot:s2') as unknown as {
+      slotDetail?: { series5m: unknown[] };
+    };
+    assert.equal(s1?.slotDetail?.series5m.length, 2);
+    assert.equal(s1?.slotDetail?.series1h.length, 3);
+    assert.equal(s1?.slotDetail?.series1h[1]?.mineTokensIn, null);
+    assert.equal(s2?.slotDetail?.series5m.length, 1);
+
+    // Inspecting a real slot uses slots_only=1 and deduplicates identical quota_snapshots.
+    calls.length = 0;
+    viewH.emit('imp-quota-inspect', { bucketKey: 'slot:s1', window: '5m' });
+    await flush();
+    assert.deepEqual(calls, ['/api/usage/series?window=5m&bucket=slot%3As1&slots_only=1']);
+    assert.equal(viewH.snap.snapshots.length, 1);
+
+    // 5m -> 1h -> 6h -> 24h reuses cached 24h slots_only; 7d fetches 7d slots_only.
+    calls.length = 0;
+    for (const w of ['1h', '6h', '24h'] as const) {
+      viewH.emit('imp-quota-window-change', { window: w });
+      await flush();
+    }
+    assert.equal(calls.filter((u) => u.includes('/api/usage/series')).length, 0);
+    viewH.emit('imp-quota-window-change', { window: '7d' });
+    await flush();
+    assert.deepEqual(calls.filter((u) => u.includes('/api/usage/series')), ['/api/usage/series?window=7d&slots_only=1']);
+
+    // Viewer switch clears prior history and re-fetches under the new scope; authRequired wipes everything.
+    calls.length = 0;
+    viewer = 'bob';
+    mv.setParams({ view: 'quota', window: '7d' });
+    assert.equal(viewH.snap.snapshots.length, 0);
+    await flush();
+    assert.ok(calls.includes('/api/usage/series?window=7d&slots_only=1'));
+    env.sync.value = { ...env.sync.peek(), authRequired: true };
+    assert.equal(viewH.snap.snapshots.length, 0);
+    assert.equal(viewH.snap.buckets.length, 0);
+
+    mv.unmount();
+    mp.unmount();
+    ac.abort();
+  });
+});
+
+describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c06084a)', () => {
+  it('excludes non-slot shared_pool model profiles, normalizes legacy models routes, and round-trips plot params', async () => {
+    const schemaMod = await import('../dist/quota_schema.js');
+    const snap = evaluateQuotaRisk(
+      {
+        profiles: [
+          ...([1, 2, 3, 4] as const).map((i) => ({
+            bucket_key: `slot:pool-slot-${i}`,
+            bucket_id: `pool-slot-${i}`,
+            display_name: `pool-slot-${i}`,
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: { poolKind: 'slot', guardrail: { slotId: `pool-slot-${i}`, updatedMs: NOW - MIN, dims: {} } },
+          })),
+          { bucket_key: 'prov:prod:shared-budget', display_name: 'Shared Budget', provider: 'prov', sharing_scope: 'shared_pool', remaining_fraction: 0.7, updated_ms: NOW - MIN, meta: { poolKind: 'model' } },
+          { bucket_key: 'prov:prod:shared-rate', display_name: 'Shared Rate', provider: 'prov', sharing_scope: 'shared_pool', pool_kind: 'model', updated_ms: NOW - MIN, constraints: [{ kind: 'rate_limit', id: 'rpm', axes: [] }] },
+          { bucket_key: 'prov:prod:iso', display_name: 'Isolated Model', provider: 'prov', sharing_scope: 'isolated', remaining_fraction: 0.9, updated_ms: NOW - MIN, meta: { poolKind: 'model' } },
+        ],
+        models: [
+          { id: 'router:slot-1-m', provider: 'router', available: true, status: 'live', meta: { slot_id: 'pool-slot-1', in_config: true } },
+          { id: 'prov:other-m', provider: 'prov', available: true, status: 'live', meta: { bucket_key: 'prov:prod:shared-budget' } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(snap.scopes.sharedSlot, 4);
+    assert.equal(snap.scopes.perUser, 3);
+    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot']);
+    const slotKeys = filterQuotaBuckets(snap, { scope: 'shared-slot' }).map((r) => r.bucket.bucketKey).sort();
+    assert.deepEqual(slotKeys, ['slot:pool-slot-1', 'slot:pool-slot-2', 'slot:pool-slot-3', 'slot:pool-slot-4']);
+
+    // Omnibox ? lists only shared-slot buckets while /model keeps all models selectable.
+    const omni = createModelsOmniboxProvider(() => snap);
+    const ac = new AbortController();
+    const qItems = omni.query({ trigger: '?', query: '', signal: ac.signal });
+    const bucketIds = qItems.filter((i) => i.id.startsWith('models.bucket:')).map((i) => i.id).sort();
+    assert.deepEqual(bucketIds, slotKeys.map((k) => `models.bucket:${k}`));
+    const mItems = omni.query({ trigger: '/', query: 'model', signal: ac.signal });
+    assert.ok(mItems.some((i) => i.label === '/model prov:other-m'));
+
+    // Legacy tab/scope=models normalize to shared-slot; plot params round-trip cleanly.
+    for (const raw of ['models', 'model', 'endpoints', 'endpoint']) {
+      assert.equal(schemaMod.isLegacyQuotaTab(raw), true, raw);
+      assert.equal(schemaMod.normalizeScopeFilter(raw), 'shared-slot', raw);
+    }
+    assert.deepEqual(parseQuotaRoute('?view=quota&tab=models&q=slot-2'), { scope: 'shared-slot', query: 'slot-2' });
+    assert.deepEqual(parseQuotaRoute('?view=quota&scope=models'), { scope: 'shared-slot' });
+    assert.equal(
+      formatQuotaRoute({ scope: 'shared-slot', window: '5m', metric: 'input_tps', series: 'guardrail', slot: '' } as never),
+      '?view=quota&tab=slots',
+    );
+    const richUrl = formatQuotaRoute({
+      scope: 'shared-slot',
+      window: '7d',
+      metric: 'uncached_input_tps',
+      series: 'mine',
+      slot: 'slot:pool-slot-2',
+    } as never);
+    assert.equal(richUrl, '?view=quota&tab=slots&window=7d&metric=uncached_input_tps&series=mine&slot=slot%3Apool-slot-2');
+    assert.deepEqual(parseQuotaRoute(richUrl), {
+      scope: 'shared-slot',
+      window: '7d',
+      metric: 'uncached_input_tps',
+      series: 'mine',
+      slot: 'slot:pool-slot-2',
+    });
+  });
+
+  it('preserves meta.series24h without faking 0s and builds lossless gapMs slot plots across windows, dims, and modes', () => {
+    const merged = mergeBucketHistoryDetails(
+      { bucket_key: 'slot:a', meta: { slot_id: 'a', windows: { w5m: { mineRequests: 9 } } } },
+      {
+        bucket_key: 'slot:a',
+        meta: {
+          series24h: [
+            { tsMs: NOW - 15 * MIN, accountMineQps: 0.5, poolQps: 20, accountMineInTps: 10_000, poolInTps: 200_000, accountMineOutTps: 100, poolOutTps: 10_000 },
+            { tsMs: NOW - 10 * MIN, accountMineQps: null, poolQps: 20, accountMineInTps: null, poolInTps: 200_000, accountMineOutTps: null, poolOutTps: 10_000 },
+            { tsMs: NOW - 5 * MIN, accountMineQps: 1.0, poolQps: 20, accountMineInTps: 20_000, poolInTps: 200_000, accountMineOutTps: 200, poolOutTps: 10_000 },
+          ],
+          windows: { w5m: { mineRequests: 1 }, w24h: { mineRequests: 99 } },
+        },
+      },
+    );
+    const mMeta = merged['meta'] as Record<string, unknown>;
+    assert.equal((mMeta['series24h'] as unknown[])?.length, 3);
+    assert.deepEqual(mMeta['windows'], { w5m: { mineRequests: 9 }, w24h: { mineRequests: 99 } });
+
+    const nullSnap = rawEvaluateQuotaRisk(
+      {
+        profiles: [{
+          bucket_key: 'slot:a',
+          bucket_id: 'a',
+          display_name: 'Slot A',
+          provider: 'router',
+          pool_kind: 'slot',
+          sharing_scope: 'shared_pool',
+          updated_ms: NOW - MIN,
+          constraints: [{
+            kind: 'shared_pool_guardrail',
+            id: 'g',
+            pool_id: 'a',
+            window_ms: 300_000,
+            sample_ts_ms: NOW - MIN,
+            axes: [
+              { axis: 'qps', limit_share: 0.25, min_floor: 1, account_mine: { origin: 'reported', value: 1 }, pool_total: { origin: 'reported', value: 20 } },
+              { axis: 'input_tps', limit_share: 0.25, min_floor: 5_000, account_mine: { origin: 'reported', value: 20_000 }, pool_total: { origin: 'reported', value: 200_000 } },
+              { axis: 'output_tps', limit_share: 0.25, min_floor: 500, account_mine: { origin: 'reported', value: 200 }, pool_total: { origin: 'reported', value: 10_000 } },
+            ],
+          }],
+          meta: mMeta,
+        }],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+    const slotA = nullSnap.visibleBuckets[0]!;
+    assert.equal(slotA.slotDetail?.series5m[1]?.mineInTps, null, 'missing accountMineInTps must stay null, never 0');
+    const aPlot = buildQuotaPlotSpec(nullSnap, [slotA], { metric: 'guardrail', dim: 'input_tps', strictPct: true, strictDim: true } as never)!;
+    assert.equal(aPlot.pointCount, 2, 'null sample must be omitted rather than plotted as 0');
+    assert.equal(aPlot.marks[0]?.gapMs, 450_000);
+    assert.equal(aPlot.y.unit, '%');
+    assert.equal(
+      buildQuotaPlotSpec(nullSnap, [slotA], { metric: 'guardrail', dim: 'uncached_input_tps', strictDim: true, strictMetric: true } as never),
+      null,
+      'strictDim must return null when selected metric has 0 points',
+    );
+
+    // 4 slots x 288 5m points (24h) stay lossless with gapMs=450_000; 7d hourly omits missing hour with gapMs=5_400_000.
+    const mkRichModel = (i: number) => ({
+      id: `router:slot-${i}`,
+      provider: 'router',
+      available: true,
+      meta: {
+        slot_family: `slot-${i}`,
+        slot_label: `Slot ${i}`,
+        guardrail_bounds: {
+          status: 'ok',
+          updated_ms: NOW - MIN,
+          bounds: { window_seconds: 300, max_qps: 1, max_qps_share: 0.25, max_input_tps: 25_000, max_input_tps_share: 0.25, max_output_tps: 500, max_output_tps_share: 0.25 },
+          series_24h: Array.from({ length: 288 }, (_, k) => ({
+            ts_ms: NOW - (287 - k) * 5 * MIN,
+            mine_qps: 0.2 * i,
+            endpoint_qps: 20,
+            mine_input_tps: 10_000 * i,
+            endpoint_input_tps: 400_000,
+            mine_uncached_input_tps: 1_000 * i,
+            endpoint_uncached_input_tps: 100_000,
+            mine_output_tps: 100 * i,
+            endpoint_output_tps: 10_000,
+          })),
+        },
+        slot_telemetry: {
+          slot_id: `slot-${i}`,
+          status: 'ok',
+          series_7d: Array.from({ length: 168 }, (_, k) => ({
+            ts_ms: NOW - (167 - k) * HR,
+            ...(k === 12 ? {} : {
+              user_requests: 360 * i,
+              user_tokens_in: 36_000_000 * i,
+              user_tokens_uncached_in: 3_600_000 * i,
+              user_tokens_out: 360_000 * i,
+            }),
+            pool_requests: 36_000,
+            pool_tokens_in: 1_440_000_000,
+            pool_orig_prefill_tokens: 1_000_000_000,
+            pool_cache_hit_tokens: 640_000_000,
+            pool_tokens_out: 36_000_000,
+          })),
+        },
+      },
+    });
+    const models = [1, 2, 3, 4].map(mkRichModel);
+    const snap24 = evaluateQuotaRisk({ models }, { nowMs: NOW, window: '24h' });
+    const p24 = buildQuotaPlotSpec(snap24, snap24.visibleBuckets, { metric: 'guardrail', dim: 'input_tps' })!;
+    assert.equal(p24.pointCount, 4 * 288);
+    assert.equal(p24.marks[0]?.gapMs, 450_000);
+    const pMineAll = buildQuotaPlotSpec(snap24, snap24.visibleBuckets, { metric: 'mine', dim: 'qps' } as never)!;
+    assert.equal(pMineAll.metric, 'mine');
+    assert.equal(pMineAll.y.unit, 'req/s');
+    const pMineOne = buildQuotaPlotSpec(snap24, [snap24.visibleBuckets[0]!], { metric: 'mine', dim: 'input_tps' } as never)!;
+    assert.equal(pMineOne.marks.length, 2, 'single-slot mine includes Your rate + Guardrail ceiling');
+    const pPoolOne = buildQuotaPlotSpec(snap24, [snap24.visibleBuckets[0]!], { metric: 'pool', dim: 'input_tps' })!;
+    assert.equal(pPoolOne.marks.length, 3, 'single-slot pool includes Pool + Threshold + Your rate');
+
+    const snap7d = evaluateQuotaRisk({ models }, { nowMs: NOW, window: '7d' });
+    const p7d = buildQuotaPlotSpec(snap7d, snap7d.visibleBuckets, { metric: 'guardrail', dim: 'uncached_input_tps' })!;
+    assert.equal(p7d.pointCount, 4 * 167, 'missing hour index 12 omitted for all 4 slots');
+    assert.equal(p7d.marks[0]?.gapMs, 5_400_000);
+    const p7dPool = buildQuotaPlotSpec(snap7d, snap7d.visibleBuckets, { metric: 'pool', dim: 'input_tps' })!;
+    assert.equal(p7dPool.pointCount, 4 * 168);
+
+    // 1-point snapshot-only slot on default 5m window uses 1h lookback and returns pointCount=1.
+    const snapOnly = rawEvaluateQuotaRisk(
+      {
+        profiles: [{
+          bucket_key: 'slot:snap', bucket_id: 'snap', display_name: 'Snap Slot', provider: 'router',
+          pool_kind: 'slot', sharing_scope: 'shared_pool', updated_ms: NOW - MIN,
+          constraints: [{ kind: 'shared_pool_guardrail', id: 'g', pool_id: 'snap', window_ms: 300_000, axes: [] }],
+        }],
+        snapshots: [{ bucket_key: 'slot:snap', constraint_id: 'g', ts_ms: NOW - 20 * MIN, remaining_fraction: 0.75 }],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+    const pSnap = buildQuotaPlotSpec(snapOnly, snapOnly.visibleBuckets, { metric: 'guardrail' })!;
+    assert.equal(pSnap.metric, 'remaining');
+    assert.equal(pSnap.pointCount, 1);
   });
 });

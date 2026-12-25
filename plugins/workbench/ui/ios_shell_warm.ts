@@ -15,25 +15,25 @@ import { notifyOfflineCacheMemoryWarning } from './offline_cache';
 export const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 export const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
 export const SWITCHER_CAPABILITY = 'switcher.v1';
-export const INSETS_CAPABILITY = 'insets.v1';
+const INSETS_CAPABILITY = 'insets.v1';
 
-export const MAX_WARM_ASSETS = 512;
+const MAX_WARM_ASSETS = 512;
 export const MAX_WARM_ASSET_BYTES = 2 * 1024 * 1024;
-export const MAX_WARM_DECODED_BYTES = 32 * 1024 * 1024;
-export const MAX_WARM_TRANSFER_BYTES = 16 * 1024 * 1024;
-export const MAX_WARM_EXPENSIVE_TRANSFER_BYTES = 8 * 1024 * 1024;
-export const WARM_CONCURRENCY = 4;
-export const WARM_EXPENSIVE_CONCURRENCY = 2;
-export const WARM_IDLE_DELAY_MS = 1_500;
-export const WARM_RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1_000;
-export const WARM_DEBOUNCE_MS = 10_000;
-export const WARM_COOLDOWN_MS = 30_000;
-export const WARM_BACKOFF_BASE_MS = 30_000;
-export const WARM_BACKOFF_MAX_MS = 15 * 60 * 1_000;
-export const MAX_QUEUED_OUTBOX_COUNT = 10_000;
-export const QUEUED_COUNT_DEBOUNCE_MS = 250;
+const MAX_WARM_DECODED_BYTES = 32 * 1024 * 1024;
+const MAX_WARM_TRANSFER_BYTES = 16 * 1024 * 1024;
+const MAX_WARM_EXPENSIVE_TRANSFER_BYTES = 8 * 1024 * 1024;
+const WARM_CONCURRENCY = 4;
+const WARM_EXPENSIVE_CONCURRENCY = 2;
+const WARM_IDLE_DELAY_MS = 1_500;
+const WARM_RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+const WARM_DEBOUNCE_MS = 10_000;
+const WARM_COOLDOWN_MS = 30_000;
+const WARM_BACKOFF_BASE_MS = 30_000;
+const WARM_BACKOFF_MAX_MS = 15 * 60 * 1_000;
+const MAX_QUEUED_OUTBOX_COUNT = 10_000;
+const QUEUED_COUNT_DEBOUNCE_MS = 250;
 export const SSE_PAUSE_GRACE_MS = 1_500;
-export const SESSION_REFRESH_LEEWAY_MS = 60_000;
+const SESSION_REFRESH_LEEWAY_MS = 60_000;
 
 const OPTIONAL_SHELL_RESERVE_BYTES = 64 * 1024;
 const MAX_BUFFERED_DEEP_LINKS = 8;
@@ -270,7 +270,7 @@ export function collectWarmAssets(
 }
 
 /** Validates HTTP status, response type, cacheability headers, MIME, and declared Content-Length. */
-export function validateWarmResponse(res: Response, expectHtml: boolean): string | null {
+function validateWarmResponse(res: Response, expectHtml: boolean): string | null {
   if (res.redirected || res.type === 'opaqueredirect') return 'redirect';
   if (res.status !== 200) return `http_${res.status}`;
   if (res.type !== 'basic' && res.type !== 'default') return 'bad_response_type';
@@ -291,7 +291,7 @@ export function validateWarmResponse(res: Response, expectHtml: boolean): string
 }
 
 /** Extracts `<meta name content>` pairs from `<head>` without invoking HTML DOM sinks. */
-export function parseShellHeadMeta(html: string): ReadonlyMap<string, string> | null {
+function parseShellHeadMeta(html: string): ReadonlyMap<string, string> | null {
   const headMatch = /<head(?:\s[^>]*)?>([\s\S]*?)<\/head\s*>/i.exec(html);
   if (!headMatch) return null;
   const cleaned = headMatch[1]!
@@ -318,7 +318,7 @@ export function parseShellHeadMeta(html: string): ReadonlyMap<string, string> | 
 }
 
 /** Verifies `/shell.html?v=<ver>` `<meta>` identity tags against the expected instance & manifest. */
-export function verifyShellHtml(
+function verifyShellHtml(
   html: string,
   expected: { readonly instanceId: string; readonly uiVersion: string; readonly assetManifestHash: string },
 ): string | null {
@@ -1024,7 +1024,7 @@ export function createSingleFlightRefresh(fn: () => Promise<boolean>): () => Pro
 }
 
 /** Applies `SafeInsets` to `--imp-inset-{top,right,bottom,left,kb}` only when a value changed. */
-export function applySafeInsets(
+function applySafeInsets(
   style: { getPropertyValue(k: string): string; setProperty(k: string, v: string): void } | null | undefined,
   insets: SafeInsets,
 ): boolean {
@@ -1055,7 +1055,7 @@ export interface DeepLinkPatch {
 }
 
 /** Validates a native deep-link route into a domain-free Workbench param patch (alias/fallback resolved by page registry). */
-export function resolveDeepLinkPatch(route: DeepLinkRoute): DeepLinkPatch | null {
+function resolveDeepLinkPatch(route: DeepLinkRoute): DeepLinkPatch | null {
   if (!route || typeof route.view !== 'string') return null;
   const view = route.view.trim().toLowerCase();
   if (!PAGE_ID_RE.test(view)) return null;

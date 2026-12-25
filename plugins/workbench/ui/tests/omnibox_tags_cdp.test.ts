@@ -659,7 +659,7 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     }
     await replaceOmniInput('#configured');
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`new URLSearchParams(location.search).get('q') === '#configured' && new URLSearchParams(location.search).get('tab') === 'models'`, 'quota ?tab=models&q=#configured');
+    await waitFor(`new URLSearchParams(location.search).get('q') === '#configured' && new URLSearchParams(location.search).get('tab') === 'slots'`, 'quota ?tab=slots&q=#configured');
     await ev('document.querySelector(\'[data-action="clear-active-filter"][data-scope-id="quota"]\')?.click();');
     await waitFor(`!new URLSearchParams(location.search).get('q')`, 'quota filter cleared');
 

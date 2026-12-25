@@ -15,7 +15,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let uiBundleManager: UIBundleManager
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
-    private let escapeButton = UIButton(type: .system)
     private lazy var ssoController = SSOAuthController(presenter: self)
     private var instanceManager: InstanceViewManager!
     private var demoController: EmbeddedDemoController!
@@ -195,39 +194,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneBContainer.isHidden = true
         view.addSubview(zoneBContainer)
 
-        // Non-spoofable native left-edge swipe returning straight to Zone A (§4.4).
+        // Non-spoofable native left-edge swipe returning straight to Zone A (§4.4),
+        // complementing Workbench's inline `Switch server` topbar action (`ImpHost.openInstanceSwitcher`)
+        // without floating native chrome over topbar buttons.
         let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEscapeEdgePan(_:)))
         edgePan.edges = .left
         zoneBContainer.addGestureRecognizer(edgePan)
 
-        // Compact, always-reachable native escape-hatch control (44x44pt minimum hit target).
-        var btnConfig = UIButton.Configuration.plain()
-        btnConfig.image = UIImage(systemName: "server.rack")
-        btnConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        btnConfig.baseForegroundColor = .label
-        btnConfig.background.visualEffect = UIBlurEffect(style: .systemThinMaterial)
-        btnConfig.background.cornerRadius = 22
-        btnConfig.background.strokeColor = UIColor.separator
-        btnConfig.background.strokeWidth = 0.5
-        escapeButton.configuration = btnConfig
-        escapeButton.translatesAutoresizingMaskIntoConstraints = false
-        escapeButton.accessibilityLabel = "Servers and safety menu"
-        escapeButton.accessibilityHint = "Switch servers, report an issue, or disconnect from this server."
-        escapeButton.isHidden = true
-        escapeButton.addTarget(self, action: #selector(didTapEscapeHatch), for: .touchUpInside)
-        view.addSubview(escapeButton)
-
-        let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             zoneBContainer.topAnchor.constraint(equalTo: view.topAnchor),
             zoneBContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             zoneBContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             zoneBContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            escapeButton.topAnchor.constraint(equalTo: guide.topAnchor, constant: 6),
-            escapeButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -8),
-            escapeButton.widthAnchor.constraint(equalToConstant: 44),
-            escapeButton.heightAnchor.constraint(equalToConstant: 44),
         ])
     }
 
@@ -323,9 +301,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func showZoneB() {
         zoneBContainer.isHidden = false
-        escapeButton.isHidden = false
         view.bringSubviewToFront(zoneBContainer)
-        view.bringSubviewToFront(escapeButton)
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
     }
@@ -347,7 +323,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func hideZoneBContainer() {
         zoneBContainer.isHidden = true
-        escapeButton.isHidden = true
         zoneAWebView.accessibilityElementsHidden = false
         updateZoneAInsets(currentSafeInsets())
     }
@@ -485,43 +460,20 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
-    @objc private func didTapEscapeHatch() {
-        if demoController.isActive {
-            presentDemoEscapeSheet()
-            return
-        }
-        guard let pairingId = instanceManager.activePairingId else {
-            showZoneA()
-            return
-        }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let registry = try? await self.coordinator.currentRegistry()
-            let instance = registry?.instance(forPairingId: pairingId)
-            let sheet = UIAlertController(
-                title: instance?.effectiveDisplayName ?? "Impromptu",
-                message: instance?.baseURL,
-                preferredStyle: .actionSheet
-            )
-            sheet.addAction(UIAlertAction(title: "Switch Server", style: .default) { [weak self] _ in
-                self?.showZoneA()
-            })
-            sheet.addAction(UIAlertAction(title: "Report Content / Issue", style: .default) { [weak self] _ in
-                self?.promptEscapeHatchReport(pairingId: pairingId, baseURL: instance?.baseURL)
-            })
-            sheet.addAction(UIAlertAction(title: "Disconnect & Revoke", style: .destructive) { [weak self] _ in
-                self?.confirmDisconnect(pairingId: pairingId, queuedCount: instance?.queuedOutboxCount ?? 0)
-            })
-            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            self.configurePopover(sheet, sourceView: self.escapeButton)
-            self.present(sheet, animated: true)
-        }
+    override func accessibilityPerformEscape() -> Bool {
+        guard !zoneBContainer.isHidden else { return false }
+        showZoneA()
+        return true
     }
 
     private func presentDemoEscapeSheet() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.demoController.isActive,
+                  self.presentedViewController == nil else { return }
             let bundleStatus = await self.uiBundleManager.status()
+            guard self.demoController.isActive,
+                  self.presentedViewController == nil else { return }
             let sourceLabel = bundleStatus.activeSource == .hotReload ? "Live UI" : "Bundled UI"
             let sheet = UIAlertController(
                 title: "Demo Workspace",
@@ -558,7 +510,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 self?.showZoneA()
             })
             sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            self.configurePopover(sheet, sourceView: self.escapeButton)
+            self.configurePopover(sheet, sourceView: self.view)
             self.present(sheet, animated: true)
         }
     }
@@ -591,46 +543,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             await demoController.hotReloadActiveBundle(expectedVersion: result.status.activeVersion)
         }
         return result
-    }
-
-    private func promptEscapeHatchReport(pairingId: String, baseURL: String?) {
-        let alert = UIAlertController(
-            title: "Report Content or Issue",
-            message: "Describe the issue. You can share the report locally or submit it to this server.",
-            preferredStyle: .alert
-        )
-        alert.addTextField { field in
-            field.placeholder = "Brief summary"
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Continue", style: .default) { [weak self] _ in
-            guard let self,
-                  let text = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else { return }
-            Task { @MainActor in
-                _ = await self.presentReportIssue(pairingId: pairingId, baseURL: baseURL, summary: text)
-            }
-        })
-        present(alert, animated: true)
-    }
-
-    private func confirmDisconnect(pairingId: String, queuedCount: Int) {
-        let detail = queuedCount > 0
-            ? "This revokes this device, deletes all cached data, and discards \(queuedCount) unsent offline item(s) and any local drafts."
-            : "This revokes this device and deletes all local credentials, cached data, and drafts for this server."
-        let alert = UIAlertController(title: "Disconnect & Revoke?", message: detail, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Disconnect", style: .destructive) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                if let result = try? await self.coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: true) {
-                    await self.clearStalePairedHostUIBundleManifest(remaining: result.registry)
-                    self.showZoneA()
-                    await self.emitRegistryUpdated(result.registry)
-                }
-            }
-        })
-        present(alert, animated: true)
     }
 
     // MARK: - Zone A Bridge (impZoneA)
@@ -758,9 +670,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case .demoOpen:
             cancelActiveOpen(advanceToken: true)
             instanceManager.deactivateActiveSlot()
+            demoController.updateInsets(currentSafeInsets())
             let reply = await demoController.open()
             if reply.objectValue?["state"]?.stringValue == "opened" {
-                demoController.updateInsets(currentSafeInsets())
                 showZoneB()
             }
             return reply
@@ -1332,6 +1244,23 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    func embeddedDemoOpenExternal(_ url: URL) async -> Bool {
+        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString) else { return false }
+        return await presentExternalURL(safe)
+    }
+
+    func embeddedDemoShareOut(title: String?, text: String?, url: URL?) async -> Bool {
+        await shareOut(title: title, text: text, url: url)
+    }
+
+    func embeddedDemoTriggerHaptic(_ kind: HapticKind) {
+        triggerNativeHaptic(kind)
+    }
+
+    func embeddedDemoDidRequestSwitcher() {
+        presentDemoEscapeSheet()
+    }
+
     func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus) {
         emitZoneAEvent(.uiBundleUpdated(status: status))
     }
@@ -1343,6 +1272,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, shareOutTitle title: String?, text: String?, url: URL?) async -> Bool {
+        await shareOut(title: title, text: text, url: url)
+    }
+
+    func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind) {
+        triggerNativeHaptic(kind)
+    }
+
+    private func shareOut(title: String?, text: String?, url: URL?) async -> Bool {
         var items: [Any] = []
         if let text, !text.isEmpty {
             items.append(text)
@@ -1356,7 +1293,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         return await presentShareSheet(items: items)
     }
 
-    func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind) {
+    private func triggerNativeHaptic(_ kind: HapticKind) {
         switch kind {
         case .selection:
             UISelectionFeedbackGenerator().selectionChanged()
@@ -1535,7 +1472,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if let popover = controller.popoverPresentationController {
             popover.sourceView = sourceView
             popover.sourceRect = CGRect(x: sourceView.bounds.midX, y: sourceView.bounds.midY, width: 1, height: 1)
-            popover.permittedArrowDirections = sourceView === escapeButton ? [.up, .right] : []
+            popover.permittedArrowDirections = []
         }
     }
 }

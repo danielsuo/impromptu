@@ -8,6 +8,8 @@ import type { ChromeIndicator, ChromeSlotContribution } from './topbar';
 export const MAX_PAGE_ID_LEN = 32;
 export const MAX_PAGES_PER_PLUGIN = 8;
 export const MAX_ALIASES_PER_PAGE = 8;
+export const MAX_AUX_VIEWS_PER_PAGE = 4;
+export const MAX_AUX_VIEW_ROWS = 5;
 export const MAX_PARAMS_PER_PAGE = 16;
 export const SETTINGS_PAGE_ID = 'settings' as const;
 export const DRAFTS_PAGE_ID = 'drafts' as const;
@@ -21,6 +23,46 @@ const PERSIST_KEY_RE = /^[a-z][a-z0-9._-]{0,63}$/;
 const TABLE_IDENT_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const WIDGET_SEG_RE = /^[a-z][a-z0-9_-]{0,62}$/;
 const PLUGIN_IDENT_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const frz = Object.freeze;
+const isArr = Array.isArray;
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
+const intIn = (v: unknown, lo: number, hi: number): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= lo && v <= hi;
+const stripUndef = <T extends object>(o: T): T => {
+  const r: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(o)) if (v !== undefined) r[k] = v;
+  return r as T;
+};
+const AUX_CTXS: ReadonlySet<string> = new Set(['hover', 'glance', 'inline']);
+const AUX_KEY_RE = /^(?!(?:ui\/|assets\/)?dist\/)[a-zA-Z0-9._/-]+\.json$/;
+const AUX_CAP_RE = /^(?:ui\.read|state\.read(?::[a-z0-9_*:-]+)?)$/;
+const PROTO_RE = /^(?:__proto__|prototype|constructor|toString|valueOf|hasOwnProperty)$/;
+const P_VIEW = 'imp.view@1', P_DOC = 'imp.doc@1', P_MOD = 'imp.module@1';
+const okSegs = (r: string): boolean =>
+  r.split('/').every((s) => Boolean(s) && !s.startsWith('.') && !PROTO_RE.test(s));
+const okAuxKey = (r: string): boolean => r.length > 0 && r.length <= 160 && AUX_KEY_RE.test(r) && okSegs(r);
+const okAuxRef = (r: unknown): r is string =>
+  isStr(r) && (r.startsWith('ui/') || r.startsWith('assets/')) && !r.startsWith('assets/ui/dist/') && okAuxKey(r);
+
+function okAuxUrl(p: string, r: unknown, ref?: string, cl?: ImpClient): r is string {
+  if (!isStr(r) || r.length > 260 || r.includes('..') || r.includes('://')) return false;
+  const rel = assetUrlRel(p, r, cl, false);
+  if (!rel || !okAuxKey(rel)) return false;
+  return ref === undefined || rel === ref || (ref.startsWith('assets/') && rel === ref.slice(7));
+}
+
+export function isReadOnlyAuxCapability(cap: string, tainted = false): boolean {
+  return AUX_CAP_RE.test(cap) && !(tainted && cap.endsWith(':*'));
+}
+
+/** Returns the declared `aux_views` entry for `context` on `page` (or `undefined` when omitted). */
+export function resolvePageAuxView(
+  page: WorkbenchPageDescriptor | undefined,
+  context: WorkbenchAuxViewContext,
+): WorkbenchPageAuxViewDescriptor | undefined {
+  return page?.auxViews.find((a) => a.contexts.includes(context));
+}
 
 const RESERVED_PARAM_KEYS: ReadonlySet<string> = new Set(['view', 'layout', 'token']);
 export const SHELL_RESERVED_PAGE_IDS: ReadonlySet<string> = new Set([
@@ -51,6 +93,66 @@ export const SHELL_RESERVED_SLASH_TRIGGERS: ReadonlySet<string> = new Set([
 export type WorkbenchPageNav = 'primary' | 'actions' | 'none';
 export type WorkbenchPageMode = 'module' | 'frame';
 export type WorkbenchPageLayout = 'pane' | 'split';
+export type WorkbenchAuxViewContext = 'hover' | 'glance' | 'inline';
+export type WorkbenchAuxViewParadigm = 'imp.view@1' | 'imp.doc@1' | 'imp.module@1';
+export type WorkbenchAuxViewSizeSlot = 'sm' | 'md';
+export type WorkbenchAuxTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface WorkbenchPageAuxViewDescriptor {
+  readonly id: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly contexts: readonly WorkbenchAuxViewContext[];
+  readonly paradigm: WorkbenchAuxViewParadigm;
+  readonly block?: string;
+  readonly specRef?: string;
+  readonly specUrl?: string;
+  readonly sizeSlot: WorkbenchAuxViewSizeSlot;
+  readonly maxRows: number;
+  readonly capabilities: readonly string[];
+  readonly tainted: boolean;
+}
+
+export interface WorkbenchAuxViewRowData {
+  readonly key: string;
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly value?: string;
+  readonly badge?: string;
+  readonly tone?: WorkbenchAuxTone;
+  readonly meterPct?: number | null;
+  readonly params?: Readonly<Record<string, string>>;
+  readonly onActivate?: () => void;
+}
+
+export interface WorkbenchAuxViewSnapshot {
+  readonly state?: 'ready' | 'loading' | 'empty' | 'offline' | 'error';
+  readonly title?: string;
+  readonly badge?: string;
+  readonly badgeTone?: WorkbenchAuxTone;
+  readonly kpi?: string;
+  readonly kpiTone?: 'ok' | 'warn' | 'danger';
+  readonly sub?: string;
+  readonly rows?: readonly WorkbenchAuxViewRowData[];
+  readonly totalRows?: number;
+  readonly emptyText?: string;
+  readonly meta?: string;
+  readonly actionLabel?: string;
+  readonly actionParams?: Readonly<Record<string, string>>;
+  readonly hideFooter?: boolean;
+}
+
+export interface WorkbenchAuxRenderContext {
+  readonly context: WorkbenchAuxViewContext;
+  readonly page: WorkbenchPageDescriptor;
+  readonly aux: WorkbenchPageAuxViewDescriptor;
+  readonly signal: AbortSignal;
+  readonly close: () => void;
+  readonly navigate: (params?: Readonly<Record<string, string>>) => void;
+  /** Pushes a reactive snapshot into the host's uniform `[data-imp-aux]` `preserveDom` surface. */
+  readonly update: (snapshot: WorkbenchAuxViewSnapshot | null) => void;
+  readonly readOnly: boolean;
+}
 
 export interface WorkbenchPageSplitDescriptor {
   readonly ratios: readonly [number, number];
@@ -116,6 +218,7 @@ export interface WorkbenchPageDescriptor {
   readonly keepInactiveFilters: boolean;
   readonly unwindParams: readonly string[];
   readonly aliases: readonly WorkbenchPageAliasDescriptor[];
+  readonly auxViews: readonly WorkbenchPageAuxViewDescriptor[];
   readonly slash?: string;
   readonly slashArgParam?: string;
   readonly omnibox: boolean;
@@ -165,6 +268,20 @@ export interface WorkbenchPageInput {
     readonly slashArgParam?: string;
     readonly omnibox?: boolean;
   }[];
+  readonly auxViews?: readonly {
+    readonly id: string;
+    readonly title?: string;
+    readonly description?: string;
+    readonly contexts: readonly WorkbenchAuxViewContext[];
+    readonly paradigm?: WorkbenchAuxViewParadigm;
+    readonly block?: string;
+    readonly specRef?: string;
+    readonly specUrl?: string;
+    readonly sizeSlot?: WorkbenchAuxViewSizeSlot;
+    readonly maxRows?: number;
+    readonly capabilities?: readonly string[];
+    readonly tainted?: boolean;
+  }[];
   readonly slash?: string;
   readonly slashArgParam?: string;
   readonly omnibox?: boolean;
@@ -183,6 +300,13 @@ export interface WorkbenchPageRuntimeHook {
     readonly mentions?: number;
   }>;
   readonly renderPopover?: ChromeSlotContribution['renderPopover'];
+  /** Optional reactive data source or custom mount for the page's declared `[[ui.pages.aux_views]]`. */
+  readonly auxData?: ReadonlySignal<WorkbenchAuxViewSnapshot | null>;
+  readonly getAuxData?: (ctx: WorkbenchAuxViewContext) => WorkbenchAuxViewSnapshot | null;
+  readonly renderAuxView?: (
+    container: HTMLElement,
+    ctx: WorkbenchAuxRenderContext,
+  ) => void | (() => void);
   readonly parseSlashArgs?: (raw: string) => Readonly<Record<string, string>> | null;
   readonly isDetailOpen?: (params: Readonly<Record<string, string>>) => boolean;
   readonly onUnwindDetail?: (
@@ -280,72 +404,41 @@ export interface WorkbenchPageRegistry {
   readonly managedParams: ReadonlySet<string>;
 }
 
+export const SETTINGS_AUX_VIEW_DESCRIPTOR: WorkbenchPageAuxViewDescriptor = frz({
+  id: 'summary', title: 'Settings',
+  description: 'Active theme, sync mode, pending changes, and plugin health.',
+  contexts: frz<readonly WorkbenchAuxViewContext[]>(['hover', 'glance', 'inline']),
+  paradigm: P_MOD, block: 'workbench.settings', sizeSlot: 'sm', maxRows: MAX_AUX_VIEW_ROWS,
+  capabilities: frz(['state.read:config', 'ui.read']), tainted: false,
+});
+
+const SHELL_PAGE_BASE = {
+  plugin: WORKBENCH_PLUGIN, mode: 'module' as const, layout: 'pane' as const,
+  paramDefaults: frz({}), keepInactiveFilters: false, aliases: frz([]),
+  omnibox: true, focus: true, pluginOmniboxEnabled: true, builtin: true,
+};
+
 /** Workbench's sole built-in page (`plugins/workbench/plugin.toml` `[[ui.pages]]` `id = "settings"`). */
-export const SETTINGS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
-  id: SETTINGS_PAGE_ID,
-  plugin: WORKBENCH_PLUGIN,
-  title: 'Settings',
-  description: 'Open rolled-up core & plugin Settings.',
-  icon: 'settings',
-  ariaLabel: 'Settings',
-  nav: 'actions',
-  navOrder: 100,
-  defaultPriority: SETTINGS_FALLBACK_PRIORITY,
-  mode: 'module',
-  layout: 'pane',
-  widget: 'workbench.settings',
-  params: Object.freeze(['section', 'q', 'modified']),
-  paramDefaults: Object.freeze({}),
-  filterParams: Object.freeze(['q', 'modified']),
-  keepInactiveFilters: false,
-  unwindParams: Object.freeze(['section']),
-  aliases: Object.freeze([]),
-  slash: 'settings',
-  slashArgParam: 'section',
-  omnibox: true,
-  focus: true,
-  search: Object.freeze({
-    enabled: true,
-    label: 'Settings',
-    placeholder: 'Search settings, keys, values\u2026',
-    icon: 'settings',
-  }),
-  pluginOmniboxEnabled: true,
-  builtin: true,
+export const SETTINGS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = frz({
+  ...SHELL_PAGE_BASE,
+  id: SETTINGS_PAGE_ID, title: 'Settings', description: 'Open rolled-up core & plugin Settings.',
+  icon: 'settings', ariaLabel: 'Settings', nav: 'actions', navOrder: 100,
+  defaultPriority: SETTINGS_FALLBACK_PRIORITY, widget: 'workbench.settings',
+  params: frz(['section', 'q', 'modified']), filterParams: frz(['q', 'modified']),
+  unwindParams: frz(['section']), auxViews: frz([SETTINGS_AUX_VIEW_DESCRIPTOR]),
+  slash: 'settings', slashArgParam: 'section',
+  search: frz({ enabled: true, label: 'Settings', placeholder: 'Search settings, keys, values\u2026', icon: 'settings' }),
 });
 
 /** Workbench's built-in primary-nav Omnibox Drafts page (lazy-loaded, shell-secondary fallback). */
-export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
-  id: DRAFTS_PAGE_ID,
-  plugin: WORKBENCH_PLUGIN,
-  title: 'Drafts',
-  description: 'Browse, resume, or discard unsent Omnibox drafts.',
-  icon: 'edit',
-  ariaLabel: 'Drafts',
-  nav: 'primary',
-  navOrder: 22,
-  defaultPriority: 999,
-  mode: 'module',
-  layout: 'pane',
-  widget: 'workbench.drafts',
-  params: Object.freeze(['q']),
-  paramDefaults: Object.freeze({}),
-  filterParams: Object.freeze(['q']),
-  keepInactiveFilters: false,
-  unwindParams: Object.freeze([]),
-  aliases: Object.freeze([]),
-  slash: 'drafts',
-  slashArgParam: 'q',
-  omnibox: true,
-  focus: true,
-  search: Object.freeze({
-    enabled: true,
-    label: 'Drafts',
-    placeholder: 'Search drafts\u2026',
-    icon: 'edit',
-  }),
-  pluginOmniboxEnabled: true,
-  builtin: true,
+export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = frz({
+  ...SHELL_PAGE_BASE,
+  id: DRAFTS_PAGE_ID, title: 'Drafts', description: 'Browse, resume, or discard unsent Omnibox drafts.',
+  icon: 'edit', ariaLabel: 'Drafts', nav: 'primary', navOrder: 22,
+  defaultPriority: 999, widget: 'workbench.drafts',
+  params: frz(['q']), filterParams: frz(['q']), unwindParams: frz([]), auxViews: frz([]),
+  slash: 'drafts', slashArgParam: 'q',
+  search: frz({ enabled: true, label: 'Drafts', placeholder: 'Search drafts\u2026', icon: 'edit' }),
 });
 
 /** Projects the local saved-draft count into the Drafts nav page-hook indicator (`null` when `< 1`). */
@@ -353,101 +446,91 @@ export function formatDraftsNavIndicator(count: number): ChromeIndicator | null 
   const n = Number.isFinite(count) && count >= 1 ? Math.floor(count) : 0;
   if (n === 0) return null;
   const label = `Drafts \u00b7 ${n} saved`;
-  return Object.freeze({ tone: 'accent', count: n, cap: 99, tooltip: label, ariaLabel: label });
+  return frz({ tone: 'accent', count: n, cap: 99, tooltip: label, ariaLabel: label });
 }
 
-const EMPTY_RECORD: Readonly<Record<string, string>> = Object.freeze({});
-const DEFAULT_SPLIT_RATIOS: readonly [number, number] = Object.freeze([0.6, 0.4]);
-const DEFAULT_SPLIT_MIN_SIZES: readonly [number, number] = Object.freeze([340, 300]);
-const DEFAULT_DRAWER_BELOW_PX = 1120;
-const DEFAULT_STACK_BELOW_PX = 768;
-
-function isRec(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function hasControlChars(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+const EMPTY_RECORD: Readonly<Record<string, string>> = frz({});
+const EMPTY_ARR: readonly never[] = frz([]);
+const DEF_RATIOS: readonly [number, number] = frz([0.6, 0.4]);
+const DEF_MIN_PX: readonly [number, number] = frz([340, 300]);
+const DEF_STACK_PX = 768;
+const CTRL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const WARN_PFX = (p: string, msg: string): string => `[impromptu-ui] warning: plugin '${p}' ${msg}`;
+const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !isArr(v);
+const hasCtrl = (s: string): boolean => CTRL_RE.test(s);
+const cleanLine = (v: unknown, max: number): string | null => {
+  if (!isStr(v) || hasCtrl(v)) return null;
+  const t = v.trim(), n = [...t].length;
+  return n >= 1 && n <= max ? t : null;
+};
+const optLine = (v: unknown, max: number): string | null | undefined => (v === undefined ? undefined : cleanLine(v, max));
+const cleanParamVal = (v: unknown): string | null => (isStr(v) && !hasCtrl(v) && [...v].length <= 64 ? v : null);
+const isIcon = (v: unknown): v is string => isStr(v) && ICON_SLUG_RE.test(v);
+const isWbSet = (p: string, s: string): boolean => p === WORKBENCH_PLUGIN && s === SETTINGS_PAGE_ID;
+const parseParamMap = (v: unknown, ps: Set<string>, dropEmpty: boolean): Record<string, string> | null => {
+  const o: Record<string, string> = {};
+  if (v === undefined) return o;
+  if (!isRec(v)) return null;
+  for (const [k, x] of Object.entries(v)) {
+    const cv = ps.has(k) ? cleanParamVal(x) : null;
+    if (cv === null) return null;
+    if (!dropEmpty || cv !== '') o[k] = cv;
   }
-  return false;
-}
-
-function cleanSingleLine(raw: unknown, maxChars: number): string | null {
-  if (typeof raw !== 'string' || hasControlChars(raw)) return null;
-  const trimmed = raw.trim();
-  const len = [...trimmed].length;
-  return len >= 1 && len <= maxChars ? trimmed : null;
-}
-
-function cleanParamValue(raw: unknown): string | null {
-  if (typeof raw !== 'string' || hasControlChars(raw)) return null;
-  return [...raw].length <= 64 ? raw : null;
-}
+  return o;
+};
+const parseTiers = (v: unknown, max: number, fn: (x: unknown) => string | null): (readonly string[])[] | null => {
+  if (!isArr(v) || v.length > max) return null;
+  const out: (readonly string[])[] = [];
+  for (const t of v) {
+    if (!isArr(t) || !t.length || t.length > 8) return null;
+    const row: string[] = [];
+    for (const x of t) { const c = fn(x); if (!c) return null; row.push(c); }
+    out.push(frz(row));
+  }
+  return out;
+};
 
 /** Validates a canonical Workbench page, alias, or `/<slash>` identifier (`^[a-z][a-z0-9_-]{0,31}$`). */
-export function isValidPageId(raw: unknown): raw is string {
-  return typeof raw === 'string' && raw.length <= MAX_PAGE_ID_LEN && PAGE_ID_RE.test(raw);
-}
+export const isValidPageId = (raw: unknown): raw is string =>
+  isStr(raw) && raw.length <= MAX_PAGE_ID_LEN && PAGE_ID_RE.test(raw);
 
 /** Validates a canonical page route parameter key (`^[a-z][a-z0-9_]{0,31}$`, excluding `view`/`layout`/`token`). */
-export function isValidPageParamKey(raw: unknown): raw is string {
-  return typeof raw === 'string' && PARAM_KEY_RE.test(raw) && !RESERVED_PARAM_KEYS.has(raw);
+export const isValidPageParamKey = (raw: unknown): raw is string =>
+  isStr(raw) && PARAM_KEY_RE.test(raw) && !RESERVED_PARAM_KEYS.has(raw);
+
+export const isReservedPageIdForPlugin = (plugin: string, id: string): boolean =>
+  !isWbSet(plugin, id) && SHELL_RESERVED_PAGE_IDS.has(id);
+
+export const isReservedSlashForPlugin = (plugin: string, slash: string): boolean =>
+  !isWbSet(plugin, slash) && SHELL_RESERVED_SLASH_TRIGGERS.has(slash);
+
+function isOwnedWidget(p: string, v: unknown): v is string {
+  if (!isStr(v)) return false;
+  const d = v.indexOf('.');
+  if (d <= 0 || v.indexOf('.', d + 1) >= 0) return false;
+  const a = v.slice(0, d), b = v.slice(d + 1);
+  return WIDGET_SEG_RE.test(a) && WIDGET_SEG_RE.test(b) && (a === p || a === p.replace(/-/g, '_'));
 }
 
-export function isReservedPageIdForPlugin(plugin: string, id: string): boolean {
-  if (plugin === WORKBENCH_PLUGIN && id === SETTINGS_PAGE_ID) return false;
-  return SHELL_RESERVED_PAGE_IDS.has(id);
+function assetUrlRel(p: string, v: unknown, cl: ImpClient | undefined, allowHttp: boolean): string | null {
+  if (!isStr(v) || !v || hasCtrl(v) || /[?#\\]/.test(v) || (cl && !cl.isPluginAssetUrl(v))) return null;
+  let pn = v;
+  if (allowHttp && /^https?:\/\//.test(v)) {
+    if (!cl) return null;
+    try { pn = new URL(v).pathname; } catch { return null; }
+  } else if (!v.startsWith('/') || v.startsWith('//')) return null;
+  const mk = `/plugin-assets/${p}/`, i = pn.indexOf(mk);
+  if (i < 0) return null;
+  pn = pn.slice(i + mk.length);
+  return pn.indexOf('/') === 16 && /^[0-9a-f]{16}$/.test(pn.slice(0, 16)) ? pn.slice(17) : null;
 }
 
-export function isReservedSlashForPlugin(plugin: string, slash: string): boolean {
-  if (plugin === WORKBENCH_PLUGIN && slash === SETTINGS_PAGE_ID) return false;
-  return SHELL_RESERVED_SLASH_TRIGGERS.has(slash);
-}
-
-function isOwnedWidgetKind(plugin: string, raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false;
-  const dot = raw.indexOf('.');
-  if (dot <= 0 || raw.indexOf('.', dot + 1) >= 0) return false;
-  const prefix = raw.slice(0, dot);
-  const seg = raw.slice(dot + 1);
-  if (!WIDGET_SEG_RE.test(prefix) || !WIDGET_SEG_RE.test(seg)) return false;
-  const norm = plugin.replace(/-/g, '_');
-  return prefix === plugin || prefix === norm;
-}
-
-function isConfinedPluginFrameUrl(plugin: string, raw: unknown, client?: ImpClient): raw is string {
-  if (typeof raw !== 'string' || !raw || hasControlChars(raw) || raw.includes('?') || raw.includes('#') || raw.includes('\\')) {
-    return false;
-  }
-  if (client && !client.isPluginAssetUrl(raw)) return false;
-  let pathname = raw;
-  if (raw.startsWith('http://') || raw.startsWith('https://')) {
-    if (!client) return false;
-    try {
-      pathname = new URL(raw).pathname;
-    } catch {
-      return false;
-    }
-  } else if (!raw.startsWith('/') || raw.startsWith('//')) {
-    return false;
-  }
-  const marker = `/plugin-assets/${plugin}/`;
-  const idx = pathname.indexOf(marker);
-  if (idx < 0) return false;
-  pathname = pathname.slice(idx + marker.length);
-  const slash = pathname.indexOf('/');
-  if (slash !== 16 || !/^[0-9a-f]{16}$/.test(pathname.slice(0, 16))) return false;
-  const rel = pathname.slice(17);
-  if (!rel.startsWith('ui/dist/')) return false;
-  const tail = rel.slice('ui/dist/'.length);
-  if (!tail || (!tail.endsWith('.js') && !tail.endsWith('.mjs'))) return false;
-  const segs = tail.split('/');
-  if (segs.some((s) => !s || s.startsWith('.') || !/^[A-Za-z0-9._-]+$/.test(s))) return false;
-  const last = segs[segs.length - 1]!;
-  const stem = last.endsWith('.mjs') ? last.slice(0, -4) : last.slice(0, -3);
-  return stem.length > 0;
+function isFrameUrl(p: string, v: unknown, cl?: ImpClient): v is string {
+  const rel = assetUrlRel(p, v, cl, true);
+  if (!rel?.startsWith('ui/dist/')) return false;
+  const t = rel.slice(8);
+  if (!/\.m?js$/.test(t) || t.split('/').some((s) => !s || s.startsWith('.') || !/^[A-Za-z0-9._-]+$/.test(s))) return false;
+  return t.slice(t.lastIndexOf('/') + 1).replace(/\.m?js$/, '').length > 0;
 }
 
 export interface ParseWorkbenchPageOptions {
@@ -467,770 +550,357 @@ export function parseWorkbenchPageDescriptor(
   opts: ParseWorkbenchPageOptions,
 ): WorkbenchPageDescriptor | null {
   if (!isRec(raw)) return null;
-  const plugin = opts.plugin.trim();
-  if (!PLUGIN_IDENT_RE.test(plugin)) return null;
-
-  const id = raw['id'];
-  if (!isValidPageId(id) || isReservedPageIdForPlugin(plugin, id)) return null;
-
-  const title = cleanSingleLine(raw['title'], 48);
+  const plugin = opts.plugin.trim(), id = raw['id'];
+  if (!PLUGIN_IDENT_RE.test(plugin) || !isValidPageId(id) || isReservedPageIdForPlugin(plugin, id)) return null;
+  const title = cleanLine(raw['title'], 48);
   if (!title) return null;
-
-  const description =
-    raw['description'] === undefined
-      ? `Open ${title}.`
-      : cleanSingleLine(raw['description'], 160);
-  if (!description) return null;
-
+  const description = raw['description'] === undefined ? `Open ${title}.` : cleanLine(raw['description'], 160);
   const icon = raw['icon'];
-  if (typeof icon !== 'string' || !ICON_SLUG_RE.test(icon)) return null;
-
-  const ariaLabel =
-    raw['ariaLabel'] === undefined
-      ? title
-      : cleanSingleLine(raw['ariaLabel'], 64);
-  if (!ariaLabel) return null;
-
-  const rawNav = raw['nav'] ?? 'primary';
-  if (rawNav !== 'primary' && rawNav !== 'actions' && rawNav !== 'none') return null;
-  const nav: WorkbenchPageNav = rawNav;
-
+  const ariaLabel = raw['ariaLabel'] === undefined ? title : cleanLine(raw['ariaLabel'], 64);
+  const nav = raw['nav'] ?? 'primary';
   const rawNavOrder = raw['navOrder'] ?? 50;
-  if (typeof rawNavOrder !== 'number' || !Number.isInteger(rawNavOrder) || rawNavOrder < 0 || rawNavOrder > 999) {
-    return null;
-  }
+  if (!description || !isIcon(icon) || !ariaLabel || (nav !== 'primary' && nav !== 'actions' && nav !== 'none') || !intIn(rawNavOrder, 0, 999)) return null;
 
-  const isWbSettings = plugin === WORKBENCH_PLUGIN && id === SETTINGS_PAGE_ID;
-  const fallbackPrio = isWbSettings ? SETTINGS_FALLBACK_PRIORITY : nav === 'primary' ? 500 : 900;
-  const rawPrio = raw['defaultPriority'] ?? fallbackPrio;
-  if (typeof rawPrio !== 'number' || !Number.isInteger(rawPrio) || rawPrio < 0 || rawPrio > SETTINGS_FALLBACK_PRIORITY) {
-    return null;
-  }
-  if (rawPrio === SETTINGS_FALLBACK_PRIORITY && !isWbSettings) return null;
+  const wbSet = isWbSet(plugin, id);
+  const rawPrio = raw['defaultPriority'] ?? (wbSet ? SETTINGS_FALLBACK_PRIORITY : nav === 'primary' ? 500 : 900);
+  if (!intIn(rawPrio, 0, SETTINGS_FALLBACK_PRIORITY) || (rawPrio === SETTINGS_FALLBACK_PRIORITY && !wbSet)) return null;
+  const mode = raw['mode'] ?? 'module', layout = raw['layout'] ?? 'pane';
+  if ((mode !== 'module' && mode !== 'frame') || (layout !== 'pane' && layout !== 'split')) return null;
+  const isSplit = layout === 'split', isMod = mode === 'module';
 
-  const rawMode = raw['mode'] ?? 'module';
-  if (rawMode !== 'module' && rawMode !== 'frame') return null;
-  const mode: WorkbenchPageMode = rawMode;
-
-  const rawLayout = raw['layout'] ?? 'pane';
-  if (rawLayout !== 'pane' && rawLayout !== 'split') return null;
-  const layout: WorkbenchPageLayout = rawLayout;
-
-  let navWidget: string | undefined;
-  if (raw['navWidget'] !== undefined) {
-    if (mode !== 'module' || !isOwnedWidgetKind(plugin, raw['navWidget'])) return null;
-    navWidget = raw['navWidget'];
-  }
-
-  let widget: string | undefined;
-  let detailWidget: string | undefined;
-  let frameUrl: string | undefined;
-  let detailFrameUrl: string | undefined;
-
-  if (mode === 'module') {
-    if (opts.hasEntryUrl === false) return null;
-    if (raw['frameUrl'] !== undefined || raw['detailFrameUrl'] !== undefined) return null;
-    if (!isOwnedWidgetKind(plugin, raw['widget'])) return null;
+  const nw = raw['navWidget'];
+  if (nw !== undefined && (!isMod || !isOwnedWidget(plugin, nw))) return null;
+  const navWidget = nw as string | undefined;
+  let widget: string | undefined, detailWidget: string | undefined, frameUrl: string | undefined, detailFrameUrl: string | undefined;
+  if (isMod) {
+    if (opts.hasEntryUrl === false || raw['frameUrl'] !== undefined || raw['detailFrameUrl'] !== undefined || !isOwnedWidget(plugin, raw['widget'])) return null;
     widget = raw['widget'];
-    if (layout === 'split') {
-      if (!isOwnedWidgetKind(plugin, raw['detailWidget'])) return null;
-      detailWidget = raw['detailWidget'];
-    } else if (raw['detailWidget'] !== undefined) {
-      return null;
-    }
+    const dw = raw['detailWidget'];
+    if (isSplit) { if (!isOwnedWidget(plugin, dw)) return null; detailWidget = dw; }
+    else if (dw !== undefined) return null;
   } else {
-    if (raw['widget'] !== undefined || raw['detailWidget'] !== undefined) return null;
-    if (!isConfinedPluginFrameUrl(plugin, raw['frameUrl'], opts.client)) return null;
+    if (raw['widget'] !== undefined || raw['detailWidget'] !== undefined || !isFrameUrl(plugin, raw['frameUrl'], opts.client)) return null;
     frameUrl = raw['frameUrl'];
-    if (layout === 'split') {
-      if (!isConfinedPluginFrameUrl(plugin, raw['detailFrameUrl'], opts.client)) return null;
-      detailFrameUrl = raw['detailFrameUrl'];
-    } else if (raw['detailFrameUrl'] !== undefined) {
-      return null;
-    }
+    const df = raw['detailFrameUrl'];
+    if (isSplit) { if (!isFrameUrl(plugin, df, opts.client)) return null; detailFrameUrl = df; }
+    else if (df !== undefined) return null;
   }
 
-  const rawParams = raw['params'] ?? [];
-  if (!Array.isArray(rawParams) || rawParams.length > MAX_PARAMS_PER_PAGE) return null;
-  const params: string[] = [];
+  const rp = raw['params'] ?? [];
+  if (!isArr(rp) || rp.length > MAX_PARAMS_PER_PAGE) return null;
   const paramSet = new Set<string>();
-  for (const p of rawParams) {
-    if (!isValidPageParamKey(p) || paramSet.has(p)) return null;
-    paramSet.add(p);
-    params.push(p);
+  for (const p of rp) { if (!isValidPageParamKey(p) || paramSet.has(p)) return null; paramSet.add(p); }
+  const params = [...paramSet];
+  const inP = (v: unknown): v is string => isStr(v) && paramSet.has(v);
+
+  let detailTitle: string | undefined, detailParam: string | undefined, split: WorkbenchPageSplitDescriptor | undefined;
+  if (isSplit) {
+    const dp = raw['detailParam'], dt = raw['detailTitle'] === undefined ? title : cleanLine(raw['detailTitle'], 48), rs = raw['split'];
+    if (!inP(dp) || !dt || (rs !== undefined && !isRec(rs))) return null;
+    detailParam = dp; detailTitle = dt;
+    let ratios = DEF_RATIOS, minSizesPx = DEF_MIN_PX;
+    const rr = rs?.['ratios'], rm = rs?.['minSizesPx'];
+    if (rr !== undefined) {
+      if (!isArr(rr) || rr.length !== 2) return null;
+      const [a, b] = rr, okR = (n: unknown): n is number => typeof n === 'number' && n >= 0.2 && n <= 0.8;
+      if (!okR(a) || !okR(b) || Math.abs(a + b - 1) > 0.001) return null;
+      ratios = frz([a, b]);
+    }
+    if (rm !== undefined) {
+      if (!isArr(rm) || rm.length !== 2 || !intIn(rm[0], 200, 960) || !intIn(rm[1], 200, 960)) return null;
+      minSizesPx = frz([rm[0], rm[1]]);
+    }
+    const persistKey = rs?.['persistKey'] ?? `page.${id}.split`, allowSwapFloat = rs?.['allowSwapFloat'] ?? false;
+    const drawerBelowPx = rs?.['drawerBelowPx'] ?? 1120, stackBelowPx = rs?.['stackBelowPx'] ?? DEF_STACK_PX;
+    if (!isStr(persistKey) || !PERSIST_KEY_RE.test(persistKey) || !isBool(allowSwapFloat) || !intIn(drawerBelowPx, 1, Infinity) || !intIn(stackBelowPx, 1, drawerBelowPx - 1)) return null;
+    split = frz({ ratios, minSizesPx, persistKey, allowSwapFloat, drawerBelowPx, stackBelowPx });
+  } else if (raw['detailParam'] !== undefined || raw['detailTitle'] !== undefined || raw['split'] !== undefined) return null;
+
+  const paramDefaults = parseParamMap(raw['paramDefaults'], paramSet, true);
+  const sp = raw['scopeParam'];
+  if (!paramDefaults || (sp !== undefined && !inP(sp))) return null;
+  const scopeParam = sp as string | undefined;
+
+  const rfp = raw['filterParams'] ?? [], ru = raw['unwindParams'] ?? [], keepInactiveFilters = raw['keepInactiveFilters'] ?? true;
+  if (!isArr(rfp) || !isArr(ru) || !isBool(keepInactiveFilters)) return null;
+  const fs = new Set<string>();
+  for (const f of rfp) { if (!inP(f) || fs.has(f)) return null; fs.add(f); }
+  const filterParams = [...fs], us = new Set<string>(detailParam ? [detailParam] : []);
+  for (const u of ru) { if (!inP(u)) return null; us.add(u); }
+  const unwindParams = [...us];
+
+  const chkSlash = (v: unknown, kind: string, oid: string): string | null | undefined => {
+    if (v === undefined || v === '') return undefined;
+    if (!isValidPageId(v)) return null;
+    if (isReservedSlashForPlugin(plugin, v)) { opts.onWarn?.(WARN_PFX(plugin, `${kind} '${oid}' reserved slash '/${v}' dropped`)); return undefined; }
+    return v;
+  };
+  const sl = raw['slash'] === undefined
+    ? (opts.allowDefaults && !isReservedSlashForPlugin(plugin, id) ? id : undefined)
+    : chkSlash(raw['slash'], 'page', id);
+  const sap = raw['slashArgParam'], omnibox = raw['omnibox'] ?? true, focus = raw['focus'] ?? true;
+  if (sl === null || (sap !== undefined && !inP(sap)) || !isBool(omnibox) || !isBool(focus)) return null;
+  const slash = sl, slashArgParam = slash !== undefined ? (sap as string | undefined) : undefined;
+
+  const rAl = raw['aliases'] ?? [];
+  if (!isArr(rAl) || rAl.length > MAX_ALIASES_PER_PAGE) return null;
+  const aliases: WorkbenchPageAliasDescriptor[] = [], aIds = new Set<string>();
+  for (const it of rAl) {
+    if (!isRec(it)) return null;
+    const aid = it['id'];
+    if (!isValidPageId(aid) || isReservedPageIdForPlugin(plugin, aid) || aid === id || aIds.has(aid)) return null;
+    aIds.add(aid);
+    const ap = parseParamMap(it['params'], paramSet, false), at = optLine(it['title'], 48), ad = optLine(it['description'], 160);
+    const ai = it['icon'], asl = chkSlash(it['slash'], 'alias', aid), asa = it['slashArgParam'], ao = it['omnibox'] ?? true;
+    if (!ap || at === null || ad === null || (ai !== undefined && !isIcon(ai)) || asl === null || (asa !== undefined && !inP(asa)) || !isBool(ao)) return null;
+    aliases.push(frz(stripUndef({
+      id: aid, params: frz(ap), title: at, description: ad, icon: ai,
+      slash: asl, slashArgParam: asl !== undefined ? asa : undefined, omnibox: ao,
+    }) as WorkbenchPageAliasDescriptor));
   }
 
-  let detailTitle: string | undefined;
-  let detailParam: string | undefined;
-  let split: WorkbenchPageSplitDescriptor | undefined;
-  if (layout === 'split') {
-    const dp = raw['detailParam'];
-    if (typeof dp !== 'string' || !paramSet.has(dp)) return null;
-    detailParam = dp;
-    const dt = raw['detailTitle'] === undefined ? title : cleanSingleLine(raw['detailTitle'], 48);
-    if (!dt) return null;
-    detailTitle = dt;
-
-    const rawSplit = raw['split'];
-    if (rawSplit !== undefined && !isRec(rawSplit)) return null;
-    const rawRatios = rawSplit?.['ratios'];
-    let ratios: readonly [number, number] = DEFAULT_SPLIT_RATIOS;
-    if (rawRatios !== undefined) {
-      if (!Array.isArray(rawRatios) || rawRatios.length !== 2) return null;
-      const r0 = rawRatios[0];
-      const r1 = rawRatios[1];
-      if (
-        typeof r0 !== 'number' || typeof r1 !== 'number' ||
-        !Number.isFinite(r0) || !Number.isFinite(r1) ||
-        r0 < 0.2 || r0 > 0.8 || r1 < 0.2 || r1 > 0.8 ||
-        Math.abs(r0 + r1 - 1) > 0.001
-      ) {
-        return null;
-      }
-      ratios = Object.freeze([r0, r1]);
-    }
-    const rawMin = rawSplit?.['minSizesPx'];
-    let minSizesPx: readonly [number, number] = DEFAULT_SPLIT_MIN_SIZES;
-    if (rawMin !== undefined) {
-      if (!Array.isArray(rawMin) || rawMin.length !== 2) return null;
-      const m0 = rawMin[0];
-      const m1 = rawMin[1];
-      if (
-        typeof m0 !== 'number' || typeof m1 !== 'number' ||
-        !Number.isInteger(m0) || !Number.isInteger(m1) ||
-        m0 < 200 || m0 > 960 || m1 < 200 || m1 > 960
-      ) {
-        return null;
-      }
-      minSizesPx = Object.freeze([m0, m1]);
-    }
-    const persistKey = rawSplit?.['persistKey'] ?? `page.${id}.split`;
-    if (typeof persistKey !== 'string' || !PERSIST_KEY_RE.test(persistKey)) return null;
-    const allowSwapFloat = rawSplit?.['allowSwapFloat'] ?? false;
-    if (typeof allowSwapFloat !== 'boolean') return null;
-    const drawerBelowPx = rawSplit?.['drawerBelowPx'] ?? DEFAULT_DRAWER_BELOW_PX;
-    const stackBelowPx = rawSplit?.['stackBelowPx'] ?? DEFAULT_STACK_BELOW_PX;
-    if (
-      typeof drawerBelowPx !== 'number' || typeof stackBelowPx !== 'number' ||
-      !Number.isInteger(drawerBelowPx) || !Number.isInteger(stackBelowPx) ||
-      stackBelowPx <= 0 || stackBelowPx >= drawerBelowPx
-    ) {
-      return null;
-    }
-    split = Object.freeze({
-      ratios,
-      minSizesPx,
-      persistKey,
-      allowSwapFloat,
-      drawerBelowPx,
-      stackBelowPx,
-    });
-  } else if (raw['detailParam'] !== undefined || raw['detailTitle'] !== undefined || raw['split'] !== undefined) {
-    return null;
-  }
-
-  const paramDefaults: Record<string, string> = {};
-  if (raw['paramDefaults'] !== undefined) {
-    if (!isRec(raw['paramDefaults'])) return null;
-    for (const [k, v] of Object.entries(raw['paramDefaults'])) {
-      if (!paramSet.has(k)) return null;
-      const cv = cleanParamValue(v);
-      if (cv === null) return null;
-      if (cv !== '') paramDefaults[k] = cv;
-    }
-  }
-
-  let scopeParam: string | undefined;
-  if (raw['scopeParam'] !== undefined) {
-    if (typeof raw['scopeParam'] !== 'string' || !paramSet.has(raw['scopeParam'])) return null;
-    scopeParam = raw['scopeParam'];
-  }
-
-  const rawFilterParams = raw['filterParams'] ?? [];
-  if (!Array.isArray(rawFilterParams)) return null;
-  const filterParams: string[] = [];
-  const filterSet = new Set<string>();
-  for (const fp of rawFilterParams) {
-    if (typeof fp !== 'string' || !paramSet.has(fp) || filterSet.has(fp)) return null;
-    filterSet.add(fp);
-    filterParams.push(fp);
-  }
-
-  const keepInactiveFilters = raw['keepInactiveFilters'] ?? true;
-  if (typeof keepInactiveFilters !== 'boolean') return null;
-
-  const rawUnwind = raw['unwindParams'] ?? [];
-  if (!Array.isArray(rawUnwind)) return null;
-  const unwindParams: string[] = [];
-  const unwindSet = new Set<string>();
-  if (detailParam) {
-    unwindSet.add(detailParam);
-    unwindParams.push(detailParam);
-  }
-  for (const up of rawUnwind) {
-    if (typeof up !== 'string' || !paramSet.has(up)) return null;
-    if (!unwindSet.has(up)) {
-      unwindSet.add(up);
-      unwindParams.push(up);
-    }
-  }
-
-  let slash: string | undefined;
-  if (raw['slash'] === undefined) {
-    if (opts.allowDefaults && !isReservedSlashForPlugin(plugin, id)) {
-      slash = id;
-    }
-  } else if (raw['slash'] === '') {
-    slash = undefined;
-  } else if (isValidPageId(raw['slash'])) {
-    if (isReservedSlashForPlugin(plugin, raw['slash'])) {
-      opts.onWarn?.(
-        `[impromptu-ui] warning: plugin '${plugin}' page '${id}' reserved slash '/${raw['slash']}' dropped`,
-      );
-    } else {
-      slash = raw['slash'];
-    }
-  } else {
-    return null;
-  }
-
-  let slashArgParam: string | undefined;
-  if (raw['slashArgParam'] !== undefined) {
-    if (typeof raw['slashArgParam'] !== 'string' || !paramSet.has(raw['slashArgParam'])) return null;
-    if (slash !== undefined) slashArgParam = raw['slashArgParam'];
-  }
-
-  const omnibox = raw['omnibox'] ?? true;
-  const focus = raw['focus'] ?? true;
-  if (typeof omnibox !== 'boolean' || typeof focus !== 'boolean') return null;
-
-  const rawAliases = raw['aliases'] ?? [];
-  if (!Array.isArray(rawAliases) || rawAliases.length > MAX_ALIASES_PER_PAGE) return null;
-  const aliases: WorkbenchPageAliasDescriptor[] = [];
-  const aliasIds = new Set<string>();
-  for (const item of rawAliases) {
-    if (!isRec(item)) return null;
-    const aid = item['id'];
-    if (!isValidPageId(aid) || isReservedPageIdForPlugin(plugin, aid) || aid === id || aliasIds.has(aid)) {
-      return null;
-    }
-    aliasIds.add(aid);
-    const aparams: Record<string, string> = {};
-    if (item['params'] !== undefined) {
-      if (!isRec(item['params'])) return null;
-      for (const [k, v] of Object.entries(item['params'])) {
-        if (!paramSet.has(k)) return null;
-        const cv = cleanParamValue(v);
-        if (cv === null) return null;
-        aparams[k] = cv;
-      }
-    }
-    const rawATitle = item['title'];
-    const atitle = rawATitle === undefined ? undefined : cleanSingleLine(rawATitle, 48);
-    if (rawATitle !== undefined && atitle === null) return null;
-    const rawADesc = item['description'];
-    const adesc = rawADesc === undefined ? undefined : cleanSingleLine(rawADesc, 160);
-    if (rawADesc !== undefined && adesc === null) return null;
-    let aicon: string | undefined;
-    if (item['icon'] !== undefined) {
-      if (typeof item['icon'] !== 'string' || !ICON_SLUG_RE.test(item['icon'])) return null;
-      aicon = item['icon'];
-    }
-    let aslash: string | undefined;
-    if (item['slash'] !== undefined && item['slash'] !== '') {
-      if (!isValidPageId(item['slash'])) return null;
-      if (isReservedSlashForPlugin(plugin, item['slash'])) {
-        opts.onWarn?.(
-          `[impromptu-ui] warning: plugin '${plugin}' alias '${aid}' reserved slash '/${item['slash']}' dropped`,
-        );
-      } else {
-        aslash = item['slash'];
-      }
-    }
-    let aslashArg: string | undefined;
-    if (item['slashArgParam'] !== undefined) {
-      if (typeof item['slashArgParam'] !== 'string' || !paramSet.has(item['slashArgParam'])) return null;
-      if (aslash !== undefined) aslashArg = item['slashArgParam'];
-    }
-    const aomni = item['omnibox'] ?? true;
-    if (typeof aomni !== 'boolean') return null;
-    aliases.push(
-      Object.freeze({
-        id: aid,
-        params: Object.freeze(aparams),
-        ...(typeof atitle === 'string' ? { title: atitle } : {}),
-        ...(typeof adesc === 'string' ? { description: adesc } : {}),
-        ...(aicon !== undefined ? { icon: aicon } : {}),
-        ...(aslash !== undefined ? { slash: aslash } : {}),
-        ...(aslashArg !== undefined ? { slashArgParam: aslashArg } : {}),
-        omnibox: aomni,
-      }),
-    );
-  }
-
-  const rawSearch = raw['search'];
-  if (rawSearch !== undefined && !isRec(rawSearch)) return null;
-  const searchEnabled = rawSearch?.['enabled'] ?? true;
-  if (typeof searchEnabled !== 'boolean') return null;
-  const searchLabel =
-    rawSearch?.['label'] === undefined ? title : cleanSingleLine(rawSearch['label'], 48);
-  if (!searchLabel) return null;
-  const searchPlaceholder =
-    rawSearch?.['placeholder'] === undefined
-      ? `Search ${searchLabel}\u2026`
-      : cleanSingleLine(rawSearch['placeholder'], 160);
-  if (!searchPlaceholder) return null;
-  const searchIcon = rawSearch?.['icon'] ?? icon;
-  if (typeof searchIcon !== 'string' || !ICON_SLUG_RE.test(searchIcon)) return null;
-
-  let detailLabel: string | undefined;
-  let detailPlaceholder: string | undefined;
-  let detailActionId: string | undefined;
-  if (layout === 'split') {
-    if (rawSearch?.['detailLabel'] !== undefined) {
-      const dl = cleanSingleLine(rawSearch['detailLabel'], 48);
-      if (!dl) return null;
-      detailLabel = dl;
-    } else if (detailTitle) {
-      detailLabel = detailTitle;
-    }
-    if (rawSearch?.['detailPlaceholder'] !== undefined) {
-      const dp = cleanSingleLine(rawSearch['detailPlaceholder'], 160);
-      if (!dp) return null;
-      detailPlaceholder = dp;
-    } else if (detailLabel) {
-      detailPlaceholder = `Search ${detailLabel}\u2026`;
-    }
-    if (rawSearch?.['detailActionId'] !== undefined) {
-      if (!isValidPageId(rawSearch['detailActionId'])) return null;
-      detailActionId = rawSearch['detailActionId'];
-    }
-  } else if (
-    rawSearch?.['detailLabel'] !== undefined ||
-    rawSearch?.['detailPlaceholder'] !== undefined ||
-    rawSearch?.['detailActionId'] !== undefined
-  ) {
-    return null;
-  }
-
-  const search: WorkbenchPageSearchDescriptor = Object.freeze({
-    enabled: searchEnabled,
-    label: searchLabel,
-    placeholder: searchPlaceholder,
-    icon: searchIcon,
-    ...(detailLabel !== undefined ? { detailLabel } : {}),
-    ...(detailPlaceholder !== undefined ? { detailPlaceholder } : {}),
-    ...(detailActionId !== undefined ? { detailActionId } : {}),
-  });
+  const rs = raw['search'];
+  if (rs !== undefined && !isRec(rs)) return null;
+  const sEn = rs?.['enabled'] ?? true, sLbl = rs?.['label'] === undefined ? title : cleanLine(rs['label'], 48);
+  const sPh = sLbl ? (rs?.['placeholder'] === undefined ? `Search ${sLbl}\u2026` : cleanLine(rs['placeholder'], 160)) : null;
+  const sIc = rs?.['icon'] ?? icon;
+  if (!isBool(sEn) || !sLbl || !sPh || !isIcon(sIc)) return null;
+  let dLbl: string | undefined, dPh: string | undefined, dAct: string | undefined;
+  const rdl = rs?.['detailLabel'], rdp = rs?.['detailPlaceholder'], rda = rs?.['detailActionId'];
+  if (isSplit) {
+    const dl = optLine(rdl, 48), dp = optLine(rdp, 160);
+    if (dl === null || dp === null || (rda !== undefined && !isValidPageId(rda))) return null;
+    dLbl = dl ?? detailTitle; dPh = dp ?? (dLbl ? `Search ${dLbl}\u2026` : undefined); dAct = rda as string | undefined;
+  } else if (rdl !== undefined || rdp !== undefined || rda !== undefined) return null;
+  const search = frz(stripUndef({
+    enabled: sEn, label: sLbl, placeholder: sPh, icon: sIc,
+    detailLabel: dLbl, detailPlaceholder: dPh, detailActionId: dAct,
+  }) as WorkbenchPageSearchDescriptor);
 
   let offline: WorkbenchPageOfflineHint | undefined;
-  if (raw['offline'] !== undefined) {
-    if (!isRec(raw['offline'])) return null;
-    const rawOff = raw['offline'];
-    const rawNodeTiers = rawOff['nodeTagTiers'] ?? [];
-    const rawRowTiers = rawOff['rowTableTiers'] ?? [];
-    if (
-      !Array.isArray(rawNodeTiers) || rawNodeTiers.length > 6 ||
-      !Array.isArray(rawRowTiers) || rawRowTiers.length > 4
-    ) {
-      return null;
-    }
-    const nodeTagTiers: (readonly string[])[] = [];
-    for (const tier of rawNodeTiers) {
-      if (!Array.isArray(tier) || tier.length === 0 || tier.length > 8) return null;
-      const tags: string[] = [];
-      for (const tag of tier) {
-        const ct = cleanSingleLine(tag, 64);
-        if (!ct) return null;
-        tags.push(ct);
-      }
-      nodeTagTiers.push(Object.freeze(tags));
-    }
-    const rowTableTiers: (readonly string[])[] = [];
-    for (const tier of rawRowTiers) {
-      if (!Array.isArray(tier) || tier.length === 0 || tier.length > 8) return null;
-      const tables: string[] = [];
-      for (const tb of tier) {
-        if (typeof tb !== 'string' || !TABLE_IDENT_RE.test(tb)) return null;
-        tables.push(tb);
-      }
-      rowTableTiers.push(Object.freeze(tables));
-    }
-    const rowBudgetPct = rawOff['rowBudgetPct'] ?? 25;
-    const edgeBudgetPct = rawOff['edgeBudgetPct'] ?? 15;
-    if (
-      typeof rowBudgetPct !== 'number' || typeof edgeBudgetPct !== 'number' ||
-      !Number.isInteger(rowBudgetPct) || !Number.isInteger(edgeBudgetPct) ||
-      rowBudgetPct < 0 || rowBudgetPct > 90 ||
-      edgeBudgetPct < 0 || edgeBudgetPct > 50 ||
-      rowBudgetPct + edgeBudgetPct > 95
-    ) {
-      return null;
-    }
-    offline = Object.freeze({
-      ...(nodeTagTiers.length > 0 ? { nodeTagTiers: Object.freeze(nodeTagTiers) } : {}),
-      ...(rowTableTiers.length > 0 ? { rowTableTiers: Object.freeze(rowTableTiers) } : {}),
-      rowBudgetPct,
-      edgeBudgetPct,
-    });
+  const ro = raw['offline'];
+  if (ro !== undefined) {
+    if (!isRec(ro)) return null;
+    const nt = parseTiers(ro['nodeTagTiers'] ?? [], 6, (x) => cleanLine(x, 64));
+    const rt = parseTiers(ro['rowTableTiers'] ?? [], 4, (x) => (isStr(x) && TABLE_IDENT_RE.test(x) ? x : null));
+    const rb = ro['rowBudgetPct'] ?? 25, eb = ro['edgeBudgetPct'] ?? 15;
+    if (!nt || !rt || !intIn(rb, 0, 90) || !intIn(eb, 0, 50) || rb + eb > 95) return null;
+    offline = frz({ ...(nt.length && { nodeTagTiers: frz(nt) }), ...(rt.length && { rowTableTiers: frz(rt) }), rowBudgetPct: rb, edgeBudgetPct: eb });
   }
 
-  return Object.freeze({
-    id,
-    plugin,
-    title,
-    description,
-    icon,
-    ariaLabel,
-    nav,
-    navOrder: rawNavOrder,
-    ...(navWidget !== undefined ? { navWidget } : {}),
-    defaultPriority: rawPrio,
-    mode,
-    layout,
-    ...(widget !== undefined ? { widget } : {}),
-    ...(detailWidget !== undefined ? { detailWidget } : {}),
-    ...(frameUrl !== undefined ? { frameUrl } : {}),
-    ...(detailFrameUrl !== undefined ? { detailFrameUrl } : {}),
-    ...(detailTitle !== undefined ? { detailTitle } : {}),
-    ...(detailParam !== undefined ? { detailParam } : {}),
-    ...(split !== undefined ? { split } : {}),
-    params: Object.freeze(params),
-    paramDefaults: Object.freeze(paramDefaults),
-    ...(scopeParam !== undefined ? { scopeParam } : {}),
-    filterParams: Object.freeze(filterParams),
-    keepInactiveFilters,
-    unwindParams: Object.freeze(unwindParams),
-    aliases: Object.freeze(aliases),
-    ...(slash !== undefined ? { slash } : {}),
-    ...(slashArgParam !== undefined ? { slashArgParam } : {}),
-    omnibox,
-    focus,
-    search,
-    ...(offline !== undefined ? { offline } : {}),
-    pluginOmniboxEnabled: opts.pluginOmniboxEnabled ?? true,
-    ...(opts.builtin !== undefined ? { builtin: opts.builtin } : {}),
-  });
+  const rAux = raw['auxViews'] ?? [];
+  if (!isArr(rAux) || rAux.length > MAX_AUX_VIEWS_PER_PAGE) return null;
+  const auxViews: WorkbenchPageAuxViewDescriptor[] = [], xIds = new Set<string>(), xCtxs = new Set<string>();
+  const allowMod = opts.builtin !== false && isMod;
+  for (const it of rAux) {
+    if (!isRec(it)) return null;
+    const xid = it['id'], rc = it['contexts'];
+    if (!isValidPageId(xid) || PROTO_RE.test(xid) || xIds.has(xid) || !isArr(rc) || !rc.length || rc.length > 3) return null;
+    xIds.add(xid);
+    const contexts: WorkbenchAuxViewContext[] = [];
+    for (const c of rc) {
+      if (!isStr(c) || !AUX_CTXS.has(c) || xCtxs.has(c)) return null;
+      xCtxs.add(c); contexts.push(c as WorkbenchAuxViewContext);
+    }
+    const xt = optLine(it['title'], 48), xd = optLine(it['description'], 160), bk = it['block'], sr = it['specRef'], su = it['specUrl'];
+    if (xt === null || xd === null || (bk !== undefined && !isOwnedWidget(plugin, bk)) || (sr !== undefined && !okAuxRef(sr)) || (su !== undefined && !okAuxUrl(plugin, su, sr, opts.client))) return null;
+    const hasSpec = sr !== undefined || su !== undefined, rp0 = it['paradigm'];
+    const paradigm: WorkbenchAuxViewParadigm | null = rp0 === P_VIEW || rp0 === P_DOC || rp0 === P_MOD
+      ? rp0 : rp0 === undefined ? (hasSpec ? P_VIEW : bk !== undefined ? P_MOD : null) : null;
+    if (!paradigm) return null;
+    if (paradigm === P_MOD) { if (!allowMod) continue; if (!bk || hasSpec) return null; }
+    else if (!hasSpec) return null;
+    const sizeSlot = it['sizeSlot'] ?? 'sm', maxRows = it['maxRows'] ?? MAX_AUX_VIEW_ROWS, tainted = it['tainted'] ?? false, rCaps = it['capabilities'] ?? ['ui.read'];
+    if ((sizeSlot !== 'sm' && sizeSlot !== 'md') || !intIn(maxRows, 1, MAX_AUX_VIEW_ROWS) || !isBool(tainted) || (tainted && paradigm === P_MOD) || !isArr(rCaps)) return null;
+    const cs = new Set(['ui.read']);
+    for (const c of rCaps) { if (!isStr(c)) return null; if (isReadOnlyAuxCapability(c, tainted || !allowMod)) cs.add(c); }
+    auxViews.push(frz(stripUndef({
+      id: xid, title: xt, description: xd, contexts: frz(contexts), paradigm,
+      block: bk, specRef: sr, specUrl: su, sizeSlot, maxRows, capabilities: frz([...cs].sort()), tainted,
+    }) as WorkbenchPageAuxViewDescriptor));
+  }
+
+  return frz(stripUndef({
+    id, plugin, title, description, icon, ariaLabel, nav, navOrder: rawNavOrder, navWidget,
+    defaultPriority: rawPrio, mode, layout, widget, detailWidget, frameUrl, detailFrameUrl,
+    detailTitle, detailParam, split, params: frz(params), paramDefaults: frz(paramDefaults),
+    scopeParam, filterParams: frz(filterParams), keepInactiveFilters, unwindParams: frz(unwindParams),
+    aliases: aliases.length ? frz(aliases) : EMPTY_ARR,
+    auxViews: auxViews.length ? frz(auxViews) : EMPTY_ARR,
+    slash, slashArgParam, omnibox, focus, search, offline,
+    pluginOmniboxEnabled: opts.pluginOmniboxEnabled ?? true, builtin: opts.builtin,
+  }) as WorkbenchPageDescriptor);
 }
 
 /** Normalizes programmatic `WorkbenchPageInput` (inferring `plugin` from `widget` prefix or `'workbench'` for `settings`). */
 export function normalizeWorkbenchPageInput(
-  input: WorkbenchPageInput,
+  i: WorkbenchPageInput,
   onWarn?: (message: string) => void,
 ): WorkbenchPageDescriptor | null {
-  const inferredPlugin =
-    input.plugin ??
-    (input.id === SETTINGS_PAGE_ID
-      ? WORKBENCH_PLUGIN
-      : typeof input.widget === 'string' && input.widget.includes('.')
-        ? input.widget.slice(0, input.widget.indexOf('.'))
-        : input.id);
-  return parseWorkbenchPageDescriptor(input, {
-    plugin: inferredPlugin,
-    allowDefaults: true,
-    ...(input.pluginOmniboxEnabled !== undefined ? { pluginOmniboxEnabled: input.pluginOmniboxEnabled } : {}),
-    ...(input.builtin !== undefined ? { builtin: input.builtin } : {}),
-    ...(onWarn ? { onWarn } : {}),
-  });
+  const w = i.widget, d = isStr(w) ? w.indexOf('.') : -1;
+  const plugin = i.plugin ?? (i.id === SETTINGS_PAGE_ID ? WORKBENCH_PLUGIN : d >= 0 ? w!.slice(0, d) : i.id);
+  return parseWorkbenchPageDescriptor(i, stripUndef({
+    plugin, allowDefaults: true, pluginOmniboxEnabled: i.pluginOmniboxEnabled, builtin: i.builtin, onWarn,
+  }) as ParseWorkbenchPageOptions);
 }
 
 /** Serializes a validated `WorkbenchPageDescriptor` back into canonical wire JSON for `snap:mvp_plugins`. */
-export function serializeWorkbenchPageForCache(page: WorkbenchPageDescriptor): JsonObject {
+export function serializeWorkbenchPageForCache(p: WorkbenchPageDescriptor): JsonObject {
   const out: Record<string, JsonValue> = {
-    id: page.id,
-    title: page.title,
-    description: page.description,
-    icon: page.icon,
-    ariaLabel: page.ariaLabel,
-    nav: page.nav,
-    navOrder: page.navOrder,
-    defaultPriority: page.defaultPriority,
-    mode: page.mode,
-    layout: page.layout,
-    keepInactiveFilters: page.keepInactiveFilters,
-    omnibox: page.omnibox,
-    focus: page.focus,
-    search: {
-      enabled: page.search.enabled,
-      label: page.search.label,
-      placeholder: page.search.placeholder,
-      icon: page.search.icon,
-      ...(page.search.detailLabel !== undefined ? { detailLabel: page.search.detailLabel } : {}),
-      ...(page.search.detailPlaceholder !== undefined ? { detailPlaceholder: page.search.detailPlaceholder } : {}),
-      ...(page.search.detailActionId !== undefined ? { detailActionId: page.search.detailActionId } : {}),
-    },
+    id: p.id, title: p.title, description: p.description, icon: p.icon, ariaLabel: p.ariaLabel,
+    nav: p.nav, navOrder: p.navOrder, defaultPriority: p.defaultPriority, mode: p.mode, layout: p.layout,
+    keepInactiveFilters: p.keepInactiveFilters, omnibox: p.omnibox, focus: p.focus,
+    search: { ...p.search }, slash: p.slash ?? '',
   };
-  if (page.navWidget !== undefined) out['navWidget'] = page.navWidget;
-  if (page.widget !== undefined) out['widget'] = page.widget;
-  if (page.detailWidget !== undefined) out['detailWidget'] = page.detailWidget;
-  if (page.frameUrl !== undefined) out['frameUrl'] = page.frameUrl;
-  if (page.detailFrameUrl !== undefined) out['detailFrameUrl'] = page.detailFrameUrl;
-  if (page.detailTitle !== undefined) out['detailTitle'] = page.detailTitle;
-  if (page.detailParam !== undefined) out['detailParam'] = page.detailParam;
-  if (page.split !== undefined) {
-    out['split'] = {
-      ratios: [page.split.ratios[0], page.split.ratios[1]],
-      minSizesPx: [page.split.minSizesPx[0], page.split.minSizesPx[1]],
-      persistKey: page.split.persistKey,
-      allowSwapFloat: page.split.allowSwapFloat,
-      drawerBelowPx: page.split.drawerBelowPx,
-      stackBelowPx: page.split.stackBelowPx,
-    };
+  for (const k of ['navWidget', 'widget', 'detailWidget', 'frameUrl', 'detailFrameUrl', 'detailTitle', 'detailParam', 'scopeParam', 'slashArgParam'] as const) {
+    if (p[k] !== undefined) out[k] = p[k]!;
   }
-  if (page.params.length > 0) out['params'] = [...page.params];
-  if (Object.keys(page.paramDefaults).length > 0) out['paramDefaults'] = { ...page.paramDefaults };
-  if (page.scopeParam !== undefined) out['scopeParam'] = page.scopeParam;
-  if (page.filterParams.length > 0) out['filterParams'] = [...page.filterParams];
-  if (page.unwindParams.length > 0) out['unwindParams'] = [...page.unwindParams];
-  if (page.aliases.length > 0) {
-    out['aliases'] = page.aliases.map((a): JsonValue => ({
-      id: a.id,
-      ...(Object.keys(a.params).length > 0 ? { params: { ...a.params } } : {}),
-      ...(a.title !== undefined ? { title: a.title } : {}),
-      ...(a.description !== undefined ? { description: a.description } : {}),
-      ...(a.icon !== undefined ? { icon: a.icon } : {}),
-      ...(a.slash !== undefined ? { slash: a.slash } : {}),
-      ...(a.slashArgParam !== undefined ? { slashArgParam: a.slashArgParam } : {}),
-      omnibox: a.omnibox,
+  if (p.split) out['split'] = { ...p.split, ratios: [...p.split.ratios], minSizesPx: [...p.split.minSizesPx] };
+  for (const k of ['params', 'filterParams', 'unwindParams'] as const) {
+    if (p[k].length) out[k] = [...p[k]];
+  }
+  if (Object.keys(p.paramDefaults).length) out['paramDefaults'] = { ...p.paramDefaults };
+  if (p.aliases.length) {
+    out['aliases'] = p.aliases.map(({ params, ...r }): JsonValue => ({
+      ...r, ...(Object.keys(params).length && { params: { ...params } }),
     }));
   }
-  if (page.slash !== undefined) out['slash'] = page.slash;
-  else out['slash'] = '';
-  if (page.slashArgParam !== undefined) out['slashArgParam'] = page.slashArgParam;
-  if (page.offline !== undefined) {
+  if (p.auxViews.length) {
+    out['auxViews'] = p.auxViews.map(({ contexts, capabilities, tainted, ...r }): JsonValue => ({
+      ...r, contexts: [...contexts], ...(capabilities.length && { capabilities: [...capabilities] }), ...(tainted && { tainted: true }),
+    }));
+  }
+  if (p.offline) {
+    const { nodeTagTiers: nt, rowTableTiers: rt, rowBudgetPct = 25, edgeBudgetPct = 15 } = p.offline;
     out['offline'] = {
-      ...(page.offline.nodeTagTiers && page.offline.nodeTagTiers.length > 0
-        ? { nodeTagTiers: page.offline.nodeTagTiers.map((t) => [...t]) }
-        : {}),
-      ...(page.offline.rowTableTiers && page.offline.rowTableTiers.length > 0
-        ? { rowTableTiers: page.offline.rowTableTiers.map((t) => [...t]) }
-        : {}),
-      rowBudgetPct: page.offline.rowBudgetPct ?? 25,
-      edgeBudgetPct: page.offline.edgeBudgetPct ?? 15,
+      ...(nt?.length && { nodeTagTiers: nt.map((t) => [...t]) }),
+      ...(rt?.length && { rowTableTiers: rt.map((t) => [...t]) }),
+      rowBudgetPct, edgeBudgetPct,
     };
   }
   return out;
 }
 
-function pagePrecedenceRank(p: WorkbenchPageDescriptor): number {
-  if (p.plugin === WORKBENCH_PLUGIN) return 0;
-  if (p.builtin !== false) return 1;
-  return 2;
-}
+const rank = (p: WorkbenchPageDescriptor): number =>
+  p.plugin === WORKBENCH_PLUGIN ? 0 : p.builtin !== false ? 1 : 2;
+const dropSlash = <T extends { readonly slash?: string; readonly slashArgParam?: string }>(x: T): T => {
+  const { slash: _s, slashArgParam: _a, ...r } = x;
+  return frz(r) as T;
+};
 
 /**
- * Deterministic 3-pass cross-plugin collision resolution (`specs/workbench.md` §7.5 #3),
- * mirroring `resolve_mvp_plugin_pages` in `ui/src/mvp_pages.rs`:
- *   1. `workbench` first (`settings` unoverridable), then `builtin !== false`, then lexical `plugin`, then declaration order.
- *   2. Pass 1 claims primary `page.id`; Pass 2 claims `aliases[*].id` (never shadowing any primary ID);
- *      Pass 3 claims `/<slash>` triggers (primary before alias).
+ * Deterministic 3-pass cross-plugin collision resolution (`specs/workbench.md`),
+ * mirroring `resolve_mvp_plugin_pages` in `ui/src/mvp_pages.rs`.
  */
 export function resolveWorkbenchPages(
   candidates: readonly WorkbenchPageDescriptor[],
   onWarn?: (message: string) => void,
 ): readonly WorkbenchPageDescriptor[] {
-  const indexed = candidates.map((page, idx) => ({ page, idx }));
-  indexed.sort((a, b) => {
-    const ra = pagePrecedenceRank(a.page);
-    const rb = pagePrecedenceRank(b.page);
-    if (ra !== rb) return ra - rb;
-    const pc = a.page.plugin.localeCompare(b.page.plugin);
-    if (pc !== 0) return pc;
-    return a.idx - b.idx;
-  });
-
-  // Enforce per-plugin cap (<= 8 pages) and Pass 1 primary page IDs.
-  const perPluginCount = new Map<string, number>();
-  const idOwners = new Map<string, string>();
-  const pass1: WorkbenchPageDescriptor[] = [];
-  for (const { page } of indexed) {
-    const count = perPluginCount.get(page.plugin) ?? 0;
-    if (count >= MAX_PAGES_PER_PLUGIN) {
-      onWarn?.(
-        `[impromptu-ui] warning: plugin '${page.plugin}' exceeds ${MAX_PAGES_PER_PLUGIN} [[ui.pages]]; dropping '${page.id}'`,
-      );
+  const dup = (pl: string, what: string, ow: string): void =>
+    onWarn?.(WARN_PFX(pl, `duplicate ${what} ignored (owned by '${ow}')`));
+  const sorted = candidates.map((p, i) => ({ p, i })).sort(
+    (a, b) => rank(a.p) - rank(b.p) || a.p.plugin.localeCompare(b.p.plugin) || a.i - b.i,
+  );
+  const cnt = new Map<string, number>(), ids = new Map<string, string>(), sls = new Map<string, string>();
+  const p1: WorkbenchPageDescriptor[] = [];
+  for (const { p } of sorted) {
+    const n = cnt.get(p.plugin) ?? 0;
+    if (n >= MAX_PAGES_PER_PLUGIN) {
+      onWarn?.(WARN_PFX(p.plugin, `exceeds ${MAX_PAGES_PER_PLUGIN} [[ui.pages]]; dropping '${p.id}'`));
       continue;
     }
-    const owner = idOwners.get(page.id);
-    if (owner !== undefined) {
-      onWarn?.(
-        `[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] id '${page.id}' ignored (owned by '${owner}')`,
-      );
-      continue;
-    }
-    perPluginCount.set(page.plugin, count + 1);
-    idOwners.set(page.id, page.plugin);
-    pass1.push(page);
+    const ow = ids.get(p.id);
+    if (ow !== undefined) { dup(p.plugin, `[[ui.pages]] id '${p.id}'`, ow); continue; }
+    cnt.set(p.plugin, n + 1); ids.set(p.id, p.plugin); p1.push(p);
   }
-
-  // Pass 2: alias IDs never shadow any primary page ID.
-  const pass2 = pass1.map((page) => {
-    if (page.aliases.length === 0) return page;
-    let changed = false;
-    const kept: WorkbenchPageAliasDescriptor[] = [];
-    for (const alias of page.aliases) {
-      const owner = idOwners.get(alias.id);
-      if (owner !== undefined) {
-        changed = true;
-        onWarn?.(
-          `[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] id '${alias.id}' on page '${page.id}' ignored (owned by '${owner}')`,
-        );
-        continue;
-      }
-      idOwners.set(alias.id, page.plugin);
-      kept.push(alias);
-    }
-    return changed ? Object.freeze({ ...page, aliases: Object.freeze(kept) }) : page;
-  });
-
-  // Pass 3: slash triggers (primary before alias, in bundle precedence order).
-  const slashOwners = new Map<string, string>();
-  const pass3Primary = pass2.map((page) => {
-    if (page.slash === undefined) return page;
-    const owner = slashOwners.get(page.slash);
-    if (owner !== undefined) {
-      onWarn?.(
-        `[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages]] slash '/${page.slash}' on page '${page.id}' ignored (owned by '${owner}')`,
-      );
-      const { slash: _s, slashArgParam: _a, ...rest } = page;
-      return Object.freeze(rest);
-    }
-    slashOwners.set(page.slash, page.plugin);
-    return page;
-  });
-
-  const resolved = pass3Primary.map((page) => {
-    if (page.aliases.length === 0) return page;
-    let changed = false;
-    const aliases = page.aliases.map((alias) => {
-      if (alias.slash === undefined) return alias;
-      const owner = slashOwners.get(alias.slash);
-      if (owner !== undefined) {
-        changed = true;
-        onWarn?.(
-          `[impromptu-ui] warning: plugin '${page.plugin}' duplicate [[ui.pages.aliases]] slash '/${alias.slash}' on alias '${alias.id}' ignored (owned by '${owner}')`,
-        );
-        const { slash: _s, slashArgParam: _a, ...rest } = alias;
-        return Object.freeze(rest);
-      }
-      slashOwners.set(alias.slash, page.plugin);
-      return alias;
+  const p2 = p1.map((p) => {
+    if (!p.aliases.length) return p;
+    const kept = p.aliases.filter((a) => {
+      const ow = ids.get(a.id);
+      if (ow !== undefined) { dup(p.plugin, `[[ui.pages.aliases]] id '${a.id}' on page '${p.id}'`, ow); return false; }
+      ids.set(a.id, p.plugin); return true;
     });
-    return changed ? Object.freeze({ ...page, aliases: Object.freeze(aliases) }) : page;
+    return kept.length < p.aliases.length ? frz({ ...p, aliases: frz(kept) }) : p;
   });
-
-  return Object.freeze(resolved);
+  const p3 = p2.map((p) => {
+    if (p.slash === undefined) return p;
+    const ow = sls.get(p.slash);
+    if (ow !== undefined) { dup(p.plugin, `[[ui.pages]] slash '/${p.slash}' on page '${p.id}'`, ow); return dropSlash(p); }
+    sls.set(p.slash, p.plugin); return p;
+  });
+  return frz(p3.map((p) => {
+    if (!p.aliases.length) return p;
+    let ch = false;
+    const al = p.aliases.map((a) => {
+      if (a.slash === undefined) return a;
+      const ow = sls.get(a.slash);
+      if (ow !== undefined) { ch = true; dup(p.plugin, `[[ui.pages.aliases]] slash '/${a.slash}' on alias '${a.id}'`, ow); return dropSlash(a); }
+      sls.set(a.slash, p.plugin); return a;
+    });
+    return ch ? frz({ ...p, aliases: frz(al) }) : p;
+  }));
 }
 
 /** Builds a fast immutable `WorkbenchPageRegistry` over resolved pages. */
 export function buildWorkbenchPageRegistry(
-  pages: readonly WorkbenchPageDescriptor[],
+  input: readonly WorkbenchPageDescriptor[],
   onWarn?: (message: string) => void,
 ): WorkbenchPageRegistry {
-  const resolved = resolveWorkbenchPages(pages, onWarn);
-  const byId = new Map<string, WorkbenchPageDescriptor>();
-  const aliasById = new Map<string, ResolvedPageAliasTarget>();
-  const byWidgetKind = new Map<string, WorkbenchPageDescriptor>();
-  const managedParams = new Set<string>();
-  const primaryNav: WorkbenchPageDescriptor[] = [];
-  const actionNav: WorkbenchPageDescriptor[] = [];
-
-  for (const page of resolved) {
-    byId.set(page.id, page);
-    for (const alias of page.aliases) {
-      aliasById.set(alias.id, Object.freeze({ page, alias }));
-    }
-    if (page.widget) byWidgetKind.set(page.widget, page);
-    if (page.detailWidget) byWidgetKind.set(page.detailWidget, page);
-    for (const p of page.params) managedParams.add(p);
-    if (page.nav === 'primary') primaryNav.push(page);
-    else if (page.nav === 'actions') actionNav.push(page);
+  const pages = resolveWorkbenchPages(input, onWarn);
+  const byId = new Map<string, WorkbenchPageDescriptor>(), aliasById = new Map<string, ResolvedPageAliasTarget>();
+  const byWidgetKind = new Map<string, WorkbenchPageDescriptor>(), managedParams = new Set<string>();
+  const pri: WorkbenchPageDescriptor[] = [], act: WorkbenchPageDescriptor[] = [];
+  for (const p of pages) {
+    byId.set(p.id, p);
+    for (const a of p.aliases) aliasById.set(a.id, frz({ page: p, alias: a }));
+    if (p.widget) byWidgetKind.set(p.widget, p);
+    if (p.detailWidget) byWidgetKind.set(p.detailWidget, p);
+    for (const k of p.params) managedParams.add(k);
+    if (p.nav === 'primary') pri.push(p);
+    else if (p.nav === 'actions') act.push(p);
   }
-
-  const byNavOrder = (a: WorkbenchPageDescriptor, b: WorkbenchPageDescriptor): number =>
+  const byOrd = (a: WorkbenchPageDescriptor, b: WorkbenchPageDescriptor): number =>
     a.navOrder - b.navOrder || a.id.localeCompare(b.id);
-  primaryNav.sort(byNavOrder);
-  actionNav.sort(byNavOrder);
-  const primaryNavPages = Object.freeze(primaryNav);
-  const actionNavPages = Object.freeze(actionNav);
-  const orderedNavPages = Object.freeze([...primaryNavPages, ...actionNavPages]);
-
-  return Object.freeze({
-    pages: resolved,
-    byId,
-    aliasById,
-    primaryNavPages,
-    actionNavPages,
-    orderedNavPages,
-    byWidgetKind,
-    managedParams,
-  });
+  const primaryNavPages = frz(pri.sort(byOrd)), actionNavPages = frz(act.sort(byOrd));
+  return frz({ pages, byId, aliasById, primaryNavPages, actionNavPages, orderedNavPages: frz([...primaryNavPages, ...actionNavPages]), byWidgetKind, managedParams });
 }
 
-function compareAscii(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const isSec = (p: WorkbenchPageDescriptor): boolean => p.plugin === WORKBENCH_PLUGIN && p.id !== SETTINGS_PAGE_ID;
+const asReg = (x: readonly WorkbenchPageDescriptor[] | WorkbenchPageRegistry): WorkbenchPageRegistry =>
+  isArr(x) ? buildWorkbenchPageRegistry(x as readonly WorkbenchPageDescriptor[]) : (x as WorkbenchPageRegistry);
 
-function isShellSecondary(p: WorkbenchPageDescriptor): boolean {
-  return p.plugin === WORKBENCH_PLUGIN && p.id !== SETTINGS_PAGE_ID;
-}
-
-function compareDefaultPriority(a: WorkbenchPageDescriptor, b: WorkbenchPageDescriptor): number {
-  return (
-    Number(isShellSecondary(a)) - Number(isShellSecondary(b))
-    || a.defaultPriority - b.defaultPriority
-    || a.navOrder - b.navOrder
-    || compareAscii(a.id, b.id)
-    || compareAscii(a.plugin, b.plugin)
-  );
-}
-
-/**
- * Resolves the active route's target page descriptor using the canonical S3a/S4d precedence:
- * explicit `?view=` primary ID -> alias ID -> configured `default_view` (primary -> alias) ->
- * lowest `(defaultPriority, navOrder, id, plugin)`.
- */
+/** Resolves the active route's target page descriptor (explicit primary -> alias -> default_view -> lowest priority). */
 export function resolveActiveRoutePage(
-  pagesOrRegistry: readonly WorkbenchPageDescriptor[] | WorkbenchPageRegistry,
-  requestedView = '',
-  configuredDefault = '',
+  src: readonly WorkbenchPageDescriptor[] | WorkbenchPageRegistry,
+  req = '',
+  def = '',
 ): WorkbenchPageDescriptor | undefined {
-  const reg = Array.isArray(pagesOrRegistry)
-    ? buildWorkbenchPageRegistry(pagesOrRegistry as readonly WorkbenchPageDescriptor[])
-    : (pagesOrRegistry as WorkbenchPageRegistry);
-  const req = requestedView.trim().toLowerCase();
-  if (req) {
-    const direct = reg.byId.get(req);
-    if (direct) return direct;
-    const aliased = reg.aliasById.get(req);
-    if (aliased) return aliased.page;
-  }
-  const defId = resolveDefaultPage(reg, configuredDefault).pageId;
-  return defId ? reg.byId.get(defId) : undefined;
+  const r = asReg(src), q = req.trim().toLowerCase();
+  if (q) { const h = r.byId.get(q) ?? r.aliasById.get(q)?.page; if (h) return h; }
+  const id = resolveDefaultPage(r, def).pageId;
+  return id ? r.byId.get(id) : undefined;
 }
 
 /** Resolves the landing page (and any alias default params) from enabled pages + optional configured `default_view`. */
 export function resolveDefaultPage(
-  pagesOrRegistry: readonly WorkbenchPageDescriptor[] | WorkbenchPageRegistry,
-  configuredDefault = '',
+  src: readonly WorkbenchPageDescriptor[] | WorkbenchPageRegistry,
+  def = '',
 ): ResolvedDefaultPage {
-  const reg = Array.isArray(pagesOrRegistry)
-    ? buildWorkbenchPageRegistry(pagesOrRegistry as readonly WorkbenchPageDescriptor[])
-    : (pagesOrRegistry as WorkbenchPageRegistry);
-  const cfg = configuredDefault.trim();
-  if (cfg) {
-    const direct = reg.byId.get(cfg);
-    if (direct) return { pageId: direct.id, aliasParams: EMPTY_RECORD };
-    const aliased = reg.aliasById.get(cfg);
-    if (aliased) return { pageId: aliased.page.id, aliasParams: aliased.alias.params };
+  const r = asReg(src), c = def.trim();
+  if (c) {
+    const d = r.byId.get(c);
+    if (d) return { pageId: d.id, aliasParams: EMPTY_RECORD };
+    const a = r.aliasById.get(c);
+    if (a) return { pageId: a.page.id, aliasParams: a.alias.params };
   }
-  if (reg.pages.length === 0) return { pageId: '', aliasParams: EMPTY_RECORD };
-  let best = reg.pages[0]!;
-  for (let i = 1; i < reg.pages.length; i++) {
-    const cand = reg.pages[i]!;
-    if (compareDefaultPriority(cand, best) < 0) best = cand;
+  if (!r.pages.length) return { pageId: '', aliasParams: EMPTY_RECORD };
+  let b = r.pages[0]!;
+  for (let i = 1; i < r.pages.length; i++) {
+    const x = r.pages[i]!;
+    if ((+isSec(x) - +isSec(b) || x.defaultPriority - b.defaultPriority || x.navOrder - b.navOrder || cmp(x.id, b.id) || cmp(x.plugin, b.plugin)) < 0) b = x;
   }
-  return { pageId: best.id, aliasParams: EMPTY_RECORD };
+  return { pageId: b.id, aliasParams: EMPTY_RECORD };
 }
 
 /** Normative `resolveDefaultPageId(pages, configuredDefault)` (`specs/workbench.md` §7.3 #2). */
@@ -1268,7 +938,7 @@ export function resolvePageSearchScope(opts: {
   const { page } = opts;
   if (!page || page.layout !== 'split' || !page.detailParam || opts.detailHidden) return 'page';
   if (!isPageDetailOpen(page, opts.params)) return 'page';
-  const stackBelow = page.split?.stackBelowPx ?? DEFAULT_STACK_BELOW_PX;
+  const stackBelow = page.split?.stackBelowPx ?? DEF_STACK_PX;
   return opts.viewportWidth < stackBelow || opts.detailFocused || opts.detailTargeted ? 'detail' : 'page';
 }
 
@@ -1282,9 +952,9 @@ export function pageDetailPaneId(page: WorkbenchPageDescriptor): string {
   return `pane-${page.id}-detail`;
 }
 
-/** True when `registry` has zero non-shell workspace pages enabled (zero-plugin workspace state). */
+/** True when `registry` has zero non-shell workbench pages enabled (zero-plugin workbench state). */
 export function hasOnlySettingsPage(registry: WorkbenchPageRegistry): boolean {
-  return registry.pages.length > 0 && registry.pages.every((p) => p.id === SETTINGS_PAGE_ID || isShellSecondary(p));
+  return registry.pages.length > 0 && registry.pages.every((p) => p.id === SETTINGS_PAGE_ID || isSec(p));
 }
 
 export const MAX_NAV_LAYOUT_ITEMS = 64;
@@ -1531,12 +1201,29 @@ export function compactWorkbenchNavLayout(
   return normalizeWorkbenchNavLayout({ pinned: nextPinned, unpinned: nextUnpinned });
 }
 
-/** Pins or unpins a single enabled nav item while guarding the >= 1 pinned invariant. */
+function finishNavMutation(
+  items: readonly WorkbenchNavItem[],
+  clean: WorkbenchNavLayout | null,
+  nextIds: readonly string[],
+  unpinned: readonly string[],
+  byId: ReadonlyMap<string, unknown>,
+): WorkbenchNavMutation {
+  const next = compactWorkbenchNavLayout(items, {
+    pinned: mergeWithAbsentPinned(clean?.pinned ?? [], nextIds, byId),
+    unpinned,
+  });
+  return sameWorkbenchNavLayout(clean, next)
+    ? { layout: clean, changed: false, reason: 'unchanged' }
+    : { layout: next, changed: true };
+}
+
+/** Pins (optionally at a clamped 0-based index) or unpins an enabled nav item while guarding >= 1 pinned. */
 export function setWorkbenchNavPinned(
   items: readonly WorkbenchNavItem[],
   layout: WorkbenchNavLayout | null | undefined,
   id: string,
   pinned: boolean,
+  index?: number,
 ): WorkbenchNavMutation {
   const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
   const { byId, sorted, defaults } = indexNavItems(items);
@@ -1547,32 +1234,30 @@ export function setWorkbenchNavPinned(
   const prevUnpinned = clean?.unpinned ?? [];
 
   if (pinned) {
-    if (curIdx >= 0 && !prevUnpinned.includes(id)) {
-      return { layout: clean, changed: false, reason: 'unchanged' };
-    }
+    const hasIdx = typeof index === 'number' && Number.isFinite(index);
     const nextItems = [...curPinned];
-    if (curIdx < 0) {
-      nextItems.splice(findDefaultInsertIndex(nextItems, defaults, target), 0, target);
+    if (curIdx >= 0) {
+      const to = hasIdx ? Math.max(0, Math.min(curPinned.length - 1, Math.trunc(index))) : curIdx;
+      if (to === curIdx && !prevUnpinned.includes(id)) return { layout: clean, changed: false, reason: 'unchanged' };
+      if (to !== curIdx) {
+        nextItems.splice(curIdx, 1);
+        nextItems.splice(to, 0, target);
+      }
+    } else {
+      const at = hasIdx
+        ? Math.max(0, Math.min(nextItems.length, Math.trunc(index)))
+        : findDefaultInsertIndex(nextItems, defaults, target);
+      nextItems.splice(at, 0, target);
     }
-    const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextItems.map((x) => x.id), byId);
-    const nextUnpinned = prevUnpinned.filter((entry) => entry !== id);
-    const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: nextUnpinned });
-    return sameWorkbenchNavLayout(clean, next)
-      ? { layout: clean, changed: false, reason: 'unchanged' }
-      : { layout: next, changed: true };
+    return finishNavMutation(items, clean, nextItems.map((x) => x.id), prevUnpinned.filter((e) => e !== id), byId);
   }
 
   if (curIdx < 0) return { layout: clean, changed: false, reason: 'unchanged' };
   if (curPinned.length <= 1) return { layout: clean, changed: false, reason: 'last_pinned' };
-  const nextItems = curPinned.filter((item) => item.id !== id);
-  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextItems.map((x) => x.id), byId);
   const nextUnpinned = target.nav !== 'none' && !prevUnpinned.includes(id)
     ? [...prevUnpinned, id]
-    : [...prevUnpinned];
-  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: nextUnpinned });
-  return sameWorkbenchNavLayout(clean, next)
-    ? { layout: clean, changed: false, reason: 'unchanged' }
-    : { layout: next, changed: true };
+    : prevUnpinned;
+  return finishNavMutation(items, clean, curPinned.filter((x) => x.id !== id).map((x) => x.id), nextUnpinned, byId);
 }
 
 /** Moves a pinned nav item to a clamped 0-based index among currently pinned enabled items. */
@@ -1583,21 +1268,12 @@ export function moveWorkbenchNavItem(
   toIndex: number,
 ): WorkbenchNavMutation {
   const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
-  const { byId, sorted, defaults } = indexNavItems(items);
-  if (!isNavigablePageId(id) || !byId.has(id)) return { layout: clean, changed: false, reason: 'unknown' };
-  const curIds = resolvePinnedFromClean(byId, sorted, defaults, clean?.pinned ?? [], clean?.unpinned ?? []).map((x) => x.id);
-  const from = curIds.indexOf(id);
+  const cur = resolveWorkbenchNav(items, clean).pinned;
+  const from = cur.findIndex((x) => x.id === id);
   if (from < 0) return { layout: clean, changed: false, reason: 'unknown' };
-  const clamped = Number.isFinite(toIndex) ? Math.max(0, Math.min(curIds.length - 1, Math.trunc(toIndex))) : from;
+  const clamped = Number.isFinite(toIndex) ? Math.max(0, Math.min(cur.length - 1, Math.trunc(toIndex))) : from;
   if (clamped === from) return { layout: clean, changed: false, reason: 'unchanged' };
-  const nextIds = [...curIds];
-  nextIds.splice(from, 1);
-  nextIds.splice(clamped, 0, id);
-  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextIds, byId);
-  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: clean?.unpinned ?? [] });
-  return sameWorkbenchNavLayout(clean, next)
-    ? { layout: clean, changed: false, reason: 'unchanged' }
-    : { layout: next, changed: true };
+  return setWorkbenchNavPinned(items, clean, id, true, clamped);
 }
 
 /** Steps a pinned nav item one slot earlier (`-1`) or later (`1`). */
@@ -1608,8 +1284,7 @@ export function stepWorkbenchNavItem(
   delta: -1 | 1,
 ): WorkbenchNavMutation {
   const clean = layout ? normalizeWorkbenchNavLayout(layout) : null;
-  const cur = resolveWorkbenchNav(items, clean);
-  const from = cur.pinned.findIndex((item) => item.id === id);
+  const from = resolveWorkbenchNav(items, clean).pinned.findIndex((item) => item.id === id);
   if (from < 0) return { layout: clean, changed: false, reason: 'unknown' };
   return moveWorkbenchNavItem(items, clean, id, from + delta);
 }
@@ -1635,11 +1310,29 @@ export function reorderWorkbenchNav(
     if (!seen.has(id)) nextIds.push(id);
   }
   if (sameIdList(curIds, nextIds)) return { layout: clean, changed: false, reason: 'unchanged' };
-  const nextPinned = mergeWithAbsentPinned(clean?.pinned ?? [], nextIds, byId);
-  const next = compactWorkbenchNavLayout(items, { pinned: nextPinned, unpinned: clean?.unpinned ?? [] });
-  return sameWorkbenchNavLayout(clean, next)
-    ? { layout: clean, changed: false, reason: 'unchanged' }
-    : { layout: next, changed: true };
+  return finishNavMutation(items, clean, nextIds, clean?.unpinned ?? [], byId);
+}
+
+/** Axis-projected bounds of one visible nav slot. */
+export interface NavSlotBox {
+  readonly start: number;
+  readonly end: number;
+  readonly center: number;
+}
+
+/** Resolves the visual insertion gap `slot` and resulting pinned `index` for a pointer coordinate. */
+export function resolveNavDropSlot(
+  boxes: readonly NavSlotBox[],
+  coord: number,
+  rtl: boolean,
+  fromIdx = -1,
+): { readonly slot: number; readonly index: number } {
+  let slot = 0;
+  for (let i = 0; i < boxes.length; i += 1) {
+    const c = boxes[i]!.center;
+    if (fromIdx >= 0 && i < fromIdx ? (rtl ? coord < c : coord > c) : (rtl ? coord <= c : coord >= c)) slot = i + 1;
+  }
+  return { slot, index: fromIdx >= 0 && slot > fromIdx ? slot - 1 : slot };
 }
 
 /** Computes total horizontal mobile nav slot capacity (including trailing Customize/More) keeping >= 44px targets. */

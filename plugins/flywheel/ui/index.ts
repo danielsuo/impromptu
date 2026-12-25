@@ -106,7 +106,8 @@ import {
   resolveFlywheelConnectionState,
   undoQueuedFlywheelTriage,
 } from './flywheel_offline.js';
-import { defineFlywheelGlance } from './flywheel_glance_render.js';
+import { MISSING_VALUE } from '@imp/core/format';
+import { defineFlywheelGlance, projectFlywheelGlanceSummary } from './flywheel_glance_render.js';
 
 export * from './flywheel_offline.js';
 export * from './flywheel_glance_render.js';
@@ -230,9 +231,67 @@ export interface FlywheelProofReceipt {
   readonly undo?: FlywheelUndoHint | null;
 }
 
+export type FlywheelAuxTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface FlywheelAuxViewSnapshot {
+  readonly state: 'ready';
+  readonly title: string;
+  readonly badge?: string;
+  readonly badgeTone?: FlywheelAuxTone;
+  readonly kpi: string;
+  readonly kpiTone?: 'ok' | 'warn' | 'danger';
+  readonly rows: readonly {
+    readonly key: string;
+    readonly label: string;
+    readonly value?: string;
+    readonly badge?: string;
+    readonly tone?: FlywheelAuxTone;
+  }[];
+  readonly meta?: string;
+  readonly actionLabel: string;
+}
+
+/**
+ * Projects live Flywheel dashboard data through `projectFlywheelGlanceSummary` (matching
+ * `ui/glance.view.json`). Returns `null` when no snapshot is loaded so the host renders the
+ * verified declarative `ui/glance.view.json` `spec_ref` directly.
+ */
+export function buildFlywheelAuxSnapshot(
+  data: FlywheelDashboardData | null,
+  opts?: { readonly connection?: FlywheelConnectionState },
+): FlywheelAuxViewSnapshot | null {
+  if (!data) return null;
+  const c = opts?.connection ?? 'live', off = c === 'offline';
+  const g = projectFlywheelGlanceSummary(data, { sizeSlot: 'md', locked: false, connection: c });
+  const at = (id: string) => g.atoms.find((a) => a.id === id);
+  const vt = g.verdictTone, hs = at('health_suites'), ht: FlywheelAuxTone = hs?.tone ?? 'neutral';
+  const na = at('needs_you_count'), af = at('auto_fixing_count'), hl = g.health_suites || MISSING_VALUE;
+  const cnt = (key: string, label: string, n: number, v: string | undefined, tone: FlywheelAuxTone) =>
+    n > 0 ? { key, label, badge: v ?? String(n), tone } : { key, label, value: v ?? '0' };
+  return {
+    state: 'ready',
+    title: 'Flywheel',
+    badge: off ? 'Offline' : g.verdict === 'needs_you' ? 'Needs you' : g.verdict === 'swarm_working' ? 'Working' : 'Healthy',
+    badgeTone: off ? 'neutral' : vt,
+    kpi: g.verdictHeadline || MISSING_VALUE,
+    ...(vt === 'ok' || vt === 'warn' || vt === 'danger' ? { kpiTone: vt } : {}),
+    rows: [
+      cnt('needs_you_count', 'Needs triage', g.needs_you_count, na?.value, na?.tone ?? 'warn'),
+      cnt('auto_fixing_count', 'Auto-fixing', g.auto_fixing_count, af?.value, 'accent'),
+      { key: 'health_suites', label: 'Suites', ...(ht === 'warn' || ht === 'danger' ? { badge: hl } : { value: hl }), tone: ht },
+      { key: 'sources_count', label: 'Sources', value: at('sources_count')?.value ?? String(g.sources_count) },
+      { key: 'live_promoted_rev', label: 'Promoted', value: at('live_promoted_rev')?.value || MISSING_VALUE },
+    ],
+    ...(off ? { meta: 'Cached' } : {}),
+    actionLabel: 'Open Flywheel',
+  };
+}
+
 export interface FlywheelPageRuntimeHook {
   readonly id: 'flywheel';
   readonly indicator?: ReadonlySignal<FlywheelBadgeIndicator | null>;
+  readonly auxData?: ReadonlySignal<FlywheelAuxViewSnapshot | null>;
+  readonly renderAuxView?: (container: HTMLElement, ctx: { readonly signal: AbortSignal }) => void;
   readonly parseSlashArgs?: (raw: string) => Readonly<Record<string, string>> | null;
 }
 
@@ -1257,6 +1316,7 @@ export const FLYWHEEL_DASHBOARD_MANIFEST: WidgetManifest = Object.freeze({
 
 let sharedUnfilteredViewCount = 0;
 const sharedBadgeIndicator = signal<FlywheelBadgeIndicator | null>(null);
+const sharedBadgeDataSig = signal<FlywheelDashboardData | null>(null);
 let sharedBadgeBase: FlywheelDashboardData | null = null;
 let sharedChromeNeedsYou: number | null = null;
 let sharedChromeSeq = 0;
@@ -1310,6 +1370,7 @@ function updateSharedBadgeFromChromeCount(rawCount: number): void {
     }
     if (sharedUnfilteredViewCount > 0) return;
     sharedBadgeBase = null;
+    if (sharedBadgeDataSig.peek() !== null) sharedBadgeDataSig.value = null;
   }
   const next = computeFlywheelChromeSummaryBadge(effective);
   if (!sameBadge(sharedBadgeIndicator.peek(), next)) {
@@ -1325,9 +1386,9 @@ function updateSharedBadgeFromData(data: FlywheelDashboardData, startedExtGen?: 
     }
   }
   sharedBadgeBase = data;
-  const next = computeFlywheelBadgeIndicator(
-    sharedExtHidden.size ? projectOptimisticTriage(data, sharedExtHidden) : data,
-  );
+  const projected = sharedExtHidden.size ? projectOptimisticTriage(data, sharedExtHidden) : data;
+  sharedBadgeDataSig.value = projected;
+  const next = computeFlywheelBadgeIndicator(projected);
   if (!sameBadge(sharedBadgeIndicator.peek(), next)) {
     sharedBadgeIndicator.value = next;
   }
@@ -1594,6 +1655,7 @@ function clearSharedBadge(): void {
   sharedBadgeBase = null;
   sharedChromeNeedsYou = null;
   sharedChromeSeq = 0;
+  if (sharedBadgeDataSig.peek() !== null) sharedBadgeDataSig.value = null;
   sharedExtHidden.clear();
   sharedExtResolvedAtSeq.clear();
   sharedExtTriageGen += 1;
@@ -4702,6 +4764,43 @@ function isStateKeySuffix(id: string, key: string): boolean {
   return id.length > key.length + 1 && id.endsWith(key) && id[id.length - key.length - 1] === ':';
 }
 
+function readWarmFlywheelDash(
+  cl: Pick<ImpClient, 'fetch'>,
+  oc: FlywheelOfflineCacheLike | null,
+  sc: FlywheelCacheScope,
+) {
+  const url = buildFlywheelDashboardUrl('24h', 'all', 'all', localTzOffsetMin());
+  const cache = getClientCache(cl, sc.key);
+  const cached = readBundleCached(oc, FLYWHEEL_DASHBOARD_SNAP_KEY, url, cache.dashboard, sc, isDashboardPayload);
+  return { url, cache, cached };
+}
+
+/** Lazy on-demand Flywheel dashboard fetch invoked strictly when an aux view opens (never on init). */
+async function loadFlywheelAuxSnapshot(
+  cl: Pick<ImpClient, 'fetch'>,
+  oc: FlywheelOfflineCacheLike | null,
+  sc: FlywheelCacheScope,
+  sig: AbortSignal,
+  gen: number,
+  isValid: () => boolean,
+): Promise<void> {
+  const { url, cache, cached } = readWarmFlywheelDash(cl, oc, sc);
+  try {
+    const r = await singleFlightGet(cl, sc.key, url, sig, { etag: cached?.etag ?? null, fallback: cached });
+    if (sig.aborted || !isValid()) return;
+    if (r.status === 304) {
+      const hit = (r.fallback as EtagEntry<FlywheelDashboardData> | null) ?? cached;
+      if (hit) updateSharedBadgeFromData(hit.data, gen);
+    } else if (r.ok && isDashboardPayload(r.body)) {
+      const data = r.body as FlywheelDashboardData;
+      putBounded(cache.dashboard, url, { etag: r.etag, fetchedAtMs: Date.now(), data });
+      updateSharedBadgeFromData(data, gen);
+    }
+  } catch {
+    // Declarative `ui/glance.view.json` stays rendered on abort/error.
+  }
+}
+
 /**
  * Standard Workbench bottom-nav slot registration (`order: 35`, strict `needs_you` badge).
  * Driven purely by warm cache + host `chrome_summary.extras.flywheel_needs_you` and mounted
@@ -4720,17 +4819,8 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
       trimStr(wb.getViewerUserName?.()),
     );
   const seedFromWarmCache = (scope: FlywheelCacheScope): void => {
-    if (!wb.client) return;
-    const initUrl = buildFlywheelDashboardUrl('24h', 'all', 'all', localTzOffsetMin());
-    const initCached = readBundleCached(
-      getOc(),
-      FLYWHEEL_DASHBOARD_SNAP_KEY,
-      initUrl,
-      getClientCache(wb.client, scope.key).dashboard,
-      scope,
-      isDashboardPayload,
-    );
-    if (initCached) updateSharedBadgeFromData(initCached.data);
+    const c = wb.client ? readWarmFlywheelDash(wb.client, getOc(), scope).cached : null;
+    if (c) updateSharedBadgeFromData(c.data);
   };
   const applyChromeSummary = (summary: ChromeSummarySnapshot | null | undefined): void => {
     if (ac.signal.aborted || badgeAuthRequired || !summary) return;
@@ -4842,12 +4932,42 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
   };
   doc?.addEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onBadgeTriageSync);
 
+  let auxAc: AbortController | null = null;
+  const fetchAux = (sig: AbortSignal): void => {
+    const cl = wb.client, on = doc?.defaultView?.navigator?.onLine;
+    if (
+      ac.signal.aborted || sig.aborted || !cl || badgeAuthRequired || auxAc ||
+      sharedBadgeDataSig.peek() || sharedUnfilteredViewCount > 0 || doc?.visibilityState === 'hidden' ||
+      resolveFlywheelConnectionState(wb.state?.sync?.peek(), typeof on === 'boolean' ? on : true) === 'offline'
+    ) return;
+    const ra = (auxAc = new AbortController()), ab = (): void => ra.abort();
+    ac.signal.addEventListener('abort', ab, { once: true });
+    sig.addEventListener('abort', ab, { once: true });
+    const sc = badgeScope, ep = badgeStoreEpoch;
+    void loadFlywheelAuxSnapshot(
+      cl, getOc(), sc, ra.signal, sharedExtTriageGen,
+      () => !ac.signal.aborted && !badgeAuthRequired && sc.key === badgeScope.key && ep === badgeStoreEpoch,
+    ).finally(() => {
+      ac.signal.removeEventListener('abort', ab);
+      sig.removeEventListener('abort', ab);
+      if (auxAc === ra) auxAc = null;
+    });
+  };
+
+  const auxData = computed<FlywheelAuxViewSnapshot | null>(() =>
+    buildFlywheelAuxSnapshot(sharedBadgeDataSig.value, {
+      connection: wb.state?.sync?.value.phase === 'offline' ? 'offline' : 'live',
+    }),
+  );
+
   const unregister = wb.registerPlugin({
     plugin: 'flywheel',
     pageHooks: [
       {
         id: FLYWHEEL_NAV_SLOT_ID,
         indicator: sharedBadgeIndicator,
+        auxData,
+        renderAuxView: (_el, ctx) => fetchAux(ctx.signal),
         parseSlashArgs: parseFlywheelSlashArgs,
       },
     ],
@@ -4855,6 +4975,8 @@ export function registerWorkbenchPlugin(wb: FlywheelWorkbenchHost): () => void {
 
   return () => {
     ac.abort();
+    auxAc?.abort();
+    auxAc = null;
     stopBadgeScope?.();
     stopChromeSummary?.();
     unsubPurge();

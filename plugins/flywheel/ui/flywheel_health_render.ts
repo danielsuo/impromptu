@@ -1415,7 +1415,7 @@ export class FlywheelHealthRenderer {
       setTxt(
         this._passingLabel!,
         primarySuites.length === 0
-          ? `All ${foldedPassing.length} suites passing`
+          ? (foldedPassing.length === 1 ? '1 suite passing' : `All ${foldedPassing.length} suites passing`)
           : `Passing suites (${foldedPassing.length})`,
       );
       this._passingToggle!.setAttribute('aria-expanded', String(this._passingOpen));

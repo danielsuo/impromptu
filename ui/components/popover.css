@@ -151,6 +151,7 @@
       max-inline-size: calc(100dvi - var(--imp-space-4));
     }
     :scope:is([data-imp-aux='glance'], [data-imp-aux='inline']) {
+      max-inline-size: 20rem;
       background-color: var(--imp-surface-1);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);

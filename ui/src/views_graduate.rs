@@ -4,7 +4,7 @@
 use super::{
     call_views_rpc, canonical_or_clean, internal_err, invalidate_views_list_cache,
     is_instance_visible_to_principal, is_multi_user_config, parse_views_relay_config,
-    ViewsRelayConfig, VIEWS_PLUGIN,
+    stored_instance_workbench_scope, ViewsRelayConfig, VIEWS_PLUGIN,
 };
 use crate::attachments::is_builtin_plugin_launchable;
 use crate::multistore::MountedStore;
@@ -111,7 +111,7 @@ pub(crate) fn collect_promoted_view_pages(
         let Some(placement) = node.body.get("placement").and_then(Value::as_object) else {
             continue;
         };
-        let scope = placement.get("workspace_scope").and_then(Value::as_str);
+        let scope = stored_instance_workbench_scope(&node.body);
         if !is_instance_visible_to_principal(&node.owner, scope, viewer_principal, multi_user) {
             continue;
         }
@@ -512,7 +512,7 @@ async fn graduate_live_with_host(
         crt.insert("class_id".into(), json!(class_id));
         crt.insert("title_override".into(), json!(inp.title));
         crt.insert("surface".into(), json!(desired_surface));
-        crt.insert("workspace_id".into(), json!("default"));
+        crt.insert("workbench_id".into(), json!("default"));
         call_views_rpc(
             host,
             caller,
@@ -536,8 +536,8 @@ async fn graduate_live_with_host(
         .and_then(Value::as_str)
         .unwrap_or(desired_surface)
         .to_string();
-    let workspace_id = inst
-        .pointer("/placement/workspace_id")
+    let workbench_id = inst
+        .pointer("/placement/workbench_id")
         .and_then(Value::as_str)
         .unwrap_or("default")
         .to_string();
@@ -550,7 +550,7 @@ async fn graduate_live_with_host(
         staged_for_approval,
         instance_id,
         surface,
-        workspace_id,
+        workbench_id,
         ring,
         tainted,
         disk_mirror_path,

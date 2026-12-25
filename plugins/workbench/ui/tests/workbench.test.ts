@@ -1241,7 +1241,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across plugins/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['approvals.ts', 'boot.ts', 'bottombar.ts', 'construct_host.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'provider_onboarding.ts', 'settings.ts', 'shell.ts', 'topbar.ts', 'versions.ts']);
+    assert.deepEqual(tsFiles, ['approvals.ts', 'aux_views.ts', 'boot.ts', 'bottombar.ts', 'construct_host.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'provider_onboarding.ts', 'settings.ts', 'shell.ts', 'topbar.ts', 'versions.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {
@@ -4957,7 +4957,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     syncAc.abort();
   });
 
-  it('20. renders shared upper-right Chat unread count badge (0-hide, 99+ cap, preserveDom, aria-label) and deduplicates shell unread tracking (task-29)', async () => {
+  it('20. renders shared upper-right Chat unread count badge (0-hide, 99+ cap, preserveDom, aria-label) (task-29)', async () => {
     const { computed, signal } = await import('@imp/core/reactive');
     assert.equal(wb.WORKBENCH_VIEW_UNREAD_EVENT, 'imp-workbench-view-unread');
     assert.equal(wb.WORKBENCH_MARK_READ_EVENT, 'imp-workbench-mark-read');
@@ -4974,56 +4974,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.parseWorkbenchViewUnreadCount(-1), undefined);
     assert.equal(wb.parseWorkbenchViewUnreadCount(Number.POSITIVE_INFINITY), undefined);
     assert.equal(wb.parseWorkbenchViewUnreadCount('3'), undefined);
-
-    // Shell-level fallback unread tracker: dedupes replays/edits, counts visible other channels & thread replies,
-    // ignores own/outbound/pinned/hidden-channel posts, and clears per-channel/thread or all cleanly.
-    const tracker = wb.createShellUnreadTracker();
-    const away = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: false };
-    const pinned = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: true };
-    type UnreadNode = import('../index.ts').ShellUnreadNodeInput;
-    const mkMsg = (id: string, body: Record<string, unknown>, extra: Partial<UnreadNode> = {}): UnreadNode => ({
-      id, tags: ['message'], body, version: 1, ...extra,
-    });
-    assert.equal(tracker.observe(mkMsg('m1', { author: 'agent:lead', text: 'hi' }), pinned), 0, 'pinned at bottom is read');
-    assert.equal(tracker.observe(mkMsg('m1', { author: 'agent:lead', text: 'hi' }), away), 0, 'replay of seen message ignored');
-    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1' }), away), 1);
-    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1 edit' }, { version: 2 }), away), 1, 'duplicate/edit not double-counted');
-    assert.equal(tracker.observe(mkMsg('m-old', { author: 'agent:lead', text: 'edited' }, { version: 2 }), away), 1, 'pre-existing edit ignored');
-    assert.equal(tracker.observe(mkMsg('m-self', { author: 'human:alex', text: 'mine' }), away), 1, 'own author ignored');
-    assert.equal(tracker.observe(mkMsg('m-owner', { author: 'human:owner', text: 'mine' }), away), 1, 'generic human owner ignored');
-    tracker.noteOutbound('op-1');
-    assert.equal(tracker.observe(mkMsg('m-op', { author: 'agent:relay', text: 'echo', client_op_id: 'op-1' }), away), 1, 'own outbound clientOpId ignored');
-    assert.equal(tracker.observe(mkMsg('m-hid', { author: 'agent:worker', text: 'hidden', channel: 'imp::hidden' }, { tags: ['message', 'channel:imp::hidden'] }), { ...away, isChannelVisible: (c) => c !== 'imp::hidden' }), 1, 'hidden plugin channel ignored');
-    assert.equal(tracker.observe(mkMsg('m-fw', { author: 'agent:worker', text: 'audit', channel: 'imp::flywheel' }, { tags: ['message', 'channel:imp::flywheel'] }), { ...pinned, isChannelVisible: () => true }), 2, 'visible non-active channel counted even while pinned on main');
-    assert.equal(tracker.observe(mkMsg('m-rep', { author: 'agent:lead', text: 'reply', reply_to: 'm1' }), pinned), 3, 'unopened thread reply counted while pinned on main');
-    assert.equal(tracker.observe(mkMsg('m-rep-open', { author: 'agent:lead', text: 'live reply', reply_to: 'm1' }), { ...pinned, activeThread: 'm1' }), 3, 'open pinned thread reply is read');
-    assert.equal(tracker.observe(mkMsg('m-empty', { author: 'agent:lead', text: '   ' }), away), 3, 'empty message ignored');
-    assert.equal(tracker.observe(mkMsg('m-pend', { author: 'agent:lead', text: 'wait', pending: true }), away), 3, 'pending message ignored');
-    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }), away), 4);
-    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }, { deleted: true }), away), 3, 'deleted message removed');
-    assert.equal(tracker.clearChannel('main'), 2, 'clearing main keeps other-channel and thread-reply unreads');
-    assert.equal(tracker.clearChannel('main', 'm1'), 1, 'opening thread m1 clears its reply unread');
-    assert.equal(tracker.clear(), 0);
-    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1' }), away), 0, 'cleared message stays deduped');
-    assert.equal(tracker.mentionCount, 0);
-
-    // Shell-level fallback mention rollup: excludes code spans/fences, embeds, emails, self, audit, roles, and other humans.
-    tracker.observe(mkMsg('mm-hit', { author: 'agent:lead', text: 'Hey @alex, @alex ready?' }), away);
-    assert.equal(tracker.mentionCount, 1, 'repeated @alex in one message counts once');
-    tracker.observe(mkMsg('mm-to', { author: 'agent:lead', text: 'Heads up', to: ['human:owner'], reply_to: 'm1' }), away);
-    assert.equal(tracker.mentionCount, 2, 'explicit to: human:owner counts as direct mention');
-    tracker.observe(mkMsg('mm-code', { author: 'agent:lead', text: 'Use `@alex`\n```\n@alex\n```\n<html-inline>@alex</html-inline>' }), away);
-    tracker.observe(mkMsg('mm-email', { author: 'agent:lead', text: 'Mail a@alex or @alex@example.com or https://x.test/@alex' }), away);
-    tracker.observe(mkMsg('mm-other', { author: 'agent:lead', text: 'Hi @sam @role:alex @user', to: ['human:sam', 'agent:alex', 'role:lead'] }), away);
-    tracker.observe(mkMsg('mm-audit', { author: 'system', text: 'Ping @alex' }, { tags: ['message', 'audit'] }), away);
-    tracker.observe(mkMsg('mm-self', { author: 'human:alex', text: 'Note to @alex' }), away);
-    assert.equal(tracker.count, 6);
-    assert.equal(tracker.mentionCount, 2);
-    tracker.clearChannel('main');
-    assert.equal(tracker.count, 1);
-    assert.equal(tracker.mentionCount, 1, 'thread reply mention remains until thread is cleared');
-    tracker.clearChannel('main', 'm1');
-    assert.equal(tracker.mentionCount, 0);
+    // Unread/mention tracking is owned by plugins/swarm (tested in swarm_ui.test.ts) since the
+    // dynamic [[ui.pages]] cutover; the shell consumes `imp-workbench-view-unread` counts only.
 
     // Bottombar DOM contract across mobile bottom row (<600px) and desktop rail (>=600px).
     type Listener = (ev: unknown) => void;
@@ -5980,7 +5932,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const viewsPg = wbMod.normalizeWorkbenchPageInput({
       id: 'views', plugin: 'views', title: 'Views', icon: 'eye', nav: 'primary',
       mode: 'module', layout: 'split', widget: 'views.catalog', detailWidget: 'views.host', detailParam: 'view_id',
-      params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+      params: ['view_id', 'tab', 'section', 'origin', 'status', 'workbench', 'q'],
       paramDefaults: { status: 'active' },
       filterParams: ['tab', 'origin', 'status', 'q'],
       unwindParams: ['section', 'view_id'],
@@ -6043,8 +5995,18 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(wbMod.collectPageEscapeFilterKeys(fwPg, { view: 'flywheel', window: '4d', executor: 'local', source: 'all' }), ['executor']);
     assert.deepEqual(wbMod.collectPageEscapeFilterKeys(settingsPg, { view: 'settings', section: 'ui', q: 'k', modified: '1' }), ['q', 'modified']);
     assert.deepEqual(wbMod.collectPageEscapeFilterKeys(diffPg, { view: 'diff', change: 'cl:1', rev: '2', base: '1', tab: 'files', filter: 'unresolved', q: 'x' }), ['filter', 'q']);
-    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workspace: 'ws-1', origin: 'all', status: 'active', q: '' }), []);
-    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workspace: 'ws-1', origin: 'plugin', status: 'all', q: 'foo' }), ['origin', 'status', 'q']);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workbench: 'wb-1', origin: 'all', status: 'active', q: '' }), []);
+    assert.deepEqual(wbMod.collectPageEscapeFilterKeys(viewsPg, { view: 'views', tab: 'catalog', workbench: 'wb-1', origin: 'plugin', status: 'all', q: 'foo' }), ['origin', 'status', 'q']);
+    const wbFilterPg = wbMod.normalizeWorkbenchPageInput({
+      id: 'custom_wb', plugin: 'custom', title: 'Custom', icon: 'eye', nav: 'none',
+      mode: 'module', layout: 'pane', widget: 'custom.pane',
+      params: ['workbench', 'workspace', 'q'],
+      filterParams: ['workbench', 'workspace', 'q'],
+    })!;
+    assert.deepEqual(
+      wbMod.collectPageEscapeFilterKeys(wbFilterPg, { view: 'custom_wb', workbench: 'wb-1', workspace: 'repo-1', q: 'x' }),
+      ['workspace', 'q'],
+    );
     assert.deepEqual(wbMod.collectPageEscapeFilterKeys(undefined, { view: 'adhoc', q: 'z', filter: 'f' }), ['q', 'filter']);
   });
 
@@ -8693,7 +8655,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(step3['scope'], 'ui');
   });
 
-  it('matches the shared cross-language @mention parity corpus across omnibox & shell unread tracker in O(n) time', () => {
+  it('matches the shared cross-language @mention parity corpus in omnibox extractMentions in O(n) time', () => {
     interface ParityCase {
       readonly name: string;
       readonly text: string;
@@ -8704,45 +8666,25 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const cases = JSON.parse(readFileSync(corpusPath, 'utf8')) as readonly ParityCase[];
     assert.ok(cases.length >= 15);
 
-    const checkShellMention = (text: string, viewer: string): number => {
-      const tracker = wb.createShellUnreadTracker();
-      tracker.observe(
-        { id: `pm-${viewer}`, tags: ['message'], body: { author: 'agent:parity-poster', body: text }, version: 1 },
-        { activeChannel: '', viewerUserName: viewer, isReadingAtBottom: false },
-      );
-      return tracker.mentionCount;
-    };
-
     for (const c of cases) {
-      // 1. `omnibox.ts:extractMentions` (which drives outbound composer `mentions` / `body.to`).
-      assert.deepEqual(wb.extractMentions(c.text), c.mentions, `${c.name}: omnibox extractMentions parity`);
-
-      // 2. `shell.ts:createShellUnreadTracker` (`isShellDirectMention`) agrees on every kept
-      // direct mention (mentionCount === 1) and every suppressed/role-only handle (mentionCount === 0).
-      const allLower = new Set(c.mentions.map((m) => m.toLowerCase()));
-      const directLower = new Set(
-        c.mentions.filter((m) => !m.toLowerCase().startsWith('role:')).map((m) => m.toLowerCase()),
-      );
-      for (const hit of directLower) {
-        assert.equal(checkShellMention(c.text, hit), 1, `${c.name}: shell tracker expected direct mention for '${hit}'`);
-      }
+      // `omnibox.ts:extractMentions` (which drives outbound composer `mentions` / `body.to`).
+      const got = wb.extractMentions(c.text);
+      assert.deepEqual(got, c.mentions, `${c.name}: omnibox extractMentions parity`);
+      const allLower = new Set(got.map((m) => m.toLowerCase()));
       for (const miss of c.suppressed) {
         const h = miss.toLowerCase();
         assert.equal(allLower.has(h), false, `${c.name}: suppressed '${h}' leaked`);
-        if (h.startsWith('role:')) continue;
-        assert.equal(checkShellMention(c.text, h), 0, `${c.name}: shell tracker phantom mention for '${h}'`);
       }
     }
 
-    // 2b. Non-`role:` namespaced `@ns:id` tokens do not pollute outbound `to` or badge an unnamed viewer (`'user'`).
+    // Non-`role:` namespaced `@ns:id` tokens do not pollute outbound `to`.
     assert.deepEqual(
       wb.extractMentions('ping @agent:foo @human:alice @user:foo and @keep:'),
       ['keep'],
     );
-    assert.equal(checkShellMention('ping @user:foo', ''), 0);
-    assert.equal(checkShellMention('ping @user:foo', 'user'), 0);
+    assert.deepEqual(wb.extractMentions('ping @user:foo'), []);
 
-    // 3. Linear O(n) adversarial inputs across both `extractMentions` and `createShellUnreadTracker`.
+    // Linear O(n) adversarial inputs across `extractMentions`.
     const variedTicks = Array.from({ length: 220 }, (_, k) => `${'`'.repeat(k + 1)} `).join('');
     const adversarial: ReadonlyArray<readonly [string, string]> = [
       ['unclosed_code_10k', `${'<code>'.repeat(10_000)} @keep`],
@@ -8763,8 +8705,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const t0 = performance.now();
     for (const [label, payload] of adversarial) {
       assert.deepEqual(wb.extractMentions(payload), ['keep'], `adversarial ${label}`);
-      assert.equal(checkShellMention(payload, 'keep'), 1, `adversarial shell hit ${label}`);
-      assert.equal(checkShellMention(payload, 'drop'), 0, `adversarial shell miss ${label}`);
     }
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 1_500, `adversarial O(n) scan exceeded budget: ${elapsedMs.toFixed(1)}ms`);
@@ -9296,7 +9236,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       if (!badCommit.ok) assert.equal(badCommit.retryable, false);
     }
   });
-
   it('[task-418] resolves deferred composer and omnibox plugins generically from manifest metadata with G1/G8/settled gates', async () => {
     const pagesMod = await import('../pages.ts');
     const sha = 'a'.repeat(16);
@@ -9397,5 +9336,34 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     // Omnibox provider promotion honors [ui.omnibox].enabled === true, G1, disabled, and settled.
     assert.deepEqual(resolveOmni(entries, [], new Set(), allow), ['work', 'zeta_comm']);
     assert.deepEqual(resolveOmni(entries, ['work'], new Set(['zeta_comm']), allow), []);
+  });
+  it('[task-407] parses compose/multiline slash aliases cleanly while keeping leading-space and non-multiline literal', async () => {
+    const omniMod = await import('../omnibox.ts');
+    const shellMod = await import('../shell.ts');
+    const spec = {
+      slash: 'btw',
+      title: '/btw',
+      commandId: 'chatplug.message.btw',
+      description: 'Ask a read-only side question',
+      compose: true,
+      multiline: true,
+      emptyHint: 'Enter a question after /btw.',
+    };
+    const aliases = shellMod.buildWorkbenchSlashAliases(TEST_PAGES, new Map(), [{ plugin: 'chatplug', spec }], []);
+    const found = aliases.find((a) => a.slash === 'btw');
+    assert.equal(found?.compose, true);
+    assert.equal(found?.multiline, true);
+    assert.equal(found?.emptyHint, 'Enter a question after /btw.');
+    const lookup = (n: string) => aliases.find((a) => a.slash === n);
+
+    assert.equal(omniMod.parseSlashCommand('/btw q\nline 2'), null);
+    assert.deepEqual(omniMod.parseSlashCommand('/btw q\nline 2', true), { raw: '/btw', name: 'btw', arg: 'q\nline 2' });
+    assert.deepEqual(omniMod.matchSlashCommand('/btw q\nline 2', lookup), { raw: '/btw', name: 'btw', arg: 'q\nline 2' });
+    assert.deepEqual(omniMod.matchSlashCommand('/btw   ', lookup), { raw: '/btw', name: 'btw', arg: '' });
+    assert.deepEqual(omniMod.matchSlashCommand('/btw\n  ', lookup), { raw: '/btw', name: 'btw', arg: '' });
+    assert.equal(omniMod.matchSlashCommand(' /btw literal', lookup), null);
+    assert.equal(omniMod.matchSlashCommand('/\nbtw', lookup), null);
+    assert.equal(omniMod.matchSlashCommand('/find a\nb', lookup), null);
+    assert.equal(omniMod.matchSlashCommand('//comment\nline 2', lookup), null);
   });
 });

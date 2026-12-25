@@ -393,6 +393,7 @@ VALID_PAGE_KEYS = frozenset({
     "keep_inactive_filters",
     "unwind_params",
     "aliases",
+    "aux_views",
     "slash",
     "slash_arg_param",
     "omnibox",
@@ -417,6 +418,17 @@ VALID_PAGE_ALIAS_KEYS = frozenset({
     "slash",
     "slash_arg_param",
     "omnibox",
+})
+VALID_PAGE_AUX_VIEW_KEYS = frozenset({
+    "id",
+    "title",
+    "description",
+    "contexts",
+    "paradigm",
+    "block",
+    "spec_ref",
+    "size_slot",
+    "max_rows",
 })
 VALID_PAGE_SEARCH_KEYS = frozenset({
     "enabled",
@@ -2462,6 +2474,87 @@ def _validate_ui_section(
               " non-empty slash trigger and membership in params"
           )
       alias_records.append((pid, aid, asl))
+
+    aux_views = pg.get("aux_views", [])
+    if not isinstance(aux_views, list) or len(aux_views) > 4:
+      raise ValidationError(
+          f"page {pid!r} aux_views must be a list of <= 4 tables"
+      )
+    seen_aux_ids: set[str] = set()
+    seen_aux_ctxs: set[str] = set()
+    for ax in aux_views:
+      if not isinstance(ax, dict):
+        raise ValidationError(f"page {pid!r} aux_views entry must be a table")
+      xunk = set(ax) - VALID_PAGE_AUX_VIEW_KEYS
+      if xunk:
+        raise ValidationError(
+            f"page {pid!r} aux_views unknown keys: {sorted(xunk)}"
+        )
+      xid = ax.get("id")
+      if (
+          not isinstance(xid, str)
+          or not PAGE_ID_RE.fullmatch(xid)
+          or xid in seen_aux_ids
+      ):
+        raise ValidationError(
+            f"page {pid!r} invalid or duplicate aux_views id {xid!r}"
+        )
+      seen_aux_ids.add(xid)
+      ctxs = ax.get("contexts")
+      if not isinstance(ctxs, list) or not (1 <= len(ctxs) <= 3):
+        raise ValidationError(
+            f"page {pid!r} aux_views {xid!r} contexts must have 1..=3 entries"
+        )
+      for cx in ctxs:
+        if cx not in ("hover", "glance", "inline") or cx in seen_aux_ctxs:
+          raise ValidationError(
+              f"page {pid!r} aux_views {xid!r} invalid/duplicate context {cx!r}"
+          )
+        seen_aux_ctxs.add(cx)
+      xbk = ax.get("block")
+      xsr = ax.get("spec_ref")
+      if xsr is not None and (
+          not isinstance(xsr, str)
+          or not xsr.startswith(("ui/", "assets/"))
+          or xsr.startswith(("ui/dist/", "assets/dist/", "assets/ui/dist/"))
+          or not xsr.endswith(".json")
+          or any(c in xsr for c in ("\\", ":", "?", "#"))
+          or any(not s or s.startswith(".") for s in xsr.split("/"))
+      ):
+        raise ValidationError(
+            f"page {pid!r} aux_views {xid!r} invalid spec_ref {xsr!r}"
+        )
+      xpdm = ax.get("paradigm")
+      if xpdm is None:
+        xpdm = (
+            "imp.view@1"
+            if xsr is not None
+            else ("imp.module@1" if xbk is not None else None)
+        )
+      if xpdm == "imp.module@1":
+        if mode != "module" or not isinstance(xbk, str) or xsr is not None:
+          raise ValidationError(
+              f"page {pid!r} aux_views {xid!r} imp.module@1 requires"
+              " mode='module', block, and no spec_ref"
+          )
+      elif xpdm in ("imp.view@1", "imp.doc@1"):
+        if xsr is None:
+          raise ValidationError(
+              f"page {pid!r} aux_views {xid!r} {xpdm} requires spec_ref"
+          )
+      else:
+        raise ValidationError(
+            f"page {pid!r} aux_views {xid!r} invalid paradigm {xpdm!r}"
+        )
+      if ax.get("size_slot", "sm") not in ("sm", "md"):
+        raise ValidationError(
+            f"page {pid!r} aux_views {xid!r} invalid size_slot"
+        )
+      xmr = ax.get("max_rows", 5)
+      if isinstance(xmr, bool) or not isinstance(xmr, int) or not 1 <= xmr <= 5:
+        raise ValidationError(
+            f"page {pid!r} aux_views {xid!r} max_rows must be in 1..=5"
+        )
 
     if "search" in pg:
       _validate_page_search(pid, layout, pg["search"])

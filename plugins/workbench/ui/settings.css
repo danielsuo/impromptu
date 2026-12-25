@@ -20,7 +20,7 @@
   .imp-wb-settings[hidden],
   .imp-wb-setting-row[hidden],
   .imp-wb-disc-panel[hidden],
-  .imp-wb-settings-empty-workspace[hidden],
+  .imp-wb-settings-empty-workbench[hidden],
   .imp-wb-devices [hidden],
   .imp-wb-pair-body [hidden],
   [data-part='offline-shell'] [hidden] {
@@ -120,7 +120,7 @@
     min-inline-size: 0;
   }
 
-  .imp-wb-settings-body > :is(imp-callout, .imp-wb-settings-empty-workspace) {
+  .imp-wb-settings-body > :is(imp-callout, .imp-wb-settings-empty-workbench) {
     margin-block-end: var(--imp-space-3);
   }
 
@@ -133,7 +133,7 @@
     max-inline-size: 100%;
   }
 
-  .imp-wb-settings-empty-workspace {
+  .imp-wb-settings-empty-workbench {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -148,7 +148,7 @@
     min-inline-size: 0;
   }
 
-  .imp-wb-settings-empty-workspace-link {
+  .imp-wb-settings-empty-workbench-link {
     padding: 0;
     border: 0;
     background: none;

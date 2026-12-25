@@ -65,8 +65,8 @@ async fn overlay_etag_ok(
         for iid in iids {
             if let Some(n) = st.node_get(&iid).map_err(ApiErr::from)? {
                 if !n.deleted && n.has_tag("view_instance") {
-                    let ws = n.body.pointer("/placement/workspace_scope").and_then(Value::as_str);
-                    if !is_instance_visible_to_principal(&n.owner, ws, &viewer, multi_user) {
+                    let wb_scope = stored_instance_workbench_scope(&n.body);
+                    if !is_instance_visible_to_principal(&n.owner, wb_scope, &viewer, multi_user) {
                         hidden.insert(iid);
                     }
                 }
@@ -98,7 +98,7 @@ async fn overlay_etag_ok(
         }
     }
     let payload = encode_json_payload(&body)?;
-    let etag = weak_content_etag("views", &scope, &[&ctx.target.store_id, &uid], &payload.raw);
+    let etag = crate::server::weak_content_etag("views", &scope, &[&ctx.target.store_id, &uid], &payload.raw);
     Ok(build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip))
 }
 

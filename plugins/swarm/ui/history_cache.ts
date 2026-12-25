@@ -79,6 +79,7 @@ export interface HistoryPageResult {
   readonly channel?: string;
   readonly derivedGoals?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
   readonly threadOrigins?: readonly OriginMessageRef[];
+  readonly childBranches?: readonly NodeRecord[];
   readonly reactions?: Readonly<Record<string, unknown>>;
   readonly readMarkers?: Readonly<Record<string, number>>;
   readonly storeUid?: string;
@@ -170,7 +171,7 @@ export interface HistoryLruEntry<S> {
 }
 
 /** Compares two `FeedCursor` values structurally. */
-export function sameFeedCursor(a: FeedCursor | null, b: FeedCursor | null): boolean {
+function sameFeedCursor(a: FeedCursor | null, b: FeedCursor | null): boolean {
   return a === b || (Boolean(a && b) && a!.beforeTs === b!.beforeTs && a!.beforeId === b!.beforeId);
 }
 
@@ -210,6 +211,7 @@ export function applyPeekedPage<S extends {
   };
   if (page.root) ingest(page.root);
   for (const n of page.items) ingest(n);
+  if (page.childBranches) for (const n of page.childBranches) ingest(n);
   const edges = mergeRevalidatedEdges(base.edges, page.edges);
   let summaries = base.replySummaries;
   if (page.replySummaries && page.replySummaries.size > 0) {
@@ -373,7 +375,7 @@ export function scheduleHistoryBackfill(
   });
 }
 
-export function parseFeedCursor(raw: unknown): FeedCursor | null {
+function parseFeedCursor(raw: unknown): FeedCursor | null {
   if (!isRec(raw)) return null;
   const ts = raw['before_ts'];
   const id = raw['before_id'];
@@ -404,6 +406,15 @@ export function parseFeedNode(raw: unknown): NodeRecord | null {
   const node: NodeRecord = { id, tags, owner, body, version, updated_at: updatedAt };
   return Array.isArray(raw['waiting_on']) ? attachNodeWaiting(node, raw['waiting_on']) : node;
 }
+
+export const parseBranchNode = (raw: unknown): NodeRecord | null =>
+  isRec(raw) ? parseFeedNode({
+    ...raw,
+    tags: raw['tags'] ?? ['branch'],
+    body: raw['body'] ?? raw,
+    version: raw['version'] ?? raw['node_version'],
+    updated_at: raw['updated_at'] ?? raw['updated_ms'],
+  }) : null;
 
 function parseFeedEdge(raw: unknown): EdgeRecord | null {
   if (!isRec(raw)) return null;
@@ -479,7 +490,7 @@ export function parseReplySummaries(raw: unknown): ReadonlyMap<string, ReplySumm
   return out.size > 0 ? out : EMPTY_REPLY_SUMMARIES;
 }
 
-export function buildFeedPageUrl(
+function buildFeedPageUrl(
   scope: HistoryScope,
   cursor: FeedCursor | null,
   limit: number,
@@ -557,6 +568,9 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
   const threadOrigins = scope.kind === 'thread' && Array.isArray(data['thread_origins'])
     ? (prov ? prov.parseOriginMessages(data['thread_origins']) : (data['thread_origins'].length === 0 ? EMPTY_ORIGINS : undefined))
     : undefined;
+  const childBranches = scope.kind === 'thread' && Array.isArray(data['child_branches'])
+    ? data['child_branches'].map(parseBranchNode).filter((n): n is NodeRecord => n !== null)
+    : [];
   const rawHead = data['head_ts'];
   const headTs = isFin(rawHead) && rawHead >= 0 ? rawHead : undefined;
   const readMarkers = parseFeedReadMarkers(data['read_markers']);
@@ -572,6 +586,7 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
     ...(rawChannel ? { channel: rawChannel } : {}),
     ...(derivedGoals && derivedGoals.size > 0 ? { derivedGoals } : {}),
     ...(threadOrigins !== undefined ? { threadOrigins } : {}),
+    ...(childBranches.length > 0 ? { childBranches } : {}),
     ...(isRec(data['reactions']) ? { reactions: data['reactions'] } : {}),
     ...(readMarkers ? { readMarkers } : {}),
     ...(storeUid ? { storeUid } : {}),

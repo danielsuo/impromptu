@@ -75,6 +75,7 @@ pub(crate) struct AppState {
     pub(crate) ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
     pub(crate) store_opener: Arc<impromptu_store::RpcStoreOpener>,
     pub(crate) read_cache: Arc<UiReadCache>,
+    pub(crate) rev_hub: Arc<crate::rev_table::DomainRevHub>,
     pub(crate) settings_state: Arc<crate::api_settings::SettingsRuntimeState>,
     pub(crate) transcribe: Arc<impromptu_speech2text::Speech2TextService>,
     pub(crate) agents: Arc<crate::agents_rpc::AgentsHostState>,
@@ -703,6 +704,9 @@ pub(crate) fn seed_store_skills_and_blobs(
     let _ = impromptu_swarm::consolidate_main_channel(store)
         .map_err(|e| eprintln!("warning: main channel consolidation skipped: {e}"));
     api_skills::seed_bundled_ui_skills(store)?;
+    let _ = impromptu_swarm::ensure_read_marker_table(store);
+    let _ = impromptu_models::ensure_model_tables(store);
+    let _ = impromptu_telemetry::ensure_usage_events_tables(store);
     Ok(())
 }
 
@@ -786,11 +790,26 @@ pub async fn start_server_with(
     ) {
         eprintln!("warning: startup plugin channel sync skipped: {e}");
     }
-    let (primary_id, mounted_vec) = mount_configured_stores(&cfg, &store, &store_opener)?;
+    let (primary_id, mut mounted_vec) = mount_configured_stores(&cfg, &store, &store_opener)?;
     let _ = impromptu_tasks::register_tasks_schemas_on_store(&store);
     for m in &mounted_vec {
         let _ = impromptu_tasks::register_tasks_schemas_on_store(&m.store);
     }
+    let rev_hub = Arc::new(crate::rev_table::DomainRevHub::new());
+    let mut primary_wrapped = None;
+    for m in &mut mounted_vec {
+        let (wrapped, _) =
+            rev_hub.wrap_and_seed_store(&m.store_id, &m.store_path, &m.store, Some(&cfg));
+        if m.store_id == primary_id {
+            primary_wrapped = Some(wrapped.clone());
+        }
+        m.store = wrapped;
+    }
+    let store = primary_wrapped.unwrap_or_else(|| {
+        rev_hub
+            .wrap_and_seed_store(&primary_id, &primary_path, &store, Some(&cfg))
+            .0
+    });
     let (auth_dir, instance_id) =
         init_auth_dir_and_instance_id(&cfg, addr.ip(), &primary_path, &mounted_vec)?;
     let device_auth = if cfg.device_auth {
@@ -925,6 +944,7 @@ pub async fn start_server_with(
         ui_drive: Arc::clone(&ui_drive),
         store_opener,
         read_cache,
+        rev_hub,
         settings_state,
         transcribe,
     };
@@ -933,6 +953,14 @@ pub async fn start_server_with(
         mounted: state.mounted.subscribe(),
         read_cache: Arc::clone(&state.read_cache),
     };
+    crate::rev_table::spawn_domain_rev_tailer(
+        Arc::clone(&state.rev_hub),
+        state.mounted.subscribe(),
+        state.frontend_gen.subscribe(),
+        state.plugin_host.subscribe_status(),
+        state.cfg.clone(),
+        stop.clone(),
+    );
     crate::api_observatory_usage::spawn_rollup_backfill(
         state.active.subscribe(),
         state.cfg.clone(),
@@ -1621,75 +1649,6 @@ pub(crate) async fn run_conditional_json_for_store<T: serde::Serialize + Send + 
         .await
 }
 
-/// Like [`run_conditional_json_for_store`], but omits top-level wall-clock fields (e.g. `/api/feed`
-/// `head_ts`, which floors to `store.now_ms()`) from the weak-ETag digest while preserving every
-/// field verbatim in the `200` wire body. Unrelated Store commits advancing `head_seq` keep the
-/// ETag stable; any change to `(store_id, store_uid, viewer_scope, schema_version)` or remaining
-/// response content rotates the ETag immediately.
-pub(crate) async fn run_conditional_json_for_store_ignoring(
-    s: &AppState,
-    method: &axum::http::Method,
-    headers: &HeaderMap,
-    auth: Option<&crate::auth::AuthContext>,
-    store_id: Option<&str>,
-    omit_etag_keys: &'static [&'static str],
-    f: impl FnOnce(
-            &crate::ServerConfig,
-            &crate::multistore::MountedStore,
-        ) -> Result<(StatusCode, serde_json::Value), ApiErr>
-        + Send
-        + 'static,
-) -> Result<axum::response::Response, ApiErr> {
-    if omit_etag_keys.is_empty() {
-        return run_conditional_json_for_store(s, method, headers, auth, store_id, f).await;
-    }
-    run_conditional_json_for_store_normalized(
-        s,
-        method,
-        headers,
-        auth,
-        store_id,
-        move |jv| {
-            if let Some(obj) = jv.as_object_mut() {
-                for k in omit_etag_keys {
-                    obj.remove(*k);
-                }
-            }
-        },
-        f,
-    )
-    .await
-}
-
-/// Like [`run_conditional_json_for_store`], applying `normalize_for_etag` in place to strip
-/// wall-clock-only fields (top-level or nested) before hashing the ETag digest, without altering
-/// the serialized `200` response body.
-pub(crate) async fn run_conditional_json_for_store_normalized(
-    s: &AppState,
-    method: &axum::http::Method,
-    headers: &HeaderMap,
-    auth: Option<&crate::auth::AuthContext>,
-    store_id: Option<&str>,
-    normalize_for_etag: impl FnOnce(&mut serde_json::Value) + Send + 'static,
-    f: impl FnOnce(
-            &crate::ServerConfig,
-            &crate::multistore::MountedStore,
-        ) -> Result<(StatusCode, serde_json::Value), ApiErr>
-        + Send
-        + 'static,
-) -> Result<axum::response::Response, ApiErr> {
-    run_conditional_json_for_store_inner(
-        s,
-        method,
-        headers,
-        auth,
-        store_id,
-        Some(normalize_for_etag),
-        f,
-    )
-    .await
-}
-
 async fn run_conditional_json_for_store_inner<
     T: serde::Serialize + Send + 'static,
     N: FnOnce(&mut T) + Send + 'static,
@@ -1759,31 +1718,6 @@ async fn run_conditional_json_for_store_inner<
     Ok(build_private_weak_etag_response(method, headers, etag, raw, None))
 }
 
-/// Serializes an already-assembled `200 OK` JSON value for a mounted Store and serves it with a
-/// viewer-scoped [`store_weak_etag`] (`Cache-Control: private, no-cache`, `If-None-Match` -> `304`,
-/// `Vary: Accept-Encoding, Cookie, Authorization`, optional gzip).
-pub(crate) async fn build_store_json_etag_response<T: serde::Serialize>(
-    s: &AppState,
-    target: &crate::multistore::MountedStore,
-    method: &axum::http::Method,
-    headers: &HeaderMap,
-    auth: Option<&crate::auth::AuthContext>,
-    val: &T,
-) -> Result<axum::response::Response, ApiErr> {
-    let raw = axum::body::Bytes::from(
-        serde_json::to_vec(val)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-    );
-    let viewer = compute_viewer_etag_scope(&s.cfg, headers, auth);
-    let store = target.store.clone();
-    let meta = blocking(move || Ok(store.sync_meta().ok())).await?;
-    let etag = match meta {
-        Some(ref m) => store_weak_etag(&target.store_id, m, &viewer, &raw),
-        None => weak_content_etag("store", &viewer, &[&target.store_id], &raw),
-    };
-    Ok(build_private_weak_etag_response(method, headers, etag, raw, None))
-}
-
 /// Shared revision-keyed & volatile-field-stripped HTTP ETag memoization (`M0.3`).
 pub(crate) mod etag_cache {
     use super::*;
@@ -1821,10 +1755,7 @@ pub(crate) mod etag_cache {
     #[derive(Clone)]
     pub(crate) struct StrippedPayloadSlot {
         source_raw: Bytes,
-        store_uid: String,
-        schema_version: u64,
         payload: EncodedPayload,
-        body_digest: String,
         cached_at: Instant,
     }
 
@@ -1862,7 +1793,7 @@ pub(crate) mod etag_cache {
     }
 
     pub(crate) fn strip_and_cache_health(
-        store_path: &Path, detail_full: bool, source: &EncodedPayload, store: &Store,
+        store_path: &Path, detail_full: bool, source: &EncodedPayload, _store: &Store,
     ) -> Result<StrippedPayloadSlot, String> {
         let inv = stripped_cache()
             .lock()
@@ -1878,15 +1809,9 @@ pub(crate) mod etag_cache {
             serde_json::to_vec(&val).map_err(|e| format!("encode health scorecard json: {e}"))?,
         );
         let gzip = crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast());
-        let body_digest = hex::encode(&Sha256::digest(&raw)[..16]);
-        let (store_uid, schema_version) =
-            store.sync_meta().ok().map(|m| (m.store_uid, m.schema_version)).unwrap_or_default();
         let slot = StrippedPayloadSlot {
             source_raw: source.raw.clone(),
-            store_uid,
-            schema_version,
             payload: EncodedPayload { raw, gzip },
-            body_digest,
             cached_at: Instant::now(),
         };
         if let Ok(mut g) = stripped_cache().lock() {
@@ -1910,15 +1835,12 @@ pub(crate) mod etag_cache {
     }
 
     pub(crate) fn build_stripped_health_response(
-        cfg: &crate::ServerConfig, method: &Method, headers: &HeaderMap,
-        auth: Option<&crate::auth::AuthContext>, store_id: &str,
-        slot: StrippedPayloadSlot, now_ms: i64,
+        method: &Method,
+        headers: &HeaderMap,
+        etag: String,
+        slot: StrippedPayloadSlot,
+        now_ms: i64,
     ) -> Response {
-        let viewer = compute_viewer_etag_scope(cfg, headers, auth);
-        let etag = weak_content_etag(
-            "fwh", &viewer, &[store_id, &slot.store_uid, &slot.body_digest],
-            &slot.schema_version.to_le_bytes(),
-        );
         let mut resp = build_private_weak_etag_response(
             method, headers, etag, slot.payload.raw, slot.payload.gzip,
         );
@@ -2262,6 +2184,7 @@ pub(crate) mod etag_cache {
         used_fallback_hook: bool,
         hook_epochs: Option<(usize, u64, u64)>,
         checked_db: Mutex<Option<CheckedDb>>,
+        checked_revs: Mutex<Option<(usize, u64, u64)>>,
         base: AggregatedModelCatalog,
         variants: Mutex<[Option<EncodedVariant>; 4]>,
         cached_at: Instant,
@@ -2323,9 +2246,27 @@ pub(crate) mod etag_cache {
             Ok(enc)
         }
 
-        fn etag(&self, viewer: &str, store_id: &str, digest: &str) -> String {
-            weak_content_etag(
-                "mcat", viewer, &[store_id, &self.store_uid, digest], &self.schema_version.to_le_bytes(),
+        fn domain_etag(
+            &self,
+            viewer: &str,
+            store_id: &str,
+            domain_rev: u64,
+            viewer_rev: u64,
+            digest: &str,
+        ) -> String {
+            let qhash = crate::rev_table::compute_domain_qhash(
+                store_id,
+                &self.store_uid,
+                self.schema_version,
+                &[("digest", digest)],
+            );
+            crate::rev_table::format_domain_rev_etag(
+                "models",
+                &self.store_uid,
+                viewer,
+                domain_rev,
+                viewer_rev,
+                &qhash,
             )
         }
 
@@ -2483,6 +2424,7 @@ pub(crate) mod etag_cache {
             used_fallback_hook: rev.used_fallback_hook,
             hook_epochs: pre_epochs,
             checked_db: Mutex::new(checked_db),
+            checked_revs: Mutex::new(None),
             base,
             variants: Mutex::new([None, None, None, None]),
             cached_at: Instant::now(),
@@ -2518,8 +2460,14 @@ pub(crate) mod etag_cache {
         let (include_unavailable, full_detail) = opts;
         let runtime_objects = state.plugin_host.object_descriptors();
         let target = crate::multistore::resolve_target_store(state, sid)?;
+        let rev_tbl = state
+            .rev_hub
+            .get_or_register(&target.store_id, &target.store_path);
+        let tbl_id = Arc::as_ptr(&rev_tbl) as usize;
         let now_ms = impromptu_store::epoch_now_ms();
         let viewer = compute_viewer_etag_scope(&state.cfg, headers, auth);
+        let principal = crate::rev_table::resolve_viewer_principal(&state.cfg, headers, auth);
+        let vrev = rev_tbl.viewer_rev(&principal, "models");
         let is_read = *method == Method::GET || *method == Method::HEAD;
         let want_gzip = is_read && crate::asset_pack::accepts_gzip(headers);
         let key = CatalogCacheKey::capture(&state.cfg, &target.store_path);
@@ -2528,13 +2476,20 @@ pub(crate) mod etag_cache {
             let ucfg_s = config_content_stamp(state.cfg.user_config_path.as_deref());
             let rt_h = hash_runtime_objects(&runtime_objects);
             let rc = state.read_cache.as_ref();
-            let cur_db = capture_db(&target.store_path, Some(rc));
-            if cur_db.is_some()
-                && hit.checked_db.lock().ok().and_then(|g| *g) == cur_db
-                && hit.non_store_fresh(&cfg_s, &ucfg_s, rt_h, now_ms, Some(rc))
-            {
+            let drev = rev_tbl.core_rev(crate::rev_table::CoreDomain::Models);
+            let prev = rev_tbl.core_rev(crate::rev_table::CoreDomain::Plugins);
+            let rev_fresh = rev_tbl.is_in_memory_fresh(false, false)
+                && hit.checked_revs.lock().ok().and_then(|g| *g) == Some((tbl_id, drev, prev))
+                && rev_tbl.meta_snapshot().schema_version == hit.schema_version;
+            let db_fresh = if rev_fresh {
+                true
+            } else {
+                let cur_db = capture_db(&target.store_path, Some(rc));
+                cur_db.is_some() && hit.checked_db.lock().ok().and_then(|g| *g) == cur_db
+            };
+            if db_fresh && hit.non_store_fresh(&cfg_s, &ucfg_s, rt_h, now_ms, Some(rc)) {
                 if let Some(var) = hit.peek(&target.store_id, include_unavailable, full_detail) {
-                    let etag = hit.etag(&viewer, &target.store_id, &var.body_digest);
+                    let etag = hit.domain_etag(&viewer, &target.store_id, drev, vrev, &var.body_digest);
                     if is_read && if_none_match_weak(headers, &etag) {
                         return Ok(build_private_weak_etag_response(method, headers, etag, Bytes::new(), None));
                     }
@@ -2546,21 +2501,30 @@ pub(crate) mod etag_cache {
                 }
             }
         }
+        let rev_tbl = crate::rev_table::ensure_rev_table_fresh(state, &target, false, true).await?;
+        let drev_pre = rev_tbl.core_rev(crate::rev_table::CoreDomain::Models);
+        let prev_pre = rev_tbl.core_rev(crate::rev_table::CoreDomain::Plugins);
+        let vrev = rev_tbl.viewer_rev(&principal, "models");
         let (cfg, rc, hdrs) = (state.cfg.clone(), Arc::clone(&state.read_cache), headers.clone());
         let (etag, raw, gzip) = blocking(move || {
             let entry = get_or_build_catalog(
                 &cfg, &target.store, &target.store_path, now_ms, &runtime_objects, Some(rc.as_ref()),
                 |rev| build(&cfg, &target.store, &target.store_path, now_ms, &runtime_objects, rev),
             ).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if let Ok(mut g) = entry.checked_revs.lock() {
+                *g = Some((tbl_id, drev_pre, prev_pre));
+            }
             if let Some(var) = entry.peek(&target.store_id, include_unavailable, full_detail) {
-                let etag = entry.etag(&viewer, &target.store_id, &var.body_digest);
+                let etag =
+                    entry.domain_etag(&viewer, &target.store_id, drev_pre, vrev, &var.body_digest);
                 if is_read && if_none_match_weak(&hdrs, &etag) {
                     return Ok::<_, ApiErr>((etag, Bytes::new(), None));
                 }
             }
             let var = entry.get_or_encode(&target.store_id, include_unavailable, full_detail, want_gzip)
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            let etag = entry.etag(&viewer, &target.store_id, &var.body_digest);
+            let etag =
+                entry.domain_etag(&viewer, &target.store_id, drev_pre, vrev, &var.body_digest);
             Ok((etag, var.raw, var.gzip.flatten()))
         }).await?;
         Ok(build_private_weak_etag_response(method, headers, etag, raw, gzip))

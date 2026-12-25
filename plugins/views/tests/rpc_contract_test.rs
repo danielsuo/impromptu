@@ -221,6 +221,32 @@ fn views_plugin_toml_matches_builder_doors_and_gemini_safe_schemas() {
             "required mismatch for {}",
             mt.name
         );
+        let props = sorted_object_keys(&mt.parameters, "/properties");
+        assert!(
+            !props.iter().any(|k| k == "workspace_id" || k == "workspace_scope"),
+            "legacy workspace param leaked in {}: {props:?}",
+            mt.name
+        );
+        if matches!(
+            mt.name.as_str(),
+            TOOL_VIEW_INSTANCE_LIST | TOOL_VIEW_INSTANCE_CREATE | TOOL_VIEW_INSTANCE_MOVE
+        ) {
+            assert!(
+                props.iter().any(|k| k == "workbench_id"),
+                "missing workbench_id in {}: {props:?}",
+                mt.name
+            );
+        }
+        if matches!(
+            mt.name.as_str(),
+            TOOL_VIEW_INSTANCE_CREATE | TOOL_VIEW_INSTANCE_MOVE
+        ) {
+            assert!(
+                props.iter().any(|k| k == "workbench_scope"),
+                "missing workbench_scope in {}: {props:?}",
+                mt.name
+            );
+        }
         assert_gemini_clean_schema(&mt.parameters, &format!("manifest:{}", mt.name));
         assert_gemini_clean_schema(&bt.parameters, &format!("builder:{}", bt.name));
     }
@@ -272,7 +298,7 @@ async fn inproc_and_oop_stdio_views_rpc_lifecycle_and_clean_group_disablement() 
     hooks
         .register_schema_provider(&ViewsSchemaProvider)
         .expect("register ViewsSchemaProvider");
-    for kind in ["task", "workspace"] {
+    for kind in ["task", "workbench"] {
         hooks
             .register_node_schema(NodeSchema::new(NodeKind::new(kind).unwrap()))
             .unwrap();
@@ -360,18 +386,35 @@ async fn inproc_and_oop_stdio_views_rpc_lifecycle_and_clean_group_disablement() 
     assert_eq!(saved.record.class.id, "vc_rpc_pulse");
     assert!(ui_dir.join("widgets/rpc_pulse.view.json").is_file());
 
+    let legacy_err = peer
+        .call(
+            METHOD_VIEWS_INSTANCE_CREATE,
+            json!({
+                "class_id": "vc_rpc_pulse",
+                "workspace_id": "wb-rpc",
+                "surface": "split"
+            }),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .await;
+    assert!(legacy_err.is_err(), "legacy workspace_id RPC param must be rejected");
+
     let inst: ViewInstanceRecord = call_typed(
         &peer,
         METHOD_VIEWS_INSTANCE_CREATE,
         json!({
             "class_id": "vc_rpc_pulse",
-            "workspace_id": "ws-rpc",
+            "workbench_id": "wb-rpc",
+            "workbench_scope": "shared",
             "surface": "split",
             "split_ratio": 0.5
         }),
     )
     .await;
     assert_eq!(inst.instance.lifecycle, ViewInstanceLifecycle::Active);
+    assert_eq!(inst.instance.placement.workbench_id, "wb-rpc");
+    assert_eq!(inst.instance.placement.workbench_scope, Some(WorkbenchScope::Shared));
 
     let tool_res: ToolCallResult = call_typed(
         &peer,

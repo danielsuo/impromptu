@@ -139,13 +139,30 @@ const DIFF_CHANGES_FIXTURE = {
 };
 
 const mkQuotaPool = (id: string, name: string, remaining: number) => ({
-  bucket_key: `alpha:api:${id}`,
+  bucket_key: `slot:${id}`,
   bucket_id: id,
   display_name: name,
   provider: 'alpha',
-  pool_kind: 'model',
+  pool_kind: 'slot',
+  sharing_scope: 'shared_pool',
   updated_ms: NOW - 1000,
-  constraints: [{ id: 'rpm', kind: 'rate_ceiling', window_ms: 60_000, remaining_fraction: remaining, as_of_ms: NOW - 1000 }],
+  constraints: [{
+    id: 'guardrail',
+    kind: 'shared_pool_guardrail',
+    pool_id: id,
+    window_ms: 300_000,
+    require_overload: true,
+    endpoint_overloaded: false,
+    volume_floor_met: true,
+    would_trigger: false,
+    sample_ts_ms: NOW - 1000,
+    axes: [
+      { axis: 'qps', limit_share: 0.25, min_floor: 1, account_mine: { origin: 'reported', value: +(1 - remaining).toFixed(2) }, pool_total: { origin: 'reported', value: 20 } },
+      { axis: 'input_tps', limit_share: 0.25, min_floor: 5000, account_mine: { origin: 'reported', value: Math.round((1 - remaining) * 50_000) }, pool_total: { origin: 'reported', value: 400_000 } },
+      { axis: 'output_tps', limit_share: 0.25, min_floor: 500, account_mine: { origin: 'reported', value: Math.round((1 - remaining) * 1000) }, pool_total: { origin: 'reported', value: 12_000 } },
+    ],
+  }],
+  meta: { slotId: id },
 });
 
 const QUOTA_SUMMARY_FIXTURE = {
@@ -278,19 +295,19 @@ const VIEW_BASELINES: readonly ViewBaseline[] = [
     path: '/?view=quota',
     scope: '#pane-quota',
     scroller: '#pane-quota imp-models-quota-view',
-    ready: '#pane-quota [data-part="ep-row"]',
+    ready: '#pane-quota [data-part="slot-card"]',
     rows: (vp) => [
       {
         label: 'slot-card',
         selector: '#pane-quota [data-part="slot-card"]',
         maxHeightPx: vp.mobile ? 220 : 200,
-        allowEmpty: true,
+        minAboveFold: vp.mobile ? 2 : 4,
       },
       {
-        label: 'ep-row',
-        selector: '#pane-quota [data-part="ep-row"]',
+        label: 'slot-metric-row',
+        selector: '#pane-quota [data-part="slot-metric-row"]',
         maxHeightPx: vp.mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
-        minAboveFold: 4,
+        minAboveFold: 5,
       },
     ],
   },
@@ -811,7 +828,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
       tasks: ['#pane-tasks .imp-tasks-strip-link', '#pane-tasks .imp-tasks-card-title-btn'],
       agents: ['#pane-agents .swarm-agent-id > a'],
       diff: ['imp-diff-page .df-picker-row'],
-      quota: ['#pane-quota [data-part="model-row-btn"]'],
+      quota: ['#pane-quota [data-part="slot-title-btn"]'],
       settings: ['#settings .imp-wb-disc-btn', '#settings .imp-wb-setting-key'],
       chat: ['#pane-chat button[data-part="avatar-btn"]', '#pane-chat button.imp-message-author'],
     };

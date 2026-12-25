@@ -116,6 +116,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/reactions.js", include_bytes!("../ui/dist/reactions.js")),
     ("ui/dist/role_pool.js", include_bytes!("../ui/dist/role_pool.js")),
     ("ui/dist/search_tags.js", include_bytes!("../ui/dist/search_tags.js")),
+    ("ui/dist/swarm_aux.js", include_bytes!("../ui/dist/swarm_aux.js")),
     ("ui/dist/task_blocker.js", include_bytes!("../ui/dist/task_blocker.js")),
     ("ui/dist/thread.css", include_bytes!("../ui/dist/thread.css")),
     ("ui/dist/thread.js", include_bytes!("../ui/dist/thread.js")),
@@ -240,14 +241,16 @@ pub use channel_policy::{
 };
 #[cfg(feature = "store")]
 pub use conversation::{
-    branch_lineage, fork_conversation, fork_node, is_chat_message_node, is_diff_review_entity_node,
-    is_excluded_chat_post_node, is_valid_source_view, load_node_thread_json, query_conversation,
-    reply_in_store, source_view_from_tags, source_view_tag,
+    branch_lineage, collect_tree_branches_json, fork_conversation, fork_node, is_chat_message_node,
+    is_diff_review_entity_node, is_excluded_chat_post_node, is_isolated_branch_node,
+    is_side_question_branch, is_side_question_branch_id, is_valid_source_view,
+    list_child_branches_json, load_node_thread_json, query_conversation, reply_in_store,
+    source_view_from_tags, source_view_tag, summarize_branch_node_json,
     validate_message_view_before_commit_async, validate_message_view_tags, validate_source_view,
     BranchHop, BranchLineage, BranchLineageQuery, BranchSummary, ConversationMessage,
-    ConversationQuery, ForkOutcome, ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, DIFF_COMMENT_TAG,
-    DIFF_REVIEW_TAG, EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS, MAX_SOURCE_VIEW_LEN,
-    MESSAGE_TAG, THREAD_FORKED_EVENT, VIEW_TAG_PREFIX,
+    ConversationQuery, ForkOutcome, ForkReq, ReplyAttachment, ReplyOutcome, ReplyReq, BRANCH_TAG,
+    DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, EDGE_KIND_FORKED_FROM, EXCLUDED_CHAT_POST_TAGS,
+    MAX_SOURCE_VIEW_LEN, MESSAGE_TAG, THREAD_FORKED_EVENT, VIEW_TAG_PREFIX,
 };
 #[cfg(feature = "store")]
 pub use dedup::{
@@ -368,17 +371,18 @@ pub use review_gate::{
 #[cfg(feature = "store")]
 pub use role_fork::{
     derive_state_home_from_tape_path, fork_of_tag, fork_parent_of_actor, fork_parent_of_spec,
-    fork_parent_of_tags, fork_prefix_snapshot_path, format_fork_wake_prompt, is_fork_actor,
-    is_fork_actor_retired, is_fork_node, is_fork_process_env, is_fork_spec,
-    load_fork_prefix_snapshot, next_fork_principal, record_actor_turn_checkpoint,
-    retire_fork_actor, write_fork_prefix_snapshot, ForkExitPlan, ForkPrefixSnapshot,
-    ForkSkipReason, RoleForkConfig, RoleForkCoordinator, RoleForkPolicy, TurnCheckpoint,
-    WakeForkDecision, ENV_FORK_OF, ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH,
-    ENV_FORK_PRINCIPAL, ENV_FORK_TURN_ID, ENV_SWARM_AGENT, FORK_FOLLOWUP_SOURCE,
-    FORK_PREFIX_SNAPSHOT_VERSION, FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX,
-    MAX_FORK_PREFIX_SNAPSHOT_BYTES, MAX_FORK_PRINCIPAL_LEN, META_FORKED_FROM_TURN_ID, META_FORK_OF,
-    META_FORK_ORIGIN_THREAD, META_LAST_COMMITTED_PREFIX_PATH, META_LAST_COMMITTED_SESSION_ID,
-    META_LAST_COMMITTED_TAPE_PATH, META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS,
+    check_side_question_tool_call, fork_parent_of_tags, fork_prefix_snapshot_path,
+    format_fork_wake_prompt, format_side_question_boundary, is_fork_actor, is_fork_actor_retired,
+    is_fork_node, is_fork_process_env, is_fork_spec, load_fork_prefix_snapshot,
+    next_fork_principal, record_actor_turn_checkpoint, retire_fork_actor,
+    write_fork_prefix_snapshot, ForkExitPlan, ForkPrefixSnapshot, ForkSkipReason, RoleForkConfig,
+    RoleForkCoordinator, RoleForkPolicy, TurnCheckpoint, WakeForkDecision, ENV_FORK_OF,
+    ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH, ENV_FORK_PRINCIPAL, ENV_FORK_READ_ONLY,
+    ENV_FORK_TURN_ID, ENV_SWARM_AGENT, FORK_FOLLOWUP_SOURCE, FORK_PREFIX_SNAPSHOT_VERSION,
+    FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, MAX_FORK_PREFIX_SNAPSHOT_BYTES, MAX_FORK_PRINCIPAL_LEN,
+    META_FORKED_FROM_TURN_ID, META_FORK_OF, META_FORK_ORIGIN_THREAD, META_FORK_READ_ONLY,
+    META_LAST_COMMITTED_PREFIX_PATH, META_LAST_COMMITTED_SESSION_ID, META_LAST_COMMITTED_TAPE_PATH,
+    META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS, SIDE_QUESTION_BOUNDARY_TAG,
     META_SESSION_ID, TAG_PREFIX_FORK_OF,
 };
 #[cfg(feature = "store")]

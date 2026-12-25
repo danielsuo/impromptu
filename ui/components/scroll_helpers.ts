@@ -1,5 +1,5 @@
 // Shared mobile virtual-keyboard scroll-anchoring, inactive-pane containment & pauseable ResizeObserver helpers.
-import { getActiveModalRoot, isEditableElement } from '../core/focus';
+import { getActiveModalRoot, isEditableElement, isElementInert } from '../core/focus';
 import { type SpringController, isHydrating, isReducedMotion, spring } from '../core/motion';
 import type { VirtualRange, Virtualizer } from '../core/virtual';
 
@@ -1365,6 +1365,12 @@ export function upgradeProps(el: object, ks: readonly string[]): void {
   const r = el as Record<string, unknown>;
   for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; }
 }
+export const TAB_SEL = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+export const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
+export const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
+export const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+export const stampEsc = (el: HTMLElement): void => { const g = globalThis as Record<symbol, number | undefined>; el.dataset['impEsc'] = String((g[OVERLAY_ESC_SEQ] = (g[OVERLAY_ESC_SEQ] ?? 0) + 1)); };
+export const isTopEsc = (r: HTMLElement): boolean => !isElementInert(r) && !Array.from(r.ownerDocument.querySelectorAll<HTMLElement>('[data-imp-esc]')).some((p) => p !== r && !isElementInert(p) && Number(p.dataset['impEsc']) > Number(r.dataset['impEsc']));
 /** Returns `true` when `target` lies inside a horizontally scrollable descendant, frame, or drag control of `host`. */
 export function isInHorizontalScroller(host: HTMLElement, target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object' || (target as Partial<Element>).nodeType !== 1) return false;

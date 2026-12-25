@@ -5,6 +5,7 @@ import { resolveSafeWorkRect } from '../core/floating';
 import { attachDrag, projectSnap } from '../core/gesture';
 import { hapticTick, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
+import { createBoolSignal as mkSig, isEsc, isRtl, topOff, topOn, upgradeProps as upgrade } from './scroll_helpers';
 
 export type ToastTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 export type ToastDismissReason = 'timeout' | 'close-button' | 'swipe' | 'action' | 'undo' | 'evict' | 'programmatic';
@@ -24,10 +25,6 @@ export function clampToastDuration(raw: unknown): number {
 
 const TONES: ReadonlySet<string> = new Set(['neutral', 'info', 'ok', 'warn', 'danger']);
 const regions = new WeakMap<Document, { el: HTMLDivElement; ac: AbortController }>();
-const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
-const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
-const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-const isRtl = (el: HTMLElement): boolean => (el.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? el.ownerDocument.defaultView?.getComputedStyle?.(el).direction) === 'rtl';
 const pruneReg = (p: HTMLElement | null, doc: Document): void => { if (p?.hasAttribute('data-imp-toast-region') && !p.querySelector('imp-toast')) { regions.get(doc)?.ac.abort(); regions.delete(doc); topOff(p); p.remove(); } };
 const syncInset = (el: HTMLDivElement): void => {
   const [win, r, rtl] = [el.ownerDocument.defaultView, resolveSafeWorkRect(el), isRtl(el)];
@@ -51,8 +48,6 @@ function ensureRegion(doc: Document): HTMLDivElement {
   syncInset(s.el); if (!s.el.contains(doc.activeElement)) topOff(s.el); topOn(s.el);
   return s.el;
 }
-const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
-const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
 
 export class ImpToast extends HTMLElement {
   static readonly observedAttributes = ['tone', 'action', 'undo', 'duration', 'message', 'description'] as const;

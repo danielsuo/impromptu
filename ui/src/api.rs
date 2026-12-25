@@ -447,9 +447,16 @@ async fn invalidate_catalog_on_write(
     State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next,
 ) -> Response {
     let is_write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let models_only = req.uri().path() == "/api/models/refresh";
     let resp = next.run(req).await;
     if is_write && resp.status().is_success() {
         s.read_cache.invalidate_catalog();
+        if models_only {
+            s.rev_hub
+                .bump_core_all(&[crate::rev_table::CoreDomain::Models]);
+        } else {
+            s.rev_hub.bump_config_all(Some(&s.cfg));
+        }
     }
     resp
 }
@@ -497,6 +504,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/auth/status", get(handle_get_auth_status))
         .route("/api/auth/login", post(handle_post_auth_login))
         .route("/api/auth/logout", post(handle_post_auth_logout))
+        .route("/api/boot", get(crate::api_boot::handle_get_boot))
         .route("/api/state", get(handle_get_state))
         .route("/api/config/schema", get(handle_get_config_schema))
         .route("/api/settings/raw", get(handle_get_settings_raw))
@@ -960,12 +968,13 @@ pub(crate) fn map_waiting_err(err: WaitingError) -> ApiErr {
     }
 }
 
-async fn handle_get_waiting(
+pub(crate) async fn handle_get_waiting(
     State(s): State<AppState>, method: axum::http::Method, headers: HeaderMap,
     auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&q, None)?;
-    crate::server::run_conditional_json_for_store(&s, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |_, m| {
+    let spec = crate::rev_table::DomainRevQuery::simple("waiting");
+    crate::rev_table::domain_rev_json(&s, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), &spec, move |_, m| {
         let snap = list_active_waits(&m.store).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Ok((StatusCode::OK, json!({ "ok": true, "store_id": m.store_id, "items": snap.items })))
     }).await
@@ -1066,15 +1075,17 @@ async fn handle_post_reply_route(
             client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
         };
         Ok(run_reserved_op_sync(&ctx, || {
-            let out = reply_in_store(&m.store, &caller, req)?;
-            if caller.is_human() {
+            let out = reply_in_store(&m.store, &caller, req)
+                .map_err(crate::api_threads::map_store_err)?;
+            if caller.is_human() && out.branch.is_none() {
                 if let Err(e) = impromptu_swarm::resolve_human_reply_waits_in_store(&m.store, &caller, &out.message, &[req_human.as_str()]) {
                     eprintln!("[ui] resolve_human_reply_waits (/api/reply): {e}");
                 }
             }
             let seq = out.event.seq;
             let conversation_message = ConversationMessage::from_node(&out.message);
-            let body = json!({
+            let branch = out.branch.as_ref().map(impromptu_swarm::summarize_branch_node_json);
+            let mut body = json!({
                 "ok": true,
                 "deduped": false,
                 "store_id": m.store_id,
@@ -1082,14 +1093,17 @@ async fn handle_post_reply_route(
                 "conversation_message": conversation_message,
                 "event": out.event,
             });
+            if let Some(ref br) = branch { body["branch"] = br.clone(); }
             let stored_outcome = bounded_op_outcome(&body, || {
-                json!({
+                let mut slim = json!({
                     "ok": true,
                     "store_id": m.store_id,
                     "message": { "id": out.message.id, "version": out.message.version },
                     "event": { "seq": seq, "kind": out.event.kind },
                     "truncated": true,
-                })
+                });
+                if let Some(ref br) = branch { slim["branch"] = json!({ "id": br["id"] }); }
+                slim
             });
             Ok(OpExecOk { status: StatusCode::CREATED, body, stored_outcome, seq: Some(seq), extra: () })
         })?
@@ -2106,10 +2120,13 @@ fn parse_usage_query_params(
     };
     let focus = opt_q_param(q, "focus");
     let rank_by = opt_q_param(q, "rank_by").or_else(|| opt_q_param(q, "metric"));
+    let slots_only = include_series
+        && q.get("slots_only").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let since_override = opt_i64_param(q, "since_ms")?;
     let until_override = opt_i64_param(q, "until_ms")?;
     Ok(OwnedUsageQueryParams {
         include_series,
+        slots_only,
         win,
         endpoint,
         bucket,
@@ -2208,10 +2225,11 @@ async fn handle_get_usage_events(
     Ok(json_ok(StatusCode::OK, val))
 }
 
-async fn handle_get_quota_summary(
+pub(crate) async fn handle_get_quota_summary(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let win = QuotaWindow::parse(q.get("window").map(String::as_str)).map_err(ApiErr::bad)?;
@@ -2227,6 +2245,15 @@ async fn handle_get_quota_summary(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let sid = extract_store_id_param(&q, None)?;
     let target = resolve_target_store(&state, sid.as_deref())?;
+    let win_s = format!("{win:?}");
+    let qparams = [
+        ("win", win_s.as_str()), ("provider", provider.as_deref().unwrap_or("")),
+        ("surface", surface.as_deref().unwrap_or("")), ("bucket", bucket_key.as_deref().unwrap_or("")),
+    ];
+    let stamp = match crate::rev_table::precheck_quota_summary(&state, &target, (&method, &headers, auth.as_ref().map(|e| &e.0)), &qparams, force).await? {
+        Ok(s) => s,
+        Err(not_mod) => return Ok(not_mod),
+    };
     let cfg = state.cfg.clone();
     let params = QuotaSummaryParams { win, provider, surface, bucket_key };
     let (bytes, gz) = blocking(move || -> Result<(Bytes, Option<Bytes>), ApiErr> {
@@ -2238,7 +2265,7 @@ async fn handle_get_quota_summary(
         Ok(collect_quota_summary_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
     })
     .await?;
-    Ok(crate::server::build_json_etag_response(&method, &headers, bytes, gz))
+    Ok(crate::server::build_private_weak_etag_response(&method, &headers, stamp.etag, bytes, gz))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2381,94 +2408,5 @@ pub(crate) async fn handle_post_transcribe(
 }
 
 #[cfg(test)]
-mod telemetry_fallback_tests {
-    use super::*;
-    use impromptu_store::{ColDef, ColType, CommitOp, SqlVal, TableQuery, TableSchema};
-    use std::collections::BTreeMap;
-
-    const QUOTA_PROFILES_SCHEMA: TableSchema = TableSchema {
-        name: "quota_profiles",
-        primary_key: "bucket_key",
-        columns: &[
-            ColDef { name: "bucket_key", ty: ColType::Text, nullable: false },
-            ColDef { name: "remaining_fraction", ty: ColType::Real, nullable: true },
-        ],
-        indexes: &[],
-        versioned: false,
-    };
-
-    #[test]
-    fn snapshot_err_branch_falls_back_for_registered_empty_telemetry_table() {
-        let tmp = tempfile::Builder::new()
-            .prefix("imp-tel-snap-")
-            .tempdir_in(
-                std::env::var_os("TEST_TMPDIR")
-                    .or_else(|| std::env::var_os("TMPDIR"))
-                    .unwrap_or_else(|| "/tmp".into()),
-            )
-            .expect("tempdir");
-        // Primary `store.db` has `quota_profiles` registered (0 rows) and `models` unregistered.
-        let primary = impromptu_store::open_store_path(tmp.path().join("store.db"))
-            .expect("open store.db");
-        primary
-            .ensure_table(&QUOTA_PROFILES_SCHEMA)
-            .expect("ensure empty quota_profiles on store.db");
-
-        // Sibling `telemetry.db` holds the real `quota_profiles` row.
-        let tel = impromptu_store::open_store_path(
-            tmp.path().join(impromptu_telemetry::TELEMETRY_DB_FILENAME),
-        )
-        .expect("open telemetry.db");
-        tel.ensure_table(&QUOTA_PROFILES_SCHEMA)
-            .expect("ensure quota_profiles on telemetry.db");
-        let values = BTreeMap::from([
-            ("bucket_key".to_string(), SqlVal::Text("anthropic:api:opus".to_string())),
-            ("remaining_fraction".to_string(), SqlVal::Real(0.74)),
-        ]);
-        tel.commit(
-            &[],
-            &[CommitOp::TablePut {
-                table: "quota_profiles".to_string(),
-                pk: SqlVal::Text("anthropic:api:opus".to_string()),
-                values,
-                actor: "test".to_string(),
-                silent: true,
-            }],
-        )
-        .expect("insert quota row in telemetry.db");
-
-        // Mixed Snapshot hits the `Err` branch (because `models` is unregistered) and must still
-        // fall back to `telemetry.db` for the registered-but-empty `quota_profiles` read.
-        let reads = vec![
-            StoreRead::TableQuery {
-                table: "models".to_string(),
-                query: TableQuery::default(),
-            },
-            StoreRead::TableQuery {
-                table: "quota_profiles".to_string(),
-                query: TableQuery::default(),
-            },
-        ];
-        let (_meta, res) =
-            execute_snapshot_with_telemetry_fallback(&primary, reads).expect("mixed snapshot ok");
-        let StoreReadResult::Snapshot(snap) = res else {
-            panic!("expected Snapshot result");
-        };
-        assert_eq!(snap.results.len(), 2);
-        assert!(matches!(&snap.results[0], StoreReadResult::TableRows(r) if r.is_empty()));
-        match &snap.results[1] {
-            StoreReadResult::TableRows(rows) => {
-                assert_eq!(rows.len(), 1, "expected telemetry.db fallback row");
-                assert_eq!(
-                    rows[0].columns.get("bucket_key"),
-                    Some(&SqlVal::Text("anthropic:api:opus".to_string()))
-                );
-                assert_eq!(
-                    rows[0].columns.get("remaining_fraction"),
-                    Some(&SqlVal::Real(0.74))
-                );
-            }
-            other => panic!("expected TableRows for quota_profiles, got {other:?}"),
-        }
-    }
-}
+#[path = "api_test.rs"]
+mod telemetry_fallback_tests;

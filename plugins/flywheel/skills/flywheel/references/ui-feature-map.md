@@ -133,18 +133,19 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `layout = "split"`, `detail_param = "view_id"`): View Class catalog, runtime
     host (`imp.view@1`/`imp.doc@1` via `mountDocument`, `imp.frame@1` via
     `<imp-frame>`, `imp.markdown@1` via `<imp-markdown>`), multi-instance
-    dashboard (`MAX_VIEW_SOURCES = 1` per widget, isolated `PerTierLayoutDeltas`
+    dashboard (`MAX_VIEW_SOURCES = 8` per view, isolated `PerTierLayoutDeltas`
     move/resize/reorder), instance param/filter editor, class inspector
     (edit/fork/LKG revert), soft-close removal + Undo, `<imp-confirm-gate>`
     3-phase class deletion, offline IDB hydration (`E_OFFLINE_ONE_WAY`), backed
     by `ui/src/views_rpc.rs` (`/api/views/*`).
 -   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`,
     `flywheel_health_render.ts`, `flywheel_glance_render.ts`,
-    `flywheel_offline.ts`, `glance.view.json`, `flywheel.css`,
-    `tests/flywheel.test.ts`, `tests/flywheel_health.test.ts`,
+    `flywheel_offline.ts`, `glance.view.json`, `views/flywheel.view.json`,
+    `flywheel.css`, `tests/flywheel.test.ts`, `tests/flywheel_health.test.ts`,
     `tests/flywheel_cdp.test.ts`) — Flywheel bottom-nav/rail slot (`order: 35`,
     `icon: 'pinwheel'`) and `flywheel.dashboard` (`/?view=flywheel`, plus
-    `imp.view@1` `glance.view.json`): async fetch/SSE controller (`index.ts`)
+    `[[ui.views]]` declarative `imp.view@1` `views/flywheel.view.json` and
+    `glance.view.json`): async fetch/SSE controller (`index.ts`)
     paired with pure synchronous keyed DOM renderers (`flywheel_render.ts`,
     `flywheel_health_render.ts`, `flywheel_glance_render.ts`), backed by SWR
     hot-path handlers `ui/src/api_flywheel_hot.rs` and
@@ -174,9 +175,11 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     workstreams.
 -   `plugins/models/ui/` (`index.ts`, `quota.{ts,css}`, `quota_drawer.ts`,
     `quota_guardrails.ts`, `quota_model.ts`, `quota_pill.ts`, `quota_query.ts`,
-    `quota_schema.ts`, `quota_slots.ts`) — Model catalog, live quota buckets,
-    docked bucket health/guardrails detail side pane (`models.quota_detail`,
-    standalone drawer fallback), and topbar `quota` status slot.
+    `quota_schema.ts`, `quota_slots.ts`) — Shared-slot-only Quota view
+    (compact 5-metric slot cards + lazy historical `<imp-plot>` via
+    `/api/usage/series?slots_only=1`), docked slot detail side pane
+    (`models.quota_detail`, standalone drawer fallback), `/model` omnibox, and
+    topbar `quota` status slot.
 -   `plugins/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`

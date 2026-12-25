@@ -4,7 +4,7 @@ import type { ImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import { type AnyUiState, DIRECT_EDGE_SCAN_LIMIT, type SwarmSharedBus, hasFullEdges, navigateSwarm, queryNodes } from './bus.js';
+import { type AnyUiState, DIRECT_EDGE_SCAN_LIMIT, type SwarmSharedBus, hasFullEdges, isSideQuestionNode, navigateSwarm, queryNodes } from './bus.js';
 import {
   type AgentLinkOptions,
   EDGE_DERIVED_FROM,
@@ -102,6 +102,9 @@ export interface OriginMessageRef {
   readonly author?: string;
   readonly channel?: string;
   readonly snippet?: string;
+  readonly label?: string;
+  readonly taskId?: string;
+  readonly sideQuestion?: boolean;
   readonly primary: boolean;
   readonly deleted: boolean;
 }
@@ -187,7 +190,7 @@ export interface ProvenanceController {
   sync(container: ParentNode, next: ReadonlyMap<string, readonly DerivedWorkRef[]>): boolean;
   resync(container: ParentNode): boolean;
   activateRollup(rollup: ProvenanceRollup, anchor: HTMLElement): void;
-  openOrigins(origins: readonly OriginMessageRef[], anchor: HTMLElement): void;
+  openOrigins(origins: readonly OriginMessageRef[], anchor: HTMLElement, heading?: string): void;
   readonly linkOpts?: AgentLinkOptions;
   openOrigin(origin: OriginMessageRef): void;
   close(): boolean;
@@ -195,7 +198,7 @@ export interface ProvenanceController {
 
 export interface ThreadProvenanceBar {
   readonly el: HTMLElement;
-  update(items: readonly DerivedWorkRef[], origins: readonly OriginMessageRef[]): boolean;
+  update(items: readonly DerivedWorkRef[], origins: readonly OriginMessageRef[], sideQuestions?: readonly OriginMessageRef[]): boolean;
   clear(): boolean;
 }
 
@@ -235,7 +238,7 @@ const EMPTY_WORK: readonly DerivedWorkRef[] = freeze([]);
 const EMPTY_ORIGINS: readonly OriginMessageRef[] = freeze([]);
 const EMPTY_MAP: ReadonlyMap<string, readonly DerivedWorkRef[]> = new Map();
 
-export const EMPTY_PROVENANCE: ProvenanceProjection = freeze({
+const EMPTY_PROVENANCE: ProvenanceProjection = freeze({
   byMessage: EMPTY_MAP,
   byThread: EMPTY_MAP,
   workById: new Map<string, DerivedWorkRef>(),
@@ -272,7 +275,7 @@ const STATUS_MAP: Readonly<Record<string, DerivedStatusMeta>> = {
 };
 const QUEUED_META = STATUS_META('queued', 'Queued');
 
-export function formatDerivedStatus(status: string): DerivedStatusMeta {
+function formatDerivedStatus(status: string): DerivedStatusMeta {
   const k = status.trim().toLowerCase();
   return Object.hasOwn(STATUS_MAP, k) ? STATUS_MAP[k]! : QUEUED_META;
 }
@@ -313,12 +316,6 @@ export const isMessageWorking = (
   activityByThread?: ReadonlyMap<string, unknown> | null,
   derivedByThread?: ReadonlyMap<string, readonly DerivedWorkRef[]> | null,
 ): boolean => Boolean(activityByThread?.has(messageId)) || hasActiveDerivedWork(derivedByThread?.get(messageId));
-
-export function collectActiveDerivedIds(byKey: ReadonlyMap<string, readonly DerivedWorkRef[]>): ReadonlySet<string> {
-  const out = new Set<string>();
-  for (const [id, items] of byKey) if (hasActiveDerivedWork(items)) out.add(id);
-  return out;
-}
 
 function buildWorkRef(
   id: string,
@@ -450,7 +447,7 @@ export function parseOriginMessages(raw: unknown): readonly OriginMessageRef[] {
   return out.length ? freeze(out) : EMPTY_ORIGINS;
 }
 
-export function collectDerivedEdges(
+function collectDerivedEdges(
   state: AnyUiState,
   messageNodes: readonly NodeRecord[],
   focusWorkIds: readonly string[] = [],
@@ -601,7 +598,7 @@ export function projectDerivedWork(input: ProjectDerivedWorkInput): ProvenancePr
   return { byMessage, byThread, workById };
 }
 
-export function findThreadSubjectWorkId(
+function findThreadSubjectWorkId(
   rootId: string,
   rootNode: NodeRecord | undefined,
   workNodes: readonly NodeRecord[],
@@ -727,7 +724,7 @@ export function formatProvenanceRollup(rawItems: readonly DerivedWorkRef[] | nul
 }
 
 export function formatOriginLabel(origin: OriginMessageRef): { readonly label: string; readonly detail: string; readonly ariaLabel: string } {
-  const label = origin.primary ? 'Origin message' : 'Follow-up message';
+  const label = origin.label ?? (origin.primary ? 'Origin message' : 'Follow-up message');
   if (origin.deleted) {
     const missing = `${label} unavailable`;
     return { label: missing, detail: '', ariaLabel: missing };
@@ -816,7 +813,7 @@ export function applyEntryProvenance(
   return created || patched || flagged;
 }
 
-export function syncMountedProvenance(
+function syncMountedProvenance(
   container: ParentNode,
   prev: ReadonlyMap<string, readonly DerivedWorkRef[]>,
   next: ReadonlyMap<string, readonly DerivedWorkRef[]>,
@@ -959,7 +956,8 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
   const openOrigin = (o: OriginMessageRef): void => {
     if (o.deleted) return;
     close();
-    opts.onNavigate({ threadId: o.threadId || o.messageId, channel: o.channel ?? '', focusId: o.messageId });
+    if (o.taskId && opts.onOpenTask) { opts.onOpenTask(o.taskId); return; }
+    opts.onNavigate({ threadId: o.threadId || o.messageId, channel: o.channel ?? '', ...(o.label ? {} : { focusId: o.messageId }) });
   };
 
   const makeOriginRow = (o: OriginMessageRef): HTMLElement => {
@@ -977,7 +975,7 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
     row.dataset['action'] = 'open-origin';
     row.setAttribute('aria-label', fmt.ariaLabel);
     const top = mkEl(doc, 'span', 'swarm-prov-pop-row');
-    top.append(makeIcon(doc, 'arrow-left'), title);
+    top.append(makeIcon(doc, o.sideQuestion ? 'message-circle' : 'arrow-left'), title);
     row.appendChild(top);
     if (sub) row.appendChild(sub);
     bindButtonRole(row, () => openOrigin(o));
@@ -1084,7 +1082,7 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
     lastItems = items;
   };
 
-  const openOrigins = (origins: readonly OriginMessageRef[], anchor: HTMLElement): void => {
+  const openOrigins = (origins: readonly OriginMessageRef[], anchor: HTMLElement, heading?: string): void => {
     if (!origins.length) return;
     if (ui?.pop.open && openAnchor === anchor) { close(); return; }
     const { pop, body, detail } = ensure();
@@ -1093,7 +1091,7 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
     slots.clear();
     originKey = '';
     originNodes = [];
-    setHead(`Linked from (${origins.length})`);
+    setHead(heading ?? `Linked from (${origins.length})`);
     reconcileDomChildren(body, origins.map(makeOriginRow));
     show(anchor, false);
   };
@@ -1138,7 +1136,7 @@ export function createThreadProvenanceBar(
   const workPill = createPillButton(doc);
   workPill.hidden = true;
 
-  const originBtn = mkEl(doc, 'span', 'imp-control swarm-origin-link');
+  const originBtn = mkEl(doc, 'span', 'imp-control swarm-origin-link imp-hit-slop');
   originBtn.dataset['part'] = 'origin-link';
   originBtn.dataset['action'] = 'open-origin';
   originBtn.hidden = true;
@@ -1157,8 +1155,16 @@ export function createThreadProvenanceBar(
   moreBtn.setAttribute('aria-haspopup', 'dialog');
   moreBtn.hidden = true;
 
+  const sideBtn = mkEl(doc, 'button', 'imp-control swarm-origin-link imp-hit-slop');
+  sideBtn.type = 'button';
+  sideBtn.dataset['part'] = 'side-questions';
+  sideBtn.hidden = true;
+  const sideLabel = mkEl(doc, 'span', 'swarm-prov-label');
+  sideBtn.append(makeIcon(doc, 'message-circle'), sideLabel);
+
   let curPrimary: OriginMessageRef | null = null;
   let curOrigins: readonly OriginMessageRef[] = EMPTY_ORIGINS;
+  let curSides: readonly OriginMessageRef[] = EMPTY_ORIGINS;
 
   bindButtonRole(originBtn, () => {
     if (curPrimary && !curPrimary.deleted) ctrl.openOrigin(curPrimary);
@@ -1166,14 +1172,19 @@ export function createThreadProvenanceBar(
   moreBtn.addEventListener('click', () => {
     if (curOrigins.length > 1) ctrl.openOrigins(curOrigins, moreBtn);
   });
+  sideBtn.addEventListener('click', () => {
+    if (curSides.length === 1) ctrl.openOrigin(curSides[0]!);
+    else if (curSides.length > 1) ctrl.openOrigins(curSides, sideBtn, `Side questions (${curSides.length})`);
+  });
 
-  el.append(originBtn, originDeleted, moreBtn, workPill);
+  el.append(originBtn, originDeleted, moreBtn, workPill, sideBtn);
 
-  const update = (items: readonly DerivedWorkRef[], origins: readonly OriginMessageRef[]): boolean => {
+  const update = (items: readonly DerivedWorkRef[], origins: readonly OriginMessageRef[], sides: readonly OriginMessageRef[] = EMPTY_ORIGINS): boolean => {
     const rollup = formatProvenanceRollup(items);
     const primary = origins.find((o) => o.primary) ?? origins[0] ?? null;
     curPrimary = primary;
     curOrigins = origins;
+    curSides = sides;
     let c = false;
 
     const live = Boolean(primary && !primary.deleted);
@@ -1203,7 +1214,18 @@ export function createThreadProvenanceBar(
     if (rollup) c = patchPillButton(workPill, rollup, ctrl.activateRollup, ctrl.linkOpts) || c;
     c = setHidden(workPill, !rollup) || c;
 
-    const hasProv = Boolean(rollup || primary);
+    const sc = sides.length;
+    if (sc > 0) {
+      const txt = sc === 1 ? 'Side question' : `${sc} side questions`;
+      const tip = sc === 1 ? formatOriginLabel(sides[0]!).ariaLabel : `Show ${txt}`;
+      c = setText(sideLabel, txt) || c;
+      c = setAttr(sideBtn, 'aria-label', tip) || c;
+      c = setAttr(sideBtn, 'title', tip) || c;
+      c = setAttr(sideBtn, 'aria-haspopup', sc > 1 ? 'dialog' : '') || c;
+    }
+    c = setHidden(sideBtn, sc === 0) || c;
+
+    const hasProv = Boolean(rollup || primary || sc > 0);
     setData(el, 'hasProv', hasProv ? 'true' : '');
     return setHidden(el, !hasProv && el.dataset['hasWaiting'] !== 'true') || c;
   };
@@ -1458,7 +1480,22 @@ export function bindThreadProvenance(opts: PaneProvenanceOptions) {
         }
         const workNodes = mergeWork(taskQuery.value.items, pane.goalQuery.value.items);
         const { derivedGoals: seeded, threadOrigins: seededOrigins } = historyData.value;
-        if (workNodes.length === 0 && seeded.size === 0 && seededOrigins.length === 0) {
+        const chOf = (b: Record<string, unknown>): string => { const oc = cleanStr(b['origin_channel']); return oc === 'main' ? '' : oc; };
+        let bo: OriginMessageRef | null = null;
+        if (src.rootNode && isSideQuestionNode(src.rootNode)) {
+          const b = src.rootNode.body, pid = cleanStr(b['parent_id']), ch = chOf(b), isTask = Boolean(pid && b['parent_kind'] === 'task');
+          bo = {
+            messageId: pid, threadId: isTask ? (cleanStr(b['context_thread_id']) || pid) : pid, channel: ch,
+            label: 'Started from', snippet: safeSnippet(cleanStr(b['parent_label'])) || (isTask ? 'task' : pid ? 'thread' : `> ${ch || 'main'}`),
+            ...(isTask ? { taskId: pid } : {}), primary: true, deleted: false,
+          };
+        }
+        const sideHits = src.msgNodes.filter((n) => isSideQuestionNode(n) && n.body['parent_id'] === vm.rootId);
+        const sides: readonly OriginMessageRef[] = sideHits.length
+          ? sideHits.sort((a, b) => (b.updated_at - a.updated_at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+              .map((n) => ({ messageId: n.id, threadId: n.id, channel: chOf(n.body), label: 'Side question', snippet: cleanStr(n.body['title']), sideQuestion: true, primary: false, deleted: false }))
+          : EMPTY_ORIGINS;
+        if (workNodes.length === 0 && seeded.size === 0 && seededOrigins.length === 0 && !bo && !sides.length) {
           if (clearAll()) onChange();
           return;
         }
@@ -1501,7 +1538,7 @@ export function bindThreadProvenance(opts: PaneProvenanceOptions) {
         let changed = false;
         preserveBottom(() => {
           const wasHidden = bar.el.hidden;
-          if (bar.update(threadItems, origins)) changed = true;
+          if (bar.update(threadItems, bo ? [bo, ...origins] : origins, sides)) changed = true;
           return wasHidden !== bar.el.hidden;
         });
         if (pane.ctrl.sync(feed, rowMap)) changed = true;

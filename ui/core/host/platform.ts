@@ -270,9 +270,9 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
       trigger: (k) => { if (has('haptics.v1') && HAP.has(k)) tryCall(fn(hr?.haptics, 'trigger'), k); },
     }),
     lifecycle: F<PlatformAdapter['lifecycle']>({
-      onResume: (cb) => hr ? sub(hl, 'onResume', (x) => cb(F({ hiddenMs: pos(isO(x) ? x.hiddenMs : 0) }))) : onVis(!1, (hiddenMs) => cb(F({ hiddenMs }))),
-      onPause: (cb) => hr ? sub(hl, 'onPause', () => cb()) : onVis(!0, () => cb()),
-      onNetworkChange: (cb) => hr ? sub(hl, 'onNetworkChange', (x) => cb(!!x)) : both(on(w, 'online', () => cb(!0)), on(w, 'offline', () => cb(!1))),
+      onResume: (cb) => has('lifecycle.v1') ? sub(hl, 'onResume', (x) => cb(F({ hiddenMs: pos(isO(x) ? x.hiddenMs : 0) }))) : onVis(!1, (hiddenMs) => cb(F({ hiddenMs }))),
+      onPause: (cb) => has('lifecycle.v1') ? sub(hl, 'onPause', () => cb()) : onVis(!0, () => cb()),
+      onNetworkChange: (cb) => has('lifecycle.v1') ? sub(hl, 'onNetworkChange', (x) => cb(!!x)) : both(on(w, 'online', () => cb(!0)), on(w, 'offline', () => cb(!1))),
       onDeepLink: (cb) => sub(hl, 'onDeepLink', (x) => { let r = nRoute(x); if (r) cb(r); }),
       onMemoryWarning: (cb) => sub(hl, 'onMemoryWarning', () => cb()),
     }),

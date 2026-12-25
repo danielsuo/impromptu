@@ -862,7 +862,18 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
             );
         }
         let et = header_val(r, "etag").unwrap_or_else(|| panic!("{ctx} missing etag"));
-        assert!(et.starts_with("W/\""), "{ctx} expected weak etag, got {et}");
+        let inner = et
+            .strip_prefix("W/\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("{ctx} expected weak etag, got {et}"));
+        let parts: Vec<&str> = inner.split(':').collect();
+        assert_eq!(
+            parts.len(),
+            6,
+            "{ctx} expected canonical 6-part W/\"diff:<uid>:<viewer>:<drev>:<vrev>:<qhash>\", got {et}"
+        );
+        assert_eq!(parts[0], "diff", "{ctx} expected diff domain in {et}");
+        assert!(parts[3].parse::<u64>().is_ok() && parts[4].parse::<u64>().is_ok(), "{ctx}: {et}");
         et.to_string()
     };
     let phash = psnap["rev"]["snapshot_hash"].as_str().unwrap();
@@ -965,6 +976,9 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
     let _ = req_json(addr, "GET", "/api/diff/snapshot?change_ref=review:mockrev:42", &h_get, None, 200).await;
     assert_eq!(primary.node_get(&dsnap_id).unwrap().unwrap().version, dsnap_v1, "unchanged GET /api/diff/snapshot must not write dsnap");
     // Viewer-scoped weak ETag/304 on GET /api/diff/review + invalidation on wait/progress mutation.
+    let mprog_url = "/api/diff/progress?change_ref=review:mockrev:42";
+    let mprog_et1 = assert_diff_etag(&raw_http(addr, "GET", mprog_url, &h_get, None).await, "mprog1");
+    assert_eq!(raw_http(addr, "GET", mprog_url, &[h_get[0], ("If-None-Match", &mprog_et1)], None).await.status, 304);
     let mrev_url = "/api/diff/review?change_ref=review:mockrev:42";
     let mrev_et1 = assert_diff_etag(&raw_http(addr, "GET", mrev_url, &h_get, None).await, "mrev1");
     assert_eq!(raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et1)], None).await.status, 304);
@@ -984,6 +998,11 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
     .await;
     let mrev2 = raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et1)], None).await;
     assert_eq!(mrev2.status, 200, "progress update must invalidate review ETag");
+    let mprog2 = raw_http(addr, "GET", mprog_url, &[h_get[0], ("If-None-Match", &mprog_et1)], None).await;
+    assert_eq!(mprog2.status, 200, "progress update must invalidate progress ETag");
+    let mprog_et2 = assert_diff_etag(&mprog2, "mprog2");
+    assert_ne!(mprog_et2, mprog_et1);
+    assert_eq!(raw_http(addr, "GET", mprog_url, &[h_get[0], ("If-None-Match", &mprog_et2)], None).await.status, 304);
     let mrev_et2 = assert_diff_etag(&mrev2, "mrev2");
     assert_ne!(mrev_et2, mrev_et1);
     let _ = req_json(

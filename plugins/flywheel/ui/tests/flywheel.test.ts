@@ -2453,6 +2453,32 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(mdOpen.items[0]!.deepLink, `/?view=flywheel&focus=${encodeURIComponent(`task:${secretId}`)}`);
     assert.equal(mdOpen.items[1]!.deepLink, `/?view=flywheel&focus=${encodeURIComponent(`triage:${secretBinding}`)}`);
 
+    // buildFlywheelAuxSnapshot aligns 1:1 with the 5 glance.view.json metric atom IDs.
+    const auxLive = fwMod.buildFlywheelAuxSnapshot(dash, { connection: 'live' });
+    assert.equal(auxLive?.state, 'ready');
+    assert.equal(auxLive?.badge, 'Needs you');
+    assert.deepEqual(
+      auxLive?.rows.map((r) => [r.key, r.label, r.badge ?? r.value, r.tone ?? 'neutral']),
+      [
+        ['needs_you_count', 'Needs triage', '2', 'danger'],
+        ['auto_fixing_count', 'Auto-fixing', '3', 'accent'],
+        ['health_suites', 'Suites', '4/5 clean', 'warn'],
+        ['sources_count', 'Sources', '1', 'neutral'],
+        ['live_promoted_rev', 'Promoted', '@412', 'neutral'],
+      ],
+    );
+    const auxOff = fwMod.buildFlywheelAuxSnapshot(
+      mkDash({
+        verdict: { state: 'healthy', severity: 'ok', needs_you_count: 0, blocking_count: 0, auto_fixing_count: 0, active_suites_count: 0, clean_suites_count: 0, headline: 'All clear' },
+        summary: { live_promoted_rev: null },
+      }),
+      { connection: 'offline' },
+    );
+    assert.equal(auxOff?.badge, 'Offline');
+    assert.equal(auxOff?.badgeTone, 'neutral');
+    assert.equal(auxOff?.meta, 'Cached');
+    assert.equal(auxOff?.rows.find((r) => r.key === 'health_suites')?.value, '—');
+
     // Locked md & sm projections + ViewSpec JSON strip ALL secret titles, details, IDs, and custom labels.
     for (const sizeSlot of ['sm', 'md'] as const) {
       const locked = fwMod.projectFlywheelGlanceSummary(dash, {

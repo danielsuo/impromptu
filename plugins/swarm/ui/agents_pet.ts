@@ -2,7 +2,7 @@
 
 import type { CommandSpec } from '@imp/core/dispatch.js';
 import { attachDrivable } from '@imp/core/drivable.js';
-import { computed, effect, signal } from '@imp/core/reactive.js';
+import { type Signal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
@@ -43,10 +43,19 @@ const PAT_DURATION_MS = 420;
 const QUIET_LABEL_OFF = 'Quiet motion: pause companion animation (does not pause agents)';
 const QUIET_LABEL_ON = 'Quiet motion on: resume companion animation (does not pause agents)';
 
-const STATE_BADGE_TONE: Readonly<Record<AgentState, BadgeTone>> = {
+export const STATE_BADGE_TONE: Readonly<Record<AgentState, BadgeTone>> = {
   error: 'danger', throttled: 'danger', blocked: 'warn', stale: 'warn',
   working: 'ok', idle: 'neutral', offline: 'neutral',
 };
+
+const petMoodByDoc = new WeakMap<Document, Signal<AgentsMoodResult | null>>();
+
+/** Returns the document-scoped live mood signal published by `swarm.agents_pet`. */
+export function getAgentsPetMoodSignal(doc: Document): Signal<AgentsMoodResult | null> {
+  let s = petMoodByDoc.get(doc);
+  if (!s) petMoodByDoc.set(doc, (s = signal<AgentsMoodResult | null>(null)));
+  return s;
+}
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
   doc: Document,
@@ -83,81 +92,55 @@ function buildCatPetStage(doc: Document, sizePx: 20 | 28 = 20): HTMLSpanElement 
   const bob = doc.createElement('span');
   bob.className = 'swarm-cat-bob';
 
-  const tailSvg = makeCatLayerSvg(doc, 'swarm-cat-layer swarm-cat-tail-layer', sizePx);
-  tailSvg.appendChild(svgEl(doc, 'path', {
-    class: 'swarm-cat-tail',
-    d: 'M14.9 15.6 C17.5 15.5 18.4 13.2 17.2 11.5',
-    stroke: 'currentColor',
-    'stroke-width': '1.4',
-    'stroke-linecap': 'round',
-  }));
+  const sp = (d: string, w: string, ex?: Record<string, string>) =>
+    svgEl(doc, 'path', { d, stroke: 'currentColor', 'stroke-width': w, 'stroke-linecap': 'round', ...ex });
+  const dot = (cx: string, cy: string, r: string, cls?: string) =>
+    svgEl(doc, 'circle', { ...(cls ? { class: cls } : {}), cx, cy, r, fill: 'currentColor' });
+  const grp = (cls: string, ...kids: SVGElement[]) => {
+    const g = svgEl(doc, 'g', { class: cls });
+    g.append(...kids);
+    return g;
+  };
+  const layer = (cls: string, ...kids: SVGElement[]) => {
+    const s = makeCatLayerSvg(doc, cls, sizePx);
+    s.append(...kids);
+    return s;
+  };
 
-  const faceSvg = makeCatLayerSvg(
-    doc,
-    sizePx === 28 ? 'swarm-cat-svg swarm-cat-svg-lg swarm-cat-layer' : 'swarm-cat-svg swarm-cat-layer',
-    sizePx,
-  );
-  const whiskers = svgEl(doc, 'g', { class: 'swarm-cat-whiskers' });
-  whiskers.append(
-    svgEl(doc, 'path', { d: 'M1.9 11.9 L3.8 12.2', stroke: 'currentColor', 'stroke-width': '1.2', 'stroke-linecap': 'round' }),
-    svgEl(doc, 'path', { d: 'M18.1 11.9 L16.2 12.2', stroke: 'currentColor', 'stroke-width': '1.2', 'stroke-linecap': 'round' }),
-  );
-  const sleep = svgEl(doc, 'g', { class: 'swarm-cat-pose swarm-cat-pose-sleeping' });
-  sleep.append(
-    svgEl(doc, 'path', { d: 'M6.6 11.4 Q7.6 12.4 8.6 11.4', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round' }),
-    svgEl(doc, 'path', { d: 'M11.4 11.4 Q12.4 12.4 13.4 11.4', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round' }),
-    svgEl(doc, 'path', { class: 'swarm-cat-zzz', d: 'M15.4 1.9 H17.9 L15.4 4.4 H17.9', stroke: 'currentColor', 'stroke-width': '1.15', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-  );
-  const work = svgEl(doc, 'g', { class: 'swarm-cat-pose swarm-cat-pose-working' });
-  work.append(
-    svgEl(doc, 'circle', { cx: '7.6', cy: '11.1', r: '1.15', fill: 'currentColor' }),
-    svgEl(doc, 'circle', { cx: '12.4', cy: '11.1', r: '1.15', fill: 'currentColor' }),
-    svgEl(doc, 'circle', { class: 'swarm-cat-work-spark', cx: '10', cy: '3.0', r: '1.0', fill: 'currentColor' }),
-  );
-  const attn = svgEl(doc, 'g', { class: 'swarm-cat-pose swarm-cat-pose-attention' });
-  attn.append(
-    svgEl(doc, 'circle', { cx: '7.5', cy: '11.0', r: '1.35', fill: 'currentColor' }),
-    svgEl(doc, 'circle', { cx: '12.5', cy: '11.0', r: '1.35', fill: 'currentColor' }),
-  );
-  faceSvg.append(
-    svgEl(doc, 'path', {
-      class: 'swarm-cat-head',
-      d: 'M4.7 8.5 L4.1 3.9 L8.0 6.3 Q10 5.8 12.0 6.3 L15.9 3.9 L15.3 8.5 C16.3 10.0 16.4 12.7 15.3 14.6 C14.2 16.2 12.3 17.0 10.0 17.0 C7.7 17.0 5.8 16.2 4.7 14.6 C3.6 12.7 3.7 10.0 4.7 8.5 Z',
-      stroke: 'currentColor',
-      'stroke-width': '1.4',
-      'stroke-linejoin': 'round',
-    }),
-    whiskers,
-    svgEl(doc, 'path', { class: 'swarm-cat-muzzle', d: 'M9.2 13.5 Q10 14.2 10.8 13.5', stroke: 'currentColor', 'stroke-width': '1.2', 'stroke-linecap': 'round' }),
-    sleep,
-    work,
-    attn,
+  bob.append(
+    layer('swarm-cat-layer swarm-cat-tail-layer', sp('M14.9 15.6 C17.5 15.5 18.4 13.2 17.2 11.5', '1.4', { class: 'swarm-cat-tail' })),
+    layer(
+      sizePx === 28 ? 'swarm-cat-svg swarm-cat-svg-lg swarm-cat-layer' : 'swarm-cat-svg swarm-cat-layer',
+      svgEl(doc, 'path', {
+        class: 'swarm-cat-head',
+        d: 'M4.7 8.5 L4.1 3.9 L8.0 6.3 Q10 5.8 12.0 6.3 L15.9 3.9 L15.3 8.5 C16.3 10.0 16.4 12.7 15.3 14.6 C14.2 16.2 12.3 17.0 10.0 17.0 C7.7 17.0 5.8 16.2 4.7 14.6 C3.6 12.7 3.7 10.0 4.7 8.5 Z',
+        stroke: 'currentColor',
+        'stroke-width': '1.4',
+        'stroke-linejoin': 'round',
+      }),
+      grp('swarm-cat-whiskers', sp('M1.9 11.9 L3.8 12.2', '1.2'), sp('M18.1 11.9 L16.2 12.2', '1.2')),
+      sp('M9.2 13.5 Q10 14.2 10.8 13.5', '1.2', { class: 'swarm-cat-muzzle' }),
+      grp(
+        'swarm-cat-pose swarm-cat-pose-sleeping',
+        sp('M6.6 11.4 Q7.6 12.4 8.6 11.4', '1.3'),
+        sp('M11.4 11.4 Q12.4 12.4 13.4 11.4', '1.3'),
+        sp('M15.4 1.9 H17.9 L15.4 4.4 H17.9', '1.15', { class: 'swarm-cat-zzz', 'stroke-linejoin': 'round' }),
+      ),
+      grp('swarm-cat-pose swarm-cat-pose-working', dot('7.6', '11.1', '1.15'), dot('12.4', '11.1', '1.15'), dot('10', '3.0', '1.0', 'swarm-cat-work-spark')),
+      grp('swarm-cat-pose swarm-cat-pose-attention', dot('7.5', '11.0', '1.35'), dot('12.5', '11.0', '1.35')),
+    ),
+    layer('swarm-cat-layer swarm-cat-eyes-layer', dot('7.6', '11.3', '1.0', 'swarm-cat-eye'), dot('12.4', '11.3', '1.0', 'swarm-cat-eye')),
+    layer('swarm-cat-layer swarm-cat-spark-layer', sp('M10 1.4 V3.8 M8.8 2.6 H11.2', '1.2', { class: 'swarm-cat-pat-spark' })),
   );
 
-  const idleEyesSvg = makeCatLayerSvg(doc, 'swarm-cat-layer swarm-cat-eyes-layer', sizePx);
-  idleEyesSvg.append(
-    svgEl(doc, 'circle', { class: 'swarm-cat-eye', cx: '7.6', cy: '11.3', r: '1.0', fill: 'currentColor' }),
-    svgEl(doc, 'circle', { class: 'swarm-cat-eye', cx: '12.4', cy: '11.3', r: '1.0', fill: 'currentColor' }),
+  stage.append(
+    bob,
+    layer(
+      'swarm-cat-layer swarm-cat-cue-layer',
+      svgEl(doc, 'circle', { class: 'swarm-cat-cue swarm-cat-cue-dot', cx: '3.1', cy: '3.4', r: '2.2' }),
+      svgEl(doc, 'path', { class: 'swarm-cat-cue swarm-cat-cue-triangle', d: 'M3.1 1.2 L5.5 5.4 H0.7 Z', 'stroke-linejoin': 'round' }),
+    ),
   );
-
-  const sparkSvg = makeCatLayerSvg(doc, 'swarm-cat-layer swarm-cat-spark-layer', sizePx);
-  sparkSvg.appendChild(svgEl(doc, 'path', {
-    class: 'swarm-cat-pat-spark',
-    d: 'M10 1.4 V3.8 M8.8 2.6 H11.2',
-    stroke: 'currentColor',
-    'stroke-width': '1.2',
-    'stroke-linecap': 'round',
-  }));
-
-  bob.append(tailSvg, faceSvg, idleEyesSvg, sparkSvg);
-
-  const cueSvg = makeCatLayerSvg(doc, 'swarm-cat-layer swarm-cat-cue-layer', sizePx);
-  cueSvg.append(
-    svgEl(doc, 'circle', { class: 'swarm-cat-cue swarm-cat-cue-dot', cx: '3.1', cy: '3.4', r: '2.2' }),
-    svgEl(doc, 'path', { class: 'swarm-cat-cue swarm-cat-cue-triangle', d: 'M3.1 1.2 L5.5 5.4 H0.7 Z', 'stroke-linejoin': 'round' }),
-  );
-
-  stage.append(bob, cueSvg);
   return stage;
 }
 
@@ -253,6 +236,7 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
     const popover = doc.createElement('imp-popover') as ImpPopover;
     popover.className = 'swarm-agents-pet-popover';
     popover.dataset['impAux'] = 'hover';
+    popover.dataset['auxFor'] = 'agents';
     popover.dataset['hoverDelay'] = String(HOVER_OPEN_MS);
     popover.trigger = 'hover';
     popover.placement = resolveAuxPlacement(root);
@@ -615,15 +599,23 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       },
     }, { signal: sig });
 
+    const sharedMoodSig = getAgentsPetMoodSignal(doc);
+    sig.addEventListener('abort', () => {
+      if (sharedMoodSig.peek() === latestMood) sharedMoodSig.value = null;
+    }, { once: true });
+
     effect(() => {
       const vm = viewModel.value;
       const r = vm.result;
       latestMood = r;
+      sharedMoodSig.value = r;
 
-      btn.dataset['mood'] = r.mood;
-      btn.dataset['tone'] = r.tone;
-      btn.dataset['quiet'] = vm.staticPose ? 'true' : 'false';
-      if (r.glyph) btn.dataset['glyph'] = r.glyph; else delete btn.dataset['glyph'];
+      for (const el of [btn, spriteBtn]) {
+        el.dataset['mood'] = r.mood;
+        el.dataset['tone'] = r.tone;
+        el.dataset['quiet'] = vm.staticPose ? 'true' : 'false';
+        if (r.glyph) el.dataset['glyph'] = r.glyph; else delete el.dataset['glyph'];
+      }
       const online = r.counts.online;
       const aria = online > 0 ? `${r.ariaLabel} (${online} online)` : r.ariaLabel;
       const countText = online > 99 ? '99+' : online > 0 ? String(online) : '';
@@ -631,11 +623,6 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       if (countBadge.textContent !== countText) countBadge.textContent = countText;
       if (btn.getAttribute('aria-label') !== aria) btn.setAttribute('aria-label', aria);
       if (tip.text !== r.tooltip) tip.text = r.tooltip;
-
-      spriteBtn.dataset['mood'] = r.mood;
-      spriteBtn.dataset['tone'] = r.tone;
-      spriteBtn.dataset['quiet'] = vm.staticPose ? 'true' : 'false';
-      if (r.glyph) spriteBtn.dataset['glyph'] = r.glyph; else delete spriteBtn.dataset['glyph'];
 
       if (headlineEl.textContent !== r.headline) headlineEl.textContent = r.headline;
       const quietPressed = vm.quietSetting ? 'true' : 'false';

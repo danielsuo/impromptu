@@ -31,7 +31,7 @@ const INTERNAL_VIEWS_SUB_BLOCKS: &[&str] =
 const MAX_SLUG_LEN: usize = 48;
 const MAX_DOC_SPEC_BYTES: usize = 98_304;
 const MAX_MD_SPEC_BYTES: usize = 65_536;
-const DEFAULT_WORKSPACE_ID: &str = "default";
+const DEFAULT_WORKBENCH_ID: &str = "default";
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 500;
 const MIN_SPLIT_RATIO: f64 = 0.20;
@@ -168,6 +168,11 @@ fn project_sources_to_views(
                 .flatten()
             {
                 paired_blocks.insert(w.clone());
+            }
+            for aux in &page.aux_views {
+                if let Some(ref bk) = aux.block {
+                    paired_blocks.insert(bk.clone());
+                }
             }
             let wired = page.for_wire(base_path);
             let (cls, inst) = build_projected_pair(
@@ -488,6 +493,51 @@ fn build_projected_pair(meta: &BundleMeta<'_>, page: &MvpPluginPageDecl) -> (Val
             .collect();
         page_obj.insert("aliases".into(), Value::Array(als));
     }
+    if !page.aux_views.is_empty() {
+        let aux_list: Vec<Value> = page
+            .aux_views
+            .iter()
+            .filter(|a| {
+                meta.first_party
+                    || a.paradigm
+                        != impromptu_services::contracts::arch_pages::MvpPageAuxParadigm::ImpModuleV1
+            })
+            .map(|a| {
+                let mut ao = Map::new();
+                ao.insert("id".into(), json!(a.id));
+                if let Some(ref t) = a.title {
+                    ao.insert("title".into(), json!(t));
+                }
+                if let Some(ref d) = a.description {
+                    ao.insert("description".into(), json!(d));
+                }
+                let ctxs: Vec<&str> = a.contexts.iter().map(|c| c.as_str()).collect();
+                ao.insert("contexts".into(), json!(ctxs));
+                ao.insert("paradigm".into(), json!(a.paradigm.as_str()));
+                if let Some(ref bk) = a.block {
+                    ao.insert("block".into(), json!(bk));
+                }
+                if let Some(ref sr) = a.spec_ref {
+                    ao.insert("spec_ref".into(), json!(sr));
+                }
+                if let Some(ref su) = a.spec_url {
+                    ao.insert("spec_url".into(), json!(su));
+                }
+                ao.insert("size_slot".into(), json!(a.size_slot.as_str()));
+                ao.insert("max_rows".into(), json!(a.max_rows));
+                if !a.capabilities.is_empty() {
+                    ao.insert("capabilities".into(), json!(a.capabilities));
+                }
+                if a.tainted {
+                    ao.insert("tainted".into(), json!(true));
+                }
+                Value::Object(ao)
+            })
+            .collect();
+        if !aux_list.is_empty() {
+            page_obj.insert("aux_views".into(), Value::Array(aux_list));
+        }
+    }
 
     let mut spec_obj = Map::new();
     spec_obj.insert("v".into(), json!(1));
@@ -583,8 +633,8 @@ fn build_projected_pair(meta: &BundleMeta<'_>, page: &MvpPluginPageDecl) -> (Val
         }
     }
     let mut placement = Map::new();
-    placement.insert("workspace_id".into(), json!(DEFAULT_WORKSPACE_ID));
-    placement.insert("workspace_scope".into(), json!("shared"));
+    placement.insert("workbench_id".into(), json!(DEFAULT_WORKBENCH_ID));
+    placement.insert("workbench_scope".into(), json!("shared"));
     placement.insert("page_slug".into(), json!(page.id));
     placement.insert("page_nav".into(), json!(nav));
     placement.insert("order".into(), json!(nav_order));
@@ -853,7 +903,7 @@ pub(super) fn merge_projected_instances(
     params: &Map<String, Value>,
 ) -> Value {
     let cid = params.get("class_id").and_then(Value::as_str);
-    let ws = params.get("workspace_id").and_then(Value::as_str);
+    let ws = params.get("workbench_id").and_then(Value::as_str);
     let surf = params.get("surface").and_then(Value::as_str);
     let lc = params.get("lifecycle").and_then(Value::as_str);
     let limit = params
@@ -870,7 +920,7 @@ pub(super) fn merge_projected_instances(
         if surf.is_some_and(|want| want != "page") {
             continue;
         }
-        if ws.is_some_and(|want| want != DEFAULT_WORKSPACE_ID) {
+        if ws.is_some_and(|want| want != DEFAULT_WORKBENCH_ID) {
             continue;
         }
         if let Some(want_cid) = cid {
@@ -1133,7 +1183,7 @@ fn read_plugin_spec_text(
         .map(|(_, v)| v.clone())
 }
 
-fn clamp_raw_view_spec_for_taint(spec: &mut Value) {
+pub(crate) fn clamp_raw_view_spec_for_taint(spec: &mut Value) {
     let Some(obj) = spec.as_object_mut() else {
         return;
     };
@@ -1159,23 +1209,14 @@ fn clamp_raw_view_spec_for_taint(spec: &mut Value) {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     if let Some(atoms) = obj.get_mut("atoms").and_then(Value::as_array_mut) {
-        atoms.retain(|a| {
-            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-            !matches!(kind, "button" | "confirm_gate")
-                || a.get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| kept.contains(id))
-        });
-        for a in atoms.iter_mut() {
-            if let Some(ao) = a.as_object_mut() {
-                if ao
-                    .get("row_action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !kept.contains(id))
-                {
-                    ao.remove("row_action");
-                }
-            }
+        crate::ui_construct::clamp_atoms_read_only(atoms, &kept);
+        if atoms.is_empty() {
+            atoms.push(json!({
+                "kind": "text",
+                "id": "read-only-notice",
+                "variant": "muted",
+                "template": "Read-only view: mutating actions were removed."
+            }));
         }
     }
 }
@@ -1189,7 +1230,13 @@ fn build_verified_declarative_class(inp: &DeclBuildInput<'_>) -> Result<Value, S
                     if t.len() > MAX_VIEW_SPEC_BYTES {
                         return Err(format!("exceeds {} B limit", MAX_VIEW_SPEC_BYTES));
                     }
-                    serde_json::from_str(t).map_err(|e| format!("malformed JSON: {e}"))?
+                    crate::surface_verify::parse_json_no_duplicate_keys(t).map_err(|ds| {
+                        ds.iter()
+                            .take(2)
+                            .map(|d| format!("{} [{}]: {}", d.path, d.code, d.message))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })?
                 }
                 (None, None) => return Err("empty spec".into()),
             };
@@ -1335,6 +1382,9 @@ fn derive_decl_meta(
             if let Some(dv) = pdef.get("default").filter(|v| !v.is_null()) {
                 d.insert("default".into(), dv.clone());
             }
+            if let Some(uv) = pdef.get("url").and_then(Value::as_bool) {
+                d.insert("url".into(), json!(uv));
+            }
             d.insert("label".into(), json!(name.replace('_', " ")));
             params.insert(name.clone(), Value::Object(d));
         }
@@ -1429,22 +1479,26 @@ fn derive_decl_meta(
             } else if src.pointer("/read/EventsSince").is_some() {
                 shared.push(json!({ "kind": "events" }));
                 push_cap("state.read");
-            } else if let Some(method) = src
-                .pointer("/rpc/method")
+            } else if let Some(ep) = src
+                .pointer("/rpc/endpoint")
+                .or_else(|| src.pointer("/rpc/method"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                shared.push(json!({ "kind": "rpc", "endpoint": method }));
+                if !shared.iter().any(|sr| sr.get("kind").and_then(Value::as_str) == Some("rpc") && sr.get("endpoint").and_then(Value::as_str) == Some(ep)) {
+                    shared.push(json!({ "kind": "rpc", "endpoint": ep }));
+                }
             }
         }
     }
-    if shared.is_empty() {
-        for c in &caps {
-            if let Some(sc) = c.strip_prefix("state.read:") {
-                let sc = sc.trim().trim_end_matches(":*");
-                if !sc.is_empty() && sc != "*" && !reads.iter().any(|r| r == sc) {
-                    reads.push(sc.to_string());
+    let add_shared_from_caps = shared.is_empty();
+    for c in &caps {
+        if let Some(sc) = c.strip_prefix("state.read:") {
+            let sc = sc.trim().trim_end_matches(":*");
+            if !sc.is_empty() && sc != "*" && !reads.iter().any(|r| r == sc) {
+                reads.push(sc.to_string());
+                if add_shared_from_caps {
                     shared.push(json!({
                         "kind": "nodes",
                         "tags": [sc],
@@ -1488,6 +1542,116 @@ fn project_bundle_prebuilt_views(
     let prefix = format!("{}.", bundle.name);
     let norm_prefix = format!("{}.", plugin_block_prefix(&bundle.name));
     let mut consumed = BTreeSet::new();
+
+    // 0. Manifest-declared `[[ui.views]]` (`origin = "plugin"`, `imp.view@1` or `imp.doc@1`).
+    for decl in &src.declared_views {
+        let slug = decl.id.trim();
+        let sref = decl.spec_ref.trim();
+        let pdm = decl.paradigm.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("imp.view@1");
+        let max_b = match pdm {
+            "imp.view@1" => MAX_VIEW_SPEC_BYTES,
+            "imp.doc@1" => MAX_DOC_SPEC_BYTES,
+            other => {
+                eprintln!("[impromptu-ui] warning: skipping [[ui.views]] '{slug}' in '{}': unsupported paradigm '{other}'", bundle.name);
+                continue;
+            }
+        };
+        if !is_valid_view_slug(slug) || sref.is_empty() || !sref.ends_with(".json") {
+            eprintln!("[impromptu-ui] warning: skipping invalid [[ui.views]] '{slug}' ('{sref}') in '{}'", bundle.name);
+            continue;
+        }
+        consumed.insert(sref.to_string());
+        if !sref.starts_with("ui/") && !sref.starts_with("assets/") && !sref.starts_with("widgets/") {
+            consumed.insert(format!("assets/{sref}"));
+        }
+        let Some(raw) = read_plugin_spec_text(src, sref, max_b) else {
+            eprintln!("[impromptu-ui] warning: skipping unreadable/oversized [[ui.views]] '{sref}' in '{}'", bundle.name);
+            continue;
+        };
+        let page_target = decl.page.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if page_target == Some(VIEWS_SELF_PLUGIN) && bundle.name == VIEWS_SELF_PLUGIN {
+            continue;
+        }
+        let mut surfs: Vec<&str> = Vec::new();
+        for s in &decl.surfaces {
+            let st = s.trim();
+            if matches!(st, "inline" | "split" | "pane" | "grid" | "page" | "glance") && !surfs.contains(&st) {
+                surfs.push(st);
+            }
+        }
+        let surfaces = if surfs.is_empty() { json!(["inline", "split", "pane", "grid", "page"]) } else { json!(surfs) };
+        let size_slot = match decl.default_size_slot.as_deref().map(str::trim) {
+            Some("sm") => "sm",
+            Some("md") => "md",
+            Some("lg") => "lg",
+            _ if page_target.is_some() => "lg",
+            _ => "md",
+        };
+        let (cid, eff_slug, page_idx) = if let Some(pid) = page_target {
+            let target_cid = format!("{}.{pid}", bundle.name);
+            let Some(idx) = classes.iter().position(|c| c.pointer("/class/id").and_then(Value::as_str) == Some(target_cid.as_str()) && c.pointer("/class/page").is_some()) else {
+                eprintln!("[impromptu-ui] warning: skipping [[ui.views]] '{slug}' in '{}': unknown page '{pid}'", bundle.name);
+                continue;
+            };
+            (target_cid, pid.to_string(), Some(idx))
+        } else {
+            let Some((c, s)) = claim_plugin_slug(&bundle.name, &[Some(slug.to_string())], claimed_ids) else {
+                continue;
+            };
+            (c, s, None)
+        };
+        match build_verified_declarative_class(&DeclBuildInput {
+            class_id: &cid,
+            slug: &eff_slug,
+            plugin: Some(&bundle.name),
+            owner: &owner,
+            origin: "plugin",
+            ring: meta.ring,
+            trust: meta.trust,
+            first_party: meta.first_party,
+            tainted_override: meta.tainted_bundle,
+            paradigm: pdm,
+            raw_text: Some(&raw),
+            raw_val: None,
+            rel_path: sref,
+            title_override: decl.title.as_deref(),
+            description: decl.description.as_deref(),
+            icon: decl.icon.as_deref(),
+            block_caps: None,
+            disk_mirror_path: None,
+            surfaces,
+            size_slot,
+        }) {
+            Ok(mut cls) => {
+                if let Some(idx) = page_idx {
+                    let prev_page = classes[idx].pointer("/class/page").cloned();
+                    let prev_params = classes[idx].pointer("/class/params_schema").and_then(Value::as_object).cloned();
+                    if let Some(co) = cls.get_mut("class").and_then(Value::as_object_mut) {
+                        if let Some(mut pg) = prev_page {
+                            if let Some(reps) = pg.get_mut("representations").and_then(Value::as_array_mut) {
+                                if !reps.iter().any(|r| r.as_str() == Some(pdm)) {
+                                    reps.push(json!(pdm));
+                                }
+                            }
+                            co.insert("page".into(), pg);
+                        }
+                        if let (Some(pp), Some(ps)) = (prev_params, co.get_mut("params_schema").and_then(Value::as_object_mut)) {
+                            for (k, v) in pp {
+                                ps.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                    sig_items.push(json!([&bundle.name, &bundle.tree_sha16, &cid, "ui.view", cls.pointer("/class/spec_sha256")]));
+                    classes[idx] = cls;
+                } else {
+                    sig_items.push(json!([&bundle.name, &bundle.tree_sha16, &cid, cls.pointer("/class/spec_sha256")]));
+                    claimed_ids.insert(cid);
+                    classes.push(cls);
+                }
+            }
+            Err(e) => eprintln!("[impromptu-ui] warning: skipping invalid [[ui.views]] '{sref}' in '{}': {e}", bundle.name),
+        }
+    }
 
     for blk in &bundle.blocks {
         let Some(local) = blk

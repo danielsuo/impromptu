@@ -441,6 +441,7 @@ fn resolve_thread_root_from(
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(cur.id.clone());
     for _ in 0..32 {
+        if cur.has_tag(BRANCH_TAG) { break; }
         let mut refs = Vec::new();
         collect_reply_ref_ids(&cur, &cur_edges, &mut refs);
         batch_load_nodes(store, &refs, cache, stats)?;
@@ -1100,7 +1101,7 @@ fn query_thread_feed(
         resolve_feed_node_channel_cached(&root, &registered, &user_channels, &ref_cache);
 
     let exclude_channels: &[RegisteredPluginChannel] =
-        if root_channel == MAIN_CHANNEL { &registered } else { &[] };
+        if root_channel == MAIN_CHANNEL && !root.has_tag(BRANCH_TAG) { &registered } else { &[] };
     let exclusion = feed_tag_exclusion(
         true,
         exclude_channels.iter().map(|rc| format!("channel:{}", rc.id)),
@@ -1171,6 +1172,7 @@ fn query_thread_feed(
         .map_err(internal_err)?;
     let derived_goals = load_page_derived_goals(store, &id_vec, &mut stats, None)?;
     let thread_origins = resolve_thread_origin_messages(store, &root, &mut stats)?;
+    let child_branches = impromptu_swarm::list_child_branches_json(store, &root.id).map_err(internal_err)?;
     let snapshot = collect_activity_snapshot(
         store,
         store.now_ms(),
@@ -1217,6 +1219,7 @@ fn query_thread_feed(
             "reactions": reactions,
             "derived_goals": derived_goals,
             "thread_origins": thread_origins,
+            "child_branches": child_branches,
         }),
     ))
 }
@@ -1239,7 +1242,7 @@ pub(crate) fn mark_feed_viewer_reactions(payload: &mut Value, viewer: &str) {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct ChannelsQueryParams {
-    store_id: Option<String>,
+    pub(crate) store_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1560,13 +1563,7 @@ pub(crate) async fn handle_get_channels(
     State(st): State<AppState>, method: axum::http::Method, headers: HeaderMap,
     auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<ChannelsQueryParams>,
 ) -> impl IntoResponse {
-    let (store_id, cache) = (q.store_id.clone(), std::sync::Arc::clone(&st.read_cache));
-    crate::server::run_conditional_json_for_store(&st, &method, &headers, auth.as_ref().map(|e| &e.0), store_id.as_deref(), move |cfg, target| {
-        if let Err(err) = cache.get_or_seed_plugin_registry(&target.store, &target.store_path, cfg.config_path.as_deref(), &cfg.plugin_roots, &cfg.builtin_plugin_roots, &cfg.embedded_plugin_assets) {
-            eprintln!("[ui] sync_plugin_channels_to_store (/api/channels): {err}");
-        }
-        query_channels(&target.store)
-    }).await.into_response()
+    crate::rev_table::serve_channels_cached(&st, (&method, &headers, auth.as_ref().map(|e| &e.0)), q.store_id.as_deref()).await
 }
 
 pub(crate) async fn handle_get_feed(
@@ -1589,7 +1586,9 @@ pub(crate) async fn handle_get_feed(
         return serve_cached_feed_head(&st, &method, &headers, auth_ref, store_id.as_deref(), &channel, (limit, viewer)).await;
     }
     let include_rm = thread_root.is_none() && cursor.is_none() && !is_http_untrusted(&headers);
-    crate::server::run_conditional_json_for_store_ignoring(&st, &method, &headers, auth_ref, store_id.as_deref(), &["head_ts"], move |cfg, target| {
+    let (tr_s, ch_s, vw_s, sv_s, bid_s) = (thread_root.clone(), channel.clone(), viewer.clone(), q.source_view.clone(), q.before_id.clone());
+    let (lim, bts) = (q.limit, q.before_ts);
+    crate::rev_table::serve_feed_scoped(&st, (&method, &headers, auth_ref), (store_id.as_deref(), tr_s.as_deref(), &ch_s, vw_s.as_deref()), (lim, bts, bid_s.as_deref(), sv_s.as_deref()), move |cfg, target| {
         let (status, mut val) = match thread_root.as_deref() {
             Some(root_id) => query_thread_feed(&target.store, &q, root_id, cfg.stale_after_secs)?,
             None => query_channel_feed(&target.store, &q, &channel, cfg.stale_after_secs)?,

@@ -2727,6 +2727,244 @@ fn api_state_and_models_strip_heavy_slot_telemetry_series_while_quota_history_ke
     });
 }
 
+#[test]
+fn usage_series_slots_only_returns_only_slot_history_and_skips_usage_scan() {
+    use impromptu_models::Model;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let now_ms = epoch_now_ms();
+        let u = Ui::start_seeded(
+            "obs_slots_only.db",
+            |store, _| {
+                ensure_model_tables(store).unwrap();
+                let caller = Caller::new("slots-only-check");
+                let series_24h: Vec<Value> = (0..12)
+                    .map(|i| {
+                        json!({
+                            "ts_ms": now_ms - (11 - i) * 300_000,
+                            "mine_qps": 0.2,
+                            "endpoint_qps": 10.0,
+                            "mine_input_tps": 1_000.0,
+                            "endpoint_input_tps": 100_000.0,
+                            "mine_uncached_input_tps": 200.0,
+                            "endpoint_uncached_input_tps": 20_000.0,
+                            "mine_output_tps": 50.0,
+                            "endpoint_output_tps": 5_000.0,
+                        })
+                    })
+                    .collect();
+                let series_7d: Vec<Value> = (0..24)
+                    .map(|i| {
+                        json!({
+                            "ts_ms": now_ms - (23 - i) * 3_600_000,
+                            "user_requests": 10 + i,
+                            "pool_requests": 1_000 + i,
+                        })
+                    })
+                    .collect();
+                upsert_models_for_provider(
+                    store,
+                    &caller,
+                    "primary",
+                    &[Model {
+                        id: "slot-1-high".into(),
+                        display_name: "Slot 1 High".into(),
+                        available: true,
+                        status: "ok".into(),
+                        meta: json!({
+                            "slot_family": "slot-1",
+                            "slot_label": "Slot 1",
+                            "guardrail_bounds": {
+                                "status": "ok",
+                                "updated_ms": now_ms,
+                                "series_24h": series_24h,
+                            },
+                            "slot_telemetry": {
+                                "slot_id": "slot-1",
+                                "label": "Slot 1",
+                                "status": "ok",
+                                "updated_ms": now_ms,
+                                "series_7d": series_7d,
+                            },
+                        }),
+                        ..Default::default()
+                    }],
+                    now_ms,
+                )
+                .unwrap();
+                put_profile(
+                    store,
+                    &caller,
+                    TestRollingProfile {
+                        bucket_key: "slot:slot-1".into(),
+                        provider: "primary".into(),
+                        surface: "slot".into(),
+                        bucket_id: "slot-1".into(),
+                        display_name: "Slot 1".into(),
+                        pool_kind: QuotaPoolKind::Slot,
+                        sharing_scope: SharingScope::SharedPool,
+                        extra_constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                            id: "shared_guardrail".into(),
+                            window_ms: 300_000,
+                            sample_ts_ms: Some(now_ms),
+                            require_overload: true,
+                            endpoint_overloaded: Some(false),
+                            overload_error_rate: None,
+                            clamp_hours: Some(2.0),
+                            upstream_lag_ms: None,
+                            volume_floor_met: Some(false),
+                            would_trigger: Some(false),
+                            completeness: GuardrailCompleteness::Complete,
+                            axes: vec![],
+                        }],
+                        updated_ms: now_ms,
+                        meta: Some(json!({
+                            "slot_id": "slot-1",
+                            "series24h": [{
+                                "tsMs": now_ms - 300_000,
+                                "accountMineQps": 0.2,
+                                "poolQps": 10.0,
+                                "accountMineInTps": 1_000.0,
+                                "poolInTps": 100_000.0,
+                                "accountMineOutTps": 50.0,
+                                "poolOutTps": 5_000.0,
+                            }],
+                        })),
+                        ..Default::default()
+                    },
+                );
+                put_profile(
+                    store,
+                    &caller,
+                    TestRollingProfile {
+                        bucket_key: "primary:prod:shared-model".into(),
+                        provider: "primary".into(),
+                        surface: "prod".into(),
+                        bucket_id: "shared-model".into(),
+                        display_name: "Shared Model Pool".into(),
+                        pool_kind: QuotaPoolKind::Model,
+                        sharing_scope: SharingScope::SharedPool,
+                        updated_ms: now_ms,
+                        ..Default::default()
+                    },
+                );
+                put_profile(
+                    store,
+                    &caller,
+                    TestRollingProfile {
+                        bucket_key: "primary:prod:iso-model".into(),
+                        provider: "primary".into(),
+                        surface: "prod".into(),
+                        bucket_id: "iso-model".into(),
+                        display_name: "Isolated Model Pool".into(),
+                        pool_kind: QuotaPoolKind::Model,
+                        sharing_scope: SharingScope::Isolated,
+                        updated_ms: now_ms,
+                        ..Default::default()
+                    },
+                );
+                put_snapshot(store, &caller, "slot:slot-1", now_ms - 600_000, Some(0.85), 0);
+                put_snapshot(
+                    store,
+                    &caller,
+                    "primary:prod:shared-model",
+                    now_ms - 600_000,
+                    Some(0.40),
+                    0,
+                );
+                ingest_usage(
+                    store,
+                    &caller,
+                    &[UsageEvent {
+                        event_id: format!("slots-only-u:{now_ms}"),
+                        ts_ms: now_ms - 60_000,
+                        provenance: ObservationProvenance {
+                            source_kind: SourceKind::LiveTurn,
+                            source_id: "impromptu".into(),
+                            precedence: SourceKind::LiveTurn.default_precedence(),
+                            agent_id: "a1".into(),
+                            ..Default::default()
+                        },
+                        target: ModelTargetRef {
+                            provider: "primary".into(),
+                            endpoint: "primary:prod".into(),
+                            model: "slot-1-high".into(),
+                            ..Default::default()
+                        },
+                        tokens: Some(TokenUsage {
+                            input_uncached: Some(400),
+                            output_visible: Some(40),
+                            ..Default::default()
+                        }),
+                        outcome: CallOutcome {
+                            http_attempts: 5,
+                            completed_turns: 5,
+                            requests_429_tracked: 5,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+            },
+            |cfg| cfg,
+        )
+        .await;
+
+        let raw =
+            raw_http(u.addr, "GET", "/api/usage/series?window=24h&slots_only=1", &[], None).await;
+        assert_eq!(raw.status, 200);
+        assert!(raw.headers.to_ascii_lowercase().contains("cache-control: no-store"));
+        let slim: Value = serde_json::from_slice(&raw.bytes).unwrap();
+        assert_eq!(slim["ok"], true);
+        assert_eq!(slim["slots_only"], true);
+        assert!(slim.get("trace_buckets").is_none(), "slots_only must skip trace_buckets");
+        assert!(slim.get("usage_summary").is_none(), "slots_only must skip usage_summary");
+        assert!(slim.get("by_agent_series").is_none(), "slots_only must skip by_agent_series");
+        let slim_keys: Vec<&str> = slim["quota_profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["bucket_key"].as_str())
+            .collect();
+        assert_eq!(slim_keys, vec!["slot:slot-1"]);
+        assert_eq!(
+            slim["quota_profiles"][0]["meta"]["series24h"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let slim_snaps: Vec<&str> = slim["quota_snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["bucket_key"].as_str())
+            .collect();
+        assert_eq!(slim_snaps, vec!["slot:slot-1"]);
+        let sr = slim["slot_rollups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["slot_id"] == "slot-1")
+            .expect("slot-1 rollup");
+        assert_eq!(sr["guardrail_bounds"]["series_24h"].as_array().map(Vec::len), Some(12));
+        assert_eq!(sr["slot_telemetry"]["series_7d"].as_array().map(Vec::len), Some(24));
+
+        // Full /api/usage/series uses a distinct SWR cache key and retains usage + all profiles.
+        let full = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
+        assert!(full.get("slots_only").is_none());
+        assert_eq!(full["quota_profiles"].as_array().map(Vec::len), Some(3));
+        assert_eq!(full["quota_snapshots"].as_array().map(Vec::len), Some(2));
+        assert!(full["usage_summary"]["requests"].as_u64().unwrap_or(0) >= 5);
+
+        // Re-requesting slots_only=1 stays isolated from the warmed full entry.
+        let slim2 = u.req("GET", "/api/usage/series?window=24h&slots_only=1", None, 200).await;
+        assert_eq!(slim2["slots_only"], true);
+        assert_eq!(slim2["quota_profiles"].as_array().map(Vec::len), Some(1));
+
+        u.end().await;
+    });
+}
+
 #[tokio::test] // allow_core_test
 async fn startup_readyz_and_state_payload_stay_fast_with_large_event_log_and_slot_series() {
     use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
@@ -3541,7 +3779,7 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
         r1.bytes.len()
     );
     let h1 = r1.headers.to_ascii_lowercase();
-    assert!(h1.contains("cache-control: no-cache"), "headers:\n{}", r1.headers);
+    assert!(h1.contains("cache-control: private, no-cache"), "headers:\n{}", r1.headers);
     assert!(h1.contains("vary:") && h1.contains("accept-encoding"), "headers:\n{}", r1.headers);
     let etag1 = extract_etag(&r1.headers);
 

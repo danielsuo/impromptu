@@ -55,19 +55,21 @@ export {
   type ChatFilterShortcuts,
   EMPTY_CHAT_SHORTCUTS,
   type RootAttentionCounts,
-  type WaitingFilterChipHandle,
   buildChatFilterShortcuts,
-  collectWorkingRootIds,
   countRootAttention,
   createFeedFilterController,
   createFeedTopbarSync,
-  createWaitingFilterChip,
   describeEmptyChatFilter,
-  filterChatMessages,
   isRootMessageMentionUnread,
   isRootMessageUnread,
   parseChatFilter,
   serializeChatFilter,
+} from './feed_read.js';
+export {
+  type WaitingFilterChipHandle,
+  collectWorkingRootIds,
+  createWaitingFilterChip,
+  filterChatMessages,
 } from './search_tags.js';
 export { isActiveWorkNode } from './waiting.js';
 

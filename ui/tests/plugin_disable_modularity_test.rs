@@ -2647,7 +2647,7 @@ owners = ["human:owner"]
     };
     let mk_inst = |id: &str, lifecycle: &str, slug: &str, nav: &str, order: u32, scope: Option<&str>| {
         let mut placement = json!({
-            "workspace_id": "default",
+            "workbench_id": "default",
             "page_slug": slug,
             "page_nav": nav,
             "order": order,
@@ -2655,7 +2655,7 @@ owners = ["human:owner"]
             "pinned": false,
         });
         if let Some(sc) = scope {
-            placement["workspace_scope"] = json!(sc);
+            placement["workbench_scope"] = json!(sc);
         }
         json!({
             "id": id,
@@ -2795,6 +2795,362 @@ owners = ["human:owner"]
     let m6: Value = serde_json::from_str(r6.body()).unwrap();
     assert!(!collect_page_map(&m6).contains_key("views"));
     assert_eq!(raw_http(ui.addr, "GET", "/api/views/classes", &[("Authorization", &alice_ro)], None).await.status, 404);
+
+    ui.end().await;
+}
+
+#[tokio::test]
+async fn mvp_pages_aux_views_first_party_ring_gates_taint_clamping_and_disable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let empty_builtins = tmp.path().join("empty_builtins");
+    let user_plugins = tmp.path().join("user_plugins");
+    let repo_plugins = tmp.path().join("workspace/.impromptu/plugins");
+    std::fs::create_dir_all(&empty_builtins).expect("mkdir");
+    std::fs::create_dir_all(&user_plugins).expect("mkdir");
+    std::fs::create_dir_all(&repo_plugins).expect("mkdir");
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "").expect("write empty cfg");
+
+    // Ring 2 OOP plugin with frame page, valid `assets/` ViewSpec (tainted + write cap),
+    // invalid ViewSpec (dropped), module page/aux (stripped), and paired block with write cap.
+    let r2 = user_plugins.join("aux-oop");
+    std::fs::create_dir_all(r2.join("ui/dist")).expect("mkdir");
+    std::fs::create_dir_all(r2.join("assets")).expect("mkdir");
+    std::fs::write(
+        r2.join("plugin.toml"),
+        r#"name = "aux-oop"
+version = "0.1.0"
+rpc_version = 1
+description = "OOP aux views test"
+cmd = ["true"]
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "aux_oop.board"
+title = "Aux Board"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "state.read:notes", "state.write:notes", "plugin.action:aux_oop"]
+reads = ["notes"]
+writes = ["notes"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.frame@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane"]
+offline = "online_only"
+entry = "ui/dist/board.js"
+
+[[ui.pages]]
+id = "auxmod"
+title = "Blocked Mod"
+icon = "file-text"
+widget = "aux_oop.board"
+
+[[ui.pages.aux_views]]
+id = "leak"
+contexts = ["hover"]
+paradigm = "imp.module@1"
+block = "aux_oop.board"
+
+[[ui.pages]]
+id = "auxboard"
+title = "Aux Board"
+icon = "file-text"
+mode = "frame"
+frame_entry = "ui/dist/board.js"
+
+[[ui.pages.aux_views]]
+id = "peek"
+title = "Board Peek"
+contexts = ["hover", "glance"]
+paradigm = "imp.view@1"
+block = "aux_oop.board"
+spec_ref = "assets/peek.view.json"
+max_rows = 4
+
+[[ui.pages.aux_views]]
+id = "broken"
+contexts = ["inline"]
+paradigm = "imp.view@1"
+spec_ref = "ui/broken.view.json"
+"#,
+    )
+    .expect("write r2 toml");
+    std::fs::write(r2.join("ui/dist/index.js"), "export {};\n").expect("write idx");
+    std::fs::write(r2.join("ui/dist/board.js"), "export const ok = true;\n").expect("write board");
+    std::fs::write(
+        r2.join("assets/peek.view.json"),
+        r#"{
+  "v": 1,
+  "id": "aux-oop-peek",
+  "title": "Board Peek",
+  "layout": "stack",
+  "tainted": true,
+  "capabilities": ["ui.read", "state.read:notes", "state.read:*", "state.write:notes"],
+  "atoms": [
+    { "kind": "text", "id": "open", "variant": "body", "title": "Open notes", "template": "Open notes: —" }
+  ]
+}"#,
+    )
+    .expect("write peek json");
+    std::fs::write(r2.join("ui/broken.view.json"), "{ not json").expect("write broken json");
+
+    // Ring 2 untainted frame page with no paired block (must NOT leak ui.navigate into aux caps).
+    let r2_plain = user_plugins.join("aux-plain");
+    std::fs::create_dir_all(r2_plain.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        r2_plain.join("plugin.toml"),
+        r#"name = "aux-plain"
+version = "0.1.0"
+rpc_version = 1
+description = "Plain OOP aux"
+cmd = ["true"]
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+[[ui.pages]]
+id = "plainboard"
+title = "Plain"
+icon = "file-text"
+mode = "frame"
+frame_entry = "ui/dist/plain.js"
+
+[[ui.pages.aux_views]]
+id = "docpeek"
+contexts = ["inline"]
+paradigm = "imp.doc@1"
+spec_ref = "ui/peek.doc.json"
+"#,
+    )
+    .expect("write plain toml");
+    std::fs::write(r2_plain.join("ui/dist/plain.js"), "export const ok = true;\n").expect("write plain js");
+    std::fs::write(
+        r2_plain.join("ui/peek.doc.json"),
+        r#"{
+  "schemaVersion": 1,
+  "id": "plain-doc",
+  "title": "Plain Doc",
+  "capabilities": { "capabilities": ["ui.read"] },
+  "root": { "id": "r", "tag": "imp-stack", "children": [
+    { "id": "row1", "tag": "imp-row", "props": { "title": "Status", "subtitle": "Ready" } }
+  ] }
+}"#,
+    )
+    .expect("write plain doc");
+
+    // Ring 3b repo-local plugin: frame page + aux_views stay stripped even when widgets granted.
+    let r3b = repo_plugins.join("aux-r3b");
+    std::fs::create_dir_all(r3b.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        r3b.join("plugin.toml"),
+        r#"name = "aux-r3b"
+version = "0.1.0"
+rpc_version = 1
+description = "Repo-local aux"
+cmd = ["true"]
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+[[ui.pages]]
+id = "repoboard"
+title = "Repo"
+icon = "file-text"
+mode = "frame"
+frame_entry = "ui/dist/repo.js"
+
+[[ui.pages.aux_views]]
+id = "peek"
+contexts = ["hover"]
+spec_ref = "ui/peek.view.json"
+"#,
+    )
+    .expect("write r3b toml");
+    std::fs::write(r3b.join("ui/dist/repo.js"), "export {};\n").expect("write r3b js");
+    std::fs::write(
+        r3b.join("ui/peek.view.json"),
+        r#"{"v":1,"id":"r3b","title":"Repo","layout":"stack","capabilities":["ui.read"],"atoms":[]}"#,
+    )
+    .expect("write r3b json");
+
+    let packs = first_party_embedded_packs();
+    let views_dir = empty_builtins.join("views");
+    std::fs::create_dir_all(views_dir.join("ui/dist")).expect("mkdir views");
+    let views_toml = std::fs::read_to_string(plugins_root_dir().join("views").join("plugin.toml"))
+        .expect("read views/plugin.toml");
+    let views_script = views_dir.join("plugin.sh");
+    std::fs::write(
+        &views_script,
+        r#"#!/usr/bin/env sh
+set -eu
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"rpc_version":1,"name":"views","version":"0.1.0"}}\n' "$id"
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"config/reload"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"text":"{\"classes\":[],\"truncated\":false}"}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"classes":[],"truncated":false}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write views stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&views_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod views stub");
+    }
+    let views_cmd_line = format!("cmd = [\"/bin/sh\", {:?}]", views_script.to_string_lossy());
+    let views_stub_toml: String = views_toml
+        .lines()
+        .filter(|line| !line.starts_with("distribution = "))
+        .map(|line| if line.starts_with("cmd = [") { views_cmd_line.as_str() } else { line })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(views_dir.join("plugin.toml"), views_stub_toml).expect("write views toml");
+    std::fs::copy(
+        plugins_root_dir().join("views").join("ui").join("summary.view.json"),
+        views_dir.join("ui").join("summary.view.json"),
+    )
+    .expect("copy views summary.view.json");
+    std::fs::write(views_dir.join("ui/dist/index.js"), "export function registerWidgets() {}\n")
+        .expect("write views js");
+    let (ui, _, _) = Ui::start_seeded(
+        "mvp_pages_aux_views_gates",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![r2.clone(), r2_plain.clone(), r3b.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([views_dir.clone()])
+                .with_embedded_plugin_assets(packs.clone())
+        },
+    )
+    .await;
+
+    // 1. All 7 1P views publish read-only auxViews; ungranted Ring 2/3 plugins are absent.
+    let snap0 = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let find_page = |m: &Value, plugin: &str, pid: &str| -> Option<Value> {
+        m["enabled"]
+            .as_array()?
+            .iter()
+            .find(|e| e["name"] == plugin)?
+            .get("pages")?
+            .as_array()?
+            .iter()
+            .find(|p| p["id"] == pid)
+            .cloned()
+    };
+    for (plug, pid, aid, pdm) in [
+        ("swarm", "chat", "pulse", "imp.module@1"),
+        ("tasks", "tasks", "pulse", "imp.module@1"),
+        ("flywheel", "flywheel", "glance", "imp.view@1"),
+        ("swarm", "agents", "roster", "imp.module@1"),
+        ("views", "views", "summary", "imp.view@1"),
+        ("models", "quota", "caps", "imp.module@1"),
+        ("workbench", "settings", "summary", "imp.module@1"),
+    ] {
+        let pg = find_page(&snap0, plug, pid).unwrap_or_else(|| panic!("missing {plug}.{pid}"));
+        let aux = pg["auxViews"].as_array().unwrap_or_else(|| panic!("missing auxViews on {plug}.{pid}"));
+        assert_eq!(aux.len(), 1, "{plug}.{pid}");
+        assert_eq!(aux[0]["id"], aid);
+        assert_eq!(aux[0]["paradigm"], pdm);
+        assert_eq!(aux[0]["contexts"], serde_json::json!(["hover", "glance", "inline"]));
+        assert_eq!(aux[0]["maxRows"], 5);
+        for c in aux[0]["capabilities"].as_array().unwrap() {
+            let s = c.as_str().unwrap();
+            assert!(
+                s == "ui.read" || s == "state.read" || s.starts_with("state.read:"),
+                "{plug}.{pid} non-read-only aux cap: {s}"
+            );
+        }
+    }
+    let fw_spec_url = find_page(&snap0, "flywheel", "flywheel").unwrap()["auxViews"][0]["specUrl"]
+        .as_str()
+        .expect("flywheel specUrl")
+        .to_string();
+    assert!(fw_spec_url.ends_with("/ui/glance.view.json"), "{fw_spec_url}");
+    assert_eq!(raw_http(ui.addr, "GET", &fw_spec_url, &[], None).await.status, 200);
+    assert!(find_page(&snap0, "workbench", "drafts").unwrap().get("auxViews").is_none());
+    assert!(find_page(&snap0, "aux-oop", "auxboard").is_none(), "ungranted Ring 2 omitted");
+    assert!(find_page(&snap0, "aux-plain", "plainboard").is_none(), "ungranted Ring 2 omitted");
+    assert!(find_page(&snap0, "aux-r3b", "repoboard").is_none(), "ungranted Ring 3b omitted");
+
+    // 2. Grant Capability::Widgets: assets/ spec binds & serves, tainted caps clamp read-only,
+    //    broken spec & imp.module@1 & Ring 3b stay stripped, plain imp.doc@1 has only ui.read.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.views]\nenabled = true\nallow = [\"tools\"]\n[plugins.aux-oop]\nallow = [\"widgets\"]\n[plugins.aux-plain]\nallow = [\"widgets\"]\n[plugins.aux-r3b]\nallow = [\"widgets\"]\n",
+    )
+    .expect("grant widgets");
+    let snap1 = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    assert!(find_page(&snap1, "aux-oop", "auxmod").is_none(), "Ring 2 imp.module@1 stripped");
+    assert!(find_page(&snap1, "aux-r3b", "repoboard").is_none(), "Ring 3b stripped");
+    let oop_pg = find_page(&snap1, "aux-oop", "auxboard").expect("auxboard");
+    let oop_aux = oop_pg["auxViews"].as_array().expect("auxboard auxViews");
+    assert_eq!(oop_aux.len(), 1, "broken inline aux dropped, valid peek kept: {oop_aux:?}");
+    assert_eq!(oop_aux[0]["id"], "peek");
+    assert_eq!(oop_aux[0]["tainted"], true);
+    assert_eq!(oop_aux[0]["maxRows"], 4);
+    assert_eq!(oop_aux[0]["capabilities"], serde_json::json!(["state.read:notes", "ui.read"]));
+    let peek_url = oop_aux[0]["specUrl"].as_str().expect("peek specUrl");
+    assert_eq!(raw_http(ui.addr, "GET", peek_url, &[], None).await.status, 200);
+
+    let plain_pg = find_page(&snap1, "aux-plain", "plainboard").expect("plainboard");
+    let plain_aux = plain_pg["auxViews"].as_array().expect("plainboard auxViews");
+    assert_eq!(plain_aux.len(), 1, "{plain_aux:?}");
+    assert_eq!(plain_aux[0]["paradigm"], "imp.doc@1");
+    assert_eq!(plain_aux[0]["capabilities"], serde_json::json!(["ui.read"]));
+
+    // 3. /api/views/classes projects aux_views with matching read-only clamping.
+    let vc_resp = raw_http(ui.addr, "GET", "/api/views/classes?limit=200", &[], None).await;
+    assert_eq!(vc_resp.status, 200, "{}", vc_resp.body());
+    let vc_json: Value = serde_json::from_str(vc_resp.body()).unwrap();
+    let oop_cls = vc_json["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["class"]["id"] == "aux-oop.auxboard")
+        .expect("projected aux-oop.auxboard");
+    assert_eq!(oop_cls["class"]["page"]["aux_views"][0]["id"], "peek");
+    assert_eq!(oop_cls["class"]["page"]["aux_views"][0]["tainted"], true);
+
+    // 4. Disabling flywheel & aux-oop immediately drops their pages, auxViews, and spec asset.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.flywheel]\nenabled = false\n[plugins.aux-oop]\nenabled = false\nallow = [\"widgets\"]\n",
+    )
+    .expect("disable");
+    let snap2 = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    assert!(find_page(&snap2, "flywheel", "flywheel").is_none());
+    assert!(find_page(&snap2, "aux-oop", "auxboard").is_none());
+    assert_eq!(raw_http(ui.addr, "GET", &fw_spec_url, &[], None).await.status, 404);
+    assert_eq!(raw_http(ui.addr, "GET", peek_url, &[], None).await.status, 404);
 
     ui.end().await;
 }

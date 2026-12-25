@@ -616,6 +616,15 @@ fn validate_class_payload(
         tainted,
         &mut col,
     );
+    if input.paradigm == ViewParadigm::ImpDocV1 && !spec_meta.query_scopes.is_empty() {
+        crate::validate::validate_query_read_scopes(
+            &capabilities,
+            &spec_meta.query_scopes,
+            "$.capabilities",
+            true,
+            &mut col,
+        );
+    }
     tainted |= spec_meta.tainted;
     if tainted {
         // Re-validate capabilities if the inner spec itself flipped `tainted: true`.
