@@ -18,8 +18,10 @@
 //!   Explicitly distinct from `specs/meta-muse.md`, which is a draft outbound personal `muse.ai`
 //!   cloud companion connector into a self-hosted `imp` swarm, not a local coding CLI.
 
+use crate::auth::{default_auth_mode_none, AcpPresetAuthStatus};
+use crate::config::AcpCredentialMode;
 use impromptu_agents::wire::{AgentToolPolicy, DefaultAgentPreset, SessionIsolation};
-use impromptu_agents::AgentProfileConfig;
+use impromptu_agents::{AgentProfileConfig, ApiKeySource};
 use impromptu_core::plugin::ManifestSetup;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -320,6 +322,16 @@ pub struct AcpSetupReport {
     pub missing_presets: Vec<String>,
     pub present_secret_keys: Vec<String>,
     pub cli_authenticated: bool,
+    #[serde(default)]
+    pub api_key_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_source: Option<ApiKeySource>,
+    #[serde(default)]
+    pub credential_mode: AcpCredentialMode,
+    #[serde(default = "default_auth_mode_none")]
+    pub mode: String,
+    #[serde(default)]
+    pub presets: Vec<AcpPresetAuthStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +376,11 @@ pub fn evaluate_setup_readiness(
                     missing_presets: missing,
                     present_secret_keys: Vec::new(),
                     cli_authenticated,
+                    api_key_present: false,
+                    api_key_source: None,
+                    credential_mode: AcpCredentialMode::Auto,
+                    mode: default_auth_mode_none(),
+                    presets: Vec::new(),
                     error_code: Some("invalid_binary_path".into()),
                     detail: Some(format!(
                         "configured override for '{bin}' is not an executable file"
@@ -392,6 +409,11 @@ pub fn evaluate_setup_readiness(
                     missing_presets: missing,
                     present_secret_keys: Vec::new(),
                     cli_authenticated,
+                    api_key_present: false,
+                    api_key_source: None,
+                    credential_mode: AcpCredentialMode::Auto,
+                    mode: default_auth_mode_none(),
+                    presets: Vec::new(),
                     error_code: None,
                     detail: Some(format!("required binary '{bin}' is not installed")),
                 };
@@ -415,6 +437,7 @@ pub fn evaluate_setup_readiness(
             .iter()
             .map(|b| b.effective_binary())
             .collect();
+        let api_key_present = !present_secret_keys.is_empty();
         return AcpSetupReport {
             state: AcpSetupState::NeedsBinary,
             require_any_binary: setup.require_any_binary,
@@ -422,6 +445,11 @@ pub fn evaluate_setup_readiness(
             missing_presets: missing,
             present_secret_keys,
             cli_authenticated,
+            api_key_present,
+            api_key_source: None,
+            credential_mode: AcpCredentialMode::Auto,
+            mode: default_auth_mode_none(),
+            presets: Vec::new(),
             error_code: None,
             detail: Some(format!(
                 "install at least one ACP CLI binary ({})",
@@ -456,6 +484,7 @@ pub fn evaluate_setup_readiness(
             .iter()
             .any(|k| present_secrets.contains(*k));
         if !cli_authenticated && !satisfied_by_secret {
+            let api_key_present = !present_secret_keys.is_empty();
             return AcpSetupReport {
                 state: AcpSetupState::NeedsAuth,
                 require_any_binary: setup.require_any_binary,
@@ -463,6 +492,11 @@ pub fn evaluate_setup_readiness(
                 missing_presets: missing,
                 present_secret_keys,
                 cli_authenticated,
+                api_key_present,
+                api_key_source: None,
+                credential_mode: AcpCredentialMode::Auto,
+                mode: default_auth_mode_none(),
+                presets: Vec::new(),
                 error_code: None,
                 detail: Some(
                     "sign in via your selected ACP CLI or store a declared API key secret".into(),
@@ -476,6 +510,7 @@ pub fn evaluate_setup_readiness(
         .iter()
         .find(|s| !s.optional && !present_secrets.contains(s.key.as_str()))
     {
+        let api_key_present = !present_secret_keys.is_empty();
         return AcpSetupReport {
             state: AcpSetupState::NeedsSecret,
             require_any_binary: setup.require_any_binary,
@@ -483,11 +518,24 @@ pub fn evaluate_setup_readiness(
             missing_presets: missing,
             present_secret_keys,
             cli_authenticated,
+            api_key_present,
+            api_key_source: None,
+            credential_mode: AcpCredentialMode::Auto,
+            mode: default_auth_mode_none(),
+            presets: Vec::new(),
             error_code: None,
             detail: Some(format!("missing required secret '{}'", missing_secret.key)),
         };
     }
 
+    let api_key_present = !present_secret_keys.is_empty();
+    let mode = if cli_authenticated {
+        "cli_login".to_string()
+    } else if api_key_present {
+        "api_key".to_string()
+    } else {
+        default_auth_mode_none()
+    };
     AcpSetupReport {
         state: AcpSetupState::Ready,
         require_any_binary: setup.require_any_binary,
@@ -495,6 +543,11 @@ pub fn evaluate_setup_readiness(
         missing_presets: missing,
         present_secret_keys,
         cli_authenticated,
+        api_key_present,
+        api_key_source: None,
+        credential_mode: AcpCredentialMode::Auto,
+        mode,
+        presets: Vec::new(),
         error_code: None,
         detail: None,
     }

@@ -1238,11 +1238,12 @@ impl DomainRevTable {
                 return true;
             }
             st.last_telemetry_stamp = cur_tel;
-            *rw_write(&self.fast_tel_stamp) = cur_tel;
             let mut bumps = PendingBumps::default();
             bumps.add_core(CoreDomain::Quota);
             let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
-            self.commit_bumps(bumps, &uid, seq)
+            let deltas = self.commit_bumps(bumps, &uid, seq);
+            *rw_write(&self.fast_tel_stamp) = cur_tel;
+            deltas
         };
         self.publish_deltas(deltas);
         true
@@ -1550,17 +1551,21 @@ impl DomainRevTable {
         bumps.add_config_bundle();
         let deltas = {
             let mut st = lock_or_recover(&self.state);
-            if let Some(c) = cfg {
+            let captured = cfg.map(|c| {
                 let cs = ConfigStamps::capture(c);
                 let cm = ConfigMetaStamp::capture(&cs);
+                (cs, cm)
+            });
+            let seq = st.applied_seq;
+            let uid = st.store_uid.clone();
+            let deltas = self.commit_bumps(bumps, &uid, seq);
+            if let Some((cs, cm)) = captured {
                 st.last_cfg_meta = cm.clone();
                 st.last_cfg_content = cs;
                 st.cfg_initialized = true;
                 *rw_write(&self.fast_cfg_meta) = Some(cm);
             }
-            let seq = st.applied_seq;
-            let uid = st.store_uid.clone();
-            self.commit_bumps(bumps, &uid, seq)
+            deltas
         };
         self.publish_deltas(deltas);
     }
@@ -1694,12 +1699,13 @@ impl DomainRevTable {
                     st.applied_seq = ev.seq;
                 }
             }
-            self.head_seq.store(st.applied_seq, Ordering::Release);
+            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
+            let deltas = self.commit_bumps(bumps, &uid, seq);
             let mut union = st.registered_plugin_channels.clone();
             union.extend(st.registered_user_channels.iter().cloned());
             *rw_write(&self.fast_channels) = union;
-            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
-            self.commit_bumps(bumps, &uid, seq)
+            self.head_seq.store(st.applied_seq, Ordering::Release);
+            deltas
         };
         self.publish_deltas(deltas);
     }
@@ -1763,30 +1769,33 @@ impl DomainRevTable {
                 {
                     st.applied_seq = res.head_seq;
                 }
-                if self.is_file_backed {
-                    if stamp_continuous {
-                        st.last_db_stamp = post_db;
-                        *rw_write(&self.fast_db_stamp) = post_db;
-                    } else {
-                        // Force `reconcile_store_sync` on next check to catch external silent writes.
-                        st.last_db_stamp = None;
-                        *rw_write(&self.fast_db_stamp) = None;
-                    }
+                if self.is_file_backed && !stamp_continuous {
+                    // Force `reconcile_store_sync` on next check to catch external silent writes.
+                    st.last_db_stamp = None;
+                    *rw_write(&self.fast_db_stamp) = None;
                 }
-                self.head_seq.store(st.applied_seq, Ordering::Release);
             } else {
                 // Leave `applied_seq` and clear `last_db_stamp` so reconciliation drains the gap
                 // plus this commit in strict `seq` order without missing the external commit.
                 st.last_db_stamp = None;
                 *rw_write(&self.fast_db_stamp) = None;
             }
-            if bumps.channel_registry {
+            let ch_reg = bumps.channel_registry;
+            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
+            let deltas = self.commit_bumps(bumps, &uid, seq);
+            if ch_reg {
                 let mut union = st.registered_plugin_channels.clone();
                 union.extend(st.registered_user_channels.iter().cloned());
                 *rw_write(&self.fast_channels) = union;
             }
-            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
-            self.commit_bumps(bumps, &uid, seq)
+            if !gap_before {
+                if self.is_file_backed && stamp_continuous {
+                    st.last_db_stamp = post_db;
+                    *rw_write(&self.fast_db_stamp) = post_db;
+                }
+                self.head_seq.store(st.applied_seq, Ordering::Release);
+            }
+            deltas
         };
         self.publish_deltas(deltas);
     }
@@ -1802,7 +1811,7 @@ impl DomainRevTable {
         }
     }
 
-    fn on_in_process_ddl(&self, inner: &dyn StoreBackend, pre_db: DbFileStamp, post_db: DbFileStamp) {
+    fn on_in_process_ddl(&self, inner: &dyn StoreBackend) {
         let new_schema = match inner.read(StoreRead::SyncMeta) {
             Ok(StoreReadResult::SyncMeta(m)) => Some(m),
             _ => None,
@@ -1814,10 +1823,9 @@ impl DomainRevTable {
                 self.schema_version.fetch_max(m.schema_version, Ordering::AcqRel);
             }
         }
-        if self.is_file_backed && st.last_db_stamp.is_some() && st.last_db_stamp == pre_db {
-            st.last_db_stamp = post_db;
-            *rw_write(&self.fast_db_stamp) = post_db;
-        }
+        // Intentionally leave `last_db_stamp` unchanged: no-op `ensure_table` calls preserve the
+        // stamp, while advancing it to a post-call stamp would mask an external commit that landed
+        // concurrently during the DDL call (causing a stale `304`).
     }
 
     fn on_in_process_drop_table(
@@ -2109,6 +2117,10 @@ impl DomainRevTable {
             st.last_db_stamp = pre_db;
             st.last_telemetry_stamp = cur_tel;
             st.last_silent = new_silent;
+            // Publish domain revision bumps before advancing freshness mirrors so concurrent
+            // readers observing `is_in_memory_fresh() == true` never return a stale `304`.
+            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
+            let deltas = self.commit_bumps(bumps, &uid, seq);
             if let Some((cm, cs, _)) = next_cfg {
                 st.last_cfg_meta = cm.clone();
                 st.last_cfg_content = cs;
@@ -2116,8 +2128,7 @@ impl DomainRevTable {
                 *rw_write(&self.fast_cfg_meta) = Some(cm);
             }
             self.sync_fast_mirrors(&st);
-            let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
-            self.commit_bumps(bumps, &uid, seq)
+            deltas
         };
         self.publish_deltas(deltas);
     }

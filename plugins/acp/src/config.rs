@@ -6,7 +6,10 @@ use crate::presets::{
     ALL_BUILTIN_PRESETS,
 };
 use impromptu_agents::wire::{validate_identifier_slug, AgentSessionSpec, CredentialBinding};
-use impromptu_agents::{compute_key_fp8, effective_bucket_key, validate_key_fp8};
+use impromptu_agents::{
+    compute_key_fp8, effective_bucket_key, select_effective_credential, validate_key_fp8,
+    ApiKeySource, EffectiveCredentialMode, RuntimeCredentialMode,
+};
 use impromptu_core::child::should_scrub_env_var;
 use impromptu_core::plugin::{parse_plugin_manifest_str, ManifestSetup};
 use schemars::JsonSchema;
@@ -79,22 +82,32 @@ impl AcpClientCapabilitiesPatch {
     }
 }
 
-/// Usage/quota credential binding strategy for an ACP session.
+/// Credential selection and usage/quota binding strategy for an ACP session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpCredentialMode {
-    /// Uses shared `ApiKey` when `api_key_fp8` or a matching preset API-key env var is present;
-    /// otherwise falls back to an isolated per-preset `Subscription` bucket.
+    /// Stored `SecretStore` API key > active CLI login > ambient `env:` API key; falls back to
+    /// `enterprise_pool_key` (if set) or an isolated per-preset `Subscription` bucket.
     #[default]
     Auto,
-    /// Shared `<provider_family>:api_key:<key_fp8>:<scope>` bucket (merges with native `imp` and
-    /// sibling agent runtimes using the same API key).
+    /// CLI subscription/OAuth login: scrubs all `api_key_envs`, never invokes
+    /// `api_key_auth_method`, and binds `acp:sub:<preset>.<account>:<window>`.
+    CliLogin,
+    /// Requires a real matching API key (fails closed without cached-OAuth fallback) and binds
+    /// shared `<provider_family>:api_key:<key_fp8>:<scope>`.
     ApiKey,
-    /// Isolated `acp:sub:<preset>.<account>:<window>` subscription bucket (`billed_usd = None`,
+    /// Backward-compatible alias for [`Self::CliLogin`]: scrubs API keys and binds an isolated
+    /// `acp:sub:<preset>.<account>:<window>` subscription bucket (`billed_usd = None`,
     /// `shadow_usd` tracked separately).
     Subscription,
     /// Shared `<provider_family>:<surface>:<pool_id>` enterprise or cloud capacity pool.
     Enterprise,
+}
+
+impl AcpCredentialMode {
+    pub const fn is_cli_login(self) -> bool {
+        matches!(self, Self::CliLogin | Self::Subscription)
+    }
 }
 
 fn default_custom_provider() -> String {
@@ -760,6 +773,26 @@ impl AcpRuntimeConfig {
         host_salt: &[u8],
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ResolvedAcpLaunch, String> {
+        self.resolve_launch_with_auth(
+            spec,
+            host_salt,
+            env_lookup,
+            &|_| ApiKeySource::Environment,
+            &|_, _| false,
+        )
+    }
+
+    /// Resolves launch parameters with explicit API-key provenance (`stored` vs `environment`)
+    /// and a lazy CLI-login probe invoked only when `credential_mode = "auto"` sees an ambient
+    /// `env:` API key on a built-in preset.
+    pub(crate) fn resolve_launch_with_auth(
+        &self,
+        spec: &AgentSessionSpec,
+        host_salt: &[u8],
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+        secret_source: &dyn Fn(&str) -> ApiKeySource,
+        probe_cli_auth: &dyn Fn(BuiltinPreset, &str) -> bool,
+    ) -> Result<ResolvedAcpLaunch, String> {
         let mut env = BTreeMap::new();
         let mut passthrough = Vec::new();
         let mut client_capabilities = self.client_capabilities;
@@ -862,23 +895,34 @@ impl AcpRuntimeConfig {
             }
         }
 
-        let matched_api_env = api_key_candidates.iter().find_map(|(k, pf)| {
-            let val = env_lookup(k)?;
-            let trimmed = val.trim();
-            (!trimmed.is_empty()).then(|| (k.clone(), pf.clone(), trimmed.to_string()))
-        });
-
-        let provider_family = self
-            .provider_family
-            .clone()
-            .or_else(|| {
-                if base_provider == "opencode" {
-                    matched_api_env.as_ref().map(|(_, pf, _)| pf.clone())
-                } else {
-                    None
+        let mut matched_stored: Option<(String, String, String, ApiKeySource)> = None;
+        let mut matched_env: Option<(String, String, String, ApiKeySource)> = None;
+        if !self.credential_mode.is_cli_login()
+            && self.credential_mode != AcpCredentialMode::Enterprise
+        {
+            for (k, pf) in &api_key_candidates {
+                let Some(val) = env_lookup(k) else {
+                    continue;
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-            })
-            .unwrap_or(base_provider);
+                let src = secret_source(k);
+                let entry = (k.clone(), pf.clone(), trimmed.to_string(), src);
+                match src {
+                    ApiKeySource::Stored if matched_stored.is_none() => {
+                        matched_stored = Some(entry);
+                        break;
+                    }
+                    ApiKeySource::Environment if matched_env.is_none() => {
+                        matched_env = Some(entry);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let matched_api_env = matched_stored.or(matched_env);
 
         let windows = if !self.subscription_windows.is_empty() {
             self.subscription_windows.clone()
@@ -891,61 +935,151 @@ impl AcpRuntimeConfig {
         let subscription_account =
             scoped_subscription_account(&preset_id, spec.account_id.as_deref())?;
 
-        let credential = match self.credential_mode {
+        let (credential, allow_api_keys, stored_only_api_keys) = match self.credential_mode {
             AcpCredentialMode::ApiKey => {
-                let key_fp8 = if let Some(fp) = &self.api_key_fp8 {
-                    fp.clone()
-                } else if let Some((_, _, ref secret)) = matched_api_env {
-                    compute_key_fp8(host_salt, secret)?
-                } else {
+                let Some((_, _, ref secret, _)) = matched_api_env else {
+                    let expected: Vec<&str> =
+                        api_key_candidates.iter().map(|(k, _)| k.as_str()).collect();
+                    let hint = if expected.is_empty() {
+                        "configure `api_key_env` and store a matching key via `imp secret set <KEY> --plugin acp`".to_string()
+                    } else {
+                        format!(
+                            "store one of [{}] via `imp secret set <KEY> --plugin acp`",
+                            expected.join(", ")
+                        )
+                    };
                     return Err(format!(
-                        "ACP preset '{preset_id}' configured with credential_mode = \"api_key\" but neither `api_key_fp8` nor a matching API key env var is available"
+                        "ACP preset '{preset_id}' configured with credential_mode = \"api_key\" \
+                         requires a real API key ({hint}); `api_key_fp8` alone is insufficient. \
+                         Refusing to fall back to cached CLI OAuth login."
                     ));
                 };
-                CredentialBinding::ApiKey {
-                    key_fp8,
-                    scope: self.api_key_scope.clone(),
-                }
+                let key_fp8 = match &self.api_key_fp8 {
+                    Some(fp) => fp.clone(),
+                    None => compute_key_fp8(host_salt, secret)?,
+                };
+                (
+                    CredentialBinding::ApiKey {
+                        key_fp8,
+                        scope: self.api_key_scope.clone(),
+                    },
+                    true,
+                    false,
+                )
             }
-            AcpCredentialMode::Subscription => CredentialBinding::Subscription {
-                account_id: subscription_account,
-                plan_tier: self.subscription_plan.clone(),
-                windows,
-            },
+            AcpCredentialMode::CliLogin | AcpCredentialMode::Subscription => (
+                CredentialBinding::Subscription {
+                    account_id: subscription_account,
+                    plan_tier: self.subscription_plan.clone(),
+                    windows,
+                },
+                false,
+                false,
+            ),
             AcpCredentialMode::Enterprise => {
                 let pool_key = self.enterprise_pool_key.clone().ok_or_else(|| {
                     "enterprise_pool_key required for credential_mode = \"enterprise\"".to_string()
                 })?;
-                CredentialBinding::Enterprise {
-                    pool_key,
-                    account_id: spec.account_id.clone(),
-                }
+                (
+                    CredentialBinding::Enterprise {
+                        pool_key,
+                        account_id: spec.account_id.clone(),
+                    },
+                    false,
+                    false,
+                )
             }
             AcpCredentialMode::Auto => {
-                if let Some(fp) = &self.api_key_fp8 {
-                    CredentialBinding::ApiKey {
-                        key_fp8: fp.clone(),
-                        scope: self.api_key_scope.clone(),
+                let api_src = matched_api_env.as_ref().map(|(_, _, _, src)| *src);
+                let cli_authed = match (api_src, builtin_preset) {
+                    (Some(ApiKeySource::Environment), Some(bp)) => probe_cli_auth(bp, &command),
+                    (None, Some(bp)) if self.enterprise_pool_key.is_some() => {
+                        probe_cli_auth(bp, &command)
                     }
-                } else if let Some((_, _, ref secret)) = matched_api_env {
-                    CredentialBinding::ApiKey {
-                        key_fp8: compute_key_fp8(host_salt, secret)?,
-                        scope: self.api_key_scope.clone(),
+                    _ => false,
+                };
+                match (
+                    select_effective_credential(RuntimeCredentialMode::Auto, api_src, cli_authed),
+                    &matched_api_env,
+                ) {
+                    (Some(EffectiveCredentialMode::ApiKey), Some((_, _, secret, src))) => {
+                        let key_fp8 = match &self.api_key_fp8 {
+                            Some(fp) => fp.clone(),
+                            None => compute_key_fp8(host_salt, secret)?,
+                        };
+                        (
+                            CredentialBinding::ApiKey {
+                                key_fp8,
+                                scope: self.api_key_scope.clone(),
+                            },
+                            true,
+                            *src == ApiKeySource::Stored,
+                        )
                     }
-                } else if let Some(pool_key) = &self.enterprise_pool_key {
-                    CredentialBinding::Enterprise {
-                        pool_key: pool_key.clone(),
-                        account_id: spec.account_id.clone(),
-                    }
-                } else {
-                    CredentialBinding::Subscription {
-                        account_id: subscription_account,
-                        plan_tier: self.subscription_plan.clone(),
-                        windows,
+                    _ => {
+                        if let Some(pool_key) =
+                            self.enterprise_pool_key.as_ref().filter(|_| !cli_authed)
+                        {
+                            (
+                                CredentialBinding::Enterprise {
+                                    pool_key: pool_key.clone(),
+                                    account_id: spec.account_id.clone(),
+                                },
+                                false,
+                                false,
+                            )
+                        } else {
+                            (
+                                CredentialBinding::Subscription {
+                                    account_id: subscription_account,
+                                    plan_tier: self.subscription_plan.clone(),
+                                    windows,
+                                },
+                                false,
+                                false,
+                            )
+                        }
                     }
                 }
             }
         };
+
+        let mut scrubbed_set = BTreeSet::new();
+        if !allow_api_keys {
+            for k in DECLARED_SECRET_ENV_KEYS {
+                scrubbed_set.insert((*k).to_string());
+            }
+            scrubbed_set.insert("GOOGLE_API_KEY".to_string());
+            for (k, _) in &api_key_candidates {
+                scrubbed_set.insert(k.clone());
+            }
+        } else if stored_only_api_keys {
+            for (k, _) in &api_key_candidates {
+                if secret_source(k) == ApiKeySource::Environment {
+                    scrubbed_set.insert(k.clone());
+                }
+            }
+        }
+        if !scrubbed_set.is_empty() {
+            passthrough.retain(|k| !scrubbed_set.contains(k));
+        }
+
+        let active_api_env = if allow_api_keys {
+            matched_api_env
+        } else {
+            None
+        };
+        let provider_family = self
+            .provider_family
+            .clone()
+            .or_else(|| {
+                if base_provider == "opencode" {
+                    active_api_env.as_ref().map(|(_, pf, _, _)| pf.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(base_provider);
 
         let effective_model = spec
             .model
@@ -962,12 +1096,14 @@ impl AcpRuntimeConfig {
             args,
             env,
             env_passthrough: passthrough,
+            scrubbed_api_key_envs: scrubbed_set.into_iter().collect(),
             provider_family,
             default_model: effective_model,
             default_mode: self.default_mode.clone().or(default_mode),
             config_options: self.config_options.clone(),
+            credential_mode: self.credential_mode,
             credential,
-            matched_api_key_env: matched_api_env.map(|(k, _, _)| k),
+            matched_api_key_env: active_api_env.map(|(k, _, _, _)| k),
             client_capabilities,
             handshake_timeout_ms: self.handshake_timeout_ms,
             turn_timeout_ms: self.turn_timeout_ms,
@@ -986,10 +1122,12 @@ pub struct ResolvedAcpLaunch {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_passthrough: Vec<String>,
+    pub scrubbed_api_key_envs: Vec<String>,
     pub provider_family: String,
     pub default_model: Option<String>,
     pub default_mode: Option<String>,
     pub config_options: BTreeMap<String, Value>,
+    pub credential_mode: AcpCredentialMode,
     pub credential: CredentialBinding,
     pub matched_api_key_env: Option<String>,
     pub client_capabilities: AcpClientCapabilitiesConfig,

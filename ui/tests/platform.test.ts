@@ -19,6 +19,7 @@ function makeFakeHost(caps: readonly string[] = [
   'haptics.v1',
   'lifecycle.v1',
   'insets.v1',
+  'status_bar.v1',
   'offline.shell_warm_v1',
   'switcher.v1',
 ]) {
@@ -80,6 +81,9 @@ function makeFakeHost(caps: readonly string[] = [
     },
     haptics: {
       trigger: (kind: string) => { calls.push({ op: 'haptics.trigger', args: [kind] }); },
+    },
+    statusBar: {
+      setStyle: (appearance: unknown) => { calls.push({ op: 'statusBar.setStyle', args: [appearance] }); },
     },
     lifecycle: {
       onResume: (fn: (x: unknown) => void) => sub(listeners.resume, fn),
@@ -296,6 +300,23 @@ describe('PlatformAdapter (ui/core/host/platform.ts)', () => {
     assert.equal(denied.status, 401);
     assert.equal(authRequiredCount, 1);
 
+    // status_bar.v1 validates style + strict #rrggbb hex and normalizes lowercase.
+    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282C34' });
+    p.statusBar.setStyle({ style: 'dark-content', backgroundColor: '#f3f4f6' });
+    p.statusBar.setStyle({ style: 'auto' });
+    p.statusBar.setStyle({ style: 'dark' as 'dark-content', backgroundColor: '#282c34' });
+    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#fff' });
+    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282c34ff' });
+    p.statusBar.setStyle({ style: 'light-content', backgroundColor: 'rgb(0,0,0)' });
+    assert.deepEqual(
+      fake.calls.filter((c) => c.op === 'statusBar.setStyle').map((c) => c.args[0]),
+      [
+        { style: 'light-content', backgroundColor: '#282c34' },
+        { style: 'dark-content', backgroundColor: '#f3f4f6' },
+        { style: 'auto' },
+      ],
+    );
+
     // Offline warm validation & clamping.
     await p.offline.reportWarm({
       uiVersion: 'abc123',
@@ -390,6 +411,7 @@ describe('PlatformAdapter (ui/core/host/platform.ts)', () => {
     } as unknown as Window;
     const lp = createPlatformAdapter({ host: limited.host, navigator: nav, document: demoDoc, window: demoWin });
     lp.openInstanceSwitcher();
+    lp.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282c34' });
     await lp.offline.reportShellState({ status: 'ready', uiVersion: 'v1' });
     assert.equal(limited.calls.length, 0);
     let paused = 0;

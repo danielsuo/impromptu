@@ -88,7 +88,7 @@ const MAX_THREAD_MESSAGES: usize = 30;
 const TERMINAL_TASK_EXCLUDE_TAGS: &[&str] =
     &[TaskStatus::Done.tag(), TaskStatus::Archived.tag()];
 
-fn load_tasks_config_from_server(cfg: &ServerConfig) -> Result<TasksConfig, String> {
+pub(crate) fn load_tasks_config_from_server(cfg: &ServerConfig) -> Result<TasksConfig, String> {
     let paths = resolve_settings_paths(cfg);
     let mut merged: Option<Value> = None;
     for path in [paths.bundle_path.as_deref(), paths.user_path.as_deref()]

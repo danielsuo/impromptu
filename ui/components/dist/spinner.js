@@ -2,23 +2,7 @@
 // @generated
 const r='http://www.w3.org/2000/svg';
 const t=120;
-export class ImpSpinner extends HTMLElement{static observedAttributes=['size','label','delay'];_svg=null;get size(){const v=this.getAttribute('size');return v==='sm'||v==='lg'?v:'md'}
-set size(v){this.setAttribute('size',v==='sm'||v==='lg'?v:'md');}
-get label(){return this.getAttribute('label')??'Loading'}
-set label(v){if(v)
-this.setAttribute('label',v);else this.removeAttribute('label');}
-get delay(){const e=this.getAttribute('delay'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>=0?Math.min(2000,Math.round(n)):t}
-set delay(v){if(Number.isFinite(v)&&v>=0)
-this.setAttribute('delay',String(Math.round(v)));else this.removeAttribute('delay');}
-connectedCallback(){for(const k of['size','label','delay']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this._svg){const t=(this._svg=document.createElementNS(r,'svg'));t.setAttribute('viewBox','0 0 16 16');t.setAttribute('aria-hidden','true');const e=document.createElementNS(r,'circle');e.dataset['part']='track';e.setAttribute('cx','8');e.setAttribute('cy','8');e.setAttribute('r','6');const n=document.createElementNS(r,'path');n.dataset['part']='arc';n.setAttribute('d','M8 2 A6 6 0 0 1 14 8');t.append(e,n);this.appendChild(t);}
-this.setAttribute('role','status');if(!this.hasAttribute('aria-live'))
-this.setAttribute('aria-live','polite');this._sync();}
-attributeChangedCallback(n,e,t){if(e!==t)
-this._sync();}
-_sync(){if(!this._svg||!this.isConnected)
-return;this.setAttribute('aria-label',this.label||'Loading');const e=this.delay;this.toggleAttribute('data-immediate',e===0);this.style.setProperty('--_delay',`${e}ms`);}}
-function i(){if(typeof customElements!=='undefined'&&!customElements.get('imp-spinner'))
-customElements.define('imp-spinner',ImpSpinner);}
+export class ImpSpinner extends HTMLElement{static observedAttributes=['size','label','delay'];_svg=null;get size(){const v=this.getAttribute('size');return v==='sm'||v==='lg'?v:'md'}set size(v){this.setAttribute('size',v==='sm'||v==='lg'?v:'md')}get label(){return this.getAttribute('label')??'Loading'}set label(v){if(v)this.setAttribute('label',v);else this.removeAttribute('label')}get delay(){const e=this.getAttribute('delay'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>=0?Math.min(2000,Math.round(n)):t}set delay(v){if(Number.isFinite(v)&&v>=0)this.setAttribute('delay',String(Math.round(v)));else this.removeAttribute('delay')}connectedCallback(){for(const k of['size','label','delay']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this._svg){const t=(this._svg=document.createElementNS(r,'svg'));t.setAttribute('viewBox','0 0 16 16');t.setAttribute('aria-hidden','true');const e=document.createElementNS(r,'circle');e.dataset.part='track';e.setAttribute('cx','8');e.setAttribute('cy','8');e.setAttribute('r','6');const n=document.createElementNS(r,'path');n.dataset.part='arc';n.setAttribute('d','M8 2 A6 6 0 0 1 14 8');t.append(e,n);this.appendChild(t)}this.setAttribute('role','status');if(!this.hasAttribute('aria-live'))this.setAttribute('aria-live','polite');this._sync()}attributeChangedCallback(n,e,t){if(e!==t)this._sync()}_sync(){if(!this._svg||!this.isConnected)return;this.setAttribute('aria-label',this.label||'Loading');const e=this.delay;this.toggleAttribute('data-immediate',e===0);this.style.setProperty('--_delay',`${e}ms`)}}
+function i(){if(typeof customElements!=='undefined'&&!customElements.get('imp-spinner'))customElements.define('imp-spinner',ImpSpinner)}
 i();
 export{i as defineSpinner};

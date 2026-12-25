@@ -130,6 +130,10 @@ name = "device_auth_test"
 path = "tests/device_auth_test.rs"
 
 [[test]]
+name = "tailscale_test"
+path = "tests/tailscale_test.rs"
+
+[[test]]
 name = "tasks_api_test"
 path = "tests/tasks_api_test.rs"
 
@@ -148,6 +152,10 @@ path = "tests/shell_http2_cache_test.rs"
 [[test]]
 name = "agents_api_test"
 path = "tests/agents_api_test.rs"
+
+[[test]]
+name = "brief_api_test"
+path = "tests/brief_api_test.rs"
 
 [dependencies]
 axum = { workspace = true, features = ["http2"] }

@@ -89,7 +89,7 @@ fn sq_row<T>(res: Result<T, String>) -> rusqlite::Result<T> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
     })
 }
-fn row_to_node(r: &Row<'_>) -> rusqlite::Result<Node> {
+pub(crate) fn row_to_node(r: &Row<'_>) -> rusqlite::Result<Node> {
     sq_row(build_node((
         r.get(0)?,
         r.get(1)?,
@@ -100,10 +100,10 @@ fn row_to_node(r: &Row<'_>) -> rusqlite::Result<Node> {
         r.get::<_, i64>(6)? != 0,
     )))
 }
-fn row_to_edge(r: &Row<'_>) -> rusqlite::Result<Edge> {
+pub(crate) fn row_to_edge(r: &Row<'_>) -> rusqlite::Result<Edge> {
     Ok(Edge { src: r.get(0)?, dst: r.get(1)?, kind: r.get(2)?, created_at: r.get(3)? })
 }
-fn row_to_event(r: &Row<'_>) -> rusqlite::Result<StoreEvent> {
+pub(crate) fn row_to_event(r: &Row<'_>) -> rusqlite::Result<StoreEvent> {
     sq_row(build_event_with_op_id((
         r.get(0)?,
         r.get(1)?,
@@ -762,7 +762,7 @@ pub(crate) fn query_events_since(
         row_to_event,
     )
 }
-fn read_meta_u64_conn(c: &Connection, key: &'static str, default: u64) -> Result<u64, String> {
+pub(crate) fn read_meta_u64_conn(c: &Connection, key: &'static str, default: u64) -> Result<u64, String> {
     let raw: Option<String> = c
         .query_row("SELECT value FROM store_meta WHERE key = ?1", params![key], |r| r.get(0))
         .optional()
@@ -807,7 +807,7 @@ fn query_head_seq(c: &Connection) -> Result<u64, String> {
         .map_err(sq("head_seq"))?;
     Ok(max_ev.max(parse_meta_u64(floor_raw, 0)))
 }
-fn read_sync_meta_conn(c: &Connection) -> Result<StoreSyncMeta, String> {
+pub(crate) fn read_sync_meta_conn(c: &Connection) -> Result<StoreSyncMeta, String> {
     // Single-statement read so `(store_uid, schema_version, events_floor_seq, head_seq)` always
     // come from one consistent WAL read mark.
     let (uid_raw, schema_raw, floor_raw, max_ev): (
@@ -3401,6 +3401,11 @@ impl StoreBackend for SqliteBackend {
                 if had {
                     tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{clean}\""))
                         .map_err(sq("drop_table"))?;
+                    tx.execute(
+                        "DELETE FROM store_meta WHERE key = ?1",
+                        params![crate::export::table_spec_meta_key(&clean)],
+                    )
+                    .map_err(sq("drop_table meta"))?;
                     bump_schema_version_conn(&tx)?;
                 }
                 tx.commit().map_err(sq("drop_table commit"))?;
@@ -3413,6 +3418,46 @@ impl StoreBackend for SqliteBackend {
             |e| is_sqlite_busy(e),
         )?;
         Ok(existed)
+    }
+    fn export(
+        &self,
+        req: crate::export::StoreExportRequest,
+    ) -> Result<crate::export::StoreExportResult, String> {
+        use crate::export::StoreExportRequest;
+        match req {
+            StoreExportRequest::Blobs { after_path, limit } => {
+                let files = lock_or_recover(&self.mem_files);
+                crate::sqlite_export::sqlite_export_blobs(
+                    self.path.as_deref(),
+                    &files,
+                    after_path.as_deref(),
+                    limit,
+                )
+            }
+            StoreExportRequest::Manifest { include_blobs } => {
+                let blob_count = if include_blobs {
+                    let files = lock_or_recover(&self.mem_files);
+                    Some(crate::sqlite_export::sqlite_count_blobs(self.path.as_deref(), &files)?)
+                } else {
+                    None
+                };
+                let registered = rw_read(&self.tables).clone();
+                self.with_read_tx("export manifest", |tx| {
+                    crate::sqlite_export::sqlite_export_db(
+                        tx,
+                        &registered,
+                        StoreExportRequest::Manifest { include_blobs },
+                        blob_count,
+                    )
+                })
+            }
+            other => {
+                let registered = rw_read(&self.tables).clone();
+                self.with_read_conn(|c| {
+                    crate::sqlite_export::sqlite_export_db(c, &registered, other.clone(), None)
+                })
+            }
+        }
     }
 }
 

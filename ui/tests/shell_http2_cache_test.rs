@@ -2868,7 +2868,7 @@ async fn m0_3_models_catalog_cache_prechecks_if_none_match_and_invalidates() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let cooldown_until = now_ms + 450;
+    let cooldown_until = now_ms + 3_000;
     store
         .commit_as(
             &caller,
@@ -2903,7 +2903,8 @@ async fn m0_3_models_catalog_cache_prechecks_if_none_match_and_invalidates() {
             .status,
         304
     );
-    tokio::time::sleep(Duration::from_millis(520)).await;
+    let rem_ms = (cooldown_until + 100 - impromptu_store::epoch_now_ms()).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(rem_ms)).await;
     let r_cd_exp = raw_http(
         addr,
         "GET",

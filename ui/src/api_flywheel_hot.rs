@@ -27,7 +27,7 @@ use self::verdict::{
     AttentionItem, AttentionKind, AttentionSeverity, AutoFixingItem, FinalizedVerdict,
     LocalLaneAttentionInput, QUEUE_READY_SLA_MS,
 };
-pub(crate) use self::verdict::{parse_tz_offset_min, sanitize_filter_token, FlywheelWindow};
+pub(crate) use self::verdict::{parse_tz_offset_min, sanitize_filter_token, FlywheelWindow, MERGE_TRAIN_ERROR_THRESHOLD};
 use impromptu_store::epoch_now_ms;
 use impromptu_tasks::BlockerCategory;
 use serde_json::{json, Map, Value};

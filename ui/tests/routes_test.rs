@@ -1201,6 +1201,7 @@ fn frontend_and_backend_route_coverage() {
         "src/diff_rpc.rs",
         "src/flywheel_rpc.rs",
         "src/sse.rs",
+        "src/tailscale.rs",
         "src/views_overlays.rs",
         "src/views_rpc.rs",
     ] {

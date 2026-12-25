@@ -1016,6 +1016,60 @@ pub fn resolve_decision_inbox_node(
         .ok_or_else(|| format!("node '{}' missing after commit", node.id))
 }
 
+fn parse_review_verdict(verdict: &str) -> Result<&'static str, String> {
+    match verdict.trim().to_ascii_lowercase().as_str() {
+        "approve" | "approved" => Ok("approve"),
+        "changes" | "request_changes" | "reject" => Ok("changes"),
+        other => Err(format!("invalid review verdict '{other}' (expected 'approve' or 'changes')")),
+    }
+}
+
+fn commit_review_inbox_resolution(
+    store: &Store,
+    caller: &Caller,
+    node: &Node,
+    mut inbox: InboxNode,
+    clean_verdict: &str,
+    clean_comment: Option<&str>,
+) -> Result<(), CommitError> {
+    let resolved_at_ms = epoch_now_ms();
+    inbox.payload.insert("verdict".into(), json!(clean_verdict));
+    if let Some(c) = clean_comment {
+        inbox.payload.insert("comment".into(), json!(c));
+    }
+    inbox.payload.insert("resolved_by".into(), json!(caller.principal));
+    inbox.payload.insert("resolved_at".into(), json!(resolved_at_ms));
+    inbox.payload.insert(
+        "response".into(),
+        json!({ "verdict": clean_verdict, "comment": clean_comment }),
+    );
+    let (next_tags, new_body) = inbox
+        .transition_tags_and_body(&node.tags, InboxItemStatus::Resolved)
+        .map_err(CommitError::Validation)?;
+
+    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let ops = [
+        CommitOp::PutNode {
+            id: Some(node.id.clone()),
+            tags: next_tags,
+            owner: node.owner.clone(),
+            body: new_body,
+        },
+        CommitOp::EmitEvent {
+            kind: REVIEW_RESPONDED_EVENT.into(),
+            actor: caller.principal.clone(),
+            target: node.id.clone(),
+            payload: json!({
+                "node_id": node.id,
+                "verdict": clean_verdict,
+                "comment": clean_comment,
+                "resolved_by": caller.principal,
+            }),
+        },
+    ];
+    store.commit_as(caller, &pre, &ops).map(|_| ())
+}
+
 pub fn resolve_review_inbox_node(
     store: &Store,
     caller: &Caller,
@@ -1026,15 +1080,7 @@ pub fn resolve_review_inbox_node(
     if !caller.is_human() {
         return Err("only human callers may resolve review requests".into());
     }
-    let clean_verdict = match verdict.trim().to_ascii_lowercase().as_str() {
-        "approve" | "approved" => "approve",
-        "changes" | "request_changes" | "reject" => "changes",
-        other => {
-            return Err(format!(
-                "invalid review verdict '{other}' (expected 'approve' or 'changes')"
-            ))
-        }
-    };
+    let clean_verdict = parse_review_verdict(verdict)?;
     let clean_comment = comment.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let node = store
         .node_get(node_id)
@@ -1052,7 +1098,7 @@ pub fn resolve_review_inbox_node(
             node.tags
         ));
     }
-    let mut inbox = InboxNode::from_node_compat(&node)?;
+    let inbox = InboxNode::from_node_compat(&node)?;
     if inbox.inbox_kind != InboxItemKind::ReviewRequest {
         return Err(format!(
             "inbox item '{node_id}' has kind '{}', expected '{INBOX_KIND_REVIEW_REQUEST}'",
@@ -1085,45 +1131,100 @@ pub fn resolve_review_inbox_node(
         ));
     }
 
-    let resolved_at_ms = epoch_now_ms();
-    inbox.payload.insert("verdict".into(), json!(clean_verdict));
-    if let Some(c) = &clean_comment {
-        inbox.payload.insert("comment".into(), json!(c));
-    }
-    inbox.payload.insert("resolved_by".into(), json!(caller.principal));
-    inbox.payload.insert("resolved_at".into(), json!(resolved_at_ms));
-    inbox.payload.insert(
-        "response".into(),
-        json!({ "verdict": clean_verdict, "comment": clean_comment }),
-    );
-    let (next_tags, new_body) =
-        inbox.transition_tags_and_body(&node.tags, InboxItemStatus::Resolved)?;
-
-    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
-    let ops = [
-        CommitOp::PutNode {
-            id: Some(node.id.clone()),
-            tags: next_tags,
-            owner: node.owner.clone(),
-            body: new_body,
-        },
-        CommitOp::EmitEvent {
-            kind: REVIEW_RESPONDED_EVENT.into(),
-            actor: caller.principal.clone(),
-            target: node.id.clone(),
-            payload: json!({
-                "node_id": node.id,
-                "verdict": clean_verdict,
-                "comment": clean_comment,
-                "resolved_by": caller.principal,
-            }),
-        },
-    ];
-    store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
+    commit_review_inbox_resolution(
+        store,
+        caller,
+        &node,
+        inbox,
+        clean_verdict,
+        clean_comment.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     store
         .node_get(&node.id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("node '{}' missing after commit", node.id))
+}
+
+const MAX_LINKED_REVIEW_INBOX_SCAN: usize = 200;
+
+/// Closes pending `review_request` inbox nodes directly linked to `task_id` (via `inbox_for`,
+/// `task_id`, `target_ref`, or `node_id`) after canonical `task_review` has already recorded the
+/// verdict, enforced task self-approval, and transitioned the task out of `in_review`.
+pub fn resolve_task_linked_review_inbox_nodes(
+    store: &Store,
+    caller: &Caller,
+    task_id: &str,
+    verdict: &str,
+    comment: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if !caller.is_human() {
+        return Err("only human callers may resolve review requests".into());
+    }
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean_verdict = parse_review_verdict(verdict)?;
+    let clean_comment = comment.map(str::trim).filter(|s| !s.is_empty());
+    let mut cands = std::collections::BTreeMap::new();
+    let dst = Handle::Node(tid.to_string());
+    for edge in store.edges_typed::<InboxSubjectEdge>(None, Some(&dst))? {
+        if let Some(n) = store.node_get(&edge.src)?.filter(|n| !n.deleted) {
+            cands.insert(n.id.clone(), n);
+        }
+    }
+    let exclude_tags = InboxItemStatus::ALL_STATUS_TAGS
+        .iter()
+        .copied()
+        .filter(|t| *t != "status:pending")
+        .map(str::to_string)
+        .collect();
+    let pending = store.node_query(NodeQuery {
+        tags: vec![INBOX_NODE_KIND.into()],
+        exclude_tags,
+        limit: Some(MAX_LINKED_REVIEW_INBOX_SCAN),
+        ..Default::default()
+    })?;
+    let refs_task = |body: &Value| {
+        ["task_id", "target_ref", "node_id"].into_iter().any(|k| {
+            body.get(k).and_then(Value::as_str).is_some_and(|raw| {
+                let t = raw.trim();
+                t.strip_prefix("node:").unwrap_or(t).trim() == tid
+            })
+        })
+    };
+    for n in pending {
+        if !n.deleted && !cands.contains_key(&n.id) && refs_task(&n.body) {
+            cands.insert(n.id.clone(), n);
+        }
+    }
+    let mut resolved = Vec::new();
+    for node in cands.values() {
+        if node.has_tag("task")
+            || !node.has_tag(INBOX_NODE_KIND)
+            || node.tags.iter().any(|t| t.starts_with("status:") && t != "status:pending")
+        {
+            continue;
+        }
+        let Ok(inbox) = InboxNode::from_node_compat(node) else { continue };
+        if inbox.inbox_kind != InboxItemKind::ReviewRequest || !inbox.status.is_pending() {
+            continue;
+        }
+        match commit_review_inbox_resolution(
+            store,
+            caller,
+            node,
+            inbox,
+            clean_verdict,
+            clean_comment,
+        ) {
+            Ok(()) => resolved.push(node.id.clone()),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(resolved)
 }
 
 pub fn acknowledge_digest_inbox_node(

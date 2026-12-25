@@ -13,292 +13,59 @@ const c=4;
 const M=8;
 const y=new WeakMap();
 const r=new WeakMap();
-function G(f,l){if(!f||typeof f.addEventListener!=='function')
-return null;let e=r.get(f);if(!e){const s=new AbortController();let o=null;let u=null;const i=()=>{u=null;if(e){e.target=null;e.moved=false}
-if(o){const g=o;o=null;g.abort();}};e={refs: 0,target: null,moved: false,ac: s,clear: i};const a=e;f.addEventListener('touchstart',(r)=>{i();const t=r.touches[0];if(r.touches.length!==1||!t||s.signal.aborted)
-return;u=t.clientY;a.target=r.target;const e=(o=new AbortController());const n={passive: true,capture: true,signal: e.signal};f.addEventListener('touchmove',(t)=>{if(a.moved||u===null)
-return;const e=t.touches[0];if(e&&Math.abs(e.clientY-u)>c)
-a.moved=true},n);f.addEventListener('touchend',i,n);f.addEventListener('touchcancel',i,n);l?.addEventListener?.('blur',i,{passive: true,signal: e.signal});f.addEventListener('visibilitychange',()=>{if(f.hidden)
-i();},{passive: true,signal: e.signal});},{passive: true,capture: true,signal: s.signal});s.signal.addEventListener('abort',i,{once: true});r.set(f,e);}
-const t=e;t.refs++;let n=false;return{isScrolling: (e)=>{if(!t.moved||!t.target)
-return false;if(t.target===e)
-return true;return typeof t.target.nodeType==='number'&&typeof e.contains==='function'&&e.contains(t.target);},release: ()=>{if(n)
-return;n=true;if(--t.refs<=0){if(r.get(f)===t)
-r.delete(f);t.ac.abort();}}}}
-const Y=(v)=>{const n=Number.parseFloat(v);return Number.isFinite(n)&&n>0?n:0};
-function U(e){if(!e)
-return false;const w=e.innerWidth||e.document?.documentElement?.clientWidth||0;if(w>0&&w<=n)
-return true;try{return Boolean(e.matchMedia?.(s).matches);}catch{return false}}
-function A(e){if(!e)
-return false;if(S(e))
-return true;return e.tagName==='IFRAME'}
-function B(d,p,v=false,m){if(!p)
-return{top: 0,bottom: 0,height: 0,layoutHeight: 0,keyboardOpen: false};const e=Math.max(0,p.innerHeight||d.documentElement?.clientHeight||0);const i=typeof p.getComputedStyle==='function'?p.getComputedStyle.bind(p):null;const s=i&&d.documentElement?Y(i(d.documentElement).getPropertyValue('--imp-inset-kb')):0;const t=p.visualViewport;const o=Boolean(t&&e>0&&t.height>0&&Math.abs((t.scale||1)-1)<0.05);const u=o?Math.max(0,Math.min(e,Math.round(t.offsetTop))):0;const a=o?Math.max(0,Math.round(e-(t.offsetTop+t.height))):0;const f=u+a;const l=Boolean(m?.closest?.('imp-shell[data-kb-open]')??d.querySelector?.('imp-shell[data-kb-open]'));const h=A(d.activeElement);const c=f>0&&(f>=j||s>0||l||v||(h&&U(p)));const n=c?u:0;const r=Math.min(Math.max(0,e-n),Math.max(s,c?a:0));return{top: n,bottom: r,height: Math.max(0,e-n-r),layoutHeight: e,keyboardOpen: l||n+r>=j}}
-export class KeyboardScrollAnchor{_lastCh=0;_lastCw=0;_lastVw=0;_lastVh=0;_lastTop=0;_hidden=false;_kbShrink=0;_deficit=0;_wasKbActive=false;_openedWithKb=false;_pendingTop=null;_lastTarget=null;get active(){return this._wasKbActive||this._kbShrink>x}
-get shrinkPx(){return this._kbShrink}
-reset(){this._lastCh=this._lastCw=this._lastVw=this._lastVh=this._lastTop=this._kbShrink=this._deficit=0;this._hidden=this._wasKbActive=this._openedWithKb=false;this._pendingTop=this._lastTarget=null}
-markHidden(){this._hidden=true;this._lastTarget=null}
-noteScroll(e,t=false){this._lastTop=e;this._pendingTop=null;this._lastTarget=null;if(t)
-this._deficit=0}
-commitApplied(t){if(this._lastTarget!==null){const e=this._lastTarget-t;if(this._wasKbActive&&Math.abs(e)<=N)
-this._deficit+=e;this._lastTarget=null}
-this._lastTop=t;this._pendingTop=t}
-onScroll(e){if(this._pendingTop!==null&&Math.abs(e-this._pendingTop)<=N){this._pendingTop=null;this._lastTop=e;return true}
-this._pendingTop=null;if(Math.abs(e-this._lastTop)>N){this._lastTop=e;this._deficit=0}
-return false}
-step(s,k){this._lastTarget=null;if(s.clientHeight<=0){this._hidden=true;return null}
-const t=s.keyboardOpen||s.keyboardInset>=j||(s.keyboardInset>0&&(s.editableFocused||this._wasKbActive||this._kbShrink>x));const o=t||(s.mobile&&s.editableFocused);const d=this._lastCw>0&&s.clientWidth>0&&Math.abs(s.clientWidth-this._lastCw)>q;const v=this._lastVw>0&&s.viewportWidth>0&&Math.abs(s.viewportWidth-this._lastVw)>q;if(this._lastCh<=0||this._hidden||d||v){this._hidden=false;this._kbShrink=this._deficit=0;this._openedWithKb=t;this._pendingTop=null;this._record(s,s.scrollTop,t);return null}
-const e=this._lastCh-s.clientHeight;if(Math.abs(e)<x){this._lastVh=s.viewportHeight;if(t)
-this._wasKbActive=true;else if(!o&&this._kbShrink<=x)
-this._wasKbActive=false;if(this._pendingTop===null&&Math.abs(s.scrollTop-this._lastTop)>N){this._lastTop=s.scrollTop;this._deficit=0}
-return null}
-const u=this._lastVh>0&&s.viewportHeight>0?this._lastVh-s.viewportHeight:0;const c=this._kbShrink>x||this._wasKbActive;const m=s.mobile&&e>0&&u>=V;const g=c&&Math.abs(u)<=1;const y=e<0&&s.mobile&&s.editableFocused&&Math.abs(u)<=1;const b=e>0?(o||m||g):(c||t||y);if(!b){this._kbShrink=0;this._deficit=0;this._pendingTop=null;this._record(s,s.scrollTop,t);return null}
-let a=e;if(e<0&&!o&&!this._openedWithKb&&this._kbShrink>x){a=Math.max(e,-this._kbShrink);}
-const f=Math.max(0,this._kbShrink+a);const i=t||f>x;if(!i)
-this._openedWithKb=false;if(s.pinned||s.touchScrolling){this._kbShrink=f;this._deficit=0;this._pendingTop=null;this._record(s,s.scrollTop,i);return null}
-const r=Math.max(0,s.scrollHeight-s.clientHeight);const l=e<0&&this._lastTop>r+x&&Math.abs(s.scrollTop-r)<=N;if(!l&&this._pendingTop===null&&Math.abs(s.scrollTop-this._lastTop)>N){this._deficit=0}
-const w=l?this._lastTop:s.scrollTop;const h=w+this._deficit+a;const p=Math.max(0,Math.min(r,h));const n=k?Math.max(0,Math.min(r,k(p,s.scrollTop,r))):p;this._kbShrink=f;this._deficit=i?h-n:0;this._record(s,n,i);if(Math.abs(n-s.scrollTop)>0.25){this._pendingTop=n;this._lastTarget=n;return n}
-if(l)
-this._pendingTop=n;return null}
-_record(s,e,t){this._lastCh=s.clientHeight;this._lastCw=s.clientWidth;this._lastVw=s.viewportWidth;this._lastVh=s.viewportHeight;this._lastTop=e;this._wasKbActive=t}}
-function W(e,n,r){for(let t=e;t&&t!==n;t=t.parentElement){const e=r.getComputedStyle(t).position;if(e==='sticky'||e==='fixed')
-return true}
-return false}
-function K(v,g,m,y,b){const n=v.ownerDocument?.activeElement;if(!g||typeof g.getComputedStyle!=='function'||!n||n===v||!v.contains(n)||!S(n))
-return m;if(W(n,v,g))
-return m;const r=v.getBoundingClientRect();const e=n.closest?.('imp-field, label');const u=n.getBoundingClientRect();if(r.height<=0||u.height<=0)
-return m;const d=m-y;let i=r.top;if(v.children.length<=32){for(const t of Array.from(v.children)){if(t===n||t.contains(n)||g.getComputedStyle(t).position!=='sticky')
-continue;const e=t.getBoundingClientRect();if(e.height>0&&e.top<=r.top+2&&e.bottom<r.bottom)
-i=Math.max(i,e.bottom);}}
-const a=Math.max(0,r.bottom-i);const t=e&&e!==v&&v.contains(e)?e.getBoundingClientRect():null;const o=t&&t.height>0&&t.height<=a?t:u;const f=Math.min(M,Math.max(0,(a-o.height)/2));const l=i+f;const c=r.bottom-f;let s=m;const h=o.bottom-d;if(h>c)
-s+=h-c;const p=o.top-(s-y);if(p<l)
-s-=l-p;return Math.max(0,Math.min(b,s));}
+function G(f,l){if(!f||typeof f.addEventListener!=='function')return null;let e=r.get(f);if(!e){const s=new AbortController();let o=null;let u=null;const i=()=>{u=null;if(e){e.target=null;e.moved=false}if(o){const g=o;o=null;g.abort()}};e={refs:0,target:null,moved:false,ac:s,clear:i};const a=e;f.addEventListener('touchstart',r=>{i();const t=r.touches[0];if(r.touches.length!==1||!t||s.signal.aborted)return;u=t.clientY;a.target=r.target;const e=(o=new AbortController());const n={passive:true,capture:true,signal:e.signal};f.addEventListener('touchmove',t=>{if(a.moved||u===null)return;const e=t.touches[0];if(e&&Math.abs(e.clientY-u)>c)a.moved=true},n);f.addEventListener('touchend',i,n);f.addEventListener('touchcancel',i,n);l?.addEventListener?.('blur',i,{passive:true,signal:e.signal});f.addEventListener('visibilitychange',()=>{if(f.hidden)i()},{passive:true,signal:e.signal})},{passive:true,capture:true,signal:s.signal});s.signal.addEventListener('abort',i,{once:true});r.set(f,e)}const t=e;t.refs++;let n=false;return{isScrolling:e=>{if(!t.moved||!t.target)return false;if(t.target===e)return true;return typeof t.target.nodeType==='number'&&typeof e.contains==='function'&&e.contains(t.target)},release:()=>{if(n)return;n=true;if(--t.refs<=0){if(r.get(f)===t)r.delete(f);t.ac.abort()}}}}
+const Y=v=>{const n=Number.parseFloat(v);return Number.isFinite(n)&&n>0?n:0};
+function U(e){if(!e)return false;const w=e.innerWidth||e.document?.documentElement?.clientWidth||0;if(w>0&&w<=n)return true;try{return Boolean(e.matchMedia?.(s).matches)}catch{return false}}
+function A(e){if(!e)return false;if(S(e))return true;return e.tagName==='IFRAME'}
+function B(d,p,v=false,m){if(!p)return{top:0,bottom:0,height:0,layoutHeight:0,keyboardOpen:false};const e=Math.max(0,p.innerHeight||d.documentElement?.clientHeight||0);const i=typeof p.getComputedStyle==='function'?p.getComputedStyle.bind(p):null;const s=i&&d.documentElement?Y(i(d.documentElement).getPropertyValue('--imp-inset-kb')):0;const t=p.visualViewport;const o=Boolean(t&&e>0&&t.height>0&&Math.abs((t.scale||1)-1)<0.05);const u=o?Math.max(0,Math.min(e,Math.round(t.offsetTop))):0;const a=o?Math.max(0,Math.round(e-(t.offsetTop+t.height))):0;const f=u+a;const l=Boolean(m?.closest?.('imp-shell[data-kb-open]')??d.querySelector?.('imp-shell[data-kb-open]'));const h=A(d.activeElement);const c=f>0&&(f>=j||s>0||l||v||(h&&U(p)));const n=c?u:0;const r=Math.min(Math.max(0,e-n),Math.max(s,c?a:0));return{top:n,bottom:r,height:Math.max(0,e-n-r),layoutHeight:e,keyboardOpen:l||n+r>=j}}
+export class KeyboardScrollAnchor{_lastCh=0;_lastCw=0;_lastVw=0;_lastVh=0;_lastTop=0;_hidden=false;_kbShrink=0;_deficit=0;_wasKbActive=false;_openedWithKb=false;_pendingTop=null;_lastTarget=null;get active(){return this._wasKbActive||this._kbShrink>x}get shrinkPx(){return this._kbShrink}reset(){this._lastCh=this._lastCw=this._lastVw=this._lastVh=this._lastTop=this._kbShrink=this._deficit=0;this._hidden=this._wasKbActive=this._openedWithKb=false;this._pendingTop=this._lastTarget=null}markHidden(){this._hidden=true;this._lastTarget=null}noteScroll(e,t=false){this._lastTop=e;this._pendingTop=null;this._lastTarget=null;if(t)this._deficit=0}commitApplied(t){if(this._lastTarget!==null){const e=this._lastTarget-t;if(this._wasKbActive&&Math.abs(e)<=N)this._deficit+=e;this._lastTarget=null}this._lastTop=t;this._pendingTop=t}onScroll(e){if(this._pendingTop!==null&&Math.abs(e-this._pendingTop)<=N){this._pendingTop=null;this._lastTop=e;return true}this._pendingTop=null;if(Math.abs(e-this._lastTop)>N){this._lastTop=e;this._deficit=0}return false}step(s,k){this._lastTarget=null;if(s.clientHeight<=0){this._hidden=true;return null}const t=s.keyboardOpen||s.keyboardInset>=j||(s.keyboardInset>0&&(s.editableFocused||this._wasKbActive||this._kbShrink>x));const o=t||(s.mobile&&s.editableFocused);const d=this._lastCw>0&&s.clientWidth>0&&Math.abs(s.clientWidth-this._lastCw)>q;const v=this._lastVw>0&&s.viewportWidth>0&&Math.abs(s.viewportWidth-this._lastVw)>q;if(this._lastCh<=0||this._hidden||d||v){this._hidden=false;this._kbShrink=this._deficit=0;this._openedWithKb=t;this._pendingTop=null;this._record(s,s.scrollTop,t);return null}const e=this._lastCh-s.clientHeight;if(Math.abs(e)<x){this._lastVh=s.viewportHeight;if(t)this._wasKbActive=true;else if(!o&&this._kbShrink<=x)this._wasKbActive=false;if(this._pendingTop===null&&Math.abs(s.scrollTop-this._lastTop)>N){this._lastTop=s.scrollTop;this._deficit=0}return null}const u=this._lastVh>0&&s.viewportHeight>0?this._lastVh-s.viewportHeight:0;const c=this._kbShrink>x||this._wasKbActive;const m=s.mobile&&e>0&&u>=V;const g=c&&Math.abs(u)<=1;const y=e<0&&s.mobile&&s.editableFocused&&Math.abs(u)<=1;const b=e>0?(o||m||g):(c||t||y);if(!b){this._kbShrink=0;this._deficit=0;this._pendingTop=null;this._record(s,s.scrollTop,t);return null}let a=e;if(e<0&&!o&&!this._openedWithKb&&this._kbShrink>x){a=Math.max(e,-this._kbShrink)}const f=Math.max(0,this._kbShrink+a);const i=t||f>x;if(!i)this._openedWithKb=false;if(s.pinned||s.touchScrolling){this._kbShrink=f;this._deficit=0;this._pendingTop=null;this._record(s,s.scrollTop,i);return null}const r=Math.max(0,s.scrollHeight-s.clientHeight);const l=e<0&&this._lastTop>r+x&&Math.abs(s.scrollTop-r)<=N;if(!l&&this._pendingTop===null&&Math.abs(s.scrollTop-this._lastTop)>N){this._deficit=0}const w=l?this._lastTop:s.scrollTop;const h=w+this._deficit+a;const p=Math.max(0,Math.min(r,h));const n=k?Math.max(0,Math.min(r,k(p,s.scrollTop,r))):p;this._kbShrink=f;this._deficit=i?h-n:0;this._record(s,n,i);if(Math.abs(n-s.scrollTop)>0.25){this._pendingTop=n;this._lastTarget=n;return n}if(l)this._pendingTop=n;return null}_record(s,e,t){this._lastCh=s.clientHeight;this._lastCw=s.clientWidth;this._lastVw=s.viewportWidth;this._lastVh=s.viewportHeight;this._lastTop=e;this._wasKbActive=t}}
+function W(e,n,r){for(let t=e;t&&t!==n;t=t.parentElement){const e=r.getComputedStyle(t).position;if(e==='sticky'||e==='fixed')return true}return false}
+function K(v,g,m,y,b){const n=v.ownerDocument?.activeElement;if(!g||typeof g.getComputedStyle!=='function'||!n||n===v||!v.contains(n)||!S(n))return m;if(W(n,v,g))return m;const r=v.getBoundingClientRect();const e=n.closest?.('imp-field, label');const u=n.getBoundingClientRect();if(r.height<=0||u.height<=0)return m;const d=m-y;let i=r.top;if(v.children.length<=32){for(const t of Array.from(v.children)){if(t===n||t.contains(n)||g.getComputedStyle(t).position!=='sticky')continue;const e=t.getBoundingClientRect();if(e.height>0&&e.top<=r.top+2&&e.bottom<r.bottom)i=Math.max(i,e.bottom)}}const a=Math.max(0,r.bottom-i);const t=e&&e!==v&&v.contains(e)?e.getBoundingClientRect():null;const o=t&&t.height>0&&t.height<=a?t:u;const f=Math.min(M,Math.max(0,(a-o.height)/2));const l=i+f;const c=r.bottom-f;let s=m;const h=o.bottom-d;if(h>c)s+=h-c;const p=o.top-(s-y);if(p<l)s-=l-p;return Math.max(0,Math.min(b,s))}
 function re(e){return e?(y.get(e)?.()??false):false}
-function ie(m,g={}){const n=new KeyboardScrollAnchor();const r=new AbortController();const e=g.signal;if(e){if(e.aborted)
-r.abort();else e.addEventListener('abort',()=>r.abort(),{once: true,signal: r.signal});}
-const u=m.ownerDocument;const i=u?.defaultView??null;let f=null;let t=null;let a=null;let l=null;let o=T(m)?0:(m.clientHeight||0);const c=()=>{if(!i||r.signal.aborted)
-return;const e=i.visualViewport??null;if(e===l)
-return;a?.abort();a=null;l=e;if(!e)
-return;const t=(a=new AbortController());const n=()=>{s();};e.addEventListener('resize',n,{passive: true,signal: t.signal});e.addEventListener('scroll',n,{passive: true,signal: t.signal});};const d=()=>{const e=u?B(u,i,n.active,m):{top: 0,bottom: 0,height: 0,layoutHeight: 0,keyboardOpen: false};const t=i?(i.innerWidth||u?.documentElement?.clientWidth||0):0;return{clientHeight: m.clientHeight||0,clientWidth: m.clientWidth||0,scrollHeight: m.scrollHeight||0,scrollTop: m.scrollTop||0,viewportWidth: t,viewportHeight: e.layoutHeight,mobile: U(i),editableFocused: A(u?.activeElement),keyboardOpen: e.keyboardOpen,keyboardInset: e.top+e.bottom,touchScrolling: Boolean(f?.isScrolling(m)),pinned: Boolean(g.isPinned?.())}};const s=()=>{if(r.signal.aborted)
-return false;if(T(m)){o=0;n.markHidden();return false}
-c();if(g.enabled&&!g.enabled()){o=m.clientHeight;n.reset();return false}
-if((m.clientHeight||0)<=0){o=0;n.markHidden();return false}
-const t=o;const s=d();o=s.clientHeight;const e=n.step(s,(e,t,n)=>K(m,i,e,t,n));if(s.pinned&&s.clientHeight>0&&s.clientHeight!==t){g.onPinnedResize?.();n.noteScroll(m.scrollTop,true);return false}
-if(e===null)
-return false;if(g.applyScrollTop)
-g.applyScrollTop(e);else m.scrollTop=e;n.commitApplied(m.scrollTop);return true};const h=()=>{if(r.signal.aborted||T(m))
-return false;if(m.clientHeight!==o){const e=s();if(e)
-return true}
-return n.onScroll(m.scrollTop);};const p=()=>{a?.abort();a=null;l=null;t?.disconnect();t=null;f?.release();f=null;if(y.get(m)===s)
-y.delete(m);};const v=()=>{if(!r.signal.aborted)
-r.abort();p();};if(!r.signal.aborted){y.set(m,s);f=G(u,i);const e={passive: true,signal: r.signal};i?.addEventListener?.('resize',()=>{s();},e);c();if(!g.manual){m.addEventListener('scroll',()=>{h();},e);t=L(m,()=>{s();},{probe: m,onHide: ()=>{o=0;n.markHidden();},onResume: ()=>{s();}});t.observe(m);}
-r.signal.addEventListener('abort',p,{once: true});s();}
-return{sync: s,consumeScroll: h,noteScroll: (e,t=false)=>{n.noteScroll(e,t);},reset: ()=>{o=T(m)?0:(m.clientHeight||0);n.reset();},dispose: v}}
+function ie(m,g={}){const n=new KeyboardScrollAnchor();const r=new AbortController();const e=g.signal;if(e){if(e.aborted)r.abort();else e.addEventListener('abort',()=>r.abort(),{once:true,signal:r.signal})}const u=m.ownerDocument;const i=u?.defaultView??null;let f=null;let t=null;let a=null;let l=null;let o=T(m)?0:(m.clientHeight||0);const c=()=>{if(!i||r.signal.aborted)return;const e=i.visualViewport??null;if(e===l)return;a?.abort();a=null;l=e;if(!e)return;const t=(a=new AbortController());const n=()=>{s()};e.addEventListener('resize',n,{passive:true,signal:t.signal});e.addEventListener('scroll',n,{passive:true,signal:t.signal})};const d=()=>{const e=u?B(u,i,n.active,m):{top:0,bottom:0,height:0,layoutHeight:0,keyboardOpen:false};const t=i?(i.innerWidth||u?.documentElement?.clientWidth||0):0;return{clientHeight:m.clientHeight||0,clientWidth:m.clientWidth||0,scrollHeight:m.scrollHeight||0,scrollTop:m.scrollTop||0,viewportWidth:t,viewportHeight:e.layoutHeight,mobile:U(i),editableFocused:A(u?.activeElement),keyboardOpen:e.keyboardOpen,keyboardInset:e.top+e.bottom,touchScrolling:Boolean(f?.isScrolling(m)),pinned:Boolean(g.isPinned?.())}};const s=()=>{if(r.signal.aborted)return false;if(T(m)){o=0;n.markHidden();return false}c();if(g.enabled&&!g.enabled()){o=m.clientHeight;n.reset();return false}if((m.clientHeight||0)<=0){o=0;n.markHidden();return false}const t=o;const s=d();o=s.clientHeight;const e=n.step(s,(e,t,n)=>K(m,i,e,t,n));if(s.pinned&&s.clientHeight>0&&s.clientHeight!==t){g.onPinnedResize?.();n.noteScroll(m.scrollTop,true);return false}if(e===null)return false;if(g.applyScrollTop)g.applyScrollTop(e);else m.scrollTop=e;n.commitApplied(m.scrollTop);return true};const h=()=>{if(r.signal.aborted||T(m))return false;if(m.clientHeight!==o){const e=s();if(e)return true}return n.onScroll(m.scrollTop)};const p=()=>{a?.abort();a=null;l=null;t?.disconnect();t=null;f?.release();f=null;if(y.get(m)===s)y.delete(m)};const v=()=>{if(!r.signal.aborted)r.abort();p()};if(!r.signal.aborted){y.set(m,s);f=G(u,i);const e={passive:true,signal:r.signal};i?.addEventListener?.('resize',()=>{s()},e);c();if(!g.manual){m.addEventListener('scroll',()=>{h()},e);t=L(m,()=>{s()},{probe:m,onHide:()=>{o=0;n.markHidden()},onResume:()=>{s()}});t.observe(m)}r.signal.addEventListener('abort',p,{once:true});s()}return{sync:s,consumeScroll:h,noteScroll:(e,t=false)=>{n.noteScroll(e,t)},reset:()=>{o=T(m)?0:(m.clientHeight||0);n.reset()},dispose:v}}
 const O=16;
 const R=20;
 const X='imp-omnibox,imp-composer';
 const J=['imp-omnibox','imp-composer','[data-slot="bottombar"]','[popover]','[data-part="popup"]','[data-part="attachments"]','[data-part="attach-picker"]','[data-part="attach-tray"]','dialog','imp-dialog','imp-confirm-gate','imp-popover','imp-menu','imp-sheet','imp-drawer:not([pin="docked"])','[role="dialog"]','[role="alertdialog"]','[role="menu"]','[aria-modal="true"]','[data-overlay]:not([data-overlay="false"])','[data-kb-keep-open]','[data-imp-preserve-overlays]'].join(',');
 const I=new WeakMap();
-function se(e){return Boolean(e&&(I.get(e)??0)>0);}
-function oe(z,E={}){const b=z.ownerDocument;const w=b?.defaultView??null;if(!b||!w||E.signal?.aborted)
-return()=>{};const x=new AbortController();E.signal?.addEventListener('abort',()=>x.abort(),{once: true,signal: x.signal});let j=null;let q=false;const k=()=>{if(q){q=false;const e=(I.get(b)??1)-1;if(e>0)
-I.set(b,e);else I.delete(b);}
-if(j){const g=j;j=null;g.abort();}};x.signal.addEventListener('abort',k,{once: true});z.addEventListener('touchstart',(y)=>{k();const e=y.touches[0];if(x.signal.aborted||z.inert||y.touches.length!==1||!e||!U(w))
-return;const t=b.activeElement;if(!t||!S(t)||!t.closest?.(X)||!z.contains(t)||typeof t.blur!=='function')
-return;if(H(b))
-return;const s=y.target;const n=s?.nodeType===1?s:(s?.parentElement??null);if(!n||!z.contains(n)||S(n)||n.closest?.(J))
-return;const l=w.visualViewport?.width||w.innerWidth||0;const c=w.innerHeight||0;if((l>R*2&&(e.clientX<=R||e.clientX>=l-R))||(c>R*2&&(e.clientY<=R||e.clientY>=c-R)))
-return;const u=new Map();const h=typeof w.getComputedStyle==='function'?w.getComputedStyle.bind(w):null;for(let e=n;e&&z.contains(e);e=e.parentElement){const t=e;if(t.clientHeight>0&&t.scrollTop+t.clientHeight<t.scrollHeight-N){const e=h?h(t).overflowY:'';if(e==='auto'||e==='scroll'||e==='overlay')
-u.set(t,t.scrollTop);}
-if(e===z)
-break}
-q=true;I.set(b,(I.get(b)??0)+1);const a=(j=new AbortController());const v=e.identifier,m=e.clientX,g=e.clientY;let o='none';let p=false;const f=()=>{if(o==='done')
-return;o='done';if(b.activeElement===t){t.blur();E.onDismiss?.(t);}};const r={passive: true,capture: true,signal: a.signal};const i={passive: true,signal: a.signal};b.addEventListener('touchmove',(s)=>{if(o==='done')
-return;const t=s.touches[0];if(s.touches.length!==1||!t||t.identifier!==v){o='done';return}
-const i=t.clientX-m,e=t.clientY-g;const n=Math.abs(i),r=Math.abs(e);if(o==='none'){if(n<O&&r<O)
-return;if(r<=n){o='done';return}
-o='v'}
-if(e>=O){f();return}
-if(e<=-O){p=true;for(const[e,t]of u){if(e.scrollTop>t+N){f();return}}}},r);if(u.size>0){z.addEventListener('scroll',(n)=>{if(o==='done')
-return;const e=n.target;if(!e||!u.has(e))
-return;const t=u.get(e);if(o==='none')
-u.set(e,e.scrollTop);else if(p&&e.scrollTop>t+N)
-f();},r);}
-const d=()=>{queueMicrotask(()=>{if(j===a)
-k();});};b.addEventListener('touchend',d,r);b.addEventListener('touchcancel',d,r);b.addEventListener('touchend',k,i);b.addEventListener('touchcancel',k,i);w.addEventListener?.('blur',k,i);b.addEventListener('visibilitychange',()=>{if(b.hidden)
-k();},i);},{passive: true,capture: true,signal: x.signal});return()=>{x.abort();}}
+function se(e){return Boolean(e&&(I.get(e)??0)>0)}
+function oe(z,E={}){const b=z.ownerDocument;const w=b?.defaultView??null;if(!b||!w||E.signal?.aborted)return()=>{};const x=new AbortController();E.signal?.addEventListener('abort',()=>x.abort(),{once:true,signal:x.signal});let j=null;let q=false;const k=()=>{if(q){q=false;const e=(I.get(b)??1)-1;if(e>0)I.set(b,e);else I.delete(b)}if(j){const g=j;j=null;g.abort()}};x.signal.addEventListener('abort',k,{once:true});z.addEventListener('touchstart',y=>{k();const e=y.touches[0];if(x.signal.aborted||z.inert||y.touches.length!==1||!e||!U(w))return;const t=b.activeElement;if(!t||!S(t)||!t.closest?.(X)||!z.contains(t)||typeof t.blur!=='function')return;if(H(b))return;const s=y.target;const n=s?.nodeType===1?s:(s?.parentElement??null);if(!n||!z.contains(n)||S(n)||n.closest?.(J))return;const l=w.visualViewport?.width||w.innerWidth||0;const c=w.innerHeight||0;if((l>R*2&&(e.clientX<=R||e.clientX>=l-R))||(c>R*2&&(e.clientY<=R||e.clientY>=c-R)))return;const u=new Map();const h=typeof w.getComputedStyle==='function'?w.getComputedStyle.bind(w):null;for(let e=n;e&&z.contains(e);e=e.parentElement){const t=e;if(t.clientHeight>0&&t.scrollTop+t.clientHeight<t.scrollHeight-N){const e=h?h(t).overflowY:'';if(e==='auto'||e==='scroll'||e==='overlay')u.set(t,t.scrollTop)}if(e===z)break}q=true;I.set(b,(I.get(b)??0)+1);const a=(j=new AbortController());const v=e.identifier,m=e.clientX,g=e.clientY;let o='none';let p=false;const f=()=>{if(o==='done')return;o='done';if(b.activeElement===t){t.blur();E.onDismiss?.(t)}};const r={passive:true,capture:true,signal:a.signal};const i={passive:true,signal:a.signal};b.addEventListener('touchmove',s=>{if(o==='done')return;const t=s.touches[0];if(s.touches.length!==1||!t||t.identifier!==v){o='done';return}const i=t.clientX-m,e=t.clientY-g;const n=Math.abs(i),r=Math.abs(e);if(o==='none'){if(n<O&&r<O)return;if(r<=n){o='done';return}o='v'}if(e>=O){f();return}if(e<=-O){p=true;for(const[e,t]of u){if(e.scrollTop>t+N){f();return}}}},r);if(u.size>0){z.addEventListener('scroll',n=>{if(o==='done')return;const e=n.target;if(!e||!u.has(e))return;const t=u.get(e);if(o==='none')u.set(e,e.scrollTop);else if(p&&e.scrollTop>t+N)f()},r)}const d=()=>{queueMicrotask(()=>{if(j===a)k()})};b.addEventListener('touchend',d,r);b.addEventListener('touchcancel',d,r);b.addEventListener('touchend',k,i);b.addEventListener('touchcancel',k,i);w.addEventListener?.('blur',k,i);b.addEventListener('visibilitychange',()=>{if(b.hidden)k()},i)},{passive:true,capture:true,signal:x.signal});return()=>{x.abort()}}
 const f=['hidden','data-pane-inactive','data-detail-hidden'];
 const o=new WeakMap();
 const i=new WeakMap();
-function F(e){if(!e)
-return false;if(e.hidden||e.hasAttribute?.('hidden'))
-return true;if(e.getAttribute?.('data-pane-inactive')==='true')
-return true;return e.tagName!=='IMP-SPLIT'&&e.getAttribute?.('data-detail-hidden')==='true'}
-function T(t){for(let e=t;e;e=e.parentElement){if(F(e))
-return true}
-return false}
-function u(o,e){const i=[];const s=new Set();for(const r of e){const t=r;const n=Boolean(t.firstChild)&&typeof t.contains==='function';for(const e of o.subs){if(s.has(e))
-continue;if(r===e.host||(n&&t.contains(e.host))){s.add(e);i.push(e);}}}
-if(i.length>1){i.sort((a,b)=>{if(a.host===b.host||typeof a.host.compareDocumentPosition!=='function')
-return 0;const e=a.host.compareDocumentPosition(b.host);return e&2?1:e&4?-1:0});}
-for(const e of i){if(o.subs.has(e))
-e.sync();}}
-function Q(i,s){const n=i.ownerDocument;if(!n)
-return()=>{};let r=o.get(n);if(!r){const t=new Set();let e=null;if(n.documentElement&&typeof MutationObserver==='function'){e=new MutationObserver((t)=>{const e=new Set();for(const r of t){const t=r.target;if(r.attributeName==='data-detail-hidden'&&t.tagName==='IMP-SPLIT')
-continue;e.add(t);}
-if(e.size&&r)
-u(r,e);});e.observe(n.documentElement,{attributes: true,subtree: true,attributeFilter: f});}
-r={subs: t,mo: e};o.set(n,r);}
-const e=r;const t={host: i,sync: s};e.subs.add(t);return()=>{if(!e.subs.delete(t)||e.subs.size>0)
-return;if(o.get(n)===e)
-o.delete(n);e.mo?.disconnect();}}
-function Z(r){const e=F(r)||r.getAttribute?.('data-slide-state')==='exiting';if(e){if(!i.has(r)){i.set(r,{ownedInert: !(r.inert||r.hasAttribute?.('inert')),prevAria: r.getAttribute?.('aria-hidden')??null});}
-const e=r.ownerDocument?.activeElement;if(e&&(e===r||r.contains?.(e)))
-e.blur?.();if(!r.inert)
-r.inert=true;if(r.getAttribute?.('aria-hidden')!=='true')
-r.setAttribute('aria-hidden','true');}else{const e=i.get(r);if(e){i.delete(r);if(e.ownedInert&&!r.hasAttribute?.('data-offscreen')&&!r.hasAttribute?.('data-collapsed')){r.inert=false;r.removeAttribute?.('inert');}
-if(e.prevAria===null)
-r.removeAttribute?.('aria-hidden');else r.setAttribute('aria-hidden',e.prevAria);}}
-const t=r.ownerDocument;const n=t?o.get(t):undefined;if(n)
-u(n,[r]);return e}
-function z(e,i=false){const t=i?e.contentBoxSize?.[0]:e.borderBoxSize?.[0];if(t)
-return t.inlineSize<=0||t.blockSize<=0;const n=e.contentRect;if(n)
-return n.width<=0||n.height<=0;const r=e.borderBoxSize?.[0];return Boolean(r&&(r.inlineSize<=0||r.blockSize<=0));}
-function L(m,g,v={}){const r=v.probe;const n=new Map();const u=new Set();let s=T(m);let i=false;let a=false;let o=false;const f=(t,o)=>{if(!e||u.has(t))
-return;u.add(t);if(o)
-e.observe(t,o);else e.observe(t);};const c=(t)=>{if(!u.delete(t))
-return;if(e&&typeof e.unobserve==='function')
-e.unobserve(t);};const h=()=>{if(!e||o||s)
-return;if(i){if(r&&n.has(r))
-f(r,n.get(r));return}
-for(const[t,o]of n)
-f(t,o);};const p=()=>{if(!e)
-return;u.clear();e.disconnect();};const l=()=>{if(o)
-return;const e=T(m);if(e===s)
-return;s=e;i=false;if(e){p();v.onHide?.();}else{a=true;try{v.onResume?.();}finally{a=false}
-h();}};const e=typeof ResizeObserver==='function'?new ResizeObserver((e)=>{if(o)
-return;if(s||T(m)){l();return}
-const t=Array.isArray(e)?e:[];let n=false;if(t.length>0){const e=r?t.find((e)=>e.target===r):undefined;if(e){if(z(e,true)){if(!i){i=true;for(const t of[...u])
-if(t!==r)
-c(t);v.onHide?.();}
-return}
-if(i){i=false;n=true}}else if(i||t.every((e)=>z(e))){return}}
-g(t);if(n)
-h();}):null;const d=Q(m,l);const t=()=>{if(o)
-return;o=true;v.signal?.removeEventListener('abort',t);n.clear();p();d();};if(v.signal){if(v.signal.aborted)
-t();else v.signal.addEventListener('abort',t,{once: true});}
-return{get paused(){return s},observe(e,t){if(o)
-return;n.set(e,t);if(!s&&!a&&(!i||e===r))
-f(e,t);},unobserve(e){n.delete(e);c(e);},sync: l,disconnect: t}}
-function ue(y,b,w){const l=w.signal;let a=T(y)||y.clientHeight<=0;let u=a?0:y.scrollTop;let d=-1;let v=-1;let f=null;let e=null;let p=false;const i=()=>{if(e!==null&&typeof cancelAnimationFrame==='function')
-cancelAnimationFrame(e);e=null};const c=(r)=>{i();d=r.startIndex;v=r.endIndex;w.paint(r);};const m=()=>{const n=b.count;const s=Math.max(0,Math.min(d,n));const e=Math.max(s,Math.min(v,n));w.syncSpacers(s>0?b.offsetOf(s):0,Math.max(0,b.totalSize-(e<n?b.offsetOf(e):b.totalSize)));};const h=(i)=>{if(p||l.aborted)
-return;if(T(y)){a=true;return}
-const e=y.clientHeight;if(e<=0){a=true;return}
-const n=a;a=false;const t=y.scrollTop;if(n&&u>0&&t===0){b.setViewport(Math.min(u,Math.max(0,b.totalSize-e)),e);c(b.range());f=u;y.scrollTop=u;u=y.scrollTop;return}
-u=t;b.setViewport(t,e);const r=b.range();if(i||n||r.startIndex!==d||r.endIndex!==v)
-c(r);else w.syncSpacers(r.offsetBefore,r.offsetAfter);};const g=()=>{if(typeof requestAnimationFrame!=='function'){h(false);return}
-if(e===null)
-e=requestAnimationFrame(()=>{e=null;h(false);});};const t=L(y,(o)=>{if(p||l.aborted||w.isRendering())
-return;if(T(y)||y.clientHeight<=0){a=true;return}
-const e=o.some((e)=>e.target!==y);if(a){if(e){g();return}
-h(false);}
-let n=false;let s=false;let i=0;for(const e of o){if(e.target===y){s=true;continue}
-const k=w.keyOf(e.target);if(k===undefined)
-continue;const h=e.borderBoxSize?.[0]?.blockSize??e.target.offsetHeight;if(!Number.isFinite(h)||h<=0)
-continue;const t=b.indexOfKey(k);if(t>=0&&Math.abs(h-b.sizeOf(t))>0.5){i+=b.measureIndex(t,h);n=true}}
-if(!n&&!s)
-return;if(n){if(i>0){m();f=b.scrollOffset;y.scrollTop=f}else if(i<0){f=b.scrollOffset;y.scrollTop=f;m();}else{m();}}
-const t=y.clientHeight;u=y.scrollTop;b.setViewport(u,t);const r=b.range();if(r.startIndex!==d||r.endIndex!==v){if(e)
-g();else c(r);}},{probe: y,onHide: ()=>{i();a=true},onResume: ()=>{h(false);}});t.observe(y);y.addEventListener('scroll',()=>{if(p||l.aborted)
-return;if(T(y)||y.clientHeight<=0){a=true;return}
-const e=y.scrollTop;if(a){if(e===0&&u>0)
-return;a=false}
-if(f!==null){const t=f;f=null;if(Math.abs(e-t)<1){u=e;return}}
-h(false);},{passive: true,signal: l});const n=()=>{if(p)
-return;p=true;l.removeEventListener('abort',n);i();t.disconnect();};if(l.aborted)
-n();else l.addEventListener('abort',n,{once: true});return{observe: (e)=>t.observe(e,{box: 'border-box'}),unobserve: (e)=>t.unobserve(e),jump(t){u=Math.max(0,t);const e=T(y)?0:y.clientHeight;if(e<=0){a=true;b.setViewport(u,b.viewportSize);c(b.range());return}
-a=false;b.setViewport(u,e);c(b.range());f=u;y.scrollTop=u;u=y.scrollTop},rebuild(){const e=T(y)?0:y.clientHeight;if(e<=0){a=true;const e=b.viewportSize;u=Math.min(u,Math.max(0,b.totalSize-e));b.setViewport(u,e);c(b.range());return}
-h(true);},disconnect: n}}
-const _=4_000;
-function k(e,s){e.push(String(s.length),':',s);}
-function a(n,t){t.push('[',String(n.length),':');for(const e of n){if(!e||typeof e!=='object'){k(t,String(e));continue}
-const r=e;k(t,String(r['value']??''));k(t,String(r['label']??''));t.push(r['disabled']?'1':'0');if(Array.isArray(r['options']))
-a(r['options'],t);}
-t.push(']');}
-function E(u,o){const i=u.nodeType;if(i!==1){o.push('N',String(i),':');k(o,u.nodeValue??'');return}
-const n=u;const t=n.tagName;o.push('E');k(o,t);const r=n.attributes;o.push(String(r.length),':');for(let i=0;i<r.length;i++){const a=r[i];k(o,a.name);k(o,a.value);}
-const e=n;if((t==='INPUT'||t==='TEXTAREA'||t==='SELECT'||t.includes('-'))&&typeof e['value']==='string'){o.push('V');k(o,e['value']);}
-if(typeof e['checked']==='boolean')
-o.push(e['checked']?'C1':'C0');if(Array.isArray(e['options']))
-a(e['options'],o);const s=n.childNodes;o.push('(',String(s.length),':');for(let i=0;i<s.length;i++)
-E(s[i],o);o.push(')');}
-function ae(t){const{body: c,getScroller: e}=t;const w=t.deferMaxMs??_;const l=()=>e?.()??c;let p=null;let m='';let d=false;let o=null;let a=null;let f=null;let s=null;let v=null;const h=()=>{v=null;if(s!==null){clearTimeout(s);s=null}};const g=(t,e)=>e===t||(e!==null&&typeof e.nodeType==='number'&&typeof t.contains==='function'&&t.contains(e));const b=(s,o,u,i)=>{h();const e=l();const t=i?e.scrollTop:0;const r=Array.from(c.childNodes);const n=c.ownerDocument.createDocumentFragment();n.append(...Array.from(u.childNodes));c.append(n);for(const n of r)
-n.remove();p=s;m=o;if(i){if(e.scrollTop!==t)
-e.scrollTop=t}else{if(e.scrollTop!==0)
-e.scrollTop=0;if(c!==e&&c.scrollTop!==0)
-c.scrollTop=0}};const y=()=>{d=false;if(f!==null){clearTimeout(f);f=null}
-if(a){const g=a;a=null;g.abort();}};const u=()=>{y();if(!v||s!==null)
-return;s=setTimeout(()=>{s=null;const e=v;if(!e||d)
-return;const t=c.ownerDocument?.activeElement??null;if((t&&g(c,t)&&S(t))||c.querySelector('[role="combobox"][aria-expanded="true"]')!==null){h();return}
-b(e.key,e.sig,e.stage,p===e.key);},0);};return{bind(n){o?.abort();o=null;if(n.aborted)
-return;const r=c.ownerDocument;if(!r||typeof r.addEventListener!=='function')
-return;const i=r.defaultView;const e=(o=new AbortController());const t=()=>{y();h();if(o===e)
-o=null};e.signal.addEventListener('abort',t,{once: true});n.addEventListener('abort',()=>e.abort(),{once: true,signal: e.signal});r.addEventListener('touchstart',(n)=>{if(!g(c,n.target)&&!g(l(),n.target))
-return;if(s!==null){clearTimeout(s);s=null}
-y();d=true;f=setTimeout(u,w);const e=(a=new AbortController());const t={passive: true,capture: true,signal: e.signal};r.addEventListener('touchend',(e)=>{if(!e.touches?.length)
-u();},t);r.addEventListener('touchcancel',u,t);i?.addEventListener?.('blur',u,{passive: true,signal: e.signal});r.addEventListener('visibilitychange',()=>{if(r.hidden)
-u();},{passive: true,signal: e.signal});},{passive: true,capture: true,signal: e.signal});},commit(f,l){const e=c.ownerDocument.createElement('div');const u=e.querySelector.bind(e);const a=e.querySelectorAll.bind(e);let n=false;e.querySelector=((e)=>(n?c.querySelector(e):u(e)));e.querySelectorAll=((e)=>(n?c.querySelectorAll(e):a(e)));const o=l(e);n=true;const t=[];k(t,f.token??'');k(t,typeof o==='string'?o:'');const r=e.childNodes;t.push(String(r.length),':');for(let i=0;i<r.length;i++)
-E(r[i],t);const i=t.join('');const s=p===f.key;if(s&&m===i&&(c.firstChild!==null||e.firstChild===null)){h();return'noop'}
-if(s&&d&&!f.immediate){v={key: f.key,sig: i,stage: e};return'deferred'}
-b(f.key,i,e,s);return'applied'},reset(t=false){h();p=null;m='';if(!t)
-return;const e=l();if(e.scrollTop!==0)
-e.scrollTop=0;if(c!==e&&c.scrollTop!==0)
-c.scrollTop=0}}}
+function F(e){if(!e)return false;if(e.hidden||e.hasAttribute?.('hidden'))return true;if(e.getAttribute?.('data-pane-inactive')==='true')return true;return e.tagName!=='IMP-SPLIT'&&e.getAttribute?.('data-detail-hidden')==='true'}
+function T(t){for(let e=t;e;e=e.parentElement){if(F(e))return true}return false}
+function u(o,e){const i=[];const s=new Set();for(const r of e){const t=r;const n=Boolean(t.firstChild)&&typeof t.contains==='function';for(const e of o.subs){if(s.has(e))continue;if(r===e.host||(n&&t.contains(e.host))){s.add(e);i.push(e)}}}if(i.length>1){i.sort((a,b)=>{if(a.host===b.host||typeof a.host.compareDocumentPosition!=='function')return 0;const e=a.host.compareDocumentPosition(b.host);return e&2?1:e&4?-1:0})}for(const e of i){if(o.subs.has(e))e.sync()}}
+function Q(i,s){const n=i.ownerDocument;if(!n)return()=>{};let r=o.get(n);if(!r){const t=new Set();let e=null;if(n.documentElement&&typeof MutationObserver==='function'){e=new MutationObserver(t=>{const e=new Set();for(const r of t){const t=r.target;if(r.attributeName==='data-detail-hidden'&&t.tagName==='IMP-SPLIT')continue;e.add(t)}if(e.size&&r)u(r,e)});e.observe(n.documentElement,{attributes:true,subtree:true,attributeFilter:f})}r={subs:t,mo:e};o.set(n,r)}const e=r;const t={host:i,sync:s};e.subs.add(t);return()=>{if(!e.subs.delete(t)||e.subs.size>0)return;if(o.get(n)===e)o.delete(n);e.mo?.disconnect()}}
+function Z(r){const e=F(r)||r.getAttribute?.('data-slide-state')==='exiting';if(e){if(!i.has(r)){i.set(r,{ownedInert:!(r.inert||r.hasAttribute?.('inert')),prevAria:r.getAttribute?.('aria-hidden')??null})}const e=r.ownerDocument?.activeElement;if(e&&(e===r||r.contains?.(e)))e.blur?.();if(!r.inert)r.inert=true;if(r.getAttribute?.('aria-hidden')!=='true')r.setAttribute('aria-hidden','true')}else{const e=i.get(r);if(e){i.delete(r);if(e.ownedInert&&!r.hasAttribute?.('data-offscreen')&&!r.hasAttribute?.('data-collapsed')){r.inert=false;r.removeAttribute?.('inert')}if(e.prevAria===null)r.removeAttribute?.('aria-hidden');else r.setAttribute('aria-hidden',e.prevAria)}}const t=r.ownerDocument;const n=t?o.get(t):undefined;if(n)u(n,[r]);return e}
+function z(e,i=false){const t=i?e.contentBoxSize?.[0]:e.borderBoxSize?.[0];if(t)return t.inlineSize<=0||t.blockSize<=0;const n=e.contentRect;if(n)return n.width<=0||n.height<=0;const r=e.borderBoxSize?.[0];return Boolean(r&&(r.inlineSize<=0||r.blockSize<=0))}
+function L(m,g,v={}){const r=v.probe;const n=new Map();const u=new Set();let s=T(m);let i=false;let a=false;let o=false;const f=(t,o)=>{if(!e||u.has(t))return;u.add(t);if(o)e.observe(t,o);else e.observe(t)};const c=t=>{if(!u.delete(t))return;if(e&&typeof e.unobserve==='function')e.unobserve(t)};const h=()=>{if(!e||o||s)return;if(i){if(r&&n.has(r))f(r,n.get(r));return}for(const[t,o]of n)f(t,o)};const p=()=>{if(!e)return;u.clear();e.disconnect()};const l=()=>{if(o)return;const e=T(m);if(e===s)return;s=e;i=false;if(e){p();v.onHide?.()}else{a=true;try{v.onResume?.()}finally{a=false}h()}};const e=typeof ResizeObserver==='function'?new ResizeObserver(e=>{if(o)return;if(s||T(m)){l();return}const t=Array.isArray(e)?e:[];let n=false;if(t.length>0){const e=r?t.find(e=>e.target===r):undefined;if(e){if(z(e,true)){if(!i){i=true;for(const t of[...u])if(t!==r)c(t);v.onHide?.()}return}if(i){i=false;n=true}}else if(i||t.every(e=>z(e))){return}}g(t);if(n)h()}):null;const d=Q(m,l);const t=()=>{if(o)return;o=true;v.signal?.removeEventListener('abort',t);n.clear();p();d()};if(v.signal){if(v.signal.aborted)t();else v.signal.addEventListener('abort',t,{once:true})}return{get paused(){return s},observe(e,t){if(o)return;n.set(e,t);if(!s&&!a&&(!i||e===r))f(e,t)},unobserve(e){n.delete(e);c(e)},sync:l,disconnect:t}}
+function ue(y,b,w){const l=w.signal;let a=T(y)||y.clientHeight<=0;let u=a?0:y.scrollTop;let d=-1;let v=-1;let f=null;let e=null;let p=false;const i=()=>{if(e!==null&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(e);e=null};const c=r=>{i();d=r.startIndex;v=r.endIndex;w.paint(r)};const m=()=>{const n=b.count;const s=Math.max(0,Math.min(d,n));const e=Math.max(s,Math.min(v,n));w.syncSpacers(s>0?b.offsetOf(s):0,Math.max(0,b.totalSize-(e<n?b.offsetOf(e):b.totalSize)))};const h=i=>{if(p||l.aborted)return;if(T(y)){a=true;return}const e=y.clientHeight;if(e<=0){a=true;return}const n=a;a=false;const t=y.scrollTop;if(n&&u>0&&t===0){b.setViewport(Math.min(u,Math.max(0,b.totalSize-e)),e);c(b.range());f=u;y.scrollTop=u;u=y.scrollTop;return}u=t;b.setViewport(t,e);const r=b.range();if(i||n||r.startIndex!==d||r.endIndex!==v)c(r);else w.syncSpacers(r.offsetBefore,r.offsetAfter)};const g=()=>{if(typeof requestAnimationFrame!=='function'){h(false);return}if(e===null)e=requestAnimationFrame(()=>{e=null;h(false)})};const t=L(y,o=>{if(p||l.aborted||w.isRendering())return;if(T(y)||y.clientHeight<=0){a=true;return}const e=o.some(e=>e.target!==y);if(a){if(e){g();return}h(false)}let n=false;let s=false;let i=0;for(const e of o){if(e.target===y){s=true;continue}const k=w.keyOf(e.target);if(k===undefined)continue;const h=e.borderBoxSize?.[0]?.blockSize??e.target.offsetHeight;if(!Number.isFinite(h)||h<=0)continue;const t=b.indexOfKey(k);if(t>=0&&Math.abs(h-b.sizeOf(t))>0.5){i+=b.measureIndex(t,h);n=true}}if(!n&&!s)return;if(n){if(i>0){m();f=b.scrollOffset;y.scrollTop=f}else if(i<0){f=b.scrollOffset;y.scrollTop=f;m()}else{m()}}const t=y.clientHeight;u=y.scrollTop;b.setViewport(u,t);const r=b.range();if(r.startIndex!==d||r.endIndex!==v){if(e)g();else c(r)}},{probe:y,onHide:()=>{i();a=true},onResume:()=>{h(false)}});t.observe(y);y.addEventListener('scroll',()=>{if(p||l.aborted)return;if(T(y)||y.clientHeight<=0){a=true;return}const e=y.scrollTop;if(a){if(e===0&&u>0)return;a=false}if(f!==null){const t=f;f=null;if(Math.abs(e-t)<1){u=e;return}}h(false)},{passive:true,signal:l});const n=()=>{if(p)return;p=true;l.removeEventListener('abort',n);i();t.disconnect()};if(l.aborted)n();else l.addEventListener('abort',n,{once:true});return{observe:e=>t.observe(e,{box:'border-box'}),unobserve:e=>t.unobserve(e),jump(t){u=Math.max(0,t);const e=T(y)?0:y.clientHeight;if(e<=0){a=true;b.setViewport(u,b.viewportSize);c(b.range());return}a=false;b.setViewport(u,e);c(b.range());f=u;y.scrollTop=u;u=y.scrollTop},rebuild(){const e=T(y)?0:y.clientHeight;if(e<=0){a=true;const e=b.viewportSize;u=Math.min(u,Math.max(0,b.totalSize-e));b.setViewport(u,e);c(b.range());return}h(true)},disconnect:n}}
+const _=4000;
+function k(e,s){e.push(String(s.length),':',s)}
+function a(n,t){t.push('[',String(n.length),':');for(const e of n){if(!e||typeof e!=='object'){k(t,String(e));continue}const r=e;k(t,String(r.value??''));k(t,String(r.label??''));t.push(r.disabled?'1':'0');if(Array.isArray(r.options))a(r.options,t)}t.push(']')}
+function E(u,o){const i=u.nodeType;if(i!==1){o.push('N',String(i),':');k(o,u.nodeValue??'');return}const n=u;const t=n.tagName;o.push('E');k(o,t);const r=n.attributes;o.push(String(r.length),':');for(let i=0;i<r.length;i++){const a=r[i];k(o,a.name);k(o,a.value)}const e=n;if((t==='INPUT'||t==='TEXTAREA'||t==='SELECT'||t.includes('-'))&&typeof e.value==='string'){o.push('V');k(o,e.value)}if(typeof e.checked==='boolean')o.push(e.checked?'C1':'C0');if(Array.isArray(e.options))a(e.options,o);const s=n.childNodes;o.push('(',String(s.length),':');for(let i=0;i<s.length;i++)E(s[i],o);o.push(')')}
+function ae(t){const{body:c,getScroller:e}=t;const w=t.deferMaxMs??_;const l=()=>e?.()??c;let p=null;let m='';let d=false;let o=null;let a=null;let f=null;let s=null;let v=null;const h=()=>{v=null;if(s!==null){clearTimeout(s);s=null}};const g=(t,e)=>e===t||(e!==null&&typeof e.nodeType==='number'&&typeof t.contains==='function'&&t.contains(e));const b=(s,o,u,i)=>{h();const e=l();const t=i?e.scrollTop:0;const r=Array.from(c.childNodes);const n=c.ownerDocument.createDocumentFragment();n.append(...Array.from(u.childNodes));c.append(n);for(const n of r)n.remove();p=s;m=o;if(i){if(e.scrollTop!==t)e.scrollTop=t}else{if(e.scrollTop!==0)e.scrollTop=0;if(c!==e&&c.scrollTop!==0)c.scrollTop=0}};const y=()=>{d=false;if(f!==null){clearTimeout(f);f=null}if(a){const g=a;a=null;g.abort()}};const u=()=>{y();if(!v||s!==null)return;s=setTimeout(()=>{s=null;const e=v;if(!e||d)return;const t=c.ownerDocument?.activeElement??null;if((t&&g(c,t)&&S(t))||c.querySelector('[role="combobox"][aria-expanded="true"]')!==null){h();return}b(e.key,e.sig,e.stage,p===e.key)},0)};return{bind(n){o?.abort();o=null;if(n.aborted)return;const r=c.ownerDocument;if(!r||typeof r.addEventListener!=='function')return;const i=r.defaultView;const e=(o=new AbortController());const t=()=>{y();h();if(o===e)o=null};e.signal.addEventListener('abort',t,{once:true});n.addEventListener('abort',()=>e.abort(),{once:true,signal:e.signal});r.addEventListener('touchstart',n=>{if(!g(c,n.target)&&!g(l(),n.target))return;if(s!==null){clearTimeout(s);s=null}y();d=true;f=setTimeout(u,w);const e=(a=new AbortController());const t={passive:true,capture:true,signal:e.signal};r.addEventListener('touchend',e=>{if(!e.touches?.length)u()},t);r.addEventListener('touchcancel',u,t);i?.addEventListener?.('blur',u,{passive:true,signal:e.signal});r.addEventListener('visibilitychange',()=>{if(r.hidden)u()},{passive:true,signal:e.signal})},{passive:true,capture:true,signal:e.signal})},commit(f,l){const e=c.ownerDocument.createElement('div');const u=e.querySelector.bind(e);const a=e.querySelectorAll.bind(e);let n=false;e.querySelector=(e=>(n?c.querySelector(e):u(e)));e.querySelectorAll=(e=>(n?c.querySelectorAll(e):a(e)));const o=l(e);n=true;const t=[];k(t,f.token??'');k(t,typeof o==='string'?o:'');const r=e.childNodes;t.push(String(r.length),':');for(let i=0;i<r.length;i++)E(r[i],t);const i=t.join('');const s=p===f.key;if(s&&m===i&&(c.firstChild!==null||e.firstChild===null)){h();return'noop'}if(s&&d&&!f.immediate){v={key:f.key,sig:i,stage:e};return'deferred'}b(f.key,i,e,s);return'applied'},reset(t=false){h();p=null;m='';if(!t)return;const e=l();if(e.scrollTop!==0)e.scrollTop=0;if(c!==e&&c.scrollTop!==0)c.scrollTop=0}}}
 const $=175;
 const ee=125;
 const t=Symbol.for('imp.overlay.escSeq');
 const l=Symbol.for('imp.overlay.scrollLock');
 const h='input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,iframe,imp-frame,[data-no-edge-swipe]';
-function fe(d,e){const m=((globalThis[l])??=new WeakMap());const c=m.get(d),h=d.documentElement;if(e){if(c)
-c.n++;else m.set(d,{n: 1,ov: h.style.overflow});h.style.overflow='hidden'}else if(c&&--c.n<=0){h.style.overflow=c.ov;m.delete(d);}}
-function te(e){const d=e.closest?.('[dir]')?.getAttribute('dir')?.toLowerCase();return d==='rtl'||(d!=='ltr'&&e.ownerDocument?.defaultView?.getComputedStyle?.(e).direction==='rtl');}
-function le(){let v=false;const s=new Set();return{get value(){return v},peek: ()=>v,set(n){if(v!==n){v=n;s.forEach((f)=>f(v));}},subscribe(f){s.add(f);return()=>{s.delete(f);}}}}
-function ce(e,t){const r=e;for(const k of t)
-if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}}
+function fe(d,e){const m=((globalThis[l])??=new WeakMap());const c=m.get(d),h=d.documentElement;if(e){if(c)c.n++;else m.set(d,{n:1,ov:h.style.overflow});h.style.overflow='hidden'}else if(c&&--c.n<=0){h.style.overflow=c.ov;m.delete(d)}}
+function te(e){const d=e.closest?.('[dir]')?.getAttribute('dir')?.toLowerCase();return d==='rtl'||(d!=='ltr'&&e.ownerDocument?.defaultView?.getComputedStyle?.(e).direction==='rtl')}
+function le(){let v=false;const s=new Set();return{get value(){return v},peek:()=>v,set(n){if(v!==n){v=n;s.forEach(f=>f(v))}},subscribe(f){s.add(f);return()=>{s.delete(f)}}}}
+function ce(e,t){const r=e;for(const k of t)if(Object.prototype.hasOwnProperty.call(r,k)){const v=r[k];delete r[k];r[k]=v}}
 const p='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-const d=(e)=>{try{if(e.showPopover&&!e.matches(':popover-open'))
-e.showPopover();}catch{}};
-const v=(e)=>{try{if(e.hidePopover&&e.matches(':popover-open'))
-e.hidePopover();}catch{}};
-const m=(e)=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
-const he=(e)=>{const g=globalThis;e.dataset['impEsc']=String((g[t]=(g[t]??0)+1));};
-const pe=(r)=>!e(r)&&!Array.from(r.ownerDocument.querySelectorAll('[data-imp-esc]')).some((p)=>p!==r&&!e(p)&&Number(p.dataset['impEsc'])>Number(r.dataset['impEsc']));
-function de(r,i){if(!i||typeof i!=='object'||i.nodeType!==1)
-return false;const e=i;const t=typeof e.closest==='function'?e.closest(h):null;if(t&&t!==r&&(typeof r.contains!=='function'||r.contains(t)))
-return true;const n=r.ownerDocument?.defaultView;for(let t=e;t&&t!==r;t=t.parentElement){const e=t.scrollWidth>t.clientWidth+1&&n?n.getComputedStyle(t).overflowX:'';if(e==='auto'||e==='scroll')
-return true}
-return false}
+const d=e=>{try{if(e.showPopover&&!e.matches(':popover-open'))e.showPopover()}catch{}};
+const v=e=>{try{if(e.hidePopover&&e.matches(':popover-open'))e.hidePopover()}catch{}};
+const m=e=>e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
+const he=e=>{const g=globalThis;e.dataset.impEsc=String((g[t]=(g[t]??0)+1))};
+const pe=r=>!e(r)&&!Array.from(r.ownerDocument.querySelectorAll('[data-imp-esc]')).some(p=>p!==r&&!e(p)&&Number(p.dataset.impEsc)>Number(r.dataset.impEsc));
+function de(r,i){if(!i||typeof i!=='object'||i.nodeType!==1)return false;const e=i;const t=typeof e.closest==='function'?e.closest(h):null;if(t&&t!==r&&(typeof r.contains!=='function'||r.contains(t)))return true;const n=r.ownerDocument?.defaultView;for(let t=e;t&&t!==r;t=t.parentElement){const e=t.scrollWidth>t.clientWidth+1&&n?n.getComputedStyle(t).overflowX:'';if(e==='auto'||e==='scroll')return true}return false}
 const g=new WeakMap();
-const b=(e)=>{if(typeof e.setAttribute==='function')
-Z(e);};
-const C=(t,r)=>{const e=t.style;if(!e)
-return;e.removeProperty('--_slide-sz');if(r.hadGrid){if(!e.gridColumn)
-e.gridColumn=r.gc;if(!e.gridRow)
-e.gridRow=r.gr;r.hadGrid=false}};
-const w=(e,r)=>{g.delete(e);r.tok++;r.off?.();r.off=null;delete e.dataset['slideState'];if(r.prevSide===undefined)
-delete e.dataset['slideSide'];else e.dataset['slideSide']=r.prevSide;C(e,r);};
-function ne(t,n=false){const r=g.get(t);if(!r)
-return;const e=n?r.onSettled:undefined;w(t,r);r.sp.stop();e?.();b(t);}
-function ve(p,d,m,v){const e=p.style,n=v?.signal,i=v?.side??p.dataset['slideSide']??'end';const s=Boolean(v?.instant||n?.aborted||!p.isConnected||!e||typeof p.animate!=='function'||P()||D(p));let r=g.get(p);const o=(t)=>{t.off?.();t.off=null;if(!n)
-return;const e=()=>ne(p,false);n.addEventListener('abort',e,{once: true});t.off=()=>n.removeEventListener('abort',e);};if(r&&!s&&r.open===d&&r.side===i){if(v?.onSettled)
-r.onSettled=v.onSettled;if(n)
-o(r);return true}
-const l=i==='top'||i==='bottom';const u=d?0:100;const a=Boolean(r&&Math.abs(r.sp.value.peek()-u)<=0.01&&Math.abs(r.sp.velocity())<=0.001);const f=d||s||a?0:(v?.sizePx??(l?p.offsetHeight:p.offsetWidth));if(s||a||(!d&&!(f>0))){if(r){w(p,r);r.sp.stop();}
-v?.onSettled?.();b(p);return false}
-if(!r){const n={sp: null,open: d,side: i,prevSide: p.dataset['slideSide'],gc: '',gr: '',hadGrid: false,tok: 0,onSettled: v?.onSettled,off: null};n.sp=spring(d?100:0,{preset: 'snappy',root: p,effects: ()=>{const s=n.side,e=s==='top'||s==='bottom';const t=e?(s==='bottom'?1:-1):(s==='end'?1:-1)*(te(p)?-1:1);return[{element: p,transform: (v)=>{const n=Math.round(v*100)/100,d=n?t*n:0;return m(e?0:d,e?d:0);}}]}});g.set(p,(r=n));}
-const t=r,c=++t.tok;t.open=d;t.side=i;t.onSettled=v?.onSettled;p.dataset['slideSide']=i;p.dataset['slideState']=d?'entering':'exiting';if(d)
-C(p,t);else{if(!t.hadGrid){t.gc=e.gridColumn;t.gr=e.gridRow;t.hadGrid=true}
-e.gridColumn=e.gridRow='';e.setProperty('--_slide-sz',`${Math.round(f)}px`);}
-b(p);o(t);const h=()=>{if(g.get(p)!==t||t.tok!==c)
-return;const e=t.onSettled;w(p,t);e?.();b(p);};void t.sp.retarget(u,{durationMs: d?$:ee}).then(h);return true}
+const b=e=>{if(typeof e.setAttribute==='function')Z(e)};
+const C=(t,r)=>{const e=t.style;if(!e)return;e.removeProperty('--_slide-sz');if(r.hadGrid){if(!e.gridColumn)e.gridColumn=r.gc;if(!e.gridRow)e.gridRow=r.gr;r.hadGrid=false}};
+const w=(e,r)=>{g.delete(e);r.tok++;r.off?.();r.off=null;delete e.dataset.slideState;if(r.prevSide===undefined)delete e.dataset.slideSide;else e.dataset.slideSide=r.prevSide;C(e,r)};
+function ne(t,n=false){const r=g.get(t);if(!r)return;const e=n?r.onSettled:undefined;w(t,r);r.sp.stop();e?.();b(t)}
+function ve(p,d,m,v){const e=p.style,n=v?.signal,i=v?.side??p.dataset.slideSide??'end';const s=Boolean(v?.instant||n?.aborted||!p.isConnected||!e||typeof p.animate!=='function'||P()||D(p));let r=g.get(p);const o=t=>{t.off?.();t.off=null;if(!n)return;const e=()=>ne(p,false);n.addEventListener('abort',e,{once:true});t.off=()=>n.removeEventListener('abort',e)};if(r&&!s&&r.open===d&&r.side===i){if(v?.onSettled)r.onSettled=v.onSettled;if(n)o(r);return true}const l=i==='top'||i==='bottom';const u=d?0:100;const a=Boolean(r&&Math.abs(r.sp.value.peek()-u)<=0.01&&Math.abs(r.sp.velocity())<=0.001);const f=d||s||a?0:(v?.sizePx??(l?p.offsetHeight:p.offsetWidth));if(s||a||(!d&&!(f>0))){if(r){w(p,r);r.sp.stop()}v?.onSettled?.();b(p);return false}if(!r){const n={sp:null,open:d,side:i,prevSide:p.dataset.slideSide,gc:'',gr:'',hadGrid:false,tok:0,onSettled:v?.onSettled,off:null};n.sp=spring(d?100:0,{preset:'snappy',root:p,effects:()=>{const s=n.side,e=s==='top'||s==='bottom';const t=e?(s==='bottom'?1:-1):(s==='end'?1:-1)*(te(p)?-1:1);return[{element:p,transform:v=>{const n=Math.round(v*100)/100,d=n?t*n:0;return m(e?0:d,e?d:0)}}]}});g.set(p,(r=n))}const t=r,c=++t.tok;t.open=d;t.side=i;t.onSettled=v?.onSettled;p.dataset.slideSide=i;p.dataset.slideState=d?'entering':'exiting';if(d)C(p,t);else{if(!t.hadGrid){t.gc=e.gridColumn;t.gr=e.gridRow;t.hadGrid=true}e.gridColumn=e.gridRow='';e.setProperty('--_slide-sz',`${Math.round(f)}px`)}b(p);o(t);const h=()=>{if(g.get(p)!==t||t.tok!==c)return;const e=t.onSettled;w(p,t);e?.();b(p)};void t.sp.retarget(u,{durationMs:d?$:ee}).then(h);return true}
 export{j as KB_INSET_THRESHOLD_PX,V as LAYOUT_KB_THRESHOLD_PX,U as isMobileKeyboardViewport,A as isKeyboardFocusTarget,B as readVisualViewportInsets,re as syncKeyboardScroll,ie as attachKeyboardScrollAnchor,O as KB_DISMISS_SLOP_PX,R as KB_DISMISS_EDGE_PX,se as isKeyboardDismissActive,oe as attachKeyboardScrollDismiss,F as isSelfInactivePane,T as isInInactivePane,Z as syncPaneContainment,L as createVisibleResizeObserver,ue as attachVisibleListVirtualizer,ae as createStableScrollBody,$ as PANE_ENTER_MS,ee as PANE_EXIT_MS,t as OVERLAY_ESC_SEQ,fe as setOverlayScrollLock,te as isRtl,le as createBoolSignal,ce as upgradeProps,p as TAB_SEL,d as topOn,v as topOff,m as isEsc,he as stampEsc,pe as isTopEsc,de as isInHorizontalScroller,ne as cancelPaneSlide,ve as runPaneSlide};

@@ -248,7 +248,7 @@ fn register_server_and_prompt_tools(
             move |args: McpRefreshArgs, _inp| {
                 let mgr = Arc::clone(&mgr_refresh);
                 async move {
-                    let snaps = mgr.refresh(args.server.as_deref()).await?;
+                    let snaps = Box::pin(mgr.refresh(args.server.as_deref())).await?;
                     let text = serde_json::to_string_pretty(&snaps).map_err(|e| e.to_string())?;
                     let mut out = Output::text(text);
                     out.emit.push(impromptu_core::Event::new(
@@ -316,7 +316,12 @@ fn register_resource_tools(builder: PluginBuilder, manager: &Arc<McpManager>) ->
             DoorClass::Read,
             move |args: McpReadResourceArgs, _inp| {
                 let mgr = Arc::clone(&mgr_read_res);
-                async move { Ok(Output::text(mgr.read_resource(&args.server, &args.uri).await?)) }
+                async move {
+                    Ok(mgr
+                        .read_resource_output(&args.server, &args.uri)
+                        .await?
+                        .into_output())
+                }
             },
         )
         .tool_typed(
@@ -380,7 +385,12 @@ fn resolve_dynamic_mcp_tool(manager: &Arc<McpManager>, tool_name: &str) -> Optio
             move |inp| {
                 let mgr = Arc::clone(&mgr_call);
                 let tool = name_owned.clone();
-                async move { Ok(Output::text(mgr.call_tool(&tool, inp.event.payload).await?)) }
+                async move {
+                    Ok(mgr
+                        .call_tool_output(&tool, inp.event.payload)
+                        .await?
+                        .into_output())
+                }
             },
         ),
         door,

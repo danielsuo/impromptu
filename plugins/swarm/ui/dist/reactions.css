@@ -237,25 +237,17 @@
     }
   }
 
-  .swarm-rx-scrim {
-    position: fixed;
-    inset: 0;
-    background: var(--imp-scrim);
-    z-index: var(--imp-z-sheet);
-  }
-
   @scope (.swarm-rx-bar) {
-    :scope {
+    :scope:not([hidden]) {
       display: inline-flex;
       align-items: center;
       gap: var(--imp-space-0h);
       padding: var(--imp-space-1);
-      border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-full);
-      box-shadow: var(--imp-shadow-2);
-      z-index: var(--imp-z-float);
       max-inline-size: calc(100dvi - var(--imp-space-4));
       overflow: hidden;
+      scrollbar-gutter: auto;
+      transition-duration: var(--imp-duration-normal);
     }
 
     button {
@@ -305,40 +297,38 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+
+    @media (any-pointer: coarse) {
+      button {
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+      }
+    }
   }
 
   @scope (.swarm-rx-picker) {
-    :scope {
+    :scope:not([hidden]) {
       display: flex;
       flex-direction: column;
+      gap: 0;
+      padding: 0;
+      overflow: hidden;
+      scrollbar-gutter: auto;
+    }
+
+    :scope[data-mode='popover'] {
       inline-size: min(20.5rem, 100dvi - var(--imp-space-4));
       block-size: min(22.5rem, 100dvh - var(--imp-space-4));
-      border: var(--imp-border-width) solid var(--imp-border);
-      border-radius: var(--imp-radius-lg);
       box-shadow: var(--imp-shadow-3);
-      overflow: hidden;
-      z-index: var(--imp-z-sheet);
+      transition-duration: var(--imp-duration-normal);
     }
 
     :scope[data-mode='sheet'] {
-      position: fixed;
-      inset: auto 0 var(--imp-inset-kb, 0px);
-      inline-size: 100%;
-      max-inline-size: 100%;
-      block-size: min(62dvh, 25rem);
-      border-width: var(--imp-border-width) 0 0;
-      border-radius: var(--imp-radius-lg) var(--imp-radius-lg) 0 0;
-      padding-block-end: var(--imp-inset-bottom, 0px);
+      transition-duration: 0ms;
     }
 
-    .swarm-rx-handle {
-      flex: none;
-      inline-size: 2.25rem;
-      block-size: .25rem;
-      margin: var(--imp-space-2) auto 0;
-      border-radius: var(--imp-radius-full);
-      background: var(--imp-border-strong);
-      opacity: .45;
+    .imp-sheet-head {
+      padding-inline: var(--imp-space-3) var(--imp-space-1);
     }
 
     .swarm-rx-picker-head {
@@ -381,7 +371,7 @@
       font-size: var(--imp-fs-sm);
     }
 
-    button {
+    button:where([class^='swarm-rx-']) {
       flex: none;
       min-inline-size: 0;
       min-block-size: 0;
@@ -393,7 +383,7 @@
       font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
     }
 
-    button:hover {
+    button:where([class^='swarm-rx-']):hover {
       background: var(--imp-state-hover);
     }
 
@@ -535,6 +525,23 @@
       font-size: var(--imp-fs-2xs);
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    @media (any-pointer: coarse) {
+      label {
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .swarm-rx-tone-btn,
+      .swarm-rx-tone-opt,
+      .swarm-rx-tab {
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+      }
+
+      .swarm-rx-grid {
+        grid-template-columns: repeat(auto-fill, minmax(var(--imp-touch-min), 1fr));
+      }
     }
   }
 

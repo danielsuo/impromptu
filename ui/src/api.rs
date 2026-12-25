@@ -477,7 +477,12 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
     let mvp_mw = || axum::middleware::from_fn_with_state(state.clone(), invalidate_mvp_on_write);
     let catalog_writes = Router::new()
         .route("/api/config", get(handle_get_config).post(handle_post_config).put(handle_post_config))
-        .route("/api/settings", get(handle_get_settings).patch(handle_patch_settings))
+        .route(
+            "/api/settings",
+            get(handle_get_settings)
+                .patch(handle_patch_settings)
+                .layer(axum::middleware::from_fn(crate::config::redact_settings_response_mw)),
+        )
         .route("/api/skills/paths", get(handle_get_skill_paths).post(handle_post_skill_paths).delete(handle_delete_skill_path))
         .route("/api/skills/paths/toggle", post(handle_post_skill_path_toggle))
         .route("/api/plugins", get(handle_get_plugins).post(handle_post_plugins))
@@ -507,7 +512,11 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/boot", get(crate::api_boot::handle_get_boot))
         .route("/api/state", get(handle_get_state))
         .route("/api/config/schema", get(handle_get_config_schema))
-        .route("/api/settings/raw", get(handle_get_settings_raw))
+        .route(
+            "/api/settings/raw",
+            get(handle_get_settings_raw)
+                .layer(axum::middleware::from_fn(crate::config::redact_settings_response_mw)),
+        )
         .route("/api/inspect", get(handle_get_inspect))
         .route("/api/inspect/dry-run", post(handle_post_inspect_dry_run))
         .route("/api/inspect/scratch", post(handle_post_inspect_scratch))
@@ -537,6 +546,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/usage/series", get(handle_get_usage_series))
         .route("/api/usage/events", get(handle_get_usage_events))
         .merge(flywheel_routes())
+        .merge(crate::brief_rpc::brief_routes())
         .merge(crate::diff_rpc::diff_routes())
         .merge(crate::views_rpc::views_routes())
         .route("/api/commit", post(handle_post_commit))

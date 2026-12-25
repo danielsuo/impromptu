@@ -197,6 +197,7 @@ read = [
     "swarm.wake.cursor.*",
     "swarm.waiting.aod.*",
     "swarm.attention.*",
+    "swarm.brief.*",
     "swarm.spare_quota.*",
 ]
 write = [
@@ -205,6 +206,7 @@ write = [
     "swarm.wake.cursor.*",
     "swarm.waiting.aod.*",
     "swarm.attention.*",
+    "swarm.brief.*",
     "swarm.spare_quota.*",
 ]
 

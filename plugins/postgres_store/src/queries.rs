@@ -2,6 +2,33 @@
 
 use super::*;
 
+pub(crate) async fn read_active_nodes_page(
+    driver: &dyn PgDriver,
+    pg_schema: &str,
+    scope: &str,
+    after_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Node>, String> {
+    let cap = i64::try_from(limit.clamp(1, 5000)).unwrap_or(5000);
+    let nodes_tbl = qualify_table(pg_schema, "nodes")?;
+    let mut sql = format!(
+        "SELECT id, tags, owner, body, version, updated_at, deleted \
+         FROM {nodes_tbl} WHERE scope = $1 AND NOT deleted"
+    );
+    let mut params = vec![PgValue::text(scope)];
+    if let Some(cur) = after_id {
+        params.push(PgValue::text(cur));
+        sql.push_str(&format!(" AND id COLLATE \"C\" > ${}", params.len()));
+    }
+    params.push(PgValue::int64(cap));
+    sql.push_str(&format!(
+        " ORDER BY id COLLATE \"C\" ASC LIMIT ${}",
+        params.len()
+    ));
+    let rows = driver.query(&sql, &params).await.map_err(String::from)?;
+    rows.iter().map(row_to_node).collect()
+}
+
 pub(crate) async fn read_single_tx(
     tx: &mut dyn PgTx,
     pg_schema: &str,

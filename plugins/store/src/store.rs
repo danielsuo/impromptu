@@ -400,6 +400,13 @@ impl Store {
     ) -> Result<ScratchCommitResponse, String> {
         self.backend.simulate_scratch_empty(known_tables, req)
     }
+    /// Executes a bounded, cursor-paginated read-only export query (`store/export`).
+    pub fn export(
+        &self,
+        req: crate::export::StoreExportRequest,
+    ) -> Result<crate::export::StoreExportResult, String> {
+        self.backend.export(req)
+    }
     pub fn path(&self) -> Option<&Path> {
         self.backend.path()
     }

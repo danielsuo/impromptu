@@ -1423,6 +1423,7 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
           }));
           if (pg.filterParams.includes('q')) {
             await ev(`window.__impWorkbench.setParams({ q: '' }, { history: 'replace' });`);
+            await waitFrames(2);
           }
         }
         await ev(`for (const old of document.querySelectorAll('[data-imp-rt-id]')) old.removeAttribute('data-imp-rt-id');`);
@@ -1441,6 +1442,7 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
           readValueExpr: `window.__impWorkbench.params.peek().q ?? ''`,
         }));
         await ev(`window.__impWorkbench.setParams({ q: '' }, { history: 'replace' });`);
+        await waitFrames(2);
       }
     }
 

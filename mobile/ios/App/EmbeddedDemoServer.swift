@@ -138,6 +138,7 @@ protocol EmbeddedDemoControllerDelegate: AnyObject {
     func embeddedDemoOpenExternal(_ url: URL) async -> Bool
     func embeddedDemoShareOut(title: String?, text: String?, url: URL?) async -> Bool
     func embeddedDemoTriggerHaptic(_ kind: HapticKind)
+    func embeddedDemoDidUpdateStatusBar(_ appearance: StatusBarAppearance)
     func embeddedDemoDidRequestSwitcher()
     func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus)
 }
@@ -149,8 +150,12 @@ protocol EmbeddedDemoControllerDelegate: AnyObject {
 final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     weak var delegate: EmbeddedDemoControllerDelegate?
 
+    /// Default stage cadence (seconds) when Demo Mode auto-starts its 4-stage Dynamic Island preview.
+    static let defaultLiveActivityCycleSeconds: TimeInterval = 6.0
+
     private let appVersion: String
     private let uiBundleManager: UIBundleManager
+    private let liveActivityManager: LiveActivityManager
     private weak var hostContainer: UIView?
     private var session: EmbeddedDemoSession?
     private var webView: WKWebView?
@@ -158,8 +163,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var demoServerURL: NormalizedServerURL?
     private var eventChannel = ""
     private var eventToken = ""
+    private var pendingDeepLink: InstanceRoute?
     private var snapshotOverlay: UIView?
     private var bootWatchdogTask: Task<Void, Never>?
+    private var demoLiveActivityStartTask: Task<Void, Never>?
     private var currentNavigation: WKNavigation?
     private var currentLoadCommitted = false
     private var didAttemptRollbackForLoad = false
@@ -169,11 +176,18 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var lifecycleBusy = false
 
     private(set) var isActive = false
+    private(set) var statusBarAppearance: StatusBarAppearance?
 
-    init(appVersion: String, uiBundleManager: UIBundleManager, hostContainer: UIView) {
+    init(
+        appVersion: String,
+        uiBundleManager: UIBundleManager,
+        hostContainer: UIView,
+        liveActivityManager: LiveActivityManager? = nil
+    ) {
         self.appVersion = appVersion
         self.uiBundleManager = uiBundleManager
         self.hostContainer = hostContainer
+        self.liveActivityManager = liveActivityManager ?? .shared
         super.init()
     }
 
@@ -183,7 +197,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
 
     /// Opens Demo Mode in `hostContainer`, copying the read-only bundled `demo.sqlite`
     /// into `<Application Support>/demo/store.db` on first launch or app version bump.
-    func open() async -> JSONValue {
+    func open(
+        initialDeepLink: LiveActivityDeepLink? = nil,
+        autoStartLiveActivity: Bool = true
+    ) async -> JSONValue {
         guard !lifecycleBusy else {
             return .object([
                 "state": .string("unavailable"),
@@ -227,11 +244,16 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 ])
             }
             didAttemptRollbackForLoad = false
+            pendingDeepLink = nil
             isActive = true
             configureImpHostBridge(for: activeSession, in: wv, rotateEventChannel: true)
             wv.isHidden = false
             hostContainer?.bringSubviewToFront(wv)
-            loadURL(activeSession.initialURL, in: wv, expectedVersion: activeVersion)
+            let landingURL = resolveLandingURL(for: activeSession, deepLink: initialDeepLink)
+            loadURL(landingURL, in: wv, expectedVersion: activeVersion)
+            if autoStartLiveActivity {
+                startDemoLiveActivityIfNeeded(forEpoch: epoch, restartIfActive: false)
+            }
             return .object([
                 "state": .string("opened"),
                 "uiVersion": .string(activeSession.uiVersion),
@@ -247,7 +269,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
 
     /// Atomically replaces `<Application Support>/demo/store.db` with a fresh copy
     /// of the immutable bundled `demo.sqlite` and reloads the real Impromptu Web UI.
-    func reset() async -> JSONValue {
+    func reset(autoStartLiveActivity: Bool = true) async -> JSONValue {
         guard !lifecycleBusy else {
             return .object([
                 "state": .string("unavailable"),
@@ -284,7 +306,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 ])
             }
             session = updated
-            return await reloadAfterReset(updated, epoch: epoch)
+            return await reloadAfterReset(
+                updated,
+                epoch: epoch,
+                autoStartLiveActivity: autoStartLiveActivity
+            )
         } catch {
             return .object([
                 "state": .string("unavailable"),
@@ -324,15 +350,21 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         sessionEpoch &+= 1
         bootWatchdogTask?.cancel()
         bootWatchdogTask = nil
+        demoLiveActivityStartTask?.cancel()
+        demoLiveActivityStartTask = nil
         currentNavigation = nil
         currentLoadCommitted = false
         loadGeneration &+= 1
         isActive = false
+        statusBarAppearance = nil
         impHostGate = nil
         demoServerURL = nil
         eventChannel = ""
         eventToken = ""
+        pendingDeepLink = nil
         clearSnapshotOverlay(animated: false)
+        // Tear down WebView and detach `session` synchronously BEFORE the first `await` so a
+        // rapid exit-and-reopen while ActivityKit suspends can never reuse or lose a new session.
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil
@@ -343,8 +375,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             wv.removeFromSuperview()
             webView = nil
         }
-        if let active = session {
-            session = nil
+        let active = session
+        session = nil
+        await liveActivityManager.handleDemoExit()
+        if let active {
             await EmbeddedDemoFFI.stop(handleId: active.handleId)
         }
     }
@@ -356,6 +390,17 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
         }
         applyInsetsIfLoaded()
+    }
+
+    /// Delivers a validated `InstanceRoute` deep link into the running Demo Workbench without
+    /// loading any external URL; queues until `didFinish` if initial navigation is still committing.
+    func deliverDeepLink(_ route: InstanceRoute) {
+        guard isActive else { return }
+        if currentLoadCommitted, dispatchDemoEvent(kind: "deepLink", payload: route.toJSONValue()) {
+            pendingDeepLink = nil
+        } else {
+            pendingDeepLink = route
+        }
     }
 
     // MARK: - WKScriptMessageHandlerWithReply (imp-host-v1)
@@ -422,9 +467,28 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         case let .hapticsTrigger(kind):
             delegate?.embeddedDemoTriggerHaptic(kind)
             return .object(["ok": .bool(true)])
+        case let .statusBarSetStyle(appearance):
+            applyStatusBarAppearance(appearance)
+            delegate?.embeddedDemoDidUpdateStatusBar(appearance)
+            return .object(["ok": .bool(true)])
+        case let .liveActivity(liveRequest):
+            return await liveActivityManager.handleBridgeRequest(
+                liveRequest,
+                instanceId: ImpromptuLiveActivityLimits.demoInstanceId,
+                defaultWorkspaceLabel: ImpromptuLiveActivityLimits.defaultDemoWorkspaceLabel,
+                isDemoContext: true
+            )
         default:
             throw BridgeError.unknownOp("unsupported_in_demo")
         }
+    }
+
+    private func applyStatusBarAppearance(_ appearance: StatusBarAppearance) {
+        statusBarAppearance = appearance
+        let surface = appearance.rgb?.uiColor ?? (UIColor(named: "LaunchBackground") ?? .systemBackground)
+        webView?.backgroundColor = surface
+        webView?.scrollView.backgroundColor = surface
+        webView?.underPageBackgroundColor = surface
     }
 
     // MARK: - WKNavigationDelegate & WKUIDelegate
@@ -465,6 +529,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         guard let current = currentNavigation, navigation == current else { return }
         currentLoadCommitted = true
         applyInsetsIfLoaded()
+        if let queued = pendingDeepLink {
+            pendingDeepLink = nil
+            _ = dispatchDemoEvent(kind: "deepLink", payload: queued.toJSONValue())
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -527,7 +595,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         )
     }
 
-    private func reloadAfterReset(_ updated: EmbeddedDemoSession, epoch: UInt64) async -> JSONValue {
+    private func reloadAfterReset(
+        _ updated: EmbeddedDemoSession,
+        epoch: UInt64,
+        autoStartLiveActivity: Bool
+    ) async -> JSONValue {
         if isActive {
             let wv = ensureWebView()
             await installAuthCookie(for: updated, in: wv)
@@ -546,10 +618,14 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 ])
             }
             didAttemptRollbackForLoad = false
+            pendingDeepLink = nil
             configureImpHostBridge(for: updated, in: wv, rotateEventChannel: true)
             wv.isHidden = false
             hostContainer?.bringSubviewToFront(wv)
             loadURL(updated.initialURL, in: wv, expectedVersion: activeVersion)
+            if autoStartLiveActivity {
+                startDemoLiveActivityIfNeeded(forEpoch: epoch, restartIfActive: true)
+            }
         }
         return .object([
             "state": .string("opened"),
@@ -579,11 +655,15 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         wv.uiDelegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
+        wv.scrollView.bounces = false
+        wv.scrollView.alwaysBounceVertical = false
+        wv.scrollView.alwaysBounceHorizontal = false
         wv.allowsBackForwardNavigationGestures = false
         wv.isOpaque = false
-        let bg = UIColor(named: "LaunchBackground") ?? .systemBackground
+        let bg = statusBarAppearance?.rgb?.uiColor ?? (UIColor(named: "LaunchBackground") ?? .systemBackground)
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
+        wv.underPageBackgroundColor = bg
         #if DEBUG
         wv.isInspectable = true
         #endif
@@ -751,9 +831,18 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         ) else {
             return
         }
+        let demoCapabilities = liveActivityManager.capabilities(
+            extending: ImpromptuConstants.impHostDemoCapabilities
+        )
         if demoServerURL != serverURL || impHostGate == nil {
             demoServerURL = serverURL
-            impHostGate = ImpHostGate(pairedServer: serverURL)
+            impHostGate = ImpHostGate(
+                pairedServer: serverURL,
+                capabilities: demoCapabilities,
+                isDemoContext: true
+            )
+        } else {
+            impHostGate?.capabilities = demoCapabilities
         }
         if rotateEventChannel || eventChannel.isEmpty || eventToken.isEmpty {
             eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
@@ -765,7 +854,8 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             eventToken: eventToken,
             initialInsets: latestInsets,
             enableOfflineBootGuard: false,
-            capabilities: ImpromptuConstants.impHostDemoCapabilities
+            capabilities: demoCapabilities,
+            isDemoContext: true
         )
         let ucc = webView.configuration.userContentController
         ucc.removeAllUserScripts()
@@ -776,24 +866,82 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         ))
     }
 
+    private func resolveLandingURL(
+        for session: EmbeddedDemoSession,
+        deepLink: LiveActivityDeepLink?
+    ) -> URL {
+        guard let deepLink,
+              let serverURL = demoServerURL ?? (try? NormalizedServerURL.parse(
+                  session.baseURL.absoluteString,
+                  requireExplicitScheme: true
+              )),
+              let routedURL = LiveActivityDeepLinkRouter.workbenchEntryURL(
+                  for: serverURL,
+                  link: deepLink
+              ),
+              isSameDemoOrigin(routedURL) else {
+            return session.initialURL
+        }
+        return routedURL
+    }
+
+    private func startDemoLiveActivityIfNeeded(forEpoch epoch: UInt64, restartIfActive: Bool) {
+        demoLiveActivityStartTask?.cancel()
+        demoLiveActivityStartTask = nil
+        guard liveActivityManager.isSupported else { return }
+        demoLiveActivityStartTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.isActive, self.sessionEpoch == epoch else { return }
+            if !restartIfActive {
+                let current = await self.liveActivityManager.currentStatus()
+                guard !Task.isCancelled, self.isActive, self.sessionEpoch == epoch else { return }
+                if current.active && current.isDemo {
+                    self.demoLiveActivityStartTask = nil
+                    return
+                }
+            }
+            let started = await self.liveActivityManager.startDemoSimulation(
+                workspaceLabel: ImpromptuLiveActivityLimits.defaultDemoWorkspaceLabel,
+                autoCycleIntervalSeconds: Self.defaultLiveActivityCycleSeconds
+            )
+            // If Demo Mode closed while ActivityKit was starting, immediately clean up.
+            if started.active && !self.isActive {
+                await self.liveActivityManager.handleDemoExit()
+            }
+            if self.sessionEpoch == epoch {
+                self.demoLiveActivityStartTask = nil
+            }
+        }
+    }
+
+    @discardableResult
+    private func dispatchDemoEvent(kind: String, payload: JSONValue) -> Bool {
+        guard let wv = webView,
+              let currentURL = wv.url,
+              isSameDemoOrigin(currentURL),
+              !eventChannel.isEmpty,
+              !eventToken.isEmpty,
+              let serverURL = demoServerURL,
+              serverURL.allowsImpHost(for: currentURL) else {
+            return false
+        }
+        let args: [String: Any] = [
+            "channel": eventChannel,
+            "token": eventToken,
+            "kind": kind,
+            "payload": payload.toFoundation(),
+        ]
+        let script = """
+        window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: kind, payload: payload } }));
+        """
+        wv.callAsyncJavaScript(script, arguments: args, in: nil, in: .page, completionHandler: nil)
+        return true
+    }
+
     private func applyInsetsIfLoaded() {
         guard let wv = webView,
               let currentURL = wv.url,
               isSameDemoOrigin(currentURL) else { return }
-        if !eventChannel.isEmpty,
-           !eventToken.isEmpty,
-           let serverURL = demoServerURL,
-           serverURL.allowsImpHost(for: currentURL) {
-            let args: [String: Any] = [
-                "channel": eventChannel,
-                "token": eventToken,
-                "kind": "insets",
-                "payload": latestInsets.toJSONValue().toFoundation(),
-            ]
-            let script = """
-            window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: kind, payload: payload } }));
-            """
-            wv.callAsyncJavaScript(script, arguments: args, in: nil, in: .page, completionHandler: nil)
+        if dispatchDemoEvent(kind: "insets", payload: latestInsets.toJSONValue()) {
             return
         }
         let script = """

@@ -24,9 +24,17 @@
     A10000000000000000000015 /* SSOAuthController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* SSOAuthController.swift */; };
     A10000000000000000000016 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* RootViewController.swift */; };
     A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* EmbeddedDemoServer.swift */; };
+    A10000000000000000000018 /* LiveActivityModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* LiveActivityModels.swift */; };
+    A10000000000000000000019 /* LiveActivityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* LiveActivityBridge.swift */; };
+    A10000000000000000000020 /* LiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000020 /* LiveActivityManager.swift */; };
     A10000000000000000000021 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* Assets.xcassets */; };
     A10000000000000000000022 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* PrivacyInfo.xcprivacy */; };
+    A10000000000000000000023 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* PrivacyInfo.xcprivacy */; };
     A10000000000000000000031 /* libImpromptuIOSCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000091 /* libImpromptuIOSCore.a */; };
+    A10000000000000000000032 /* libImpromptuIOSCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000091 /* libImpromptuIOSCore.a */; };
+    A10000000000000000000041 /* ImpromptuLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000041 /* ImpromptuLiveActivityBundle.swift */; };
+    A10000000000000000000042 /* ImpromptuLiveActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000042 /* ImpromptuLiveActivityViews.swift */; };
+    A10000000000000000000051 /* ImpromptuLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -37,7 +45,35 @@
       remoteGlobalIDString = E10000000000000000000001;
       remoteInfo = ImpromptuIOSCore;
     };
+    C10000000000000000000002 /* PBXContainerItemProxy */ = {
+      isa = PBXContainerItemProxy;
+      containerPortal = F10000000000000000000001 /* Project object */;
+      proxyType = 1;
+      remoteGlobalIDString = E10000000000000000000001;
+      remoteInfo = ImpromptuIOSCore;
+    };
+    C10000000000000000000003 /* PBXContainerItemProxy */ = {
+      isa = PBXContainerItemProxy;
+      containerPortal = F10000000000000000000001 /* Project object */;
+      proxyType = 1;
+      remoteGlobalIDString = E10000000000000000000003;
+      remoteInfo = ImpromptuLiveActivityExtension;
+    };
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+    D60000000000000000000001 /* Embed Foundation Extensions */ = {
+      isa = PBXCopyFilesBuildPhase;
+      buildActionMask = 2147483647;
+      dstPath = "";
+      dstSubfolderSpec = 13;
+      files = (
+        A10000000000000000000051 /* ImpromptuLiveActivityExtension.appex in Embed Foundation Extensions */,
+      );
+      name = "Embed Foundation Extensions";
+      runOnlyForDeploymentPostprocessing = 0;
+    };
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
     B10000000000000000000001 /* Constants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Constants.swift; sourceTree = "<group>"; };
@@ -57,14 +93,22 @@
     B10000000000000000000015 /* SSOAuthController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSOAuthController.swift; sourceTree = "<group>"; };
     B10000000000000000000016 /* RootViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
     B10000000000000000000017 /* EmbeddedDemoServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedDemoServer.swift; sourceTree = "<group>"; };
+    B10000000000000000000018 /* LiveActivityModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityModels.swift; sourceTree = "<group>"; };
+    B10000000000000000000019 /* LiveActivityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityBridge.swift; sourceTree = "<group>"; };
+    B10000000000000000000020 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
     B10000000000000000000021 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
     B10000000000000000000022 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
     B10000000000000000000023 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
     B10000000000000000000024 /* Impromptu.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Impromptu.entitlements; sourceTree = "<group>"; };
     B10000000000000000000025 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
     B10000000000000000000026 /* ExportOptions.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = ExportOptions.plist; sourceTree = "<group>"; };
+    B10000000000000000000041 /* ImpromptuLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImpromptuLiveActivityBundle.swift; sourceTree = "<group>"; };
+    B10000000000000000000042 /* ImpromptuLiveActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImpromptuLiveActivityViews.swift; sourceTree = "<group>"; };
+    B10000000000000000000043 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+    B10000000000000000000044 /* ImpromptuLiveActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ImpromptuLiveActivity.entitlements; sourceTree = "<group>"; };
     B10000000000000000000091 /* libImpromptuIOSCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libImpromptuIOSCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000092 /* Impromptu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Impromptu.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -83,6 +127,14 @@
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
+    D10000000000000000000003 /* Frameworks */ = {
+      isa = PBXFrameworksBuildPhase;
+      buildActionMask = 2147483647;
+      files = (
+        A10000000000000000000032 /* libImpromptuIOSCore.a in Frameworks */,
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+    };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -90,6 +142,7 @@
       isa = PBXGroup;
       children = (
         D20000000000000000000002 /* App */,
+        D20000000000000000000006 /* LiveActivity */,
         D20000000000000000000003 /* ImpromptuIOSCore */,
         D20000000000000000000004 /* Config */,
         B10000000000000000000023 /* Info.plist */,
@@ -110,6 +163,7 @@
         B10000000000000000000015 /* SSOAuthController.swift */,
         B10000000000000000000016 /* RootViewController.swift */,
         B10000000000000000000017 /* EmbeddedDemoServer.swift */,
+        B10000000000000000000020 /* LiveActivityManager.swift */,
         B10000000000000000000021 /* Assets.xcassets */,
       );
       path = App;
@@ -128,6 +182,8 @@
         B10000000000000000000008 /* PairingCoordinator.swift */,
         B10000000000000000000009 /* ZoneAAssetResolver.swift */,
         B10000000000000000000010 /* UIBundleManager.swift */,
+        B10000000000000000000018 /* LiveActivityModels.swift */,
+        B10000000000000000000019 /* LiveActivityBridge.swift */,
       );
       name = ImpromptuIOSCore;
       path = Sources/ImpromptuIOSCore;
@@ -146,8 +202,20 @@
       children = (
         B10000000000000000000091 /* libImpromptuIOSCore.a */,
         B10000000000000000000092 /* Impromptu.app */,
+        B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */,
       );
       name = Products;
+      sourceTree = "<group>";
+    };
+    D20000000000000000000006 /* LiveActivity */ = {
+      isa = PBXGroup;
+      children = (
+        B10000000000000000000041 /* ImpromptuLiveActivityBundle.swift */,
+        B10000000000000000000042 /* ImpromptuLiveActivityViews.swift */,
+        B10000000000000000000043 /* Info.plist */,
+        B10000000000000000000044 /* ImpromptuLiveActivity.entitlements */,
+      );
+      path = LiveActivity;
       sourceTree = "<group>";
     };
 /* End PBXGroup section */
@@ -177,17 +245,37 @@
         D30000000000000000000002 /* Sources */,
         D10000000000000000000002 /* Frameworks */,
         D40000000000000000000001 /* Resources */,
+        D60000000000000000000001 /* Embed Foundation Extensions */,
         D50000000000000000000001 /* Sync Zone A Web Assets */,
       );
       buildRules = (
       );
       dependencies = (
         C20000000000000000000001 /* PBXTargetDependency */,
+        C20000000000000000000003 /* PBXTargetDependency */,
       );
       name = Impromptu;
       productName = Impromptu;
       productReference = B10000000000000000000092 /* Impromptu.app */;
       productType = "com.apple.product-type.application";
+    };
+    E10000000000000000000003 /* ImpromptuLiveActivityExtension */ = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = F20000000000000000000004 /* Build configuration list for PBXNativeTarget "ImpromptuLiveActivityExtension" */;
+      buildPhases = (
+        D30000000000000000000003 /* Sources */,
+        D10000000000000000000003 /* Frameworks */,
+        D40000000000000000000002 /* Resources */,
+      );
+      buildRules = (
+      );
+      dependencies = (
+        C20000000000000000000002 /* PBXTargetDependency */,
+      );
+      name = ImpromptuLiveActivityExtension;
+      productName = ImpromptuLiveActivityExtension;
+      productReference = B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */;
+      productType = "com.apple.product-type.app-extension";
     };
 /* End PBXNativeTarget section */
 
@@ -204,6 +292,11 @@
           };
           E10000000000000000000002 = {
             CreatedOnToolsVersion = 16.0;
+            ProvisioningStyle = Automatic;
+          };
+          E10000000000000000000003 = {
+            CreatedOnToolsVersion = 16.0;
+            ProvisioningStyle = Automatic;
           };
         };
       };
@@ -222,6 +315,7 @@
       targets = (
         E10000000000000000000001 /* ImpromptuIOSCore */,
         E10000000000000000000002 /* Impromptu */,
+        E10000000000000000000003 /* ImpromptuLiveActivityExtension */,
       );
     };
 /* End PBXProject section */
@@ -233,6 +327,14 @@
       files = (
         A10000000000000000000021 /* Assets.xcassets in Resources */,
         A10000000000000000000022 /* PrivacyInfo.xcprivacy in Resources */,
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+    };
+    D40000000000000000000002 /* Resources */ = {
+      isa = PBXResourcesBuildPhase;
+      buildActionMask = 2147483647;
+      files = (
+        A10000000000000000000023 /* PrivacyInfo.xcprivacy in Resources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -294,6 +396,8 @@
         A10000000000000000000008 /* PairingCoordinator.swift in Sources */,
         A10000000000000000000009 /* ZoneAAssetResolver.swift in Sources */,
         A10000000000000000000010 /* UIBundleManager.swift in Sources */,
+        A10000000000000000000018 /* LiveActivityModels.swift in Sources */,
+        A10000000000000000000019 /* LiveActivityBridge.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -308,6 +412,16 @@
         A10000000000000000000015 /* SSOAuthController.swift in Sources */,
         A10000000000000000000016 /* RootViewController.swift in Sources */,
         A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */,
+        A10000000000000000000020 /* LiveActivityManager.swift in Sources */,
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+    };
+    D30000000000000000000003 /* Sources */ = {
+      isa = PBXSourcesBuildPhase;
+      buildActionMask = 2147483647;
+      files = (
+        A10000000000000000000041 /* ImpromptuLiveActivityBundle.swift in Sources */,
+        A10000000000000000000042 /* ImpromptuLiveActivityViews.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -318,6 +432,16 @@
       isa = PBXTargetDependency;
       target = E10000000000000000000001 /* ImpromptuIOSCore */;
       targetProxy = C10000000000000000000001 /* PBXContainerItemProxy */;
+    };
+    C20000000000000000000002 /* PBXTargetDependency */ = {
+      isa = PBXTargetDependency;
+      target = E10000000000000000000001 /* ImpromptuIOSCore */;
+      targetProxy = C10000000000000000000002 /* PBXContainerItemProxy */;
+    };
+    C20000000000000000000003 /* PBXTargetDependency */ = {
+      isa = PBXTargetDependency;
+      target = E10000000000000000000003 /* ImpromptuLiveActivityExtension */;
+      targetProxy = C10000000000000000000003 /* PBXContainerItemProxy */;
     };
 /* End PBXTargetDependency section */
 
@@ -393,6 +517,7 @@
     F30000000000000000000003 /* Debug */ = {
       isa = XCBuildConfiguration;
       buildSettings = {
+        APPLICATION_EXTENSION_API_ONLY = YES;
         CODE_SIGNING_ALLOWED = NO;
         DEFINES_MODULE = YES;
         PRODUCT_MODULE_NAME = ImpromptuIOSCore;
@@ -406,6 +531,7 @@
     F30000000000000000000004 /* Release */ = {
       isa = XCBuildConfiguration;
       buildSettings = {
+        APPLICATION_EXTENSION_API_ONLY = YES;
         CODE_SIGNING_ALLOWED = NO;
         DEFINES_MODULE = YES;
         PRODUCT_MODULE_NAME = ImpromptuIOSCore;
@@ -482,6 +608,58 @@
       };
       name = Release;
     };
+    F30000000000000000000007 /* Debug */ = {
+      isa = XCBuildConfiguration;
+      baseConfigurationReference = B10000000000000000000025 /* Signing.xcconfig */;
+      buildSettings = {
+        APPLICATION_EXTENSION_API_ONLY = YES;
+        CODE_SIGN_ENTITLEMENTS = LiveActivity/ImpromptuLiveActivity.entitlements;
+        GENERATE_INFOPLIST_FILE = NO;
+        INFOPLIST_FILE = LiveActivity/Info.plist;
+        LD_RUNPATH_SEARCH_PATHS = (
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        );
+        LIBRARY_SEARCH_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).LiveActivity";
+        PRODUCT_MODULE_NAME = ImpromptuLiveActivityExtension;
+        PRODUCT_NAME = ImpromptuLiveActivityExtension;
+        SKIP_INSTALL = YES;
+        SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_VERSION = 5.0;
+      };
+      name = Debug;
+    };
+    F30000000000000000000008 /* Release */ = {
+      isa = XCBuildConfiguration;
+      baseConfigurationReference = B10000000000000000000025 /* Signing.xcconfig */;
+      buildSettings = {
+        APPLICATION_EXTENSION_API_ONLY = YES;
+        CODE_SIGN_ENTITLEMENTS = LiveActivity/ImpromptuLiveActivity.entitlements;
+        GENERATE_INFOPLIST_FILE = NO;
+        INFOPLIST_FILE = LiveActivity/Info.plist;
+        LD_RUNPATH_SEARCH_PATHS = (
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        );
+        LIBRARY_SEARCH_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).LiveActivity";
+        PRODUCT_MODULE_NAME = ImpromptuLiveActivityExtension;
+        PRODUCT_NAME = ImpromptuLiveActivityExtension;
+        SKIP_INSTALL = YES;
+        SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_VERSION = 5.0;
+      };
+      name = Release;
+    };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -508,6 +686,15 @@
       buildConfigurations = (
         F30000000000000000000005 /* Debug */,
         F30000000000000000000006 /* Release */,
+      );
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Release;
+    };
+    F20000000000000000000004 /* Build configuration list for PBXNativeTarget "ImpromptuLiveActivityExtension" */ = {
+      isa = XCConfigurationList;
+      buildConfigurations = (
+        F30000000000000000000007 /* Debug */,
+        F30000000000000000000008 /* Release */,
       );
       defaultConfigurationIsVisible = 0;
       defaultConfigurationName = Release;

@@ -329,6 +329,7 @@ pub const NON_POST_NODE_TAGS: &[&str] = &[
     DIFF_COMMENT_TAG,
     DIFF_REVIEW_TAG,
     crate::activity::TAG_SWARM_WAKE,
+    crate::schema::BRIEF_NOTE_NODE_KIND,
 ];
 
 pub fn is_non_post_node(node: &Node) -> bool {

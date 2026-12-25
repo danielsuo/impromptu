@@ -968,8 +968,8 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
         &st,
         &poster,
         "th-1-r3",
-        &["message", "urgent"],
-        json!({"text": "urgent unmentioned", "channel": "#UI", "thread_id": "th-1"}),
+        &["message", "priority:0"],
+        json!({"text": "urgent unmentioned", "channel": "#UI", "thread_id": "th-1", "urgent": true}),
     );
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w-legacy"]);
 
@@ -3840,6 +3840,71 @@ async fn btw_side_question_atomic_branch_cutoff_waits_and_wake_isolation() {
         for hidden in ["source_view", "side_question", "branch_id", "attachments"] {
             assert!(!props.contains_key(hidden), "ReplyReq schema leaked {hidden}");
         }
+    }
+    assert_no_after_errors(&st);
+}
+
+#[test]
+fn typed_tags_only_wake_urgency_ignores_freeform_urgent_and_p0_tags() {
+    let st = immediate_store();
+    register_agent(&st, "w1", &["worker"], None);
+    register_agent(&st, "w2", &["worker"], None);
+    let sender = agent("w1");
+
+    let cases: [(&str, &[&str], Value, bool); 6] = [
+        (
+            "m-free-urgent",
+            &["message", "urgent"],
+            json!({ "text": "ping @w2", "priority": 2 }),
+            false,
+        ),
+        (
+            "m-free-p0",
+            &["message", "p0"],
+            json!({ "text": "ping @w2", "priority": 2 }),
+            false,
+        ),
+        (
+            "t-free-both",
+            &["task", "status:todo", "urgent", "p0"],
+            json!({ "title": "ping @w2", "priority": 2, "notify": ["w2"] }),
+            false,
+        ),
+        (
+            "m-typed-prio0",
+            &["message", "priority:0"],
+            json!({ "text": "ping @w2", "priority": 2 }),
+            true,
+        ),
+        (
+            "m-body-urgent",
+            &["message"],
+            json!({ "text": "ping @w2", "priority": 2, "urgent": true }),
+            true,
+        ),
+        (
+            "m-body-prio0",
+            &["message"],
+            json!({ "text": "ping @w2", "priority": 0 }),
+            true,
+        ),
+    ];
+
+    for (id, tags, body, want_urgent) in cases {
+        let before = st.head_seq().unwrap();
+        put_node(&st, &sender, id, tags, body);
+        let evs = st.events_since(before, None).unwrap();
+        let wakes: Vec<_> = evs
+            .iter()
+            .filter(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:w2")
+            .collect();
+        assert_eq!(wakes.len(), 1, "case {id}: evs={evs:?}");
+        assert_eq!(
+            wakes[0].payload["urgent"],
+            json!(want_urgent),
+            "case {id}: payload={}",
+            wakes[0].payload
+        );
     }
     assert_no_after_errors(&st);
 }

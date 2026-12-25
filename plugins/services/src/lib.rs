@@ -28,6 +28,7 @@ pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod settings_patch;
+pub mod shortcuts;
 pub mod tool_access;
 pub mod wait_race;
 
@@ -61,7 +62,8 @@ pub use inbox::{
     acknowledge_digest_inbox_node, canonical_inbox_tags, create_decision_inbox_node,
     create_typed_inbox_node_and_emit, inbox_subject_handle, register_inbox_graph_schemas,
     register_services_graph_schemas,
-    resolve_decision_inbox_node, resolve_review_inbox_node, validate_decision_answer,
+    resolve_decision_inbox_node, resolve_review_inbox_node,
+    resolve_task_linked_review_inbox_nodes, validate_decision_answer,
     AttentionReason, DecisionInboxReq,
     DecisionPromptKind, InboxGraphSchemas, InboxItemKind, InboxItemStatus, InboxNode,
     InboxSubjectEdge, ATTENTION_TAG_PREFIX, DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,

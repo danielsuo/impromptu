@@ -3,6 +3,7 @@
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
+import { type DialStageHandle, createDialStage, formatDialPctNumber, syncDialStage } from '@imp/components/dial_helpers';
 import { ImpElement, type PropSpec, defineComponent, svgEl } from '@imp/components/element';
 import { defineIcon } from '@imp/components/icon';
 import { type ImpList, type ListActivateDetail, defineList } from '@imp/components/list';
@@ -28,26 +29,7 @@ import {
   formatShortDuration,
 } from './quota_model';
 
-const DIAL_CX = 16;
-const DIAL_CY = 16;
-const DIAL_R = 14;
-const DIAL_START_DEG = 135;
-const DIAL_SWEEP_DEG = 270;
-const DIAL_ARC_PATH = describeDialTrack();
-
-function dialPoint(radius: number, deg: number): readonly [number, number] {
-  const rad = (deg * Math.PI) / 180;
-  return [
-    Math.round((DIAL_CX + radius * Math.cos(rad)) * 100) / 100,
-    Math.round((DIAL_CY + radius * Math.sin(rad)) * 100) / 100,
-  ];
-}
-
-function describeDialTrack(): string {
-  const [x0, y0] = dialPoint(DIAL_R, DIAL_START_DEG);
-  const [x1, y1] = dialPoint(DIAL_R, DIAL_START_DEG + DIAL_SWEEP_DEG);
-  return `M ${x0} ${y0} A ${DIAL_R} ${DIAL_R} 0 1 1 ${x1} ${y1}`;
-}
+export { formatDialPctNumber };
 
 export const IMP_MODELS_QUOTA_PILL_TAG = 'imp-models-quota-pill' as const;
 
@@ -71,74 +53,43 @@ export function buildQuotaViewUrl(params?: Readonly<Record<string, string | unde
   return `?${sp.toString()}`;
 }
 
-/** Formats the compact numeric label centered inside the 32x32 dial (without `%`), keeping non-zero `<0.5%` distinct from `0%`. */
-export function formatDialPctNumber(pct: number | null, blocked = false): string | null {
-  if (blocked) return '100';
-  if (pct === null || !Number.isFinite(pct)) return null;
-  const clean = Math.max(0, pct);
-  if (clean === 0) return '0';
-  const rounded = Math.round(clean);
-  return rounded === 0 ? '<1' : String(rounded);
-}
-
 export interface QuotaRefreshDetail {
   readonly source: 'pill' | 'view' | 'drawer';
 }
 
-function usePluginDial(b: ProjectedBucket, pill: QuotaPillState): boolean {
+const OFFLINE_MSG = 'Unavailable offline';
+
+function pluginDial(b: ProjectedBucket, pill: QuotaPillState): ProjectedBucket['dial'] {
   return (
     pill.dialMode === 'plugin' &&
     b.dial !== null &&
     pill.dialSource !== null &&
     b.dial.source.toLowerCase() === pill.dialSource.toLowerCase()
-  );
+  ) ? b.dial : null;
 }
 
-function isPluginDialBlocked(b: ProjectedBucket, d: NonNullable<ProjectedBucket['dial']>): boolean {
-  return d.state === 'blocked' || b.circuitRemainingMs !== null || (b.health === 'blocked' && d.isFresh);
-}
-
-function statusBadgeLabel(b: ProjectedBucket, pill: QuotaPillState): string {
-  if (usePluginDial(b, pill)) {
-    const d = b.dial!;
-    if (isPluginDialBlocked(b, d)) return 'Blocked';
-    if (d.proximityPct !== null) return d.pctText;
-    if (d.state === 'stale') return 'Stale';
-    return MISSING_VALUE;
+function statusBadge(b: ProjectedBucket, pill: QuotaPillState): readonly [string, QuotaTone] {
+  const d = pluginDial(b, pill);
+  if (d) {
+    if (d.state === 'blocked' || b.circuitRemainingMs !== null || (b.health === 'blocked' && d.isFresh)) {
+      return ['Blocked', 'danger'];
+    }
+    if (d.proximityPct !== null) return [d.pctText, d.tone];
+    return d.state === 'stale' ? ['Stale', 'warn'] : [MISSING_VALUE, 'neutral'];
   }
-  if (b.health === 'blocked' || b.maxMetric5m?.state === 'blocked') return 'Blocked';
-  if (b.health === 'exhausted') return 'Exhausted';
-  if (b.capProximityPct !== null) return formatCompactPct(b.capProximityPct);
-  switch (b.health) {
-    case 'danger':
-      return 'Critical';
-    case 'warn':
-      return 'Low';
-    case 'stale':
-      return b.windowExpired ? 'Reset passed' : 'Stale';
-    case 'unmetered':
-      return 'Unmetered';
-    default:
-      return MISSING_VALUE;
+  const h = b.health, cp = b.capProximityPct;
+  if (h === 'blocked' || b.maxMetric5m?.state === 'blocked') return ['Blocked', 'danger'];
+  if (h === 'exhausted') return ['Exhausted', 'danger'];
+  if (cp !== null) {
+    const tone: QuotaTone = b.severity === 'danger' || cp >= DEFAULT_DIAL_DANGER_PCT
+      ? 'danger'
+      : b.severity === 'warn' || cp >= DEFAULT_DIAL_WARN_PCT ? 'warn' : 'ok';
+    return [formatCompactPct(cp), tone];
   }
-}
-
-function statusBadgeTone(b: ProjectedBucket, pill: QuotaPillState): QuotaTone {
-  if (usePluginDial(b, pill)) {
-    const d = b.dial!;
-    if (isPluginDialBlocked(b, d)) return 'danger';
-    if (d.proximityPct !== null) return d.tone;
-    return d.state === 'stale' ? 'warn' : 'neutral';
-  }
-  if (b.health === 'blocked' || b.maxMetric5m?.state === 'blocked') return 'danger';
-  if (b.capProximityPct !== null) {
-    if (b.severity === 'danger' || b.capProximityPct >= DEFAULT_DIAL_DANGER_PCT) return 'danger';
-    if (b.severity === 'warn' || b.capProximityPct >= DEFAULT_DIAL_WARN_PCT) return 'warn';
-    return 'ok';
-  }
-  if (b.health === 'exhausted' || b.health === 'danger') return 'danger';
-  if (b.health === 'warn' || b.health === 'stale') return 'warn';
-  return 'neutral';
+  if (h === 'danger') return ['Critical', 'danger'];
+  if (h === 'warn') return ['Low', 'warn'];
+  if (h === 'stale') return [b.windowExpired ? 'Reset passed' : 'Stale', 'warn'];
+  return [h === 'unmetered' ? 'Unmetered' : MISSING_VALUE, 'neutral'];
 }
 
 function compactMetricLabel(label: string, pair: string | null | undefined): string {
@@ -149,8 +100,8 @@ function compactMetricLabel(label: string, pair: string | null | undefined): str
 }
 
 function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
-  if (usePluginDial(b, pill)) {
-    const d = b.dial!;
+  const d = pluginDial(b, pill);
+  if (d) {
     if (d.state === 'stale') return d.summaryText.replace(`${MISSING_VALUE} · `, '');
     if (d.state === 'unknown') return 'No usage reported';
     const parts: string[] = [];
@@ -170,11 +121,9 @@ function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
   if (b.maxMetric5m !== null && (b.capWindowLabel === null || b.capWindowLabel === '5m')) {
     const m = b.maxMetric5m;
     const base =
-      m.state === 'blocked'
-        ? `${m.label} · ${m.levelText}`
-        : m.rawPairText
-          ? `${compactMetricLabel(m.label, m.rawPairText)} · ${m.rawPairText}`
-          : `${m.label} · ${m.levelText}`;
+      m.state !== 'blocked' && m.rawPairText
+        ? `${compactMetricLabel(m.label, m.rawPairText)} · ${m.rawPairText}`
+        : `${m.label} · ${m.levelText}`;
     if (b.circuitRemainingMs !== null || b.guardrail?.wouldTrigger) {
       return `${b.reasonText} · ${base}`;
     }
@@ -215,27 +164,29 @@ export interface QuotaAuxViewSnapshot {
   readonly actionLabel: string;
 }
 
-function pillHeaderBadge(p: QuotaPillState): { readonly text: string; readonly tone: QuotaTone } | null {
+function pillHeaderBadge(p: QuotaPillState): readonly [string, QuotaTone] | null {
   const pct = p.capProximityPct !== null && p.health !== 'blocked' ? formatCompactPct(p.capProximityPct) : null;
   if (p.severity === 'danger') {
-    return {
-      tone: 'danger',
-      text: p.health === 'blocked' ? 'Blocked' : p.health === 'exhausted' ? 'Exhausted' : pct ? `${pct} · Critical` : 'Critical',
-    };
+    return [
+      p.health === 'blocked' ? 'Blocked' : p.health === 'exhausted' ? 'Exhausted' : pct ? `${pct} · Critical` : 'Critical',
+      'danger',
+    ];
   }
-  if (p.severity === 'warn') return { tone: 'warn', text: pct ? `${pct} · High` : 'Low' };
-  if (p.severity === 'stale') return { tone: 'neutral', text: 'Stale' };
-  if (p.health === 'unmetered') return { tone: 'neutral', text: 'Unmetered' };
-  if (pct !== null) return { tone: 'ok', text: pct };
-  if (p.hasStale) return { tone: 'neutral', text: 'Stale' };
-  return p.totalBuckets > 0 ? { tone: 'neutral', text: MISSING_VALUE } : null;
+  if (p.severity === 'warn') return [pct ? `${pct} · High` : 'Low', 'warn'];
+  if (p.severity === 'stale') return ['Stale', 'neutral'];
+  if (p.health === 'unmetered') return ['Unmetered', 'neutral'];
+  if (pct !== null) return [pct, 'ok'];
+  if (p.hasStale) return ['Stale', 'neutral'];
+  return p.totalBuckets > 0 ? [MISSING_VALUE, 'neutral'] : null;
 }
 
 function bucketMeterPct(b: ProjectedBucket, p: QuotaPillState): number | null {
   if (b.isUnmetered) return null;
-  const pd = usePluginDial(b, p) ? b.dial : null;
+  const pd = pluginDial(b, p);
   return pd ? pd.proximityPct : b.capProximityPct ?? (b.remainingPct !== null && !b.windowExpired ? Math.max(0, 100 - b.remainingPct) : null);
 }
+
+const quotaTitle = (p: QuotaPillState): string => (p.windowLabel ? `Quota · ${p.windowLabel}` : 'Quota');
 
 const quotaEmptyText = (p: QuotaPillState): string =>
   p.dialMode === 'plugin' && p.dialSource
@@ -253,18 +204,18 @@ export function buildQuotaAuxSnapshot(
   }
   const p = snap.pill, hb = pillHeaderBadge(p), t = p.tone;
   const rows: QuotaAuxViewRow[] = p.popoverBuckets.slice(0, 5).map((b) => {
-    const s = popoverRowSubtitle(b, p);
+    const s = popoverRowSubtitle(b, p), [badge, tone] = statusBadge(b, p);
     return {
       key: b.bucketKey, label: b.displayName, ...(s ? { subtitle: s } : {}),
-      badge: statusBadgeLabel(b, p), tone: statusBadgeTone(b, p),
+      badge, tone,
       meterPct: bucketMeterPct(b, p),
       params: b.scopeCategory === 'shared-slot' ? { tab: 'slots', focus: b.bucketKey } : { tab: 'slots' },
     };
   });
   return {
     state: rows.length ? 'ready' : 'empty',
-    title: p.windowLabel ? `Quota · ${p.windowLabel}` : 'Quota',
-    ...(hb ? { badge: hb.text, badgeTone: off && hb.tone === 'ok' ? 'neutral' : hb.tone } : off ? { badge: 'Offline', badgeTone: 'neutral' } : {}),
+    title: quotaTitle(p),
+    ...(hb ? { badge: hb[0], badgeTone: off && hb[1] === 'ok' ? 'neutral' : hb[1] } : off ? { badge: 'Offline', badgeTone: 'neutral' } : {}),
     kpi: p.headlineText || MISSING_VALUE,
     ...(t === 'ok' || t === 'warn' || t === 'danger' ? { kpiTone: t } : {}),
     ...(p.subheadlineText ? { sub: p.subheadlineText } : {}),
@@ -303,11 +254,7 @@ export class ImpModelsQuotaPill extends ImpElement {
 
   #snapshot: QuotaSnapshot = evaluateQuotaRisk({});
   #trigger: HTMLButtonElement | null = null;
-  #dialEl: SVGSVGElement | null = null;
-  #dialArcEl: SVGPathElement | null = null;
-  #dialPctEl: HTMLSpanElement | null = null;
-  #dialPctNumEl: HTMLSpanElement | null = null;
-  #dialPctSymEl: HTMLSpanElement | null = null;
+  #dialStage: DialStageHandle | null = null;
   #listSig = '';
   #markerEl: HTMLSpanElement | null = null;
   #renderedMarker: QuotaMarker = 'none';
@@ -391,6 +338,15 @@ export class ImpModelsQuotaPill extends ImpElement {
       { signal },
     );
 
+    const onEsc = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape' && popover.open) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closePopover();
+        trigger.focus();
+      }
+    };
+
     trigger.addEventListener(
       'keydown',
       (ev) => {
@@ -399,32 +355,16 @@ export class ImpModelsQuotaPill extends ImpElement {
           ev.preventDefault();
           ev.stopPropagation();
           this.openPopover();
-          const first =
-            popover.querySelector<HTMLElement>('[data-part="pool-row"]') ??
-            popover.querySelector<HTMLElement>('[data-part="view-all"] button, [data-part="view-all"]');
-          first?.focus();
-        } else if (ev.key === 'Escape' && popover.open) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.closePopover();
-          trigger.focus();
+          (popover.querySelector<HTMLElement>('[data-part="pool-row"]')
+            ?? popover.querySelector<HTMLElement>('[data-part="view-all"] button, [data-part="view-all"]'))?.focus();
+        } else {
+          onEsc(ev);
         }
       },
       { signal },
     );
 
-    popover.addEventListener(
-      'keydown',
-      (ev) => {
-        if (ev.key === 'Escape' && popover.open) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.closePopover();
-          trigger.focus();
-        }
-      },
-      { signal },
-    );
+    popover.addEventListener('keydown', onEsc, { signal });
 
     popover.addEventListener(
       'imp-open-change',
@@ -458,46 +398,23 @@ export class ImpModelsQuotaPill extends ImpElement {
         const bucket = (ev as CustomEvent<ListActivateDetail<ProjectedBucket>>).detail?.item;
         if (!bucket || this.disabled) return;
         this.closePopover();
-        if (usePluginDial(bucket, this.#snapshot.pill) && bucket.dial) {
-          const focusParams: Record<string, string> = { ...bucket.dial.targetParams, focus: bucket.bucketKey };
-          const focusUrl = buildQuotaViewUrl(focusParams);
-          this.emit<QuotaNavigateDetail>('imp-quota-navigate', {
-            url: focusUrl,
-            view: 'quota',
-            params: Object.freeze(focusParams),
-            pool: bucket.bucketKey,
-          });
-          return;
-        }
-        const params = Object.freeze(
-          bucket.scopeCategory === 'shared-slot'
-            ? { view: 'quota', tab: 'slots', focus: bucket.bucketKey }
-            : { view: 'quota', tab: 'slots' },
-        );
-        const url = buildQuotaViewUrl(params);
+        const pd = pluginDial(bucket, this.#snapshot.pill);
+        const focus = pd !== null || bucket.scopeCategory === 'shared-slot';
+        const params: Readonly<Record<string, string>> = Object.freeze({
+          ...(pd ? pd.targetParams : { view: 'quota', tab: 'slots' }),
+          ...(focus ? { focus: bucket.bucketKey } : {}),
+        });
         this.emit<QuotaNavigateDetail>('imp-quota-navigate', {
-          url,
+          url: buildQuotaViewUrl(params),
           view: 'quota',
           params,
-          ...(bucket.scopeCategory === 'shared-slot' ? { pool: bucket.bucketKey } : {}),
+          ...(focus ? { pool: bucket.bucketKey } : {}),
         });
       },
       { signal },
     );
 
-    this.#viewAllBtn!.addEventListener(
-      'click',
-      (ev) => {
-        ev.stopPropagation();
-        this.closePopover();
-        this.emit<QuotaNavigateDetail>('imp-quota-navigate', {
-          url: '?view=quota',
-          view: 'quota',
-          params: Object.freeze({ view: 'quota' }),
-        });
-      },
-      { signal },
-    );
+    this.#viewAllBtn!.addEventListener('click', (ev) => { ev.stopPropagation(); this.#navigateToTarget(); }, { signal });
 
     this.effect(() => {
       const busy = this.refreshing;
@@ -506,19 +423,14 @@ export class ImpModelsQuotaPill extends ImpElement {
       trigger.disabled = dis;
       popover.disabled = dis;
       tooltip.disabled = dis || popover.open;
-      if (this.#refreshBtn) {
-        this.#refreshBtn.loading = busy;
-        this.#refreshBtn.disabled = dis || off;
-        const label = off ? 'Unavailable offline' : busy ? 'Refreshing quota…' : 'Refresh quota';
-        this.#refreshBtn.setAttribute('aria-label', label);
-        this.#refreshBtn.title = label;
-      }
-      if (this.#staleRefreshBtn) {
-        this.#staleRefreshBtn.loading = busy;
-        this.#staleRefreshBtn.disabled = dis || off;
-        this.#staleRefreshBtn.title = off ? 'Unavailable offline' : '';
-      }
-      if (this.#listEl) this.#listEl.disabled = dis;
+      const rb = this.#refreshBtn!, srb = this.#staleRefreshBtn!;
+      rb.loading = srb.loading = busy;
+      rb.disabled = srb.disabled = dis || off;
+      const label = off ? OFFLINE_MSG : busy ? 'Refreshing quota…' : 'Refresh quota';
+      rb.setAttribute('aria-label', label);
+      rb.title = label;
+      srb.title = off ? OFFLINE_MSG : '';
+      this.#listEl!.disabled = dis;
     });
 
     this.#render();
@@ -533,27 +445,30 @@ export class ImpModelsQuotaPill extends ImpElement {
     return {
       kind: 'quota-pill',
       label: () => this.#snapshot.pill.ariaLabel,
-      state: () => ({
-        health: this.#snapshot.pill.health,
-        severity: this.#snapshot.pill.severity,
-        tone: this.#snapshot.pill.tone,
-        marker: this.#snapshot.pill.marker,
-        dialMode: this.#snapshot.pill.dialMode,
-        dialSource: this.#snapshot.pill.dialSource,
-        gaugeFraction: this.#snapshot.pill.gaugeFraction,
-        capProximityPct: this.#snapshot.pill.capProximityPct,
-        governingBucket: this.#snapshot.pill.governingBucket?.bucketKey ?? null,
-        metricLabel: this.#snapshot.pill.metricLabel,
-        windowLabel: this.#snapshot.pill.windowLabel,
-        targetPool: this.#snapshot.pill.targetPool,
-        targetUrl: this.#snapshot.pill.targetUrl,
-        headline: this.#snapshot.pill.headlineText,
-        hasStale: this.#snapshot.pill.hasStale,
-        open: this.popoverOpen,
-        eligibleCount: this.#snapshot.pill.eligibleCount,
-        totalBuckets: this.#snapshot.pill.totalBuckets,
-        refreshing: this.refreshing,
-      }),
+      state: () => {
+        const p = this.#snapshot.pill;
+        return {
+          health: p.health,
+          severity: p.severity,
+          tone: p.tone,
+          marker: p.marker,
+          dialMode: p.dialMode,
+          dialSource: p.dialSource,
+          gaugeFraction: p.gaugeFraction,
+          capProximityPct: p.capProximityPct,
+          governingBucket: p.governingBucket?.bucketKey ?? null,
+          metricLabel: p.metricLabel,
+          windowLabel: p.windowLabel,
+          targetPool: p.targetPool,
+          targetUrl: p.targetUrl,
+          headline: p.headlineText,
+          hasStale: p.hasStale,
+          open: this.popoverOpen,
+          eligibleCount: p.eligibleCount,
+          totalBuckets: p.totalBuckets,
+          refreshing: this.refreshing,
+        };
+      },
       commands: [
         {
           id: 'quota.pill.open',
@@ -588,7 +503,7 @@ export class ImpModelsQuotaPill extends ImpElement {
           capabilities: ['plugin.action:models'],
           run: () => {
             if (this.offline) {
-              throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
+              throw Object.assign(new Error(OFFLINE_MSG), { code: 'E_OFFLINE_ONE_WAY' });
             }
             if (this.refreshing || this.disabled) return;
             this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'pill' });
@@ -608,55 +523,14 @@ export class ImpModelsQuotaPill extends ImpElement {
     trigger.setAttribute('aria-haspopup', 'dialog');
     trigger.setAttribute('aria-expanded', 'false');
 
-    const dial = svgEl(doc, 'svg', {
-      viewBox: '0 0 32 32',
-      width: '32',
-      height: '32',
-      fill: 'none',
-      'aria-hidden': 'true',
-      'data-part': 'dial',
-    });
-    const dialTrack = svgEl(doc, 'path', {
-      d: DIAL_ARC_PATH,
-      pathLength: '100',
-      'stroke-width': '2',
-      'stroke-linecap': 'round',
-      'data-part': 'dial-track',
-    });
-    const dialArc = svgEl(doc, 'path', {
-      d: DIAL_ARC_PATH,
-      pathLength: '100',
-      'stroke-width': '2.1',
-      'stroke-linecap': 'round',
-      'stroke-dasharray': '0 100',
-      'data-part': 'dial-arc',
-    });
-    dialArc.setAttribute('hidden', '');
-    dial.append(dialTrack, dialArc);
-
-    const dialPct = doc.createElement('span');
-    dialPct.setAttribute('data-part', 'dial-pct');
-    dialPct.setAttribute('aria-hidden', 'true');
-    const dialPctNum = doc.createElement('span');
-    dialPctNum.setAttribute('data-part', 'dial-pct-num');
-    dialPctNum.textContent = MISSING_VALUE;
-    const dialPctSym = doc.createElement('span');
-    dialPctSym.setAttribute('data-part', 'dial-pct-sym');
-    dialPctSym.textContent = '';
-    dialPctSym.hidden = true;
-    dialPct.append(dialPctNum, dialPctSym);
-
-    const dialStage = doc.createElement('span');
-    dialStage.setAttribute('data-part', 'dial-stage');
-    dialStage.setAttribute('aria-hidden', 'true');
-    dialStage.append(dial, dialPct);
+    const dialStage = createDialStage(doc);
 
     const marker = doc.createElement('span');
     marker.setAttribute('data-part', 'marker');
     marker.setAttribute('aria-hidden', 'true');
     marker.hidden = true;
 
-    trigger.append(dialStage, marker);
+    trigger.append(dialStage.stage, marker);
 
     const tooltip = doc.createElement('imp-tooltip') as ImpTooltip;
     tooltip.placement = 'bottom';
@@ -669,17 +543,29 @@ export class ImpModelsQuotaPill extends ImpElement {
     popover.setAttribute('aria-label', 'Model quota summary');
     popover.setAttribute('data-part', 'popover');
 
-    const head = doc.createElement('div');
-    head.setAttribute('data-part', 'popover-header');
-    head.dataset['aux'] = 'header';
+    const mk = <K extends keyof HTMLElementTagNameMap>(tag: K, part: string, aux = part): HTMLElementTagNameMap[K] => {
+      const el = doc.createElement(tag);
+      el.setAttribute('data-part', `popover-${part}`);
+      el.dataset['aux'] = aux;
+      return el;
+    };
+    const mkBtn = (part: string): ImpButton => {
+      const b = doc.createElement('imp-button') as ImpButton;
+      b.variant = 'ghost';
+      b.size = 'sm';
+      b.setAttribute('data-part', part);
+      return b;
+    };
+    const mkIc = (name: string): HTMLElement => {
+      const ic = doc.createElement('imp-icon');
+      ic.setAttribute('name', name);
+      ic.setAttribute('size', 'sm');
+      return ic;
+    };
 
-    const titleWrap = doc.createElement('div');
-    titleWrap.setAttribute('data-part', 'popover-title-wrap');
-    titleWrap.dataset['aux'] = 'title-wrap';
-
-    const title = doc.createElement('span');
-    title.setAttribute('data-part', 'popover-title');
-    title.dataset['aux'] = 'title';
+    const head = mk('div', 'header');
+    const titleWrap = mk('div', 'title-wrap');
+    const title = mk('span', 'title');
     title.textContent = 'Quota';
 
     const badge = doc.createElement('imp-badge') as ImpBadge;
@@ -688,33 +574,19 @@ export class ImpModelsQuotaPill extends ImpElement {
     badge.hidden = true;
     titleWrap.append(title, badge);
 
-    const refreshBtn = doc.createElement('imp-button') as ImpButton;
-    refreshBtn.variant = 'ghost';
-    refreshBtn.size = 'sm';
+    const refreshBtn = mkBtn('refresh');
     refreshBtn.iconOnly = true;
     refreshBtn.setAttribute('aria-label', 'Refresh quota');
-    refreshBtn.setAttribute('data-part', 'refresh');
-    const refreshIcon = doc.createElement('imp-icon');
-    refreshIcon.setAttribute('name', 'refresh-cw');
-    refreshIcon.setAttribute('size', 'sm');
-    refreshBtn.append(refreshIcon);
+    refreshBtn.append(mkIc('refresh-cw'));
 
     head.append(titleWrap, refreshBtn);
 
-    const headline = doc.createElement('div');
-    headline.setAttribute('data-part', 'popover-headline');
-    headline.dataset['aux'] = 'summary';
-    const headlineValue = doc.createElement('span');
-    headlineValue.setAttribute('data-part', 'popover-headline-value');
-    headlineValue.dataset['aux'] = 'kpi';
-    const headlineSub = doc.createElement('span');
-    headlineSub.setAttribute('data-part', 'popover-headline-sub');
-    headlineSub.dataset['aux'] = 'sub';
+    const headline = mk('div', 'headline', 'summary');
+    const headlineValue = mk('span', 'headline-value', 'kpi');
+    const headlineSub = mk('span', 'headline-sub', 'sub');
     headline.append(headlineValue, headlineSub);
 
-    const empty = doc.createElement('p');
-    empty.setAttribute('data-part', 'popover-empty');
-    empty.dataset['aux'] = 'empty';
+    const empty = mk('p', 'empty');
     empty.hidden = true;
 
     const list = doc.createElement('imp-list') as ImpList<ProjectedBucket>;
@@ -753,13 +625,12 @@ export class ImpModelsQuotaPill extends ImpElement {
       if (row.subtitle !== sub) row.subtitle = sub;
       if (row.disabled !== state.disabled) row.disabled = state.disabled;
 
-      const rowTone = statusBadgeTone(bucket, curPill);
-      const rowLabel = statusBadgeLabel(bucket, curPill);
+      const [rowLabel, rowTone] = statusBadge(bucket, curPill);
       if (rowBadge.getAttribute('tone') !== rowTone) rowBadge.setAttribute('tone', rowTone);
       rowBadge.toggleAttribute('dot', rowTone === 'warn' || rowTone === 'danger');
       if (rowBadge.textContent !== rowLabel) rowBadge.textContent = rowLabel;
 
-      const plugDial = usePluginDial(bucket, curPill) ? bucket.dial : null;
+      const plugDial = pluginDial(bucket, curPill);
       const meterPct = bucketMeterPct(bucket, curPill);
       if (meterPct !== null) {
         let meter = entry.meter;
@@ -773,19 +644,10 @@ export class ImpModelsQuotaPill extends ImpElement {
         }
         const nextVal = Math.min(100, Math.max(0, meterPct));
         if (meter.value !== nextVal) meter.value = nextVal;
-        if (plugDial !== null) {
-          meter.tone = undefined;
-          meter.warnAt = plugDial.warnPct;
-          meter.dangerAt = plugDial.dangerPct;
-        } else if (rowTone === 'danger' || rowTone === 'warn') {
-          meter.warnAt = undefined;
-          meter.dangerAt = undefined;
-          meter.tone = rowTone;
-        } else {
-          meter.tone = undefined;
-          meter.warnAt = DEFAULT_DIAL_WARN_PCT;
-          meter.dangerAt = DEFAULT_DIAL_DANGER_PCT;
-        }
+        const fixedTone = !plugDial && (rowTone === 'danger' || rowTone === 'warn');
+        meter.tone = fixedTone ? rowTone : undefined;
+        meter.warnAt = fixedTone ? undefined : (plugDial ? plugDial.warnPct : DEFAULT_DIAL_WARN_PCT);
+        meter.dangerAt = fixedTone ? undefined : (plugDial ? plugDial.dangerPct : DEFAULT_DIAL_DANGER_PCT);
         const mLabel = `${bucket.displayName} cap proximity`;
         if (meter.label !== mLabel) meter.label = mLabel;
       } else if (entry.meter) {
@@ -796,48 +658,27 @@ export class ImpModelsQuotaPill extends ImpElement {
       return row;
     };
 
-    const foot = doc.createElement('div');
-    foot.setAttribute('data-part', 'popover-footer');
-    foot.dataset['aux'] = 'footer';
-
-    const meta = doc.createElement('span');
-    meta.setAttribute('data-part', 'popover-meta');
-    meta.dataset['aux'] = 'meta';
+    const foot = mk('div', 'footer');
+    const meta = mk('span', 'meta');
     meta.hidden = true;
-
-    const staleRefresh = doc.createElement('imp-button') as ImpButton;
-    staleRefresh.variant = 'ghost';
-    staleRefresh.size = 'sm';
-    staleRefresh.setAttribute('data-part', 'refresh-now');
+    const mkLbl = (txt: string): HTMLSpanElement => {
+      const s = doc.createElement('span');
+      s.textContent = txt;
+      return s;
+    };
+    const staleRefresh = mkBtn('refresh-now');
     staleRefresh.hidden = true;
-    const staleRefreshIcon = doc.createElement('imp-icon');
-    staleRefreshIcon.setAttribute('name', 'refresh-cw');
-    staleRefreshIcon.setAttribute('size', 'sm');
-    const staleRefreshLabel = doc.createElement('span');
-    staleRefreshLabel.textContent = 'Refresh now';
-    staleRefresh.append(staleRefreshIcon, staleRefreshLabel);
+    staleRefresh.append(mkIc('refresh-cw'), mkLbl('Refresh now'));
 
-    const viewAll = doc.createElement('imp-button') as ImpButton;
-    viewAll.variant = 'ghost';
-    viewAll.size = 'sm';
-    viewAll.setAttribute('data-part', 'view-all');
-    const viewLabel = doc.createElement('span');
-    viewLabel.textContent = 'View all';
-    const arrow = doc.createElement('imp-icon');
-    arrow.setAttribute('name', 'arrow-right');
-    arrow.setAttribute('size', 'sm');
-    viewAll.append(viewLabel, arrow);
+    const viewAll = mkBtn('view-all');
+    viewAll.append(mkLbl('View all'), mkIc('arrow-right'));
     foot.append(meta, staleRefresh, viewAll);
 
     popover.append(head, headline, empty, list, foot);
     this.replaceChildren(trigger, tooltip, popover);
 
     this.#trigger = trigger;
-    this.#dialEl = dial;
-    this.#dialArcEl = dialArc;
-    this.#dialPctEl = dialPct;
-    this.#dialPctNumEl = dialPctNum;
-    this.#dialPctSymEl = dialPctSym;
+    this.#dialStage = dialStage;
     this.#markerEl = marker;
     this.#tooltip = tooltip;
     this.#popover = popover;
@@ -871,116 +712,56 @@ export class ImpModelsQuotaPill extends ImpElement {
     const trigger = this.#trigger;
     if (!trigger) return;
 
-    this.dataset['health'] = pill.health;
-    this.dataset['severity'] = pill.severity;
-    this.dataset['tone'] = pill.tone;
-    this.dataset['marker'] = pill.marker;
-    this.dataset['dialMode'] = pill.dialMode;
-    if (pill.dialSource) this.dataset['dialSource'] = pill.dialSource;
-    else delete this.dataset['dialSource'];
-    if (pill.glyph) this.dataset['glyph'] = pill.glyph;
-    else delete this.dataset['glyph'];
-    if (pill.gaugeFraction !== null) this.dataset['gauge'] = String(pill.gaugeFraction);
-    else delete this.dataset['gauge'];
+    const ds = this.dataset;
+    Object.assign(ds, {
+      health: pill.health,
+      severity: pill.severity,
+      tone: pill.tone,
+      marker: pill.marker,
+      dialMode: pill.dialMode,
+    });
+    for (const [k, v] of [
+      ['dialSource', pill.dialSource],
+      ['glyph', pill.glyph],
+      ['gauge', pill.gaugeFraction !== null ? String(pill.gaugeFraction) : null],
+    ] as const) {
+      if (v) ds[k] = v;
+      else delete ds[k];
+    }
 
     trigger.setAttribute('aria-label', pill.ariaLabel);
-    if (this.#tooltip) this.#tooltip.text = pill.tooltip;
-
-    // Update 32x32 dial arc + centered rounded % (distinguishes verified 0% ok from null `—` neutral).
-    const dial = this.#dialEl;
-    const dialArc = this.#dialArcEl;
-    const dialPct = this.#dialPctEl;
-    const dialPctNum = this.#dialPctNumEl;
-    const dialPctSym = this.#dialPctSymEl;
-    if (dial && dialArc && dialPct && dialPctNum && dialPctSym) {
-      if (pill.gaugeFraction === null) {
-        dial.removeAttribute('data-gauge');
-        dial.removeAttribute('data-fill-pct');
-        dialArc.setAttribute('hidden', '');
-        dialArc.style.display = 'none';
-        dialArc.setAttribute('stroke-dasharray', '0 100');
-        dialPct.removeAttribute('data-wide');
-        dialPct.setAttribute('data-empty', '');
-        dialPctNum.textContent = MISSING_VALUE;
-        dialPctSym.textContent = '';
-        dialPctSym.hidden = true;
-      } else {
-        const clamped = Math.min(1, Math.max(0, pill.gaugeFraction));
-        const rawPct =
-          pill.capProximityPct !== null && Number.isFinite(pill.capProximityPct)
-            ? Math.max(0, pill.capProximityPct)
-            : clamped * 100;
-        const fillPct = rawPct > 0 ? Math.max(0.1, Math.round(clamped * 1000) / 10) : Math.round(clamped * 1000) / 10;
-        const numStr = formatDialPctNumber(rawPct, pill.health === 'blocked') ?? MISSING_VALUE;
-        dial.setAttribute('data-gauge', String(clamped));
-        dial.setAttribute('data-fill-pct', String(fillPct));
-        if (fillPct > 0) {
-          dialArc.removeAttribute('hidden');
-          dialArc.style.display = '';
-          dialArc.setAttribute('stroke-dasharray', `${fillPct} 100`);
-        } else {
-          dialArc.setAttribute('hidden', '');
-          dialArc.style.display = 'none';
-          dialArc.setAttribute('stroke-dasharray', '0 100');
-        }
-        dialPct.removeAttribute('data-empty');
-        dialPct.toggleAttribute('data-wide', numStr.length >= 3);
-        dialPctNum.textContent = numStr;
-        dialPctSym.textContent = '%';
-        dialPctSym.hidden = false;
-      }
-    }
-
-    if (this.#titleEl) {
-      this.#titleEl.textContent = pill.windowLabel ? `Quota · ${pill.windowLabel}` : 'Quota';
-    }
-    if (this.#headlineValueEl) {
-      this.#headlineValueEl.textContent = pill.headlineText;
-      this.#headlineValueEl.title = pill.headlineText;
-      this.#headlineValueEl.dataset['tone'] = pill.tone;
-    }
-    if (this.#headlineSubEl) {
-      this.#headlineSubEl.textContent = pill.subheadlineText;
-      this.#headlineSubEl.title = pill.subheadlineText;
-    }
+    this.#tooltip!.text = pill.tooltip;
+    syncDialStage(this.#dialStage!, pill.gaugeFraction, pill.capProximityPct, pill.health === 'blocked');
+    this.#titleEl!.textContent = quotaTitle(pill);
+    const hv = this.#headlineValueEl!, hs = this.#headlineSubEl!;
+    hv.textContent = hv.title = pill.headlineText;
+    hv.dataset['tone'] = pill.tone;
+    hs.textContent = hs.title = pill.subheadlineText;
 
     const markerEl = this.#markerEl!;
-    if (pill.marker === 'none') {
-      markerEl.hidden = true;
-      if (this.#renderedMarker !== 'none') {
-        markerEl.replaceChildren();
-        this.#renderedMarker = 'none';
-      }
-    } else {
-      markerEl.hidden = false;
-      if (this.#renderedMarker !== pill.marker) {
-        const g = createMarkerSvg(doc, pill.marker);
-        markerEl.replaceChildren(...(g ? [g] : []));
-        this.#renderedMarker = pill.marker;
-      }
+    markerEl.hidden = pill.marker === 'none';
+    if (this.#renderedMarker !== pill.marker) {
+      const g = createMarkerSvg(doc, pill.marker);
+      markerEl.replaceChildren(...(g ? [g] : []));
+      this.#renderedMarker = pill.marker;
     }
 
     const badge = this.#headerBadge!;
     const hb = pillHeaderBadge(pill);
+    badge.hidden = !hb;
     if (hb) {
-      badge.hidden = false;
-      badge.setAttribute('tone', hb.tone);
-      badge.textContent = hb.text;
-    } else {
-      badge.hidden = true;
+      badge.setAttribute('tone', hb[1]);
+      badge.textContent = hb[0];
     }
 
-    if (this.#staleRefreshBtn) {
-      this.#staleRefreshBtn.hidden = !(pill.hasStale || pill.health === 'stale');
-    }
+    this.#staleRefreshBtn!.hidden = !(pill.hasStale || pill.health === 'stale');
 
-    if (this.#metaEl) {
-      const shown = pill.popoverBuckets.length;
-      const showMeta = shown > 0 && pill.totalBuckets > shown;
-      this.#metaEl.hidden = !showMeta;
-      const text = showMeta ? `${shown} of ${pill.totalBuckets}` : '';
-      if (this.#metaEl.textContent !== text) this.#metaEl.textContent = text;
-    }
+    const meta = this.#metaEl!;
+    const shown = pill.popoverBuckets.length;
+    const showMeta = shown > 0 && pill.totalBuckets > shown;
+    meta.hidden = !showMeta;
+    const text = showMeta ? `${shown} of ${pill.totalBuckets}` : '';
+    if (meta.textContent !== text) meta.textContent = text;
 
     const list = this.#listEl!;
     const empty = this.#emptyEl!;
@@ -1000,12 +781,11 @@ export class ImpModelsQuotaPill extends ImpElement {
     list.hidden = false;
     const nextSig = JSON.stringify(
       pill.popoverBuckets.map((b) => {
-        const pd = usePluginDial(b, pill) ? b.dial : null;
+        const pd = pluginDial(b, pill);
         return [
           b.bucketKey, b.displayName, b.health, b.constraints.map((c) => c.kind).join('+'), b.poolKind,
           popoverRowSubtitle(b, pill),
-          statusBadgeTone(b, pill),
-          statusBadgeLabel(b, pill),
+          statusBadge(b, pill),
           bucketMeterPct(b, pill),
           pd ? [pd.source, pd.warnPct, pd.dangerPct, pd.targetUrl, pd.targetParams, pd.targetPool] : null,
         ];

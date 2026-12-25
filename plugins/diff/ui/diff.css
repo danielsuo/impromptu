@@ -1,4 +1,15 @@
 @layer widgets {
+  html[data-imp-host='ios'] [data-slot='main'] imp-diff-page:has(> .df-picker-scroll:not([hidden])) {
+    padding-block-start: 0;
+    > .df-picker-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    .df-picker-wrap { padding-block-start: calc(var(--imp-space-4) + var(--imp-reserve-top, 0px)); }
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] imp-diff-page .df-change:has(> .df-stepper:not([hidden])) {
+    .df-main { --imp-reserve-bottom: 0px; }
+    > .df-stepper { padding-block-end: calc(var(--imp-space-0h) + var(--imp-reserve-bottom, 0px)); }
+  }
+
   @scope (imp-diff-page) {
     :scope {
       display: flex;

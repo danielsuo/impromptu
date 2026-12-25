@@ -31,71 +31,6 @@
       transition-timing-function: var(--imp-ease-spring);
     }
 
-    [data-part='dial-stage'] {
-      display: inline-grid;
-      place-items: center;
-      inline-size: var(--imp-space-8);
-      block-size: var(--imp-space-8);
-      flex: 0 0 auto;
-      contain: layout style;
-      pointer-events: none;
-    }
-
-    [data-part='dial'] {
-      grid-area: 1 / 1;
-      display: block;
-      inline-size: 100%;
-      block-size: 100%;
-      overflow: visible;
-    }
-
-    /* Inline spans inside a stationary centered block keep single digits centered with CLS = 0. */
-    [data-part='dial-pct'] {
-      grid-area: 1 / 1;
-      display: block;
-      text-align: center;
-      direction: ltr;
-      unicode-bidi: isolate;
-      min-inline-size: 72%;
-      color: currentColor;
-      font-family: var(--imp-font-mono);
-      font-size: min(var(--imp-fs-2xs), calc(var(--imp-space-8) * 11 / 32));
-      font-weight: var(--imp-fw-semibold);
-      line-height: 1;
-      letter-spacing: -0.04em;
-      font-variant-numeric: tabular-nums lining-nums;
-      white-space: nowrap;
-    }
-
-    [data-part='dial-pct'][data-wide] {
-      letter-spacing: -0.06em;
-    }
-
-    [data-part='dial-pct'][data-empty] {
-      color: var(--imp-fg-subtle);
-      letter-spacing: 0;
-    }
-
-    [data-part='dial-pct-sym'] {
-      font-size: 0.62em;
-      font-weight: var(--imp-fw-medium);
-      line-height: 0;
-      letter-spacing: 0;
-      margin-inline-start: 0.5px;
-    }
-
-    [data-part='dial-stage'] [hidden] {
-      display: none;
-    }
-
-    [data-part='dial-track'] {
-      stroke: color-mix(in oklab, currentColor 24%, var(--imp-border));
-    }
-
-    [data-part='dial-arc'] {
-      stroke: currentColor;
-    }
-
     [data-part='trigger']:hover:not(:disabled) {
       background-color: var(--imp-state-hover);
       color: var(--imp-fg);
@@ -215,6 +150,11 @@
         color: ButtonText;
       }
     }
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] imp-models-quota-view {
+    padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px));
+    scroll-padding-block-start: var(--imp-reserve-top, 0px);
   }
 
   @scope (imp-models-quota-view) to (imp-models-quota-drawer) {

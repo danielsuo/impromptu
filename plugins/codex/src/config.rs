@@ -5,6 +5,7 @@ use impromptu_agents::wire::{
     validate_identifier_slug, AgentToolPolicy, DefaultAgentPreset, McpMountSpec, McpMountTransport,
     SessionIsolation,
 };
+pub use impromptu_agents::RuntimeCredentialMode as CodexCredentialMode;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::validate_json_schema;
 use schemars::JsonSchema;
@@ -207,6 +208,7 @@ pub struct CodexRuntimeConfig {
     pub sandbox_mode: CodexSandboxMode,
     pub network_access: bool,
     pub web_search: CodexWebSearchMode,
+    pub credential_mode: CodexCredentialMode,
     pub auth_mode: CodexAuthMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<String>,
@@ -227,6 +229,7 @@ impl Default for CodexRuntimeConfig {
             sandbox_mode: CodexSandboxMode::default(),
             network_access: false,
             web_search: CodexWebSearchMode::default(),
+            credential_mode: CodexCredentialMode::default(),
             auth_mode: CodexAuthMode::default(),
             codex_home: None,
             extra_args: Vec::new(),
@@ -302,6 +305,12 @@ impl CodexRuntimeConfig {
                 );
             }
             self.codex_home = Some(trimmed.to_string());
+        }
+
+        if self.credential_mode == CodexCredentialMode::CliLogin
+            && self.auth_mode == CodexAuthMode::Isolated
+        {
+            return Err(cli_login_isolated_conflict_error());
         }
 
         validate_extra_args(&self.extra_args)?;
@@ -634,6 +643,23 @@ pub struct CodexHomeEnv {
     pub codex_sqlite_home: Option<PathBuf>,
 }
 
+pub(crate) fn cli_login_isolated_conflict_error() -> String {
+    "plugins.codex.credential_mode: \"cli_login\" conflicts with auth_mode = \"isolated\" \
+     (an isolated ephemeral CODEX_HOME cannot reuse a cached `codex login` session); use \
+     auth_mode = \"inherit\" or \"overlay\", or switch credential_mode to \"api_key\" or \"auto\""
+        .into()
+}
+
+pub(crate) fn effective_auth_mode(
+    auth_mode: CodexAuthMode,
+    isolation: SessionIsolation,
+) -> CodexAuthMode {
+    match (auth_mode, isolation) {
+        (CodexAuthMode::Inherit, SessionIsolation::Sandbox) => CodexAuthMode::Isolated,
+        (mode, _) => mode,
+    }
+}
+
 /// Prepares optional account-overlay or isolated `CODEX_HOME` directories under `runtime_root`
 /// (with POSIX `0700` permissions), leaving the user's `~/.codex/` completely untouched.
 pub fn prepare_codex_home_env(
@@ -642,10 +668,7 @@ pub fn prepare_codex_home_env(
     account_id: Option<&str>,
     runtime_root: &Path,
 ) -> Result<CodexHomeEnv, String> {
-    let effective_mode = match (cfg.auth_mode, isolation) {
-        (CodexAuthMode::Inherit, SessionIsolation::Sandbox) => CodexAuthMode::Isolated,
-        (mode, _) => mode,
-    };
+    let effective_mode = effective_auth_mode(cfg.auth_mode, isolation);
     match effective_mode {
         CodexAuthMode::Inherit => Ok(CodexHomeEnv::default()),
         CodexAuthMode::Overlay => {
@@ -681,6 +704,39 @@ pub fn prepare_codex_home_env(
             })
         }
     }
+}
+
+/// Prepares a `0700` `CODEX_HOME` for an API-key session so cached ChatGPT OAuth files inside
+/// `~/.codex` (or a `cli_login` overlay directory) can never silently satisfy or hijack an
+/// `api_key` session. Leaves the user's `~/.codex/` untouched.
+pub(crate) fn prepare_api_key_codex_home_env(
+    cfg: &CodexRuntimeConfig,
+    isolation: SessionIsolation,
+    account_slot: &str,
+    api_key_fp8: &str,
+    runtime_root: &Path,
+) -> Result<CodexHomeEnv, String> {
+    if effective_auth_mode(cfg.auth_mode, isolation) == CodexAuthMode::Isolated {
+        return prepare_codex_home_env(cfg, isolation, Some(account_slot), runtime_root);
+    }
+    let slot = validate_identifier_slug("account_id", account_slot)?;
+    let fp = validate_identifier_slug("api_key_fp8", api_key_fp8)?;
+    let api_dir = runtime_root
+        .join("codex-apikey")
+        .join(format!("{slot}-{fp}"));
+    create_private_dir(&api_dir)?;
+    let shared_sqlite = match cfg.codex_home.as_deref() {
+        Some(base) => PathBuf::from(base),
+        None => {
+            let shared = runtime_root.join("codex-sqlite-shared");
+            create_private_dir(&shared)?;
+            shared
+        }
+    };
+    Ok(CodexHomeEnv {
+        codex_home: Some(api_dir),
+        codex_sqlite_home: Some(shared_sqlite),
+    })
 }
 
 fn create_private_dir(path: &Path) -> Result<(), String> {

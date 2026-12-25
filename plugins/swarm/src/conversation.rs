@@ -56,6 +56,7 @@ pub const EXCLUDED_CHAT_POST_TAGS: &[&str] = &[
     "decision",
     "runbook",
     "note",
+    "brief_note",
     "diff_comment",
     "diff_review",
 ];

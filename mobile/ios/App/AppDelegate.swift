@@ -49,11 +49,39 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         config.delegateClass = SceneDelegate.self
         return config
     }
+
+    func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        guard SceneDelegate.isImpromptuScheme(url) else { return false }
+        let scenes = app.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let targetScene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        guard let delegate = targetScene?.delegate as? SceneDelegate else {
+            return false
+        }
+        return delegate.routeIncomingURL(url)
+    }
 }
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var rootViewController: RootViewController?
+
+    nonisolated static func isImpromptuScheme(_ url: URL) -> Bool {
+        url.scheme?.caseInsensitiveCompare(ImpromptuConstants.urlScheme) == .orderedSame
+    }
+
+    @discardableResult
+    func routeIncomingURL(_ url: URL) -> Bool {
+        guard Self.isImpromptuScheme(url), let rootViewController else {
+            return false
+        }
+        return rootViewController.handleIncomingURL(url)
+    }
 
     func scene(
         _ scene: UIScene,
@@ -71,13 +99,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.rootViewController = root
 
         for context in connectionOptions.urlContexts {
-            root.handleIncomingURL(context.url)
+            routeIncomingURL(context.url)
         }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         for context in URLContexts {
-            rootViewController?.handleIncomingURL(context.url)
+            routeIncomingURL(context.url)
         }
     }
 
@@ -87,5 +115,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         rootViewController?.handleSceneDidEnterBackground()
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        rootViewController?.handleSceneDidDisconnect()
     }
 }

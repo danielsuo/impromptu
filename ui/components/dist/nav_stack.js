@@ -16,122 +16,15 @@ const U=['stack','onPop','edgeWidth','keepAlive','history'];
 const A='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 const F='imp-drawer[open]:not([pin="docked"]),imp-sheet[open]';
 const i=new WeakMap();
-const t=(n)=>(Number.isFinite(n)?Math.min(k,Math.max(x,Math.round(n))):e);
-function d(e,n,t){if(n===t.has(e))
-return;if(n){t.add(e);const c=i.get(e);if(c)
-c.n++;else i.set(e,{n: 1,wasInert: e.inert||e.hasAttribute('inert'),wasAria: e.getAttribute('aria-hidden')});e.inert=true;e.setAttribute('inert','');e.setAttribute('aria-hidden','true');return}
-t.delete(e);const c=i.get(e);if(!c||--c.n>0)
-return;i.delete(e);if(!c.wasInert){e.inert=false;e.removeAttribute('inert');}
-if(c.wasAria!==null)
-e.setAttribute('aria-hidden',c.wasAria);else e.removeAttribute('aria-hidden');}
-const L=(t,e)=>Boolean(t.querySelector('imp-tooltip[open],imp-omnibox [data-part="popup"]:not([hidden]):not([data-state="exiting"]),imp-composer [data-part="popup"]:not([hidden]):not([data-state="exiting"])')||(e instanceof HTMLElement&&((e instanceof HTMLTextAreaElement&&e.value.length>0)||(e.dataset['part']==='input'&&Boolean(e.closest('imp-omnibox')?.value)))&&e.closest('imp-omnibox'))||(e instanceof HTMLInputElement&&(e.dataset['part']==='editor'||(!e.readOnly&&e.value.length>0&&e.closest('imp-input[clearable],imp-input[type="search"]')))));
-const l=(e)=>[...e.querySelectorAll(F)].filter((s)=>!u(s));
-const C=(e)=>Boolean(a(e.ownerDocument)?.contains(e)||l(e.ownerDocument).some((s)=>s.contains(e)));
-function o(o){const t=o.ownerDocument,e=a(t),r=l(t);if((e&&!e.contains(o))||r.some((s)=>o.contains(s)))
-return true;const n=r.reduce((b,s)=>(!b||Number(s.dataset['impEsc']??0)>=Number(b.dataset['impEsc']??0)?s:b),null);if((n&&!n.contains(o)&&(!e||e.contains(n)))||(!e&&h(t)&&!n?.contains(o)))
-return true;for(const d of t.querySelectorAll('dialog[open]'))
-if(o.contains(d))
-return true;const i=Boolean(e||n?.contains(o));for(const p of t.querySelectorAll(':popover-open'))
-if(!p.hasAttribute('data-imp-toast-region')&&!p.hasAttribute('data-hud')&&!u(p)&&(o.contains(p)||c(p).includes(o)||!i))
-return true;return false}
-function y(i,s){const r=E(i.ownerDocument?.defaultView);const e=(e)=>Boolean(e?.isConnected&&!u(e)&&b(e)&&(!r||(!p(e)&&!e.closest?.('imp-omnibox, imp-composer'))));if(e(s)){s.focus({preventScroll: true});return}
-const n=i.querySelector('[autofocus]');const t=(e(n)?n:null)??[...i.querySelectorAll(A)].find(e);if(t)
-t.focus({preventScroll: true});else{if(!i.hasAttribute('tabindex'))
-i.tabIndex=-1;i.focus({preventScroll: true});}}
-export class ImpNavStack extends R{static observedAttributes=['edge-width','keep-alive','history'];#stack=[];#prevIds=[];#onPop=null;#views=new Map();#decl=new WeakSet();#saved=new Map();#inert=new Set();#ac=null;#cwAc=null;#cwTimer;#escTimer;#drv=null;#anim=null;#animEl=null;#exiting=null;#ver=0;#swiping=false;#inPop=false;#escLock=false;#cwSkip=false;#deferCw=false;get stack(){return this.#stack}
-set stack(v){const e=this.#stack.length;this.#ver++;this.#stack=Array.isArray(v)?v.filter((e)=>Boolean(e&&typeof e.id==='string'&&e.id)):[];if(this.#stack.length>=e)
-this.#escLock=false;if(this.#ac){this.#sync(true);this.#drv?.bumpEpoch();}}
-get onPop(){return this.#onPop}
-set onPop(e){this.#onPop=typeof e==='function'?e:null}
-get edgeWidth(){const r=this.getAttribute('edge-width');return r!==null&&r.trim()?t(Number(r)):e}
-set edgeWidth(v){this.setAttribute('edge-width',String(t(v)));}
-get keepAlive(){return this.getAttribute('keep-alive')!=='false'}
-set keepAlive(v){if(v)
-this.removeAttribute('keep-alive');else this.setAttribute('keep-alive','false');}
-get history(){return this.hasAttribute('history');}
-set history(v){this.toggleAttribute('history',Boolean(v));}
-get canPop(){return this.#stack.length>1}
-get activeId(){return this.#stack[this.#stack.length-1]?.id??null}
-connectedCallback(){N(this,U);if(this.#ac&&!this.#ac.signal.aborted)
-return;const e=(this.#ac=new AbortController()),t=this.ownerDocument;if(!this.hasAttribute('role'))
-this.setAttribute('role','region');if(!this.hasAttribute('aria-label')&&!this.hasAttribute('aria-labelledby'))
-this.setAttribute('aria-label','Navigation');this.#sync(false);j(this,{signal: e.signal,role: 'swipe-row',axis: 'x',canStart: (e)=>{if(!this.canPop||u(this)||o(this)||isInHorizontalScroller(this,e.target))
-return false;const r=this.getBoundingClientRect(),d=f(this)?r.right-e.clientX:e.clientX-r.left;return r.width>0&&d>=0&&d<=this.edgeWidth},onFrame: (f)=>this.#onDrag(f.phase,f.inlineDx,f.vx)});w(()=>(C(this)&&this.#canEsc()?this.pop('escape'):false),e.signal);t.defaultView?.addEventListener('keydown',(e)=>{if(e.key!=='Escape')
-return;this.#cwSkip=false;queueMicrotask(()=>{if(e.defaultPrevented&&!this.#escLock&&this.#ac&&!this.#ac.signal.aborted){this.#cwSkip=true;clearTimeout(this.#escTimer);this.#escTimer=setTimeout(()=>{this.#escTimer=undefined;this.#cwSkip=false},0);}});},{capture: true,signal: e.signal});t.addEventListener('keydown',(e)=>{if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey&&this.#canEsc()&&this.pop('escape')){e.preventDefault();e.stopImmediatePropagation();}},{signal: e.signal});t.defaultView?.addEventListener('popstate',()=>{if(this.history&&this.canPop&&!u(this)&&!o(this))
-this.pop('popstate');},{signal: e.signal});this.#drv=n(this,{kind: 'imp-nav-stack',key: ()=>this.dataset['key']??this.id,label: ()=>this.getAttribute('aria-label')?.trim()||'Navigation stack',state: ()=>({depth: this.#stack.length,activeId: this.activeId,canPop: this.canPop,ids: this.#stack.map((s)=>s.id),edgeWidth: this.edgeWidth,keepAlive: this.keepAlive,history: this.history}),commands: [{id: 'nav_stack.pop',title: 'Pop view',description: 'Pops the top pushed view.',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>{if(!this.canPop)
-return false;const e=this.#stack[this.#stack.length-1],t=this.#onPop===null,n=this.pop('command');return n?(t?{value: e.id,undo: ()=>this.push(e),redo: ()=>{this.pop('command');}}:{value: e.id}):false}}]},{signal: e.signal});}
-connectedMoveCallback(){}
-disconnectedCallback(){if(this.isConnected)
-return;clearTimeout(this.#cwTimer);clearTimeout(this.#escTimer);this.#cwTimer=this.#escTimer=undefined;this.#cwSkip=false;this.#stopAnim();this.#cwAc?.abort();this.#cwAc=null;for(const e of[...this.#inert])
-d(e,false,this.#inert);this.#ac?.abort();this.#ac=null;this.#drv=null;this.#swiping=false;this.#prevIds=[]}
-attributeChangedCallback(e,o,n){if(o!==n&&this.#ac){if(e==='keep-alive')
-this.#sync(false);this.#drv?.bumpEpoch();}}
-push(e){this.stack=[...this.#stack,e]}
-pop(s='programmatic',o=0,u=0){const t=s==='escape'||s==='close-watcher';if(!this.canPop||this.#inPop||(t&&this.#escLock))
-return false;const n=this.#stack.length-1,r=this.#stack[n],e=this.#views.get(r.id),d={id: r.id,index: n,reason: s};if(t){this.#escLock=true;queueMicrotask(()=>{this.#escLock=false});}
-const i=this.#ver;this.#inPop=true;this.#deferCw=s==='escape'&&this.#cwAc!==null;try{if((this.#onPop&&this.#onPop(d)===false)||(q(this,'imp-pop',d,{cancelable: true}).defaultPrevented&&this.#ver===i)){if(e)
-this.#snap(e,o);return false}
-if(this.#ver===i)
-this.stack=this.#stack.slice(0,-1);}finally{this.#inPop=false;this.#deferCw=false}
-if(o>0&&e&&this.#exiting===e)
-this.#animate(e,o,this.#w(),()=>this.#endExit(e),u,g);return true}
-#w(){return Math.max(1,this.clientWidth||Math.round(this.getBoundingClientRect().width)||320);}
-#place(t,e){t.style.transform=Math.abs(e)<0.5?'':`translate3d(${f(this)?-e:e}px, 0, 0)`}
-#stopAnim(){this.#anim?.stop();this.#anim=null;this.#animEl=null;if(this.#exiting)
-this.#endExit(this.#exiting);}
-#endExit(e){if(this.#exiting===e)
-this.#exiting=null;e.style.transform='';delete e.dataset['navState'];if(this.#stack.some((s)=>this.#views.get(s.id)===e))
-return;if(this.#decl.has(e)){e.hidden=true;d(e,true,this.#inert);}else{d(e,false,this.#inert);e.remove();}}
-#animate(r,s,i,o,u=0,a=T){this.#anim?.stop();this.#anim=null;this.#animEl=null;if(v()||m(this)||Math.abs(s-i)<0.5){this.#place(r,i);o?.();return}
-this.#place(r,s);this.#animEl=r;const t=f(this)?-1:1,n=[{element: r,transform: (v)=>`translate3d(${Math.round(t*v*100)/100}px, 0, 0)`}];const e=(this.#anim=spring(s,{preset: 'snappy',root: this,effects: n,...(this.#ac?{signal: this.#ac.signal}:{}),onUpdate: (v)=>{if(this.#anim===e)
-this.#place(r,v);}}));void e.retarget(i,{durationMs: a,...(u?{velocity: u}:{})}).then(()=>{if(this.#anim===e){this.#anim=null;this.#animEl=null;this.#place(r,i);o?.();}});}
-#snap(e,t){this.#animate(e,t,0,()=>{const u=this.#stack.length>1?this.#views.get(this.#stack[this.#stack.length-2].id):undefined;if(u&&!this.keepAlive)
-u.hidden=true});}
-#onDrag(o,a,u){const n=this.#stack[this.#stack.length-1],t=n?this.#views.get(n.id):undefined;if(!t||!this.canPop)
-return;const w=this.#w(),e=Math.max(0,Math.min(w,a)),r=this.#views.get(this.#stack[this.#stack.length-2].id);if(o==='start'||o==='move'){if(!this.#swiping){if(e<=0)
-return;this.#stopAnim();this.#swiping=true;this.setAttribute('data-swiping','');if(r)
-r.hidden=false}
-this.#place(t,e);return}
-if(!this.#swiping)
-return;this.#swiping=false;this.removeAttribute('data-swiping');const i=f(this)?-u:u,s=Math.min(w*0.5,Math.max(S,w*I));if(o==='end'&&(e>=s||(e>=24&&i>=O)))
-this.pop('swipe',e,Math.max(0,i));else this.#snap(t,e);}
-#canEsc(){const e=this.ownerDocument,t=(s)=>s.canPop&&!u(s)&&!o(s);if(!t(this)||L(e,e.activeElement)||[...this.querySelectorAll(r)].some(t))
-return false;for(let n=e.activeElement;n;n=n.parentElement)
-if(n instanceof s&&t(n))
-return n===this;const n=[...e.querySelectorAll(r)].filter(t);return n[n.length-1]===this}
-#resolve(n){const t=this.#views.get(n.id);if(t&&(typeof n.view!=='object'||n.view===t))
-return t;let e=typeof n.view==='function'?n.view():(n.view??null);if(t&&t!==e){this.#views.delete(n.id);this.#endExit(t);}
-if(!e){const q=typeof CSS!=='undefined'&&CSS.escape?CSS.escape(n.id):n.id;e=this.querySelector(`:scope > [data-view="${q}"], :scope > [data-nav-id="${q}"], :scope > #${q}`);if(e)
-this.#decl.add(e);}
-e??=this.ownerDocument.createElement('div');e.dataset['part']='view';e.dataset['navId']=n.id;if(n.title&&!e.hasAttribute('aria-label')&&!e.hasAttribute('aria-labelledby'))
-e.setAttribute('aria-label',n.title);this.#views.set(n.id,e);return e}
-#armCw(){if(this.#cwTimer!==undefined){clearTimeout(this.#cwTimer);this.#cwTimer=undefined}
-if(this.#deferCw){this.#cwTimer=setTimeout(()=>{this.#cwTimer=undefined;if(this.#ac&&!this.#ac.signal.aborted)
-this.#armCw();},0);return}
-this.#cwAc?.abort();this.#cwAc=null;const r=this.ownerDocument.defaultView?.CloseWatcher;if(!this.canPop||typeof r!=='function'||!this.#ac||this.#ac.signal.aborted)
-return;const n=(this.#cwAc=new AbortController());try{const e=new r({signal: n.signal});const t=()=>this.#escLock||this.#cwSkip||!this.#canEsc();e.addEventListener('cancel',(e)=>{if(t())
-e.preventDefault();},{signal: n.signal});e.addEventListener('close',()=>{this.#cwAc=null;if(!t())
-this.pop('close-watcher');else if(this.canPop)
-queueMicrotask(()=>{if(this.#ac&&!this.#ac.signal.aborted&&!this.#cwAc)
-this.#armCw();});},{signal: n.signal});}catch{this.#cwAc=null}}
-#sync(p){const s=this.#animEl,o=this.#anim?.value.peek()??null,u=this.#anim?.velocity()??0;this.#stopAnim();const a=this.ownerDocument,n=this.#prevIds,e=this.#stack.map((s)=>s.id),r=n[n.length-1],i=e[e.length-1];const c=p&&n.length>0&&e.length>n.length&&i!==r;const f=p&&n.length>e.length&&r!==undefined&&!e.includes(r);if(r&&r!==i&&e.includes(r)){const t=this.#views.get(r),e=a.activeElement,n=[];if(t)
-for(const e of[t,...t.querySelectorAll('*')])
-if(e.scrollTop||e.scrollLeft)
-n.push([e,e.scrollTop,e.scrollLeft]);this.#saved.set(r,{opener: e instanceof HTMLElement&&e!==a.body&&t?.contains(e)?e:(this.#saved.get(r)?.opener??null),scrolls: n});}
-const h=this.keepAlive,l=new Set(e);for(let i=0;i<this.#stack.length;i++){const e=this.#resolve(this.#stack[i]),t=i===this.#stack.length-1;e.style.zIndex=String(i+1);e.dataset['navState']=t?'active':'under';e.style.transform='';if(e.parentElement!==this)
-z(this,e,null);d(e,!t,this.#inert);e.hidden=!t&&!h}
-for(const[t,e]of[...this.#views]){if(l.has(t))
-continue;this.#saved.delete(t);if(!this.#decl.has(e))
-this.#views.delete(t);if(f&&t===r&&!v()&&!m(this)){this.#exiting=e;e.dataset['navState']='exiting';e.style.zIndex=String(this.#stack.length+2);d(e,true,this.#inert);this.#animate(e,e===s&&o!==null?o:0,this.#w(),()=>this.#endExit(e),e===s?u:0,g);}else this.#endExit(e);}
-for(const e of[...this.children])
-if(e instanceof HTMLElement&&e!==this.#exiting&&e.hasAttribute('data-view')&&!l.has(e.getAttribute('data-view')??'')){this.#decl.add(e);e.hidden=true;d(e,true,this.#inert);}
-this.dataset['depth']=String(this.#stack.length);this.#prevIds=e;this.#armCw();const t=i?this.#views.get(i):undefined;if(t&&c){this.#animate(t,t===s&&o!==null?o:this.#w(),0,undefined,t===s?u:0);y(t);}else if(t&&f){const n=i?this.#saved.get(i):undefined;for(const[e,t,l]of n?.scrolls??[])
-if(e.isConnected){if(e.scrollTop!==t)
-e.scrollTop=t;if(e.scrollLeft!==l)
-e.scrollLeft=l}
-y(t,n?.opener);}}}
+const t=n=>(Number.isFinite(n)?Math.min(k,Math.max(x,Math.round(n))):e);
+function d(e,n,t){if(n===t.has(e))return;if(n){t.add(e);const c=i.get(e);if(c)c.n++;else i.set(e,{n:1,wasInert:e.inert||e.hasAttribute('inert'),wasAria:e.getAttribute('aria-hidden')});e.inert=true;e.setAttribute('inert','');e.setAttribute('aria-hidden','true');return}t.delete(e);const c=i.get(e);if(!c||--c.n>0)return;i.delete(e);if(!c.wasInert){e.inert=false;e.removeAttribute('inert')}if(c.wasAria!==null)e.setAttribute('aria-hidden',c.wasAria);else e.removeAttribute('aria-hidden')}
+const L=(t,e)=>Boolean(t.querySelector('imp-tooltip[open],imp-omnibox [data-part="popup"]:not([hidden]):not([data-state="exiting"]),imp-composer [data-part="popup"]:not([hidden]):not([data-state="exiting"])')||(e instanceof HTMLElement&&((e instanceof HTMLTextAreaElement&&e.value.length>0)||(e.dataset.part==='input'&&Boolean(e.closest('imp-omnibox')?.value)))&&e.closest('imp-omnibox'))||(e instanceof HTMLInputElement&&(e.dataset.part==='editor'||(!e.readOnly&&e.value.length>0&&e.closest('imp-input[clearable],imp-input[type="search"]')))));
+const l=e=>[...e.querySelectorAll(F)].filter(s=>!u(s));
+const C=e=>Boolean(a(e.ownerDocument)?.contains(e)||l(e.ownerDocument).some(s=>s.contains(e)));
+function o(o){const t=o.ownerDocument,e=a(t),r=l(t);if((e&&!e.contains(o))||r.some(s=>o.contains(s)))return true;const n=r.reduce((b,s)=>(!b||Number(s.dataset.impEsc??0)>=Number(b.dataset.impEsc??0)?s:b),null);if((n&&!n.contains(o)&&(!e||e.contains(n)))||(!e&&h(t)&&!n?.contains(o)))return true;for(const d of t.querySelectorAll('dialog[open]'))if(o.contains(d))return true;const i=Boolean(e||n?.contains(o));for(const p of t.querySelectorAll(':popover-open'))if(!p.hasAttribute('data-imp-toast-region')&&!p.hasAttribute('data-hud')&&!u(p)&&(o.contains(p)||c(p).includes(o)||!i))return true;return false}
+function y(i,s){const r=E(i.ownerDocument?.defaultView);const e=e=>Boolean(e?.isConnected&&!u(e)&&b(e)&&(!r||(!p(e)&&!e.closest?.('imp-omnibox, imp-composer'))));if(e(s)){s.focus({preventScroll:true});return}const n=i.querySelector('[autofocus]');const t=(e(n)?n:null)??[...i.querySelectorAll(A)].find(e);if(t)t.focus({preventScroll:true});else{if(!i.hasAttribute('tabindex'))i.tabIndex=-1;i.focus({preventScroll:true})}}
+export class ImpNavStack extends R{static observedAttributes=['edge-width','keep-alive','history'];#stack=[];#prevIds=[];#onPop=null;#views=new Map();#decl=new WeakSet();#saved=new Map();#inert=new Set();#ac=null;#cwAc=null;#cwTimer;#escTimer;#drv=null;#anim=null;#animEl=null;#exiting=null;#ver=0;#swiping=false;#inPop=false;#escLock=false;#cwSkip=false;#deferCw=false;get stack(){return this.#stack}set stack(v){const e=this.#stack.length;this.#ver++;this.#stack=Array.isArray(v)?v.filter(e=>Boolean(e&&typeof e.id==='string'&&e.id)):[];if(this.#stack.length>=e)this.#escLock=false;if(this.#ac){this.#sync(true);this.#drv?.bumpEpoch()}}get onPop(){return this.#onPop}set onPop(e){this.#onPop=typeof e==='function'?e:null}get edgeWidth(){const r=this.getAttribute('edge-width');return r!==null&&r.trim()?t(Number(r)):e}set edgeWidth(v){this.setAttribute('edge-width',String(t(v)))}get keepAlive(){return this.getAttribute('keep-alive')!=='false'}set keepAlive(v){if(v)this.removeAttribute('keep-alive');else this.setAttribute('keep-alive','false')}get history(){return this.hasAttribute('history')}set history(v){this.toggleAttribute('history',Boolean(v))}get canPop(){return this.#stack.length>1}get activeId(){return this.#stack[this.#stack.length-1]?.id??null}connectedCallback(){N(this,U);if(this.#ac&&!this.#ac.signal.aborted)return;const e=(this.#ac=new AbortController()),t=this.ownerDocument;if(!this.hasAttribute('role'))this.setAttribute('role','region');if(!this.hasAttribute('aria-label')&&!this.hasAttribute('aria-labelledby'))this.setAttribute('aria-label','Navigation');this.#sync(false);j(this,{signal:e.signal,role:'swipe-row',axis:'x',canStart:e=>{if(!this.canPop||u(this)||o(this)||isInHorizontalScroller(this,e.target))return false;const r=this.getBoundingClientRect(),d=f(this)?r.right-e.clientX:e.clientX-r.left;return r.width>0&&d>=0&&d<=this.edgeWidth},onFrame:f=>this.#onDrag(f.phase,f.inlineDx,f.vx)});w(()=>(C(this)&&this.#canEsc()?this.pop('escape'):false),e.signal);t.defaultView?.addEventListener('keydown',e=>{if(e.key!=='Escape')return;this.#cwSkip=false;queueMicrotask(()=>{if(e.defaultPrevented&&!this.#escLock&&this.#ac&&!this.#ac.signal.aborted){this.#cwSkip=true;clearTimeout(this.#escTimer);this.#escTimer=setTimeout(()=>{this.#escTimer=undefined;this.#cwSkip=false},0)}})},{capture:true,signal:e.signal});t.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey&&this.#canEsc()&&this.pop('escape')){e.preventDefault();e.stopImmediatePropagation()}},{signal:e.signal});t.defaultView?.addEventListener('popstate',()=>{if(this.history&&this.canPop&&!u(this)&&!o(this))this.pop('popstate')},{signal:e.signal});this.#drv=n(this,{kind:'imp-nav-stack',key:()=>this.dataset.key??this.id,label:()=>this.getAttribute('aria-label')?.trim()||'Navigation stack',state:()=>({depth:this.#stack.length,activeId:this.activeId,canPop:this.canPop,ids:this.#stack.map(s=>s.id),edgeWidth:this.edgeWidth,keepAlive:this.keepAlive,history:this.history}),commands:[{id:'nav_stack.pop',title:'Pop view',description:'Pops the top pushed view.',door:'two-way',capabilities:['ui.navigate'],run:()=>{if(!this.canPop)return false;const e=this.#stack[this.#stack.length-1],t=this.#onPop===null,n=this.pop('command');return n?(t?{value:e.id,undo:()=>this.push(e),redo:()=>{this.pop('command')}}:{value:e.id}):false}}]},{signal:e.signal})}connectedMoveCallback(){}disconnectedCallback(){if(this.isConnected)return;clearTimeout(this.#cwTimer);clearTimeout(this.#escTimer);this.#cwTimer=this.#escTimer=undefined;this.#cwSkip=false;this.#stopAnim();this.#cwAc?.abort();this.#cwAc=null;for(const e of[...this.#inert])d(e,false,this.#inert);this.#ac?.abort();this.#ac=null;this.#drv=null;this.#swiping=false;this.#prevIds=[]}attributeChangedCallback(e,o,n){if(o!==n&&this.#ac){if(e==='keep-alive')this.#sync(false);this.#drv?.bumpEpoch()}}push(e){this.stack=[...this.#stack,e]}pop(s='programmatic',o=0,u=0){const t=s==='escape'||s==='close-watcher';if(!this.canPop||this.#inPop||(t&&this.#escLock))return false;const n=this.#stack.length-1,r=this.#stack[n],e=this.#views.get(r.id),d={id:r.id,index:n,reason:s};if(t){this.#escLock=true;queueMicrotask(()=>{this.#escLock=false})}const i=this.#ver;this.#inPop=true;this.#deferCw=s==='escape'&&this.#cwAc!==null;try{if((this.#onPop&&this.#onPop(d)===false)||(q(this,'imp-pop',d,{cancelable:true}).defaultPrevented&&this.#ver===i)){if(e)this.#snap(e,o);return false}if(this.#ver===i)this.stack=this.#stack.slice(0,-1)}finally{this.#inPop=false;this.#deferCw=false}if(o>0&&e&&this.#exiting===e)this.#animate(e,o,this.#w(),()=>this.#endExit(e),u,g);return true}#w(){return Math.max(1,this.clientWidth||Math.round(this.getBoundingClientRect().width)||320)}#place(t,e){t.style.transform=Math.abs(e)<0.5?'':`translate3d(${f(this)?-e:e}px, 0, 0)`}#stopAnim(){this.#anim?.stop();this.#anim=null;this.#animEl=null;if(this.#exiting)this.#endExit(this.#exiting)}#endExit(e){if(this.#exiting===e)this.#exiting=null;e.style.transform='';delete e.dataset.navState;if(this.#stack.some(s=>this.#views.get(s.id)===e))return;if(this.#decl.has(e)){e.hidden=true;d(e,true,this.#inert)}else{d(e,false,this.#inert);e.remove()}}#animate(r,s,i,o,u=0,a=T){this.#anim?.stop();this.#anim=null;this.#animEl=null;if(v()||m(this)||Math.abs(s-i)<0.5){this.#place(r,i);o?.();return}this.#place(r,s);this.#animEl=r;const t=f(this)?-1:1,n=[{element:r,transform:v=>`translate3d(${Math.round(t*v*100)/100}px, 0, 0)`}];const e=(this.#anim=spring(s,{preset:'snappy',root:this,effects:n,...(this.#ac?{signal:this.#ac.signal}:{}),onUpdate:v=>{if(this.#anim===e)this.#place(r,v)}}));void e.retarget(i,{durationMs:a,...(u?{velocity:u}:{})}).then(()=>{if(this.#anim===e){this.#anim=null;this.#animEl=null;this.#place(r,i);o?.()}})}#snap(e,t){this.#animate(e,t,0,()=>{const u=this.#stack.length>1?this.#views.get(this.#stack[this.#stack.length-2].id):undefined;if(u&&!this.keepAlive)u.hidden=true})}#onDrag(o,a,u){const n=this.#stack[this.#stack.length-1],t=n?this.#views.get(n.id):undefined;if(!t||!this.canPop)return;const w=this.#w(),e=Math.max(0,Math.min(w,a)),r=this.#views.get(this.#stack[this.#stack.length-2].id);if(o==='start'||o==='move'){if(!this.#swiping){if(e<=0)return;this.#stopAnim();this.#swiping=true;this.setAttribute('data-swiping','');if(r)r.hidden=false}this.#place(t,e);return}if(!this.#swiping)return;this.#swiping=false;this.removeAttribute('data-swiping');const i=f(this)?-u:u,s=Math.min(w*0.5,Math.max(S,w*I));if(o==='end'&&(e>=s||(e>=24&&i>=O)))this.pop('swipe',e,Math.max(0,i));else this.#snap(t,e)}#canEsc(){const e=this.ownerDocument,t=s=>s.canPop&&!u(s)&&!o(s);if(!t(this)||L(e,e.activeElement)||[...this.querySelectorAll(r)].some(t))return false;for(let n=e.activeElement;n;n=n.parentElement)if(n instanceof s&&t(n))return n===this;const n=[...e.querySelectorAll(r)].filter(t);return n[n.length-1]===this}#resolve(n){const t=this.#views.get(n.id);if(t&&(typeof n.view!=='object'||n.view===t))return t;let e=typeof n.view==='function'?n.view():(n.view??null);if(t&&t!==e){this.#views.delete(n.id);this.#endExit(t)}if(!e){const q=typeof CSS!=='undefined'&&CSS.escape?CSS.escape(n.id):n.id;e=this.querySelector(`:scope > [data-view="${q}"], :scope > [data-nav-id="${q}"], :scope > #${q}`);if(e)this.#decl.add(e)}e??=this.ownerDocument.createElement('div');e.dataset.part='view';e.dataset.navId=n.id;if(n.title&&!e.hasAttribute('aria-label')&&!e.hasAttribute('aria-labelledby'))e.setAttribute('aria-label',n.title);this.#views.set(n.id,e);return e}#armCw(){if(this.#cwTimer!==undefined){clearTimeout(this.#cwTimer);this.#cwTimer=undefined}if(this.#deferCw){this.#cwTimer=setTimeout(()=>{this.#cwTimer=undefined;if(this.#ac&&!this.#ac.signal.aborted)this.#armCw()},0);return}this.#cwAc?.abort();this.#cwAc=null;const r=this.ownerDocument.defaultView?.CloseWatcher;if(!this.canPop||typeof r!=='function'||!this.#ac||this.#ac.signal.aborted)return;const n=(this.#cwAc=new AbortController());try{const e=new r({signal:n.signal});const t=()=>this.#escLock||this.#cwSkip||!this.#canEsc();e.addEventListener('cancel',e=>{if(t())e.preventDefault()},{signal:n.signal});e.addEventListener('close',()=>{this.#cwAc=null;if(!t())this.pop('close-watcher');else if(this.canPop)queueMicrotask(()=>{if(this.#ac&&!this.#ac.signal.aborted&&!this.#cwAc)this.#armCw()})},{signal:n.signal})}catch{this.#cwAc=null}}#sync(p){const s=this.#animEl,o=this.#anim?.value.peek()??null,u=this.#anim?.velocity()??0;this.#stopAnim();const a=this.ownerDocument,n=this.#prevIds,e=this.#stack.map(s=>s.id),r=n[n.length-1],i=e[e.length-1];const c=p&&n.length>0&&e.length>n.length&&i!==r;const f=p&&n.length>e.length&&r!==undefined&&!e.includes(r);if(r&&r!==i&&e.includes(r)){const t=this.#views.get(r),e=a.activeElement,n=[];if(t)for(const e of[t,...t.querySelectorAll('*')])if(e.scrollTop||e.scrollLeft)n.push([e,e.scrollTop,e.scrollLeft]);this.#saved.set(r,{opener:e instanceof HTMLElement&&e!==a.body&&t?.contains(e)?e:(this.#saved.get(r)?.opener??null),scrolls:n})}const h=this.keepAlive,l=new Set(e);for(let i=0;i<this.#stack.length;i++){const e=this.#resolve(this.#stack[i]),t=i===this.#stack.length-1;e.style.zIndex=String(i+1);e.dataset.navState=t?'active':'under';e.style.transform='';if(e.parentElement!==this)z(this,e,null);d(e,!t,this.#inert);e.hidden=!t&&!h}for(const[t,e]of[...this.#views]){if(l.has(t))continue;this.#saved.delete(t);if(!this.#decl.has(e))this.#views.delete(t);if(f&&t===r&&!v()&&!m(this)){this.#exiting=e;e.dataset.navState='exiting';e.style.zIndex=String(this.#stack.length+2);d(e,true,this.#inert);this.#animate(e,e===s&&o!==null?o:0,this.#w(),()=>this.#endExit(e),e===s?u:0,g)}else this.#endExit(e)}for(const e of[...this.children])if(e instanceof HTMLElement&&e!==this.#exiting&&e.hasAttribute('data-view')&&!l.has(e.getAttribute('data-view')??'')){this.#decl.add(e);e.hidden=true;d(e,true,this.#inert)}this.dataset.depth=String(this.#stack.length);this.#prevIds=e;this.#armCw();const t=i?this.#views.get(i):undefined;if(t&&c){this.#animate(t,t===s&&o!==null?o:this.#w(),0,undefined,t===s?u:0);y(t)}else if(t&&f){const n=i?this.#saved.get(i):undefined;for(const[e,t,l]of n?.scrolls??[])if(e.isConnected){if(e.scrollTop!==t)e.scrollTop=t;if(e.scrollLeft!==l)e.scrollLeft=l}y(t,n?.opener)}}}
 s=ImpNavStack;
-function H(){if(typeof customElements!=='undefined'&&!customElements.get(r))
-customElements.define(r,ImpNavStack);return ImpNavStack}
+function H(){if(typeof customElements!=='undefined'&&!customElements.get(r))customElements.define(r,ImpNavStack);return ImpNavStack}
 H();
 export{r as IMP_NAV_STACK_TAG,H as defineNavStack};

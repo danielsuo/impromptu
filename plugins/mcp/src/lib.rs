@@ -9,10 +9,13 @@ mod reconnect;
 pub mod transport;
 
 pub use config::{
-    compute_backoff_delay_ms, validate_resource_uri, McpConfig, McpReconnectConfig,
-    McpServerConfig, McpTransportKind,
+    compute_backoff_delay_ms, validate_resource_uri, McpConfig, McpInlineImageLimits,
+    McpReconnectConfig, McpServerConfig, McpTransportKind,
 };
-pub use guard::{format_prompt_result, format_resource_result, format_tool_result, truncate_utf8};
+pub use guard::{
+    format_prompt_result, format_resource_output, format_resource_result, format_tool_output,
+    format_tool_result, truncate_utf8, McpFormattedOutput,
+};
 pub use manager::{McpManager, McpServerSnapshot};
 pub use plugin::{
     build_mcp_plugin, mcp_host_methods, mcp_plugin_methods, methods, notification_event_kind,

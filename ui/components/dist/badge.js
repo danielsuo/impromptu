@@ -3,22 +3,7 @@
 const e=new Set(['neutral','accent','ok','warn','danger','info']);
 const t=new Set(['soft','solid','outline','dot']);
 const n=new Set(['sm','md','lg']);
-export class ImpBadge extends HTMLElement{static observedAttributes=['tone','variant','size','dot'];get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'neutral'}
-set tone(v){this.setAttribute('tone',e.has(v)?v:'neutral');}
-get variant(){const v=this.getAttribute('variant');return v&&t.has(v)?v:'soft'}
-set variant(v){this.setAttribute('variant',t.has(v)?v:'soft');}
-get size(){const v=this.getAttribute('size');return v&&n.has(v)?v:'md'}
-set size(v){this.setAttribute('size',n.has(v)?v:'md');}
-get dot(){return this.hasAttribute('dot')||this.variant==='dot'}
-set dot(v){this.toggleAttribute('dot',Boolean(v));}
-connectedCallback(){for(const k of['tone','variant','size','dot']){if(Object.prototype.hasOwnProperty.call(this,k)){const r=this,v=r[k];delete r[k];r[k]=v}}
-this._sync();}
-connectedMoveCallback(){}
-disconnectedCallback(){}
-attributeChangedCallback(e,o,v){if(o!==v&&this.isConnected)
-this._sync();}
-_sync(){this.dataset['tone']=this.tone;this.dataset['variant']=this.variant}}
-function i(){if(typeof customElements!=='undefined'&&!customElements.get('imp-badge'))
-customElements.define('imp-badge',ImpBadge);}
+export class ImpBadge extends HTMLElement{static observedAttributes=['tone','variant','size','dot'];get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'neutral'}set tone(v){this.setAttribute('tone',e.has(v)?v:'neutral')}get variant(){const v=this.getAttribute('variant');return v&&t.has(v)?v:'soft'}set variant(v){this.setAttribute('variant',t.has(v)?v:'soft')}get size(){const v=this.getAttribute('size');return v&&n.has(v)?v:'md'}set size(v){this.setAttribute('size',n.has(v)?v:'md')}get dot(){return this.hasAttribute('dot')||this.variant==='dot'}set dot(v){this.toggleAttribute('dot',Boolean(v))}connectedCallback(){for(const k of['tone','variant','size','dot']){if(Object.prototype.hasOwnProperty.call(this,k)){const r=this,v=r[k];delete r[k];r[k]=v}}this._sync()}connectedMoveCallback(){}disconnectedCallback(){}attributeChangedCallback(e,o,v){if(o!==v&&this.isConnected)this._sync()}_sync(){this.dataset.tone=this.tone;this.dataset.variant=this.variant}}
+function i(){if(typeof customElements!=='undefined'&&!customElements.get('imp-badge'))customElements.define('imp-badge',ImpBadge)}
 i();
 export{i as defineBadge};

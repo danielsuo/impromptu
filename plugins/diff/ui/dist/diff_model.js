@@ -4,231 +4,79 @@ import {DRAFT_SPLIT_BYTES as s,FILE_COLLAPSE_BYTES as o,FILE_COLLAPSE_CHANGED_LI
 const K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
 const d=new TextEncoder();
 const m=(x,n)=>(x>>>n)|(x<<(32-n));
-function T(h){const f=d.encode(h);const t=f.length;const e=((t+9+63)>>6)<<6;const a=new Uint8Array(e);a.set(f);a[t]=0x80;const v=new DataView(a.buffer);const c=t*8;v.setUint32(e-8,Math.floor(c/0x100000000),false);v.setUint32(e-4,c>>>0,false);let n=0x6a09e667,r=0xbb67ae85,i=0x3c6ef372,s=0xa54ff53a;let o=0x510e527f,u=0x9b05688c,l=0x1f83d9ab,p=0x5be0cd19;const w=new Uint32Array(64);for(let t=0;t<e;t+=64){for(let i=0;i<16;i++)
-w[i]=v.getUint32(t+i*4,false);for(let i=16;i<64;i++){const x=w[i-15],y=w[i-2];w[i]=(w[i-16]+(m(x,7)^m(x,18)^(x>>>3))+w[i-7]+(m(y,17)^m(y,19)^(y>>>10)))>>>0}
-let a=n,b=r,c=i,d=s,e=o,f=u,g=l,h=p;for(let i=0;i<64;i++){const t=(h+(m(e,6)^m(e,11)^m(e,25))+((e&f)^(~e&g))+K[i]+w[i])>>>0;const n=((m(a,2)^m(a,13)^m(a,22))+((a&b)^(a&c)^(b&c)))>>>0;h=g;g=f;f=e;e=(d+t)>>>0;d=c;c=b;b=a;a=(t+n)>>>0}
-n=(n+a)>>>0;r=(r+b)>>>0;i=(i+c)>>>0;s=(s+d)>>>0;o=(o+e)>>>0;u=(u+f)>>>0;l=(l+g)>>>0;p=(p+h)>>>0}
-return[n,r,i,s,o,u,l,p].map((v)=>v.toString(16).padStart(8,'0')).join('');}
+function T(h){const f=d.encode(h);const t=f.length;const e=((t+9+63)>>6)<<6;const a=new Uint8Array(e);a.set(f);a[t]=0x80;const v=new DataView(a.buffer);const c=t*8;v.setUint32(e-8,Math.floor(c/0x100000000),false);v.setUint32(e-4,c>>>0,false);let n=0x6a09e667,r=0xbb67ae85,i=0x3c6ef372,s=0xa54ff53a;let o=0x510e527f,u=0x9b05688c,l=0x1f83d9ab,p=0x5be0cd19;const w=new Uint32Array(64);for(let t=0;t<e;t+=64){for(let i=0;i<16;i++)w[i]=v.getUint32(t+i*4,false);for(let i=16;i<64;i++){const x=w[i-15],y=w[i-2];w[i]=(w[i-16]+(m(x,7)^m(x,18)^(x>>>3))+w[i-7]+(m(y,17)^m(y,19)^(y>>>10)))>>>0}let a=n,b=r,c=i,d=s,e=o,f=u,g=l,h=p;for(let i=0;i<64;i++){const t=(h+(m(e,6)^m(e,11)^m(e,25))+((e&f)^(~e&g))+K[i]+w[i])>>>0;const n=((m(a,2)^m(a,13)^m(a,22))+((a&b)^(a&c)^(b&c)))>>>0;h=g;g=f;f=e;e=(d+t)>>>0;d=c;c=b;b=a;a=(t+n)>>>0}n=(n+a)>>>0;r=(r+b)>>>0;i=(i+c)>>>0;s=(s+d)>>>0;o=(o+e)>>>0;u=(u+f)>>>0;l=(l+g)>>>0;p=(p+h)>>>0}return[n,r,i,s,o,u,l,p].map(v=>v.toString(16).padStart(8,'0')).join('')}
 const n=new Map();
-function r(e){let v=n.get(e);if(v===undefined){v=T(e);if(n.size>4096)
-n.clear();n.set(e,v);}
-return v}
-function E(e,h){return r(`hunk\0${e}\0${h.content_hash}\0${h.context_before_hash}\0${h.context_after_hash}`);}
-function N(e,t){return r(`file_only\0${e}\0${t}`);}
-const e=Object.freeze({added: {glyph: 'A',label: 'Added',tone: 'ok'},modified: {glyph: 'M',label: 'Modified',tone: 'info'},deleted: {glyph: 'D',label: 'Deleted',tone: 'danger'},renamed: {glyph: 'R',label: 'Renamed',tone: 'accent'},copied: {glyph: 'C',label: 'Copied',tone: 'accent'},mode_only: {glyph: 'M!',label: 'Mode changed',tone: 'neutral'},conflicted: {glyph: '!',label: 'Conflicted',tone: 'danger'}});
-const g=Object.freeze({exact: {label: 'Exact interdiff',tone: 'ok',detail: 'Same base revision; direct snapshot-to-snapshot delta.'},rebased_3way: {label: 'Rebased 3-way',tone: 'info',detail: 'Base moved; upstream rebase edits excluded.'},patch_delta: {label: 'Patch delta',tone: 'warn',detail: 'Approximate diff-of-patches; inspect moved context carefully.'},fallback_raw: {label: 'Raw diff · base drift',tone: 'warn',detail: 'Provider lacks 3-way interdiff; upstream base drift is included.'}});
-const y=Object.freeze({pending: {label: 'Pending',tone: 'neutral'},approved: {label: 'Approved',tone: 'ok'},changes_requested: {label: 'Changes requested',tone: 'danger'},commented: {label: 'Commented',tone: 'info'},dismissed: {label: 'Dismissed',tone: 'neutral'}});
-const k=Object.freeze({satisfied: {label: 'Satisfied',tone: 'ok'},pending: {label: 'Pending',tone: 'warn'},blocked: {label: 'Blocked',tone: 'danger'},not_applicable: {label: 'N/A',tone: 'neutral'}});
-const x=Object.freeze({queued: {label: 'Queued',tone: 'neutral'},running: {label: 'Running',tone: 'info'},passed: {label: 'Passed',tone: 'ok'},warning: {label: 'Warning',tone: 'warn'},failed: {label: 'Failed',tone: 'danger'},skipped: {label: 'Skipped',tone: 'neutral'}});
-const j=Object.freeze({contract: 'Contract',core: 'Core',wiring: 'Wiring',config: 'Config',ui: 'UI',data_migration: 'Migration',test: 'Tests',docs: 'Docs',mechanical: 'Mechanical',generated: 'Generated',remaining: 'Remaining'});
-const q=Object.freeze({invariant: {label: 'Invariant',tone: 'info'},risk: {label: 'Risk',tone: 'warning'},behavior_change: {label: 'Behavior change',tone: 'info'},edge_case: {label: 'Edge case',tone: 'warning'},compatibility: {label: 'Compatibility',tone: 'warning'}});
-const W=Object.freeze({local_only: {label: 'Local only',tone: 'neutral'},local_draft: {label: 'Local draft',tone: 'warn'},remote_draft: {label: 'Remote draft',tone: 'info'},published: {label: 'Published',tone: 'ok'},publish_failed: {label: 'Publish failed',tone: 'danger'}});
-const X=Object.freeze({action: {label: 'Action',tone: 'accent'},question: {label: 'Question',tone: 'info'},note: {label: 'Note',tone: 'neutral'},finding: {label: 'Finding',tone: 'warn'}});
-const f=Object.freeze([{id: 'all',label: 'All'},{id: 'unreviewed',label: 'Unreviewed'},{id: 'unresolved',label: 'Unresolved'},{id: 'commented',label: 'Commented'},{id: 'analyzer',label: 'Analyzer'},{id: 'changed',label: 'Changed'},{id: 'generated',label: 'Generated'}]);
-const J=Object.freeze([{id: 'incoming',label: 'Needs my review'},{id: 'authored',label: 'Authored'},{id: 'cc',label: 'CC'},{id: 'recent',label: 'Recent local'}]);
-function Q(e,t){if(e==='exact')
-return null;if(e==='shifted')
-return{label: `Shifted · rev ${t}`,tone: 'info'};if(e==='modified')
-return{label: `Changed since rev ${t}`,tone: 'warn'};if(e==='outdated')
-return{label: `Outdated · rev ${t}`,tone: 'warn'};return{label: `Detached · rev ${t}`,tone: 'warn'}}
-const t=(v)=>(typeof v==='string'?v.trim():'');
-function I(e){const v=t(e).toLowerCase();return f.some((f)=>f.id===v)?v:'all'}
+function r(e){let v=n.get(e);if(v===undefined){v=T(e);if(n.size>4096)n.clear();n.set(e,v)}return v}
+function E(e,h){return r(`hunk\0${e}\0${h.content_hash}\0${h.context_before_hash}\0${h.context_after_hash}`)}
+function N(e,t){return r(`file_only\0${e}\0${t}`)}
+const e=Object.freeze({added:{glyph:'A',label:'Added',tone:'ok'},modified:{glyph:'M',label:'Modified',tone:'info'},deleted:{glyph:'D',label:'Deleted',tone:'danger'},renamed:{glyph:'R',label:'Renamed',tone:'accent'},copied:{glyph:'C',label:'Copied',tone:'accent'},mode_only:{glyph:'M!',label:'Mode changed',tone:'neutral'},conflicted:{glyph:'!',label:'Conflicted',tone:'danger'}});
+const g=Object.freeze({exact:{label:'Exact interdiff',tone:'ok',detail:'Same base revision; direct snapshot-to-snapshot delta.'},rebased_3way:{label:'Rebased 3-way',tone:'info',detail:'Base moved; upstream rebase edits excluded.'},patch_delta:{label:'Patch delta',tone:'warn',detail:'Approximate diff-of-patches; inspect moved context carefully.'},fallback_raw:{label:'Raw diff · base drift',tone:'warn',detail:'Provider lacks 3-way interdiff; upstream base drift is included.'}});
+const y=Object.freeze({pending:{label:'Pending',tone:'neutral'},approved:{label:'Approved',tone:'ok'},changes_requested:{label:'Changes requested',tone:'danger'},commented:{label:'Commented',tone:'info'},dismissed:{label:'Dismissed',tone:'neutral'}});
+const k=Object.freeze({satisfied:{label:'Satisfied',tone:'ok'},pending:{label:'Pending',tone:'warn'},blocked:{label:'Blocked',tone:'danger'},not_applicable:{label:'N/A',tone:'neutral'}});
+const x=Object.freeze({queued:{label:'Queued',tone:'neutral'},running:{label:'Running',tone:'info'},passed:{label:'Passed',tone:'ok'},warning:{label:'Warning',tone:'warn'},failed:{label:'Failed',tone:'danger'},skipped:{label:'Skipped',tone:'neutral'}});
+const j=Object.freeze({contract:'Contract',core:'Core',wiring:'Wiring',config:'Config',ui:'UI',data_migration:'Migration',test:'Tests',docs:'Docs',mechanical:'Mechanical',generated:'Generated',remaining:'Remaining'});
+const q=Object.freeze({invariant:{label:'Invariant',tone:'info'},risk:{label:'Risk',tone:'warning'},behavior_change:{label:'Behavior change',tone:'info'},edge_case:{label:'Edge case',tone:'warning'},compatibility:{label:'Compatibility',tone:'warning'}});
+const W=Object.freeze({local_only:{label:'Local only',tone:'neutral'},local_draft:{label:'Local draft',tone:'warn'},remote_draft:{label:'Remote draft',tone:'info'},published:{label:'Published',tone:'ok'},publish_failed:{label:'Publish failed',tone:'danger'}});
+const X=Object.freeze({action:{label:'Action',tone:'accent'},question:{label:'Question',tone:'info'},note:{label:'Note',tone:'neutral'},finding:{label:'Finding',tone:'warn'}});
+const f=Object.freeze([{id:'all',label:'All'},{id:'unreviewed',label:'Unreviewed'},{id:'unresolved',label:'Unresolved'},{id:'commented',label:'Commented'},{id:'analyzer',label:'Analyzer'},{id:'changed',label:'Changed'},{id:'generated',label:'Generated'}]);
+const J=Object.freeze([{id:'incoming',label:'Needs my review'},{id:'authored',label:'Authored'},{id:'cc',label:'CC'},{id:'recent',label:'Recent local'}]);
+function Q(e,t){if(e==='exact')return null;if(e==='shifted')return{label:`Shifted · rev ${t}`,tone:'info'};if(e==='modified')return{label:`Changed since rev ${t}`,tone:'warn'};if(e==='outdated')return{label:`Outdated · rev ${t}`,tone:'warn'};return{label:`Detached · rev ${t}`,tone:'warn'}}
+const t=v=>(typeof v==='string'?v.trim():'');
+function I(e){const v=t(e).toLowerCase();return f.some(f=>f.id===v)?v:'all'}
 function Z(e){const v=t(e).toLowerCase();return v==='authored'||v==='cc'||v==='recent'?v:'incoming'}
 function _(e){const v=t(e).toLowerCase();return v==='staged'||v==='unstaged'?v:'worktree'}
-function $(p){const e=t(p['tab']).toLowerCase();return Object.freeze({change: t(p['change']),rev: t(p['rev']),base: t(p['base']),tab: e==='tour'||e==='files'?e:'',task: t(p['task']),section: t(p['section']),focus: t(p['focus']),scope: t(p['scope']),filter: I(p['filter']),q: typeof p['q']==='string'?p['q']:''});}
-function ee(n,t,r='auto'){if(n==='tour'||n==='files')
-return n;if(r==='tour'||r==='files')
-return r;if(!t)
-return'files';const e=t.stats.hunks??t.files.reduce((n,f)=>n+f.hunk_ids.length,0);return t.files.length<=1&&e<=2?'files':'tour'}
+function $(p){const e=t(p.tab).toLowerCase();return Object.freeze({change:t(p.change),rev:t(p.rev),base:t(p.base),tab:e==='tour'||e==='files'?e:'',task:t(p.task),section:t(p.section),focus:t(p.focus),scope:t(p.scope),filter:I(p.filter),q:typeof p.q==='string'?p.q:''})}
+function ee(n,t,r='auto'){if(n==='tour'||n==='files')return n;if(r==='tour'||r==='files')return r;if(!t)return'files';const e=t.stats.hunks??t.files.reduce((n,f)=>n+f.hunk_ids.length,0);return t.files.length<=1&&e<=2?'files':'tour'}
 const l=/^(?:(?:git|jj|patch|github|ws):[^-\s]\S*|(?:forge|review):[a-z][a-z0-9_-]{0,31}:[^-\s]\S*)$/;
-function S(e){const t=e.trim();return!t.includes('://')&&l.test(t);}
-function te(i,s,o=[]){const t=i.trim();if(!t||S(t)||t.includes('://'))
-return t;const e=new Set();for(const p of[...s,...o])
-for(const s of p.schemes)
-e.add(s);const n=[...e].filter((s)=>s.startsWith('review:'));const r=/^(?:[a-z]{1,6}\/)?(\d+)$/i.exec(t);if(r&&n.length===1)
-return`${n[0]}:${r[1]}`;if(t==='@'&&e.has('jj'))
-return'jj:@';if((t==='HEAD'||/^[0-9a-f]{7,40}$/i.test(t))&&e.has('git'))
-return`git:${t}`;return t}
-function ne(n){const t=n.trim();if(t.length<=28)
-return t;const e=t.lastIndexOf(':');if(e>0&&t.length-e>16)
-return`${t.slice(0,e+1)}${t.slice(e+1,e+13)}\u2026`;return`${t.slice(0,25)}\u2026`}
-function re(e){const t=e.trim();if(t.startsWith('hunk:')){const e=t.slice(5).trim();return e?{kind: 'hunk',hunkId: e}:null}
-if(t.startsWith('comment:')){const e=t.slice(8).trim();return e?{kind: 'comment',commentId: e}:null}
-if(t.startsWith('file:')){const e=t.slice(5);const m=/^(.+):([LR])(\d+)(?:-(\d+))?$/.exec(e);if(m){const e=Number(m[3]);const end=m[4]?Math.max(e,Number(m[4])):e;return{kind: 'file',path: m[1],side: m[2]==='L'?'old':'new',start: e,end}}
-return e?{kind: 'file',path: e}:null}
-return null}
-function O(n,i,t,r){if(!t||t<1)
-return`file:${n}`;const e=i==='old'?'L':'R';return r&&r>t?`file:${n}:${e}${t}-${r}`:`file:${n}:${e}${t}`}
-function U(e,t){const m=(t??'').split(';')[0].trim().toLowerCase();return m==='image/svg+xml'||/\.svgz?$/i.test(e);}
+function S(e){const t=e.trim();return!t.includes('://')&&l.test(t)}
+function te(i,s,o=[]){const t=i.trim();if(!t||S(t)||t.includes('://'))return t;const e=new Set();for(const p of[...s,...o])for(const s of p.schemes)e.add(s);const n=[...e].filter(s=>s.startsWith('review:'));const r=/^(?:[a-z]{1,6}\/)?(\d+)$/i.exec(t);if(r&&n.length===1)return`${n[0]}:${r[1]}`;if(t==='@'&&e.has('jj'))return'jj:@';if((t==='HEAD'||/^[0-9a-f]{7,40}$/i.test(t))&&e.has('git'))return`git:${t}`;return t}
+function ne(n){const t=n.trim();if(t.length<=28)return t;const e=t.lastIndexOf(':');if(e>0&&t.length-e>16)return`${t.slice(0,e+1)}${t.slice(e+1,e+13)}\u2026`;return`${t.slice(0,25)}\u2026`}
+function re(e){const t=e.trim();if(t.startsWith('hunk:')){const e=t.slice(5).trim();return e?{kind:'hunk',hunkId:e}:null}if(t.startsWith('comment:')){const e=t.slice(8).trim();return e?{kind:'comment',commentId:e}:null}if(t.startsWith('file:')){const e=t.slice(5);const m=/^(.+):([LR])(\d+)(?:-(\d+))?$/.exec(e);if(m){const e=Number(m[3]);const end=m[4]?Math.max(e,Number(m[4])):e;return{kind:'file',path:m[1],side:m[2]==='L'?'old':'new',start:e,end}}return e?{kind:'file',path:e}:null}return null}
+function O(n,i,t,r){if(!t||t<1)return`file:${n}`;const e=i==='old'?'L':'R';return r&&r>t?`file:${n}:${e}${t}-${r}`:`file:${n}:${e}${t}`}
+function U(e,t){const m=(t??'').split(';')[0].trim().toLowerCase();return m==='image/svg+xml'||/\.svgz?$/i.test(e)}
 const p=new Set(['image/png','image/jpeg','image/webp','image/gif','image/avif']);
-function ie(t,e,n){if(!n||U(t,e))
-return false;return p.has((e??'').split(';')[0].trim().toLowerCase());}
+function ie(t,e,n){if(!n||U(t,e))return false;return p.has((e??'').split(';')[0].trim().toLowerCase())}
 function A(e){return e==='generated'||e==='lockfile'||e==='vendored'}
-function F(e,t,n){if(t||e.status==='conflicted'||n)
-return null;if(e.category==='generated')
-return e.collapsed_reason||'Generated file';if(e.category==='lockfile')
-return e.collapsed_reason||'Lockfile';if(e.category==='vendored')
-return e.collapsed_reason||'Vendored file';if(e.added+e.deleted>u)
-return`Large diff (${e.added+e.deleted} changed lines)`;if((e.size_bytes??0)>o)
-return'Large file (> 256 KiB)';return null}
-function L(t,n,r,i){const e=n.get(t.path);if(e!==undefined)
-return e;return F(t,r,i)===null}
-function C(t,n,r,i){const e=n.get(t.slice_id);if(e!==undefined)
-return e;if(t.role==='remaining'||r||i)
-return true;if(typeof t.default_expanded==='boolean')
-return t.default_expanded;return t.role!=='mechanical'&&t.role!=='generated'}
-function se(e){if(!e)
-return false;return Boolean(e.publish_comments||e.publish_replies||e.remote_resolve||e.votes||e.quick_ack_done||e.remote_drafts);}
-function oe(e,t,n){return Boolean(e&&e!=='pending'&&t&&n&&t!==n);}
-function H(u,a){const n=new Map();const r=new Map();const t=new Map();const e=new Map();const i=new Map();const s=[];const o=[];if(u){for(const f of u.files){r.set(f.path,f);for(const e of f.hunk_ids){n.set(e,f);s.push(e);}}}
-if(a){for(const s of a.slices){i.set(s.slice_id,s);for(const e of s.hunk_refs){if(!t.has(e))
-t.set(e,s);o.push(e);}
-for(const p of s.file_only_refs)
-if(!e.has(p))
-e.set(p,s);}}
-return{hunkToFile: n,fileByPath: r,hunkToSlice: t,fileOnlyToSlice: e,sliceById: i,filesOrderHunks: s,tourOrderHunks: o}}
+function F(e,t,n){if(t||e.status==='conflicted'||n)return null;if(e.category==='generated')return e.collapsed_reason||'Generated file';if(e.category==='lockfile')return e.collapsed_reason||'Lockfile';if(e.category==='vendored')return e.collapsed_reason||'Vendored file';if(e.added+e.deleted>u)return`Large diff (${e.added+e.deleted} changed lines)`;if((e.size_bytes??0)>o)return'Large file (> 256 KiB)';return null}
+function L(t,n,r,i){const e=n.get(t.path);if(e!==undefined)return e;return F(t,r,i)===null}
+function C(t,n,r,i){const e=n.get(t.slice_id);if(e!==undefined)return e;if(t.role==='remaining'||r||i)return true;if(typeof t.default_expanded==='boolean')return t.default_expanded;return t.role!=='mechanical'&&t.role!=='generated'}
+function se(e){if(!e)return false;return Boolean(e.publish_comments||e.publish_replies||e.remote_resolve||e.votes||e.quick_ack_done||e.remote_drafts)}
+function oe(e,t,n){return Boolean(e&&e!=='pending'&&t&&n&&t!==n)}
+function H(u,a){const n=new Map();const r=new Map();const t=new Map();const e=new Map();const i=new Map();const s=[];const o=[];if(u){for(const f of u.files){r.set(f.path,f);for(const e of f.hunk_ids){n.set(e,f);s.push(e)}}}if(a){for(const s of a.slices){i.set(s.slice_id,s);for(const e of s.hunk_refs){if(!t.has(e))t.set(e,s);o.push(e)}for(const p of s.file_only_refs)if(!e.has(p))e.set(p,s)}}return{hunkToFile:n,fileByPath:r,hunkToSlice:t,fileOnlyToSlice:e,sliceById:i,filesOrderHunks:s,tourOrderHunks:o}}
 function ue(c){return c.verified&&c.covered_hunks===c.total_hunks&&c.covered_file_only===c.total_file_only&&c.covered_changed_lines===c.total_changed_lines}
-function ae(c){const t=Math.max(0,c.total_hunks-c.covered_hunks)+Math.max(0,c.total_file_only-c.covered_file_only);const e=[`${c.covered_hunks}/${c.total_hunks} hunks`];if(c.total_file_only>0)
-e.push(`${c.covered_file_only}/${c.total_file_only} file-only`);if(c.generated_hunks>0)
-e.push(`${c.generated_hunks} generated`);if(c.remaining_hunks>0)
-e.push(`${c.remaining_hunks} remaining`);e.push(`${t} omitted`);return e.join(' \u00b7 ');}
-function P(a){if(a.kind==='line'||a.kind==='range'||a.kind==='hunk'||a.kind==='file')
-return a.path;if(a.kind==='multi_hunk')
-return a.spans[0]?.path??null;return null}
-function D(a){if(a.kind==='hunk')
-return a.hunk_id;if(a.kind==='line'||a.kind==='range')
-return a.hunk_id??null;if(a.kind==='multi_hunk')
-return a.spans[0]?.hunk_id??null;return null}
-function V(c){const a=c.anchor,r=c.resolved_anchor;const e=r?.status??'exact';const o=r?.original_rev_id??a.rev_id;const i=r?.path??P(a);const s=r?.hunk_id??D(a);const u=r?.side??(a.kind==='line'||a.kind==='range'?a.side:a.kind==='multi_hunk'?(a.spans[0]?.side??null):null);const t=r?.start_line??(a.kind==='line'?a.line:a.kind==='range'?a.start_line:a.kind==='multi_hunk'?(a.spans[0]?.start_line??null):null);const n=r?.end_line??(a.kind==='line'?a.line:a.kind==='range'?a.end_line:a.kind==='multi_hunk'?(a.spans[0]?.end_line??null):null);const f=r?.slice_id??(a.kind==='slice'?a.slice_id:(a.slice_id??null));const l=Boolean(i&&e!=='outdated'&&e!=='detached'&&(a.kind==='line'||a.kind==='range'||a.kind==='hunk'||a.kind==='multi_hunk')&&(s||n||t));return{path: i,hunkId: s,side: u,line: n??t,startLine: t,endLine: n,sliceId: f,status: e,origRev: o,inline: l}}
-const b=(m,k,v)=>{const e=m.get(k);if(e)
-e.push(v);else m.set(k,[v]);};
-const w=(m,k,c)=>{let e=m.get(k);if(!e){e={total: 0,unresolved: 0,analyzer: 0};m.set(k,e);}
-e.total++;if(c.status!=='resolved')
-e.unresolved++;if(c.kind==='finding'||c.author.kind==='analyzer'||c.author.kind==='ci')
-e.analyzer++};
-function M(r,g,y=''){const e=[];const s=new Map();const t=new Map();for(const c of r){if(c.is_reply&&c.parent_id)
-b(s,c.parent_id,c);else{e.push(c);if(c.author.id&&!t.has(c.author.id))
-t.set(c.author.id,c.author.display_name||c.author.id);}}
-e.sort((a,b)=>a.created_at_ms-b.created_at_ms||a.id.localeCompare(b.id));const o=[],u=[];const a=new Map();const f=new Map();const l=new Map();const c=new Map();const h=new Map();const p=[],d=[],v=[];const m=new Map(),i=new Map();for(const r of e){if(y&&r.author.id!==y)
-continue;const e=[...(s.get(r.id)??[])].sort((a,b)=>a.created_at_ms-b.created_at_ms||a.id.localeCompare(b.id));const n={root: r,replies: e};const t=V(r);o.push(n);if(r.status!=='resolved')
-u.push(n);a.set(r.id,n);f.set(r.id,t);if(r.anchor.kind==='change'){d.push(n);continue}
-if(r.anchor.kind==='slice'){if(t.status==='detached'||!t.sliceId||!g.sliceById.has(t.sliceId))
-p.push(n);else{b(h,t.sliceId,n);w(i,t.sliceId,r);}
-continue}
-if(t.path&&g.fileByPath.has(t.path)){w(m,t.path,r);if(t.inline)
-b(l,t.path,n);else b(c,t.path,n);const e=(t.hunkId?g.hunkToSlice.get(t.hunkId):undefined)??g.fileOnlyToSlice.get(t.path);if(e)
-w(i,e.slice_id,r);}else{v.push(n);}}
-const n=[...t.entries()].map(([id,e])=>({id,label: e})).sort((a,b)=>a.label.localeCompare(b.label));return{all: o,unresolved: u,byId: a,placement: f,inlineByFile: l,headerByFile: c,bySlice: h,detached: p,changeLevel: d,outdatedChange: v,fileCounts: m,sliceCounts: i,authors: n}}
-function G(n,e){if(n.is_file_only||n.hunk_ids.length===0)
-return[N(n.path,n.file_hash)];if(e&&e.hunks.length>0&&!e.has_more)
-return e.hunks.map((h)=>E(n.path,h));const t=new Map();if(e)
-for(const h of e.hunks)
-t.set(h.hunk_id,h);return n.hunk_ids.map((e)=>{const h=t.get(e);return h?E(n.path,h):e});}
-function fe(n,r,i){const t=[];for(const e of n.hunk_refs){const f=r.hunkToFile.get(e);if(!f){t.push(e);continue}
-const h=i.get(f.path)?.hunks.find((x)=>x.hunk_id===e);t.push(h?E(f.path,h):e);}
-for(const p of n.file_only_refs){const f=r.fileByPath.get(p);if(f)
-t.push(N(f.path,f.file_hash));}
-return t}
-function Y(t,n){if(t.length===0)
-return'none';let e=0;for(const h of t)
-if(n.has(h))
-e++;return e===0?'none':e===t.length?'all':'partial'}
-function z(e,t){const q=t.trim().toLowerCase();if(!q)
-return true;const h=e.toLowerCase();if(h.includes(q))
-return true;let j=0;for(let i=0;i<h.length&&j<q.length;i++)
-if(h[i]===q[j])
-j++;return j===q.length}
-function le(e,t){const v=e.get(t);if(v!==undefined){e.delete(t);e.set(t,v);}
-return v}
-export function putLru(t,e,r,n){if(t.has(e))
-t.delete(e);if(n<=0)
-return;t.set(e,r);while(t.size>n){const e=t.keys().next().value;if(e===undefined)
-break;t.delete(e);}}
-function R(n,r){if(!n)
-return[];const t=[];for(const e of n.hunk_refs){const f=r.hunkToFile.get(e);if(f&&!f.is_file_only&&!t.includes(f.path))
-t.push(f.path);}
-return t}
-function he(r,n,i){const e=r?.slices;if(!e||e.length<2)
-return[];const t=n?e.findIndex((s)=>s.slice_id===n):0;if(t<0||t+1>=e.length)
-return[];return R(e[t+1],i);}
-function pe(e,u,t,a,f,l,c,s=''){if(t==='tour'&&!u)
-return[];const i=Boolean(e.stats.orphan_dist_only);const r=H(e,u),o=M(l,r,c);const n=[];if(t==='tour'&&u){const t=(s)=>{if(!C(s,f,i,Boolean(o.sliceCounts.get(s.slice_id)?.unresolved)))
-return;for(const p of R(s,r))
-if(!n.includes(p))
-n.push(p);};const e=s?r.sliceById.get(s):undefined;if(e)
-t(e);for(const s of u.slices)
-if(s!==e)
-t(s);}else{for(const f of e.files){if(L(f,a,i,Boolean(o.fileCounts.get(f.path)?.unresolved)))
-n.push(f.path);}}
-return n}
-function de(e,q){return e!=='all'||Boolean(q.trim());}
-function ve(e,r){const q=r.q.trim();return e.filter((f)=>{const e=r.fileCounts.get(f.path);const t=Y(G(f,r.fileDiffs.get(f.path)),r.reviewed);if(r.filter==='unreviewed'&&t==='all')
-return false;if(r.filter==='unresolved'&&!(e&&e.unresolved>0))
-return false;if(r.filter==='commented'&&!(e&&e.total>0))
-return false;if(r.filter==='analyzer'&&!(e&&e.analyzer>0))
-return false;if(r.filter==='changed'&&!(t==='partial'||(r.hasPriorSeen&&t!=='all')))
-return false;if(r.filter==='generated'&&!A(f.category))
-return false;if(!q)
-return true;if(z(f.path,q)||(f.old_path&&z(f.old_path,q)))
-return true;const n=r.fileDiffs.get(f.path);return Boolean(n?.hunks.some((h)=>h.header_symbol&&z(h.header_symbol,q)));});}
-function me(t,u,n,a=false){if(n){return[...t].sort((a,b)=>a.path.localeCompare(b.path)).map((f)=>({key: `f:${f.path}`,kind: 'file',label: f.path,depth: 0,file: f}));}
-const e={name: '',path: '',dirs: new Map(),files: []};for(const f of t){const r=f.path.split('/').filter(Boolean);let n=e;for(let i=0;i<r.length-1;i++){const e=r[i];let t=n.dirs.get(e);if(!t){t={name: e,path: n.path?`${n.path}/${e}`:e,dirs: new Map(),files: []};n.dirs.set(e,t);}
-n=t}
-n.files.push(f);}
-const s=(d)=>{let n=d.files.length;for(const c of d.dirs.values())
-n+=s(c);return n};const i=[];const o=(n,r)=>{const e=[...n.dirs.values()].sort((a,b)=>a.name.localeCompare(b.name));for(let d of e){let e=d.name;while(d.files.length===0&&d.dirs.size===1){d=d.dirs.values().next().value;e=`${e}/${d.name}`}
-const t=`d:${d.path}`;const n=a||!u.has(t);i.push({key: t,kind: 'dir',label: e,depth: r,expanded: n,fileCount: s(d)});if(n)
-o(d,r+1);}
-const t=[...n.files].sort((a,b)=>a.path.localeCompare(b.path));for(const f of t){const e=f.path.slice(f.path.lastIndexOf('/')+1);i.push({key: `f:${f.path}`,kind: 'file',label: e,depth: r,file: f});}};o(e,0);return i}
-function ge(e,q){const t=q.trim();if(!t)
-return[...e];return e.filter((e)=>z(e.title,t)||z(e.change_ref,t)||(e.author?z(e.author,t):false));}
-function ye(u){const{fromTab: n,tIdx: s,fileDiffs: o}=u;if(n==='tour'){let n=u.activeHunkId;let t=u.activePath;if(!n&&u.activeSliceId){const e=s.sliceById.get(u.activeSliceId);n=e?.hunk_refs[0]??'';if(!t&&!n)
-t=e?.file_only_refs[0]??''}
-if(n&&!t)
-t=s.hunkToFile.get(n)?.path??'';if(!t)
-t=s.fileByPath.keys().next().value??'';let i=u.side;let r=u.line;if(!r&&t&&n){const h=o.get(t)?.hunks.find((x)=>x.hunk_id===n);if(h){const e=h.lines.find((l)=>l.kind!=='context')??h.lines[0];if(e?.new_line){i='new';r=e.new_line}else if(e?.old_line){i='old';r=e.old_line}else if(h.new_start>0){i='new';r=h.new_start}}}
-return{tab: 'files',section: '',focus: t?O(t,i,r,u.endLine):'',path: t,hunkId: n}}
-let e=u.activeHunkId;let t=u.activePath||(e?(s.hunkToFile.get(e)?.path??''):'');if(!e&&t)
-e=s.fileByPath.get(t)?.hunk_ids[0]??'';const r=(e?s.hunkToSlice.get(e):undefined)??(t?s.fileOnlyToSlice.get(t):undefined)??s.sliceById.values().next().value;return{tab: 'tour',section: r?.slice_id??'',focus: e?`hunk:${e}`:(t?`file:${t}`:''),path: t,hunkId: e}}
-function B(r){const n=r.replace(/\0/g,'').split('\n').slice(0,a).join('\n');const t=d.encode(n);if(t.length<=i)
-return n;let e=i;while(e>0&&(t[e]&0xc0)===0x80)
-e--;return new TextDecoder().decode(t.subarray(0,e));}
-function c(t,n,e){const q=n?B(n):'';return{rev_id: t.rev.rev_id,snapshot_hash: t.rev.snapshot_hash,...(t.rev.base_rev?{base_rev: t.rev.base_rev}:{}),...(e?.sliceId?{slice_id: e.sliceId}:{}),...(e?.symbol?{symbol: e.symbol}:{}),...(q?{quote: q,quote_sha256: T(q)}:{}),...(e?.before?.length?{context_before: e.before.slice(-h)}:{}),...(e?.after?.length?{context_after: e.after.slice(0,h)}:{})}}
-function be(a,path,u,f,l){const n=f?.hunks.find((h)=>h.hunk_id===u.hunk_id);const r=u.side??'new';const t=u.start_line??u.line??0;const i=u.end_line??t;const o=[],s=[];if(n&&t>0){const e=(l)=>(r==='old'?l.old_line:l.new_line)??0;for(const l of n.lines){const n=e(l);if(n>0&&n<t)
-o.push(l.text);else if(n>i&&s.length<h)
-s.push(l.text);}}
-const e=c(a,u.quote,{sliceId: l,symbol: n?.header_symbol,before: o,after: s});if(u.kind==='range'&&t>0&&i>=t){return{...e,kind: 'range',path,side: r,start_line: t,end_line: i,...(u.hunk_id?{hunk_id: u.hunk_id}:{})}}
-if(u.kind==='line'&&t>0){return{...e,kind: 'line',path,side: r,line: t,...(u.hunk_id?{hunk_id: u.hunk_id}:{})}}
-return{...e,kind: 'hunk',path,hunk_id: u.hunk_id}}
-function we(t,e,n){return{...c(t,e[0]?.quote,{sliceId: n}),kind: 'multi_hunk',spans: e.slice(0,16)}}
-function ke(t,e){return{...c(t),kind: 'file',path: e.path,...(e.old_path?{old_path: e.old_path}:{})}}
-function xe(t,n,e){return{...c(t),kind: 'slice',slice_id: e.slice_id,tour_id: n.tour_id,slice_title: e.title,member_hunk_ids: [...e.hunk_refs]}}
-function je(e){return{...c(e),kind: 'change'}}
-function qe(a){if(a.kind==='line')
-return`${a.path}:${a.side==='old'?'L':'R'}${a.line}`;if(a.kind==='range')
-return`${a.path}:${a.side==='old'?'L':'R'}${a.start_line}-${a.end_line}`;if(a.kind==='hunk')
-return`${a.path} (${a.symbol||a.hunk_id.slice(0,10)})`;if(a.kind==='multi_hunk')
-return`${a.spans.length} hunks (${a.spans[0]?.path??''})`;if(a.kind==='file')
-return`File: ${a.path}`;if(a.kind==='slice')
-return`Slice: ${a.slice_title}`;return'Whole change'}
-function ze(r,o,n){if(!n.lines.length||!r.hunks.length){return n.total_lines?{...r,...(n.side==='old'?{total_old_lines: n.total_lines}:{total_new_lines: n.total_lines})}:r}
-const t=o.old_start-o.new_start;const i=n.lines.map((e)=>({kind: 'context',old_line: n.side==='old'?e.line:Math.max(1,e.line+t),new_line: n.side==='new'?e.line:Math.max(1,e.line-t),text: e.text,...(e.truncated?{truncated: true}:{}),...(e.full_bytes!=null?{full_bytes: e.full_bytes}:{})}));const s=o.direction==='below'?(o.prev_hunk_id??o.next_hunk_id):(o.next_hunk_id??o.prev_hunk_id);const e=r.hunks.map((h)=>{if(h.hunk_id!==s)
-return h;const n=new Set(h.lines.map((l)=>`${l.old_line??0}:${l.new_line??0}`));const e=i.filter((l)=>!n.has(`${l.old_line??0}:${l.new_line??0}`));if(!e.length)
-return h;const t=o.direction==='below'&&h.hunk_id===o.prev_hunk_id;const r=t?[...h.lines,...e]:[...e,...h.lines];return{...h,old_start: t?h.old_start:Math.min(h.old_start,e[0].old_line??h.old_start),new_start: t?h.new_start:Math.min(h.new_start,e[0].new_line??h.new_start),old_count: h.old_count+e.length,new_count: h.new_count+e.length,lines: r}});return{...r,hunks: e,...(n.total_lines?(n.side==='old'?{total_old_lines: n.total_lines}:{total_new_lines: n.total_lines}):{})}}
+function ae(c){const t=Math.max(0,c.total_hunks-c.covered_hunks)+Math.max(0,c.total_file_only-c.covered_file_only);const e=[`${c.covered_hunks}/${c.total_hunks} hunks`];if(c.total_file_only>0)e.push(`${c.covered_file_only}/${c.total_file_only} file-only`);if(c.generated_hunks>0)e.push(`${c.generated_hunks} generated`);if(c.remaining_hunks>0)e.push(`${c.remaining_hunks} remaining`);e.push(`${t} omitted`);return e.join(' \u00b7 ')}
+function P(a){if(a.kind==='line'||a.kind==='range'||a.kind==='hunk'||a.kind==='file')return a.path;if(a.kind==='multi_hunk')return a.spans[0]?.path??null;return null}
+function D(a){if(a.kind==='hunk')return a.hunk_id;if(a.kind==='line'||a.kind==='range')return a.hunk_id??null;if(a.kind==='multi_hunk')return a.spans[0]?.hunk_id??null;return null}
+function V(c){const a=c.anchor,r=c.resolved_anchor;const e=r?.status??'exact';const o=r?.original_rev_id??a.rev_id;const i=r?.path??P(a);const s=r?.hunk_id??D(a);const u=r?.side??(a.kind==='line'||a.kind==='range'?a.side:a.kind==='multi_hunk'?(a.spans[0]?.side??null):null);const t=r?.start_line??(a.kind==='line'?a.line:a.kind==='range'?a.start_line:a.kind==='multi_hunk'?(a.spans[0]?.start_line??null):null);const n=r?.end_line??(a.kind==='line'?a.line:a.kind==='range'?a.end_line:a.kind==='multi_hunk'?(a.spans[0]?.end_line??null):null);const f=r?.slice_id??(a.kind==='slice'?a.slice_id:(a.slice_id??null));const l=Boolean(i&&e!=='outdated'&&e!=='detached'&&(a.kind==='line'||a.kind==='range'||a.kind==='hunk'||a.kind==='multi_hunk')&&(s||n||t));return{path:i,hunkId:s,side:u,line:n??t,startLine:t,endLine:n,sliceId:f,status:e,origRev:o,inline:l}}
+const b=(m,k,v)=>{const e=m.get(k);if(e)e.push(v);else m.set(k,[v])};
+const w=(m,k,c)=>{let e=m.get(k);if(!e){e={total:0,unresolved:0,analyzer:0};m.set(k,e)}e.total++;if(c.status!=='resolved')e.unresolved++;if(c.kind==='finding'||c.author.kind==='analyzer'||c.author.kind==='ci')e.analyzer++};
+function M(r,g,y=''){const e=[];const s=new Map();const t=new Map();for(const c of r){if(c.is_reply&&c.parent_id)b(s,c.parent_id,c);else{e.push(c);if(c.author.id&&!t.has(c.author.id))t.set(c.author.id,c.author.display_name||c.author.id)}}e.sort((a,b)=>a.created_at_ms-b.created_at_ms||a.id.localeCompare(b.id));const o=[],u=[];const a=new Map();const f=new Map();const l=new Map();const c=new Map();const h=new Map();const p=[],d=[],v=[];const m=new Map(),i=new Map();for(const r of e){if(y&&r.author.id!==y)continue;const e=[...(s.get(r.id)??[])].sort((a,b)=>a.created_at_ms-b.created_at_ms||a.id.localeCompare(b.id));const n={root:r,replies:e};const t=V(r);o.push(n);if(r.status!=='resolved')u.push(n);a.set(r.id,n);f.set(r.id,t);if(r.anchor.kind==='change'){d.push(n);continue}if(r.anchor.kind==='slice'){if(t.status==='detached'||!t.sliceId||!g.sliceById.has(t.sliceId))p.push(n);else{b(h,t.sliceId,n);w(i,t.sliceId,r)}continue}if(t.path&&g.fileByPath.has(t.path)){w(m,t.path,r);if(t.inline)b(l,t.path,n);else b(c,t.path,n);const e=(t.hunkId?g.hunkToSlice.get(t.hunkId):undefined)??g.fileOnlyToSlice.get(t.path);if(e)w(i,e.slice_id,r)}else{v.push(n)}}const n=[...t.entries()].map(([id,e])=>({id,label:e})).sort((a,b)=>a.label.localeCompare(b.label));return{all:o,unresolved:u,byId:a,placement:f,inlineByFile:l,headerByFile:c,bySlice:h,detached:p,changeLevel:d,outdatedChange:v,fileCounts:m,sliceCounts:i,authors:n}}
+function G(n,e){if(n.is_file_only||n.hunk_ids.length===0)return[N(n.path,n.file_hash)];if(e&&e.hunks.length>0&&!e.has_more)return e.hunks.map(h=>E(n.path,h));const t=new Map();if(e)for(const h of e.hunks)t.set(h.hunk_id,h);return n.hunk_ids.map(e=>{const h=t.get(e);return h?E(n.path,h):e})}
+function fe(n,r,i){const t=[];for(const e of n.hunk_refs){const f=r.hunkToFile.get(e);if(!f){t.push(e);continue}const h=i.get(f.path)?.hunks.find(x=>x.hunk_id===e);t.push(h?E(f.path,h):e)}for(const p of n.file_only_refs){const f=r.fileByPath.get(p);if(f)t.push(N(f.path,f.file_hash))}return t}
+function Y(t,n){if(t.length===0)return'none';let e=0;for(const h of t)if(n.has(h))e++;return e===0?'none':e===t.length?'all':'partial'}
+function z(e,t){const q=t.trim().toLowerCase();if(!q)return true;const h=e.toLowerCase();if(h.includes(q))return true;let j=0;for(let i=0;i<h.length&&j<q.length;i++)if(h[i]===q[j])j++;return j===q.length}
+function le(e,t){const v=e.get(t);if(v!==undefined){e.delete(t);e.set(t,v)}return v}
+export function putLru(t,e,r,n){if(t.has(e))t.delete(e);if(n<=0)return;t.set(e,r);while(t.size>n){const e=t.keys().next().value;if(e===undefined)break;t.delete(e)}}
+function R(n,r){if(!n)return[];const t=[];for(const e of n.hunk_refs){const f=r.hunkToFile.get(e);if(f&&!f.is_file_only&&!t.includes(f.path))t.push(f.path)}return t}
+function he(r,n,i){const e=r?.slices;if(!e||e.length<2)return[];const t=n?e.findIndex(s=>s.slice_id===n):0;if(t<0||t+1>=e.length)return[];return R(e[t+1],i)}
+function pe(e,u,t,a,f,l,c,s=''){if(t==='tour'&&!u)return[];const i=Boolean(e.stats.orphan_dist_only);const r=H(e,u),o=M(l,r,c);const n=[];if(t==='tour'&&u){const t=s=>{if(!C(s,f,i,Boolean(o.sliceCounts.get(s.slice_id)?.unresolved)))return;for(const p of R(s,r))if(!n.includes(p))n.push(p)};const e=s?r.sliceById.get(s):undefined;if(e)t(e);for(const s of u.slices)if(s!==e)t(s)}else{for(const f of e.files){if(L(f,a,i,Boolean(o.fileCounts.get(f.path)?.unresolved)))n.push(f.path)}}return n}
+function de(e,q){return e!=='all'||Boolean(q.trim())}
+function ve(e,r){const q=r.q.trim();return e.filter(f=>{const e=r.fileCounts.get(f.path);const t=Y(G(f,r.fileDiffs.get(f.path)),r.reviewed);if(r.filter==='unreviewed'&&t==='all')return false;if(r.filter==='unresolved'&&!(e&&e.unresolved>0))return false;if(r.filter==='commented'&&!(e&&e.total>0))return false;if(r.filter==='analyzer'&&!(e&&e.analyzer>0))return false;if(r.filter==='changed'&&!(t==='partial'||(r.hasPriorSeen&&t!=='all')))return false;if(r.filter==='generated'&&!A(f.category))return false;if(!q)return true;if(z(f.path,q)||(f.old_path&&z(f.old_path,q)))return true;const n=r.fileDiffs.get(f.path);return Boolean(n?.hunks.some(h=>h.header_symbol&&z(h.header_symbol,q)))})}
+function me(t,u,n,a=false){if(n){return[...t].sort((a,b)=>a.path.localeCompare(b.path)).map(f=>({key:`f:${f.path}`,kind:'file',label:f.path,depth:0,file:f}))}const e={name:'',path:'',dirs:new Map(),files:[]};for(const f of t){const r=f.path.split('/').filter(Boolean);let n=e;for(let i=0;i<r.length-1;i++){const e=r[i];let t=n.dirs.get(e);if(!t){t={name:e,path:n.path?`${n.path}/${e}`:e,dirs:new Map(),files:[]};n.dirs.set(e,t)}n=t}n.files.push(f)}const s=d=>{let n=d.files.length;for(const c of d.dirs.values())n+=s(c);return n};const i=[];const o=(n,r)=>{const e=[...n.dirs.values()].sort((a,b)=>a.name.localeCompare(b.name));for(let d of e){let e=d.name;while(d.files.length===0&&d.dirs.size===1){d=d.dirs.values().next().value;e=`${e}/${d.name}`}const t=`d:${d.path}`;const n=a||!u.has(t);i.push({key:t,kind:'dir',label:e,depth:r,expanded:n,fileCount:s(d)});if(n)o(d,r+1)}const t=[...n.files].sort((a,b)=>a.path.localeCompare(b.path));for(const f of t){const e=f.path.slice(f.path.lastIndexOf('/')+1);i.push({key:`f:${f.path}`,kind:'file',label:e,depth:r,file:f})}};o(e,0);return i}
+function ge(e,q){const t=q.trim();if(!t)return[...e];return e.filter(e=>z(e.title,t)||z(e.change_ref,t)||(e.author?z(e.author,t):false))}
+function ye(u){const{fromTab:n,tIdx:s,fileDiffs:o}=u;if(n==='tour'){let n=u.activeHunkId;let t=u.activePath;if(!n&&u.activeSliceId){const e=s.sliceById.get(u.activeSliceId);n=e?.hunk_refs[0]??'';if(!t&&!n)t=e?.file_only_refs[0]??''}if(n&&!t)t=s.hunkToFile.get(n)?.path??'';if(!t)t=s.fileByPath.keys().next().value??'';let i=u.side;let r=u.line;if(!r&&t&&n){const h=o.get(t)?.hunks.find(x=>x.hunk_id===n);if(h){const e=h.lines.find(l=>l.kind!=='context')??h.lines[0];if(e?.new_line){i='new';r=e.new_line}else if(e?.old_line){i='old';r=e.old_line}else if(h.new_start>0){i='new';r=h.new_start}}}return{tab:'files',section:'',focus:t?O(t,i,r,u.endLine):'',path:t,hunkId:n}}let e=u.activeHunkId;let t=u.activePath||(e?(s.hunkToFile.get(e)?.path??''):'');if(!e&&t)e=s.fileByPath.get(t)?.hunk_ids[0]??'';const r=(e?s.hunkToSlice.get(e):undefined)??(t?s.fileOnlyToSlice.get(t):undefined)??s.sliceById.values().next().value;return{tab:'tour',section:r?.slice_id??'',focus:e?`hunk:${e}`:(t?`file:${t}`:''),path:t,hunkId:e}}
+function B(r){const n=r.replace(/\0/g,'').split('\n').slice(0,a).join('\n');const t=d.encode(n);if(t.length<=i)return n;let e=i;while(e>0&&(t[e]&0xc0)===0x80)e--;return new TextDecoder().decode(t.subarray(0,e))}
+function c(t,n,e){const q=n?B(n):'';return{rev_id:t.rev.rev_id,snapshot_hash:t.rev.snapshot_hash,...(t.rev.base_rev?{base_rev:t.rev.base_rev}:{}),...(e?.sliceId?{slice_id:e.sliceId}:{}),...(e?.symbol?{symbol:e.symbol}:{}),...(q?{quote:q,quote_sha256:T(q)}:{}),...(e?.before?.length?{context_before:e.before.slice(-h)}:{}),...(e?.after?.length?{context_after:e.after.slice(0,h)}:{})}}
+function be(a,path,u,f,l){const n=f?.hunks.find(h=>h.hunk_id===u.hunk_id);const r=u.side??'new';const t=u.start_line??u.line??0;const i=u.end_line??t;const o=[],s=[];if(n&&t>0){const e=l=>(r==='old'?l.old_line:l.new_line)??0;for(const l of n.lines){const n=e(l);if(n>0&&n<t)o.push(l.text);else if(n>i&&s.length<h)s.push(l.text)}}const e=c(a,u.quote,{sliceId:l,symbol:n?.header_symbol,before:o,after:s});if(u.kind==='range'&&t>0&&i>=t){return{...e,kind:'range',path,side:r,start_line:t,end_line:i,...(u.hunk_id?{hunk_id:u.hunk_id}:{})}}if(u.kind==='line'&&t>0){return{...e,kind:'line',path,side:r,line:t,...(u.hunk_id?{hunk_id:u.hunk_id}:{})}}return{...e,kind:'hunk',path,hunk_id:u.hunk_id}}
+function we(t,e,n){return{...c(t,e[0]?.quote,{sliceId:n}),kind:'multi_hunk',spans:e.slice(0,16)}}
+function ke(t,e){return{...c(t),kind:'file',path:e.path,...(e.old_path?{old_path:e.old_path}:{})}}
+function xe(t,n,e){return{...c(t),kind:'slice',slice_id:e.slice_id,tour_id:n.tour_id,slice_title:e.title,member_hunk_ids:[...e.hunk_refs]}}
+function je(e){return{...c(e),kind:'change'}}
+function qe(a){if(a.kind==='line')return`${a.path}:${a.side==='old'?'L':'R'}${a.line}`;if(a.kind==='range')return`${a.path}:${a.side==='old'?'L':'R'}${a.start_line}-${a.end_line}`;if(a.kind==='hunk')return`${a.path} (${a.symbol||a.hunk_id.slice(0,10)})`;if(a.kind==='multi_hunk')return`${a.spans.length} hunks (${a.spans[0]?.path??''})`;if(a.kind==='file')return`File: ${a.path}`;if(a.kind==='slice')return`Slice: ${a.slice_title}`;return'Whole change'}
+function ze(r,o,n){if(!n.lines.length||!r.hunks.length){return n.total_lines?{...r,...(n.side==='old'?{total_old_lines:n.total_lines}:{total_new_lines:n.total_lines})}:r}const t=o.old_start-o.new_start;const i=n.lines.map(e=>({kind:'context',old_line:n.side==='old'?e.line:Math.max(1,e.line+t),new_line:n.side==='new'?e.line:Math.max(1,e.line-t),text:e.text,...(e.truncated?{truncated:true}:{}),...(e.full_bytes!=null?{full_bytes:e.full_bytes}:{})}));const s=o.direction==='below'?(o.prev_hunk_id??o.next_hunk_id):(o.next_hunk_id??o.prev_hunk_id);const e=r.hunks.map(h=>{if(h.hunk_id!==s)return h;const n=new Set(h.lines.map(l=>`${l.old_line??0}:${l.new_line??0}`));const e=i.filter(l=>!n.has(`${l.old_line??0}:${l.new_line??0}`));if(!e.length)return h;const t=o.direction==='below'&&h.hunk_id===o.prev_hunk_id;const r=t?[...h.lines,...e]:[...e,...h.lines];return{...h,old_start:t?h.old_start:Math.min(h.old_start,e[0].old_line??h.old_start),new_start:t?h.new_start:Math.min(h.new_start,e[0].new_line??h.new_start),old_count:h.old_count+e.length,new_count:h.new_count+e.length,lines:r}});return{...r,hunks:e,...(n.total_lines?(n.side==='old'?{total_old_lines:n.total_lines}:{total_new_lines:n.total_lines}):{})}}
 let v=0;
 function Ee(t='diff'){const e=typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function'?crypto.randomUUID().replace(/-/g,''):`${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}-${++v}`;return`${t}-${e}`}
-function Te(e,t,n){if(e<=0)
-return 0;if(t==='single_task')
-return 1;if(t==='per_comment')
-return e;return n==='amend'?Math.ceil(e/8):Math.min(e,Math.max(1,Math.ceil(e/4)));}
-function Ne(r,n){const e=JSON.stringify(n);if(d.encode(e).length<=s)
-return{root: e,extra: []};const t=n.map((d)=>[`diff:${r}:${d.id}`,JSON.stringify(d)]);return{root: JSON.stringify({split: n.map((d)=>d.id)}),extra: t}}
-function Re(i,s){const t=s(`diff:${i}`);if(!t)
-return[];const r=(v)=>Boolean(v&&typeof v==='object'&&typeof v.id==='string'&&typeof v.body==='string'&&v.anchor&&typeof v.anchor.kind==='string');try{const e=JSON.parse(t);if(Array.isArray(e))
-return e.filter(r);if(e&&typeof e==='object'&&Array.isArray(e.split)){const n=[];for(const t of e.split){if(typeof t!=='string')
-continue;const e=s(`diff:${i}:${t}`);if(!e)
-continue;try{const d=JSON.parse(e);if(r(d))
-n.push(d);}catch{}}
-return n}}catch{}
-return[]}
+function Te(e,t,n){if(e<=0)return 0;if(t==='single_task')return 1;if(t==='per_comment')return e;return n==='amend'?Math.ceil(e/8):Math.min(e,Math.max(1,Math.ceil(e/4)))}
+function Ne(r,n){const e=JSON.stringify(n);if(d.encode(e).length<=s)return{root:e,extra:[]};const t=n.map(d=>[`diff:${r}:${d.id}`,JSON.stringify(d)]);return{root:JSON.stringify({split:n.map(d=>d.id)}),extra:t}}
+function Re(i,s){const t=s(`diff:${i}`);if(!t)return[];const r=v=>Boolean(v&&typeof v==='object'&&typeof v.id==='string'&&typeof v.body==='string'&&v.anchor&&typeof v.anchor.kind==='string');try{const e=JSON.parse(t);if(Array.isArray(e))return e.filter(r);if(e&&typeof e==='object'&&Array.isArray(e.split)){const n=[];for(const t of e.split){if(typeof t!=='string')continue;const e=s(`diff:${i}:${t}`);if(!e)continue;try{const d=JSON.parse(e);if(r(d))n.push(d)}catch{}}return n}}catch{}return[]}
 export{T as sha256Hex,E as hunkReviewedHash,N as fileOnlyReviewedHash,e as STATUS_META,g as INTERDIFF_META,y as VERDICT_META,k as REQ_META,x as CHECK_META,j as ROLE_LABEL,q as CALLOUT_META,W as PUBLISH_META,X as KIND_META,f as FILTER_FACETS,J as PICKER_SCOPES,Q as driftBadge,I as normalizeFilterFacet,Z as normalizePickerScope,_ as normalizeWorktreeScope,$ as parseDiffRoute,ee as resolveActiveTab,S as hasChangeScheme,te as resolveCanonicalChangeRef,ne as shortChangeRef,re as parseFocus,O as formatFileFocus,U as isSvgPath,ie as isSafeRaster,A as isGeneratedCategory,F as autoCollapseReason,L as isFileExpanded,C as isSliceExpanded,se as hasReviewWriteCaps,oe as isVerdictStale,H as indexTour,ue as isCoverageVerified,ae as formatCoverageLabel,P as anchorPath,D as anchorHunkId,V as resolveThreadPlacement,M as indexThreads,G as fileReviewedHashes,fe as sliceReviewedHashes,Y as computeReviewedState,z as fuzzyMatch,le as touchLru,R as sliceFilePaths,he as nextSliceFilePaths,pe as collectVisibleFilePaths,de as hasActiveFileFilter,ve as filterFiles,me as buildFileTreeRows,ge as filterPickerItems,ye as computePivotTarget,B as boundQuote,be as buildInlineAnchor,we as buildMultiHunkAnchor,ke as buildFileAnchor,xe as buildSliceAnchor,je as buildChangeAnchor,qe as formatAnchorLabel,ze as mergeContextLines,Ee as makeClientOpId,Te as previewTaskGroupCount,Ne as serializeDraftChunks,Re as parseDraftChunks};

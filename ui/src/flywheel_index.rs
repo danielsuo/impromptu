@@ -2576,6 +2576,110 @@ fn load_targeted_state_slice(
     Ok(slice)
 }
 
+/// Bounded dispatch, train-health, and parked-ledger snapshot for `/api/brief`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaneStateSummary {
+    pub(crate) dispatch: DispatchSummary,
+    pub(crate) train_health: TrainHealthSummary,
+    pub(crate) dispatch_parked_ids: HashMap<String, Option<i64>>,
+    pub(crate) pause_version: u64,
+    pub(crate) promote_paused_at_ms: Option<i64>,
+    pub(crate) merge_paused_at_ms: Option<i64>,
+}
+
+fn overlay_external_dispatch_pause(store: &Store, dispatch: &mut DispatchSummary) -> u64 {
+    let Ok(pause_id) = impromptu_store::format_state_node_id(
+        impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL,
+        impromptu_swarm::task_dispatch::STATE_TASK_DISPATCH_PAUSE,
+    ) else {
+        return 0;
+    };
+    let Ok(Some(pn)) = store.node_get(&pause_id) else {
+        return 0;
+    };
+    if pn.deleted {
+        return 0;
+    }
+    let pause_at = pn.body.get("updated_at_ms").and_then(Value::as_i64).unwrap_or(pn.updated_at);
+    let disp_at = dispatch
+        .circuit_opened_at_ms
+        .into_iter()
+        .chain(dispatch.last_reset_at_ms)
+        .max()
+        .unwrap_or(0);
+    if pause_at >= disp_at {
+        let paused = pn.body.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let reset = pn.body.get("reset_circuit").and_then(Value::as_bool).unwrap_or(false);
+        dispatch.external_pause_active = paused;
+        if paused {
+            if !dispatch.circuit_open {
+                dispatch.circuit_opened_by_external_pause = true;
+            }
+            dispatch.circuit_open = true;
+            if let Some(r) = pn
+                .body
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dispatch.circuit_reason = Some(r.to_string());
+            }
+        } else if reset || dispatch.circuit_opened_by_external_pause {
+            dispatch.circuit_open = false;
+            dispatch.circuit_opened_by_external_pause = false;
+            dispatch.circuit_reason = None;
+        }
+    }
+    pn.version
+}
+
+/// Reads the latest dispatch, external-pause, and (optionally) merge/promote train state nodes
+/// without triggering a full Flywheel event-timeline backfill.
+pub(crate) fn read_lane_state_summary(
+    store: &Store,
+    include_trains: bool,
+) -> Result<LaneStateSummary, String> {
+    let entries = store.tag_entries_page("state", None, None, Some(MAX_STATE_TAG_ENTRIES))?;
+    let mut want = Vec::new();
+    let mut seen = HashSet::new();
+    for ent in entries {
+        let id = ent.node_id;
+        let matches = is_state_key_match(&id, DISPATCH_STATE_KEY)
+            || (include_trains
+                && (is_state_key_match(&id, PROMOTE_TRAIN_STATE_KEY)
+                    || is_state_key_match(&id, MERGE_TRAIN_STATE_KEY)));
+        if matches && seen.insert(id.clone()) {
+            want.push(id);
+        }
+    }
+    let fetched = if want.is_empty() { Vec::new() } else { fetch_nodes_by_ids(store, &want)? };
+    let mut slice = StateSlice::default();
+    let mut out = LaneStateSummary::default();
+    if include_trains {
+        if let Some(p) = pick_latest_state_node(&fetched, PROMOTE_TRAIN_STATE_KEY) {
+            apply_promote_state_node(&mut slice, p);
+            out.promote_paused_at_ms =
+                p.body.get("paused_at_ms").and_then(Value::as_i64).filter(|&t| t > 0);
+        }
+        if let Some(m) = pick_latest_state_node(&fetched, MERGE_TRAIN_STATE_KEY) {
+            apply_merge_state_node(&mut slice, m);
+            out.merge_paused_at_ms =
+                m.body.get("paused_at_ms").and_then(Value::as_i64).filter(|&t| t > 0);
+        }
+    }
+    if let Some(d) = pick_latest_state_node(&fetched, DISPATCH_STATE_KEY) {
+        let (summary, parked_ids) = summarize_dispatch(store, d);
+        slice.dispatch = summary;
+        slice.dispatch_parked_ids = parked_ids;
+    }
+    out.pause_version = overlay_external_dispatch_pause(store, &mut slice.dispatch);
+    out.dispatch = slice.dispatch;
+    out.train_health = slice.train_health;
+    out.dispatch_parked_ids = slice.dispatch_parked_ids;
+    Ok(out)
+}
+
 /// Store event kind emitted when a candidate task is conflict-peeled from a merge-train batch.
 pub(crate) const EVENT_BATCH_PEELED: &str = "flywheel.batch.peeled";
 
@@ -3392,52 +3496,7 @@ pub(crate) fn load_tasks_pipeline_snapshot_bounded(
     // Overlay direct operator pause state (`state:human:owner:swarm.task_dispatch.pause`) when the
     // dispatcher loop has not yet folded it into `swarm.task_dispatch.state` (e.g. standalone UI or
     // flywheel-disabled mode), keeping pause/resume/reset read-your-writes immediate.
-    if let Ok(pause_id) = impromptu_store::format_state_node_id(
-        impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL,
-        impromptu_swarm::task_dispatch::STATE_TASK_DISPATCH_PAUSE,
-    ) {
-        if let Ok(Some(pn)) = store.node_get(&pause_id) {
-            if !pn.deleted {
-                let pause_at = pn
-                    .body
-                    .get("updated_at_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(pn.updated_at);
-                let disp_at = snap
-                    .dispatch
-                    .circuit_opened_at_ms
-                    .into_iter()
-                    .chain(snap.dispatch.last_reset_at_ms)
-                    .max()
-                    .unwrap_or(0);
-                if pause_at >= disp_at {
-                    let paused = pn.body.get("paused").and_then(Value::as_bool).unwrap_or(false);
-                    let reset =
-                        pn.body.get("reset_circuit").and_then(Value::as_bool).unwrap_or(false);
-                    snap.dispatch.external_pause_active = paused;
-                    if paused {
-                        if !snap.dispatch.circuit_open {
-                            snap.dispatch.circuit_opened_by_external_pause = true;
-                        }
-                        snap.dispatch.circuit_open = true;
-                        if let Some(r) = pn
-                            .body
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            snap.dispatch.circuit_reason = Some(r.to_string());
-                        }
-                    } else if reset || snap.dispatch.circuit_opened_by_external_pause {
-                        snap.dispatch.circuit_open = false;
-                        snap.dispatch.circuit_opened_by_external_pause = false;
-                        snap.dispatch.circuit_reason = None;
-                    }
-                }
-            }
-        }
-    }
+    let _ = overlay_external_dispatch_pause(store, &mut snap.dispatch);
     // Reconcile `dispatch.parked_count` with the deduplicated union of active ledger-parked and
     // explicitly parked non-container/non-stopped tasks (`is_task_stopped_node` excluded).
     let item_parked = snap

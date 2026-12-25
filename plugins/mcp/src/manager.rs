@@ -2,9 +2,11 @@
 
 use crate::config::{
     namespaced_tool_name, validate_resource_uri, validate_server_name, validate_tool_name,
-    McpConfig, McpServerConfig, McpTransportKind,
+    McpConfig, McpInlineImageLimits, McpServerConfig, McpTransportKind,
 };
-use crate::guard::{format_prompt_result, format_resource_result, format_tool_result};
+use crate::guard::{
+    format_prompt_result, format_resource_output, format_tool_output, McpFormattedOutput,
+};
 use crate::protocol::{
     ClientCapabilities, ImplementationInfo, InitializeParams, InitializeResult, McpCallToolResult,
     McpGetPromptResult, McpPromptInfo, McpPromptsListResult, McpReadResourceResult,
@@ -376,8 +378,31 @@ impl McpManager {
         });
     }
 
+    /// Calls a namespaced MCP tool and returns redacted, bounded text only
+    /// (inline images are omitted without decoding).
     pub async fn call_tool(&self, full_name: &str, args: Value) -> Result<String, String> {
-        let (server, remote_name, transport, timeout, max_bytes) = {
+        self.call_tool_with_limits(full_name, args, Some(McpInlineImageLimits::DISABLED))
+            .await
+            .map(|out| out.text)
+    }
+
+    /// Calls a namespaced MCP tool and returns redacted, bounded text paired with
+    /// validated inline raster image parts subject to [`McpConfig::inline_image_limits`].
+    pub async fn call_tool_output(
+        &self,
+        full_name: &str,
+        args: Value,
+    ) -> Result<McpFormattedOutput, String> {
+        self.call_tool_with_limits(full_name, args, None).await
+    }
+
+    async fn call_tool_with_limits(
+        &self,
+        full_name: &str,
+        args: Value,
+        limits_override: Option<McpInlineImageLimits>,
+    ) -> Result<McpFormattedOutput, String> {
+        let (server, remote_name, transport, timeout, max_bytes, image_limits) = {
             let guard = self.state.read().await;
             let reg = guard
                 .tools_by_full_name
@@ -393,6 +418,7 @@ impl McpManager {
                 Arc::clone(&conn.transport),
                 Duration::from_millis(guard.config.effective_request_timeout_ms(&conn.config)),
                 guard.config.effective_max_output_bytes(&conn.config),
+                limits_override.unwrap_or_else(|| guard.config.inline_image_limits()),
             )
         };
         let params = json!({
@@ -404,7 +430,7 @@ impl McpManager {
             .await?;
         let parsed: McpCallToolResult = serde_json::from_value(raw)
             .map_err(|e| format!("invalid MCP tools/call result from '{server}': {e}"))?;
-        format_tool_result(&parsed, max_bytes)
+        format_tool_output(&parsed, max_bytes, image_limits)
     }
 
     pub async fn list_resources(
@@ -420,8 +446,31 @@ impl McpManager {
         Ok(parsed.resources)
     }
 
+    /// Reads an MCP resource URI and returns redacted, bounded text only
+    /// (inline image blobs are omitted without decoding).
     pub async fn read_resource(&self, server: &str, uri: &str) -> Result<String, String> {
-        let (transport, timeout, max_bytes) = {
+        self.read_resource_with_limits(server, uri, Some(McpInlineImageLimits::DISABLED))
+            .await
+            .map(|out| out.text)
+    }
+
+    /// Reads an MCP resource URI and returns redacted, bounded text paired with
+    /// validated inline raster image parts subject to [`McpConfig::inline_image_limits`].
+    pub async fn read_resource_output(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<McpFormattedOutput, String> {
+        self.read_resource_with_limits(server, uri, None).await
+    }
+
+    async fn read_resource_with_limits(
+        &self,
+        server: &str,
+        uri: &str,
+        limits_override: Option<McpInlineImageLimits>,
+    ) -> Result<McpFormattedOutput, String> {
+        let (transport, timeout, max_bytes, image_limits) = {
             let guard = self.state.read().await;
             let conn = guard
                 .servers
@@ -431,6 +480,7 @@ impl McpManager {
                 Arc::clone(&conn.transport),
                 Duration::from_millis(guard.config.effective_request_timeout_ms(&conn.config)),
                 guard.config.effective_max_output_bytes(&conn.config),
+                limits_override.unwrap_or_else(|| guard.config.inline_image_limits()),
             )
         };
         let raw = transport
@@ -438,7 +488,7 @@ impl McpManager {
             .await?;
         let parsed: McpReadResourceResult = serde_json::from_value(raw)
             .map_err(|e| format!("invalid resources/read response from '{server}': {e}"))?;
-        Ok(format_resource_result(&parsed, max_bytes))
+        Ok(format_resource_output(&parsed, max_bytes, image_limits))
     }
 
     pub async fn subscribe_resource(

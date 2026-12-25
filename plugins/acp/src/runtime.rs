@@ -2,9 +2,13 @@
 //! (ACP v1, JSON-RPC 2.0 over stdio) server (`agy`, `gemini`, `opencode`, `muse`, and custom
 //! `[plugins.acp.profiles.<name>]` entries).
 
+use crate::auth::{
+    best_api_key_source, default_auth_mode_none, probe_all_builtin_cli_auth, probe_preset_cli_auth,
+    resolve_active_mode, AcpPresetAuthStatus,
+};
 use crate::config::{
-    default_runtime_config_value, runtime_config_schema_from_manifest, AcpRuntimeConfig,
-    ResolvedAcpLaunch, DEFAULT_PRESET,
+    default_runtime_config_value, runtime_config_schema_from_manifest, AcpCredentialMode,
+    AcpRuntimeConfig, ResolvedAcpLaunch, DEFAULT_PRESET,
 };
 use crate::protocol::{
     classify_acp_error, elicitation_decision_to_response, elicitation_request_to_interaction,
@@ -18,12 +22,11 @@ use crate::protocol::{
     SetSessionConfigOptionRequest, SetSessionModeRequest, TurnAccumulator, UsageReportInput,
     ACP_ERR_AUTH_REQUIRED, ACP_ERR_INVALID_PARAMS, ACP_ERR_METHOD_NOT_FOUND,
     ACP_METHOD_AUTHENTICATE, ACP_METHOD_CANCEL_REQUEST, ACP_METHOD_ELICITATION_CREATE,
-    ACP_METHOD_INITIALIZE,
-    ACP_METHOD_QUOTA_STATUS, ACP_METHOD_QUOTA_STATUS_UPDATE, ACP_METHOD_REQUEST_PERMISSION,
-    ACP_METHOD_SESSION_CLOSE, ACP_METHOD_SESSION_FORK, ACP_METHOD_SESSION_LOAD,
-    ACP_METHOD_SESSION_NEW, ACP_METHOD_SESSION_PROMPT, ACP_METHOD_SESSION_RESUME,
-    ACP_METHOD_SESSION_SET_CONFIG_OPTION, ACP_METHOD_SESSION_SET_MODE, ACP_METHOD_SESSION_UPDATE,
-    ACP_PROTOCOL_VERSION,
+    ACP_METHOD_INITIALIZE, ACP_METHOD_QUOTA_STATUS, ACP_METHOD_QUOTA_STATUS_UPDATE,
+    ACP_METHOD_REQUEST_PERMISSION, ACP_METHOD_SESSION_CLOSE, ACP_METHOD_SESSION_FORK,
+    ACP_METHOD_SESSION_LOAD, ACP_METHOD_SESSION_NEW, ACP_METHOD_SESSION_PROMPT,
+    ACP_METHOD_SESSION_RESUME, ACP_METHOD_SESSION_SET_CONFIG_OPTION, ACP_METHOD_SESSION_SET_MODE,
+    ACP_METHOD_SESSION_UPDATE, ACP_PROTOCOL_VERSION,
 };
 use crate::transport::{AcpChildSecretPolicy, AcpChildTransport, AcpControlHandle, CallFailure};
 use crate::{ACP_PLUGIN_TOML, PLUGIN_NAME, PLUGIN_VERSION};
@@ -36,7 +39,7 @@ use impromptu_agents::wire::{
 };
 use impromptu_agents::{
     read_loopback_mcp_bearer_token, usage_event_from_report, AgentEventSink, AgentRuntime,
-    ReportContext,
+    ApiKeySource, ReportContext,
 };
 use impromptu_core::child::{is_sensitive_env_var, ScopedSecretEnv};
 use impromptu_core::lock_or_recover;
@@ -266,30 +269,157 @@ impl AcpRuntime {
             .unwrap_or_default()
     }
 
+    fn secret_source_for(policy: &AcpChildSecretPolicy, env_var: &str) -> ApiKeySource {
+        match policy {
+            AcpChildSecretPolicy::AmbientPassthrough => ApiKeySource::Environment,
+            AcpChildSecretPolicy::Scoped(scoped) => scoped
+                .iter()
+                .rev()
+                .find(|s| s.env_var() == env_var)
+                .map(|s| ApiKeySource::from_scoped_slot(s.slot()))
+                .unwrap_or(ApiKeySource::Environment),
+        }
+    }
+
     /// Evaluates `[setup]` readiness against `search_dirs` using the active plugin config's
-    /// binary overrides, credential binding (`api_key_fp8` / `enterprise_pool_key`), and this
-    /// runtime's injected environment lookup (never storing or returning raw secrets).
+    /// binary overrides, `credential_mode`, bounded non-interactive per-preset CLI auth probes,
+    /// and this runtime's injected environment lookup (never storing or returning raw secrets).
     pub fn setup_report(
         &self,
         setup: &impromptu_core::plugin::ManifestSetup,
         search_dirs: &[std::path::PathBuf],
     ) -> crate::presets::AcpSetupReport {
         let cfg = self.config();
+        let overrides = cfg.binary_override_map();
         let secrets = crate::config::ambient_present_secret_keys(setup, &*self.env_lookup);
-        let configured_credential = match cfg.credential_mode {
-            crate::config::AcpCredentialMode::ApiKey | crate::config::AcpCredentialMode::Auto => {
-                cfg.api_key_fp8.is_some()
+        let secret_sources: BTreeMap<String, ApiKeySource> = setup
+            .secrets
+            .iter()
+            .filter(|s| secrets.contains(s.key.as_str()))
+            .map(|s| {
+                (
+                    s.key.clone(),
+                    Self::secret_source_for(&self.secret_policy, s.effective_env_var()),
+                )
+            })
+            .collect();
+        let all_present_keys: Vec<String> = setup
+            .secrets
+            .iter()
+            .filter(|s| secrets.contains(s.key.as_str()))
+            .map(|s| s.key.clone())
+            .collect();
+        let cli_map = probe_all_builtin_cli_auth(&overrides, search_dirs, &*self.env_lookup);
+        let has_enterprise = cfg.enterprise_pool_key.is_some();
+
+        let presets: Vec<AcpPresetAuthStatus> = crate::presets::ALL_BUILTIN_PRESETS
+            .iter()
+            .map(|&bp| {
+                let spec = bp.spec();
+                let program = overrides
+                    .get(spec.binary_config_key)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(spec.binary);
+                let installed =
+                    crate::presets::find_executable_in_dirs(program, search_dirs).is_some();
+                let cli_authenticated = cli_map.get(&bp).copied().unwrap_or(false);
+                let present_secret_keys: Vec<String> = spec
+                    .api_key_envs
+                    .iter()
+                    .filter(|(k, _)| secrets.contains(*k))
+                    .map(|(k, _)| (*k).to_string())
+                    .collect();
+                let api_key_source = best_api_key_source(
+                    present_secret_keys
+                        .iter()
+                        .filter_map(|k| secret_sources.get(k).copied()),
+                );
+                let mode = resolve_active_mode(
+                    cfg.credential_mode,
+                    api_key_source,
+                    cli_authenticated,
+                    has_enterprise,
+                )
+                .to_string();
+                AcpPresetAuthStatus {
+                    preset: spec.id.to_string(),
+                    installed,
+                    cli_authenticated,
+                    api_key_present: !present_secret_keys.is_empty(),
+                    api_key_source,
+                    present_secret_keys,
+                    login_cmd: spec.login_cmd.iter().map(|s| (*s).to_string()).collect(),
+                    mode,
+                }
+            })
+            .collect();
+
+        let any_installed = presets.iter().any(|p| p.installed);
+        let installed_cli_auth = presets.iter().any(|p| p.installed && p.cli_authenticated);
+        let empty_secrets = BTreeSet::new();
+        let (auth_secrets, auth_non_secret) = match cfg.credential_mode {
+            AcpCredentialMode::ApiKey => (&secrets, false),
+            AcpCredentialMode::CliLogin | AcpCredentialMode::Subscription => {
+                (&empty_secrets, installed_cli_auth)
             }
-            crate::config::AcpCredentialMode::Enterprise => cfg.enterprise_pool_key.is_some(),
-            crate::config::AcpCredentialMode::Subscription => false,
+            AcpCredentialMode::Enterprise => (&empty_secrets, has_enterprise),
+            AcpCredentialMode::Auto => (&secrets, installed_cli_auth || has_enterprise),
         };
-        crate::presets::evaluate_setup_readiness(
+        let mut report = crate::presets::evaluate_setup_readiness(
             setup,
-            &cfg.binary_override_map(),
+            &overrides,
             search_dirs,
-            &secrets,
-            configured_credential,
-        )
+            auth_secrets,
+            auth_non_secret,
+        );
+        report.present_secret_keys = all_present_keys;
+        report.api_key_present = !report.present_secret_keys.is_empty();
+        report.api_key_source = best_api_key_source(secret_sources.values().copied());
+        report.cli_authenticated = if any_installed {
+            installed_cli_auth
+        } else {
+            presets.iter().any(|p| p.cli_authenticated)
+        };
+        report.credential_mode = cfg.credential_mode;
+        report.mode = if report.state == crate::presets::AcpSetupState::Ready {
+            cfg.preset
+                .as_deref()
+                .and_then(|sel| {
+                    presets
+                        .iter()
+                        .find(|p| p.preset == sel && p.installed && p.mode != "none")
+                })
+                .or_else(|| presets.iter().find(|p| p.installed && p.mode != "none"))
+                .map(|p| p.mode.clone())
+                .unwrap_or_else(|| report.mode.clone())
+        } else {
+            default_auth_mode_none()
+        };
+        if report.state == crate::presets::AcpSetupState::NeedsAuth {
+            report.detail = Some(match cfg.credential_mode {
+                AcpCredentialMode::ApiKey => {
+                    "credential_mode = \"api_key\" requires a matching provider API key for an \
+                     installed ACP preset (run `imp secret set <KEY> --plugin acp`)"
+                        .into()
+                }
+                AcpCredentialMode::CliLogin | AcpCredentialMode::Subscription => {
+                    "credential_mode = \"cli_login\" requires an active CLI login for an \
+                     installed ACP preset (`gemini`, `opencode auth login`, `muse login`, or \
+                     `agy acp --login`)"
+                        .into()
+                }
+                AcpCredentialMode::Enterprise => {
+                    "credential_mode = \"enterprise\" requires `enterprise_pool_key`".into()
+                }
+                AcpCredentialMode::Auto => {
+                    "sign in via your selected ACP CLI or store a declared API key secret".into()
+                }
+            });
+        }
+        report.presets = presets;
+        report
     }
 
     /// Terminates and reaps all supervised ACP child process groups immediately.
@@ -566,7 +696,8 @@ fn matching_api_key_auth_method<'a>(
     launch: &ResolvedAcpLaunch,
     init_resp: &'a InitializeResponse,
 ) -> Option<&'a str> {
-    if !matches!(launch.credential, CredentialBinding::ApiKey { .. })
+    if launch.credential_mode.is_cli_login()
+        || !matches!(launch.credential, CredentialBinding::ApiKey { .. })
         || launch.matched_api_key_env.is_none()
     {
         return None;
@@ -1418,13 +1549,21 @@ impl AgentRuntime for AcpRuntime {
             &format!("agents.{}.runtime_config", spec.agent_id),
         )?;
         let env_lookup = Arc::clone(&self.env_lookup);
-        let launch = cfg.resolve_launch(&spec, &self.host_salt, &*env_lookup)?;
+        let host_salt = self.host_salt.clone();
+        let search_dirs = self.search_dirs();
         let spec_for_open = spec.clone();
-        let launch_for_open = launch.clone();
         let policy_for_open = self.secret_policy.clone();
 
-        let opened = tokio::task::spawn_blocking(move || {
-            open_acp_child_blocking(&spec_for_open, &launch_for_open, &policy_for_open)
+        let (launch, opened) = tokio::task::spawn_blocking(move || {
+            let launch = cfg.resolve_launch_with_auth(
+                &spec_for_open,
+                &host_salt,
+                &*env_lookup,
+                &|k| Self::secret_source_for(&policy_for_open, k),
+                &|bp, cmd| probe_preset_cli_auth(bp, cmd, &search_dirs, &*env_lookup),
+            )?;
+            let opened = open_acp_child_blocking(&spec_for_open, &launch, &policy_for_open)?;
+            Ok::<_, String>((launch, opened))
         })
         .await
         .map_err(|e| format!("ACP open_session worker join failed: {e}"))??;

@@ -135,6 +135,9 @@ if [[ "${1:-}" == "archive" ]]; then
   archive_path=""
   ota_url="https://impromptu.github.io/impromptu/ota/ui-bundle-manifest.json"
   ota_pub=""
+  bundle_id="is.suo.impromptu"
+  short_ver="0.0.1"
+  build_ver="1"
   prev=""
   for arg in "$@"; do
     if [[ "${prev}" == "-archivePath" ]]; then
@@ -150,6 +153,12 @@ if [[ "${1:-}" == "archive" ]]; then
       ota_url="${raw}"
     elif [[ "${arg}" == IMP_UI_BUNDLE_PUBLIC_KEY_HEX=* ]]; then
       ota_pub="${arg#IMP_UI_BUNDLE_PUBLIC_KEY_HEX=}"
+    elif [[ "${arg}" == IMP_BUNDLE_IDENTIFIER=* ]]; then
+      bundle_id="${arg#IMP_BUNDLE_IDENTIFIER=}"
+    elif [[ "${arg}" == MARKETING_VERSION=* ]]; then
+      short_ver="${arg#MARKETING_VERSION=}"
+    elif [[ "${arg}" == CURRENT_PROJECT_VERSION=* ]]; then
+      build_ver="${arg#CURRENT_PROJECT_VERSION=}"
     fi
     prev="${arg}"
   done
@@ -163,18 +172,56 @@ if [[ "${1:-}" == "archive" ]]; then
       printf 'SQLite format 3' > "${app_dir}/demo.sqlite"
     fi
     printf '<!doctype html>' > "${app_dir}/www/index.html"
+    live_act_xml=""
+    if [[ "${STUB_OMIT_SUPPORTS_LIVE_ACTIVITIES:-0}" != "1" ]]; then
+      live_act_xml=$'  <key>NSSupportsLiveActivities</key>\n  <true/>'
+    fi
     cat > "${app_dir}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleIdentifier</key>
+  <string>${bundle_id}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${short_ver}</string>
+  <key>CFBundleVersion</key>
+  <string>${build_ver}</string>
   <key>IMPUIBundleManifestURL</key>
   <string>${STUB_PLIST_MANIFEST_URL:-${ota_url}}</string>
   <key>IMPUIBundlePublicKeyHex</key>
   <string>${ota_pub}</string>
+${live_act_xml}
 </dict>
 </plist>
 PLIST
+    if [[ "${STUB_OMIT_LIVE_ACTIVITY_APPEX:-0}" != "1" ]]; then
+      appex_dir="${app_dir}/PlugIns/ImpromptuLiveActivityExtension.appex"
+      mkdir -p "${appex_dir}"
+      printf '<plist version="1.0"><dict/></plist>' > "${appex_dir}/PrivacyInfo.xcprivacy"
+      ext_bid="${STUB_EXT_BUNDLE_ID:-${bundle_id}.LiveActivity}"
+      ext_short="${STUB_EXT_SHORT_VER:-${short_ver}}"
+      ext_build="${STUB_EXT_BUILD_VER:-${build_ver}}"
+      cat > "${appex_dir}/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${ext_bid}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${ext_short}</string>
+  <key>CFBundleVersion</key>
+  <string>${ext_build}</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.widgetkit-extension</string>
+  </dict>
+</dict>
+</plist>
+PLIST
+    fi
   fi
   exit 0
 fi
@@ -247,6 +294,7 @@ run_archive() {
     DEVELOPMENT_TEAM="ABCDE12345" \
     ASC_API_KEY_ID="KEYID12345" \
     ASC_API_ISSUER_ID="00000000-0000-4000-8000-000000000000" \
+    IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT="1" \
     ASC_API_KEY_PATH="${FIXTURE_KEY}" \
     bash "${ARCHIVE_SCRIPT}" --skip-web-sync --output-dir "${out_dir}" ${1+"$@"} 2>&1
 }
@@ -835,6 +883,206 @@ out="$(IMP_SYNC_DEMO_STORE=1 bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root 
 assert_eq "sync_web_phase propagates sync_bundle.sh exit code 2" "2" "${rc}"
 assert_not_contains "sync_web_phase does not report Verified after sync_bundle failure" \
   "[ios-sync] Verified" "${out}"
+
+# 15b. Live Activity WidgetKit extension, Info.plist, pbxproj, and archive signing gates.
+echo "=== [ios_toolchain_test] Live Activity WidgetKit target & signing gates ==="
+
+live_act_check_file="${WORK_DIR}/live_act_check.txt"
+python3 - "${REPO_ROOT}" > "${live_act_check_file}" <<'PY'
+import pathlib, plistlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+ios = root / "mobile" / "ios"
+
+app_plist = plistlib.loads((ios / "Info.plist").read_bytes())
+assert app_plist.get("NSSupportsLiveActivities") is True, "host Info.plist missing NSSupportsLiveActivities=true"
+
+ext_plist = plistlib.loads((ios / "LiveActivity" / "Info.plist").read_bytes())
+assert ext_plist.get("CFBundleIdentifier") == "$(PRODUCT_BUNDLE_IDENTIFIER)"
+assert ext_plist.get("CFBundlePackageType") == "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
+assert ext_plist.get("CFBundleShortVersionString") == "$(MARKETING_VERSION)"
+assert ext_plist.get("CFBundleVersion") == "$(CURRENT_PROJECT_VERSION)"
+assert ext_plist.get("NSExtension") == {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"}
+
+ext_ent = plistlib.loads((ios / "LiveActivity" / "ImpromptuLiveActivity.entitlements").read_bytes())
+assert isinstance(ext_ent, dict)
+
+# Parse and validate every structural reference in project.pbxproj.
+pbx = (ios / "Impromptu.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+assert pbx.count("{") == pbx.count("}"), "unbalanced braces in project.pbxproj"
+assert pbx.count("(") == pbx.count(")"), "unbalanced parens in project.pbxproj"
+
+defined_ids = re.findall(r"^\s{4}([A-F0-9]{24})\b(?:\s*/\*.*?\*/)?\s*=\s*\{", pbx, flags=re.M)
+assert len(defined_ids) == len(set(defined_ids)), "duplicate PBX object UUID"
+defined_set = set(defined_ids)
+for ref_id in re.findall(r"\b([A-F0-9]{24})\b", pbx):
+    assert ref_id in defined_set, f"dangling PBX UUID reference: {ref_id}"
+
+for must_have in (
+    'name = ImpromptuLiveActivityExtension;',
+    'productType = "com.apple.product-type.app-extension";',
+    'PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).LiveActivity";',
+    'INFOPLIST_FILE = LiveActivity/Info.plist;',
+    'CODE_SIGN_ENTITLEMENTS = LiveActivity/ImpromptuLiveActivity.entitlements;',
+    'APPLICATION_EXTENSION_API_ONLY = YES;',
+    'dstSubfolderSpec = 13;',
+    'LiveActivityModels.swift',
+    'LiveActivityBridge.swift',
+    'LiveActivityManager.swift',
+    'ImpromptuLiveActivityBundle.swift',
+    'ImpromptuLiveActivityViews.swift',
+):
+    assert must_have in pbx, f"project.pbxproj missing: {must_have}"
+
+for rel in (
+    "Sources/ImpromptuIOSCore/LiveActivityModels.swift",
+    "Sources/ImpromptuIOSCore/LiveActivityBridge.swift",
+    "App/LiveActivityManager.swift",
+    "LiveActivity/ImpromptuLiveActivityBundle.swift",
+    "LiveActivity/ImpromptuLiveActivityViews.swift",
+    "LiveActivity/Info.plist",
+    "LiveActivity/ImpromptuLiveActivity.entitlements",
+    "Tests/ImpromptuIOSCoreTests/LiveActivityTests.swift",
+):
+    p = ios / rel
+    assert p.is_file() and p.stat().st_size > 0, f"missing or empty {rel}"
+
+wf = (root / ".github" / "workflows" / "ios.yml").read_text(encoding="utf-8")
+assert "mobile/ios/LiveActivity/Info.plist" in wf, "ios.yml missing plutil lint for LiveActivity/Info.plist"
+assert "PlugIns/ImpromptuLiveActivityExtension.appex" in wf, "ios.yml missing embedded appex assertion"
+print("ok")
+PY
+assert_eq "Live Activity plists, entitlements, pbxproj UUIDs, and ios.yml pass structural audit" \
+  "ok" "$(cat "${live_act_check_file}")"
+
+# Negative & positive archive_testflight.sh checks for embedded Live Activity extension.
+log="${WORK_DIR}/log_la_missing"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_LIVE_ACTIVITY_APPEX=1 \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_la_missing" --export-only)" || rc=$?
+assert_eq "archive rejects missing ImpromptuLiveActivityExtension.appex" "1" "${rc}"
+assert_contains "archive reports missing Live Activity appex" "ImpromptuLiveActivityExtension.appex" "${out}"
+assert_not_contains "archive halts before exportArchive when appex missing" "xcodebuild -exportArchive" "$(cat "${log}")"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_SUPPORTS_LIVE_ACTIVITIES=1 \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_la_no_key" --export-only)" || rc=$?
+assert_eq "archive rejects missing NSSupportsLiveActivities=true" "1" "${rc}"
+assert_contains "archive reports missing NSSupportsLiveActivities" "NSSupportsLiveActivities" "${out}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_EXT_BUNDLE_ID="is.suo.wrong.LiveActivity" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_la_bad_bid" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched Live Activity CFBundleIdentifier" "1" "${rc}"
+assert_contains "archive reports extension CFBundleIdentifier mismatch" "CFBundleIdentifier mismatch" "${out}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_EXT_SHORT_VER="9.9.9" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_la_bad_ver" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched Live Activity CFBundleShortVersionString" "1" "${rc}"
+assert_contains "archive reports extension version mismatch" "CFBundleShortVersionString" "${out}"
+
+rc=0
+out="$(IMP_BUNDLE_IDENTIFIER="com.example.impromptu" MARKETING_VERSION="1.2.3" CURRENT_PROJECT_VERSION="42" \
+  STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_la_custom_bid" --export-only)" || rc=$?
+assert_eq "archive accepts custom IMP_BUNDLE_IDENTIFIER with matching .LiveActivity extension" "0" "${rc}"
+
+if command -v openssl >/dev/null 2>&1; then
+  ec_key="${WORK_DIR}/bootstrap_ec.p8"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${ec_key}" >/dev/null 2>&1
+  chmod 0600 "${ec_key}"
+  rc=0
+  out="$(bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+    --team A1B2C3D4E5 \
+    --key-id ABC1234567 \
+    --issuer-id 00000000-0000-0000-0000-000000000000 \
+    --key-path "${ec_key}" \
+    --bundle-id is.suo.impromptu \
+    --dry-run 2>&1)" || rc=$?
+  assert_eq "bootstrap_testflight.sh --dry-run exits 0" "0" "${rc}"
+  assert_contains "bootstrap_testflight.sh plans Live Activity child Bundle ID" \
+    "is.suo.impromptu.LiveActivity" "${out}"
+fi
+
+# 15b. End-to-end host wiring contract for live_activity.v1, LiveActivityManager, and deep links.
+live_act_wiring_file="${WORK_DIR}/live_activity_wiring.txt"
+python3 - "${REPO_ROOT}" > "${live_act_wiring_file}" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+constants = (root / "mobile/ios/Sources/ImpromptuIOSCore/Constants.swift").read_text(encoding="utf-8")
+for list_name in ("impHostCapabilities", "impHostDemoCapabilities"):
+    m = re.search(rf"{list_name}:\s*\[String\]\s*=\s*\[([\s\S]*?)\]", constants)
+    assert m and '"live_activity.v1"' in m.group(1), f"{list_name} missing live_activity.v1"
+
+bridge = (root / "mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
+for needle in (
+    "case liveActivity(LiveActivityBridgeRequest)",
+    "LiveActivityBridgeContract.decodeRequest(",
+    "LiveActivityBridgeContract.makeHostPropertySnippet(",
+    "forwardChromeSummary",
+    "sid === 'default'",
+    "call('liveActivity.sync'",
+    "applyNeedsYouInboxRoute",
+):
+    assert needle in bridge, f"BridgeEnvelope.swift missing {needle}"
+
+root_vc = (root / "mobile/ios/App/RootViewController.swift").read_text(encoding="utf-8")
+for needle in (
+    "liveActivityManager.reconcileOnLaunch()",
+    "liveActivityManager.beginBackgroundFlush",
+    "endForDisconnect(instanceId:",
+    "IncomingImpromptuURL.classify(",
+    "liveActivityManager.resolveDeepLink(url)",
+    "LiveActivityDeepLinkRouter.resolve(",
+    "makeDemoPreviewSheet(",
+):
+    assert needle in root_vc, f"RootViewController.swift missing {needle}"
+assert "routeOpenDeepLink(" not in root_vc, "impromptu://open must fail closed without routeOpenDeepLink fallback"
+
+inst_mgr = (root / "mobile/ios/App/InstanceViewManager.swift").read_text(encoding="utf-8")
+for needle in (
+    "case let .liveActivity(liveRequest):",
+    "handleBridgeRequest(",
+    "endForDisconnect(instanceId:",
+    "isDemoContext: false",
+    ".ssoRequired",
+):
+    assert needle in inst_mgr, f"InstanceViewManager.swift missing {needle}"
+
+demo_srv = (root / "mobile/ios/App/EmbeddedDemoServer.swift").read_text(encoding="utf-8")
+for needle in (
+    "case let .liveActivity(liveRequest):",
+    "startDemoSimulation(",
+    "liveActivityManager.handleDemoExit()",
+    "isDemoContext: true",
+    "deliverDeepLink(",
+):
+    assert needle in demo_srv, f"EmbeddedDemoServer.swift missing {needle}"
+assert demo_srv.index("let active = session\n        session = nil") < demo_srv.index(
+    "await liveActivityManager.handleDemoExit()"
+), "EmbeddedDemoServer.close() must tear down WebView and detach session before awaiting handleDemoExit()"
+
+app_del = (root / "mobile/ios/App/AppDelegate.swift").read_text(encoding="utf-8")
+for needle in (
+    "open url: URL",
+    "openURLContexts",
+    "routeIncomingURL(",
+    "sceneDidEnterBackground",
+    "sceneDidBecomeActive",
+):
+    assert needle in app_del, f"AppDelegate.swift missing {needle}"
+
+print("ok")
+PY
+assert_eq "Live Activity host wiring connects Constants, BridgeEnvelope, App controllers, and deep links" \
+  "ok" "$(cat "${live_act_wiring_file}")"
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"

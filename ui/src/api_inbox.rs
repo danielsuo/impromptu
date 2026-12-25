@@ -18,8 +18,8 @@ use impromptu_services::blobs::lookup_blob_mime_in_store;
 use impromptu_services::elevations::{approve_elevation, drop_elevation};
 use impromptu_services::inbox::{
     acknowledge_digest_inbox_node, inbox_subject_handle, normalize_blocked_kind,
-    resolve_decision_inbox_node, resolve_review_inbox_node, validate_decision_answer,
-    AttentionReason, InboxItemKind, InboxItemStatus, InboxNode, INBOX_KIND_DECISION_REQUEST,
+    resolve_decision_inbox_node, resolve_review_inbox_node, resolve_task_linked_review_inbox_nodes,
+    validate_decision_answer, AttentionReason, InboxItemKind, InboxItemStatus, InboxNode, INBOX_KIND_DECISION_REQUEST,
     INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST, INBOX_KIND_INPUT_REQUEST,
     INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
@@ -1360,22 +1360,22 @@ pub(crate) fn resolve_inbox_task_review(
             .map_err(|msg| ApiErr(StatusCode::FORBIDDEN, msg))?;
     }
     let clean_comment = comment.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let outcome = review_task_in_store(
-        store,
-        caller,
-        TaskReviewReq {
-            task_id: task.id.clone(),
-            verdict,
-            comment: clean_comment,
-            defect_class: None,
-            store: None,
-        },
-    )
-    .map_err(map_task_review_err)?;
+    let rev_req = TaskReviewReq {
+        task_id: task.id.clone(),
+        verdict,
+        comment: clean_comment.clone(),
+        defect_class: None, store: None,
+    };
+    let outcome = review_task_in_store(store, caller, rev_req).map_err(map_task_review_err)?;
     let mut updated = outcome.node;
     // Clear the responding human's direct wait (and `role:human` once exiting `in_review`)
     // when `Swarm` after-commit hooks are not attached (no-op once already reconciled).
     let exited = !effective_task_status(&updated).eq_ignore_ascii_case("in_review");
+    if exited && caller.is_human() {
+        if let Err(e) = resolve_task_linked_review_inbox_nodes(
+            store, caller, &updated.id, verdict.as_str(), clean_comment.as_deref(),
+        ) { eprintln!("[ui] resolve_task_linked_review_inbox_nodes ({}): {e}", updated.id); }
+    }
     let remove: Vec<String> = [Some(outcome.edge.src.as_str()), exited.then_some("role:human")]
         .into_iter()
         .flatten()

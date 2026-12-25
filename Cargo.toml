@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1639"
+version = "0.0.1663"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -64,6 +64,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 globset = "0.4"
 grep-matcher = ">=0.1.7, <0.1.10"
 grep-regex = ">=0.1.13, <0.1.15"
@@ -96,6 +97,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tokio-postgres-rustls = "0.14"
 tokio-stream = "0.1"
+tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 toml = "1"
 toml_edit = "0.25"

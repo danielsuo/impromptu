@@ -1191,13 +1191,9 @@ pub fn is_interactive_role_name(role: &str) -> bool {
     matches!(role.trim().to_ascii_lowercase().as_str(), "lead" | "chat" | "cos")
 }
 
-/// Classifies a node's [`QuotaAdmissionClass`] from its own tags and body.
+/// Classifies a node's [`QuotaAdmissionClass`] from its own typed tags and body.
 pub fn classify_admission_class(tags: &[String], body: &Value) -> QuotaAdmissionClass {
-    if has_tag(tags, "interactive")
-        || has_tag(tags, "human-facing")
-        || has_tag(tags, "user-created")
-        || has_tag(tags, TAG_USER_CREATED)
-        || body.get("interactive").and_then(Value::as_bool) == Some(true)
+    if body.get("interactive").and_then(Value::as_bool) == Some(true)
         || body.pointer("/meta/interactive").and_then(Value::as_bool) == Some(true)
         || body.pointer("/spec/interactive").and_then(Value::as_bool) == Some(true)
     {
@@ -1206,6 +1202,7 @@ pub fn classify_admission_class(tags: &[String], body: &Value) -> QuotaAdmission
 
     if has_tag(tags, TAG_ACTOR)
         && ((has_tag(tags, TAG_HUMAN) && !has_tag(tags, TAG_AGENT))
+            || has_tag(tags, TAG_USER_CREATED)
             || tags.iter().any(|t| is_standing_lifecycle_tag(t))
             || body
                 .pointer("/meta/lifecycle")

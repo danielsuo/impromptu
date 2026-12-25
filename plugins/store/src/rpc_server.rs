@@ -12,7 +12,7 @@ pub use auth::{
     STORE_RESTRICTED_TABLES_ENV,
 };
 
-use crate::adapter::DEFAULT_STORE_ALIAS;
+use crate::adapter::{redact_store_uri, DEFAULT_STORE_ALIAS};
 use crate::backend::{
     validate_droppable_table, validate_sibling_filename, validate_store_relative_path, Caller,
     Handle, StoreBackend, StoreFileAction, StoreRead, StoreReadResult,
@@ -23,14 +23,16 @@ use crate::pubsub::event_matches_handles_isolated;
 use crate::rpc::{
     commit_error_to_rpc, StoreCloseParams, StoreCloseResult, StoreCommitParams,
     StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
-    StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams, StoreOkResult,
+    StoreExportParams, StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams,
+    StoreOkResult,
     StoreOpStatusParams, StoreOpStatusResult, StoreOpenParams, StoreOpenResult,
     StoreOpenSiblingParams, StoreOpenSiblingResult, StorePruneEventsParams,
     StorePruneEventsResult, StoreReadParams, StoreReserveOpParams, StoreSimulateScratchParams,
     StoreActiveNodesPageParams, StoreTaggedPageParams, StoreTryReadTableParams,
     StoreTryReadTableResult, StoreWatchEnded,
     StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
-    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
+    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_EXPORT,
+    METHOD_STORE_FAIL_OP_UNKNOWN,
     METHOD_STORE_FILE_ACTION, METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN,
     METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS,
     METHOD_STORE_READ, METHOD_STORE_RESERVE_OP, METHOD_STORE_SIMULATE_SCRATCH,
@@ -265,7 +267,7 @@ impl StoreServerOpener for SqliteStoreOpener {
         if raw.contains("://") && !raw.starts_with("sqlite://") {
             return Err(RpcError::new(
                 RpcErrorCode::InvalidParams,
-                format!("unsupported sqlite store target '{raw}'"),
+                format!("unsupported sqlite store target '{}'", redact_store_uri(raw)),
             ));
         }
         let path_str = raw.strip_prefix("sqlite://").unwrap_or(raw);
@@ -355,7 +357,7 @@ impl StoreServerOpener for MemoryStoreServerOpener {
         }
         Err(RpcError::new(
             RpcErrorCode::InvalidParams,
-            format!("memory store opener cannot open '{raw}'"),
+            format!("memory store opener cannot open '{}'", redact_store_uri(raw)),
         ))
     }
 }
@@ -1406,9 +1408,9 @@ fn register_open_close(
                 Ok((opened, seq))
             })
             .await?;
-            let path = opened.path.clone();
+            let path = opened.path.as_deref().map(redact_store_uri);
             let backend_name = opened.backend_name.clone();
-            let store_key = path.clone().unwrap_or(raw_target);
+            let store_key = path.clone().unwrap_or_else(|| redact_store_uri(&raw_target));
             let store = build_authoritative_store_for_session(
                 store_key,
                 opened.backend,
@@ -1793,6 +1795,24 @@ fn register_rw_methods(
         }
     })?;
 
+    let (t_export, s_export) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_EXPORT, move |p: StoreExportParams| {
+        let (t, s) = (t_export.clone(), s_export.clone());
+        async move {
+            if !s.is_admin_or_unarmed() {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: store/export requires admin or unarmed session",
+                ));
+            }
+            let b = t.get(&p.store_id).await?;
+            run_blocking(move || {
+                b.export(p.req).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            })
+            .await
+        }
+    })?;
+
     let (t_scratch, s_scratch) = (table.clone(), session.clone());
     reg.register_rpc(METHOD_STORE_SIMULATE_SCRATCH, move |p: StoreSimulateScratchParams| {
         let (t, s) = (t_scratch.clone(), s_scratch.clone());
@@ -2126,6 +2146,27 @@ pub async fn run_unix_store_server_with_opts(
     run_unix_store_server_inner(plugin_name, plugin_version, opener, socket_path, opts, None).await
 }
 
+/// Variant of [`run_unix_store_server_with_opts`] attaching an authoritative [`StoreInitFn`].
+#[cfg(unix)]
+pub async fn run_unix_store_server_with_opts_and_init(
+    plugin_name: &'static str,
+    plugin_version: Option<&'static str>,
+    opener: Arc<dyn StoreServerOpener>,
+    socket_path: &Path,
+    opts: UnixStoreServerOpts,
+    store_initializer: Option<StoreInitFn>,
+) -> Result<(), String> {
+    run_unix_store_server_inner(
+        plugin_name,
+        plugin_version,
+        opener,
+        socket_path,
+        opts,
+        store_initializer,
+    )
+    .await
+}
+
 #[cfg(unix)]
 async fn run_unix_store_server_inner(
     plugin_name: &'static str,
@@ -2305,6 +2346,18 @@ pub async fn run_unix_store_server_with_opts(
     _opener: Arc<dyn StoreServerOpener>,
     _socket_path: &Path,
     _opts: UnixStoreServerOpts,
+) -> Result<(), String> {
+    Err("unix socket store server is only supported on unix platforms".into())
+}
+
+#[cfg(not(unix))]
+pub async fn run_unix_store_server_with_opts_and_init(
+    _plugin_name: &'static str,
+    _plugin_version: Option<&'static str>,
+    _opener: Arc<dyn StoreServerOpener>,
+    _socket_path: &Path,
+    _opts: UnixStoreServerOpts,
+    _store_initializer: Option<StoreInitFn>,
 ) -> Result<(), String> {
     Err("unix socket store server is only supported on unix platforms".into())
 }

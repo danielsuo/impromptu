@@ -1465,14 +1465,15 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
             constraints TEXT NOT NULL,
             health_signals TEXT,
             meta TEXT,
-            _version INTEGER NOT NULL DEFAULT 1
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL DEFAULT 0
           );
         `);
         telDb.prepare(`
           INSERT INTO quota_profiles (
             bucket_key, provider, display_name, pool_kind, sharing_scope,
-            stale_after_ms, updated_ms, errors_429_tracked, constraints, _version
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            stale_after_ms, updated_ms, errors_429_tracked, constraints, version, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         `).run(
           'm02-prof', 'openai', 'Primary 5h', 'account', 'shared_user',
           3_600_000, nowMs, 0,
@@ -1486,6 +1487,7 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
               reset_at_ms: nowMs + 9_000_000,
             },
           ]),
+          nowMs,
         );
       } finally {
         telDb.close();
@@ -1713,17 +1715,35 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
       assert.equal(coldEventsQs.get('traces'), null, `expected traces omitted on cold chat: ${coldEventsUrls[0]}`);
       assert.equal(coldEventsQs.get('chrome_summary'), '1');
 
-      const readBadges = async (): Promise<Record<string, { pri: string; sec: string; aria: string }>> =>
+      const readBadges = async (): Promise<Record<string, {
+        pri: string;
+        sec: string;
+        aria: string;
+        gauge: string;
+        gaugePct: string;
+        gaugeTone: string;
+        iconHidden: boolean;
+        pip: string;
+      }>> =>
         evalAsync(cdp, `
           const out = {};
           for (const id of ['tasks', 'flywheel', 'quota', 'agents', 'diff']) {
             const btn = document.querySelector('[data-slot-id="' + id + '"], [data-chrome-id="' + id + '"]');
             const p = btn?.querySelector('imp-badge[data-part="count"]');
             const s = btn?.querySelector('imp-badge[data-part="secondary-count"]');
+            const g = btn?.querySelector('[data-imp-dial]');
+            const d = g?.querySelector('[data-part="dial"]');
+            const ic = btn?.querySelector('.imp-wb-icon-wrap > imp-icon');
+            const pip = btn?.querySelector('.imp-wb-slot-pip');
             out[id] = {
               pri: p && !p.hidden ? (p.textContent || '').trim() : '',
               sec: s && !s.hidden ? (s.textContent || '').trim() : '',
               aria: btn?.getAttribute('aria-label') || '',
+              gauge: g && !g.hidden ? (d?.getAttribute('data-fill-pct') || '') : '',
+              gaugePct: g && !g.hidden ? (g.querySelector('[data-part="dial-pct"]')?.textContent || '').trim() : '',
+              gaugeTone: g && !g.hidden ? (g.getAttribute('data-tone') || '') : '',
+              iconHidden: Boolean(ic?.hidden),
+              pip: pip && !pip.hidden ? (pip.getAttribute('data-glyph') || '') : '',
             };
           }
           return out;
@@ -1732,7 +1752,12 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
       assert.equal(coldBadges['tasks']?.pri, '1', `cold tasks badge: ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['tasks']?.sec, '1', `cold tasks secondary (1 approval): ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['flywheel']?.pri, '1', `cold flywheel_needs_you badge: ${JSON.stringify(coldBadges)}`);
-      assert.match(coldBadges['quota']?.pri ?? '', /^(?:18|82)%?$/, `cold quota_top badge: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.pri, '', `cold quota_top must not render a count badge: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.gaugePct, '82%', `cold quota_top gauge readout: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.gauge, '82', `cold quota_top gauge fill pct: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.gaugeTone, 'warn', `cold quota_top gauge tone: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.iconHidden, true, `cold quota_top hides static icon: ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['quota']?.pip, 'triangle', `cold quota_top warn CVD pip: ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['agents']?.pri, '2', `cold agents_counts online badge: ${JSON.stringify(coldBadges)}`);
       assert.match(coldBadges['agents']?.aria ?? '', /1 working, 1 idle \(2 online\)/, `cold agents aria: ${JSON.stringify(coldBadges)}`);
       const lastChromeSummary = (): Record<string, unknown> | null => {

@@ -2,71 +2,7 @@
 // @generated
 import {batch,runInFlushEpoch as G,setEffectScheduler as Y} from './reactive.js';
 const B='__default__';
-function W(o){const g=globalThis,t=typeof document!=='undefined'&&typeof document.addEventListener==='function'?document:null;const n=o?.now??(()=>(typeof performance!=='undefined'?performance.now():Date.now()));const r=o?.setTimeout??((e,t)=>setTimeout(e,t));const e=o?.clearTimeout??((e)=>clearTimeout(e));return{now: n,setTimeout: r,clearTimeout: e,requestAnimationFrame: o?.requestAnimationFrame??(g.requestAnimationFrame?(e)=>g.requestAnimationFrame(e):(e)=>r(()=>e(n()),16)),cancelAnimationFrame: o?.cancelAnimationFrame??(g.cancelAnimationFrame?(e)=>g.cancelAnimationFrame(e):e),requestIdleCallback: o&&'requestIdleCallback'in o?o.requestIdleCallback:g.requestIdleCallback?.bind(g),cancelIdleCallback: o&&'cancelIdleCallback'in o?o.cancelIdleCallback:g.cancelIdleCallback?.bind(g),yieldMacrotask: o&&'yieldMacrotask'in o?o.yieldMacrotask:!o?.setTimeout&&typeof MessageChannel==='function'?(e)=>{const c=new MessageChannel();const k=()=>c.port1.close();c.port1.onmessage=()=>{k();e();};c.port2.postMessage(0);return k}:undefined,isHidden: o?.isHidden??(()=>t?.visibilityState==='hidden'),onVisibilityChange: o?.onVisibilityChange??((e)=>(t?(t.addEventListener('visibilitychange',e),()=>t.removeEventListener('visibilitychange',e)):()=>{})),isInputPending: o?.isInputPending??(()=>{try{return Boolean(g.navigator?.scheduling?.isInputPending?.());}catch{return false}})}}
-function K(o){const n=o.host?.setTimeout??((e,t)=>setTimeout(e,t));const l=o.host?.clearTimeout??((e)=>clearTimeout(e));const c=Math.max(0,o.maxHoldMs??500),h=Math.max(1,o.maxBuffer??256),t=new Map();let r=o.initialTxSeq??0,i=r,e=null,u=false,x=false;const a=()=>{if(e!==null){l(e);e=null}};const s=()=>{a();if(!x&&!u&&t.size){u=true;o.onGap(r+1,i);}};const f=()=>{if(!x&&!u&&t.size&&e===null)
-e=n(s,c);};return{get lastTxSeq(){return r},get bufferedCount(){return t.size},get highWaterTxSeq(){return i},push(e){if(x||!Number.isSafeInteger(e.txSeq)||e.txSeq<=r)
-return 0;if(e.txSeq>i)
-i=e.txSeq;if(e.txSeq>r+1){if(!t.has(e.txSeq)){if(t.size>=h){s();return 0}
-t.set(e.txSeq,e);}
-f();return 0}
-let n=0;batch(()=>{for(let c=e;c&&!x;c=t.get(r+1),c&&t.delete(r+1)){r=c.txSeq;n++;o.onApply(c);}});u=false;if(!t.size){a();i=r}else f();return n},reset(s){if(!x){a();t.clear();u=false;r=i=Math.max(0,Math.trunc(s));}},dispose(){x=true;a();t.clear();}}}
-function X(M){const h=W(M?.host),N=Math.max(0,M?.frameBudgetMs??6),L=Math.max(1,M?.starvationFrames??3);const R=Math.max(0,M?.idleFallbackMs??250);const C=Math.max(1,M?.idleSliceMs??8);const H=Math.max(R,M?.idleTimeoutMs??1000),I=Math.max(1,M?.maxLaneDepth??4096),S=Math.max(0,M?.hiddenFlushIntervalMs??0);const g=()=>({m: new Map(),km: new Map(),sk: 0});const r=g();const i=g();const v=new Map();const s=[];const b=new Set();let P=0;let O=0;let u=0;let w=0;let j=0;let U=0;let A=0;let k=0;let x=false;let p=false;let o=false;let c=false;let e=null;let n=null;let t=null;const D=(e,l,p)=>{if(M?.onError){try{M.onError(e,l,p===B?undefined:p);}catch{}}else queueMicrotask(()=>{throw e});};const a=(t,b,e)=>{if(!b.m.delete(t.id))
-return false;if(e)
-u--;if(t.k!==undefined&&b.km.get(t.k)===t)
-b.km.delete(t.k);if(t.s&&t.rm)
-t.s.removeEventListener('abort',t.rm);t.fn=t.rm=null;t.s=undefined;return true};const m=(b,l,e)=>{const t=b.m.values().next().value;const f=t?.fn;if(t&&a(t,b,e)&&f){try{f();}catch(e){D(e,l,t.p);}}};const z=()=>{if(e!==null){h.cancelAnimationFrame(e);e=null}
-if(n!==null){h.clearTimeout(n);n=null}
-t?.();t=null};const f=()=>{if(x||p||!r.m.size)
-return;p=true;w++;try{G(()=>{while(!x&&r.m.size)
-m(r,'P0',false);});}finally{p=false}};const y=(r)=>{if(x||o||!u)
-return;o=true;U++;const n=h.now(),t=new Set();let e=false;try{G(()=>{if(!r){for(const b of s.filter((p)=>p.m.size&&p.sk>=L).sort((a,c)=>c.sk-a.sk)){if(x||(e&&h.now()-n>=N))
-break;if(!b.m.size)
-continue;b.sk=0;A++;t.add(b);e=true;m(b,'P1',true);}}while(!x&&u&&(r||!e||h.now()-n<N)){for(let i=0;i<s.length;i++){const j=(O+i)%s.length;const b=s[j];if(b.m.size){O=(j+1)%s.length;b.sk=0;t.add(b);e=true;m(b,'P1',true);break}}}
-if(!r)
-for(const b of s)
-if(b.m.size&&!t.has(b))
-b.sk++});}finally{o=false}};const F=(r)=>{if(x||c||!i.m.size)
-return false;c=true;const t=h.now();const n=w;let e=false;try{while(!x&&i.m.size){if(r&&(h.isInputPending()||(e&&(w!==n||h.now()-t>=C))||(!r.didTimeout&&r.timeRemaining()<=1))){k++;break}
-m(i,'P2',false);e=true;if(r?.didTimeout&&r.timeRemaining()<=0){k++;break}}}finally{c=false}
-return e&&(!r||(!r.didTimeout&&r.timeRemaining()>1));};const l=()=>{if(x||o||!u)
-return;if(h.isHidden()){if(S>0&&n===null)
-n=h.setTimeout(()=>{n=null;f();y(false);l();},S);}else if(e===null)
-e=h.requestAnimationFrame(()=>{e=null;if(!x&&!h.isHidden()){f();y(false);l();d();}});};const E=(e)=>{t=null;if(!x&&!h.isHidden())
-d(F(e??{didTimeout: false,timeRemaining: ()=>2}));};const d=(e)=>{if(x||c||t||!i.m.size||h.isHidden())
-return;if(e&&!u&&h.yieldMacrotask&&!h.isInputPending())
-t=h.yieldMacrotask(E);else if(h.requestIdleCallback){const n=h.requestIdleCallback(E,{timeout: H});t=()=>h.cancelIdleCallback?.(n);}else{const n=h.setTimeout(E,R);t=()=>h.clearTimeout(n);}};const V=h.onVisibilityChange(()=>{if(!x){z();if(!h.isHidden()){f();y(false);l();d();}else l();}});const T=(b,p,fn,o,r,i)=>{const s=o?.signal;if(x||s?.aborted)
-return()=>{};const k=o?.key!==undefined?`${p}\0${o.key}`:undefined,d=Boolean(o?.droppable);const e=k!==undefined?b.km.get(k):undefined;if(e){e.fn=fn;e.d=d;if(e.s&&e.rm)
-e.s.removeEventListener('abort',e.rm);e.s=s;if(s&&e.rm)
-s.addEventListener('abort',e.rm,{once: true});i();return()=>e.rm?.();}
-const n=o?.maxDepth!==undefined?Math.max(1,Math.min(I,Math.trunc(o.maxDepth))):I;while(b.m.size>=n){let v;for(const t of b.m.values())
-if(t.d){v=t;break}
-if(!v&&d){j++;return()=>{}}
-a(v??b.m.values().next().value,b,r);j++}
-const t={id: ++P,p,k,d,fn,s,rm: null};t.rm=()=>{a(t,b,r);};if(s)
-s.addEventListener('abort',t.rm,{once: true});b.m.set(t.id,t);if(r)
-u++;if(k!==undefined)
-b.km.set(k,t);i();return t.rm};const q={schedule(t,e,o){const p=o?.paneId??B;if(t==='P0')
-return T(r,p,e,o,false,f);if(t==='P2')
-return T(i,p,e,o,false,d);let b=v.get(p);if(!b){v.set(p,(b=g()));s.push(b);}
-return T(b,p,e,o,true,l);},cancelPane(p){for(const b of[r,i])
-for(const t of b.m.values())
-if(t.p===p)
-a(t,b,false);const b=v.get(p);if(b){for(const t of b.m.values())
-a(t,b,true);b.sk=0}},flushP0: f,flushSync(){if(x)
-return;z();G(()=>{for(let g=0;g<70&&!x;g++){const e=!p&&r.m.size>0,t=!o&&u>0,n=!c&&i.m.size>0;if(!e&&!t&&!n)
-break;if(e)
-f();if(t)
-y(true);if(n)
-F(null);}});if(!x){f();l();d();}},createEffectScheduler(o){let e=null,r=0;const n=new WeakMap();const s={schedule(e){if(x||e.disposed)
-return;let t=e.key??n.get(e);if(t===undefined)
-n.set(e,(t=`\0e${++r}`));const w=new WeakRef(e);q.schedule(e.lane,()=>{const c=w.deref();if(c&&!c.disposed)
-c.run();},{paneId: e.paneId,key: t});},detach(){if(b.delete(s.detach)){const c=Y(e);if(c!==s)
-Y(c);}}};if(o?.install!==false){e=Y(s);b.add(s.detach);}
-return s},createIngestor: (o)=>K({host: h,...o}),stats: ()=>({hidden: h.isHidden(),p0Pending: r.m.size,p1Pending: u,p2Pending: i.m.size,dropped: j,frameCount: U,starvationPromotions: A,idleYields: k}),dispose(){if(x)
-return;x=true;z();V();for(const d of[...b])
-d();for(const b of[r,i])
-for(const t of b.m.values())
-a(t,b,false);for(const b of s)
-for(const t of b.m.values())
-a(t,b,true);v.clear();s.length=0}};return q}
+function W(o){const g=globalThis,t=typeof document!=='undefined'&&typeof document.addEventListener==='function'?document:null;const n=o?.now??(()=>(typeof performance!=='undefined'?performance.now():Date.now()));const r=o?.setTimeout??((e,t)=>setTimeout(e,t));const e=o?.clearTimeout??(e=>clearTimeout(e));return{now:n,setTimeout:r,clearTimeout:e,requestAnimationFrame:o?.requestAnimationFrame??(g.requestAnimationFrame?e=>g.requestAnimationFrame(e):e=>r(()=>e(n()),16)),cancelAnimationFrame:o?.cancelAnimationFrame??(g.cancelAnimationFrame?e=>g.cancelAnimationFrame(e):e),requestIdleCallback:o&&'requestIdleCallback'in o?o.requestIdleCallback:g.requestIdleCallback?.bind(g),cancelIdleCallback:o&&'cancelIdleCallback'in o?o.cancelIdleCallback:g.cancelIdleCallback?.bind(g),yieldMacrotask:o&&'yieldMacrotask'in o?o.yieldMacrotask:!o?.setTimeout&&typeof MessageChannel==='function'?e=>{const c=new MessageChannel();const k=()=>c.port1.close();c.port1.onmessage=()=>{k();e()};c.port2.postMessage(0);return k}:undefined,isHidden:o?.isHidden??(()=>t?.visibilityState==='hidden'),onVisibilityChange:o?.onVisibilityChange??(e=>(t?(t.addEventListener('visibilitychange',e),()=>t.removeEventListener('visibilitychange',e)):()=>{})),isInputPending:o?.isInputPending??(()=>{try{return Boolean(g.navigator?.scheduling?.isInputPending?.())}catch{return false}})}}
+function K(o){const n=o.host?.setTimeout??((e,t)=>setTimeout(e,t));const l=o.host?.clearTimeout??(e=>clearTimeout(e));const c=Math.max(0,o.maxHoldMs??500),h=Math.max(1,o.maxBuffer??256),t=new Map();let r=o.initialTxSeq??0,i=r,e=null,u=false,x=false;const a=()=>{if(e!==null){l(e);e=null}};const s=()=>{a();if(!x&&!u&&t.size){u=true;o.onGap(r+1,i)}};const f=()=>{if(!x&&!u&&t.size&&e===null)e=n(s,c)};return{get lastTxSeq(){return r},get bufferedCount(){return t.size},get highWaterTxSeq(){return i},push(e){if(x||!Number.isSafeInteger(e.txSeq)||e.txSeq<=r)return 0;if(e.txSeq>i)i=e.txSeq;if(e.txSeq>r+1){if(!t.has(e.txSeq)){if(t.size>=h){s();return 0}t.set(e.txSeq,e)}f();return 0}let n=0;batch(()=>{for(let c=e;c&&!x;c=t.get(r+1),c&&t.delete(r+1)){r=c.txSeq;n++;o.onApply(c)}});u=false;if(!t.size){a();i=r}else f();return n},reset(s){if(!x){a();t.clear();u=false;r=i=Math.max(0,Math.trunc(s))}},dispose(){x=true;a();t.clear()}}}
+function X(M){const h=W(M?.host),N=Math.max(0,M?.frameBudgetMs??6),L=Math.max(1,M?.starvationFrames??3);const R=Math.max(0,M?.idleFallbackMs??250);const C=Math.max(1,M?.idleSliceMs??8);const H=Math.max(R,M?.idleTimeoutMs??1000),I=Math.max(1,M?.maxLaneDepth??4096),S=Math.max(0,M?.hiddenFlushIntervalMs??0);const g=()=>({m:new Map(),km:new Map(),sk:0});const r=g();const i=g();const v=new Map();const s=[];const b=new Set();let P=0;let O=0;let u=0;let w=0;let j=0;let U=0;let A=0;let k=0;let x=false;let p=false;let o=false;let c=false;let e=null;let n=null;let t=null;const D=(e,l,p)=>{if(M?.onError){try{M.onError(e,l,p===B?undefined:p)}catch{}}else queueMicrotask(()=>{throw e})};const a=(t,b,e)=>{if(!b.m.delete(t.id))return false;if(e)u--;if(t.k!==undefined&&b.km.get(t.k)===t)b.km.delete(t.k);if(t.s&&t.rm)t.s.removeEventListener('abort',t.rm);t.fn=t.rm=null;t.s=undefined;return true};const m=(b,l,e)=>{const t=b.m.values().next().value;const f=t?.fn;if(t&&a(t,b,e)&&f){try{f()}catch(e){D(e,l,t.p)}}};const z=()=>{if(e!==null){h.cancelAnimationFrame(e);e=null}if(n!==null){h.clearTimeout(n);n=null}t?.();t=null};const f=()=>{if(x||p||!r.m.size)return;p=true;w++;try{G(()=>{while(!x&&r.m.size)m(r,'P0',false)})}finally{p=false}};const y=r=>{if(x||o||!u)return;o=true;U++;const n=h.now(),t=new Set();let e=false;try{G(()=>{if(!r){for(const b of s.filter(p=>p.m.size&&p.sk>=L).sort((a,c)=>c.sk-a.sk)){if(x||(e&&h.now()-n>=N))break;if(!b.m.size)continue;b.sk=0;A++;t.add(b);e=true;m(b,'P1',true)}}while(!x&&u&&(r||!e||h.now()-n<N)){for(let i=0;i<s.length;i++){const j=(O+i)%s.length;const b=s[j];if(b.m.size){O=(j+1)%s.length;b.sk=0;t.add(b);e=true;m(b,'P1',true);break}}}if(!r)for(const b of s)if(b.m.size&&!t.has(b))b.sk++})}finally{o=false}};const F=r=>{if(x||c||!i.m.size)return false;c=true;const t=h.now();const n=w;let e=false;try{while(!x&&i.m.size){if(r&&(h.isInputPending()||(e&&(w!==n||h.now()-t>=C))||(!r.didTimeout&&r.timeRemaining()<=1))){k++;break}m(i,'P2',false);e=true;if(r?.didTimeout&&r.timeRemaining()<=0){k++;break}}}finally{c=false}return e&&(!r||(!r.didTimeout&&r.timeRemaining()>1))};const l=()=>{if(x||o||!u)return;if(h.isHidden()){if(S>0&&n===null)n=h.setTimeout(()=>{n=null;f();y(false);l()},S)}else if(e===null)e=h.requestAnimationFrame(()=>{e=null;if(!x&&!h.isHidden()){f();y(false);l();d()}})};const E=e=>{t=null;if(!x&&!h.isHidden())d(F(e??{didTimeout:false,timeRemaining:()=>2}))};const d=e=>{if(x||c||t||!i.m.size||h.isHidden())return;if(e&&!u&&h.yieldMacrotask&&!h.isInputPending())t=h.yieldMacrotask(E);else if(h.requestIdleCallback){const n=h.requestIdleCallback(E,{timeout:H});t=()=>h.cancelIdleCallback?.(n)}else{const n=h.setTimeout(E,R);t=()=>h.clearTimeout(n)}};const V=h.onVisibilityChange(()=>{if(!x){z();if(!h.isHidden()){f();y(false);l();d()}else l()}});const T=(b,p,fn,o,r,i)=>{const s=o?.signal;if(x||s?.aborted)return()=>{};const k=o?.key!==undefined?`${p}\0${o.key}`:undefined,d=Boolean(o?.droppable);const e=k!==undefined?b.km.get(k):undefined;if(e){e.fn=fn;e.d=d;if(e.s&&e.rm)e.s.removeEventListener('abort',e.rm);e.s=s;if(s&&e.rm)s.addEventListener('abort',e.rm,{once:true});i();return()=>e.rm?.()}const n=o?.maxDepth!==undefined?Math.max(1,Math.min(I,Math.trunc(o.maxDepth))):I;while(b.m.size>=n){let v;for(const t of b.m.values())if(t.d){v=t;break}if(!v&&d){j++;return()=>{}}a(v??b.m.values().next().value,b,r);j++}const t={id:++P,p,k,d,fn,s,rm:null};t.rm=()=>{a(t,b,r)};if(s)s.addEventListener('abort',t.rm,{once:true});b.m.set(t.id,t);if(r)u++;if(k!==undefined)b.km.set(k,t);i();return t.rm};const q={schedule(t,e,o){const p=o?.paneId??B;if(t==='P0')return T(r,p,e,o,false,f);if(t==='P2')return T(i,p,e,o,false,d);let b=v.get(p);if(!b){v.set(p,(b=g()));s.push(b)}return T(b,p,e,o,true,l)},cancelPane(p){for(const b of[r,i])for(const t of b.m.values())if(t.p===p)a(t,b,false);const b=v.get(p);if(b){for(const t of b.m.values())a(t,b,true);b.sk=0}},flushP0:f,flushSync(){if(x)return;z();G(()=>{for(let g=0;g<70&&!x;g++){const e=!p&&r.m.size>0,t=!o&&u>0,n=!c&&i.m.size>0;if(!e&&!t&&!n)break;if(e)f();if(t)y(true);if(n)F(null)}});if(!x){f();l();d()}},createEffectScheduler(o){let e=null,r=0;const n=new WeakMap();const s={schedule(e){if(x||e.disposed)return;let t=e.key??n.get(e);if(t===undefined)n.set(e,(t=`\0e${++r}`));const w=new WeakRef(e);q.schedule(e.lane,()=>{const c=w.deref();if(c&&!c.disposed)c.run()},{paneId:e.paneId,key:t})},detach(){if(b.delete(s.detach)){const c=Y(e);if(c!==s)Y(c)}}};if(o?.install!==false){e=Y(s);b.add(s.detach)}return s},createIngestor:o=>K({host:h,...o}),stats:()=>({hidden:h.isHidden(),p0Pending:r.m.size,p1Pending:u,p2Pending:i.m.size,dropped:j,frameCount:U,starvationPromotions:A,idleYields:k}),dispose(){if(x)return;x=true;z();V();for(const d of[...b])d();for(const b of[r,i])for(const t of b.m.values())a(t,b,false);for(const b of s)for(const t of b.m.values())a(t,b,true);v.clear();s.length=0}};return q}
 export{K as createIngestor,X as createQueue};

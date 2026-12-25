@@ -614,6 +614,8 @@ pub(super) struct MvpPluginManifestMeta {
     pub layouts: Vec<MvpPluginLayoutDecl>,
     pub pages: Vec<crate::mvp_pages::MvpPluginPageDecl>,
     pub blocks: Vec<BlockKindDecl>,
+    pub shortcuts: Vec<crate::mvp_shortcuts::MvpPluginShortcutDecl>,
+    pub command_doors: BTreeMap<String, crate::mvp_shortcuts::ShortcutDoor>,
 }
 
 /// Parses and Stage-A-filters `[[ui.blocks]]` plus legacy `[[widgets]]` under server-assigned
@@ -886,6 +888,8 @@ fn build_manifest_meta(
             layouts: parsed.layouts,
             pages: parsed.pages,
             blocks,
+            shortcuts: parsed.shortcuts,
+            command_doors: parsed.command_doors,
         },
         provenance,
     )
@@ -913,6 +917,19 @@ fn sanitize_meta_for_provenance(
         &meta.blocks,
         provenance.is_first_party() && !declarative_only,
         declarative_only,
+    );
+    meta.shortcuts = crate::mvp_shortcuts::filter_shortcuts_for_provenance(
+        &crate::mvp_shortcuts::ShortcutProvenance {
+            plugin,
+            source,
+            first_party: provenance.is_first_party(),
+            widgets_granted: provenance.widgets_granted,
+            declarative_only,
+            pages: &meta.pages,
+            blocks: &meta.blocks,
+        },
+        meta.shortcuts,
+        &mut warnings,
     );
     for w in warnings {
         eprintln!("{w}");

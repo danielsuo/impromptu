@@ -166,6 +166,31 @@ const FAKE_SPEECH_INIT_SCRIPT = `(() => {
     const rec = instances[idx];
     if (rec && rec.onerror) rec.onerror({ error });
   };
+  const mediaRecorders = [];
+  const fakeStream = { getTracks: () => [{ stop() {} }] };
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: { getUserMedia: async () => fakeStream },
+  });
+  class FakeMediaRecorder {
+    constructor() {
+      this.mimeType = 'audio/webm';
+      this.state = 'inactive';
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      mediaRecorders.push(this);
+    }
+    static isTypeSupported() { return true; }
+    start() { this.state = 'recording'; }
+    stop() {
+      this.state = 'inactive';
+      this.ondataavailable?.({ data: new Blob(['voice-bytes'], { type: 'audio/webm' }) });
+      this.onstop?.();
+    }
+  }
+  window.MediaRecorder = FakeMediaRecorder;
+  window.__fakeMediaRecorders = mediaRecorders;
 })();`;
 
 async function startHarness(): Promise<LiveHarness> {
@@ -938,6 +963,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
   });
 
   it('mounts shared [Cancel] [Mic] [Send] dictation controls in Feedback across fields, cancel/Escape/close/submit, viewports, and disablement', async () => {
+    await h.cdp.send('Page.navigate', { url: 'about:blank' });
     h.pageErrors.length = 0;
     const consoleErrors: string[] = [];
     const badHttp: Array<{ url: string; status: number }> = [];
@@ -1567,6 +1593,516 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       offConsole();
       offNet();
       await h.cdp.send('Fetch.disable').catch(() => {});
+    }
+  });
+
+  it('keeps text inputs unfocused across Web Speech, MediaRecorder /api/transcribe, Feedback fields, Escape, Enter/Space, /dictate, and tap-to-edit on 375x812, 443x862, and 1440x900', async () => {
+    await h.cdp.send('Page.navigate', { url: 'about:blank' });
+    h.pageErrors.length = 0;
+    const consoleErrors: string[] = [];
+    await h.cdp.send('Network.enable');
+    const offConsole = h.cdp.on('Runtime.consoleAPICalled', (p) => {
+      if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
+    });
+
+    const noSwScript = await h.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'try { delete window.SharedWorker; } catch {}',
+    });
+    const noSwId = String(noSwScript['identifier'] ?? '');
+    let transcribeCalls = 0;
+    let transcribePayload = 'transcribed without keyboard';
+    const offFetch = h.cdp.on('Fetch.requestPaused', (params) => {
+      const requestId = String(params['requestId'] ?? '');
+      const req = (params['request'] ?? {}) as { url?: string; method?: string };
+      const url = req.url ?? '';
+      if (url.includes('/api/transcribe/status')) {
+        const body = JSON.stringify({ enabled: true, provider: 'server', max_duration_secs: 60 });
+        void h.cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(body, 'utf8').toString('base64'),
+        });
+        return;
+      }
+      if ((req.method ?? '').toUpperCase() === 'POST' && url.includes('/api/transcribe')) {
+        transcribeCalls += 1;
+        const body = JSON.stringify({ text: transcribePayload });
+        void h.cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(body, 'utf8').toString('base64'),
+        });
+        return;
+      }
+      void h.cdp.send('Fetch.continueRequest', { requestId });
+    });
+    await h.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/transcribe*', requestStage: 'Request' }] });
+
+    const setVp = async (w: number, hPx: number, mobile: boolean, dpr = mobile ? 2 : 1): Promise<void> => {
+      await h.cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: hPx, deviceScaleFactor: dpr, mobile });
+      await h.cdp.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      await h.cdp.send('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'prefers-color-scheme', value: 'dark' },
+          { name: 'any-pointer', value: mobile ? 'coarse' : 'fine' },
+        ],
+      });
+      await h.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    };
+
+    const clickCenter = async (selector: string, mobile: boolean): Promise<void> => {
+      const pt = await h.evalJs<{ x: number; y: number }>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('Missing element: ' + ${JSON.stringify(selector)});
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      if (mobile) {
+        await h.cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [{ x: pt.x, y: pt.y, id: 1 }],
+        });
+        await h.cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchEnd',
+          touchPoints: [],
+        });
+      } else {
+        await h.cdp.send('Input.dispatchMouseEvent', {
+          type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1,
+        });
+        await h.cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      await h.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    };
+
+    const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+      const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+      await h.cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        ...(text !== undefined ? { text, unmodifiedText: text } : {}),
+      });
+      await h.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+      await h.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    };
+
+    const installFocusSpy = async (): Promise<void> => {
+      await h.evalJs(`(() => {
+        const inp = document.querySelector('imp-omnibox [data-part="input"]');
+        window.__s2tOmniFocusCount = 0;
+        if (inp && !inp.__s2tSpyInstalled) {
+          inp.__s2tSpyInstalled = true;
+          inp.addEventListener('focus', () => { window.__s2tOmniFocusCount += 1; });
+        }
+      })()`);
+    };
+
+    const openFeedback = async (): Promise<void> => {
+      await h.evalJs(`(async () => {
+        for (const t of document.querySelectorAll('imp-toast')) t.remove();
+        document.querySelector('#imp-wb-feedback-btn').click();
+        for (let i = 0; i < 120; i++) {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const surf = dlg?.querySelector('.imp-dialog-surface');
+          if (dlg?.open && surf) {
+            const anims = surf.getAnimations().filter((a) => a.playState === 'running');
+            const cs = getComputedStyle(surf);
+            if (anims.length === 0 && parseFloat(cs.opacity) >= 0.999) {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              return;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error('Timed out waiting for feedback dialog');
+      })()`);
+    };
+
+    const navigateAndWait = async (url: string): Promise<void> => {
+      let offLoad: (() => void) | null = null;
+      const loaded = new Promise<void>((res, rej) => {
+        const t = setTimeout(() => {
+          offLoad?.();
+          rej(new Error(`Timed out waiting for Page.loadEventFired on ${url}`));
+        }, 15_000);
+        offLoad = h.cdp.on('Page.loadEventFired', () => {
+          clearTimeout(t);
+          offLoad?.();
+          res();
+        });
+      });
+      await h.cdp.send('Page.navigate', { url });
+      await loaded;
+    };
+
+    try {
+      for (const vp of [
+        { width: 375, height: 812, mobile: true, label: '375x812' },
+        { width: 443, height: 862, mobile: true, label: '443x862' },
+        { width: 1440, height: 900, mobile: false, label: '1440x900' },
+      ] as const) {
+        await navigateAndWait('about:blank');
+        await setVp(vp.width, vp.height, vp.mobile);
+        await navigateAndWait(`${h.baseUrl}/`);
+        await h.waitMicReady();
+        await h.evalJs(`(async () => {
+          for (let i = 0; i < 80; i++) {
+            const w = document.querySelector('[data-widget="workbench.omnibox"]');
+            if (window.__impWorkbench?.pluginsSettled?.peek() && w?.dataset.composerMode === 'compose') {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 30));
+          }
+        })()`);
+        await installFocusSpy();
+
+        // 1. Unfocused start (tapping inner <imp-icon>) -> stream -> stop -> Send: 0 input focus events.
+        await h.evalJs(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          if (document.activeElement === inp) inp.blur();
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          window.__s2tOmniFocusCount = 0;
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"] imp-icon', vp.mobile);
+        const startSnap = await h.evalJs<{
+          rec: string | null;
+          activeIsInput: boolean;
+          focusCount: number;
+          inputMode: string | null;
+          readOnly: boolean;
+        }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            rec: mic.getAttribute('data-recording'),
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+            inputMode: inp.getAttribute('inputmode'),
+            readOnly: inp.hasAttribute('readonly'),
+          };
+        })()`);
+        assert.equal(startSnap.rec, 'true', `${vp.label}: tapping mic icon starts recording`);
+        assert.equal(startSnap.activeIsInput, false, `${vp.label}: unfocused start must not focus input`);
+        assert.equal(startSnap.focusCount, 0, `${vp.label}: 0 focus events on unfocused start`);
+        assert.equal(startSnap.inputMode, null, `${vp.label}: must not set inputmode lock`);
+        assert.equal(startSnap.readOnly, false, `${vp.label}: must not set readonly lock`);
+
+        await h.evalJs(`(() => {
+          const idx = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx, [{ isFinal: false, transcript: 'hands free' }], 0);
+          window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'hands free send' }], 0);
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        const afterStop = await h.evalJs<{
+          val: string;
+          rec: string | null;
+          sendDisabled: boolean;
+          activeIsInput: boolean;
+          focusCount: number;
+        }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          const send = document.querySelector('imp-omnibox [data-part="send"]');
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            val: inp.value,
+            rec: mic.getAttribute('data-recording'),
+            sendDisabled: Boolean(send.disabled),
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(afterStop.val, 'hands free send', `${vp.label}: dictated text applied`);
+        assert.equal(afterStop.rec, 'false', `${vp.label}: mic stopped`);
+        assert.equal(afterStop.sendDisabled, false, `${vp.label}: Send enabled after unfocused dictation`);
+        assert.equal(afterStop.activeIsInput, false, `${vp.label}: stop must not focus input`);
+        assert.equal(afterStop.focusCount, 0, `${vp.label}: 0 focus events across start/stream/stop`);
+
+        await clickCenter('imp-omnibox [data-part="send"]', vp.mobile);
+        const afterSend = await h.evalJs<{ val: string; activeIsInput: boolean; focusCount: number }>(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            val: inp.value,
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(afterSend.val, '', `${vp.label}: 1-tap Send cleared dictated draft`);
+        assert.equal(afterSend.activeIsInput, false, `${vp.label}: Send after unfocused dictation must not focus input`);
+        assert.equal(afterSend.focusCount, 0, `${vp.label}: 0 focus events through 1-tap Send`);
+
+        // 2. Pre-focused input + mid-draft caret ('hello |world') -> tapping mic blurs input,
+        //    splices at exact caret without re-focusing, and re-dictating appends right after.
+        await h.evalJs(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          inp.value = 'hello world';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.focus();
+          inp.setSelectionRange(6, 6);
+          window.__s2tOmniFocusCount = 0;
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        await h.evalJs(`(() => {
+          const idx = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'quiet' }], 0);
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        await h.evalJs(`(() => {
+          const idx = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'mic' }], 0);
+        })()`);
+        const caretRes = await h.evalJs<{ val: string; activeIsInput: boolean; focusCount: number }>(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            val: inp.value,
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(caretRes.val, 'hello quiet mic world', `${vp.label}: mid-draft caret splice + re-dictate append`);
+        assert.equal(caretRes.activeIsInput, false, `${vp.label}: pre-focused input blurred on mic tap and stayed blurred`);
+        assert.equal(caretRes.focusCount, 0, `${vp.label}: 0 re-focus events on input after mic tap`);
+
+        // 3. Escape cancels while input unfocused (activeElement === mic AND activeElement === document.body).
+        await h.evalJs(`document.querySelector('imp-omnibox [data-part="mic"]').focus()`);
+        await pressKey('Escape', 'Escape', 27);
+        const escMicRes = await h.evalJs<{ rec: string | null; val: string; focusCount: number }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            rec: mic.getAttribute('data-recording'),
+            val: inp.value,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(escMicRes.rec, 'false', `${vp.label}: Escape while mic focused cancels dictation`);
+        assert.equal(escMicRes.val, 'hello quiet mic world', `${vp.label}: Escape preserves text`);
+        assert.equal(escMicRes.focusCount, 0, `${vp.label}: Escape does not focus input`);
+
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        await h.evalJs(`(document.activeElement instanceof HTMLElement) && document.activeElement.blur()`);
+        await pressKey('Escape', 'Escape', 27);
+        const escBodyRes = await h.evalJs<{ rec: string | null; activeTag: string; focusCount: number }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          return {
+            rec: mic.getAttribute('data-recording'),
+            activeTag: document.activeElement?.tagName ?? '',
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(escBodyRes.rec, 'false', `${vp.label}: Escape while document.body active cancels dictation`);
+        assert.equal(escBodyRes.focusCount, 0, `${vp.label}: Escape from body does not focus input`);
+
+        // 4. Keyboard Enter/Space on mic button keeps focus on mic button (0 focus loss to body, 0 input focus).
+        await h.evalJs(`document.querySelector('imp-omnibox [data-part="mic"]').focus()`);
+        await pressKey('Enter', 'Enter', 13);
+        const afterEnter = await h.evalJs<{ rec: string | null; activeIsMic: boolean; focusCount: number }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          return {
+            rec: mic.getAttribute('data-recording'),
+            activeIsMic: document.activeElement === mic,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(afterEnter.rec, 'true', `${vp.label}: Enter on mic starts recording`);
+        assert.equal(afterEnter.activeIsMic, true, `${vp.label}: Enter keeps focus on mic`);
+        assert.equal(afterEnter.focusCount, 0);
+
+        await pressKey(' ', 'Space', 32);
+        const afterSpace = await h.evalJs<{ rec: string | null; activeIsMic: boolean; focusCount: number }>(`(() => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          return {
+            rec: mic.getAttribute('data-recording'),
+            activeIsMic: document.activeElement === mic,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(afterSpace.rec, 'false', `${vp.label}: Space on mic stops recording`);
+        assert.equal(afterSpace.activeIsMic, true, `${vp.label}: Space keeps focus on mic`);
+        assert.equal(afterSpace.focusCount, 0);
+
+        // 5. Subsequent direct user tap on input focuses normally for keyboard editing.
+        await clickCenter('imp-omnibox [data-part="input"]', vp.mobile);
+        await h.cdp.send('Input.insertText', { text: '!' });
+        await h.evalJs(`new Promise((r) => requestAnimationFrame(r))`);
+        const manualEdit = await h.evalJs<{ activeIsInput: boolean; focusCount: number; val: string }>(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          return {
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+            val: inp.value,
+          };
+        })()`);
+        assert.equal(manualEdit.activeIsInput, true, `${vp.label}: direct tap on input focuses normally`);
+        assert.ok(manualEdit.focusCount >= 1, `${vp.label}: direct tap triggers normal input focus`);
+        assert.ok(manualEdit.val.includes('!'), `${vp.label}: keyboard typing works after tapping input`);
+
+        // 6. Triggering speech2text.toggle from the omnibox `/` palette blurs input & keeps keyboard closed.
+        await h.evalJs(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.focus();
+        })()`);
+        await h.cdp.send('Input.insertText', { text: '/dictate' });
+        await h.evalJs(`(async () => {
+          for (let i = 0; i < 60; i++) {
+            const box = document.querySelector('imp-omnibox');
+            if (box?.popupOpen && box.querySelector('[role="option"][data-item-id="cmd:speech2text.toggle"]')) return;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const box = document.querySelector('imp-omnibox');
+          const opts = Array.from(box?.querySelectorAll('[role="option"]') ?? []).map((o) => o.getAttribute('data-item-id'));
+          throw new Error('Timed out waiting for /dictate palette option: val=' + JSON.stringify(box?.value) + ' open=' + String(box?.popupOpen) + ' opts=' + JSON.stringify(opts));
+        })()`);
+        await h.evalJs(`window.__s2tOmniFocusCount = 0;`);
+        await clickCenter('imp-omnibox [role="option"][data-item-id="cmd:speech2text.toggle"]', vp.mobile);
+        const cmdRes = await h.evalJs<{ rec: string | null; activeIsInput: boolean; activeIsMic: boolean; focusCount: number }>(`(async () => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          for (let i = 0; i < 40; i++) {
+            if (mic.getAttribute('data-recording') === 'true') break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          return {
+            rec: mic.getAttribute('data-recording'),
+            activeIsInput: document.activeElement === inp,
+            activeIsMic: document.activeElement === mic,
+            focusCount: window.__s2tOmniFocusCount,
+          };
+        })()`);
+        assert.equal(cmdRes.rec, 'true', `${vp.label}: /dictate palette command starts recording`);
+        assert.equal(cmdRes.activeIsInput, false, `${vp.label}: /dictate blurs input`);
+        assert.equal(cmdRes.activeIsMic, true, `${vp.label}: /dictate hands focus to mic`);
+        assert.equal(cmdRes.focusCount, 0, `${vp.label}: /dictate does not re-focus input`);
+        await pressKey('Escape', 'Escape', 27);
+
+        // 7. MediaRecorder /api/transcribe fallback completion does not focus input (and preserves caret).
+        transcribePayload = `fallback ${vp.label}`;
+        transcribeCalls = 0;
+        await h.evalJs(`(() => {
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          inp.value = 'prefix suffix';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.focus();
+          inp.setSelectionRange(7, 7);
+          window.__s2tOmniFocusCount = 0;
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        await h.evalJs(`(async () => {
+          const idx = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechError(idx, 'network');
+          for (let i = 0; i < 60; i++) {
+            if (window.__fakeMediaRecorders.length > 0 && window.__fakeMediaRecorders.at(-1).state === 'recording') return;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error('Timed out waiting for MediaRecorder fallback to start');
+        })()`);
+        await clickCenter('imp-omnibox [data-part="mic"]', vp.mobile);
+        const mrRes = await h.evalJs<{ val: string; activeIsInput: boolean; focusCount: number; busy: string | null }>(`(async () => {
+          const mic = document.querySelector('imp-omnibox [data-part="mic"]');
+          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+          for (let i = 0; i < 80; i++) {
+            if (inp.value.includes('fallback') && mic.getAttribute('data-busy') === 'false') break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return {
+            val: inp.value,
+            activeIsInput: document.activeElement === inp,
+            focusCount: window.__s2tOmniFocusCount,
+            busy: mic.getAttribute('data-busy'),
+          };
+        })()`);
+        assert.equal(transcribeCalls, 1, `${vp.label}: POST /api/transcribe executed`);
+        assert.equal(mrRes.val, `prefix fallback ${vp.label} suffix`, `${vp.label}: MediaRecorder spliced at pre-focused caret`);
+        assert.equal(mrRes.busy, 'false');
+        assert.equal(mrRes.activeIsInput, false, `${vp.label}: MediaRecorder completion must not focus input`);
+        assert.equal(mrRes.focusCount, 0, `${vp.label}: 0 input focus events during MediaRecorder fallback`);
+
+        // 8. Feedback modal Summary vs. Details active-field preservation without focusing either input + unfocused Escape.
+        await openFeedback();
+        await h.evalJs(`(() => {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const sum = dlg.querySelector('imp-input[aria-label="Summary"] input');
+          const det = dlg.querySelector('imp-textarea[aria-label="Details"] textarea');
+          window.__s2tFbFocus = { sum: 0, det: 0 };
+          sum.addEventListener('focus', () => { window.__s2tFbFocus.sum += 1; });
+          det.addEventListener('focus', () => { window.__s2tFbFocus.det += 1; });
+          det.value = 'alpha omega';
+          det.dispatchEvent(new Event('input', { bubbles: true }));
+          det.focus();
+          det.setSelectionRange(6, 6);
+          window.__s2tFbFocus = { sum: 0, det: 0 };
+        })()`);
+        await clickCenter('#workbench-feedback-dialog [data-part="mic"]', vp.mobile);
+        await h.evalJs(`(() => {
+          const idx = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx, [{ isFinal: true, transcript: 'middle' }], 0);
+        })()`);
+        const fbRes1 = await h.evalJs<{
+          sumVal: string; detVal: string; activeIsSum: boolean; activeIsDet: boolean;
+          sumFocus: number; detFocus: number; rec: string | null;
+        }>(`(() => {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const sum = dlg.querySelector('imp-input[aria-label="Summary"] input');
+          const det = dlg.querySelector('imp-textarea[aria-label="Details"] textarea');
+          const mic = dlg.querySelector('[data-part="mic"]');
+          return {
+            sumVal: sum.value,
+            detVal: det.value,
+            activeIsSum: document.activeElement === sum,
+            activeIsDet: document.activeElement === det,
+            sumFocus: window.__s2tFbFocus.sum,
+            detFocus: window.__s2tFbFocus.det,
+            rec: mic.getAttribute('data-recording'),
+          };
+        })()`);
+        assert.equal(fbRes1.sumVal, '', `${vp.label}: Feedback Summary untouched when Details was active`);
+        assert.equal(fbRes1.detVal, 'alpha middle omega', `${vp.label}: Feedback Details spliced at remembered caret`);
+        assert.equal(fbRes1.activeIsSum, false, `${vp.label}: Feedback Summary not focused`);
+        assert.equal(fbRes1.activeIsDet, false, `${vp.label}: Feedback Details blurred on mic tap`);
+        assert.equal(fbRes1.sumFocus, 0, `${vp.label}: 0 focus events on Feedback Summary`);
+        assert.equal(fbRes1.detFocus, 0, `${vp.label}: 0 focus events on Feedback Details`);
+        assert.equal(fbRes1.rec, 'true');
+
+        // Unfocused Escape in Feedback cancels dictation without closing modal or focusing either input.
+        await pressKey('Escape', 'Escape', 27);
+        const fbEsc = await h.evalJs<{ open: boolean; rec: string | null; sumFocus: number; detFocus: number }>(`(() => {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          return {
+            open: Boolean(dlg.open),
+            rec: dlg.querySelector('[data-part="mic"]').getAttribute('data-recording'),
+            sumFocus: window.__s2tFbFocus.sum,
+            detFocus: window.__s2tFbFocus.det,
+          };
+        })()`);
+        assert.equal(fbEsc.open, true, `${vp.label}: Escape cancels Feedback dictation without closing modal`);
+        assert.equal(fbEsc.rec, 'false', `${vp.label}: Feedback dictation stopped on unfocused Escape`);
+        assert.equal(fbEsc.sumFocus, 0);
+        assert.equal(fbEsc.detFocus, 0);
+
+        // Close Feedback dialog cleanly.
+        await pressKey('Escape', 'Escape', 27);
+      }
+
+      assert.deepEqual(h.pageErrors, [], `unexpected page errors: ${h.pageErrors.join('; ')}`);
+      assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
+    } finally {
+      offFetch();
+      offConsole();
+      await h.cdp.send('Fetch.disable').catch(() => {});
+      if (noSwId) {
+        await h.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwId }).catch(() => {});
+      }
     }
   });
 });

@@ -972,16 +972,18 @@ class DoctorGatesTest(unittest.TestCase):
         f'{c} = "0.1"\n'
         for c in (
             "chacha20poly1305",
+            "futures-util",
             "hkdf",
             "hmac",
             "image",
+            "tokio-tungstenite",
             "zeroize",
             "leftpad",
         )
     )
     _write(self.ws / "Cargo.toml", orig_cargo + extra)
     res = self._run_doctor()
-    self._assert_fail(res, "exceeds ceiling 47")
+    self._assert_fail(res, "exceeds ceiling 49")
     self._assert_fail(res, "unaudited external crate(s)")
 
     _write(
@@ -2016,18 +2018,6 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        rx_ts,
-        "export function f(d: Document): void {\n"
-        "  const picker = d.createElement('div');\n"
-        "  picker.setAttribute('role', 'dialog');\n"
-        "}\n",
-    )
-    _write(
-        rx_css,
-        ".swarm-rx-scrim { position: fixed; inset: 0; }\n"
-        ".swarm-rx-sheet { position: fixed; inset: auto 0 0; }\n",
-    )
-    _write(
         fb_ts,
         "export function f(d: Document): void {\n"
         "  const bd = d.createElement('div');\n"
@@ -2036,6 +2026,19 @@ class DoctorGatesTest(unittest.TestCase):
         "  copy.style.position = 'fixed';\n"
         "}\n",
     )
+    # At frozen baseline (only off-DOM feedback.ts clone cap remains): pass.
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+    # Drained reaction/attachment picker files now fail closed on any drift.
+    _write(
+        rx_ts,
+        "export function f(d: Document): void {\n"
+        "  const picker = d.createElement('div');\n"
+        "  picker.setAttribute('role', 'dialog');\n"
+        "}\n",
+    )
+    _write(rx_css, ".swarm-rx-scrim { position: fixed; inset: 0; }\n")
     _write(
         ob_ts,
         "export function f(d: Document): void {\n"
@@ -2044,30 +2047,39 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(ob_css, ".imp-wb-attach-picker { position: fixed; inset: auto; }\n")
-    # At frozen baseline: pass.
-    self._assert_pass(
-        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
-    )
+    res_drained = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res_drained, "[ui-primitive-drift]")
+    for rel in (
+        "plugins/swarm/ui/reactions.ts",
+        "plugins/swarm/ui/reactions.css",
+        "plugins/workbench/ui/omnibox.ts",
+        "plugins/workbench/ui/omnibox.css",
+    ):
+      self._assert_fail(res_drained, rel)
+    for drained in (rx_ts, rx_css, ob_ts, ob_css):
+      drained.unlink()
     # Downward reduction (removing legacy drift): pass.
-    _write(ob_ts, "export function f(): void {}\n")
+    _write(fb_ts, "export function f(): void {}\n")
     self._assert_pass(
         self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
     )
-    # Upward divergence above frozen count (2 > 1): fail closed.
+    # Upward divergence above frozen count (3 > 2): fail closed.
     _write(
-        ob_ts,
+        fb_ts,
         "export function f(d: Document): void {\n"
         "  const a = d.createElement('div');\n"
-        "  a.setAttribute('role', 'dialog');\n"
+        "  a.style.position = 'fixed';\n"
         "  const b = d.createElement('div');\n"
-        "  b.setAttribute('role', 'dialog');\n"
+        "  b.style.position = 'fixed';\n"
+        "  const c = d.createElement('div');\n"
+        "  c.style.position = 'fixed';\n"
         "}\n",
     )
     res_up = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
     self._assert_fail(res_up, "[ui-primitive-drift]")
     self._assert_fail(res_up, "exceeds frozen legacy baseline")
     # Stale allowlist entry referencing a deleted file: fail closed.
-    ob_ts.unlink()
+    fb_ts.unlink()
     res_stale = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
     self._assert_fail(res_stale, "[ui-primitive-drift]")
     self._assert_fail(res_stale, "stale legacy allowlist entry")

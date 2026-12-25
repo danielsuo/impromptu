@@ -11,9 +11,17 @@ use url::Url;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 pub const MIN_MAX_OUTPUT_BYTES: usize = 256;
 pub const MAX_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_INLINE_IMAGES: usize = 4;
+pub const MAX_MAX_INLINE_IMAGES: usize = 16;
+pub const DEFAULT_MAX_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
-pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded transport frame cap sized to carry up to `MAX_MAX_INLINE_IMAGE_TOTAL_BYTES`
+/// base64-encoded (~10.7 MiB) plus text and JSON/SSE framing while rejecting huge frames.
+pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_SERVER: usize = 256;
 pub const MAX_SUBSCRIPTIONS_PER_SERVER: usize = 4096;
 pub const MAX_RESOURCE_URI_BYTES: usize = 4096;
@@ -96,12 +104,54 @@ pub enum McpTransportKind {
     Http,
 }
 
+/// Per-call bounds for attaching validated MCP raster images as inline media parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpInlineImageLimits {
+    pub max_images: usize,
+    pub max_image_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl McpInlineImageLimits {
+    /// Disables inline image decoding and attachment (text-only formatting).
+    pub const DISABLED: Self = Self {
+        max_images: 0,
+        max_image_bytes: 0,
+        max_total_bytes: 0,
+    };
+
+    /// Clamps each cap independently to its hard upper bound so tighter caller caps always win.
+    pub fn clamped(self) -> Self {
+        Self {
+            max_images: self.max_images.min(MAX_MAX_INLINE_IMAGES),
+            max_image_bytes: self.max_image_bytes.min(MAX_MAX_INLINE_IMAGE_BYTES),
+            max_total_bytes: self.max_total_bytes.min(MAX_MAX_INLINE_IMAGE_TOTAL_BYTES),
+        }
+    }
+}
+
+impl Default for McpInlineImageLimits {
+    fn default() -> Self {
+        Self {
+            max_images: DEFAULT_MAX_INLINE_IMAGES,
+            max_image_bytes: DEFAULT_MAX_INLINE_IMAGE_BYTES,
+            max_total_bytes: DEFAULT_MAX_INLINE_IMAGE_TOTAL_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
     #[schemars(range(min = 256, max = 1_048_576))]
     pub max_output_bytes: usize,
+    #[schemars(range(min = 0, max = 16))]
+    pub max_inline_images: usize,
+    #[schemars(range(min = 0, max = 8_388_608))]
+    pub max_inline_image_bytes: usize,
+    #[schemars(range(min = 0, max = 8_388_608))]
+    pub max_inline_image_total_bytes: usize,
     #[schemars(range(min = 100))]
     pub connect_timeout_ms: u64,
     #[schemars(range(min = 100))]
@@ -117,6 +167,9 @@ impl Default for McpConfig {
         Self {
             servers: BTreeMap::new(),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_inline_images: DEFAULT_MAX_INLINE_IMAGES,
+            max_inline_image_bytes: DEFAULT_MAX_INLINE_IMAGE_BYTES,
+            max_inline_image_total_bytes: DEFAULT_MAX_INLINE_IMAGE_TOTAL_BYTES,
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             default_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             connect_on_hello: true,
@@ -140,6 +193,10 @@ impl McpConfig {
         cfg.max_output_bytes = cfg
             .max_output_bytes
             .clamp(MIN_MAX_OUTPUT_BYTES, MAX_MAX_OUTPUT_BYTES);
+        let img = cfg.inline_image_limits();
+        cfg.max_inline_images = img.max_images;
+        cfg.max_inline_image_bytes = img.max_image_bytes;
+        cfg.max_inline_image_total_bytes = img.max_total_bytes;
         cfg.connect_timeout_ms = cfg.connect_timeout_ms.max(100);
         cfg.default_timeout_ms = cfg.default_timeout_ms.max(100);
         cfg.max_subscriptions_per_server = cfg
@@ -150,6 +207,15 @@ impl McpConfig {
             validate_server_name(name)?;
         }
         Ok(cfg)
+    }
+
+    pub fn inline_image_limits(&self) -> McpInlineImageLimits {
+        McpInlineImageLimits {
+            max_images: self.max_inline_images,
+            max_image_bytes: self.max_inline_image_bytes,
+            max_total_bytes: self.max_inline_image_total_bytes,
+        }
+        .clamped()
     }
 
     pub fn effective_max_output_bytes(&self, srv: &McpServerConfig) -> usize {

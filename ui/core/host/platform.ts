@@ -20,6 +20,7 @@ export interface SharedPayload {
 }
 
 export type HapticKind = 'selection' | 'light' | 'medium' | 'success' | 'error';
+export type StatusBarStyle = 'light-content' | 'dark-content' | 'auto';
 export type PushStatus = 'unsupported' | 'prompt' | 'granted' | 'denied';
 export type PushMode = 'e2ee' | 'wake';
 export type ShellStateStatus = 'ready' | 'failed' | 'needs_rewarm' | 'invalidate';
@@ -61,6 +62,11 @@ export interface WarmReport {
   readonly decodedBytes: number;
 }
 
+export interface StatusBarAppearance {
+  readonly style: StatusBarStyle;
+  readonly backgroundColor?: string;
+}
+
 export interface ShellStateReport {
   readonly status: ShellStateStatus;
   readonly uiVersion?: string;
@@ -86,6 +92,7 @@ export interface PlatformAdapter {
     onIncoming(fn: (payload: SharedPayload) => void): () => void;
   };
   readonly haptics: { trigger(kind: HapticKind): void };
+  readonly statusBar: { setStyle(appearance: StatusBarAppearance): void };
   readonly lifecycle: {
     onResume(fn: (info: { readonly hiddenMs: number }) => void): () => void;
     onPause(fn: () => void): () => void;
@@ -124,8 +131,10 @@ const F = Object.freeze,
   U = undefined,
   VER = /^[A-Za-z0-9._-]{1,64}$/,
   RTE = /^[A-Za-z0-9._:-]{1,128}$/,
+  HEX = /^#[0-9a-fA-F]{6}$/,
   mkS = (s: string): Set<unknown> => new Set(s.split(' ')),
   HAP = mkS('selection light medium success error'),
+  SBS = mkS('light-content dark-content auto'),
   PST = mkS('unsupported prompt granted denied'),
   SST = mkS('ready failed needs_rewarm invalidate'),
   SRN = mkS('no_session version_mismatch missing_asset boot_error schema_changed'),
@@ -268,6 +277,14 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
     }),
     haptics: F<PlatformAdapter['haptics']>({
       trigger: (k) => { if (has('haptics.v1') && HAP.has(k)) tryCall(fn(hr?.haptics, 'trigger'), k); },
+    }),
+    statusBar: F<PlatformAdapter['statusBar']>({
+      setStyle: (a) => {
+        if (!has('status_bar.v1') || !isO(a) || !SBS.has(a.style)) return;
+        let b = a.backgroundColor;
+        if (b !== U && (!isS(b) || !HEX.test(b))) return;
+        tryCall(fn(hr?.statusBar, 'setStyle'), b !== U ? { style: a.style, backgroundColor: b.toLowerCase() } : { style: a.style });
+      },
     }),
     lifecycle: F<PlatformAdapter['lifecycle']>({
       onResume: (cb) => has('lifecycle.v1') ? sub(hl, 'onResume', (x) => cb(F({ hiddenMs: pos(isO(x) ? x.hiddenMs : 0) }))) : onVis(!1, (hiddenMs) => cb(F({ hiddenMs }))),

@@ -22,6 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_PATH="${IOS_DIR}/Impromptu.xcodeproj"
 LOCAL_XCCONFIG="${IOS_DIR}/Config/Local.xcconfig"
+SIGNING_XCCONFIG="${IOS_DIR}/Config/Signing.xcconfig"
 BASE_EXPORT_OPTIONS="${IOS_DIR}/ExportOptions.plist"
 OUTPUT_DIR="${OUTPUT_DIR:-${IOS_DIR}/build}"
 DESTINATION="upload"
@@ -59,10 +60,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-read_local_xcconfig_key() {
-  local key="$1"
-  [[ -f "${LOCAL_XCCONFIG}" ]] || return 0
-  python3 - "${LOCAL_XCCONFIG}" "${key}" <<'PY'
+read_xcconfig_key() {
+  local cfg_path="$1"
+  local key="$2"
+  [[ -f "${cfg_path}" ]] || return 0
+  python3 - "${cfg_path}" "${key}" <<'PY'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 key = sys.argv[2]
@@ -74,6 +76,10 @@ for raw in text.splitlines():
         val = m.group(1).strip()
 print(val)
 PY
+}
+
+read_local_xcconfig_key() {
+  read_xcconfig_key "${LOCAL_XCCONFIG}" "$1"
 }
 
 TEAM_ID="${DEVELOPMENT_TEAM:-}"
@@ -151,9 +157,25 @@ pathlib.Path(dst).write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
 PY
 
 BUILD_SETTINGS=("DEVELOPMENT_TEAM=${TEAM_ID}")
-if [[ -n "${IMP_BUNDLE_IDENTIFIER:-}" ]]; then
-  BUILD_SETTINGS+=("IMP_BUNDLE_IDENTIFIER=${IMP_BUNDLE_IDENTIFIER}")
+EFFECTIVE_BUNDLE_ID="${IMP_BUNDLE_IDENTIFIER:-}"
+if [[ -n "${EFFECTIVE_BUNDLE_ID}" ]]; then
+  if [[ ! "${EFFECTIVE_BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+    echo "error: IMP_BUNDLE_IDENTIFIER must be a valid reverse-DNS bundle identifier." >&2
+    exit 1
+  fi
+  BUILD_SETTINGS+=("IMP_BUNDLE_IDENTIFIER=${EFFECTIVE_BUNDLE_ID}")
+else
+  EFFECTIVE_BUNDLE_ID="$(read_xcconfig_key "${LOCAL_XCCONFIG}" IMP_BUNDLE_IDENTIFIER)"
+  if [[ -z "${EFFECTIVE_BUNDLE_ID}" ]]; then
+    EFFECTIVE_BUNDLE_ID="$(read_xcconfig_key "${SIGNING_XCCONFIG}" IMP_BUNDLE_IDENTIFIER)"
+  fi
+  EFFECTIVE_BUNDLE_ID="${EFFECTIVE_BUNDLE_ID:-is.suo.impromptu}"
+  if [[ ! "${EFFECTIVE_BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+    echo "error: resolved IMP_BUNDLE_IDENTIFIER must be a valid reverse-DNS bundle identifier." >&2
+    exit 1
+  fi
 fi
+LIVE_ACTIVITY_BUNDLE_ID="${EFFECTIVE_BUNDLE_ID}.LiveActivity"
 if [[ -n "${MARKETING_VERSION:-}" ]]; then
   if [[ ! "${MARKETING_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo "error: MARKETING_VERSION must match X.Y or X.Y.Z." >&2
@@ -236,6 +258,169 @@ if [[ -s "${REPO_ROOT}/mobile/bundle/demo.sqlite" && -s "${REPO_ROOT}/mobile/bun
   BUILD_SETTINGS+=("IMP_SKIP_BUNDLE_SYNC=1")
 fi
 
+# Idempotently verify or register the embedded WidgetKit Live Activity child Bundle ID
+# (`<main_bundle_id>.LiveActivity`) in App Store Connect before `xcodebuild archive` so
+# headless automatic signing (`-allowProvisioningUpdates`) can always mint its distribution
+# provisioning profile on the first TestFlight upload. Zero secrets or tokens touch argv or logs.
+ensure_live_activity_bundle_id() {
+  [[ "${IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT:-0}" != "1" ]] || return 0
+  command -v openssl >/dev/null 2>&1 || return 0
+  grep -qE '^-----BEGIN (EC )?PRIVATE KEY-----' "${KEY_FILE}" || return 0
+  python3 - "${KEY_FILE}" "${KEY_ID}" "${ISSUER_ID}" "${LIVE_ACTIVITY_BUNDLE_ID}" <<'PY'
+import base64, json, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+key_file, key_id, issuer_id, ext_bundle_id = sys.argv[1:5]
+API_BASE = "https://api.appstoreconnect.apple.com/v1"
+EXT_NAME = "Impromptu Live Activity"
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def read_der_len(buf, idx):
+    if idx >= len(buf):
+        raise ValueError("truncated DER length")
+    first = buf[idx]
+    idx += 1
+    if first < 0x80:
+        return first, idx
+    nbytes = first & 0x7F
+    if nbytes == 0 or nbytes > 2 or idx + nbytes > len(buf):
+        raise ValueError("invalid DER length")
+    return int.from_bytes(buf[idx : idx + nbytes], "big"), idx + nbytes
+
+
+def read_der_uint256(buf, idx):
+    if idx >= len(buf) or buf[idx] != 0x02:
+        raise ValueError("expected DER INTEGER")
+    length, idx = read_der_len(buf, idx + 1)
+    if length == 0 or idx + length > len(buf):
+        raise ValueError("invalid DER INTEGER length")
+    raw = buf[idx : idx + length]
+    val = int.from_bytes(raw, "big")
+    if (raw[0] & 0x80) or val <= 0 or val >= (1 << 256):
+        raise ValueError("ECDSA component out of P-256 range")
+    return val.to_bytes(32, "big"), idx + length
+
+
+def sign_asc_jwt():
+    now = int(time.time())
+    hdr = b64url(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode("ascii"))
+    pay = b64url(
+        json.dumps(
+            {"iss": issuer_id, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"},
+            separators=(",", ":"),
+        ).encode("ascii")
+    )
+    msg = f"{hdr}.{pay}"
+    proc = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", key_file],
+        input=msg.encode("ascii"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout or proc.stdout[0] != 0x30:
+        raise RuntimeError("openssl ES256 sign failed")
+    seq_len, idx = read_der_len(proc.stdout, 1)
+    if idx + seq_len != len(proc.stdout):
+        raise ValueError("DER SEQUENCE length mismatch")
+    r_bytes, idx = read_der_uint256(proc.stdout, idx)
+    s_bytes, idx = read_der_uint256(proc.stdout, idx)
+    if idx != len(proc.stdout):
+        raise ValueError("trailing DER signature bytes")
+    return f"{msg}.{b64url(r_bytes + s_bytes)}"
+
+
+def asc_call(token, method, path, body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{API_BASE}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        return err.code, parsed
+
+
+def lookup_id(token):
+    quoted = urllib.parse.quote(ext_bundle_id, safe="")
+    status, doc = asc_call(token, "GET", f"/bundleIds?filter%5Bidentifier%5D={quoted}&limit=200")
+    if status != 200:
+        return status, "", doc
+    for item in doc.get("data") or []:
+        attrs = item.get("attributes") or {}
+        if attrs.get("identifier") == ext_bundle_id and attrs.get("platform") in ("IOS", "UNIVERSAL", None):
+            return 200, str(item.get("id") or ""), doc
+    return 200, "", doc
+
+
+def err_summary(doc):
+    parts = []
+    for err in doc.get("errors") or []:
+        title = str(err.get("title") or "").strip()
+        detail = str(err.get("detail") or "").strip()
+        text = ": ".join(x for x in (title, detail) if x)
+        if text:
+            parts.append(text)
+    return "; ".join(parts) or "no error detail"
+
+
+try:
+    jwt_token = sign_asc_jwt()
+    status, existing_id, doc = lookup_id(jwt_token)
+    if status == 200 and existing_id:
+        print(f"[testflight] Verified Live Activity Bundle ID: {ext_bundle_id} (id={existing_id})")
+        raise SystemExit(0)
+    if status == 200:
+        create_status, create_doc = asc_call(
+            jwt_token,
+            "POST",
+            "/bundleIds",
+            {
+                "data": {
+                    "type": "bundleIds",
+                    "attributes": {"identifier": ext_bundle_id, "name": EXT_NAME, "platform": "IOS"},
+                }
+            },
+        )
+        if create_status in (200, 201):
+            created_id = str((create_doc.get("data") or {}).get("id") or "")
+            print(f"[testflight] Registered Live Activity Bundle ID: {ext_bundle_id} (id={created_id})")
+            raise SystemExit(0)
+        if create_status == 409:
+            _, raced_id, _ = lookup_id(jwt_token)
+            if raced_id:
+                print(f"[testflight] Verified Live Activity Bundle ID: {ext_bundle_id} (id={raced_id})")
+                raise SystemExit(0)
+        status, doc = create_status, create_doc
+    print(
+        f"[testflight] warning: could not pre-register {ext_bundle_id} via App Store Connect API "
+        f"(HTTP {status}: {err_summary(doc)}); proceeding with xcodebuild -allowProvisioningUpdates. "
+        f"If extension signing fails, register iOS App ID '{ext_bundle_id}' once at "
+        "https://developer.apple.com/account/resources/identifiers/list (zero extra capabilities needed).",
+        file=sys.stderr,
+    )
+except Exception as exc:  # Non-fatal: let xcodebuild -allowProvisioningUpdates remain authoritative.
+    print(
+        f"[testflight] warning: Live Activity Bundle ID preflight skipped ({exc.__class__.__name__}); "
+        "proceeding with xcodebuild -allowProvisioningUpdates.",
+        file=sys.stderr,
+    )
+PY
+}
+
+ensure_live_activity_bundle_id
+
 mkdir -p "${OUTPUT_DIR}"
 rm -rf "${ARCHIVE_PATH}" "${EXPORT_PATH}"
 
@@ -254,19 +439,26 @@ xcodebuild archive \
   "${BUILD_SETTINGS[@]}"
 
 ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/Impromptu.app"
+ARCHIVED_LIVE_ACTIVITY="${ARCHIVED_APP}/PlugIns/ImpromptuLiveActivityExtension.appex"
+if [[ -L "${ARCHIVED_LIVE_ACTIVITY}" || ! -d "${ARCHIVED_LIVE_ACTIVITY}" ]]; then
+  echo "error: archived app missing embedded Live Activity extension 'PlugIns/ImpromptuLiveActivityExtension.appex'." >&2
+  exit 1
+fi
 for required_rel in \
   "www/index.html" \
   "ui-bundle/ui-bundle-manifest.json" \
   "ui-bundle/ui/dist/asset_manifest.json" \
-  "demo.sqlite"; do
+  "demo.sqlite" \
+  "PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist" \
+  "PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"; do
   if [[ ! -s "${ARCHIVED_APP}/${required_rel}" || -L "${ARCHIVED_APP}/${required_rel}" ]]; then
     echo "error: archived app missing required bundled resource '${required_rel}'." >&2
     exit 1
   fi
 done
-python3 - "${ARCHIVED_APP}/Info.plist" "${OTA_MANIFEST_URL}" "${OTA_PUBLIC_KEY_HEX}" <<'PY'
+python3 - "${ARCHIVED_APP}/Info.plist" "${ARCHIVED_LIVE_ACTIVITY}/Info.plist" "${OTA_MANIFEST_URL}" "${OTA_PUBLIC_KEY_HEX}" "${LIVE_ACTIVITY_BUNDLE_ID}" <<'PY'
 import pathlib, plistlib, sys, urllib.parse
-plist_path, expected_url, expected_pub = sys.argv[1:4]
+plist_path, ext_plist_path, expected_url, expected_pub, expected_ext_id = sys.argv[1:6]
 info = plistlib.loads(pathlib.Path(plist_path).read_bytes())
 actual_url = str(info.get("IMPUIBundleManifestURL", "")).strip()
 parsed = urllib.parse.urlsplit(actual_url)
@@ -281,6 +473,28 @@ if "$(" in actual_pub:
     raise SystemExit(f"error: archived Info.plist has unexpanded IMPUIBundlePublicKeyHex: {actual_pub!r}")
 if expected_pub and actual_pub != expected_pub:
     raise SystemExit("error: archived Info.plist IMPUIBundlePublicKeyHex does not match pinned key.")
+if info.get("NSSupportsLiveActivities") is not True:
+    raise SystemExit("error: archived Info.plist must set NSSupportsLiveActivities = true.")
+
+ext_info = plistlib.loads(pathlib.Path(ext_plist_path).read_bytes())
+actual_ext_id = str(ext_info.get("CFBundleIdentifier", "")).strip()
+if actual_ext_id != expected_ext_id or "$(" in actual_ext_id:
+    raise SystemExit(
+        f"error: Live Activity extension CFBundleIdentifier mismatch: expected {expected_ext_id!r}, got {actual_ext_id!r}"
+    )
+ns_ext = ext_info.get("NSExtension")
+ext_point = ns_ext.get("NSExtensionPointIdentifier") if isinstance(ns_ext, dict) else None
+if ext_point != "com.apple.widgetkit-extension":
+    raise SystemExit(
+        f"error: Live Activity extension NSExtensionPointIdentifier must be 'com.apple.widgetkit-extension', got {ext_point!r}"
+    )
+for ver_key in ("CFBundleShortVersionString", "CFBundleVersion"):
+    app_ver = str(info.get(ver_key, "")).strip()
+    ext_ver = str(ext_info.get(ver_key, "")).strip()
+    if not ext_ver or "$(" in ext_ver or (app_ver and ext_ver != app_ver):
+        raise SystemExit(
+            f"error: Live Activity extension {ver_key} ({ext_ver!r}) must match host app ({app_ver!r})."
+        )
 PY
 
 echo "[testflight] Exporting archive (destination=${DESTINATION})..."

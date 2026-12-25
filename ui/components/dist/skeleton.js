@@ -3,24 +3,7 @@
 const r=120;
 const n=1600;
 const t=24;
-export class ImpSkeleton extends HTMLElement{static observedAttributes=['variant','lines','delay'];get variant(){const v=this.getAttribute('variant');return v==='rect'||v==='circle'?v:'text'}
-set variant(v){this.setAttribute('variant',v==='rect'||v==='circle'?v:'text');}
-get lines(){const e=this.getAttribute('lines'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)?Math.min(t,Math.max(1,Math.trunc(n))):1}
-set lines(v){if(Number.isFinite(v))
-this.setAttribute('lines',String(Math.min(t,Math.max(1,Math.trunc(v)))));else this.removeAttribute('lines');}
-get delay(){const e=this.getAttribute('delay'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>=0?Math.min(2000,Math.round(n)):r}
-set delay(v){if(Number.isFinite(v)&&v>=0)
-this.setAttribute('delay',String(Math.round(v)));else this.removeAttribute('delay');}
-connectedCallback(){for(const k of['variant','lines','delay']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this.hasAttribute('variant'))
-this.setAttribute('variant','text');this.setAttribute('aria-hidden','true');this.setAttribute('role','presentation');const e=typeof performance!=='undefined'?performance.now():0;this.style.setProperty('--_phase',`${-Math.round(e%n)}ms`);this._sync();}
-attributeChangedCallback(n,e,t){if(e!==t)
-this._sync();}
-_sync(){if(!this.isConnected)
-return;const n=this.variant,e=n==='text'?this.lines:1;const r=this.delay;this.toggleAttribute('data-immediate',r===0);this.style.setProperty('--_delay',`${r}ms`);const t=this.children;while(t.length>e)
-t[t.length-1].remove();while(t.length<e){const b=document.createElement('span');b.dataset['part']='bone';this.appendChild(b);}
-for(let i=0;i<e;i++){t[i].toggleAttribute('data-tail',n==='text'&&e>1&&i===e-1);}}}
-function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-skeleton'))
-customElements.define('imp-skeleton',ImpSkeleton);}
+export class ImpSkeleton extends HTMLElement{static observedAttributes=['variant','lines','delay'];get variant(){const v=this.getAttribute('variant');return v==='rect'||v==='circle'?v:'text'}set variant(v){this.setAttribute('variant',v==='rect'||v==='circle'?v:'text')}get lines(){const e=this.getAttribute('lines'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)?Math.min(t,Math.max(1,Math.trunc(n))):1}set lines(v){if(Number.isFinite(v))this.setAttribute('lines',String(Math.min(t,Math.max(1,Math.trunc(v)))));else this.removeAttribute('lines')}get delay(){const e=this.getAttribute('delay'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>=0?Math.min(2000,Math.round(n)):r}set delay(v){if(Number.isFinite(v)&&v>=0)this.setAttribute('delay',String(Math.round(v)));else this.removeAttribute('delay')}connectedCallback(){for(const k of['variant','lines','delay']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this.hasAttribute('variant'))this.setAttribute('variant','text');this.setAttribute('aria-hidden','true');this.setAttribute('role','presentation');const e=typeof performance!=='undefined'?performance.now():0;this.style.setProperty('--_phase',`${-Math.round(e%n)}ms`);this._sync()}attributeChangedCallback(n,e,t){if(e!==t)this._sync()}_sync(){if(!this.isConnected)return;const n=this.variant,e=n==='text'?this.lines:1;const r=this.delay;this.toggleAttribute('data-immediate',r===0);this.style.setProperty('--_delay',`${r}ms`);const t=this.children;while(t.length>e)t[t.length-1].remove();while(t.length<e){const b=document.createElement('span');b.dataset.part='bone';this.appendChild(b)}for(let i=0;i<e;i++){t[i].toggleAttribute('data-tail',n==='text'&&e>1&&i===e-1)}}}
+function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-skeleton'))customElements.define('imp-skeleton',ImpSkeleton)}
 o();
 export{o as defineSkeleton};

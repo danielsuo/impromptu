@@ -1,6 +1,7 @@
 //! Keyboard shortcut schema, chord canonicalization, and `[ui.shortcuts]` loader.
 
 use crate::settings::load_ui_settings;
+pub use impromptu_services::shortcuts::ChordTimeout;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,13 @@ use std::path::Path;
 pub struct ShortcutsConfig {
     /// Active v2 keymap preset (`minimal` binds `Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
     pub preset: String,
+    /// Multi-stroke prefix timeout in milliseconds (`100..=15000`) or `"none"` (WCAG 2.2.1).
+    pub chord_timeout_ms: ChordTimeout,
+    /// Per-plugin sparse user shortcut overrides (`[ui.shortcuts.plugins.<plugin>]`).
+    /// Preserved verbatim on load so disabled/uninstalled plugin tables never fail startup;
+    /// lifecycle-aware validation runs in `mvp_shortcuts` during `GET/PATCH /api/settings`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, BTreeMap<String, Value>>,
     /// User-defined v2 command-to-chord map (`WORKBENCH.md` §2.5):
     /// `<command_id> = "<1..4-stroke chord>"` (`""` unbinds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -29,12 +37,14 @@ pub struct ShortcutsConfig {
     pub custom: BTreeMap<String, String>,
 }
 
-pub const SHORTCUT_PRESETS: &[&str] = &["minimal", "standard", "vim", "emacs"];
+pub const SHORTCUT_PRESETS: &[&str] = impromptu_services::shortcuts::SHORTCUT_PRESET_IDS;
 
 impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             preset: "minimal".into(),
+            chord_timeout_ms: ChordTimeout::default(),
+            plugins: BTreeMap::new(),
             bindings: BTreeMap::new(),
             toggle_omni: "Mod+Shift+p".into(),
             toggle_feedback: "Mod+Shift+f".into(),
@@ -258,8 +268,11 @@ pub fn validate_shortcuts(cfg: &ShortcutsConfig) -> Result<ShortcutsConfig, Stri
         let canon = validate_shortcut_chord(&format!("custom.{key}"), raw_chord)?;
         custom.insert(key.to_string(), canon);
     }
+    let chord_timeout_ms = cfg.chord_timeout_ms.validate()?;
     let out = ShortcutsConfig {
         preset,
+        chord_timeout_ms,
+        plugins: cfg.plugins.clone(),
         bindings,
         toggle_omni: validate_shortcut_chord("toggle_omni", &cfg.toggle_omni)?,
         toggle_feedback: validate_shortcut_chord("toggle_feedback", &cfg.toggle_feedback)?,
@@ -372,6 +385,26 @@ pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "[ui.shortcuts] must be an object/table".to_string())?;
     for (k, v) in sc_obj {
+        if k == "chord_timeout_ms" {
+            if !v.is_null() {
+                ChordTimeout::from_json(v)?;
+            }
+            continue;
+        }
+        if k == "plugins" {
+            if v.is_null() {
+                continue;
+            }
+            let plugins_obj = v
+                .as_object()
+                .ok_or_else(|| "[ui.shortcuts.plugins] must be an object/table".to_string())?;
+            for (pk, pv) in plugins_obj {
+                if !pv.is_null() && !pv.is_object() {
+                    return Err(format!("[ui.shortcuts.plugins.{pk}] must be an object/table"));
+                }
+            }
+            continue;
+        }
         if k == "custom" || k == "bindings" {
             if v.is_null() {
                 continue;
@@ -393,7 +426,16 @@ pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
             return Err(format!("ui.shortcuts.{k} must be a string"));
         }
     }
-    let sc: ShortcutsConfig = serde_json::from_value(sc_val.clone())
+    let mut cleaned = sc_obj.clone();
+    for opt_key in ["chord_timeout_ms", "plugins", "custom", "bindings"] {
+        if cleaned.get(opt_key).is_some_and(Value::is_null) {
+            cleaned.remove(opt_key);
+        }
+    }
+    if let Some(Value::Object(pmap)) = cleaned.get_mut("plugins") {
+        pmap.retain(|_, v| !v.is_null());
+    }
+    let sc: ShortcutsConfig = serde_json::from_value(Value::Object(cleaned))
         .map_err(|e| format!("invalid [ui.shortcuts]: {e}"))?;
     let _ = validate_shortcuts(&sc)?;
     Ok(())
@@ -469,8 +511,9 @@ mod tests {
         let mut ui = Map::new();
         merge_shortcut_defaults(&mut ui);
         let sc = ui["shortcuts"].as_object().unwrap();
-        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len() + 1);
+        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len() + 2);
         assert_eq!(sc["preset"], json!("minimal"));
+        assert_eq!(sc["chord_timeout_ms"], json!(1500));
         assert_eq!(sc["toggle_feedback"], json!("Mod+Shift+f"));
         assert_eq!(sc["toggle_aux"], json!("Mod+Shift+a"));
         assert_eq!(sc["open_settings"], json!("Mod+,"));
@@ -509,5 +552,30 @@ mod tests {
         }))
         .is_err());
         assert!(validate_shortcuts_value(&json!({"toggle_omni": 42})).is_err());
+        assert!(validate_shortcuts_value(&json!({"chord_timeout_ms": 2000})).is_ok());
+        assert!(validate_shortcuts_value(&json!({"chord_timeout_ms": "none"})).is_ok());
+        assert!(validate_shortcuts_value(&json!({"chord_timeout_ms": null})).is_ok());
+        assert!(validate_shortcuts_value(&json!({"chord_timeout_ms": 50})).is_err());
+        assert!(validate_shortcuts_value(&json!({"chord_timeout_ms": 20000})).is_err());
+        assert!(validate_shortcuts_value(&json!({"plugins": "bad"})).is_err());
+        assert!(validate_shortcuts_value(&json!({"plugins": {"ghost": "bad"}})).is_err());
+        assert!(validate_shortcuts_value(&json!({
+            "plugins": {
+                "ghost": { "ghost.old": "Alt+9" },
+                "cleared": null
+            }
+        }))
+        .is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_p = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_p,
+            "[ui.shortcuts]\nchord_timeout_ms = \"none\"\n[ui.shortcuts.plugins.ghost]\n\"ghost.old\" = \"Alt+9\"\n",
+        )
+        .unwrap();
+        let loaded = load_ui_shortcuts(Some(&cfg_p)).unwrap();
+        assert_eq!(loaded.chord_timeout_ms, ChordTimeout::None);
+        assert_eq!(loaded.plugins["ghost"]["ghost.old"], json!("Alt+9"));
     }
 }

@@ -29,189 +29,36 @@ const W=new Set(['capabilities','reads','writes','tainted']);
 const K=new Set([s,o,e,t]);
 const X='This sandboxed block loads when your connection is restored.';
 function le(v){return v==='ring1a'||v==='ring1b'||v==='ring2'||v==='ring3a'||v==='ring3b'}
-function q(v){return typeof v==='string'&&r.test(v);}
-function E(v){return typeof v==='string'&&n.test(v)&&!i(v);}
-function z(e){return e.trim().toLowerCase().replace(/-/g,'_');}
-function J(e){return Boolean(e&&e.trust==='first-party'&&(e.ring==='ring1a'||e.ring==='ring1b')&&e.tainted!==true);}
-function Q(e){return Boolean(e&&e.trust==='sandboxed'&&(e.ring==='ring2'||e.ring==='ring3a'||e.ring==='ring3b'));}
-function Z(e){return Boolean(e&&(e.ring==='ring3b'||e.tainted===true));}
-function R(e){return K.has(e);}
-function I(t){if(typeof t!=='string'||!P.test(t)||i(t))
-return false;const e=t.indexOf('.');return e>0&&!i(t.slice(0,e))&&!i(t.slice(e+1));}
-function T(t){if(typeof t!=='string'||t.length===0||t.length>256)
-return false;if(t.startsWith('/')||t.endsWith('/')||t.includes('\\')||g.test(t))
-return false;const e=t.split('/');return e.every((s)=>s.length>0&&!s.startsWith('.')&&!i(s)&&M.test(s));}
-function d(t){if(!T(t)||!G.test(t))
-return false;const e=t.split('/',1)[0]??'';return!H.test(e);}
-function _(r){if(typeof r!=='string'||r.length===0||r.length>96)
-return false;const e=r.indexOf('@');if(e<=0||e!==r.lastIndexOf('@'))
-return false;const n=r.slice(0,e);const t=r.slice(e+1);if(!V.test(t)||t.includes('..'))
-return false;return n.split('.').every((e)=>D.test(e)&&!i(e));}
-function $(n){if(typeof n!=='string'||n.length>512||!n.startsWith('ui://'))
-return false;const e=n.slice(5);if(!e||/[^\x21-\x7e]|\\/.test(e))
-return false;const t=e.split(/[?#]/,1)[0]??'';return Boolean(t&&!/%2[ef]|%5c/i.test(t)&&t.split('/').every((s)=>s!=='.'&&s!=='..'));}
+function q(v){return typeof v==='string'&&r.test(v)}
+function E(v){return typeof v==='string'&&n.test(v)&&!i(v)}
+function z(e){return e.trim().toLowerCase().replace(/-/g,'_')}
+function J(e){return Boolean(e&&e.trust==='first-party'&&(e.ring==='ring1a'||e.ring==='ring1b')&&e.tainted!==true)}
+function Q(e){return Boolean(e&&e.trust==='sandboxed'&&(e.ring==='ring2'||e.ring==='ring3a'||e.ring==='ring3b'))}
+function Z(e){return Boolean(e&&(e.ring==='ring3b'||e.tainted===true))}
+function R(e){return K.has(e)}
+function I(t){if(typeof t!=='string'||!P.test(t)||i(t))return false;const e=t.indexOf('.');return e>0&&!i(t.slice(0,e))&&!i(t.slice(e+1))}
+function T(t){if(typeof t!=='string'||t.length===0||t.length>256)return false;if(t.startsWith('/')||t.endsWith('/')||t.includes('\\')||g.test(t))return false;const e=t.split('/');return e.every(s=>s.length>0&&!s.startsWith('.')&&!i(s)&&M.test(s))}
+function d(t){if(!T(t)||!G.test(t))return false;const e=t.split('/',1)[0]??'';return!H.test(e)}
+function _(r){if(typeof r!=='string'||r.length===0||r.length>96)return false;const e=r.indexOf('@');if(e<=0||e!==r.lastIndexOf('@'))return false;const n=r.slice(0,e);const t=r.slice(e+1);if(!V.test(t)||t.includes('..'))return false;return n.split('.').every(e=>D.test(e)&&!i(e))}
+function $(n){if(typeof n!=='string'||n.length>512||!n.startsWith('ui://'))return false;const e=n.slice(5);if(!e||/[^\x21-\x7e]|\\/.test(e))return false;const t=e.split(/[?#]/,1)[0]??'';return Boolean(t&&!/%2[ef]|%5c/i.test(t)&&t.split('/').every(s=>s!=='.'&&s!=='..'))}
 function ee(e){return e==='interactive'||e==='snapshot'||e==='online_only'}
-function p(e){const t=(e??'').trim().replace(/\/+$/,'');if(!t)
-return'';if(/^[a-z][a-z0-9+.-]*:\/\//i.test(t)){try{const p=new URL(t).pathname.replace(/\/+$/,'');return p==='/'?'':p}catch{return''}}
-return t.startsWith('/')?t:`/${t}`}
-function v(n){if(!Array.isArray(n))
-return undefined;const t=[];for(const e of n){if(typeof e!=='string'||!Y.test(e)||i(e))
-return undefined;t.push(e);}
-return t.length>0?Object.freeze(t):undefined}
-function j(e){return e==='*'||e.endsWith(':*');}
-function O(t){if(typeof t!=='string'||t.length===0||t.length>98||i(t))
-return false;if(t==='*')
-return true;const e=t.endsWith(':*')?t.slice(0,-2):t;return(e.length>0&&e.length<=96&&e.split(/[:.]/).every((e)=>e.length>0&&!i(e)&&!g.test(e)));}
-function S(o,u){if(o===undefined){return a({capabilities: [],...(u.forceTainted?{tainted: true}:{})});}
-if(!m(o)||A(o,W))
-return null;const i=o['capabilities'];if(!Array.isArray(i))
-return null;if(o['tainted']!==undefined&&typeof o['tainted']!=='boolean')
-return null;const e=u.forceTainted||o['tainted']===true;let t;if(o['reads']!==undefined){if(!Array.isArray(o['reads'])||!o['reads'].every(O))
-return null;if(!u.firstParty&&o['reads'].some(j))
-return null;t=[...o['reads']]}
-let n;if(o['writes']!==undefined){if(!Array.isArray(o['writes'])||!o['writes'].every(O))
-return null;if(!e){if(!u.firstParty&&o['writes'].some(j))
-return null;n=[...o['writes']]}}
-const r=[];for(const c of i){if(!w(c))
-return null;if(e&&!h(c))
-continue;if(!u.firstParty&&B.test(c))
-return null;r.push(c);}
-if(!u.firstParty){if(r.includes('state.read')&&(!t||t.length===0))
-return null;if(!e&&r.includes('state.write')&&(!n||n.length===0))
-return null}
-const s={capabilities: r,...(t&&t.length>0?{reads: t}:{}),...(!e&&n&&n.length>0?{writes: n}:{}),...(e?{tainted: true}:{})};return a(e?l(s):s);}
-function te(e,t,n){if(e.startsWith('imp.module@'))
-return false;if(n||t==='ring3b')
-return R(e);if(t==='ring2'||t==='ring3a'){return R(e)||e===y||e===x}
-return false}
-function ne(h,p){if(!m(h))
-return null;const e=h['paradigm'];const t=h['min_version'];const n=h['max_version'];const i=h['offline'];if(!_(e)||typeof t!=='number'||typeof n!=='number'||!Number.isSafeInteger(t)||!Number.isSafeInteger(n)||t<1||t>n||!ee(i)){return null}
-if(!p.firstParty&&!te(e,p.ring,p.tainted)){return null}
-if((e===y||e===x)&&i!=='online_only'){return null}
-let r;if(h['entry']!==undefined){if(!T(h['entry']))
-return null;r=h['entry']}
-if(e===y&&!d(r))
-return null;let s;if(h['spec_ref']!==undefined){if(!T(h['spec_ref'])||N.test(h['spec_ref']))
-return null;s=h['spec_ref']}
-let o;if(h['resource_uri']!==undefined){if(!$(h['resource_uri']))
-return null;o=h['resource_uri']}
-const u=h['required_features']!==undefined?v(h['required_features']):undefined;if(h['required_features']!==undefined&&Array.isArray(h['required_features'])&&h['required_features'].length>0&&!u){return null}
-const a=h['optional_features']!==undefined?v(h['optional_features']):undefined;const f=h['catalog_ids']!==undefined?v(h['catalog_ids']):undefined;const l=h['display_modes']!==undefined?v(h['display_modes']):undefined;const c=h['size_slots']!==undefined?v(h['size_slots']):undefined;return Object.freeze({paradigm: e,minVersion: t,maxVersion: n,offline: i,...(r!==undefined?{entry: r}:{}),...(s!==undefined?{specRef: s}:{}),...(o!==undefined?{resourceUri: o}:{}),...(u?{requiredFeatures: u}:{}),...(a?{optionalFeatures: a}:{}),...(f?{catalogIds: f}:{}),...(l?{displayModes: l}:{}),...(c?{sizeSlots: c}:{})});}
-function ce(e,t,v){if(!Array.isArray(e)||!E(t))
-return Object.freeze([]);if(!v.firstParty&&(!v.ring||(v.ring!=='ring2'&&v.ring!=='ring3a'&&v.ring!=='ring3b'))){return Object.freeze([]);}
-const d=`${z(t)}.`;const h=!v.firstParty&&(v.tainted===true||v.ring==='ring3b');const c=[];const p=new Set();for(const l of e){if(c.length>=C)
-break;if(!m(l))
-continue;const e=l['kind'];const t=l['title'];if(!I(e)||p.has(e))
-continue;if(!v.firstParty&&!e.startsWith(d))
-continue;if(typeof t!=='string'||!t.trim()||t.length>160||g.test(t))
-continue;const a=t.trim();let n;if(l['description']!==undefined){if(typeof l['description']!=='string'||l['description'].length>512||g.test(l['description'])){continue}
-const e=l['description'].trim();if(e)
-n=e}
-let r;if(l['icon']!==undefined){if(typeof l['icon']!=='string'||l['icon'].length>64||g.test(l['icon']))
-continue;const e=l['icon'].trim();if(e)
-r=e}
-let i;if(l['params_schema']!==undefined){if(!m(l['params_schema'])||b(l['params_schema']))
-continue;const e=k(l['params_schema']);if(!e)
-continue;i=Object.freeze(e);}
-const s=S(l['capabilities'],{firstParty: v.firstParty,forceTainted: h});if(!s)
-continue;const f=h||s.tainted===true;const u=Array.isArray(l['representations'])?l['representations']:[];const o=[];for(const r of u){const e=ne(r,{firstParty: v.firstParty,...(v.ring?{ring: v.ring}:{}),tainted: f});if(e)
-o.push(e);}
-if(u.length>0&&o.length===0)
-continue;p.add(e);c.push(Object.freeze({kind: e,title: a,...(n!==undefined?{description: n}:{}),...(r!==undefined?{icon: r}:{}),capabilities: s,...(i!==undefined?{paramsSchema: i}:{}),representations: Object.freeze(o)}));}
-return Object.freeze(c);}
-function he(e){return e.map((b)=>({kind: b.kind,title: b.title,...(b.description!==undefined?{description: b.description}:{}),...(b.icon!==undefined?{icon: b.icon}:{}),capabilities: {capabilities: [...b.capabilities.capabilities],...(b.capabilities.reads?{reads: [...b.capabilities.reads]}:{}),...(b.capabilities.writes?{writes: [...b.capabilities.writes]}:{}),...(b.capabilities.tainted!==undefined?{tainted: b.capabilities.tainted}:{})},...(b.paramsSchema!==undefined?{params_schema: b.paramsSchema}:{}),representations: b.representations.map((r)=>({paradigm: r.paradigm,min_version: r.minVersion,max_version: r.maxVersion,offline: r.offline,...(r.entry!==undefined?{entry: r.entry}:{}),...(r.specRef!==undefined?{spec_ref: r.specRef}:{}),...(r.resourceUri!==undefined?{resource_uri: r.resourceUri}:{}),...(r.requiredFeatures?{required_features: [...r.requiredFeatures]}:{}),...(r.optionalFeatures?{optional_features: [...r.optionalFeatures]}:{}),...(r.catalogIds?{catalog_ids: [...r.catalogIds]}:{}),...(r.displayModes?{display_modes: [...r.displayModes]}:{}),...(r.sizeSlots?{size_slots: [...r.sizeSlots]}:{})}))}));}
-function pe(e,i,s=''){if(!i?.length||!E(e.name)||!q(e.sha16)||!e.blocks?.length){return Object.freeze([]);}
-const n=new Set();const r=`${p(s)}/plugin-assets/${e.name}/${e.sha16}/`;for(const t of e.blocks){for(const e of t.representations){if(R(e.paradigm)&&e.specRef&&!N.test(e.specRef)){n.add(`${r}${e.specRef}`);}}}
-if(n.size===0)
-return Object.freeze([]);const t=[];for(const e of i){if(typeof e==='string'&&n.has(e)&&!t.includes(e))
-t.push(e);}
-return Object.freeze(t);}
-function re(n){const{kind: i,entry: s}=n;if(!I(i)){throw new f('E_INVALID_MANIFEST',`invalid frame block kind: ${String(i)}`);}
-const o=p(n.basePath);if(n.boundPlugin){const p=n.boundPlugin;if(p.tainted||p.ring==='ring3b'){throw new f('E_TAINT_BLOCKED',`${i}: tainted ${p.ring} plugin cannot mount frame`);}
-if(!E(p.name)||!q(p.sha16)||!d(s)){throw new f('E_INVALID_MANIFEST',`${i}: invalid plugin frame entry`);}
-return`${o}/plugin-assets/${p.name}/${p.sha16}/${s}`}
-if(typeof s==='string'&&s.startsWith('user-assets/')){const t=s.slice('user-assets/'.length);const e=t.indexOf('/');const n=e>0?t.slice(0,e):'';const r=e>0?t.slice(e+1):'';if(!q(n)||!d(r)){throw new f('E_INVALID_MANIFEST',`${i}: invalid user-assets frame entry`);}
-return`${o}/user-assets/${n}/${r}`}
-if(!d(s)){throw new f('E_INVALID_MANIFEST',`${i}: frame entry must be a confined relative .js/.mjs path`);}
-const t=i.slice(0,i.indexOf('.'));const e=n.pluginsByPrefix?.get(t);if(e){if(e.tainted||e.ring==='ring3b'){throw new f('E_TAINT_BLOCKED',`${i}: tainted ${e.ring} plugin cannot mount frame`);}
-if(!E(e.name)||!q(e.sha16)){throw new f('E_INVALID_MANIFEST',`${i}: invalid plugin sha16`);}
-return`${o}/plugin-assets/${e.name}/${e.sha16}/${s}`}
-if(t==='user'&&q(n.userAssetsSha16)){return`${o}/user-assets/${n.userAssetsSha16}/${s}`}
-throw new f('E_INVALID_MANIFEST',`${i}: unknown frame asset scope`);}
-function U(n,r,t){const e=t?.trust??'sandboxed';n.register(r,{...t,trust: e,allowFirstParty: false});}
-function ie(n,r,t){for(const e of n.representations){if(e.paradigm.startsWith('imp.module@'))
-continue;if(e.minVersion>1||e.maxVersion<1)
-continue;if(!r&&e.paradigm===y){if(t&&d(e.entry)){return{mode: 'frame',offer: e,entry: e.entry}}
-continue}
-if(e.paradigm===s||e.paradigm===o){if(e.specRef!==undefined){if(t&&T(e.specRef)&&!N.test(e.specRef)){return{mode: 'spec',offer: e,specRef: e.specRef}}
-continue}
-return{mode: 'spec',offer: e}}}
-return null}
-function se(t,n){const e={kind: 'empty',title: t.title,...(t.description?{description: t.description}:{})};return Object.freeze({schemaVersion: 1,id: t.kind,title: t.title,capabilities: n?a(l({...t.capabilities,tainted: true})):t.capabilities,root: Object.freeze({id: 'root',tag: 'imp-state-card',props: Object.freeze(e)})});}
-function u(s,u,o){if(!m(s)||s['schemaVersion']!==1||b(s))
-return null;if(!c(s['id']))
-return null;if(s['title']!==undefined&&typeof s['title']!=='string')
-return null;const r=s['root'];if(typeof r!=='string'&&!m(r))
-return null;const t=k(s);if(!t)
-return null;let n;if(t['capabilities']!==undefined){const e=S(t['capabilities'],{firstParty: false,forceTainted: o});if(!e)
-return null;n=e}else if(o){n=a(l({...u.capabilities,tainted: true}));}
-let e=t['commands'];if(o&&Array.isArray(e)){e=e.filter((c)=>{if(!m(c)||c['door']!=='read')
-return false;if(m(c['op'])&&Object.hasOwn(c['op'],'call'))
-return false;const e=c['capabilities'];return Array.isArray(e)&&e.every((k)=>w(k)&&h(k));});}
-const i={...t,...(n!==undefined?{capabilities: n}:{}),...(e!==undefined?{commands: e}:{})};return Object.freeze(i);}
-function oe(s,o,u){if(!m(s)||s['v']!==1||b(s))
-return null;const e=typeof s['title']==='string'?s['title'].trim():'';if(!e||e.length>160||g.test(e))
-return null;const t=typeof s['id']==='string'&&c(s['id'])?s['id']:o.kind;const r=u||s['tainted']===true||s['surface_tainted']===true||s['surfaceTainted']===true;let n=o.description??'';if(Array.isArray(s['atoms'])){for(const t of s['atoms']){if(m(t)&&typeof t['template']==='string'){const e=t['template'].trim();if(e&&!g.test(e)){n=e.slice(0,512);break}}}}
-const i=r?a(l({...o.capabilities,tainted: true})):o.capabilities;return Object.freeze({schemaVersion: 1,id: t,title: e,capabilities: i,root: Object.freeze({id: 'root',tag: 'imp-state-card',props: Object.freeze({kind: 'empty',title: e,...(n?{description: n}:{})})})});}
-function ue(r,e,t,n){if(r===s){return u(e,t,n);}
-if(r===o){if(m(e)&&e['schemaVersion']===1){return u(e,t,n);}
-return oe(e,t,n);}
-return null}
-function ae(n,e,t,r){return JSON.stringify([n.name,n.sha16,n.ring,r,e.kind,e.title,e.description??'',e.icon??'',e.capabilities,e.paramsSchema??null,t.mode,t.offer.paradigm,t.mode==='frame'?t.entry:(t.specRef??'')]);}
-function de(j){const a=new Map();const u=new Map();const m=new Map();const o=new Set();let g=false;let b=0;const w=(e)=>{j.onError?.(e);};const y=(n)=>{const e=m.get(n);if(!e)
-return;m.delete(n);const t=e.hostCleanup;e.hostCleanup=null;try{t?.();}catch{}
-e.ac.abort();if(e.registered){e.registered=false;try{j.getRegistry().unregister(n);}catch{}}};const l=(t,n)=>{const e=m.get(t);if(e&&o.has(e.plugin.name)){throw new f('E_UNKNOWN_WIDGET',`${t}: owning plugin is disabled`);}
-return re({kind: t,entry: n,...(j.basePath!==undefined?{basePath: j.basePath}:{}),...(e?{boundPlugin: e.plugin}:{}),pluginsByPrefix: u,...(j.userAssetsSha16!==undefined?{userAssetsSha16: j.userAssetsSha16}:{})});};const c=(e)=>m.get(e)?.title??j.getRegistry().get(e)?.manifest.title??e;const h=(t)=>{if(j.isOffline())
-return true;const e=t.state.sync?.peek();return Boolean(e&&(e.phase==='offline'||e.authRequired===true));};const t=(f,a)=>{if(g||a.signal.aborted||j.signal.aborted)
-return;const n=f.ownerDocument??j.document;const i=c(a.kind);if(h(a)){L();const e=n.createElement('imp-state-card');e.kind='offline';e.title=i;e.description=j.offlineDescription??X;e.dataset['frameOffline']=a.kind;f.replaceChildren(e);a.signal.addEventListener('abort',()=>{e.remove();},{once: true});return}
-const o=l(a.kind,a.entry);const r=n.createElement(F);r.dataset['blockKind']=a.kind;r.title=i;r.protocol='imp';r.maxHeight='fill';r.capabilities=a.capabilities();r.hostBridge=j.getBridge();r.srcUrl=o;const t=()=>{if(a.signal.aborted)
-return;r.capabilities=a.capabilities();};const e=globalThis.MutationObserver;const s=e?new e(()=>{t();}):null;s?.observe(f,{attributes: true,attributeFilter: ['data-tainted']});r.addEventListener('imp-ready',()=>{if(a.signal.aborted)
-return;t();r.sendParams(a.params.peek());},{signal: a.signal});if(j.onFrameChord){const n=j.onFrameChord;r.addEventListener('imp-frame-chord',(t)=>{if(a.signal.aborted)
-return;const e=t.detail;if(e&&typeof e.chord==='string'){n(e,r);}},{signal: a.signal});}
-const u=a.params.subscribe((e)=>{if(a.signal.aborted)
-return;t();r.sendParams(e);});a.signal.addEventListener('abort',()=>{u();s?.disconnect();r.remove();},{once: true});f.replaceChildren(r);};const k=(n,r)=>{if(g||j.signal.aborted||n.ac.signal.aborted)
-return;if(m.get(n.kind)!==n)
-return;const e=j.getRegistry();const t=e.get(n.kind);if(t&&t.trust==='first-party'){m.delete(n.kind);n.ac.abort();w(`block ${n.kind}: refused to shadow first-party widget`);return}
-try{U(e,r,{trust: 'sandboxed',replace: true,signal: n.ac.signal});n.registered=true;const t=e.get(n.kind);if(t&&j.onBlockRegistered){const e=j.onBlockRegistered(n.kind,t,n.ac.signal);if(typeof e==='function')
-n.hostCleanup=e}}catch(e){m.delete(n.kind);n.ac.abort();w(`block ${n.kind}: ${e instanceof Error?e.message:String(e)}`);}};const x=async(t,s,o,r,u,i)=>{if(!q(t.sha16)||!T(r)||N.test(r)){return null}
-const e=`/plugin-assets/${t.name}/${t.sha16}/${r}`;const n=p(j.client.baseUrl)?e:`${p(j.basePath)}${e}`;try{const e=await j.client.fetch(n,{method: 'GET',headers: {accept: 'application/json'},signal: i});if(!e.ok||i.aborted)
-return null;const t=await e.json().catch(()=>null);if(i.aborted)
-return null;return ue(o.paradigm,t,s,u);}catch{return null}};const n=(t)=>{o.clear();for(const e of t){if(typeof e==='string'&&e.trim())
-o.add(e.trim());}
-if(o.size===0)
-return;for(const[t,e]of[...a]){if(o.has(t)){a.delete(t);if(u.get(z(e.name))===e){u.delete(z(e.name));}}}
-for(const[e,t]of[...m]){if(o.has(t.plugin.name))
-y(e);}};const r=async(e,t=[])=>{if(g||j.signal.aborted)
-return;const v=++b;o.clear();for(const e of t){if(typeof e==='string'&&e.trim())
-o.add(e.trim());}
-a.clear();u.clear();const p=new Set();const d=[];for(const s of e){if(!s||!E(s.name)||o.has(s.name))
-continue;const t=J(s);const e=!t&&Q(s);if(!t&&!e)
-continue;const r=s.ring;const i=t?'first-party':'sandboxed';const n=!t&&Z(s);const c=q(s.sha16);const l=Object.freeze({name: s.name,sha16: c?s.sha16:'',trust: i,ring: r,tainted: n});if(c&&!a.has(s.name)){a.set(s.name,l);const e=z(s.name);if(!u.has(e)||t){u.set(e,l);}}
-if(!e||!s.blocks?.length)
-continue;const h=`${z(s.name)}.`;for(const f of s.blocks){if(!f||!I(f.kind)||!f.kind.startsWith(h))
-continue;if(p.has(f.kind))
-continue;const s=S(f.capabilities,{firstParty: false,forceTainted: n});if(!s)
-continue;const o=n||s.tainted===true;const i=ie(f,o,c);if(!i)
-continue;p.add(f.kind);const t=ae(l,{...f,capabilities: s},i,o);const e=m.get(f.kind);if(e&&e.signature===t)
-continue;if(e)
-y(f.kind);const u=new AbortController();const r={kind: f.kind,plugin: l,signature: t,title: f.title,ac: u,registered: false,hostCleanup: null};m.set(f.kind,r);const a={schemaVersion: 1,kind: f.kind,title: f.title,...(f.description!==undefined?{description: f.description}:{}),...(f.icon!==undefined?{icon: f.icon}:{}),capabilities: s,...(f.paramsSchema!==undefined?{paramsSchema: f.paramsSchema}:{})};if(i.mode==='frame'){k(r,{...a,mode: 'frame',entry: i.entry});}else if(i.specRef===undefined){k(r,{...a,mode: 'spec',spec: se({...f,capabilities: s},o)});}else{const t=i.specRef;const e=i.offer;const n={...f,capabilities: s};d.push(x(l,n,e,t,o,u.signal).then((e)=>{if(g||v!==b||u.signal.aborted)
-return;if(m.get(r.kind)!==r)
-return;if(!e){m.delete(r.kind);u.abort();w(`block ${r.kind}: failed to load verified declarative spec (${t})`);return}
-k(r,{...a,mode: 'spec',spec: e});}));}}}
-for(const e of[...m.keys()]){if(!p.has(e))
-y(e);}
-if(d.length>0){await Promise.all(d);}};const e=()=>{if(g)
-return;g=true;b+=1;for(const e of[...m.keys()])
-y(e);a.clear();u.clear();o.clear();};if(j.signal.aborted){e();}else{j.signal.addEventListener('abort',e,{once: true});}
-return Object.freeze({frameFactory: t,resolveFrameSrcUrl: l,registerSandboxedWidget(e,t){U(j.getRegistry(),e,t);},reconcileManifest: r,reconcileDisabled: n,managedBlockKinds: ()=>Object.freeze([...m.keys()].filter((k)=>m.get(k)?.registered)),getPluginRecord: (e)=>a.get(e)??u.get(z(e)),dispose: e});}
+function p(e){const t=(e??'').trim().replace(/\/+$/,'');if(!t)return'';if(/^[a-z][a-z0-9+.-]*:\/\//i.test(t)){try{const p=new URL(t).pathname.replace(/\/+$/,'');return p==='/'?'':p}catch{return''}}return t.startsWith('/')?t:`/${t}`}
+function v(n){if(!Array.isArray(n))return undefined;const t=[];for(const e of n){if(typeof e!=='string'||!Y.test(e)||i(e))return undefined;t.push(e)}return t.length>0?Object.freeze(t):undefined}
+function j(e){return e==='*'||e.endsWith(':*')}
+function O(t){if(typeof t!=='string'||t.length===0||t.length>98||i(t))return false;if(t==='*')return true;const e=t.endsWith(':*')?t.slice(0,-2):t;return(e.length>0&&e.length<=96&&e.split(/[:.]/).every(e=>e.length>0&&!i(e)&&!g.test(e)))}
+function S(o,u){if(o===undefined){return a({capabilities:[],...(u.forceTainted?{tainted:true}:{})})}if(!m(o)||A(o,W))return null;const i=o.capabilities;if(!Array.isArray(i))return null;if(o.tainted!==undefined&&typeof o.tainted!=='boolean')return null;const e=u.forceTainted||o.tainted===true;let t;if(o.reads!==undefined){if(!Array.isArray(o.reads)||!o.reads.every(O))return null;if(!u.firstParty&&o.reads.some(j))return null;t=[...o.reads]}let n;if(o.writes!==undefined){if(!Array.isArray(o.writes)||!o.writes.every(O))return null;if(!e){if(!u.firstParty&&o.writes.some(j))return null;n=[...o.writes]}}const r=[];for(const c of i){if(!w(c))return null;if(e&&!h(c))continue;if(!u.firstParty&&B.test(c))return null;r.push(c)}if(!u.firstParty){if(r.includes('state.read')&&(!t||t.length===0))return null;if(!e&&r.includes('state.write')&&(!n||n.length===0))return null}const s={capabilities:r,...(t&&t.length>0?{reads:t}:{}),...(!e&&n&&n.length>0?{writes:n}:{}),...(e?{tainted:true}:{})};return a(e?l(s):s)}
+function te(e,t,n){if(e.startsWith('imp.module@'))return false;if(n||t==='ring3b')return R(e);if(t==='ring2'||t==='ring3a'){return R(e)||e===y||e===x}return false}
+function ne(h,p){if(!m(h))return null;const e=h.paradigm;const t=h.min_version;const n=h.max_version;const i=h.offline;if(!_(e)||typeof t!=='number'||typeof n!=='number'||!Number.isSafeInteger(t)||!Number.isSafeInteger(n)||t<1||t>n||!ee(i)){return null}if(!p.firstParty&&!te(e,p.ring,p.tainted)){return null}if((e===y||e===x)&&i!=='online_only'){return null}let r;if(h.entry!==undefined){if(!T(h.entry))return null;r=h.entry}if(e===y&&!d(r))return null;let s;if(h.spec_ref!==undefined){if(!T(h.spec_ref)||N.test(h.spec_ref))return null;s=h.spec_ref}let o;if(h.resource_uri!==undefined){if(!$(h.resource_uri))return null;o=h.resource_uri}const u=h.required_features!==undefined?v(h.required_features):undefined;if(h.required_features!==undefined&&Array.isArray(h.required_features)&&h.required_features.length>0&&!u){return null}const a=h.optional_features!==undefined?v(h.optional_features):undefined;const f=h.catalog_ids!==undefined?v(h.catalog_ids):undefined;const l=h.display_modes!==undefined?v(h.display_modes):undefined;const c=h.size_slots!==undefined?v(h.size_slots):undefined;return Object.freeze({paradigm:e,minVersion:t,maxVersion:n,offline:i,...(r!==undefined?{entry:r}:{}),...(s!==undefined?{specRef:s}:{}),...(o!==undefined?{resourceUri:o}:{}),...(u?{requiredFeatures:u}:{}),...(a?{optionalFeatures:a}:{}),...(f?{catalogIds:f}:{}),...(l?{displayModes:l}:{}),...(c?{sizeSlots:c}:{})})}
+function ce(e,t,v){if(!Array.isArray(e)||!E(t))return Object.freeze([]);if(!v.firstParty&&(!v.ring||(v.ring!=='ring2'&&v.ring!=='ring3a'&&v.ring!=='ring3b'))){return Object.freeze([])}const d=`${z(t)}.`;const h=!v.firstParty&&(v.tainted===true||v.ring==='ring3b');const c=[];const p=new Set();for(const l of e){if(c.length>=C)break;if(!m(l))continue;const e=l.kind;const t=l.title;if(!I(e)||p.has(e))continue;if(!v.firstParty&&!e.startsWith(d))continue;if(typeof t!=='string'||!t.trim()||t.length>160||g.test(t))continue;const a=t.trim();let n;if(l.description!==undefined){if(typeof l.description!=='string'||l.description.length>512||g.test(l.description)){continue}const e=l.description.trim();if(e)n=e}let r;if(l.icon!==undefined){if(typeof l.icon!=='string'||l.icon.length>64||g.test(l.icon))continue;const e=l.icon.trim();if(e)r=e}let i;if(l.params_schema!==undefined){if(!m(l.params_schema)||b(l.params_schema))continue;const e=k(l.params_schema);if(!e)continue;i=Object.freeze(e)}const s=S(l.capabilities,{firstParty:v.firstParty,forceTainted:h});if(!s)continue;const f=h||s.tainted===true;const u=Array.isArray(l.representations)?l.representations:[];const o=[];for(const r of u){const e=ne(r,{firstParty:v.firstParty,...(v.ring?{ring:v.ring}:{}),tainted:f});if(e)o.push(e)}if(u.length>0&&o.length===0)continue;p.add(e);c.push(Object.freeze({kind:e,title:a,...(n!==undefined?{description:n}:{}),...(r!==undefined?{icon:r}:{}),capabilities:s,...(i!==undefined?{paramsSchema:i}:{}),representations:Object.freeze(o)}))}return Object.freeze(c)}
+function he(e){return e.map(b=>({kind:b.kind,title:b.title,...(b.description!==undefined?{description:b.description}:{}),...(b.icon!==undefined?{icon:b.icon}:{}),capabilities:{capabilities:[...b.capabilities.capabilities],...(b.capabilities.reads?{reads:[...b.capabilities.reads]}:{}),...(b.capabilities.writes?{writes:[...b.capabilities.writes]}:{}),...(b.capabilities.tainted!==undefined?{tainted:b.capabilities.tainted}:{})},...(b.paramsSchema!==undefined?{params_schema:b.paramsSchema}:{}),representations:b.representations.map(r=>({paradigm:r.paradigm,min_version:r.minVersion,max_version:r.maxVersion,offline:r.offline,...(r.entry!==undefined?{entry:r.entry}:{}),...(r.specRef!==undefined?{spec_ref:r.specRef}:{}),...(r.resourceUri!==undefined?{resource_uri:r.resourceUri}:{}),...(r.requiredFeatures?{required_features:[...r.requiredFeatures]}:{}),...(r.optionalFeatures?{optional_features:[...r.optionalFeatures]}:{}),...(r.catalogIds?{catalog_ids:[...r.catalogIds]}:{}),...(r.displayModes?{display_modes:[...r.displayModes]}:{}),...(r.sizeSlots?{size_slots:[...r.sizeSlots]}:{})}))}))}
+function pe(e,i,s=''){if(!i?.length||!E(e.name)||!q(e.sha16)||!e.blocks?.length){return Object.freeze([])}const n=new Set();const r=`${p(s)}/plugin-assets/${e.name}/${e.sha16}/`;for(const t of e.blocks){for(const e of t.representations){if(R(e.paradigm)&&e.specRef&&!N.test(e.specRef)){n.add(`${r}${e.specRef}`)}}}if(n.size===0)return Object.freeze([]);const t=[];for(const e of i){if(typeof e==='string'&&n.has(e)&&!t.includes(e))t.push(e)}return Object.freeze(t)}
+function re(n){const{kind:i,entry:s}=n;if(!I(i)){throw new f('E_INVALID_MANIFEST',`invalid frame block kind: ${String(i)}`)}const o=p(n.basePath);if(n.boundPlugin){const p=n.boundPlugin;if(p.tainted||p.ring==='ring3b'){throw new f('E_TAINT_BLOCKED',`${i}: tainted ${p.ring} plugin cannot mount frame`)}if(!E(p.name)||!q(p.sha16)||!d(s)){throw new f('E_INVALID_MANIFEST',`${i}: invalid plugin frame entry`)}return`${o}/plugin-assets/${p.name}/${p.sha16}/${s}`}if(typeof s==='string'&&s.startsWith('user-assets/')){const t=s.slice('user-assets/'.length);const e=t.indexOf('/');const n=e>0?t.slice(0,e):'';const r=e>0?t.slice(e+1):'';if(!q(n)||!d(r)){throw new f('E_INVALID_MANIFEST',`${i}: invalid user-assets frame entry`)}return`${o}/user-assets/${n}/${r}`}if(!d(s)){throw new f('E_INVALID_MANIFEST',`${i}: frame entry must be a confined relative .js/.mjs path`)}const t=i.slice(0,i.indexOf('.'));const e=n.pluginsByPrefix?.get(t);if(e){if(e.tainted||e.ring==='ring3b'){throw new f('E_TAINT_BLOCKED',`${i}: tainted ${e.ring} plugin cannot mount frame`)}if(!E(e.name)||!q(e.sha16)){throw new f('E_INVALID_MANIFEST',`${i}: invalid plugin sha16`)}return`${o}/plugin-assets/${e.name}/${e.sha16}/${s}`}if(t==='user'&&q(n.userAssetsSha16)){return`${o}/user-assets/${n.userAssetsSha16}/${s}`}throw new f('E_INVALID_MANIFEST',`${i}: unknown frame asset scope`)}
+function U(n,r,t){const e=t?.trust??'sandboxed';n.register(r,{...t,trust:e,allowFirstParty:false})}
+function ie(n,r,t){for(const e of n.representations){if(e.paradigm.startsWith('imp.module@'))continue;if(e.minVersion>1||e.maxVersion<1)continue;if(!r&&e.paradigm===y){if(t&&d(e.entry)){return{mode:'frame',offer:e,entry:e.entry}}continue}if(e.paradigm===s||e.paradigm===o){if(e.specRef!==undefined){if(t&&T(e.specRef)&&!N.test(e.specRef)){return{mode:'spec',offer:e,specRef:e.specRef}}continue}return{mode:'spec',offer:e}}}return null}
+function se(t,n){const e={kind:'empty',title:t.title,...(t.description?{description:t.description}:{})};return Object.freeze({schemaVersion:1,id:t.kind,title:t.title,capabilities:n?a(l({...t.capabilities,tainted:true})):t.capabilities,root:Object.freeze({id:'root',tag:'imp-state-card',props:Object.freeze(e)})})}
+function u(s,u,o){if(!m(s)||s.schemaVersion!==1||b(s))return null;if(!c(s.id))return null;if(s.title!==undefined&&typeof s.title!=='string')return null;const r=s.root;if(typeof r!=='string'&&!m(r))return null;const t=k(s);if(!t)return null;let n;if(t.capabilities!==undefined){const e=S(t.capabilities,{firstParty:false,forceTainted:o});if(!e)return null;n=e}else if(o){n=a(l({...u.capabilities,tainted:true}))}let e=t.commands;if(o&&Array.isArray(e)){e=e.filter(c=>{if(!m(c)||c.door!=='read')return false;if(m(c.op)&&Object.hasOwn(c.op,'call'))return false;const e=c.capabilities;return Array.isArray(e)&&e.every(k=>w(k)&&h(k))})}const i={...t,...(n!==undefined?{capabilities:n}:{}),...(e!==undefined?{commands:e}:{})};return Object.freeze(i)}
+function oe(s,o,u){if(!m(s)||s.v!==1||b(s))return null;const e=typeof s.title==='string'?s.title.trim():'';if(!e||e.length>160||g.test(e))return null;const t=typeof s.id==='string'&&c(s.id)?s.id:o.kind;const r=u||s.tainted===true||s.surface_tainted===true||s.surfaceTainted===true;let n=o.description??'';if(Array.isArray(s.atoms)){for(const t of s.atoms){if(m(t)&&typeof t.template==='string'){const e=t.template.trim();if(e&&!g.test(e)){n=e.slice(0,512);break}}}}const i=r?a(l({...o.capabilities,tainted:true})):o.capabilities;return Object.freeze({schemaVersion:1,id:t,title:e,capabilities:i,root:Object.freeze({id:'root',tag:'imp-state-card',props:Object.freeze({kind:'empty',title:e,...(n?{description:n}:{})})})})}
+function ue(r,e,t,n){if(r===s){return u(e,t,n)}if(r===o){if(m(e)&&e.schemaVersion===1){return u(e,t,n)}return oe(e,t,n)}return null}
+function ae(n,e,t,r){return JSON.stringify([n.name,n.sha16,n.ring,r,e.kind,e.title,e.description??'',e.icon??'',e.capabilities,e.paramsSchema??null,t.mode,t.offer.paradigm,t.mode==='frame'?t.entry:(t.specRef??'')])}
+function de(j){const a=new Map();const u=new Map();const m=new Map();const o=new Set();let g=false;let b=0;const w=e=>{j.onError?.(e)};const y=n=>{const e=m.get(n);if(!e)return;m.delete(n);const t=e.hostCleanup;e.hostCleanup=null;try{t?.()}catch{}e.ac.abort();if(e.registered){e.registered=false;try{j.getRegistry().unregister(n)}catch{}}};const l=(t,n)=>{const e=m.get(t);if(e&&o.has(e.plugin.name)){throw new f('E_UNKNOWN_WIDGET',`${t}: owning plugin is disabled`)}return re({kind:t,entry:n,...(j.basePath!==undefined?{basePath:j.basePath}:{}),...(e?{boundPlugin:e.plugin}:{}),pluginsByPrefix:u,...(j.userAssetsSha16!==undefined?{userAssetsSha16:j.userAssetsSha16}:{})})};const c=e=>m.get(e)?.title??j.getRegistry().get(e)?.manifest.title??e;const h=t=>{if(j.isOffline())return true;const e=t.state.sync?.peek();return Boolean(e&&(e.phase==='offline'||e.authRequired===true))};const t=(f,a)=>{if(g||a.signal.aborted||j.signal.aborted)return;const n=f.ownerDocument??j.document;const i=c(a.kind);if(h(a)){L();const e=n.createElement('imp-state-card');e.kind='offline';e.title=i;e.description=j.offlineDescription??X;e.dataset.frameOffline=a.kind;f.replaceChildren(e);a.signal.addEventListener('abort',()=>{e.remove()},{once:true});return}const o=l(a.kind,a.entry);const r=n.createElement(F);r.dataset.blockKind=a.kind;r.title=i;r.protocol='imp';r.maxHeight='fill';r.capabilities=a.capabilities();r.hostBridge=j.getBridge();r.srcUrl=o;const t=()=>{if(a.signal.aborted)return;r.capabilities=a.capabilities()};const e=globalThis.MutationObserver;const s=e?new e(()=>{t()}):null;s?.observe(f,{attributes:true,attributeFilter:['data-tainted']});r.addEventListener('imp-ready',()=>{if(a.signal.aborted)return;t();r.sendParams(a.params.peek())},{signal:a.signal});if(j.onFrameChord){const n=j.onFrameChord;r.addEventListener('imp-frame-chord',t=>{if(a.signal.aborted)return;const e=t.detail;if(e&&typeof e.chord==='string'){n(e,r)}},{signal:a.signal})}const u=a.params.subscribe(e=>{if(a.signal.aborted)return;t();r.sendParams(e)});a.signal.addEventListener('abort',()=>{u();s?.disconnect();r.remove()},{once:true});f.replaceChildren(r)};const k=(n,r)=>{if(g||j.signal.aborted||n.ac.signal.aborted)return;if(m.get(n.kind)!==n)return;const e=j.getRegistry();const t=e.get(n.kind);if(t&&t.trust==='first-party'){m.delete(n.kind);n.ac.abort();w(`block ${n.kind}: refused to shadow first-party widget`);return}try{U(e,r,{trust:'sandboxed',replace:true,signal:n.ac.signal});n.registered=true;const t=e.get(n.kind);if(t&&j.onBlockRegistered){const e=j.onBlockRegistered(n.kind,t,n.ac.signal);if(typeof e==='function')n.hostCleanup=e}}catch(e){m.delete(n.kind);n.ac.abort();w(`block ${n.kind}: ${e instanceof Error?e.message:String(e)}`)}};const x=async(t,s,o,r,u,i)=>{if(!q(t.sha16)||!T(r)||N.test(r)){return null}const e=`/plugin-assets/${t.name}/${t.sha16}/${r}`;const n=p(j.client.baseUrl)?e:`${p(j.basePath)}${e}`;try{const e=await j.client.fetch(n,{method:'GET',headers:{accept:'application/json'},signal:i});if(!e.ok||i.aborted)return null;const t=await e.json().catch(()=>null);if(i.aborted)return null;return ue(o.paradigm,t,s,u)}catch{return null}};const n=t=>{o.clear();for(const e of t){if(typeof e==='string'&&e.trim())o.add(e.trim())}if(o.size===0)return;for(const[t,e]of[...a]){if(o.has(t)){a.delete(t);if(u.get(z(e.name))===e){u.delete(z(e.name))}}}for(const[e,t]of[...m]){if(o.has(t.plugin.name))y(e)}};const r=async(e,t=[])=>{if(g||j.signal.aborted)return;const v=++b;o.clear();for(const e of t){if(typeof e==='string'&&e.trim())o.add(e.trim())}a.clear();u.clear();const p=new Set();const d=[];for(const s of e){if(!s||!E(s.name)||o.has(s.name))continue;const t=J(s);const e=!t&&Q(s);if(!t&&!e)continue;const r=s.ring;const i=t?'first-party':'sandboxed';const n=!t&&Z(s);const c=q(s.sha16);const l=Object.freeze({name:s.name,sha16:c?s.sha16:'',trust:i,ring:r,tainted:n});if(c&&!a.has(s.name)){a.set(s.name,l);const e=z(s.name);if(!u.has(e)||t){u.set(e,l)}}if(!e||!s.blocks?.length)continue;const h=`${z(s.name)}.`;for(const f of s.blocks){if(!f||!I(f.kind)||!f.kind.startsWith(h))continue;if(p.has(f.kind))continue;const s=S(f.capabilities,{firstParty:false,forceTainted:n});if(!s)continue;const o=n||s.tainted===true;const i=ie(f,o,c);if(!i)continue;p.add(f.kind);const t=ae(l,{...f,capabilities:s},i,o);const e=m.get(f.kind);if(e&&e.signature===t)continue;if(e)y(f.kind);const u=new AbortController();const r={kind:f.kind,plugin:l,signature:t,title:f.title,ac:u,registered:false,hostCleanup:null};m.set(f.kind,r);const a={schemaVersion:1,kind:f.kind,title:f.title,...(f.description!==undefined?{description:f.description}:{}),...(f.icon!==undefined?{icon:f.icon}:{}),capabilities:s,...(f.paramsSchema!==undefined?{paramsSchema:f.paramsSchema}:{})};if(i.mode==='frame'){k(r,{...a,mode:'frame',entry:i.entry})}else if(i.specRef===undefined){k(r,{...a,mode:'spec',spec:se({...f,capabilities:s},o)})}else{const t=i.specRef;const e=i.offer;const n={...f,capabilities:s};d.push(x(l,n,e,t,o,u.signal).then(e=>{if(g||v!==b||u.signal.aborted)return;if(m.get(r.kind)!==r)return;if(!e){m.delete(r.kind);u.abort();w(`block ${r.kind}: failed to load verified declarative spec (${t})`);return}k(r,{...a,mode:'spec',spec:e})}))}}}for(const e of[...m.keys()]){if(!p.has(e))y(e)}if(d.length>0){await Promise.all(d)}};const e=()=>{if(g)return;g=true;b+=1;for(const e of[...m.keys()])y(e);a.clear();u.clear();o.clear()};if(j.signal.aborted){e()}else{j.signal.addEventListener('abort',e,{once:true})}return Object.freeze({frameFactory:t,resolveFrameSrcUrl:l,registerSandboxedWidget(e,t){U(j.getRegistry(),e,t)},reconcileManifest:r,reconcileDisabled:n,managedBlockKinds:()=>Object.freeze([...m.keys()].filter(k=>m.get(k)?.registered)),getPluginRecord:e=>a.get(e)??u.get(z(e)),dispose:e})}
 export{fe as PARADIGM_MODULE_V1,y as PARADIGM_FRAME_V1,x as PARADIGM_MCP_APP,s as PARADIGM_DOC_V1,o as PARADIGM_VIEW_V1,e as PARADIGM_MARKDOWN_V1,t as PARADIGM_A2UI_V1,C as MAX_BLOCKS_PER_PLUGIN,le as isPluginTrustRing,q as isPluginSha16,E as isValidPluginIdent,z as pluginBlockPrefix,J as isFirstPartyPluginEntry,Q as isSandboxedPluginEntry,Z as isTaintedPluginEntry,R as isDeclarativeBlockParadigm,I as isValidBlockKind,T as isValidBlockRelPath,S as parseBlockCapabilityManifest,ce as parsePluginBlocks,he as serializePluginBlocksForCache,pe as filterSandboxedPrecacheUrls,re as resolveSandboxFrameSrcUrl,U as registerNonFirstPartyWidget,de as createWorkbenchFrameHost};

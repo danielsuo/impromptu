@@ -12,8 +12,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use impromptu_core::config::{find_unresolved_redacted, load_config_json, parse_config_str, render_config_toml, restore_redacted_secrets, save_config_json};
-use impromptu_core::redact::redact_json;
+use impromptu_core::config::{find_unresolved_redacted, load_config_json, parse_config_str, render_config_toml};
 use impromptu_skills::list_skills_snapshot_json;
 use impromptu_store::epoch_now_ms;
 use serde::Deserialize;
@@ -56,7 +55,7 @@ fn build_sources_and_summary(
     sources.push(json!({
         "id": act.store_id,
         "kind": "store",
-        "path": act.store_path.to_string_lossy().to_string(),
+        "path": impromptu_store::redact_store_path(&act.store_path),
         "loaded": true,
         "summary": format!("Active Store (generation {})", act.generation),
     }));
@@ -65,7 +64,7 @@ fn build_sources_and_summary(
             sources.push(json!({
                 "id": m.store_id,
                 "kind": "mounted_store",
-                "path": m.store_path.to_string_lossy().to_string(),
+                "path": impromptu_store::redact_store_path(&m.store_path),
                 "loaded": true,
                 "summary": "Mounted peer store",
             }));
@@ -115,7 +114,7 @@ fn build_sources_and_summary(
     let summary = json!({
         "active_store": act.store_id,
         "auth_configured": cfg.auth_token.is_some() || cfg.device_auth,
-        "mounted_stores": mounted.iter().map(|m| json!({ "store_id": m.store_id, "path": m.store_path.to_string_lossy() })).collect::<Vec<_>>(),
+        "mounted_stores": mounted.iter().map(|m| json!({ "store_id": m.store_id, "path": impromptu_store::redact_store_path(&m.store_path) })).collect::<Vec<_>>(),
         "models_count": models_cat.as_ref().map(|c| c.models.len()).unwrap_or(0),
         "default_model": models_cat.as_ref().and_then(|c| c.default_model.clone()),
         "skills_count": skills_count,
@@ -149,7 +148,7 @@ pub(crate) async fn handle_get_config(State(s): State<AppState>) -> Result<Respo
             Some(p) => load_config_json(p).map_err(ApiErr::bad)?,
             None => Value::Object(Map::new()),
         };
-        let redacted_disk = redact_json(&disk_val)
+        let redacted_disk = crate::config::redact_config_json(&disk_val)
             .as_object()
             .cloned()
             .unwrap_or_default();
@@ -164,7 +163,7 @@ pub(crate) async fn handle_get_config(State(s): State<AppState>) -> Result<Respo
             target.as_deref(),
             &cfg.plugin_roots,
         );
-        let diagnostics = crate::AgentServices::merge_diagnostics(&cfg.diagnostics, live_diags);
+        let diagnostics = crate::config::redact_diagnostics(crate::AgentServices::merge_diagnostics(&cfg.diagnostics, live_diags));
         Ok(json!({
             "ok": true,
             "config_path": target.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -238,19 +237,20 @@ pub(crate) async fn handle_post_config(
     let restart_keys = restart_required_keys();
     let plugin_schemas = s.plugin_host.config_schemas();
 
+    let (act, mounted) = (s.active.borrow().clone(), s.mounted.borrow().clone());
     if req.validate_only {
         let payload = blocking(move || -> Result<Value, ApiErr> {
             let existing = target_opt
                 .as_deref()
                 .and_then(|p| load_config_json(p).ok())
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let resolved = restore_redacted_secrets(&next_val, &existing);
+            let resolved = crate::config::restore_ui_config_secrets(&next_val, &existing, Some(&act.store_path), &mounted).map_err(ApiErr::bad)?;
             if let Some(bad_path) = find_unresolved_redacted(&resolved, "") {
                 return Err(ApiErr::bad(format!(
                     "unresolved [REDACTED] placeholder at '{bad_path}': enter a real value or remove the key"
                 )));
             }
-            let redacted = redact_json(&resolved);
+            let redacted = crate::config::redact_config_json(&resolved);
             let toml = render_config_toml(&redacted).map_err(ApiErr::bad)?;
             Ok(json!({
                 "ok": true,
@@ -268,12 +268,11 @@ pub(crate) async fn handle_post_config(
     }
 
     let target = target_opt.expect("checked non-None above");
-    let act = s.active.borrow().clone();
     let plugin_roots = s.cfg.plugin_roots.clone();
     let builtin_roots = s.cfg.builtin_plugin_roots.clone();
     let payload = blocking(move || -> Result<Value, ApiErr> {
         let existing = load_config_json(&target).unwrap_or_else(|_| Value::Object(Map::new()));
-        let saved = save_config_json(&target, &next_val, Some(&existing)).map_err(ApiErr::bad)?;
+        let saved = crate::config::save_ui_config_json(&target, &next_val, &existing, Some(&act.store_path), &mounted).map_err(ApiErr::bad)?;
         if let Err(e) = crate::plugins::seed_and_list_plugins_with_builtins(
             &act.store,
             Some(&target),
@@ -290,7 +289,7 @@ pub(crate) async fn handle_post_config(
         ) {
             eprintln!("[ui] sync_plugin_skills_to_store (/api/config): {e}");
         }
-        let redacted = redact_json(&saved);
+        let redacted = crate::config::redact_config_json(&saved);
         let toml = render_config_toml(&redacted).map_err(ApiErr::bad)?;
         let saved_at_ms = epoch_now_ms();
         let sections: Vec<String> = redacted

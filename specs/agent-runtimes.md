@@ -186,7 +186,7 @@ typed `unsupported_capability` if called when unadvertised.
 | Method / Notification | Direction | Capability Gate | Request -> Response |
 |---|---|---|---|
 | `agent_runtime/describe` | coord -> plugin | required | `{}` -> `AgentRuntimeDescriptor` (`runtime_id`, `display_name`, `binary`, `version`, `capabilities`, `default_presets`, `runtime_config_schema`) |
-| `agent_runtime/auth_status` | coord -> plugin | required | `{ account_id? }` -> `AgentAuthStatus` (`authenticated`, `mode`, `account_id?`, `plan?`, `bucket_keys`, `message?`; shared with `[setup.auth].probe_rpc`) |
+| `agent_runtime/auth_status` | coord -> plugin | required | `{ account_id? }` -> `AgentAuthStatus` (`authenticated`, `mode`, `credential_mode`, `cli_authenticated`, `api_key_present`, `api_key_source?`, `account_id?`, `plan?`, `bucket_keys`, `presets?`, `message?`; shared with `[setup.auth].probe_rpc`) |
 | `agent_runtime/auth_login` | coord -> plugin | `caps.auth_login` | `{ mode: "browser" \| "device_code", account_id? }` -> `AgentAuthLoginChallenge` (`status`, `verification_url?`, `user_code?`, `expires_at_ms?`) |
 | `agent_runtime/catalog` | coord -> plugin | required | `{ account_id? }` -> `impromptu_models::wire::CatalogDelta` (available models + `effective_bucket_keys`) |
 | `agent_runtime/quota` | coord -> plugin | `caps.quota_probe` | `{ account_id? }` -> `{ profiles: Vec<QuotaProfile>, snapshots: Vec<QuotaSnapshot> }` |
@@ -672,10 +672,16 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
    `should_scrub_env_var` / `scrub_child_env` (`core/src/child.rs:416,431`),
    and inject only declared, granted `[[setup.secrets]]`
    (`specs/plugin-setup.md` §3).
-   - `codex`: pools one `codex app-server` per `(account_instance,
-     sandbox_root)` multiplexing threads; `auth_mode = "overlay"` isolates
-     `auth.json` + `auth.lock` per account while pinning `CODEX_SQLITE_HOME` to
-     the shared root to prevent SQLite WAL divergence.
+   - `codex`: pools one `codex app-server` per `(binary, extra_args, auth_mode,
+     credential_mode, api_key_fp8, account_slot, sandbox_mode, codex_home)`
+     multiplexing threads so `cli_login` and `api_key` profiles (and rotated
+     keys) never cross-contaminate `OPENAI_API_KEY` or quota buckets;
+     `auth_mode = "overlay"` isolates `auth.json` + `auth.lock` per account
+     while pinning `CODEX_SQLITE_HOME` to the shared root to prevent SQLite WAL
+     divergence, `api_key` sessions run inside a separate `0700`
+     `codex-apikey/<slot>-<fp8>` `CODEX_HOME` (never reusing cached `~/.codex`
+     OAuth), and `credential_mode = "cli_login"` fails closed when combined with
+     `auth_mode = "isolated"`.
    - `claude`: keeps one persistent `stream-json` child per active session,
      reaps after `idle_ttl_ms` (default `600_000` ms), transparently resumes via
      `--resume <native_session_id>` on next prompt/cron/swarm/quota-reset wake,
@@ -778,6 +784,46 @@ canonical buckets:
    `window_duration_mins * 60_000` and `reset_at_ms = resets_at * 1000`), and
    emit `CapabilityValue::Unavailable` when a runtime does not report static
    ceilings (never fabricated zeros; `specs/model-usage-quota.md` §3).
+
+### 6.3 Dual-Track CLI-Login vs. API-Key Isolation (`credential_mode`)
+
+CLI subscription logins and metered API keys coexist independently across OSS
+runtimes (`claude`, `codex`, `acp`) via a single shared selector in
+`plugins/agents/src/usage_bridge.rs` (`ApiKeySource`, `RuntimeCredentialMode`,
+`EffectiveCredentialMode`, `select_effective_credential`). `ScopedSecretEnv`
+slots prefixed with `env:` (and standalone process env) classify as
+`environment`; explicit `SecretStore` slots (`plugin:*`, `global/*`) classify as
+`stored`. `credential_mode` defaults to `"auto"`, reloads live via
+`plugin/config_reload` (rejecting invalid enum values fail-closed), and may be
+overridden per agent in `[agents.<id>].runtime_config.credential_mode` so
+subscription and API-key profiles run concurrently with isolated child envs and
+distinct `effective_bucket_key`s:
+
+- **`"auto"`:** prefers a `stored` `SecretStore` key, then an active CLI login,
+  and finally an ambient `environment` API key only when the CLI is signed out
+  (so an exported shell key never silently overrides an active subscription).
+- **`"cli_login"`** (plus backward-compatible `"subscription"` in `acp`):
+  strictly scrubs declared API-key env vars (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY`, `META_API_KEY`) even when stored or listed
+  in `env_passthrough`, never invokes ACP `api_key_auth_method`, and binds
+  `*:sub:*` buckets. `claude` and `codex` fail closed with actionable login
+  guidance when no active CLI login exists (`codex` also rejects
+  `auth_mode = "isolated"`).
+- **`"api_key"`:** requires and injects a real declared API key via
+  `ScopedSecretEnv` (`<provider>:api_key:<key_fp8>:<scope>`); `api_key_fp8`
+  alone never satisfies auth. Missing or revoked keys fail closed on
+  `open_session` without falling back to cached personal CLI OAuth.
+- **Independent dual-auth status & key sharing:** `agent_runtime/auth_status`
+  reports `cli_authenticated`, `api_key_present`, `api_key_source`,
+  `credential_mode`, and active `mode` independently. `acp` (also via
+  `acp/setup_status`) probes `gemini`, `opencode`, `muse`, and `agy` within
+  `<= 3s` with scrubbed env, `DISPLAY`/`WAYLAND_DISPLAY`/`BROWSER` unset,
+  `NO_BROWSER=1`, explicit `HOME`/`XDG_*`, and zero raw token reads/retention
+  (returning per-preset `cli_authenticated`, `present_secret_keys`,
+  `api_key_source`, `login_cmd`, and `mode`). `plugins/gemini` is API-only (no
+  CLI login track); global API keys declare symmetric `shared_with`
+  (`claude` <-> `acp`, `codex` <-> `acp`, `gemini` <-> `acp`, plus `models`)
+  gated on explicit `OneWay` grants (`specs/plugin-setup.md` §3).
 
 ## 7. Wave 1 Roster & Protocol Matrix
 

@@ -60,8 +60,9 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/code_block.ts` (`<imp-code-block>`),
     `ui/components/diff_view.ts` (`<imp-diff-view>`), `ui/components/badge.ts`
     (`<imp-badge>`), `ui/components/chip.ts` (`<imp-chip>`),
-    `ui/components/icon.ts` (`<imp-icon>`), `ui/components/avatar.ts`
-    (`<imp-avatar>`), `ui/components/kbd.ts` (`<imp-kbd>`),
+    `ui/components/icon.ts` (`<imp-icon>`), `ui/components/dial_helpers.ts`,
+    `ui/components/avatar.ts` (`<imp-avatar>`), `ui/components/kbd.ts`
+    (`<imp-kbd>`),
     `ui/components/callout.ts` (`<imp-callout>`), `ui/components/state_card.ts`
     (`<imp-state-card>`), `ui/components/error_boundary.ts`
     (`<imp-error-boundary>`), `ui/components/confirm_gate.ts`

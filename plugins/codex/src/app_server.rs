@@ -2,10 +2,17 @@
 //! supervision, scrubbed environment + scoped secret injection, exponential restart backoff,
 //! non-blocking request-ID and `(thread_id, turn_id)` correlation, and [`AgentRuntime`] driver.
 
+use crate::auth::{
+    bucket_key_list, build_codex_auth_status, default_process_host_salt, missing_api_key_error,
+    missing_cli_login_error, CodexCliProbe, PoolKey, AUTH_PROBE_TIMEOUT_MS,
+    DECLARED_CHILD_SECRET_ENVS,
+};
+pub use crate::auth::{CodexAuthStatus, CodexCredentials};
 use crate::config::{
-    build_app_server_args, codex_config_schema, default_codex_preset, prepare_codex_home_env,
-    CodexAuthMode, CodexHomeEnv, CodexReasoningEffort, CodexRuntimeConfig, CodexSandboxMode,
-    MCP_BEARER_TOKEN_ENV, OPENAI_API_KEY_ENV,
+    build_app_server_args, cli_login_isolated_conflict_error, codex_config_schema,
+    default_codex_preset, effective_auth_mode, prepare_api_key_codex_home_env,
+    prepare_codex_home_env, CodexAuthMode, CodexCredentialMode, CodexHomeEnv, CodexReasoningEffort,
+    CodexRuntimeConfig, OPENAI_API_KEY_ENV,
 };
 use crate::protocol::{
     build_initialize_params, build_thread_fork_params, build_thread_resume_params,
@@ -24,12 +31,11 @@ use crate::protocol::{
     NOTIFY_TOKEN_USAGE_UPDATED, NOTIFY_TURN_COMPLETED, NOTIFY_TURN_STARTED,
 };
 use crate::usage::{
-    build_session_usage_event, build_turn_usage_report, codex_effective_bucket_keys,
-    derive_openai_key_fp8, diff_cumulative_token_usage, map_rate_limits_to_quota,
-    normalize_account_slug, parse_codex_account, parse_codex_rate_limits, parse_codex_token_usage,
-    resolve_codex_credential, CodexAccountInfo, CodexAuthKind, CodexRateLimitsEnvelope,
-    CredentialResolveInput, ParsedCodexTokenUsage, TurnUsageInput, CODEX_RUNTIME_ID,
-    OPENAI_PROVIDER_FAMILY,
+    build_session_usage_event, build_turn_usage_report, diff_cumulative_token_usage,
+    map_rate_limits_to_quota, parse_codex_account, parse_codex_rate_limits,
+    parse_codex_token_usage, resolve_codex_credential, CodexAccountInfo, CodexAuthKind,
+    CodexRateLimitsEnvelope, CredentialResolveInput, ParsedCodexTokenUsage, TurnUsageInput,
+    CODEX_RUNTIME_ID, OPENAI_PROVIDER_FAMILY,
 };
 use async_trait::async_trait;
 use impromptu_agents::wire::{
@@ -38,21 +44,15 @@ use impromptu_agents::wire::{
     QuotaSnapshot, RuntimeSessionHandle, RuntimeUsageSnapshot, SessionCheckpoint, SessionIsolation,
     SessionOpenMode, SteerInput, TurnFailure, TurnInput, UsageContextTier,
 };
-use impromptu_agents::{AgentEventSink, AgentRuntime};
+use impromptu_agents::{AgentEventSink, AgentRuntime, ApiKeySource, EffectiveCredentialMode};
 use impromptu_core::child::{
     inject_scoped_std_child_env, scrub_std_child_env, ChildProcessGroup, ChildStdio,
-    ScopedSecretEnv,
 };
 use impromptu_core::lock_or_recover;
-use impromptu_core::redact::{redact_json, redact_secrets, register_secret_literal};
 use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcId};
 use impromptu_store::epoch_now_ms;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -136,240 +136,6 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
-/// Scoped, post-scrub credentials for `codex app-server` child processes.
-///
-/// Never serialized, never passed in `argv`, and redacted from `Debug` and all emitted strings.
-#[derive(Clone, Default)]
-pub struct CodexCredentials {
-    openai_api_key: Option<ScopedSecretEnv>,
-    api_key_fp8: Option<String>,
-    api_key_scope: Option<String>,
-    mcp_bearer_token: Option<ScopedSecretEnv>,
-}
-
-const SLOT_OPENAI_API_KEY_PREFIX: &str = "plugins.codex.OPENAI_API_KEY";
-const SLOT_MCP_BEARER_TOKEN_PREFIX: &str = "plugins.codex.IMPROMPTU_MCP_BEARER_TOKEN";
-const DECLARED_CHILD_SECRET_ENVS: &[&str] = &[OPENAI_API_KEY_ENV, MCP_BEARER_TOKEN_ENV];
-
-fn secret_slot(prefix: &str, value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    format!("{prefix}.{}", hex::encode(&digest[..4]))
-}
-
-impl fmt::Debug for CodexCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CodexCredentials")
-            .field("has_openai_api_key", &self.openai_api_key.is_some())
-            .field("api_key_fp8", &self.api_key_fp8)
-            .field("api_key_scope", &self.api_key_scope)
-            .field("has_mcp_bearer_token", &self.mcp_bearer_token.is_some())
-            .finish()
-    }
-}
-
-impl CodexCredentials {
-    /// Reads `OPENAI_API_KEY` from process env (if set) into a zeroizing [`ScopedSecretEnv`],
-    /// registers its exact literal with `core::redact`, and derives its irreversible `key_fp8`.
-    pub fn from_process_env() -> Self {
-        let mut creds = Self::default();
-        if let Ok(mut raw) = std::env::var(OPENAI_API_KEY_ENV) {
-            creds.apply_openai_api_key(&raw);
-            raw.clear();
-        }
-        if let Ok(mut raw) = std::env::var(MCP_BEARER_TOKEN_ENV) {
-            creds.apply_mcp_bearer_token(&raw);
-            raw.clear();
-        }
-        creds
-    }
-
-    /// Resolves declared `codex` credentials strictly from `SecretStore` [`ScopedSecretEnv`]s.
-    pub fn from_scoped_secrets(scoped_secrets: &[ScopedSecretEnv]) -> Self {
-        let mut creds = Self::default();
-        for s in scoped_secrets {
-            match s.env_var() {
-                OPENAI_API_KEY_ENV => creds.apply_openai_api_key(s.expose_secret()),
-                MCP_BEARER_TOKEN_ENV => creds.apply_mcp_bearer_token(s.expose_secret()),
-                _ => {}
-            }
-        }
-        creds
-    }
-
-    fn apply_openai_api_key(&mut self, raw: &str) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let salt = default_process_host_salt();
-        let slot = secret_slot(SLOT_OPENAI_API_KEY_PREFIX, trimmed);
-        if let (Ok(fp), Ok(scoped)) = (
-            derive_openai_key_fp8(&salt, trimmed),
-            ScopedSecretEnv::new(&slot, OPENAI_API_KEY_ENV, trimmed),
-        ) {
-            register_secret_literal(&slot, trimmed);
-            self.openai_api_key = Some(scoped);
-            self.api_key_fp8 = Some(fp);
-        }
-    }
-
-    fn apply_mcp_bearer_token(&mut self, raw: &str) {
-        let trimmed = raw.trim();
-        let slot = secret_slot(SLOT_MCP_BEARER_TOKEN_PREFIX, trimmed);
-        if let Ok(scoped) = ScopedSecretEnv::new(&slot, MCP_BEARER_TOKEN_ENV, trimmed) {
-            register_secret_literal(&slot, trimmed);
-            self.mcp_bearer_token = Some(scoped);
-        }
-    }
-
-    /// Configures an `OPENAI_API_KEY` with an explicit host salt so `key_fp8` merges identically
-    /// with native `imp` and `plugins/agents::UsageBridge`.
-    pub fn with_openai_api_key(
-        host_salt: &[u8],
-        api_key: impl Into<String>,
-        scope: Option<String>,
-    ) -> Result<Self, String> {
-        let raw = api_key.into();
-        let trimmed = raw.trim();
-        let fp = derive_openai_key_fp8(host_salt, trimmed)?;
-        let slot = secret_slot(SLOT_OPENAI_API_KEY_PREFIX, trimmed);
-        let scoped = ScopedSecretEnv::new(&slot, OPENAI_API_KEY_ENV, trimmed)?;
-        register_secret_literal(&slot, trimmed);
-        Ok(Self {
-            openai_api_key: Some(scoped),
-            api_key_fp8: Some(fp),
-            api_key_scope: scope,
-            mcp_bearer_token: None,
-        })
-    }
-
-    pub fn with_mcp_bearer_token(mut self, token: impl Into<String>) -> Self {
-        let raw = token.into();
-        let trimmed = raw.trim();
-        let slot = secret_slot(SLOT_MCP_BEARER_TOKEN_PREFIX, trimmed);
-        if let Ok(scoped) = ScopedSecretEnv::new(&slot, MCP_BEARER_TOKEN_ENV, trimmed) {
-            register_secret_literal(&slot, trimmed);
-            self.mcp_bearer_token = Some(scoped);
-        } else {
-            self.mcp_bearer_token = None;
-        }
-        self
-    }
-
-    pub fn api_key_fp8(&self) -> Option<&str> {
-        self.api_key_fp8.as_deref()
-    }
-
-    pub fn api_key_scope(&self) -> Option<&str> {
-        self.api_key_scope.as_deref()
-    }
-
-    fn scoped_env_entries(&self) -> Vec<ScopedSecretEnv> {
-        [&self.openai_api_key, &self.mcp_bearer_token]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    fn scrub_str(&self, input: &str) -> String {
-        redact_secrets(input)
-    }
-
-    fn scrub_event(&self, event: AgentEvent) -> AgentEvent {
-        let Ok(val) = serde_json::to_value(&event) else {
-            return event;
-        };
-        let redacted = redact_json(&val);
-        if redacted == val {
-            return event;
-        }
-        serde_json::from_value(redacted).unwrap_or(event)
-    }
-}
-
-fn default_process_host_salt() -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(b"impromptu:codex_default_host_salt:v1:");
-    if let Ok(home) = std::env::var("HOME") {
-        h.update(home.as_bytes());
-    }
-    h.finalize().to_vec()
-}
-
-/// Non-interactive auth status response exposed via `agent_runtime/auth_status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CodexAuthStatus {
-    pub authenticated: bool,
-    pub mode: CodexAuthKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bucket_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// Pool key partitioning supervised `codex app-server` processes by `(binary, args, auth_mode,
-/// account_slot, sandbox_mode, codex_home)` so compatible threads multiplex one warm server while
-/// separate accounts or isolated sandboxes stay strictly partitioned.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PoolKey {
-    binary: String,
-    extra_args: Vec<String>,
-    auth_mode: String,
-    account_slot: String,
-    sandbox_mode: String,
-    codex_home: Option<String>,
-}
-
-impl PoolKey {
-    fn from_session(
-        cfg: &CodexRuntimeConfig,
-        isolation: SessionIsolation,
-        account_id: Option<&str>,
-        session_id: &str,
-    ) -> Self {
-        let effective_auth = match (cfg.auth_mode, isolation) {
-            (CodexAuthMode::Inherit, SessionIsolation::Sandbox) => CodexAuthMode::Isolated,
-            (mode, _) => mode,
-        };
-        let account_slot = match effective_auth {
-            CodexAuthMode::Inherit => account_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(normalize_account_slug)
-                .unwrap_or_else(|| "default".into()),
-            CodexAuthMode::Overlay => account_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(normalize_account_slug)
-                .unwrap_or_else(|| "default".into()),
-            CodexAuthMode::Isolated => account_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(normalize_account_slug)
-                .unwrap_or_else(|| normalize_account_slug(session_id)),
-        };
-        Self {
-            binary: cfg.effective_binary().to_string(),
-            extra_args: cfg.extra_args.clone(),
-            auth_mode: effective_auth.as_str().to_string(),
-            account_slot,
-            sandbox_mode: match cfg.sandbox_mode {
-                CodexSandboxMode::ReadOnly => "read-only",
-                CodexSandboxMode::WorkspaceWrite => "workspace-write",
-                CodexSandboxMode::DangerFullAccess => "danger-full-access",
-            }
-            .to_string(),
-            codex_home: cfg.codex_home.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 struct BackoffState {
     consecutive_failures: u32,
@@ -441,6 +207,7 @@ type PendingCallMap = Mutex<HashMap<RpcId, oneshot::Sender<Result<Value, RpcErro
 struct AppServerConn {
     conn_id: u64,
     key: PoolKey,
+    api_key_scope: Option<String>,
     pid: u32,
     alive: AtomicBool,
     next_rpc_id: AtomicU64,
@@ -783,7 +550,6 @@ impl RuntimeShared {
         conn: &AppServerConn,
         session_account_id: Option<&str>,
     ) -> Result<(CredentialBinding, Vec<QuotaProfile>, Vec<QuotaSnapshot>), String> {
-        let creds = self.credentials();
         let acct_state = lock_or_recover(&conn.account_state).clone();
         let plan_hint = acct_state
             .rate_limits
@@ -791,9 +557,18 @@ impl RuntimeShared {
             .and_then(|r| r.plan_type.as_deref());
 
         let host_salt = default_process_host_salt();
+        let (cred_mode, api_key_fp8, api_key_scope) = match conn.key.credential_mode {
+            EffectiveCredentialMode::ApiKey => (
+                CodexCredentialMode::ApiKey,
+                conn.key.api_key_fp8.as_deref(),
+                conn.api_key_scope.as_deref(),
+            ),
+            EffectiveCredentialMode::CliLogin => (CodexCredentialMode::CliLogin, None, None),
+        };
         let base_cred = resolve_codex_credential(&CredentialResolveInput {
-            api_key_fp8: creds.api_key_fp8(),
-            api_key_scope: creds.api_key_scope(),
+            credential_mode: cred_mode,
+            api_key_fp8,
+            api_key_scope,
             managed_key_salt: Some(&host_salt),
             account: acct_state.account.as_ref(),
             session_account_id,
@@ -893,7 +668,24 @@ impl RuntimeShared {
         let home_slot = (!key.account_slot.is_empty())
             .then_some(key.account_slot.as_str())
             .or(account_id);
-        let home_env = prepare_codex_home_env(cfg, isolation, home_slot, &self.runtime_root)?;
+        let home_env = match key.credential_mode {
+            EffectiveCredentialMode::ApiKey => {
+                let fp = key
+                    .api_key_fp8
+                    .as_deref()
+                    .ok_or_else(missing_api_key_error)?;
+                prepare_api_key_codex_home_env(
+                    cfg,
+                    isolation,
+                    home_slot.unwrap_or("default"),
+                    fp,
+                    &self.runtime_root,
+                )?
+            }
+            EffectiveCredentialMode::CliLogin => {
+                prepare_codex_home_env(cfg, isolation, home_slot, &self.runtime_root)?
+            }
+        };
         match self.spawn_and_initialize(key.clone(), cfg, &home_env).await {
             Ok(conn) => {
                 lock_or_recover(&self.backoff)
@@ -920,13 +712,22 @@ impl RuntimeShared {
         home_env: &CodexHomeEnv,
     ) -> Result<Arc<AppServerConn>, String> {
         let creds = self.credentials();
+        if key.credential_mode == EffectiveCredentialMode::ApiKey
+            && creds.api_key_fp8() != key.api_key_fp8.as_deref()
+        {
+            return Err(missing_api_key_error());
+        }
+        let scoped_secrets = creds.scoped_env_entries_for(key.credential_mode)?;
+        let api_key_scope = (key.credential_mode == EffectiveCredentialMode::ApiKey)
+            .then(|| creds.api_key_scope().map(str::to_string))
+            .flatten();
         let args = build_app_server_args(cfg);
         let mut cmd = Command::new(cfg.effective_binary());
         cmd.args(&args);
         // Scrub all inherited sensitive env vars first, then inject only declared scoped secrets
-        // (and register exact literals with core::redact).
+        // permitted by `key.credential_mode` (never `OPENAI_API_KEY` on `cli_login` servers).
         scrub_std_child_env(&mut cmd, &[]);
-        let scoped_secrets = creds.scoped_env_entries();
+        cmd.env_remove(OPENAI_API_KEY_ENV);
         if !scoped_secrets.is_empty() {
             inject_scoped_std_child_env(&mut cmd, DECLARED_CHILD_SECRET_ENVS, &scoped_secrets)
                 .map_err(|e| creds.scrub_str(&e))?;
@@ -968,6 +769,7 @@ impl RuntimeShared {
         let conn = Arc::new(AppServerConn {
             conn_id,
             key,
+            api_key_scope,
             pid,
             alive: AtomicBool::new(true),
             next_rpc_id: AtomicU64::new(1),
@@ -1785,36 +1587,47 @@ impl CodexRuntime {
         self.shared.total_spawns.load(Ordering::Relaxed)
     }
 
-    /// Probes Codex authentication status without launching an interactive browser or writing to
-    /// `~/.codex/config.toml`.
-    pub async fn auth_status(&self, account_id: Option<&str>) -> Result<CodexAuthStatus, String> {
-        let cfg = self.shared.default_config();
-        let creds = self.shared.credentials();
-        let key = PoolKey::from_session(&cfg, SessionIsolation::Shared, account_id, "auth-probe");
-
-        if let Some(fp) = creds.api_key_fp8() {
-            let binding = CredentialBinding::ApiKey {
-                key_fp8: fp.to_string(),
-                scope: creds.api_key_scope().map(str::to_string),
-            };
-            let (primary, mut secondary) = codex_effective_bucket_keys(&binding)?;
-            let mut bucket_keys = vec![primary];
-            bucket_keys.append(&mut secondary);
-            return Ok(CodexAuthStatus {
-                authenticated: true,
-                mode: CodexAuthKind::ApiKey,
-                account_id: None,
-                plan_tier: None,
-                bucket_keys,
-                message: None,
-            });
+    async fn probe_cli_login(
+        &self,
+        cfg: &CodexRuntimeConfig,
+        isolation: SessionIsolation,
+        account_id: Option<&str>,
+        session_id: &str,
+    ) -> (Option<Arc<AppServerConn>>, CodexCliProbe) {
+        if effective_auth_mode(cfg.auth_mode, isolation) == CodexAuthMode::Isolated {
+            return (
+                None,
+                CodexCliProbe {
+                    detail: Some(cli_login_isolated_conflict_error()),
+                    ..Default::default()
+                },
+            );
         }
-
-        let conn = self
+        let key = PoolKey::from_session(
+            cfg,
+            isolation,
+            account_id,
+            session_id,
+            EffectiveCredentialMode::CliLogin,
+            None,
+        );
+        let conn = match self
             .shared
-            .get_or_spawn_conn(key, &cfg, SessionIsolation::Shared, account_id)
-            .await?;
-        let timeout = Duration::from_millis(cfg.request_timeout_ms.min(5_000));
+            .get_or_spawn_conn(key, cfg, isolation, account_id)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    None,
+                    CodexCliProbe {
+                        detail: Some(self.shared.credentials().scrub_str(&err)),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let timeout = Duration::from_millis(cfg.request_timeout_ms.min(AUTH_PROBE_TIMEOUT_MS));
         if let Ok(val) = conn
             .call(
                 METHOD_CODEX_ACCOUNT_READ,
@@ -1829,34 +1642,92 @@ impl CodexRuntime {
             .account
             .clone()
             .unwrap_or_default();
-        if acct.kind == CodexAuthKind::Unauthenticated {
-            return Ok(CodexAuthStatus {
-                authenticated: false,
-                mode: CodexAuthKind::Unauthenticated,
-                account_id: None,
-                plan_tier: None,
-                bucket_keys: Vec::new(),
-                message: Some(
-                    "Not signed in to Codex; run `codex login` or configure OPENAI_API_KEY.".into(),
-                ),
-            });
+        if acct.kind != CodexAuthKind::Chatgpt {
+            let detail = match acct.kind {
+                CodexAuthKind::ApiKey => {
+                    Some("Codex reported a cached API key rather than a ChatGPT CLI login".into())
+                }
+                _ => None,
+            };
+            return (
+                Some(conn),
+                CodexCliProbe {
+                    detail,
+                    ..Default::default()
+                },
+            );
         }
-        let (binding, _, _) = self.shared.resolve_session_quota(&conn, account_id)?;
-        let (primary, mut secondary) = codex_effective_bucket_keys(&binding)?;
-        let mut bucket_keys = vec![primary];
-        bucket_keys.append(&mut secondary);
-        let resolved_acct = match &binding {
-            CredentialBinding::Subscription { account_id, .. } => Some(account_id.clone()),
-            _ => acct.account_slug,
+        let (resolved_acct, bucket_keys) = match self
+            .shared
+            .resolve_session_quota(&conn, account_id)
+        {
+            Ok((binding, _, _)) => {
+                let id = match &binding {
+                    CredentialBinding::Subscription { account_id, .. } => Some(account_id.clone()),
+                    _ => acct.account_slug,
+                };
+                (id, bucket_key_list(&binding).unwrap_or_default())
+            }
+            Err(_) => (acct.account_slug, Vec::new()),
         };
-        Ok(CodexAuthStatus {
-            authenticated: true,
-            mode: acct.kind,
-            account_id: resolved_acct,
-            plan_tier: acct.plan_tier,
-            bucket_keys,
-            message: None,
-        })
+        (
+            Some(conn),
+            CodexCliProbe {
+                authenticated: true,
+                account_id: resolved_acct,
+                plan_tier: acct.plan_tier,
+                bucket_keys,
+                detail: None,
+            },
+        )
+    }
+
+    async fn acquire_api_key_conn(
+        &self,
+        cfg: &CodexRuntimeConfig,
+        isolation: SessionIsolation,
+        account_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<Arc<AppServerConn>, String> {
+        let creds = self.shared.credentials();
+        if !creds.has_openai_api_key() {
+            return Err(missing_api_key_error());
+        }
+        let fp = creds.api_key_fp8().ok_or_else(missing_api_key_error)?;
+        let key = PoolKey::from_session(
+            cfg,
+            isolation,
+            account_id,
+            session_id,
+            EffectiveCredentialMode::ApiKey,
+            Some(fp),
+        );
+        let conn = self
+            .shared
+            .get_or_spawn_conn(key, cfg, isolation, account_id)
+            .await?;
+        let is_chatgpt = lock_or_recover(&conn.account_state)
+            .account
+            .as_ref()
+            .is_some_and(|a| a.kind == CodexAuthKind::Chatgpt);
+        if is_chatgpt && cfg.credential_mode == CodexCredentialMode::ApiKey {
+            return Err(format!(
+                "Codex credential_mode = \"api_key\" refused session because app-server reported \
+                 cached ChatGPT CLI auth instead of {OPENAI_API_KEY_ENV}"
+            ));
+        }
+        Ok(conn)
+    }
+
+    /// Probes Codex CLI-login and API-key authentication status independently without launching
+    /// an interactive browser or writing to `~/.codex/config.toml`.
+    pub async fn auth_status(&self, account_id: Option<&str>) -> Result<CodexAuthStatus, String> {
+        let cfg = self.shared.default_config();
+        let creds = self.shared.credentials();
+        let (_, cli) = self
+            .probe_cli_login(&cfg, SessionIsolation::Shared, account_id, "auth-probe")
+            .await;
+        build_codex_auth_status(cfg.credential_mode, &creds, cli)
     }
 
     /// Gracefully shuts down and reaps every pooled `codex app-server` process group, failing
@@ -2026,12 +1897,56 @@ impl AgentRuntime for CodexRuntime {
             }
         };
 
-        let pool_key =
-            PoolKey::from_session(&cfg, spec.isolation, spec.account_id.as_deref(), session_id);
-        let conn = self
-            .shared
-            .get_or_spawn_conn(pool_key, &cfg, spec.isolation, spec.account_id.as_deref())
-            .await?;
+        let acct_ref = spec.account_id.as_deref();
+        let conn = match cfg.credential_mode {
+            CodexCredentialMode::ApiKey => {
+                self.acquire_api_key_conn(&cfg, spec.isolation, acct_ref, session_id)
+                    .await?
+            }
+            CodexCredentialMode::CliLogin => {
+                if effective_auth_mode(cfg.auth_mode, spec.isolation) == CodexAuthMode::Isolated {
+                    return Err(cli_login_isolated_conflict_error());
+                }
+                let (maybe_conn, cli) = self
+                    .probe_cli_login(&cfg, spec.isolation, acct_ref, session_id)
+                    .await;
+                match maybe_conn {
+                    Some(c) if cli.authenticated => c,
+                    _ => return Err(missing_cli_login_error(cli.detail.as_deref())),
+                }
+            }
+            CodexCredentialMode::Auto => match self.shared.credentials().api_key_source() {
+                Some(ApiKeySource::Stored) => {
+                    self.acquire_api_key_conn(&cfg, spec.isolation, acct_ref, session_id)
+                        .await?
+                }
+                Some(ApiKeySource::Environment) => {
+                    let (maybe_conn, cli) = self
+                        .probe_cli_login(&cfg, spec.isolation, acct_ref, session_id)
+                        .await;
+                    match maybe_conn {
+                        Some(c) if cli.authenticated => c,
+                        _ => {
+                            self.acquire_api_key_conn(&cfg, spec.isolation, acct_ref, session_id)
+                                .await?
+                        }
+                    }
+                }
+                None => {
+                    let pool_key = PoolKey::from_session(
+                        &cfg,
+                        spec.isolation,
+                        acct_ref,
+                        session_id,
+                        EffectiveCredentialMode::CliLogin,
+                        None,
+                    );
+                    self.shared
+                        .get_or_spawn_conn(pool_key, &cfg, spec.isolation, acct_ref)
+                        .await?
+                }
+            },
+        };
 
         let timeout = Duration::from_millis(cfg.request_timeout_ms);
         let resp = conn.call(method, params, timeout).await?;

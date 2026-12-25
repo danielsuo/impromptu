@@ -307,7 +307,8 @@ fn manifest_setup_config_schema_and_fail_closed_validation() {
     assert_eq!(live_setup.secrets[0].key, "OPENAI_API_KEY");
     assert_eq!(live_setup.secrets[0].effective_env_var(), "OPENAI_API_KEY");
     assert!(live_setup.secrets[0].optional);
-    assert_eq!(live_setup.secrets[0].shared_with, vec!["models"]);
+    assert_eq!(live_setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(live_setup.secrets[0].shared_with, vec!["acp", "models"]);
     assert_eq!(live_setup.declared_env_vars(), vec!["OPENAI_API_KEY"]);
 
     // Verify raw TOML install/uninstall recipe parity across macOS, Linux, and Windows.
@@ -355,7 +356,7 @@ fn manifest_setup_config_schema_and_fail_closed_validation() {
     assert_eq!(secrets[0]["key"], json!("OPENAI_API_KEY"));
     assert_eq!(secrets[0]["env_var"], json!("OPENAI_API_KEY"));
     assert_eq!(secrets[0]["optional"], json!(true));
-    assert_eq!(secrets[0]["shared_with"], json!(["models"]));
+    assert_eq!(secrets[0]["shared_with"], json!(["acp", "models"]));
 
     // Edge Case 5 (part 1): unknown fields, invalid approval_policy/sandbox_mode/effort/web_search,
     // secret-bearing extra_args, relative codex_home, or out-of-range timeouts fail loudly.
@@ -365,6 +366,9 @@ fn manifest_setup_config_schema_and_fail_closed_validation() {
         json!({ "reasoning_effort": "ultra" }),
         json!({ "web_search": "always" }),
         json!({ "auth_mode": "global-write" }),
+        json!({ "credential_mode": "subscription" }),
+        json!({ "credential_mode": "oauth" }),
+        json!({ "credential_mode": "cli_login", "auth_mode": "isolated" }),
         json!({ "unknown_key": true }),
         json!({ "model": "   " }),
         json!({ "binary_path": "codex\0bad" }),
@@ -2367,4 +2371,418 @@ done
             err.message
         );
     }
+}
+
+#[tokio::test]
+async fn codex_credential_mode_isolation_pool_partition_dual_auth_and_reload() {
+    use impromptu_core::child::ScopedSecretEnv;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    let log_dir = tmp.path().join("logs");
+    let rt_root = tmp.path().join("rt");
+    let login_flag = tmp.path().join("chatgpt_logged_in");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::create_dir_all(&rt_root).unwrap();
+    fs::write(&login_flag, b"1").unwrap();
+
+    // Fake `codex app-server` that simulates cached `~/.codex` ChatGPT OAuth whenever
+    // `CODEX_HOME` is unset and `login_flag` exists, and API-key auth only when `OPENAI_API_KEY`
+    // is injected into an isolated `CODEX_HOME` (or when no cached OAuth exists).
+    let fake_codex = tmp.path().join("fake-codex-dual");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+pid=$$
+printf 'O=%s|A=%s|G=%s|M=%s|HOME=%s' \
+  "${{OPENAI_API_KEY-<UNSET>}}" \
+  "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+  "${{GEMINI_API_KEY-<UNSET>}}" \
+  "${{META_API_KEY-<UNSET>}}" \
+  "${{CODEX_HOME-<UNSET>}}" > "{logs}/proc.$pid"
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"userAgent":"codex-cli/0.115.0"}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"account/read"'* ]]; then
+    if [[ -z "${{CODEX_HOME-}}" && -f "{flag}" ]]; then
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"account":{{"type":"chatgpt","email":"alice@example.com","planType":"pro"}},"requiresOpenaiAuth":true}}}}\n' "$id"
+    elif [[ -n "${{OPENAI_API_KEY-}}" ]]; then
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"account":{{"type":"apiKey"}},"requiresOpenaiAuth":true}}}}\n' "$id"
+    else
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"account":null,"requiresOpenaiAuth":true}}}}\n' "$id"
+    fi
+  elif [[ "$line" == *'"method":"account/rateLimits/read"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"rateLimits":{{"limitId":"codex","planType":"pro","primary":{{"usedPercent":10,"windowDurationMins":300,"resetsAt":1900003600}}}}}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"thread/start"'* ]]; then
+    seq=$((seq + 1))
+    tid="thr-$pid-$seq"
+    printf '%s' "$pid" > "{logs}/thread.$tid"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"%s"}},"model":"gpt-5.4"}}}}\n' "$id" "$tid"
+  elif [[ "$line" == *'"method":"turn/start"'* ]]; then
+    seq=$((seq + 1))
+    tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+    turn_id="ct-$pid-$seq"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"%s","status":"inProgress"}}}}}}\n' "$id" "$turn_id"
+    printf '{{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"threadId":"%s","turnId":"%s","tokenUsage":{{"last":{{"inputTokens":40,"cachedInputTokens":0,"outputTokens":10,"totalTokens":50}}}}}}}}\n' "$tid" "$turn_id"
+    printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$tid" "$turn_id"
+  elif [[ -n "$id" ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+  fi
+done
+"#,
+        logs = log_dir.display(),
+        flag = login_flag.display(),
+    );
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o755)
+            .open(&fake_codex)
+            .unwrap();
+        f.write_all(script.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let stored_key = "opaque-codex-stored-dual-key-112233";
+    let env_key = "opaque-codex-ambient-env-key-445566";
+    let stored_creds = CodexCredentials::from_scoped_secrets(&[
+        ScopedSecretEnv::new("plugin:codex/OPENAI_API_KEY", "OPENAI_API_KEY", stored_key).unwrap(),
+        ScopedSecretEnv::new("plugin:claude/ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "drop-me")
+            .unwrap(),
+    ]);
+    let stored_fp = stored_creds.api_key_fp8().unwrap().to_string();
+    let global_creds = CodexCredentials::from_scoped_secrets(&[
+        ScopedSecretEnv::new("global/OPENAI_API_KEY", "OPENAI_API_KEY", stored_key).unwrap(),
+    ]);
+    let env_creds = CodexCredentials::from_scoped_secrets(&[
+        ScopedSecretEnv::new("env:codex/OPENAI_API_KEY", "OPENAI_API_KEY", env_key).unwrap(),
+    ]);
+    let env_fp = env_creds.api_key_fp8().unwrap().to_string();
+    let alice_slug = normalize_account_slug("alice@example.com");
+
+    let cfg_for = |mode: &str| {
+        CodexRuntimeConfig::from_json_value(&json!({
+            "binary_path": fake_codex.to_string_lossy(),
+            "credential_mode": mode,
+            "request_timeout_ms": 3000,
+            "max_restart_attempts": 1,
+        }))
+        .expect("valid codex config")
+    };
+    let noop_sink = || {
+        impromptu_agents::AgentEventSink::new(
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_| Box::pin(async {})),
+        )
+    };
+    let proc_env_for_thread = |tid: &str| {
+        let pid = fs::read_to_string(log_dir.join(format!("thread.{tid}"))).unwrap();
+        (
+            pid.clone(),
+            fs::read_to_string(log_dir.join(format!("proc.{pid}"))).unwrap(),
+        )
+    };
+
+    // 1. `cli_login` + `auth_mode = "isolated"` conflicts clearly (and via Sandbox isolation).
+    let conflict = CodexRuntimeConfig::from_json_value(&json!({
+        "credential_mode": "cli_login",
+        "auth_mode": "isolated",
+    }))
+    .expect_err("cli_login + isolated must conflict");
+    assert!(
+        conflict.contains("cli_login") && conflict.contains("isolated"),
+        "got: {conflict}"
+    );
+
+    // 2. Stored (plugin:* and global/*) + active CLI login + auto -> stored key wins.
+    let rt_stored =
+        CodexRuntime::with_credentials(cfg_for("auto"), stored_creds.clone(), Some(rt_root.clone()))
+            .unwrap();
+    let st = serde_json::to_value(rt_stored.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st["authenticated"], json!(true));
+    assert_eq!(st["mode"], json!("api_key"));
+    assert_eq!(st["credential_mode"], json!("auto"));
+    assert_eq!(st["cli_authenticated"], json!(true));
+    assert_eq!(st["api_key_present"], json!(true));
+    assert_eq!(st["api_key_source"], json!("stored"));
+    assert_eq!(
+        st["bucket_keys"],
+        json!([format!("openai:api_key:{stored_fp}:default")])
+    );
+    assert!(!st.to_string().contains(stored_key));
+    rt_stored.shutdown().await;
+
+    let rt_global =
+        CodexRuntime::with_credentials(cfg_for("auto"), global_creds, Some(rt_root.clone()))
+            .unwrap();
+    let st_g = serde_json::to_value(rt_global.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_g["mode"], json!("api_key"));
+    assert_eq!(st_g["api_key_source"], json!("stored"));
+    rt_global.shutdown().await;
+
+    // 3. Ambient `env:` key + active CLI login + auto -> prefers CLI login, scrubs OPENAI_API_KEY.
+    let rt_env =
+        CodexRuntime::with_credentials(cfg_for("auto"), env_creds.clone(), Some(rt_root.clone()))
+            .unwrap();
+    let st_env_in = serde_json::to_value(rt_env.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_env_in["authenticated"], json!(true));
+    assert_eq!(st_env_in["mode"], json!("chatgpt"));
+    assert_eq!(st_env_in["cli_authenticated"], json!(true));
+    assert_eq!(st_env_in["api_key_present"], json!(true));
+    assert_eq!(st_env_in["api_key_source"], json!("environment"));
+    let h_in = rt_env
+        .open_session(
+            bare_session_spec("s-env-in", "ag", cwd.to_string_lossy().into()),
+            noop_sink(),
+        )
+        .await
+        .unwrap();
+    let (_, env_in) = proc_env_for_thread(&h_in.runtime_session_id);
+    assert_eq!(env_in, "O=<UNSET>|A=<UNSET>|G=<UNSET>|M=<UNSET>|HOME=<UNSET>");
+    rt_env.close_session(&h_in.runtime_session_id).await.unwrap();
+
+    // 4. Ambient `env:` key + logged-out CLI + auto -> uses ambient env key seamlessly.
+    fs::remove_file(&login_flag).unwrap();
+    let st_env_out = serde_json::to_value(rt_env.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_env_out["authenticated"], json!(true));
+    assert_eq!(st_env_out["mode"], json!("api_key"));
+    assert_eq!(st_env_out["cli_authenticated"], json!(false));
+    assert_eq!(st_env_out["api_key_present"], json!(true));
+    assert_eq!(st_env_out["api_key_source"], json!("environment"));
+    assert_eq!(
+        st_env_out["bucket_keys"],
+        json!([format!("openai:api_key:{env_fp}:default")])
+    );
+    let h_out = rt_env
+        .open_session(
+            bare_session_spec("s-env-out", "ag", cwd.to_string_lossy().into()),
+            noop_sink(),
+        )
+        .await
+        .unwrap();
+    let (_, env_out) = proc_env_for_thread(&h_out.runtime_session_id);
+    assert!(
+        env_out.starts_with(&format!("O={env_key}|A=<UNSET>|G=<UNSET>|M=<UNSET>|HOME=")),
+        "got: {env_out}"
+    );
+    assert!(!env_out.ends_with("HOME=<UNSET>"), "api_key CODEX_HOME must be isolated");
+    rt_env.shutdown().await;
+
+    // 5. Stored key + logged-out CLI + cli_login -> fails closed (never silently bills API).
+    let rt_cli = CodexRuntime::with_credentials(
+        cfg_for("cli_login"),
+        stored_creds.clone(),
+        Some(rt_root.clone()),
+    )
+    .unwrap();
+    let st_cli_out = serde_json::to_value(rt_cli.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_cli_out["authenticated"], json!(false));
+    assert_eq!(st_cli_out["mode"], json!("unauthenticated"));
+    assert_eq!(st_cli_out["cli_authenticated"], json!(false));
+    assert_eq!(st_cli_out["api_key_present"], json!(true));
+    assert_eq!(st_cli_out["api_key_source"], json!("stored"));
+    let err = rt_cli
+        .open_session(
+            bare_session_spec("s-cli-fail", "ag", cwd.to_string_lossy().into()),
+            noop_sink(),
+        )
+        .await
+        .expect_err("cli_login without active login must fail closed");
+    assert!(err.contains("codex login"), "got: {err}");
+    let mut sandbox_spec = bare_session_spec("s-cli-sbx", "ag", cwd.to_string_lossy().into());
+    sandbox_spec.isolation = SessionIsolation::Sandbox;
+    let sbx_err = rt_cli
+        .open_session(sandbox_spec, noop_sink())
+        .await
+        .expect_err("cli_login + sandbox isolation must fail closed");
+    assert!(sbx_err.contains("isolated"), "got: {sbx_err}");
+    rt_cli.shutdown().await;
+
+    // 6. Missing/revoked key + active CLI login + api_key -> fails closed without spawning.
+    fs::write(&login_flag, b"1").unwrap();
+    let rt_api_miss = CodexRuntime::with_credentials(
+        cfg_for("api_key"),
+        CodexCredentials::default(),
+        Some(rt_root.clone()),
+    )
+    .unwrap();
+    let err = rt_api_miss
+        .open_session(
+            bare_session_spec("s-api-fail", "ag", cwd.to_string_lossy().into()),
+            noop_sink(),
+        )
+        .await
+        .expect_err("api_key without key must fail closed");
+    assert!(err.contains("OPENAI_API_KEY"), "got: {err}");
+    assert_eq!(rt_api_miss.total_server_spawns(), 0);
+    let st_api_miss = serde_json::to_value(rt_api_miss.auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_api_miss["authenticated"], json!(false));
+    assert_eq!(st_api_miss["mode"], json!("unauthenticated"));
+    assert_eq!(st_api_miss["cli_authenticated"], json!(true));
+    assert_eq!(st_api_miss["api_key_present"], json!(false));
+    assert!(st_api_miss.get("api_key_source").is_none());
+    rt_api_miss.shutdown().await;
+
+    // 7. Concurrent `codex-sub` and `codex-api` in one coordinator -> partitioned PoolKey & buckets.
+    let (_store, coord, shared_rt) =
+        new_coordinator_with_codex(cfg_for("auto"), stored_creds.clone(), &rt_root);
+    let mut cfg_set = AgentsConfigSet::default();
+    cfg_set.agents.insert(
+        "codex-sub".into(),
+        AgentProfileConfig {
+            runtime: CODEX_RUNTIME_ID.into(),
+            runtime_config: json!({ "credential_mode": "cli_login" }),
+            ..Default::default()
+        },
+    );
+    cfg_set.agents.insert(
+        "codex-api".into(),
+        AgentProfileConfig {
+            runtime: CODEX_RUNTIME_ID.into(),
+            runtime_config: json!({ "credential_mode": "api_key" }),
+            ..Default::default()
+        },
+    );
+    coord.apply_config(cfg_set).unwrap();
+
+    let (sub_res, api_res) = tokio::join!(
+        coord.create_session(CreateSessionRequest::new(
+            "codex-sub",
+            cwd.to_string_lossy().into_owned(),
+        )),
+        coord.create_session(CreateSessionRequest::new(
+            "codex-api",
+            cwd.to_string_lossy().into_owned(),
+        )),
+    );
+    let sub_s = sub_res.expect("open codex-sub");
+    let api_s = api_res.expect("open codex-api");
+    let sub_tid = sub_s.runtime_session_id.clone().unwrap();
+    let api_tid = api_s.runtime_session_id.clone().unwrap();
+    let (sub_pid, sub_env) = proc_env_for_thread(&sub_tid);
+    let (api_pid, api_env) = proc_env_for_thread(&api_tid);
+    assert_ne!(sub_pid, api_pid, "PoolKey must partition cli_login vs api_key");
+    assert_eq!(shared_rt.active_server_pids().len(), 2);
+    assert_eq!(sub_env, "O=<UNSET>|A=<UNSET>|G=<UNSET>|M=<UNSET>|HOME=<UNSET>");
+    assert!(
+        api_env.starts_with(&format!("O={stored_key}|A=<UNSET>|G=<UNSET>|M=<UNSET>|HOME=")),
+        "got: {api_env}"
+    );
+    assert!(
+        !api_env.ends_with("HOME=<UNSET>"),
+        "api_key session must isolate CODEX_HOME from cached ~/.codex OAuth"
+    );
+    let sub_t = coord
+        .start_turn(&sub_s.session_id, turn_input("ts", "sub"))
+        .await
+        .unwrap();
+    let api_t = coord
+        .start_turn(&api_s.session_id, turn_input("ta", "api"))
+        .await
+        .unwrap();
+    let (sub_out, api_out) = tokio::join!(sub_t.wait(), api_t.wait());
+    assert_eq!(sub_out.unwrap().status, TurnCompletionStatus::Completed);
+    assert_eq!(api_out.unwrap().status, TurnCompletionStatus::Completed);
+    let sub_snap = shared_rt.usage_snapshot(&sub_tid).await.unwrap();
+    let api_snap = shared_rt.usage_snapshot(&api_tid).await.unwrap();
+    assert_eq!(
+        sub_snap.events[0].target.effective_bucket_key,
+        format!("codex:sub:{alice_slug}:5h")
+    );
+    assert_eq!(
+        api_snap.events[0].target.effective_bucket_key,
+        format!("openai:api_key:{stored_fp}:default")
+    );
+    // Revoking credentials blocks subsequent `api_key` opens even while `codex-sub` is logged in.
+    shared_rt.update_credentials(CodexCredentials::default());
+    let revoked_err = coord
+        .create_session(CreateSessionRequest::new(
+            "codex-api",
+            cwd.to_string_lossy().into_owned(),
+        ))
+        .await
+        .expect_err("revoked key must fail closed in api_key mode");
+    assert!(revoked_err.contains("OPENAI_API_KEY"), "got: {revoked_err}");
+    shared_rt.shutdown().await;
+
+    // 8. `plugin/config_reload` hot-updates `credential_mode` and rejects invalid/conflicting values.
+    let (hw, pr) = tokio::io::duplex(64 * 1024);
+    let (pw, hr) = tokio::io::duplex(64 * 1024);
+    let rt_rpc = Arc::new(
+        CodexRuntime::with_credentials(cfg_for("auto"), stored_creds, Some(rt_root)).unwrap(),
+    );
+    let rt_rpc_end = Arc::clone(&rt_rpc);
+    let srv = tokio::spawn(async move {
+        let r = plugin_builder_with(rt_rpc).serve_io(pr, pw).await;
+        rt_rpc_end.shutdown().await;
+        r
+    });
+    let peer = RpcPeer::spawn(BufReader::new(hr), hw, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                config: json!({ "binary_path": fake_codex.to_string_lossy() }),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for bad in [
+        json!({ "binary_path": fake_codex.to_string_lossy(), "credential_mode": "invalid" }),
+        json!({ "binary_path": fake_codex.to_string_lossy(), "credential_mode": "cli_login", "auth_mode": "isolated" }),
+    ] {
+        assert!(peer
+            .call_typed::<_, ConfigReloadResult>(
+                METHOD_CONFIG_RELOAD,
+                &ConfigReloadParams {
+                    config: bad,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .is_err());
+    }
+    let ok: ConfigReloadResult = peer
+        .call_typed(
+            METHOD_CONFIG_RELOAD,
+            &ConfigReloadParams {
+                config: json!({ "binary_path": fake_codex.to_string_lossy(), "credential_mode": "cli_login" }),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ok.ok);
+    let auth_after: Value = peer
+        .call_typed(
+            METHOD_RUNTIME_AUTH_STATUS,
+            &AuthStatusParams::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_after["mode"], json!("chatgpt"));
+    assert_eq!(auth_after["credential_mode"], json!("cli_login"));
+    assert_eq!(auth_after["cli_authenticated"], json!(true));
+    assert_eq!(auth_after["api_key_present"], json!(true));
+    assert_eq!(auth_after["api_key_source"], json!("stored"));
+    peer.close();
+    drop(peer);
+    srv.await.unwrap().unwrap();
 }

@@ -12,213 +12,74 @@ const Y=Object.freeze;
 const j=new WeakMap();
 const l='Unread mention from ';
 function ce(e){const s=b(e);return s?`@${s}`:''}
-function k(n,r){if(n.isAudit||n.pending||n.status==='failed')
-return false;const t=M(r)||'user';if(P(n,t))
-return false;const e=n.mentions??(n.body?D(n.body):undefined);if(!e||e.length===0)
-return false;for(let i=0;i<e.length;i++){if(V(e[i],t))
-return true}
-return false}
-function d(i,u,a,s,f,o){if(!u||!i.length||(s==='waiting'&&!f?.size))
-return 0;let t=0,n=o;for(const r of i){if((o&&!r.id)||!m(r,u,a))
-continue;const e=Boolean(r.id&&f?.has(r.id));if(classifyAttentionBucket(e,true,s==='mention'&&!e&&k(r,a))!==s)
-continue;if(r.id&&(o||i.length>1)){if((n??=new Set()).has(r.id))
-continue;n.add(r.id);}
-t++}
-return t}
+function k(n,r){if(n.isAudit||n.pending||n.status==='failed')return false;const t=M(r)||'user';if(P(n,t))return false;const e=n.mentions??(n.body?D(n.body):undefined);if(!e||e.length===0)return false;for(let i=0;i<e.length;i++){if(V(e[i],t))return true}return false}
+function d(i,u,a,s,f,o){if(!u||!i.length||(s==='waiting'&&!f?.size))return 0;let t=0,n=o;for(const r of i){if((o&&!r.id)||!m(r,u,a))continue;const e=Boolean(r.id&&f?.has(r.id));if(classifyAttentionBucket(e,true,s==='mention'&&!e&&k(r,a))!==s)continue;if(r.id&&(o||i.length>1)){if((n??=new Set()).has(r.id))continue;n.add(r.id)}t++}return t}
 const B=(e,t,n,r)=>d(e,t,n,'mention',r);
-function W(t,n,r,i){if(!n||!t.length)
-return v;const e=new Set();return d(t,n,r,'mention',i,e)?e:v}
+function W(t,n,r,i){if(!n||!t.length)return v;const e=new Set();return d(t,n,r,'mention',i,e)?e:v}
 const h=(e,t,n)=>r(e,0,t,n);
 const he=(e,t,n)=>r(e,1,t,n);
 const q=(e,t,n)=>r(e,2,t,n);
-function pe(t,n,r,i,s){const e=Boolean(r.id&&s?.has(r.id));const b=classifyAttentionBucket(e,true,!e&&k(r,i));if(b==='waiting'){q(t,n,1);return}
-t.set(n,(t.get(n)??0)+1);if(b==='mention')
-h(t,n,1);}
+function pe(t,n,r,i,s){const e=Boolean(r.id&&s?.has(r.id));const b=classifyAttentionBucket(e,true,!e&&k(r,i));if(b==='waiting'){q(t,n,1);return}t.set(n,(t.get(n)??0)+1);if(b==='mention')h(t,n,1)}
 const n=1e11;
-const p=Object.freeze({unread: 0,mentions: 0,waitingUnread: 0});
+const p=Object.freeze({unread:0,mentions:0,waitingUnread:0});
 const z=(a,b)=>a===0||b===0||(a>=n)===(b>=n);
 const K=(c,e,t)=>e<c.s||(e===c.s&&Boolean(c.f||(t?c.h?.includes(t):true)));
-const E=(r)=>!r.pending&&r.status!=='failed'&&typeof r.seq==='number'&&Number.isFinite(r.seq)&&r.seq>=0;
-function X(l,f,c,n,h){const r=n?.replies;if(!f||!n||n.count<=0||!r||r.length===0){return p}
-const e=n.lastReplyAt;const t=n.lastReplyId;if(e!==null&&Number.isFinite(e)&&e>=0&&z(f.s,e)&&K(f,e,t)){return p}
-const s=new Set();for(let i=0;i<l.length;i++){const r=l[i];if(E(r)&&r.id)
-s.add(r.id);}
-let o=0;let a=0;let u=0;for(let i=0;i<r.length;i++){const e=r[i];if(!e.id||s.has(e.id))
-continue;if(typeof e.seq!=='number'||!Number.isFinite(e.seq)||e.seq<0)
-continue;if(!z(f.s,e.seq)||f.h?.includes(e.id))
-continue;const t={id: e.id,seq: e.seq,author: e.author,pending: false,...(e.mentions?{mentions: e.mentions}:{})};if(!m(t,f,c))
-continue;s.add(e.id);const n=Boolean(h?.has(e.id));const b=classifyAttentionBucket(n,true,!n&&Boolean(e.mentions?.length)&&k(t,c));if(b==='waiting')
-u++;else{o++;if(b==='mention')
-a++}}
-return o===0&&u===0?p:{unread: o,mentions: a,waitingUnread: u}}
-function de(u,a,f,i,s,l,c,o){if(f<=0)
-return;const n=c?.replies?.length?X(i,s,l,c,o):p;let t=0;if(o?.size&&s){t=d(i,s,l,'waiting',o)+n.waitingUnread;const e=!c?.replies?c?.lastReplyId:undefined;if(e&&o.has(e)&&!i.some((r)=>r.id===e&&E(r))&&f>H(i,s,l)){t++}
-t=Math.min(f,t);if(t>0)
-q(u,a,t);}
-const e=f-t;if(e<=0)
-return;u.set(a,(u.get(a)??0)+e);const r=(i.length>0?B(i,s,l,o):0)+n.mentions;if(r>0)
-h(u,a,Math.min(e,r));}
-const J=(e)=>t(e,0);
-const ve=(e)=>t(e,1);
-const me=(e)=>t(e,2);
+const E=r=>!r.pending&&r.status!=='failed'&&typeof r.seq==='number'&&Number.isFinite(r.seq)&&r.seq>=0;
+function X(l,f,c,n,h){const r=n?.replies;if(!f||!n||n.count<=0||!r||r.length===0){return p}const e=n.lastReplyAt;const t=n.lastReplyId;if(e!==null&&Number.isFinite(e)&&e>=0&&z(f.s,e)&&K(f,e,t)){return p}const s=new Set();for(let i=0;i<l.length;i++){const r=l[i];if(E(r)&&r.id)s.add(r.id)}let o=0;let a=0;let u=0;for(let i=0;i<r.length;i++){const e=r[i];if(!e.id||s.has(e.id))continue;if(typeof e.seq!=='number'||!Number.isFinite(e.seq)||e.seq<0)continue;if(!z(f.s,e.seq)||f.h?.includes(e.id))continue;const t={id:e.id,seq:e.seq,author:e.author,pending:false,...(e.mentions?{mentions:e.mentions}:{})};if(!m(t,f,c))continue;s.add(e.id);const n=Boolean(h?.has(e.id));const b=classifyAttentionBucket(n,true,!n&&Boolean(e.mentions?.length)&&k(t,c));if(b==='waiting')u++;else{o++;if(b==='mention')a++}}return o===0&&u===0?p:{unread:o,mentions:a,waitingUnread:u}}
+function de(u,a,f,i,s,l,c,o){if(f<=0)return;const n=c?.replies?.length?X(i,s,l,c,o):p;let t=0;if(o?.size&&s){t=d(i,s,l,'waiting',o)+n.waitingUnread;const e=!c?.replies?c?.lastReplyId:undefined;if(e&&o.has(e)&&!i.some(r=>r.id===e&&E(r))&&f>H(i,s,l)){t++}t=Math.min(f,t);if(t>0)q(u,a,t)}const e=f-t;if(e<=0)return;u.set(a,(u.get(a)??0)+e);const r=(i.length>0?B(i,s,l,o):0)+n.mentions;if(r>0)h(u,a,Math.min(e,r))}
+const J=e=>t(e,0);
+const ve=e=>t(e,1);
+const me=e=>t(e,2);
 const ge=e.waiting.icon;
 const ye=e.mention.icon;
 const y=e.unread.icon;
-function Q(p,d,v,m=0,g=0,y=false){const e=clampUnreadCount(p.replyCount);const r=clampUnreadCount(g);const t=clampUnreadCount(d,e+(y?1:0));const n=clampUnreadCount(m,t);const o=t-n;const i=e===0?'':(e===1?'1 reply':`${e} replies`);const l=b(r);const c=b(n);const h=b(o);const u=formatUnreadSummary(t,n,r);const a=e>0&&p.lastReplyAt!==null?U(p.lastReplyAt,{now: v,style: 'short'}):'';const f=[...(u?[u]:[]),...(e>0&&p.replyAuthors.length>0?[`from ${p.replyAuthors.slice(0,3).join(', ')}`]:[]),...(a?[`last reply ${a}`]:[])];const s=[...(i?[i]:[]),...f];return{count: e,waiting: r,unread: t,mentions: n,otherUnread: o,countLabel: i,waitingBadgeText: l,badgeText: h,mentionBadgeText: c,ariaLabel: s.length>0?`Open thread, ${s.join(', ')}`:'Open thread',title: f.length>0?s.join(' · '):''}}
-function be(n,t,r,i,s,o=0,u=0,a=false){const e=Q(r,i,s,o,u,a);return O(n,t,t.querySelector(':scope > .swarm-reply-count'),'swarm-reply','reply',[e.count,e.waiting,e.unread,e.mentions],e.countLabel,[e.waitingBadgeText,e.mentionBadgeText,e.badgeText],e.ariaLabel,e.title);}
-function T(r,i,s,o){const e=i&&s;let t=u(r,'mentionsSelf',i);t=u(r,'unreadMention',e)||t;const n=r.getAttribute('aria-label');if(e){const e=`${l}${o||'sender'}`;if(n!==e){r.setAttribute('aria-label',e);t=true}}else if(n?.startsWith(l)){r.removeAttribute('aria-label');t=true}
-return t}
-function Z(e){return typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(e):e.replace(/["\\]/g,'\\$&');}
-function _(t,e,s,o){if(e.size===0&&s.size===0)
-return false;let r=false;const i=(e)=>t.querySelector(`article.swarm-entry[data-message-id="${Z(e)}"]`);for(const n of s){const e=i(n);if(!e)
-continue;const t=o?.get(n)?.author??e.dataset['author']??'';if(T(e,true,true,t))
-r=true}
-for(const t of e){if(s.has(t))
-continue;const e=i(t);if(!e)
-continue;if(T(e,e.dataset['mentionsSelf']==='true',false,''))
-r=true}
-return r}
-function $(t,r,i,s,o=0,u=0){const w=clampUnreadCount(u),n=clampUnreadCount(i),m=clampUnreadCount(o,n),e=n-m;const f=(x)=>(x>0?s(x):'');x(t,(t.parentElement??t.parentNode),t,'swarm-thread','thread','thread-waiting-badge',[f(w),f(m),f(e)],false,[w>0?`${w} waiting on you`:'',m===1?'1 unread mention':`${m} unread mentions`,e>0?`${e}${m>0?' other':''} unread ${e===1?'reply':'replies'}`:'']);r.dataset['waitingCount']=String(w);r.dataset['unreadCount']=String(n);r.dataset['mentionCount']=String(m);}
+function Q(p,d,v,m=0,g=0,y=false){const e=clampUnreadCount(p.replyCount);const r=clampUnreadCount(g);const t=clampUnreadCount(d,e+(y?1:0));const n=clampUnreadCount(m,t);const o=t-n;const i=e===0?'':(e===1?'1 reply':`${e} replies`);const l=b(r);const c=b(n);const h=b(o);const u=formatUnreadSummary(t,n,r);const a=e>0&&p.lastReplyAt!==null?U(p.lastReplyAt,{now:v,style:'short'}):'';const f=[...(u?[u]:[]),...(e>0&&p.replyAuthors.length>0?[`from ${p.replyAuthors.slice(0,3).join(', ')}`]:[]),...(a?[`last reply ${a}`]:[])];const s=[...(i?[i]:[]),...f];return{count:e,waiting:r,unread:t,mentions:n,otherUnread:o,countLabel:i,waitingBadgeText:l,badgeText:h,mentionBadgeText:c,ariaLabel:s.length>0?`Open thread, ${s.join(', ')}`:'Open thread',title:f.length>0?s.join(' · '):''}}
+function be(n,t,r,i,s,o=0,u=0,a=false){const e=Q(r,i,s,o,u,a);return O(n,t,t.querySelector(':scope > .swarm-reply-count'),'swarm-reply','reply',[e.count,e.waiting,e.unread,e.mentions],e.countLabel,[e.waitingBadgeText,e.mentionBadgeText,e.badgeText],e.ariaLabel,e.title)}
+function T(r,i,s,o){const e=i&&s;let t=u(r,'mentionsSelf',i);t=u(r,'unreadMention',e)||t;const n=r.getAttribute('aria-label');if(e){const e=`${l}${o||'sender'}`;if(n!==e){r.setAttribute('aria-label',e);t=true}}else if(n?.startsWith(l)){r.removeAttribute('aria-label');t=true}return t}
+function Z(e){return typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(e):e.replace(/["\\]/g,'\\$&')}
+function _(t,e,s,o){if(e.size===0&&s.size===0)return false;let r=false;const i=e=>t.querySelector(`article.swarm-entry[data-message-id="${Z(e)}"]`);for(const n of s){const e=i(n);if(!e)continue;const t=o?.get(n)?.author??e.dataset.author??'';if(T(e,true,true,t))r=true}for(const t of e){if(s.has(t))continue;const e=i(t);if(!e)continue;if(T(e,e.dataset.mentionsSelf==='true',false,''))r=true}return r}
+function $(t,r,i,s,o=0,u=0){const w=clampUnreadCount(u),n=clampUnreadCount(i),m=clampUnreadCount(o,n),e=n-m;const f=x=>(x>0?s(x):'');x(t,(t.parentElement??t.parentNode),t,'swarm-thread','thread','thread-waiting-badge',[f(w),f(m),f(e)],false,[w>0?`${w} waiting on you`:'',m===1?'1 unread mention':`${m} unread mentions`,e>0?`${e}${m>0?' other':''} unread ${e===1?'reply':'replies'}`:'']);r.dataset.waitingCount=String(w);r.dataset.unreadCount=String(n);r.dataset.mentionCount=String(m)}
 function we(a,f,l,s,c,r,o,u='',h,i,p=0){const n=s>0&&r&&i?.size?d(r,o,u,'waiting',i):0;const t=Math.max(0,clampUnreadCount(s)-n);const e=t>0&&r?W(r,o,u,i):v;$(a,f,t,b,e.size,p);_(l,c,e,h);return e}
-function ke(a,h,c,p,d,v,l=false,f='',g=0){const w=clampUnreadCount(g),u=clampUnreadCount(p),m=clampUnreadCount(d,u);const n=`${m}:${w}`,r=a.row,t=a.trailing;const i=a.unread!==u||j.get(r)!==n||a.muted!==l;if(i){a.unread=u;a.muted=l;j.set(r,n);r.dataset['waiting']=String(w);r.dataset['unread']=String(u);r.dataset['mentions']=String(m);r.toggleAttribute('data-has-waiting',w>0);r.toggleAttribute('data-has-unread',u>0);r.toggleAttribute('data-has-mention',m>0);r.toggleAttribute('data-muted',l);a.muteIcon.hidden=!l;const f=(x)=>(x>0?v(x):'');x(t,t,a.badge,'swarm-channel','channel','channel-waiting',[f(w),f(m),f(u-m)],true,undefined,l);}
-const s=(r.dataset['pendingLabel']??'')!==f;if(s){if(f)
-r.dataset['pendingLabel']=f;else delete r.dataset['pendingLabel'];let e=t.querySelector('[data-part="channel-pending"]');if(f&&!e){e=R(t.ownerDocument,'swarm-channel-pending','channel-pending','neutral','soft',true);I(t,e,a.muteIcon);}
-if(e){e.tone=f==='Needs review'?'warn':f==='Failed'?'danger':'neutral';S(e,f);}}
-if(i||s)
-t.hidden=u<=0&&w<=0&&!l&&!f;const o=formatUnreadSummary(u,m,w);const e=`${h}${f?`, ${f}`:''}${l?', muted':''}${o?`, ${o}`:''}${c?` — ${c}`:''}`;if(a.ariaLabel!==e){a.ariaLabel=e;a.row.setAttribute('aria-label',e);}}
-function xe(n,r,i,s){const t=formatUnreadSummary(i,s);const e=t.length>0;if(n.hidden!==!e)
-n.hidden=!e;if(e){const e=`Mark ${t} as read`;if(n.getAttribute('aria-label')!==e)
-n.setAttribute('aria-label',e);if(r.text!==e)
-r.text=e}
-return e}
-function je(f,c,l,h,p=0,d=0,v=0,m,g=0){const e=clampUnreadCount(h);const n=clampUnreadCount(d,e);const t=clampUnreadCount(p);const r=clampUnreadCount(v,t);const i=clampUnreadCount(g);const s=l?'close channels':'open channels';const o=formatUnreadSummary(e,n);const u=o?`Chat, channel ${f.label}, ${o} in other channels, ${s}`:`Chat, channel ${f.label}, ${s}`;const a=f.description?`Channels · > ${f.label} — ${f.description}`:`Channels · > ${f.label}`;return Object.freeze({hasPopup: 'dialog',expanded: l,...(c?{controls: c}:{}),ariaLabel: u,title: a,indicator: e>0&&!l,indicatorCount: e,...(n>0?{indicatorMentions: n}:{}),...(t>0?{badgeCount: t,badgeIcon: y}:{}),...(r>0?{mentionBadgeCount: r}:{}),...(i>0?{waitingBadgeCount: i}:{}),...N(f.label,m,t,r,i),focusKey: 'swarm-channel-trigger'});}
-function qe(s,o){if(!s)
-return undefined;const e=s.isMentionsActive;const t=s.onToggleMentions;const n=s.isWaitingActive;const r=s.onToggleWaiting;const i=s.getWaitingCount;return{isActive: s.isActive,onToggle: ()=>{if(!o.aborted)
-s.onToggle();},...(e&&t?{isMentionsActive: e,onToggleMentions: ()=>{if(!o.aborted)
-t();}}:{}),...(n&&r?{isWaitingActive: n,onToggleWaiting: ()=>{if(!o.aborted)
-r();}}:{}),...(i?{getWaitingCount: (e)=>(o.aborted?0:i(e))}:{})}}
-function N(a,i,s=0,o=0,f=0){if(!i)
-return{};const u=clampUnreadCount(s),m=clampUnreadCount(o,u),w=clampUnreadCount(f);const e=(t,n,r,i,s,o)=>{if(!t||!n)
-return undefined;const e=t();return Y({onActivate: n,pressed: e,ariaLabel: r,title: `${a} · ${e?`${i} filter on`:`Filter ${s}`}`,focusKey: `swarm-channel-${o}-badge`});};const r=e(i.isActive,i.onToggle,`${m>0?`${u-m} other unread (${u} total)`:`${u} unread`}, filter unread`,'Unread','unread','unread');const t=e(i.isMentionsActive,i.onToggleMentions,`${m} unread ${m===1?'mention':'mentions'}, filter mentions`,'Mentions','unread mentions','mentions');const n=e(i.isWaitingActive,i.onToggleWaiting,`${w} waiting on you, filter waiting on you`,'Waiting on you','waiting on you','waiting');return{badgeIcon: y,badgeAction: r,...(t?{mentionBadgeAction: t}:{}),...(n?{waitingBadgeAction: n}:{})}}
-function ze(a){const e=(x)=>(x?(x.pressed?'1':'0'):'');return`${e(a?.badgeAction)}:${e(a?.mentionBadgeAction)}:${e(a?.waitingBadgeAction)}`}
+function ke(a,h,c,p,d,v,l=false,f='',g=0){const w=clampUnreadCount(g),u=clampUnreadCount(p),m=clampUnreadCount(d,u);const n=`${m}:${w}`,r=a.row,t=a.trailing;const i=a.unread!==u||j.get(r)!==n||a.muted!==l;if(i){a.unread=u;a.muted=l;j.set(r,n);r.dataset.waiting=String(w);r.dataset.unread=String(u);r.dataset.mentions=String(m);r.toggleAttribute('data-has-waiting',w>0);r.toggleAttribute('data-has-unread',u>0);r.toggleAttribute('data-has-mention',m>0);r.toggleAttribute('data-muted',l);a.muteIcon.hidden=!l;const f=x=>(x>0?v(x):'');x(t,t,a.badge,'swarm-channel','channel','channel-waiting',[f(w),f(m),f(u-m)],true,undefined,l)}const s=(r.dataset.pendingLabel??'')!==f;if(s){if(f)r.dataset.pendingLabel=f;else delete r.dataset.pendingLabel;let e=t.querySelector('[data-part="channel-pending"]');if(f&&!e){e=R(t.ownerDocument,'swarm-channel-pending','channel-pending','neutral','soft',true);I(t,e,a.muteIcon)}if(e){e.tone=f==='Needs review'?'warn':f==='Failed'?'danger':'neutral';S(e,f)}}if(i||s)t.hidden=u<=0&&w<=0&&!l&&!f;const o=formatUnreadSummary(u,m,w);const e=`${h}${f?`, ${f}`:''}${l?', muted':''}${o?`, ${o}`:''}${c?` — ${c}`:''}`;if(a.ariaLabel!==e){a.ariaLabel=e;a.row.setAttribute('aria-label',e)}}
+function xe(n,r,i,s){const t=formatUnreadSummary(i,s);const e=t.length>0;if(n.hidden!==!e)n.hidden=!e;if(e){const e=`Mark ${t} as read`;if(n.getAttribute('aria-label')!==e)n.setAttribute('aria-label',e);if(r.text!==e)r.text=e}return e}
+function je(f,c,l,h,p=0,d=0,v=0,m,g=0){const e=clampUnreadCount(h);const n=clampUnreadCount(d,e);const t=clampUnreadCount(p);const r=clampUnreadCount(v,t);const i=clampUnreadCount(g);const s=l?'close channels':'open channels';const o=formatUnreadSummary(e,n);const u=o?`Chat, channel ${f.label}, ${o} in other channels, ${s}`:`Chat, channel ${f.label}, ${s}`;const a=f.description?`Channels · > ${f.label} — ${f.description}`:`Channels · > ${f.label}`;return Object.freeze({hasPopup:'dialog',expanded:l,...(c?{controls:c}:{}),ariaLabel:u,title:a,indicator:e>0&&!l,indicatorCount:e,...(n>0?{indicatorMentions:n}:{}),...(t>0?{badgeCount:t,badgeIcon:y}:{}),...(r>0?{mentionBadgeCount:r}:{}),...(i>0?{waitingBadgeCount:i}:{}),...N(f.label,m,t,r,i),focusKey:'swarm-channel-trigger'})}
+function qe(s,o){if(!s)return undefined;const e=s.isMentionsActive;const t=s.onToggleMentions;const n=s.isWaitingActive;const r=s.onToggleWaiting;const i=s.getWaitingCount;return{isActive:s.isActive,onToggle:()=>{if(!o.aborted)s.onToggle()},...(e&&t?{isMentionsActive:e,onToggleMentions:()=>{if(!o.aborted)t()}}:{}),...(n&&r?{isWaitingActive:n,onToggleWaiting:()=>{if(!o.aborted)r()}}:{}),...(i?{getWaitingCount:e=>(o.aborted?0:i(e))}:{})}}
+function N(a,i,s=0,o=0,f=0){if(!i)return{};const u=clampUnreadCount(s),m=clampUnreadCount(o,u),w=clampUnreadCount(f);const e=(t,n,r,i,s,o)=>{if(!t||!n)return undefined;const e=t();return Y({onActivate:n,pressed:e,ariaLabel:r,title:`${a} · ${e?`${i} filter on`:`Filter ${s}`}`,focusKey:`swarm-channel-${o}-badge`})};const r=e(i.isActive,i.onToggle,`${m>0?`${u-m} other unread (${u} total)`:`${u} unread`}, filter unread`,'Unread','unread','unread');const t=e(i.isMentionsActive,i.onToggleMentions,`${m} unread ${m===1?'mention':'mentions'}, filter mentions`,'Mentions','unread mentions','mentions');const n=e(i.isWaitingActive,i.onToggleWaiting,`${w} waiting on you, filter waiting on you`,'Waiting on you','waiting on you','waiting');return{badgeIcon:y,badgeAction:r,...(t?{mentionBadgeAction:t}:{}),...(n?{waitingBadgeAction:n}:{})}}
+function ze(a){const e=x=>(x?(x.pressed?'1':'0'):'');return`${e(a?.badgeAction)}:${e(a?.mentionBadgeAction)}:${e(a?.waitingBadgeAction)}`}
 const s=new WeakMap();
-function Ee(e,t,n){if(t)
-s.set(e,t);else if(!n||s.get(e)===n)
-s.delete(e);}
-function ee(n,r,i=0,s=0,o=0){if(!r)
-return undefined;const e=N(n,r,i,s,o);const t=Boolean(e.badgeAction?.pressed);return Object.freeze({onActivate: r.onToggle,pressed: t,ariaLabel: `${n}, filter unread`,title: t?`${n} · Unread filter on`:`${n} · Filter unread`,focusKey: 'swarm-channel-unread',...e});}
-function Te(e,t,n=0,r=0,i=0){return ee(t,s.get(e),n,r,i);}
-function Ne(e,t){return clampUnreadCount(s.get(e)?.getWaitingCount?.(t));}
-function Re(o,u,i,a,f,l,s,c){const t=L(o)||'main';const r=(a??'').trim()||t;const n=clampUnreadCount(i?.mentionBadge);const e=i&&i.label.trim()?{label: i.label.trim(),...(n>0?{mentionBadge: n}:{})}:null;if(u>1){if(!e){const e=clampUnreadCount(f);const t=clampUnreadCount(l,e);const n=clampUnreadCount(c);return Object.freeze([{label: r,...(e>0?{badge: e,badgeIcon: y}:{}),...(t>0?{mentionBadge: t}:{}),...(n>0?{waitingBadge: n}:{}),...(s?{action: s}:{})}]);}
-return Object.freeze([{label: r,patch: {channel: t==='main'?'':t,thread: ''}},e]);}
-return e?Object.freeze([e]):Object.freeze([]);}
-function Ie(e,t,n){e.dispatchEvent(new CustomEvent('imp-workbench-detail',{bubbles: true,detail: {view: 'chat',keys: t,segments: n}}));}
+function Ee(e,t,n){if(t)s.set(e,t);else if(!n||s.get(e)===n)s.delete(e)}
+function ee(n,r,i=0,s=0,o=0){if(!r)return undefined;const e=N(n,r,i,s,o);const t=Boolean(e.badgeAction?.pressed);return Object.freeze({onActivate:r.onToggle,pressed:t,ariaLabel:`${n}, filter unread`,title:t?`${n} · Unread filter on`:`${n} · Filter unread`,focusKey:'swarm-channel-unread',...e})}
+function Te(e,t,n=0,r=0,i=0){return ee(t,s.get(e),n,r,i)}
+function Ne(e,t){return clampUnreadCount(s.get(e)?.getWaitingCount?.(t))}
+function Re(o,u,i,a,f,l,s,c){const t=L(o)||'main';const r=(a??'').trim()||t;const n=clampUnreadCount(i?.mentionBadge);const e=i&&i.label.trim()?{label:i.label.trim(),...(n>0?{mentionBadge:n}:{})}:null;if(u>1){if(!e){const e=clampUnreadCount(f);const t=clampUnreadCount(l,e);const n=clampUnreadCount(c);return Object.freeze([{label:r,...(e>0?{badge:e,badgeIcon:y}:{}),...(t>0?{mentionBadge:t}:{}),...(n>0?{waitingBadge:n}:{}),...(s?{action:s}:{})}])}return Object.freeze([{label:r,patch:{channel:t==='main'?'':t,thread:''}},e])}return e?Object.freeze([e]):Object.freeze([])}
+function Ie(e,t,n){e.dispatchEvent(new CustomEvent('imp-workbench-detail',{bubbles:true,detail:{view:'chat',keys:t,segments:n}}))}
 const c='200px';
 const te=/^[0-9a-f]{64}$/;
 const ne=/^[a-z0-9][a-z0-9_-]{0,127}$/i;
 const f=new WeakMap();
-function re(a,o,u){if(o?.aborted)
-return;const r=a.ownerDocument?.defaultView;const n=r?.IntersectionObserver??globalThis.IntersectionObserver;if(typeof n!=='function'){u();return}
-const i=n;if(!o){let n=null;try{n=new i((t)=>{for(const e of t){if(e.isIntersecting||e.intersectionRatio>0){try{n?.disconnect();}catch{}
-u();return}}},{rootMargin: c});n.observe(a);}catch{try{n?.disconnect();}catch{}
-u();}
-return}
-let t=f.get(o);if(!t){const e=new Map();f.set(o,e);o.addEventListener('abort',()=>{f.delete(o);for(const b of e.values()){b.pending.clear();try{b.io.disconnect();}catch{}}
-e.clear();},{once: true});t=e}
-const s=t;let e=s.get(i);if(!e){const n=new Map();let r=null;try{r=new i((t)=>{for(const e of t){if(!e.isIntersecting&&!(e.intersectionRatio>0))
-continue;const t=n.get(e.target);if(!t)
-continue;n.delete(e.target);try{r?.unobserve(e.target);}catch{}
-if(!o.aborted)
-t();}
-if(n.size>64){for(const e of[...n.keys()]){if(e.isConnected===false){n.delete(e);try{r?.unobserve(e);}catch{}}}}
-if(n.size===0){s.delete(i);try{r?.disconnect();}catch{}}},{rootMargin: c});}catch{u();return}
-e={io: r,pending: n};s.set(i,e);}
-e.pending.set(a,u);try{e.io.observe(a);}catch{e.pending.delete(a);if(e.pending.size===0){s.delete(i);try{e.io.disconnect();}catch{}}
-u();}}
-function ie(t){if(!t||typeof t!=='object')
-return false;const e=t;return e.name!=='AbortError'&&(e.status===422||e.code==='E_OFFLINE_UNCACHED');}
-function Se(n,t,r,i){if(t.dataset['offline']==='1')
-return;t.dataset['offline']='1';t.disabled=true;t.setAttribute('aria-label',`${i} — Unavailable offline`);r.hidden=true;const e=n.createElement('span');e.className='swarm-att-offline';e.textContent='Unavailable offline';t.appendChild(e);}
-function Oe(c,d,v,l,m,p,h){const u=v??A();const n=l?g():null;const e=h?.thumbWidth===320||h?.thumbWidth===640?h.thumbWidth:null;const s=e!==null||Boolean(h?.thumbUrl);let o=m??'';if(!o&&d.startsWith('/api/blobs/')&&(((u.authKind==='bearer'||n)&&l)||s)){const e=d.slice('/api/blobs/'.length);if(e&&!/[/?#]/.test(e)){try{o=decodeURIComponent(e);}catch{return false}
-if(!o)
-return false}}
-const f=h?.mime===undefined||w(h.mime);const r=f&&o&&ne.test(o)?(e??G(h?.thumbUrl,o,d)):null;const i=d||`/api/blobs/${encodeURIComponent(o)}`;const a=r?`/api/blobs/${encodeURIComponent(o)}?w=${r}`:i;const t=()=>{if(l?.aborted)
-return;const s=l?g():null;if(s&&l&&te.test(o)){const t={signal: l,element: c,target: c};const e=(e)=>{if(l.aborted||!e.safeInline){e.release();if(!l.aborted)
-p?.();return}
-c.src=e.url};const n=r?s.acquireBlobUrl(o,{...t,thumbWidth: r}).catch((e)=>{if(l.aborted||!ie(e))
-throw e;return s.acquireBlobUrl(o,t);}):s.acquireBlobUrl(o,t);void n.then(e,()=>{if(!l.aborted)
-p?.();});return}
-if(u.authKind==='bearer'&&o&&l){const i=(u)=>{const e=()=>URL.revokeObjectURL(u);if(l.aborted)
-e();else{c.src=u;l.addEventListener('abort',e,{once: true});}};const e=async()=>{if(r){const n=u.fetch.bind(u);const e=await n(a,{method: 'GET',signal: l});if(l.aborted)
-return;if(e.status===422){i(await u.fetchBlobObjectUrl(o,l));return}
-if(!e.ok){if(e.status===401)
-C(s);p?.();return}
-const t=e.headers?.get?.('content-type')??'';if(t&&!w(t)){p?.();return}
-const r=await e.blob();if(l.aborted)
-return;i(URL.createObjectURL(r));return}
-i(await u.fetchBlobObjectUrl(o,l));};void e().catch(()=>{if(!l.aborted)
-p?.();});return}
-const e=(p)=>(p.startsWith('/')?u.resolveUrl(p):p);const t=e(i);const n=e(a);if(n!==t&&typeof c.addEventListener==='function'){c.addEventListener('error',()=>{if(l?.aborted)
-return;if(p)
-c.addEventListener('error',()=>{if(!l?.aborted)
-p();},{once: true});c.src=t},{once: true});}
-c.src=n};if(h?.defer)
-re(c,l,t);else t();return true}
+function re(a,o,u){if(o?.aborted)return;const r=a.ownerDocument?.defaultView;const n=r?.IntersectionObserver??globalThis.IntersectionObserver;if(typeof n!=='function'){u();return}const i=n;if(!o){let n=null;try{n=new i(t=>{for(const e of t){if(e.isIntersecting||e.intersectionRatio>0){try{n?.disconnect()}catch{}u();return}}},{rootMargin:c});n.observe(a)}catch{try{n?.disconnect()}catch{}u()}return}let t=f.get(o);if(!t){const e=new Map();f.set(o,e);o.addEventListener('abort',()=>{f.delete(o);for(const b of e.values()){b.pending.clear();try{b.io.disconnect()}catch{}}e.clear()},{once:true});t=e}const s=t;let e=s.get(i);if(!e){const n=new Map();let r=null;try{r=new i(t=>{for(const e of t){if(!e.isIntersecting&&!(e.intersectionRatio>0))continue;const t=n.get(e.target);if(!t)continue;n.delete(e.target);try{r?.unobserve(e.target)}catch{}if(!o.aborted)t()}if(n.size>64){for(const e of[...n.keys()]){if(e.isConnected===false){n.delete(e);try{r?.unobserve(e)}catch{}}}}if(n.size===0){s.delete(i);try{r?.disconnect()}catch{}}},{rootMargin:c})}catch{u();return}e={io:r,pending:n};s.set(i,e)}e.pending.set(a,u);try{e.io.observe(a)}catch{e.pending.delete(a);if(e.pending.size===0){s.delete(i);try{e.io.disconnect()}catch{}}u()}}
+function ie(t){if(!t||typeof t!=='object')return false;const e=t;return e.name!=='AbortError'&&(e.status===422||e.code==='E_OFFLINE_UNCACHED')}
+function Se(n,t,r,i){if(t.dataset.offline==='1')return;t.dataset.offline='1';t.disabled=true;t.setAttribute('aria-label',`${i} — Unavailable offline`);r.hidden=true;const e=n.createElement('span');e.className='swarm-att-offline';e.textContent='Unavailable offline';t.appendChild(e)}
+function Oe(c,d,v,l,m,p,h){const u=v??A();const n=l?g():null;const e=h?.thumbWidth===320||h?.thumbWidth===640?h.thumbWidth:null;const s=e!==null||Boolean(h?.thumbUrl);let o=m??'';if(!o&&d.startsWith('/api/blobs/')&&(((u.authKind==='bearer'||n)&&l)||s)){const e=d.slice('/api/blobs/'.length);if(e&&!/[/?#]/.test(e)){try{o=decodeURIComponent(e)}catch{return false}if(!o)return false}}const f=h?.mime===undefined||w(h.mime);const r=f&&o&&ne.test(o)?(e??G(h?.thumbUrl,o,d)):null;const i=d||`/api/blobs/${encodeURIComponent(o)}`;const a=r?`/api/blobs/${encodeURIComponent(o)}?w=${r}`:i;const t=()=>{if(l?.aborted)return;const s=l?g():null;if(s&&l&&te.test(o)){const t={signal:l,element:c,target:c};const e=e=>{if(l.aborted||!e.safeInline){e.release();if(!l.aborted)p?.();return}c.src=e.url};const n=r?s.acquireBlobUrl(o,{...t,thumbWidth:r}).catch(e=>{if(l.aborted||!ie(e))throw e;return s.acquireBlobUrl(o,t)}):s.acquireBlobUrl(o,t);void n.then(e,()=>{if(!l.aborted)p?.()});return}if(u.authKind==='bearer'&&o&&l){const i=u=>{const e=()=>URL.revokeObjectURL(u);if(l.aborted)e();else{c.src=u;l.addEventListener('abort',e,{once:true})}};const e=async()=>{if(r){const n=u.fetch.bind(u);const e=await n(a,{method:'GET',signal:l});if(l.aborted)return;if(e.status===422){i(await u.fetchBlobObjectUrl(o,l));return}if(!e.ok){if(e.status===401)C(s);p?.();return}const t=e.headers?.get?.('content-type')??'';if(t&&!w(t)){p?.();return}const r=await e.blob();if(l.aborted)return;i(URL.createObjectURL(r));return}i(await u.fetchBlobObjectUrl(o,l))};void e().catch(()=>{if(!l.aborted)p?.()});return}const e=p=>(p.startsWith('/')?u.resolveUrl(p):p);const t=e(i);const n=e(a);if(n!==t&&typeof c.addEventListener==='function'){c.addEventListener('error',()=>{if(l?.aborted)return;if(p)c.addEventListener('error',()=>{if(!l?.aborted)p()},{once:true});c.src=t},{once:true})}c.src=n};if(h?.defer)re(c,l,t);else t();return true}
 const se=512;
 const oe=128;
 const o=new WeakMap();
 const a=new WeakMap();
-function Ue(t,r,n){if(r.aborted)
-return;let e=a.get(t);if(!e){e={lru: F({max: i}),seeders: new Set(),refs: 0};a.set(t,e);}
-const s=e;s.refs+=1;if(n)
-s.seeders.add(n);r.addEventListener('abort',()=>{if(n)
-s.seeders.delete(n);s.refs=Math.max(0,s.refs-1);if(s.refs===0){s.lru.dispose();if(a.get(t)===s)
-a.delete(t);}},{once: true});}
-function ue(n,r,s,o,u,i){if(!n)
-return null;const t=a.get(n);if(!t)
-return null;const e=t.lru.get(r,s,o,u);if(!e)
-return null;if(e.cacheKey&&(!i||(e.payloadRef&&i.payloadRef!==e.payloadRef))){t.lru.delete(r);return null}
-return e}
-function Ae(e,n){const t=a.get(e);if(!t)
-return;if(t.seeders.size===0)
-n.entry.skipReval=true;t.lru.set(n.key,n.entry,n.part,n.viewer,n.cacheRef);for(const e of[...t.seeders])
-e(n.scope,n.entry.page);}
-function Fe(r,i,s,o,u,n,a,f=Date.now()){const e=ue(r,i,s,o,u,a);if(!e||!e.skipReval)
-return false;e.skipReval=false;const t=f-e.at;if(t<0||t>=fe)
-return false;return n===undefined||n===e.seq}
+function Ue(t,r,n){if(r.aborted)return;let e=a.get(t);if(!e){e={lru:F({max:i}),seeders:new Set(),refs:0};a.set(t,e)}const s=e;s.refs+=1;if(n)s.seeders.add(n);r.addEventListener('abort',()=>{if(n)s.seeders.delete(n);s.refs=Math.max(0,s.refs-1);if(s.refs===0){s.lru.dispose();if(a.get(t)===s)a.delete(t)}},{once:true})}
+function ue(n,r,s,o,u,i){if(!n)return null;const t=a.get(n);if(!t)return null;const e=t.lru.get(r,s,o,u);if(!e)return null;if(e.cacheKey&&(!i||(e.payloadRef&&i.payloadRef!==e.payloadRef))){t.lru.delete(r);return null}return e}
+function Ae(e,n){const t=a.get(e);if(!t)return;if(t.seeders.size===0)n.entry.skipReval=true;t.lru.set(n.key,n.entry,n.part,n.viewer,n.cacheRef);for(const e of[...t.seeders])e(n.scope,n.entry.page)}
+function Fe(r,i,s,o,u,n,a,f=Date.now()){const e=ue(r,i,s,o,u,a);if(!e||!e.skipReval)return false;e.skipReval=false;const t=f-e.at;if(t<0||t>=fe)return false;return n===undefined||n===e.seq}
 function Le(e){return a.get(e)?.lru.size??0}
-function Ce(r,t,n,i,s){let e=o.get(r);if(!e){e={nodes: new Map(),channels: new Map()};o.set(r,e);}
-if(e.nodes.size>se)
-e.nodes.clear();for(const n of s)
-e.nodes.set(n.id,n);if(e.channels.size>oe)
-e.channels.clear();if(n)
-e.channels.set(n,i);if(t&&t!==n)
-e.channels.set(t,i);}
-function He(e,t){return o.get(e)?.nodes.get(t);}
-function Pe(e,t){return o.get(e)?.channels.get(t);}
-function De(e){o.delete(e);a.get(e)?.lru.clear();}
+function Ce(r,t,n,i,s){let e=o.get(r);if(!e){e={nodes:new Map(),channels:new Map()};o.set(r,e)}if(e.nodes.size>se)e.nodes.clear();for(const n of s)e.nodes.set(n.id,n);if(e.channels.size>oe)e.channels.clear();if(n)e.channels.set(n,i);if(t&&t!==n)e.channels.set(t,i)}
+function He(e,t){return o.get(e)?.nodes.get(t)}
+function Pe(e,t){return o.get(e)?.channels.get(t)}
+function De(e){o.delete(e);a.get(e)?.lru.clear()}
 const Ve=80;
 const Me=2;
 const ae=5;
-const fe=15_000;
+const fe=15000;
 const Ge=200;
 const le='.swarm-reply-bar,.swarm-reply-action,[data-action="open-replies"],[data-action="reply"],[data-action="open-thread"]';
-function Ye(s,r,o='',u=ae){const t=Math.max(0,Math.trunc(u));if(t===0||r.size===0||s.length===0)
-return[];const i=J(r);const n=o.trim();const e=[];for(const m of s){if(m.pending||m.status==='failed'||m.id===n)
-continue;if((r.get(m.id)??0)>0)
-e.push(m);}
-if(e.length===0)
-return[];e.sort((a,b)=>{const e=(i.get(a.id)??0)>0?1:0;const t=(i.get(b.id)??0)>0?1:0;if(e!==t)
-return t-e;const n=a.lastReplyAt??a.updatedAt??a.createdAt;const r=b.lastReplyAt??b.updatedAt??b.createdAt;if(n!==r)
-return r-n;if(a.seq!==b.seq)
-return b.seq-a.seq;return a.id.localeCompare(b.id);});return e.slice(0,t).map((m)=>m.id);}
-function Be(o,a,u){if(!o||typeof o!=='object')
-return'';const e=o;if(typeof e.closest!=='function')
-return'';const r=e.closest(le);let t=null;if(r){t=r.closest('article.swarm-entry[data-message-id]');}else if(a==='focus'){t=e.matches?.('article.swarm-entry[data-message-id]')?e:(e.matches?.('[data-key],[data-feed-key]')?(e.querySelector?.('article.swarm-entry[data-message-id]')??null):null);}
-if(!t||t.dataset['pending']==='true'||t.dataset['status']==='failed')
-return'';const i=t.dataset['messageId']?.trim()??'';if(!i)
-return'';const n=u?.get(i);if(n&&(n.pending||n.status==='failed'))
-return'';const s=n?.rootId||i;if(!r){const e=u?.get(s)??n;if(t.dataset['hasReplies']!=='true'&&!(e&&e.replyCount>0))
-return''}
-return s}
+function Ye(s,r,o='',u=ae){const t=Math.max(0,Math.trunc(u));if(t===0||r.size===0||s.length===0)return[];const i=J(r);const n=o.trim();const e=[];for(const m of s){if(m.pending||m.status==='failed'||m.id===n)continue;if((r.get(m.id)??0)>0)e.push(m)}if(e.length===0)return[];e.sort((a,b)=>{const e=(i.get(a.id)??0)>0?1:0;const t=(i.get(b.id)??0)>0?1:0;if(e!==t)return t-e;const n=a.lastReplyAt??a.updatedAt??a.createdAt;const r=b.lastReplyAt??b.updatedAt??b.createdAt;if(n!==r)return r-n;if(a.seq!==b.seq)return b.seq-a.seq;return a.id.localeCompare(b.id)});return e.slice(0,t).map(m=>m.id)}
+function Be(o,a,u){if(!o||typeof o!=='object')return'';const e=o;if(typeof e.closest!=='function')return'';const r=e.closest(le);let t=null;if(r){t=r.closest('article.swarm-entry[data-message-id]')}else if(a==='focus'){t=e.matches?.('article.swarm-entry[data-message-id]')?e:(e.matches?.('[data-key],[data-feed-key]')?(e.querySelector?.('article.swarm-entry[data-message-id]')??null):null)}if(!t||t.dataset.pending==='true'||t.dataset.status==='failed')return'';const i=t.dataset.messageId?.trim()??'';if(!i)return'';const n=u?.get(i);if(n&&(n.pending||n.status==='failed'))return'';const s=n?.rootId||i;if(!r){const e=u?.get(s)??n;if(t.dataset.hasReplies!=='true'&&!(e&&e.replyCount>0))return''}return s}
 export{v as EMPTY_MENTION_IDS,ce as formatMentionCount,k as isDirectSelfMention,B as countUnreadThreadMentions,W as collectUnreadReplyMentionIds,h as addUnreadMention,he as addWaitingCount,pe as addUnreadMessage,K as cursorCovers,E as isCommittedMsg,X as countUnreadSummaryEntries,de as addUnreadReplies,J as getUnreadMentions,ve as getWaitingCounts,me as getWaitingUnread,ge as WAITING_BADGE_ICON,ye as MENTION_BADGE_ICON,y as UNREAD_BADGE_ICON,Q as formatReplyBarMeta,be as updateReplyBarEl,T as syncEntryMentionState,Z as escapeMessageAttr,_ as syncMountedUnreadMentions,$ as syncThreadUnreadBadge,we as syncThreadUnreadView,ke as syncChannelRowBadges,xe as syncMarkReadControl,je as buildChannelViewActionMeta,qe as guardChannelUnreadToggle,ze as channelBadgeActionSig,Ee as setBusChannelUnreadToggle,ee as buildChannelUnreadAction,Te as getBusChannelUnreadAction,Ne as getBusChannelWaiting,Re as buildChatBreadcrumbSegments,Ie as dispatchChatCrumb,c as SWARM_BLOB_IO_ROOT_MARGIN,Se as markAttachmentOffline,Oe as bindClientImage,Ue as retainWarmThreadLru,ue as peekWarmThread,Ae as recordWarmThread,Fe as consumeFreshWarmThread,Le as warmThreadLruSize,Ce as recordHydratedThread,He as lookupHydratedNode,Pe as lookupHydratedThreadChannel,De as clearHydratedThreads,Ve as SWARM_PREFETCH_DWELL_MS,Me as SWARM_PREFETCH_MAX_CONCURRENCY,ae as SWARM_PREFETCH_IDLE_TOP_N,fe as SWARM_PREFETCH_FRESH_MS,Ge as SWARM_PREFETCH_NAV_YIELD_MS,Ye as pickTopUnreadThreads,Be as resolveThreadPrefetchTarget};

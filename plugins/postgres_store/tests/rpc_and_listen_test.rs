@@ -782,6 +782,159 @@ async fn tx_pooled_writer_without_listen_still_emits_pg_notify_to_wake_listen_pe
     assert!(reader.listen_stats().notifications_received >= 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_store_server_wires_store_init_fn_and_redacts_errors() {
+    use impromptu_postgres_store::{
+        run_io_postgres_store_server, PostgresStoreOpener, PostgresStoreOptions,
+    };
+    use impromptu_store::rpc_server::StoreInitFn;
+    use impromptu_store::{NodeKind, NodeSchema};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("operator.toml");
+    std::fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
+
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let seen_cfg = Arc::new(std::sync::Mutex::new(Vec::<Option<PathBuf>>::new()));
+    let calls_c = Arc::clone(&init_calls);
+    let seen_c = Arc::clone(&seen_cfg);
+    let init: StoreInitFn = Arc::new(move |store, cp| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        seen_c.lock().unwrap().push(cp.map(PathBuf::from));
+        store.register_node_schema(NodeSchema::new(NodeKind::new("allowed").unwrap()))?;
+        store.set_enforce_registered_schemas(true)?;
+        Ok(())
+    });
+
+    let driver = Arc::new(FakePgDriver::new());
+    let drv_c = Arc::clone(&driver);
+    let opts = PostgresStoreOptions::default()
+        .with_config_path(Some(cfg_path.clone()))
+        .with_store_initializer(Some(init));
+    let opener = Arc::new(PostgresStoreOpener::with_factory(
+        opts,
+        Arc::new(move |cfg| {
+            if cfg.scope == "boom" {
+                return Err("dial failed: postgres://u:leakpw@db.example.com:5432/app".into());
+            }
+            PostgresBackend::from_driver(drv_c.clone(), cfg)
+                .map(|b| Arc::new(b) as Arc<dyn StoreBackend>)
+        }),
+    ));
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let srv = tokio::spawn(async move {
+        let _ = run_io_postgres_store_server(opener, &BTreeMap::new(), sr, sw).await;
+    });
+    let (cr, mut cw) = tokio::io::split(client_io);
+    let mut reader = BufReader::new(cr);
+    async fn rpc(
+        cw: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        cw.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        cw.flush().await.unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).expect("json-rpc response")
+    }
+
+    let hello = rpc(
+        &mut cw,
+        &mut reader,
+        1,
+        "plugin/hello",
+        json!({"rpc_version": CORE_PLUGIN_RPC_VERSION, "capabilities": []}),
+    )
+    .await;
+    assert_eq!(hello["result"]["name"], PLUGIN_NAME);
+
+    let dsn = "postgres://alice:openpw@db.example.com:5432/app?scope=s1";
+    let open1 = rpc(
+        &mut cw,
+        &mut reader,
+        2,
+        "store/open",
+        json!({"target": dsn}),
+    )
+    .await;
+    let sid = open1["result"]["store_id"].as_str().unwrap().to_string();
+    let path = open1["result"]["path"].as_str().unwrap();
+    assert!(
+        !path.contains("openpw") && path.contains("alice:<redacted>@"),
+        "{path}"
+    );
+
+    // Re-opening the same tenant shares hooks and does not re-run StoreInitFn.
+    let open2 = rpc(
+        &mut cw,
+        &mut reader,
+        3,
+        "store/open",
+        json!({"target": dsn}),
+    )
+    .await;
+    assert!(open2["result"]["store_id"].is_string());
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*seen_cfg.lock().unwrap(), vec![Some(cfg_path)]);
+
+    // Strict schema registered by StoreInitFn accepts `allowed` and rejects unregistered kinds.
+    let ok_commit = rpc(
+        &mut cw,
+        &mut reader,
+        4,
+        "store/commit",
+        json!({
+            "store_id": sid,
+            "ops": [{"PutNode": {"id": "a1", "tags": ["allowed"], "owner": "human:owner", "body": {}}}]
+        }),
+    )
+    .await;
+    assert!(ok_commit.get("error").is_none(), "{ok_commit}");
+
+    let bad_commit = rpc(
+        &mut cw,
+        &mut reader,
+        5,
+        "store/commit",
+        json!({
+            "store_id": sid,
+            "ops": [{"PutNode": {"id": "b1", "tags": ["unknown_kind"], "owner": "human:owner", "body": {}}}]
+        }),
+    )
+    .await;
+    assert!(
+        bad_commit.get("error").is_some(),
+        "expected strict schema rejection: {bad_commit}"
+    );
+
+    // Factory errors scrub embedded URI passwords.
+    let boom = rpc(
+        &mut cw,
+        &mut reader,
+        6,
+        "store/open",
+        json!({"target": "postgres://u:leakpw@db.example.com:5432/app?scope=boom"}),
+    )
+    .await;
+    let boom_msg = boom["error"]["message"].as_str().unwrap();
+    assert!(
+        !boom_msg.contains("leakpw") && boom_msg.contains("u:<redacted>@"),
+        "{boom_msg}"
+    );
+
+    drop(cw);
+    drop(reader);
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
 #[cfg(feature = "postgres-client")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_postgres_statement_cache_zero_registers_zero_named_prepared_statements() {

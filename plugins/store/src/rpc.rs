@@ -6,6 +6,7 @@ use crate::backend::{
     OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreEvent, StoreFileAction,
     StoreFileResult, StoreRead, StoreReadResult, TaggedPageQuery, TaggedPageResult,
 };
+use crate::export::{StoreExportRequest, StoreExportResult};
 use crate::orm::TableSpec;
 pub use crate::pubsub::WatchFilter;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
@@ -161,8 +162,9 @@ pub const METHOD_STORE_PRUNE_EVENTS: &str = "store/prune_events";
 pub const METHOD_STORE_ACTIVE_NODES_PAGE: &str = "store/active_nodes_page";
 pub const METHOD_STORE_TAGGED_PAGE: &str = "store/tagged_page";
 pub const METHOD_STORE_INCOMING_TREE: &str = "store/incoming_tree";
+pub const METHOD_STORE_EXPORT: &str = "store/export";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct StoreOpenParams {
     /// Target URI or path: `"memory"`, `"/path/to/store.db"`, `"sqlite:///path/to/store.db"`, or
@@ -175,6 +177,18 @@ pub struct StoreOpenParams {
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
+}
+
+impl std::fmt::Debug for StoreOpenParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreOpenParams")
+            .field("target", &crate::adapter::redact_store_uri(&self.target))
+            .field("scope", &self.scope)
+            .field("poll_ms", &self.poll_ms)
+            .field("read_only", &self.read_only)
+            .field("config_path", &self.config_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -392,6 +406,12 @@ pub struct StorePruneEventsResult {
     pub deleted: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreExportParams {
+    pub store_id: String,
+    pub req: StoreExportRequest,
+}
+
 pub fn commit_error_to_rpc(err: CommitError) -> RpcError {
     match err {
         CommitError::Validation(msg) => RpcError::new(RpcErrorCode::InvalidParams, msg),
@@ -499,6 +519,7 @@ pub fn store_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<StorePruneEventsParams, StorePruneEventsResult>(
             METHOD_STORE_PRUNE_EVENTS,
         ),
+        MethodSpec::rpc::<StoreExportParams, StoreExportResult>(METHOD_STORE_EXPORT),
         MethodSpec::stream::<StoreWatchParams, StoreEvent, StoreWatchEnded>(METHOD_STORE_WATCH),
     ]
 }
@@ -543,6 +564,268 @@ pub fn methods() -> Vec<MethodSpec> {
     out
 }
 
+pub mod export {
+    //! Bounded, cursor-paginated, read-only Store export contract (`store/export`).
+    //!
+    //! Used by pure-Rust store mirrors (such as `impromptu-postgres-store mirror`) to stream
+    //! active and deleted `nodes`, `node_tag_index`, `edges`, compacted `events`, discovered
+    //! non-builtin ORM tables, and optional `blobs/` metadata over `core::rpc` without pulling
+    //! SQLite into downstream backend crates or buffering entire tables in memory.
+
+    use crate::backend::{Edge, Node, NodeTagEntry, StoreEvent, StoreSyncMeta};
+    use crate::orm::{RowData, SqlVal, TableSpec};
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    /// Default rows returned per `store/export` page when `limit` is omitted.
+    pub const DEFAULT_EXPORT_LIMIT: usize = 500;
+    /// Maximum rows returned per `store/export` page.
+    pub const MAX_EXPORT_LIMIT: usize = 5_000;
+    /// Soft byte budget per `store/export` page (always emits at least one row when available).
+    pub const MAX_EXPORT_PAGE_BYTES: usize = 8 * 1024 * 1024;
+    /// Store-relative directory prefix exported by [`StoreExportRequest::Blobs`].
+    pub const EXPORT_BLOBS_PREFIX: &str = "blobs/";
+    /// `store_meta` key prefix persisting exact [`TableSpec`] JSON for SQLite ORM tables.
+    pub const STORE_META_TABLE_SPEC_PREFIX: &str = "__table_spec__:";
+
+    /// Clamps an optional caller-supplied page limit into `1..=MAX_EXPORT_LIMIT`.
+    pub fn clamp_export_limit(limit: Option<usize>) -> usize {
+        limit.unwrap_or(DEFAULT_EXPORT_LIMIT).clamp(1, MAX_EXPORT_LIMIT)
+    }
+
+    /// Returns the `store_meta` key used to persist an ORM table's exact [`TableSpec`].
+    pub fn table_spec_meta_key(table: &str) -> String {
+        format!("{STORE_META_TABLE_SPEC_PREFIX}{table}")
+    }
+
+    /// Discovered non-builtin ORM table metadata included in [`StoreExportManifest`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct ExportTableInfo {
+        pub spec: TableSpec,
+        pub row_count: u64,
+        /// Sum of `version` across all rows for `versioned` tables (detects in-place
+        /// `silent: true` writes without scanning full row bodies).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub version_sum: Option<u64>,
+        /// Maximum `updated_at` across all rows for non-empty `versioned` tables.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_updated_at: Option<i64>,
+        /// `true` when column types were inferred solely from SQLite storage affinities
+        /// (`INTEGER` / `TEXT`) because no exact [`TableSpec`] was recorded, so `Int` and
+        /// `Text` columns may represent logical `Bool` or `Json` columns.
+        #[serde(default)]
+        pub affinity_inferred: bool,
+    }
+
+    /// Point-in-time read-only summary of a source Store returned by `StoreExportRequest::Manifest`.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(default)]
+    pub struct StoreExportManifest {
+        pub source_kind: String,
+        pub sync_meta: StoreSyncMeta,
+        pub after_cursor: u64,
+        pub active_nodes: u64,
+        pub deleted_nodes: u64,
+        pub node_tag_entries: u64,
+        pub edges: u64,
+        pub events: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub min_event_seq: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub max_event_seq: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub max_node_updated_at: Option<i64>,
+        pub tables: Vec<ExportTableInfo>,
+        /// Count of regular files under `blobs/` when `include_blobs` was requested.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub blobs: Option<u64>,
+    }
+
+    /// Exclusive keyset cursor for [`StoreExportRequest::NodeTagEntries`] (`(tag, node_id)` ASC).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+    pub struct ExportTagCursor {
+        pub tag: String,
+        pub node_id: String,
+    }
+
+    /// Exclusive keyset cursor for [`StoreExportRequest::Edges`] (`(src, dst, kind)` ASC).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+    pub struct ExportEdgeCursor {
+        pub src: String,
+        pub dst: String,
+        pub kind: String,
+    }
+
+    /// Lightweight primary-key and version entry for [`StoreExportRequest::TableKeys`].
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    pub struct ExportTableKey {
+        pub pk: SqlVal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub updated_at: Option<i64>,
+    }
+
+    /// Metadata for a single content-addressed or store-relative file under `blobs/`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct ExportBlobMeta {
+        pub path: String,
+        pub sha256: String,
+        pub size_bytes: u64,
+    }
+
+    /// Bounded read-only export query dispatched via `StoreBackend::export` and `store/export`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    pub enum StoreExportRequest {
+        /// Returns counts, sync/compaction metadata, `after_cursor`, and discovered ORM tables.
+        Manifest {
+            #[serde(default)]
+            include_blobs: bool,
+        },
+        /// Streams active and deleted `nodes` ordered by `id ASC` (binary/codepoint order).
+        Nodes {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after_id: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            min_updated_at: Option<i64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams `node_tag_index` entries ordered by `(tag, node_id) ASC` (binary order).
+        NodeTagEntries {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after: Option<ExportTagCursor>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams `edges` ordered by `(src, dst, kind) ASC` (binary order).
+        Edges {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after: Option<ExportEdgeCursor>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams `events` with `seq > after_seq` (and `<= through_seq` when set), `seq ASC`.
+        Events {
+            #[serde(default)]
+            after_seq: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            through_seq: Option<u64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams rows of a non-builtin ORM table ordered by primary key `ASC` (binary/numeric).
+        TableRows {
+            table: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after_pk: Option<SqlVal>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            min_updated_at: Option<i64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams `(pk, version, updated_at)` keys of a non-builtin ORM table ordered by PK `ASC`.
+        TableKeys {
+            table: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after_pk: Option<SqlVal>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+        /// Streams metadata for regular files under `blobs/` ordered by `path ASC`.
+        Blobs {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            after_path: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+        },
+    }
+
+    /// Response returned by `StoreBackend::export` and `store/export`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    pub enum StoreExportResult {
+        Manifest(StoreExportManifest),
+        Nodes {
+            rows: Vec<Node>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<String>,
+        },
+        NodeTagEntries {
+            rows: Vec<NodeTagEntry>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<ExportTagCursor>,
+        },
+        Edges {
+            rows: Vec<Edge>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<ExportEdgeCursor>,
+        },
+        Events {
+            rows: Vec<StoreEvent>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<u64>,
+        },
+        TableRows {
+            rows: Vec<RowData>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<SqlVal>,
+        },
+        TableKeys {
+            rows: Vec<ExportTableKey>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<SqlVal>,
+        },
+        Blobs {
+            rows: Vec<ExportBlobMeta>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            next_cursor: Option<String>,
+        },
+    }
+
+    /// Builds a bounded page of [`ExportBlobMeta`] from an in-memory `path -> bytes` map.
+    pub(crate) fn export_memory_blobs(
+        files: &BTreeMap<String, Vec<u8>>,
+        after_path: Option<&str>,
+        limit: Option<usize>,
+    ) -> StoreExportResult {
+        use std::ops::Bound;
+        let cap = clamp_export_limit(limit);
+        let start = match after_path {
+            Some(p) => Bound::Excluded(p),
+            None => Bound::Included(EXPORT_BLOBS_PREFIX),
+        };
+        let mut rows = Vec::new();
+        let mut has_more = false;
+        for (path, data) in files.range::<str, _>((start, Bound::Unbounded)) {
+            if !path.starts_with(EXPORT_BLOBS_PREFIX) {
+                if path.as_str() > EXPORT_BLOBS_PREFIX {
+                    break;
+                }
+                continue;
+            }
+            if rows.len() == cap {
+                has_more = true;
+                break;
+            }
+            rows.push(ExportBlobMeta {
+                path: path.clone(),
+                sha256: hex::encode(Sha256::digest(data)),
+                size_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            });
+        }
+        let next_cursor = has_more.then(|| rows.last().map(|r| r.path.clone())).flatten();
+        StoreExportResult::Blobs { rows, next_cursor }
+    }
+
+    pub(crate) fn count_memory_blobs<'a>(paths: impl Iterator<Item = &'a String>) -> u64 {
+        paths.filter(|p| p.starts_with(EXPORT_BLOBS_PREFIX)).count() as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,7 +833,7 @@ mod tests {
     #[test]
     fn store_method_specs_validate_and_roundtrip_commit_errors() {
         let specs = methods();
-        assert_eq!(specs.len(), 23);
+        assert_eq!(specs.len(), 24);
         for spec in &specs {
             spec.validate().unwrap_or_else(|e| panic!("invalid MethodSpec {}: {e}", spec.method));
         }

@@ -1,4 +1,10 @@
 @layer widgets {
+  html[data-imp-host='ios'] [data-slot='main'] imp-agents-view {
+    padding-block-start: 0;
+    > .ag-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    .ag-wrap { padding-block-start: calc(var(--imp-space-5) + var(--imp-reserve-top, 0px)); }
+  }
+
   @scope (imp-agents-view) {
     :scope {
       display: flex;

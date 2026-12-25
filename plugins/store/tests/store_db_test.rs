@@ -2129,3 +2129,227 @@ fn wal_reader_pool_concurrent_throughput_and_latency_vs_single_mutex_baseline() 
     );
     assert_eq!(ps.len(), THREADS * ITERS_PER_THREAD);
 }
+
+#[test]
+fn sqlite_read_only_export_discovers_registered_and_legacy_tables_and_blobs() {
+    use impromptu_store::{
+        ColSpec, ColType, IndexSpec, SqlVal, SqliteBackend, StoreBackend, StoreExportRequest,
+        StoreExportResult, TableSpec,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("export_src.db");
+    let rw_be = Arc::new(SqliteBackend::open(&db_path).unwrap());
+    let rw = Store::from_backend(rw_be.clone());
+
+    let reg_spec = TableSpec {
+        name: "typed_tbl".into(),
+        primary_key: "id".into(),
+        columns: vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("flag", ColType::Bool),
+            ColSpec::new("meta", ColType::Json),
+        ],
+        indexes: vec![IndexSpec::new("idx_typed_flag", vec!["flag".into()])],
+        versioned: true,
+    };
+    let drop_spec = TableSpec {
+        name: "temp_drop".into(),
+        primary_key: "id".into(),
+        columns: vec![ColSpec::new("id", ColType::Text)],
+        indexes: Vec::new(),
+        versioned: false,
+    };
+    rw.ensure_table_spec(&reg_spec).unwrap();
+    rw.ensure_table_spec(&drop_spec).unwrap();
+    assert!(rw_be.drop_table("temp_drop").unwrap());
+
+    rw_be
+        .commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("a".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                body: json!({"v": 1}),
+            },
+            CommitOp::PutNode {
+                id: Some("b".into()),
+                tags: vec!["note".into()],
+                owner: "human:owner".into(),
+                body: json!({"v": 2}),
+            },
+            CommitOp::DeleteNode { id: "b".into(), actor: "human:owner".into() },
+            CommitOp::PutEdge {
+                actor: "human:owner".into(),
+                src: "a".into(),
+                dst: Handle::parse("node:a").unwrap(),
+                kind: Some("self_ref".into()),
+            },
+            CommitOp::TablePut {
+                table: "typed_tbl".into(),
+                pk: SqlVal::Text("r1".into()),
+                values: BTreeMap::from([
+                    ("id".into(), SqlVal::Text("r1".into())),
+                    ("flag".into(), SqlVal::Bool(true)),
+                    ("meta".into(), SqlVal::Json(json!({"x": 1}))),
+                ]),
+                actor: "human:owner".into(),
+                silent: false,
+            },
+            CommitOp::TablePut {
+                table: "typed_tbl".into(),
+                pk: SqlVal::Text("r2".into()),
+                values: BTreeMap::from([
+                    ("id".into(), SqlVal::Text("r2".into())),
+                    ("flag".into(), SqlVal::Bool(false)),
+                    ("meta".into(), SqlVal::Json(json!({"x": 2}))),
+                ]),
+                actor: "human:owner".into(),
+                silent: false,
+            },
+        ],
+    )
+    .unwrap();
+    rw_be.commit(
+        &[],
+        &[CommitOp::TablePatch {
+            table: "typed_tbl".into(),
+            pk: SqlVal::Text("r1".into()),
+            fields: BTreeMap::from([("flag".into(), SqlVal::Bool(false))]),
+            actor: "human:owner".into(),
+            silent: true,
+        }],
+    )
+    .unwrap();
+    rw.prune_events_through(2).unwrap();
+    assert_eq!(rw.advance_after_cursor(4).unwrap(), 4);
+    rw.file_write("blobs/one.bin", b"abc", true).unwrap();
+    rw.file_write("blobs/two.bin", b"defg", true).unwrap();
+    std::fs::write(tmp.path().join("blobs/.hidden"), b"skip").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        tmp.path().join("blobs/one.bin"),
+        tmp.path().join("blobs/link.bin"),
+    )
+    .unwrap();
+    drop(rw);
+    drop(rw_be);
+
+    // Create a legacy ORM table directly via SQL with no persisted __table_spec__ entry.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE legacy_tbl (
+                id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                doc TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX idx_legacy_doc ON legacy_tbl (doc);
+            INSERT INTO legacy_tbl VALUES ('l1', 1, '{\"ok\":true}', 3, 12345);
+            INSERT INTO legacy_tbl VALUES ('l2', 0, '{\"ok\":false}', 2, 12399);",
+        )
+        .unwrap();
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM store_meta WHERE key = ?1",
+                [impromptu_store::table_spec_meta_key("temp_drop")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "drop_table must clean persisted table spec");
+    }
+
+    // Open strictly read-only without calling ensure_table.
+    let ro = SqliteBackend::open_read_only(&db_path).unwrap();
+    assert!(ro.is_read_only());
+    assert!(ro
+        .commit(
+            &[],
+            &[CommitOp::EmitEvent {
+                kind: "nope".into(),
+                actor: "human:owner".into(),
+                target: "node:a".into(),
+                payload: json!({}),
+            }]
+        )
+        .is_err());
+
+    let StoreExportResult::Manifest(m) =
+        ro.export(StoreExportRequest::Manifest { include_blobs: true }).unwrap()
+    else {
+        panic!("expected manifest");
+    };
+    assert_eq!(m.source_kind, "sqlite");
+    assert_eq!(m.active_nodes, 1);
+    assert_eq!(m.deleted_nodes, 1);
+    assert_eq!(m.edges, 1);
+    assert_eq!(m.sync_meta.events_floor_seq, 2);
+    assert_eq!(m.min_event_seq, Some(3));
+    assert_eq!(m.after_cursor, 4);
+    assert_eq!(m.blobs, Some(2));
+
+    let typed = m.tables.iter().find(|t| t.spec.name == "typed_tbl").unwrap();
+    assert!(!typed.affinity_inferred);
+    assert_eq!(typed.row_count, 2);
+    assert_eq!(typed.version_sum, Some(3));
+    assert_eq!(typed.spec.find_col("flag").unwrap().ty, ColType::Bool);
+    assert_eq!(typed.spec.find_col("meta").unwrap().ty, ColType::Json);
+
+    let legacy = m.tables.iter().find(|t| t.spec.name == "legacy_tbl").unwrap();
+    assert!(legacy.affinity_inferred);
+    assert_eq!(legacy.row_count, 2);
+    assert_eq!(legacy.version_sum, Some(5));
+    assert_eq!(legacy.max_updated_at, Some(12399));
+    assert!(!legacy.spec.find_col("id").unwrap().nullable);
+    assert_eq!(legacy.spec.indexes.len(), 1);
+    assert!(legacy.spec.indexes[0].unique);
+
+    // Cursor pagination with limit = 1 over nodes, table rows, table keys, and blobs.
+    let StoreExportResult::Nodes { rows: n_p1, next_cursor: n_c1 } = ro
+        .export(StoreExportRequest::Nodes { after_id: None, min_updated_at: None, limit: Some(1) })
+        .unwrap()
+    else {
+        panic!("expected nodes");
+    };
+    assert_eq!(n_p1.len(), 1);
+    assert_eq!(n_p1[0].id, "a");
+    let StoreExportResult::Nodes { rows: n_p2, next_cursor: n_c2 } = ro
+        .export(StoreExportRequest::Nodes { after_id: n_c1, min_updated_at: None, limit: Some(1) })
+        .unwrap()
+    else {
+        panic!("expected nodes");
+    };
+    assert_eq!(n_p2.len(), 1);
+    assert_eq!(n_p2[0].id, "b");
+    assert!(n_p2[0].deleted);
+    assert!(n_c2.is_none());
+
+    let StoreExportResult::TableKeys { rows: k1, next_cursor: kc } = ro
+        .export(StoreExportRequest::TableKeys {
+            table: "legacy_tbl".into(),
+            after_pk: None,
+            limit: Some(1),
+        })
+        .unwrap()
+    else {
+        panic!("expected keys");
+    };
+    assert_eq!(k1[0].version, Some(3));
+    assert_eq!(kc, Some(SqlVal::Text("l1".into())));
+
+    let StoreExportResult::Blobs { rows: blobs, next_cursor: bc } = ro
+        .export(StoreExportRequest::Blobs { after_path: None, limit: Some(10) })
+        .unwrap()
+    else {
+        panic!("expected blobs");
+    };
+    assert!(bc.is_none());
+    let paths: Vec<&str> = blobs.iter().map(|b| b.path.as_str()).collect();
+    assert_eq!(paths, vec!["blobs/one.bin", "blobs/two.bin"]);
+}

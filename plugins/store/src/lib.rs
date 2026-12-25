@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod backend;
 pub mod daemon;
+pub use rpc::export;
 pub mod hooks;
 pub mod memory;
 pub mod orm;
@@ -21,6 +22,8 @@ pub mod scratch;
 pub mod sqlite;
 #[cfg(feature = "sqlite")]
 mod sqlite_orm;
+#[cfg(feature = "sqlite")]
+use sqlite_orm::export as sqlite_export;
 pub mod sqlite_util;
 pub mod store;
 pub mod tags;
@@ -29,11 +32,12 @@ pub mod watcher;
 
 pub use adapter::{
     caller_for_store_ctx, format_store_uri, is_memory_target, is_remote_store_target,
-    parse_store_override, parse_store_uri_scheme, parse_stores_value,
+    parse_store_override, parse_store_uri_scheme, parse_stores_value, redact_store_path,
+    redact_store_uri, redact_uri_passwords_in_text,
     resolve_configured_store_path, resolve_configured_store_target, AttachedStore, CoreStoreSection,
     ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
     GraphSchemaMode, StoreConfig, StoreHandle, StorePluginSection, resolve_store_schema_mode,
-    DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_SCOPE,
+    DEFAULT_STORE_ALIAS, REDACTED_URI_PASSWORD, STORE_BACKEND_ENV_SCOPE,
     STORE_BACKEND_ENV_TARGET,
 };
 pub use backend::{
@@ -70,6 +74,12 @@ pub use daemon::{
     open_store_path, open_store_target, resolve_shared_store_lock_path,
     resolve_shared_store_pid_path, resolve_shared_store_socket_path, resolve_ui_discovery_path,
     SharedStoreServer, StorePeerEndpoint,
+};
+pub use export::{
+    clamp_export_limit, table_spec_meta_key, ExportBlobMeta, ExportEdgeCursor, ExportTableInfo,
+    ExportTableKey, ExportTagCursor, StoreExportManifest, StoreExportRequest, StoreExportResult,
+    DEFAULT_EXPORT_LIMIT, EXPORT_BLOBS_PREFIX, MAX_EXPORT_LIMIT, MAX_EXPORT_PAGE_BYTES,
+    STORE_META_TABLE_SPEC_PREFIX,
 };
 pub use hooks::{
     store_read_state_fn, store_write_state_fn, StoreAfterCommit, StoreHooks,
@@ -112,9 +122,10 @@ pub use pubsub::{
 pub use rpc::{
     commit_error_to_rpc, methods as store_rpc_methods, rpc_error_to_commit, store_methods,
     StoreCloseParams, StoreCloseResult, StoreCommitParams, StoreEnsureTableParams,
-    StoreFileActionParams, StoreOpenParams, StoreOpenResult, StoreReadParams,
+    StoreExportParams, StoreFileActionParams, StoreOpenParams, StoreOpenResult, StoreReadParams,
     StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
-    StoreWatchParams, METHOD_STORE_FILE_ACTION, METHOD_STORE_SIMULATE_SCRATCH,
+    StoreWatchParams, METHOD_STORE_EXPORT, METHOD_STORE_FILE_ACTION,
+    METHOD_STORE_SIMULATE_SCRATCH,
 };
 pub use rpc_backend::{
     mint_principal_token_for_socket, resolve_unix_client_auth_token, RpcStoreBackend,
@@ -129,7 +140,8 @@ pub use rpc_server::{
     run_io_store_server_with_env_and_init, run_stdio_store_server,
     run_stdio_store_server_with_init,
     run_unix_store_server, run_unix_store_server_with_init,
-    run_unix_store_server_with_opts, MemoryStoreServerOpener, OpenedStore, SessionReadPolicy,
+    run_unix_store_server_with_opts, run_unix_store_server_with_opts_and_init,
+    MemoryStoreServerOpener, OpenedStore, SessionReadPolicy,
     SharedStoreOpener, StoreInitFn, StoreServerAuth, StoreServerOpener, StoreSessionAuth,
     UnixStoreServerOpts,
     STORE_AUTH_SCOPE_ENV,

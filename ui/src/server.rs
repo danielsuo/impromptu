@@ -50,6 +50,7 @@ pub(crate) struct AppState {
     pub(crate) mounted: watch::Sender<Vec<MountedStore>>,
     pub(crate) switch_lock: Arc<Mutex<()>>,
     pub(crate) cfg: ServerConfig,
+    pub(crate) listen_port: u16,
     pub(crate) frontend_gen: watch::Sender<u64>,
     pub(crate) boot_id: String,
     pub(crate) instance_id: String,
@@ -125,7 +126,10 @@ impl From<CommitError> for ApiErr {
 }
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
-        json_ok(self.0, json!({ "ok": false, "error": self.1 }))
+        json_ok(
+            self.0,
+            json!({ "ok": false, "error": impromptu_store::redact_uri_passwords_in_text(&self.1) }),
+        )
     }
 }
 
@@ -314,6 +318,8 @@ fn validate_bind_and_auth(cfg: &mut ServerConfig) -> Result<String, String> {
     if let Some(ref raw_url) = cfg.public_url {
         cfg.public_url = Some(crate::settings::validate_public_url(raw_url)?);
     }
+    cfg.funnel_allow_paths =
+        crate::tailscale::normalize_funnel_allow_paths(&cfg.funnel_allow_paths, &cfg.base_path)?;
     cfg.cors_origins = crate::settings::normalize_cors_origins(&cfg.cors_origins)?;
     if let Some(ref raw_auth_dir) = cfg.auth_dir {
         let clean = crate::settings::validate_auth_dir_path(raw_auth_dir)?;
@@ -747,7 +753,10 @@ fn init_store_and_skills(
         eprintln!("warning: plugin channel sync skipped: {e}");
     }
     seed_store_skills_and_blobs(&store, cfg.config_path.as_deref())?;
-    cfg.diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, services.diagnostics);
+    cfg.diagnostics = crate::config::redact_diagnostics(AgentServices::merge_diagnostics(
+        &cfg.diagnostics,
+        services.diagnostics,
+    ));
     let primary_path = services
         .store_path
         .unwrap_or_else(|| cfg.store_path.clone());
@@ -918,6 +927,7 @@ pub async fn start_server_with(
         mounted,
         switch_lock: Arc::new(Mutex::new(())),
         cfg,
+        listen_port: addr.port(),
         frontend_gen,
         boot_id,
         instance_id,
@@ -1096,6 +1106,7 @@ pub async fn start_server_with(
                 )),
         )
         .merge(crate::device_auth::routes(state.clone()))
+        .merge(crate::tailscale::routes(state.clone()))
         .merge(crate::api_ui_drive::routes(state.clone()))
         .merge(crate::frame::auth_routes(state.clone()))
         .layer(middleware::from_fn_with_state(

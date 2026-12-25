@@ -5,231 +5,48 @@ import {FIRST_PARTY_MANIFEST as x,can,canRead as ce,canWrite as se,clampTaintedM
 import {defaultDrivableRegistry as q} from './drivable.js';
 import {formatValue as c,isSafeUrl as we} from './format.js';
 import {ID_RE,dict,hasProtoKey,isPlainObject,isProtoKey,isValidDocId,isValidNodeId,own,validateKeys} from './layout.js';
-const h=(e)=>l(e);
+const h=e=>l(e);
 export{ID_RE,dict,hasProtoKey,isPlainObject,isProtoKey,isValidDocId,isValidNodeId,own,validateKeys};
 export class MountError extends Error{code;constructor(e,m=e){super(m);this.code=e}}
 export const utf8 = new TextEncoder();
-const ke=(t)=>{t.unref?.();};
+const ke=t=>{t.unref?.()};
 const p=/^(?:ui\.(?:read|navigate|select|layout|clipboard)|(?:state\.(?:read|write)|plugin\.action)(?::(?:[a-zA-Z0-9._-]+(?::[a-zA-Z0-9._-]+)*(?::\*)?|\*))?|agent\.spawn|shell)$/;
 const xe=/(?:^|[A-Z_-])(?:href|src|url|action|formaction|poster)$/i;
-const qe={inline: [32_768,64,8,4,/^imp-(?:shell|pane|split|grid|frame|confirm-gate)$/],widget: [98_304,256,12,12,/^imp-(?:shell|pane|frame|confirm-gate)$/],layout: [262_144,1024,16,24,/^imp-(?:frame|confirm-gate)$/]};
-const _=(v)=>typeof v==='string',ee=Array.isArray,Z=isPlainObject,e=(v)=>_(v)&&!isProtoKey(v),r=(v)=>e(v)&&!!v,U=undefined,O=Object,$='E_INVALID_DOC',EC='E_CAPABILITY_DENIED',ET='E_TAINT_BLOCKED',EP='E_PROTO_KEY',EB='E_INVALID_BINDING',EM='E_MOUNT_FAILED';
-const ue=(c)=>e(c)&&p.test(c);
-const n=(v)=>ee(v)&&v.every(r);
+const qe={inline:[32768,64,8,4,/^imp-(?:shell|pane|split|grid|frame|confirm-gate)$/],widget:[98304,256,12,12,/^imp-(?:shell|pane|frame|confirm-gate)$/],layout:[262144,1024,16,24,/^imp-(?:frame|confirm-gate)$/]};
+const _=v=>typeof v==='string',ee=Array.isArray,Z=isPlainObject,e=v=>_(v)&&!isProtoKey(v),r=v=>e(v)&&!!v,U=undefined,O=Object,$='E_INVALID_DOC',EC='E_CAPABILITY_DENIED',ET='E_TAINT_BLOCKED',EP='E_PROTO_KEY',EB='E_INVALID_BINDING',EM='E_MOUNT_FAILED';
+const ue=c=>e(c)&&p.test(c);
+const n=v=>ee(v)&&v.every(r);
 const d=new Set(['capabilities','reads','writes','tainted']);
-const he=(v)=>Z(v)&&!validateKeys(v,d)&&ee(v['capabilities'])&&v['capabilities'].every(e)&&(v['reads']===U||n(v['reads']))&&(v['writes']===U||n(v['writes']))&&(v['tainted']===U||typeof v['tainted']==='boolean');
-const j=(m)=>{const c=m.tainted?f(m):m;return O.freeze({capabilities: O.freeze([...c.capabilities]),...(c.reads!==U&&{reads: O.freeze([...c.reads])}),...(c.writes!==U&&{writes: O.freeze([...c.writes])}),...(c.tainted!==U&&{tainted: c.tainted})});};
+const he=v=>Z(v)&&!validateKeys(v,d)&&ee(v.capabilities)&&v.capabilities.every(e)&&(v.reads===U||n(v.reads))&&(v.writes===U||n(v.writes))&&(v.tainted===U||typeof v.tainted==='boolean');
+const j=m=>{const c=m.tainted?f(m):m;return O.freeze({capabilities:O.freeze([...c.capabilities]),...(c.reads!==U&&{reads:O.freeze([...c.reads])}),...(c.writes!==U&&{writes:O.freeze([...c.writes])}),...(c.tainted!==U&&{tainted:c.tainted})})};
 const i=(p,s)=>p==='*'||p===s||(p.endsWith(':*')&&s.startsWith(p.slice(0,-1)));
-const z=(n,t)=>{const e=ie(n,t.capabilities);if(e)
-return e;if(t.reads?t.reads.some((s)=>!n.reads?.some((p)=>i(p,s))):t.capabilities.includes('state.read')&&!ce('*',n))
-return EC;if(t.writes?.length&&n.tainted)
-return ET;if(t.writes?t.writes.some((s)=>!n.writes?.some((p)=>i(p,s))):t.capabilities.includes('state.write')&&!se('*',n))
-return n.tainted?ET:EC;return null};
-const u=(v)=>v===null||_(v)||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v));
-const ne=(v,d,e)=>{if(u(v))
-return v;if(d>16)
-return U;if(ee(v)){const a=v.map((x)=>ne(x,d+1,e));return a.includes(U)?U:a}
-if(!Z(v))
-return U;const o=e?{}:dict();for(const k of O.getOwnPropertyNames(v)){if(isProtoKey(k)||(v[k]!==U&&(o[k]=ne(v[k],d+1,e))===U))
-return U}
-return o};
-const oe=(v)=>v===U?dict():Z(v)?ne(v,0)??null:null;
-const oS=(t)=>{if(!Z(t)||hasProtoKey(t,12))
-return['*'];const e=O.getOwnPropertyNames(t);const[k,x]=e.length===1?[e[0],t[e[0]]]:['',null];if(!Z(x))
-return['*'];if(k==='TablePut'||k==='TablePatch'||k==='TableDelete')
-return r(x['table'])?[x['table']]:['*'];if(k==='PutNode'||k==='AddTags'||k==='RemoveTags')
-return n(x['tags'])&&x['tags'].length>0?x['tags']:['*'];if(k==='PutEdge'||k==='DeleteEdge'||k==='EmitEvent')
-return r(x['kind'])?[x['kind']]:['*'];return['*']};
-const nR=(s)=>{if((s.tags!==U&&!n(s.tags))||(s.anyTags!==U&&!n(s.anyTags)))
-return['*'];const e=[...(s.tags??[]),...(s.anyTags??[])];return e.length?e:['*']};
-const ie=(m,e,d)=>m.tainted&&((d&&d!=='read')||e.some((c)=>!be(c)))?ET:e.every((c)=>ue(c)&&can(c,m))?null:EC;
-const a=(t,n)=>{if(!t||!n)
-return U;if(n.includes('*'))
-return[...t];const e=new Set();for(const s of n)
-if(r(s)){if(t.some((p)=>i(p,s)))
-e.add(s);else if(s.endsWith(':*'))
-for(const p of t)
-if(i(s,p))
-e.add(p);}
-return[...e]};
-function pe(r,i){const t=Boolean(r.tainted||i?.tainted);if(!i||(r===x&&i===x))
-return r===x&&!t?r:j(t?{...r,tainted: true}:r);const[e,n]=[a(r.reads,i.reads),a(r.writes,i.writes)];return j({capabilities: i.capabilities.filter((c)=>ue(c)&&can(c,r)),...(e!==U&&{reads: e}),...(n!==U&&{writes: n}),...(t&&{tainted: true})});}
-function je(u,f,l,a){const n=(e)=>{if((e.length?e:['*']).some((s)=>!s||isProtoKey(s)||!ce(s,f())))
-a(EC);};const r=(e)=>e.some((e)=>oS(e).some((s)=>!se(s,f())));const i=(k)=>{if(!e(k))
-a(EP);};const o=(e)=>{if(e!=='transient'&&f().tainted)
-a(ET);};const t=(t)=>{if(f().tainted)
-a(ET);const e=oe(t);return!e||!ee(e.ops)||!e.ops.length||r(e.ops)?a(EC):e};return O.freeze({...(u.sync&&{sync: h(u.sync)}),...(u.outbox&&{outbox: {get value(){n(['*']);return u.outbox.value},peek: ()=>(n(['*']),u.outbox.peek())}}),...(u.node&&{node: (e,o)=>(n(['*']),u.node(e,o))}),...(u.row&&{row: (t,e,o)=>(n([_(t)?t:'']),u.row(t,e,o))}),...(u.edges&&{edges: (e,d,k)=>(n(['*']),u.edges(e,d,k))}),...(u.query&&{query: (s,o)=>{const q=oe(s);if(!q||q.kind!=='nodes')
-a(EC);n(nR(q));return u.query(q,o);}}),...(u.queryTable&&{queryTable: (s,o)=>{const q=oe(s);if(!q||q.kind!=='table'||!_(q.table))
-a(EC);n([q.table]);return u.queryTable(q,o);}}),mutate: async(e)=>u.mutate(t(e)),...(u.enqueue&&{enqueue: async(e)=>u.enqueue(t(e))}),...(u.dismissOp&&{dismissOp(t){if(f().tainted)
-a(ET);const e=u.outbox?.peek().find((x)=>x.clientOpId===t);if(e?.ops.length?r(e.ops):!se('*',f()))
-a(EC);u.dismissOp(t);}}),local(e,k,t){i(k);const s=u.local(e,`${l}:${k}`,t);return{get value(){return s.value},peek: ()=>s.peek(),set value(v){o(e);s.value=v}}},...(u.clearLocalPrefix&&{clearLocalPrefix: (e,p,x)=>(i(p),o(e),p?u.clearLocalPrefix(e,`${l}:${p}`,x):0)})});}
-const te=(v)=>Z(v)&&(own(v,'$ref')||own(v,'$fn'));
+const z=(n,t)=>{const e=ie(n,t.capabilities);if(e)return e;if(t.reads?t.reads.some(s=>!n.reads?.some(p=>i(p,s))):t.capabilities.includes('state.read')&&!ce('*',n))return EC;if(t.writes?.length&&n.tainted)return ET;if(t.writes?t.writes.some(s=>!n.writes?.some(p=>i(p,s))):t.capabilities.includes('state.write')&&!se('*',n))return n.tainted?ET:EC;return null};
+const u=v=>v===null||_(v)||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v));
+const ne=(v,d,e)=>{if(u(v))return v;if(d>16)return U;if(ee(v)){const a=v.map(x=>ne(x,d+1,e));return a.includes(U)?U:a}if(!Z(v))return U;const o=e?{}:dict();for(const k of O.getOwnPropertyNames(v)){if(isProtoKey(k)||(v[k]!==U&&(o[k]=ne(v[k],d+1,e))===U))return U}return o};
+const oe=v=>v===U?dict():Z(v)?ne(v,0)??null:null;
+const oS=t=>{if(!Z(t)||hasProtoKey(t,12))return['*'];const e=O.getOwnPropertyNames(t);const[k,x]=e.length===1?[e[0],t[e[0]]]:['',null];if(!Z(x))return['*'];if(k==='TablePut'||k==='TablePatch'||k==='TableDelete')return r(x.table)?[x.table]:['*'];if(k==='PutNode'||k==='AddTags'||k==='RemoveTags')return n(x.tags)&&x.tags.length>0?x.tags:['*'];if(k==='PutEdge'||k==='DeleteEdge'||k==='EmitEvent')return r(x.kind)?[x.kind]:['*'];return['*']};
+const nR=s=>{if((s.tags!==U&&!n(s.tags))||(s.anyTags!==U&&!n(s.anyTags)))return['*'];const e=[...(s.tags??[]),...(s.anyTags??[])];return e.length?e:['*']};
+const ie=(m,e,d)=>m.tainted&&((d&&d!=='read')||e.some(c=>!be(c)))?ET:e.every(c=>ue(c)&&can(c,m))?null:EC;
+const a=(t,n)=>{if(!t||!n)return U;if(n.includes('*'))return[...t];const e=new Set();for(const s of n)if(r(s)){if(t.some(p=>i(p,s)))e.add(s);else if(s.endsWith(':*'))for(const p of t)if(i(s,p))e.add(p)}return[...e]};
+function pe(r,i){const t=Boolean(r.tainted||i?.tainted);if(!i||(r===x&&i===x))return r===x&&!t?r:j(t?{...r,tainted:true}:r);const[e,n]=[a(r.reads,i.reads),a(r.writes,i.writes)];return j({capabilities:i.capabilities.filter(c=>ue(c)&&can(c,r)),...(e!==U&&{reads:e}),...(n!==U&&{writes:n}),...(t&&{tainted:true})})}
+function je(u,f,l,a){const n=e=>{if((e.length?e:['*']).some(s=>!s||isProtoKey(s)||!ce(s,f())))a(EC)};const r=e=>e.some(e=>oS(e).some(s=>!se(s,f())));const i=k=>{if(!e(k))a(EP)};const o=e=>{if(e!=='transient'&&f().tainted)a(ET)};const t=t=>{if(f().tainted)a(ET);const e=oe(t);return!e||!ee(e.ops)||!e.ops.length||r(e.ops)?a(EC):e};return O.freeze({...(u.sync&&{sync:h(u.sync)}),...(u.outbox&&{outbox:{get value(){n(['*']);return u.outbox.value},peek:()=>(n(['*']),u.outbox.peek())}}),...(u.node&&{node:(e,o)=>(n(['*']),u.node(e,o))}),...(u.row&&{row:(t,e,o)=>(n([_(t)?t:'']),u.row(t,e,o))}),...(u.edges&&{edges:(e,d,k)=>(n(['*']),u.edges(e,d,k))}),...(u.query&&{query:(s,o)=>{const q=oe(s);if(!q||q.kind!=='nodes')a(EC);n(nR(q));return u.query(q,o)}}),...(u.queryTable&&{queryTable:(s,o)=>{const q=oe(s);if(!q||q.kind!=='table'||!_(q.table))a(EC);n([q.table]);return u.queryTable(q,o)}}),mutate:async e=>u.mutate(t(e)),...(u.enqueue&&{enqueue:async e=>u.enqueue(t(e))}),...(u.dismissOp&&{dismissOp(t){if(f().tainted)a(ET);const e=u.outbox?.peek().find(x=>x.clientOpId===t);if(e?.ops.length?r(e.ops):!se('*',f()))a(EC);u.dismissOp(t)}}),local(e,k,t){i(k);const s=u.local(e,`${l}:${k}`,t);return{get value(){return s.value},peek:()=>s.peek(),set value(v){o(e);s.value=v}}},...(u.clearLocalPrefix&&{clearLocalPrefix:(e,p,x)=>(i(p),o(e),p?u.clearLocalPrefix(e,`${l}:${p}`,x):0)})})}
+const te=v=>Z(v)&&(own(v,'$ref')||own(v,'$fn'));
 const CK=new Set(['method','args']),AK=new Set(['command','args']),OK=new Set(['open']),EK=new Set(['source','key','template']),m=new Set(['$ref','fallback','format','unit','tz']),g=new Set(['$fn','args']),ze=new Set(['default','url']),Ee=new Set(['default','schema']);
-const ae=(v,d=0)=>d<=8&&(ee(v)?v.some((x)=>ae(x,d+1)):Z(v)&&O.getOwnPropertyNames(v).some((k)=>k[0]==='$'||ae(v[k],d+1)));
-const iM=(v)=>_(v)&&v.length<=128&&/^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(v)&&v.split('.').every((s)=>!isProtoKey(s));
+const ae=(v,d=0)=>d<=8&&(ee(v)?v.some(x=>ae(x,d+1)):Z(v)&&O.getOwnPropertyNames(v).some(k=>k[0]==='$'||ae(v[k],d+1)));
+const iM=v=>_(v)&&v.length<=128&&/^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(v)&&v.split('.').every(s=>!isProtoKey(s));
 const de=(m,c)=>m===x||m.capabilities.includes(c);
 const ve=(r,e)=>e.reduce((o,k)=>ee(o)&&/^\d+$/.test(k)?o[+k]:Z(o)&&own(o,k)&&!isProtoKey(k)?o[k]:undefined,r);
-const pP=(r,e,v)=>{let o=r;for(let i=0;i<e.length-1;i++){const k=e[i];if(!Z(o[k]))
-o[k]=dict();o=o[k]}
-o[e[e.length-1]]=v};
-const re=(s,t,e)=>{const p=_(s)?s.split('.'):[];return p.length>=(e?2:1)&&p.length<=t&&(!e||/^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0]))&&p.every((x)=>Boolean(x)&&!isProtoKey(x));};
-const t=(f)=>([a,b])=>typeof a==='number'&&typeof b==='number'&&f(a,b);
-const s={eq: ([a,b])=>a===b,ne: ([a,b])=>a!==b,gt: t((a,b)=>a>b),gte: t((a,b)=>a>=b),lt: t((a,b)=>a<b),lte: t((a,b)=>a<=b),in: ([a,b])=>ee(b)&&b.includes(a),and: (a)=>a.every(Boolean),or: (a)=>a.some(Boolean),not: ([a])=>!a,if: ([c,t,f])=>c?t:(f??null),coalesce: (a)=>a.find((x)=>x!=null)??null,count: ([a])=>ee(a)?a.length:0,get: ([a,p])=>re(p,8)?ve(a,p.split('.'))??null:null};
+const pP=(r,e,v)=>{let o=r;for(let i=0;i<e.length-1;i++){const k=e[i];if(!Z(o[k]))o[k]=dict();o=o[k]}o[e[e.length-1]]=v};
+const re=(s,t,e)=>{const p=_(s)?s.split('.'):[];return p.length>=(e?2:1)&&p.length<=t&&(!e||/^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0]))&&p.every(x=>Boolean(x)&&!isProtoKey(x))};
+const t=f=>([a,b])=>typeof a==='number'&&typeof b==='number'&&f(a,b);
+const s={eq:([a,b])=>a===b,ne:([a,b])=>a!==b,gt:t((a,b)=>a>b),gte:t((a,b)=>a>=b),lt:t((a,b)=>a<b),lte:t((a,b)=>a<=b),in:([a,b])=>ee(b)&&b.includes(a),and:a=>a.every(Boolean),or:a=>a.some(Boolean),not:([a])=>!a,if:([c,t,f])=>c?t:(f??null),coalesce:a=>a.find(x=>x!=null)??null,count:([a])=>ee(a)?a.length:0,get:([a,p])=>re(p,8)?ve(a,p.split('.'))??null:null};
 const PK=/^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const BP=/^(?:on[a-z]+|innerhtml|outerhtml|srcdoc|srcset|style|sandbox|is|dataset|classlist|attributes|children|childnodes|part|shadowroot|ownerdocument|parentnode|parentelement|data-(?:pane-id|tainted|node-id|slot|skeleton|safe-work-rect|focus-layer))$/i;
-const fe=(v,d=0)=>{if(!te(v))
-return ne(v,8)!==U&&!ae(v);const r=v;if(own(r,'$ref'))
-return d<=3&&!validateKeys(r,m)&&re(r['$ref'],8,1)&&(r['fallback']===U||(ne(r['fallback'],8)!==U&&!ae(r['fallback'])))&&(r['format']===U||_(r['format']))&&(r['unit']===U||_(r['unit']))&&(r['tz']===U||_(r['tz']));const t=r['$fn'],e=r['args'];return d<3&&!validateKeys(r,g)&&_(t)&&own(s,t)&&ee(e)&&e.length<=16&&e.every((x)=>fe(x,d+1));};
-const o=(v,d=0)=>te(v)?fe(v):u(v)||(d<=8&&(ee(v)?v.every((x)=>o(x,d+1)):Z(v)&&O.getOwnPropertyNames(v).every((k)=>!isProtoKey(k)&&k[0]!=='$'&&(v[k]===U||o(v[k],d+1)))));
-const me=(v)=>Z(v)&&!te(v)&&o(v);
-function le(e,n,d=0){if(!te(e))
-return null;const r=e;if(own(r,'$ref')&&own(r,'$fn'))
-return null;if(own(r,'$fn')){const e=r['$fn'],t=r['args'];return d<3&&_(e)&&own(s,e)&&ee(t)?s[e](t.map((a)=>te(a)?le(a,n,d+1):a)):null}
-const t=e;if(d>3||!re(t.$ref,8,1))
-return null;const v=ve(n,t.$ref.split('.'))??t.fallback??null;return _(t.format)?c(v,t.format,{...(_(t.unit)?{unit: t.unit}:{}),...(_(t.tz)?{tz: t.tz}:{})}):v}
-const ev=(v,s)=>te(v)?le(v,s):ee(v)?v.map((x)=>ev(x,s)):Z(v)?O.fromEntries(O.entries(v).map(([k,x])=>[k,ev(x,s)])):v;
-function Te(Q,X,J){const s=(e,t)=>({code: e,message: e,...(t?{nodeId: t}:{})});const[Y,b,q,B,W]=qe[J.mode];if(!Z(X)||X.schemaVersion!==1||!isValidDocId(X.id)||(X.title!==U&&!_(X.title)))
-return{ok: false,diagnostics: [s($)]};if(hasProtoKey(X,48))
-return{ok: false,diagnostics: [s(EP)]};if(X.capabilities!==U&&!he(X.capabilities))
-return{ok: false,diagnostics: [s($)]};if(utf8.encode(JSON.stringify(X)).byteLength>Y)
-return{ok: false,diagnostics: [s('E_SIZE_LIMIT')]};const K=_(X.root)?X.root:Z(X.root)&&_(X.root.id)?X.root.id:'';let[w,g,z,r]=[pe(J.manifest,X.capabilities),X.id,X.title,K];const[A,u,o,c,a,h,d,k]=[J.dispatcher??ge,new AbortController(),dict(),dict(),dict(),dict(),dict(),dict()];const j=je(J.state,()=>w,`doc:${J.scopeId}`,(c)=>{throw new MountError(c,g);});u.signal.addEventListener('abort',()=>{O.values(d).forEach((u)=>u());O.values(k).forEach((x)=>x.ac.abort());},{once: true});const x=(x)=>({query: O.fromEntries(O.entries(h).map(([k,s])=>[k,s?.value.items??[]])),form: c,param: a,sync: j.sync?.value??null,...x});const F=(e,s)=>J.webmcp?J.webmcp.registerCommand(e,{scope: Q,signal: s}):A.registerCommand(Q,e,s);let L=false;const C=(k,q)=>{if(!_(k)||!k||!Z(q)||(q.kind!=='nodes'&&q.kind!=='table'))
-return $;if(isProtoKey(k))
-return EP;if(q.kind==='table'&&(!_(q.table)||!q.table||isProtoKey(q.table)))
-return _(q.table)&&isProtoKey(q.table)?EP:$;const n=q.kind==='table'?[q.table]:nR(q);if(!own(h,k)&&O.keys(h).length>=B)
-return'E_MAX_QUERIES';if(n.some((s)=>!ce(s,w)))
-return EC;d[k]?.();delete d[k];const e=(h[k]=q.kind==='table'?J.state.queryTable?.({...q},{signal: u.signal}):J.state.query?.({...q},{signal: u.signal}));const t=e?.subscribe;if(typeof t==='function')
-d[k]=t.call(e,()=>{if(L)
-i();});return null};const H=(c)=>{if(!Z(c)||!_(c.id)||!c.id||!_(c.title)||!_(c.description)||(c.door!=='read'&&c.door!=='two-way'&&c.door!=='one-way')||!ee(c.capabilities)||!Z(c.op))
-return $;if(isProtoKey(c.id)||hasProtoKey(c.op,48))
-return EP;const[s,title,p,i,r,o,d,v]=[c.id,c.title,c.description,c.door,[...c.capabilities],oe(c.op),c.confirm!==U?oe(c.confirm):undefined,c.argsSchema];if(!o||d===null)
-return $;const t=own(c.op,'call')?o['call']:undefined;if(own(c.op,'call')&&(O.getOwnPropertyNames(c.op).length!==1||!Z(t)||validateKeys(t,CK)||!iM(t['method'])||(t['args']!==U&&(!Z(t['args'])||te(t['args'])))))
-return $;const[f,l]=Z(t)?[t['method'],t['args']??{}]:['',undefined];if(l!==U&&!me(l))
-return EB;const n=f?`plugin.action:${f}`:'';const g=()=>({capabilities: r,...(w.writes!==U?{writes: w.writes}:{}),...(w.tainted?{tainted: true}:{})});const u=(t,e)=>n?((w.tainted||e?.tainted)?ET:(!r.includes(n)||!de(J.manifest,n)||!de(w,n)||(e!==U&&!de(e,n)))?EC:null):(w.tainted||e?.tainted?ET:oS(t).some((s)=>!se(s,w)||!se(s,g())||(e!==U&&!se(s,e)))?EC:null);const y=(k)=>!ue(k)||/^(?:ui\.(?:layout|clipboard)|agent\.spawn|shell)/.test(k)||(k.startsWith('plugin.action')&&k!==n)||(i==='read'&&k!==n&&!be(k));const e=r.some(y)?EC:ie(w,r,i)??(n||i!=='read'?u(o):null)??(n&&typeof J.callAction!=='function'?EM:null);if(e)
-return e;const m=()=>{if(n&&i==='one-way'&&J.state.sync?.value?.phase==='offline')
-throw new MountError('E_OFFLINE_ONE_WAY');};const b=!n&&i!=='read'?[...new Set([...r,...oS(o).filter((s)=>s!=='*'&&ue(`state.write:${s}`)).map((s)=>`state.write:${s}`)])]:r;const sp={id: s,title,description: p,door: i,capabilities: b,...(v?{argsSchema: v}:{}),...(i==='one-way'?{confirm: (t,r)=>{const e=n?u(o,r.manifest):null;if(e)
-throw new MountError(e);m();return d??{title,summary: p}}}:{}),run: (args,r)=>{if(n){const e=u(o,r.manifest);if(e)
-throw new MountError(e);m();const t=ev(l,x({args})),n=ne(t,0,1);if(!n)
-throw new MountError(hasProtoKey(t,48)?EP:EB);return J.callAction({clientOpId: r.clientOpId,commandId: s,method: f,args: n,door: i,signal: r.signal});}
-const e=ev(o,x({args}));if(i==='read')
-return e;const t=u(e,r.manifest);if(t)
-throw new MountError(t,s);return j.mutate({clientOpId: r.clientOpId,door: i==='one-way'?'one-way':'two-way',ops: [e]});}};const a=own(k,s)?k[s]:undefined,h=new AbortController();a?.ac.abort();try{F(sp,h.signal);k[s]={ac: h,sp};return null}catch{h.abort();if(a){const e=new AbortController();F(a.sp,e.signal);k[s]={ac: e,sp: a.sp}}else delete k[s];return $}};const v=(n,t=0)=>{if(t>q)
-return s('E_MAX_DEPTH',Z(n)&&_(n.id)?n.id:U);if(!Z(n)||!isValidNodeId(n.id)||(n.children!==U&&n.childIds!==U)||(n.slot!==U&&(!_(n.slot)||isProtoKey(n.slot)))||(n.props!==U&&!Z(n.props)))
-return s($,Z(n)&&_(n.id)?n.id:undefined);if(!_(n.tag)||!/^imp-[a-z][a-z0-9-]*$/.test(n.tag)||W.test(n.tag)||(J.allowedTags&&!J.allowedTags.has(n.tag)))
-return s('E_DISALLOWED_TAG',n.id);for(const[k,v]of O.entries(n.props??{})){if(isProtoKey(k)||!PK.test(k)||BP.test(k))
-return s(EP,n.id);if(te(v)||ae(v)){if(!fe(v))
-return s(EB,n.id);}else if(xe.test(k)&&v!==null&&(!_(v)||!we(v)))
-return s('E_UNSAFE_URL',n.id);}
-if((n.when!==U&&(!te(n.when)||!fe(n.when)))||(n.bind!==U&&(!Z(n.bind)||(n.bind.scope!=='form'&&n.bind.scope!=='param'&&n.bind.scope!=='local')||!re(n.bind.key,4)||(n.bind.debounceMs!==U&&(typeof n.bind.debounceMs!=='number'||!Number.isFinite(n.bind.debounceMs)||n.bind.debounceMs<0))))||(n.each!==U&&(!Z(n.each)||validateKeys(n.each,EK)||!te(n.each.source)||!fe(n.each.source)||(n.each.key!==U&&!re(n.each.key,8))))||(n.on!==U&&!Z(n.on)))
-return s(EB,n.id);if(n.each){const e=v(n.each.template,t+1);if(e)
-return e}
-if(t&&n.children!==U){if(!ee(n.children))
-return s($,n.id);for(const c of n.children){const e=v(c,t+1);if(e)
-return e}}
-if(t&&n.childIds!==U&&(!ee(n.childIds)||!n.childIds.every(isValidNodeId)))
-return s($,n.id);for(const[e,a]of O.entries(n.on??{})){if(!e.startsWith('imp-')||!Z(a))
-return s(EB,n.id);if(own(a,'open')){if(validateKeys(a,OK)||!me(a.open))
-return s(Z(a.open)&&hasProtoKey(a.open,48)?EP:EB,n.id);const e=ie(w,['ui.navigate'])??(typeof J.open!=='function'?EM:null);if(e)
-return s(e,n.id);}else if(validateKeys(a,AK)||!_(a.command)||!a.command||isProtoKey(a.command)||(a.args!==U&&!me(a.args)))
-return s(EB,n.id);}
-return null};const E=(n,i)=>{const e=v(n);if(e)
-return e;if(n.children!==U&&!ee(n.children))
-return s($,n.id);if(n.childIds!==U&&(!ee(n.childIds)||!n.childIds.every(isValidNodeId)))
-return s($,n.id);if(!i&&own(o,n.id))
-return s('E_DUPLICATE_ID',n.id);if(!own(o,n.id)&&O.keys(o).length>=b)
-return s('E_MAX_NODES',n.id);const{children: t,...r}=n;if(t&&t.some((c)=>!Z(c)||!isValidNodeId(c.id)))
-return s($,n.id);o[n.id]=t?{...r,childIds: t.map((c)=>c.id)}:r;for(const c of t??[]){const e=E(c,i);if(e)
-return e}
-return null};const T=(n)=>!n?0:Math.max(n.each?1+T(n.each.template):0,...(n.children?.map((c)=>1+T(c))??[0]));const y=(r,i)=>{const[e,t]=[new Set(),dict()];const n=(u,d)=>{if(e.has(u))
-return s('E_CYCLE',u);if(d+T(o[u])>q)
-return s('E_MAX_DEPTH',u);if((t[u]??0)>=d)
-return null;t[u]=d;e.add(u);for(const c of o[u]?.childIds??[]){const e=own(o,c)?n(c,d+1):i?s('E_DANGLING_CHILD',c):null;if(e)
-return e}
-e.delete(u);return null};return n(r,1);};const t=(d)=>(u.abort(),{ok: false,diagnostics: [d]});if((X.form!==U&&!Z(X.form))||(X.params!==U&&!Z(X.params))||(X.queries!==U&&!Z(X.queries))||(X.commands!==U&&!ee(X.commands))||(X.nodes!==U&&!ee(X.nodes)))
-return t(s($));const m=X.form??dict(),N=X.params??dict();for(const[k,f]of O.entries(m)){if(!re(k,4))
-return t(s(EB));if(!Z(f)||!own(f,'default')||f.default===U||validateKeys(f,Ee)||(f.schema!==U&&!Z(f.schema)))
-return t(s($));pP(c,k.split('.'),f.default);}
-for(const[k,p]of O.entries(N)){if(!re(k,4))
-return t(s(EB));if(!Z(p)||!_(p.default)||validateKeys(p,ze)||(p.url!==U&&typeof p.url!=='boolean'))
-return t(s($));a[k]=p.default}
-for(const[k,q]of O.entries(X.queries??{})){const e=C(k,q);if(e)
-return t(s(e));}
-for(const c of X.commands??[]){const e=H(c);if(e)
-return t(s(e));}
-for(const n of[...(X.nodes??[]),...(_(X.root)?[]:[X.root])]){const e=E(n);if(e)
-return t(e);}
-const P=own(o,r)?y(r,1):s('E_DANGLING_CHILD',r);if(P)
-return t(P);const R=Math.min(2048,b*4),D=()=>{if(!u.signal.aborted&&n.length){const e=x();for(const f of n)
-f(e);}};let[l,e,f,p,n,I]=[new AbortController(),null,undefined,0,[],false];const V=(t,k,v,n)=>{if(v==null||v===false||(xe.test(k)&&(!_(v)||!we(v)))){if(n&&t.getAttribute(k)!==null)
-t.removeAttribute(k);}else if(typeof v==='object'){try{t[k]=v}catch{}}else{const e=v===true?'':String(v);if(!n||t.getAttribute(k)!==e)
-t.setAttribute(k,e);}};const S=(n,s,d,e)=>{p++;const h=Q.ownerDocument.createElement(n.tag),i=[];h.setAttribute('data-node-id',n.id);if(n.slot)
-h.setAttribute('data-slot',n.slot);if(n.skeleton)
-h.setAttribute('data-skeleton','true');for(const[k,r]of O.entries(n.props??{}))
-if(te(r))
-i.push([k,r]);else V(h,k,r);const t=(e,t)=>{if(n.when)
-h.hidden=h.inert=!le(n.when,e);for(const[k,r]of i)
-V(h,k,le(r,e),t);};t(s);if(n.when||i.length)
-e.push((e)=>t(e,1));if(n.bind){const[b,s]=[n.bind,n.bind.key.split('.')],e=b.scope==='param';const r=b.scope==='local'?j.local('persisted',`${g}:${b.key}`,b.default??null):e&&own(N,b.key)&&N[b.key]?.url?j.local('url',b.key,String(b.default??a[b.key]??'')):null;const v=r&&!(w.tainted&&e)?r.value:(b.scope==='form'?ve(c,s):own(a,b.key)?a[b.key]:U)??b.default;if(e&&r&&v!=null&&a[b.key]!==String(v)){a[b.key]=String(v);I=true}
-if(v!=null)
-h.setAttribute('value',String(v));let i;const o=(t)=>{if(b.scope==='form'){const e=own(m,b.key)?m[b.key]?.schema:U;if(e&&ye(e,t))
-return;pP(c,s,t);}else if(e){const e=String(t??'');a[b.key]=e;if(r&&!w.tainted)
-r.value=e}else if(r&&!w.tainted)
-r.value=t;else return;D();};if(b.debounceMs&&b.debounceMs>0)
-l.signal.addEventListener('abort',()=>clearTimeout(i),{once: true});h.addEventListener('imp-change',(e)=>{const t=e.target&&e.target!==h?U:ne(e.detail?.value,8);if(t===U)
-return;if(b.debounceMs&&b.debounceMs>0&&t!==''){clearTimeout(i);i=setTimeout(()=>o(t),b.debounceMs);ke(i);}else{clearTimeout(i);o(t);}},{signal: l.signal});}
-for(const[e,a]of O.entries(n.on??{}))
-h.addEventListener(e,(e)=>{const t={...s,...x(),event: oe(e.detail)};if(a.open){const e=!u.signal.aborted&&typeof J.open==='function'&&!ie(w,['ui.navigate'])?ne(ev(a.open,t),0,1):undefined;if(e){try{void Promise.resolve(J.open(e)).catch(()=>{});}catch{}}}else if(a.command)
-void A.dispatch(a.command,ev(a.args??{},t),{source: 'mount',target: h,manifest: w,signal: u.signal});},{signal: l.signal});if(d<q&&p<R){if(n.each){const l=n.each;let o=null,u=[],a=[],f=0;const t=(r,i)=>{const t=le(l.source,r),e=ee(t)?t.slice(0,Math.min(200,b)):[];if(i&&o?.length===e.length&&o.every((x,i)=>x===e[i])){const e=p;for(const[t,n]of u){const e={...r,item: t};for(const f of n)
-f(e);}
-f+=p-e;return}
-for(const k of a)
-k.remove();p-=f;const n=p;a=[];u=[];o=e;for(const t of e){if(p>=R)
-break;const e=[],k=S(l.template,{...r,item: t},d+1,e);a.push(k);u.push([t,e]);h.appendChild(k);}
-f=p-n};t(s);e.push((e)=>t(e,1));}else for(const c of n.children??(n.childIds??[]).flatMap((i)=>own(o,i)?[o[i]]:[])){if(p>=R)
-break;h.appendChild(S(c,s,d+1,e));}}
-return h};const M=()=>{for(const k of O.keys(o))
-if(o[k].skeleton)
-o[k]={...o[k],skeleton: false};i();};const i=()=>{if(u.signal.aborted||!own(o,r))
-return;l.abort();l=new AbortController();p=0;n=[];I=false;e=S(o[r],x(),1,n);if(I)
-D();Q.replaceChildren(e);if(f===U&&O.keys(o).some((k)=>o[k].skeleton)){f=setTimeout(()=>{f=undefined;M();},30_000);ke(f);}};const G=()=>{clearTimeout(f);f=undefined;l.abort();u.abort();Q.replaceChildren();};L=true;if(J.signal.aborted)
-G();else{i();J.signal.addEventListener('abort',G,{once: true});}
-return{ok: true,get root(){return e},applyPatch(t){if(u.signal.aborted)
-return[s(EM)];const n=[];for(const e of(ee(t)?t:[t])){if(!Z(e)||hasProtoKey(e,48)){n.push(s(EP));continue}
-const p=e;if(p.op==='doc.init'){if(!isValidDocId(p.id)||!isValidNodeId(p.rootId)||(p.title!==U&&!_(p.title))||(p.capabilities!==U&&!he(p.capabilities)))
-n.push(s($));else{g=p.id;z=p.title;r=p.rootId;if(p.capabilities)
-w=pe(w,p.capabilities);}}else if(p.op==='query.set'){const e=C(p.name,p.spec);if(e)
-n.push(s(e));else i();}else if(p.op==='form.set'){if(!re(p.key,4)||ne(p.value,8)===U)
-n.push(s(EB));else{const e=own(m,p.key)?m[p.key]?.schema:undefined;if(e&&ye(e,p.value))
-n.push(s(EB));else{pP(c,p.key.split('.'),p.value);i();}}}else if(p.op==='command.upsert'){const e=H(p.command);if(e)
-n.push(s(e));}else if(p.op==='node.upsert'){const t=Object.assign(dict(),o);const e=E(p.node,1)??(own(o,r)?y(r):null);if(e){for(const k of O.keys(o))
-delete o[k];Object.assign(o,t);n.push(e);}else i();}else if(p.op==='node.props'){if(!isValidNodeId(p.id)||!own(o,p.id)||!Z(p.props)){n.push(s($,_(p.id)?p.id:undefined));continue}
-const t={...o[p.id].props};for(const[k,v]of O.entries(p.props))
-if(v===null)
-delete t[k];else if(v!==U)
-t[k]=v;const u={...o[p.id],props: t};const e=v(u);if(e)
-n.push(e);else{o[p.id]=u;i();}}else if(p.op==='node.children'){if(!isValidNodeId(p.id)||!own(o,p.id)||!ee(p.childIds)||!p.childIds.every(isValidNodeId)){n.push(s($,_(p.id)?p.id:undefined));continue}
-const t=o[p.id];o[p.id]={...t,childIds: [...p.childIds]};const e=own(o,r)?y(r):null;if(e){o[p.id]=t;n.push(e);}else i();}else if(p.op==='node.remove'){if(!isValidNodeId(p.id)||p.id===r||!own(o,p.id))
-n.push(s($,_(p.id)?p.id:undefined));else{delete o[p.id];i();}}else if(p.op==='doc.commit'){const e=own(o,r)?y(r,1):s('E_DANGLING_CHILD',r);if(e)
-n.push(e);else{clearTimeout(f);f=undefined;M();}}else if(p.op==='doc.error')
-n.push({code: $,message: _(p.message)?p.message:$,...(_(p.nodeId)?{nodeId: p.nodeId}:{})});else n.push(s($));}
-return n},snapshot: ()=>({schemaVersion: 1,id: g,...(z!==U?{title: z}:{}),root: r,nodes: O.keys(o).map((k)=>({...o[k]}))})}}
-async function Ne(w,k){if(!Z(w)||!_(w.id)||!Z(w.manifest)||typeof w.mount!=='function')
-throw new MountError($);if(isProtoKey(w.id)||hasProtoKey(w.manifest))
-throw new MountError(EP);if(!isValidDocId(w.id)||!he(w.manifest))
-throw new MountError($,w.id);if(k.signal.aborted)
-throw new MountError(EM,'aborted');const n=w.trust??'sandboxed';if(n!=='first-party'&&n!=='sandboxed')
-throw new MountError(EC,w.id);if(n==='first-party'&&k.allowFirstParty===false)
-throw new MountError(EC,w.id);const e=w.manifest;const c=(a)=>Boolean(a?.some((s)=>s==='*'||s.endsWith(':*')));if(n==='sandboxed'&&(e.capabilities.some((c)=>!ue(c)||/^(?:agent\.spawn|shell|plugin\.action)$|:\*$/.test(c)||(c==='state.read'&&!e.reads?.length)||(c==='state.write'&&!e.writes?.length))||c(e.reads)||c(e.writes)))
-throw new MountError(EC,w.id);const[f,p]=[k.hostManifest??x,w.requiredCapabilities??[]];const u=pe(f,e);const d=z(f,e)??ie(f,p)??ie(u,p);if(d)
-throw new MountError(d,w.id);const m=Boolean(k.tainted||u.tainted);let[i,a,l]=[m,true,undefined];const[r,s,h,b]=[new AbortController(),new Set(),k.dispatcher??ge,k.drivables??q];const o=()=>i?j({...u,tainted: true}):u;const v=(t,d)=>{const e=ie(o(),t,d);if(e)
-throw new MountError(e,w.id);};const g=()=>{const e=l;l=undefined;try{e?.();}catch(e){k.onError?.(e,w.id);}};const t=()=>{if(!a){g();return}
-a=false;k.signal.removeEventListener('abort',t);r.abort();s.forEach((e)=>e.remove());s.clear();g();k.webmcp?.refresh();};k.signal.addEventListener('abort',t,{once: true});const y=k.state?je(k.state,o,`contrib:${w.id}`,(c)=>{throw new MountError(c,w.id);}):undefined;try{const e=await w.mount({id: w.id,get manifest(){return o();},signal: r.signal,...(y?{state: y}:{}),registerCommand(c,o){v(c.capabilities,c.door);if(k.webmcp)
-k.webmcp.registerCommand(c,{scope: o?.scope??null,source: o?.source??'widget',priority: o?.priority??0,signal: r.signal});else h.registerCommand(o?.scope??null,c,r.signal);},registerKeybinding(b){if(b.command!==null&&isProtoKey(b.command))
-throw new MountError(EP,b.command);if(!k.keys)
-throw new MountError(EC,w.id);if(i&&b.command!==null&&(h.getDoor(b.command)??'two-way')!=='read')
-throw new MountError(ET,b.command);return k.keys.register([b],{signal: r.signal});},attachDrivable(n,t,o){(t.commands??[]).forEach((c)=>v(c.capabilities,c.door));const e=t.tainted;const w={...t,tainted: ()=>Boolean(e?.()||i)};return k.webmcp?k.webmcp.attachDrivable(n,w,{signal: r.signal,...(o?.source?{source: o.source}:{})}):b.attachDrivable(n,w,{signal: r.signal});},mountSlot(t,e){const b=k.slots&&!isProtoKey(t)&&own(k.slots,t)?k.slots[t]:undefined;if(!b)
-throw new MountError('E_UNKNOWN_SLOT',t);if(i)
-e.setAttribute('data-tainted','true');b.appendChild(e);s.add(e);return()=>{if(s.delete(e))
-e.remove();}},dispatch: (c,a,t)=>h.dispatch(c,a,{source: n==='sandboxed'?'frame':'mount',actorLabel: w.id,target: t??null,manifest: o(),signal: r.signal})});if(typeof e==='function')
-l=e;if(!a||k.signal.aborted)
-t();return{id: w.id,get manifest(){return o();},isActive: ()=>a,isTainted: ()=>i,setTainted(v){const t=Boolean(v||m);i=t;s.forEach((e)=>t?e.setAttribute('data-tainted','true'):e.removeAttribute('data-tainted'));k.webmcp?.refresh();},unmount: t}}catch(e){t();k.onError?.(e,w.id);throw e instanceof MountError?e:new MountError(EM,e instanceof Error?e.message:String(e));}}
+const fe=(v,d=0)=>{if(!te(v))return ne(v,8)!==U&&!ae(v);const r=v;if(own(r,'$ref'))return d<=3&&!validateKeys(r,m)&&re(r.$ref,8,1)&&(r.fallback===U||(ne(r.fallback,8)!==U&&!ae(r.fallback)))&&(r.format===U||_(r.format))&&(r.unit===U||_(r.unit))&&(r.tz===U||_(r.tz));const t=r.$fn,e=r.args;return d<3&&!validateKeys(r,g)&&_(t)&&own(s,t)&&ee(e)&&e.length<=16&&e.every(x=>fe(x,d+1))};
+const o=(v,d=0)=>te(v)?fe(v):u(v)||(d<=8&&(ee(v)?v.every(x=>o(x,d+1)):Z(v)&&O.getOwnPropertyNames(v).every(k=>!isProtoKey(k)&&k[0]!=='$'&&(v[k]===U||o(v[k],d+1)))));
+const me=v=>Z(v)&&!te(v)&&o(v);
+function le(e,n,d=0){if(!te(e))return null;const r=e;if(own(r,'$ref')&&own(r,'$fn'))return null;if(own(r,'$fn')){const e=r.$fn,t=r.args;return d<3&&_(e)&&own(s,e)&&ee(t)?s[e](t.map(a=>te(a)?le(a,n,d+1):a)):null}const t=e;if(d>3||!re(t.$ref,8,1))return null;const v=ve(n,t.$ref.split('.'))??t.fallback??null;return _(t.format)?c(v,t.format,{...(_(t.unit)?{unit:t.unit}:{}),...(_(t.tz)?{tz:t.tz}:{})}):v}
+const ev=(v,s)=>te(v)?le(v,s):ee(v)?v.map(x=>ev(x,s)):Z(v)?O.fromEntries(O.entries(v).map(([k,x])=>[k,ev(x,s)])):v;
+function Te(Q,X,J){const s=(e,t)=>({code:e,message:e,...(t?{nodeId:t}:{})});const[Y,b,q,B,W]=qe[J.mode];if(!Z(X)||X.schemaVersion!==1||!isValidDocId(X.id)||(X.title!==U&&!_(X.title)))return{ok:false,diagnostics:[s($)]};if(hasProtoKey(X,48))return{ok:false,diagnostics:[s(EP)]};if(X.capabilities!==U&&!he(X.capabilities))return{ok:false,diagnostics:[s($)]};if(utf8.encode(JSON.stringify(X)).byteLength>Y)return{ok:false,diagnostics:[s('E_SIZE_LIMIT')]};const K=_(X.root)?X.root:Z(X.root)&&_(X.root.id)?X.root.id:'';let[w,g,z,r]=[pe(J.manifest,X.capabilities),X.id,X.title,K];const[A,u,o,c,a,h,d,k]=[J.dispatcher??ge,new AbortController(),dict(),dict(),dict(),dict(),dict(),dict()];const j=je(J.state,()=>w,`doc:${J.scopeId}`,c=>{throw new MountError(c,g)});u.signal.addEventListener('abort',()=>{O.values(d).forEach(u=>u());O.values(k).forEach(x=>x.ac.abort())},{once:true});const x=x=>({query:O.fromEntries(O.entries(h).map(([k,s])=>[k,s?.value.items??[]])),form:c,param:a,sync:j.sync?.value??null,...x});const F=(e,s)=>J.webmcp?J.webmcp.registerCommand(e,{scope:Q,signal:s}):A.registerCommand(Q,e,s);let L=false;const C=(k,q)=>{if(!_(k)||!k||!Z(q)||(q.kind!=='nodes'&&q.kind!=='table'))return $;if(isProtoKey(k))return EP;if(q.kind==='table'&&(!_(q.table)||!q.table||isProtoKey(q.table)))return _(q.table)&&isProtoKey(q.table)?EP:$;const n=q.kind==='table'?[q.table]:nR(q);if(!own(h,k)&&O.keys(h).length>=B)return'E_MAX_QUERIES';if(n.some(s=>!ce(s,w)))return EC;d[k]?.();delete d[k];const e=(h[k]=q.kind==='table'?J.state.queryTable?.({...q},{signal:u.signal}):J.state.query?.({...q},{signal:u.signal}));const t=e?.subscribe;if(typeof t==='function')d[k]=t.call(e,()=>{if(L)i()});return null};const H=c=>{if(!Z(c)||!_(c.id)||!c.id||!_(c.title)||!_(c.description)||(c.door!=='read'&&c.door!=='two-way'&&c.door!=='one-way')||!ee(c.capabilities)||!Z(c.op))return $;if(isProtoKey(c.id)||hasProtoKey(c.op,48))return EP;const[s,title,p,i,r,o,d,v]=[c.id,c.title,c.description,c.door,[...c.capabilities],oe(c.op),c.confirm!==U?oe(c.confirm):undefined,c.argsSchema];if(!o||d===null)return $;const t=own(c.op,'call')?o.call:undefined;if(own(c.op,'call')&&(O.getOwnPropertyNames(c.op).length!==1||!Z(t)||validateKeys(t,CK)||!iM(t.method)||(t.args!==U&&(!Z(t.args)||te(t.args)))))return $;const[f,l]=Z(t)?[t.method,t.args??{}]:['',undefined];if(l!==U&&!me(l))return EB;const n=f?`plugin.action:${f}`:'';const g=()=>({capabilities:r,...(w.writes!==U?{writes:w.writes}:{}),...(w.tainted?{tainted:true}:{})});const u=(t,e)=>n?((w.tainted||e?.tainted)?ET:(!r.includes(n)||!de(J.manifest,n)||!de(w,n)||(e!==U&&!de(e,n)))?EC:null):(w.tainted||e?.tainted?ET:oS(t).some(s=>!se(s,w)||!se(s,g())||(e!==U&&!se(s,e)))?EC:null);const y=k=>!ue(k)||/^(?:ui\.(?:layout|clipboard)|agent\.spawn|shell)/.test(k)||(k.startsWith('plugin.action')&&k!==n)||(i==='read'&&k!==n&&!be(k));const e=r.some(y)?EC:ie(w,r,i)??(n||i!=='read'?u(o):null)??(n&&typeof J.callAction!=='function'?EM:null);if(e)return e;const m=()=>{if(n&&i==='one-way'&&J.state.sync?.value?.phase==='offline')throw new MountError('E_OFFLINE_ONE_WAY')};const b=!n&&i!=='read'?[...new Set([...r,...oS(o).filter(s=>s!=='*'&&ue(`state.write:${s}`)).map(s=>`state.write:${s}`)])]:r;const sp={id:s,title,description:p,door:i,capabilities:b,...(v?{argsSchema:v}:{}),...(i==='one-way'?{confirm:(t,r)=>{const e=n?u(o,r.manifest):null;if(e)throw new MountError(e);m();return d??{title,summary:p}}}:{}),run:(args,r)=>{if(n){const e=u(o,r.manifest);if(e)throw new MountError(e);m();const t=ev(l,x({args})),n=ne(t,0,1);if(!n)throw new MountError(hasProtoKey(t,48)?EP:EB);return J.callAction({clientOpId:r.clientOpId,commandId:s,method:f,args:n,door:i,signal:r.signal})}const e=ev(o,x({args}));if(i==='read')return e;const t=u(e,r.manifest);if(t)throw new MountError(t,s);return j.mutate({clientOpId:r.clientOpId,door:i==='one-way'?'one-way':'two-way',ops:[e]})}};const a=own(k,s)?k[s]:undefined,h=new AbortController();a?.ac.abort();try{F(sp,h.signal);k[s]={ac:h,sp};return null}catch{h.abort();if(a){const e=new AbortController();F(a.sp,e.signal);k[s]={ac:e,sp:a.sp}}else delete k[s];return $}};const v=(n,t=0)=>{if(t>q)return s('E_MAX_DEPTH',Z(n)&&_(n.id)?n.id:U);if(!Z(n)||!isValidNodeId(n.id)||(n.children!==U&&n.childIds!==U)||(n.slot!==U&&(!_(n.slot)||isProtoKey(n.slot)))||(n.props!==U&&!Z(n.props)))return s($,Z(n)&&_(n.id)?n.id:undefined);if(!_(n.tag)||!/^imp-[a-z][a-z0-9-]*$/.test(n.tag)||W.test(n.tag)||(J.allowedTags&&!J.allowedTags.has(n.tag)))return s('E_DISALLOWED_TAG',n.id);for(const[k,v]of O.entries(n.props??{})){if(isProtoKey(k)||!PK.test(k)||BP.test(k))return s(EP,n.id);if(te(v)||ae(v)){if(!fe(v))return s(EB,n.id)}else if(xe.test(k)&&v!==null&&(!_(v)||!we(v)))return s('E_UNSAFE_URL',n.id)}if((n.when!==U&&(!te(n.when)||!fe(n.when)))||(n.bind!==U&&(!Z(n.bind)||(n.bind.scope!=='form'&&n.bind.scope!=='param'&&n.bind.scope!=='local')||!re(n.bind.key,4)||(n.bind.debounceMs!==U&&(typeof n.bind.debounceMs!=='number'||!Number.isFinite(n.bind.debounceMs)||n.bind.debounceMs<0))))||(n.each!==U&&(!Z(n.each)||validateKeys(n.each,EK)||!te(n.each.source)||!fe(n.each.source)||(n.each.key!==U&&!re(n.each.key,8))))||(n.on!==U&&!Z(n.on)))return s(EB,n.id);if(n.each){const e=v(n.each.template,t+1);if(e)return e}if(t&&n.children!==U){if(!ee(n.children))return s($,n.id);for(const c of n.children){const e=v(c,t+1);if(e)return e}}if(t&&n.childIds!==U&&(!ee(n.childIds)||!n.childIds.every(isValidNodeId)))return s($,n.id);for(const[e,a]of O.entries(n.on??{})){if(!e.startsWith('imp-')||!Z(a))return s(EB,n.id);if(own(a,'open')){if(validateKeys(a,OK)||!me(a.open))return s(Z(a.open)&&hasProtoKey(a.open,48)?EP:EB,n.id);const e=ie(w,['ui.navigate'])??(typeof J.open!=='function'?EM:null);if(e)return s(e,n.id)}else if(validateKeys(a,AK)||!_(a.command)||!a.command||isProtoKey(a.command)||(a.args!==U&&!me(a.args)))return s(EB,n.id)}return null};const E=(n,i)=>{const e=v(n);if(e)return e;if(n.children!==U&&!ee(n.children))return s($,n.id);if(n.childIds!==U&&(!ee(n.childIds)||!n.childIds.every(isValidNodeId)))return s($,n.id);if(!i&&own(o,n.id))return s('E_DUPLICATE_ID',n.id);if(!own(o,n.id)&&O.keys(o).length>=b)return s('E_MAX_NODES',n.id);const{children:t,...r}=n;if(t&&t.some(c=>!Z(c)||!isValidNodeId(c.id)))return s($,n.id);o[n.id]=t?{...r,childIds:t.map(c=>c.id)}:r;for(const c of t??[]){const e=E(c,i);if(e)return e}return null};const T=n=>!n?0:Math.max(n.each?1+T(n.each.template):0,...(n.children?.map(c=>1+T(c))??[0]));const y=(r,i)=>{const[e,t]=[new Set(),dict()];const n=(u,d)=>{if(e.has(u))return s('E_CYCLE',u);if(d+T(o[u])>q)return s('E_MAX_DEPTH',u);if((t[u]??0)>=d)return null;t[u]=d;e.add(u);for(const c of o[u]?.childIds??[]){const e=own(o,c)?n(c,d+1):i?s('E_DANGLING_CHILD',c):null;if(e)return e}e.delete(u);return null};return n(r,1)};const t=d=>(u.abort(),{ok:false,diagnostics:[d]});if((X.form!==U&&!Z(X.form))||(X.params!==U&&!Z(X.params))||(X.queries!==U&&!Z(X.queries))||(X.commands!==U&&!ee(X.commands))||(X.nodes!==U&&!ee(X.nodes)))return t(s($));const m=X.form??dict(),N=X.params??dict();for(const[k,f]of O.entries(m)){if(!re(k,4))return t(s(EB));if(!Z(f)||!own(f,'default')||f.default===U||validateKeys(f,Ee)||(f.schema!==U&&!Z(f.schema)))return t(s($));pP(c,k.split('.'),f.default)}for(const[k,p]of O.entries(N)){if(!re(k,4))return t(s(EB));if(!Z(p)||!_(p.default)||validateKeys(p,ze)||(p.url!==U&&typeof p.url!=='boolean'))return t(s($));a[k]=p.default}for(const[k,q]of O.entries(X.queries??{})){const e=C(k,q);if(e)return t(s(e))}for(const c of X.commands??[]){const e=H(c);if(e)return t(s(e))}for(const n of[...(X.nodes??[]),...(_(X.root)?[]:[X.root])]){const e=E(n);if(e)return t(e)}const P=own(o,r)?y(r,1):s('E_DANGLING_CHILD',r);if(P)return t(P);const R=Math.min(2048,b*4),D=()=>{if(!u.signal.aborted&&n.length){const e=x();for(const f of n)f(e)}};let[l,e,f,p,n,I]=[new AbortController(),null,undefined,0,[],false];const V=(t,k,v,n)=>{if(v==null||v===false||(xe.test(k)&&(!_(v)||!we(v)))){if(n&&t.getAttribute(k)!==null)t.removeAttribute(k)}else if(typeof v==='object'){try{t[k]=v}catch{}}else{const e=v===true?'':String(v);if(!n||t.getAttribute(k)!==e)t.setAttribute(k,e)}};const S=(n,s,d,e)=>{p++;const h=Q.ownerDocument.createElement(n.tag),i=[];h.setAttribute('data-node-id',n.id);if(n.slot)h.setAttribute('data-slot',n.slot);if(n.skeleton)h.setAttribute('data-skeleton','true');for(const[k,r]of O.entries(n.props??{}))if(te(r))i.push([k,r]);else V(h,k,r);const t=(e,t)=>{if(n.when)h.hidden=h.inert=!le(n.when,e);for(const[k,r]of i)V(h,k,le(r,e),t)};t(s);if(n.when||i.length)e.push(e=>t(e,1));if(n.bind){const[b,s]=[n.bind,n.bind.key.split('.')],e=b.scope==='param';const r=b.scope==='local'?j.local('persisted',`${g}:${b.key}`,b.default??null):e&&own(N,b.key)&&N[b.key]?.url?j.local('url',b.key,String(b.default??a[b.key]??'')):null;const v=r&&!(w.tainted&&e)?r.value:(b.scope==='form'?ve(c,s):own(a,b.key)?a[b.key]:U)??b.default;if(e&&r&&v!=null&&a[b.key]!==String(v)){a[b.key]=String(v);I=true}if(v!=null)h.setAttribute('value',String(v));let i;const o=t=>{if(b.scope==='form'){const e=own(m,b.key)?m[b.key]?.schema:U;if(e&&ye(e,t))return;pP(c,s,t)}else if(e){const e=String(t??'');a[b.key]=e;if(r&&!w.tainted)r.value=e}else if(r&&!w.tainted)r.value=t;else return;D()};if(b.debounceMs&&b.debounceMs>0)l.signal.addEventListener('abort',()=>clearTimeout(i),{once:true});h.addEventListener('imp-change',e=>{const t=e.target&&e.target!==h?U:ne(e.detail?.value,8);if(t===U)return;if(b.debounceMs&&b.debounceMs>0&&t!==''){clearTimeout(i);i=setTimeout(()=>o(t),b.debounceMs);ke(i)}else{clearTimeout(i);o(t)}},{signal:l.signal})}for(const[e,a]of O.entries(n.on??{}))h.addEventListener(e,e=>{const t={...s,...x(),event:oe(e.detail)};if(a.open){const e=!u.signal.aborted&&typeof J.open==='function'&&!ie(w,['ui.navigate'])?ne(ev(a.open,t),0,1):undefined;if(e){try{void Promise.resolve(J.open(e)).catch(()=>{})}catch{}}}else if(a.command)void A.dispatch(a.command,ev(a.args??{},t),{source:'mount',target:h,manifest:w,signal:u.signal})},{signal:l.signal});if(d<q&&p<R){if(n.each){const l=n.each;let o=null,u=[],a=[],f=0;const t=(r,i)=>{const t=le(l.source,r),e=ee(t)?t.slice(0,Math.min(200,b)):[];if(i&&o?.length===e.length&&o.every((x,i)=>x===e[i])){const e=p;for(const[t,n]of u){const e={...r,item:t};for(const f of n)f(e)}f+=p-e;return}for(const k of a)k.remove();p-=f;const n=p;a=[];u=[];o=e;for(const t of e){if(p>=R)break;const e=[],k=S(l.template,{...r,item:t},d+1,e);a.push(k);u.push([t,e]);h.appendChild(k)}f=p-n};t(s);e.push(e=>t(e,1))}else for(const c of n.children??(n.childIds??[]).flatMap(i=>own(o,i)?[o[i]]:[])){if(p>=R)break;h.appendChild(S(c,s,d+1,e))}}return h};const M=()=>{for(const k of O.keys(o))if(o[k].skeleton)o[k]={...o[k],skeleton:false};i()};const i=()=>{if(u.signal.aborted||!own(o,r))return;l.abort();l=new AbortController();p=0;n=[];I=false;e=S(o[r],x(),1,n);if(I)D();Q.replaceChildren(e);if(f===U&&O.keys(o).some(k=>o[k].skeleton)){f=setTimeout(()=>{f=undefined;M()},30000);ke(f)}};const G=()=>{clearTimeout(f);f=undefined;l.abort();u.abort();Q.replaceChildren()};L=true;if(J.signal.aborted)G();else{i();J.signal.addEventListener('abort',G,{once:true})}return{ok:true,get root(){return e},applyPatch(t){if(u.signal.aborted)return[s(EM)];const n=[];for(const e of(ee(t)?t:[t])){if(!Z(e)||hasProtoKey(e,48)){n.push(s(EP));continue}const p=e;if(p.op==='doc.init'){if(!isValidDocId(p.id)||!isValidNodeId(p.rootId)||(p.title!==U&&!_(p.title))||(p.capabilities!==U&&!he(p.capabilities)))n.push(s($));else{g=p.id;z=p.title;r=p.rootId;if(p.capabilities)w=pe(w,p.capabilities)}}else if(p.op==='query.set'){const e=C(p.name,p.spec);if(e)n.push(s(e));else i()}else if(p.op==='form.set'){if(!re(p.key,4)||ne(p.value,8)===U)n.push(s(EB));else{const e=own(m,p.key)?m[p.key]?.schema:undefined;if(e&&ye(e,p.value))n.push(s(EB));else{pP(c,p.key.split('.'),p.value);i()}}}else if(p.op==='command.upsert'){const e=H(p.command);if(e)n.push(s(e))}else if(p.op==='node.upsert'){const t=Object.assign(dict(),o);const e=E(p.node,1)??(own(o,r)?y(r):null);if(e){for(const k of O.keys(o))delete o[k];Object.assign(o,t);n.push(e)}else i()}else if(p.op==='node.props'){if(!isValidNodeId(p.id)||!own(o,p.id)||!Z(p.props)){n.push(s($,_(p.id)?p.id:undefined));continue}const t={...o[p.id].props};for(const[k,v]of O.entries(p.props))if(v===null)delete t[k];else if(v!==U)t[k]=v;const u={...o[p.id],props:t};const e=v(u);if(e)n.push(e);else{o[p.id]=u;i()}}else if(p.op==='node.children'){if(!isValidNodeId(p.id)||!own(o,p.id)||!ee(p.childIds)||!p.childIds.every(isValidNodeId)){n.push(s($,_(p.id)?p.id:undefined));continue}const t=o[p.id];o[p.id]={...t,childIds:[...p.childIds]};const e=own(o,r)?y(r):null;if(e){o[p.id]=t;n.push(e)}else i()}else if(p.op==='node.remove'){if(!isValidNodeId(p.id)||p.id===r||!own(o,p.id))n.push(s($,_(p.id)?p.id:undefined));else{delete o[p.id];i()}}else if(p.op==='doc.commit'){const e=own(o,r)?y(r,1):s('E_DANGLING_CHILD',r);if(e)n.push(e);else{clearTimeout(f);f=undefined;M()}}else if(p.op==='doc.error')n.push({code:$,message:_(p.message)?p.message:$,...(_(p.nodeId)?{nodeId:p.nodeId}:{})});else n.push(s($))}return n},snapshot:()=>({schemaVersion:1,id:g,...(z!==U?{title:z}:{}),root:r,nodes:O.keys(o).map(k=>({...o[k]}))})}}
+async function Ne(w,k){if(!Z(w)||!_(w.id)||!Z(w.manifest)||typeof w.mount!=='function')throw new MountError($);if(isProtoKey(w.id)||hasProtoKey(w.manifest))throw new MountError(EP);if(!isValidDocId(w.id)||!he(w.manifest))throw new MountError($,w.id);if(k.signal.aborted)throw new MountError(EM,'aborted');const n=w.trust??'sandboxed';if(n!=='first-party'&&n!=='sandboxed')throw new MountError(EC,w.id);if(n==='first-party'&&k.allowFirstParty===false)throw new MountError(EC,w.id);const e=w.manifest;const c=a=>Boolean(a?.some(s=>s==='*'||s.endsWith(':*')));if(n==='sandboxed'&&(e.capabilities.some(c=>!ue(c)||/^(?:agent\.spawn|shell|plugin\.action)$|:\*$/.test(c)||(c==='state.read'&&!e.reads?.length)||(c==='state.write'&&!e.writes?.length))||c(e.reads)||c(e.writes)))throw new MountError(EC,w.id);const[f,p]=[k.hostManifest??x,w.requiredCapabilities??[]];const u=pe(f,e);const d=z(f,e)??ie(f,p)??ie(u,p);if(d)throw new MountError(d,w.id);const m=Boolean(k.tainted||u.tainted);let[i,a,l]=[m,true,undefined];const[r,s,h,b]=[new AbortController(),new Set(),k.dispatcher??ge,k.drivables??q];const o=()=>i?j({...u,tainted:true}):u;const v=(t,d)=>{const e=ie(o(),t,d);if(e)throw new MountError(e,w.id)};const g=()=>{const e=l;l=undefined;try{e?.()}catch(e){k.onError?.(e,w.id)}};const t=()=>{if(!a){g();return}a=false;k.signal.removeEventListener('abort',t);r.abort();s.forEach(e=>e.remove());s.clear();g();k.webmcp?.refresh()};k.signal.addEventListener('abort',t,{once:true});const y=k.state?je(k.state,o,`contrib:${w.id}`,c=>{throw new MountError(c,w.id)}):undefined;try{const e=await w.mount({id:w.id,get manifest(){return o()},signal:r.signal,...(y?{state:y}:{}),registerCommand(c,o){v(c.capabilities,c.door);if(k.webmcp)k.webmcp.registerCommand(c,{scope:o?.scope??null,source:o?.source??'widget',priority:o?.priority??0,signal:r.signal});else h.registerCommand(o?.scope??null,c,r.signal)},registerKeybinding(b){if(b.command!==null&&isProtoKey(b.command))throw new MountError(EP,b.command);if(!k.keys)throw new MountError(EC,w.id);if(i&&b.command!==null&&(h.getDoor(b.command)??'two-way')!=='read')throw new MountError(ET,b.command);return k.keys.register([b],{signal:r.signal})},attachDrivable(n,t,o){(t.commands??[]).forEach(c=>v(c.capabilities,c.door));const e=t.tainted;const w={...t,tainted:()=>Boolean(e?.()||i)};return k.webmcp?k.webmcp.attachDrivable(n,w,{signal:r.signal,...(o?.source?{source:o.source}:{})}):b.attachDrivable(n,w,{signal:r.signal})},mountSlot(t,e){const b=k.slots&&!isProtoKey(t)&&own(k.slots,t)?k.slots[t]:undefined;if(!b)throw new MountError('E_UNKNOWN_SLOT',t);if(i)e.setAttribute('data-tainted','true');b.appendChild(e);s.add(e);return()=>{if(s.delete(e))e.remove()}},dispatch:(c,a,t)=>h.dispatch(c,a,{source:n==='sandboxed'?'frame':'mount',actorLabel:w.id,target:t??null,manifest:o(),signal:r.signal})});if(typeof e==='function')l=e;if(!a||k.signal.aborted)t();return{id:w.id,get manifest(){return o()},isActive:()=>a,isTainted:()=>i,setTainted(v){const t=Boolean(v||m);i=t;s.forEach(e=>t?e.setAttribute('data-tainted','true'):e.removeAttribute('data-tainted'));k.webmcp?.refresh()},unmount:t}}catch(e){t();k.onError?.(e,w.id);throw e instanceof MountError?e:new MountError(EM,e instanceof Error?e.message:String(e))}}
 export{h as createPluginSyncSignal,ke as unref,ue as isValidCapability,he as isValidManifest,j as freezeManifest,z as checkManifestCeiling,oe as sanitizeRecord,ie as checkCapabilities,pe as intersectManifests,je as guardState,le as evalBinding,Te as mountDocument,Ne as mountContribution};

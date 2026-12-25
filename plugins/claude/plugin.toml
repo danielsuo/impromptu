@@ -24,14 +24,14 @@ description = "Native Claude Code peer agent runtime ([contracts] agent_runtime 
 
 [setup]
 docs_url = "https://code.claude.com/docs/en/setup"
-last_verified = "2026-12-24"
-update_instructions = "To switch accounts, run `claude auth logout` then `claude auth login`. To rotate or override ANTHROPIC_API_KEY, create a new key in the Claude Console, save it here (or run `imp secret set ANTHROPIC_API_KEY --plugin claude`) to overwrite atomically without restarting, then revoke the old key in the console. Disabling this plugin keeps your stored key intact."
+last_verified = "2026-12-25"
+update_instructions = "CLI login and API key coexist independently. To switch CLI accounts, run `claude auth logout` then `claude auth login` (your stored API key stays intact). To rotate ANTHROPIC_API_KEY, create a new key in the Claude Console, save it here (or run `imp secret set ANTHROPIC_API_KEY --plugin claude`) to overwrite atomically without restarting, then revoke the old key. Choose which track runs via `credential_mode` (`auto`, `cli_login`, or `api_key`); disabling this plugin keeps stored keys intact."
 
 [[setup.steps]]
 id = "detect"
 kind = "detect"
-title = "Check existing Claude setup"
-body = "Impromptu checks for an installed `claude` CLI, an active Claude sign-in session, or an existing ANTHROPIC_API_KEY in your keychain, vault, or environment. If you are already signed in, you can skip straight to verification."
+title = "Check existing Claude CLI and API setup"
+body = "Impromptu independently checks for an installed `claude` CLI, an active `claude auth login` subscription session, and ANTHROPIC_API_KEY in your keychain, vault, or environment. You can configure CLI login, an API key, or both side by side."
 
 [[setup.steps]]
 id = "install"
@@ -44,8 +44,8 @@ url_label = "Claude Code setup docs"
 [[setup.steps]]
 id = "auth"
 kind = "auth"
-title = "Sign in with your Claude account (simplest)"
-body = "Run `claude auth login` and finish signing in in your browser to use your Claude Pro, Max, Team, or Enterprise subscription with no API key needed. Prefer metered API billing? Skip to the API key step below."
+title = "Sign in with your Claude account (CLI login)"
+body = "Run `claude auth login` in a browser to use your Claude Pro, Max, Team, or Enterprise subscription (`claude:sub:*` quota). Set `credential_mode = \"cli_login\"` to always scrub ANTHROPIC_API_KEY and require this login, even when an API key is also saved."
 url = "https://code.claude.com/docs/en/cli-reference"
 url_label = "CLI auth reference"
 
@@ -54,8 +54,8 @@ id = "secret"
 kind = "secret"
 secret_key = "ANTHROPIC_API_KEY"
 optional = true
-title = "Or add an Anthropic API key"
-body = "Open the Claude Console API Keys page, click Create Key, copy it once, and paste it here (or run `imp secret set ANTHROPIC_API_KEY --plugin claude`). Stored keys take precedence over environment variables and are never written to config.toml."
+title = "Add an Anthropic API key (metered API, optional or both)"
+body = "Create a key in the Claude Console and save it here (or run `imp secret set ANTHROPIC_API_KEY --plugin claude`), or approve an explicit OneWay share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key with no CLI-login fallback. Keys are never written to config.toml."
 url = "https://platform.claude.com/keys/api-keys"
 url_label = "Open Claude Console API Keys"
 
@@ -63,7 +63,7 @@ url_label = "Open Claude Console API Keys"
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup claude`), then enable the Claude Code plugin to start running sessions."
+body = "Verify your CLI login, API key, or both (or re-run `imp plugin setup claude`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the Claude Code plugin."
 
 [[setup.requires_binaries]]
 name = "Claude Code CLI"
@@ -97,7 +97,7 @@ login_cmd = ["claude", "auth", "login"]
 logout_cmd = ["claude", "auth", "logout"]
 satisfies_secrets = ["ANTHROPIC_API_KEY"]
 docs_url = "https://code.claude.com/docs/en/cli-reference"
-help = "Sign in with your Claude subscription, or store ANTHROPIC_API_KEY for metered API billing."
+help = "Sign in with your Claude subscription, store ANTHROPIC_API_KEY for metered API billing, or configure both and select `credential_mode` (`auto`, `cli_login`, or `api_key`)."
 
 [[setup.secrets]]
 key = "ANTHROPIC_API_KEY"
@@ -111,8 +111,8 @@ help_url = "https://platform.claude.com/keys/api-keys"
 find_instructions = "Sign in to the Claude Console, open API Keys, choose a workspace, click Create Key, give it a name, and copy the key immediately (it is shown once)."
 update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --plugin claude` (overwrites atomically with no restart; stored keys override ambient env vars), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --plugin claude` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.anthropic.com/v1/models?limit=1", header = "x-api-key", extra_headers = { anthropic-version = "2023-06-01" } }
-description = "Optional when signed in via claude auth login; required for direct Anthropic API billing."
-shared_with = ["models"]
+description = "Optional when signed in via `claude auth login`; required for `credential_mode = \"api_key\"` and metered Anthropic API billing (scrubbed in `cli_login` mode). Shareable with `acp` and `models` via an explicit OneWay grant."
+shared_with = ["acp", "models"]
 
 [config_schema]
 type = "object"
@@ -129,6 +129,7 @@ binary_path = { type = ["string", "null"], minLength = 1, title = "Claude binary
 model = { type = "string", minLength = 1, default = "sonnet", title = "Default model", description = "Default Claude model alias or full identifier (for example sonnet, opus, haiku, or claude-sonnet-4-6).", "x-reload" = "hot" }
 effort = { type = "string", enum = ["low", "medium", "high", "max"], default = "high", title = "Reasoning effort", description = "Default Claude Code reasoning effort level.", "x-reload" = "hot" }
 permission_mode = { type = "string", enum = ["default", "acceptEdits", "plan", "auto"], default = "default", title = "Permission mode", description = "Claude Code permission mode; stdio control_request callback stays attached for Inbox approvals and questions.", "x-reload" = "hot" }
+credential_mode = { type = "string", enum = ["auto", "cli_login", "api_key"], default = "auto", title = "Credential mode", description = "Selects CLI login vs API key: `auto` prefers stored SecretStore key > active `claude auth login` > ambient env key; `cli_login` scrubs ANTHROPIC_API_KEY and requires active CLI login; `api_key` requires ANTHROPIC_API_KEY and never falls back to CLI login.", "x-reload" = "hot" }
 max_budget_usd = { type = ["number", "null"], exclusiveMinimum = 0, title = "Max budget (USD)", description = "Optional per-session spend cap passed via --max-budget-usd.", "x-reload" = "hot" }
 allowed_tools = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed tools", description = "Optional Claude Code tool patterns forwarded to --allowedTools.", "x-reload" = "hot" }
 disallowed_tools = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Disallowed tools", description = "Optional Claude Code tool patterns forwarded to --disallowedTools (merged with session denied_tools).", "x-reload" = "hot" }

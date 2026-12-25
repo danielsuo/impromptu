@@ -21,6 +21,7 @@ import type {
 import type { ImpMenu, MenuItem } from '@imp/components/menu';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
+import { type DialStageHandle, createDialStage, formatDialPctNumber, syncDialStage } from '@imp/components/dial_helpers';
 import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
 import { ATTENTION_SIGILS, syncIconCountBadge } from '@imp/components/message_helpers';
 import { type ImpPopover, WHICH_KEY_DELAY_MS, isCoarseOnlyTouch, resolveAuxOpenKey } from '@imp/components/popover';
@@ -562,11 +563,60 @@ export interface ChromeIndicator {
   readonly glyph?: 'dot' | 'triangle' | 'ring';
   readonly count?: number;
   readonly cap?: number;
+  /** Optional `0..100` radial dial percentage (`null` renders `—`); replaces the static icon and suppresses primary `count` badges. */
+  readonly gauge?: number | null;
   /** Optional secondary count badge anchored at the icon's bottom-end corner (hidden when `count < 1`). */
   readonly secondary?: ChromeSecondaryBadge;
   readonly sprite?: () => SVGSVGElement;
   readonly tooltip: string;
   readonly ariaLabel: string;
+}
+
+export { formatDialPctNumber };
+
+/** Mutable per-slot visual handle shared by `topbar` and `bottombar` for `sprite` and `gauge` indicators. */
+export interface ChromeSlotVisual {
+  sprite: SVGSVGElement | null;
+  gauge: DialStageHandle | null;
+}
+
+/** Syncs a chrome slot's `sprite` or lazy `[data-imp-dial]` `gauge` in place (hiding the static icon when active). */
+export function syncChromeSlotIcon(
+  doc: Document,
+  host: HTMLElement,
+  before: Node | null,
+  vis: ChromeSlotVisual,
+  ind: ChromeIndicator | null,
+  icon?: HTMLElement,
+  btn?: HTMLElement,
+): void {
+  if (ind?.sprite) {
+    const s = ind.sprite();
+    s.setAttribute('aria-hidden', 'true');
+    if (vis.sprite) vis.sprite.replaceWith(s);
+    else host.insertBefore(s, before);
+    vis.sprite = s;
+  } else {
+    vis.sprite?.remove();
+    vis.sprite = null;
+  }
+  const show = Boolean(ind && ind.gauge !== undefined && !ind.sprite);
+  if (show) {
+    const had = vis.gauge;
+    const h = had ?? (vis.gauge = createDialStage(doc));
+    if (!had) host.insertBefore(h.stage, before);
+    const g = ind!.gauge;
+    const p = g != null && Number.isFinite(g) ? Math.min(100, Math.max(0, g)) : null;
+    syncDialStage(h, p === null ? null : p / 100, p, false, ind!.tone);
+    h.stage.hidden = false;
+  } else if (vis.gauge) {
+    vis.gauge.stage.hidden = true;
+  }
+  if (icon) icon.hidden = Boolean(ind?.sprite) || show;
+  if (btn) {
+    if (show) { if (btn.dataset['gauge'] !== 'true') btn.dataset['gauge'] = 'true'; }
+    else if ('gauge' in btn.dataset) delete btn.dataset['gauge'];
+  }
 }
 
 export interface ChromeSlotContribution {
@@ -2585,7 +2635,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       }
     }, { signal: slotAc.signal });
 
-    let spriteEl: SVGSVGElement | null = null;
+    const vis: ChromeSlotVisual = { sprite: null, gauge: null };
     const stopSlot = effect(() => {
       const ind = slot.indicator?.value ?? null;
       const isDisabled = slot.disabled?.value ?? false;
@@ -2601,18 +2651,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       btn.setAttribute('aria-label', label);
       tip.setAttribute('text', tipText);
 
-      if (ind?.sprite) {
-        const nextSprite = ind.sprite();
-        nextSprite.setAttribute('aria-hidden', 'true');
-        if (spriteEl) spriteEl.replaceWith(nextSprite);
-        else btn.insertBefore(nextSprite, pip);
-        spriteEl = nextSprite;
-        icon.hidden = true;
-      } else {
-        spriteEl?.remove();
-        spriteEl = null;
-        icon.hidden = false;
-      }
+      syncChromeSlotIcon(doc, btn, pip, vis, ind, icon, btn);
 
       if (ind?.glyph) {
         pip.hidden = false;

@@ -18,8 +18,8 @@ allow_in_subagent = false
 [setup]
 require_any_binary = true
 docs_url = "https://agentclientprotocol.com/"
-last_verified = "2026-12-24"
-update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts, or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --plugin acp`) to overwrite atomically without restarting, and revoking the old key. Disabling this plugin keeps stored keys intact."
+last_verified = "2026-12-25"
+update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts (leaving stored API keys intact), or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --plugin acp`) to overwrite atomically without restarting, and revoking the old key. Both CLI login and API keys can coexist; set `credential_mode` (`auto`, `cli_login`, `api_key`, `subscription`, or `enterprise`) globally or per agent. Disabling this plugin keeps stored keys intact."
 
 [[setup.steps]]
 id = "detect"
@@ -38,8 +38,8 @@ url_label = "ACP documentation"
 [[setup.steps]]
 id = "auth"
 kind = "auth"
-title = "Sign in with your chosen ACP CLI (simplest)"
-body = "Sign in once using your preset's CLI (`gemini`, `opencode auth login`, `muse login`, or `agy acp --login`). For headless or API-metered runs, skip to the API key step below."
+title = "Sign in with your chosen ACP CLI (subscription / OAuth)"
+body = "Sign in once using your preset's CLI (`gemini`, `opencode auth login`, `muse login`, or `agy acp --login`). You can also add an API key below and run both side-by-side: set `credential_mode = \"cli_login\"` to scrub API keys and never bill API, `\"api_key\"` to require a key without cached-OAuth fallback, or `\"auto\"` (stored key > active CLI login > ambient env key)."
 url = "https://agentclientprotocol.com/"
 url_label = "ACP documentation"
 
@@ -47,8 +47,8 @@ url_label = "ACP documentation"
 id = "secret"
 kind = "secret"
 optional = true
-title = "Or add a provider API key for your preset"
-body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY), or grant access to an existing global key. Stored keys override environment variables and are never written to config.toml."
+title = "Add or share a provider API key (metered / headless)"
+body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY), or approve an explicit OneWay grant from a global key shared with `gemini`, `claude`, `codex`, or `models`. Stored keys take precedence in `auto` (ambient env keys never override an active CLI login) and are never written to config.toml."
 
 [[setup.steps]]
 id = "verify"
@@ -137,7 +137,7 @@ probe_format = "json"
 ok_json_path = "authenticated"
 satisfies_secrets = ["GEMINI_API_KEY", "META_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
 docs_url = "https://agentclientprotocol.com/"
-help = "Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`), or store a provider API key."
+help = "Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`), store/share a provider API key, or configure both and select `credential_mode` (`auto`, `cli_login`, or `api_key`)."
 
 [[setup.secrets]]
 key = "GEMINI_API_KEY"
@@ -177,7 +177,7 @@ help_url = "https://platform.claude.com/keys/api-keys"
 find_instructions = "Sign in to the Claude Console, open API Keys, choose a workspace, click Create Key, give it a name, and copy the key immediately (it is shown once)."
 update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --plugin acp` (overwrites atomically with no restart), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --plugin acp` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.anthropic.com/v1/models?limit=1", header = "x-api-key", extra_headers = { anthropic-version = "2023-06-01" } }
-shared_with = ["claude"]
+shared_with = ["claude", "models"]
 description = "Optional Anthropic API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `claude`)."
 
 [[setup.secrets]]
@@ -191,7 +191,7 @@ help_url = "https://platform.openai.com/api-keys"
 find_instructions = "Sign in to OpenAI Platform, open API keys, click Create new secret key, pick a project and name, and copy the key immediately (it cannot be viewed again)."
 update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --plugin acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --plugin acp` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
-shared_with = ["codex"]
+shared_with = ["codex", "models"]
 description = "Optional OpenAI API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `codex`)."
 
 [[groups]]
@@ -225,7 +225,7 @@ env_passthrough = { type = "array", items = { type = "string", minLength = 1 }, 
 default_mode = { type = ["string", "null"], minLength = 1, title = "Initial ACP session mode", description = "Optional ACP `session/set_mode` identifier applied after opening a session.", "x-reload" = "hot" }
 config_options = { type = "object", additionalProperties = { type = ["string", "boolean", "integer", "number"] }, default = {}, title = "Initial ACP session config options", description = "Optional ACP `session/set_config_option` map applied after opening a session.", "x-reload" = "hot", "x-advanced" = true }
 provider_family = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Provider family override", description = "Optional provider family slug used for unified `effective_bucket_key` accounting on multi-provider or custom ACP profiles.", "x-reload" = "hot", "x-advanced" = true }
-credential_mode = { type = "string", enum = ["auto", "api_key", "subscription", "enterprise"], default = "auto", title = "Usage credential binding mode", description = "Selects shared API-key `key_fp8` merging, isolated per-preset subscription windows, or shared enterprise pool accounting.", "x-reload" = "hot" }
+credential_mode = { type = "string", enum = ["auto", "cli_login", "api_key", "subscription", "enterprise"], default = "auto", title = "Credential mode", description = "Selects active credential track and quota bucket: `auto` (stored SecretStore key > active CLI login > ambient env key), `cli_login` (or legacy `subscription`: scrubs API keys, never calls API-key auth, isolated subscription bucket), `api_key` (requires a real API key, fails closed without cached-OAuth fallback, shared `key_fp8` bucket), or `enterprise`.", "x-reload" = "hot" }
 api_key_fp8 = { type = ["string", "null"], minLength = 8, maxLength = 8, title = "API key HMAC fingerprint (key_fp8)", description = "Optional 8-char lowercase hex HMAC fingerprint for shared API-key bucket correlation (never store raw API keys).", "x-reload" = "hot", "x-advanced" = true }
 api_key_scope = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "API key bucket scope", description = "Optional scope suffix on `<provider>:api_key:<key_fp8>:<scope>` (defaults to `default`).", "x-reload" = "hot", "x-advanced" = true }
 subscription_plan = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Subscription plan tier", description = "Optional subscription tier label (e.g. `pro`, `power`) recorded on isolated subscription usage events.", "x-reload" = "hot", "x-advanced" = true }

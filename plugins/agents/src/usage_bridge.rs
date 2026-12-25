@@ -21,6 +21,134 @@ pub const SURFACE_SUBSCRIPTION: &str = "sub";
 pub const DEFAULT_API_KEY_SCOPE: &str = "default";
 pub const DEFAULT_SUBSCRIPTION_WINDOW: &str = "rolling";
 pub const KEY_FP8_HEX_LEN: usize = 8;
+pub const AMBIENT_ENV_SECRET_SLOT_PREFIX: &str = "env:";
+
+/// Provenance of a resolved API key (never exposes the secret literal or storage path).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeySource {
+    /// Explicitly stored in `SecretStore` (for example `plugin:<id>/<KEY>` or `global/<KEY>`).
+    Stored,
+    /// Inherited from ambient process environment (`env:<id>/<KEY>` slot or standalone env).
+    Environment,
+}
+
+impl ApiKeySource {
+    /// Classifies a `ScopedSecretEnv::slot()` string as ambient `env:` vs explicitly stored.
+    pub fn from_scoped_slot(slot: &str) -> Self {
+        if slot.trim().starts_with(AMBIENT_ENV_SECRET_SLOT_PREFIX) {
+            Self::Environment
+        } else {
+            Self::Stored
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Environment => "environment",
+        }
+    }
+}
+
+/// Hot-reloadable runtime credential selection policy isolating CLI logins from API keys.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCredentialMode {
+    /// Stored `SecretStore` key > active CLI login > ambient `env:` API key.
+    #[default]
+    Auto,
+    /// Require active CLI login and strictly scrub API-key env vars (never bill API).
+    CliLogin,
+    /// Require and inject declared API key (never fall back to personal CLI login).
+    ApiKey,
+}
+
+impl RuntimeCredentialMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CliLogin => "cli_login",
+            Self::ApiKey => "api_key",
+        }
+    }
+}
+
+/// Concrete credential track bound to a single runtime session or pooled child process.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveCredentialMode {
+    CliLogin,
+    ApiKey,
+}
+
+impl EffectiveCredentialMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CliLogin => "cli_login",
+            Self::ApiKey => "api_key",
+        }
+    }
+}
+
+/// Pure, ambient-safe credential-track selector shared across peer agent runtimes.
+///
+/// Under [`RuntimeCredentialMode::Auto`], an explicitly stored `SecretStore` key wins, an active
+/// CLI subscription login beats an unrequested ambient `env:` API key, and an ambient `env:` key
+/// is used only when the CLI is not signed in.
+pub const fn select_effective_credential(
+    mode: RuntimeCredentialMode,
+    api_key_source: Option<ApiKeySource>,
+    cli_authenticated: bool,
+) -> Option<EffectiveCredentialMode> {
+    match mode {
+        RuntimeCredentialMode::ApiKey => match api_key_source {
+            Some(_) => Some(EffectiveCredentialMode::ApiKey),
+            None => None,
+        },
+        RuntimeCredentialMode::CliLogin => {
+            if cli_authenticated {
+                Some(EffectiveCredentialMode::CliLogin)
+            } else {
+                None
+            }
+        }
+        RuntimeCredentialMode::Auto => match api_key_source {
+            Some(ApiKeySource::Stored) => Some(EffectiveCredentialMode::ApiKey),
+            Some(ApiKeySource::Environment) => {
+                if cli_authenticated {
+                    Some(EffectiveCredentialMode::CliLogin)
+                } else {
+                    Some(EffectiveCredentialMode::ApiKey)
+                }
+            }
+            None => {
+                if cli_authenticated {
+                    Some(EffectiveCredentialMode::CliLogin)
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
 
 /// Computes an irreversible 8-lowercase-hex HMAC-SHA256 `key_fp8`; raw secret is never stored.
 pub fn compute_key_fp8(host_salt: &[u8], api_key_secret: &str) -> Result<String, String> {

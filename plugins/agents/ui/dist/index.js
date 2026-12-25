@@ -9,16 +9,10 @@ export{IMP_AGENTS_VIEW_TAG,ImpAgentsView,defineAgentsView};
 const s='agents.runtimes';
 const e=Object.freeze;
 const t=e(['agents','quota_profiles','quota_snapshots','usage_events','config']);
-const n=e({type: 'string'});
-const o=e({capabilities: e(['ui.read','ui.navigate',...t.map((r)=>`state.read:${r}`),'plugin.action:agents']),reads: t,writes: e([])});
-const u=e({type: 'object',additionalProperties: false,properties: e({session: n,runtime: n})});
-const a=e({schemaVersion: 1,kind: s,title: 'Agent Runtimes',description: 'Peer agent runtime & model picker, 1-click setup & write-only Secret Vault, inline approvals/questions/elicitations, file checkpoints & revert, and unified effective_bucket_key quota pills.',icon: 'terminal',mode: 'module',capabilities: o,paramsSchema: u});
-function v(e,c={}){const l=c.transport??i(c.client??r());e.register(a,{trust: 'first-party',allowFirstParty: true,replace: true,...(c.signal?{signal: c.signal}:{}),factory: (f,a)=>{defineAgentsView();const i=f.ownerDocument;const n=i.createElement(IMP_AGENTS_VIEW_TAG);const t=a.state?.sync;const r=a.signal;n.transport=l;n.isOffline=()=>Boolean(c.isOffline?.())||d(t?.peek());let s=t?.peek()?.storeId;const o=t?effect(()=>{const e=t.value;if(r.aborted)
-return;if(p(e)||e?.storeId!==s){s=e?.storeId;h(()=>n.resetPending());}}):null;n.onOpenSettings=(e,t)=>{void a.dispatch('workbench.view.settings',{section: e,q: ''}).then((e)=>{if(!e.ok&&!r.aborted)
-i.defaultView?.location.assign(t);});};const e=(p)=>{if(r.aborted)
-return;const e=typeof p['runtime']==='string'?p['runtime'].trim():'';const t=typeof p['session']==='string'?p['session'].trim():'';if(e)
-n.selectRuntime(e);if(t)
-void n.selectSession(t);};f.replaceChildren(n);e(a.params.peek());const u=a.params.subscribe(e);r.addEventListener('abort',()=>{u();o?.();if(n.parentNode===f)
-n.remove();n.resetPending();},{once: true});}});}
-function m(e,t){v(e,t);}
+const n=e({type:'string'});
+const o=e({capabilities:e(['ui.read','ui.navigate',...t.map(r=>`state.read:${r}`),'plugin.action:agents']),reads:t,writes:e([])});
+const u=e({type:'object',additionalProperties:false,properties:e({session:n,runtime:n})});
+const a=e({schemaVersion:1,kind:s,title:'Agent Runtimes',description:'Peer agent runtime & model picker, 1-click setup & write-only Secret Vault, inline approvals/questions/elicitations, file checkpoints & revert, and unified effective_bucket_key quota pills.',icon:'terminal',mode:'module',capabilities:o,paramsSchema:u});
+function v(e,c={}){const l=c.transport??i(c.client??r());e.register(a,{trust:'first-party',allowFirstParty:true,replace:true,...(c.signal?{signal:c.signal}:{}),factory:(f,a)=>{defineAgentsView();const i=f.ownerDocument;const n=i.createElement(IMP_AGENTS_VIEW_TAG);const t=a.state?.sync;const r=a.signal;n.transport=l;n.isOffline=()=>Boolean(c.isOffline?.())||d(t?.peek());let s=t?.peek()?.storeId;const o=t?effect(()=>{const e=t.value;if(r.aborted)return;if(p(e)||e?.storeId!==s){s=e?.storeId;h(()=>n.resetPending())}}):null;n.onOpenSettings=(e,t)=>{void a.dispatch('workbench.view.settings',{section:e,q:''}).then(e=>{if(!e.ok&&!r.aborted)i.defaultView?.location.assign(t)})};const e=p=>{if(r.aborted)return;const e=typeof p.runtime==='string'?p.runtime.trim():'';const t=typeof p.session==='string'?p.session.trim():'';if(e)n.selectRuntime(e);if(t)void n.selectSession(t)};f.replaceChildren(n);e(a.params.peek());const u=a.params.subscribe(e);r.addEventListener('abort',()=>{u();o?.();if(n.parentNode===f)n.remove();n.resetPending()},{once:true})}})}
+function m(e,t){v(e,t)}
 export{s as AGENTS_RUNTIMES_VIEW_ID,o as AGENTS_RUNTIMES_CAPABILITIES,u as AGENTS_RUNTIMES_PARAMS_SCHEMA,a as AGENTS_RUNTIMES_MANIFEST,v as registerAgentsWidgets,m as registerWidgets};

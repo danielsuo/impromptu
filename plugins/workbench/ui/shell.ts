@@ -399,6 +399,7 @@ import {
   type TopbarViewTabs,
   DEFAULT_CREATE_PLACEMENT,
   FEEDBACK_BUTTON_ID,
+  formatDialPctNumber,
   isTopbarCreatePlacement,
   mountWorkbenchTopbar,
   type ChromeIndicator,
@@ -1489,6 +1490,23 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/** Projects a `chrome_summary` `quota_top` headline into a radial `ChromeIndicator.gauge` (never a count badge). */
+export function formatQuotaSummaryIndicator(q: unknown, t: string): ChromeIndicator {
+  const base: ChromeIndicator = { tone: 'neutral', gauge: null, tooltip: t, ariaLabel: t };
+  if (!isRecord(q) || typeof q['health'] !== 'string' || !q['health']) return base;
+  const h = q['health'];
+  const w = h !== 'unmetered' && typeof q['window'] === 'string' && q['window'].trim() ? ` (${q['window'].trim()})` : '';
+  const full = h === 'blocked' || h === 'exhausted';
+  const stale = h === 'stale';
+  const raw = q['pct'];
+  const gauge = stale || h === 'unmetered' ? null : full ? 100 : typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : null;
+  const tone: ChromeIndicatorTone = full || h === 'danger' ? 'danger' : h === 'warn' ? 'warn' : gauge !== null ? 'ok' : 'neutral';
+  if (h === 'ok' && gauge === null) return base;
+  const glyph = stale ? 'ring' : tone === 'danger' ? 'dot' : tone === 'warn' ? 'triangle' : undefined;
+  const d = `${!full && gauge !== null ? `${formatDialPctNumber(gauge)}% used` : h}${w}`;
+  return { tone, gauge, ...(glyph ? { glyph } : {}), tooltip: `${t}: ${d}`, ariaLabel: `${t} — ${d}` };
+}
+
 function toAttachmentSourceError(status: number, obj: Record<string, unknown>, fallback: string): AttachmentSourceError {
   const message = typeof obj['error'] === 'string' && obj['error'].trim() ? obj['error'].trim() : fallback;
   const code = typeof obj['code'] === 'string' && obj['code'].trim() ? obj['code'].trim() : undefined;
@@ -1901,7 +1919,6 @@ const ESCAPE_OVERLAY_SELECTOR = [
   'imp-sheet[open]',
   'imp-drawer[open]:not([pin="docked"])',
   'dialog[open]',
-  '.imp-wb-attach-picker[data-state="open"]',
 ].join(',');
 
 const VIEW_SWITCH_MODAL_SELECTOR =
@@ -7796,16 +7813,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       return { tone, count, cap, ...(sec ? { secondary: { tone: blk ? 'danger' : 'warn', count: sec, cap } } : {}), tooltip: lb, ariaLabel: lb };
     },
     flywheel: (s, t) => warnInd(asNum(s?.extras?.['flywheel_needs_you']), t, 'item needs you', 'items need you'),
-    quota: (s, t) => {
-      const q = s?.extras?.['quota_top'];
-      if (!isRecord(q) || typeof q['health'] !== 'string' || q['health'] === 'unmetered') return null;
-      const h = q['health'];
-      const p = typeof q['pct'] === 'number' && Number.isFinite(q['pct']) ? Math.max(0, Math.min(100, Math.round(q['pct']))) : null;
-      if (h === 'ok' && !p) return null;
-      const w = typeof q['window'] === 'string' && q['window'].trim() ? ` (${q['window'].trim()})` : '';
-      const tone: ChromeIndicatorTone = /^(blocked|exhausted|danger)$/.test(h) ? 'danger' : (/^(warn|stale)$/.test(h) ? 'warn' : 'accent');
-      return mkInd(tone, t, `${p !== null ? `${p}% used` : h}${w}`, p || undefined, 100);
-    },
+    quota: (s, t) => formatQuotaSummaryIndicator(s?.extras?.['quota_top'], t),
     agents: (s, t) => {
       const c = s?.extras?.['agents_counts'];
       if (!isRecord(c)) return null;

@@ -12,7 +12,7 @@ use crate::orm::{
     table_get_projected_tx, table_query_projected_tx, TableScope,
 };
 #[path = "queries.rs"]
-mod queries;
+pub(crate) mod queries;
 
 use self::queries::{
     advance_meta_u64_tx, bump_schema_version_tx, load_dedupe_tx, lock_dedupe_key,
@@ -237,7 +237,7 @@ impl PostgresBackend {
         validate_pg_schema(&config.pg_schema)?;
         let _ = validate_scope(&config.scope)?;
         Err(format!(
-            "cannot connect to '{}': impromptu_postgres_store was compiled without the 'postgres-client' driver feature (build with Cargo default features to enable live tokio-postgres + rustls connections)",
+            "cannot connect to '{}': impromptu_postgres_store was compiled without the 'postgres-client' driver feature (build with Cargo default features, or point IMP_POSTGRES_STORE_BIN / [plugins.postgres_store].cmd at a Cargo-built impromptu-postgres-store binary)",
             config.redacted_url()
         ))
     }
@@ -349,6 +349,22 @@ impl PostgresBackend {
 
     pub fn redacted_url(&self) -> String {
         self.inner.cfg.redacted_url()
+    }
+
+    pub(crate) fn driver(&self) -> Arc<dyn PgDriver> {
+        Arc::clone(&self.inner.driver)
+    }
+
+    pub(crate) fn run_async<F, T>(&self, fut: F) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner.block_on(fut)
+    }
+
+    pub(crate) fn advance_notified_seq(&self, seq: u64) {
+        self.inner.listen.advance_notified_seq(seq);
     }
 
     pub fn statement_cache_stats(&self) -> StatementCacheStats {
@@ -890,6 +906,16 @@ impl StoreBackend for PostgresBackend {
         }
     }
 
+    fn active_nodes_page(&self, after_id: Option<&str>, limit: usize) -> Result<Vec<Node>, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let after = after_id.map(str::to_string);
+        self.inner.block_on(async move {
+            queries::read_active_nodes_page(drv.as_ref(), &sch, &scp, after.as_deref(), limit).await
+        })
+    }
+
     fn try_read_table_spec(
         &self,
         spec: &TableSpec,
@@ -1009,17 +1035,16 @@ impl StoreBackend for PostgresBackend {
             "SELECT id, tags, owner, body, version, updated_at, deleted \
              FROM {nodes_tbl} WHERE scope = $1 AND id = $2"
         );
-        self.inner
-            .block_on(async move {
-                let rows = drv
-                    .query(&sql, &[PgValue::text(scp), PgValue::text(id)])
-                    .await
-                    .ok()?;
-                rows.first()
-                    .and_then(|r| row_to_node(r).ok())
-                    .filter(|n| n.deleted)
-                    .map(|n| n.tags)
-            })
+        self.inner.block_on(async move {
+            let rows = drv
+                .query(&sql, &[PgValue::text(scp), PgValue::text(id)])
+                .await
+                .ok()?;
+            rows.first()
+                .and_then(|r| row_to_node(r).ok())
+                .filter(|n| n.deleted)
+                .map(|n| n.tags)
+        })
     }
 
     fn now_ms(&self) -> i64 {
@@ -1266,7 +1291,7 @@ where
     )))
 }
 
-async fn retry_read_tx<T, F, Fut>(label: &str, mut op: F) -> Result<T, String>
+pub(crate) async fn retry_read_tx<T, F, Fut>(label: &str, mut op: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, ReadTxFailure>>,
@@ -1800,7 +1825,8 @@ async fn apply_op_tx(
                             &[PgValue::text(scope), PgValue::text(id), PgValue::int64(now)],
                         )
                         .await?;
-                    rows.first().map(|r| r.get_text_array(1).unwrap_or_default())
+                    rows.first()
+                        .map(|r| r.get_text_array(1).unwrap_or_default())
                 }
             };
             if let Some(tags) = pre_tags {

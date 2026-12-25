@@ -20,6 +20,7 @@ name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
 [dependencies]
+base64.workspace = true
 impromptu_turn.workspace = true
 impromptu_core.workspace = true
 reqwest.workspace = true

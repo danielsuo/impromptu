@@ -3,6 +3,7 @@
 //! and shared `openai:api_key:<key_fp8>:<scope>` vs isolated `codex:sub:<account>:<window>`
 //! `effective_bucket_key` resolution.
 
+use crate::config::CodexCredentialMode;
 use impromptu_agents::wire::{
     canonical_quota_bucket_key, validate_identifier_slug, AgentUsageEvent, AgentUsageReport,
     CredentialBinding, DisjointTokenUsage, QuotaConstraint, QuotaPoolKind, QuotaProfile,
@@ -173,6 +174,7 @@ pub fn parse_codex_account(raw: &Value) -> CodexAccountInfo {
 /// Inputs resolving the active session/server [`CredentialBinding`].
 #[derive(Debug, Clone, Default)]
 pub struct CredentialResolveInput<'a> {
+    pub credential_mode: CodexCredentialMode,
     pub api_key_fp8: Option<&'a str>,
     pub api_key_scope: Option<&'a str>,
     pub managed_key_salt: Option<&'a [u8]>,
@@ -182,35 +184,54 @@ pub struct CredentialResolveInput<'a> {
     pub windows: &'a [String],
 }
 
+fn build_api_key_binding(
+    raw_fp: &str,
+    raw_scope: Option<&str>,
+) -> Result<CredentialBinding, String> {
+    let key_fp8 = validate_key_fp8(raw_fp)?;
+    let scope = match raw_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_identifier_slug("api_key.scope", raw)?),
+        None => None,
+    };
+    Ok(CredentialBinding::ApiKey { key_fp8, scope })
+}
+
 /// Resolves the canonical [`CredentialBinding`] for Codex:
 /// - `ApiKey` -> merges with native `imp` under `openai:api_key:<key_fp8>:<scope>`
 /// - `Subscription` -> isolates per ChatGPT/Codex account under `codex:sub:<account>:<window>`
 pub fn resolve_codex_credential(
     input: &CredentialResolveInput<'_>,
 ) -> Result<CredentialBinding, String> {
-    let explicit_chatgpt = input
-        .account
-        .is_some_and(|a| a.kind == CodexAuthKind::Chatgpt);
-
-    if !explicit_chatgpt {
-        if let Some(raw_fp) = input.api_key_fp8 {
-            let key_fp8 = validate_key_fp8(raw_fp)?;
-            let scope = match input.api_key_scope.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => Some(validate_identifier_slug("api_key.scope", raw)?),
-                None => None,
-            };
-            return Ok(CredentialBinding::ApiKey { key_fp8, scope });
+    match input.credential_mode {
+        CodexCredentialMode::ApiKey => {
+            let raw_fp = input
+                .api_key_fp8
+                .ok_or_else(crate::auth::missing_api_key_error)?;
+            return build_api_key_binding(raw_fp, input.api_key_scope);
         }
-        if input
-            .account
-            .is_some_and(|a| a.kind == CodexAuthKind::ApiKey)
-        {
-            if let Some(salt) = input.managed_key_salt.filter(|s| !s.is_empty()) {
-                let key_fp8 = derive_openai_key_fp8(salt, "codex-app-server-managed-api-key")?;
-                return Ok(CredentialBinding::ApiKey {
-                    key_fp8,
-                    scope: Some("codex-login".into()),
-                });
+        CodexCredentialMode::CliLogin => {}
+        CodexCredentialMode::Auto => {
+            let explicit_chatgpt = input
+                .account
+                .is_some_and(|a| a.kind == CodexAuthKind::Chatgpt);
+
+            if !explicit_chatgpt {
+                if let Some(raw_fp) = input.api_key_fp8 {
+                    return build_api_key_binding(raw_fp, input.api_key_scope);
+                }
+                if input
+                    .account
+                    .is_some_and(|a| a.kind == CodexAuthKind::ApiKey)
+                {
+                    if let Some(salt) = input.managed_key_salt.filter(|s| !s.is_empty()) {
+                        let key_fp8 =
+                            derive_openai_key_fp8(salt, "codex-app-server-managed-api-key")?;
+                        return Ok(CredentialBinding::ApiKey {
+                            key_fp8,
+                            scope: Some("codex-login".into()),
+                        });
+                    }
+                }
             }
         }
     }

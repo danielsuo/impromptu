@@ -13,15 +13,15 @@ const Fn='imp-triage-sync';
 const Qe=1800;
 const Ze=14400;
 const Ln='Lifts shell network isolation for matching commands (other sandbox guards stay on).';
-const _e=4*60*60*1_000;
-const $e=5*60*1_000;
-const Cn=30*60*1_000;
-const Hn=24*60*60*1_000;
-const Pn=7*24*60*60*1_000;
+const _e=4*60*60*1000;
+const $e=5*60*1000;
+const Cn=30*60*1000;
+const Hn=24*60*60*1000;
+const Pn=7*24*60*60*1000;
 const Dn=Object.freeze(['6h','24h','4d','7d']);
 const et=Object.freeze(['queued','in_flight','approved','promoting','landed']);
 const S=Object.freeze(['decision','review','triage','stalled']);
-const tt=Object.freeze({in_progress_ms: 1_800_000,in_review_ms: 1_800_000,approved_ms: 900_000,external_ms: 0,peel_threshold: 2});
+const tt=Object.freeze({in_progress_ms:1800000,in_review_ms:1800000,approved_ms:900000,external_ms:0,peel_threshold:2});
 const t=new Set(['','human','owner','local','user','you']);
 const de=/^(?:system|store|unknown)$/i;
 const w=/^(?:system|store|role|node|external):/i;
@@ -38,248 +38,84 @@ const ft=new Set(S);
 const lt=new Set(['queued','in_progress','in_review','merge_train','done','blocked']);
 const ct=new Set(['agents','core','cron','docs','eval','feedback','flywheel','fs','gemini','imp','knowledge','mobile','models','net','pulse','services','shell','skills','spawn','specs','speech2text','store','swarm','tape','tasks','telemetry','turn','ui','verifiers','workbench']);
 const ht=new Set(['agents','core','docs','eval','imp','mobile','skills','specs','ui','verifiers']);
-function d(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
+function d(v){return typeof v==='object'&&v!==null&&!Array.isArray(v)}
 function T(v){return typeof v==='string'&&v.trim().length>0?v.trim():null}
-function i(v){if(typeof v==='number'&&Number.isFinite(v))
-return String(v);return T(v);}
+function i(v){if(typeof v==='number'&&Number.isFinite(v))return String(v);return T(v)}
 const a=Object.freeze([]);
 const O=a;
-function m(v){if(!Array.isArray(v)||v.length===0)
-return O;const e=[];for(let i=0;i<v.length;i+=1){const x=v[i];if(typeof x!=='string')
-continue;const t=x.trim();if(t.length>0)
-e.push(t);}
-return e.length>0?Object.freeze(e):O}
+function m(v){if(!Array.isArray(v)||v.length===0)return O;const e=[];for(let i=0;i<v.length;i+=1){const x=v[i];if(typeof x!=='string')continue;const t=x.trim();if(t.length>0)e.push(t)}return e.length>0?Object.freeze(e):O}
 function p(v,e=0){return typeof v==='number'&&Number.isFinite(v)?v:e}
 function g(v){return typeof v==='number'&&Number.isFinite(v)?v:null}
 function l(v,e=0){return typeof v==='number'&&Number.isFinite(v)&&v>=0?Math.floor(v):e}
-function h(r,s,e){if(!Array.isArray(r)||r.length===0)
-return a;const t=[];const n=e!==undefined?Math.min(r.length,e):r.length;for(let i=0;i<n;i+=1){const e=s(r[i]);if(e!==null)
-t.push(e);}
-return t.length>0?Object.freeze(t):a}
-function f(t,n,r){const e={};for(const k of n)
-e[k]=r(t[k],k);return e}
+function h(r,s,e){if(!Array.isArray(r)||r.length===0)return a;const t=[];const n=e!==undefined?Math.min(r.length,e):r.length;for(let i=0;i<n;i+=1){const e=s(r[i]);if(e!==null)t.push(e)}return t.length>0?Object.freeze(t):a}
+function f(t,n,r){const e={};for(const k of n)e[k]=r(t[k],k);return e}
 const x=(e,t)=>f(e,t,T);
-const U=(v)=>Math.max(0,Math.min(4,Math.floor(p(v,2))));
-function A(t){const e=Object.create(null);if(!d(t))
-return e;for(const[k,v]of Object.entries(t)){if(k!=='__proto__'&&typeof v==='number'&&Number.isFinite(v))
-e[k]=v}
-return Object.freeze(e);}
-function K(t){if(typeof t!=='string')
-return null;const e=t.trim().toLowerCase();return ft.has(e)?e:null}
-function V(t){if(typeof t!=='string')
-return'todo';const e=t.trim().toLowerCase();return ve.has(e)?e:'todo'}
-function me(t){if(typeof t!=='string')
-return null;const e=t.trim().toLowerCase();return at.has(e)?e:null}
-const pt=Object.freeze({superseded: 'Superseded',already_shipped: 'Already shipped',duplicate: 'Duplicate'});
-function ge(t){if(typeof t!=='string')
-return null;const e=t.trim().toLowerCase();if(e==='superseded'||e==='already_shipped'||e==='duplicate')
-return e;return null}
+const U=v=>Math.max(0,Math.min(4,Math.floor(p(v,2))));
+function A(t){const e=Object.create(null);if(!d(t))return e;for(const[k,v]of Object.entries(t)){if(k!=='__proto__'&&typeof v==='number'&&Number.isFinite(v))e[k]=v}return Object.freeze(e)}
+function K(t){if(typeof t!=='string')return null;const e=t.trim().toLowerCase();return ft.has(e)?e:null}
+function V(t){if(typeof t!=='string')return'todo';const e=t.trim().toLowerCase();return ve.has(e)?e:'todo'}
+function me(t){if(typeof t!=='string')return null;const e=t.trim().toLowerCase();return at.has(e)?e:null}
+const pt=Object.freeze({superseded:'Superseded',already_shipped:'Already shipped',duplicate:'Duplicate'});
+function ge(t){if(typeof t!=='string')return null;const e=t.trim().toLowerCase();if(e==='superseded'||e==='already_shipped'||e==='duplicate')return e;return null}
 function Vn(t){const e=ge(t);return e?pt[e]:null}
-function Mn(e){if(e.status!=='done')
-return null;return ge(e.resolution)??(ee(e.superseded_by)?'superseded':null);}
-function ee(t){const s=T(t);if(!s)
-return null;const e=(s.startsWith('node:')?s.slice(5):s).trim();return e.length>0?e:null}
+function Mn(e){if(e.status!=='done')return null;return ge(e.resolution)??(ee(e.superseded_by)?'superseded':null)}
+function ee(t){const s=T(t);if(!s)return null;const e=(s.startsWith('node:')?s.slice(5):s).trim();return e.length>0?e:null}
 function D(e){return e==='done'||e==='archived'}
-function ye(t){if(typeof t!=='string')
-return'global';const e=t.trim().toLowerCase();return e==='explore'||e==='pipeline'?e:'global'}
-function be(t){if(typeof t!=='string')
-return'';const e=t.trim().toLowerCase();if(!e)
-return'';return e==='explore'||e==='pipeline'?e:'global'}
-function dt(t){if(typeof t!=='string')
-return'24h';const e=t.trim().toLowerCase();return e==='6h'||e==='24h'||e==='4d'||e==='7d'?e:'24h'}
-function vt(t){if(typeof t!=='string')
-return'';const e=t.trim().toLowerCase();if(e==='working'||e==='in_review'||e==='in-flight')
-return'in_flight';if(e==='submitted')
-return'promoting';return et.includes(e)?e:''}
-function Gn(t){if(typeof t!=='string')
-return false;const e=t.trim().toLowerCase();return e.startsWith('lane:')||e.startsWith('batch:')||e.startsWith('kpi:');}
-function we(e){return typeof e==='string'&&e.trim().toLowerCase().startsWith('batch:');}
-function Yn(e){if(!we(e))
-return'';return e.trim().slice('batch:'.length).trim();}
-function Bn(i,n,r,t){const e=be(i);if(e)
-return e;if(typeof t==='string'&&t.trim().length>0){const e=t.trim().toLowerCase();if(e.startsWith('lane:')||e.startsWith('kpi:'))
-return'pipeline';if(!we(t))
-return'explore'}
-if(n&&n.trim().length>0)
-return ye(n);if(r?.defaultTab)
-return ye(r.defaultTab);return'global'}
-function X(t){let r=false;const i=new Set();let s='';let o='';let u=false;let a='';let f='';for(const e of(t??'').split(',')){const t=e.trim();if(!t)
-continue;const n=t.toLowerCase();if(n==='needs_you')
-r=true;else if(n==='completed')
-u=true;else if(n==='waiting_on_me'){i.add('decision');i.add('review');}else if(n.startsWith('reason:')){const r=K(n.slice(7));if(r)
-i.add(r);}else if(n.startsWith('owner:')){s=n.slice(6).trim();}else if(n.startsWith('role:')){o=n.slice(5).trim();}else if(n.startsWith('batch:')){a=t.slice(6).trim();}else if(n.startsWith('stage:')){const e=n.slice(6).trim();if(lt.has(e))
-f=e}}
-return Object.freeze({needsYou: r,reasons: Object.freeze(S.filter((r)=>i.has(r))),owner: s,role: o,completed: u,batch: a,stage: f});}
-function mt(n){const e=[];if(n.needsYou)
-e.push('needs_you');const t=new Set(n.reasons??[]);for(const r of S){if(t.has(r))
-e.push(`reason:${r}`);}
-if(n.owner?.trim())
-e.push(`owner:${n.owner.trim().toLowerCase()}`);if(n.role?.trim())
-e.push(`role:${n.role.trim().toLowerCase().replace(/^role:/,'')}`);if(n.batch?.trim())
-e.push(`batch:${n.batch.trim().replace(/^batch:/i,'')}`);if(n.stage)
-e.push(`stage:${n.stage}`);if(n.completed)
-e.push('completed');return e.join(',');}
-function Wn(l){const e=(k)=>(typeof l[k]==='string'?l[k].trim():'');const t=e('tab').toLowerCase();const r=be(t);const i=e('scope');const s=e('status').toLowerCase();const f=t.length>0&&t!==r;const n=e('section').toLowerCase();const o=n==='items'||n==='trends'?n:'';const u=e('window');const a=e('stage');return Object.freeze({tab: r,focus: e('focus'),scope: i.toLowerCase()==='all'?'':i,status: s==='all'?'':s,filter: mt(X(e('filter'))),q: typeof l['q']==='string'?l['q']:'',task: e('task'),...(u?{window: dt(u)}:{}),...(a?{stage: vt(a)}:{}),...(o?{section: o}:{}),...(f?{needsTabRedirect: true}:{})});}
-function Kn(r={}){const e=new URLSearchParams();if(r.view)
-e.set('view',r.view);if(r.focus)
-e.set('focus',r.focus);if(r.scope)
-e.set('scope',r.scope);if(r.area)
-e.set('area',r.area);if(r.attentionReason)
-e.set('attention_reason',r.attentionReason);if(r.owner)
-e.set('owner',r.owner);if(r.role)
-e.set('role',r.role);if(r.batchId)
-e.set('batch_id',r.batchId);if(r.status)
-e.set('status',r.status);if(r.channel)
-e.set('channel',r.channel);if(r.tag)
-e.set('tag',r.tag);if(r.q&&r.q.trim())
-e.set('q',r.q.trim());if(r.includeCompleted!==undefined)
-e.set('include_completed',r.includeCompleted?'true':'false');if(r.includeArchived!==undefined)
-e.set('include_archived',r.includeArchived?'true':'false');if(r.includeProposals!==undefined)
-e.set('include_proposals',r.includeProposals?'true':'false');if(r.limit!==undefined)
-e.set('limit',String(r.limit));if(r.cursorTs!=null&&r.cursorId){e.set('cursor_ts',String(r.cursorTs));e.set('cursor_id',r.cursorId);}
-const t=(r.storeId??'').trim();if(t&&t!=='default')
-e.set('store_id',t);const n=e.toString();return n?`${he}?${n}`:he}
-function Xn(n,r){const e=(r??'').trim();if(!e||e==='default')
-return n;const t=n.includes('?')?'&':'?';return`${n}${t}store_id=${encodeURIComponent(e)}`}
-function ke(e){const s=c(e);if(/^agent:/i.test(s))
-return'agent';if(/^human:/i.test(s))
-return'human';if(/^role:/i.test(s))
-return'role';if(/^external:/i.test(s))
-return'external';return null}
-function F(e){if(e.kind==='external')
-return'external';return ke(e.target)??e.kind}
-function te(e){if(!Array.isArray(e)||e.length===0)
-return a;const o=[];for(const s of e){if(!d(s))
-continue;const t=T(s['wait_target'])??T(s['target'])??T(s['id'])??'';if(!t)
-continue;const e=T(s['kind'])?.toLowerCase();const r=e==='human'||e==='agent'||e==='role'||e==='external'?e:(ke(t)??'human');const n=T(s['label'])??undefined;const i=typeof s['since_ms']==='number'&&Number.isFinite(s['since_ms'])?s['since_ms']:null;o.push(Object.freeze({kind: r,target: t,...(n?{label: n}:{}),since_ms: i}));}
-return Object.freeze(o);}
-function gt(t){if(!d(t))
-return null;const e=h(t['frontier'],(f)=>{if(!d(f))
-return null;const e=T(f['id']);const t=T(f['title'])??e;return e&&t?Object.freeze({id: e,title: t,status: V(f['status']),active_form: T(f['active_form'])}):null});return Object.freeze({direct_counts: A(t['direct_counts']),leaf_counts: A(t['leaf_counts']),leaf_done: p(t['leaf_done'],0),leaf_total: p(t['leaf_total'],0),active_leaves: p(t['active_leaves'],0),live: Boolean(t['live']),own_decision: Boolean(t['own_decision']),descendant_decisions: p(t['descendant_decisions'],0),frontier: e});}
+function ye(t){if(typeof t!=='string')return'global';const e=t.trim().toLowerCase();return e==='explore'||e==='pipeline'?e:'global'}
+function be(t){if(typeof t!=='string')return'';const e=t.trim().toLowerCase();if(!e)return'';return e==='explore'||e==='pipeline'?e:'global'}
+function dt(t){if(typeof t!=='string')return'24h';const e=t.trim().toLowerCase();return e==='6h'||e==='24h'||e==='4d'||e==='7d'?e:'24h'}
+function vt(t){if(typeof t!=='string')return'';const e=t.trim().toLowerCase();if(e==='working'||e==='in_review'||e==='in-flight')return'in_flight';if(e==='submitted')return'promoting';return et.includes(e)?e:''}
+function Gn(t){if(typeof t!=='string')return false;const e=t.trim().toLowerCase();return e.startsWith('lane:')||e.startsWith('batch:')||e.startsWith('kpi:')}
+function we(e){return typeof e==='string'&&e.trim().toLowerCase().startsWith('batch:')}
+function Yn(e){if(!we(e))return'';return e.trim().slice('batch:'.length).trim()}
+function Bn(i,n,r,t){const e=be(i);if(e)return e;if(typeof t==='string'&&t.trim().length>0){const e=t.trim().toLowerCase();if(e.startsWith('lane:')||e.startsWith('kpi:'))return'pipeline';if(!we(t))return'explore'}if(n&&n.trim().length>0)return ye(n);if(r?.defaultTab)return ye(r.defaultTab);return'global'}
+function X(t){let r=false;const i=new Set();let s='';let o='';let u=false;let a='';let f='';for(const e of(t??'').split(',')){const t=e.trim();if(!t)continue;const n=t.toLowerCase();if(n==='needs_you')r=true;else if(n==='completed')u=true;else if(n==='waiting_on_me'){i.add('decision');i.add('review')}else if(n.startsWith('reason:')){const r=K(n.slice(7));if(r)i.add(r)}else if(n.startsWith('owner:')){s=n.slice(6).trim()}else if(n.startsWith('role:')){o=n.slice(5).trim()}else if(n.startsWith('batch:')){a=t.slice(6).trim()}else if(n.startsWith('stage:')){const e=n.slice(6).trim();if(lt.has(e))f=e}}return Object.freeze({needsYou:r,reasons:Object.freeze(S.filter(r=>i.has(r))),owner:s,role:o,completed:u,batch:a,stage:f})}
+function mt(n){const e=[];if(n.needsYou)e.push('needs_you');const t=new Set(n.reasons??[]);for(const r of S){if(t.has(r))e.push(`reason:${r}`)}if(n.owner?.trim())e.push(`owner:${n.owner.trim().toLowerCase()}`);if(n.role?.trim())e.push(`role:${n.role.trim().toLowerCase().replace(/^role:/,'')}`);if(n.batch?.trim())e.push(`batch:${n.batch.trim().replace(/^batch:/i,'')}`);if(n.stage)e.push(`stage:${n.stage}`);if(n.completed)e.push('completed');return e.join(',')}
+function Wn(l){const e=k=>(typeof l[k]==='string'?l[k].trim():'');const t=e('tab').toLowerCase();const r=be(t);const i=e('scope');const s=e('status').toLowerCase();const f=t.length>0&&t!==r;const n=e('section').toLowerCase();const o=n==='items'||n==='trends'?n:'';const u=e('window');const a=e('stage');return Object.freeze({tab:r,focus:e('focus'),scope:i.toLowerCase()==='all'?'':i,status:s==='all'?'':s,filter:mt(X(e('filter'))),q:typeof l.q==='string'?l.q:'',task:e('task'),...(u?{window:dt(u)}:{}),...(a?{stage:vt(a)}:{}),...(o?{section:o}:{}),...(f?{needsTabRedirect:true}:{})})}
+function Kn(r={}){const e=new URLSearchParams();if(r.view)e.set('view',r.view);if(r.focus)e.set('focus',r.focus);if(r.scope)e.set('scope',r.scope);if(r.area)e.set('area',r.area);if(r.attentionReason)e.set('attention_reason',r.attentionReason);if(r.owner)e.set('owner',r.owner);if(r.role)e.set('role',r.role);if(r.batchId)e.set('batch_id',r.batchId);if(r.status)e.set('status',r.status);if(r.channel)e.set('channel',r.channel);if(r.tag)e.set('tag',r.tag);if(r.q&&r.q.trim())e.set('q',r.q.trim());if(r.includeCompleted!==undefined)e.set('include_completed',r.includeCompleted?'true':'false');if(r.includeArchived!==undefined)e.set('include_archived',r.includeArchived?'true':'false');if(r.includeProposals!==undefined)e.set('include_proposals',r.includeProposals?'true':'false');if(r.limit!==undefined)e.set('limit',String(r.limit));if(r.cursorTs!=null&&r.cursorId){e.set('cursor_ts',String(r.cursorTs));e.set('cursor_id',r.cursorId)}const t=(r.storeId??'').trim();if(t&&t!=='default')e.set('store_id',t);const n=e.toString();return n?`${he}?${n}`:he}
+function Xn(n,r){const e=(r??'').trim();if(!e||e==='default')return n;const t=n.includes('?')?'&':'?';return`${n}${t}store_id=${encodeURIComponent(e)}`}
+function ke(e){const s=c(e);if(/^agent:/i.test(s))return'agent';if(/^human:/i.test(s))return'human';if(/^role:/i.test(s))return'role';if(/^external:/i.test(s))return'external';return null}
+function F(e){if(e.kind==='external')return'external';return ke(e.target)??e.kind}
+function te(e){if(!Array.isArray(e)||e.length===0)return a;const o=[];for(const s of e){if(!d(s))continue;const t=T(s.wait_target)??T(s.target)??T(s.id)??'';if(!t)continue;const e=T(s.kind)?.toLowerCase();const r=e==='human'||e==='agent'||e==='role'||e==='external'?e:(ke(t)??'human');const n=T(s.label)??undefined;const i=typeof s.since_ms==='number'&&Number.isFinite(s.since_ms)?s.since_ms:null;o.push(Object.freeze({kind:r,target:t,...(n?{label:n}:{}),since_ms:i}))}return Object.freeze(o)}
+function gt(t){if(!d(t))return null;const e=h(t.frontier,f=>{if(!d(f))return null;const e=T(f.id);const t=T(f.title)??e;return e&&t?Object.freeze({id:e,title:t,status:V(f.status),active_form:T(f.active_form)}):null});return Object.freeze({direct_counts:A(t.direct_counts),leaf_counts:A(t.leaf_counts),leaf_done:p(t.leaf_done,0),leaf_total:p(t.leaf_total,0),active_leaves:p(t.active_leaves,0),live:Boolean(t.live),own_decision:Boolean(t.own_decision),descendant_decisions:p(t.descendant_decisions,0),frontier:e})}
 const Jn='imp-workbench-task-target';
-function yt(s){if(!d(s))
-return null;const id=T(s['id'])??'';const e=T(s['why_blocked']);const t=T(s['question'])??e??'';if(!id&&!t&&!e)
-return null;const n=T(s['recommendation']);const r=T(s['decider']);const i=T(s['message_id']);return Object.freeze({id,kind: T(s['kind'])??'question',question: t,...(e?{why_blocked: e}:{}),options: m(s['options']),...(n?{recommendation: n}:{}),...(r?{decider: r}:{}),requested_by: T(s['requested_by'])??'',requested_at_ms: p(s['requested_at_ms'],0),...(s['resume_status']?{resume_status: V(s['resume_status'])}:{}),...(i?{message_id: i}:{}),inbox_id: T(s['inbox_id'])});}
-function xe(s){return s.trim().replace(/\s+/g,' ').toLowerCase();}
-function bt(u,t){const n=t?xe(t):'';if(!n||u.length===0)
-return-1;let e=-1;let o=-1;let r=0;let s=false;for(let i=0;i<u.length;i+=1){const t=xe(u[i]??'');if(!t)
-continue;if(t===n){if(e>=0)
-return-1;e=i;continue}
-if(n.startsWith(t)){const e=n.slice(t.length);if(/^(?:[:.,;!]|\s+(?:[\u2014\u2013\-:(]|because\b))/.test(e)){if(t.length>r){o=i;r=t.length;s=false}else if(t.length===r){s=true}}}}
-if(e>=0)
-return e;return s?-1:o}
-function Qn(a){const i=a.question?.trim()||'';const e=a.recommendation?.trim()||null;const t=a.why_blocked?.trim()||(e?(a.fallbackWhyBlocked?.trim()||''):'')||null;const n=Object.freeze((a.options??[]).map((o)=>o.trim()).filter((o)=>o.length>0));const s=i||t||a.fallbackAsk?.trim()||'Reply to unblock this task.';const r=t;const o=a.decider?.trim()||null;const u=Boolean(r||e);return Object.freeze({question: s,whyBlocked: r,options: n,recommendation: e,recommendedIndex: bt(n,e),decider: o,structured: u});}
-function wt(i){const t=i.discussion_thread_id?.trim()||'';if(t)
-return t;const n=i.activity_thread_id?.trim()||'';const e=i.thread_id?.trim()||'';if(e&&e!==n)
-return e;const r=i.origin_thread_id?.trim()||'';return r||null}
-function Zn(s,o){if(s.length===0)
-return{primary: null,alsoLinked: []};const e=o?.trim().replace(/^node:/,'')??'';const t=e?s.findIndex((o)=>o.id===e||o.handle===`node:${e}`):0;const n=t>=0?t:0;const r=s[n]??null;const i=s.filter((_,i)=>i!==n);return{primary: r,alsoLinked: i}}
-function _n(s,i){const n=new Set();const e=i.originMessageId?.trim().replace(/^node:/,'');if(e)
-n.add(e);for(const t of i.originIds??[]){const e=t.trim().replace(/^node:/,'');if(e)
-n.add(e);}
-const t=i.threadId?.trim()||'';const r=i.sharedThread===true;return s.filter((m)=>{const e=m.node_id?.trim()||'';if(e===i.taskId)
-return true;if(n.has(m.id))
-return true;if(r)
-return n.size===0&&t.length>0&&m.id===t;if(t.length>0&&m.id===t)
-return true;return e.length===0});}
-function je(e){return h(e,(o)=>{if(!d(o))
-return null;const e=T(o['id'])??T(o['handle'])??'';return e?Object.freeze({handle: T(o['handle'])??e,id: e,exists: Boolean(o['exists']),deleted: Boolean(o['deleted']),...x(o,['title','text','author','channel','thread_id','stub'])}):null});}
-function j(e){return h(e,(p)=>{if(!d(p))
-return null;const id=T(p['id']);if(!id)
-return null;const e=p['status']!=null?V(p['status']):null;const t=T(p['state']);const n=typeof p['resolved']==='boolean'?p['resolved']:(t??e)==='done';return Object.freeze({id,exists: p['exists']!==false,deleted: Boolean(p['deleted']),title: T(p['title']),status: e,resolved: n,stub: T(p['stub'])});});}
-function kt(r){if(!d(r))
-return null;const e={};for(const k of['stage','label','cause','actor','actor_tool']){const v=T(r[k]);if(v)
-e[k]=v}
-for(const k of['count','limit','sla_ms','actor_last_seen_ms']){const v=g(r[k]);if(v!==null&&v>0)
-e[k]=k==='actor_last_seen_ms'?v:Math.floor(v);}
-if(r['circuit_open']===true)
-e['circuit_open']=true;const n=m(r['conflict_files']);if(n.length>0)
-e['conflict_files']=n;const t=T(r['actor_state']);if(t==='working'||t==='idle'||t==='stale'||t==='offline')
-e['actor_state']=t;return Object.freeze(e);}
-const z={long_running: ['Long-running','','work stops'],auto_retrying: ['Auto-retrying','automation is retrying this task','retries stop'],auto_rebasing: ['Auto-rebasing','automation is rebasing this change','recovery stops'],auto_landing: ['Auto-landing','the landing train is handling this change','the lane pauses or blocks']};
-function n(r){const e=T(r['stall_kind']);const t=e==='retry_capped'||e==='conflict_peeled'||e==='idle_past_sla'?e:null;const n=kt(r['stall']);return{unblocks_count: l(r['unblocks_count'],0),since_ms: p(r['since_ms'],0),...(t?{stall_kind: t}:{}),...(n?{stall: n}:{}),inline_actions: m(r['inline_actions'])}}
-function xt(t){if(!d(t))
-return null;const e=K(t['reason']);return e?Object.freeze({reason: e,ask: T(t['ask'])??'',...n(t)}):null}
-function jt(t){if(!d(t))
-return null;const e=T(t['kind']);if(!e||!Object.hasOwn(z,e))
-return null;const k=e;return Object.freeze({kind: k,label: T(t['label'])??z[k][0],summary: T(t['summary'])??'',...n(t)});}
-function qt(e){if(!d(e))
-return null;return Object.freeze({reviewers: m(e['reviewers']),round: Math.max(1,l(e['round'],1)),approvals: l(e['approvals'],0),required_approvals: Math.max(1,l(e['required_approvals'],1))});}
-function zt(n){if(!d(n))
-return null;const e=d(n['diff_stat'])?n['diff_stat']:null;const t=e?Object.freeze({additions: l(e['additions'],0),deletions: l(e['deletions'],0),files: g(e['files'])}):null;return Object.freeze({...f(n,['pending_change','submitted_change','promoted_rev','batch_id'],i),...x(n,['state','batch_phase','batch_tier','review_url']),peel_count: g(n['peel_count']),conflict_files: m(n['conflict_files']),diff_stat: t});}
-function qe(e){if(!d(e))
-return null;return Object.freeze({parent_id: T(e['parent_id']),...f(e,['child_ids','depends_on','unblocks','derived_from','relates_to','assigned_to','review_by','working_on'],m)});}
-function $n(i){if(!d(i))
-return null;const e=l(i['decision'],0);const t=l(i['review'],0);const n=l(i['triage'],0);const r=l(i['stalled'],0);return Object.freeze({total: l(i['total'],e+t+n+r),decision: e,review: t,triage: n,stalled: r});}
-function er(e){if(!d(e))
-return null;return Object.freeze(f(e,['blocked','in_progress','in_review','approved','todo','done'],(v)=>l(v,0)));}
-function Et(r){if(!d(r))
-return null;const e=h(r['batches'],(b)=>{if(!d(b))
-return null;const e=i(b['batch_id']);if(!e)
-return null;const t=m(b['task_ids']);return Object.freeze({batch_id: e,phase: T(b['phase'])??'assembling/verifying',tier: T(b['tier']),task_ids: t,count: l(b['count'],t.length),base_rev: i(b['base_rev']),target_rev: i(b['target_rev']),started_at_ms: p(b['started_at_ms'],0)});});const t=l(r['unbatched_count'],0);const n=e.reduce((e,b)=>e+b.count,0);return Object.freeze({in_train_count: l(r['in_train_count'],n+t),unbatched_count: t,batches: e});}
+function yt(s){if(!d(s))return null;const id=T(s.id)??'';const e=T(s.why_blocked);const t=T(s.question)??e??'';if(!id&&!t&&!e)return null;const n=T(s.recommendation);const r=T(s.decider);const i=T(s.message_id);return Object.freeze({id,kind:T(s.kind)??'question',question:t,...(e?{why_blocked:e}:{}),options:m(s.options),...(n?{recommendation:n}:{}),...(r?{decider:r}:{}),requested_by:T(s.requested_by)??'',requested_at_ms:p(s.requested_at_ms,0),...(s.resume_status?{resume_status:V(s.resume_status)}:{}),...(i?{message_id:i}:{}),inbox_id:T(s.inbox_id)})}
+function xe(s){return s.trim().replace(/\s+/g,' ').toLowerCase()}
+function bt(u,t){const n=t?xe(t):'';if(!n||u.length===0)return-1;let e=-1;let o=-1;let r=0;let s=false;for(let i=0;i<u.length;i+=1){const t=xe(u[i]??'');if(!t)continue;if(t===n){if(e>=0)return-1;e=i;continue}if(n.startsWith(t)){const e=n.slice(t.length);if(/^(?:[:.,;!]|\s+(?:[\u2014\u2013\-:(]|because\b))/.test(e)){if(t.length>r){o=i;r=t.length;s=false}else if(t.length===r){s=true}}}}if(e>=0)return e;return s?-1:o}
+function Qn(a){const i=a.question?.trim()||'';const e=a.recommendation?.trim()||null;const t=a.why_blocked?.trim()||(e?(a.fallbackWhyBlocked?.trim()||''):'')||null;const n=Object.freeze((a.options??[]).map(o=>o.trim()).filter(o=>o.length>0));const s=i||t||a.fallbackAsk?.trim()||'Reply to unblock this task.';const r=t;const o=a.decider?.trim()||null;const u=Boolean(r||e);return Object.freeze({question:s,whyBlocked:r,options:n,recommendation:e,recommendedIndex:bt(n,e),decider:o,structured:u})}
+function wt(i){const t=i.discussion_thread_id?.trim()||'';if(t)return t;const n=i.activity_thread_id?.trim()||'';const e=i.thread_id?.trim()||'';if(e&&e!==n)return e;const r=i.origin_thread_id?.trim()||'';return r||null}
+function Zn(s,o){if(s.length===0)return{primary:null,alsoLinked:[]};const e=o?.trim().replace(/^node:/,'')??'';const t=e?s.findIndex(o=>o.id===e||o.handle===`node:${e}`):0;const n=t>=0?t:0;const r=s[n]??null;const i=s.filter((_,i)=>i!==n);return{primary:r,alsoLinked:i}}
+function _n(s,i){const n=new Set();const e=i.originMessageId?.trim().replace(/^node:/,'');if(e)n.add(e);for(const t of i.originIds??[]){const e=t.trim().replace(/^node:/,'');if(e)n.add(e)}const t=i.threadId?.trim()||'';const r=i.sharedThread===true;return s.filter(m=>{const e=m.node_id?.trim()||'';if(e===i.taskId)return true;if(n.has(m.id))return true;if(r)return n.size===0&&t.length>0&&m.id===t;if(t.length>0&&m.id===t)return true;return e.length===0})}
+function je(e){return h(e,o=>{if(!d(o))return null;const e=T(o.id)??T(o.handle)??'';return e?Object.freeze({handle:T(o.handle)??e,id:e,exists:Boolean(o.exists),deleted:Boolean(o.deleted),...x(o,['title','text','author','channel','thread_id','stub'])}):null})}
+function j(e){return h(e,p=>{if(!d(p))return null;const id=T(p.id);if(!id)return null;const e=p.status!=null?V(p.status):null;const t=T(p.state);const n=typeof p.resolved==='boolean'?p.resolved:(t??e)==='done';return Object.freeze({id,exists:p.exists!==false,deleted:Boolean(p.deleted),title:T(p.title),status:e,resolved:n,stub:T(p.stub)})})}
+function kt(r){if(!d(r))return null;const e={};for(const k of['stage','label','cause','actor','actor_tool']){const v=T(r[k]);if(v)e[k]=v}for(const k of['count','limit','sla_ms','actor_last_seen_ms']){const v=g(r[k]);if(v!==null&&v>0)e[k]=k==='actor_last_seen_ms'?v:Math.floor(v)}if(r.circuit_open===true)e.circuit_open=true;const n=m(r.conflict_files);if(n.length>0)e.conflict_files=n;const t=T(r.actor_state);if(t==='working'||t==='idle'||t==='stale'||t==='offline')e.actor_state=t;return Object.freeze(e)}
+const z={long_running:['Long-running','','work stops'],auto_retrying:['Auto-retrying','automation is retrying this task','retries stop'],auto_rebasing:['Auto-rebasing','automation is rebasing this change','recovery stops'],auto_landing:['Auto-landing','the landing train is handling this change','the lane pauses or blocks']};
+function n(r){const e=T(r.stall_kind);const t=e==='retry_capped'||e==='conflict_peeled'||e==='idle_past_sla'?e:null;const n=kt(r.stall);return{unblocks_count:l(r.unblocks_count,0),since_ms:p(r.since_ms,0),...(t?{stall_kind:t}:{}),...(n?{stall:n}:{}),inline_actions:m(r.inline_actions)}}
+function xt(t){if(!d(t))return null;const e=K(t.reason);return e?Object.freeze({reason:e,ask:T(t.ask)??'',...n(t)}):null}
+function jt(t){if(!d(t))return null;const e=T(t.kind);if(!e||!Object.hasOwn(z,e))return null;const k=e;return Object.freeze({kind:k,label:T(t.label)??z[k][0],summary:T(t.summary)??'',...n(t)})}
+function qt(e){if(!d(e))return null;return Object.freeze({reviewers:m(e.reviewers),round:Math.max(1,l(e.round,1)),approvals:l(e.approvals,0),required_approvals:Math.max(1,l(e.required_approvals,1))})}
+function zt(n){if(!d(n))return null;const e=d(n.diff_stat)?n.diff_stat:null;const t=e?Object.freeze({additions:l(e.additions,0),deletions:l(e.deletions,0),files:g(e.files)}):null;return Object.freeze({...f(n,['pending_change','submitted_change','promoted_rev','batch_id'],i),...x(n,['state','batch_phase','batch_tier','review_url']),peel_count:g(n.peel_count),conflict_files:m(n.conflict_files),diff_stat:t})}
+function qe(e){if(!d(e))return null;return Object.freeze({parent_id:T(e.parent_id),...f(e,['child_ids','depends_on','unblocks','derived_from','relates_to','assigned_to','review_by','working_on'],m)})}
+function $n(i){if(!d(i))return null;const e=l(i.decision,0);const t=l(i.review,0);const n=l(i.triage,0);const r=l(i.stalled,0);return Object.freeze({total:l(i.total,e+t+n+r),decision:e,review:t,triage:n,stalled:r})}
+function er(e){if(!d(e))return null;return Object.freeze(f(e,['blocked','in_progress','in_review','approved','todo','done'],v=>l(v,0)))}
+function Et(r){if(!d(r))return null;const e=h(r.batches,b=>{if(!d(b))return null;const e=i(b.batch_id);if(!e)return null;const t=m(b.task_ids);return Object.freeze({batch_id:e,phase:T(b.phase)??'assembling/verifying',tier:T(b.tier),task_ids:t,count:l(b.count,t.length),base_rev:i(b.base_rev),target_rev:i(b.target_rev),started_at_ms:p(b.started_at_ms,0)})});const t=l(r.unbatched_count,0);const n=e.reduce((e,b)=>e+b.count,0);return Object.freeze({in_train_count:l(r.in_train_count,n+t),unbatched_count:t,batches:e})}
 const ze=/^[a-z][a-z0-9_-]{0,31}$/;
 const Tt=new Set(['view','replace','__proto__','constructor','prototype']);
-function Nt(t){if(typeof t!=='string')
-return false;const s=t.trim();if(!s.startsWith('https://')||s.length>2048||!r(s))
-return false;if(/[\s\u0000-\u001f\u007f]/.test(s))
-return false;const e=s.slice('https://'.length).split(/[/?#]/,1)[0]??'';return e.length>0&&!e.includes('@');}
-function Rt(o,u){if(!d(o))
-return null;const r=h(o['findings'],(f)=>{if(!d(f))
-return null;const e=T(f['summary']);return e?Object.freeze({summary: e,location: T(f['location']),detail: T(f['detail'])}):null},12);const i=u?h(o['related_tasks'],(t)=>{if(!d(t))
-return null;const id=T(t['id']);if(!id)
-return null;const e=T(t['status'])?.toLowerCase();return Object.freeze({id,exists: Boolean(t['exists']),title: T(t['title']),status: e&&ve.has(e)?e:null});},16):a;const s=h(o['related_links'],(r)=>{if(!d(r))
-return null;const t=T(r['label']),e=T(r['view']);if(!t||!e||!ze.test(e))
-return null;const n=Object.create(null);if(d(r['params'])){for(const[k,v]of Object.entries(r['params'])){if(ze.test(k)&&!Tt.has(k)&&typeof v==='string'&&v.length<=256&&!/[\u0000-\u001f\u007f]/.test(v))
-n[k]=v}}
-return Object.freeze({label: t,view: e,params: Object.freeze(n),plugin: T(r['plugin'])});},4);const e=g(o['finding_count']),t=g(o['occurrence']),n=g(o['last_seen_at']);return Object.freeze({...x(o,['kind_label','source_label','source_description','rule_id','rule_label','severity','headline','summary','why_it_matters','recommendation','caveat','scope_label','detail','re_triage_reason','accept_hint','reject_hint']),automated: u&&o['automated']===true,blocks_landing: typeof o['blocks_landing']==='boolean'?o['blocks_landing']:null,finding_count: e!==null&&e>=0?Math.floor(e):null,occurrence: t!==null&&t>=1?Math.floor(t):null,findings: r,file_scopes: Object.freeze(m(o['file_scopes']).slice(0,12)),related_tasks: i,related_links: s,last_seen_at: n!==null&&n>0?n:null});}
-function It(s){if(!d(s))
-return null;const e=T(s['id']);if(!e)
-return null;const t=T(s['title'])??e;const n=Boolean(s['trusted']);const r=T(s['url']);const i=Rt(s['context'],n);return Object.freeze({id: e,title: t,ask: T(s['ask'])??t,source: T(s['source'])??'external',kind: T(s['kind'])??'issue',author: T(s['author']),trusted: n,priority: U(s['priority']),areas: m(s['areas']),url: Nt(r)?r.trim():null,action_path: T(s['action_path']),expected_revision: T(s['expected_revision']),updated_at: p(s['updated_at'],0),...(i?{context: i}:{})});}
-function St(i){if(!d(i))
-return null;const id=T(i['id']);if(!id)
-return null;const r=i['reason']==='review'?'review':'decision';const e=T(i['ask'])??T(i['title'])??'Pending request';const t=T(i['why_blocked']);const n=T(i['recommendation']);return Object.freeze({id,reason: r,kind: T(i['kind'])??'input_request',title: T(i['title'])??e,ask: e,...(t?{why_blocked: t}:{}),options: m(i['options']),...(n?{recommendation: n}:{}),requester: T(i['requester'])??'',since_ms: p(i['since_ms'],0),one_way: Boolean(i['one_way'])});}
-function Ot(e){return(e<=0x1f||(e>=0x7f&&e<=0x9f)||e===0x00ad||e===0x061c||(e>=0x200b&&e<=0x200f)||(e>=0x2028&&e<=0x202e)||(e>=0x2060&&e<=0x206f)||e===0xfeff||(e>=0xe0000&&e<=0xe007f));}
-function tr(e){if(!e)
-return'';let n='';let r=false;for(const t of e){const e=t.codePointAt(0);if(e===undefined||!Ot(e)){n+=t;continue}
-r=true;if(e===0x09)
-n+='\\t';else if(e===0x0a)
-n+='\\n';else if(e===0x0d)
-n+='\\r';else n+=`\\u{${e.toString(16).toUpperCase()}}`}
-return r?n:e}
-function Ut(e){if(e.action?.toLowerCase()==='net')
-return true;if(e.scope&&e.scope.toLowerCase().startsWith('net:'))
-return true;return Boolean(e.domain);}
-function nr(n,r){const e=typeof n==='number'&&Number.isFinite(n)?Math.floor(n):Qe;const t=r?Math.min(Ze,Math.max(1,e)):Math.max(1,e);return Je(t*1000,{maxDecimals: 0});}
-function rr(t){if(Ut(t)){const e=t.scope&&t.scope.toLowerCase().startsWith('net:')?t.scope.slice(4).trim():'';return t.domain??t.target??(e||t.tool||'network');}
-return t.target??t.scope??t.tool??'tool'}
-function ir(t){if(!t||t.reason!=='decision')
-return false;const e=t.inline_actions;return e.length===3&&e.includes('allow_once')&&e.includes('allow_session')&&e.includes('deny');}
-function At(f){if(!d(f))
-return null;const id=T(f['id'])??T(f['inbox_node_id'])??T(f['node_id']);if(!id)
-return null;const s=(T(f['inbox_kind'])??T(f['kind'])??pe).toLowerCase();if(s!==pe)
-return null;const o=(T(f['status'])??'pending').toLowerCase();const e=T(f['scope']);const n=e&&e.toLowerCase().startsWith('net:')?e.slice(4).trim():'';const r=T(f['action'])?.toLowerCase()??(n?'net':null);const i=T(f['target']);const u=T(f['domain'])??(r==='net'?(n||i):null);const t=g(f['ttl_secs']);const a=t!==null&&t>=0?Math.trunc(t):null;return Object.freeze({id,node_version: Math.max(0,Math.trunc(p(f['node_version'],0))),status: o,agent: T(f['agent'])??T(f['principal'])??T(f['requester'])??'agent',tool: T(f['tool']),scope: e,action: r,target: i,domain: u,command: T(f['command']),reason: T(f['reason'])??T(f['prompt'])??T(f['ask'])??'',ttl_secs: a,task_id: T(f['task_id']),task_title: T(f['task_title']),updated_ms: p(f['updated_ms']??f['since_ms'],0)});}
-function Ft(f){if(!d(f))
-return null;const r=T(f['id']);if(!r)
-return null;const t=T(f['kind']);const o=t==='container'||t==='thread'||t==='chain'||t==='standalone'?t:'standalone';const e=d(f['critical_blocker'])?f['critical_blocker']:null;const i=e?T(e['task_id']):null;const u=e&&i?Object.freeze({task_id: i,title: T(e['title'])??i,status: e['status']!=null?V(e['status']):null,attention_reason: K(e['attention_reason']),unblocks_count: l(e['unblocks_count'],0),chain_len: l(e['chain_len'],1),external: Boolean(e['external']),missing: Boolean(e['missing'])}):null;const n=d(f['origin_thread'])?f['origin_thread']:null;const s=n?T(n['id']):null;const a=n&&s?Object.freeze({id: s,channel: T(n['channel']),title: T(n['title'])}):null;return Object.freeze({id: r,kind: o,title: T(f['title'])??r,done_count: l(f['done_count'],0),total_count: l(f['total_count'],0),leaf_counts: A(f['leaf_counts']),active_agents: m(f['active_agents']),critical_blocker: u,areas: m(f['areas']),origin_thread: a,completed: Boolean(f['completed']),task_ids: m(f['task_ids']),updated_at: p(f['updated_at'],0),priority: U(f['priority'])});}
-function J(a){if(!d(a))
-return null;const e=T(a['id']);if(!e)
-return null;const s=je(a['origins']);const o=j(a['prerequisites']);const u=h(a['decision_history'],(h)=>{if(!d(h))
-return null;const t=T(h['id'])??'',n=T(h['question'])??'',r=T(h['answer'])??'';if(!t&&!n&&!r)
-return null;const e=T(h['why_blocked']),i=T(h['recommendation']),s=T(h['decider']);return Object.freeze({id: t,kind: T(h['kind'])??'question',question: n||e||'',...(e?{why_blocked: e}:{}),...(i?{recommendation: i}:{}),...(s?{decider: s}:{}),answer: r,resolved_by: T(h['resolved_by'])??'',resolved_at_ms: p(h['resolved_at_ms'],0)});});const t=d(a['body'])?a['body']:null;const r=(k)=>T(a[k])??(t?T(t[k]):null);const n={};for(const k of['assignee','dispatched_worker','dispatched_reviewer','dispatched_agent','dispatched_pm','parked_stage','last_promote_error','last_canary_error','last_submit_error','last_dispatch_error']){const v=r(k);if(v)
-n[k]=v}
-for(const k of['dispatched_workers','dispatched_reviewers','reviewers']){const e=m(a[k]);const v=e.length>0?e:(t?m(t[k]):O);if(v.length>0)
-n[k]=v}
-if(a['circuit_open']===true||t?.['circuit_open']===true)
-n['circuit_open']=true;const i=nn(a['blocker']);if(i)
-n['blocker']=i;return Object.freeze({id: e,title: T(a['title'])??e,...x(a,['summary','description','channel','active_form','resolution','parent_id','parent_title']),...f(a,['owner','blocked_reason','parked_reason','origin_message_id','origin_thread_id','discussion_thread_id','activity_thread_id','thread_id'],(_,k)=>r(k)),...f(a,['created_ms','active_form_at_ms','stage_entered_ms','completed_at_ms','deferred_until_ms','last_nudged_at_ms'],g),status: V(a['status']),priority: U(a['priority']),...n,...f(a,['acceptance','steps','file_scopes','tags','children_ids','depends_on','derived_from'],m),blocked_kind: me(a['blocked_kind']??t?.['blocked_kind']),superseded_by: ee(r('superseded_by')),is_container: Boolean(a['is_container']),version: p(a['version'],1),updated_at: p(a['updated_at'],0),origins: s,prerequisites: o,rollup: gt(a['rollup']),decision: yt(a['decision']??t?.['decision']),decision_history: u,waiting_on: te(a['waiting_on']),descendant_waiting: te(a['descendant_waiting']),unblocks_count: typeof a['unblocks_count']==='number'&&Number.isFinite(a['unblocks_count'])?Math.max(0,Math.floor(a['unblocks_count'])):null,...(Object.hasOwn(a,'attention_reason')?{attention_reason: K(a['attention_reason'])}:{}),...(Object.hasOwn(a,'attention')?{attention: xt(a['attention'])}:{}),...(Object.hasOwn(a,'auto_handling')?{auto_handling: jt(a['auto_handling'])}:{}),...(Array.isArray(a['areas'])?{areas: m(a['areas'])}:{}),review: qt(a['review']),change: zt(a['change']),edges: qe(a['edges'])});}
-function sr(c){if(!d(c))
-return null;const e=J(c['task']);if(!e)
-return null;const i=je(c['origins']);const s=j(c['prerequisites']);const r=(k,e)=>{const l=m(c[k]);return l.length>0?l:e};const t=Object.freeze({...e,parent_id: T(c['parent_id'])??e.parent_id??null,superseded_by: ee(c['superseded_by'])??e.superseded_by??null,children_ids: r('children_ids',e.children_ids),depends_on: r('depends_on',e.depends_on),derived_from: r('derived_from',e.derived_from),origins: i.length>0?i:e.origins,prerequisites: s.length>0?s:e.prerequisites});const n=d(c['readiness'])?c['readiness']:null;const f=h(c['timeline'],(r)=>{if(!d(r))
-return null;const t=T(r['kind'])??'event';const e=d(r['payload'])?r['payload']:null;const n=T(r['summary'])??T(r['comment'])??(e?(T(e['comment'])??T(e['summary'])):null)??t;return Object.freeze({id: T(r['id'])??'',kind: t,actor: T(r['actor'])??'system',ts: p(r['ts'],p(r['created_at'],0)),summary: n});});const l=h(c['review_history'],(r)=>{if(!d(r))
-return null;const e=T(r['verdict']);return e?Object.freeze({reviewer: T(r['reviewer'])??'unknown',verdict: e,comment: T(r['comment']),at: p(r['at'],0)}):null});const o=(e)=>h(e,(m)=>{if(!d(m))
-return null;const id=T(m['id']),e=typeof m['body']==='string'?m['body']:'';return id&&e.trim()?Object.freeze({id,author: T(m['author'])??'unknown',body: e,thread_id: T(m['thread_id']),node_id: T(m['node_id']),waiting_on: te(m['waiting_on']),created_at: p(m['created_at'],0)}):null});const u=T(c['activity_thread_id'])??t.activity_thread_id??null;const a=T(c['discussion_thread_id'])??T(c['thread_id'])??wt({...t,activity_thread_id: u});return Object.freeze({store_id: T(c['store_id'])??'default',task: t,children: h(c['children'],J),ancestors: h(c['ancestors'],J),relates_to: m(c['relates_to']),related: j(c['related']),unblocks: j(c['unblocks']),edges: qe(c['edges'])??t.edges??null,review_history: l,thread_id: a,discussion_thread_id: a,thread_channel: T(c['thread_channel']),shared_thread: c['shared_thread']===true,thread: o(c['thread']),activity_thread_id: u,activity_thread: o(c['activity_thread']),readiness_ready: n?n['ready']!==false:true,readiness_unblocks_count: n?p(n['unblocks_count'],0):0,nudge_enabled: c['nudge_enabled']!==false,timeline: f});}
-function or(t,n=Date.now()){if(typeof t!=='number'||!Number.isFinite(t)||t<=0||t>n+60_000)
-return null;const e=t+$e;return n<e?e:null}
+function Nt(t){if(typeof t!=='string')return false;const s=t.trim();if(!s.startsWith('https://')||s.length>2048||!r(s))return false;if(/[\s\u0000-\u001f\u007f]/.test(s))return false;const e=s.slice('https://'.length).split(/[/?#]/,1)[0]??'';return e.length>0&&!e.includes('@')}
+function Rt(o,u){if(!d(o))return null;const r=h(o.findings,f=>{if(!d(f))return null;const e=T(f.summary);return e?Object.freeze({summary:e,location:T(f.location),detail:T(f.detail)}):null},12);const i=u?h(o.related_tasks,t=>{if(!d(t))return null;const id=T(t.id);if(!id)return null;const e=T(t.status)?.toLowerCase();return Object.freeze({id,exists:Boolean(t.exists),title:T(t.title),status:e&&ve.has(e)?e:null})},16):a;const s=h(o.related_links,r=>{if(!d(r))return null;const t=T(r.label),e=T(r.view);if(!t||!e||!ze.test(e))return null;const n=Object.create(null);if(d(r.params)){for(const[k,v]of Object.entries(r.params)){if(ze.test(k)&&!Tt.has(k)&&typeof v==='string'&&v.length<=256&&!/[\u0000-\u001f\u007f]/.test(v))n[k]=v}}return Object.freeze({label:t,view:e,params:Object.freeze(n),plugin:T(r.plugin)})},4);const e=g(o.finding_count),t=g(o.occurrence),n=g(o.last_seen_at);return Object.freeze({...x(o,['kind_label','source_label','source_description','rule_id','rule_label','severity','headline','summary','why_it_matters','recommendation','caveat','scope_label','detail','re_triage_reason','accept_hint','reject_hint']),automated:u&&o.automated===true,blocks_landing:typeof o.blocks_landing==='boolean'?o.blocks_landing:null,finding_count:e!==null&&e>=0?Math.floor(e):null,occurrence:t!==null&&t>=1?Math.floor(t):null,findings:r,file_scopes:Object.freeze(m(o.file_scopes).slice(0,12)),related_tasks:i,related_links:s,last_seen_at:n!==null&&n>0?n:null})}
+function It(s){if(!d(s))return null;const e=T(s.id);if(!e)return null;const t=T(s.title)??e;const n=Boolean(s.trusted);const r=T(s.url);const i=Rt(s.context,n);return Object.freeze({id:e,title:t,ask:T(s.ask)??t,source:T(s.source)??'external',kind:T(s.kind)??'issue',author:T(s.author),trusted:n,priority:U(s.priority),areas:m(s.areas),url:Nt(r)?r.trim():null,action_path:T(s.action_path),expected_revision:T(s.expected_revision),updated_at:p(s.updated_at,0),...(i?{context:i}:{})})}
+function St(i){if(!d(i))return null;const id=T(i.id);if(!id)return null;const r=i.reason==='review'?'review':'decision';const e=T(i.ask)??T(i.title)??'Pending request';const t=T(i.why_blocked);const n=T(i.recommendation);return Object.freeze({id,reason:r,kind:T(i.kind)??'input_request',title:T(i.title)??e,ask:e,...(t?{why_blocked:t}:{}),options:m(i.options),...(n?{recommendation:n}:{}),requester:T(i.requester)??'',since_ms:p(i.since_ms,0),one_way:Boolean(i.one_way)})}
+function Ot(e){return(e<=0x1f||(e>=0x7f&&e<=0x9f)||e===0x00ad||e===0x061c||(e>=0x200b&&e<=0x200f)||(e>=0x2028&&e<=0x202e)||(e>=0x2060&&e<=0x206f)||e===0xfeff||(e>=0xe0000&&e<=0xe007f))}
+function tr(e){if(!e)return'';let n='';let r=false;for(const t of e){const e=t.codePointAt(0);if(e===undefined||!Ot(e)){n+=t;continue}r=true;if(e===0x09)n+='\\t';else if(e===0x0a)n+='\\n';else if(e===0x0d)n+='\\r';else n+=`\\u{${e.toString(16).toUpperCase()}}`}return r?n:e}
+function Ut(e){if(e.action?.toLowerCase()==='net')return true;if(e.scope&&e.scope.toLowerCase().startsWith('net:'))return true;return Boolean(e.domain)}
+function nr(n,r){const e=typeof n==='number'&&Number.isFinite(n)?Math.floor(n):Qe;const t=r?Math.min(Ze,Math.max(1,e)):Math.max(1,e);return Je(t*1000,{maxDecimals:0})}
+function rr(t){if(Ut(t)){const e=t.scope&&t.scope.toLowerCase().startsWith('net:')?t.scope.slice(4).trim():'';return t.domain??t.target??(e||t.tool||'network')}return t.target??t.scope??t.tool??'tool'}
+function ir(t){if(!t||t.reason!=='decision')return false;const e=t.inline_actions;return e.length===3&&e.includes('allow_once')&&e.includes('allow_session')&&e.includes('deny')}
+function At(f){if(!d(f))return null;const id=T(f.id)??T(f.inbox_node_id)??T(f.node_id);if(!id)return null;const s=(T(f.inbox_kind)??T(f.kind)??pe).toLowerCase();if(s!==pe)return null;const o=(T(f.status)??'pending').toLowerCase();const e=T(f.scope);const n=e&&e.toLowerCase().startsWith('net:')?e.slice(4).trim():'';const r=T(f.action)?.toLowerCase()??(n?'net':null);const i=T(f.target);const u=T(f.domain)??(r==='net'?(n||i):null);const t=g(f.ttl_secs);const a=t!==null&&t>=0?Math.trunc(t):null;return Object.freeze({id,node_version:Math.max(0,Math.trunc(p(f.node_version,0))),status:o,agent:T(f.agent)??T(f.principal)??T(f.requester)??'agent',tool:T(f.tool),scope:e,action:r,target:i,domain:u,command:T(f.command),reason:T(f.reason)??T(f.prompt)??T(f.ask)??'',ttl_secs:a,task_id:T(f.task_id),task_title:T(f.task_title),updated_ms:p(f.updated_ms??f.since_ms,0)})}
+function Ft(f){if(!d(f))return null;const r=T(f.id);if(!r)return null;const t=T(f.kind);const o=t==='container'||t==='thread'||t==='chain'||t==='standalone'?t:'standalone';const e=d(f.critical_blocker)?f.critical_blocker:null;const i=e?T(e.task_id):null;const u=e&&i?Object.freeze({task_id:i,title:T(e.title)??i,status:e.status!=null?V(e.status):null,attention_reason:K(e.attention_reason),unblocks_count:l(e.unblocks_count,0),chain_len:l(e.chain_len,1),external:Boolean(e.external),missing:Boolean(e.missing)}):null;const n=d(f.origin_thread)?f.origin_thread:null;const s=n?T(n.id):null;const a=n&&s?Object.freeze({id:s,channel:T(n.channel),title:T(n.title)}):null;return Object.freeze({id:r,kind:o,title:T(f.title)??r,done_count:l(f.done_count,0),total_count:l(f.total_count,0),leaf_counts:A(f.leaf_counts),active_agents:m(f.active_agents),critical_blocker:u,areas:m(f.areas),origin_thread:a,completed:Boolean(f.completed),task_ids:m(f.task_ids),updated_at:p(f.updated_at,0),priority:U(f.priority)})}
+function J(a){if(!d(a))return null;const e=T(a.id);if(!e)return null;const s=je(a.origins);const o=j(a.prerequisites);const u=h(a.decision_history,h=>{if(!d(h))return null;const t=T(h.id)??'',n=T(h.question)??'',r=T(h.answer)??'';if(!t&&!n&&!r)return null;const e=T(h.why_blocked),i=T(h.recommendation),s=T(h.decider);return Object.freeze({id:t,kind:T(h.kind)??'question',question:n||e||'',...(e?{why_blocked:e}:{}),...(i?{recommendation:i}:{}),...(s?{decider:s}:{}),answer:r,resolved_by:T(h.resolved_by)??'',resolved_at_ms:p(h.resolved_at_ms,0)})});const t=d(a.body)?a.body:null;const r=k=>T(a[k])??(t?T(t[k]):null);const n={};for(const k of['assignee','dispatched_worker','dispatched_reviewer','dispatched_agent','dispatched_pm','parked_stage','last_promote_error','last_canary_error','last_submit_error','last_dispatch_error']){const v=r(k);if(v)n[k]=v}for(const k of['dispatched_workers','dispatched_reviewers','reviewers']){const e=m(a[k]);const v=e.length>0?e:(t?m(t[k]):O);if(v.length>0)n[k]=v}if(a.circuit_open===true||t?.circuit_open===true)n.circuit_open=true;const i=nn(a.blocker);if(i)n.blocker=i;return Object.freeze({id:e,title:T(a.title)??e,...x(a,['summary','description','channel','active_form','resolution','parent_id','parent_title']),...f(a,['owner','blocked_reason','parked_reason','origin_message_id','origin_thread_id','discussion_thread_id','activity_thread_id','thread_id'],(_,k)=>r(k)),...f(a,['created_ms','active_form_at_ms','stage_entered_ms','completed_at_ms','deferred_until_ms','last_nudged_at_ms'],g),status:V(a.status),priority:U(a.priority),...n,...f(a,['acceptance','steps','file_scopes','tags','children_ids','depends_on','derived_from'],m),blocked_kind:me(a.blocked_kind??t?.blocked_kind),superseded_by:ee(r('superseded_by')),is_container:Boolean(a.is_container),version:p(a.version,1),updated_at:p(a.updated_at,0),origins:s,prerequisites:o,rollup:gt(a.rollup),decision:yt(a.decision??t?.decision),decision_history:u,waiting_on:te(a.waiting_on),descendant_waiting:te(a.descendant_waiting),unblocks_count:typeof a.unblocks_count==='number'&&Number.isFinite(a.unblocks_count)?Math.max(0,Math.floor(a.unblocks_count)):null,...(Object.hasOwn(a,'attention_reason')?{attention_reason:K(a.attention_reason)}:{}),...(Object.hasOwn(a,'attention')?{attention:xt(a.attention)}:{}),...(Object.hasOwn(a,'auto_handling')?{auto_handling:jt(a.auto_handling)}:{}),...(Array.isArray(a.areas)?{areas:m(a.areas)}:{}),review:qt(a.review),change:zt(a.change),edges:qe(a.edges)})}
+function sr(c){if(!d(c))return null;const e=J(c.task);if(!e)return null;const i=je(c.origins);const s=j(c.prerequisites);const r=(k,e)=>{const l=m(c[k]);return l.length>0?l:e};const t=Object.freeze({...e,parent_id:T(c.parent_id)??e.parent_id??null,superseded_by:ee(c.superseded_by)??e.superseded_by??null,children_ids:r('children_ids',e.children_ids),depends_on:r('depends_on',e.depends_on),derived_from:r('derived_from',e.derived_from),origins:i.length>0?i:e.origins,prerequisites:s.length>0?s:e.prerequisites});const n=d(c.readiness)?c.readiness:null;const f=h(c.timeline,r=>{if(!d(r))return null;const t=T(r.kind)??'event';const e=d(r.payload)?r.payload:null;const n=T(r.summary)??T(r.comment)??(e?(T(e.comment)??T(e.summary)):null)??t;return Object.freeze({id:T(r.id)??'',kind:t,actor:T(r.actor)??'system',ts:p(r.ts,p(r.created_at,0)),summary:n})});const l=h(c.review_history,r=>{if(!d(r))return null;const e=T(r.verdict);return e?Object.freeze({reviewer:T(r.reviewer)??'unknown',verdict:e,comment:T(r.comment),at:p(r.at,0)}):null});const o=e=>h(e,m=>{if(!d(m))return null;const id=T(m.id),e=typeof m.body==='string'?m.body:'';return id&&e.trim()?Object.freeze({id,author:T(m.author)??'unknown',body:e,thread_id:T(m.thread_id),node_id:T(m.node_id),waiting_on:te(m.waiting_on),created_at:p(m.created_at,0)}):null});const u=T(c.activity_thread_id)??t.activity_thread_id??null;const a=T(c.discussion_thread_id)??T(c.thread_id)??wt({...t,activity_thread_id:u});return Object.freeze({store_id:T(c.store_id)??'default',task:t,children:h(c.children,J),ancestors:h(c.ancestors,J),relates_to:m(c.relates_to),related:j(c.related),unblocks:j(c.unblocks),edges:qe(c.edges)??t.edges??null,review_history:l,thread_id:a,discussion_thread_id:a,thread_channel:T(c.thread_channel),shared_thread:c.shared_thread===true,thread:o(c.thread),activity_thread_id:u,activity_thread:o(c.activity_thread),readiness_ready:n?n.ready!==false:true,readiness_unblocks_count:n?p(n.unblocks_count,0):0,nudge_enabled:c.nudge_enabled!==false,timeline:f})}
+function or(t,n=Date.now()){if(typeof t!=='number'||!Number.isFinite(t)||t<=0||t>n+60000)return null;const e=t+$e;return n<e?e:null}
 const Lt=/^ {0,3}(`{3,}|~{3,})(.*)$/;
 const Ct=/^ {0,3}(`{3,}|~{3,})/;
 const Ht=/^(?:\\r\\n|\\n| {0,3}(?:#{1,6}[ \t]|[-*+\u2022][ \t]|\d{1,9}[.)][ \t]|>|`{3,}|~{3,}|\||(?:-{3,}|\*{3,}|_{3,})(?:\\r\\n|\\n|$)))/;
@@ -290,257 +126,62 @@ const Vt=/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+[ \t]*)?$/;
 const Mt=/^(?: {0,3}>[ \t]?)+/;
 const Te=/^ {0,3}[-*+\u2022][ \t]+/;
 const Gt=/^ {0,3}(?:#{1,6}[ \t]|[-*+\u2022][ \t]|\d{1,9}[.)][ \t]|>|`{3,}|~{3,})/;
-function Ne(s,e,n){let p=e;while(p<s.length){const t=s.indexOf('`',p);if(t<0)
-return-1;let e=t;while(e<s.length&&s[e]==='`')
-e+=1;if(e-t===n)
-return t;p=e}
-return-1}
-function Yt(s,e){let k=e;while(k<s.length&&s[k]==='\\')
-k+=1;return k-e}
-function Bt(s,e){if(s[e]==='n')
-return 1;if(s[e]==='r'&&s[e+1]==='\\'&&s[e+2]==='n')
-return 3;return 0}
-function Wt(s){for(let i=0;i<s.length;i+=1){if(s[i]==='\\'){i+=1;continue}
-if(s[i]==='"')
-return true}
-return false}
-function Kt(s){return s.replace(/(\\+)"/g,(t,e)=>e.length%2===1?`${'\\'.repeat((e.length-1)/2)}"`:`${'\\'.repeat(e.length/2)}"`);}
-function Xt(r){let e=0;for(let i=0;i<r.length;){if(r[i]!=='`'){i+=1;continue}
-let k=i;while(k<r.length&&r[k]==='`')
-k+=1;if(k-i>e)
-e=k-i;i=k}
-const t='`'.repeat(e+1);const n=r.startsWith('`')||r.endsWith('`')?' ':'';return`${t}${n}${r}${n}${t}`}
-function ne(e){if(!e)
-return'';const f=e.replace(/\r\n?/g,'\n');if(f.includes('\n')||!f.includes('\\n'))
-return f;const v=Pt.test(f);const r=f.includes('\\"')&&!Wt(f);let l='';let p=true;let h=null;let d=false;const t=(r)=>{const m=Ct.exec(f.slice(r));if(!m)
-return 0;const t=m[1];const e=t[0];const n=t.length;if(h){if(e===h.ch&&n>=h.len){const e=f.slice(r+m[0].length);if(/^[ \t]*(?:\\r\\n|\\n|$)/.test(e)){h=null;return m[0].length}}
-return 0}
-if(e==='`'){const e=f.slice(r+m[0].length);const t=e.search(/\\r\\n|\\n/);const n=t>=0?e.slice(0,t):e;if(n.includes('`'))
-return 0}
-h={ch: e,len: n};return m[0].length};for(let i=0;i<f.length;){if(p){p=false;const e=t(i);if(e>0){l+=f.slice(i,i+e);i+=e;continue}}
-const c=f[i];if(!h&&c==='`'){let k=i;while(k<f.length&&f[k]==='`')
-k+=1;const n=k-i;if(n<=2){const t=Ne(f,k,n);if(t>=0){const e=f.slice(i,t+n);l+=r?Kt(e):e;i=t+n;continue}}
-l+=f.slice(i,k);i=k;continue}
-if(c==='\\'){const u=Yt(f,i);const o=i+u;const a=Bt(f,o);if(a>0){if(u%2===1){const e=f.slice(0,i);const n=f.slice(o+a);const r=e[e.length-1]??'';const t=n[0]??'';const s=Dt.test(e);if(h!==null||Ht.test(n)||(!s&&/[.!?:)\]`]/.test(r)&&t!==''&&!/[\s\\]/.test(t))||(!v&&/[A-Za-z0-9]/.test(r)&&/[A-Z]/.test(t))){d=true}
-l+=`${'\\'.repeat((u-1)/2)}\n`;p=true}else{l+=`${'\\'.repeat(u/2)}${a===3?'r\\n':'n'}`}
-i=o+a;continue}
-if(r&&f[o]==='"'){l+=`${'\\'.repeat(Math.floor(u/2))}"`;i=o+1;continue}
-l+=f.slice(i,o);i=o;continue}
-l+=c;i+=1}
-return d?l:f}
-function ur(t){const e=ne(t);if(!e)
-return false;return e.includes('\n')||Gt.test(e)||Ee.test(e);}
-function Re(t){let s=t.replace(Mt,'');const e=Vt.exec(s);if(e)
-s=e[1]??'';else s=s.replace(Te,'');return s}
-function ar(t){const e=ne(t);if(!e)
-return'';if(!e.includes('\n'))
-return Re(e);const i=[];let r=null;const s=()=>{if(!r)
-return;const e=r.lines.map((l)=>l.trim()).filter(Boolean).join(' ');if(e)
-i.push(Xt(e));r=null};for(const n of e.split('\n')){if(r){const e=n.replace(/^ {0,3}/,'').replace(/[ \t]+$/,'');if(e.length>=r.len&&e.replaceAll(r.ch,'')===''){s();}else{r.lines.push(n);}
-continue}
-const e=Lt.exec(n);if(e&&!(e[1][0]==='`'&&(e[2]??'').includes('`'))){r={ch: e[1][0],len: e[1].length,lines: []};continue}
-if(!n.trim()||Ee.test(n))
-continue;const t=Re(n).trim();if(t)
-i.push(t);}
-s();return i.join(' ');}
-function fr(e){const s=[];for(const r of e){const e=ne(r).trim();if(!e)
-continue;const t=e.split('\n');const n=(t[0]??'').replace(Te,'');s.push(`- ${n}`);for(let i=1;i<t.length;i+=1){const e=t[i];s.push(e.trim()?`  ${e}`:'');}}
-return s.join('\n');}
-function Jt(r){if(!d(r))
-return null;const e=T(r['id']);if(!e)
-return null;const n=Array.isArray(r['members'])?r['members']:[];const t=[];for(const m of n){if(!d(m))
-continue;const e=T(m['id']);if(!e)
-continue;t.push(Object.freeze({id: e,exists: m['exists']!==false,title: T(m['title']),status: m['status']!=null?V(m['status']):null}));}
-return Object.freeze({id: e,title: T(r['title'])??e,rule: T(r['rule'])??'cluster',score: typeof r['score']==='number'&&Number.isFinite(r['score'])?r['score']:null,area: T(r['area']),member_ids: m(r['member_ids']),members: Object.freeze(t),updated_at: p(r['updated_at'],0),node_version: p(r['node_version'],1)});}
-function lr(s){if(!d(s))
-return null;const e=h(s['tasks'],J);const t=new Set();const n=h(s['pending_approvals'],(e)=>{const p=At(e);if(!p||p.status!=='pending'||t.has(p.id))
-return null;t.add(p.id);return p});const i=h(s['inbox_items'],(e)=>{const p=St(e);return p&&!t.has(p.id)?p:null});const r=g(s['completed_workstream_count']);return Object.freeze({ok: s['ok']!==false,store_id: T(s['store_id'])??'default',tasks: e,total: p(s['total'],e.length),next_cursor_ts: g(s['next_cursor_ts']),next_cursor_id: T(s['next_cursor_id']),proposals: h(s['proposals'],Jt),triage_items: h(s['triage_items'],It),inbox_items: i,pending_approvals: n,pending_tool_access_count: l(s['pending_tool_access_count'],n.length),merge_train: Et(s['merge_train']),default_defer_ms: g(s['default_defer_ms']),nudge_enabled: s['nudge_enabled']!==false,...(Array.isArray(s['workstreams'])?{workstreams: h(s['workstreams'],Ft)}:{}),...(r!==null?{completed_workstream_count: Math.max(0,Math.floor(r))}:{}),dag_epoch: p(s['dag_epoch'],0)});}
+function Ne(s,e,n){let p=e;while(p<s.length){const t=s.indexOf('`',p);if(t<0)return-1;let e=t;while(e<s.length&&s[e]==='`')e+=1;if(e-t===n)return t;p=e}return-1}
+function Yt(s,e){let k=e;while(k<s.length&&s[k]==='\\')k+=1;return k-e}
+function Bt(s,e){if(s[e]==='n')return 1;if(s[e]==='r'&&s[e+1]==='\\'&&s[e+2]==='n')return 3;return 0}
+function Wt(s){for(let i=0;i<s.length;i+=1){if(s[i]==='\\'){i+=1;continue}if(s[i]==='"')return true}return false}
+function Kt(s){return s.replace(/(\\+)"/g,(t,e)=>e.length%2===1?`${'\\'.repeat((e.length-1)/2)}"`:`${'\\'.repeat(e.length/2)}"`)}
+function Xt(r){let e=0;for(let i=0;i<r.length;){if(r[i]!=='`'){i+=1;continue}let k=i;while(k<r.length&&r[k]==='`')k+=1;if(k-i>e)e=k-i;i=k}const t='`'.repeat(e+1);const n=r.startsWith('`')||r.endsWith('`')?' ':'';return`${t}${n}${r}${n}${t}`}
+function ne(e){if(!e)return'';const f=e.replace(/\r\n?/g,'\n');if(f.includes('\n')||!f.includes('\\n'))return f;const v=Pt.test(f);const r=f.includes('\\"')&&!Wt(f);let l='';let p=true;let h=null;let d=false;const t=r=>{const m=Ct.exec(f.slice(r));if(!m)return 0;const t=m[1];const e=t[0];const n=t.length;if(h){if(e===h.ch&&n>=h.len){const e=f.slice(r+m[0].length);if(/^[ \t]*(?:\\r\\n|\\n|$)/.test(e)){h=null;return m[0].length}}return 0}if(e==='`'){const e=f.slice(r+m[0].length);const t=e.search(/\\r\\n|\\n/);const n=t>=0?e.slice(0,t):e;if(n.includes('`'))return 0}h={ch:e,len:n};return m[0].length};for(let i=0;i<f.length;){if(p){p=false;const e=t(i);if(e>0){l+=f.slice(i,i+e);i+=e;continue}}const c=f[i];if(!h&&c==='`'){let k=i;while(k<f.length&&f[k]==='`')k+=1;const n=k-i;if(n<=2){const t=Ne(f,k,n);if(t>=0){const e=f.slice(i,t+n);l+=r?Kt(e):e;i=t+n;continue}}l+=f.slice(i,k);i=k;continue}if(c==='\\'){const u=Yt(f,i);const o=i+u;const a=Bt(f,o);if(a>0){if(u%2===1){const e=f.slice(0,i);const n=f.slice(o+a);const r=e[e.length-1]??'';const t=n[0]??'';const s=Dt.test(e);if(h!==null||Ht.test(n)||(!s&&/[.!?:)\]`]/.test(r)&&t!==''&&!/[\s\\]/.test(t))||(!v&&/[A-Za-z0-9]/.test(r)&&/[A-Z]/.test(t))){d=true}l+=`${'\\'.repeat((u-1)/2)}\n`;p=true}else{l+=`${'\\'.repeat(u/2)}${a===3?'r\\n':'n'}`}i=o+a;continue}if(r&&f[o]==='"'){l+=`${'\\'.repeat(Math.floor(u/2))}"`;i=o+1;continue}l+=f.slice(i,o);i=o;continue}l+=c;i+=1}return d?l:f}
+function ur(t){const e=ne(t);if(!e)return false;return e.includes('\n')||Gt.test(e)||Ee.test(e)}
+function Re(t){let s=t.replace(Mt,'');const e=Vt.exec(s);if(e)s=e[1]??'';else s=s.replace(Te,'');return s}
+function ar(t){const e=ne(t);if(!e)return'';if(!e.includes('\n'))return Re(e);const i=[];let r=null;const s=()=>{if(!r)return;const e=r.lines.map(l=>l.trim()).filter(Boolean).join(' ');if(e)i.push(Xt(e));r=null};for(const n of e.split('\n')){if(r){const e=n.replace(/^ {0,3}/,'').replace(/[ \t]+$/,'');if(e.length>=r.len&&e.replaceAll(r.ch,'')===''){s()}else{r.lines.push(n)}continue}const e=Lt.exec(n);if(e&&!(e[1][0]==='`'&&(e[2]??'').includes('`'))){r={ch:e[1][0],len:e[1].length,lines:[]};continue}if(!n.trim()||Ee.test(n))continue;const t=Re(n).trim();if(t)i.push(t)}s();return i.join(' ')}
+function fr(e){const s=[];for(const r of e){const e=ne(r).trim();if(!e)continue;const t=e.split('\n');const n=(t[0]??'').replace(Te,'');s.push(`- ${n}`);for(let i=1;i<t.length;i+=1){const e=t[i];s.push(e.trim()?`  ${e}`:'')}}return s.join('\n')}
+function Jt(r){if(!d(r))return null;const e=T(r.id);if(!e)return null;const n=Array.isArray(r.members)?r.members:[];const t=[];for(const m of n){if(!d(m))continue;const e=T(m.id);if(!e)continue;t.push(Object.freeze({id:e,exists:m.exists!==false,title:T(m.title),status:m.status!=null?V(m.status):null}))}return Object.freeze({id:e,title:T(r.title)??e,rule:T(r.rule)??'cluster',score:typeof r.score==='number'&&Number.isFinite(r.score)?r.score:null,area:T(r.area),member_ids:m(r.member_ids),members:Object.freeze(t),updated_at:p(r.updated_at,0),node_version:p(r.node_version,1)})}
+function lr(s){if(!d(s))return null;const e=h(s.tasks,J);const t=new Set();const n=h(s.pending_approvals,e=>{const p=At(e);if(!p||p.status!=='pending'||t.has(p.id))return null;t.add(p.id);return p});const i=h(s.inbox_items,e=>{const p=St(e);return p&&!t.has(p.id)?p:null});const r=g(s.completed_workstream_count);return Object.freeze({ok:s.ok!==false,store_id:T(s.store_id)??'default',tasks:e,total:p(s.total,e.length),next_cursor_ts:g(s.next_cursor_ts),next_cursor_id:T(s.next_cursor_id),proposals:h(s.proposals,Jt),triage_items:h(s.triage_items,It),inbox_items:i,pending_approvals:n,pending_tool_access_count:l(s.pending_tool_access_count,n.length),merge_train:Et(s.merge_train),default_defer_ms:g(s.default_defer_ms),nudge_enabled:s.nudge_enabled!==false,...(Array.isArray(s.workstreams)?{workstreams:h(s.workstreams,Ft)}:{}),...(r!==null?{completed_workstream_count:Math.max(0,Math.floor(r))}:{}),dag_epoch:p(s.dag_epoch,0)})}
 function M(e){return e.is_container||e.children_ids.length>0}
-function re(t){if(t.areas&&t.areas.length>0)
-return t.areas;const r=new Set();for(const e of t.tags){const t=e.trim().toLowerCase();if(t.startsWith('area:')){const e=t.slice(5).trim();if(e)
-r.add(e);}else if(ct.has(t)){r.add(t);}}
-for(const n of t.file_scopes??[]){const t=n.trim().replace(/^\.\//,'').replace(/^\/+/,'').toLowerCase().split('/').filter(Boolean);const e=t[0];if(!e)
-continue;if(e==='plugins'){const e=t[1];if(e&&!e.includes('*')&&!e.includes('.'))
-r.add(e);}else if(ht.has(e)){r.add(e);}}
-return[...r].sort();}
-function Qt(n){for(const t of n.tags){if(t.toLowerCase().startsWith('area:')){const e=t.slice(5).trim();if(e)
-return e}}
-const e=re(n);if(e.length>0)
-return e[0];return n.channel??null}
-function G(n,r){const t=C(r??'');if(!t)
-return true;const e=C(n);return e===t||e==='owner'||e==='human'}
+function re(t){if(t.areas&&t.areas.length>0)return t.areas;const r=new Set();for(const e of t.tags){const t=e.trim().toLowerCase();if(t.startsWith('area:')){const e=t.slice(5).trim();if(e)r.add(e)}else if(ct.has(t)){r.add(t)}}for(const n of t.file_scopes??[]){const t=n.trim().replace(/^\.\//,'').replace(/^\/+/,'').toLowerCase().split('/').filter(Boolean);const e=t[0];if(!e)continue;if(e==='plugins'){const e=t[1];if(e&&!e.includes('*')&&!e.includes('.'))r.add(e)}else if(ht.has(e)){r.add(e)}}return[...r].sort()}
+function Qt(n){for(const t of n.tags){if(t.toLowerCase().startsWith('area:')){const e=t.slice(5).trim();if(e)return e}}const e=re(n);if(e.length>0)return e[0];return n.channel??null}
+function G(n,r){const t=C(r??'');if(!t)return true;const e=C(n);return e===t||e==='owner'||e==='human'}
 function Zt(n){const t=F(n);const e=c(n.target).replace(/^(?:human|agent|role|external):/i,'').trim().toLowerCase();return e?`${t}:${e}`:''}
-function cr(e,n){const t=[];for(const w of e.waiting_on??[]){if(F(w)!=='human'||!G(w.target,n))
-continue;const e=Zt(w);if(e&&!t.includes(e))
-t.push(e);}
-return t}
-function Ie(t,n){const e=t.waiting_on??[];return e.some((w)=>F(w)==='human'&&G(w.target,n));}
-function Se(n,t){const e=C(t??'');if(!e)
-return false;return(n.waiting_on??[]).some((w)=>F(w)==='human'&&!G(w.target,t));}
-function ie(e){return e.blocked_kind==='parked'||e.tags.some((t)=>t.toLowerCase()==='parked');}
-function Q(e,t){if(D(e.status))
-return false;if(Ie(e,t))
-return true;if(Se(e,t))
-return false;if(e.decision!=null)
-return true;if(!M(e)&&e.status==='needs_decision')
-return true;if(!M(e)&&e.status==='blocked'&&e.blocked_kind==='owner')
-return true;return false}
-function _t(e,t){if(D(e.status))
-return false;if(Q(e,t))
-return false;if(ie(e))
-return false;if(e.tags.some((t)=>t.toLowerCase()==='circuit-open'))
-return true;return!M(e)&&e.status==='blocked'&&e.blocked_kind==='external'}
-function Z(r){const t=Math.max(1,Math.floor(r/60_000));if(t<60)
-return`${t}m`;const e=Math.floor(t/60);const n=t%60;return n>0&&e<48?`${e}h ${n}m`:e<48?`${e}h`:`${Math.floor(e/24)}d`}
+function cr(e,n){const t=[];for(const w of e.waiting_on??[]){if(F(w)!=='human'||!G(w.target,n))continue;const e=Zt(w);if(e&&!t.includes(e))t.push(e)}return t}
+function Ie(t,n){const e=t.waiting_on??[];return e.some(w=>F(w)==='human'&&G(w.target,n))}
+function Se(n,t){const e=C(t??'');if(!e)return false;return(n.waiting_on??[]).some(w=>F(w)==='human'&&!G(w.target,t))}
+function ie(e){return e.blocked_kind==='parked'||e.tags.some(t=>t.toLowerCase()==='parked')}
+function Q(e,t){if(D(e.status))return false;if(Ie(e,t))return true;if(Se(e,t))return false;if(e.decision!=null)return true;if(!M(e)&&e.status==='needs_decision')return true;if(!M(e)&&e.status==='blocked'&&e.blocked_kind==='owner')return true;return false}
+function _t(e,t){if(D(e.status))return false;if(Q(e,t))return false;if(ie(e))return false;if(e.tags.some(t=>t.toLowerCase()==='circuit-open'))return true;return!M(e)&&e.status==='blocked'&&e.blocked_kind==='external'}
+function Z(r){const t=Math.max(1,Math.floor(r/60000));if(t<60)return`${t}m`;const e=Math.floor(t/60);const n=t%60;return n>0&&e<48?`${e}h ${n}m`:e<48?`${e}h`:`${Math.floor(e/24)}d`}
 const Oe=Z;
-const Ue=(t)=>D(t.status)||t.status==='blocked'||ie(t);
-function Ae(i,r){const e=r?.reason==='stalled'&&!Ue(i)?r.stall:null;if(!r||!e||e.actor_state!=='working'||e.stage==='external')
-return null;if(e.circuit_open===true||i.circuit_open===true||i.tags.some((t)=>t.toLowerCase()==='circuit-open')){return null}
-const n=i.status==='in_review';const t=r.stall_kind==='conflict_peeled'?'auto_rebasing':r.stall_kind==='retry_capped'&&!n?'auto_retrying':'long_running';const label=t==='long_running'&&n?'Long-running review':z[t][0];return Object.freeze({kind: t,label,summary: '',unblocks_count: r.unblocks_count,since_ms: r.since_ms,...(r.stall_kind?{stall_kind: r.stall_kind}:{}),stall: Object.freeze({...e,label}),inline_actions: r.inline_actions});}
-function Fe(e){if(Ue(e))
-return null;return e.auto_handling!==undefined?e.auto_handling:Ae(e,e.attention);}
-function se(q,z={}){if(q.attention!==undefined){return q.auto_handling===undefined&&Ae(q,q.attention)?null:q.attention}
-if(q.attention_reason===null)
-return null;if(D(q.status)||q.tags.some((t)=>t.toLowerCase()==='superseded'))
-return null;const s=z.nowMs??Date.now();if(typeof q.deferred_until_ms==='number'&&q.deferred_until_ms>s)
-return null;const o=ie(q);const u=M(q);const n=z.unblocksCount??q.unblocks_count??0;const a=q.waiting_on??[];const e=Ie(q,z.viewerHandle);const c=Se(q,z.viewerHandle);const h=c&&!e;const g=a.some((w)=>{const k=F(w);return k==='agent'||k==='role'});const p=a.filter((w)=>F(w)==='external');const y=q.stage_entered_ms&&q.stage_entered_ms>0?q.stage_entered_ms:q.updated_at;const b=a.filter((w)=>F(w)==='human'&&G(w.target,z.viewerHandle)&&(w.since_ms??0)>0).reduce((e,w)=>(e===null||w.since_ms<e?w.since_ms:e),null);const f=b??y;const w=(q.edges?.review_by??[]).some((r)=>r.toLowerCase().startsWith('human:')&&G(r,z.viewerHandle));const k=!h&&(q.decision!=null||(!u&&q.status==='needs_decision'));const x=!u&&!o&&q.status==='blocked'&&q.blocked_kind==='owner'&&(e||(!c&&!g));const d=q.attention_reason==='review'||(e&&(q.status==='in_review'||w));const v=q.attention_reason==='triage'||(!o&&q.status==='todo'&&q.tags.some((t)=>t.toLowerCase()==='triage')&&e);const j=q.attention_reason==='decision'||k||x||(e&&!d&&!v);if(j){const e=q.decision?.requested_at_ms&&q.decision.requested_at_ms>0?q.decision.requested_at_ms:f;const ask=q.decision?.question||q.decision?.why_blocked||q.blocked_reason||q.summary||q.origins.find((o)=>o.exists&&o.text)?.text||'Decision needed from you';return Object.freeze({reason: 'decision',ask,unblocks_count: n,since_ms: e,inline_actions: ['decide','defer']});}
-if(d){const e=q.change?.pending_change;const ask=q.summary||(e?`Review and sign off on ${e}`:'Awaiting your review');return Object.freeze({reason: 'review',ask,unblocks_count: n,since_ms: f,inline_actions: ['approve','decide','defer']});}
-if(v){return Object.freeze({reason: 'triage',ask: q.summary||q.title||'Intake item awaiting triage',unblocks_count: n,since_ms: f,inline_actions: ['accept','reject','defer']});}
-if(o||u)
-return null;const r=Math.max(q.updated_at||0,q.active_form_at_ms||0,q.stage_entered_ms||0);if(q.tags.some((t)=>t.toLowerCase()==='circuit-open')){return Object.freeze({reason: 'stalled',ask: q.blocked_reason?`circuit-open · ${q.blocked_reason}`:'circuit-open',unblocks_count: n,since_ms: r,stall_kind: 'retry_capped',inline_actions: ['decide','defer']});}
-if(q.status==='blocked'&&q.blocked_kind==='external'){return Object.freeze({reason: 'stalled',ask: q.blocked_reason||'blocked on external failure',unblocks_count: n,since_ms: r,stall_kind: 'retry_capped',inline_actions: ['decide','defer']});}
-const m=z.sla?.peel_threshold??tt.peel_threshold;const l=q.change?.peel_count??0;if(m>0&&l>=m){const e=q.change?.conflict_files[0];return Object.freeze({reason: 'stalled',ask: e?`peeled ${l}x · ${e}`:`peeled ${l}x`,unblocks_count: n,since_ms: r,stall_kind: 'conflict_peeled',inline_actions: ['decide','defer']});}
-if(q.attention_reason==='stalled'){return Object.freeze({reason: 'stalled',ask: q.blocked_reason||'Stalled — needs review',unblocks_count: n,since_ms: r,stall_kind: 'idle_past_sla',inline_actions: ['decide','defer']});}
-const i=z.sla;if(!i||h||r<=0)
-return null;if(p.length>0){if(i.external_ms<=0)
-return null;const e=p.reduce((e,w)=>(w.since_ms&&w.since_ms>0?Math.min(e,w.since_ms):e),r);const t=s-e;if(t>=i.external_ms){return Object.freeze({reason: 'stalled',ask: `idle ${Oe(t)} on external wait`,unblocks_count: n,since_ms: e,stall_kind: 'idle_past_sla',inline_actions: ['decide','defer']});}
-return null}
-const t=q.status==='in_progress'?[i.in_progress_ms,'in progress']:q.status==='in_review'?[i.in_review_ms,'in review']:q.status==='approved'?[i.approved_ms,'in approved']:null;if(t&&t[0]>0&&s-r>=t[0]){return Object.freeze({reason: 'stalled',ask: `idle ${Oe(s-r)} ${t[1]}`,unblocks_count: n,since_ms: r,stall_kind: 'idle_past_sla',inline_actions: ['decide','defer']});}
-return null}
-function hr(e){const s=new Map();const r=new Set();for(const t of e){if(!D(t.status))
-r.add(t.id);}
-for(const t of e){if(D(t.status))
-continue;for(const n of t.depends_on){if(!r.has(n)||n===t.id)
-continue;const e=s.get(n)??[];e.push(t.id);s.set(n,e);}}
-const o=new Map();for(const t of e){if(typeof t.unblocks_count==='number'){o.set(t.id,t.unblocks_count);continue}
-const e=s.get(t.id);if(!e||e.length===0){o.set(t.id,0);continue}
-const n=new Set([t.id]);const r=[...e];let i=0;while(i<r.length){const e=r[i++];if(n.has(e))
-continue;n.add(e);const t=s.get(e);if(t){for(const e of t){if(!n.has(e))
-r.push(e);}}}
-o.set(t.id,Math.max(0,n.size-1));}
-return o}
-function pr(n){const e=new Map();for(const t of n)
-e.set(t.id,t);return e}
+const Ue=t=>D(t.status)||t.status==='blocked'||ie(t);
+function Ae(i,r){const e=r?.reason==='stalled'&&!Ue(i)?r.stall:null;if(!r||!e||e.actor_state!=='working'||e.stage==='external')return null;if(e.circuit_open===true||i.circuit_open===true||i.tags.some(t=>t.toLowerCase()==='circuit-open')){return null}const n=i.status==='in_review';const t=r.stall_kind==='conflict_peeled'?'auto_rebasing':r.stall_kind==='retry_capped'&&!n?'auto_retrying':'long_running';const label=t==='long_running'&&n?'Long-running review':z[t][0];return Object.freeze({kind:t,label,summary:'',unblocks_count:r.unblocks_count,since_ms:r.since_ms,...(r.stall_kind?{stall_kind:r.stall_kind}:{}),stall:Object.freeze({...e,label}),inline_actions:r.inline_actions})}
+function Fe(e){if(Ue(e))return null;return e.auto_handling!==undefined?e.auto_handling:Ae(e,e.attention)}
+function se(q,z={}){if(q.attention!==undefined){return q.auto_handling===undefined&&Ae(q,q.attention)?null:q.attention}if(q.attention_reason===null)return null;if(D(q.status)||q.tags.some(t=>t.toLowerCase()==='superseded'))return null;const s=z.nowMs??Date.now();if(typeof q.deferred_until_ms==='number'&&q.deferred_until_ms>s)return null;const o=ie(q);const u=M(q);const n=z.unblocksCount??q.unblocks_count??0;const a=q.waiting_on??[];const e=Ie(q,z.viewerHandle);const c=Se(q,z.viewerHandle);const h=c&&!e;const g=a.some(w=>{const k=F(w);return k==='agent'||k==='role'});const p=a.filter(w=>F(w)==='external');const y=q.stage_entered_ms&&q.stage_entered_ms>0?q.stage_entered_ms:q.updated_at;const b=a.filter(w=>F(w)==='human'&&G(w.target,z.viewerHandle)&&(w.since_ms??0)>0).reduce((e,w)=>(e===null||w.since_ms<e?w.since_ms:e),null);const f=b??y;const w=(q.edges?.review_by??[]).some(r=>r.toLowerCase().startsWith('human:')&&G(r,z.viewerHandle));const k=!h&&(q.decision!=null||(!u&&q.status==='needs_decision'));const x=!u&&!o&&q.status==='blocked'&&q.blocked_kind==='owner'&&(e||(!c&&!g));const d=q.attention_reason==='review'||(e&&(q.status==='in_review'||w));const v=q.attention_reason==='triage'||(!o&&q.status==='todo'&&q.tags.some(t=>t.toLowerCase()==='triage')&&e);const j=q.attention_reason==='decision'||k||x||(e&&!d&&!v);if(j){const e=q.decision?.requested_at_ms&&q.decision.requested_at_ms>0?q.decision.requested_at_ms:f;const ask=q.decision?.question||q.decision?.why_blocked||q.blocked_reason||q.summary||q.origins.find(o=>o.exists&&o.text)?.text||'Decision needed from you';return Object.freeze({reason:'decision',ask,unblocks_count:n,since_ms:e,inline_actions:['decide','defer']})}if(d){const e=q.change?.pending_change;const ask=q.summary||(e?`Review and sign off on ${e}`:'Awaiting your review');return Object.freeze({reason:'review',ask,unblocks_count:n,since_ms:f,inline_actions:['approve','decide','defer']})}if(v){return Object.freeze({reason:'triage',ask:q.summary||q.title||'Intake item awaiting triage',unblocks_count:n,since_ms:f,inline_actions:['accept','reject','defer']})}if(o||u)return null;const r=Math.max(q.updated_at||0,q.active_form_at_ms||0,q.stage_entered_ms||0);if(q.tags.some(t=>t.toLowerCase()==='circuit-open')){return Object.freeze({reason:'stalled',ask:q.blocked_reason?`circuit-open · ${q.blocked_reason}`:'circuit-open',unblocks_count:n,since_ms:r,stall_kind:'retry_capped',inline_actions:['decide','defer']})}if(q.status==='blocked'&&q.blocked_kind==='external'){return Object.freeze({reason:'stalled',ask:q.blocked_reason||'blocked on external failure',unblocks_count:n,since_ms:r,stall_kind:'retry_capped',inline_actions:['decide','defer']})}const m=z.sla?.peel_threshold??tt.peel_threshold;const l=q.change?.peel_count??0;if(m>0&&l>=m){const e=q.change?.conflict_files[0];return Object.freeze({reason:'stalled',ask:e?`peeled ${l}x · ${e}`:`peeled ${l}x`,unblocks_count:n,since_ms:r,stall_kind:'conflict_peeled',inline_actions:['decide','defer']})}if(q.attention_reason==='stalled'){return Object.freeze({reason:'stalled',ask:q.blocked_reason||'Stalled — needs review',unblocks_count:n,since_ms:r,stall_kind:'idle_past_sla',inline_actions:['decide','defer']})}const i=z.sla;if(!i||h||r<=0)return null;if(p.length>0){if(i.external_ms<=0)return null;const e=p.reduce((e,w)=>(w.since_ms&&w.since_ms>0?Math.min(e,w.since_ms):e),r);const t=s-e;if(t>=i.external_ms){return Object.freeze({reason:'stalled',ask:`idle ${Oe(t)} on external wait`,unblocks_count:n,since_ms:e,stall_kind:'idle_past_sla',inline_actions:['decide','defer']})}return null}const t=q.status==='in_progress'?[i.in_progress_ms,'in progress']:q.status==='in_review'?[i.in_review_ms,'in review']:q.status==='approved'?[i.approved_ms,'in approved']:null;if(t&&t[0]>0&&s-r>=t[0]){return Object.freeze({reason:'stalled',ask:`idle ${Oe(s-r)} ${t[1]}`,unblocks_count:n,since_ms:r,stall_kind:'idle_past_sla',inline_actions:['decide','defer']})}return null}
+function hr(e){const s=new Map();const r=new Set();for(const t of e){if(!D(t.status))r.add(t.id)}for(const t of e){if(D(t.status))continue;for(const n of t.depends_on){if(!r.has(n)||n===t.id)continue;const e=s.get(n)??[];e.push(t.id);s.set(n,e)}}const o=new Map();for(const t of e){if(typeof t.unblocks_count==='number'){o.set(t.id,t.unblocks_count);continue}const e=s.get(t.id);if(!e||e.length===0){o.set(t.id,0);continue}const n=new Set([t.id]);const r=[...e];let i=0;while(i<r.length){const e=r[i++];if(n.has(e))continue;n.add(e);const t=s.get(e);if(t){for(const e of t){if(!n.has(e))r.push(e)}}}o.set(t.id,Math.max(0,n.size-1))}return o}
+function pr(n){const e=new Map();for(const t of n)e.set(t.id,t);return e}
 const N=160;
-const Le=16_384;
+const Le=16384;
 const $t=new Set(['waiting','dependency','parked','failure','other']);
-const Ce=Object.freeze({promote: ['promote','Promote failed'],canary: ['canary','Promote failed'],submit: ['submit','Submit failed'],dispatch: ['dispatch','Dispatch failed']});
+const Ce=Object.freeze({promote:['promote','Promote failed'],canary:['canary','Promote failed'],submit:['submit','Submit failed'],dispatch:['dispatch','Dispatch failed']});
 const en=new Map();
 function u(n){return Number.isFinite(n)&&n>0?Math.floor(n):0}
 function dr(e){const n=u(e);return n===1?'1 task blocked':`${n} tasks blocked`}
 function tn(e){const n=u(e);return n===1?'Blocked by 1 task':`Blocked by ${n} tasks`}
 function vr(e){const n=u(e);return n===1?'Unblocks 1 task':`Unblocks ${n} tasks`}
-function Y(r,n){const t=r.trim();if(n<=0)
-return'';const e=Array.from(t);if(e.length<=n)
-return t;return`${e.slice(0,n-1).join('').trimEnd()}…`}
-function L(e,t){return Y(e.replace(/\s+/g,' '),t);}
-function oe(r){const t=r.trim().replace(/^[`"',;]+|[`"',;]+$/g,'');const e=t.lastIndexOf(':');if(e>=0&&e+1<t.length)
-return t.slice(e+1);const n=t.lastIndexOf('/');return n>=0&&n+1<t.length?t.slice(n+1):t}
-function He(t){let s=t.trimStart();const e=/^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;while(e.test(s)){s=s.replace(e,'').trim();if(s.length>=2&&s.startsWith('"')&&s.endsWith('"'))
-s=s.slice(1,-1);else if(s.startsWith('"'))
-s=s.slice(1);s=s.trimStart();}
-return s}
-function k(e){let s=e.trim();for(const t of['; server log tail:','; run `','; dev lkg rollback:',' (initial submit error:']){const e=s.toLowerCase().indexOf(t);if(e>0)
-s=s.slice(0,e).trim();}
-return s.replace(/"$/,'').trim();}
-function $(w,b=N){const r=w.trim();if(!r)
-return'';const e=r.split(/\r?\n/).map((l)=>l.trim()).filter(Boolean);const t=e.find((l)=>/^error:/i.test(l))??e.find((l)=>l.toLowerCase().includes(': error:'))??e[0]??r;const g=t.includes('\\n')||t.includes('\\"')?t.replace(/\\n/g,'\n').replace(/\\"/g,'"'):t;const a=g.split(/\r?\n/).map((l)=>l.trim()).filter(Boolean);const o=a.length<=1&&e.length>1?e:a;const f=a[0]??t;const c=f.toLowerCase().indexOf(': error:');const s=He(c>=0?f.slice(c+2):f);const h=s.toLowerCase().indexOf('merge conflict');if(h>=0){const e=(s.slice(h).split(';')[0]??'').trim();const n=e.indexOf(':');if(n>=0){const t=e.slice(n+1).split(',').map(oe).filter(Boolean);if(t.length>0){const e=t.length<=2?t.join(', '):`${t[0]}, ${t[1]} (+${t.length-2} more)`;return L(`merge conflict in ${e}`,b);}}
-return L(e,b);}
-const p=s.toLowerCase().indexOf('failed health probe');if(p>=0){const e=s.slice(p).split(';')[0]??'';const t=e.indexOf(':');const n=t>=0?e.slice(t+1).trim().replace(/[")]+$/,''):'';if(n)
-return L(n,b);}
-const d=s.toLowerCase().indexOf('turn step cap reached');if(d>=0){const e=s.slice(d);const t=e.indexOf(']');const n=(t>=0?e.slice(0,t):e).trim();if(n)
-return L(n,b);}
-const v='exited without completing review handoff:';const m=s.toLowerCase().indexOf(v);if(m>=0){const e=s.slice(m+v.length).trim();const t=e.startsWith('[')?e.slice(1):e;const n=e.startsWith('[')?t.lastIndexOf(']'):-1;const r=k(n>=0?t.slice(0,n):t);if(r)
-return L(r,b);}
-const i=[];for(const r of o){const e=r.split(/\s+/);const t=e[0]??'';const n=e[1]??'';if((n==='FAILED'||n==='TIMEOUT')&&(t.includes(':')||t.includes('/'))){const e=oe(t);if(e&&!i.includes(e))
-i.push(e);}else if(t==='test'&&r.endsWith('... FAILED')){const e=oe(n);if(e&&!i.includes(e))
-i.push(e);}
-if(i.length>=4)
-break}
-let n='';for(let i=o.length-1;i>=0;i--){const t=o[i].replace(/"$/,'').trim();if(/^executed /i.test(t)&&/tests:/i.test(t)){const e=t.indexOf(':');if(e>=0){n=t.slice(e+1).trim().replace(/\.$/,'');break}}else if(/^test result: failed\./i.test(t)){n=t.replace(/^test result: failed\./i,'').split(';').map((s)=>s.trim()).filter(Boolean).slice(0,2).join(', ');if(n)
-break}}
-if(i.length>0){const e=i.length<=2?`${i.join(', ')} failed`:`${i[0]} (+${i.length-1} more) failed`;return L(n?`${e} (${n})`:e,b);}
-if(n)
-return L(n,b);for(let i=o.length-1;i>=0;i--){const m=/^invocation failed with message:(.*)$/i.exec(o[i]);if(m){const e=k(m[1]??'');if(e)
-return L(e,b);}}
-let l=k(s);const u=s.toLowerCase().indexOf('failed (exit');if(u>=0){const n=s.slice(u);const r=s.slice(0,u).trim().split(/\s+/)[0]??'';const i=n.indexOf('):');if(i>=0){const e=k(n.slice(i+2));const t=`${n.slice(0,i)})`;l=e&&!e.includes('PASSED in')?e:(r?`${r} ${t}`:t);}else if(r&&u>48){l=`${r} ${k(n)}`}}
-const y=He(l);return L(y||r,b);}
-function nn(o){if(!d(o))
-return null;const e=(T(o['category'])??'').toLowerCase();const t=T(o['summary']);if(!$t.has(e)||!t)
-return null;const n=T(o['stage']);const r=T(o['target']);const i=T(o['detail']);const s=typeof o['dependency_count']==='number'?u(o['dependency_count']):0;return Object.freeze({category: e,label: T(o['label'])??'Blocked',summary: t,...(n?{stage: n}:{}),...(r?{target: r}:{}),...(s>0?{dependency_count: s}:{}),...(o['circuit_open']===true?{circuit_open: true}:{}),...(i?{detail: i}:{})});}
-function R(r,i){const e=i.trim();if(!e)
-return Y(r,N);const t=`${r}: `;const n=N-Array.from(t).length;return n<12?Y(`${t}${e}`,N):`${t}${L(e,n)}`}
-function Pe(n,r){const e=F(n);const t=C(r??'');if(e==='human'){const e=C(n.target);if(!e||e==='owner'||e==='human')
-return'owner';if(t&&e===t)
-return'you';return`@${e}`}
-if(e==='agent')
-return`@${H(n.target)}`;if(e==='role')
-return`role:${n.target.trim().replace(/^@+/,'').replace(/^role:/i,'')}`;return n.target.trim().replace(/^external:/i,'');}
-function I(n,r){const t=`Waiting on ${n}`;const e=r?.trim()??'';if(!e)
-return Y(t,N);if(e.toLowerCase().startsWith(t.toLowerCase()))
-return L(e,N);if((n==='owner'||n==='you'||n==='external')&&/^waiting on /i.test(e)){return L(e,N);}
-return R(t,e);}
-function ue(r){const t=tn(r.length);const e=r.slice(0,2).map((d)=>L(d.title?.trim()||d.id.trim(),56)).filter(Boolean);if(e.length===0)
-return t;const n=r.length>e.length?` (+${r.length-e.length} more)`:'';return R(t,`${e.join(', ')}${n}`);}
-function _(o,u){const r=[];const i=new Set();const e=(t,n)=>{const v=n?.trim()??'';if(!v||i.has(v))
-return;i.add(v);const e=v.includes('\\n')?v.replace(/\\n/g,'\n').replace(/\\"/g,'"'):v;r.push(`${t}:\n${e}`);};const s=new Set([o.promote,o.canary,o.submit,o.dispatch].map((s)=>s?.trim()??'').filter(Boolean));if(o.blockedReason&&!s.has(o.blockedReason.trim()))
-e('Blocked reason',o.blockedReason);if(o.parkedReason&&!s.has(o.parkedReason.trim()))
-e('Parked reason',o.parkedReason);if(o.deps.length>0){const e=o.deps.map((d)=>(d.title&&d.title!==d.id?`- ${d.id}: ${d.title}`:`- ${d.id}`));r.push(`Unresolved prerequisites (${o.deps.length}):\n${e.join('\n')}`);}
-e('Last promote error',o.promote);e('Last canary error',o.canary);e('Last submit error',o.submit);e('Last dispatch error',o.dispatch);const t=[];if(o.parkedStage)
-t.push(`stage=${o.parkedStage}`);if(o.circuitOpen)
-t.push('circuit_open=true (retry limit reached)');if(t.length>0)
-r.push(`State: ${t.join(', ')}`);if(r.length===0)
-return null;const n=r.join('\n\n');if(r.length===1){const t=n.indexOf(':\n');if(t>=0){const e=n.slice(t+2);if(!e.includes('\n')&&u.includes(e.trim()))
-return null}}
-return Y(n,Le);}
-function rn(z,E={}){if(D(z.status))
-return null;const{tags: j,blockedReason: a,parkedReason: s,parkedStage: e,promote,canary,submit,dispatch: c,circuitOpen: u,hasCancelled: h}=De(z,E.overlayBody);const o=E.unresolvedPrereqs??vn(z,E.byId??en);const p={blockedReason: a,parkedReason: s,parkedStage: e,circuitOpen: u,promote,canary,submit,dispatch: c,deps: o};if(z.blocker&&z.blocker.summary.trim()&&(z.status==='blocked'||z.blocker.category==='dependency')){let t=z.blocker.summary;let n=z.blocker.target;const r=C(E.viewerHandle??'');if(z.blocker.category==='waiting'&&r&&n===`@${r}`){const e=`Waiting on @${r}`;if(t.startsWith(e))
-t=`Waiting on you${t.slice(e.length)}`;n='you'}
-const e=E.includeDetail?(z.blocker.detail??_(p,t)):z.blocker.detail;return Object.freeze({...z.blocker,summary: t,...(n?{target: n}:{}),...(e?{detail: e}:{})});}
-if(z.status!=='blocked'){if(o.length===0)
-return null;const e=ue(o);const t=E.includeDetail&&o.length>2?_(p,e):null;return Object.freeze({category: 'dependency',label: 'Dependency',summary: e,dependency_count: o.length,...(t?{detail: t}:{})});}
-const d=[promote,canary,submit,c].filter((e)=>Boolean(e));const f=e?.toLowerCase()==='stopped';const q=e?Ce[e.toLowerCase()]:undefined;const l=s&&(f||h||(!d.includes(s)&&!(u&&q&&d.length===0)))?s:null;const i=a&&!d.includes(a)?a:null;const v=T(z.decision?.question);const r=Ve({parkedStage: e,parkedReason: s,circuitOpen: u,hasCancelled: h,promote,canary,submit,dispatch: c,includeDispatch: true});const m=r?(()=>{const n=N-r.label.length-2;let t;if(r.raw){const e=$(r.raw,n);t=r.stage==='canary'&&e&&!/canary/i.test(e)?`canary — ${e}`:e}else if(u)
-t='retry limit reached (circuit open)';else if(r.stage==='canary')
-t='canary check failed';else t='stopped after stage error';return R(r.label,t);})():null;const n=(i,s,t,n,r)=>{const e=E.includeDetail?_(p,t):null;return Object.freeze({category: i,label: s,summary: t,...(n?{stage: n}:{}),...(r?{target: r}:{}),...(o.length>0?{dependency_count: o.length}:{}),...(u?{circuit_open: true}:{}),...(e?{detail: e}:{})});};const y={human: 0,external: 1,role: 2,agent: 3};const b=(e)=>(z.waiting_on??[]).filter((w)=>w.target.trim().length>0&&(e||F(w)!=='agent')).sort((a,b)=>(y[F(a)]??4)-(y[F(b)]??4));const w=(t)=>{const e=Pe(t[0],E.viewerHandle);if(t.length===1)
-return e;if(t.length===2)
-return`${e}, ${Pe(t[1],E.viewerHandle)}`;return`${e} (+${t.length-1} more)`};const k=b(false);if(k.length>0){const e=w(k);const t=v??i??l??m;return n('waiting','Waiting',I(e,t),null,e);}
-if(v){return n('waiting','Waiting',I('owner',v),null,'owner');}
-const t=z.blocked_kind??me(E.overlayBody?.['blocked_kind']);if(i){if(t==='owner')
-return n('waiting','Waiting',I('owner',i),null,'owner');if(t==='external')
-return n('waiting','Waiting',I('external',i),null,'external');if(t==='parked')
-return n('parked','Parked',R('Parked',i.replace(/^parked:/i,'')),e);if(t==='dependency'){const s=o.length>0?ue(o):R('Blocked by dependency',i);return n('dependency','Dependency',s);}
-return n('other','Blocked',L(i,N));}
-if(f||h){const r=(l??(f?'stopped by operator':'cancelled')).replace(/^parked:/i,'');return n('parked','Parked',R('Parked',r),f?'stopped':null);}
-if(o.length>0){return n('dependency','Dependency',ue(o));}
-if(l){return n('parked','Parked',R('Parked',l.replace(/^parked:/i,'')),e);}
-if(r&&m){return n('failure',r.label,m,r.stage);}
-const x=b(true);if(x.length>0){const e=w(x);return n('waiting','Waiting',I(e,null),null,e);}
-if(j.includes('parked')||t==='parked'){return n('parked','Parked','Parked: no reason recorded',e);}
-if(t==='owner')
-return n('waiting','Waiting','Waiting on owner: decision or input needed',null,'owner');if(t==='external')
-return n('waiting','Waiting','Waiting on external input',null,'external');if(t==='dependency')
-return n('dependency','Dependency','Blocked by prerequisite task');const g=z.rollup?.leaf_counts['blocked']??0;if(M(z)&&g>0){return n('dependency','Dependency',g===1?'1 subtask blocked':`${g} subtasks blocked`);}
-return n('other','Blocked','Blocked — no reason recorded');}
-function De(n,r){const e=(k)=>T(n[k])??(r?T(r[k]):null);const t=n.tags.map((t)=>t.toLowerCase());return{tags: t,blockedReason: e('blocked_reason'),parkedReason: e('parked_reason'),parkedStage: e('parked_stage'),promote: e('last_promote_error'),canary: e('last_canary_error'),submit: e('last_submit_error'),dispatch: e('last_dispatch_error'),circuitOpen: n.circuit_open===true||r?.['circuit_open']===true||t.includes('circuit-open'),hasCancelled: t.includes('cancelled')||t.includes('canceled')}}
-function Ve(o){const s=o.includeDispatch?o.dispatch:null;const i=o.parkedStage?Ce[o.parkedStage.toLowerCase()]:undefined;let r=null;if(i){const[e,n]=i;const t=e==='promote'?(o.promote??o.canary):e==='canary'?(o.canary??o.promote):e==='submit'?o.submit:s;if(t)
-r={stage: e,label: n,raw: t}}
-if(!r){if(o.promote)
-r={stage: 'promote',label: 'Promote failed',raw: o.promote};else if(o.canary)
-r={stage: 'canary',label: 'Promote failed',raw: o.canary};else if(o.submit)
-r={stage: 'submit',label: 'Submit failed',raw: o.submit};else if(s)
-r={stage: 'dispatch',label: 'Dispatch failed',raw: s};else if(i){r={stage: i[0],label: i[1],raw: o.circuitOpen&&!o.hasCancelled?o.parkedReason:null}}else if(o.circuitOpen){r={stage: 'dispatch',label: 'Dispatch failed',raw: null}}}
-if(!o.includeDispatch&&r?.stage==='dispatch')
-return null;return r}
+function Y(r,n){const t=r.trim();if(n<=0)return'';const e=Array.from(t);if(e.length<=n)return t;return`${e.slice(0,n-1).join('').trimEnd()}…`}
+function L(e,t){return Y(e.replace(/\s+/g,' '),t)}
+function oe(r){const t=r.trim().replace(/^[`"',;]+|[`"',;]+$/g,'');const e=t.lastIndexOf(':');if(e>=0&&e+1<t.length)return t.slice(e+1);const n=t.lastIndexOf('/');return n>=0&&n+1<t.length?t.slice(n+1):t}
+function He(t){let s=t.trimStart();const e=/^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;while(e.test(s)){s=s.replace(e,'').trim();if(s.length>=2&&s.startsWith('"')&&s.endsWith('"'))s=s.slice(1,-1);else if(s.startsWith('"'))s=s.slice(1);s=s.trimStart()}return s}
+function k(e){let s=e.trim();for(const t of['; server log tail:','; run `','; dev lkg rollback:',' (initial submit error:']){const e=s.toLowerCase().indexOf(t);if(e>0)s=s.slice(0,e).trim()}return s.replace(/"$/,'').trim()}
+function $(w,b=N){const r=w.trim();if(!r)return'';const e=r.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);const t=e.find(l=>/^error:/i.test(l))??e.find(l=>l.toLowerCase().includes(': error:'))??e[0]??r;const g=t.includes('\\n')||t.includes('\\"')?t.replace(/\\n/g,'\n').replace(/\\"/g,'"'):t;const a=g.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);const o=a.length<=1&&e.length>1?e:a;const f=a[0]??t;const c=f.toLowerCase().indexOf(': error:');const s=He(c>=0?f.slice(c+2):f);const h=s.toLowerCase().indexOf('merge conflict');if(h>=0){const e=(s.slice(h).split(';')[0]??'').trim();const n=e.indexOf(':');if(n>=0){const t=e.slice(n+1).split(',').map(oe).filter(Boolean);if(t.length>0){const e=t.length<=2?t.join(', '):`${t[0]}, ${t[1]} (+${t.length-2} more)`;return L(`merge conflict in ${e}`,b)}}return L(e,b)}const p=s.toLowerCase().indexOf('failed health probe');if(p>=0){const e=s.slice(p).split(';')[0]??'';const t=e.indexOf(':');const n=t>=0?e.slice(t+1).trim().replace(/[")]+$/,''):'';if(n)return L(n,b)}const d=s.toLowerCase().indexOf('turn step cap reached');if(d>=0){const e=s.slice(d);const t=e.indexOf(']');const n=(t>=0?e.slice(0,t):e).trim();if(n)return L(n,b)}const v='exited without completing review handoff:';const m=s.toLowerCase().indexOf(v);if(m>=0){const e=s.slice(m+v.length).trim();const t=e.startsWith('[')?e.slice(1):e;const n=e.startsWith('[')?t.lastIndexOf(']'):-1;const r=k(n>=0?t.slice(0,n):t);if(r)return L(r,b)}const i=[];for(const r of o){const e=r.split(/\s+/);const t=e[0]??'';const n=e[1]??'';if((n==='FAILED'||n==='TIMEOUT')&&(t.includes(':')||t.includes('/'))){const e=oe(t);if(e&&!i.includes(e))i.push(e)}else if(t==='test'&&r.endsWith('... FAILED')){const e=oe(n);if(e&&!i.includes(e))i.push(e)}if(i.length>=4)break}let n='';for(let i=o.length-1;i>=0;i--){const t=o[i].replace(/"$/,'').trim();if(/^executed /i.test(t)&&/tests:/i.test(t)){const e=t.indexOf(':');if(e>=0){n=t.slice(e+1).trim().replace(/\.$/,'');break}}else if(/^test result: failed\./i.test(t)){n=t.replace(/^test result: failed\./i,'').split(';').map(s=>s.trim()).filter(Boolean).slice(0,2).join(', ');if(n)break}}if(i.length>0){const e=i.length<=2?`${i.join(', ')} failed`:`${i[0]} (+${i.length-1} more) failed`;return L(n?`${e} (${n})`:e,b)}if(n)return L(n,b);for(let i=o.length-1;i>=0;i--){const m=/^invocation failed with message:(.*)$/i.exec(o[i]);if(m){const e=k(m[1]??'');if(e)return L(e,b)}}let l=k(s);const u=s.toLowerCase().indexOf('failed (exit');if(u>=0){const n=s.slice(u);const r=s.slice(0,u).trim().split(/\s+/)[0]??'';const i=n.indexOf('):');if(i>=0){const e=k(n.slice(i+2));const t=`${n.slice(0,i)})`;l=e&&!e.includes('PASSED in')?e:(r?`${r} ${t}`:t)}else if(r&&u>48){l=`${r} ${k(n)}`}}const y=He(l);return L(y||r,b)}
+function nn(o){if(!d(o))return null;const e=(T(o.category)??'').toLowerCase();const t=T(o.summary);if(!$t.has(e)||!t)return null;const n=T(o.stage);const r=T(o.target);const i=T(o.detail);const s=typeof o.dependency_count==='number'?u(o.dependency_count):0;return Object.freeze({category:e,label:T(o.label)??'Blocked',summary:t,...(n?{stage:n}:{}),...(r?{target:r}:{}),...(s>0?{dependency_count:s}:{}),...(o.circuit_open===true?{circuit_open:true}:{}),...(i?{detail:i}:{})})}
+function R(r,i){const e=i.trim();if(!e)return Y(r,N);const t=`${r}: `;const n=N-Array.from(t).length;return n<12?Y(`${t}${e}`,N):`${t}${L(e,n)}`}
+function Pe(n,r){const e=F(n);const t=C(r??'');if(e==='human'){const e=C(n.target);if(!e||e==='owner'||e==='human')return'owner';if(t&&e===t)return'you';return`@${e}`}if(e==='agent')return`@${H(n.target)}`;if(e==='role')return`role:${n.target.trim().replace(/^@+/,'').replace(/^role:/i,'')}`;return n.target.trim().replace(/^external:/i,'')}
+function I(n,r){const t=`Waiting on ${n}`;const e=r?.trim()??'';if(!e)return Y(t,N);if(e.toLowerCase().startsWith(t.toLowerCase()))return L(e,N);if((n==='owner'||n==='you'||n==='external')&&/^waiting on /i.test(e)){return L(e,N)}return R(t,e)}
+function ue(r){const t=tn(r.length);const e=r.slice(0,2).map(d=>L(d.title?.trim()||d.id.trim(),56)).filter(Boolean);if(e.length===0)return t;const n=r.length>e.length?` (+${r.length-e.length} more)`:'';return R(t,`${e.join(', ')}${n}`)}
+function _(o,u){const r=[];const i=new Set();const e=(t,n)=>{const v=n?.trim()??'';if(!v||i.has(v))return;i.add(v);const e=v.includes('\\n')?v.replace(/\\n/g,'\n').replace(/\\"/g,'"'):v;r.push(`${t}:\n${e}`)};const s=new Set([o.promote,o.canary,o.submit,o.dispatch].map(s=>s?.trim()??'').filter(Boolean));if(o.blockedReason&&!s.has(o.blockedReason.trim()))e('Blocked reason',o.blockedReason);if(o.parkedReason&&!s.has(o.parkedReason.trim()))e('Parked reason',o.parkedReason);if(o.deps.length>0){const e=o.deps.map(d=>(d.title&&d.title!==d.id?`- ${d.id}: ${d.title}`:`- ${d.id}`));r.push(`Unresolved prerequisites (${o.deps.length}):\n${e.join('\n')}`)}e('Last promote error',o.promote);e('Last canary error',o.canary);e('Last submit error',o.submit);e('Last dispatch error',o.dispatch);const t=[];if(o.parkedStage)t.push(`stage=${o.parkedStage}`);if(o.circuitOpen)t.push('circuit_open=true (retry limit reached)');if(t.length>0)r.push(`State: ${t.join(', ')}`);if(r.length===0)return null;const n=r.join('\n\n');if(r.length===1){const t=n.indexOf(':\n');if(t>=0){const e=n.slice(t+2);if(!e.includes('\n')&&u.includes(e.trim()))return null}}return Y(n,Le)}
+function rn(z,E={}){if(D(z.status))return null;const{tags:j,blockedReason:a,parkedReason:s,parkedStage:e,promote,canary,submit,dispatch:c,circuitOpen:u,hasCancelled:h}=De(z,E.overlayBody);const o=E.unresolvedPrereqs??vn(z,E.byId??en);const p={blockedReason:a,parkedReason:s,parkedStage:e,circuitOpen:u,promote,canary,submit,dispatch:c,deps:o};if(z.blocker&&z.blocker.summary.trim()&&(z.status==='blocked'||z.blocker.category==='dependency')){let t=z.blocker.summary;let n=z.blocker.target;const r=C(E.viewerHandle??'');if(z.blocker.category==='waiting'&&r&&n===`@${r}`){const e=`Waiting on @${r}`;if(t.startsWith(e))t=`Waiting on you${t.slice(e.length)}`;n='you'}const e=E.includeDetail?(z.blocker.detail??_(p,t)):z.blocker.detail;return Object.freeze({...z.blocker,summary:t,...(n?{target:n}:{}),...(e?{detail:e}:{})})}if(z.status!=='blocked'){if(o.length===0)return null;const e=ue(o);const t=E.includeDetail&&o.length>2?_(p,e):null;return Object.freeze({category:'dependency',label:'Dependency',summary:e,dependency_count:o.length,...(t?{detail:t}:{})})}const d=[promote,canary,submit,c].filter(e=>Boolean(e));const f=e?.toLowerCase()==='stopped';const q=e?Ce[e.toLowerCase()]:undefined;const l=s&&(f||h||(!d.includes(s)&&!(u&&q&&d.length===0)))?s:null;const i=a&&!d.includes(a)?a:null;const v=T(z.decision?.question);const r=Ve({parkedStage:e,parkedReason:s,circuitOpen:u,hasCancelled:h,promote,canary,submit,dispatch:c,includeDispatch:true});const m=r?(()=>{const n=N-r.label.length-2;let t;if(r.raw){const e=$(r.raw,n);t=r.stage==='canary'&&e&&!/canary/i.test(e)?`canary — ${e}`:e}else if(u)t='retry limit reached (circuit open)';else if(r.stage==='canary')t='canary check failed';else t='stopped after stage error';return R(r.label,t)})():null;const n=(i,s,t,n,r)=>{const e=E.includeDetail?_(p,t):null;return Object.freeze({category:i,label:s,summary:t,...(n?{stage:n}:{}),...(r?{target:r}:{}),...(o.length>0?{dependency_count:o.length}:{}),...(u?{circuit_open:true}:{}),...(e?{detail:e}:{})})};const y={human:0,external:1,role:2,agent:3};const b=e=>(z.waiting_on??[]).filter(w=>w.target.trim().length>0&&(e||F(w)!=='agent')).sort((a,b)=>(y[F(a)]??4)-(y[F(b)]??4));const w=t=>{const e=Pe(t[0],E.viewerHandle);if(t.length===1)return e;if(t.length===2)return`${e}, ${Pe(t[1],E.viewerHandle)}`;return`${e} (+${t.length-1} more)`};const k=b(false);if(k.length>0){const e=w(k);const t=v??i??l??m;return n('waiting','Waiting',I(e,t),null,e)}if(v){return n('waiting','Waiting',I('owner',v),null,'owner')}const t=z.blocked_kind??me(E.overlayBody?.blocked_kind);if(i){if(t==='owner')return n('waiting','Waiting',I('owner',i),null,'owner');if(t==='external')return n('waiting','Waiting',I('external',i),null,'external');if(t==='parked')return n('parked','Parked',R('Parked',i.replace(/^parked:/i,'')),e);if(t==='dependency'){const s=o.length>0?ue(o):R('Blocked by dependency',i);return n('dependency','Dependency',s)}return n('other','Blocked',L(i,N))}if(f||h){const r=(l??(f?'stopped by operator':'cancelled')).replace(/^parked:/i,'');return n('parked','Parked',R('Parked',r),f?'stopped':null)}if(o.length>0){return n('dependency','Dependency',ue(o))}if(l){return n('parked','Parked',R('Parked',l.replace(/^parked:/i,'')),e)}if(r&&m){return n('failure',r.label,m,r.stage)}const x=b(true);if(x.length>0){const e=w(x);return n('waiting','Waiting',I(e,null),null,e)}if(j.includes('parked')||t==='parked'){return n('parked','Parked','Parked: no reason recorded',e)}if(t==='owner')return n('waiting','Waiting','Waiting on owner: decision or input needed',null,'owner');if(t==='external')return n('waiting','Waiting','Waiting on external input',null,'external');if(t==='dependency')return n('dependency','Dependency','Blocked by prerequisite task');const g=z.rollup?.leaf_counts.blocked??0;if(M(z)&&g>0){return n('dependency','Dependency',g===1?'1 subtask blocked':`${g} subtasks blocked`)}return n('other','Blocked','Blocked — no reason recorded')}
+function De(n,r){const e=k=>T(n[k])??(r?T(r[k]):null);const t=n.tags.map(t=>t.toLowerCase());return{tags:t,blockedReason:e('blocked_reason'),parkedReason:e('parked_reason'),parkedStage:e('parked_stage'),promote:e('last_promote_error'),canary:e('last_canary_error'),submit:e('last_submit_error'),dispatch:e('last_dispatch_error'),circuitOpen:n.circuit_open===true||r?.circuit_open===true||t.includes('circuit-open'),hasCancelled:t.includes('cancelled')||t.includes('canceled')}}
+function Ve(o){const s=o.includeDispatch?o.dispatch:null;const i=o.parkedStage?Ce[o.parkedStage.toLowerCase()]:undefined;let r=null;if(i){const[e,n]=i;const t=e==='promote'?(o.promote??o.canary):e==='canary'?(o.canary??o.promote):e==='submit'?o.submit:s;if(t)r={stage:e,label:n,raw:t}}if(!r){if(o.promote)r={stage:'promote',label:'Promote failed',raw:o.promote};else if(o.canary)r={stage:'canary',label:'Promote failed',raw:o.canary};else if(o.submit)r={stage:'submit',label:'Submit failed',raw:o.submit};else if(s)r={stage:'dispatch',label:'Dispatch failed',raw:s};else if(i){r={stage:i[0],label:i[1],raw:o.circuitOpen&&!o.hasCancelled?o.parkedReason:null}}else if(o.circuitOpen){r={stage:'dispatch',label:'Dispatch failed',raw:null}}}if(!o.includeDispatch&&r?.stage==='dispatch')return null;return r}
 const sn=/^\s*(?:[-*]\s*)?\[[xX]\]/;
 const on=/^turn step cap reached:\s*step\s+(\d+)\s+exceeds\s+max_steps_per_turn\s+(\d+)$/i;
 const un=/^step aborted:\s*(.+)$/i;
@@ -548,268 +189,60 @@ const an=/^retry-capped\s*\((\d+)\/(\d+)(?:\s+(submit))?/i;
 const fn=/^circuit-open\s*[·:]\s*(.+)$/i;
 const ln=/^peeled\s+(\d+)x(?:\s*·\s*(.+))?$/i;
 const cn=/^idle\s+(\d+[mhd](?:\s+\d+m)?)\b/i;
-function ae(r){const e=r.trim();const t=on.exec(e);if(t)
-return`Hit the ${t[2]}-step turn limit (step ${t[1]}) before handing off for review.`;const n=un.exec(e);if(n)
-return`Step aborted: ${n[1].trim()}`;return e}
-function hn(o){const n=o.steps??[];const e=n.length;const r=e>0?n.filter((s)=>sn.test(s)).length:0;const i=e>0?`${r}/${e} ${e===1?'step':'steps'} done`:'';let t='';if(o.status==='approved'&&o.change?.state?.trim()){t=L(o.change.state,120);}else if(o.status!=='blocked'&&o.active_form?.trim()){t=L(o.active_form,120);}
-const s=[i,t].filter(Boolean).join(' · ');return s||null}
-function pn(e,t){if(e==='working')
-return t?`still running (${t})`:'still running';if(e==='idle')
-return'online, idle';if(e==='stale')
-return'no recent heartbeat';return'stopped (offline)'}
-function dn(O,U,A={}){if(!U||U.reason!=='stalled')
-return null;const R=A.nowMs??Date.now();const t=typeof A.deferMs==='number'&&Number.isFinite(A.deferMs)&&A.deferMs>=60_000?Math.floor(A.deferMs):_e;const m=`Defer ${Z(t)}`;const l=U.stall??null;const s=U.stall_kind??'idle_past_sla';const e=De(O,A.overlayBody);const{tags: x,blockedReason: y,parkedReason,parkedStage,promote,canary,submit,dispatch: a,hasCancelled}=e;const f=l?.circuit_open===true||e.circuitOpen;const k=Boolean(O.change?.submitted_change);const o=!k&&!(s==='idle_past_sla'&&(O.status==='in_review'||O.status==='approved'));const j=O.status==='blocked'&&!k;const n=l?.actor??null;const d=l?.actor_state??null;const r=l?.actor_tool??null;const q=O.status==='in_review'?'Reviewer':'Worker';const I=d?pn(d,r):null;const S=hn(O);const g=U.ask.trim();const z=(e)=>Ve({parkedStage,parkedReason,circuitOpen: f,hasCancelled,promote,canary,submit,dispatch: a,includeDispatch: e});let E='danger';let v=l?.label??'Stalled';let p='';const u=(t,n)=>{const f=z(n);const e=l?.cause??(f?.raw?$(f.raw,200):null);if(e){w=t;b=ae(e);}};let w=null;let b=null;let T=null;let c='retry';let h='';let i=[];if(s==='retry_capped'){const e=an.exec(g);const o=l?.count??(e?Number(e[1]):null);const s=l?.limit??(e?Number(e[2]):null);const i=l?.stage==='external'||(O.status==='blocked'&&O.blocked_kind==='external'&&!x.includes('circuit-open'));const n=z(true);const u=(l?.stage==='submit'||Boolean(e?.[3]))&&(!n||n.stage==='dispatch');const t=l?.stage??(i?'external':u?'submit':(n?.stage??'dispatch'));const a=(!u&&n?.raw)?$(n.raw,200):null;const f=y?$(y,200):null;let r=l?.cause??(i||x.includes('circuit-open')?(f??a):(a??f));if(!r&&g){const e=fn.exec(g);if(e){r=e[1].trim();}else if(!/^(?:circuit-open|retry-capped\b|blocked on (?:an )?external failure|stopped after |stalled\s*[—-])/i.test(g)){r=g}}
-if(i){v=l?.label??'External failure';p='Blocked on an external failure'}else{const e=t==='submit'?'submit':t==='promote'?'promote':t==='canary'?'canary':'worker';v=l?.label??(t==='submit'?'Submit failed':t==='promote'||t==='canary'?'Promote failed':'Dispatch failed');p=o&&s?`Stopped after ${o} of ${s} ${e} ${s===1?'attempt':'attempts'}`:`Stopped after repeated ${e} failures`}
-w='Why';b=r?ae(r):'No error message was recorded. Open Details to check the thread and timeline.';if(k){c='inspect';h='Change is already submitted. Open Details to inspect the failure, defer, or park to hold.'}else if(d==='working'){c='defer';h=`A worker is still running. ${m} to let it finish, or inspect before retrying.`}else if(i&&j){c='unblock';h='Resume once the external issue clears, unblock to nudge lead, retry, or park.'}else{c='retry';h='Auto-retries are paused. Retry to run another attempt, inspect to split or debug, or park to hold.'}}else if(s==='conflict_peeled'){const e=ln.exec(g);const t=l?.count??(O.change?.peel_count&&O.change.peel_count>0?O.change.peel_count:null)??(e?Number(e[1]):null);const n=O.change?.conflict_files??[];const r=l?.conflict_files??[];i=n.length>0?n:r.length>0?r:(e?.[2]?.trim()?[e[2].trim()]:[]);if(i.length>0){const e=i.slice(0,3).join(', ');T=i.length>3?`${e} (+${i.length-3} more)`:e}
-v=l?.label??'Merge conflict';p=t&&t>0?`Pulled from merge train ${t} ${t===1?'time':'times'} due to conflicts`:'Pulled from merge train due to conflicts';u('Last error',false);if(d==='working'){c='defer';h=`A worker is still running. ${m} to let it finish, or inspect conflicts.`}else if(o){c='retry';h='Retry to requeue for rebase, inspect conflicting files, or park until overlapping work lands.'}else{c='inspect';h='Open Details to inspect conflicting files, defer, or park until overlapping work lands.'}}else{E='warn';const s=(O.waiting_on??[]).some((w)=>F(w)==='external');const e=l?.stage??(s?'external':O.status);const r=U.since_ms>0?Math.max(0,R-U.since_ms):0;const i=r>0?Z(r):(cn.exec(g)?.[1]??'');const t=i?` for ${i}`:'';const n=l?.sla_ms&&l.sla_ms>0?` (${Z(l.sla_ms)} threshold)`:'';if(e==='external'){v=l?.label??'External wait';p=`Waiting on external dependency${t}${n}`;const e=l?.cause??(y?L(y,200):null);if(e){w='Why';b=ae(e);}}else if(e==='in_review'){v=l?.label??'Quiet in review';p=`No task update${t} while in review${n}`}else if(e==='approved'||O.status==='approved'){v=l?.label??'Waiting to land';p=`No task update${t} while approved${n}`;u('Last error',false);}else{v=l?.label??'No recent update';p=`No task update${t} while in progress${n}`;u('Prior error',true);}
-if(d==='working'){c='defer';h=`${q} is still active — no update was posted yet. ${m} to keep waiting, or ${o?'check Details before retrying.':'open Details to check progress.'}`}else if(O.status==='in_review'||O.status==='approved'){c='inspect';h=`Unblock to nudge lead, check Details for ${O.status==='in_review'?'review':'landing'} status, ${m.toLowerCase()}, or park.`}else if(e==='external'){c='defer';h=`${m} while waiting, check Details, or park to hold.`}else if(d==='offline'||d==='stale'){c=o?'retry':'inspect';h='No active worker update. Retry to requeue, check Details, or park to hold.'}else{c='inspect';h=o?`Check Details to see if work is stuck, retry to requeue, or ${m.toLowerCase()} to wait.`:`Check Details to see if work is stuck, ${m.toLowerCase()} to wait, or park to hold.`}}
-let N=null;if(A.includeDetail){const t=!(s==='idle_past_sla'&&(O.status==='in_review'||O.status==='approved'));const n=_({blockedReason: y,parkedReason,parkedStage,circuitOpen: f,promote,canary,submit,dispatch: t?a:null,deps: []},b??p);const r=i.length>0?`Conflicting files (${i.length}):\n${i.map((f)=>`- ${f}`).join('\n')}`:null;const e=[r,n].filter((p)=>Boolean(p));N=e.length>0?Y(e.join('\n\n'),Le):null}
-return Object.freeze({kind: s,tone: E,badgeLabel: v,headline: p,causeLabel: w,cause: b,conflicts: T,actorRole: q,actor: n,actorState: d,actorStatusText: I,progress: S,guidance: h,primaryAction: c,canRetry: o,canUnblock: j,detail: N});}
-function mr(u,o,a={}){if(!o)
-return null;const e=dn(u,{...o,reason: 'stalled',ask: ''},a);if(!e)
-return null;const k=o.kind;const t=e.headline?`${e.headline[0].toLowerCase()}${e.headline.slice(1)}`:'';const r=o.summary.trim()||(k==='auto_rebasing'?`Rebasing automatically \u2014 ${t}`:k==='auto_retrying'?'Retry in progress \u2014 worker is still running':k==='auto_landing'?'Queued for automatic landing':`${u.status==='in_review'?'Still in review':'Still running'} \u2014 ${t}`);const n=e.kind==='retry_capped'&&e.cause?.startsWith('No error message was recorded.')?null:e.cause;const[,i,s]=z[k];return Object.freeze({...e,tone: 'info',autoHandlingKind: k,badgeLabel: o.label,headline: r,causeLabel: !n?null:(e.causeLabel==='Why'?'Prior error':e.causeLabel),cause: n,guidance: `No action needed \u2014 ${i||`the ${e.actorRole.toLowerCase()} is still active`}. It moves to Needs You if ${s}.`,primaryAction: 'none',canRetry: e.canRetry&&k!=='auto_landing'});}
-function gr(e){if(e.status==='blocked')
-return'';return e.active_form||e.summary||''}
-function yr(e){const d=new Date(e);d.setHours(0,0,0,0);return d.getTime();}
-function vn(e,r){if(e.prerequisites.length>0){return e.prerequisites.filter((p)=>!p.resolved&&p.status!=='done');}
-const n=[];for(const t of e.depends_on){const e=r.get(t);if(!e){n.push(Object.freeze({id: t,exists: false,deleted: false,title: null,status: null,resolved: false,stub: 'Prerequisite unavailable'}));}else if(e.status!=='done'){n.push(Object.freeze({id: e.id,exists: true,deleted: false,title: e.title,status: e.status,resolved: false}));}}
-return Object.freeze(n);}
-function br(e,i){const n=[];const r=new Set([e.id]);let t=e.parent_id;while(t&&!r.has(t)&&n.length<12){r.add(t);const e=i.get(t);n.unshift(Object.freeze({id: t,title: e?.title??t}));t=e?.parent_id??null}
-return Object.freeze(n);}
-const fe={tags: new Set(['task','waiting']),prefixes: ['waiting:','status:','priority:']};
-const wr=Object.freeze([{tag: 'needs_you',description: 'Needs your action',icon: 'inbox',alwaysShow: true},{tag: 'attention',description: 'Needs decision or blocked escalation',icon: 'alert-circle',alwaysShow: true},{tag: 'waiting:me',description: 'Waiting on you',icon: 'hourglass',alwaysShow: true},{tag: 'waiting',description: 'Has active wait',icon: 'hourglass'},{tag: 'reason:decision',description: 'Decision needed',icon: 'alert-circle'},{tag: 'reason:review',description: 'Awaiting your review',icon: 'eye'},{tag: 'reason:triage',description: 'Awaiting triage',icon: 'inbox'},{tag: 'reason:stalled',description: 'Stalled or failed (action needed)',icon: 'alert-triangle'},{tag: 'auto_handling',description: 'Auto-handling (no action needed)',icon: 'refresh-cw'},{tag: 'in_progress',description: 'In progress',icon: 'bot',alwaysShow: true},{tag: 'in_review',description: 'In review',icon: 'eye',alwaysShow: true},{tag: 'blocked',description: 'Blocked tasks',icon: 'alert-triangle',alwaysShow: true},{tag: 'todo',description: 'Todo',icon: 'square'},{tag: 'approved',description: 'Approved',icon: 'check'},{tag: 'needs_decision',description: 'Needs decision',icon: 'alert-circle'},{tag: 'done',description: 'Done',icon: 'check-circle',alwaysShow: true},{tag: 'archived',description: 'Archived',icon: 'folder'},{tag: 'working',description: 'Actively in progress',icon: 'bot'},{tag: 'container',description: 'Container task with subtasks',icon: 'folder'},{tag: 'proposal',description: 'Proposed grouping',icon: 'folder'}]);
-function Me(r){const n=F(r);const e=c(r.target).replace(/^(?:human|agent|role|external):/i,'').trim().toLowerCase();if(!e)
-return null;const t=`waiting:${n}:${e}`;return ce(t)?t:null}
-function E(t){const n=new Set();for(const e of t.tags){const t=o(e,fe);if(t)
-n.add(t);}
-return[...n]}
-function Ge(i,s){const n=new Set();n.add(i.status);n.add(`status:${i.status}`);if(Number.isFinite(i.priority))
-n.add(`priority:${Math.trunc(i.priority)}`);const e=Q(i,s);const t=se(i,s?{viewerHandle: s}:{});if(t){n.add('needs_you');n.add(`reason:${t.reason}`);}else if(Fe(i)){n.add('auto_handling');}
-if(e||_t(i,s)||t!==null)
-n.add('attention');if(i.status==='in_progress'||(i.rollup?.active_leaves??0)>0)
-n.add('working');const r=[...(i.waiting_on??[]),...(i.descendant_waiting??[])];if(e||r.length>0)
-n.add('waiting');if(e)
-n.add('waiting:me');for(const w of r){const e=Me(w);if(e)
-n.add(e);}
-if(M(i))
-n.add('container');if(i.channel){const e=o(`channel:${i.channel}`,fe);if(e)
-n.add(e);}
-for(const t of E(i))
-n.add(t);return[...n]}
-function Ye(i,e,t){if(e==='waiting:me'||e==='waiting:human'){return Q(i,t);}
-const n=e.slice('waiting:'.length);const r=[...(i.waiting_on??[]),...(i.descendant_waiting??[])];if(n.startsWith('@')){const e=H(n).toLowerCase();const t=H(le(i)).toLowerCase();return e.length>0&&(r.some((w)=>F(w)==='agent'&&H(w.target).toLowerCase()===e)||H(i.owner??'').toLowerCase()===e||(t.length>0&&t===e));}
-if(n.startsWith('human:')||n.startsWith('agent:')){return r.some((w)=>Me(w)===e);}
-if(n.startsWith('role:')){const e=n.slice(5);return r.some((w)=>F(w)==='role'&&c(w.target).replace(/^role:/i,'').toLowerCase()===e);}
-if(n.startsWith('external:')){const e=n.slice(9);return r.some((w)=>F(w)==='external'&&w.target.toLowerCase().includes(e))||(i.status==='blocked'&&i.blocked_kind==='external');}
-return r.some((w)=>w.target.toLowerCase().includes(n));}
-function mn(t){const r=[];const i=new Set();const e=(n)=>{const e=n?.trim()??'';if(!e)
-return;const t=e.toLowerCase();if(i.has(t))
-return;i.add(t);r.push(e);};for(const a of t.edges?.assigned_to??[])
-e(a);for(const a of t.edges?.working_on??[])
-e(a);for(const a of t.edges?.review_by??[])
-e(a);e(t.dispatched_worker);e(t.dispatched_reviewer);e(t.assignee);e(t.owner);for(const r of t.reviewers??[])
-e(r);for(const r of t.review?.reviewers??[])
-e(r);return r}
-function Be(i,s,r){const e=s.trim().toLowerCase();if(!e)
-return true;const t=mn(i);if(e==='unassigned'){return t.every((a)=>a.toLowerCase().startsWith('role:')||B(a));}
-if(e==='me'){return t.some((a)=>{const t=a.toLowerCase();if(t.startsWith('human:'))
-return G(a,r);if(t.includes(':'))
-return false;const n=C(r??'');const e=C(a);return e==='owner'||e==='human'||(Boolean(n)&&e===n);});}
-const n=e.replace(/^@+/,'');return t.some((a)=>{const e=a.toLowerCase();return e===n||e.replace(/^agent:/,'')===n||e.replace(/^human:/,'')===n});}
-function We(r,i){const e=i.trim().toLowerCase().replace(/^role:/,'');if(!e)
-return true;const t=`role:${e}`;const n=[...(r.edges?.assigned_to??[]),...(r.edges?.review_by??[]),...(r.reviewers??[]),...(r.review?.reviewers??[])].some((a)=>a.trim().toLowerCase()===t);if(n)
-return true;return(r.waiting_on??[]).some((w)=>F(w)==='role'&&c(w.target).replace(/^role:/i,'').toLowerCase()===e);}
+function ae(r){const e=r.trim();const t=on.exec(e);if(t)return`Hit the ${t[2]}-step turn limit (step ${t[1]}) before handing off for review.`;const n=un.exec(e);if(n)return`Step aborted: ${n[1].trim()}`;return e}
+function hn(o){const n=o.steps??[];const e=n.length;const r=e>0?n.filter(s=>sn.test(s)).length:0;const i=e>0?`${r}/${e} ${e===1?'step':'steps'} done`:'';let t='';if(o.status==='approved'&&o.change?.state?.trim()){t=L(o.change.state,120)}else if(o.status!=='blocked'&&o.active_form?.trim()){t=L(o.active_form,120)}const s=[i,t].filter(Boolean).join(' · ');return s||null}
+function pn(e,t){if(e==='working')return t?`still running (${t})`:'still running';if(e==='idle')return'online, idle';if(e==='stale')return'no recent heartbeat';return'stopped (offline)'}
+function dn(O,U,A={}){if(!U||U.reason!=='stalled')return null;const R=A.nowMs??Date.now();const t=typeof A.deferMs==='number'&&Number.isFinite(A.deferMs)&&A.deferMs>=60000?Math.floor(A.deferMs):_e;const m=`Defer ${Z(t)}`;const l=U.stall??null;const s=U.stall_kind??'idle_past_sla';const e=De(O,A.overlayBody);const{tags:x,blockedReason:y,parkedReason,parkedStage,promote,canary,submit,dispatch:a,hasCancelled}=e;const f=l?.circuit_open===true||e.circuitOpen;const k=Boolean(O.change?.submitted_change);const o=!k&&!(s==='idle_past_sla'&&(O.status==='in_review'||O.status==='approved'));const j=O.status==='blocked'&&!k;const n=l?.actor??null;const d=l?.actor_state??null;const r=l?.actor_tool??null;const q=O.status==='in_review'?'Reviewer':'Worker';const I=d?pn(d,r):null;const S=hn(O);const g=U.ask.trim();const z=e=>Ve({parkedStage,parkedReason,circuitOpen:f,hasCancelled,promote,canary,submit,dispatch:a,includeDispatch:e});let E='danger';let v=l?.label??'Stalled';let p='';const u=(t,n)=>{const f=z(n);const e=l?.cause??(f?.raw?$(f.raw,200):null);if(e){w=t;b=ae(e)}};let w=null;let b=null;let T=null;let c='retry';let h='';let i=[];if(s==='retry_capped'){const e=an.exec(g);const o=l?.count??(e?Number(e[1]):null);const s=l?.limit??(e?Number(e[2]):null);const i=l?.stage==='external'||(O.status==='blocked'&&O.blocked_kind==='external'&&!x.includes('circuit-open'));const n=z(true);const u=(l?.stage==='submit'||Boolean(e?.[3]))&&(!n||n.stage==='dispatch');const t=l?.stage??(i?'external':u?'submit':(n?.stage??'dispatch'));const a=(!u&&n?.raw)?$(n.raw,200):null;const f=y?$(y,200):null;let r=l?.cause??(i||x.includes('circuit-open')?(f??a):(a??f));if(!r&&g){const e=fn.exec(g);if(e){r=e[1].trim()}else if(!/^(?:circuit-open|retry-capped\b|blocked on (?:an )?external failure|stopped after |stalled\s*[—-])/i.test(g)){r=g}}if(i){v=l?.label??'External failure';p='Blocked on an external failure'}else{const e=t==='submit'?'submit':t==='promote'?'promote':t==='canary'?'canary':'worker';v=l?.label??(t==='submit'?'Submit failed':t==='promote'||t==='canary'?'Promote failed':'Dispatch failed');p=o&&s?`Stopped after ${o} of ${s} ${e} ${s===1?'attempt':'attempts'}`:`Stopped after repeated ${e} failures`}w='Why';b=r?ae(r):'No error message was recorded. Open Details to check the thread and timeline.';if(k){c='inspect';h='Change is already submitted. Open Details to inspect the failure, defer, or park to hold.'}else if(d==='working'){c='defer';h=`A worker is still running. ${m} to let it finish, or inspect before retrying.`}else if(i&&j){c='unblock';h='Resume once the external issue clears, unblock to nudge lead, retry, or park.'}else{c='retry';h='Auto-retries are paused. Retry to run another attempt, inspect to split or debug, or park to hold.'}}else if(s==='conflict_peeled'){const e=ln.exec(g);const t=l?.count??(O.change?.peel_count&&O.change.peel_count>0?O.change.peel_count:null)??(e?Number(e[1]):null);const n=O.change?.conflict_files??[];const r=l?.conflict_files??[];i=n.length>0?n:r.length>0?r:(e?.[2]?.trim()?[e[2].trim()]:[]);if(i.length>0){const e=i.slice(0,3).join(', ');T=i.length>3?`${e} (+${i.length-3} more)`:e}v=l?.label??'Merge conflict';p=t&&t>0?`Pulled from merge train ${t} ${t===1?'time':'times'} due to conflicts`:'Pulled from merge train due to conflicts';u('Last error',false);if(d==='working'){c='defer';h=`A worker is still running. ${m} to let it finish, or inspect conflicts.`}else if(o){c='retry';h='Retry to requeue for rebase, inspect conflicting files, or park until overlapping work lands.'}else{c='inspect';h='Open Details to inspect conflicting files, defer, or park until overlapping work lands.'}}else{E='warn';const s=(O.waiting_on??[]).some(w=>F(w)==='external');const e=l?.stage??(s?'external':O.status);const r=U.since_ms>0?Math.max(0,R-U.since_ms):0;const i=r>0?Z(r):(cn.exec(g)?.[1]??'');const t=i?` for ${i}`:'';const n=l?.sla_ms&&l.sla_ms>0?` (${Z(l.sla_ms)} threshold)`:'';if(e==='external'){v=l?.label??'External wait';p=`Waiting on external dependency${t}${n}`;const e=l?.cause??(y?L(y,200):null);if(e){w='Why';b=ae(e)}}else if(e==='in_review'){v=l?.label??'Quiet in review';p=`No task update${t} while in review${n}`}else if(e==='approved'||O.status==='approved'){v=l?.label??'Waiting to land';p=`No task update${t} while approved${n}`;u('Last error',false)}else{v=l?.label??'No recent update';p=`No task update${t} while in progress${n}`;u('Prior error',true)}if(d==='working'){c='defer';h=`${q} is still active — no update was posted yet. ${m} to keep waiting, or ${o?'check Details before retrying.':'open Details to check progress.'}`}else if(O.status==='in_review'||O.status==='approved'){c='inspect';h=`Unblock to nudge lead, check Details for ${O.status==='in_review'?'review':'landing'} status, ${m.toLowerCase()}, or park.`}else if(e==='external'){c='defer';h=`${m} while waiting, check Details, or park to hold.`}else if(d==='offline'||d==='stale'){c=o?'retry':'inspect';h='No active worker update. Retry to requeue, check Details, or park to hold.'}else{c='inspect';h=o?`Check Details to see if work is stuck, retry to requeue, or ${m.toLowerCase()} to wait.`:`Check Details to see if work is stuck, ${m.toLowerCase()} to wait, or park to hold.`}}let N=null;if(A.includeDetail){const t=!(s==='idle_past_sla'&&(O.status==='in_review'||O.status==='approved'));const n=_({blockedReason:y,parkedReason,parkedStage,circuitOpen:f,promote,canary,submit,dispatch:t?a:null,deps:[]},b??p);const r=i.length>0?`Conflicting files (${i.length}):\n${i.map(f=>`- ${f}`).join('\n')}`:null;const e=[r,n].filter(p=>Boolean(p));N=e.length>0?Y(e.join('\n\n'),Le):null}return Object.freeze({kind:s,tone:E,badgeLabel:v,headline:p,causeLabel:w,cause:b,conflicts:T,actorRole:q,actor:n,actorState:d,actorStatusText:I,progress:S,guidance:h,primaryAction:c,canRetry:o,canUnblock:j,detail:N})}
+function mr(u,o,a={}){if(!o)return null;const e=dn(u,{...o,reason:'stalled',ask:''},a);if(!e)return null;const k=o.kind;const t=e.headline?`${e.headline[0].toLowerCase()}${e.headline.slice(1)}`:'';const r=o.summary.trim()||(k==='auto_rebasing'?`Rebasing automatically \u2014 ${t}`:k==='auto_retrying'?'Retry in progress \u2014 worker is still running':k==='auto_landing'?'Queued for automatic landing':`${u.status==='in_review'?'Still in review':'Still running'} \u2014 ${t}`);const n=e.kind==='retry_capped'&&e.cause?.startsWith('No error message was recorded.')?null:e.cause;const[,i,s]=z[k];return Object.freeze({...e,tone:'info',autoHandlingKind:k,badgeLabel:o.label,headline:r,causeLabel:!n?null:(e.causeLabel==='Why'?'Prior error':e.causeLabel),cause:n,guidance:`No action needed \u2014 ${i||`the ${e.actorRole.toLowerCase()} is still active`}. It moves to Needs You if ${s}.`,primaryAction:'none',canRetry:e.canRetry&&k!=='auto_landing'})}
+function gr(e){if(e.status==='blocked')return'';return e.active_form||e.summary||''}
+function yr(e){const d=new Date(e);d.setHours(0,0,0,0);return d.getTime()}
+function vn(e,r){if(e.prerequisites.length>0){return e.prerequisites.filter(p=>!p.resolved&&p.status!=='done')}const n=[];for(const t of e.depends_on){const e=r.get(t);if(!e){n.push(Object.freeze({id:t,exists:false,deleted:false,title:null,status:null,resolved:false,stub:'Prerequisite unavailable'}))}else if(e.status!=='done'){n.push(Object.freeze({id:e.id,exists:true,deleted:false,title:e.title,status:e.status,resolved:false}))}}return Object.freeze(n)}
+function br(e,i){const n=[];const r=new Set([e.id]);let t=e.parent_id;while(t&&!r.has(t)&&n.length<12){r.add(t);const e=i.get(t);n.unshift(Object.freeze({id:t,title:e?.title??t}));t=e?.parent_id??null}return Object.freeze(n)}
+const fe={tags:new Set(['task','waiting']),prefixes:['waiting:','status:','priority:']};
+const wr=Object.freeze([{tag:'needs_you',description:'Needs your action',icon:'inbox',alwaysShow:true},{tag:'attention',description:'Needs decision or blocked escalation',icon:'alert-circle',alwaysShow:true},{tag:'waiting:me',description:'Waiting on you',icon:'hourglass',alwaysShow:true},{tag:'waiting',description:'Has active wait',icon:'hourglass'},{tag:'reason:decision',description:'Decision needed',icon:'alert-circle'},{tag:'reason:review',description:'Awaiting your review',icon:'eye'},{tag:'reason:triage',description:'Awaiting triage',icon:'inbox'},{tag:'reason:stalled',description:'Stalled or failed (action needed)',icon:'alert-triangle'},{tag:'auto_handling',description:'Auto-handling (no action needed)',icon:'refresh-cw'},{tag:'in_progress',description:'In progress',icon:'bot',alwaysShow:true},{tag:'in_review',description:'In review',icon:'eye',alwaysShow:true},{tag:'blocked',description:'Blocked tasks',icon:'alert-triangle',alwaysShow:true},{tag:'todo',description:'Todo',icon:'square'},{tag:'approved',description:'Approved',icon:'check'},{tag:'needs_decision',description:'Needs decision',icon:'alert-circle'},{tag:'done',description:'Done',icon:'check-circle',alwaysShow:true},{tag:'archived',description:'Archived',icon:'folder'},{tag:'working',description:'Actively in progress',icon:'bot'},{tag:'container',description:'Container task with subtasks',icon:'folder'},{tag:'proposal',description:'Proposed grouping',icon:'folder'}]);
+function Me(r){const n=F(r);const e=c(r.target).replace(/^(?:human|agent|role|external):/i,'').trim().toLowerCase();if(!e)return null;const t=`waiting:${n}:${e}`;return ce(t)?t:null}
+function E(t){const n=new Set();for(const e of t.tags){const t=o(e,fe);if(t)n.add(t)}return[...n]}
+function Ge(i,s){const n=new Set();n.add(i.status);n.add(`status:${i.status}`);if(Number.isFinite(i.priority))n.add(`priority:${Math.trunc(i.priority)}`);const e=Q(i,s);const t=se(i,s?{viewerHandle:s}:{});if(t){n.add('needs_you');n.add(`reason:${t.reason}`)}else if(Fe(i)){n.add('auto_handling')}if(e||_t(i,s)||t!==null)n.add('attention');if(i.status==='in_progress'||(i.rollup?.active_leaves??0)>0)n.add('working');const r=[...(i.waiting_on??[]),...(i.descendant_waiting??[])];if(e||r.length>0)n.add('waiting');if(e)n.add('waiting:me');for(const w of r){const e=Me(w);if(e)n.add(e)}if(M(i))n.add('container');if(i.channel){const e=o(`channel:${i.channel}`,fe);if(e)n.add(e)}for(const t of E(i))n.add(t);return[...n]}
+function Ye(i,e,t){if(e==='waiting:me'||e==='waiting:human'){return Q(i,t)}const n=e.slice('waiting:'.length);const r=[...(i.waiting_on??[]),...(i.descendant_waiting??[])];if(n.startsWith('@')){const e=H(n).toLowerCase();const t=H(le(i)).toLowerCase();return e.length>0&&(r.some(w=>F(w)==='agent'&&H(w.target).toLowerCase()===e)||H(i.owner??'').toLowerCase()===e||(t.length>0&&t===e))}if(n.startsWith('human:')||n.startsWith('agent:')){return r.some(w=>Me(w)===e)}if(n.startsWith('role:')){const e=n.slice(5);return r.some(w=>F(w)==='role'&&c(w.target).replace(/^role:/i,'').toLowerCase()===e)}if(n.startsWith('external:')){const e=n.slice(9);return r.some(w=>F(w)==='external'&&w.target.toLowerCase().includes(e))||(i.status==='blocked'&&i.blocked_kind==='external')}return r.some(w=>w.target.toLowerCase().includes(n))}
+function mn(t){const r=[];const i=new Set();const e=n=>{const e=n?.trim()??'';if(!e)return;const t=e.toLowerCase();if(i.has(t))return;i.add(t);r.push(e)};for(const a of t.edges?.assigned_to??[])e(a);for(const a of t.edges?.working_on??[])e(a);for(const a of t.edges?.review_by??[])e(a);e(t.dispatched_worker);e(t.dispatched_reviewer);e(t.assignee);e(t.owner);for(const r of t.reviewers??[])e(r);for(const r of t.review?.reviewers??[])e(r);return r}
+function Be(i,s,r){const e=s.trim().toLowerCase();if(!e)return true;const t=mn(i);if(e==='unassigned'){return t.every(a=>a.toLowerCase().startsWith('role:')||B(a))}if(e==='me'){return t.some(a=>{const t=a.toLowerCase();if(t.startsWith('human:'))return G(a,r);if(t.includes(':'))return false;const n=C(r??'');const e=C(a);return e==='owner'||e==='human'||(Boolean(n)&&e===n)})}const n=e.replace(/^@+/,'');return t.some(a=>{const e=a.toLowerCase();return e===n||e.replace(/^agent:/,'')===n||e.replace(/^human:/,'')===n})}
+function We(r,i){const e=i.trim().toLowerCase().replace(/^role:/,'');if(!e)return true;const t=`role:${e}`;const n=[...(r.edges?.assigned_to??[]),...(r.edges?.review_by??[]),...(r.reviewers??[]),...(r.review?.reviewers??[])].some(a=>a.trim().toLowerCase()===t);if(n)return true;return(r.waiting_on??[]).some(w=>F(w)==='role'&&c(w.target).replace(/^role:/i,'').toLowerCase()===e)}
 function gn(e,t,n){switch(t){case'queued':return e.status==='todo';case'in_progress':return e.status==='in_progress';case'in_review':return e.status==='in_review';case'merge_train':return e.status==='approved';case'done':return e.status==='done';case'blocked':return e.status==='blocked'||n?.reason==='stalled'}}
 const b=(t,e)=>{const s=t.replace(/\s+/g,' ').trim();return s.length<=e?s:`${s.slice(0,e-1).trimEnd()}\u2026`};
-function kr(e,y={}){const m=[];const g=new Set();for(const{task: t,category,workstream: v}of e){if(g.has(t.id))
-continue;g.add(t.id);const e=le(t);const i=re(t);const s=Qt(t)??'';const o=y.formatStatus?y.formatStatus(t.status):t.status;const u=`P${Math.trunc(t.priority)}`;const l=E(t);const n=se(t,y.viewerHandle?{viewerHandle: y.viewerHandle}:{});const a=n?null:Fe(t);const c=t.review?.reviewers??t.reviewers??[];const h=t.change?.pending_change??t.change?.submitted_change??'';const r=t.status==='blocked'?rn(t,{viewerHandle: y.viewerHandle}):null;const p=t.status==='blocked'?(r?.summary??'Blocked — no reason recorded'):(t.active_form??t.summary??'');const f=b([o,t.id,e,s,v??'',h,p].filter(Boolean).join(' \u00b7 '),200);const d=new Set([t.id,t.status,o,u,t.owner??'',e,e?`@${H(e)}`:'',...c,t.channel??'',s,...i,...i.map((a)=>`area:${a}`),v??'',t.parent_title??'',n?.reason??'',n?`reason:${n.reason}`:'',a?.label??'',a?'auto_handling':'',t.change?.pending_change??'',t.change?.submitted_change??'',t.change?.batch_id?`batch:${t.change.batch_id}`:'',t.status==='blocked'?'':(t.active_form??''),r?.label??'',r?.summary??'',t.summary??'',...l].map((s)=>s.trim()).filter(Boolean));m.push({id: `item:${t.id}`,label: b(t.title||t.id,120),...(f?{description: f}:{}),category,badge: u,icon: 'check-square',keywords: [...d],tags: Ge(t,y.viewerHandle),...(y.resolveTaskTarget?{resolveTarget: ()=>y.resolveTaskTarget(t.id)}:{}),...(y.onSelectTask?{onSelect: ()=>y.onSelectTask(t.id)}:{})});}
-for(const p of y.proposals??[]){const t=['proposal','attention','needs_you','reason:triage'];if(p.area){const e=o(`area:${p.area}`,fe);if(e)
-t.push(e);}
-const e=b([p.area??'',p.rule,`${p.members.length} tasks`].filter(Boolean).join(' \u00b7 '),200);m.push({id: `item:${p.id}`,label: b(p.title||p.id,120),...(e?{description: e}:{}),category: 'Triage',badge: 'Proposal',icon: 'folder',keywords: [p.id,'triage',p.area??'',p.rule,...p.members.map((m)=>m.title??m.id)].filter(Boolean),tags: t,...(y.resolveProposalTarget?{resolveTarget: ()=>y.resolveProposalTarget(p.id)}:{})});}
-for(const r of y.triageItems??[]){const e=r.context;const t=e?.headline||r.title||r.id;const n=[e?.kind_label||r.kind,e?.source_label||r.source,e?.rule_label??'',...r.areas,e?.summary||e?.why_it_matters||r.ask].filter(Boolean).join(' \u00b7 ');m.push({id: `item:triage:${r.id}`,label: b(t,120),description: b(n,200),category: 'Triage',badge: `P${r.priority}`,icon: 'inbox',keywords: [r.id,'triage',r.title,r.kind,r.source,r.author??'',...r.areas,r.ask,e?.kind_label??'',e?.source_label??'',e?.rule_id??'',e?.rule_label??'',e?.why_it_matters??'',e?.scope_label??'',...(e?.file_scopes??[]),...(e?.related_tasks.flatMap((e)=>[e.id,e.title??''])??[])].filter(Boolean),tags: ['attention','needs_you','reason:triage',...r.areas.map((a)=>`area:${a}`)],...(y.resolvePeerTarget?{resolveTarget: ()=>y.resolvePeerTarget(`triage:${r.id}`)}:{})});}
-for(const e of y.inboxItems??[]){m.push({id: `item:inbox:${e.id}`,label: b(e.title||e.id,120),description: b([e.kind,e.requester,e.ask].filter(Boolean).join(' \u00b7 '),200),category: e.reason==='review'?'Review':'Decision',badge: e.reason==='review'?'Review':'Decision',icon: e.reason==='review'?'eye':'alert-circle',keywords: [e.id,e.reason,e.kind,e.requester,e.ask].filter(Boolean),tags: ['attention','needs_you',`reason:${e.reason}`],...(y.resolvePeerTarget?{resolveTarget: ()=>y.resolvePeerTarget(`inbox:${e.id}`)}:{})});}
-return m}
-function xr(c,d,h,p={}){let l=null;const r=()=>(l??=re(c));let o=p.attention!==undefined;let u=p.attention??null;const i=()=>{if(!o){o=true;u=se(c,{...(h?{viewerHandle: h}:{}),...(p.nowMs!==undefined?{nowMs: p.nowMs}:{}),...(p.sla?{sla: p.sla}:{})});}
-return u};const a=(p.batchId!==undefined?p.batchId:c.change?.batch_id)?.trim().toLowerCase()??'';const t=d.scope.trim().toLowerCase();if(t&&t!=='all'){if(t==='waiting:me'){if(!Q(c,h))
-return false}else if(t.startsWith('area:')){const e=t.slice(5).trim();if(!r().includes(e))
-return false}else if(t.startsWith('channel:')){const e=t.slice(8).trim();if((c.channel??'').toLowerCase()!==e)
-return false}else if(t.startsWith('tag:')){const e=t.slice(4).trim();if(!E(c).includes(e))
-return false}else if(!r().includes(t)){return false}}
-if(d.filter&&d.filter.trim()){const e=X(d.filter);if(e.needsYou&&i()===null)
-return false;if(e.reasons.length>0){const a=i();if(!a||!e.reasons.includes(a.reason))
-return false}
-if(e.owner&&!Be(c,e.owner,h))
-return false;if(e.role&&!We(c,e.role))
-return false;if(e.batch&&a!==e.batch.toLowerCase())
-return false;if(e.stage&&!gn(c,e.stage,e.stage==='blocked'?i():null))
-return false}
-const f=d.q.trim();const e=f?f.split(/\s+/).filter(Boolean):[];const n=d.status.trim().toLowerCase();if(n&&n!=='all'){if(c.status!==n)
-return false}else if(c.status==='archived'&&!e.some((t)=>{const l=t.toLowerCase();return l==='status:archived'||l==='#status:archived'||l==='#archived'})){return false}
-if(e.length===0)
-return true;let s=null;for(const n of e){const t=n.toLowerCase();if(t.startsWith('#')){const e=t.slice(1);if(!e)
-continue;if(ce(e)){if(e.startsWith('waiting:')){if(!Ye(c,e,h))
-return false;continue}
-if(s===null)
-s=Ge(c,h);if(!s.includes(e))
-return false;continue}}
-if(t.startsWith('waiting:')){if(!Ye(c,t,h))
-return false;continue}
-if(t.startsWith('status:')){if(c.status!==t.slice(7))
-return false;continue}
-if(t.startsWith('reason:')){if((i()?.reason??'')!==t.slice(7))
-return false;continue}
-if(t.startsWith('owner:')){if(!Be(c,t.slice(6),h))
-return false;continue}
-if(t.startsWith('role:')){if(!We(c,t.slice(5)))
-return false;continue}
-if(t.startsWith('batch:')){if(a!==t.slice(6))
-return false;continue}
-if(t.startsWith('area:')){if(!r().includes(t.slice(5)))
-return false;continue}
-if(t.startsWith('channel:')){if((c.channel??'').toLowerCase()!==t.slice(8))
-return false;continue}
-const e=[c.id,c.title,c.summary??'',c.owner??'',le(c),c.channel??'',c.active_form??'',c.blocked_reason??'',c.parked_reason??'',c.blocker?.summary??'',c.parent_title??'',c.change?.pending_change??'',c.change?.submitted_change??'',...r(),...E(c)].join('\n').toLowerCase();if(!e.includes(t))
-return false}
-return true}
-function yn(n){const e=n.scope.trim().toLowerCase();const t=n.status.trim().toLowerCase();return Boolean((e&&e!=='all')||(t&&t!=='all')||n.q.trim()||(n.filter??'').trim());}
-function jr(r){const t=r.scope.trim().toLowerCase();const n=r.status.trim().toLowerCase();if((t&&t!=='all')||(n&&n!=='all')||r.q.trim())
-return true;if(!r.filter?.trim())
-return false;const e=X(r.filter);return Boolean(e.needsYou||e.reasons.length>0||e.owner||e.role||e.batch||e.stage);}
-function qr(r,q='',n=''){const e=r.trim().toLowerCase();if(e==='done'||e==='archived')
-return true;if(n.trim()&&X(n).stage==='done')
-return true;const t=q.trim().toLowerCase();if(!t)
-return false;return t.split(/\s+/).some((e)=>e==='status:done'||e==='status:archived'||e==='#done'||e==='#archived'||e==='#status:done'||e==='#status:archived');}
-function zr(e){return yn(e);}
-function c(e){return(typeof e==='string'?e:'').trim().replace(/^@+/,'').trim();}
-function W(e){return t.has(e.trim().toLowerCase());}
-function C(n){const s=c(n);if(!s||nt.test(s))
-return'';const e=s.replace(/^human:/i,'').trim().replace(/^@+/,'');const t=e.split('@')[0]??'';return t.toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,64);}
+function kr(e,y={}){const m=[];const g=new Set();for(const{task:t,category,workstream:v}of e){if(g.has(t.id))continue;g.add(t.id);const e=le(t);const i=re(t);const s=Qt(t)??'';const o=y.formatStatus?y.formatStatus(t.status):t.status;const u=`P${Math.trunc(t.priority)}`;const l=E(t);const n=se(t,y.viewerHandle?{viewerHandle:y.viewerHandle}:{});const a=n?null:Fe(t);const c=t.review?.reviewers??t.reviewers??[];const h=t.change?.pending_change??t.change?.submitted_change??'';const r=t.status==='blocked'?rn(t,{viewerHandle:y.viewerHandle}):null;const p=t.status==='blocked'?(r?.summary??'Blocked — no reason recorded'):(t.active_form??t.summary??'');const f=b([o,t.id,e,s,v??'',h,p].filter(Boolean).join(' \u00b7 '),200);const d=new Set([t.id,t.status,o,u,t.owner??'',e,e?`@${H(e)}`:'',...c,t.channel??'',s,...i,...i.map(a=>`area:${a}`),v??'',t.parent_title??'',n?.reason??'',n?`reason:${n.reason}`:'',a?.label??'',a?'auto_handling':'',t.change?.pending_change??'',t.change?.submitted_change??'',t.change?.batch_id?`batch:${t.change.batch_id}`:'',t.status==='blocked'?'':(t.active_form??''),r?.label??'',r?.summary??'',t.summary??'',...l].map(s=>s.trim()).filter(Boolean));m.push({id:`item:${t.id}`,label:b(t.title||t.id,120),...(f?{description:f}:{}),category,badge:u,icon:'check-square',keywords:[...d],tags:Ge(t,y.viewerHandle),...(y.resolveTaskTarget?{resolveTarget:()=>y.resolveTaskTarget(t.id)}:{}),...(y.onSelectTask?{onSelect:()=>y.onSelectTask(t.id)}:{})})}for(const p of y.proposals??[]){const t=['proposal','attention','needs_you','reason:triage'];if(p.area){const e=o(`area:${p.area}`,fe);if(e)t.push(e)}const e=b([p.area??'',p.rule,`${p.members.length} tasks`].filter(Boolean).join(' \u00b7 '),200);m.push({id:`item:${p.id}`,label:b(p.title||p.id,120),...(e?{description:e}:{}),category:'Triage',badge:'Proposal',icon:'folder',keywords:[p.id,'triage',p.area??'',p.rule,...p.members.map(m=>m.title??m.id)].filter(Boolean),tags:t,...(y.resolveProposalTarget?{resolveTarget:()=>y.resolveProposalTarget(p.id)}:{})})}for(const r of y.triageItems??[]){const e=r.context;const t=e?.headline||r.title||r.id;const n=[e?.kind_label||r.kind,e?.source_label||r.source,e?.rule_label??'',...r.areas,e?.summary||e?.why_it_matters||r.ask].filter(Boolean).join(' \u00b7 ');m.push({id:`item:triage:${r.id}`,label:b(t,120),description:b(n,200),category:'Triage',badge:`P${r.priority}`,icon:'inbox',keywords:[r.id,'triage',r.title,r.kind,r.source,r.author??'',...r.areas,r.ask,e?.kind_label??'',e?.source_label??'',e?.rule_id??'',e?.rule_label??'',e?.why_it_matters??'',e?.scope_label??'',...(e?.file_scopes??[]),...(e?.related_tasks.flatMap(e=>[e.id,e.title??''])??[])].filter(Boolean),tags:['attention','needs_you','reason:triage',...r.areas.map(a=>`area:${a}`)],...(y.resolvePeerTarget?{resolveTarget:()=>y.resolvePeerTarget(`triage:${r.id}`)}:{})})}for(const e of y.inboxItems??[]){m.push({id:`item:inbox:${e.id}`,label:b(e.title||e.id,120),description:b([e.kind,e.requester,e.ask].filter(Boolean).join(' \u00b7 '),200),category:e.reason==='review'?'Review':'Decision',badge:e.reason==='review'?'Review':'Decision',icon:e.reason==='review'?'eye':'alert-circle',keywords:[e.id,e.reason,e.kind,e.requester,e.ask].filter(Boolean),tags:['attention','needs_you',`reason:${e.reason}`],...(y.resolvePeerTarget?{resolveTarget:()=>y.resolvePeerTarget(`inbox:${e.id}`)}:{})})}return m}
+function xr(c,d,h,p={}){let l=null;const r=()=>(l??=re(c));let o=p.attention!==undefined;let u=p.attention??null;const i=()=>{if(!o){o=true;u=se(c,{...(h?{viewerHandle:h}:{}),...(p.nowMs!==undefined?{nowMs:p.nowMs}:{}),...(p.sla?{sla:p.sla}:{})})}return u};const a=(p.batchId!==undefined?p.batchId:c.change?.batch_id)?.trim().toLowerCase()??'';const t=d.scope.trim().toLowerCase();if(t&&t!=='all'){if(t==='waiting:me'){if(!Q(c,h))return false}else if(t.startsWith('area:')){const e=t.slice(5).trim();if(!r().includes(e))return false}else if(t.startsWith('channel:')){const e=t.slice(8).trim();if((c.channel??'').toLowerCase()!==e)return false}else if(t.startsWith('tag:')){const e=t.slice(4).trim();if(!E(c).includes(e))return false}else if(!r().includes(t)){return false}}if(d.filter&&d.filter.trim()){const e=X(d.filter);if(e.needsYou&&i()===null)return false;if(e.reasons.length>0){const a=i();if(!a||!e.reasons.includes(a.reason))return false}if(e.owner&&!Be(c,e.owner,h))return false;if(e.role&&!We(c,e.role))return false;if(e.batch&&a!==e.batch.toLowerCase())return false;if(e.stage&&!gn(c,e.stage,e.stage==='blocked'?i():null))return false}const f=d.q.trim();const e=f?f.split(/\s+/).filter(Boolean):[];const n=d.status.trim().toLowerCase();if(n&&n!=='all'){if(c.status!==n)return false}else if(c.status==='archived'&&!e.some(t=>{const l=t.toLowerCase();return l==='status:archived'||l==='#status:archived'||l==='#archived'})){return false}if(e.length===0)return true;let s=null;for(const n of e){const t=n.toLowerCase();if(t.startsWith('#')){const e=t.slice(1);if(!e)continue;if(ce(e)){if(e.startsWith('waiting:')){if(!Ye(c,e,h))return false;continue}if(s===null)s=Ge(c,h);if(!s.includes(e))return false;continue}}if(t.startsWith('waiting:')){if(!Ye(c,t,h))return false;continue}if(t.startsWith('status:')){if(c.status!==t.slice(7))return false;continue}if(t.startsWith('reason:')){if((i()?.reason??'')!==t.slice(7))return false;continue}if(t.startsWith('owner:')){if(!Be(c,t.slice(6),h))return false;continue}if(t.startsWith('role:')){if(!We(c,t.slice(5)))return false;continue}if(t.startsWith('batch:')){if(a!==t.slice(6))return false;continue}if(t.startsWith('area:')){if(!r().includes(t.slice(5)))return false;continue}if(t.startsWith('channel:')){if((c.channel??'').toLowerCase()!==t.slice(8))return false;continue}const e=[c.id,c.title,c.summary??'',c.owner??'',le(c),c.channel??'',c.active_form??'',c.blocked_reason??'',c.parked_reason??'',c.blocker?.summary??'',c.parent_title??'',c.change?.pending_change??'',c.change?.submitted_change??'',...r(),...E(c)].join('\n').toLowerCase();if(!e.includes(t))return false}return true}
+function yn(n){const e=n.scope.trim().toLowerCase();const t=n.status.trim().toLowerCase();return Boolean((e&&e!=='all')||(t&&t!=='all')||n.q.trim()||(n.filter??'').trim())}
+function jr(r){const t=r.scope.trim().toLowerCase();const n=r.status.trim().toLowerCase();if((t&&t!=='all')||(n&&n!=='all')||r.q.trim())return true;if(!r.filter?.trim())return false;const e=X(r.filter);return Boolean(e.needsYou||e.reasons.length>0||e.owner||e.role||e.batch||e.stage)}
+function qr(r,q='',n=''){const e=r.trim().toLowerCase();if(e==='done'||e==='archived')return true;if(n.trim()&&X(n).stage==='done')return true;const t=q.trim().toLowerCase();if(!t)return false;return t.split(/\s+/).some(e=>e==='status:done'||e==='status:archived'||e==='#done'||e==='#archived'||e==='#status:done'||e==='#status:archived')}
+function zr(e){return yn(e)}
+function c(e){return(typeof e==='string'?e:'').trim().replace(/^@+/,'').trim()}
+function W(e){return t.has(e.trim().toLowerCase())}
+function C(n){const s=c(n);if(!s||nt.test(s))return'';const e=s.replace(/^human:/i,'').trim().replace(/^@+/,'');const t=e.split('@')[0]??'';return t.toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,64)}
 function H(e){const s=c(e);return/^agent:/i.test(s)?c(s.slice(6)):s}
-function B(t){const s=c(t);if(!s||w.test(s))
-return true;const e=H(s);return!e||de.test(e)||w.test(e);}
-function Er(e){const q=encodeURIComponent(e.id);if(e.kind==='human')
-return`/?view=agents&human=${q}`;return e.id?`/?view=agents&agent=${q}`:'/?view=agents'}
-function Tr(e){return e.kind==='human'?Object.freeze({view: 'agents',agent: '',human: e.id,focus: ''}):Object.freeze({view: 'agents',agent: e.id,human: '',focus: ''});}
-function bn(f,u,a){if(u==='role'||u==='external'||u==='system')
-return null;const s=c(f);if(!s||w.test(s))
-return null;const n=C(a?.viewerHandle??'');const t=n&&!W(n)?n:'';const r=(e)=>{const h=C(e);if(!h)
-return e.replace(/^human:/i,'').trim()?null:{kind: 'human',id: t||'owner'};return{kind: 'human',id: W(h)?(t||h):h}};const i=(t)=>{const e=H(t);return!e||B(e)||/^human:/i.test(e)||/\s/.test(e)?null:{kind: 'agent',id: e}};if(/^human:/i.test(s))
-return r(s);if(/^agent:/i.test(s))
-return i(s);if(u==='human')
-return r(s);if(u==='agent')
-return i(s);if(de.test(s)||/\s/.test(s))
-return null;const e=s.toLowerCase();if(W(e))
-return{kind: 'human',id: t||e};if(t&&e===t)
-return{kind: 'human',id: t};if(a?.knownAgents?.has(e))
-return{kind: 'agent',id: s};if(a?.knownHumans?.has(e))
-return{kind: 'human',id: e};const o=a?.lookupKind?.(s);if(o==='agent')
-return{kind: 'agent',id: s};if(o==='human')
-return{kind: 'human',id: e};if(s.includes('@'))
-return r(s);return e==='head'?null:{kind: 'agent',id: s}}
-function wn(e,n){const s=c(e);if(!s)
-return'';const t=bn(s,undefined,n);return t?`${t.kind}:${t.id.toLowerCase()}`:`raw:${s.toLowerCase()}`}
-function y(r){if(!r)
-return'';let n='';for(let i=r.length-1;i>=0;i-=1){const t=r[i];if(typeof t!=='string')
-continue;const e=t.trim();if(!e)
-continue;if(!B(e))
-return e;if(!n)
-n=e}
-return n}
-function v(e,t){if(!e)
-return'';const v=e[t];if(typeof v==='string')
-return v.trim();return Array.isArray(v)?y(v):''}
-function kn(c,h){const e=h?.body??null;const n=c.dispatched_reviewer?.trim()||y(c.dispatched_reviewers)||v(e,'dispatched_reviewer')||v(e,'dispatched_reviewers');const r=c.dispatched_worker?.trim()||y(c.dispatched_workers)||c.dispatched_agent?.trim()||c.dispatched_pm?.trim()||v(e,'dispatched_worker')||v(e,'dispatched_workers')||v(e,'dispatched_agent')||v(e,'dispatched_pm');const i=D(c.status)?'':y(h?.workingOn);const s=c.assignee?.trim()||v(e,'assignee')||y(h?.assignedTo);const o=c.owner?.trim()||v(e,'owner');const u=c.status==='in_review'?[n,i,r,s,o]:[r,i,s,o,n];const l=u.find((c)=>c.length>0&&!B(c))??u.find(Boolean)??'';const a=new Set();const f=[];const t=(t)=>{const e=t?.trim()??'';if(!e)
-return;const k=wn(e);if(!k||a.has(k))
-return;a.add(k);f.push(e);};t(n);for(const r of c.dispatched_reviewers??[])
-t(r);if(e)
-for(const r of m(e['dispatched_reviewers']))
-t(r);for(const r of c.reviewers??[])
-t(r);if(e)
-for(const r of m(e['reviewers']))
-t(r);for(const r of h?.reviewBy??[])
-t(r);return Object.freeze({primary: l,owner: o,worker: r||i,reviewer: n,assignee: s,reviewers: Object.freeze(f)});}
+function B(t){const s=c(t);if(!s||w.test(s))return true;const e=H(s);return!e||de.test(e)||w.test(e)}
+function Er(e){const q=encodeURIComponent(e.id);if(e.kind==='human')return`/?view=agents&human=${q}`;return e.id?`/?view=agents&agent=${q}`:'/?view=agents'}
+function Tr(e){return e.kind==='human'?Object.freeze({view:'agents',agent:'',human:e.id,focus:''}):Object.freeze({view:'agents',agent:e.id,human:'',focus:''})}
+function bn(f,u,a){if(u==='role'||u==='external'||u==='system')return null;const s=c(f);if(!s||w.test(s))return null;const n=C(a?.viewerHandle??'');const t=n&&!W(n)?n:'';const r=e=>{const h=C(e);if(!h)return e.replace(/^human:/i,'').trim()?null:{kind:'human',id:t||'owner'};return{kind:'human',id:W(h)?(t||h):h}};const i=t=>{const e=H(t);return!e||B(e)||/^human:/i.test(e)||/\s/.test(e)?null:{kind:'agent',id:e}};if(/^human:/i.test(s))return r(s);if(/^agent:/i.test(s))return i(s);if(u==='human')return r(s);if(u==='agent')return i(s);if(de.test(s)||/\s/.test(s))return null;const e=s.toLowerCase();if(W(e))return{kind:'human',id:t||e};if(t&&e===t)return{kind:'human',id:t};if(a?.knownAgents?.has(e))return{kind:'agent',id:s};if(a?.knownHumans?.has(e))return{kind:'human',id:e};const o=a?.lookupKind?.(s);if(o==='agent')return{kind:'agent',id:s};if(o==='human')return{kind:'human',id:e};if(s.includes('@'))return r(s);return e==='head'?null:{kind:'agent',id:s}}
+function wn(e,n){const s=c(e);if(!s)return'';const t=bn(s,undefined,n);return t?`${t.kind}:${t.id.toLowerCase()}`:`raw:${s.toLowerCase()}`}
+function y(r){if(!r)return'';let n='';for(let i=r.length-1;i>=0;i-=1){const t=r[i];if(typeof t!=='string')continue;const e=t.trim();if(!e)continue;if(!B(e))return e;if(!n)n=e}return n}
+function v(e,t){if(!e)return'';const v=e[t];if(typeof v==='string')return v.trim();return Array.isArray(v)?y(v):''}
+function kn(c,h){const e=h?.body??null;const n=c.dispatched_reviewer?.trim()||y(c.dispatched_reviewers)||v(e,'dispatched_reviewer')||v(e,'dispatched_reviewers');const r=c.dispatched_worker?.trim()||y(c.dispatched_workers)||c.dispatched_agent?.trim()||c.dispatched_pm?.trim()||v(e,'dispatched_worker')||v(e,'dispatched_workers')||v(e,'dispatched_agent')||v(e,'dispatched_pm');const i=D(c.status)?'':y(h?.workingOn);const s=c.assignee?.trim()||v(e,'assignee')||y(h?.assignedTo);const o=c.owner?.trim()||v(e,'owner');const u=c.status==='in_review'?[n,i,r,s,o]:[r,i,s,o,n];const l=u.find(c=>c.length>0&&!B(c))??u.find(Boolean)??'';const a=new Set();const f=[];const t=t=>{const e=t?.trim()??'';if(!e)return;const k=wn(e);if(!k||a.has(k))return;a.add(k);f.push(e)};t(n);for(const r of c.dispatched_reviewers??[])t(r);if(e)for(const r of m(e.dispatched_reviewers))t(r);for(const r of c.reviewers??[])t(r);if(e)for(const r of m(e.reviewers))t(r);for(const r of h?.reviewBy??[])t(r);return Object.freeze({primary:l,owner:o,worker:r||i,reviewer:n,assignee:s,reviewers:Object.freeze(f)})}
 function le(e,t){return kn(e,t).primary}
-function Nr(u){const i=new Set();const r=new Set();const s=(e,t)=>{if(!e)
-return;const s=c(e);if(!s||w.test(s))
-return;if(/^human:/i.test(s)){const h=C(s);if(h&&!W(h))
-r.add(h);}else if(/^agent:/i.test(s)){const a=H(s).toLowerCase();if(a&&!B(a))
-i.add(a);}else if(t==='human'){const h=C(s);if(h&&!W(h))
-r.add(h);}else if(t==='agent'){const a=H(s).toLowerCase();if(a&&!B(a))
-i.add(a);}};for(const a of u.actors??[]){if(a.deleted)
-continue;const e=Boolean(a.tags?.includes('human'))||/^human:/i.test(a.id);if(e)
-s(a.id,'human');else if(a.tags?.includes('agent')||/^agent:/i.test(a.id))
-s(a.id,'agent');}
-const o=r.size>0?new Set(r):null;const n=(e,t)=>{if(!e)
-return;if(t==='agent'&&o?.has(H(e).toLowerCase()))
-return;s(e,t);};for(const t of u.tasks??[]){n(t.owner);n(t.assignee);n(t.dispatched_worker,'agent');n(t.dispatched_reviewer,'agent');n(t.dispatched_agent,'agent');n(t.dispatched_pm,'agent');for(const r of t.dispatched_workers??[])
-n(r,'agent');for(const r of t.dispatched_reviewers??[])
-n(r,'agent');for(const r of t.reviewers??[])
-n(r);n(t.decision?.requested_by);for(const h of t.decision_history??[])
-n(h.resolved_by);for(const o of t.origins)
-n(o.author);for(const w of[...(t.waiting_on??[]),...(t.descendant_waiting??[])]){const e=F(w);if(e==='human'||e==='agent')
-n(w.target,e);}}
-for(const e of u.timeline??[])
-n(e.actor);return{viewerHandle: u.viewerHandle,knownAgents: i,knownHumans: r,lookupKind: u.lookupKind}}
-function xn(h){const n=h.length;const f=[];let i=0;let l=true;while(i<n){if(l){let e=i;while(e<n&&e-i<3&&h[e]===' ')
-e+=1;const a=h[e];if(a==='`'||a==='~'){let t=e;while(t<n&&h[t]===a)
-t+=1;const u=t-e;if(u>=3){let e=h.indexOf('\n',t);if(e<0)
-e=n;if(a!=='`'||!h.slice(t,e).includes('`')){let s=e<n?e+1:n;let o=n;while(s<n){let e=h.indexOf('\n',s);if(e<0)
-e=n;let t=s;while(t<e&&t-s<3&&h[t]===' ')
-t+=1;let r=t;while(r<e&&h[r]===a)
-r+=1;if(r-t>=u&&h.slice(r,e).trim()===''){o=e<n?e+1:n;break}
-s=e<n?e+1:n}
-for(let k=i;k<o;k+=1)
-f.push(h[k]==='\n'?'\n':' ');i=o;l=true;continue}}}}
-const c=h[i];if(c==='`'){let e=i;while(e<n&&h[e]==='`')
-e+=1;const t=e-i;const r=Ne(h,e,t);if(r>=0){const e=r+t;for(let k=i;k<e;k+=1)
-f.push(h[k]==='\n'?'\n':' ');i=e;l=h[e-1]==='\n';continue}
-for(let k=i;k<e;k+=1)
-f.push(h[k]);i=e;l=false;continue}
-f.push(c);l=c==='\n';i+=1}
-return f.join('');}
-function jn(t,e){let i=e-1;while(i>=0&&!/[\s<>"'`]/.test(t[i]))
-i-=1;if(i+1>=e)
-return false;return ot.test(t.slice(i+1,e));}
-function Rr(u){if(!u.includes('@'))
-return[{kind: 'text',text: u}];const o=u.includes('`')||u.includes('~~~')?xn(u):u;const e=new RegExp(st,'gi');const s=[];let i=0;let m;while((m=e.exec(o))!==null){const t=m.index+(m[1]?.length??0);if(jn(o,t))
-continue;const n=m[2];const e=n.replace(ut,'');if(!e||e.endsWith(':'))
-continue;const r=n.length-e.length;if(t>i)
-s.push({kind: 'text',text: u.slice(i,t)});s.push({kind: 'mention',handle: `@${e}`,target: e});i=m.index+m[0].length-r}
-if(i<u.length)
-s.push({kind: 'text',text: u.slice(i)});return s}
+function Nr(u){const i=new Set();const r=new Set();const s=(e,t)=>{if(!e)return;const s=c(e);if(!s||w.test(s))return;if(/^human:/i.test(s)){const h=C(s);if(h&&!W(h))r.add(h)}else if(/^agent:/i.test(s)){const a=H(s).toLowerCase();if(a&&!B(a))i.add(a)}else if(t==='human'){const h=C(s);if(h&&!W(h))r.add(h)}else if(t==='agent'){const a=H(s).toLowerCase();if(a&&!B(a))i.add(a)}};for(const a of u.actors??[]){if(a.deleted)continue;const e=Boolean(a.tags?.includes('human'))||/^human:/i.test(a.id);if(e)s(a.id,'human');else if(a.tags?.includes('agent')||/^agent:/i.test(a.id))s(a.id,'agent')}const o=r.size>0?new Set(r):null;const n=(e,t)=>{if(!e)return;if(t==='agent'&&o?.has(H(e).toLowerCase()))return;s(e,t)};for(const t of u.tasks??[]){n(t.owner);n(t.assignee);n(t.dispatched_worker,'agent');n(t.dispatched_reviewer,'agent');n(t.dispatched_agent,'agent');n(t.dispatched_pm,'agent');for(const r of t.dispatched_workers??[])n(r,'agent');for(const r of t.dispatched_reviewers??[])n(r,'agent');for(const r of t.reviewers??[])n(r);n(t.decision?.requested_by);for(const h of t.decision_history??[])n(h.resolved_by);for(const o of t.origins)n(o.author);for(const w of[...(t.waiting_on??[]),...(t.descendant_waiting??[])]){const e=F(w);if(e==='human'||e==='agent')n(w.target,e)}}for(const e of u.timeline??[])n(e.actor);return{viewerHandle:u.viewerHandle,knownAgents:i,knownHumans:r,lookupKind:u.lookupKind}}
+function xn(h){const n=h.length;const f=[];let i=0;let l=true;while(i<n){if(l){let e=i;while(e<n&&e-i<3&&h[e]===' ')e+=1;const a=h[e];if(a==='`'||a==='~'){let t=e;while(t<n&&h[t]===a)t+=1;const u=t-e;if(u>=3){let e=h.indexOf('\n',t);if(e<0)e=n;if(a!=='`'||!h.slice(t,e).includes('`')){let s=e<n?e+1:n;let o=n;while(s<n){let e=h.indexOf('\n',s);if(e<0)e=n;let t=s;while(t<e&&t-s<3&&h[t]===' ')t+=1;let r=t;while(r<e&&h[r]===a)r+=1;if(r-t>=u&&h.slice(r,e).trim()===''){o=e<n?e+1:n;break}s=e<n?e+1:n}for(let k=i;k<o;k+=1)f.push(h[k]==='\n'?'\n':' ');i=o;l=true;continue}}}}const c=h[i];if(c==='`'){let e=i;while(e<n&&h[e]==='`')e+=1;const t=e-i;const r=Ne(h,e,t);if(r>=0){const e=r+t;for(let k=i;k<e;k+=1)f.push(h[k]==='\n'?'\n':' ');i=e;l=h[e-1]==='\n';continue}for(let k=i;k<e;k+=1)f.push(h[k]);i=e;l=false;continue}f.push(c);l=c==='\n';i+=1}return f.join('')}
+function jn(t,e){let i=e-1;while(i>=0&&!/[\s<>"'`]/.test(t[i]))i-=1;if(i+1>=e)return false;return ot.test(t.slice(i+1,e))}
+function Rr(u){if(!u.includes('@'))return[{kind:'text',text:u}];const o=u.includes('`')||u.includes('~~~')?xn(u):u;const e=new RegExp(st,'gi');const s=[];let i=0;let m;while((m=e.exec(o))!==null){const t=m.index+(m[1]?.length??0);if(jn(o,t))continue;const n=m[2];const e=n.replace(ut,'');if(!e||e.endsWith(':'))continue;const r=n.length-e.length;if(t>i)s.push({kind:'text',text:u.slice(i,t)});s.push({kind:'mention',handle:`@${e}`,target:e});i=m.index+m[0].length-r}if(i<u.length)s.push({kind:'text',text:u.slice(i)});return s}
 const qn=new Map();
 const s=Object.prototype.hasOwnProperty;
-function q(a,b,e){if(a===b)
-return true;if(!a||!b||a.length!==b.length)
-return false;for(let i=0;i<a.length;i+=1){if(!e(a[i],b[i]))
-return false}
-return true}
-function Ke(a,b){if(a===b)
-return true;if(a.size!==b.size)
-return false;for(const[k,v]of a){if(!b.has(k)||!P(v,b.get(k)))
-return false}
-return true}
-function P(a,b){if(a===b)
-return true;if(typeof a!=='object'||typeof b!=='object'||a===null||b===null){return Number.isNaN(a)&&Number.isNaN(b);}
-if(Array.isArray(a)){if(!Array.isArray(b)||a.length!==b.length)
-return false;for(let i=0;i<a.length;i+=1){if(a[i]!==b[i]&&!P(a[i],b[i]))
-return false}
-return true}
-if(Array.isArray(b))
-return false;const r=a;const n=b;let i=0;for(const k in r){if(!s.call(r,k))
-continue;if(!s.call(n,k))
-return false;const e=r[k],t=n[k];if(e!==t&&!P(e,t))
-return false;i+=1}
-let e=0;for(const k in n){if(s.call(n,k))
-e+=1}
-return i===e}
-function Xe(a,b){return a===b||(a.version===b.version&&a.updated_at===b.updated_at&&a.id===b.id&&a.status===b.status&&P(a,b));}
-function zn(a,b){return a===b||(a.id===b.id&&a.node_version===b.node_version&&a.updated_at===b.updated_at&&P(a,b));}
-function En(a,b){return a===b||(a.id===b.id&&a.updated_at===b.updated_at&&a.expected_revision===b.expected_revision&&P(a,b));}
-function Tn(a,b){return a===b||(a.id===b.id&&a.since_ms===b.since_ms&&P(a,b));}
-function Nn(a,b){return a===b||(a.id===b.id&&a.node_version===b.node_version&&a.updated_ms===b.updated_ms&&P(a,b));}
-function Rn(a,b){return a===b||(a.id===b.id&&a.updated_at===b.updated_at&&P(a,b));}
-function Ir(a,b){return Ke(a,b);}
-function Sr(j,x){const e=j?.snapshot;const t=!e||!q(e.tasks,x.tasks,Xe);const n=!e||!q(e.doneTasks,x.doneTasks,Xe);const r=!e||!q(e.proposals,x.proposals,zn);const i=!e||!q(e.triageItems,x.triageItems,En);const s=!e||!q(e.inboxItems,x.inboxItems,Tn);const o=!e||!q(e.pendingApprovals,x.pendingApprovals,Nn);const u=!e||e.completedWorkstreamCount!==x.completedWorkstreamCount||!q(e.workstreams,x.workstreams,Rn);const a=!e||!Ke(e.pendingById,x.pendingById);const l=t||n||r||i||s||o||u||a;if(j&&!l){return j.changed?Object.freeze({...j,changed: false}):j}
-const f=(j?.rev??0)+1;const c=(j?.tasksRev??0)+(t?1:0);const h=(j?.doneRev??0)+(n?1:0);const p=(j?.proposalsRev??0)+(r?1:0);const d=(j?.triageRev??0)+(i?1:0);const v=(j?.inboxRev??0)+(s?1:0);const m=(j?.approvalsRev??0)+(o?1:0);const g=(j?.workstreamsRev??0)+(u?1:0);const y=(j?.pendingRev??0)+(a?1:0);const b=x.workstreams===undefined?-1:x.workstreams.length;const w=x.completedWorkstreamCount===undefined?-1:x.completedWorkstreamCount;const sig=`r${f}:${x.tasks.length}:${x.doneTasks.length}:${x.proposals.length}:${x.triageItems.length}:${x.inboxItems.length}:${x.pendingApprovals.length}:${b}:${w}:${x.pendingById.size}`;const k=Object.freeze({tasks: x.tasks,doneTasks: x.doneTasks,proposals: x.proposals,triageItems: x.triageItems,inboxItems: x.inboxItems,pendingApprovals: x.pendingApprovals,workstreams: x.workstreams,completedWorkstreamCount: x.completedWorkstreamCount,pendingById: x.pendingById.size>0?new Map(x.pendingById):qn});return Object.freeze({rev: f,sig,changed: true,tasksRev: c,doneRev: h,proposalsRev: p,triageRev: d,inboxRev: v,approvalsRev: m,workstreamsRev: g,pendingRev: y,snapshot: k});}
+function q(a,b,e){if(a===b)return true;if(!a||!b||a.length!==b.length)return false;for(let i=0;i<a.length;i+=1){if(!e(a[i],b[i]))return false}return true}
+function Ke(a,b){if(a===b)return true;if(a.size!==b.size)return false;for(const[k,v]of a){if(!b.has(k)||!P(v,b.get(k)))return false}return true}
+function P(a,b){if(a===b)return true;if(typeof a!=='object'||typeof b!=='object'||a===null||b===null){return Number.isNaN(a)&&Number.isNaN(b)}if(Array.isArray(a)){if(!Array.isArray(b)||a.length!==b.length)return false;for(let i=0;i<a.length;i+=1){if(a[i]!==b[i]&&!P(a[i],b[i]))return false}return true}if(Array.isArray(b))return false;const r=a;const n=b;let i=0;for(const k in r){if(!s.call(r,k))continue;if(!s.call(n,k))return false;const e=r[k],t=n[k];if(e!==t&&!P(e,t))return false;i+=1}let e=0;for(const k in n){if(s.call(n,k))e+=1}return i===e}
+function Xe(a,b){return a===b||(a.version===b.version&&a.updated_at===b.updated_at&&a.id===b.id&&a.status===b.status&&P(a,b))}
+function zn(a,b){return a===b||(a.id===b.id&&a.node_version===b.node_version&&a.updated_at===b.updated_at&&P(a,b))}
+function En(a,b){return a===b||(a.id===b.id&&a.updated_at===b.updated_at&&a.expected_revision===b.expected_revision&&P(a,b))}
+function Tn(a,b){return a===b||(a.id===b.id&&a.since_ms===b.since_ms&&P(a,b))}
+function Nn(a,b){return a===b||(a.id===b.id&&a.node_version===b.node_version&&a.updated_ms===b.updated_ms&&P(a,b))}
+function Rn(a,b){return a===b||(a.id===b.id&&a.updated_at===b.updated_at&&P(a,b))}
+function Ir(a,b){return Ke(a,b)}
+function Sr(j,x){const e=j?.snapshot;const t=!e||!q(e.tasks,x.tasks,Xe);const n=!e||!q(e.doneTasks,x.doneTasks,Xe);const r=!e||!q(e.proposals,x.proposals,zn);const i=!e||!q(e.triageItems,x.triageItems,En);const s=!e||!q(e.inboxItems,x.inboxItems,Tn);const o=!e||!q(e.pendingApprovals,x.pendingApprovals,Nn);const u=!e||e.completedWorkstreamCount!==x.completedWorkstreamCount||!q(e.workstreams,x.workstreams,Rn);const a=!e||!Ke(e.pendingById,x.pendingById);const l=t||n||r||i||s||o||u||a;if(j&&!l){return j.changed?Object.freeze({...j,changed:false}):j}const f=(j?.rev??0)+1;const c=(j?.tasksRev??0)+(t?1:0);const h=(j?.doneRev??0)+(n?1:0);const p=(j?.proposalsRev??0)+(r?1:0);const d=(j?.triageRev??0)+(i?1:0);const v=(j?.inboxRev??0)+(s?1:0);const m=(j?.approvalsRev??0)+(o?1:0);const g=(j?.workstreamsRev??0)+(u?1:0);const y=(j?.pendingRev??0)+(a?1:0);const b=x.workstreams===undefined?-1:x.workstreams.length;const w=x.completedWorkstreamCount===undefined?-1:x.completedWorkstreamCount;const sig=`r${f}:${x.tasks.length}:${x.doneTasks.length}:${x.proposals.length}:${x.triageItems.length}:${x.inboxItems.length}:${x.pendingApprovals.length}:${b}:${w}:${x.pendingById.size}`;const k=Object.freeze({tasks:x.tasks,doneTasks:x.doneTasks,proposals:x.proposals,triageItems:x.triageItems,inboxItems:x.inboxItems,pendingApprovals:x.pendingApprovals,workstreams:x.workstreams,completedWorkstreamCount:x.completedWorkstreamCount,pendingById:x.pendingById.size>0?new Map(x.pendingById):qn});return Object.freeze({rev:f,sig,changed:true,tasksRev:c,doneRev:h,proposalsRev:p,triageRev:d,inboxRev:v,approvalsRev:m,workstreamsRev:g,pendingRev:y,snapshot:k})}
 export{he as TASKS_LIST_PATH,In as TASKS_PIPELINE_PATH,Sn as TASKS_PIPELINE_CONTROL_PATH,On as TASKS_PROPOSAL_RESOLVE_PREFIX,Un as TASKS_INBOX_PREFIX,pe as TASKS_TOOL_ACCESS_KIND,An as TASKS_TOOL_ACCESS_SYNC_EVENT,Fn as TASKS_TRIAGE_SYNC_EVENT,Qe as TASKS_DEFAULT_APPROVAL_TTL_SECS,Ze as TASKS_MAX_NET_APPROVAL_TTL_SECS,Ln as TASKS_SHELL_NET_SCOPE_NOTE,_e as DEFAULT_TASK_DEFER_MS,$e as TASK_NUDGE_COOLDOWN_MS,Cn as DONE_WINDOW_30M_MS,Hn as DONE_WINDOW_24H_MS,Pn as DONE_WINDOW_WEEK_MS,Dn as PIPELINE_WINDOWS,et as PIPELINE_STAGE_IDS,S as ATTENTION_REASONS,tt as DEFAULT_TASK_SLA,K as normalizeAttentionReason,V as normalizeTaskStatus,me as normalizeBlockedKind,ge as normalizeTaskResolutionBadge,Vn as taskResolutionLabel,Mn as doneTaskResolutionKind,ee as normalizeTaskRefId,D as isTerminalStatus,ye as normalizeDefaultTabSetting,be as normalizeTaskTabParam,dt as normalizePipelineWindow,vt as normalizePipelineStageParam,Gn as isPipelineDrawerFocus,we as isBatchFocus,Yn as parseBatchFocusId,Bn as resolveInitialTasksTab,X as parseTaskFilterTokens,mt as serializeTaskFilterTokens,Wn as parseTasksBoardParams,Kn as buildTasksListUrl,Xn as buildTasksMutationUrl,F as resolveWaitingEntryKind,Jn as WORKBENCH_TASK_TARGET_EVENT,bt as matchRecommendedOptionIndex,Qn as resolveTaskDecisionCard,wt as resolveTaskDiscussionThreadId,Zn as partitionTaskOrigins,_n as scopeTaskThreadMessages,$n as parseNeedsYouCounts,er as parseStageCounts,Et as parseMergeTrainSummary,Nt as isSafeTriageHttpsUrl,tr as escapeTaskApprovalText,Ut as isNetTaskApproval,nr as formatTaskApprovalTtl,rr as taskApprovalSubject,ir as isApprovalOnlyAttention,At as parseTaskPendingApproval,J as parseTaskRow,sr as parseTaskDetailResponse,or as taskNudgeCooldownUntil,ne as normalizeTaskMarkdown,ur as hasTaskBlockMarkdown,ar as normalizeTaskInlineMarkdown,fr as formatTaskMarkdownList,Jt as parseTaskProposal,lr as parseTasksListResponse,M as isContainerTask,re as extractTaskAreas,Qt as primaryAreaOfTask,G as isViewerHumanTarget,Zt as canonicalWaitTarget,cr as viewerWaitTargetsOf,Ie as hasHumanWaiting,Se as hasOtherHumanWaiting,ie as isParkedTask,Q as isWaitingOnYouTask,_t as isBlockedEscalationTask,Z as formatTaskCompactDuration,Fe as resolveTaskAutoHandling,se as resolveTaskAttention,hr as computeTransitiveUnblocksMap,pr as buildTaskIndex,dr as formatTasksBlocked,tn as formatBlockedByTasks,vr as formatUnblocksTasks,$ as summarizeTaskErrorLine,nn as parseTaskBlocker,rn as resolveTaskBlocker,dn as resolveTaskStallDiagnosis,mr as resolveTaskAutoHandlingDiagnosis,gr as resolveTaskSubtitle,yr as startOfLocalDayMs,vn as unresolvedPrereqsOf,br as ancestorTrailOf,wr as TASK_SEARCH_TAGS,Ge as collectTaskSearchTags,mn as collectTaskActors,Be as matchesTaskOwner,We as matchesTaskRole,gn as matchesTaskStage,kr as buildTaskSearchItems,xr as matchesTaskFilter,yn as hasActiveBoardFilter,jr as hasNarrowingTaskFilter,qr as needsTerminalTaskFetch,zr as hasActiveTaskViewFilter,W as isGenericHumanHandle,C as normalizeHumanHandle,H as stripAgentPrincipal,B as isSyntheticTaskPrincipal,Er as taskProfileHref,Tr as taskProfileRoute,bn as resolveTaskProfileTarget,wn as taskPrincipalKey,kn as resolveTaskPrincipals,le as resolveTaskAssignee,Nr as collectTaskProfileContext,Rr as splitTaskMentionSpans,P as sameTaskValue,Xe as sameTaskRow,zn as sameTaskProposal,En as sameTaskTriageItem,Tn as sameTaskInboxItem,Nn as sameTaskPendingApproval,Rn as sameWorkstreamView,Ir as sameTaskPrincipalsMap,Sr as diffTasksBoardRevision};

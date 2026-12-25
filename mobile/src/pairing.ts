@@ -5,14 +5,18 @@
 import {
   type DiscoveryHandshake,
   type NormalizedServerUrl,
+  isValidBasePath,
   isValidInstanceId,
   normalizeServerUrl,
+  scrubPairingSecrets,
 } from './discovery.js';
 
 export const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 export const SHORT_CODE_LENGTH = 8;
 export const MAX_PAIRING_URI_LENGTH = 4_096;
 export const MAX_DEVICE_LABEL_LENGTH = 64;
+/** Default pairing-code lifetime in milliseconds (mirrors `DEFAULT_PAIR_TTL_SECS` in `ui/src/device_auth.rs`). */
+export const DEFAULT_PAIR_TTL_MS = 300_000;
 
 export type PairingCodeKind = 'short_code' | 'qr_secret';
 
@@ -135,7 +139,106 @@ export function normalizeDeviceLabel(raw: string): string {
   return cleaned || 'Phone';
 }
 
-/** Parse and strictly validate `impromptu://pair?v=1&url=...&code=...(&iid=...)`. */
+const NATIVE_PAIR_CANDIDATE_RE = /^impromptu:\/\/pair(?:\/)?(?:\?|$)/i;
+const WEB_PAIR_CANDIDATE_RE = /^https?:\/\/[^\s?#]+\/pair\/*[?#]/i;
+const QUERY_CODE_PARAM_RE = /[?&]code(?:=|$|&)/i;
+const INVALID_FRAGMENT_CODE_CHAR_RE = /[&#?=%+]/;
+
+/** True when pasted text looks like a native `impromptu://pair` or unified `http(s)://.../pair` pairing link. */
+export function isPairingUriCandidate(raw: string): boolean {
+  const trimmed = raw.trim();
+  return NATIVE_PAIR_CANDIDATE_RE.test(trimmed) || WEB_PAIR_CANDIDATE_RE.test(trimmed);
+}
+
+function parseWebPairingUri(trimmed: string): ParsePairingUriResult {
+  if (trimmed.includes('\\')) {
+    return { ok: false, error: 'Pairing link must not contain backslashes.' };
+  }
+  const schemeEnd = trimmed.indexOf('://');
+  const scheme = trimmed.slice(0, schemeEnd).toLowerCase();
+  const afterScheme = trimmed.slice(schemeEnd + 3);
+  const authEnd = afterScheme.search(/[/?#]/);
+  const rawAuthority = authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
+  const rawRest = authEnd === -1 ? '' : afterScheme.slice(authEnd);
+
+  if (!rawAuthority) {
+    return { ok: false, error: 'Pairing link is missing a hostname.' };
+  }
+  if (rawAuthority.includes('@')) {
+    return { ok: false, error: 'Pairing link must not contain embedded credentials.' };
+  }
+
+  const hashIdx = rawRest.indexOf('#');
+  const beforeHash = hashIdx === -1 ? rawRest : rawRest.slice(0, hashIdx);
+  const rawFragment = hashIdx === -1 ? null : rawRest.slice(hashIdx + 1);
+
+  if (beforeHash.includes('?')) {
+    return {
+      ok: false,
+      error: QUERY_CODE_PARAM_RE.test(beforeHash)
+        ? 'Pairing code must not appear in the URL query string. Request a fresh pairing link.'
+        : 'Pairing link must not include query parameters.',
+    };
+  }
+
+  const cleanPath = beforeHash.length > 1 && beforeHash.endsWith('/') ? beforeHash.slice(0, -1) : beforeHash;
+  if (!cleanPath || !isValidBasePath(cleanPath)) {
+    return { ok: false, error: 'Pairing link path is invalid.' };
+  }
+  if (cleanPath !== '/pair' && !cleanPath.endsWith('/pair')) {
+    return { ok: false, error: 'Pairing link must target a /pair URL path.' };
+  }
+  const basePath = cleanPath === '/pair' ? '' : cleanPath.slice(0, -'/pair'.length);
+
+  const normUrl = normalizeServerUrl(`${scheme}://${rawAuthority}${basePath}`, {
+    requireExplicitScheme: true,
+  });
+  if (!normUrl.ok) {
+    return {
+      ok: false,
+      error: scrubPairingSecrets(normUrl.error),
+      ...(normUrl.tailscaleHint !== undefined ? { tailscaleHint: normUrl.tailscaleHint } : {}),
+    };
+  }
+  if (normUrl.value.scheme === 'http' && normUrl.value.hostKind !== 'loopback') {
+    return { ok: false, error: 'HTTPS is required for web pairing links outside loopback.' };
+  }
+
+  if (rawFragment === null || !rawFragment) {
+    return { ok: false, error: 'Pairing link is missing its pairing code fragment.' };
+  }
+  if (!rawFragment.startsWith('code=')) {
+    return { ok: false, error: 'Pairing link has a malformed pairing code fragment.' };
+  }
+  const rawCode = rawFragment.slice('code='.length);
+  if (!rawCode) {
+    return { ok: false, error: 'Pairing link is missing its pairing code.' };
+  }
+  if (INVALID_FRAGMENT_CODE_CHAR_RE.test(rawCode)) {
+    return { ok: false, error: 'Pairing link has a malformed pairing code fragment.' };
+  }
+  const parsedCode = parsePairingCode(rawCode);
+  if (!parsedCode) {
+    return { ok: false, error: 'Pairing link contains an invalid pairing code.' };
+  }
+
+  return {
+    ok: true,
+    value: Object.freeze({
+      v: 1,
+      url: normUrl.value,
+      code: parsedCode.code,
+      codeKind: parsedCode.codeKind,
+      expectedInstanceId: null,
+    }),
+  };
+}
+
+/**
+ * Parse and strictly validate either `impromptu://pair?v=1&url=...&code=...(&iid=...)`
+ * or unified `https://<host>[:port][<base_path>]/pair#code=<secret>` (`http://` loopback only).
+ * Never echoes pairing secrets, fragments, or embedded credentials in error text.
+ */
 export function parsePairingUri(raw: string): ParsePairingUriResult {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -147,8 +250,11 @@ export function parsePairingUri(raw: string): ParsePairingUriResult {
   if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
     return { ok: false, error: 'Pairing URI must not contain whitespace or control characters.' };
   }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return parseWebPairingUri(trimmed);
+  }
   if (!/^impromptu:\/\/pair(?:\/)?\?/i.test(trimmed)) {
-    return { ok: false, error: 'Pairing URI must start with impromptu://pair?.' };
+    return { ok: false, error: 'Pairing link must start with impromptu://pair? or an HTTPS /pair URL.' };
   }
   if (trimmed.includes('#')) {
     return { ok: false, error: 'Pairing URI must not contain a fragment.' };
@@ -186,9 +292,10 @@ export function parsePairingUri(raw: string): ParsePairingUriResult {
   }
   const normUrl = normalizeServerUrl(rawUrl, { requireExplicitScheme: true });
   if (!normUrl.ok) {
+    const rawCodeParam = params.get('code');
     return {
       ok: false,
-      error: normUrl.error,
+      error: scrubPairingSecrets(normUrl.error, rawCodeParam ? [rawCodeParam] : []),
       ...(normUrl.tailscaleHint !== undefined ? { tailscaleHint: normUrl.tailscaleHint } : {}),
     };
   }

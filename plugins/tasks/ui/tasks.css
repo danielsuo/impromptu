@@ -28,6 +28,20 @@
     overflow: clip;
   }
 
+  html[data-imp-host='ios'] [data-slot='main'] .imp-tasks-shell {
+    padding-block-start: 0;
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] .imp-tasks-main:has(> .imp-tasks-filter-bar:not([hidden])) {
+    padding-block-start: var(--imp-reserve-top, 0px);
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] .imp-tasks-main:not(:has(> .imp-tasks-filter-bar:not([hidden]))) > .imp-tasks-scroll,
+  html[data-imp-host='ios'] [data-slot='main'] .imp-tasks-detail {
+    padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px));
+    scroll-padding-block-start: var(--imp-reserve-top, 0px);
+  }
+
   .imp-tasks-filter-bar {
     flex: 0 0 auto;
     display: flex;

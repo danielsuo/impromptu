@@ -257,10 +257,11 @@ export class ImpOmnibox extends HTMLElement {
   }
   private _bindGlobal(sig: AbortSignal): void {
     const doc = this.ownerDocument;
-    registerEscapePreemptor(() => !this._composing && !isElementInert(this) && (this._isSearch() && this._modalOpen.peek() ? (this._setModal(false), true) : this._popOpen.peek() ? (this._dismissPopup(true), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(true), true) : false), sig);
+    const otherEsc = (): boolean => { const o = doc.activeElement?.closest?.('[data-imp-esc]'); return Boolean(o && !o.contains(this)); };
+    registerEscapePreemptor(() => !this._composing && !isElementInert(this) && !otherEsc() && (this._isSearch() && this._modalOpen.peek() ? (this._setModal(false), true) : this._popOpen.peek() ? (this._dismissPopup(true), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(true), true) : false), sig);
     doc.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeComposing(ev, this._composing)) return;
-      if (ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && this._popOpen.peek() && !isElementInert(this)) {
+      if (ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && this._popOpen.peek() && !isElementInert(this) && !otherEsc()) {
         ev.preventDefault(); ev.stopPropagation(); if (this._isSearch()) this._setModal(false); else this._dismissPopup(true); return;
       }
       const stroke = eventToStroke(ev), mac = detectPlatform() === 'mac';

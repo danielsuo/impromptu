@@ -4,152 +4,43 @@ import {effect,signal as e,untrack as S} from '@imp/core/reactive.js';
 import {isGenericHumanHandle as n,normalizeUserHandle as i,stripAgentPrincipal as O} from './tokens.js';
 const ve='swarm_wake';
 const B=120;
-const Z=30_000;
+const Z=30000;
 const W=16;
 const U=16;
 const l='ephemeral_for:';
 const o='fork_of:';
 const _=new Set(['error','denied','preempted','aborted']);
 const A=new Set(['agent','unix','http','https','ws','wss','ui','human','store']);
-const C=Object.freeze({looking: 'looking',thinking: 'thinking',working: 'working',reviewing: 'reviewing'});
-const L=Object.freeze({activeTurn: 'active_turn',activeThread: 'active_thread',activeNode: 'active_node',activeNodes: 'active_nodes',activePhase: 'active_phase',activeTurnStartedMs: 'active_turn_started_ms',activeSinceMs: 'active_since_ms',activeWakeSeq: 'active_wake_seq',consumedWakeSeq: 'consumed_wake_seq',forkConsumedSeqs: 'fork_consumed_seqs',lastTurnDoneMs: 'last_turn_done_ms',lastTurnMs: 'last_turn_ms',activeTool: 'active_tool',forkOf: 'fork_of',forkOriginThread: 'fork_origin_thread',forkOriginNode: 'fork_origin_node',lastTurnStatus: 'last_turn_status'});
+const C=Object.freeze({looking:'looking',thinking:'thinking',working:'working',reviewing:'reviewing'});
+const L=Object.freeze({activeTurn:'active_turn',activeThread:'active_thread',activeNode:'active_node',activeNodes:'active_nodes',activePhase:'active_phase',activeTurnStartedMs:'active_turn_started_ms',activeSinceMs:'active_since_ms',activeWakeSeq:'active_wake_seq',consumedWakeSeq:'consumed_wake_seq',forkConsumedSeqs:'fork_consumed_seqs',lastTurnDoneMs:'last_turn_done_ms',lastTurnMs:'last_turn_ms',activeTool:'active_tool',forkOf:'fork_of',forkOriginThread:'fork_origin_thread',forkOriginNode:'fork_origin_node',lastTurnStatus:'last_turn_status'});
 const $=new Set(['offline','stopped','exited','dead']);
 const ee=new Set(['replies_to','reply_to','parent','']);
 const te=['reply_to','replyTo','parent_id','parentId'];
 function g(v){return v!==null&&typeof v==='object'&&!Array.isArray(v)?v:null}
-function H(v){if(typeof v!=='string')
-return null;const s=v.trim();return s.length>0?s:null}
+function H(v){if(typeof v!=='string')return null;const s=v.trim();return s.length>0?s:null}
 function D(v){return typeof v==='number'&&Number.isFinite(v)?v:null}
 function G(v){const n=D(v);return n!==null&&n>0?Math.floor(n):0}
-function F(n,e,t){if(e&&t in e&&e[t]!==undefined&&e[t]!==null)
-return e[t];return n[t]}
-function M(e){return O(e);}
-function ne(e){if(typeof e!=='string')
-return null;switch(e.trim()){case C.looking:return C.looking;case C.thinking:return C.thinking;case C.working:return C.working;case C.reviewing:return C.reviewing;default:return null}}
-function P(t){const s=H(t);if(!s)
-return null;const e=(s.startsWith('node:')?s.slice('node:'.length):s).trim();if(!e||e==='human'||e.startsWith('human:')||e.startsWith('agent:')||e.startsWith('role:')||e.startsWith('supervisor:')||e.startsWith('state:')||e.startsWith('trace:')||e.startsWith('channel:')){return null}
-return e}
-function K(r,i,s,o,u,t){const n=`role:${t}`;for(const t of r.tags){if(t.trim().toLowerCase()===n)
-return true}
-for(const e of[s?.['role'],o?.['role'],i['role']]){const r=H(e);if(r&&r.toLowerCase()===t)
-return true}
-const e=u.toLowerCase();return e===t||e.startsWith(`${t}-`);}
-function re(s,o,t,u){const n=[];const r=new Set();const i=(t)=>{const e=P(t);if(e&&!r.has(e)){r.add(e);n.push(e);}};const e=(e)=>{if(!Array.isArray(e))
-return;for(const t of e){if(typeof t==='string'){const e=t.trim();if(e.startsWith(l)){i(e.slice(l.length));}}}};e(s.tags);e(t?.['tags']);e(u?.['tags']);i(F(o,t,'ephemeral_for'));return n}
-function ie(e,i){const n=[];const t=(t)=>{if(n.length>=U)
-return;const e=P(t);if(e&&!n.includes(e))
-n.push(e);};const r=F(e,i,L.activeNodes);if(Array.isArray(r)){for(const e of r)
-t(e);}
-t(F(e,i,L.activeNode));return n}
-function c(e){if(e===C.working)
-return 0;if(e===C.reviewing)
-return 1;if(e===C.thinking)
-return 2;return 3}
-function se(r){for(const t of r.tags){const s=t.trim();if(s.startsWith(o)){const h=M(s.slice(o.length));if(h)
-return h}}
-const e=g(r.body);const n=e?g(e['meta']):null;const t=H(n?.[L.forkOf]);return t?(M(t)||null):null}
-function h(t){const s=H(t);if(!s)
-return false;const i=s.indexOf('://');if(i<=0)
-return false;const e=s.slice(0,i).toLowerCase();return!A.has(e)&&s.length>i+3}
-function oe(s,o,i,r,u){if(i?.['manually_stopped']===true||!r)
-return false;const n=i?.['paged_out']===true||u==='paged_out'||s.tags.some((t)=>t.trim().toLowerCase()==='paged_out');if(!n)
-return false;const t=o['endpoints'];if(Array.isArray(t)){const e=t.find((e)=>H(e)!==null);if(e!==undefined&&!h(e))
-return false}
-if(r['target']!==undefined&&r['target']!==null)
-return h(r['target']);const e=(k)=>Array.isArray(r[k])&&r[k].some((v)=>H(v)!==null);return Boolean(H(r['role'])||H(r['model'])||H(r['command'])||e('cmd')||e('args')||g(r['inproc']));}
-function X(c,p,h){if(c.deleted)
-return null;const o=c.tags.includes('agent');if((c.id.startsWith('human:')||c.tags.includes('human'))&&!o)
-return null;if(!c.id.startsWith('agent:')&&!o&&!c.tags.includes('actor'))
-return null;const e=g(c.body)??{};const t=g(e['meta']);const r=g(e['spec']);const i=(H(F(e,t,'status'))??'').toLowerCase();const u=c.tags.includes('retired')||e['retired']===true||t?.['retired']===true||H(t?.['lifecycle'])==='retired'||i==='retired';if(u)
-return{online: false,wakeable: false,heartbeatExpiryMs: 0,body: e,meta: t,spec: r};const a=c.tags.includes('offline')||e['offline']===true||t?.['offline']===true||$.has(i);const n=D(F(e,t,'heartbeat_ms'))??D(F(e,t,'heartbeatMs'))??c.updated_at;const f=n>0?(p<=n?0:Math.floor((p-n)/1000)):h+1;const s=!a&&n>0&&f<=h;const l=s||oe(c,e,t,r,i);return{online: s,wakeable: l,heartbeatExpiryMs: s?n+(h+1)*1000:Number.POSITIVE_INFINITY,body: e,meta: t,spec: r}}
+function F(n,e,t){if(e&&t in e&&e[t]!==undefined&&e[t]!==null)return e[t];return n[t]}
+function M(e){return O(e)}
+function ne(e){if(typeof e!=='string')return null;switch(e.trim()){case C.looking:return C.looking;case C.thinking:return C.thinking;case C.working:return C.working;case C.reviewing:return C.reviewing;default:return null}}
+function P(t){const s=H(t);if(!s)return null;const e=(s.startsWith('node:')?s.slice('node:'.length):s).trim();if(!e||e==='human'||e.startsWith('human:')||e.startsWith('agent:')||e.startsWith('role:')||e.startsWith('supervisor:')||e.startsWith('state:')||e.startsWith('trace:')||e.startsWith('channel:')){return null}return e}
+function K(r,i,s,o,u,t){const n=`role:${t}`;for(const t of r.tags){if(t.trim().toLowerCase()===n)return true}for(const e of[s?.role,o?.role,i.role]){const r=H(e);if(r&&r.toLowerCase()===t)return true}const e=u.toLowerCase();return e===t||e.startsWith(`${t}-`)}
+function re(s,o,t,u){const n=[];const r=new Set();const i=t=>{const e=P(t);if(e&&!r.has(e)){r.add(e);n.push(e)}};const e=e=>{if(!Array.isArray(e))return;for(const t of e){if(typeof t==='string'){const e=t.trim();if(e.startsWith(l)){i(e.slice(l.length))}}}};e(s.tags);e(t?.tags);e(u?.tags);i(F(o,t,'ephemeral_for'));return n}
+function ie(e,i){const n=[];const t=t=>{if(n.length>=U)return;const e=P(t);if(e&&!n.includes(e))n.push(e)};const r=F(e,i,L.activeNodes);if(Array.isArray(r)){for(const e of r)t(e)}t(F(e,i,L.activeNode));return n}
+function c(e){if(e===C.working)return 0;if(e===C.reviewing)return 1;if(e===C.thinking)return 2;return 3}
+function se(r){for(const t of r.tags){const s=t.trim();if(s.startsWith(o)){const h=M(s.slice(o.length));if(h)return h}}const e=g(r.body);const n=e?g(e.meta):null;const t=H(n?.[L.forkOf]);return t?(M(t)||null):null}
+function h(t){const s=H(t);if(!s)return false;const i=s.indexOf('://');if(i<=0)return false;const e=s.slice(0,i).toLowerCase();return!A.has(e)&&s.length>i+3}
+function oe(s,o,i,r,u){if(i?.manually_stopped===true||!r)return false;const n=i?.paged_out===true||u==='paged_out'||s.tags.some(t=>t.trim().toLowerCase()==='paged_out');if(!n)return false;const t=o.endpoints;if(Array.isArray(t)){const e=t.find(e=>H(e)!==null);if(e!==undefined&&!h(e))return false}if(r.target!==undefined&&r.target!==null)return h(r.target);const e=k=>Array.isArray(r[k])&&r[k].some(v=>H(v)!==null);return Boolean(H(r.role)||H(r.model)||H(r.command)||e('cmd')||e('args')||g(r.inproc))}
+function X(c,p,h){if(c.deleted)return null;const o=c.tags.includes('agent');if((c.id.startsWith('human:')||c.tags.includes('human'))&&!o)return null;if(!c.id.startsWith('agent:')&&!o&&!c.tags.includes('actor'))return null;const e=g(c.body)??{};const t=g(e.meta);const r=g(e.spec);const i=(H(F(e,t,'status'))??'').toLowerCase();const u=c.tags.includes('retired')||e.retired===true||t?.retired===true||H(t?.lifecycle)==='retired'||i==='retired';if(u)return{online:false,wakeable:false,heartbeatExpiryMs:0,body:e,meta:t,spec:r};const a=c.tags.includes('offline')||e.offline===true||t?.offline===true||$.has(i);const n=D(F(e,t,'heartbeat_ms'))??D(F(e,t,'heartbeatMs'))??c.updated_at;const f=n>0?(p<=n?0:Math.floor((p-n)/1000)):h+1;const s=!a&&n>0&&f<=h;const l=s||oe(c,e,t,r,i);return{online:s,wakeable:l,heartbeatExpiryMs:s?n+(h+1)*1000:Number.POSITIVE_INFINITY,body:e,meta:t,spec:r}}
 function me(e,t,n=B){return X(e,t,Math.max(0,Math.floor(n)))?.wakeable===true}
-function ue(a,b){const e=a.startedMs>0?a.startedMs:Number.MAX_SAFE_INTEGER;const t=b.startedMs>0?b.startedMs:Number.MAX_SAFE_INTEGER;if(e!==t)
-return e-t;return a.handle<b.handle?-1:(a.handle>b.handle?1:0);}
-function V(s,o,i){let t=s.get(o);if(!t){t=new Map();s.set(o,t);}
-const e=t.get(i.handle);if(!e){t.set(i.handle,i);return}
-const n=c(i.phase)<c(e.phase)?i.phase:e.phase;const r=i.startedMs>0&&(e.startedMs<=0||i.startedMs<e.startedMs)?i.startedMs:e.startedMs;if(n!==e.phase||r!==e.startedMs){t.set(i.handle,{handle: e.handle,phase: n,startedMs: r});}}
-function J(e,o){const s=new Map();for(const[n,i]of e){const r=[...i.values()].sort(ue);if(r.length===0)
-continue;const e=o?.get(n)?.agents[0];if(e){const n=M(e);const t=r.findIndex((e)=>e.handle===n);if(t>0){const[e]=r.splice(t,1);if(e)
-r.unshift(e);}}
-const t=r[0];s.set(n,{phase: t.phase,agents: r.map((e)=>e.handle)});}
-return s}
-function ae(t,e,n){if(t<=0)
-return e;if(t>n&&e>0&&e<=n)
-return e;return t}
-function ge(m){const{actors: e,wakeNodes: s,messagesById: E,lookupNode: l,nowMs: p}=m;const A=Math.max(0,Math.floor(m.staleAfterSecs??B));const d=Math.max(0,m.pendingWakeTtlMs??Z);if(e.length===0||E.size===0){return{byThread: new Map(),byMessage: new Map(),nextExpiryMs: null,unresolvedRefs: [],activeTurnsByThread: new Map(),startedMsByThread: new Map()}}
-let f=null;let a=null;if(m.edges&&m.edges.length>0){for(const e of m.edges){const t=e.kind.trim();if(t==='working_on'){const t=P(e.dst);if(t){if(!f)
-f=new Map();f.set(e.src,t);}}else if(ee.has(t)&&e.dst.startsWith('node:')){const t=P(e.dst);if(t&&t!==e.src){if(!a)
-a=new Map();if(!a.has(e.src))
-a.set(e.src,t);}}}}
-const u=new Map();const c=new Set();const I=(e)=>{const n=l?.(e);return n!==undefined&&n.deleted!==true};const h=(t)=>{const e=t.rootId??t.replyTo??t.id;let n=e;const r=new Set([t.id]);for(let e=0;e<W;e++){if(!n||r.has(n))
-break;r.add(n);const e=E.get(n);const t=e?(e.rootId??e.replyTo??null):(a?.get(n)??null);if(!t||t===n)
-break;n=t}
-return n||t.id};const z=(n)=>{const i=P(n);if(!i)
-return null;const e=u.get(i);if(e!==undefined)
-return e;const t=E.get(i);if(t){const e={messageId: t.id,rootId: h(t)};u.set(i,e);return e}
-const o=new Set([i]);let s=i;for(let e=0;e<W;e++){const e=l?.(s);let t=null;if(!e){const e=a?.get(s);if(e&&e!==s){t=e}else{c.add(s);u.set(i,null);return null}}else{if(e.deleted===true){u.set(i,null);return null}
-if(e.tags?.includes('branch')){const e={messageId: s,rootId: s};u.set(i,e);return e}
-const b=g(e.body);if(b){const e=P(b['thread_id']??b['threadId']);for(const k of te){const e=P(b[k]);if(e&&e!==s){t=e;break}}
-if(!t&&e&&e!==s)
-t=e;if(!t&&!e){const e=P(b['node_id']);if(e&&e!==s)
-t=e}}
-if(!t){const e=a?.get(s);if(e&&e!==s)
-t=e}}
-if(!t||o.has(t))
-break;const n=E.get(t);if(n){const e={messageId: n.id,rootId: h(n)};u.set(i,e);return e}
-const r=u.get(t);if(r!==undefined){u.set(i,r);return r}
-o.add(t);s=t}
-u.set(i,null);return null};const v=new Map();const o=new Map();const T=new Map();const N=new Map();const R=new Map();const r=new Map();let t=null;const S=(e)=>{if(!Number.isFinite(e))
-return;if(t===null||e<t)
-t=e};const O=(n,t)=>{if(t<=0)
-return;const e=r.get(n);if(e===undefined||t<e)
-r.set(n,t);};const U=(r,n,i,s)=>{const e=`agent:${r}`;const t=o.get(e)??[];t.push({originNode: P(n?.[L.forkOriginNode]),originThread: P(n?.[L.forkOriginThread]),consumedSeq: i,doneMs: s});o.set(e,t);};for(const q of e){const t=X(q,p,A);if(!t)
-continue;const{online: s,wakeable: u,heartbeatExpiryMs: x,body: g,meta: m,spec: e}=t;const b=M(q.id);if(!b)
-continue;const y=se(q);const w=G(F(g,m,L.consumedWakeSeq));const k=D(F(g,m,L.lastTurnDoneMs))??0;const n=F(g,m,L.activeTurn)===true||F(g,m,'activeTurn')===true;if(y&&!n){const e=H(m?.[L.lastTurnStatus]);const n=e!==null&&_.has(e);const r=k>0||e==='completed';const t=Math.max(k,D(m?.['retired_at_ms'])??0);if(!n&&r&&(w>0||t>0)){U(y,m,w,t);}}
-if(!u)
-continue;const handle=y&&m?.['fork_read_only']===true?y:b;const r=`agent:${b}`;const j=K(q,g,m,e,b,'reviewer')||(y!==null&&K(q,g,m,e,y,'reviewer'));const i=new Set();const o=F(g,m,L.forkConsumedSeqs);if(Array.isArray(o)){for(const s of o){const n=G(s);if(n>0)
-i.add(n);}}
-if(s&&n){const p=ie(g,m);const c=[];for(const t of p){const e=z(t);if(e)
-c.push(e);}
-const h=z(F(g,m,L.activeThread));const d=P(f?.get(q.id)??f?.get(r)??F(g,m,'working_on'));const v=re(q,g,m,e);let l=null;if(c.length===0){l=h??z(d);if(!l){for(const e of v){l=z(e);if(l)
-break}}
-if(!l&&y){l=z(m?.[L.forkOriginNode])??z(m?.[L.forkOriginThread]);}}
-if(c.length>0||l){const u=ne(F(g,m,L.activePhase));const t=H(F(g,m,L.activeTool));const phase=u??(t?(j?C.reviewing:C.working):C.looking);const n=D(F(g,m,L.activeTurnStartedMs))??D(F(g,m,L.lastTurnMs))??q.updated_at;const e=D(F(g,m,L.activeSinceMs));const s=e!==null&&e>0?(n>0?Math.min(e,n):e):n;const r={handle,phase,startedMs: s};const i=new Set();const o=[];if(l){i.add(l.rootId);V(T,l.rootId,r);const e=p.length>0&&p.every((e)=>!I(e));if(!e){V(N,l.messageId,r);o.push(l.messageId);}}else{if(h&&!c.some((t)=>t.rootId===h.rootId)){i.add(h.rootId);V(T,h.rootId,r);}
-for(const t of c){i.add(t.rootId);V(T,t.rootId,r);V(N,t.messageId,r);o.push(t.messageId);}}
-const a=d??v[0]??p.find((r)=>!E.has(r))??null;const f={actorId: b,handle,phase,isReviewer: j,startedMs: s,turnStartedMs: n,activeTool: t,taskId: a,exclusiveThread: i.size===1,messageIds: o};for(const t of i){O(t,s);const e=R.get(t)??[];e.push(f);R.set(t,e);}
-if(y){const e=Math.max(w,G(F(g,m,L.activeWakeSeq)));const t=Math.max(k,n,s);if(e>0||t>0)
-U(y,m,e,t);}
-S(x);}}
-v.set(r,{handle,consumedWakeSeq: w,forkConsumedSeqs: i,lastTurnDoneMs: k,heartbeatExpiryMs: x});}
-if(v.size>0&&d>0){for(const h of s){if(h.deleted)
-continue;const t=g(h.body);if(!t)
-continue;const e=H(t['target']);if(!e)
-continue;const n=e.startsWith('agent:')?e:`agent:${e}`;const l=v.get(n);if(!l)
-continue;const c=o.get(n);const r=t['wakes'];if(!Array.isArray(r))
-continue;for(const f of r){const w=g(f);if(!w)
-continue;const a=D(w['at_ms'])??0;const e=ae(a,h.updated_at,p);if(e<=0)
-continue;if(e<=p&&p-e>d)
-continue;const t=G(w['source_seq']);if(t>0&&(t<=l.consumedWakeSeq||l.forkConsumedSeqs.has(t)))
-continue;if(t===0&&l.lastTurnDoneMs>0&&e<=l.lastTurnDoneMs)
-continue;const n=P(w['node_id']);const i=z(n);const s=z(w['thread_id']);const r=s?.rootId??i?.rootId??null;if(!r)
-continue;if(c?.some((f)=>(f.originNode?f.originNode===n:f.originThread===r)&&((t>0&&f.consumedSeq>0&&t<=f.consumedSeq)||(t===0&&f.doneMs>0&&e<=f.doneMs)))){continue}
-const o={handle: l.handle,phase: C.looking,startedMs: e};V(T,r,o);O(r,e);const u=i?.messageId??((!n||I(n))?(s?.messageId??null):null);if(u)
-V(N,u,o);S(Math.min(e+d+1,l.heartbeatExpiryMs));}}}
-const n=J(T,m.previousByThread);const i=J(N,m.previousByMessage);return{byThread: n,byMessage: i,nextExpiryMs: n.size>0||i.size>0?t:null,unresolvedRefs: [...c],activeTurnsByThread: R,startedMsByThread: r}}
-function ye(e){for(const n of e){if(n.deleted)
-continue;const e=g(n.body);if(!e)
-continue;const t=g(e['meta']);if(F(e,t,L.activeTurn)===true||F(e,t,'activeTurn')===true){return true}}
-return false}
-function be(a,b){if(a===b)
-return true;if(!a||!b)
-return false;if(a.phase!==b.phase||a.agents.length!==b.agents.length)
-return false;for(let i=0;i<a.agents.length;i++){if(a.agents[i]!==b.agents[i])
-return false}
-return true}
-function we(o){if(!o||o.agents.length===0)
-return null;const t=[];const n=new Set();for(const e of o.agents){const h=M(e);if(h&&!n.has(h)){n.add(h);t.push(h);}}
-const e=t[0];if(!e)
-return null;const r=t.length-1;const i=r>0?`@${e} +${r} ${o.phase}…`:`@${e} ${o.phase}…`;const s=`${t.map((h)=>`@${h}`).join(', ')} ${o.phase}…`;return{text: i,label: s,phase: o.phase,count: t.length}}
+function ue(a,b){const e=a.startedMs>0?a.startedMs:Number.MAX_SAFE_INTEGER;const t=b.startedMs>0?b.startedMs:Number.MAX_SAFE_INTEGER;if(e!==t)return e-t;return a.handle<b.handle?-1:(a.handle>b.handle?1:0)}
+function V(s,o,i){let t=s.get(o);if(!t){t=new Map();s.set(o,t)}const e=t.get(i.handle);if(!e){t.set(i.handle,i);return}const n=c(i.phase)<c(e.phase)?i.phase:e.phase;const r=i.startedMs>0&&(e.startedMs<=0||i.startedMs<e.startedMs)?i.startedMs:e.startedMs;if(n!==e.phase||r!==e.startedMs){t.set(i.handle,{handle:e.handle,phase:n,startedMs:r})}}
+function J(e,o){const s=new Map();for(const[n,i]of e){const r=[...i.values()].sort(ue);if(r.length===0)continue;const e=o?.get(n)?.agents[0];if(e){const n=M(e);const t=r.findIndex(e=>e.handle===n);if(t>0){const[e]=r.splice(t,1);if(e)r.unshift(e)}}const t=r[0];s.set(n,{phase:t.phase,agents:r.map(e=>e.handle)})}return s}
+function ae(t,e,n){if(t<=0)return e;if(t>n&&e>0&&e<=n)return e;return t}
+function ge(m){const{actors:e,wakeNodes:s,messagesById:E,lookupNode:l,nowMs:p}=m;const A=Math.max(0,Math.floor(m.staleAfterSecs??B));const d=Math.max(0,m.pendingWakeTtlMs??Z);if(e.length===0||E.size===0){return{byThread:new Map(),byMessage:new Map(),nextExpiryMs:null,unresolvedRefs:[],activeTurnsByThread:new Map(),startedMsByThread:new Map()}}let f=null;let a=null;if(m.edges&&m.edges.length>0){for(const e of m.edges){const t=e.kind.trim();if(t==='working_on'){const t=P(e.dst);if(t){if(!f)f=new Map();f.set(e.src,t)}}else if(ee.has(t)&&e.dst.startsWith('node:')){const t=P(e.dst);if(t&&t!==e.src){if(!a)a=new Map();if(!a.has(e.src))a.set(e.src,t)}}}}const u=new Map();const c=new Set();const I=e=>{const n=l?.(e);return n!==undefined&&n.deleted!==true};const h=t=>{const e=t.rootId??t.replyTo??t.id;let n=e;const r=new Set([t.id]);for(let e=0;e<W;e++){if(!n||r.has(n))break;r.add(n);const e=E.get(n);const t=e?(e.rootId??e.replyTo??null):(a?.get(n)??null);if(!t||t===n)break;n=t}return n||t.id};const z=n=>{const i=P(n);if(!i)return null;const e=u.get(i);if(e!==undefined)return e;const t=E.get(i);if(t){const e={messageId:t.id,rootId:h(t)};u.set(i,e);return e}const o=new Set([i]);let s=i;for(let e=0;e<W;e++){const e=l?.(s);let t=null;if(!e){const e=a?.get(s);if(e&&e!==s){t=e}else{c.add(s);u.set(i,null);return null}}else{if(e.deleted===true){u.set(i,null);return null}if(e.tags?.includes('branch')){const e={messageId:s,rootId:s};u.set(i,e);return e}const b=g(e.body);if(b){const e=P(b.thread_id??b.threadId);for(const k of te){const e=P(b[k]);if(e&&e!==s){t=e;break}}if(!t&&e&&e!==s)t=e;if(!t&&!e){const e=P(b.node_id);if(e&&e!==s)t=e}}if(!t){const e=a?.get(s);if(e&&e!==s)t=e}}if(!t||o.has(t))break;const n=E.get(t);if(n){const e={messageId:n.id,rootId:h(n)};u.set(i,e);return e}const r=u.get(t);if(r!==undefined){u.set(i,r);return r}o.add(t);s=t}u.set(i,null);return null};const v=new Map();const o=new Map();const T=new Map();const N=new Map();const R=new Map();const r=new Map();let t=null;const S=e=>{if(!Number.isFinite(e))return;if(t===null||e<t)t=e};const O=(n,t)=>{if(t<=0)return;const e=r.get(n);if(e===undefined||t<e)r.set(n,t)};const U=(r,n,i,s)=>{const e=`agent:${r}`;const t=o.get(e)??[];t.push({originNode:P(n?.[L.forkOriginNode]),originThread:P(n?.[L.forkOriginThread]),consumedSeq:i,doneMs:s});o.set(e,t)};for(const q of e){const t=X(q,p,A);if(!t)continue;const{online:s,wakeable:u,heartbeatExpiryMs:x,body:g,meta:m,spec:e}=t;const b=M(q.id);if(!b)continue;const y=se(q);const w=G(F(g,m,L.consumedWakeSeq));const k=D(F(g,m,L.lastTurnDoneMs))??0;const n=F(g,m,L.activeTurn)===true||F(g,m,'activeTurn')===true;if(y&&!n){const e=H(m?.[L.lastTurnStatus]);const n=e!==null&&_.has(e);const r=k>0||e==='completed';const t=Math.max(k,D(m?.retired_at_ms)??0);if(!n&&r&&(w>0||t>0)){U(y,m,w,t)}}if(!u)continue;const handle=y&&m?.fork_read_only===true?y:b;const r=`agent:${b}`;const j=K(q,g,m,e,b,'reviewer')||(y!==null&&K(q,g,m,e,y,'reviewer'));const i=new Set();const o=F(g,m,L.forkConsumedSeqs);if(Array.isArray(o)){for(const s of o){const n=G(s);if(n>0)i.add(n)}}if(s&&n){const p=ie(g,m);const c=[];for(const t of p){const e=z(t);if(e)c.push(e)}const h=z(F(g,m,L.activeThread));const d=P(f?.get(q.id)??f?.get(r)??F(g,m,'working_on'));const v=re(q,g,m,e);let l=null;if(c.length===0){l=h??z(d);if(!l){for(const e of v){l=z(e);if(l)break}}if(!l&&y){l=z(m?.[L.forkOriginNode])??z(m?.[L.forkOriginThread])}}if(c.length>0||l){const u=ne(F(g,m,L.activePhase));const t=H(F(g,m,L.activeTool));const phase=u??(t?(j?C.reviewing:C.working):C.looking);const n=D(F(g,m,L.activeTurnStartedMs))??D(F(g,m,L.lastTurnMs))??q.updated_at;const e=D(F(g,m,L.activeSinceMs));const s=e!==null&&e>0?(n>0?Math.min(e,n):e):n;const r={handle,phase,startedMs:s};const i=new Set();const o=[];if(l){i.add(l.rootId);V(T,l.rootId,r);const e=p.length>0&&p.every(e=>!I(e));if(!e){V(N,l.messageId,r);o.push(l.messageId)}}else{if(h&&!c.some(t=>t.rootId===h.rootId)){i.add(h.rootId);V(T,h.rootId,r)}for(const t of c){i.add(t.rootId);V(T,t.rootId,r);V(N,t.messageId,r);o.push(t.messageId)}}const a=d??v[0]??p.find(r=>!E.has(r))??null;const f={actorId:b,handle,phase,isReviewer:j,startedMs:s,turnStartedMs:n,activeTool:t,taskId:a,exclusiveThread:i.size===1,messageIds:o};for(const t of i){O(t,s);const e=R.get(t)??[];e.push(f);R.set(t,e)}if(y){const e=Math.max(w,G(F(g,m,L.activeWakeSeq)));const t=Math.max(k,n,s);if(e>0||t>0)U(y,m,e,t)}S(x)}}v.set(r,{handle,consumedWakeSeq:w,forkConsumedSeqs:i,lastTurnDoneMs:k,heartbeatExpiryMs:x})}if(v.size>0&&d>0){for(const h of s){if(h.deleted)continue;const t=g(h.body);if(!t)continue;const e=H(t.target);if(!e)continue;const n=e.startsWith('agent:')?e:`agent:${e}`;const l=v.get(n);if(!l)continue;const c=o.get(n);const r=t.wakes;if(!Array.isArray(r))continue;for(const f of r){const w=g(f);if(!w)continue;const a=D(w.at_ms)??0;const e=ae(a,h.updated_at,p);if(e<=0)continue;if(e<=p&&p-e>d)continue;const t=G(w.source_seq);if(t>0&&(t<=l.consumedWakeSeq||l.forkConsumedSeqs.has(t)))continue;if(t===0&&l.lastTurnDoneMs>0&&e<=l.lastTurnDoneMs)continue;const n=P(w.node_id);const i=z(n);const s=z(w.thread_id);const r=s?.rootId??i?.rootId??null;if(!r)continue;if(c?.some(f=>(f.originNode?f.originNode===n:f.originThread===r)&&((t>0&&f.consumedSeq>0&&t<=f.consumedSeq)||(t===0&&f.doneMs>0&&e<=f.doneMs)))){continue}const o={handle:l.handle,phase:C.looking,startedMs:e};V(T,r,o);O(r,e);const u=i?.messageId??((!n||I(n))?(s?.messageId??null):null);if(u)V(N,u,o);S(Math.min(e+d+1,l.heartbeatExpiryMs))}}}const n=J(T,m.previousByThread);const i=J(N,m.previousByMessage);return{byThread:n,byMessage:i,nextExpiryMs:n.size>0||i.size>0?t:null,unresolvedRefs:[...c],activeTurnsByThread:R,startedMsByThread:r}}
+function ye(e){for(const n of e){if(n.deleted)continue;const e=g(n.body);if(!e)continue;const t=g(e.meta);if(F(e,t,L.activeTurn)===true||F(e,t,'activeTurn')===true){return true}}return false}
+function be(a,b){if(a===b)return true;if(!a||!b)return false;if(a.phase!==b.phase||a.agents.length!==b.agents.length)return false;for(let i=0;i<a.agents.length;i++){if(a.agents[i]!==b.agents[i])return false}return true}
+function we(o){if(!o||o.agents.length===0)return null;const t=[];const n=new Set();for(const e of o.agents){const h=M(e);if(h&&!n.has(h)){n.add(h);t.push(h)}}const e=t[0];if(!e)return null;const r=t.length-1;const i=r>0?`@${e} +${r} ${o.phase}…`:`@${e} ${o.phase}…`;const s=`${t.map(h=>`@${h}`).join(', ')} ${o.phase}…`;return{text:i,label:s,phase:o.phase,count:t.length}}
 const ke='swarm.thread.read';
 const p=512;
 const u=32;
@@ -157,146 +48,32 @@ const j=1e11;
 const d=256;
 const b='\0';
 const fe=new Set(['__proto__','constructor','prototype']);
-const v=(k)=>k.length>0&&!fe.has(k);
-const y=(v)=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
-const s=(v)=>typeof v==='object'&&v!==null&&!Array.isArray(v);
-const f=(m)=>!m.pending&&m.status!=='failed'&&y(m.seq);
-function N(n){if(!Array.isArray(n)||n.length===0)
-return undefined;const t=[];for(const e of n){if(typeof e!=='string'||!e||t.includes(e))
-continue;t.push(e);if(t.length>=u)
-break}
-return t.length>0?t:undefined}
-function a(s,e,t){if(t||(e&&e.length>u))
-return{s,f: true};if(e&&e.length>0)
-return{s,h: e};return{s}}
-function le(e){if(!s(e)||!y(e['s']))
-return null;if(e['f']===true)
-return{s: e['s'],f: true};const h=N(e['h']);return h?{s: e['s'],h}:{s: e['s']}}
-function m(e){return a(e.b,e.bh,e.bf===true);}
-function Y(a,b){if(a.s!==b.s||Boolean(a.f)!==Boolean(b.f))
-return false;const e=a.h??[];const t=b.h??[];if(e.length!==t.length)
-return false;for(let i=0;i<e.length;i++)
-if(e[i]!==t[i])
-return false;return true}
-function q(n,r){if(n.s<r.s)
-return true;if(n.s>r.s)
-return false;if(r.f)
-return true;if(n.f)
-return false;const e=n.h;if(!e||e.length===0)
-return true;const t=r.h;if(!t||t.length===0)
-return false;for(let i=0;i<e.length;i++)
-if(!t.includes(e[i]))
-return false;return true}
-function x(a,b){if(a.s>b.s)
-return a;if(b.s>a.s)
-return b;if(a.f||b.f)
-return{s: a.s,f: true};const e=a.h??[];const n=b.h??[];if(n.length===0)
-return a;if(e.length===0)
-return b;const t=e.slice();for(let i=0;i<n.length;i++){const e=n[i];if(!t.includes(e)){t.push(e);if(t.length>u)
-return{s: a.s,f: true}}}
-return t.length===e.length?a:{s: a.s,h: t}}
-function z(r,i){let s=r?r.s:-1;let t=Boolean(r?.f);let e=r?.h?r.h.slice():null;let n=false;for(const m of i){if(!f(m))
-continue;if(m.seq>s){s=m.seq;t=!m.id;e=m.id?[m.id]:null;n=true}else if(m.seq===s&&!t){if(!m.id){t=true;e=null;n=true}else{if(!e)
-e=[];if(!e.includes(m.id)){e.push(m.id);n=true;if(e.length>u){t=true;e=null}}}}}
-if(s<0)
-return r;if(!n&&r)
-return r;return a(s,e??undefined,t);}
-function E(r,o,i){const s=y(r)?r:0;const e=[];let n=false;for(const m of o){if(!f(m)||m.seq!==s||!m.id||e.includes(m.id))
-continue;e.push(m.id);if(e.length>u){n=true;break}}
-const t=a(s,e,n);return i?.length?(z(t,i)??t):t}
-function w(n,o,u,s,a){let r=o;const i=[];for(const[e,t]of u){if(!v(e)||q(t,r))
-continue;i.push([e,t]);}
-if(i.length>p){i.sort((a,b)=>a[1].s-b[1].s||a[0].localeCompare(b[0]));const e=i.length-p;const t=i[e-1][1].s;r=x(r,{s: t,f: true});i.splice(0,e);}
-const t={};for(const[n,e]of i){if(!q(e,r))
-t[n]=e}
-let c;if(s){const n=[];for(const[e,t]of s){if(v(e)&&!q(t,r))
-n.push([e,t]);}
-if(n.length>d){n.sort((a,b)=>a[1].s-b[1].s||a[0].localeCompare(b[0]));n.splice(0,n.length-d);}
-if(n.length>0){c={};for(const[e,t]of n)
-c[e]=t}}
-const e=a?.trim();return{v: 1,sid: n||'default',...(e?{uid: e}:{}),b: r.s,...(r.f?{bf: true}:(r.h&&r.h.length>0?{bh: r.h}:{})),t,...(c?{c}:{})}}
-function t(a,b){const e=a?Object.keys(a):[];const t=b?Object.keys(b):[];if(e.length!==t.length)
-return false;for(let i=0;i<e.length;i++){const k=e[i];if(!Object.prototype.hasOwnProperty.call(b,k)||!Y(a[k],b[k]))
-return false}
-return true}
-function T(a,b){if(a===b)
-return true;if(!a||!b||a.sid!==b.sid||(a.uid??'')!==(b.uid??''))
-return false;return Y(m(a),m(b))&&t(a.t,b.t)&&t(a.c,b.c);}
-function k(a,b){const t=new Map();if(a)
-for(const k of Object.keys(a))
-if(v(k))
-t.set(k,a[k]);if(b)
-for(const k of Object.keys(b)){if(!v(k))
-continue;const e=t.get(k);t.set(k,e?x(e,b[k]):b[k]);}
-return t}
-function ce(a,b){if(a.sid!==b.sid||(a.uid&&b.uid&&a.uid!==b.uid))
-return b;const e=x(m(a),m(b));return w(a.sid,e,k(a.t,b.t),k(a.c,b.c),b.uid??a.uid);}
-function r(t){const e={};for(const k of Object.keys(t)){if(!v(k))
-continue;const c=t[k];e[k]=c.f?{s: c.s,f: true}:(c.h?.length?{s: c.s,h: [...c.h]}:{s: c.s});}
-return e}
-function he(t){if(!t)
-return null;const e={v: 1,sid: t.sid,b: t.b,t: r(t.t)};if(t.uid)
-e['uid']=t.uid;if(t.bf)
-e['bf']=true;else if(t.bh?.length)
-e['bh']=[...t.bh];if(t.c)
-e['c']=r(t.c);return e}
-function R(n){const t=[];if(s(n)){for(const k of Object.keys(n)){if(!v(k))
-continue;const e=le(n[k]);if(e)
-t.push([k,e]);}}
-return t}
-function pe(r){if(!s(r)||r['v']!==1||!y(r['b']))
-return null;const e=typeof r['sid']==='string'&&r['sid'].trim()?r['sid'].trim():'default';const t=typeof r['uid']==='string'&&r['uid'].trim()?r['uid'].trim():undefined;const n=r['bf']===true?a(r['b'],undefined,true):a(r['b'],N(r['bh']),false);return w(e,n,R(r['t']),R(r['c']),t);}
-function Q(e,t){if(e.authorKind==='agent'||e.authorKind==='system')
-return false;const a=e.author.trim().toLowerCase();if(!a||a.startsWith('agent:')||a.startsWith('system:')||a.startsWith('role:'))
-return false;if(a===t||n(a))
-return true;if(a.startsWith('human:')){const h=i(a);return h===t||n(h);}
-return false}
-function xe(t,n,r){if(!n||!f(t))
-return false;if(t.seq<n.s)
-return false;if(t.seq===n.s&&(n.f||(n.h?.includes(t.id)??false)))
-return false;const e=i(r)||'user';return!Q(t,e);}
-function je(o,s,r){if(!s||o.length===0)
-return 0;const n=i(r)||'user';let t=0;let e=null;for(let i=0;i<o.length;i++){const r=o[i];if(!f(r)||r.seq<s.s)
-continue;if(r.seq===s.s&&(s.f||(s.h?.includes(r.id)??false)))
-continue;if(Q(r,n))
-continue;if(o.length>1&&r.id){if(!e)
-e=new Set();if(e.has(r.id))
-continue;e.add(r.id);}
-t++}
-return t}
-function de(){const c=e(null);const r=e('');const o=new Set();const l=new Map();let i=null;let p=false;let s=false;const u=(t,n)=>{if(o.size===0)
-return;const e=he(t);s=true;try{for(const s of o){if(s===n)
-continue;try{s.value=e}catch{}}}finally{s=false}};const d=(e)=>{if(l.size===0)
-return e;const s=k(e.t);const o=k(e.c);for(const[k,i]of l){const e=k.startsWith(b);const t=e?o:s;const n=e?k.slice(1):k;const r=t.get(n);t.set(n,r?x(r,i):i);}
-l.clear();return w(e.sid,m(e),s,o,e.uid);};const h=(t,n=true,r)=>{const e=c.peek();if(T(e,t))
-return false;c.value=t;if(n)
-u(t,r);return true};const f=(e,k)=>e&&v(k)&&Object.prototype.hasOwnProperty.call(e,k)?e[k]:undefined;const a=(s,u,o,a)=>{const t=u.trim();const n=a?.trim()??'';let e=s?m(s):(y(o)?{s: o,f: true}:null);const r=s?f(s.c,n):(v(n)?l.get(b+n):undefined);if(r)
-e=e?x(e,r):r;const i=s?f(s.t,t):(v(t)?l.get(t):undefined);if(i)
-e=e?x(e,i):i;return e};const n=(u,o,s)=>{const r=u.trim();if(!v(r)||o.length===0)
-return false;const e=c.peek();if(!e){const n=s?b+r:r;const e=l.get(n)??null;const t=z(e,o);if(!t||(e&&Y(e,t)))
-return false;l.set(n,t);return true}
-const i=a(e,s?'':r,null,s?r:undefined);const t=z(i,o);if(!t||q(t,i))
-return false;const n=k(s?e.c:e.t);n.set(r,t);return h(w(e.sid,m(e),s?Object.entries(e.t):n,s?n:(e.c?Object.entries(e.c):undefined),e.uid),true);};return{state: c,pinnedThread: r,bind(i,e){if(e.aborted)
-return;o.add(i);e.addEventListener('abort',()=>{o.delete(i);},{once: true});let t=false;effect(()=>{const e=i.value;if(s)
-return;S(()=>{const n=pe(e);const r=c.peek();if(n){const e=d(r?ce(r,n):n);const t=h(e,false);if(t||!T(e,n)){u(e,T(e,n)?i:undefined);}}else if(!t&&r!==null){u(r);}else if(t&&e===null&&(r!==null||l.size>0)){p=false;l.clear();h(null,false);}
-t=true});},{signal: e,lane: 'P0'});},seed(f){if(!f.complete)
-return false;const u=f.storeId.trim()||'default';const o=f.storeUid?.trim()||undefined;const a=f.partial===true;const s=y(f.headSeq)?f.headSeq:0;const i=c.peek();if(i!==null){const e=s>0&&i.b>0&&(i.b>=j)!==(s>=j);const n=Boolean(o&&i.uid&&i.uid!==o);const r=!a&&!p&&i.b>s;if(!a)
-p=true;if(i.sid!==u||n||e||r){if(i.sid!==u||n)
-l.clear();const e=E(s,f.messagesById.values(),f.headMarkers);return h(d(w(u,e,[],undefined,o)),true);}
-const t=i.uid??o;if(l.size>0||t!==i.uid){const e=t&&t!==i.uid?{...i,uid: t}:i;return h(d(e),true);}
-return false}
-if(!a)
-p=true;const e=f.watermark;const t=y(e)&&(s===0||((a||e<=s)&&(e===0||(e>=j)===(s>=j))));const n=t?({s: e,f: true}):E(s,f.messagesById.values(),f.headMarkers);return h(d(w(u,n,[],undefined,o)),true);},cursorFor(e,t,n){return a(c.peek(),e,t,n);},channelFloor(n){const e=n.trim();const t=c.peek();return(t?f(t.c,e):(v(e)?l.get(b+e):undefined))??null},markThreadRead: (e,t)=>n(e,t,false),markChannelRead: (e,t)=>n(e,t,true),mergeFloors(f){const r=f.storeId.trim()||'default';const t=f.storeUid?.trim()||undefined;const e=c.peek();if(e&&(e.sid!==r||(t&&e.uid&&e.uid!==t)))
-return false;if(!e&&!y(f.initBase)){let r=false;const e=(e,n)=>{if(!e)
-return;for(const[k,s]of e){const e=k.trim();if(!v(e)||!y(s)||s<=0)
-continue;const t=n+e;if(s>(l.get(t)?.s??-1)){l.set(t,{s,f: true});r=true}}};e(f.threads,'');e(f.channels,b);return r}
-const n=e??d(w(r,{s: f.initBase,f: true},[],undefined,t));const i=k(n.t);const s=k(n.c);let o=e===null;const u=(e,t)=>{if(!e)
-return;for(const[k,s]of e){const e=k.trim();if(!v(e)||!y(s)||s<=n.b)
-continue;if(s>(t.get(e)?.s??n.b)){t.set(e,{s,f: true});o=true}}};u(f.threads,i);u(f.channels,s);const a=n.uid??t;if(!o&&a===n.uid&&l.size===0)
-return false;return h(d(w(n.sid,m(n),i,s,a)),true);},markAllRead(s,o,u){const e=c.peek();const n=(u?.trim()||e?.sid||'default');const r=E(o,s.values());const t=Boolean(e&&e.sid===n);const i=t?x(m(e),r):r;l.clear();p=true;h(w(n,i,t?Object.entries(e.t):[],t&&e.c?Object.entries(e.c):undefined,t?e.uid:undefined),true);return e},restore(e){l.clear();p=e!==null;h(e,true);},setPinnedOpen(t,n){const e=n.trim();if(e){i=t;if(r.peek()!==e)
-r.value=e}else if(i===t||i===null){i=null;if(r.peek()!=='')
-r.value=''}},isPinnedOpen(t){const e=t.trim();return e.length>0&&r.peek()===e}}}
+const v=k=>k.length>0&&!fe.has(k);
+const y=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
+const s=v=>typeof v==='object'&&v!==null&&!Array.isArray(v);
+const f=m=>!m.pending&&m.status!=='failed'&&y(m.seq);
+function N(n){if(!Array.isArray(n)||n.length===0)return undefined;const t=[];for(const e of n){if(typeof e!=='string'||!e||t.includes(e))continue;t.push(e);if(t.length>=u)break}return t.length>0?t:undefined}
+function a(s,e,t){if(t||(e&&e.length>u))return{s,f:true};if(e&&e.length>0)return{s,h:e};return{s}}
+function le(e){if(!s(e)||!y(e.s))return null;if(e.f===true)return{s:e.s,f:true};const h=N(e.h);return h?{s:e.s,h}:{s:e.s}}
+function m(e){return a(e.b,e.bh,e.bf===true)}
+function Y(a,b){if(a.s!==b.s||Boolean(a.f)!==Boolean(b.f))return false;const e=a.h??[];const t=b.h??[];if(e.length!==t.length)return false;for(let i=0;i<e.length;i++)if(e[i]!==t[i])return false;return true}
+function q(n,r){if(n.s<r.s)return true;if(n.s>r.s)return false;if(r.f)return true;if(n.f)return false;const e=n.h;if(!e||e.length===0)return true;const t=r.h;if(!t||t.length===0)return false;for(let i=0;i<e.length;i++)if(!t.includes(e[i]))return false;return true}
+function x(a,b){if(a.s>b.s)return a;if(b.s>a.s)return b;if(a.f||b.f)return{s:a.s,f:true};const e=a.h??[];const n=b.h??[];if(n.length===0)return a;if(e.length===0)return b;const t=e.slice();for(let i=0;i<n.length;i++){const e=n[i];if(!t.includes(e)){t.push(e);if(t.length>u)return{s:a.s,f:true}}}return t.length===e.length?a:{s:a.s,h:t}}
+function z(r,i){let s=r?r.s:-1;let t=Boolean(r?.f);let e=r?.h?r.h.slice():null;let n=false;for(const m of i){if(!f(m))continue;if(m.seq>s){s=m.seq;t=!m.id;e=m.id?[m.id]:null;n=true}else if(m.seq===s&&!t){if(!m.id){t=true;e=null;n=true}else{if(!e)e=[];if(!e.includes(m.id)){e.push(m.id);n=true;if(e.length>u){t=true;e=null}}}}}if(s<0)return r;if(!n&&r)return r;return a(s,e??undefined,t)}
+function E(r,o,i){const s=y(r)?r:0;const e=[];let n=false;for(const m of o){if(!f(m)||m.seq!==s||!m.id||e.includes(m.id))continue;e.push(m.id);if(e.length>u){n=true;break}}const t=a(s,e,n);return i?.length?(z(t,i)??t):t}
+function w(n,o,u,s,a){let r=o;const i=[];for(const[e,t]of u){if(!v(e)||q(t,r))continue;i.push([e,t])}if(i.length>p){i.sort((a,b)=>a[1].s-b[1].s||a[0].localeCompare(b[0]));const e=i.length-p;const t=i[e-1][1].s;r=x(r,{s:t,f:true});i.splice(0,e)}const t={};for(const[n,e]of i){if(!q(e,r))t[n]=e}let c;if(s){const n=[];for(const[e,t]of s){if(v(e)&&!q(t,r))n.push([e,t])}if(n.length>d){n.sort((a,b)=>a[1].s-b[1].s||a[0].localeCompare(b[0]));n.splice(0,n.length-d)}if(n.length>0){c={};for(const[e,t]of n)c[e]=t}}const e=a?.trim();return{v:1,sid:n||'default',...(e?{uid:e}:{}),b:r.s,...(r.f?{bf:true}:(r.h&&r.h.length>0?{bh:r.h}:{})),t,...(c?{c}:{})}}
+function t(a,b){const e=a?Object.keys(a):[];const t=b?Object.keys(b):[];if(e.length!==t.length)return false;for(let i=0;i<e.length;i++){const k=e[i];if(!Object.prototype.hasOwnProperty.call(b,k)||!Y(a[k],b[k]))return false}return true}
+function T(a,b){if(a===b)return true;if(!a||!b||a.sid!==b.sid||(a.uid??'')!==(b.uid??''))return false;return Y(m(a),m(b))&&t(a.t,b.t)&&t(a.c,b.c)}
+function k(a,b){const t=new Map();if(a)for(const k of Object.keys(a))if(v(k))t.set(k,a[k]);if(b)for(const k of Object.keys(b)){if(!v(k))continue;const e=t.get(k);t.set(k,e?x(e,b[k]):b[k])}return t}
+function ce(a,b){if(a.sid!==b.sid||(a.uid&&b.uid&&a.uid!==b.uid))return b;const e=x(m(a),m(b));return w(a.sid,e,k(a.t,b.t),k(a.c,b.c),b.uid??a.uid)}
+function r(t){const e={};for(const k of Object.keys(t)){if(!v(k))continue;const c=t[k];e[k]=c.f?{s:c.s,f:true}:(c.h?.length?{s:c.s,h:[...c.h]}:{s:c.s})}return e}
+function he(t){if(!t)return null;const e={v:1,sid:t.sid,b:t.b,t:r(t.t)};if(t.uid)e.uid=t.uid;if(t.bf)e.bf=true;else if(t.bh?.length)e.bh=[...t.bh];if(t.c)e.c=r(t.c);return e}
+function R(n){const t=[];if(s(n)){for(const k of Object.keys(n)){if(!v(k))continue;const e=le(n[k]);if(e)t.push([k,e])}}return t}
+function pe(r){if(!s(r)||r.v!==1||!y(r.b))return null;const e=typeof r.sid==='string'&&r.sid.trim()?r.sid.trim():'default';const t=typeof r.uid==='string'&&r.uid.trim()?r.uid.trim():undefined;const n=r.bf===true?a(r.b,undefined,true):a(r.b,N(r.bh),false);return w(e,n,R(r.t),R(r.c),t)}
+function Q(e,t){if(e.authorKind==='agent'||e.authorKind==='system')return false;const a=e.author.trim().toLowerCase();if(!a||a.startsWith('agent:')||a.startsWith('system:')||a.startsWith('role:'))return false;if(a===t||n(a))return true;if(a.startsWith('human:')){const h=i(a);return h===t||n(h)}return false}
+function xe(t,n,r){if(!n||!f(t))return false;if(t.seq<n.s)return false;if(t.seq===n.s&&(n.f||(n.h?.includes(t.id)??false)))return false;const e=i(r)||'user';return!Q(t,e)}
+function je(o,s,r){if(!s||o.length===0)return 0;const n=i(r)||'user';let t=0;let e=null;for(let i=0;i<o.length;i++){const r=o[i];if(!f(r)||r.seq<s.s)continue;if(r.seq===s.s&&(s.f||(s.h?.includes(r.id)??false)))continue;if(Q(r,n))continue;if(o.length>1&&r.id){if(!e)e=new Set();if(e.has(r.id))continue;e.add(r.id)}t++}return t}
+function de(){const c=e(null);const r=e('');const o=new Set();const l=new Map();let i=null;let p=false;let s=false;const u=(t,n)=>{if(o.size===0)return;const e=he(t);s=true;try{for(const s of o){if(s===n)continue;try{s.value=e}catch{}}}finally{s=false}};const d=e=>{if(l.size===0)return e;const s=k(e.t);const o=k(e.c);for(const[k,i]of l){const e=k.startsWith(b);const t=e?o:s;const n=e?k.slice(1):k;const r=t.get(n);t.set(n,r?x(r,i):i)}l.clear();return w(e.sid,m(e),s,o,e.uid)};const h=(t,n=true,r)=>{const e=c.peek();if(T(e,t))return false;c.value=t;if(n)u(t,r);return true};const f=(e,k)=>e&&v(k)&&Object.prototype.hasOwnProperty.call(e,k)?e[k]:undefined;const a=(s,u,o,a)=>{const t=u.trim();const n=a?.trim()??'';let e=s?m(s):(y(o)?{s:o,f:true}:null);const r=s?f(s.c,n):(v(n)?l.get(b+n):undefined);if(r)e=e?x(e,r):r;const i=s?f(s.t,t):(v(t)?l.get(t):undefined);if(i)e=e?x(e,i):i;return e};const n=(u,o,s)=>{const r=u.trim();if(!v(r)||o.length===0)return false;const e=c.peek();if(!e){const n=s?b+r:r;const e=l.get(n)??null;const t=z(e,o);if(!t||(e&&Y(e,t)))return false;l.set(n,t);return true}const i=a(e,s?'':r,null,s?r:undefined);const t=z(i,o);if(!t||q(t,i))return false;const n=k(s?e.c:e.t);n.set(r,t);return h(w(e.sid,m(e),s?Object.entries(e.t):n,s?n:(e.c?Object.entries(e.c):undefined),e.uid),true)};return{state:c,pinnedThread:r,bind(i,e){if(e.aborted)return;o.add(i);e.addEventListener('abort',()=>{o.delete(i)},{once:true});let t=false;effect(()=>{const e=i.value;if(s)return;S(()=>{const n=pe(e);const r=c.peek();if(n){const e=d(r?ce(r,n):n);const t=h(e,false);if(t||!T(e,n)){u(e,T(e,n)?i:undefined)}}else if(!t&&r!==null){u(r)}else if(t&&e===null&&(r!==null||l.size>0)){p=false;l.clear();h(null,false)}t=true})},{signal:e,lane:'P0'})},seed(f){if(!f.complete)return false;const u=f.storeId.trim()||'default';const o=f.storeUid?.trim()||undefined;const a=f.partial===true;const s=y(f.headSeq)?f.headSeq:0;const i=c.peek();if(i!==null){const e=s>0&&i.b>0&&(i.b>=j)!==(s>=j);const n=Boolean(o&&i.uid&&i.uid!==o);const r=!a&&!p&&i.b>s;if(!a)p=true;if(i.sid!==u||n||e||r){if(i.sid!==u||n)l.clear();const e=E(s,f.messagesById.values(),f.headMarkers);return h(d(w(u,e,[],undefined,o)),true)}const t=i.uid??o;if(l.size>0||t!==i.uid){const e=t&&t!==i.uid?{...i,uid:t}:i;return h(d(e),true)}return false}if(!a)p=true;const e=f.watermark;const t=y(e)&&(s===0||((a||e<=s)&&(e===0||(e>=j)===(s>=j))));const n=t?({s:e,f:true}):E(s,f.messagesById.values(),f.headMarkers);return h(d(w(u,n,[],undefined,o)),true)},cursorFor(e,t,n){return a(c.peek(),e,t,n)},channelFloor(n){const e=n.trim();const t=c.peek();return(t?f(t.c,e):(v(e)?l.get(b+e):undefined))??null},markThreadRead:(e,t)=>n(e,t,false),markChannelRead:(e,t)=>n(e,t,true),mergeFloors(f){const r=f.storeId.trim()||'default';const t=f.storeUid?.trim()||undefined;const e=c.peek();if(e&&(e.sid!==r||(t&&e.uid&&e.uid!==t)))return false;if(!e&&!y(f.initBase)){let r=false;const e=(e,n)=>{if(!e)return;for(const[k,s]of e){const e=k.trim();if(!v(e)||!y(s)||s<=0)continue;const t=n+e;if(s>(l.get(t)?.s??-1)){l.set(t,{s,f:true});r=true}}};e(f.threads,'');e(f.channels,b);return r}const n=e??d(w(r,{s:f.initBase,f:true},[],undefined,t));const i=k(n.t);const s=k(n.c);let o=e===null;const u=(e,t)=>{if(!e)return;for(const[k,s]of e){const e=k.trim();if(!v(e)||!y(s)||s<=n.b)continue;if(s>(t.get(e)?.s??n.b)){t.set(e,{s,f:true});o=true}}};u(f.threads,i);u(f.channels,s);const a=n.uid??t;if(!o&&a===n.uid&&l.size===0)return false;return h(d(w(n.sid,m(n),i,s,a)),true)},markAllRead(s,o,u){const e=c.peek();const n=(u?.trim()||e?.sid||'default');const r=E(o,s.values());const t=Boolean(e&&e.sid===n);const i=t?x(m(e),r):r;l.clear();p=true;h(w(n,i,t?Object.entries(e.t):[],t&&e.c?Object.entries(e.c):undefined,t?e.uid:undefined),true);return e},restore(e){l.clear();p=e!==null;h(e,true)},setPinnedOpen(t,n){const e=n.trim();if(e){i=t;if(r.peek()!==e)r.value=e}else if(i===t||i===null){i=null;if(r.peek()!=='')r.value=''}},isPinnedOpen(t){const e=t.trim();return e.length>0&&r.peek()===e}}}
 const I=new WeakMap();
-function qe(t){let e=I.get(t);if(!e){e=de();I.set(t,e);}
-return e}
+function qe(t){let e=I.get(t);if(!e){e=de();I.set(t,e)}return e}
 export{ve as TAG_SWARM_WAKE,B as DEFAULT_ACTIVITY_STALE_AFTER_SECS,Z as DEFAULT_PENDING_WAKE_TTL_MS,C as ACTIVITY_PHASE,L as ACTIVITY_META_KEYS,M as stripAgentHandle,ne as parseActivityPhase,P as normalizeNodeRef,se as readForkParentHandle,me as isActorWakeableNode,ge as projectThreadActivity,ye as hasAnyActiveTurn,be as threadActivityEquals,we as formatThreadActivity,ke as THREAD_READ_STORAGE_KEY,p as MAX_TRACKED_THREADS,Y as cursorEquals,pe as parsePersistedThreadReadState,Q as isSelfReplyAuthor,xe as isThreadReplyUnread,je as countUnreadThreadReplies,de as createThreadReadStore,qe as acquireThreadReadStore};

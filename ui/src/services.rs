@@ -1134,9 +1134,10 @@ pub(crate) fn build_settings_cache_slot(a: SettingsSlotArgs<'_>) -> SettingsCach
     let db_stamp = db_file_stamp(a.store_path);
     let store_uid = a.store.sync_meta().ok().map(|m| m.store_uid);
     let plugins_table_stamp = crate::plugins::read_plugins_table_stamp(a.store).ok();
-    let body_digest = payload_sha256_hex(&a.payload.raw);
+    let payload = crate::config::redact_encoded_json_payload(a.payload);
+    let body_digest = payload_sha256_hex(&payload.raw);
     SettingsCacheSlot {
-        payload: a.payload,
+        payload,
         body_digest,
         cfg_stamp: a.cfg_stamp,
         user_writable: a.user_writable,
@@ -1170,12 +1171,13 @@ pub(crate) fn settings_private_etag_response(
         &[store_id, &hit.store_uid],
         hit.body_digest.as_bytes(),
     );
+    let payload = crate::config::redact_encoded_json_payload(hit.payload);
     crate::server::build_private_weak_etag_response(
         method,
         headers,
         etag,
-        hit.payload.raw,
-        hit.payload.gzip,
+        payload.raw,
+        payload.gzip,
     )
 }
 
@@ -1376,6 +1378,15 @@ pub(crate) fn project_settings_values(
     out.insert("values".into(), json!(values));
     if !snap.unmodeled_sections.is_empty() {
         out.insert("unmodeledSections".into(), json!(snap.unmodeled_sections));
+    }
+    if !snap.warnings.is_empty() {
+        out.insert("warnings".into(), json!(snap.warnings));
+    }
+    if !snap.inactive_shortcut_overrides.is_empty() {
+        out.insert(
+            "inactiveShortcutOverrides".into(),
+            json!(snap.inactive_shortcut_overrides),
+        );
     }
     if !meta.is_empty() {
         out.insert("meta".into(), Value::Object(meta));
@@ -3419,7 +3430,10 @@ fn build_catalog_snapshot(
         cfg.config_path.as_deref(),
         plugin_issues,
     );
-    let diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, live_diags);
+    let diagnostics = crate::config::redact_diagnostics(AgentServices::merge_diagnostics(
+        &cfg.diagnostics,
+        live_diags,
+    ));
     let exec_plugins = crate::plugins::build_exec_plugins_from_records(&records, cfg.config_path.as_deref())?;
     if let Err(e) = crate::plugins::sync_plugin_skills_for_specs(store, exec_plugins.specs()) {
         eprintln!("[ui] sync_plugin_skills_for_specs (build_catalog_snapshot): {e}");
@@ -4494,6 +4508,8 @@ mod read_cache_tests {
             },
             pending_restart_keys: vec![],
             allow_restart: false,
+            warnings: vec![],
+            inactive_shortcut_overrides: vec![],
             sections: vec![SettingsSectionView {
                 id: "ui".into(),
                 category: SettingsCategory::Appearance,

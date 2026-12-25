@@ -6559,3 +6559,213 @@ async fn store_watch_filter_matches_node_deleted_on_uds_rpc_backend_and_post_rec
         assert!(!exc_agent.matches_event_with_backend(b.as_ref(), &leg_a, &[]));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_export_rpc_auth_gate_and_isolated_read_only_sqlite_open() {
+    use impromptu_store::rpc_server::{run_unix_store_server_with_opts, UnixStoreServerOpts};
+    use impromptu_store::{
+        mint_principal_token_for_socket, RpcStoreOpener, StoreExportRequest, StoreExportResult,
+    };
+
+    struct AnchoredSqliteOpener(PathBuf);
+    impl StoreServerOpener for AnchoredSqliteOpener {
+        fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+            SqliteStoreOpener.open(params)
+        }
+        fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+            let opened = SqliteStoreOpener.open(&StoreOpenParams {
+                target: self.0.to_string_lossy().into_owned(),
+                ..Default::default()
+            })?;
+            Ok(Some(("default".into(), opened)))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("export_auth.db");
+    let sock = tmp.path().join("export_auth.sock");
+    let seed = Store::from_backend(Arc::new(impromptu_store::SqliteBackend::open(&db).unwrap()));
+    seed.commit(&[], &[c_node("n1", "human:owner", json!({"ok": true}))]).unwrap();
+    drop(seed);
+
+    let srv_sock = sock.clone();
+    let srv_db = db.clone();
+    let srv = tokio::spawn(async move {
+        let _ = run_unix_store_server_with_opts(
+            "store",
+            Some("0.1.0"),
+            Arc::new(AnchoredSqliteOpener(srv_db)),
+            &srv_sock,
+            UnixStoreServerOpts::default(),
+        )
+        .await;
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(sock.exists(), "unix store socket not created");
+
+    let db_s = db.to_string_lossy().into_owned();
+    let sock_c = sock.clone();
+    let db_c = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let params = || StoreOpenParams { target: db_s.clone(), ..Default::default() };
+        // Admin session succeeds.
+        let admin = RpcStoreBackend::connect_unix(&sock_c, params()).unwrap();
+        let StoreExportResult::Manifest(m) =
+            admin.export(StoreExportRequest::Manifest { include_blobs: false }).unwrap()
+        else {
+            panic!("expected manifest");
+        };
+        assert_eq!(m.active_nodes, 1);
+
+        // Scoped agent token is rejected with permission denied.
+        let agent_tok =
+            mint_principal_token_for_socket(Some(&sock_c), None, "agent:w1").unwrap();
+        let agent = RpcStoreBackend::connect_unix_with_token(&sock_c, Some(agent_tok), params())
+            .unwrap();
+        let agent_err =
+            agent.export(StoreExportRequest::Manifest { include_blobs: false }).unwrap_err();
+        assert!(agent_err.contains("permission denied"), "{agent_err}");
+
+        // Unauthenticated session is rejected with permission denied.
+        let unauth = RpcStoreBackend::connect_unix_with_token(&sock_c, None, params()).unwrap();
+        let unauth_err =
+            unauth.export(StoreExportRequest::Manifest { include_blobs: false }).unwrap_err();
+        assert!(unauth_err.contains("permission denied"), "{unauth_err}");
+
+        // open_read_only_sqlite bypasses configured store_socket and rejects writes.
+        let bogus_sock = db_c.parent().unwrap().join("does_not_exist.sock");
+        let ro = RpcStoreOpener::default()
+            .with_store_bin(store_bin_path())
+            .with_store_socket(&bogus_sock)
+            .open_read_only_sqlite(&db_c)
+            .unwrap();
+        let StoreExportResult::Manifest(rm) =
+            ro.export(StoreExportRequest::Manifest { include_blobs: false }).unwrap()
+        else {
+            panic!("expected manifest");
+        };
+        assert_eq!(rm.active_nodes, 1);
+        assert!(ro
+            .commit(&[], &[c_event("nope", "human:owner", "node:n1", json!({}))])
+            .is_err());
+
+        // Remote URI is rejected cleanly with password redacted.
+        let rem_err = RpcStoreOpener::default()
+            .open_read_only_sqlite(Path::new("postgres://u:ro_pw@db.example.com/app"))
+            .unwrap_err();
+        assert!(!rem_err.contains("ro_pw") && rem_err.contains("u:<redacted>@"), "{rem_err}");
+    })
+    .await
+    .unwrap();
+    srv.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn oop_postgres_store_bin_and_config_cmd_routing_and_discovery_redaction() {
+    use impromptu_store::{
+        canonical_store_path_str, resolve_shared_store_socket_path, resolve_ui_discovery_path,
+        CoreStoreSection, RpcStoreOpener, StoreOpener, StoreTarget,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // Remote socket & discovery paths never include passwords and stay stable across rotation.
+    let u1 = Path::new("postgres://alice:pw_one@db.example.com:5432/app?sslmode=require");
+    let u2 = Path::new("postgres://alice:pw_two@db.example.com:5432/app?sslmode=require");
+    assert_eq!(canonical_store_path_str(u1), canonical_store_path_str(u2));
+    assert!(!canonical_store_path_str(u1).contains("pw_one"));
+    assert_eq!(resolve_ui_discovery_path(u1), resolve_ui_discovery_path(u2));
+    assert_eq!(resolve_shared_store_socket_path(u1), resolve_shared_store_socket_path(u2));
+    assert!(!resolve_shared_store_socket_path(u1).to_string_lossy().contains("pw_one"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let make_stub = |name: &str, log: &Path| -> PathBuf {
+        let p = tmp.path().join(name);
+        fs::write(
+            &p,
+            format!(
+                r#"#!/bin/sh
+printf 'ARGV=%s\nCFG=%s\n' "$*" "${{IMP_CONFIG_PATH:-}}" > '{}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"rpc/methods"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":[]}}\n' "$id"
+      ;;
+    *'"plugin/hello"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"rpc_version":1,"name":"postgres_store","methods":[{{"method":"store/open","input_schema":{{}},"output_schema":{{}}}}]}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32603,"message":"stub"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let cmd_log = tmp.path().join("cmd.log");
+    let cmd_stub = make_stub("pg_cmd.sh", &cmd_log);
+    let env_log = tmp.path().join("env.log");
+    let env_stub = make_stub("pg_env.sh", &env_log);
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\nbackend = \"postgres\"\n\n[plugins.postgres_store]\ncmd = [\"{}\"]\n",
+            cmd_stub.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. `[plugins.postgres_store].cmd` routes OOP with IMP_CONFIG_PATH and 0 secrets in argv.
+    let prev_bin = std::env::var_os("IMP_POSTGRES_STORE_BIN");
+    let prev_url = std::env::var_os("IMP_POSTGRES_URL");
+    std::env::remove_var("IMP_POSTGRES_STORE_BIN");
+    let dsn = "postgres://alice:oop_secret_pw@db.example.com:5432/app?sslmode=require";
+    std::env::set_var("IMP_POSTGRES_URL", dsn);
+
+    let res = std::panic::catch_unwind(|| {
+        let sec = CoreStoreSection::load_from_path(Some(&cfg_path)).unwrap();
+        let resolved = sec.resolve_primary_target_with_env(None, None, None).unwrap();
+        assert_eq!(resolved.target.as_deref(), Some(dsn));
+
+        let opener = RpcStoreOpener::from_config_path(Some(&cfg_path)).unwrap();
+        let err = opener.open(&StoreTarget::Uri(dsn.into())).unwrap_err();
+        assert!(!err.contains("oop_secret_pw"), "{err}");
+        let rec = fs::read_to_string(&cmd_log).expect("cmd stub invoked");
+        assert!(!rec.contains("oop_secret_pw"), "password in argv: {rec}");
+        assert!(rec.contains(&format!("CFG={}", cfg_path.display())), "{rec}");
+
+        // 2. `IMP_POSTGRES_STORE_BIN` overrides `[plugins.postgres_store].cmd`.
+        std::env::set_var("IMP_POSTGRES_STORE_BIN", &env_stub);
+        let err2 = opener.open(&StoreTarget::Uri(dsn.into())).unwrap_err();
+        assert!(!err2.contains("oop_secret_pw"), "{err2}");
+        let rec2 = fs::read_to_string(&env_log).expect("env stub invoked");
+        assert!(!rec2.contains("oop_secret_pw"), "password in argv: {rec2}");
+        assert!(rec2.contains(&format!("CFG={}", cfg_path.display())), "{rec2}");
+    });
+
+    match prev_bin {
+        Some(v) => std::env::set_var("IMP_POSTGRES_STORE_BIN", v),
+        None => std::env::remove_var("IMP_POSTGRES_STORE_BIN"),
+    }
+    match prev_url {
+        Some(v) => std::env::set_var("IMP_POSTGRES_URL", v),
+        None => std::env::remove_var("IMP_POSTGRES_URL"),
+    }
+    if let Err(p) = res {
+        std::panic::resume_unwind(p);
+    }
+}

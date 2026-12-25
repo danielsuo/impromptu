@@ -543,6 +543,70 @@ public enum HapticKind: String, Equatable, Sendable {
     case error
 }
 
+/// Foreground status-bar icon/text style requested by the active page theme (`status_bar.v1`).
+public enum StatusBarStyle: String, Equatable, Sendable {
+    /// Light status-bar icons/text for dark page surfaces.
+    case lightContent = "light-content"
+    /// Dark status-bar icons/text for light page surfaces.
+    case darkContent = "dark-content"
+    /// Follow the host/system interface style.
+    case auto = "auto"
+}
+
+/// Validated opaque 8-bit sRGB color decoded from a strict `#rrggbb` hex string.
+public struct StatusBarRGB: Equatable, Sendable {
+    public let red: UInt8
+    public let green: UInt8
+    public let blue: UInt8
+
+    public init(red: UInt8, green: UInt8, blue: UInt8) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+}
+
+/// Validated `statusBar.setStyle` payload (`status_bar.v1`).
+public struct StatusBarAppearance: Equatable, Sendable {
+    public let style: StatusBarStyle
+    /// Canonical lowercase `#rrggbb` surface color, or `nil` to keep the host launch surface.
+    public let backgroundColor: String?
+    public let rgb: StatusBarRGB?
+
+    public init(style: StatusBarStyle, backgroundColor: String? = nil) throws {
+        self.style = style
+        if let raw = backgroundColor {
+            guard let parsed = Self.parseHexRGB(raw) else {
+                throw BridgeError.invalidArguments("statusBar.setStyle backgroundColor must be #rrggbb")
+            }
+            self.backgroundColor = raw.lowercased()
+            self.rgb = parsed
+        } else {
+            self.backgroundColor = nil
+            self.rgb = nil
+        }
+    }
+
+    public static func parseHexRGB(_ raw: String) -> StatusBarRGB? {
+        let bytes = Array(raw.utf8)
+        guard bytes.count == 7, bytes[0] == 0x23 else { return nil }
+        func nibble(_ b: UInt8) -> UInt8? {
+            switch b {
+            case 0x30...0x39: return b - 0x30
+            case 0x41...0x46: return b - 0x41 + 10
+            case 0x61...0x66: return b - 0x61 + 10
+            default: return nil
+            }
+        }
+        guard let r1 = nibble(bytes[1]), let r0 = nibble(bytes[2]),
+              let g1 = nibble(bytes[3]), let g0 = nibble(bytes[4]),
+              let b1 = nibble(bytes[5]), let b0 = nibble(bytes[6]) else {
+            return nil
+        }
+        return StatusBarRGB(red: (r1 << 4) | r0, green: (g1 << 4) | g0, blue: (b1 << 4) | b0)
+    }
+}
+
 public struct SafeInsets: Equatable, Sendable {
     public let top: Double
     public let right: Double
@@ -607,6 +671,8 @@ public enum ImpHostRequest: Equatable, Sendable {
     case pushDisable
     case shareOut(title: String?, text: String?, url: URL?)
     case hapticsTrigger(kind: HapticKind)
+    case statusBarSetStyle(StatusBarAppearance)
+    case liveActivity(LiveActivityBridgeRequest)
     case offlineGetWarmPolicy
     case offlineReportWarm(WarmReport)
     case offlineReportShellState(status: ShellStateStatus, uiVersion: String?, reason: ShellStateReason?, bootGeneration: UInt64? = nil)
@@ -636,7 +702,11 @@ public enum ImpHostRequest: Equatable, Sendable {
         return false
     }
 
-    public static func decode(_ envelope: BridgeEnvelope) throws -> ImpHostRequest {
+    public static func decode(
+        _ envelope: BridgeEnvelope,
+        capabilities: [String] = ImpromptuConstants.impHostCapabilities,
+        isDemoContext: Bool = false
+    ) throws -> ImpHostRequest {
         let args = envelope.args
         for key in args.keys where forbiddenCrossInstanceKeys.contains(key) {
             throw BridgeError.crossInstanceHandleForbidden(key)
@@ -676,6 +746,12 @@ public enum ImpHostRequest: Equatable, Sendable {
                 throw BridgeError.invalidArguments("haptics.trigger kind is invalid")
             }
             return .hapticsTrigger(kind: kind)
+        case "statusBar.setStyle":
+            guard let raw = args["style"]?.stringValue, let style = StatusBarStyle(rawValue: raw) else {
+                throw BridgeError.invalidArguments("statusBar.setStyle style is invalid")
+            }
+            let bg = try optionalString(args, key: "backgroundColor", maxChars: 7)
+            return .statusBarSetStyle(try StatusBarAppearance(style: style, backgroundColor: bg))
         case "offline.getWarmPolicy":
             return .offlineGetWarmPolicy
         case "offline.reportWarm":
@@ -754,6 +830,16 @@ public enum ImpHostRequest: Equatable, Sendable {
         case "openInstanceSwitcher":
             return .openInstanceSwitcher
         default:
+            if LiveActivityBridgeRequest.handles(envelope) {
+                let enabled = capabilities.contains(LiveActivityBridgeContract.capability)
+                return .liveActivity(
+                    try LiveActivityBridgeContract.decodeRequest(
+                        envelope,
+                        capabilityEnabled: enabled,
+                        isDemoContext: isDemoContext
+                    )
+                )
+            }
             throw BridgeError.unknownOp(envelope.op)
         }
     }
@@ -773,12 +859,20 @@ public enum ImpHostRequest: Equatable, Sendable {
 /// Stateful per-`InstanceView` gate combining frame, envelope, rate-limit, online, and gesture checks.
 public struct ImpHostGate: Sendable {
     public let pairedServer: NormalizedServerURL
+    public var capabilities: [String]
+    public let isDemoContext: Bool
     public var callBucket: TokenBucket
     public var hapticsBucket: TokenBucket
     public var activationGate: UserActivationGate
 
-    public init(pairedServer: NormalizedServerURL) {
+    public init(
+        pairedServer: NormalizedServerURL,
+        capabilities: [String] = ImpromptuConstants.impHostCapabilities,
+        isDemoContext: Bool = false
+    ) {
         self.pairedServer = pairedServer
+        self.capabilities = capabilities
+        self.isDemoContext = isDemoContext
         self.callBucket = TokenBucket(
             ratePerSecond: ImpromptuConstants.bridgeRatePerSecond,
             burst: ImpromptuConstants.bridgeRateBurst
@@ -805,7 +899,11 @@ public struct ImpHostGate: Sendable {
             throw BridgeError.rateLimited
         }
         let envelope = try BridgeEnvelope.parse(body: body, rejectTier1Keys: true)
-        let request = try ImpHostRequest.decode(envelope)
+        let request = try ImpHostRequest.decode(
+            envelope,
+            capabilities: capabilities,
+            isDemoContext: isDemoContext
+        )
         if case .hapticsTrigger = request, !hapticsBucket.consume(now: now) {
             throw BridgeError.rateLimited
         }
@@ -822,6 +920,8 @@ public struct ImpHostGate: Sendable {
 /// Generates the frozen `window.ImpHost` (`imp-host-v1`) and offline cold-boot
 /// subresource-error `WKUserScript` sources (`.atDocumentStart`, `forMainFrameOnly: true`).
 public enum ImpHostScripts {
+    private static let liveActivityHostSlot = "/* __IMP_HOST_LIVE_ACTIVITY__ */"
+
     public static func makeBootstrapScript(
         pairedServer: NormalizedServerURL,
         eventChannel: String,
@@ -829,7 +929,42 @@ public enum ImpHostScripts {
         initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
-        capabilities: [String] = ImpromptuConstants.impHostCapabilities
+        capabilities: [String] = ImpromptuConstants.impHostCapabilities,
+        isDemoContext: Bool = false
+    ) -> String {
+        let base = makeBaseBootstrapScript(
+            pairedServer: pairedServer,
+            eventChannel: eventChannel,
+            eventToken: eventToken,
+            initialInsets: initialInsets,
+            enableOfflineBootGuard: enableOfflineBootGuard,
+            bootGeneration: bootGeneration,
+            capabilities: capabilities,
+            isDemoContext: isDemoContext
+        )
+        guard capabilities.contains(LiveActivityBridgeContract.capability) else {
+            return base
+        }
+        let snippet = LiveActivityBridgeContract.makeHostPropertySnippet(
+            isDemoContext: isDemoContext
+        )
+        let indented = snippet
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .enumerated()
+            .map { idx, line in idx == 0 ? String(line) : "    " + line }
+            .joined(separator: "\n")
+        return base.replacingOccurrences(of: liveActivityHostSlot, with: indented)
+    }
+
+    private static func makeBaseBootstrapScript(
+        pairedServer: NormalizedServerURL,
+        eventChannel: String,
+        eventToken: String,
+        initialInsets: SafeInsets,
+        enableOfflineBootGuard: Bool,
+        bootGeneration: UInt64?,
+        capabilities: [String],
+        isDemoContext: Bool
     ) -> String {
         let originJSON = jsonLiteral(.string(pairedServer.origin.serialized))
         let basePathJSON = jsonLiteral(.string(pairedServer.basePath))
@@ -888,6 +1023,18 @@ public enum ImpHostScripts {
           const getDetail = detailDesc && typeof detailDesc.get === 'function'
             ? (ev) => detailDesc.get.call(ev)
             : (ev) => ev && ev.detail;
+          const msgDataDesc = typeof MessageEvent === 'function'
+            ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')
+            : null;
+          const getMsgData = msgDataDesc && typeof msgDataDesc.get === 'function'
+            ? (ev) => msgDataDesc.get.call(ev)
+            : (ev) => ev && ev.data;
+          const parseJSON = JSON.parse;
+          const stringifyJSON = JSON.stringify;
+          const URLCtor = typeof URL === 'function' ? URL : null;
+          const reflectConstruct = typeof Reflect === 'object' && Reflect && typeof Reflect.construct === 'function'
+            ? Reflect.construct
+            : null;
 
           const FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype']);
           const MAX_BYTES = 65536;
@@ -930,7 +1077,10 @@ public enum ImpHostScripts {
           }
 
           let nextId = 1;
-          function call(op, rawArgs) {
+          let onLiveActivityCall = null;
+          let onLiveActivityResume = null;
+          let onShellStateReported = null;
+          function call(op, rawArgs, isAutoSync) {
             let envelope;
             try {
               const args = rawArgs === undefined ? {} : sanitize(rawArgs, 1, new Set());
@@ -938,18 +1088,18 @@ public enum ImpHostScripts {
                 throw new Error('ImpHost args must be a plain object');
               }
               envelope = { v: 1, id: String(nextId++), op, args };
-              const encoded = JSON.stringify(envelope);
+              const encoded = stringifyJSON(envelope);
               if (byteLen(encoded) > MAX_BYTES) {
                 throw new Error('ImpHost envelope exceeds 64 KiB');
               }
             } catch (err) {
               return Promise.reject(err);
             }
-            return Promise.resolve().then(() => postRaw(envelope)).catch((err) => {
+            const p = Promise.resolve().then(() => postRaw(envelope)).catch((err) => {
               const raw = err && typeof err.message === 'string' ? err.message : String(err || 'Bridge error');
               if (raw.startsWith('{') && raw.endsWith('}')) {
                 try {
-                  const parsed = JSON.parse(raw);
+                  const parsed = parseJSON(raw);
                   if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string') {
                     const e = new Error(parsed.message);
                     if (typeof parsed.code === 'string') e.code = parsed.code;
@@ -961,6 +1111,13 @@ public enum ImpHostScripts {
               }
               throw err instanceof Error ? err : new Error(raw);
             });
+            if (!isAutoSync && typeof onLiveActivityCall === 'function' && (op === 'liveActivity.sync' || op === 'liveActivity.end')) {
+              onLiveActivityCall(op, p);
+            }
+            if (op === 'offline.reportShellState' && typeof onShellStateReported === 'function') {
+              onShellStateReported(rawArgs, p);
+            }
+            return p;
           }
 
           const capSet = new Set(\(capsJSON));
@@ -987,6 +1144,57 @@ public enum ImpHostScripts {
             share: new Set(),
           };
           const pendingDeepLinks = [];
+          const IS_DEMO_CONTEXT = \(isDemoContext ? "true" : "false");
+          let shellReportedReady = !capSet.has('offline.shell_warm_v1');
+          let pendingNeedsYou = false;
+
+          function applyNeedsYouInboxRoute() {
+            try {
+              const hist = window.history;
+              if (!hist || typeof hist.pushState !== 'function' || typeof URLSearchParams !== 'function') return;
+              const next = new URLSearchParams();
+              next.set('view', 'tasks');
+              next.set('tab', 'global');
+              next.set('filter', 'needs_you');
+              const basePath = typeof loc.pathname === 'string' && loc.pathname.length > 0 ? loc.pathname : '/';
+              const hash = typeof loc.hash === 'string' ? loc.hash : '';
+              const curFull = basePath + (typeof loc.search === 'string' ? loc.search : '') + hash;
+              const nextFull = basePath + '?' + next.toString() + hash;
+              if (nextFull !== curFull) {
+                hist.pushState(null, '', nextFull);
+                if (typeof window.dispatchEvent === 'function') {
+                  const popEv = typeof PopStateEvent === 'function'
+                    ? new PopStateEvent('popstate')
+                    : (typeof Event === 'function' ? new Event('popstate') : null);
+                  if (popEv) window.dispatchEvent(popEv);
+                }
+              }
+            } catch (_) {}
+          }
+
+          onShellStateReported = (rawArgs, p) => {
+            const status = rawArgs && typeof rawArgs === 'object' ? rawArgs.status : null;
+            if (status === 'failed') {
+              pendingNeedsYou = false;
+              return;
+            }
+            if (status !== 'ready') return;
+            const settle = () => {
+              shellReportedReady = true;
+              if (!pendingNeedsYou) return;
+              // Yield past the caller's `await reportReady()` -> `nativeBridge.markReady()` turn so any
+              // earlier buffered route runs before a newer `needs_you`, while any later non-`needs_you`
+              // deep link clears `pendingNeedsYou` first.
+              const flush = () => {
+                if (!pendingNeedsYou) return;
+                pendingNeedsYou = false;
+                applyNeedsYouInboxRoute();
+              };
+              if (typeof setTimeout === 'function') setTimeout(flush, 0);
+              else Promise.resolve().then(() => Promise.resolve().then(() => Promise.resolve().then(flush)));
+            };
+            p.then(settle, () => {});
+          };
 
           function subscribe(bucket, fn, replay) {
             if (typeof fn !== 'function') return () => {};
@@ -1024,16 +1232,111 @@ public enum ImpHostScripts {
           let currentInsets = normalizeInsets(\(insetsJSON));
           function applyInsetVars(ins) {
             const root = document && document.documentElement;
-            if (!root || !root.style || typeof root.style.setProperty !== 'function') return;
+            if (!root) return;
+            if (typeof root.setAttribute === 'function' && (typeof root.getAttribute !== 'function' || root.getAttribute('data-imp-host') !== 'ios')) {
+              root.setAttribute('data-imp-host', 'ios');
+            }
+            if (!root.style || typeof root.style.setProperty !== 'function') return;
             root.style.setProperty('--imp-inset-top', ins.top + 'px');
             root.style.setProperty('--imp-inset-right', ins.right + 'px');
             root.style.setProperty('--imp-inset-bottom', ins.bottom + 'px');
             root.style.setProperty('--imp-inset-left', ins.left + 'px');
             root.style.setProperty('--imp-inset-kb', ins.keyboard + 'px');
           }
+          const HEX6 = /^#[0-9a-fA-F]{6}$/;
+          let lastStatusBarKey = '';
+          function sendStatusBar(appearance) {
+            if (!capSet.has('status_bar.v1') || !appearance || typeof appearance !== 'object') return;
+            const style = appearance.style;
+            if (style !== 'light-content' && style !== 'dark-content' && style !== 'auto') return;
+            const rawBg = appearance.backgroundColor;
+            let bg = null;
+            if (rawBg !== undefined && rawBg !== null) {
+              if (typeof rawBg !== 'string' || !HEX6.test(rawBg)) return;
+              bg = rawBg.toLowerCase();
+            }
+            const key = style + '|' + (bg || '');
+            if (key === lastStatusBarKey) return;
+            lastStatusBarKey = key;
+            call('statusBar.setStyle', bg ? { style, backgroundColor: bg } : { style }).catch(() => {
+              if (lastStatusBarKey === key) lastStatusBarKey = '';
+            });
+          }
+          function isDarkHex(hex) {
+            const r = parseInt(hex.slice(1, 3), 16);
+            const g = parseInt(hex.slice(3, 5), 16);
+            const b = parseInt(hex.slice(5, 7), 16);
+            return r * 299 + g * 587 + b * 114 < 128000;
+          }
+          function syncStatusBarFromDom() {
+            if (!capSet.has('status_bar.v1') || !document) return;
+            const root = document.documentElement;
+            const sc = root && typeof root.getAttribute === 'function' ? root.getAttribute('data-scheme') : null;
+            const meta = typeof document.querySelector === 'function' ? document.querySelector('meta[name="theme-color"]') : null;
+            const rawHex = meta && typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : null;
+            let hex = typeof rawHex === 'string' && HEX6.test(rawHex) ? rawHex.toLowerCase() : null;
+            if (sc !== 'dark' && sc !== 'light' && !hex) return;
+            const style = sc === 'dark'
+              ? 'light-content'
+              : sc === 'light'
+                ? 'dark-content'
+                : (isDarkHex(hex) ? 'light-content' : 'dark-content');
+            if (hex && (sc === 'dark' || sc === 'light') && isDarkHex(hex) !== (sc === 'dark')) {
+              hex = null;
+            }
+            sendStatusBar(hex ? { style, backgroundColor: hex } : { style });
+          }
           applyInsetVars(currentInsets);
           if (document) {
-            addListener.call(document, 'DOMContentLoaded', () => applyInsetVars(currentInsets), { once: true });
+            let docObserved = false;
+            let headObserved = false;
+            let rootObserved = false;
+            let themeObserver = null;
+            const attachThemeObserver = () => {
+              if (!themeObserver) return;
+              const root = document.documentElement;
+              if (!root && !docObserved) {
+                docObserved = true;
+                try { themeObserver.observe(document, { childList: true }); } catch (_) {}
+              }
+              if (root && !rootObserved) {
+                rootObserved = true;
+                applyInsetVars(currentInsets);
+                try {
+                  themeObserver.observe(root, { attributes: true, attributeFilter: ['data-scheme', 'data-theme', 'data-contrast'], childList: true });
+                } catch (_) {}
+              }
+              const head = document.head;
+              if (head && !headObserved) {
+                headObserved = true;
+                try {
+                  themeObserver.observe(head, { childList: true, subtree: true, attributes: true, attributeFilter: ['content'] });
+                } catch (_) {}
+              }
+            };
+            if (capSet.has('status_bar.v1')) {
+              syncStatusBarFromDom();
+              if (typeof MutationObserver === 'function') {
+                themeObserver = new MutationObserver(() => {
+                  attachThemeObserver();
+                  syncStatusBarFromDom();
+                });
+                attachThemeObserver();
+              }
+              if (typeof window.matchMedia === 'function') {
+                try {
+                  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+                  if (mq && typeof mq.addEventListener === 'function') {
+                    mq.addEventListener('change', syncStatusBarFromDom);
+                  }
+                } catch (_) {}
+              }
+            }
+            addListener.call(document, 'DOMContentLoaded', () => {
+              applyInsetVars(currentInsets);
+              attachThemeObserver();
+              syncStatusBarFromDom();
+            }, { once: true });
           }
 
           function callShellState(state) {
@@ -1104,6 +1407,7 @@ public enum ImpHostScripts {
             const kind = detail.kind;
             const payload = detail.payload;
             if (kind === 'resume') {
+              if (typeof onLiveActivityResume === 'function') onLiveActivityResume();
               const hiddenMs = payload && typeof payload.hiddenMs === 'number' && Number.isFinite(payload.hiddenMs)
                 ? Math.max(0, payload.hiddenMs) : 0;
               emit(listeners.resume, freeze({ hiddenMs }), true);
@@ -1112,15 +1416,35 @@ public enum ImpHostScripts {
             } else if (kind === 'network') {
               emit(listeners.network, Boolean(payload && payload.online), true);
             } else if (kind === 'deepLink' && payload && typeof payload.view === 'string') {
-              const route = { view: payload.view };
-              if (typeof payload.channel === 'string') route.channel = payload.channel;
-              if (typeof payload.thread === 'string') route.thread = payload.thread;
-              const frozen = freeze(route);
-              if (listeners.deepLink.size === 0) {
-                if (pendingDeepLinks.length >= 8) pendingDeepLinks.shift();
-                pendingDeepLinks.push(frozen);
+              const rawView = payload.view.trim();
+              const rawChannel = typeof payload.channel === 'string' ? payload.channel.trim() : '';
+              const rawThread = typeof payload.thread === 'string' ? payload.thread.trim() : '';
+              if (rawView === 'needs_you' && rawThread.length === 0) {
+                // `needs_you` is not a standalone Workbench page id (it maps to Tasks Global
+                // `filter=needs_you`); never emit unowned `view: 'needs_you'` into `listeners.deepLink`
+                // where pre-`markReady()` buffering would fall back to the default `chat` page.
+                if (shellReportedReady) {
+                  pendingNeedsYou = false;
+                  applyNeedsYouInboxRoute();
+                } else {
+                  pendingNeedsYou = true;
+                }
               } else {
-                emit(listeners.deepLink, frozen, true);
+                pendingNeedsYou = false;
+                const route = rawView === 'needs_you' ? { view: 'chat' } : { view: rawView };
+                if (rawChannel.length > 0 && !(rawView === 'needs_you' && rawChannel.toLowerCase() === 'main')) {
+                  route.channel = rawView === 'needs_you' ? rawChannel : payload.channel;
+                }
+                if (rawThread.length > 0) {
+                  route.thread = rawView === 'needs_you' ? rawThread : payload.thread;
+                }
+                const frozen = freeze(route);
+                if (listeners.deepLink.size === 0) {
+                  if (pendingDeepLinks.length >= 8) pendingDeepLinks.shift();
+                  pendingDeepLinks.push(frozen);
+                } else {
+                  emit(listeners.deepLink, frozen, true);
+                }
               }
             } else if (kind === 'insets') {
               currentInsets = normalizeInsets(payload);
@@ -1134,6 +1458,239 @@ public enum ImpHostScripts {
               disarmOfflineGuard();
             }
           }, true);
+
+          if (!IS_DEMO_CONTEXT && capSet.has('live_activity.v1') && capSet.has('auth.session_v1') && typeof Proxy === 'function' && reflectConstruct) {
+            let primaryStoreId = '';
+            let lastLiveSummaryKey = '';
+            let liveSummaryActive = false;
+            let liveSummaryInFlight = false;
+            let liveSyncGen = 0;
+            let explicitLiveOverride = false;
+
+            onLiveActivityResume = () => {
+              lastLiveSummaryKey = '';
+            };
+            onLiveActivityCall = (op, p) => {
+              liveSyncGen += 1;
+              const gen = liveSyncGen;
+              liveSummaryInFlight = false;
+              if (op === 'liveActivity.sync') {
+                // Yield passive SSE auto-sync to the explicit caller until `liveActivity.end` or `auth_required`.
+                explicitLiveOverride = true;
+                lastLiveSummaryKey = '';
+                liveSummaryInFlight = true;
+                p.then(
+                  (res) => {
+                    if (gen !== liveSyncGen) return;
+                    liveSummaryInFlight = false;
+                    liveSummaryActive = Boolean(res && res.active);
+                  },
+                  () => {
+                    if (gen !== liveSyncGen) return;
+                    liveSummaryInFlight = false;
+                  },
+                );
+              } else if (op === 'liveActivity.end') {
+                explicitLiveOverride = false;
+                lastLiveSummaryKey = '';
+                p.then(
+                  () => {
+                    if (gen !== liveSyncGen) return;
+                    liveSummaryActive = false;
+                  },
+                  () => {},
+                );
+              }
+            };
+
+            const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+            const asSafeCount = (v) => (
+              typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null
+            );
+            const pickCount = (obj, primary, fallback) => {
+              if (!isPlainObj(obj)) return null;
+              const a = asSafeCount(obj[primary]);
+              if (a !== null) return a;
+              return fallback ? asSafeCount(obj[fallback]) : null;
+            };
+            const trimText = (v) => {
+              if (typeof v !== 'string') return null;
+              const s = v.trim();
+              return s.length > 0 ? s.slice(0, 1024) : null;
+            };
+            const sameOriginRelPath = (rawUrl) => {
+              if (!URLCtor || rawUrl === undefined || rawUrl === null) return null;
+              let parsed;
+              try {
+                parsed = new URLCtor(String(rawUrl), typeof loc.href === 'string' ? loc.href : PAIRED_ORIGIN + '/');
+              } catch (_) {
+                return null;
+              }
+              if (parsed.origin !== PAIRED_ORIGIN) return null;
+              const p = typeof parsed.pathname === 'string' && parsed.pathname.length > 0 ? parsed.pathname : '/';
+              if (BASE_PATH.length === 0) return p;
+              if (p === BASE_PATH) return '/';
+              if (p.startsWith(BASE_PATH + '/')) return p.slice(BASE_PATH.length);
+              return null;
+            };
+            const listenSafe = (target, type, handler) => {
+              if (!target || typeof target !== 'object') return;
+              if (typeof EventTarget === 'function' && target instanceof EventTarget) {
+                addListener.call(target, type, handler);
+              } else if (typeof target.addEventListener === 'function') {
+                target.addEventListener(type, handler);
+              }
+            };
+            const forwardChromeSummary = (raw) => {
+              if (explicitLiveOverride || !isPlainObj(raw)) return;
+              const sid = typeof raw.store_id === 'string'
+                ? raw.store_id
+                : (typeof raw.storeId === 'string' ? raw.storeId : '');
+              if (sid === 'default') {
+                if (primaryStoreId && primaryStoreId !== 'default') lastLiveSummaryKey = '';
+                primaryStoreId = 'default';
+              } else if (!primaryStoreId && sid.length > 0) {
+                primaryStoreId = sid;
+              }
+              if (primaryStoreId && sid.length > 0 && sid !== primaryStoreId) return;
+
+              const wfm = pickCount(raw, 'waiting_for_me_count', 'waitingForMeCount');
+              const wc = pickCount(raw, 'waiting_count', 'waitingCount');
+              const appr = pickCount(raw, 'open_approvals', 'openApprovals');
+              const act = pickCount(raw, 'active_tasks', 'activeTasks');
+              const extras = isPlainObj(raw.extras) ? raw.extras : null;
+              let fly = pickCount(raw, 'flywheel_needs_you', 'flywheelNeedsYou');
+              if (fly === null) fly = pickCount(extras, 'flywheel_needs_you', 'flywheelNeedsYou');
+              let diff = pickCount(raw, 'diff_attention', 'diffAttention');
+              if (diff === null) diff = pickCount(extras, 'diff_attention', 'diffAttention');
+              const agentsObj = (isPlainObj(raw.agents_counts) ? raw.agents_counts : null)
+                || (isPlainObj(raw.agentsCounts) ? raw.agentsCounts : null)
+                || (extras && isPlainObj(extras.agents_counts) ? extras.agents_counts : null)
+                || (extras && isPlainObj(extras.agentsCounts) ? extras.agentsCounts : null);
+              const working = agentsObj ? pickCount(agentsObj, 'working', null) : null;
+              const running = working === null ? pickCount(raw, 'running_agents', 'runningAgents') : null;
+              const tasksObj = isPlainObj(raw.tasks) ? raw.tasks : null;
+              const stageObj = tasksObj && (
+                (isPlainObj(tasksObj.stage_counts) ? tasksObj.stage_counts : null)
+                || (isPlainObj(tasksObj.stageCounts) ? tasksObj.stageCounts : null)
+              );
+              const tasksTotal = pickCount(tasksObj, 'total', null);
+              let tasksDone = pickCount(stageObj, 'done', 'completed');
+              if (tasksDone === null) tasksDone = pickCount(tasksObj, 'done', 'completed');
+              const headline = trimText(raw.headline);
+              const activeForm = trimText(raw.active_form) || trimText(raw.activeForm);
+
+              if (
+                wfm === null && wc === null && appr === null && act === null
+                && fly === null && diff === null && working === null && running === null
+                && tasksTotal === null && tasksDone === null
+              ) {
+                return;
+              }
+
+              const summary = {};
+              if (wfm !== null) summary.waiting_for_me_count = wfm;
+              if (wc !== null) summary.waiting_count = wc;
+              if (appr !== null) summary.open_approvals = appr;
+              if (act !== null) summary.active_tasks = act;
+              if (fly !== null) summary.flywheel_needs_you = fly;
+              if (diff !== null) summary.diff_attention = diff;
+              if (working !== null) summary.agents_counts = { working };
+              else if (running !== null) summary.running_agents = running;
+              if (tasksTotal !== null || tasksDone !== null) {
+                const tasksOut = {};
+                if (tasksTotal !== null) tasksOut.total = tasksTotal;
+                if (tasksDone !== null) tasksOut.stage_counts = { done: tasksDone };
+                summary.tasks = tasksOut;
+              }
+              if (headline !== null) summary.headline = headline;
+              if (activeForm !== null) summary.active_form = activeForm;
+
+              const payload = { chromeSummary: summary, endWhenIdle: true };
+              const key = stringifyJSON(payload);
+              if (key === lastLiveSummaryKey) return;
+              lastLiveSummaryKey = key;
+              liveSyncGen += 1;
+              const gen = liveSyncGen;
+              liveSummaryInFlight = true;
+
+              call('liveActivity.sync', payload, true).then((res) => {
+                if (gen !== liveSyncGen) return;
+                liveSummaryInFlight = false;
+                liveSummaryActive = Boolean(res && res.active);
+              }).catch(() => {
+                if (gen !== liveSyncGen) return;
+                liveSummaryInFlight = false;
+                if (lastLiveSummaryKey === key) lastLiveSummaryKey = '';
+              });
+            };
+            const handleTransportStatus = (state) => {
+              if (state === 'live') {
+                lastLiveSummaryKey = '';
+              } else if (state === 'auth_required') {
+                liveSyncGen += 1;
+                explicitLiveOverride = false;
+                lastLiveSummaryKey = '';
+                const shouldEnd = liveSummaryActive || liveSummaryInFlight;
+                liveSummaryActive = false;
+                liveSummaryInFlight = false;
+                if (shouldEnd) {
+                  call('liveActivity.end', { reason: 'disconnect', immediate: true }, true).catch(() => {});
+                }
+              }
+            };
+
+            if (typeof window.SharedWorker === 'function') {
+              try {
+                window.SharedWorker = new Proxy(window.SharedWorker, {
+                  construct(Target, argList, newTarget) {
+                    const worker = reflectConstruct(Target, argList, newTarget);
+                    try {
+                      const rel = argList.length > 0 ? sameOriginRelPath(argList[0]) : null;
+                      if (rel !== null && worker && worker.port) {
+                        listenSafe(worker.port, 'message', (ev) => {
+                          let msg;
+                          try { msg = getMsgData(ev); } catch (_) { return; }
+                          if (!isPlainObj(msg)) return;
+                          if (msg.type === 'chrome_summary' && isPlainObj(msg.summary)) {
+                            forwardChromeSummary(msg.summary);
+                          } else if (msg.type === 'status' && typeof msg.state === 'string') {
+                            handleTransportStatus(msg.state);
+                          }
+                        });
+                      }
+                    } catch (_) {}
+                    return worker;
+                  },
+                });
+              } catch (_) {}
+            }
+
+            if (typeof window.EventSource === 'function') {
+              try {
+                window.EventSource = new Proxy(window.EventSource, {
+                  construct(Target, argList, newTarget) {
+                    const es = reflectConstruct(Target, argList, newTarget);
+                    try {
+                      const rel = argList.length > 0 ? sameOriginRelPath(argList[0]) : null;
+                      if (rel === '/api/events' || rel === '/api/v1/events') {
+                        listenSafe(es, 'open', () => { lastLiveSummaryKey = ''; });
+                        listenSafe(es, 'chrome_summary', (ev) => {
+                          let rawData;
+                          try { rawData = getMsgData(ev); } catch (_) { return; }
+                          if (typeof rawData !== 'string' || rawData.length === 0 || rawData.length > MAX_BYTES) return;
+                          let parsed;
+                          try { parsed = parseJSON(rawData); } catch (_) { return; }
+                          forwardChromeSummary(parsed);
+                        });
+                      }
+                    } catch (_) {}
+                    return es;
+                  },
+                });
+              } catch (_) {}
+            }
+          }
 
           const host = freeze({
             kind: 'ios',
@@ -1162,6 +1719,10 @@ public enum ImpHostScripts {
             haptics: freeze({
               trigger: (kind) => { call('haptics.trigger', { kind }).catch(() => {}); },
             }),
+            statusBar: freeze({
+              setStyle: (appearance) => { sendStatusBar(appearance); },
+            }),
+            /* __IMP_HOST_LIVE_ACTIVITY__ */
             lifecycle: freeze({
               onResume: (fn) => subscribe(listeners.resume, fn, false),
               onPause: (fn) => subscribe(listeners.pause, fn, false),

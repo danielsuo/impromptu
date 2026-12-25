@@ -686,6 +686,22 @@ export function run(v, b) {
     return
     sum;
 }
+export function edge(o) {
+    const p = o['foo']?.['bar'] + (o['b'] / 1_000_000);
+    const has = o['k'] in o;
+    const pr = o['__proto__'];
+    const fn = (x) => x;
+    const af = async (x) => x;
+    const obj = {}
+    const fe = function () {}
+    if (o)
+        ['keep'];
+    if (o) { fn(1); }
+    if (o) { if (fe); }
+    if (has)
+        return ['arr'];
+    return [p, pr, af, obj];
+}
 JS
     ;;
   *)
@@ -714,9 +730,11 @@ export * as ns from './sub.js';
 export {x,y} from './other.js';
 export const TAGS = Object.freeze(['one','two']);
 const PREFIX='Unread mention from ';
-export function run(v,b){const sum=a+c+v+(b / 1048576);const hit=`${/[ ]/.test(' ')}:${PREFIX}`;if(sum>0){return{kind: 'ok',writes: TAGS,hit,lazy: ()=>import('./lazy.js')}}
-return
+export function run(v,b){const sum=a+c+v+(b / 1048576);const hit=`${/[ ]/.test(' ')}:${PREFIX}`;if(sum>0){return{kind:'ok',writes:TAGS,hit,lazy:()=>import('./lazy.js')}}return
 sum}
+export function edge(o){const p=o.foo?.bar+(o.b / 1000000);const has=o.k in o;const pr=o['__proto__'];const fn=x=>x;const af=async x=>x;const obj={}
+const fe=function(){}
+if(o)['keep'];if(o){fn(1)}if(o){if(fe);}if(has)return['arr'];return[p,pr,af,obj]}
 EOF
   WANT_CORE="${TMP_ROOT}/want_core.js"
   cat > "${WANT_CORE}" <<'EOF'

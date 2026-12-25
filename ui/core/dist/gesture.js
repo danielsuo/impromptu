@@ -2,105 +2,14 @@
 // @generated
 const e=16;
 const t=32;
-const F=Number.isFinite,V=Math.abs,E=Math.max,N=Math.min,M=Math.hypot,B=Math.exp,K='dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay]',j=new WeakMap(),D=(e,t,n,r)=>{e?.addEventListener(t,n,r);},X=(e,t)=>{try{e.setPointerCapture?.(t);}catch{}},q=(e,t)=>{try{if(e.hasPointerCapture?.(t))
-e.releasePointerCapture(t);}catch{}},J=(e)=>e==='touch'||e==='pen'?e:'mouse',Q=(e)=>e.pointerType==='mouse'?e.button!==0:e.button>0,Z=(e)=>{let t=e.ownerDocument.defaultView?.getComputedStyle?.(e).direction;return t==='rtl'?!0:t==='ltr'?!1:e.closest('[dir]')?.getAttribute('dir')==='rtl'},G=(t)=>{let e=t.ownerDocument.defaultView;return e?e.visualViewport?.width??e.innerWidth:0},g=(t)=>{let{documentElement: n,defaultView: e}=t.ownerDocument,r=(t.closest?.('[data-motion]')??n)?.getAttribute('data-motion');if(r==='reduce'||r==='reduced')
-return!0;if(!e)
-return!1;if(r!=='full'&&e.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-return!0;for(let r of[t.style,e.getComputedStyle(t),n.style,e.getComputedStyle(n)]){let e=r.getPropertyValue('--imp-motion-scale').trim();if(e)
-return Number(e)<=0}
-return!1},T=(e,t,n,r)=>{if(e.style[t]===''){e.style[t]=n;D(r,'abort',()=>{if(e.style[t]===n)
-e.style[t]=''},{once: !0});}},R=(r,t,s,n)=>{let e={passive: !0,signal: s};D(r,'blur',n,e);D(t,'visibilitychange',()=>{if(t.hidden)
-n();},e);},W=(s,a,o,i,n,c,r)=>{let e={passive: !0,signal: n},t=(e)=>{if(c(e.pointerId))
-r();};D(s,'pointercancel',t,e);D(a,'lostpointercapture',(e)=>{if(e.target===a)
-t(e);},e);R(o,i,n,r);};
-function Y(x,e){return F(x)&&F(e)&&e>32&&(x<16||x>e-16);}
+const F=Number.isFinite,V=Math.abs,E=Math.max,N=Math.min,M=Math.hypot,B=Math.exp,K='dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay]',j=new WeakMap(),D=(e,t,n,r)=>{e?.addEventListener(t,n,r)},X=(e,t)=>{try{e.setPointerCapture?.(t)}catch{}},q=(e,t)=>{try{if(e.hasPointerCapture?.(t))e.releasePointerCapture(t)}catch{}},J=e=>e==='touch'||e==='pen'?e:'mouse',Q=e=>e.pointerType==='mouse'?e.button!==0:e.button>0,Z=e=>{let t=e.ownerDocument.defaultView?.getComputedStyle?.(e).direction;return t==='rtl'?!0:t==='ltr'?!1:e.closest('[dir]')?.getAttribute('dir')==='rtl'},G=t=>{let e=t.ownerDocument.defaultView;return e?e.visualViewport?.width??e.innerWidth:0},g=t=>{let{documentElement:n,defaultView:e}=t.ownerDocument,r=(t.closest?.('[data-motion]')??n)?.getAttribute('data-motion');if(r==='reduce'||r==='reduced')return!0;if(!e)return!1;if(r!=='full'&&e.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return!0;for(let r of[t.style,e.getComputedStyle(t),n.style,e.getComputedStyle(n)]){let e=r.getPropertyValue('--imp-motion-scale').trim();if(e)return Number(e)<=0}return!1},T=(e,t,n,r)=>{if(e.style[t]===''){e.style[t]=n;D(r,'abort',()=>{if(e.style[t]===n)e.style[t]=''},{once:!0})}},R=(r,t,s,n)=>{let e={passive:!0,signal:s};D(r,'blur',n,e);D(t,'visibilitychange',()=>{if(t.hidden)n()},e)},W=(s,a,o,i,n,c,r)=>{let e={passive:!0,signal:n},t=e=>{if(c(e.pointerId))r()};D(s,'pointercancel',t,e);D(a,'lostpointercapture',e=>{if(e.target===a)t(e)},e);R(o,i,n,r)};
+function Y(x,e){return F(x)&&F(e)&&e>32&&(x<16||x>e-16)}
 function $(r,a='both'){return r==='splitter'||r==='pan-zoom'||r==='sortable'?'none':r==='ptr'&&a==='x'?'pan-x':'pan-y'}
-function _(o,d,c=0.55){if(!F(o)||!F(d)||!F(c)||!o||d<=0||c<=0)
-return 0;let e=V(o);return(o<0?-1:1)*N((e*d*c)/(d+c*e),d);}
-function te(p,e,i){if(!i.length)
-return p;let s=p+((F(e)?e:0)*0.998)/(1-0.998),t=i[0],a=V(t-s);for(let e=1;e<i.length;e++){let n=i[e],r=V(n-s);if(r<a){t=n;a=r}}
-return t}
-function ee(){let c=-Infinity,n=0,r=0,s=0,a=!1;return{reset(){c=-Infinity;n=r=s=0;a=!1},isInertia(t,i){if(!F(t)||!F(i)||!t)
-return a;let l=i-c,e=V(t),o=V(n),d=l>140||l<0||(n!==0&&t*n<0)||e>o*1.15+0.5;c=i;n=t;if(d){r=e;s=0;return a=!1}
-if(e>r)
-r=e;if(a)
-return!0;if(e<o)
-s++;else if(e>o*1.02)
-s=0;return s>=2&&e<=r*0.92?(a=!0):!1}}}
-function ne(P,o){let{signal: e,role: t,axis: i}=o;if(e.aborted)
-return;let b=P.ownerDocument,U=b.defaultView,f=U??b,A=t==='sheet'||t==='ptr';T(P,'touchAction',$(t,i),e);if(A)
-T(P,'overscrollBehavior','contain',e);let g=null,h=null,n=-1,r=!1,F='mouse',k=!1,w=0,y=0,x=0,z=0,c=0,l=0,m=0,s=0,a=0,v=!1,L=!1,C=!1,S=()=>{let e=h;h=null;e?.abort();},O=(u,t,n,r,s)=>{let e=(i==='y'?0:t-x)||0,dy=(i==='x'?0:n-z)||0;o.onFrame({phase: u,dx: e,dy,inlineDx: (k?-e:e)||0,vx: (i==='y'?0:r)||0,vy: (i==='x'?0:s)||0,pointerType: F});},I=(s)=>{S();let e=n,t=g;n=-1;if(s&&e!==-1&&r)
-q(P,e);r=!1;g=null;t?.abort();},H=()=>{if(n===-1)
-return;let e=r,t=c,s=l;I(!0);if(e)
-O('cancel',t,s,0,0);},d=j.get(P)??(j.set(P,new Set()),j.get(P)),u=()=>{if(n!==-1&&!r)
-I(!1);};d.add(u);D(P,'pointerdown',(R)=>{let e=R;if(n!==-1){if(!r&&e.pointerType==='touch'&&e.pointerId!==n)
-I(!1);return}
-if(!e.isPrimary||Q(e))
-return;let d=J(e.pointerType),u=G(P),q=Z(P);if(t==='edge-back'){let t=q&&u>0?u-e.clientX:e.clientX;if(t<16||t>32)
-return}else if(d==='touch'&&t!=='splitter'&&Y(e.clientX,u))
-return;if(t==='ptr'&&P.closest(K))
-return;let j=t==='sheet'&&P.scrollHeight>P.clientHeight+1,p=P.scrollTop<=0;if(((j||t==='ptr')&&!p)||(o.canStart&&!o.canStart(e)))
-return;n=e.pointerId;r=v=!1;F=d;k=q;w=x=c=e.clientX;y=z=l=e.clientY;m=e.timeStamp;s=a=0;L=j;C=p;let E=d==='touch'?10:4;if(d==='touch'&&A&&i!=='x'&&p){S();let e=h=new AbortController(),t={passive: !0,signal: e.signal};D(P,'touchmove',(a)=>{let e=a;if(e.touches.length!==1)
-return S();let n=e.touches[0],s=n.clientX-w,t=n.clientY-y;if(!r){if(M(s,t)<E)
-return;if(!(t>0&&V(t)>V(s)))
-return S();}
-if(e.cancelable)
-e.preventDefault();},{passive: false,signal: e.signal});D(P,'touchend',S,t);D(P,'touchcancel',S,t);}
-let T=g=new AbortController(),N={passive: !0,signal: T.signal};D(f,'pointermove',(p)=>{let o=p;if(o.pointerId!==n)
-return;let d=o.clientX,u=o.clientY,e=o.timeStamp-m;if(!r){let p=d-w,b=u-y,f=V(p),g=V(b);if(M(p,b)<E)
-return;if(t==='swipe-row'||t==='edge-back'){if(f<=1.5*g||(t==='edge-back'&&(k?-p:p)<=0))
-return I(!1);}else if(L||t==='ptr'){if(!C||b<=0||g<=f)
-return I(!1);}else if(t!=='splitter'&&((i==='x'&&f<g)||(i==='y'&&g<f)))
-return I(!1);r=!0;x=c=d;z=l=u;if(e>0&&e<=160){s=p/e;a=b/e;v=!0}
-m=o.timeStamp;X(P,n);return O('start',d,u,s,a);}
-if(e>0){let n=(d-c)/e,r=(u-l)/e;if(!v){s=n;a=r;v=!0}else{let t=1-B(-e/80);s+=t*(n-s);a+=t*(r-a);}
-m=o.timeStamp}
-c=d;l=u;O('move',d,u,s,a);},N);D(f,'pointerup',(p)=>{let i=p;if(i.pointerId!==n)
-return;if(!r)
-return I(!1);let e=i.timeStamp-m,t=s,o=a,d=i.clientX,u=i.clientY;if(e>80){let n=B(-(e-80)/40);t*=n;o*=n;if(V(t)<0.01)
-t=0;if(V(o)<0.01)
-o=0}else if(e>0&&(d!==c||u!==l)){let n=1-B(-e/80);t+=n*((d-c)/e-t);o+=n*((u-l)/e-o);}
-I(!0);O('end',d,u,t,o);},N);W(f,P,U,b,T.signal,(e)=>e===n,H);},{passive: !0,signal: e});D(e,'abort',()=>{d.delete(u);H();},{once: !0});}
-function re(k,o){let t=o.signal;if(t.aborted)
-return;let b=o.minScale??0.25,v=E(b,o.maxScale??8),a=k.ownerDocument,f=a.defaultView,i=f??a,e=new Map(),n=null,r=0,s=0,c=1,l=0,d=0,g=0,u=0,p=0,m=1,h=(e)=>o.onTransform({x: r||0,y: s||0,scale: c,active: e}),y=()=>{let[t,n]=e.values();if(!t)
-return;l=n?(t.x+n.x)*0.5:t.x;d=n?(t.y+n.y)*0.5:t.y;g=n?E(1,M(n.x-t.x,n.y-t.y)):0;u=r;p=s;m=c},w=(s)=>{let t=e.size>0,r=n;for(let t of e.keys())
-q(k,t);e.clear();n=null;r?.abort();if(s&&t)
-h(!1);};T(k,'touchAction','none',t);D(k,'pointerdown',(o)=>{let t=o;if((t.pointerType==='mouse'&&t.button!==0)||(t.pointerType==='touch'&&!e.size&&Y(t.clientX,G(k)))||e.size>=2)
-return;e.set(t.pointerId,{x: t.clientX,y: t.clientY});X(k,t.pointerId);if(e.size===2)
-j.get(k)?.forEach((e)=>e());y();if(!n){let t=n=new AbortController(),o={passive: !0,signal: t.signal};D(i,'pointermove',(i)=>{let a=i,o=e.get(a.pointerId);if(!o)
-return;o.x=a.clientX;o.y=a.clientY;let[t,n]=e.values();if(t&&!n){r=u+(t.x-l);s=p+(t.y-d);}else if(t&&n){let i=(t.x+n.x)*0.5,f=(t.y+n.y)*0.5,a=N(v,E(b,m*(E(1,M(n.x-t.x,n.y-t.y))/g))),o=a/m,e=k.getBoundingClientRect();c=a;r=i-e.left-(l-e.left-u)*o;s=f-e.top-(d-e.top-p)*o}
-h(!0);},o);D(i,'pointerup',(r)=>{let t=r.pointerId;if(!e.delete(t))
-return;q(k,t);if(!e.size){let e=n;n=null;e?.abort();h(!1);}else y();},o);W(i,k,f,a,t.signal,(t)=>e.has(t),()=>w(!0));}
-h(!0);},{passive: !0,signal: t});D(t,'abort',()=>w(!1),{once: !0});}
-function ie(z,o){let t=o.signal;if(t.aborted)
-return;let e=o.axis==='x',s=o.pullToRefresh,p=s?.threshold??64,m=z.ownerDocument,v=m.defaultView,u=ee(),c=null,n=null,r=0,a=0,b=0,i=null,l=null,d=!1,w=()=>e&&Z(z),j=()=>e?V(z.scrollLeft):z.scrollTop,k=()=>E(1,(e?z.clientWidth:z.clientHeight)||320),x=()=>!!s&&!z.closest(K),y=(r)=>{let t=g(z)?0:r,n=z.style;if(t===b)
-return;if(!(b=t)){n.transform=i??'';n.willChange=l??'';i=l=null;z.removeAttribute('data-overscroll');}else{if(i===null){i=n.transform;l=n.willChange}
-n.willChange='transform';n.transform=e?`translate3d(${w()?-t:t}px, 0, 0)`:`translate3d(0, ${t}px, 0)`;z.setAttribute('data-overscroll',t>0?'start':'end');}},q=()=>{if(!s||d||!x())
-return;d=!0;z.setAttribute('data-refreshing','');void Promise.resolve().then(()=>s.onRefresh()).finally(()=>{d=!1;if(!t.aborted)
-z.removeAttribute('data-refreshing');});},h=()=>{let e=c;c=null;e?.abort();y(0);},f=()=>{r=a=0;y(0);};T(z,'touchAction',e?'pan-x':'pan-y',t);T(z,'overscrollBehavior','contain',t);D(z,'touchstart',(i)=>{let s=i;h();if(s.touches.length!==1)
-return;let t=s.touches[0];if(Y(t.clientX,G(z)))
-return;let a=j(),l=a<=0,d=a>=E(0,e?z.scrollWidth-z.clientWidth:z.scrollHeight-z.clientHeight);if(!l&&!d)
-return;let b=t.clientX,f=t.clientY,g=w()?-1:1,u=!1,r=0,n=c=new AbortController(),o={passive: !0,signal: n.signal};D(z,'touchmove',(p)=>{let n=p;if(n.touches.length!==1)
-return h();let s=n.touches[0],a=s.clientX-b,o=s.clientY-f,t=e?a*g:o,i=e?o:a,c=(l&&t>0)||(d&&t<0);if(!u){if(M(t,i)<10)
-return;if(V(t)<=V(i)||!c)
-return h();u=!0}
-if(c){if(n.cancelable)
-n.preventDefault();r=t>0?E(0,t-10):N(0,t+10);y(_(r,k()));}else{r=0;y(0);}},{passive: false,signal: n.signal});D(z,'touchend',()=>{let e=r;h();if(e>=p&&x())
-q();},o);D(z,'touchcancel',h,o);R(v,m,n.signal,h);},{passive: !0,signal: t});D(z,'wheel',(i)=>{let t=i,o=e?(w()?-t.deltaX:t.deltaX):t.deltaY;if(!o)
-return;let s=o*(t.deltaMode===1?16:t.deltaMode===2?k():1);if(u.isInertia(s,t.timeStamp))
-return;if(!t.deltaMode&&j()<=0&&s<0){r-=s;a++;y(_(r,k()));if(a>=2&&r>=p&&x()){r=a=0;q();}
-if(n!==null)
-clearTimeout(n);n=setTimeout(()=>{n=null;f();},140);}else if(r>0)
-f();},{passive: !0,signal: t});D(t,'abort',()=>{if(n!==null){clearTimeout(n);n=null}r=0;u.reset();h();z.removeAttribute('data-refreshing');},{once: !0});}
-function se(v,o){let e=o.signal;if(e.aborted)
-return;let g=E(0,o.delayMs??500),r=v.ownerDocument,l=r.defaultView,s=l??r,t=null,d=null,n=-1,a=!1,h=(s)=>{let e=t!==null&&!a,r=d;if(t!==null){clearTimeout(t);t=null}
-n=-1;a=!1;d=null;r?.abort();if(s&&e)
-o.onCancel?.();};D(v,'pointerdown',(f)=>{let e=f;if(n!==-1||!e.isPrimary||Q(e))
-return;let i=J(e.pointerType);if(i==='touch'&&Y(e.clientX,G(v)))
-return;let u=e.clientX,p=e.clientY,b=i==='touch'?10:4,m=d=new AbortController(),c={passive: !0,signal: m.signal};n=e.pointerId;a=!1;t=setTimeout(()=>{t=null;a=!0;o.onLongPress({target: v,clientX: u,clientY: p,pointerType: i,lockScroll(q){let w=o.signal;if(i!=='touch'||q.aborted||w.aborted)
-return;let k=new AbortController(),x=()=>k.abort(),s={passive: !0,signal: k.signal},z={once: !0,signal: k.signal};D(v,'touchmove',(v)=>{if(v.cancelable)
-v.preventDefault();},{passive: false,signal: k.signal});D(v,'touchend',x,s);D(v,'touchcancel',x,s);D(q,'abort',x,z);D(w,'abort',x,z);R(l,r,k.signal,x);}});h(!1);},g);D(s,'pointermove',(t)=>{let e=t;if(e.pointerId===n&&M(e.clientX-u,e.clientY-p)>b)
-h(!0);},c);D(s,'pointerup',(e)=>{if(e.pointerId===n)
-h(!0);},c);D(s,'scroll',(t)=>{let e=t.target;if(e===r||e===l||(e instanceof Node&&e.contains(v)))
-h(!0);},{capture: !0,...c});W(s,v,l,r,m.signal,(e)=>e===n,()=>h(!0));},{passive: !0,signal: e});D(e,'abort',()=>h(!1),{once: !0});}
+function _(o,d,c=0.55){if(!F(o)||!F(d)||!F(c)||!o||d<=0||c<=0)return 0;let e=V(o);return(o<0?-1:1)*N((e*d*c)/(d+c*e),d)}
+function te(p,e,i){if(!i.length)return p;let s=p+((F(e)?e:0)*0.998)/(1-0.998),t=i[0],a=V(t-s);for(let e=1;e<i.length;e++){let n=i[e],r=V(n-s);if(r<a){t=n;a=r}}return t}
+function ee(){let c=-Infinity,n=0,r=0,s=0,a=!1;return{reset(){c=-Infinity;n=r=s=0;a=!1},isInertia(t,i){if(!F(t)||!F(i)||!t)return a;let l=i-c,e=V(t),o=V(n),d=l>140||l<0||(n!==0&&t*n<0)||e>o*1.15+0.5;c=i;n=t;if(d){r=e;s=0;return a=!1}if(e>r)r=e;if(a)return!0;if(e<o)s++;else if(e>o*1.02)s=0;return s>=2&&e<=r*0.92?(a=!0):!1}}}
+function ne(P,o){let{signal:e,role:t,axis:i}=o;if(e.aborted)return;let b=P.ownerDocument,U=b.defaultView,f=U??b,A=t==='sheet'||t==='ptr';T(P,'touchAction',$(t,i),e);if(A)T(P,'overscrollBehavior','contain',e);let g=null,h=null,n=-1,r=!1,F='mouse',k=!1,w=0,y=0,x=0,z=0,c=0,l=0,m=0,s=0,a=0,v=!1,L=!1,C=!1,S=()=>{let e=h;h=null;e?.abort()},O=(u,t,n,r,s)=>{let e=(i==='y'?0:t-x)||0,dy=(i==='x'?0:n-z)||0;o.onFrame({phase:u,dx:e,dy,inlineDx:(k?-e:e)||0,vx:(i==='y'?0:r)||0,vy:(i==='x'?0:s)||0,pointerType:F})},I=s=>{S();let e=n,t=g;n=-1;if(s&&e!==-1&&r)q(P,e);r=!1;g=null;t?.abort()},H=()=>{if(n===-1)return;let e=r,t=c,s=l;I(!0);if(e)O('cancel',t,s,0,0)},d=j.get(P)??(j.set(P,new Set()),j.get(P)),u=()=>{if(n!==-1&&!r)I(!1)};d.add(u);D(P,'pointerdown',R=>{let e=R;if(n!==-1){if(!r&&e.pointerType==='touch'&&e.pointerId!==n)I(!1);return}if(!e.isPrimary||Q(e))return;let d=J(e.pointerType),u=G(P),q=Z(P);if(t==='edge-back'){let t=q&&u>0?u-e.clientX:e.clientX;if(t<16||t>32)return}else if(d==='touch'&&t!=='splitter'&&Y(e.clientX,u))return;if(t==='ptr'&&P.closest(K))return;let j=t==='sheet'&&P.scrollHeight>P.clientHeight+1,p=P.scrollTop<=0;if(((j||t==='ptr')&&!p)||(o.canStart&&!o.canStart(e)))return;n=e.pointerId;r=v=!1;F=d;k=q;w=x=c=e.clientX;y=z=l=e.clientY;m=e.timeStamp;s=a=0;L=j;C=p;let E=d==='touch'?10:4;if(d==='touch'&&A&&i!=='x'&&p){S();let e=h=new AbortController(),t={passive:!0,signal:e.signal};D(P,'touchmove',a=>{let e=a;if(e.touches.length!==1)return S();let n=e.touches[0],s=n.clientX-w,t=n.clientY-y;if(!r){if(M(s,t)<E)return;if(!(t>0&&V(t)>V(s)))return S()}if(e.cancelable)e.preventDefault()},{passive:false,signal:e.signal});D(P,'touchend',S,t);D(P,'touchcancel',S,t)}let T=g=new AbortController(),N={passive:!0,signal:T.signal};D(f,'pointermove',p=>{let o=p;if(o.pointerId!==n)return;let d=o.clientX,u=o.clientY,e=o.timeStamp-m;if(!r){let p=d-w,b=u-y,f=V(p),g=V(b);if(M(p,b)<E)return;if(t==='swipe-row'||t==='edge-back'){if(f<=1.5*g||(t==='edge-back'&&(k?-p:p)<=0))return I(!1)}else if(L||t==='ptr'){if(!C||b<=0||g<=f)return I(!1)}else if(t!=='splitter'&&((i==='x'&&f<g)||(i==='y'&&g<f)))return I(!1);r=!0;x=c=d;z=l=u;if(e>0&&e<=160){s=p/e;a=b/e;v=!0}m=o.timeStamp;X(P,n);return O('start',d,u,s,a)}if(e>0){let n=(d-c)/e,r=(u-l)/e;if(!v){s=n;a=r;v=!0}else{let t=1-B(-e/80);s+=t*(n-s);a+=t*(r-a)}m=o.timeStamp}c=d;l=u;O('move',d,u,s,a)},N);D(f,'pointerup',p=>{let i=p;if(i.pointerId!==n)return;if(!r)return I(!1);let e=i.timeStamp-m,t=s,o=a,d=i.clientX,u=i.clientY;if(e>80){let n=B(-(e-80)/40);t*=n;o*=n;if(V(t)<0.01)t=0;if(V(o)<0.01)o=0}else if(e>0&&(d!==c||u!==l)){let n=1-B(-e/80);t+=n*((d-c)/e-t);o+=n*((u-l)/e-o)}I(!0);O('end',d,u,t,o)},N);W(f,P,U,b,T.signal,e=>e===n,H)},{passive:!0,signal:e});D(e,'abort',()=>{d.delete(u);H()},{once:!0})}
+function re(k,o){let t=o.signal;if(t.aborted)return;let b=o.minScale??0.25,v=E(b,o.maxScale??8),a=k.ownerDocument,f=a.defaultView,i=f??a,e=new Map(),n=null,r=0,s=0,c=1,l=0,d=0,g=0,u=0,p=0,m=1,h=e=>o.onTransform({x:r||0,y:s||0,scale:c,active:e}),y=()=>{let[t,n]=e.values();if(!t)return;l=n?(t.x+n.x)*0.5:t.x;d=n?(t.y+n.y)*0.5:t.y;g=n?E(1,M(n.x-t.x,n.y-t.y)):0;u=r;p=s;m=c},w=s=>{let t=e.size>0,r=n;for(let t of e.keys())q(k,t);e.clear();n=null;r?.abort();if(s&&t)h(!1)};T(k,'touchAction','none',t);D(k,'pointerdown',o=>{let t=o;if((t.pointerType==='mouse'&&t.button!==0)||(t.pointerType==='touch'&&!e.size&&Y(t.clientX,G(k)))||e.size>=2)return;e.set(t.pointerId,{x:t.clientX,y:t.clientY});X(k,t.pointerId);if(e.size===2)j.get(k)?.forEach(e=>e());y();if(!n){let t=n=new AbortController(),o={passive:!0,signal:t.signal};D(i,'pointermove',i=>{let a=i,o=e.get(a.pointerId);if(!o)return;o.x=a.clientX;o.y=a.clientY;let[t,n]=e.values();if(t&&!n){r=u+(t.x-l);s=p+(t.y-d)}else if(t&&n){let i=(t.x+n.x)*0.5,f=(t.y+n.y)*0.5,a=N(v,E(b,m*(E(1,M(n.x-t.x,n.y-t.y))/g))),o=a/m,e=k.getBoundingClientRect();c=a;r=i-e.left-(l-e.left-u)*o;s=f-e.top-(d-e.top-p)*o}h(!0)},o);D(i,'pointerup',r=>{let t=r.pointerId;if(!e.delete(t))return;q(k,t);if(!e.size){let e=n;n=null;e?.abort();h(!1)}else y()},o);W(i,k,f,a,t.signal,t=>e.has(t),()=>w(!0))}h(!0)},{passive:!0,signal:t});D(t,'abort',()=>w(!1),{once:!0})}
+function ie(z,o){let t=o.signal;if(t.aborted)return;let e=o.axis==='x',s=o.pullToRefresh,p=s?.threshold??64,m=z.ownerDocument,v=m.defaultView,u=ee(),c=null,n=null,r=0,a=0,b=0,i=null,l=null,d=!1,w=()=>e&&Z(z),j=()=>e?V(z.scrollLeft):z.scrollTop,k=()=>E(1,(e?z.clientWidth:z.clientHeight)||320),x=()=>!!s&&!z.closest(K),y=r=>{let t=g(z)?0:r,n=z.style;if(t===b)return;if(!(b=t)){n.transform=i??'';n.willChange=l??'';i=l=null;z.removeAttribute('data-overscroll')}else{if(i===null){i=n.transform;l=n.willChange}n.willChange='transform';n.transform=e?`translate3d(${w()?-t:t}px, 0, 0)`:`translate3d(0, ${t}px, 0)`;z.setAttribute('data-overscroll',t>0?'start':'end')}},q=()=>{if(!s||d||!x())return;d=!0;z.setAttribute('data-refreshing','');void Promise.resolve().then(()=>s.onRefresh()).finally(()=>{d=!1;if(!t.aborted)z.removeAttribute('data-refreshing')})},h=()=>{let e=c;c=null;e?.abort();y(0)},f=()=>{r=a=0;y(0)};T(z,'touchAction',e?'pan-x':'pan-y',t);T(z,'overscrollBehavior','contain',t);D(z,'touchstart',i=>{let s=i;h();if(s.touches.length!==1)return;let t=s.touches[0];if(Y(t.clientX,G(z)))return;let a=j(),l=a<=0,d=a>=E(0,e?z.scrollWidth-z.clientWidth:z.scrollHeight-z.clientHeight);if(!l&&!d)return;let b=t.clientX,f=t.clientY,g=w()?-1:1,u=!1,r=0,n=c=new AbortController(),o={passive:!0,signal:n.signal};D(z,'touchmove',p=>{let n=p;if(n.touches.length!==1)return h();let s=n.touches[0],a=s.clientX-b,o=s.clientY-f,t=e?a*g:o,i=e?o:a,c=(l&&t>0)||(d&&t<0);if(!u){if(M(t,i)<10)return;if(V(t)<=V(i)||!c)return h();u=!0}if(c){if(n.cancelable)n.preventDefault();r=t>0?E(0,t-10):N(0,t+10);y(_(r,k()))}else{r=0;y(0)}},{passive:false,signal:n.signal});D(z,'touchend',()=>{let e=r;h();if(e>=p&&x())q()},o);D(z,'touchcancel',h,o);R(v,m,n.signal,h)},{passive:!0,signal:t});D(z,'wheel',i=>{let t=i,o=e?(w()?-t.deltaX:t.deltaX):t.deltaY;if(!o)return;let s=o*(t.deltaMode===1?16:t.deltaMode===2?k():1);if(u.isInertia(s,t.timeStamp))return;if(!t.deltaMode&&j()<=0&&s<0){r-=s;a++;y(_(r,k()));if(a>=2&&r>=p&&x()){r=a=0;q()}if(n!==null)clearTimeout(n);n=setTimeout(()=>{n=null;f()},140)}else if(r>0)f()},{passive:!0,signal:t});D(t,'abort',()=>{if(n!==null){clearTimeout(n);n=null}r=0;u.reset();h();z.removeAttribute('data-refreshing')},{once:!0})}
+function se(v,o){let e=o.signal;if(e.aborted)return;let g=E(0,o.delayMs??500),r=v.ownerDocument,l=r.defaultView,s=l??r,t=null,d=null,n=-1,a=!1,h=s=>{let e=t!==null&&!a,r=d;if(t!==null){clearTimeout(t);t=null}n=-1;a=!1;d=null;r?.abort();if(s&&e)o.onCancel?.()};D(v,'pointerdown',f=>{let e=f;if(n!==-1||!e.isPrimary||Q(e))return;let i=J(e.pointerType);if(i==='touch'&&Y(e.clientX,G(v)))return;let u=e.clientX,p=e.clientY,b=i==='touch'?10:4,m=d=new AbortController(),c={passive:!0,signal:m.signal};n=e.pointerId;a=!1;t=setTimeout(()=>{t=null;a=!0;o.onLongPress({target:v,clientX:u,clientY:p,pointerType:i,lockScroll(q){let w=o.signal;if(i!=='touch'||q.aborted||w.aborted)return;let k=new AbortController(),x=()=>k.abort(),s={passive:!0,signal:k.signal},z={once:!0,signal:k.signal};D(v,'touchmove',v=>{if(v.cancelable)v.preventDefault()},{passive:false,signal:k.signal});D(v,'touchend',x,s);D(v,'touchcancel',x,s);D(q,'abort',x,z);D(w,'abort',x,z);R(l,r,k.signal,x)}});h(!1)},g);D(s,'pointermove',t=>{let e=t;if(e.pointerId===n&&M(e.clientX-u,e.clientY-p)>b)h(!0)},c);D(s,'pointerup',e=>{if(e.pointerId===n)h(!0)},c);D(s,'scroll',t=>{let e=t.target;if(e===r||e===l||(e instanceof Node&&e.contains(v)))h(!0)},{capture:!0,...c});W(s,v,l,r,m.signal,e=>e===n,()=>h(!0))},{passive:!0,signal:e});D(e,'abort',()=>h(!1),{once:!0})}
 export{e as OS_EDGE_GUARD_PX,t as APP_EDGE_BACK_MAX_PX,Y as isInOsEdgeGuard,$ as touchActionForRole,_ as rubberBand,te as projectSnap,ee as createWheelInertiaFilter,ne as attachDrag,re as attachPinchPan,ie as attachOverscroll,se as attachLongPress};

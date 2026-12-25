@@ -433,16 +433,16 @@ pub use migrate::{
 };
 #[cfg(feature = "store")]
 pub use schema::{
-    backfill_typed_graph, branch_node_kind, canonicalize_write_edge_kind,
+    backfill_typed_graph, branch_node_kind, brief_note_node_kind, canonicalize_write_edge_kind,
     default_swarm_edge_backfill_rules, goal_node_kind, message_node_kind, note_node_kind,
     register_legacy_goal_graph_schema, register_swarm_graph_schemas,
     register_swarm_schemas_on_store,
-    require_canonical_write_edge_kind, AboutEdge, BlocksEdge, BranchGraphNode, ChildOfEdge,
-    CitesEdge, ClaimsEdge, DerivedFromEdge, DismissesEdge, ForkedFromEdge, GoalGraphNode,
-    GraphBackfillReport, LeadsEdge, MentionsEdge, MessageGraphNode, NoteGraphNode, ProposesEdge,
-    RelatesToEdge, RepliesToEdge, StepOfEdge, SubscribesEdge, SupersededByEdge,
-    SwarmSchemaProvider, CHANNEL_NODE_KIND, GOAL_ALLOWED_STATUS_TAGS,
-    LEGACY_FORK_RECEIPT_NODE_KIND, LOCK_NODE_KIND,
+    require_canonical_write_edge_kind, AboutEdge, BlocksEdge, BranchGraphNode, BriefNoteGraphNode,
+    ChildOfEdge, CitesEdge, ClaimsEdge, DerivedFromEdge, DismissesEdge, ForkedFromEdge,
+    GoalGraphNode, GraphBackfillReport, LeadsEdge, MentionsEdge, MessageGraphNode, NoteGraphNode,
+    ProposesEdge, RelatesToEdge, RepliesToEdge, StepOfEdge, SubscribesEdge, SupersededByEdge,
+    SwarmSchemaProvider, BRIEF_NOTE_NODE_KIND, CHANNEL_NODE_KIND, GOAL_ALLOWED_STATUS_TAGS,
+    LEGACY_FORK_RECEIPT_NODE_KIND, LOCK_NODE_KIND, STATE_BRIEF_PREFIX,
 };
 #[cfg(feature = "store")]
 pub use store_util::status_of;

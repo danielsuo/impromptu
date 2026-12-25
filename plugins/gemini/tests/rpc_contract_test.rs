@@ -163,6 +163,48 @@ fn gemini_plugin_method_specs_and_plugin_toml_parity() {
 }
 
 #[test]
+fn gemini_setup_manifest_is_api_only_with_explicit_shared_with() {
+    let (manifest, enabled) = parse_plugin_manifest_str(
+        "gemini",
+        &std::env::temp_dir(),
+        GEMINI_PLUGIN_TOML,
+        None,
+    )
+    .expect("parse gemini plugin.toml");
+    assert!(!enabled, "gemini must remain default-OFF");
+    let setup = manifest.setup.as_ref().expect("gemini [setup]");
+    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert!(
+        setup.auth.is_none(),
+        "gemini is API-only and must not declare [setup.auth]"
+    );
+    assert!(
+        setup.requires_binaries.is_empty(),
+        "gemini is API-only and must not require a CLI binary"
+    );
+    assert_eq!(setup.secrets.len(), 1);
+    let sec = &setup.secrets[0];
+    assert_eq!(sec.key, "GEMINI_API_KEY");
+    assert!(!sec.optional);
+    assert_eq!(sec.shared_with, vec!["acp", "models"]);
+    let desc = sec.description.as_deref().unwrap_or("");
+    assert!(
+        desc.contains("API-only") && desc.contains("acp") && desc.contains("OneWay"),
+        "expected API-only + explicit OneWay acp sharing guidance in description, got: {desc}"
+    );
+    let detect_body = setup
+        .steps
+        .iter()
+        .find(|s| s.id == "detect")
+        .map(|s| s.body.as_str())
+        .unwrap_or("");
+    assert!(
+        detect_body.contains("API-only") && detect_body.contains("acp"),
+        "expected detect step to distinguish API-only gemini from acp CLI login, got: {detect_body}"
+    );
+}
+
+#[test]
 fn gemini_config_and_tool_schemas_enforce_bounds_and_null_defaulting() {
     let cfg: GeminiGroupConfig = parse_null_default(Value::Null).unwrap();
     assert_eq!(cfg, GeminiGroupConfig::default());

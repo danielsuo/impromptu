@@ -1,4 +1,11 @@
 @layer widgets {
+  html[data-imp-host='ios'] [data-slot='main'] .swarm-feed:has(> imp-feed:not([hidden])):not(:has(> :not([hidden], imp-tooltip, imp-dialog, [popover]) ~ imp-feed)) {
+    padding-block-start: 0;
+    > imp-feed .imp-feed-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    > imp-feed .imp-feed-log { padding-block-start: calc(var(--imp-space-1) + var(--imp-reserve-top, 0px)); }
+    > imp-feed .imp-feed-empty { padding-block-start: var(--imp-reserve-top, 0px); }
+  }
+
   @scope (.swarm-feed) to (imp-frame, imp-markdown, imp-dialog) {
     :scope {
       position: relative;

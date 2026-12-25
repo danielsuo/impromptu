@@ -2,19 +2,24 @@
 // (specs/mobile-native.md §2.4, §3.1, §3.4, §6).
 
 /** Canonical native shell version stamped by `mobile/scripts/release_meta.py`. */
-export const APP_VERSION = '0.0.1639';
+export const APP_VERSION = '0.0.1663';
 export const APP_MIN_PROTO = 1;
 export const APP_MAX_PROTO = 1;
 export const IMP_HOST_VERSION = 1;
 export const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 export const MAX_SERVER_URL_LENGTH = 2_048;
 export const TAILSCALE_SERVE_HINT =
-  'Run `imp setup tailscale` (or `tailscale serve --bg 7700`) on your server to expose an HTTPS *.ts.net URL, then open Settings → Paired Devices to pair.';
+  'Run `imp setup tailscale` (or `tailscale serve --bg 7700`) on your server to expose an HTTPS *.ts.net URL, then open Settings → Paired Devices or run `imp pair` to pair.';
 /** User-facing guidance shown when a verified server omits `device_pair` from `auth_modes`. */
 export const DEVICE_PAIR_DISABLED_HINT =
   'Device pairing is disabled on this server. Set `device_auth = true` under `[ui]` in config.toml (or run `imp setup tailscale`), restart the server, and generate a code in Settings → Paired Devices.';
 
 export type HostKind = 'tailscale_dns' | 'tailscale_cgnat' | 'loopback' | 'lan' | 'public';
+
+/** True for Tailscale DNS (`*.ts.net`, `*.beta.tailscale.net`) or CGNAT/ULA (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). */
+export function isTailscaleHostKind(kind: HostKind): kind is 'tailscale_dns' | 'tailscale_cgnat' {
+  return kind === 'tailscale_dns' || kind === 'tailscale_cgnat';
+}
 
 export interface NormalizedServerUrl {
   readonly baseUrl: string;
@@ -137,34 +142,143 @@ function parseIpv4(host: string): readonly [number, number, number, number] | nu
   return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
 }
 
-/** Classify a normalized lowercase hostname for TLS/LAN/Tailscale guidance. */
-export function classifyHost(hostname: string): HostKind {
-  const h = hostname.trim().toLowerCase();
-  if (!h) return 'public';
-  if (h.startsWith('[') && h.endsWith(']')) {
-    const inner = h.slice(1, -1);
-    if (inner === '::1' || inner === '0:0:0:0:0:0:0:1') return 'loopback';
-    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(inner) || /^fe[89ab][0-9a-f]:/.test(inner)) return 'lan';
-    return 'public';
+const URL_USERINFO_RE = /\b((?:https?|impromptu):\/\/)[^\s/?#"'<>]*@/gi;
+const ANY_SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/?#]*@/;
+const PAIR_URL_TAIL_RE = /\b((?:https?:\/\/[^\s?#"'<>]+\/pair\/*|impromptu:\/\/pair\/*))[?#][^\s"'<>]*/gi;
+const FRAGMENT_CODE_RE = /#code=[^\s&#"'<>]*/gi;
+const QUERY_CODE_RE = /([?&])code=[^\s&#"'<>]*/gi;
+const HEXTET_RE = /^[0-9a-f]{1,4}$/;
+const TAILSCALE_DNS_SUFFIXES = ['.ts.net', '.beta.tailscale.net'] as const;
+
+/** Strip embedded userinfo, query strings, and fragments from a URL before storing or surfacing it. */
+export function scrubPairingUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const tailIdx = trimmed.search(/[?#]/);
+  const withoutTail = tailIdx === -1 ? trimmed : trimmed.slice(0, tailIdx);
+  if (withoutTail.includes('://')) {
+    return withoutTail.replace(ANY_SCHEME_USERINFO_RE, '$1').replace(URL_USERINFO_RE, '$1');
   }
-  const v4 = parseIpv4(h);
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 127) return 'loopback';
-    if (a === 100 && b >= 64 && b <= 127) return 'tailscale_cgnat';
-    if (
-      a === 10 ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 169 && b === 254)
-    ) {
-      return 'lan';
+  return withoutTail.replace(/^[^\s/?#]*@/, '');
+}
+
+/** Redact pairing URL fragments/queries, embedded userinfo, and known secrets from diagnostic text. */
+export function scrubPairingSecrets(text: string, extraSecrets: readonly string[] = []): string {
+  let out = text
+    .replace(URL_USERINFO_RE, '$1')
+    .replace(PAIR_URL_TAIL_RE, '$1')
+    .replace(FRAGMENT_CODE_RE, '#[redacted]')
+    .replace(QUERY_CODE_RE, '$1code=[redacted]');
+  for (const secret of extraSecrets) {
+    if (secret) {
+      out = out.split(secret).join('[redacted]');
+    }
+  }
+  return out;
+}
+
+function classifyIpv4(v4: readonly [number, number, number, number]): HostKind {
+  const [a, b] = v4;
+  if (a === 127) return 'loopback';
+  if (a === 100 && b >= 64 && b <= 127) return 'tailscale_cgnat';
+  if (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  ) {
+    return 'lan';
+  }
+  return 'public';
+}
+
+function parseIpv6GroupList(part: string, allowTrailingIpv4: boolean): number[] | null {
+  if (!part) return [];
+  const tokens = part.split(':');
+  const out: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.includes('.')) {
+      if (!allowTrailingIpv4 || i !== tokens.length - 1) return null;
+      const v4 = parseIpv4(tok);
+      if (!v4) return null;
+      out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      continue;
+    }
+    if (!HEXTET_RE.test(tok)) return null;
+    out.push(Number.parseInt(tok, 16));
+  }
+  return out;
+}
+
+function parseIpv6(raw: string): readonly number[] | null {
+  const lower = raw.toLowerCase();
+  if (!lower || !lower.includes(':') || lower.includes('%') || lower.includes('[') || lower.includes(']')) {
+    return null;
+  }
+  const halves = lower.split('::');
+  if (halves.length > 2) return null;
+  if (halves.length === 1) {
+    const groups = parseIpv6GroupList(halves[0]!, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseIpv6GroupList(halves[0]!, false);
+  const right = parseIpv6GroupList(halves[1]!, true);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array<number>(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
+
+function classifyIpv6(h: readonly number[]): HostKind {
+  const h0 = h[0]!;
+  const h1 = h[1]!;
+  const h2 = h[2]!;
+  const h3 = h[3]!;
+  const h4 = h[4]!;
+  const h5 = h[5]!;
+  const h6 = h[6]!;
+  const h7 = h[7]!;
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0) {
+    if (h5 === 0 && h6 === 0 && h7 === 1) return 'loopback';
+    // IPv4-mapped IPv6 (::ffff:0:0/96) delegates to IPv4 classification (matches ui/src/auth.rs).
+    if (h5 === 0xffff) {
+      return classifyIpv4([(h6 >> 8) & 0xff, h6 & 0xff, (h7 >> 8) & 0xff, h7 & 0xff]);
     }
     return 'public';
   }
-  if (h === 'localhost' || h.endsWith('.localhost')) return 'loopback';
-  if (h.endsWith('.ts.net')) return 'tailscale_dns';
-  if (h.endsWith('.local') || !h.includes('.')) return 'lan';
+  // Tailscale IPv6 ULA prefix fd7a:115c:a1e0::/48 requires HTTPS (checked before general fc00::/7).
+  if (h0 === 0xfd7a && h1 === 0x115c && h2 === 0xa1e0) return 'tailscale_cgnat';
+  if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80) return 'lan';
+  return 'public';
+}
+
+function hasValidSubdomainSuffix(host: string, suffix: string): boolean {
+  if (!host.endsWith(suffix) || host.length <= suffix.length) return false;
+  const prefix = host.slice(0, -suffix.length);
+  return prefix.split('.').every((label) => label.length > 0);
+}
+
+/** Classify a hostname (bracketed or unbracketed IPv6, IPv4, or DNS) for TLS/LAN/Tailscale guidance. */
+export function classifyHost(hostname: string): HostKind {
+  const h = hostname.trim().toLowerCase();
+  if (!h) return 'public';
+  if (h.startsWith('[') || h.endsWith(']')) {
+    if (!h.startsWith('[') || !h.endsWith(']')) return 'public';
+    const v6 = parseIpv6(h.slice(1, -1));
+    return v6 ? classifyIpv6(v6) : 'public';
+  }
+  if (h.includes(':')) {
+    const v6 = parseIpv6(h);
+    return v6 ? classifyIpv6(v6) : 'public';
+  }
+  const dns = h.endsWith('.') ? h.slice(0, -1) : h;
+  if (!dns || dns.startsWith('.') || dns.endsWith('.') || dns.includes('..')) return 'public';
+  const v4 = parseIpv4(dns);
+  if (v4) return classifyIpv4(v4);
+  if (dns === 'localhost' || hasValidSubdomainSuffix(dns, '.localhost')) return 'loopback';
+  if (TAILSCALE_DNS_SUFFIXES.some((suffix) => hasValidSubdomainSuffix(dns, suffix))) {
+    return 'tailscale_dns';
+  }
+  if (hasValidSubdomainSuffix(dns, '.local') || !dns.includes('.')) return 'lan';
   return 'public';
 }
 
@@ -209,25 +323,33 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
       return { ok: false, error: `Unsupported URL scheme "${scheme}:". Only https:// and local http:// are allowed.` };
     }
   } else {
-    const m = SCHEME_PREFIX_RE.exec(trimmed);
-    if (m) {
-      const rest = trimmed.slice(m[0].length);
-      if (!HOST_PORT_TAIL_RE.test(rest)) {
-        return {
-          ok: false,
-          error: `Unsupported URL scheme "${m[1]!.toLowerCase()}:". Only https:// and local http:// are allowed.`,
-        };
+    const bareAuthEnd = trimmed.search(/[/?#]/);
+    const bareAuthority = bareAuthEnd === -1 ? trimmed : trimmed.slice(0, bareAuthEnd);
+    const bareRest = bareAuthEnd === -1 ? '' : trimmed.slice(bareAuthEnd);
+    const isBareIpv6 = parseIpv6(bareAuthority) !== null;
+    if (!isBareIpv6) {
+      const m = SCHEME_PREFIX_RE.exec(trimmed);
+      if (m) {
+        const rest = trimmed.slice(m[0].length);
+        if (!HOST_PORT_TAIL_RE.test(rest)) {
+          return {
+            ok: false,
+            error: `Unsupported URL scheme "${m[1]!.toLowerCase()}:". Only https:// and local http:// are allowed.`,
+          };
+        }
       }
     }
     if (opts.requireExplicitScheme) {
       return { ok: false, error: 'Pairing URL must start with https:// or http://.' };
     }
-    candidate = `https://${trimmed}`;
+    candidate = isBareIpv6 ? `https://[${bareAuthority}]${bareRest}` : `https://${trimmed}`;
   }
 
-  const afterScheme = candidate.slice(candidate.indexOf('://') + 3);
+  const schemeEnd = candidate.indexOf('://');
+  const candidateScheme = candidate.slice(0, schemeEnd).toLowerCase();
+  const afterScheme = candidate.slice(schemeEnd + 3);
   const authEnd = afterScheme.search(/[/?#]/);
-  const rawAuthority = authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
+  let rawAuthority = authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
   const rawRest = authEnd === -1 ? '' : afterScheme.slice(authEnd);
 
   if (!rawAuthority) {
@@ -235,6 +357,10 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
   }
   if (rawAuthority.includes('@')) {
     return { ok: false, error: 'Server URL must not contain embedded user:pass@ credentials.' };
+  }
+  if (!rawAuthority.startsWith('[') && parseIpv6(rawAuthority) !== null) {
+    rawAuthority = `[${rawAuthority}]`;
+    candidate = `${candidateScheme}://${rawAuthority}${rawRest}`;
   }
   if (rawRest.includes('?') || rawRest.includes('#')) {
     return { ok: false, error: 'Server URL must not include query parameters or fragments.' };
@@ -285,10 +411,10 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
   const isLocal = hostKind === 'lan' || hostKind === 'loopback';
 
   if (isCleartext && !isLocal) {
-    if (hostKind === 'tailscale_cgnat' || hostKind === 'tailscale_dns') {
+    if (isTailscaleHostKind(hostKind)) {
       return {
         ok: false,
-        error: 'HTTPS is required for Tailscale hosts (100.64.0.0/10 and *.ts.net).',
+        error: 'HTTPS is required for Tailscale hosts (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, and *.beta.tailscale.net).',
         tailscaleHint: TAILSCALE_SERVE_HINT,
       };
     }
@@ -321,7 +447,7 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
   };
 }
 
-/** Return the Tailscale serve hint for bare 100.64.0.0/10 or unreachable LAN hosts. */
+/** Return the Tailscale serve hint for bare Tailscale CGNAT/ULA or unreachable LAN hosts. */
 export function resolveTailscaleHint(
   parsed: NormalizedServerUrl | null,
   unreachable = false,
@@ -525,7 +651,7 @@ export async function probeServerHttp(
 ): Promise<ServerProbeResult> {
   const norm = normalizeServerUrl(rawBaseUrl);
   if (!norm.ok) {
-    return { status: 'unreachable', baseUrl: rawBaseUrl.trim(), error: norm.error };
+    return { status: 'unreachable', baseUrl: scrubPairingUrl(rawBaseUrl), error: scrubPairingSecrets(norm.error) };
   }
   const { baseUrl } = norm.value;
   const timeoutMs =
@@ -591,7 +717,8 @@ export async function probeServerHttp(
       return { status: 'unreachable', baseUrl, error: `Connection timed out after ${timeoutMs} ms.` };
     }
     const tlsFailed = isTlsError(err);
-    const msg = err instanceof Error && err.message ? err.message : 'Network request failed.';
+    const rawMsg = err instanceof Error && err.message ? err.message : 'Network request failed.';
+    const msg = scrubPairingSecrets(rawMsg);
     return {
       status: 'unreachable',
       baseUrl,

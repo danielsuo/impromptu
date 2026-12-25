@@ -14,6 +14,12 @@ Configurable Speech-to-Text plugin for Impromptu (`imp`), providing:
   - Synchronous `stopOnSend()` on Send/Enter (`imp-action(submit)` /
     `imp-before-submit`), `Escape`, target switch, or disable so trailing
     `onresult`/`onend` events never leak into a cleared omnibox.
+  - Non-focusing dictation across the omnibox and `observeDictationTargets`
+    composers: never programmatically focuses text inputs (preventing unneeded
+    mobile soft keyboards), blurs any pre-focused input on start while
+    preserving active-field identity and caret/selection splice offset, keeps
+    keyboard focus on `[data-part="mic"]`, and cancels on `Escape` even when
+    the input is unfocused.
   - Pre-result fallback to `MediaRecorder` + `GET /api/transcribe/status` and
     `POST /api/transcribe` (`2 MiB` / `60s` default cap, `audio/*` allowlist).
 - **Host-agnostic backend contract (`src/lib.rs`)**: Exposes `TranscribeBackend`

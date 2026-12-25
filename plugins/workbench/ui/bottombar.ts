@@ -32,6 +32,7 @@ import {
 import {
   type ChromeIndicatorTone,
   type ChromeSlotContribution,
+  type ChromeSlotVisual,
   type SlotAuxPopoverHandle,
   attachBarRoving,
   attachExclusivePopovers,
@@ -39,6 +40,7 @@ import {
   dismissTooltipNow,
   formatNavBadgeCount,
   setTooltipSuppressed,
+  syncChromeSlotIcon,
 } from './topbar';
 
 export { formatNavBadgeCount };
@@ -381,7 +383,7 @@ function readSpecAttention(
   }
   const ind = spec.indicator?.value ?? null;
   if (ind) {
-    const c1 = floorCount(ind.count);
+    const c1 = ind.gauge !== undefined ? 0 : floorCount(ind.count);
     const c2 = floorCount(ind.secondary?.count);
     const tone = c2 > 0
       ? pickHigherTone(toBadgeTone(ind.tone), toBadgeTone(ind.secondary?.tone ?? 'danger'))
@@ -1255,15 +1257,17 @@ export function mountWorkbenchBottombar(
       }
     }, { signal: slotAc.signal });
 
-    let spriteEl: SVGSVGElement | null = null;
+    const vis: ChromeSlotVisual = { sprite: null, gauge: null };
     let lastDisabled: boolean | null = null;
     let slotSawLiveBadge = false;
     const stopSlot = effect(() => {
       const ind = slot.indicator?.value ?? null;
+      const hasGauge = ind !== null && ind.gauge !== undefined;
       const unread = slot.getUnread?.() ?? null;
       const badgesSettled = opts.badgeCache?.settled ? opts.badgeCache.settled.value : true;
       const hasLiveSignal = Boolean(
         badgesSettled
+        || hasGauge
         || (ind && ((ind.count ?? 0) > 0 || (ind.secondary?.count ?? 0) > 0))
         || (unread && ((unread.count ?? 0) > 0 || (unread.mentions ?? 0) > 0)),
       );
@@ -1291,18 +1295,7 @@ export function mountWorkbenchBottombar(
       if (tip.getAttribute('text') !== tipText) tip.setAttribute('text', tipText);
       syncNavChordHint(btn, tip, hint, tipText, modeNow() === 'rail' && expandedNow());
 
-      if (ind?.sprite) {
-        const nextSprite = ind.sprite();
-        nextSprite.setAttribute('aria-hidden', 'true');
-        if (spriteEl) spriteEl.replaceWith(nextSprite);
-        else wrap.insertBefore(nextSprite, badge);
-        spriteEl = nextSprite;
-        icon.hidden = true;
-      } else {
-        spriteEl?.remove();
-        spriteEl = null;
-        icon.hidden = false;
-      }
+      syncChromeSlotIcon(doc, wrap, badge, vis, ind, icon, btn);
 
       if (!slotSawLiveBadge) void seededBadgesRev.value;
       const seeded = !slotSawLiveBadge ? (seededBadges.get(slot.id) ?? null) : null;
@@ -1313,7 +1306,7 @@ export function mountWorkbenchBottombar(
         const hasMention = useUnread && mentionCount > 0;
         const text = useUnread
           ? (hasMention ? `@${formatNavBadgeCount(mentionCount)}` : formatNavBadgeCount(unreadCount))
-          : formatNavBadgeCount(ind?.count ?? 0, ind?.cap);
+          : (hasGauge ? '' : formatNavBadgeCount(ind?.count ?? 0, ind?.cap));
         const tone: BadgeTone = useUnread ? (hasMention ? 'warn' : 'accent') : (ind?.tone ?? 'accent');
         const variant: 'solid' | 'soft' = useUnread && !hasMention ? 'soft' : 'solid';
         const kind = hasMention ? 'mention' : (useUnread && text ? 'unread' : '');
@@ -1948,7 +1941,16 @@ export function mountWorkbenchBottombar(
         if (isActive) row.setAttribute('aria-current', 'page');
         const aria = spec.isPage ? (chords?.get(spec.id)?.aria ?? '') : '';
         if (aria) row.setAttribute('aria-keyshortcuts', aria);
-        row.append(makeIcon(doc, spec.icon, 'md', 'leading'));
+        const ind = spec.indicator?.value ?? null;
+        if (ind && ind.gauge !== undefined && !ind.sprite) {
+          const lead = makeEl(doc, 'span');
+          lead.dataset['slot'] = 'leading';
+          syncChromeSlotIcon(doc, lead, null, { sprite: null, gauge: null }, ind);
+          row.append(lead);
+          if (ind.ariaLabel) row.setAttribute('aria-label', ind.ariaLabel);
+        } else {
+          row.append(makeIcon(doc, spec.icon, 'md', 'leading'));
+        }
         const att = readSpecAttention(spec, activeView, restartCount);
         if (att.mentions > 0 || att.count > 0 || att.pipGlyph) {
           const bd = doc.createElement('imp-badge') as ImpBadge;

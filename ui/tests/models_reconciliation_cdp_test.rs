@@ -1371,7 +1371,7 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                             return last
                         await asyncio.sleep(0.05)
                     diag = await ev(SNAP_JS)
-                    raise AssertionError(f"timed out waiting for {label}; arias={(diag or {}).get('poolArias')!r}; snap_tail={str((diag or {}).get('text',''))[-200:]!r}; net={net_log[-10:]!r}; errs={console_errors!r}")
+                    raise AssertionError(f"timed out waiting for {label}; pill={(diag or {}).get('pillLabel')!r}; arias={(diag or {}).get('poolArias')!r}; snap_tail={str((diag or {}).get('text',''))[-200:]!r}; net={net_log[-10:]!r}; errs={console_errors!r}")
 
                 SNAP_JS = """(() => {
                     const findDeep = (root, sel) => {
@@ -1506,9 +1506,10 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                 # Phase 1: background SSE `quota.updated` streams in without reload or button click.
                 with open(phase_file, "w") as f:
                     f.write("1")
-                after_sse = await wait_for("live SSE quota.updated (10% -> 20%, 80% -> 62%)", lambda: ev(f"""(() => {{
+                init_pill_js = json.dumps(init["pillLabel"])
+                after_sse = await wait_for("live SSE quota.updated (10% -> 20%, 80% -> 62% + pill update)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.primaryRemPct === 62 && s.text.includes('20%') && (s.text.toLowerCase().includes('just now') || s.text.includes('0m')) ? s : null;
+                    return s && s.primaryRemPct === 62 && s.text.includes('20%') && (s.text.toLowerCase().includes('just now') || s.text.includes('0m')) && s.pillLabel && s.pillLabel !== {init_pill_js} ? s : null;
                 }})()"""))
                 assert after_sse["flashes"] == [], f"empty flash during SSE: {after_sse['flashes']}"
                 assert after_sse["slotCardCount"] == 1 and after_sse["epRowCount"] == 0, "expected only shared-slot card rendered"
@@ -1549,9 +1550,10 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     f"untagged in-flight quota.updated settled Refresh early: {still_busy!r}"
                 )
 
-                after_click = await wait_for("Refresh click completion (20% -> 40%, 62% -> 45% + partial warning)", lambda: ev(f"""(() => {{
+                sse_pill_js = json.dumps(after_sse["pillLabel"])
+                after_click = await wait_for("Refresh click completion (20% -> 40%, 62% -> 45% + partial warning + pill update)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && s.refreshBusy === 'false' && s.primaryRemPct === 45 && s.text.includes('40%') ? s : null;
+                    return s && s.refreshBusy === 'false' && s.primaryRemPct === 45 && s.text.includes('40%') && s.pillLabel && s.pillLabel !== {sse_pill_js} ? s : null;
                 }})()"""))
                 assert not after_click["inlineErrHidden"] and "secondary: upstream partial" in after_click["inlineErrText"], (
                     f"expected non-blocking partial warning banner, got: {after_click['inlineErrText']!r}"

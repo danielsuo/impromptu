@@ -31,229 +31,61 @@ import {effect} from '@imp/core/reactive.js';
 import {buildMultiHunkAnchor as D,formatAnchorLabel as V,hasChangeScheme as M,indexTour as G,makeClientOpId as Y,nextSliceFilePaths as B,parseDiffRoute as W,parseDraftChunks as K,parseFocus as l,resolveActiveTab as X,resolveCanonicalChangeRef as J,serializeDraftChunks as Q,shortChangeRef as Z,sliceFilePaths as _,} from './diff_model.js';
 import {DIFF_LOADING_DELAY_MS as b,DIFF_PREFETCH_MAX_SLICE_FILES as $,} from './diff_types.js';
 let e=false;
-function le(){if(e||typeof customElements==='undefined')
-return;e=true;t();i();u();a();c();h();g();y();k();x();T();N();R();I();S();O();U();}
-export function el(r,i,e,t){const n=r.createElement(i);if(e)
-n.className=e;if(t!==undefined)
-n.textContent=t;return n}
-function j(t,n){const e=t.firstChild;if(e&&e===t.lastChild&&e.nodeType===3){if(e.nodeValue!==n)
-e.nodeValue=n}else if(t.textContent!==n){t.textContent=n}}
-function ce(e,t){if(e.hidden!==t)
-e.hidden=t}
-function he(e){return Boolean(e&&/^https?:\/\//i.test(e.trim())&&L(e));}
-function ee(e,t,n){if(n===null||n===undefined){if(e.hasAttribute(t))
-e.removeAttribute(t);}else if(e.getAttribute(t)!==n){e.setAttribute(t,n);}}
-function pe(e,t,n){if(e.hasAttribute(t)!==n)
-e.toggleAttribute(t,n);}
-function z(r,s){const n=new Set(s);let t=r.firstChild;while(t){const e=t.nextSibling;if(!n.has(t))
-r.removeChild(t);t=e}
-for(let i=0;i<s.length;i++){const e=s[i];const t=r.childNodes[i]??null;if(t!==e)
-p(r,e,t);}}
-function te(e,t,n='sm'){return w(e,t,n);}
-function de(t,n,r='neutral',e){const b=t.createElement('imp-badge');b.setAttribute('tone',r);b.setAttribute('size','sm');if(e)
-b.setAttribute('variant',e);b.textContent=n;return b}
-function ve(n,r,t){const b=n.createElement('imp-button');b.setAttribute('variant',t.variant??'secondary');b.setAttribute('size',t.size??'sm');if(t.action)
-b.dataset['action']=t.action;if(t.part)
-b.dataset['part']=t.part;if(t.ariaLabel)
-b.setAttribute('aria-label',t.ariaLabel);if(t.iconOnly)
-b.setAttribute('icon-only','');if(t.icon){const e=te(n,t.icon,'sm');if(!t.iconOnly)
-e.setAttribute('data-slot','leading');b.appendChild(e);}
-if(!t.iconOnly&&r){const e=el(n,'span','df-btn-label',r);b.appendChild(e);}
-b.addEventListener('imp-action',()=>t.onAction());return b}
-function me(t,n){const e=t.querySelector(':scope > .df-btn-label');if(e)
-j(e,n);else j(t,n);}
-function ge(e,t,n,r){const s=e.createElement('imp-select');s.setAttribute('size','sm');s.setAttribute('aria-label',t);s.dataset['part']=n;s.addEventListener('imp-change',(e)=>{const d=e.detail;r(typeof d?.value==='string'?d.value:s.value);});return s}
-function ye(t,n,r){const e=n.map((o)=>`${o.value}\0${o.label}\0${o.disabled?1:0}`).join('\x01');if(t.dataset['optSig']!==e){t.dataset['optSig']=e;t.options=n}
-if(t.value!==r)
-t.value=r}
+function le(){if(e||typeof customElements==='undefined')return;e=true;t();i();u();a();c();h();g();y();k();x();T();N();R();I();S();O();U()}
+export function el(r,i,e,t){const n=r.createElement(i);if(e)n.className=e;if(t!==undefined)n.textContent=t;return n}
+function j(t,n){const e=t.firstChild;if(e&&e===t.lastChild&&e.nodeType===3){if(e.nodeValue!==n)e.nodeValue=n}else if(t.textContent!==n){t.textContent=n}}
+function ce(e,t){if(e.hidden!==t)e.hidden=t}
+function he(e){return Boolean(e&&/^https?:\/\//i.test(e.trim())&&L(e))}
+function ee(e,t,n){if(n===null||n===undefined){if(e.hasAttribute(t))e.removeAttribute(t)}else if(e.getAttribute(t)!==n){e.setAttribute(t,n)}}
+function pe(e,t,n){if(e.hasAttribute(t)!==n)e.toggleAttribute(t,n)}
+function z(r,s){const n=new Set(s);let t=r.firstChild;while(t){const e=t.nextSibling;if(!n.has(t))r.removeChild(t);t=e}for(let i=0;i<s.length;i++){const e=s[i];const t=r.childNodes[i]??null;if(t!==e)p(r,e,t)}}
+function te(e,t,n='sm'){return w(e,t,n)}
+function de(t,n,r='neutral',e){const b=t.createElement('imp-badge');b.setAttribute('tone',r);b.setAttribute('size','sm');if(e)b.setAttribute('variant',e);b.textContent=n;return b}
+function ve(n,r,t){const b=n.createElement('imp-button');b.setAttribute('variant',t.variant??'secondary');b.setAttribute('size',t.size??'sm');if(t.action)b.dataset.action=t.action;if(t.part)b.dataset.part=t.part;if(t.ariaLabel)b.setAttribute('aria-label',t.ariaLabel);if(t.iconOnly)b.setAttribute('icon-only','');if(t.icon){const e=te(n,t.icon,'sm');if(!t.iconOnly)e.setAttribute('data-slot','leading');b.appendChild(e)}if(!t.iconOnly&&r){const e=el(n,'span','df-btn-label',r);b.appendChild(e)}b.addEventListener('imp-action',()=>t.onAction());return b}
+function me(t,n){const e=t.querySelector(':scope > .df-btn-label');if(e)j(e,n);else j(t,n)}
+function ge(e,t,n,r){const s=e.createElement('imp-select');s.setAttribute('size','sm');s.setAttribute('aria-label',t);s.dataset.part=n;s.addEventListener('imp-change',e=>{const d=e.detail;r(typeof d?.value==='string'?d.value:s.value)});return s}
+function ye(t,n,r){const e=n.map(o=>`${o.value}\0${o.label}\0${o.disabled?1:0}`).join('\x01');if(t.dataset.optSig!==e){t.dataset.optSig=e;t.options=n}if(t.value!==r)t.value=r}
 function be(r,i,s){const e=el(r,'span','df-delta');const t=el(r,'span','df-add',`+${i}`);const n=el(r,'span','df-del',`-${s}`);e.append(t,n);return e}
-function we(e,t,n){const a=e.firstChild;const d=e.lastChild;if(a)
-j(a,`+${t}`);if(d&&d!==a)
-j(d,`-${n}`);}
+function we(e,t,n){const a=e.firstChild;const d=e.lastChild;if(a)j(a,`+${t}`);if(d&&d!==a)j(d,`-${n}`)}
 function ne(t,n){const e=t.createElement('imp-skeleton');e.setAttribute('lines',String(n));e.setAttribute('delay',String(b));return e}
-function ke(t,n,r){if(!r){if(t.firstChild)
-z(t,[]);return}
-const e=t.firstElementChild;if(e?.tagName==='IMP-SKELETON'&&t.childNodes.length===1){ee(e,'lines',String(n));return}
-z(t,[ne(t.ownerDocument,n)]);}
-function xe(o,u,f,a=false){if(o.defaultPrevented||o.isComposing||o.ctrlKey||o.metaKey||o.altKey)
-return false;const k=o.key;const t=k==='ArrowDown'||(a&&k==='j');const i=k==='ArrowUp'||(a&&k==='k');if(!t&&!i&&k!=='Home'&&k!=='End')
-return false;const e=Array.from(u.querySelectorAll(f));if(!e.length)
-return false;const n=u.ownerDocument.activeElement;const r=e.findIndex((e)=>e===n||(typeof Node!=='undefined'&&n instanceof Node&&e.contains(n)));const s=k==='Home'?0:k==='End'?e.length-1:r<0?(t?0:e.length-1):Math.max(0,Math.min(e.length-1,r+(t?1:-1)));o.preventDefault();e[s]?.focus();return true}
-const f=(s)=>(typeof CSS!=='undefined'&&CSS.escape?CSS.escape(s):s.replace(/["\\]/g,'\\$&'));
-function je(n,o,r,i,u,a,s){const t=l(o);if(!t)
-return{done: true};if(t.kind==='comment'){const e=n.querySelector(`[data-comment-id="${f(t.commentId)}"]`);if(!e)
-return{done: false};e.scrollIntoView({block: 'center'});return{done: true,commentId: t.commentId}}
-if(t.kind==='hunk'){const f=i.hunkToFile.get(t.hunkId);if(!f)
-return{done: true};const e=s(r,f.path,t.hunkId,i.hunkToSlice.get(t.hunkId)?.slice_id);if(!e||!e.focusHunk(t.hunkId))
-return{done: false};e.scrollIntoView({block: 'nearest'});return{done: true}}
-const e=s(r,t.path,u,a);if(t.start&&e){e.scrollToLine(t.start,t.side??'new');return{done: true}}
-if(!t.start){const e=n.querySelector(`[data-file-path="${f(t.path)}"]`);if(e){e.scrollIntoView({block: 'start'});return{done: true}}}
-return{done: false}}
-function qe(r,s,i){let t=r.files[0]?.path??'';let n=r.files[0]?.hunk_ids[0]??'';const e=l(s);if(e?.kind==='file'){t=e.path;n=r.files.find((x)=>x.path===e.path)?.hunk_ids[0]??'';i.set(e.path,true);}else if(e?.kind==='hunk'){n=e.hunkId;const f=r.files.find((x)=>x.hunk_ids.includes(e.hunkId));if(f){t=f.path;i.set(f.path,true);}}
-return{path: t,hunkId: n}}
-function ze(t,n){const e=t.querySelector(`.df-picker-row[data-change-ref="${f(n)}"]`);if(!e)
-return false;e.focus({preventScroll: true});return true}
-function Ee(o,a,u){let e=false,s='';return(n,i,r)=>{if(!a||u.aborted)
-return;if(!e){e=true;o.dispatchEvent(new CustomEvent('imp-workbench-view-actions',{bubbles: true,detail: {view: 'diff',signal: u,tabs: null,actions: []}}));}
-const t=n?`${i}:${n.rev.rev_id}:${r}`:'';if(t!==s){s=t;const e=n?[...(r?[{label: r,patch: {view: 'tasks',task: r}}]:[]),{label: Z(n.change_ref),title: n.title},{label: `rev ${n.rev.rev_id}`}]:[];o.dispatchEvent(new CustomEvent('imp-workbench-detail',{bubbles: true,detail: {view: 'diff',keys: i?[i]:[],segments: e}}));}}}
-function Te(i,e,r,h){i.addEventListener('imp-workbench-escape',(e)=>{if(!h.isActive()||e.defaultPrevented||s(i))
-return;const d=e.detail;if(h.onEscape({nonEmptyEditable: Boolean(d?.nonEmptyEditable),fromShell: true}))
-e.preventDefault();},{signal: e});i.addEventListener('keydown',(n)=>{if(!h.isActive()||n.defaultPrevented||n.isComposing||n.keyCode===229||n.ctrlKey||n.metaKey||n.altKey)
-return;if(n.key==='Escape'){if(!n.shiftKey&&!s(i)){const e=i.activeElement;const t=o(e)&&!e?.closest?.('imp-filter-box');if(h.onEscape({nonEmptyEditable: t,fromShell: false}))
-n.preventDefault();}
-return}
-if(o(i.activeElement)||s(i))
-return;if(!h.hasSnapshot()){if(n.key==='j'||n.key==='k')
-h.onPickerKey?.(n);return}
-const t={j: ()=>r.onStepHunk(1),k: ()=>r.onStepHunk(-1),J: ()=>h.stepComment(1,false),K: ()=>h.stepComment(-1,false),u: ()=>h.stepComment(1,true),U: ()=>h.stepComment(-1,true),'[':()=>r.onStepUnit(-1),']':()=>r.onStepUnit(1),m: ()=>r.onPivot(),s: ()=>r.onToggleMode(),w: ()=>r.onToggleWrap(),e: h.expandContext,b: ()=>r.onToggleBlame(),r: h.toggleReviewed,g: h.focusFilter,C: h.toggleMultiHunk,c: h.openComment};const e=t[n.key];if(e){n.preventDefault();e();}},{signal: e});}
-function Ne(e,t,n,r,i){if(!e)
-return;C(e,{role: 'swipe-row',axis: 'x',signal: n,canStart: (e)=>!H(e.clientX,r())&&!A(t,e.target),onFrame: (e)=>{if(e.phase==='end'&&Math.abs(e.inlineDx)>=64)
-i(e.inlineDx<0?1:-1);}});}
-function q(i){if(!i||typeof i.closest!=='function')
-return null;const e=i.closest('.df-picker-row[data-change-ref], .df-slice-nav-btn[data-slice-id], .df-slice-toggle, .df-tree-file-btn[data-path], .df-file-toggle, [data-action="load-diff"]');if(!e)
-return null;const t=e.dataset['changeRef'];if(t)
-return{kind: 'change',id: t,el: e};const n=e.dataset['sliceId']||e.closest('.df-slice-card[data-slice-id]')?.dataset['sliceId'];if(n&&(e.dataset['sliceId']||e.classList.contains('df-slice-toggle'))){return{kind: 'slice',id: n,el: e}}
-const r=e.dataset['path']||e.closest('[data-file-path]')?.dataset['filePath'];return r?{kind: 'file',id: r,el: e}:null}
-function re(n,signal,h){let r=null;let i=null;const s=(a,b)=>Boolean(a&&b&&a.kind===b.kind&&a.id===b.id);const t=(t,e)=>Boolean(e&&typeof t.contains==='function'&&typeof Node!=='undefined'&&e instanceof Node&&t.contains(e));const e=(e)=>{if(e.pointerType==='touch')
-return;const t=q(e.target);if(s(r,t)){if(t)
-r=t;return}
-if(r){r=null;h.onLeave('hover');}
-if(t){r=t;h.onDwell('hover',t);}};n.addEventListener('pointerover',e,{passive: true,signal});n.addEventListener('pointerenter',e,{capture: true,passive: true,signal});n.addEventListener('pointerout',(e)=>{if(!r||(e.target!==r.el&&!t(r.el,e.target))||t(r.el,e.relatedTarget))
-return;r=null;h.onLeave('hover');},{passive: true,signal});n.addEventListener('pointerleave',(e)=>{if(!r||(e.target!==n&&e.target!==r.el))
-return;r=null;h.onLeave('hover');},{capture: true,passive: true,signal});n.addEventListener('focusin',(e)=>{const t=q(e.target);if(s(i,t)){if(t)
-i=t;return}
-if(i){i=null;h.onLeave('focus');}
-if(t){i=t;h.onDwell('focus',t);}},{passive: true,signal});n.addEventListener('focusout',(e)=>{if(!i||(e.target!==i.el&&!t(i.el,e.target))||t(i.el,e.relatedTarget))
-return;i=null;h.onLeave('focus');},{passive: true,signal});n.addEventListener('pointerdown',(n)=>{const e=n;if((typeof e.button==='number'&&e.button!==0)||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)
-return;const t=q(n.target);if(!t)
-return;if(s(r,t)){r=null;h.onLeave('hover');}
-if(s(i,t)){i=null;h.onLeave('focus');}
-h.onPromote(t);},{passive: true,signal});}
+function ke(t,n,r){if(!r){if(t.firstChild)z(t,[]);return}const e=t.firstElementChild;if(e?.tagName==='IMP-SKELETON'&&t.childNodes.length===1){ee(e,'lines',String(n));return}z(t,[ne(t.ownerDocument,n)])}
+function xe(o,u,f,a=false){if(o.defaultPrevented||o.isComposing||o.ctrlKey||o.metaKey||o.altKey)return false;const k=o.key;const t=k==='ArrowDown'||(a&&k==='j');const i=k==='ArrowUp'||(a&&k==='k');if(!t&&!i&&k!=='Home'&&k!=='End')return false;const e=Array.from(u.querySelectorAll(f));if(!e.length)return false;const n=u.ownerDocument.activeElement;const r=e.findIndex(e=>e===n||(typeof Node!=='undefined'&&n instanceof Node&&e.contains(n)));const s=k==='Home'?0:k==='End'?e.length-1:r<0?(t?0:e.length-1):Math.max(0,Math.min(e.length-1,r+(t?1:-1)));o.preventDefault();e[s]?.focus();return true}
+const f=s=>(typeof CSS!=='undefined'&&CSS.escape?CSS.escape(s):s.replace(/["\\]/g,'\\$&'));
+function je(n,o,r,i,u,a,s){const t=l(o);if(!t)return{done:true};if(t.kind==='comment'){const e=n.querySelector(`[data-comment-id="${f(t.commentId)}"]`);if(!e)return{done:false};e.scrollIntoView({block:'center'});return{done:true,commentId:t.commentId}}if(t.kind==='hunk'){const f=i.hunkToFile.get(t.hunkId);if(!f)return{done:true};const e=s(r,f.path,t.hunkId,i.hunkToSlice.get(t.hunkId)?.slice_id);if(!e||!e.focusHunk(t.hunkId))return{done:false};e.scrollIntoView({block:'nearest'});return{done:true}}const e=s(r,t.path,u,a);if(t.start&&e){e.scrollToLine(t.start,t.side??'new');return{done:true}}if(!t.start){const e=n.querySelector(`[data-file-path="${f(t.path)}"]`);if(e){e.scrollIntoView({block:'start'});return{done:true}}}return{done:false}}
+function qe(r,s,i){let t=r.files[0]?.path??'';let n=r.files[0]?.hunk_ids[0]??'';const e=l(s);if(e?.kind==='file'){t=e.path;n=r.files.find(x=>x.path===e.path)?.hunk_ids[0]??'';i.set(e.path,true)}else if(e?.kind==='hunk'){n=e.hunkId;const f=r.files.find(x=>x.hunk_ids.includes(e.hunkId));if(f){t=f.path;i.set(f.path,true)}}return{path:t,hunkId:n}}
+function ze(t,n){const e=t.querySelector(`.df-picker-row[data-change-ref="${f(n)}"]`);if(!e)return false;e.focus({preventScroll:true});return true}
+function Ee(o,a,u){let e=false,s='';return(n,i,r)=>{if(!a||u.aborted)return;if(!e){e=true;o.dispatchEvent(new CustomEvent('imp-workbench-view-actions',{bubbles:true,detail:{view:'diff',signal:u,tabs:null,actions:[]}}))}const t=n?`${i}:${n.rev.rev_id}:${r}`:'';if(t!==s){s=t;const e=n?[...(r?[{label:r,patch:{view:'tasks',task:r}}]:[]),{label:Z(n.change_ref),title:n.title},{label:`rev ${n.rev.rev_id}`}]:[];o.dispatchEvent(new CustomEvent('imp-workbench-detail',{bubbles:true,detail:{view:'diff',keys:i?[i]:[],segments:e}}))}}}
+function Te(i,e,r,h){i.addEventListener('imp-workbench-escape',e=>{if(!h.isActive()||e.defaultPrevented||s(i))return;const d=e.detail;if(h.onEscape({nonEmptyEditable:Boolean(d?.nonEmptyEditable),fromShell:true}))e.preventDefault()},{signal:e});i.addEventListener('keydown',n=>{if(!h.isActive()||n.defaultPrevented||n.isComposing||n.keyCode===229||n.ctrlKey||n.metaKey||n.altKey)return;if(n.key==='Escape'){if(!n.shiftKey&&!s(i)){const e=i.activeElement;const t=o(e)&&!e?.closest?.('imp-filter-box');if(h.onEscape({nonEmptyEditable:t,fromShell:false}))n.preventDefault()}return}if(o(i.activeElement)||s(i))return;if(!h.hasSnapshot()){if(n.key==='j'||n.key==='k')h.onPickerKey?.(n);return}const t={j:()=>r.onStepHunk(1),k:()=>r.onStepHunk(-1),J:()=>h.stepComment(1,false),K:()=>h.stepComment(-1,false),u:()=>h.stepComment(1,true),U:()=>h.stepComment(-1,true),'[':()=>r.onStepUnit(-1),']':()=>r.onStepUnit(1),m:()=>r.onPivot(),s:()=>r.onToggleMode(),w:()=>r.onToggleWrap(),e:h.expandContext,b:()=>r.onToggleBlame(),r:h.toggleReviewed,g:h.focusFilter,C:h.toggleMultiHunk,c:h.openComment};const e=t[n.key];if(e){n.preventDefault();e()}},{signal:e})}
+function Ne(e,t,n,r,i){if(!e)return;C(e,{role:'swipe-row',axis:'x',signal:n,canStart:e=>!H(e.clientX,r())&&!A(t,e.target),onFrame:e=>{if(e.phase==='end'&&Math.abs(e.inlineDx)>=64)i(e.inlineDx<0?1:-1)}})}
+function q(i){if(!i||typeof i.closest!=='function')return null;const e=i.closest('.df-picker-row[data-change-ref], .df-slice-nav-btn[data-slice-id], .df-slice-toggle, .df-tree-file-btn[data-path], .df-file-toggle, [data-action="load-diff"]');if(!e)return null;const t=e.dataset.changeRef;if(t)return{kind:'change',id:t,el:e};const n=e.dataset.sliceId||e.closest('.df-slice-card[data-slice-id]')?.dataset.sliceId;if(n&&(e.dataset.sliceId||e.classList.contains('df-slice-toggle'))){return{kind:'slice',id:n,el:e}}const r=e.dataset.path||e.closest('[data-file-path]')?.dataset.filePath;return r?{kind:'file',id:r,el:e}:null}
+function re(n,signal,h){let r=null;let i=null;const s=(a,b)=>Boolean(a&&b&&a.kind===b.kind&&a.id===b.id);const t=(t,e)=>Boolean(e&&typeof t.contains==='function'&&typeof Node!=='undefined'&&e instanceof Node&&t.contains(e));const e=e=>{if(e.pointerType==='touch')return;const t=q(e.target);if(s(r,t)){if(t)r=t;return}if(r){r=null;h.onLeave('hover')}if(t){r=t;h.onDwell('hover',t)}};n.addEventListener('pointerover',e,{passive:true,signal});n.addEventListener('pointerenter',e,{capture:true,passive:true,signal});n.addEventListener('pointerout',e=>{if(!r||(e.target!==r.el&&!t(r.el,e.target))||t(r.el,e.relatedTarget))return;r=null;h.onLeave('hover')},{passive:true,signal});n.addEventListener('pointerleave',e=>{if(!r||(e.target!==n&&e.target!==r.el))return;r=null;h.onLeave('hover')},{capture:true,passive:true,signal});n.addEventListener('focusin',e=>{const t=q(e.target);if(s(i,t)){if(t)i=t;return}if(i){i=null;h.onLeave('focus')}if(t){i=t;h.onDwell('focus',t)}},{passive:true,signal});n.addEventListener('focusout',e=>{if(!i||(e.target!==i.el&&!t(i.el,e.target))||t(i.el,e.relatedTarget))return;i=null;h.onLeave('focus')},{passive:true,signal});n.addEventListener('pointerdown',n=>{const e=n;if((typeof e.button==='number'&&e.button!==0)||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;const t=q(n.target);if(!t)return;if(s(r,t)){r=null;h.onLeave('hover')}if(s(i,t)){i=null;h.onLeave('focus')}h.onPromote(t)},{passive:true,signal})}
 const ie=/^[0-9a-f]{16}$/;
-const n=(e)=>e?.connection??e?.mozConnection??e?.webkitConnection??null;
-const v=(t)=>{t?.unref?.();};
-function se(g){if(g.disabled||g.offline||g.expensive)
-return false;if(g.isActive&&!g.isActive())
-return false;if(g.doc&&(g.doc.hidden===true||g.doc.visibilityState==='hidden'))
-return false;if(g.el){if(g.el.isConnected===false||Boolean(g.el.hidden))
-return false;if(g.el.closest?.('[hidden], [data-pane-inactive="true"]'))
-return false}
-const e=g.nav;if(e){if(e.onLine===false)
-return false;const c=n(e);if(c){if(c.saveData===true||c.type==='none')
-return false;if(c.effectiveType==='slow-2g'||c.effectiveType==='2g')
-return false;if(c.metered===true||c.expensive===true||c.isExpensive===true||c.isConstrained===true)
-return false}}
-return true}
-function oe(t,e,s,o){if(s.aborted)
-return()=>false;let i=false;t.addEventListener('visibilitychange',o,{signal: s});e?.addEventListener('offline',o,{signal: s});e?.addEventListener('online',o,{signal: s});n((e?.navigator??globalThis.navigator??null))?.addEventListener?.('change',o,{signal: s});if(e){try{const r=P({window: e,document: t,navigator: e.navigator});if(r.kind!=='web'){const t=()=>{void r.offline.getWarmPolicy().then((p)=>{if(s.aborted)
-return;i=Boolean(p.isExpensive||p.isConstrained);o();}).catch(()=>{});};t();const e=r.lifecycle.onNetworkChange((e)=>{if(e)
-t();else o();});const n=r.lifecycle.onResume(t);s.addEventListener('abort',()=>{e();n();},{once: true});}}catch{}}
-return()=>i}
-function Re(i,s){let n=false,t=null;const r=()=>{if(t!==null){clearTimeout(t);t=null}
-n=false};return{get visible(){return n},sync(e){if(!e){r();return false}
-if(n)
-return true;if(i<=0){n=true;return true}
-if(t===null){t=setTimeout(()=>{t=null;n=true;s();},i);v(t);}
-return false},reset: r}}
-function ue(r,i,s=''){if(i!==undefined)
-return i;const t=r.querySelector('link[data-imp-ui-bundle]')?.getAttribute('href')?.trim()??'';const m=/^(.*)\/assets\/[0-9a-f]{16}\//.exec(t);const n=(m?(m[1]??''):s).replace(/\/+$/,'');const e=r.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim()??'';return ie.test(e)?`${n}/assets/${e}/ui/components/diff_view.css`:''}
-function ae(t,n){if(!n)
-return;for(const e of t.querySelectorAll('link[rel="stylesheet"]')){const h=e.getAttribute('href')??'';if(h===n||h.endsWith('/diff_view.css')||h.endsWith('/ui/all.css'))
-return}
-const e=t.createElement('link');e.rel='stylesheet';e.href=n;e.dataset['impLazyCss']='diff_view';t.head.appendChild(e);}
-async function Ie(e,t,n,r,i,s){ae(e,ue(e,t,n));if(r)
-return;try{const e=await import('@imp/components/diff_view.js');e.defineDiffView();i();}catch(e){s(e);}}
-function Se(e,t){const u=new Map();const a=(k)=>e?.getDraft?e.getDraft(k):(t.peek()[k]??'');const f=(k,v)=>{if(e?.setDraft)
-e.setDraft(k,v);else t.value={...t.peek(),[k]:v}};const l=(k)=>{if(e?.clearDraft)
-e.clearDraft(k);else{const c={...t.peek()};delete c[k];t.value=c}};return{load: (e)=>K(e,a),save(s,o){const t=new Set(u.get(s)??[]);const e=a(`diff:${s}`);if(e){try{const p=JSON.parse(e);if(Array.isArray(p?.split))
-for(const e of p.split)
-if(typeof e==='string')
-t.add(`diff:${s}:${e}`);}catch{}}
-for(const k of t)
-l(k);if(!o.length){u.delete(s);l(`diff:${s}`);return}
-const{root: r,extra: i}=Q(s,o);f(`diff:${s}`,r);const n=[];for(const[k,v]of i){f(k,v);n.push(k);}
-u.set(s,n);}}}
-function Oe(d,m,p,h,v,g,y){const e=d.ownerDocument,t=e.defaultView;const u=Boolean(d.closest('[data-widget="workbench.shell"], .imp-wb-views'));const a=typeof h?.loadingDelayMs==='number'&&Number.isFinite(h.loadingDelayMs)&&h.loadingDelayMs>=0?Math.round(h.loadingDelayMs):b;const n=()=>(t?.navigator??globalThis.navigator??null);const r=()=>p.state.sync?.peek().phase==='offline'||n()?.onLine===false;const f=()=>{const v=h?.getSetting?.('plugins.diff.default_tab');return v==='tour'||v==='files'?v:'auto'};const i=()=>{const v=p.params.peek()['view'];return(typeof v!=='string'||v==='diff')&&!m.closest('[hidden], [data-pane-inactive="true"]');};const l=(n,t=false)=>{const e={view: 'diff',...n};if(h?.navigate)
-h.navigate(e,{replace: t});else void p.dispatch('workbench.navigate',{...e,...(t?{replace: true}:{})});};let s=()=>false;const o=()=>se({offline: r(),disabled: p.signal.aborted||Boolean(h?.signal?.aborted)||v()||h?.getSetting?.('plugins.diff.enabled')===false,expensive: s()||Boolean(h?.isExpensiveLink?.()),doc: e,nav: n(),el: m,isActive: i});s=oe(e,t,p.signal,()=>{if(!o())
-y();});const c={...(h?.offlineCache!==undefined?{offlineCache: h.offlineCache}:{}),...(h?.signal?{hostSignal: h.signal}:{}),signal: p.signal,getSyncStoreId: ()=>p.state.sync?.peek().storeId??'',getViewer: ()=>{const s=p.params.peek()['selfId'];return(typeof s==='string'&&s.trim())||h?.getViewerUserName?.()||''},getSeq: ()=>0,canPrefetch: o,onPurge: g};return{doc: e,win: t,inWorkbenchShell: u,delayMs: a,getNav: n,isOffline: r,defaultTabPref: f,isViewActive: i,navigate: l,apiOpts: c}}
-function Ue(e,t,i,o){const n=(s,e)=>s.snapshot?e.slice(0,$).map((e)=>({kind: 'file',changeRef: s.canonicalRef,snapHash: s.snapshot.rev.snapshot_hash,path: e,ignoreWs: s.ignoreWs})):[];const r=(t)=>{const s=o();if(t.kind==='change'){const e=M(t.id)?t.id:J(t.id,s.providers,s.reviewProviders);return[{kind: 'snapshot',changeRef: e,withTour: (e)=>X('',e,s.defaultTab)==='tour'}]}
-return n(s,t.kind==='slice'?_(s.tIdx.sliceById.get(t.id),s.tIdx):[t.id]);};re(e,t,{onDwell: (e,t)=>i.dwellPrefetch(e,()=>r(t)),onLeave: (e)=>i.cancelDwell(e),onPromote: (t)=>i.promotePrefetch(r(t))});return()=>{const s=o();if(!s.snapshot||!s.tour||!s.routeChange||s.tab!=='tour'){i.cancelDwell('next');return}
-const e=s.activeSliceId||s.tour.slices[0]?.slice_id||'',t=s.snapshot.rev.snapshot_hash;i.dwellPrefetch('next',()=>{const c=o();return c.snapshot&&c.tour&&c.routeChange&&c.snapshot.rev.snapshot_hash===t&&c.tab==='tour'?n(c,B(c.tour,e,G(c.snapshot,c.tour))):[]});}}
-function Ae(n,r,t){if(!n)
-return;const e=r.peek();if(e>=0.15&&e<=0.5)
-n.sizes=[e,1-e];n.addEventListener('imp-change',()=>{const e=n.paneSizesPx,t=(e[0]??0)+(e[1]??0);if(t>0&&e[0]>0)
-r.value=Math.round((e[0]/t)*100)/100},{signal: t});}
-function Fe(n,t,r,i){const e=()=>{const w=t?.innerWidth||1280;const e=Number.parseFloat(t?.getComputedStyle(n.documentElement).getPropertyValue('--imp-inset-kb').trim()??'0')>0;i(w,e);};t?.addEventListener('resize',e,{passive: true,signal: r});n.addEventListener('imp-safe-rect-change',e,{signal: r});return e}
+const n=e=>e?.connection??e?.mozConnection??e?.webkitConnection??null;
+const v=t=>{t?.unref?.()};
+function se(g){if(g.disabled||g.offline||g.expensive)return false;if(g.isActive&&!g.isActive())return false;if(g.doc&&(g.doc.hidden===true||g.doc.visibilityState==='hidden'))return false;if(g.el){if(g.el.isConnected===false||Boolean(g.el.hidden))return false;if(g.el.closest?.('[hidden], [data-pane-inactive="true"]'))return false}const e=g.nav;if(e){if(e.onLine===false)return false;const c=n(e);if(c){if(c.saveData===true||c.type==='none')return false;if(c.effectiveType==='slow-2g'||c.effectiveType==='2g')return false;if(c.metered===true||c.expensive===true||c.isExpensive===true||c.isConstrained===true)return false}}return true}
+function oe(t,e,s,o){if(s.aborted)return()=>false;let i=false;t.addEventListener('visibilitychange',o,{signal:s});e?.addEventListener('offline',o,{signal:s});e?.addEventListener('online',o,{signal:s});n((e?.navigator??globalThis.navigator??null))?.addEventListener?.('change',o,{signal:s});if(e){try{const r=P({window:e,document:t,navigator:e.navigator});if(r.kind!=='web'){const t=()=>{void r.offline.getWarmPolicy().then(p=>{if(s.aborted)return;i=Boolean(p.isExpensive||p.isConstrained);o()}).catch(()=>{})};t();const e=r.lifecycle.onNetworkChange(e=>{if(e)t();else o()});const n=r.lifecycle.onResume(t);s.addEventListener('abort',()=>{e();n()},{once:true})}}catch{}}return()=>i}
+function Re(i,s){let n=false,t=null;const r=()=>{if(t!==null){clearTimeout(t);t=null}n=false};return{get visible(){return n},sync(e){if(!e){r();return false}if(n)return true;if(i<=0){n=true;return true}if(t===null){t=setTimeout(()=>{t=null;n=true;s()},i);v(t)}return false},reset:r}}
+function ue(r,i,s=''){if(i!==undefined)return i;const t=r.querySelector('link[data-imp-ui-bundle]')?.getAttribute('href')?.trim()??'';const m=/^(.*)\/assets\/[0-9a-f]{16}\//.exec(t);const n=(m?(m[1]??''):s).replace(/\/+$/,'');const e=r.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim()??'';return ie.test(e)?`${n}/assets/${e}/ui/components/diff_view.css`:''}
+function ae(t,n){if(!n)return;for(const e of t.querySelectorAll('link[rel="stylesheet"]')){const h=e.getAttribute('href')??'';if(h===n||h.endsWith('/diff_view.css')||h.endsWith('/ui/all.css'))return}const e=t.createElement('link');e.rel='stylesheet';e.href=n;e.dataset.impLazyCss='diff_view';t.head.appendChild(e)}
+async function Ie(e,t,n,r,i,s){ae(e,ue(e,t,n));if(r)return;try{const e=await import('@imp/components/diff_view.js');e.defineDiffView();i()}catch(e){s(e)}}
+function Se(e,t){const u=new Map();const a=k=>e?.getDraft?e.getDraft(k):(t.peek()[k]??'');const f=(k,v)=>{if(e?.setDraft)e.setDraft(k,v);else t.value={...t.peek(),[k]:v}};const l=k=>{if(e?.clearDraft)e.clearDraft(k);else{const c={...t.peek()};delete c[k];t.value=c}};return{load:e=>K(e,a),save(s,o){const t=new Set(u.get(s)??[]);const e=a(`diff:${s}`);if(e){try{const p=JSON.parse(e);if(Array.isArray(p?.split))for(const e of p.split)if(typeof e==='string')t.add(`diff:${s}:${e}`)}catch{}}for(const k of t)l(k);if(!o.length){u.delete(s);l(`diff:${s}`);return}const{root:r,extra:i}=Q(s,o);f(`diff:${s}`,r);const n=[];for(const[k,v]of i){f(k,v);n.push(k)}u.set(s,n)}}}
+function Oe(d,m,p,h,v,g,y){const e=d.ownerDocument,t=e.defaultView;const u=Boolean(d.closest('[data-widget="workbench.shell"], .imp-wb-views'));const a=typeof h?.loadingDelayMs==='number'&&Number.isFinite(h.loadingDelayMs)&&h.loadingDelayMs>=0?Math.round(h.loadingDelayMs):b;const n=()=>(t?.navigator??globalThis.navigator??null);const r=()=>p.state.sync?.peek().phase==='offline'||n()?.onLine===false;const f=()=>{const v=h?.getSetting?.('plugins.diff.default_tab');return v==='tour'||v==='files'?v:'auto'};const i=()=>{const v=p.params.peek().view;return(typeof v!=='string'||v==='diff')&&!m.closest('[hidden], [data-pane-inactive="true"]')};const l=(n,t=false)=>{const e={view:'diff',...n};if(h?.navigate)h.navigate(e,{replace:t});else void p.dispatch('workbench.navigate',{...e,...(t?{replace:true}:{})})};let s=()=>false;const o=()=>se({offline:r(),disabled:p.signal.aborted||Boolean(h?.signal?.aborted)||v()||h?.getSetting?.('plugins.diff.enabled')===false,expensive:s()||Boolean(h?.isExpensiveLink?.()),doc:e,nav:n(),el:m,isActive:i});s=oe(e,t,p.signal,()=>{if(!o())y()});const c={...(h?.offlineCache!==undefined?{offlineCache:h.offlineCache}:{}),...(h?.signal?{hostSignal:h.signal}:{}),signal:p.signal,getSyncStoreId:()=>p.state.sync?.peek().storeId??'',getViewer:()=>{const s=p.params.peek().selfId;return(typeof s==='string'&&s.trim())||h?.getViewerUserName?.()||''},getSeq:()=>0,canPrefetch:o,onPurge:g};return{doc:e,win:t,inWorkbenchShell:u,delayMs:a,getNav:n,isOffline:r,defaultTabPref:f,isViewActive:i,navigate:l,apiOpts:c}}
+function Ue(e,t,i,o){const n=(s,e)=>s.snapshot?e.slice(0,$).map(e=>({kind:'file',changeRef:s.canonicalRef,snapHash:s.snapshot.rev.snapshot_hash,path:e,ignoreWs:s.ignoreWs})):[];const r=t=>{const s=o();if(t.kind==='change'){const e=M(t.id)?t.id:J(t.id,s.providers,s.reviewProviders);return[{kind:'snapshot',changeRef:e,withTour:e=>X('',e,s.defaultTab)==='tour'}]}return n(s,t.kind==='slice'?_(s.tIdx.sliceById.get(t.id),s.tIdx):[t.id])};re(e,t,{onDwell:(e,t)=>i.dwellPrefetch(e,()=>r(t)),onLeave:e=>i.cancelDwell(e),onPromote:t=>i.promotePrefetch(r(t))});return()=>{const s=o();if(!s.snapshot||!s.tour||!s.routeChange||s.tab!=='tour'){i.cancelDwell('next');return}const e=s.activeSliceId||s.tour.slices[0]?.slice_id||'',t=s.snapshot.rev.snapshot_hash;i.dwellPrefetch('next',()=>{const c=o();return c.snapshot&&c.tour&&c.routeChange&&c.snapshot.rev.snapshot_hash===t&&c.tab==='tour'?n(c,B(c.tour,e,G(c.snapshot,c.tour))):[]})}}
+function Ae(n,r,t){if(!n)return;const e=r.peek();if(e>=0.15&&e<=0.5)n.sizes=[e,1-e];n.addEventListener('imp-change',()=>{const e=n.paneSizesPx,t=(e[0]??0)+(e[1]??0);if(t>0&&e[0]>0)r.value=Math.round((e[0]/t)*100)/100},{signal:t})}
+function Fe(n,t,r,i){const e=()=>{const w=t?.innerWidth||1280;const e=Number.parseFloat(t?.getComputedStyle(n.documentElement).getPropertyValue('--imp-inset-kb').trim()??'0')>0;i(w,e)};t?.addEventListener('resize',e,{passive:true,signal:r});n.addEventListener('imp-safe-rect-change',e,{signal:r});return e}
 const m=['dcmt-','drev:','dtour:','dprog:'];
 const d=new Set(['diff_review','diff_comment','diff_tour','diff_progress']);
-const fe=(e)=>(e.startsWith('node:')?e.slice(5):e);
-const r=(t,n)=>{const e=fe(t);return m.some((p)=>e.startsWith(p))||n.has(e);};
-function E(n,t){if(n.kind==='resync')
-return true;for(const e of n.ops){switch(e.kind){case'put_node':if(r(e.node.id,t)||e.node.tags.some((t)=>d.has(t)))
-return true;break;case'set_tags':if(r(e.id,t)||e.tags.some((t)=>d.has(t))||e.delta?.some((t)=>d.has(t)))
-return true;break;case'patch_node':if(r(e.id,t))
-return true;break;case'delete_node':if(r(e.id,t)||e.tags?.some((t)=>d.has(t)))
-return true;break;case'put_edge':if(r(e.edge.src,t)||r(e.edge.dst,t))
-return true;break;case'delete_edge':if(r(e.src,t)||r(e.dst,t))
-return true;break;case'emit_event':if(e.eventKind.startsWith('diff.')||r(e.target,t))
-return true;break;default:break}}
-return false}
-function Le(r){const e=r.review,t=r.progress,n=r.comments??[];const i=`${e?`${e.id}:${e.version}:${e.status}:${e.synced_at_ms}:${e.sync_error??''}:${e.review.latest_rev}:${e.review.state}:${e.review.participants.length}:${e.review.requirements.length}:${e.review.checks.length}`:''}|${r.unresolved_count??''}|${t?`${t.id}:${t.version}:${t.last_seen_rev??''}:${t.reviewed_hashes.join(',')}`:''}`;if(!n.length)
-return i;return`${i}|${n.map((c)=>{const e=c.resolved_anchor;return`${c.id}:${c.version}:${c.status}:${c.publish_state}:${c.updated_at_ms}:${e?.status??''}:${e?.hunk_id??''}:${e?.start_line??''}:${c.remote_resolved_badge?1:0}:${c.resolution_ref?.to_rev??''}:${(c.linked_task_ids??[]).join(',')}`}).join(';')}`}
-function Ce(l,c,p,h){let e=null;let i=false;const t=()=>{if(e!==null){clearTimeout(e);e=null}};const s=()=>{if(h.isAuthRequired()||!h.hasSnapshot())
-return;if(!h.isActive()||c.visibilityState==='hidden'){i=true;return}
-i=false;t();e=setTimeout(()=>{e=null;if(!l.signal.aborted&&h.hasSnapshot())
-h.onSse();},p);v(e);};const n=new Set();const r=h.subscribeStoreDelta?h.subscribeStoreDelta((e)=>{if(!l.signal.aborted&&E(e,h.getLinkedTaskIds?.()??n))
-s();},l.signal):l.subscribeScopedDelta?.({prefixes: [...m,'diff:','diff_','task:','task-'],excludePrefixes: ['agent:','blob:','lock-','state:'],tags: [...d,'diff_snapshot','diff_reviewed','diff:','task'],eventKinds: ['diff.']},(e)=>{if(!l.signal.aborted&&E(e,h.getLinkedTaskIds?.()??n))
-s();},l.signal)??null;if(r){c.addEventListener('visibilitychange',()=>{if(i&&c.visibilityState!=='hidden')
-s();},{signal: l.signal});}
-const a=l.params.subscribe((p)=>{const n=h.syncScope();if(typeof p['view']==='string'&&p['view']!=='diff'){h.onLeaveView();return}
-const e=h.getRoute(),t=W(p);h.setRoute(t);if(n||h.needsReload()){i=false;if(!h.isAuthRequired())
-h.onReload();return}
-if(!t.change){h.onPicker(e.change,Boolean(e.change||e.scope!==t.scope));return}
-if(e.change!==t.change||e.rev!==t.rev||e.base!==t.base||e.scope!==t.scope){i=false;h.onSnapshot();return}
-if(i)
-s();h.onSameSnapshot(e,t);});let u=l.state.sync?.peek().storeEpoch??0;let o=l.state.sync?.peek().phase==='offline'||h.getNav()?.onLine===false;const f=effect(()=>{const n=l.state.sync?.value;const r=n?.storeEpoch??0;const t=n?.phase==='offline'||h.getNav()?.onLine===false;const e=Boolean(n?.authRequired);if(e!==h.isAuthRequired()){h.setAuthRequired(e);o=t;u=r;i=false;if(e){h.onAuthWipe();return}
-h.syncScope();if(h.isActive())
-h.onReload();else h.onMarkReload();return}
-if(h.syncScope()||r!==u){o=t;u=r;i=false;if(!e&&h.isActive())
-h.onReload();return}
-if(t!==o){const e=o;o=t;h.onOfflineChange(t);if(e&&!t)
-s();}});return{cancelSse: t,stop: ()=>{t();r?.();a();f();}}}
-function He(n){if(!n?.hunks.length)
-return null;const e=Math.max(1,n.hunks[0].new_start||1);const t=n.hunks[n.hunks.length-1];return[e,Math.min(e+499,Math.max(e,t.new_start+Math.max(1,t.new_count)-1))]}
-function Pe(t,e){return{key: e?.id??Y('cmp'),anchor: t,body: e?.body??'',kind: e?.kind??'action',publish_state: e?.publish_state??'local_only',...(e?{editingDraftId: e.id}:{}),label: V(t)}}
-function De(n,i,r,s){const e=n.findIndex((s)=>s.hunk_id===r);if(e>=0)
-return n.filter((_,i)=>i!==e);if(n.length>=16)
-return[...n];const h=s?.hunks.find((x)=>x.hunk_id===r);const t=Math.max(1,h?.new_start||h?.old_start||1);return[...n,{path: i,side: 'new',start_line: t,end_line: t,hunk_id: r}]}
-function Ve(a,f,r,t,i,e,s,o,u,n,l){if(s.length>=2){l(D(a,s,e||undefined));return}
-if(u&&i){const e=o?.path===t?o.sel:null;if(u.openComment(e?{kind: e.end_line>e.start_line?'range':'line',hunk_id: e.hunk_id,side: e.side,start_line: e.start_line,end_line: e.end_line}:{kind: 'hunk',hunk_id: i}))
-return}
-if(f==='tour'&&e&&r.sliceById.has(e))
-n.onOpenSliceComment(e);else if(t&&r.fileByPath.has(t))
-n.onOpenFileComment(t);else n.onOpenChangeComment();}
-function Me(a,u,c,f,l){const t=l?a.unresolved:a.all;if(!t.length)
-return null;const i=t.findIndex((t)=>t.root.id===c);const n=t[i<0?(f>0?0:t.length-1):(i+f+t.length)%t.length];const e=a.placement.get(n.root.id);const s=e?.path&&u.fileByPath.has(e.path)?e.path:'';const r=e?.hunkId&&u.hunkToFile.has(e.hunkId)?e.hunkId:'';const o=(e?.sliceId&&u.sliceById.has(e.sliceId)?e.sliceId:'')||(r?(u.hunkToSlice.get(r)?.slice_id??''):'');return{id: n.root.id,path: s,hunkId: r,sliceId: o,label: `${l?'Unresolved thread':'Comment'} by ${n.root.author.display_name}`}}
-function Ge(e,t){e.querySelector(`.df-slice-card[data-slice-id="${f(t)}"]`)?.scrollIntoView({block: 'start'});}
-function Ye(t,r,e,n){return F(t,{kind: 'diff-page',label: ()=>n().label,state: ()=>{const{label: t,...e}=n();return e},commands: [{id: 'diff.pivot',title: 'Pivot Tour/Files',description: 'Switch between Tour and Files on the active hunk.',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>{e.onPivot();return{value: n().tab}}},{id: 'diff.next_hunk',title: 'Next hunk',description: 'Focus the next diff hunk.',door: 'read',capabilities: ['ui.navigate'],run: ()=>{e.onStepHunk(1);return{value: n().activeHunkId}}},{id: 'diff.open_review',title: 'Open review drawer',description: 'Open the Review (N) drawer.',door: 'two-way',capabilities: ['ui.navigate'],run: ()=>{e.onSetReviewDrawerOpen(true);return{value: true}}}]},{signal: r});}
-function Be(){let l=[],c=null;let o=null,h=new Set();let f=0,i=0,p=0,n=Promise.resolve();const s=new Map();const u=new Map();const a=new Map();const d=()=>{let t=0;const n=s.size?l.map((c)=>{const o=s.get(c.id);if(!o)
-return c;if(!c.is_reply)
-t+=Number(o.status!=='resolved')-Number(c.status!=='resolved');return{...c,status: o.status,...(o.version!==undefined?{version: o.version}:{})}}):l;let r=n;if(u.size){const t=new Set(n.map((c)=>c.id));const e=[...u.values()].map((e)=>e.reply).filter((r)=>!t.has(r.id));if(e.length)
-r=[...n,...e]}
-const i=c!==null?Math.max(0,c+t):r.filter((c)=>!c.is_reply&&c.status!=='resolved').length;const e=new Set(h);for(const[h,o]of a)
-if(o.reviewed)
-e.add(h);else e.delete(h);return{comments: r,unresolvedCount: i,progress: o,reviewedHashes: e}};const v=(e,t)=>{for(const h of e)
-if(a.get(h)?.token===t)
-a.delete(h);};return{stamp: ()=>[f,i],active: ()=>s.size>0||u.size>0||a.size>0,project: d,clear(){l=[];c=null;o=null;h=new Set();s.clear();u.clear();a.clear();f++;i++;n=Promise.resolve();return d();},apply(r,e,t){if(e&&t){for(const[e,o]of[...s])
-if(!o.pending&&o.gen<=t[0])
-s.delete(e);for(const[e,o]of[...u])
-if(!o.pending&&o.gen<=t[0])
-u.delete(e);}
-l=r.comments??[];c=r.unresolved_count??null;if(r.progress&&(!e?!o:(!t||t[1]>=i||!o||r.progress.version>=o.version))){o=r.progress;h=new Set(r.progress.reviewed_hashes);}
-return d();},beginReviewed(e,t){const r=++p;let n=[...e];for(const h of n)
-a.set(h,{reviewed: t,token: r});return{replace(e,t){v(n,r);n=[...e];for(const h of n)
-a.set(h,{reviewed: t,token: r});},commit(e){i++;o=e;h=new Set(e.reviewed_hashes);v(n,r);},rollback: ()=>v(n,r)}},enqueueProgress(t){const e=n.then(t,t);n=e.catch(()=>{});return e},beginResolve(r,i){const n=++p;s.set(r,{status: i,pending: true,gen: ++f,token: n});return{commit(t){if(s.get(r)?.token!==n)
-return;const v=t?.comment?.version;const e=typeof v==='number'&&Number.isFinite(v)?v:undefined;s.set(r,{status: i,...(e!==undefined?{version: e}:{}),pending: false,gen: ++f,token: n});},rollback(){if(s.get(r)?.token===n)
-s.delete(r);}}},beginReply(n,r,s,id){const i=++p,e=Date.now();const t={id,version: 0,change_ref: n.change_ref,change_key: n.change_key,kind: 'note',status: 'open',publish_state: s,is_reply: true,parent_id: n.id,anchor: n.anchor,body: r,author: {id: 'self',display_name: 'You',kind: 'human'},created_at_ms: e,updated_at_ms: e};u.set(i,{reply: t,pending: true,gen: ++f});return{commit(r){const e=u.get(i);if(!e)
-return;const t=r?.reply?.id;const n=typeof t==='string'&&t?{...e.reply,id: t}:e.reply;u.set(i,{reply: n,pending: false,gen: ++f});},rollback(){u.delete(i);}}}}}
+const fe=e=>(e.startsWith('node:')?e.slice(5):e);
+const r=(t,n)=>{const e=fe(t);return m.some(p=>e.startsWith(p))||n.has(e)};
+function E(n,t){if(n.kind==='resync')return true;for(const e of n.ops){switch(e.kind){case'put_node':if(r(e.node.id,t)||e.node.tags.some(t=>d.has(t)))return true;break;case'set_tags':if(r(e.id,t)||e.tags.some(t=>d.has(t))||e.delta?.some(t=>d.has(t)))return true;break;case'patch_node':if(r(e.id,t))return true;break;case'delete_node':if(r(e.id,t)||e.tags?.some(t=>d.has(t)))return true;break;case'put_edge':if(r(e.edge.src,t)||r(e.edge.dst,t))return true;break;case'delete_edge':if(r(e.src,t)||r(e.dst,t))return true;break;case'emit_event':if(e.eventKind.startsWith('diff.')||r(e.target,t))return true;break;default:break}}return false}
+function Le(r){const e=r.review,t=r.progress,n=r.comments??[];const i=`${e?`${e.id}:${e.version}:${e.status}:${e.synced_at_ms}:${e.sync_error??''}:${e.review.latest_rev}:${e.review.state}:${e.review.participants.length}:${e.review.requirements.length}:${e.review.checks.length}`:''}|${r.unresolved_count??''}|${t?`${t.id}:${t.version}:${t.last_seen_rev??''}:${t.reviewed_hashes.join(',')}`:''}`;if(!n.length)return i;return`${i}|${n.map(c=>{const e=c.resolved_anchor;return`${c.id}:${c.version}:${c.status}:${c.publish_state}:${c.updated_at_ms}:${e?.status??''}:${e?.hunk_id??''}:${e?.start_line??''}:${c.remote_resolved_badge?1:0}:${c.resolution_ref?.to_rev??''}:${(c.linked_task_ids??[]).join(',')}`}).join(';')}`}
+function Ce(l,c,p,h){let e=null;let i=false;const t=()=>{if(e!==null){clearTimeout(e);e=null}};const s=()=>{if(h.isAuthRequired()||!h.hasSnapshot())return;if(!h.isActive()||c.visibilityState==='hidden'){i=true;return}i=false;t();e=setTimeout(()=>{e=null;if(!l.signal.aborted&&h.hasSnapshot())h.onSse()},p);v(e)};const n=new Set();const r=h.subscribeStoreDelta?h.subscribeStoreDelta(e=>{if(!l.signal.aborted&&E(e,h.getLinkedTaskIds?.()??n))s()},l.signal):l.subscribeScopedDelta?.({prefixes:[...m,'diff:','diff_','task:','task-'],excludePrefixes:['agent:','blob:','lock-','state:'],tags:[...d,'diff_snapshot','diff_reviewed','diff:','task'],eventKinds:['diff.']},e=>{if(!l.signal.aborted&&E(e,h.getLinkedTaskIds?.()??n))s()},l.signal)??null;if(r){c.addEventListener('visibilitychange',()=>{if(i&&c.visibilityState!=='hidden')s()},{signal:l.signal})}const a=l.params.subscribe(p=>{const n=h.syncScope();if(typeof p.view==='string'&&p.view!=='diff'){h.onLeaveView();return}const e=h.getRoute(),t=W(p);h.setRoute(t);if(n||h.needsReload()){i=false;if(!h.isAuthRequired())h.onReload();return}if(!t.change){h.onPicker(e.change,Boolean(e.change||e.scope!==t.scope));return}if(e.change!==t.change||e.rev!==t.rev||e.base!==t.base||e.scope!==t.scope){i=false;h.onSnapshot();return}if(i)s();h.onSameSnapshot(e,t)});let u=l.state.sync?.peek().storeEpoch??0;let o=l.state.sync?.peek().phase==='offline'||h.getNav()?.onLine===false;const f=effect(()=>{const n=l.state.sync?.value;const r=n?.storeEpoch??0;const t=n?.phase==='offline'||h.getNav()?.onLine===false;const e=Boolean(n?.authRequired);if(e!==h.isAuthRequired()){h.setAuthRequired(e);o=t;u=r;i=false;if(e){h.onAuthWipe();return}h.syncScope();if(h.isActive())h.onReload();else h.onMarkReload();return}if(h.syncScope()||r!==u){o=t;u=r;i=false;if(!e&&h.isActive())h.onReload();return}if(t!==o){const e=o;o=t;h.onOfflineChange(t);if(e&&!t)s()}});return{cancelSse:t,stop:()=>{t();r?.();a();f()}}}
+function He(n){if(!n?.hunks.length)return null;const e=Math.max(1,n.hunks[0].new_start||1);const t=n.hunks[n.hunks.length-1];return[e,Math.min(e+499,Math.max(e,t.new_start+Math.max(1,t.new_count)-1))]}
+function Pe(t,e){return{key:e?.id??Y('cmp'),anchor:t,body:e?.body??'',kind:e?.kind??'action',publish_state:e?.publish_state??'local_only',...(e?{editingDraftId:e.id}:{}),label:V(t)}}
+function De(n,i,r,s){const e=n.findIndex(s=>s.hunk_id===r);if(e>=0)return n.filter((_,i)=>i!==e);if(n.length>=16)return[...n];const h=s?.hunks.find(x=>x.hunk_id===r);const t=Math.max(1,h?.new_start||h?.old_start||1);return[...n,{path:i,side:'new',start_line:t,end_line:t,hunk_id:r}]}
+function Ve(a,f,r,t,i,e,s,o,u,n,l){if(s.length>=2){l(D(a,s,e||undefined));return}if(u&&i){const e=o?.path===t?o.sel:null;if(u.openComment(e?{kind:e.end_line>e.start_line?'range':'line',hunk_id:e.hunk_id,side:e.side,start_line:e.start_line,end_line:e.end_line}:{kind:'hunk',hunk_id:i}))return}if(f==='tour'&&e&&r.sliceById.has(e))n.onOpenSliceComment(e);else if(t&&r.fileByPath.has(t))n.onOpenFileComment(t);else n.onOpenChangeComment()}
+function Me(a,u,c,f,l){const t=l?a.unresolved:a.all;if(!t.length)return null;const i=t.findIndex(t=>t.root.id===c);const n=t[i<0?(f>0?0:t.length-1):(i+f+t.length)%t.length];const e=a.placement.get(n.root.id);const s=e?.path&&u.fileByPath.has(e.path)?e.path:'';const r=e?.hunkId&&u.hunkToFile.has(e.hunkId)?e.hunkId:'';const o=(e?.sliceId&&u.sliceById.has(e.sliceId)?e.sliceId:'')||(r?(u.hunkToSlice.get(r)?.slice_id??''):'');return{id:n.root.id,path:s,hunkId:r,sliceId:o,label:`${l?'Unresolved thread':'Comment'} by ${n.root.author.display_name}`}}
+function Ge(e,t){e.querySelector(`.df-slice-card[data-slice-id="${f(t)}"]`)?.scrollIntoView({block:'start'})}
+function Ye(t,r,e,n){return F(t,{kind:'diff-page',label:()=>n().label,state:()=>{const{label:t,...e}=n();return e},commands:[{id:'diff.pivot',title:'Pivot Tour/Files',description:'Switch between Tour and Files on the active hunk.',door:'two-way',capabilities:['ui.navigate'],run:()=>{e.onPivot();return{value:n().tab}}},{id:'diff.next_hunk',title:'Next hunk',description:'Focus the next diff hunk.',door:'read',capabilities:['ui.navigate'],run:()=>{e.onStepHunk(1);return{value:n().activeHunkId}}},{id:'diff.open_review',title:'Open review drawer',description:'Open the Review (N) drawer.',door:'two-way',capabilities:['ui.navigate'],run:()=>{e.onSetReviewDrawerOpen(true);return{value:true}}}]},{signal:r})}
+function Be(){let l=[],c=null;let o=null,h=new Set();let f=0,i=0,p=0,n=Promise.resolve();const s=new Map();const u=new Map();const a=new Map();const d=()=>{let t=0;const n=s.size?l.map(c=>{const o=s.get(c.id);if(!o)return c;if(!c.is_reply)t+=Number(o.status!=='resolved')-Number(c.status!=='resolved');return{...c,status:o.status,...(o.version!==undefined?{version:o.version}:{})}}):l;let r=n;if(u.size){const t=new Set(n.map(c=>c.id));const e=[...u.values()].map(e=>e.reply).filter(r=>!t.has(r.id));if(e.length)r=[...n,...e]}const i=c!==null?Math.max(0,c+t):r.filter(c=>!c.is_reply&&c.status!=='resolved').length;const e=new Set(h);for(const[h,o]of a)if(o.reviewed)e.add(h);else e.delete(h);return{comments:r,unresolvedCount:i,progress:o,reviewedHashes:e}};const v=(e,t)=>{for(const h of e)if(a.get(h)?.token===t)a.delete(h)};return{stamp:()=>[f,i],active:()=>s.size>0||u.size>0||a.size>0,project:d,clear(){l=[];c=null;o=null;h=new Set();s.clear();u.clear();a.clear();f++;i++;n=Promise.resolve();return d()},apply(r,e,t){if(e&&t){for(const[e,o]of[...s])if(!o.pending&&o.gen<=t[0])s.delete(e);for(const[e,o]of[...u])if(!o.pending&&o.gen<=t[0])u.delete(e)}l=r.comments??[];c=r.unresolved_count??null;if(r.progress&&(!e?!o:(!t||t[1]>=i||!o||r.progress.version>=o.version))){o=r.progress;h=new Set(r.progress.reviewed_hashes)}return d()},beginReviewed(e,t){const r=++p;let n=[...e];for(const h of n)a.set(h,{reviewed:t,token:r});return{replace(e,t){v(n,r);n=[...e];for(const h of n)a.set(h,{reviewed:t,token:r})},commit(e){i++;o=e;h=new Set(e.reviewed_hashes);v(n,r)},rollback:()=>v(n,r)}},enqueueProgress(t){const e=n.then(t,t);n=e.catch(()=>{});return e},beginResolve(r,i){const n=++p;s.set(r,{status:i,pending:true,gen:++f,token:n});return{commit(t){if(s.get(r)?.token!==n)return;const v=t?.comment?.version;const e=typeof v==='number'&&Number.isFinite(v)?v:undefined;s.set(r,{status:i,...(e!==undefined?{version:e}:{}),pending:false,gen:++f,token:n})},rollback(){if(s.get(r)?.token===n)s.delete(r)}}},beginReply(n,r,s,id){const i=++p,e=Date.now();const t={id,version:0,change_ref:n.change_ref,change_key:n.change_key,kind:'note',status:'open',publish_state:s,is_reply:true,parent_id:n.id,anchor:n.anchor,body:r,author:{id:'self',display_name:'You',kind:'human'},created_at_ms:e,updated_at_ms:e};u.set(i,{reply:t,pending:true,gen:++f});return{commit(r){const e=u.get(i);if(!e)return;const t=r?.reply?.id;const n=typeof t==='string'&&t?{...e.reply,id:t}:e.reply;u.set(i,{reply:n,pending:false,gen:++f})},rollback(){u.delete(i)}}}}}
 export{le as ensureDiffComponents,j as setText,ce as setHidden,he as isSafeExternalUrl,ee as setAttr,pe as setBoolAttr,z as syncChildren,te as mkIcon,de as mkBadge,ve as mkButton,me as setButtonLabel,ge as mkSelect,ye as syncSelect,be as mkDelta,we as syncDelta,ne as mkSkeleton,ke as syncDelayedSkeleton,xe as handleListNavKey,je as applyDiffFocus,qe as seedSnapshotFocus,ze as focusPickerRow,Ee as createChromeEmitter,Te as bindDiffKeys,Ne as bindStepperSwipe,q as resolveDiffIntentTarget,re as bindDiffIntent,se as canDiffPrefetch,oe as watchPrefetchHealth,Re as createDelayedFlag,ue as resolveDiffViewCssUrl,ae as ensureDiffViewCss,Ie as loadDiffViewComponent,Se as createDraftStore,Oe as createDiffHostEnv,Ue as bindDiffPrefetch,Ae as bindSplitPref,Fe as bindViewport,E as isDiffRelevantDelta,Le as reviewRespSig,Ce as bindDiffLifecycle,He as blameRange,Pe as makeComposerState,De as toggleMultiHunkSpan,Ve as openActiveComment,Me as computeCommentStep,Ge as scrollToSliceCard,Ye as attachDiffDrivable,Be as createDiffReviewOverlay};

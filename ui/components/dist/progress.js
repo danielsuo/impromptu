@@ -2,32 +2,7 @@
 // @generated
 import {formatNumber as s} from '../core/format.js';
 const e=new Set(['neutral','accent','ok','warn','danger','info']);
-export class ImpProgress extends HTMLElement{static observedAttributes=['value','max','label','tone','disabled','aria-invalid'];_fill=null;get value(){const e=this.getAttribute('value');if(e===null||e.trim()==='')
-return null;const n=Number(e);return Number.isFinite(n)?n:null}
-set value(v){if(v!=null&&Number.isFinite(v))
-this.setAttribute('value',String(v));else this.removeAttribute('value');}
-get max(){const e=this.getAttribute('max'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>0?n:100}
-set max(v){if(Number.isFinite(v)&&v>0)
-this.setAttribute('max',String(v));else this.removeAttribute('max');}
-get label(){return this.getAttribute('label')??''}
-set label(v){if(v)
-this.setAttribute('label',v);else this.removeAttribute('label');}
-get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'accent'}
-set tone(v){this.setAttribute('tone',e.has(v)?v:'accent');}
-get indeterminate(){return this.value===null}
-get disabled(){return this.hasAttribute('disabled');}
-set disabled(v){this.toggleAttribute('disabled',v);}
-connectedCallback(){for(const k of['value','max','label','tone','disabled']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this._fill){const e=(this._fill=document.createElement('div'));e.dataset['part']='fill';e.setAttribute('aria-hidden','true');this.appendChild(e);}
-this.setAttribute('role','progressbar');this._sync();}
-attributeChangedCallback(n,e,t){if(e!==t)
-this._sync();}
-_sync(){if(!this._fill||!this.isConnected)
-return;const e=this.max,t=this.value,n=this.label;if(n)
-this.setAttribute('aria-label',n);else if(!this.hasAttribute('aria-label')&&!this.hasAttribute('aria-labelledby'))
-this.setAttribute('aria-label','Progress');this.setAttribute('aria-valuemin','0');this.setAttribute('aria-valuemax',String(e));if(t===null){this.setAttribute('data-indeterminate','');this.removeAttribute('aria-valuenow');this.setAttribute('aria-valuetext','In progress');this._fill.style.removeProperty('--_ratio');return}
-const r=Math.min(e,Math.max(0,t)),i=r/e;this.removeAttribute('data-indeterminate');this.setAttribute('aria-valuenow',String(r));this.setAttribute('aria-valuetext',`${s(i*100,{maxDecimals: 0})}%`);this._fill.style.setProperty('--_ratio',i.toFixed(4));}}
-function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-progress'))
-customElements.define('imp-progress',ImpProgress);}
+export class ImpProgress extends HTMLElement{static observedAttributes=['value','max','label','tone','disabled','aria-invalid'];_fill=null;get value(){const e=this.getAttribute('value');if(e===null||e.trim()==='')return null;const n=Number(e);return Number.isFinite(n)?n:null}set value(v){if(v!=null&&Number.isFinite(v))this.setAttribute('value',String(v));else this.removeAttribute('value')}get max(){const e=this.getAttribute('max'),n=e===null||e.trim()===''?NaN:Number(e);return Number.isFinite(n)&&n>0?n:100}set max(v){if(Number.isFinite(v)&&v>0)this.setAttribute('max',String(v));else this.removeAttribute('max')}get label(){return this.getAttribute('label')??''}set label(v){if(v)this.setAttribute('label',v);else this.removeAttribute('label')}get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'accent'}set tone(v){this.setAttribute('tone',e.has(v)?v:'accent')}get indeterminate(){return this.value===null}get disabled(){return this.hasAttribute('disabled')}set disabled(v){this.toggleAttribute('disabled',v)}connectedCallback(){for(const k of['value','max','label','tone','disabled']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this._fill){const e=(this._fill=document.createElement('div'));e.dataset.part='fill';e.setAttribute('aria-hidden','true');this.appendChild(e)}this.setAttribute('role','progressbar');this._sync()}attributeChangedCallback(n,e,t){if(e!==t)this._sync()}_sync(){if(!this._fill||!this.isConnected)return;const e=this.max,t=this.value,n=this.label;if(n)this.setAttribute('aria-label',n);else if(!this.hasAttribute('aria-label')&&!this.hasAttribute('aria-labelledby'))this.setAttribute('aria-label','Progress');this.setAttribute('aria-valuemin','0');this.setAttribute('aria-valuemax',String(e));if(t===null){this.setAttribute('data-indeterminate','');this.removeAttribute('aria-valuenow');this.setAttribute('aria-valuetext','In progress');this._fill.style.removeProperty('--_ratio');return}const r=Math.min(e,Math.max(0,t)),i=r/e;this.removeAttribute('data-indeterminate');this.setAttribute('aria-valuenow',String(r));this.setAttribute('aria-valuetext',`${s(i*100,{maxDecimals:0})}%`);this._fill.style.setProperty('--_ratio',i.toFixed(4))}}
+function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-progress'))customElements.define('imp-progress',ImpProgress)}
 o();
 export{o as defineProgress};

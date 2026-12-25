@@ -5479,10 +5479,11 @@ model = "beta-high"
         &st,
         &sc,
         "task:interactive",
-        &["task", STATUS_TODO, "interactive"],
+        &["task", STATUS_TODO],
         json!({
             "title": "Human turn",
             "priority": 2,
+            "interactive": true,
             "created_ms": 99,
             "file_scopes": ["interactive/**"]
         }),
@@ -5891,5 +5892,53 @@ model = "beta-high"
             ..guardrail_row.clone()
         };
         assert_eq!(u_row.effective_headroom_and_block(t0), (None, None));
+    }
+}
+
+#[test]
+fn typed_tags_only_quota_admission_ignores_freeform_interactive_tags() {
+    use impromptu_swarm::{
+        classify_admission_class, QuotaAdmissionClass, TAG_ACTOR, TAG_AGENT, TAG_STANDING,
+        TAG_USER_CREATED,
+    };
+
+    let to_tags = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+
+    for bare in ["interactive", "human-facing", "user-created", TAG_USER_CREATED] {
+        assert_eq!(
+            classify_admission_class(
+                &to_tags(&["task", STATUS_TODO, bare]),
+                &json!({ "priority": 2 }),
+            ),
+            QuotaAdmissionClass::Background,
+            "freeform tag '{bare}' on task must stay Background",
+        );
+    }
+
+    // Typed body `interactive` and `priority:0` still elevate tasks.
+    assert_eq!(
+        classify_admission_class(
+            &to_tags(&["task", STATUS_TODO]),
+            &json!({ "priority": 2, "interactive": true }),
+        ),
+        QuotaAdmissionClass::Interactive,
+    );
+    assert_eq!(
+        classify_admission_class(&to_tags(&["task", STATUS_TODO, "priority:0"]), &json!({})),
+        QuotaAdmissionClass::PriorityZero,
+    );
+
+    // Actor nodes with `TAG_USER_CREATED`, standing lifecycle, or interactive role stay Interactive.
+    for actor_tags in [
+        &[TAG_ACTOR, TAG_AGENT, "role:worker", TAG_USER_CREATED][..],
+        &[TAG_ACTOR, TAG_AGENT, "role:worker", TAG_STANDING][..],
+        &[TAG_ACTOR, TAG_AGENT, "role:lead"][..],
+        &[TAG_ACTOR, TAG_AGENT, "role:cos"][..],
+    ] {
+        assert_eq!(
+            classify_admission_class(&to_tags(actor_tags), &json!({ "priority": 2 })),
+            QuotaAdmissionClass::Interactive,
+            "actor tags {actor_tags:?} must stay Interactive",
+        );
     }
 }

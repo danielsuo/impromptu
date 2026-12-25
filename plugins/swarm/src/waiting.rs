@@ -1072,12 +1072,10 @@ pub fn task_has_human_reviewer(node: &Node) -> bool {
         })
 }
 
-/// Returns `true` if `node` carries an explicit stalled or escalation marker.
+/// Returns `true` if `node` carries an explicit typed stalled or escalation marker.
 pub fn node_is_stalled(node: &Node) -> bool {
     node.has_tag(AttentionReason::Stalled.tag_str())
-        || node.has_tag("stalled")
         || node.has_tag("status:stalled")
-        || node.has_tag("escalated")
         || node.body.get("stalled").and_then(Value::as_bool) == Some(true)
         || node
             .body
@@ -1087,7 +1085,6 @@ pub fn node_is_stalled(node: &Node) -> bool {
 
 fn node_has_decision_marker(node: &Node) -> bool {
     node.has_tag("decision")
-        || node.has_tag("needs_decision")
         || node.has_tag("status:needs_decision")
         || node.body.get("decision").is_some_and(Value::is_object)
         || node

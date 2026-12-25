@@ -3,10 +3,16 @@
 //! ephemeral `--mcp-config` / prompt files (zero mutation of `~/.claude/*`), bounded NDJSON line
 //! reader, `control_request` <-> `control_response` routing, and crash/resume recovery.
 
+pub use crate::auth::ClaudeAuthStatus;
+use crate::auth::{
+    build_claude_auth_status, missing_api_key_error, missing_cli_login_error,
+    probe_claude_cli_login, AuthStatusInput, ResolvedApiKey, ANTHROPIC_AUTH_TOKEN_ENV,
+    CLAUDE_CODE_OAUTH_TOKEN_ENV,
+};
 use crate::config::{
-    claude_runtime_descriptor, ClaudeEffort, ClaudeRuntimeConfig, ClaudeSystemPromptMode,
-    ANTHROPIC_API_KEY_ENV, CLAUDE_DISABLE_CRON_ENV, CLAUDE_ENABLE_FILE_CHECKPOINTING_ENV,
-    PLUGIN_NAME,
+    claude_runtime_descriptor, ClaudeCredentialMode, ClaudeEffort, ClaudeRuntimeConfig,
+    ClaudeSystemPromptMode, ANTHROPIC_API_KEY_ENV, CLAUDE_DISABLE_CRON_ENV,
+    CLAUDE_ENABLE_FILE_CHECKPOINTING_ENV, PLUGIN_NAME,
 };
 use crate::protocol::{
     encode_control_interrupt, encode_control_response, encode_control_rewind_files,
@@ -15,9 +21,9 @@ use crate::protocol::{
     MAX_STDERR_TAIL_BYTES,
 };
 use crate::usage::{
-    api_key_credential, claude_bucket_keys, ingest_transcript_events, normalize_account_slug,
-    scan_projects_dir, subscription_credential, subscription_window_profiles, LiteralRedactor,
-    TranscriptCursor, TranscriptScanContext, TranscriptScanResult,
+    api_key_credential, claude_bucket_keys, ingest_transcript_events, scan_projects_dir,
+    subscription_credential, subscription_window_profiles, LiteralRedactor, TranscriptCursor,
+    TranscriptScanContext, TranscriptScanResult,
 };
 use async_trait::async_trait;
 use impromptu_agents::usage_bridge::{ReportContext, UsageBridge};
@@ -29,17 +35,14 @@ use impromptu_agents::wire::{
 };
 use impromptu_agents::{
     read_loopback_mcp_bearer_token, shell_single_quote, validate_private_bridge_file,
-    AgentEventSink, AgentRuntime, HookEventKind,
+    AgentEventSink, AgentRuntime, ApiKeySource, EffectiveCredentialMode, HookEventKind,
 };
 use impromptu_core::child::{
-    inject_scoped_std_child_env, run_command_pgid, scrub_std_child_env, ChildProcessGroup,
-    CommandRunOutcome, ScopedSecretEnv,
+    inject_scoped_std_child_env, scrub_std_child_env, ChildProcessGroup, ScopedSecretEnv,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::{unregister_secret_literal, ZeroizingSecret};
 use impromptu_store::epoch_now_ms;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,7 +58,6 @@ use tokio::sync::{mpsc, oneshot};
 
 const STDIN_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_REWIND_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_AUTH_PROBE_TIMEOUT_MS: u64 = 3_000;
 const CLOSE_EXIT_GRACE_MS: u64 = 300;
 const MAX_LIVE_DEDUP_KEYS: usize = 32_768;
 
@@ -165,6 +167,7 @@ pub struct ClaudeRuntimeOptions {
     pub config: ClaudeRuntimeConfig,
     pub host_salt: Vec<u8>,
     pub secret_lookup: SecretLookup,
+    pub secret_lookup_source: ApiKeySource,
     pub runtime_dir: Option<PathBuf>,
     pub projects_dir: Option<PathBuf>,
     pub child_env: BTreeMap<String, String>,
@@ -189,6 +192,7 @@ impl Default for ClaudeRuntimeOptions {
                     None
                 }
             }),
+            secret_lookup_source: ApiKeySource::Environment,
             runtime_dir: None,
             projects_dir: None,
             child_env: BTreeMap::new(),
@@ -764,6 +768,7 @@ struct SessionInner {
     native_session_id: String,
     spec: AgentSessionSpec,
     cfg: ClaudeRuntimeConfig,
+    effective_credential: EffectiveCredentialMode,
     effort: ClaudeEffort,
     parser: ClaudeStreamParser,
     events: AgentEventSink,
@@ -816,22 +821,6 @@ impl SessionInner {
             self.checkpoints.push(ckpt.clone());
         }
     }
-}
-
-/// Non-interactive Claude authentication readiness report (`agent_runtime/auth_status`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ClaudeAuthStatus {
-    pub authenticated: bool,
-    pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bucket_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
 }
 
 /// Native Claude Code peer agent runtime (`[contracts] agent_runtime = 1`).
@@ -938,37 +927,125 @@ impl ClaudeRuntime {
         }
     }
 
-    fn resolve_session_auth(
-        &self,
-        account_id: Option<&str>,
-    ) -> Result<(Option<ZeroizingSecret>, CredentialBinding, LiteralRedactor), String> {
+    fn lookup_api_key(&self) -> (Option<ResolvedApiKey>, LiteralRedactor) {
         let mut redactor = LiteralRedactor::new();
-        let resolved_secret = match &self.scoped_secrets {
+        let resolved = match &self.scoped_secrets {
             Some(scoped) => scoped
                 .iter()
                 .rev()
                 .find(|s| s.env_var() == ANTHROPIC_API_KEY_ENV)
                 .and_then(|entry| {
                     let trimmed = entry.expose_secret().trim();
-                    (!trimmed.is_empty()).then(|| ZeroizingSecret::new(trimmed))
+                    (!trimmed.is_empty()).then(|| ResolvedApiKey {
+                        secret: ZeroizingSecret::new(trimmed),
+                        source: ApiKeySource::from_scoped_slot(entry.slot()),
+                    })
                 }),
             None => (self.opts.secret_lookup)(ANTHROPIC_API_KEY_ENV)
                 .filter(|s| !s.trim().is_empty())
                 .map(|mut raw_secret| {
                     let secret = ZeroizingSecret::new(raw_secret.trim());
                     raw_secret.clear();
-                    secret
+                    ResolvedApiKey {
+                        secret,
+                        source: self.opts.secret_lookup_source,
+                    }
                 }),
         };
-        if let Some(secret) = resolved_secret {
-            redactor.register(secret.as_str());
-            let scope = account_id.map(str::trim).filter(|s| !s.is_empty());
-            let cred = api_key_credential(&self.opts.host_salt, secret.as_str(), scope)?;
-            Ok((Some(secret), cred, redactor))
-        } else {
-            let acct = account_id.or(self.opts.default_account_id.as_deref());
-            let cred = subscription_credential(acct, self.opts.subscription_plan.as_deref(), &[]);
-            Ok((None, cred, redactor))
+        if let Some(ref key) = resolved {
+            redactor.register(key.secret.as_str());
+        }
+        (resolved, redactor)
+    }
+
+    async fn resolve_session_auth_for_open(
+        &self,
+        cfg: &ClaudeRuntimeConfig,
+        account_id: Option<&str>,
+    ) -> Result<(EffectiveCredentialMode, CredentialBinding, LiteralRedactor), String> {
+        let (api_key, redactor) = self.lookup_api_key();
+        let scope = account_id.map(str::trim).filter(|s| !s.is_empty());
+        let sub_cred = |cli_acct: Option<&str>, cli_plan: Option<&str>| {
+            let acct = account_id
+                .or(self.opts.default_account_id.as_deref())
+                .or(cli_acct);
+            let plan = self.opts.subscription_plan.as_deref().or(cli_plan);
+            subscription_credential(acct, plan, &[])
+        };
+
+        match cfg.credential_mode {
+            ClaudeCredentialMode::ApiKey => {
+                let key = api_key.ok_or_else(missing_api_key_error)?;
+                let cred = api_key_credential(&self.opts.host_salt, key.secret.as_str(), scope)?;
+                Ok((EffectiveCredentialMode::ApiKey, cred, redactor))
+            }
+            ClaudeCredentialMode::CliLogin => {
+                drop(api_key);
+                let cli = probe_claude_cli_login(cfg, &self.opts.child_env, &redactor).await?;
+                if !cli.authenticated {
+                    return Err(missing_cli_login_error(cli.detail.as_deref()));
+                }
+                let cred = sub_cred(cli.account_id.as_deref(), cli.plan.as_deref());
+                Ok((EffectiveCredentialMode::CliLogin, cred, redactor))
+            }
+            ClaudeCredentialMode::Auto => match api_key {
+                Some(key) if key.source == ApiKeySource::Stored => {
+                    let cred =
+                        api_key_credential(&self.opts.host_salt, key.secret.as_str(), scope)?;
+                    Ok((EffectiveCredentialMode::ApiKey, cred, redactor))
+                }
+                Some(key) => {
+                    let cli = probe_claude_cli_login(cfg, &self.opts.child_env, &redactor).await?;
+                    if cli.authenticated {
+                        drop(key);
+                        let cred = sub_cred(cli.account_id.as_deref(), cli.plan.as_deref());
+                        Ok((EffectiveCredentialMode::CliLogin, cred, redactor))
+                    } else {
+                        let cred =
+                            api_key_credential(&self.opts.host_salt, key.secret.as_str(), scope)?;
+                        Ok((EffectiveCredentialMode::ApiKey, cred, redactor))
+                    }
+                }
+                None => Ok((
+                    EffectiveCredentialMode::CliLogin,
+                    sub_cred(None, None),
+                    redactor,
+                )),
+            },
+        }
+    }
+
+    fn resolve_transcript_credential(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<CredentialBinding, String> {
+        let mode = self.config().credential_mode;
+        let (api_key, _) = self.lookup_api_key();
+        let scope = account_id.map(str::trim).filter(|s| !s.is_empty());
+        match mode {
+            ClaudeCredentialMode::CliLogin => {
+                let acct = account_id.or(self.opts.default_account_id.as_deref());
+                Ok(subscription_credential(
+                    acct,
+                    self.opts.subscription_plan.as_deref(),
+                    &[],
+                ))
+            }
+            ClaudeCredentialMode::ApiKey => {
+                let key = api_key.ok_or_else(missing_api_key_error)?;
+                api_key_credential(&self.opts.host_salt, key.secret.as_str(), scope)
+            }
+            ClaudeCredentialMode::Auto => match api_key {
+                Some(key) => api_key_credential(&self.opts.host_salt, key.secret.as_str(), scope),
+                None => {
+                    let acct = account_id.or(self.opts.default_account_id.as_deref());
+                    Ok(subscription_credential(
+                        acct,
+                        self.opts.subscription_plan.as_deref(),
+                        &[],
+                    ))
+                }
+            },
         }
     }
 
@@ -996,122 +1073,23 @@ impl ClaudeRuntime {
         Some(PathBuf::from(home).join(".claude").join("projects"))
     }
 
-    /// Probes authentication readiness without launching interactive login or exposing secrets.
+    /// Probes CLI-login and API-key authentication readiness independently without launching
+    /// interactive login or exposing secrets.
     pub async fn probe_auth_status(
         &self,
         account_id: Option<&str>,
     ) -> Result<ClaudeAuthStatus, String> {
-        let (secret, cred, redactor) = self.resolve_session_auth(account_id)?;
-        if secret.is_some() {
-            drop(secret);
-            let (primary, secondary) = claude_bucket_keys(&cred)?;
-            let mut bucket_keys = vec![primary];
-            bucket_keys.extend(secondary);
-            return Ok(ClaudeAuthStatus {
-                authenticated: true,
-                mode: "api_key".to_string(),
-                account_id: account_id.map(str::to_string),
-                plan: None,
-                bucket_keys,
-                message: None,
-            });
-        }
-
         let cfg = self.config();
-        let mut cmd = Command::new(cfg.effective_binary());
-        scrub_std_child_env(&mut cmd, &[]);
-        for (k, v) in &self.opts.child_env {
-            cmd.env(k, v);
-        }
-        cmd.args(["auth", "status"]);
-        let outcome = run_command_pgid(
-            cmd,
-            None,
-            Duration::from_millis(DEFAULT_AUTH_PROBE_TIMEOUT_MS),
-            None,
-        )
-        .await;
-
-        match outcome {
-            Ok(CommandRunOutcome::Exited {
-                code,
-                stdout,
-                stderr,
-            }) => {
-                let out_str = String::from_utf8_lossy(&stdout);
-                if let Ok(val) = serde_json::from_str::<Value>(out_str.trim()) {
-                    let logged_in = val
-                        .get("loggedIn")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(code == 0);
-                    let acct = account_id.map(str::to_string).or_else(|| {
-                        val.get("email")
-                            .or_else(|| val.get("accountId"))
-                            .and_then(Value::as_str)
-                            .map(|s| normalize_account_slug(Some(s)))
-                    });
-                    let plan = val
-                        .get("subscriptionType")
-                        .or_else(|| val.get("plan"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| self.opts.subscription_plan.clone());
-                    let mode = val
-                        .get("authMethod")
-                        .and_then(Value::as_str)
-                        .unwrap_or("oauth")
-                        .to_string();
-                    let bucket_keys = if logged_in {
-                        let sc = subscription_credential(acct.as_deref(), plan.as_deref(), &[]);
-                        let (p, mut s) = claude_bucket_keys(&sc)?;
-                        s.insert(0, p);
-                        s
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(ClaudeAuthStatus {
-                        authenticated: logged_in,
-                        mode,
-                        account_id: acct,
-                        plan,
-                        bucket_keys,
-                        message: (!logged_in)
-                            .then(|| "Run `claude auth login` or store ANTHROPIC_API_KEY".into()),
-                    })
-                } else {
-                    let err_tail = redactor.scrub_str(String::from_utf8_lossy(&stderr).trim());
-                    Ok(ClaudeAuthStatus {
-                        authenticated: false,
-                        mode: "none".to_string(),
-                        account_id: None,
-                        plan: None,
-                        bucket_keys: Vec::new(),
-                        message: Some(if err_tail.is_empty() {
-                            format!("claude auth status exited with code {code}")
-                        } else {
-                            err_tail
-                        }),
-                    })
-                }
-            }
-            Ok(CommandRunOutcome::TimedOut) => Ok(ClaudeAuthStatus {
-                authenticated: false,
-                mode: "none".to_string(),
-                account_id: None,
-                plan: None,
-                bucket_keys: Vec::new(),
-                message: Some("claude auth status timed out".to_string()),
-            }),
-            Ok(CommandRunOutcome::Cancelled) => Err("auth probe cancelled".into()),
-            Err(e) => Ok(ClaudeAuthStatus {
-                authenticated: false,
-                mode: "none".to_string(),
-                account_id: None,
-                plan: None,
-                bucket_keys: Vec::new(),
-                message: Some(redactor.scrub_str(&format!("claude binary unavailable: {e}"))),
-            }),
-        }
+        let (api_key, redactor) = self.lookup_api_key();
+        let cli = probe_claude_cli_login(&cfg, &self.opts.child_env, &redactor).await?;
+        build_claude_auth_status(AuthStatusInput {
+            credential_mode: cfg.credential_mode,
+            host_salt: &self.opts.host_salt,
+            api_key: api_key.as_ref(),
+            cli,
+            account_id,
+            default_plan: self.opts.subscription_plan.as_deref(),
+        })
     }
 
     /// Incrementally scans Claude Code `.jsonl` transcripts from `cursors` for passive/fallback
@@ -1128,8 +1106,7 @@ impl ClaudeRuntime {
                 ..Default::default()
             });
         };
-        let (secret, cred, _) = self.resolve_session_auth(account_id)?;
-        drop(secret);
+        let cred = self.resolve_transcript_credential(account_id)?;
         let ctx = TranscriptScanContext {
             credential: &cred,
             agent_id: PLUGIN_NAME,
@@ -1167,8 +1144,13 @@ impl ClaudeRuntime {
             if s.closing {
                 return Err(format!("session '{}' is closing", s.handle_id));
             }
-            let (secret, _, mut redactor) =
-                self.resolve_session_auth(s.spec.account_id.as_deref())?;
+            let (api_key, mut redactor) = self.lookup_api_key();
+            let secret = match s.effective_credential {
+                EffectiveCredentialMode::ApiKey => {
+                    Some(api_key.ok_or_else(missing_api_key_error)?.secret)
+                }
+                EffectiveCredentialMode::CliLogin => None,
+            };
             let mcp_bearer = resolve_mcp_bearer_env(&s.spec)?;
             if let Some((_, ref tok)) = mcp_bearer {
                 redactor.register(tok.as_str());
@@ -1194,6 +1176,7 @@ impl ClaudeRuntime {
             // 3. Inject strictly declared `ANTHROPIC_API_KEY` post-scrub via `ScopedSecretEnv`
             // (never `set_var`, never `argv`, auto-registered in `core::redact`).
             if let Some(sec) = secret {
+                cmd.env_remove(CLAUDE_CODE_OAUTH_TOKEN_ENV);
                 let scoped = ScopedSecretEnv::new(
                     secret_slot_for_session(&s.handle_id),
                     ANTHROPIC_API_KEY_ENV,
@@ -1203,6 +1186,7 @@ impl ClaudeRuntime {
                 inject_scoped_std_child_env(&mut cmd, &[ANTHROPIC_API_KEY_ENV], &[scoped])?;
             } else {
                 cmd.env_remove(ANTHROPIC_API_KEY_ENV);
+                cmd.env_remove(ANTHROPIC_AUTH_TOKEN_ENV);
             }
 
             // 3b. Inject the coordinator-minted loopback MCP bearer token post-scrub so
@@ -1720,10 +1704,11 @@ impl AgentRuntime for ClaudeRuntime {
             }
         };
 
-        let (secret, credential, mut redactor) =
-            self.resolve_session_auth(spec.account_id.as_deref())?;
-        drop(secret);
-        if let Some((_, tok)) = resolve_mcp_bearer_env(&spec)? {
+        let mcp_bearer = resolve_mcp_bearer_env(&spec)?;
+        let (effective_credential, credential, mut redactor) = self
+            .resolve_session_auth_for_open(&cfg, spec.account_id.as_deref())
+            .await?;
+        if let Some((_, tok)) = mcp_bearer {
             redactor.register(tok.as_str());
         }
         let resolved_account = match &credential {
@@ -1772,6 +1757,7 @@ impl AgentRuntime for ClaudeRuntime {
             native_session_id,
             spec,
             cfg,
+            effective_credential,
             effort,
             parser,
             events,

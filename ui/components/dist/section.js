@@ -5,62 +5,7 @@ import {presence as r} from '../core/motion.js';
 import {attachPress as i} from '../core/press.js';
 import {effect,signal} from '../core/reactive.js';
 let e=0;
-export class ImpSection extends HTMLElement{static observedAttributes=['title','open','group','lazy','disabled'];_uid=`imp-sec-${++e}`;_openSig=signal(false);_ac=null;_drivable=null;_btn=null;_titleEl=null;_panel=null;_inner=null;_renderBody=null;_bodyMounted=false;_ready=false;_syncing=false;get title(){return this.getAttribute('title')??''}
-set title(v){if(v)
-this.setAttribute('title',v);else this.removeAttribute('title');}
-get open(){return this.hasAttribute('open');}
-set open(v){this._setOpen(v,false);}
-get group(){return this.getAttribute('group')?.trim()??''}
-set group(v){const t=v.trim();if(t)
-this.setAttribute('group',t);else this.removeAttribute('group');}
-get lazy(){return this.hasAttribute('lazy')&&this.getAttribute('lazy')!=='false'}
-set lazy(v){this.toggleAttribute('lazy',v);}
-get disabled(){return this.hasAttribute('disabled');}
-set disabled(v){this.toggleAttribute('disabled',v);}
-get renderBody(){return this._renderBody}
-set renderBody(e){this._renderBody=e;if(e&&this.isConnected&&(!this.lazy||this.open)&&!this._bodyMounted)
-this._mountLazy();}
-get bodyMounted(){return this._bodyMounted}
-toggle(e){if(!this.disabled)
-this._setOpen(e??!this.open,true);return this.open}
-connectedCallback(){for(const k of['renderBody','lazy','group','title','disabled','open']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this._panel){const o=Array.from(this.childNodes);const r=document.createElement('div'),h=document.createElement('h3'),e=document.createElement('button');const n=document.createElement('span'),s=document.createElement('span');const t=document.createElement('div'),i=document.createElement('div');r.dataset['part']='header';h.dataset['part']='heading';e.type='button';e.id=`${this._uid}-btn`;e.dataset['part']='trigger';n.dataset['part']='chevron';n.setAttribute('aria-hidden','true');n.textContent='▸';s.dataset['part']='title';t.id=`${this._uid}-panel`;t.dataset['part']='panel';t.setAttribute('role','region');t.setAttribute('aria-labelledby',e.id);e.setAttribute('aria-controls',t.id);i.dataset['part']='body';e.append(n,s);h.appendChild(e);r.appendChild(h);t.appendChild(i);let u=false;for(const n of o){if(n instanceof HTMLTemplateElement&&(!n.dataset['slot']||n.dataset['slot']==='body'))
-continue;if(n instanceof HTMLElement&&n.dataset['slot']==='actions')
-r.appendChild(n);else{i.appendChild(n);if(n.nodeType===1||(n.nodeType===3&&(n.textContent??'').trim()))
-u=true}}
-this.append(r,t);for(const n of o)
-if(n instanceof HTMLTemplateElement&&!n.isConnected)
-this.appendChild(n);this._btn=e;this._titleEl=s;this._panel=t;this._inner=i;if(u&&!this.lazy)
-this._bodyMounted=true}
-this._ac?.abort();const e=(this._ac=new AbortController()),t=this.open;if(t||!this.lazy)
-this._mountLazy();this._openSig.value=t;r(this._panel,this._openSig,{keepAlive: true,effect,signal: e.signal});i(this._btn,{signal: e.signal,disabled: ()=>this.disabled,onPress: ()=>{this.toggle();}});this._drivable=n(this,{kind: 'section',label: ()=>this.title||'Section',state: ()=>({open: this.open,group: this.group,lazy: this.lazy,bodyMounted: this._bodyMounted,disabled: this.disabled}),commands: [{id: 'section.toggle',title: 'Toggle section',description: 'Expand or collapse this disclosure section.',door: 'two-way',capabilities: ['ui.navigate'],argsSchema: {type: 'object',properties: {open: {type: 'boolean'}},additionalProperties: false},run: (a)=>{if(this.disabled)
-return{value: this.open};const e=this.open,t=typeof a['open']==='boolean'?a['open']:!e;this._setOpen(t,true);return{value: this.open,undo: ()=>this._setOpen(e,true),redo: ()=>this._setOpen(t,true)}}}]},{signal: e.signal});this._ready=true;this._syncChrome();if(t&&this.group)
-this._closeSiblings(false);}
-disconnectedCallback(){this._ac?.abort();this._ac=null;this._drivable=null;this._ready=false}
-attributeChangedCallback(e,n,t){if(n===t||!this._ready||this._syncing)
-return;if(e==='open')
-this._applyOpen(t!==null,false);else if(e==='group'&&this.open&&this.group)
-this._closeSiblings(false);else this._syncChrome();}
-_setOpen(e,t){if(e===this.open)
-return;this._syncing=true;try{this.toggleAttribute('open',e);}finally{this._syncing=false}
-if(this._ready)
-this._applyOpen(e,t);}
-_applyOpen(e,t){if(e){this._mountLazy();if(this.group)
-this._closeSiblings(true);}
-this._openSig.value=e;this._syncChrome();this._drivable?.bumpEpoch();if(t)
-this.dispatchEvent(new CustomEvent('imp-open-change',{bubbles: true,composed: true,detail: {open: e}}));}
-_closeSiblings(n){const g=this.group,t=this.parentElement;if(!g||!t)
-return;for(const e of Array.from(t.children))
-if(e!==this&&e instanceof ImpSection&&e.group===g&&e.open)
-e._setOpen(false,n);}
-_mountLazy(){if(this._bodyMounted||!this._inner)
-return;let t=false;for(const e of Array.from(this.children)){if(e instanceof HTMLTemplateElement&&(!e.dataset['slot']||e.dataset['slot']==='body')){this._inner.appendChild(e.content.cloneNode(true));t=true}}
-if(this._renderBody){const e=this._renderBody();if(Array.isArray(e))
-this._inner.append(...e);else this._inner.appendChild(e);t=true}
-if(t||Array.from(this._inner.childNodes).some((n)=>n.nodeType===1||Boolean(n.textContent?.trim())))
-this._bodyMounted=true}
-_syncChrome(){if(this._btn&&this._titleEl){this._titleEl.textContent=this.title;this._btn.disabled=this.disabled;this._btn.setAttribute('aria-expanded',this.open?'true':'false');}}}
-function f(){if(typeof customElements!=='undefined'&&!customElements.get('imp-section'))
-customElements.define('imp-section',ImpSection);}
+export class ImpSection extends HTMLElement{static observedAttributes=['title','open','group','lazy','disabled'];_uid=`imp-sec-${++e}`;_openSig=signal(false);_ac=null;_drivable=null;_btn=null;_titleEl=null;_panel=null;_inner=null;_renderBody=null;_bodyMounted=false;_ready=false;_syncing=false;get title(){return this.getAttribute('title')??''}set title(v){if(v)this.setAttribute('title',v);else this.removeAttribute('title')}get open(){return this.hasAttribute('open')}set open(v){this._setOpen(v,false)}get group(){return this.getAttribute('group')?.trim()??''}set group(v){const t=v.trim();if(t)this.setAttribute('group',t);else this.removeAttribute('group')}get lazy(){return this.hasAttribute('lazy')&&this.getAttribute('lazy')!=='false'}set lazy(v){this.toggleAttribute('lazy',v)}get disabled(){return this.hasAttribute('disabled')}set disabled(v){this.toggleAttribute('disabled',v)}get renderBody(){return this._renderBody}set renderBody(e){this._renderBody=e;if(e&&this.isConnected&&(!this.lazy||this.open)&&!this._bodyMounted)this._mountLazy()}get bodyMounted(){return this._bodyMounted}toggle(e){if(!this.disabled)this._setOpen(e??!this.open,true);return this.open}connectedCallback(){for(const k of['renderBody','lazy','group','title','disabled','open']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this._panel){const o=Array.from(this.childNodes);const r=document.createElement('div'),h=document.createElement('h3'),e=document.createElement('button');const n=document.createElement('span'),s=document.createElement('span');const t=document.createElement('div'),i=document.createElement('div');r.dataset.part='header';h.dataset.part='heading';e.type='button';e.id=`${this._uid}-btn`;e.dataset.part='trigger';n.dataset.part='chevron';n.setAttribute('aria-hidden','true');n.textContent='▸';s.dataset.part='title';t.id=`${this._uid}-panel`;t.dataset.part='panel';t.setAttribute('role','region');t.setAttribute('aria-labelledby',e.id);e.setAttribute('aria-controls',t.id);i.dataset.part='body';e.append(n,s);h.appendChild(e);r.appendChild(h);t.appendChild(i);let u=false;for(const n of o){if(n instanceof HTMLTemplateElement&&(!n.dataset.slot||n.dataset.slot==='body'))continue;if(n instanceof HTMLElement&&n.dataset.slot==='actions')r.appendChild(n);else{i.appendChild(n);if(n.nodeType===1||(n.nodeType===3&&(n.textContent??'').trim()))u=true}}this.append(r,t);for(const n of o)if(n instanceof HTMLTemplateElement&&!n.isConnected)this.appendChild(n);this._btn=e;this._titleEl=s;this._panel=t;this._inner=i;if(u&&!this.lazy)this._bodyMounted=true}this._ac?.abort();const e=(this._ac=new AbortController()),t=this.open;if(t||!this.lazy)this._mountLazy();this._openSig.value=t;r(this._panel,this._openSig,{keepAlive:true,effect,signal:e.signal});i(this._btn,{signal:e.signal,disabled:()=>this.disabled,onPress:()=>{this.toggle()}});this._drivable=n(this,{kind:'section',label:()=>this.title||'Section',state:()=>({open:this.open,group:this.group,lazy:this.lazy,bodyMounted:this._bodyMounted,disabled:this.disabled}),commands:[{id:'section.toggle',title:'Toggle section',description:'Expand or collapse this disclosure section.',door:'two-way',capabilities:['ui.navigate'],argsSchema:{type:'object',properties:{open:{type:'boolean'}},additionalProperties:false},run:a=>{if(this.disabled)return{value:this.open};const e=this.open,t=typeof a.open==='boolean'?a.open:!e;this._setOpen(t,true);return{value:this.open,undo:()=>this._setOpen(e,true),redo:()=>this._setOpen(t,true)}}}]},{signal:e.signal});this._ready=true;this._syncChrome();if(t&&this.group)this._closeSiblings(false)}disconnectedCallback(){this._ac?.abort();this._ac=null;this._drivable=null;this._ready=false}attributeChangedCallback(e,n,t){if(n===t||!this._ready||this._syncing)return;if(e==='open')this._applyOpen(t!==null,false);else if(e==='group'&&this.open&&this.group)this._closeSiblings(false);else this._syncChrome()}_setOpen(e,t){if(e===this.open)return;this._syncing=true;try{this.toggleAttribute('open',e)}finally{this._syncing=false}if(this._ready)this._applyOpen(e,t)}_applyOpen(e,t){if(e){this._mountLazy();if(this.group)this._closeSiblings(true)}this._openSig.value=e;this._syncChrome();this._drivable?.bumpEpoch();if(t)this.dispatchEvent(new CustomEvent('imp-open-change',{bubbles:true,composed:true,detail:{open:e}}))}_closeSiblings(n){const g=this.group,t=this.parentElement;if(!g||!t)return;for(const e of Array.from(t.children))if(e!==this&&e instanceof ImpSection&&e.group===g&&e.open)e._setOpen(false,n)}_mountLazy(){if(this._bodyMounted||!this._inner)return;let t=false;for(const e of Array.from(this.children)){if(e instanceof HTMLTemplateElement&&(!e.dataset.slot||e.dataset.slot==='body')){this._inner.appendChild(e.content.cloneNode(true));t=true}}if(this._renderBody){const e=this._renderBody();if(Array.isArray(e))this._inner.append(...e);else this._inner.appendChild(e);t=true}if(t||Array.from(this._inner.childNodes).some(n=>n.nodeType===1||Boolean(n.textContent?.trim())))this._bodyMounted=true}_syncChrome(){if(this._btn&&this._titleEl){this._titleEl.textContent=this.title;this._btn.disabled=this.disabled;this._btn.setAttribute('aria-expanded',this.open?'true':'false')}}}
+function f(){if(typeof customElements!=='undefined'&&!customElements.get('imp-section'))customElements.define('imp-section',ImpSection)}
 f();
 export{f as defineSection};

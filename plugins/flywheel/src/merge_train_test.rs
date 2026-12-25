@@ -843,7 +843,9 @@ async fn hung_verifying_reaps_child_pgid_caps_bisect_budget_and_unblocks_sibling
     // Next tick drains healthy siblings immediately while `t0` sits in per-task cooldown.
     slow_fail_all.store(false, std::sync::atomic::Ordering::SeqCst);
     let rep_b2 = train_b.run_submit_once().await.unwrap();
-    let landed: Vec<&str> = rep_b2.submitted.iter().map(|(id, _)| id.as_str()).collect();
+    let mut landed: Vec<&str> = rep_b2.submitted.iter().map(|(id, _)| id.as_str()).collect();
+    // Disjoint-scope candidates submit concurrently in a JoinSet, so completion order varies.
+    landed.sort_unstable();
     assert_eq!(landed, vec!["t1", "t2", "t3"]);
 
     // (c) Even an `ops` future stuck in `future::pending()` times out and clears `active_prep`.

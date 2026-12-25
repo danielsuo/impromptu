@@ -12,9 +12,10 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 - `mobile/src/discovery.ts` — URL normalization, host/TLS/Tailscale
   classification, `/.well-known/impromptu` -> `/api/hello` -> `/readyz`
   discovery, and `[1, 1]` protocol-skew checks.
-- `mobile/src/pairing.ts` — `impromptu://pair?v=1&...` validation, 8-character
-  Crockford Base32 code normalization, mandatory origin-confirmation model, and
-  typed pairing error mapping.
+- `mobile/src/pairing.ts` — dual-format `impromptu://pair?v=1&...` and unified
+  `https://.../pair#code=...` validation, 8-character Crockford Base32 code
+  normalization, mandatory origin-confirmation model, and typed pairing error
+  mapping.
 - `mobile/src/registry.ts` — Tier 2 v1 `InstanceRegistry` keyed by client UUIDv4
   `pairing_id` (no Tier 1 secrets) and missing-credential reconciliation.
 - `mobile/src/host_bridge.ts` — frozen `impZoneA` JSON bridge (`<= 64 KiB`,
@@ -96,7 +97,8 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
      `tailscale serve --bg 7700`) so the server stays bound to loopback behind
      an HTTPS `*.ts.net` URL with `[ui].device_auth = true`, `[ui].auth_token`,
      `[ui].public_url`, and `[ui].trusted_proxies` configured. Plain `http://`
-     to Tailscale CGNAT (`100.64.0.0/10`) and `*.ts.net` is rejected.
+     to Tailscale CGNAT (`100.64.0.0/10`), IPv6 ULA (`fd7a:115c:a1e0::/48`),
+     `*.ts.net`, and `*.beta.tailscale.net` is rejected.
    - **Trusted LAN HTTP:** set `device_auth = true` and a non-empty
      `auth_token` under `[ui]` in `config.toml` (keep `auth_dir` outside the
      Store directory; the default `~/.config/impromptu/auth` is already
@@ -108,10 +110,16 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
 2. **Pair from the web UI:** open **Settings -> Paired Devices** on the host to
    mint a 5-minute QR code (`impromptu://pair?v=1&url=...&code=...&iid=...`) or
    8-character Crockford Base32 code (`owner` or `read_only` scope). In the iOS
-   app, scan the QR code or enter the server URL + code and approve the
-   mandatory origin-confirmation prompt. If `auth_modes` omits `device_pair`,
-   Zone A blocks pairing confirmation and explains how to enable
-   `[ui].device_auth = true`.
+   app, scan a QR code or paste a pairing link (accepting both
+   `impromptu://pair?v=1&...` and unified
+   `https://<host>[:port][<base_path>]/pair#code=<secret>` links; pasting never
+   requests camera permission), or enter the server URL + code and approve the
+   mandatory origin-confirmation prompt. If a Tailscale host is unreachable
+   during discovery (non-TLS failure), Zone A holds the unconsumed code
+   strictly in memory (up to 5 minutes, never persisted or exchanged) behind a
+   **Retry** / **Cancel** card and wipes it on cancel, host/code edit, or
+   expiry. If `auth_modes` omits `device_pair`, Zone A blocks pairing
+   confirmation and explains how to enable `[ui].device_auth = true`.
 3. **Sessions, SSE & background resume:** after `POST /api/auth/pair/exchange`,
    native iOS stores the rotating device tokens in Keychain (never in WebView
    storage) and exchanges the access token at `POST /api/auth/session` for an

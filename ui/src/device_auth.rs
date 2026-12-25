@@ -11,8 +11,9 @@
 
 use crate::asset_pack::fill_os_csprng;
 use crate::auth::{
-    client_ip_from_request, ct_eq, is_http_untrusted, resolve_http_caller, session_cookie_header,
-    should_set_session_cookie_secure, AuthContext, AuthTransport, TrustedProxy,
+    client_ip_from_request, ct_eq, device_cookie_header, is_http_untrusted, resolve_http_caller,
+    session_cookie_header, should_set_device_cookie_secure, should_set_session_cookie_secure,
+    AuthContext, AuthTransport, TrustedProxy,
 };
 use crate::frame::{is_hex128, resolve_request_origin_with};
 use crate::server::{blocking, json_ok, ApiErr, AppState};
@@ -46,7 +47,7 @@ pub const DEVICES_DB_FILENAME: &str = "devices.db";
 const DEVICES_LOCK_FILENAME: &str = ".devices.db.lock";
 const DB_SCHEMA_VERSION: u32 = 1;
 const MAX_DB_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
 
 pub const DEFAULT_PAIR_TTL_SECS: u64 = 300;
 pub const MIN_PAIR_TTL_SECS: u64 = 1;
@@ -55,6 +56,7 @@ pub const MAX_PAIR_FAILED_ATTEMPTS: u32 = 5;
 pub const ACCESS_TOKEN_TTL_SECS: u64 = 900;
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 2_592_000;
 pub const SESSION_TTL_SECS: u64 = 900;
+pub const WEB_DEVICE_TTL_SECS: u64 = REFRESH_TOKEN_TTL_SECS;
 pub const REFRESH_GRACE_WINDOW_MS: i64 = 10_000;
 
 const DEAD_PAIRING_RETAIN_MS: i64 = 300_000;
@@ -86,6 +88,7 @@ const DOMAIN_PAIR_SHORT: &[u8] = b"imp-pair-short-v1:";
 const DOMAIN_ACCESS: &[u8] = b"imp-device-access-v1:";
 const DOMAIN_REFRESH: &[u8] = b"imp-device-refresh-v1:";
 const DOMAIN_SESSION: &[u8] = b"imp-device-session-v1:";
+const DOMAIN_WEB_DEVICE: &[u8] = b"imp-device-web-v1:";
 
 /// Authorization scope granted to a paired device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -140,6 +143,7 @@ pub struct PairStartOutput {
     pub code: String,
     pub qr_code: String,
     pub qr_uri: Option<String>,
+    pub web_pair_url: Option<String>,
     pub instance_id: String,
     pub principal: String,
     pub scopes: Vec<DeviceScope>,
@@ -234,6 +238,8 @@ pub struct DeviceSummary {
     pub label: String,
     pub platform: Option<String>,
     pub app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_login: Option<String>,
     pub principal: String,
     pub scopes: Vec<DeviceScope>,
     pub created_at_ms: i64,
@@ -317,7 +323,7 @@ impl fmt::Display for DeviceAuthError {
 impl std::error::Error for DeviceAuthError {}
 
 impl DeviceAuthError {
-    fn into_http_response(self) -> Response {
+    pub(crate) fn into_http_response(self) -> Response {
         match self {
             Self::BadRequest(m) => ApiErr::bad(m).into_response(),
             Self::Unauthorized(m) => {
@@ -422,6 +428,8 @@ struct DeviceRecord {
     label: String,
     platform: Option<String>,
     app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tailscale_login: Option<String>,
     principal: String,
     scopes: Vec<DeviceScope>,
     created_at_ms: i64,
@@ -611,6 +619,7 @@ struct StoreInner {
     device_cancels: HashMap<String, (u64, CancellationToken)>,
     session_cancels: HashMap<String, (String, CancellationToken)>,
     last_seen_mem: HashMap<String, i64>,
+    tailscale_login_mem: HashMap<String, String>,
     pair_limits: RateLimiter,
     token_limits: RateLimiter,
 }
@@ -1121,6 +1130,7 @@ impl DeviceAuthStore {
                 device_cancels: HashMap::new(),
                 session_cancels: HashMap::new(),
                 last_seen_mem: HashMap::new(),
+                tailscale_login_mem: HashMap::new(),
                 pair_limits: RateLimiter::new(1, 1_000, 300_000, 60),
                 token_limits: RateLimiter::new(4, 1_000, 300_000, 60),
             }),
@@ -1237,8 +1247,12 @@ impl DeviceAuthStore {
                     dev.last_seen_ms = seen;
                 }
             }
+            if let Some(login) = inner.tailscale_login_mem.remove(&dev.device_id) {
+                dev.tailscale_login = Some(login);
+            }
         }
         inner.last_seen_mem.clear();
+        inner.tailscale_login_mem.clear();
     }
 
     fn persist_locked(&self, inner: &mut StoreInner, now_ms: i64) -> Result<(), DeviceAuthError> {
@@ -1312,11 +1326,15 @@ impl DeviceAuthStore {
         let qr_uri = base_url
             .as_deref()
             .map(|u| build_pair_qr_uri(u, &qr_code, &input.instance_id));
+        let web_pair_url = base_url
+            .as_deref()
+            .and_then(|u| crate::tailscale::build_web_pair_url(u, &qr_code));
         Ok(PairStartOutput {
             pairing_id,
             code: short_display,
             qr_code,
             qr_uri,
+            web_pair_url,
             instance_id: input.instance_id,
             principal,
             scopes,
@@ -1344,6 +1362,50 @@ impl DeviceAuthStore {
         instance_id: &str,
         now_ms: i64,
     ) -> Result<TokenPairOutput, DeviceAuthError> {
+        self.exchange_pairing_with_login(input, client_ip, instance_id, None, now_ms)
+    }
+
+    pub(crate) fn exchange_pairing_with_login(
+        &self,
+        input: PairExchangeInput,
+        client_ip: IpAddr,
+        instance_id: &str,
+        tailscale_login: Option<String>,
+        now_ms: i64,
+    ) -> Result<TokenPairOutput, DeviceAuthError> {
+        let (out, refresh_token) =
+            self.exchange_pairing_inner(input, client_ip, tailscale_login, false, now_ms)?;
+        Ok(TokenPairOutput {
+            device_id: out.device_id,
+            instance_id: instance_id.to_string(),
+            principal: out.principal,
+            scopes: out.scopes,
+            access_token: out.session_token,
+            access_expires_in: out.expires_in,
+            refresh_token,
+            refresh_expires_in: REFRESH_TOKEN_TTL_SECS,
+        })
+    }
+
+    /// Exchanges a single-use pairing code for a 30-day revocable `imp_ui_device` browser cookie.
+    pub(crate) fn exchange_web_pairing(
+        &self,
+        input: PairExchangeInput,
+        client_ip: IpAddr,
+        tailscale_login: Option<String>,
+    ) -> Result<SessionOutput, DeviceAuthError> {
+        self.exchange_pairing_inner(input, client_ip, tailscale_login, true, epoch_now_ms())
+            .map(|(out, _)| out)
+    }
+
+    fn exchange_pairing_inner(
+        &self,
+        input: PairExchangeInput,
+        client_ip: IpAddr,
+        tailscale_login: Option<String>,
+        web_cookie: bool,
+        now_ms: i64,
+    ) -> Result<(SessionOutput, String), DeviceAuthError> {
         let mut inner = self.lock_inner();
         if let Err(retry_after_secs) = inner.pair_limits.check(client_ip, now_ms) {
             return Err(DeviceAuthError::RateLimited {
@@ -1440,14 +1502,17 @@ impl DeviceAuthStore {
         }
 
         let device_id = mint_prefixed_id("dev_")?;
-        let access_token = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
-        let refresh_token = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
-        let access_hash = hash_domain(DOMAIN_ACCESS, access_token.as_bytes());
-        let refresh_hash = hash_domain(DOMAIN_REFRESH, refresh_token.as_bytes());
-        let access_expires_at_ms =
-            now_ms.saturating_add((ACCESS_TOKEN_TTL_SECS as i64).saturating_mul(1000));
+        let primary_token = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
         let refresh_expires_at_ms =
             now_ms.saturating_add((REFRESH_TOKEN_TTL_SECS as i64).saturating_mul(1000));
+        let (refresh_token, refresh_hash, expires_in, expires_at_ms) = if web_cookie {
+            (String::new(), String::new(), WEB_DEVICE_TTL_SECS, refresh_expires_at_ms)
+        } else {
+            let rt = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
+            let rh = hash_domain(DOMAIN_REFRESH, rt.as_bytes());
+            let exp = now_ms.saturating_add((ACCESS_TOKEN_TTL_SECS as i64).saturating_mul(1000));
+            (rt, rh, ACCESS_TOKEN_TTL_SECS, exp)
+        };
 
         let (principal, scopes, fallback_label) = {
             let rec = &mut inner.db.pairings[idx];
@@ -1463,6 +1528,7 @@ impl DeviceAuthStore {
             label,
             platform,
             app_version,
+            tailscale_login,
             principal: principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,
@@ -1474,25 +1540,32 @@ impl DeviceAuthStore {
             revoked_at_ms: None,
             revoke_reason: None,
         });
-        inner.db.access_tokens.push(TokenRecord {
-            token_hash: access_hash,
+        let domain = if web_cookie { DOMAIN_WEB_DEVICE } else { DOMAIN_ACCESS };
+        let tok_rec = TokenRecord {
+            token_hash: hash_domain(domain, primary_token.as_bytes()),
             device_id: device_id.clone(),
             created_at_ms: now_ms,
-            expires_at_ms: access_expires_at_ms,
-        });
+            expires_at_ms,
+        };
+        if web_cookie {
+            inner.db.sessions.push(tok_rec);
+        } else {
+            inner.db.access_tokens.push(tok_rec);
+        }
         self.persist_locked(&mut inner, now_ms)?;
         inner.pair_limits.record_success(client_ip, now_ms);
 
-        Ok(TokenPairOutput {
-            device_id,
-            instance_id: instance_id.to_string(),
-            principal,
-            scopes,
-            access_token,
-            access_expires_in: ACCESS_TOKEN_TTL_SECS,
+        Ok((
+            SessionOutput {
+                session_token: primary_token,
+                device_id,
+                principal,
+                scopes,
+                expires_in,
+                expires_at_ms,
+            },
             refresh_token,
-            refresh_expires_in: REFRESH_TOKEN_TTL_SECS,
-        })
+        ))
     }
 
     /// Atomically rotates a device's refresh and access tokens, honoring a 10s in-memory-only
@@ -1759,27 +1832,40 @@ impl DeviceAuthStore {
     /// Revokes a single `imp_ui_session` cookie (used by `POST /api/auth/logout`) without revoking
     /// the owning device.
     pub(crate) fn revoke_session_token(&self, raw_session: &str) -> Result<bool, DeviceAuthError> {
-        self.revoke_session_token_at(raw_session, epoch_now_ms())
+        self.revoke_cookie_token_at(raw_session, DOMAIN_SESSION, false, epoch_now_ms())
     }
 
-    pub(crate) fn revoke_session_token_at(
+    /// Revokes an `imp_ui_device` browser cookie and its owning web device record on logout.
+    pub(crate) fn revoke_web_device_token(&self, raw_token: &str) -> Result<bool, DeviceAuthError> {
+        self.revoke_cookie_token_at(raw_token, DOMAIN_WEB_DEVICE, true, epoch_now_ms())
+    }
+
+    fn revoke_cookie_token_at(
         &self,
         raw_session: &str,
+        domain: &[u8],
+        revoke_owner: bool,
         now_ms: i64,
     ) -> Result<bool, DeviceAuthError> {
         let trimmed = raw_session.trim();
         if !is_valid_opaque_token(trimmed) {
             return Ok(false);
         }
-        let target_hash = hash_domain(DOMAIN_SESSION, trimmed.as_bytes());
+        let target_hash = hash_domain(domain, trimmed.as_bytes());
         let mut inner = self.lock_inner();
         let _flock = self.reload_under_exclusive_lock(&mut inner, now_ms)?;
+        let owner_id = if revoke_owner {
+            find_token_ct(&inner.db.sessions, &target_hash).map(|s| s.device_id.clone())
+        } else {
+            None
+        };
         let before = inner.db.sessions.len();
-        inner
-            .db
-            .sessions
-            .retain(|s| !ct_eq(s.token_hash.as_bytes(), target_hash.as_bytes()));
+        inner.db.sessions.retain(|s| !ct_eq(s.token_hash.as_bytes(), target_hash.as_bytes()));
         let removed = inner.db.sessions.len() != before;
+        if let Some(ref dev_id) = owner_id {
+            revoke_device_in_db(&mut inner.db, dev_id, now_ms, "logout");
+            cancel_device_handles(&mut inner, dev_id);
+        }
         if let Some((_, tok)) = inner.session_cancels.remove(&target_hash) {
             tok.cancel();
         }
@@ -1790,6 +1876,11 @@ impl DeviceAuthStore {
             self.persist_locked(&mut inner, now_ms)?;
         }
         Ok(removed)
+    }
+
+    /// Records advisory `Tailscale-User-Login` metadata on authenticated device activity.
+    pub(crate) fn record_tailscale_login(&self, device_id: &str, login: String) {
+        self.lock_inner().tailscale_login_mem.insert(device_id.to_string(), login);
     }
 
     /// Lists scrubbed metadata for paired devices (zero tokens, hashes, or pairing codes).
@@ -1817,6 +1908,11 @@ impl DeviceAuthStore {
                     label: d.label.clone(),
                     platform: d.platform.clone(),
                     app_version: d.app_version.clone(),
+                    tailscale_login: inner
+                        .tailscale_login_mem
+                        .get(&d.device_id)
+                        .cloned()
+                        .or_else(|| d.tailscale_login.clone()),
                     principal: d.principal.clone(),
                     scopes: d.scopes.clone(),
                     created_at_ms: d.created_at_ms,
@@ -1869,26 +1965,76 @@ impl DeviceAuthStore {
         Ok(RevokeOutcome { already_revoked })
     }
 
-    pub(crate) fn authenticate_access_token(&self, raw_token: &str) -> Option<DeviceAuthContext> {
-        self.authenticate_access_token_at(raw_token, epoch_now_ms())
+    /// Immediately revokes every active paired device, returning the count newly revoked.
+    pub fn revoke_all_devices(&self) -> Result<usize, DeviceAuthError> {
+        let now_ms = epoch_now_ms();
+        let mut inner = self.lock_inner();
+        let _flock = self.reload_under_exclusive_lock(&mut inner, now_ms)?;
+        let ids: Vec<String> = inner.db.devices.iter().filter(|d| d.revoked_at_ms.is_none()).map(|d| d.device_id.clone()).collect();
+        let mut count = 0usize;
+        for id in &ids {
+            if revoke_device_in_db(&mut inner.db, id, now_ms, "revoked") == Some(false) {
+                count += 1;
+            }
+            cancel_device_handles(&mut inner, id);
+        }
+        if count > 0 {
+            let db_gen = inner.db.revocation_gen;
+            self.bump_revocation_gen(db_gen, true);
+            self.persist_locked(&mut inner, now_ms)?;
+        }
+        Ok(count)
     }
 
+    pub(crate) fn authenticate_access_token(&self, raw_token: &str) -> Option<DeviceAuthContext> {
+        self.authenticate_token_at(raw_token, DOMAIN_ACCESS, false, epoch_now_ms())
+    }
+
+    #[cfg(test)]
     pub(crate) fn authenticate_access_token_at(
         &self,
         raw_token: &str,
         now_ms: i64,
     ) -> Option<DeviceAuthContext> {
+        self.authenticate_token_at(raw_token, DOMAIN_ACCESS, false, now_ms)
+    }
+
+    pub(crate) fn authenticate_session_token(&self, raw_session: &str) -> Option<DeviceAuthContext> {
+        self.authenticate_token_at(raw_session, DOMAIN_SESSION, true, epoch_now_ms())
+    }
+
+    pub(crate) fn authenticate_web_device_token(&self, raw_token: &str) -> Option<DeviceAuthContext> {
+        self.authenticate_token_at(raw_token, DOMAIN_WEB_DEVICE, true, epoch_now_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authenticate_session_token_at(
+        &self,
+        raw: &str,
+        now_ms: i64,
+    ) -> Option<DeviceAuthContext> {
+        self.authenticate_token_at(raw, DOMAIN_SESSION, true, now_ms)
+    }
+
+    fn authenticate_token_at(
+        &self,
+        raw_token: &str,
+        domain: &[u8],
+        is_session: bool,
+        now_ms: i64,
+    ) -> Option<DeviceAuthContext> {
         if !is_valid_opaque_token(raw_token) {
             return None;
         }
-        let target_hash = hash_domain(DOMAIN_ACCESS, raw_token.as_bytes());
+        let target_hash = hash_domain(domain, raw_token.as_bytes());
         let mut inner = self.lock_inner();
         if let Err(err) = self.sync_from_disk_locked(&mut inner, now_ms) {
             eprintln!("[ui] device auth reload failed (failing closed): {err}");
             return None;
         }
         let (device_id, expires_at_ms) = {
-            let tok = find_token_ct(&inner.db.access_tokens, &target_hash)?;
+            let records = if is_session { &inner.db.sessions } else { &inner.db.access_tokens };
+            let tok = find_token_ct(records, &target_hash)?;
             if now_ms >= tok.expires_at_ms {
                 return None;
             }
@@ -1908,76 +2054,28 @@ impl DeviceAuthStore {
             .or_insert_with(|| (dev_gen, CancellationToken::new()))
             .1
             .clone();
+        let (via, session_hash, session_cancel) = if is_session {
+            let sc = inner
+                .session_cancels
+                .entry(target_hash.clone())
+                .or_insert_with(|| (device_id.clone(), CancellationToken::new()))
+                .1
+                .clone();
+            (AuthTransport::Cookie, Some(target_hash), Some(sc))
+        } else {
+            (AuthTransport::Bearer, None, None)
+        };
         Some(DeviceAuthContext {
             device_id,
             principal,
             scopes,
-            via: AuthTransport::Bearer,
+            via,
             expires_at_ms,
             store_revocation_gen: self.revocation_gen.load(Ordering::Acquire),
             device_revocation_gen: dev_gen,
-            session_hash: None,
+            session_hash,
             cancel,
-            session_cancel: None,
-        })
-    }
-
-    pub(crate) fn authenticate_session_token(&self, raw_session: &str) -> Option<DeviceAuthContext> {
-        self.authenticate_session_token_at(raw_session, epoch_now_ms())
-    }
-
-    pub(crate) fn authenticate_session_token_at(
-        &self,
-        raw_session: &str,
-        now_ms: i64,
-    ) -> Option<DeviceAuthContext> {
-        if !is_valid_opaque_token(raw_session) {
-            return None;
-        }
-        let target_hash = hash_domain(DOMAIN_SESSION, raw_session.as_bytes());
-        let mut inner = self.lock_inner();
-        if let Err(err) = self.sync_from_disk_locked(&mut inner, now_ms) {
-            eprintln!("[ui] device auth reload failed (failing closed): {err}");
-            return None;
-        }
-        let (device_id, expires_at_ms) = {
-            let sess = find_token_ct(&inner.db.sessions, &target_hash)?;
-            if now_ms >= sess.expires_at_ms {
-                return None;
-            }
-            (sess.device_id.clone(), sess.expires_at_ms)
-        };
-        let (principal, scopes, dev_gen) = {
-            let dev = inner.db.devices.iter().find(|d| d.device_id == device_id)?;
-            if dev.revoked_at_ms.is_some() || now_ms >= dev.refresh_expires_at_ms {
-                return None;
-            }
-            (dev.principal.clone(), dev.scopes.clone(), dev.revocation_gen)
-        };
-        inner.last_seen_mem.insert(device_id.clone(), now_ms);
-        let cancel = inner
-            .device_cancels
-            .entry(device_id.clone())
-            .or_insert_with(|| (dev_gen, CancellationToken::new()))
-            .1
-            .clone();
-        let session_cancel = inner
-            .session_cancels
-            .entry(target_hash.clone())
-            .or_insert_with(|| (device_id.clone(), CancellationToken::new()))
-            .1
-            .clone();
-        Some(DeviceAuthContext {
-            device_id,
-            principal,
-            scopes,
-            via: AuthTransport::Cookie,
-            expires_at_ms,
-            store_revocation_gen: self.revocation_gen.load(Ordering::Acquire),
-            device_revocation_gen: dev_gen,
-            session_hash: Some(target_hash),
-            cancel,
-            session_cancel: Some(session_cancel),
+            session_cancel,
         })
     }
 
@@ -2047,7 +2145,7 @@ pub(crate) fn routes(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES))
 }
 
-fn require_device_store(state: &AppState) -> Result<Arc<DeviceAuthStore>, ApiErr> {
+pub(crate) fn require_device_store(state: &AppState) -> Result<Arc<DeviceAuthStore>, ApiErr> {
     state
         .device_auth
         .as_ref()
@@ -2171,13 +2269,15 @@ async fn handle_post_pair_exchange(
     let Ok(req) = serde_json::from_slice::<PairExchangeReq>(&body) else {
         return ApiErr::bad("invalid pairing exchange request JSON").into_response();
     };
+    let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
     let client_ip = client_ip_from_request(
         connect_info.map(|Extension(ci)| ci.0.ip()),
         &headers,
-        trusted_proxy.is_some_and(|Extension(tp)| tp.0),
+        is_trusted,
         &state.cfg.trusted_proxies,
     )
     .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let ts_login = crate::tailscale::extract_trusted_tailscale_login(&headers, is_trusted);
     let instance_id = state.instance_id.clone();
     let input = PairExchangeInput {
         code: req.code,
@@ -2185,7 +2285,7 @@ async fn handle_post_pair_exchange(
         platform: req.platform,
         app_version: req.app_version,
     };
-    match blocking(move || Ok(store.exchange_pairing(input, client_ip, &instance_id))).await {
+    match blocking(move || Ok(store.exchange_pairing_with_login(input, client_ip, &instance_id, ts_login, epoch_now_ms()))).await {
         Ok(Ok(out)) => json_ok(StatusCode::OK, out),
         Ok(Err(e)) => e.into_http_response(),
         Err(e) => e.into_response(),
@@ -2313,6 +2413,7 @@ async fn handle_get_devices(
 
 async fn handle_delete_device(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     auth_ctx: Option<Extension<AuthContext>>,
     trusted_proxy: Option<Extension<TrustedProxy>>,
     headers: HeaderMap,
@@ -2362,10 +2463,16 @@ async fn handle_delete_device(
     );
     if is_self_cookie {
         let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
-        let secure = should_set_session_cookie_secure(&headers, is_trusted);
-        let clear = session_cookie_header("", 0, secure, true, &state.cfg.base_path);
-        if let Ok(hv) = HeaderValue::from_str(&clear) {
-            resp.headers_mut().append(header::SET_COOKIE, hv);
+        let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+        let sess_sec = should_set_session_cookie_secure(&headers, is_trusted);
+        let dev_sec = should_set_device_cookie_secure(&headers, is_trusted, peer_ip);
+        for clear in [
+            session_cookie_header("", 0, sess_sec, true, &state.cfg.base_path),
+            device_cookie_header("", 0, dev_sec, true, &state.cfg.base_path),
+        ] {
+            if let Ok(hv) = HeaderValue::from_str(&clear) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
         }
     }
     resp

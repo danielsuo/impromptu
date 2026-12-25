@@ -1,4 +1,14 @@
 @layer widgets {
+  html[data-imp-host='ios'] [data-slot='main'] .swarm-agents:not(:has(> .swarm-agents-bar:not([hidden]))) {
+    padding-block-start: 0;
+    .swarm-agents-list {
+      padding-block-start: calc(var(--imp-space-1) + var(--imp-reserve-top, 0px));
+      scroll-padding-block-start: var(--imp-reserve-top, 0px);
+    }
+    .swarm-agent-detail { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    .swarm-agent-detail > imp-stack { padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px)); }
+  }
+
   @scope (.swarm-agents) {
     :scope {
       display: flex;

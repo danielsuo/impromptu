@@ -15,6 +15,12 @@ import {fileURLToPath} from 'node:url';
 import {deflateSync} from 'node:zlib';
 
 import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {
+  auditOverlayRoundtrip,
+  captureResidue,
+  diffResidue,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -1974,7 +1980,10 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     assert.deepEqual(selState, { selected: 'true', pressed: 'true' });
     await maybeShot('attach_1440x900_tray_selected.png');
 
-    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').click()`);
+    const topAfterChipRemove = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').click();
+      return document.querySelector('[data-part="attach-picker"]').style.top;
+    })()`)) as string;
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0', 'toggle removes chip');
     assert.equal(
       await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').getAttribute('aria-pressed')`),
@@ -2038,6 +2047,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       assert.equal(await evalJs('window.__fileInputClicks'), 0, 'AbortError must not trigger fallback input');
       assert.equal(await evalJs('document.querySelector(\'[data-part="attach-picker"]\').dataset.view'), 'tray');
       assert.equal(await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden'), false);
+      assert.equal(await evalJs('document.querySelector(\'[data-part="attach-picker"]\').style.top'), topAfterChipRemove, 'tray repositions synchronously on chip removal without delayed shift');
       assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
 
       // (c) Source-view unfiltered "Upload from device" also routes through showOpenFilePicker.
@@ -2903,6 +2913,218 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
         wipeBcMs: Number(wipeBc.dt.toFixed(2)),
       },
     }));
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+  });
+
+  it('9. task-408: canonical <imp-popover> attach picker round-trip, RTL/rail/safe-area clamp, bar-input dismiss & Escape ladder', async () => {
+    mockBlobs.clear();
+    mockRecentIds = [];
+    extraRecentPayloads = [];
+    activeSources = [FS_SOURCE, NOTES_SOURCE];
+    disabledPlugins = [];
+    activeStoreUid = 'cdp-store-t408';
+    await setViewport(1440, 900, 1, false);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?conn=4g` });
+    await waitFor('window.__ready === true && !document.querySelector(\'[data-part="attach"]\')?.hidden', 't408 ready');
+    await evalJs('document.documentElement.dataset.motion = "reduce"');
+
+    // Trusted interaction round-trip across 1440x900 (mouse), 443x862 (touch), and 375x812 (touch).
+    for (const vp of [
+      { w: 1440, h: 900, dpr: 1, mobile: false, tag: '1440x900' },
+      { w: 443, h: 862, dpr: 2, mobile: true, tag: '443x862' },
+      { w: 375, h: 812, dpr: 2, mobile: true, tag: '375x812' },
+    ] as const) {
+      await setViewport(vp.w, vp.h, vp.dpr, vp.mobile);
+      const rt = await auditOverlayRoundtrip(cdp, {
+        label: `t408-attach-${vp.tag}`,
+        triggerSelector: '#workbench-omnibox [data-part="attach"]',
+        overlaySelector: 'imp-popover[data-part="attach-picker"][open]',
+        modality: vp.mobile ? 'touch' : 'mouse',
+      });
+      assert.equal(rt.ok, true, formatRoundtripReport(rt));
+    }
+
+    // LTR & RTL anchoring, rail clamping, safe-area/VK clamping, non-inert sibling file inputs, and mobile >=44px.
+    for (const vp of [
+      { w: 1440, h: 900, dpr: 1, mobile: false },
+      { w: 375, h: 812, dpr: 2, mobile: true },
+    ] as const) {
+      await setViewport(vp.w, vp.h, vp.dpr, vp.mobile);
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await evalJs(`(async () => {
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          document.documentElement.style.setProperty('--imp-inset-left', '16px');
+          document.documentElement.style.setProperty('--imp-inset-right', '16px');
+          document.documentElement.style.setProperty('--imp-inset-kb', ${vp.mobile ? '"200px"' : '"0px"'});
+          document.getElementById('shell')?.measure?.();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        })()`);
+        await openFsSource();
+        await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "source" && document.querySelector(\'[data-item-id="README.md"]\') !== null', `${vp.w} ${dir} source open`);
+        const info = (await evalJs(`(() => {
+          const p = document.querySelector('[data-part="attach-picker"]');
+          const r = p.getBoundingClientRect();
+          const bar = document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect();
+          const rail = document.querySelector('#shell [data-slot="rail"][data-nav-mode="rail"]');
+          let railOverlap = 0;
+          if (rail && !rail.hidden) {
+            const rr = rail.getBoundingClientRect();
+            if (rr.width > 0 && rr.height > 0) {
+              railOverlap = Math.max(0, Math.min(r.right, rr.right) - Math.max(r.left, rr.left));
+            }
+          }
+          const inputsInert = ['attach-file-input', 'attach-camera-input', 'attach-video-input']
+            .some((pt) => { const el = document.querySelector('[data-part="' + pt + '"]'); return Boolean(!el || el.inert || el.closest('[inert]')); });
+          const closeR = p.querySelector('[data-part="attach-close"]').getBoundingClientRect();
+          const rowR = p.querySelector('[data-part="attach-item"]').getBoundingClientRect();
+          const upR = p.querySelector('[data-part="attach-upload"]').getBoundingClientRect();
+          return {
+            tag: p.tagName, id: p.id, role: p.getAttribute('role'), trigger: p.getAttribute('trigger'),
+            placement: p.getAttribute('placement'), popoverOpen: p.matches(':popover-open'),
+            state: p.dataset.state,
+            left: r.left, right: r.right, top: r.top, bottom: r.bottom, barTop: bar.top,
+            railOverlap, inputsInert,
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            minHit: Math.min(closeR.width, closeR.height, rowR.height, upR.height),
+          };
+        })()`)) as {
+          tag: string; id: string; role: string | null; trigger: string | null; placement: string | null;
+          popoverOpen: boolean; state: string | undefined;
+          left: number; right: number; top: number; bottom: number; barTop: number;
+          railOverlap: number; inputsInert: boolean; overflow: number; minHit: number;
+        };
+        assert.equal(info.tag, 'IMP-POPOVER');
+        assert.equal(info.id, 'workbench-omnibox-attach-picker');
+        assert.equal(info.role, 'dialog');
+        assert.equal(info.trigger, 'manual');
+        assert.equal(info.placement, 'top-end');
+        assert.equal(info.popoverOpen, true);
+        assert.equal(info.state, 'open');
+        assert.equal(info.inputsInert, false, `${vp.w} ${dir}: native file inputs must stay non-inert`);
+        assert.ok(info.overflow <= 0, `${vp.w} ${dir}: overflow ${info.overflow}px`);
+        assert.ok(info.railOverlap <= 0.5, `${vp.w} ${dir}: rail overlap ${info.railOverlap}px`);
+        assert.ok(info.left >= 15.5 && info.right <= vp.w - 15.5 && info.top >= -0.5, `${vp.w} ${dir}: safe-area clamp ${JSON.stringify(info)}`);
+        assert.ok(info.bottom <= info.barTop + 0.5, `${vp.w} ${dir}: overlaps bar ${JSON.stringify(info)}`);
+        if (vp.mobile) assert.ok(info.minHit >= 44, `${vp.w} ${dir}: coarse hit <44px (${info.minHit})`);
+        await pressKey('Escape');
+        await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', `${vp.w} ${dir} close`);
+      }
+    }
+    await evalJs(`(() => {
+      document.documentElement.dir = 'ltr';
+      for (const k of ['--imp-inset-left', '--imp-inset-right', '--imp-inset-kb']) document.documentElement.style.removeProperty(k);
+      document.getElementById('shell')?.measure?.();
+    })()`);
+    await setViewport(1440, 900, 1, false);
+
+    // Clicking omnibox input (inside anchor bar) closes picker without stealing focus back to paperclip.
+    await clickSelector('#workbench-omnibox [data-part="attach"]');
+    await waitFor('document.querySelector(\'imp-popover[data-part="attach-picker"]\')?.open === true', 'open for bar-input click');
+    await clickSelector('#workbench-omnibox [data-part="input"]');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'bar-input click closes picker');
+    assert.equal(await evalJs('document.activeElement === document.querySelector(\'#workbench-omnibox [data-part="input"]\')'), true, 'input retains focus');
+
+    // Escape ladder: open thread + active filter + draft, IME/Shift Escape safety, and open omnibox popup.
+    await evalJs(`(async () => {
+      window.__wb.navigateView('chat');
+      window.__wb.setParams({ thread: 't-408', q: 'keep' }, { history: 'replace' });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const box = document.querySelector('#workbench-omnibox');
+      box.value = 'Keep me';
+      box.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    const baseEsc = await captureResidue(cdp, undefined, undefined, '#workbench-omnibox [data-part="attach"]');
+    await clickSelector('#workbench-omnibox [data-part="attach"]');
+    await waitFor('document.querySelector(\'imp-popover[data-part="attach-picker"]\')?.open === true', 'open in thread');
+    const guarded = (await evalJs(`(() => {
+      const p = document.querySelector('[data-part="attach-picker"]');
+      p.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+      const a = p.open;
+      p.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', shiftKey: true, bubbles: true, cancelable: true }));
+      return [a, p.open];
+    })()`)) as [boolean, boolean];
+    assert.deepEqual(guarded, [true, true], 'IME/Shift Escape must keep attach picker open');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', '1st Escape closes attach picker');
+    assert.deepEqual(
+      await evalJs(`(() => {
+        const pr = window.__wb.params.peek();
+        return [pr.thread, pr.q, window.__wb.omnibox.getDraftValue(), document.activeElement === document.querySelector('#workbench-omnibox [data-part="attach"]')];
+      })()`),
+      ['t-408', 'keep', 'Keep me', true],
+      '1st Escape preserves thread, filter, draft, and restores focus to paperclip',
+    );
+    assert.deepEqual(diffResidue(baseEsc, await captureResidue(cdp, undefined, undefined, '#workbench-omnibox [data-part="attach"]')), [], 'post-Escape zero residue');
+
+    // Open attach picker + open omnibox popup with focus inside picker -> 1st Escape closes only picker.
+    await clickSelector('#workbench-omnibox [data-part="attach"]');
+    await waitFor('document.querySelector(\'imp-popover[data-part="attach-picker"]\')?.open === true', 'open for popup ladder');
+    await evalJs(`(async () => {
+      const box = document.querySelector('#workbench-omnibox');
+      box.openBrowse('/');
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-part="attach-action-file"]').focus();
+    })()`);
+    assert.equal(await evalJs('Boolean(document.querySelector("#workbench-omnibox").popupOpen)'), true, 'omnibox popup open');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'picker closes before omnibox popup');
+    assert.equal(await evalJs('Boolean(document.querySelector("#workbench-omnibox").popupOpen)'), true, 'omnibox popup stays open on 1st Escape');
+    await evalJs('document.querySelector("#workbench-omnibox").closeModal()');
+
+    // Attach picker mounted inside an open <imp-dialog>: 1st Escape closes only picker, 2nd closes dialog.
+    await evalJs(`(async () => {
+      const [reactive, dispMod, keyMod, stateMod, memMod] = await Promise.all([
+        import('@imp/core/reactive.js'),
+        import('@imp/core/dispatch.js'),
+        import('@imp/core/key.js'),
+        import('@imp/core/state.js'),
+        import('@imp/core/transports/memory.js'),
+        import('@imp/components/dialog.js'),
+      ]);
+      const dlg = document.createElement('imp-dialog');
+      dlg.id = 't408-att-dlg';
+      dlg.title = 'Dialog host';
+      const dock = document.createElement('div');
+      dlg.appendChild(dock);
+      document.body.appendChild(dlg);
+      dlg.show();
+      const ac = new AbortController();
+      const uiState = stateMod.createState({ transport: memMod.createMemoryTransport() });
+      const drafts = window.__wbMod.createDraftStore({ loadSync: () => ({}), save: () => {} });
+      const dispatcher = dispMod.createDispatcher();
+      const keyEngine = keyMod.createKeyEngine({ dispatcher, signal: ac.signal });
+      window.__wbMod.mountWorkbenchOmnibox(dock, {
+        view: reactive.signal('chat'),
+        thread: reactive.signal(''),
+        chipDismissed: reactive.signal(false),
+        drafts, dispatcher, keyEngine, state: uiState,
+        slashAliases: [],
+        composer: reactive.signal({ commandId: 'swarm.message.send', targetPageId: 'chat', detailParam: 'thread', supportsAttachments: true }),
+        attachmentSources: reactive.signal([{ key: 'fs:files', plugin: 'fs', id: 'files', label: 'Files', description: '', icon: 'file', browse: true, upload: true, maxBytes: 1024, order: 1 }]),
+        isPluginDisabled: () => false,
+        getMentionCandidates: () => [],
+        extraProviders: reactive.signal([]),
+        uploadAttachment: async () => { throw new Error('unused'); },
+        jumpToTarget: () => {},
+        signal: ac.signal,
+      });
+      const btn = dlg.querySelector('[data-part="attach"]');
+      btn.focus();
+      btn.click();
+      window.__t408Dlg = { dlg, ac, drafts, uiState };
+    })()`);
+    await waitFor('Boolean(document.querySelector(\'#t408-att-dlg imp-popover[data-part="attach-picker"][open]\'))', 'dialog attach picker open');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'#t408-att-dlg [data-part="attach-picker"]\')?.hidden === true', 'dialog picker closed');
+    assert.deepEqual(
+      await evalJs('[Boolean(document.getElementById("t408-att-dlg")?.open), document.activeElement === document.querySelector(\'#t408-att-dlg [data-part="attach"]\')]'),
+      [true, true],
+      '1st Escape closes only attach picker inside dialog and restores focus',
+    );
+    await pressKey('Escape');
+    await waitFor('!document.getElementById("t408-att-dlg")?.open', '2nd Escape closes dialog');
+    await evalJs('const d = window.__t408Dlg; d.ac.abort(); d.drafts.dispose(); d.uiState.dispose(); d.dlg.remove(); delete window.__t408Dlg;');
+    assert.deepEqual(diffResidue(baseEsc, await captureResidue(cdp, undefined, undefined, '#workbench-omnibox [data-part="attach"]')), [], 'post-dialog zero residue');
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   });
 });

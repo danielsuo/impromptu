@@ -2095,6 +2095,15 @@ pub trait StoreBackend: Send + Sync {
         let _ = validate_droppable_table(table)?;
         Ok(false)
     }
+    /// Executes a bounded, cursor-paginated read-only export query (`store/export`) for
+    /// streaming backups and mirrors (including deleted node tombstones and discovered ORM tables).
+    fn export(
+        &self,
+        req: crate::export::StoreExportRequest,
+    ) -> Result<crate::export::StoreExportResult, String> {
+        let _ = req;
+        Err("store/export is not supported by this backend".into())
+    }
     /// Cancels any in-flight or future automatic reconnect backoff so shutdown paths fail fast
     /// when a remote Store daemon is already unreachable, while leaving an open peer usable.
     fn cancel_reconnect(&self) {}

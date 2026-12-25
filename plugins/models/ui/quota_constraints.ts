@@ -2,27 +2,27 @@
 
 import { MISSING_VALUE, formatNumber, formatPercent, formatSI } from '@imp/core/format';
 
-export const UNAVAILABLE_REASONS = [
-  'provider_does_not_report',
-  'transcript_omits_429_retries',
-  'dynamic_shared_quota_no_static_cap',
-  'timing_not_recorded',
-  'stale_or_unreachable',
-  'no_samples_in_epoch',
-  'no_requests',
-  'collector_only',
-] as const;
+const UNAVAILABLE_REASON_LABELS = {
+  provider_does_not_report: 'Not reported by provider',
+  transcript_omits_429_retries: 'Transcript omits 429 retries',
+  dynamic_shared_quota_no_static_cap: 'Dynamic shared quota (no static cap)',
+  timing_not_recorded: 'Timing not recorded',
+  stale_or_unreachable: 'Stale or unreachable',
+  no_samples_in_epoch: 'No samples in epoch',
+  no_requests: 'No requests in window',
+  collector_only: 'Collector-only telemetry',
+} as const;
 
-export type UnavailableReason = (typeof UNAVAILABLE_REASONS)[number];
+export type UnavailableReason = keyof typeof UNAVAILABLE_REASON_LABELS;
 
-export const DERIVATION_KINDS = [
-  'uncached_from_total_minus_cache_read',
-  'account_fallback_to_local_mine',
-  'quota_slope_within_reset_epoch',
-  'cache_write_remainder',
-] as const;
+const DERIVATION_KIND_LABELS = {
+  uncached_from_total_minus_cache_read: 'Total input − cache read',
+  account_fallback_to_local_mine: 'Local fallback (upstream lagging)',
+  quota_slope_within_reset_epoch: 'Reset-epoch slope',
+  cache_write_remainder: 'Cache write remainder',
+} as const;
 
-export type DerivationKind = (typeof DERIVATION_KINDS)[number];
+export type DerivationKind = keyof typeof DERIVATION_KIND_LABELS;
 
 export type CapabilityValue<T> =
   | { readonly origin: 'reported'; readonly value: T; readonly asOfMs: number }
@@ -255,28 +255,7 @@ export interface ProjectedConstraintRow {
   readonly constraint: QuotaConstraint;
 }
 
-const VALID_UNAVAILABLE = new Set<string>(UNAVAILABLE_REASONS);
-const VALID_DERIVATIONS = new Set<string>(DERIVATION_KINDS);
-
-export const UNAVAILABLE_REASON_LABELS: Readonly<Record<UnavailableReason, string>> = {
-  provider_does_not_report: 'Not reported by provider',
-  transcript_omits_429_retries: 'Transcript omits 429 retries',
-  dynamic_shared_quota_no_static_cap: 'Dynamic shared quota (no static cap)',
-  timing_not_recorded: 'Timing not recorded',
-  stale_or_unreachable: 'Stale or unreachable',
-  no_samples_in_epoch: 'No samples in epoch',
-  no_requests: 'No requests in window',
-  collector_only: 'Collector-only telemetry',
-};
-
-export const DERIVATION_KIND_LABELS: Readonly<Record<DerivationKind, string>> = {
-  uncached_from_total_minus_cache_read: 'Total input − cache read',
-  account_fallback_to_local_mine: 'Local fallback (upstream lagging)',
-  quota_slope_within_reset_epoch: 'Reset-epoch slope',
-  cache_write_remainder: 'Cache write remainder',
-};
-
-export const UNMETERED_REASON_LABELS: Readonly<Record<string, string>> = {
+const UNMETERED_REASON_LABELS: Readonly<Record<string, string>> = {
   local_hardware: 'Local hardware',
   dynamic_shared_quota: 'Dynamic shared quota',
   internal_unlimited: 'Internal unlimited',
@@ -284,7 +263,7 @@ export const UNMETERED_REASON_LABELS: Readonly<Record<string, string>> = {
   dedicated_capacity: 'Dedicated capacity',
 };
 
-export const CONSTRAINT_KIND_LABELS: Readonly<Record<QuotaConstraintKind, string>> = {
+const CONSTRAINT_KIND_LABELS: Readonly<Record<QuotaConstraintKind, string>> = {
   rolling_budget: 'Rolling budget',
   rate_limit: 'Rate limit',
   credit_balance: 'Credit balance',
@@ -294,11 +273,17 @@ export const CONSTRAINT_KIND_LABELS: Readonly<Record<QuotaConstraintKind, string
   unmetered: 'Unmetered',
 };
 
+const NOT_REPORTED: UnavailableReason = 'provider_does_not_report';
+const NO_SAMPLES: UnavailableReason = 'no_samples_in_epoch';
 const BURN_EPOCH_WINDOW_MS = 3_600_000;
 const MIN_BURN_EPOCH_SPAN_MS = 600_000;
 const MIN_BURN_EPOCH_DROP_FRAC = 0.01;
 const RESET_DISCONTINUITY_MS = 60_000;
 const UPWARD_RESET_JUMP_FRAC = 0.05;
+
+const clamp01 = (n: number): number => Math.max(0, Math.min(1, n));
+const round1 = (n: number): number => Math.round(n * 10) / 10;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 function isRec(v: unknown): v is Readonly<Record<string, unknown>> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -321,8 +306,7 @@ function asNonNeg(v: unknown): number | null {
 
 function asUnitFrac(v: unknown): number | null {
   const n = asNum(v);
-  if (n === null) return null;
-  return Math.max(0, Math.min(1, n));
+  return n === null ? null : clamp01(n);
 }
 
 function asPosTs(v: unknown): number | null {
@@ -345,30 +329,16 @@ function safeHttpUrl(v: unknown): string | null {
   }
 }
 
-export function capUnavailable<T>(
-  reason: UnavailableReason = 'provider_does_not_report',
-): CapabilityValue<T> {
+function capUnavailable<T>(reason: UnavailableReason = NOT_REPORTED): CapabilityValue<T> {
   return { origin: 'unavailable', reason };
 }
 
-export function capReported<T>(value: T, asOfMs: number): CapabilityValue<T> {
+function capReported<T>(value: T, asOfMs: number): CapabilityValue<T> {
   return { origin: 'reported', value, asOfMs };
-}
-
-export function capDerived<T>(
-  value: T,
-  formula: DerivationKind,
-  asOfMs: number,
-): CapabilityValue<T> {
-  return { origin: 'derived', value, formula, asOfMs };
 }
 
 export function capValue<T>(cv: CapabilityValue<T>): T | null {
   return cv.origin === 'unavailable' ? null : cv.value;
-}
-
-export function capUnavailableReason<T>(cv: CapabilityValue<T>): UnavailableReason | null {
-  return cv.origin === 'unavailable' ? cv.reason : null;
 }
 
 export function capDerivation<T>(cv: CapabilityValue<T>): DerivationKind | null {
@@ -379,45 +349,31 @@ export function formatUnavailableReason(reason: UnavailableReason): string {
   return UNAVAILABLE_REASON_LABELS[reason];
 }
 
-export function formatCapabilityText<T>(
-  cv: CapabilityValue<T>,
-  render: (value: T) => string,
-  includeReason = true,
-): string {
-  if (cv.origin === 'unavailable') {
-    return includeReason ? `N/A · ${UNAVAILABLE_REASON_LABELS[cv.reason]}` : 'N/A';
-  }
-  return render(cv.value);
-}
+const naText = (reason: UnavailableReason | null, fallback = 'N/A'): string =>
+  reason !== null ? `N/A · ${formatUnavailableReason(reason)}` : fallback;
 
-export function parseCapabilityNumber(
+const joinParts = (parts: readonly string[]): string | null =>
+  parts.length > 0 ? parts.join(' · ') : null;
+
+function parseCapabilityNumber(
   raw: unknown,
-  defaultReason: UnavailableReason = 'provider_does_not_report',
+  defaultReason: UnavailableReason = NOT_REPORTED,
 ): CapabilityValue<number> {
   if (!isRec(raw)) return capUnavailable(defaultReason);
   const origin = asStr(raw['origin']);
   if (origin === 'reported') {
     const value = asNum(raw['value']);
-    if (value === null) return capUnavailable(defaultReason);
-    return { origin: 'reported', value, asOfMs: asPosTs(raw['as_of_ms']) ?? 0 };
-  }
-  if (origin === 'derived') {
+    if (value !== null) return { origin, value, asOfMs: asPosTs(raw['as_of_ms']) ?? 0 };
+  } else if (origin === 'derived') {
     const value = asNum(raw['value']);
     const formula = asStr(raw['formula']);
-    if (value === null || formula === null || !VALID_DERIVATIONS.has(formula)) {
-      return capUnavailable(defaultReason);
+    if (value !== null && formula !== null && Object.hasOwn(DERIVATION_KIND_LABELS, formula)) {
+      return { origin, value, formula: formula as DerivationKind, asOfMs: asPosTs(raw['as_of_ms']) ?? 0 };
     }
-    return {
-      origin: 'derived',
-      value,
-      formula: formula as DerivationKind,
-      asOfMs: asPosTs(raw['as_of_ms']) ?? 0,
-    };
-  }
-  if (origin === 'unavailable') {
+  } else if (origin === 'unavailable') {
     const reason = asStr(raw['reason']);
-    if (reason !== null && VALID_UNAVAILABLE.has(reason)) {
-      return { origin: 'unavailable', reason: reason as UnavailableReason };
+    if (reason !== null && Object.hasOwn(UNAVAILABLE_REASON_LABELS, reason)) {
+      return { origin, reason: reason as UnavailableReason };
     }
   }
   return capUnavailable(defaultReason);
@@ -426,22 +382,20 @@ export function parseCapabilityNumber(
 function scalarToCap(
   raw: unknown,
   asOfMs: number,
-  defaultReason: UnavailableReason = 'provider_does_not_report',
+  defaultReason: UnavailableReason = NOT_REPORTED,
   scale = 1,
 ): CapabilityValue<number> {
   const num = asNum(raw);
-  if (num !== null) return capReported(num * scale, asOfMs);
-  return capUnavailable(defaultReason);
+  return num !== null ? capReported(num * scale, asOfMs) : capUnavailable(defaultReason);
 }
 
 function posTsToCap(
   raw: unknown,
   asOfMs: number,
-  defaultReason: UnavailableReason = 'provider_does_not_report',
+  defaultReason: UnavailableReason = NOT_REPORTED,
 ): CapabilityValue<number> {
   const ts = asPosTs(raw);
-  if (ts !== null) return capReported(ts, asOfMs);
-  return capUnavailable(defaultReason);
+  return ts !== null ? capReported(ts, asOfMs) : capUnavailable(defaultReason);
 }
 
 function parseSourceLinks(raw: unknown): readonly ConstraintSourceLink[] {
@@ -460,7 +414,7 @@ function parseSourceLinks(raw: unknown): readonly ConstraintSourceLink[] {
  * Parses a canonical `QuotaConstraint` JSON value (matching `impromptu_turn::quota_contract::QuotaConstraint`
  * 1:1 on `kind`, field names, and `CapabilityValue<T>` wire encoding).
  */
-export function parseQuotaConstraint(
+function parseQuotaConstraint(
   raw: unknown,
   asOfMs = 0,
   profileMeta?: Readonly<Record<string, unknown>>,
@@ -490,22 +444,22 @@ export function parseQuotaConstraint(
           ? capReported(explicitUsed, asOfMs)
           : limV !== null && remV !== null && limV >= 0
             ? capReported(Math.max(0, limV - remV), asOfMs)
-            : capUnavailable('provider_does_not_report');
+            : capUnavailable();
       const remFracNum = asUnitFrac(raw['remaining_fraction']);
       const remainingFraction: CapabilityValue<number> =
         remFracNum !== null
           ? capReported(remFracNum, asOfMs)
           : limV !== null && limV > 0 && remV !== null
-            ? capReported(Math.max(0, Math.min(1, remV / limV)), asOfMs)
-            : capUnavailable('provider_does_not_report');
+            ? capReported(clamp01(remV / limV), asOfMs)
+            : capUnavailable();
       const burnPct = asNonNeg(raw['burn_pct_per_hr']);
       const burnRatePerHour: CapabilityValue<number> =
         burnPct !== null
-          ? capDerived(burnPct / 100, 'quota_slope_within_reset_epoch', asOfMs)
-          : capUnavailable('no_samples_in_epoch');
+          ? { origin: 'derived', value: burnPct / 100, formula: 'quota_slope_within_reset_epoch', asOfMs }
+          : capUnavailable(NO_SAMPLES);
       const etaMs = asNonNeg(raw['eta_to_exhaust_ms']);
       const etaToExhaustMs: CapabilityValue<number> =
-        etaMs !== null ? capReported(Math.trunc(etaMs), asOfMs) : capUnavailable('no_samples_in_epoch');
+        etaMs !== null ? capReported(Math.trunc(etaMs), asOfMs) : capUnavailable(NO_SAMPLES);
       return {
         kind: 'rolling_budget',
         id,
@@ -540,7 +494,7 @@ export function parseQuotaConstraint(
             windowMs: constraintWindowMs,
             limit: scalarToCap(item['limit'], asOfMs),
             remaining: scalarToCap(item['remaining'], asOfMs),
-            resetAtMs: posTsToCap(item['reset_at_ms'], asOfMs, 'no_samples_in_epoch'),
+            resetAtMs: posTsToCap(item['reset_at_ms'], asOfMs, NO_SAMPLES),
           });
         }
       }
@@ -565,7 +519,7 @@ export function parseQuotaConstraint(
         limit: scalarToCap(raw['limit'], asOfMs),
         spendWindow: spendWinMs !== null && spendWinMs > 0 ? formatWindowMs(spendWinMs) : null,
         autoReload: asBool(profileMeta?.['auto_reload']),
-        expiresAtMs: posTsToCap(raw['reset_at_ms'], asOfMs, 'no_samples_in_epoch'),
+        expiresAtMs: posTsToCap(raw['reset_at_ms'], asOfMs, NO_SAMPLES),
       };
     }
     case 'shared_pool_guardrail': {
@@ -620,14 +574,14 @@ export function parseQuotaConstraint(
         label,
         unit: asStr(raw['unit_name']) ?? 'PTU',
         provisionedUnits: scalarToCap(raw['allocated_units'], asOfMs),
-        utilization: scalarToCap(raw['utilization_pct'], asOfMs, 'provider_does_not_report', 0.01),
+        utilization: scalarToCap(raw['utilization_pct'], asOfMs, NOT_REPORTED, 0.01),
         overflowPolicy: asStr(raw['overflow_policy']),
       };
     case 'local_capacity': {
       const unreachable = profileMeta?.['unreachable'] === true;
       const missReason: UnavailableReason = unreachable
         ? 'stale_or_unreachable'
-        : 'provider_does_not_report';
+        : NOT_REPORTED;
       return {
         kind: 'local_capacity',
         id,
@@ -657,7 +611,7 @@ export function parseQuotaConstraint(
   }
 }
 
-export function parsePoolHealthSignals(raw: unknown): PoolHealthSignals | null {
+function parsePoolHealthSignals(raw: unknown): PoolHealthSignals | null {
   if (!isRec(raw)) return null;
   const errors429Tracked = asBool(raw['errors_429_tracked']) ?? false;
   return {
@@ -674,22 +628,27 @@ export function parsePoolHealthSignals(raw: unknown): PoolHealthSignals | null {
   };
 }
 
+function parseRecOr(
+  raw: unknown,
+  fallback: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  if (isRec(raw)) return raw;
+  if (typeof raw === 'string' && raw.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRec(parsed)) return parsed;
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 export function unwrapPayloadRecord(
   raw: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   const fields = isRec(raw['fields']) ? raw['fields'] : raw;
-  const payload = fields['payload'];
-  if (typeof payload === 'string' && payload.length > 0) {
-    try {
-      const parsed: unknown = JSON.parse(payload);
-      if (isRec(parsed)) return parsed;
-    } catch {
-      return fields;
-    }
-  } else if (isRec(payload)) {
-    return payload;
-  }
-  return fields;
+  return parseRecOr(fields['payload'], fields);
 }
 
 export function parseQuotaProfileRow(
@@ -712,18 +671,7 @@ export function parseQuotaProfileRow(
     scopeRaw === 'isolated'
       ? scopeRaw
       : 'isolated';
-  const metaRaw = r['meta'];
-  let meta: Readonly<Record<string, unknown>> = {};
-  if (isRec(metaRaw)) {
-    meta = metaRaw;
-  } else if (typeof metaRaw === 'string' && metaRaw.length > 0) {
-    try {
-      const parsed: unknown = JSON.parse(metaRaw);
-      if (isRec(parsed)) meta = parsed;
-    } catch {
-      meta = {};
-    }
-  }
+  const meta = parseRecOr(r['meta'], {});
   const constraints: QuotaConstraint[] = [];
   if (Array.isArray(r['constraints'])) {
     for (const item of r['constraints']) {
@@ -761,7 +709,7 @@ export function parseQuotaProfileRow(
     sharingScope,
     constraints,
     staleAfterMs,
-    updatedMs: asPosTs(r['updated_ms']) ?? 0,
+    updatedMs,
     rollupGroup: asStr(r['rollup_group']),
     poolKind,
     errors429Tracked,
@@ -820,7 +768,7 @@ export function extractModelBucketKeys(
   return out;
 }
 
-export function formatWindowMs(ms: number): string {
+function formatWindowMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '';
   if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1_000))}s`;
   if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
@@ -853,29 +801,20 @@ function formatBytesGiB(bytes: number): string {
   return `${Math.round(mib)} MiB`;
 }
 
+const AXIS_LABELS: Readonly<Record<string, string>> = {
+  rpm: 'RPM',
+  rpd: 'RPD',
+  tpm: 'TPM',
+  itpm: 'Input TPM',
+  otpm: 'Output TPM',
+  qps: 'QPS',
+  input_tps: 'Input tok/s',
+  uncached_input_tps: 'Uncached in tok/s',
+  output_tps: 'Output tok/s',
+};
+
 function formatAxisLabel(axis: string): string {
-  switch (axis) {
-    case 'rpm':
-      return 'RPM';
-    case 'rpd':
-      return 'RPD';
-    case 'tpm':
-      return 'TPM';
-    case 'itpm':
-      return 'Input TPM';
-    case 'otpm':
-      return 'Output TPM';
-    case 'qps':
-      return 'QPS';
-    case 'input_tps':
-      return 'Input tok/s';
-    case 'uncached_input_tps':
-      return 'Uncached in tok/s';
-    case 'output_tps':
-      return 'Output tok/s';
-    default:
-      return axis;
-  }
+  return Object.hasOwn(AXIS_LABELS, axis) ? AXIS_LABELS[axis]! : axis;
 }
 
 function formatGuardrailRate(axis: string, value: number): string {
@@ -894,7 +833,7 @@ function formatPct(pct: number): string {
  * Splits epochs on both `reset_at_ms` shifts (>60s) and upward `remaining_fraction` jumps (>5pp),
  * so a mid-window reset never produces a bogus negative or across-reset slope.
  */
-export function computeConstraintResetEpochBurn(
+function computeConstraintResetEpochBurn(
   snapshots: readonly QuotaSnapshotInput[],
   constraintId: string,
   currentRemainingFraction: number | null,
@@ -908,12 +847,12 @@ export function computeConstraintResetEpochBurn(
     const rem = s.remaining_fraction ?? null;
     if (rem === null || !Number.isFinite(rem)) continue;
     if (s.ts_ms < cutoff || s.ts_ms > nowMs + 60_000) continue;
-    pts.push({ ts: s.ts_ms, rem: Math.max(0, Math.min(1, rem)), reset: s.reset_at_ms ?? null });
+    pts.push({ ts: s.ts_ms, rem: clamp01(rem), reset: s.reset_at_ms ?? null });
   }
   if (currentRemainingFraction !== null && Number.isFinite(currentRemainingFraction)) {
     pts.push({
       ts: nowMs,
-      rem: Math.max(0, Math.min(1, currentRemainingFraction)),
+      rem: clamp01(currentRemainingFraction),
       reset: currentResetAtMs,
     });
   }
@@ -942,7 +881,7 @@ export function computeConstraintResetEpochBurn(
   const drop = first.rem - last.rem;
   if (drop < MIN_BURN_EPOCH_DROP_FRAC) return null;
   const pctPerHr = (drop * 100) / (dtMs / BURN_EPOCH_WINDOW_MS);
-  return Number.isFinite(pctPerHr) && pctPerHr > 0 ? Math.round(pctPerHr * 100) / 100 : null;
+  return Number.isFinite(pctPerHr) && pctPerHr > 0 ? round2(pctPerHr) : null;
 }
 
 export function hasConstraintKind(
@@ -988,6 +927,90 @@ function firstDerived(...cvs: readonly CapabilityValue<number>[]): DerivationKin
   return null;
 }
 
+function derivedFields(d: DerivationKind | null): {
+  readonly isDerived: boolean;
+  readonly derivedLabel: string | null;
+} {
+  return { isDerived: d !== null, derivedLabel: d !== null ? DERIVATION_KIND_LABELS[d] : null };
+}
+
+function makeSubRow(
+  id: string,
+  label: string,
+  valueText: string,
+  detailText: string | null,
+  unavailableReason: UnavailableReason | null,
+  derived: DerivationKind | null,
+  proximityPct: number | null,
+): ProjectedConstraintSubRow {
+  return {
+    id,
+    label,
+    valueText,
+    detailText,
+    unavailableReason,
+    ...derivedFields(derived),
+    proximityPct,
+    tone: proximityTone(proximityPct),
+  };
+}
+
+function makeRow(
+  c: QuotaConstraint,
+  primaryText: string,
+  secondaryText: string | null,
+  health: ProjectedConstraintRow['health'],
+  unavailableReason: UnavailableReason | null,
+  proximityPct: number | null,
+  extra: Partial<ProjectedConstraintRow> = {},
+): ProjectedConstraintRow {
+  const subRows = extra.subRows ?? [];
+  const tone: ProjectedConstraintRow['tone'] =
+    health === 'blocked' || health === 'exhausted' || health === 'danger'
+      ? 'danger'
+      : health === 'warn' || health === 'stale'
+        ? 'warn'
+        : health === 'unmetered' || unavailableReason !== null
+          ? 'neutral'
+          : 'ok';
+  return {
+    id: c.id,
+    kind: c.kind,
+    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
+    label: c.label,
+    primaryText,
+    secondaryText,
+    resetText: null,
+    resetAtMs: null,
+    windowExpired: false,
+    burnPctPerHr: null,
+    etaHrs: null,
+    projectedAtResetPct: null,
+    burnText: null,
+    etaText: null,
+    remainingFraction: null,
+    remainingPct: null,
+    remainingUnits: null,
+    limitUnits: null,
+    unit: '',
+    windowLabel: '',
+    proximityPct,
+    gaugeFraction: proximityPct !== null ? clamp01(proximityPct / 100) : null,
+    unavailableReason,
+    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
+    isDerived: subRows.some((r) => r.isDerived),
+    derivedLabel: subRows.find((r) => r.derivedLabel !== null)?.derivedLabel ?? null,
+    sharedScopes: [],
+    retryAfterMs: null,
+    burndownMultiplier: null,
+    health,
+    tone,
+    subRows,
+    constraint: c,
+    ...extra,
+  };
+}
+
 function projectRollingBudget(
   c: RollingBudgetConstraint,
   snapshots: readonly QuotaSnapshotInput[],
@@ -1000,11 +1023,11 @@ function projectRollingBudget(
   const used = capValue(c.used);
   const effRemFrac =
     rawRemFrac !== null
-      ? Math.max(0, Math.min(1, rawRemFrac))
+      ? clamp01(rawRemFrac)
       : rawRem !== null && lim !== null && lim > 0
-        ? Math.max(0, Math.min(1, rawRem / lim))
+        ? clamp01(rawRem / lim)
         : used !== null && lim !== null && lim > 0
-          ? Math.max(0, Math.min(1, (lim - used) / lim))
+          ? clamp01((lim - used) / lim)
           : null;
   const resetAtMs = capValue(c.resetAtMs);
   const windowExpired = resetAtMs !== null && resetAtMs <= nowMs;
@@ -1033,13 +1056,13 @@ function projectRollingBudget(
     windowExpired
       ? null
       : serverEtaMs !== null && serverEtaMs >= 0
-        ? Math.round((serverEtaMs / 3_600_000) * 100) / 100
+        ? round2(serverEtaMs / 3_600_000)
         : remPct !== null && burnPctPerHr !== null && burnPctPerHr > 0
-          ? Math.round((remPct / burnPctPerHr) * 100) / 100
+          ? round2(remPct / burnPctPerHr)
           : null;
   const projectedAtResetPct =
     remPct !== null && burnPctPerHr !== null && resetHrs !== null
-      ? Math.round(Math.max(0, remPct - burnPctPerHr * resetHrs) * 10) / 10
+      ? round1(Math.max(0, remPct - burnPctPerHr * resetHrs))
       : null;
 
   const unavailableReason =
@@ -1050,12 +1073,10 @@ function projectRollingBudget(
 
   const proximityPct =
     used !== null && lim !== null && lim > 0
-      ? Math.round(Math.max(0, (used / lim) * 100) * 10) / 10
+      ? round1(Math.max(0, (used / lim) * 100))
       : remPct !== null
-        ? Math.round(Math.max(0, 100 - remPct) * 10) / 10
+        ? round1(Math.max(0, 100 - remPct))
         : null;
-  const gaugeFraction =
-    proximityPct !== null ? Math.max(0, Math.min(1, proximityPct / 100)) : null;
 
   let primaryText: string;
   if (windowExpired) {
@@ -1066,10 +1087,8 @@ function projectRollingBudget(
     primaryText = `${formatSI(remUnits)} ${c.unit} remaining`;
   } else if (used !== null && c.unit !== 'fraction') {
     primaryText = `${formatSI(used)} ${c.unit} used`;
-  } else if (unavailableReason !== null) {
-    primaryText = `N/A · ${formatUnavailableReason(unavailableReason)}`;
   } else {
-    primaryText = 'N/A';
+    primaryText = naText(unavailableReason);
   }
 
   const secondaryParts: string[] = [];
@@ -1088,9 +1107,7 @@ function projectRollingBudget(
     ? 'Reset passed · awaiting refresh'
     : resetInMs !== null
       ? `Resets in ${formatCompactDur(resetInMs)}`
-      : c.resetAtMs.origin === 'unavailable' && c.resetAtMs.reason !== 'no_samples_in_epoch'
-        ? null
-        : null;
+      : null;
   const burnText =
     burnPctPerHr !== null ? `${burnPctPerHr.toFixed(1)}%/h burn` : null;
   const etaText =
@@ -1125,22 +1142,7 @@ function projectRollingBudget(
     health = 'stale';
   }
 
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'exhausted' || health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null,
+  return makeRow(c, primaryText, joinParts(secondaryParts), health, unavailableReason, proximityPct, {
     resetText,
     resetAtMs,
     windowExpired,
@@ -1155,20 +1157,9 @@ function projectRollingBudget(
     limitUnits: lim,
     unit: c.unit,
     windowLabel: winLabel,
-    proximityPct,
-    gaugeFraction,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: derived !== null,
-    derivedLabel: derived !== null ? DERIVATION_KIND_LABELS[derived] : null,
+    ...derivedFields(derived),
     sharedScopes: c.sharedScopes,
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health,
-    tone,
-    subRows: [],
-    constraint: c,
-  };
+  });
 }
 
 function projectRateLimit(
@@ -1202,7 +1193,7 @@ function projectRateLimit(
       anyReported = true;
       const clampedRem = Math.max(0, Math.min(lim, rem));
       const remPct = (clampedRem / lim) * 100;
-      prox = Math.round(Math.max(0, 100 - remPct) * 10) / 10;
+      prox = round1(Math.max(0, 100 - remPct));
       if (maxProx === null || prox > maxProx) maxProx = prox;
       if (minRemPct === null || remPct < minRemPct) minRemPct = remPct;
       if (clampedRem <= 0) anyBlocked = true;
@@ -1225,22 +1216,21 @@ function projectRateLimit(
       maxProx = 100;
       valueText = '0 (blocked)';
     } else {
-      unavail = firstUnavailable(ax.limit, ax.remaining) ?? 'provider_does_not_report';
+      unavail = firstUnavailable(ax.limit, ax.remaining) ?? NOT_REPORTED;
       if (firstReason === null) firstReason = unavail;
-      valueText = `N/A · ${formatUnavailableReason(unavail)}`;
+      valueText = naText(unavail);
     }
-    const derived = firstDerived(ax.remaining, ax.limit);
-    subRows.push({
-      id: ax.axis,
-      label: formatAxisLabel(ax.axis),
-      valueText,
-      detailText: detailParts.length > 0 ? detailParts.join(' · ') : null,
-      unavailableReason: unavail,
-      isDerived: derived !== null,
-      derivedLabel: derived !== null ? DERIVATION_KIND_LABELS[derived] : null,
-      proximityPct: prox,
-      tone: proximityTone(prox),
-    });
+    subRows.push(
+      makeSubRow(
+        ax.axis,
+        formatAxisLabel(ax.axis),
+        valueText,
+        joinParts(detailParts),
+        unavail,
+        firstDerived(ax.remaining, ax.limit),
+        prox,
+      ),
+    );
   }
 
   let primaryText: string;
@@ -1250,10 +1240,8 @@ function projectRateLimit(
     primaryText = `${formatPct(minRemPct)} headroom (${formatPct(maxProx)} used)`;
   } else if (anyReported) {
     primaryText = subRows.map((r) => `${r.label} ${r.valueText}`).join(' · ');
-  } else if (firstReason !== null) {
-    primaryText = `N/A · ${formatUnavailableReason(firstReason)}`;
   } else {
-    primaryText = 'N/A';
+    primaryText = naText(firstReason);
   }
 
   const secondaryParts: string[] = [];
@@ -1278,51 +1266,17 @@ function projectRateLimit(
   }
 
   const unavailableReason = !anyReported ? firstReason : null;
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'blocked' || health === 'exhausted' || health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null,
-    resetText:
-      earliestReset !== null ? `Resets in ${formatCompactDur(earliestReset - nowMs)}` : null,
+  return makeRow(c, primaryText, joinParts(secondaryParts), health, unavailableReason, maxProx, {
+    resetText: earliestReset !== null ? `Resets in ${formatCompactDur(earliestReset - nowMs)}` : null,
     resetAtMs: earliestReset,
-    windowExpired: false,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
     remainingFraction: minRemPct !== null ? minRemPct / 100 : null,
-    remainingPct: minRemPct !== null ? Math.round(minRemPct * 100) / 100 : null,
-    remainingUnits: null,
-    limitUnits: null,
+    remainingPct: minRemPct !== null ? round2(minRemPct) : null,
     unit: c.axes[0]?.axis ?? 'rpm',
     windowLabel: c.axes[0] !== undefined ? formatWindowMs(c.axes[0].windowMs) : '',
-    proximityPct: maxProx,
-    gaugeFraction: maxProx !== null ? Math.max(0, Math.min(1, maxProx / 100)) : null,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: subRows.some((r) => r.isDerived),
-    derivedLabel: subRows.find((r) => r.derivedLabel !== null)?.derivedLabel ?? null,
-    sharedScopes: [],
     retryAfterMs: c.retryAfterMs,
     burndownMultiplier: c.burndownMultiplier,
-    health,
-    tone,
     subRows,
-    constraint: c,
-  };
+  });
 }
 
 function projectCreditBalance(
@@ -1334,9 +1288,9 @@ function projectCreditBalance(
   const lim = capValue(c.limit);
   const exp = capValue(c.expiresAtMs);
   const remFrac =
-    rem !== null && lim !== null && lim > 0 ? Math.max(0, Math.min(1, rem / lim)) : null;
+    rem !== null && lim !== null && lim > 0 ? clamp01(rem / lim) : null;
   const remPct = remFrac !== null ? Math.round(remFrac * 10_000) / 100 : null;
-  const prox = remPct !== null ? Math.round(Math.max(0, 100 - remPct) * 10) / 10 : null;
+  const prox = remPct !== null ? round1(Math.max(0, 100 - remPct)) : null;
   const unavailableReason =
     rem === null && lim === null ? firstUnavailable(c.remaining, c.limit) : null;
   const derived = firstDerived(c.remaining, c.limit);
@@ -1348,10 +1302,8 @@ function projectCreditBalance(
     primaryText = `${formatNumber(rem)} ${c.currencyOrUnit} remaining`;
   } else if (lim !== null) {
     primaryText = `${formatNumber(lim)} ${c.currencyOrUnit} budget`;
-  } else if (unavailableReason !== null) {
-    primaryText = `N/A · ${formatUnavailableReason(unavailableReason)}`;
   } else {
-    primaryText = 'N/A';
+    primaryText = naText(unavailableReason);
   }
 
   const secondaryParts: string[] = [];
@@ -1368,51 +1320,18 @@ function projectCreditBalance(
   else if (remPct !== null && remPct <= 25) health = 'warn';
   else if (isStale) health = 'stale';
 
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'exhausted' || health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null,
-    resetText:
-      exp !== null && exp > nowMs ? `Expires in ${formatCompactDur(exp - nowMs)}` : null,
+  return makeRow(c, primaryText, joinParts(secondaryParts), health, unavailableReason, prox, {
+    resetText: exp !== null && exp > nowMs ? `Expires in ${formatCompactDur(exp - nowMs)}` : null,
     resetAtMs: exp,
     windowExpired: exp !== null && exp <= nowMs,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
     remainingFraction: remFrac,
     remainingPct: remPct,
     remainingUnits: rem,
     limitUnits: lim,
     unit: c.currencyOrUnit,
     windowLabel: c.spendWindow ?? '',
-    proximityPct: prox,
-    gaugeFraction: prox !== null ? Math.max(0, Math.min(1, prox / 100)) : null,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: derived !== null,
-    derivedLabel: derived !== null ? DERIVATION_KIND_LABELS[derived] : null,
-    sharedScopes: [],
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health,
-    tone,
-    subRows: [],
-    constraint: c,
-  };
+    ...derivedFields(derived),
+  });
 }
 
 function projectSharedGuardrail(
@@ -1453,19 +1372,13 @@ function projectSharedGuardrail(
     if (prox !== null && (maxProx === null || prox > maxProx)) maxProx = prox;
     if (local !== null || account !== null || pool !== null || share !== null) anyReported = true;
 
-    const localText = formatCapabilityText(
-      ax.localMine,
-      (v) => formatGuardrailRate(ax.axis, v),
-      false,
-    );
-    const accountText =
-      ax.accountMine.origin === 'unavailable'
-        ? `N/A (${formatUnavailableReason(ax.accountMine.reason)})`
-        : formatGuardrailRate(ax.axis, ax.accountMine.value);
-    const poolText =
-      ax.poolTotal.origin === 'unavailable'
-        ? `N/A (${formatUnavailableReason(ax.poolTotal.reason)})`
-        : formatGuardrailRate(ax.axis, ax.poolTotal.value);
+    const fmtRate = (cv: CapabilityValue<number>, withReason = true): string =>
+      cv.origin === 'unavailable'
+        ? (withReason ? `N/A (${formatUnavailableReason(cv.reason)})` : 'N/A')
+        : formatGuardrailRate(ax.axis, cv.value);
+    const localText = fmtRate(ax.localMine, false);
+    const accountText = fmtRate(ax.accountMine);
+    const poolText = fmtRate(ax.poolTotal);
 
     let valueText: string;
     let unavail: UnavailableReason | null = null;
@@ -1476,8 +1389,7 @@ function projectSharedGuardrail(
     } else {
       unavail = firstUnavailable(ax.share, ax.accountMine, ax.poolTotal);
       if (firstReason === null && unavail !== null) firstReason = unavail;
-      valueText =
-        unavail !== null ? `N/A · ${formatUnavailableReason(unavail)}` : 'N/A';
+      valueText = naText(unavail);
     }
 
     const detailParts: string[] = [];
@@ -1490,15 +1402,7 @@ function projectSharedGuardrail(
     }
 
     subRows.push({
-      id: ax.axis,
-      label: formatAxisLabel(ax.axis),
-      valueText,
-      detailText: detailParts.length > 0 ? detailParts.join(' · ') : null,
-      unavailableReason: unavail,
-      isDerived: shareMethod !== null,
-      derivedLabel: shareMethod !== null ? DERIVATION_KIND_LABELS[shareMethod] : null,
-      proximityPct: prox,
-      tone: proximityTone(prox),
+      ...makeSubRow(ax.axis, formatAxisLabel(ax.axis), valueText, joinParts(detailParts), unavail, shareMethod, prox),
       localText,
       accountText,
       poolText,
@@ -1531,9 +1435,7 @@ function projectSharedGuardrail(
       ? 'Guardrail triggered'
       : maxProx !== null
         ? `${formatPct(maxProx)} of fair-share cap`
-        : firstReason !== null
-          ? `N/A · ${formatUnavailableReason(firstReason)}`
-          : 'Idle';
+        : naText(firstReason, 'Idle');
   const secondaryParts: string[] = [`Pool ${c.poolId}`];
   const win = formatWindowMs(c.windowMs);
   if (win.length > 0) secondaryParts.push(`${win} window`);
@@ -1546,52 +1448,13 @@ function projectSharedGuardrail(
   }
 
   const unavailableReason = !anyReported ? firstReason : null;
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'blocked' || health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.join(' · '),
-    resetText: null,
-    resetAtMs: null,
-    windowExpired: false,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
-    remainingFraction: null,
-    remainingPct: null,
-    remainingUnits: null,
-    limitUnits: null,
+  return makeRow(c, primaryText, secondaryParts.join(' · '), health, unavailableReason, maxProx, {
     unit: 'share',
     windowLabel: win,
-    proximityPct: maxProx,
-    gaugeFraction: maxProx !== null ? Math.max(0, Math.min(1, maxProx / 100)) : null,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: anyLocalFallback || subRows.some((r) => r.isDerived),
-    derivedLabel: anyLocalFallback
-      ? DERIVATION_KIND_LABELS.account_fallback_to_local_mine
-      : subRows.find((r) => r.derivedLabel !== null)?.derivedLabel ?? null,
+    ...(anyLocalFallback ? derivedFields('account_fallback_to_local_mine') : {}),
     sharedScopes: [c.poolId],
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health,
-    tone,
     subRows,
-    constraint: c,
-  };
+  });
 }
 
 function projectProvisionedCapacity(
@@ -1600,7 +1463,7 @@ function projectProvisionedCapacity(
 ): ProjectedConstraintRow {
   const units = capValue(c.provisionedUnits);
   const util = capValue(c.utilization);
-  const utilPct = util !== null ? Math.round(Math.max(0, util * 100) * 10) / 10 : null;
+  const utilPct = util !== null ? round1(Math.max(0, util * 100)) : null;
   const unavailableReason =
     units === null && util === null
       ? firstUnavailable(c.utilization, c.provisionedUnits)
@@ -1612,9 +1475,7 @@ function projectProvisionedCapacity(
       ? `${formatPct(utilPct)} utilized`
       : units !== null
         ? `${formatNumber(units)} ${c.unit} provisioned`
-        : unavailableReason !== null
-          ? `N/A · ${formatUnavailableReason(unavailableReason)}`
-          : 'N/A';
+        : naText(unavailableReason);
   const secondaryParts: string[] = [];
   if (units !== null && utilPct !== null) {
     secondaryParts.push(`${formatNumber(units)} ${c.unit}`);
@@ -1629,50 +1490,13 @@ function projectProvisionedCapacity(
   else if (utilPct !== null && utilPct >= 80) health = 'warn';
   else if (isStale) health = 'stale';
 
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null,
-    resetText: null,
-    resetAtMs: null,
-    windowExpired: false,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
-    remainingFraction: util !== null ? Math.max(0, Math.min(1, 1 - util)) : null,
-    remainingPct: utilPct !== null ? Math.max(0, Math.round((100 - utilPct) * 10) / 10) : null,
-    remainingUnits: null,
+  return makeRow(c, primaryText, joinParts(secondaryParts), health, unavailableReason, utilPct, {
+    remainingFraction: util !== null ? clamp01(1 - util) : null,
+    remainingPct: utilPct !== null ? Math.max(0, round1(100 - utilPct)) : null,
     limitUnits: units,
     unit: c.unit,
-    windowLabel: '',
-    proximityPct: utilPct,
-    gaugeFraction: utilPct !== null ? Math.max(0, Math.min(1, utilPct / 100)) : null,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: derived !== null,
-    derivedLabel: derived !== null ? DERIVATION_KIND_LABELS[derived] : null,
-    sharedScopes: [],
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health,
-    tone,
-    subRows: [],
-    constraint: c,
-  };
+    ...derivedFields(derived),
+  });
 }
 
 function projectLocalCapacity(
@@ -1692,7 +1516,7 @@ function projectLocalCapacity(
     running !== null && conc !== null && conc > 0
       ? Math.round((running / conc) * 1000) / 10
       : null;
-  const kvPct = kv !== null ? Math.round(Math.max(0, kv * 100) * 10) / 10 : null;
+  const kvPct = kv !== null ? round1(Math.max(0, kv * 100)) : null;
   const vramPct =
     vramUsed !== null && vramTotal !== null && vramTotal > 0
       ? Math.round((vramUsed / vramTotal) * 1000) / 10
@@ -1712,30 +1536,9 @@ function projectLocalCapacity(
     prox: number | null = null,
   ): void => {
     if (text !== null) {
-      const m = capDerivation(cv);
-      subRows.push({
-        id,
-        label,
-        valueText: text,
-        detailText: null,
-        unavailableReason: null,
-        isDerived: m !== null,
-        derivedLabel: m !== null ? DERIVATION_KIND_LABELS[m] : null,
-        proximityPct: prox,
-        tone: proximityTone(prox),
-      });
-    } else if (cv.origin === 'unavailable' && cv.reason !== 'no_samples_in_epoch') {
-      subRows.push({
-        id,
-        label,
-        valueText: `N/A · ${formatUnavailableReason(cv.reason)}`,
-        detailText: null,
-        unavailableReason: cv.reason,
-        isDerived: false,
-        derivedLabel: null,
-        proximityPct: null,
-        tone: 'neutral',
-      });
+      subRows.push(makeSubRow(id, label, text, null, null, capDerivation(cv), prox));
+    } else if (cv.origin === 'unavailable' && cv.reason !== NO_SAMPLES) {
+      subRows.push(makeSubRow(id, label, naText(cv.reason), null, cv.reason, null, null));
     }
   };
 
@@ -1820,10 +1623,8 @@ function projectLocalCapacity(
     primaryText = `VRAM ${formatBytesGiB(vramUsed)} / ${formatBytesGiB(vramTotal)}`;
   } else if (anyLive) {
     primaryText = subRows.find((r) => r.unavailableReason === null)?.valueText ?? 'Online';
-  } else if (unavailableReason !== null) {
-    primaryText = `N/A · ${formatUnavailableReason(unavailableReason)}`;
   } else {
-    primaryText = 'N/A';
+    primaryText = naText(unavailableReason);
   }
 
   const secondaryParts: string[] = [];
@@ -1842,88 +1643,17 @@ function projectLocalCapacity(
     health = 'stale';
   }
 
-  const tone: ProjectedConstraintRow['tone'] =
-    health === 'danger'
-      ? 'danger'
-      : health === 'warn' || health === 'stale'
-        ? 'warn'
-        : unavailableReason !== null
-          ? 'neutral'
-          : 'ok';
-
-  return {
-    id: c.id,
-    kind: c.kind,
-    kindLabel: CONSTRAINT_KIND_LABELS[c.kind],
-    label: c.label,
-    primaryText,
-    secondaryText: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null,
-    resetText: null,
-    resetAtMs: null,
-    windowExpired: false,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
-    remainingFraction: maxProx !== null ? Math.max(0, Math.min(1, 1 - maxProx / 100)) : null,
-    remainingPct: maxProx !== null ? Math.max(0, Math.round((100 - maxProx) * 10) / 10) : null,
-    remainingUnits: null,
+  return makeRow(c, primaryText, joinParts(secondaryParts), health, unavailableReason, maxProx, {
+    remainingFraction: maxProx !== null ? clamp01(1 - maxProx / 100) : null,
+    remainingPct: maxProx !== null ? Math.max(0, round1(100 - maxProx)) : null,
     limitUnits: conc,
     unit: 'local',
-    windowLabel: '',
-    proximityPct: maxProx,
-    gaugeFraction: maxProx !== null ? Math.max(0, Math.min(1, maxProx / 100)) : null,
-    unavailableReason,
-    unavailableText: unavailableReason !== null ? formatUnavailableReason(unavailableReason) : null,
-    isDerived: subRows.some((r) => r.isDerived),
-    derivedLabel: subRows.find((r) => r.derivedLabel !== null)?.derivedLabel ?? null,
-    sharedScopes: [],
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health,
-    tone,
     subRows,
-    constraint: c,
-  };
+  });
 }
 
 function projectUnmetered(c: UnmeteredConstraint): ProjectedConstraintRow {
-  return {
-    id: c.id,
-    kind: 'unmetered',
-    kindLabel: CONSTRAINT_KIND_LABELS.unmetered,
-    label: c.label,
-    primaryText: 'Unmetered',
-    secondaryText: c.reason,
-    resetText: null,
-    resetAtMs: null,
-    windowExpired: false,
-    burnPctPerHr: null,
-    etaHrs: null,
-    projectedAtResetPct: null,
-    burnText: null,
-    etaText: null,
-    remainingFraction: null,
-    remainingPct: null,
-    remainingUnits: null,
-    limitUnits: null,
-    unit: '',
-    windowLabel: '',
-    proximityPct: null,
-    gaugeFraction: null,
-    unavailableReason: null,
-    unavailableText: null,
-    isDerived: false,
-    derivedLabel: null,
-    sharedScopes: [],
-    retryAfterMs: null,
-    burndownMultiplier: null,
-    health: 'unmetered',
-    tone: 'neutral',
-    subRows: [],
-    constraint: c,
-  };
+  return makeRow(c, 'Unmetered', c.reason, 'unmetered', null, null);
 }
 
 export function projectProfileConstraints(

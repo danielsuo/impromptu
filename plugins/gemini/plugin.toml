@@ -13,21 +13,21 @@ model_provider = 1
 
 [setup]
 docs_url = "https://aistudio.google.com/docs/api-key"
-last_verified = "2026-12-24"
-update_instructions = "To rotate or override GEMINI_API_KEY, create a new key in Google AI Studio, save it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`) to overwrite atomically without restarting, then delete the old key in AI Studio. Disabling this plugin keeps your stored key intact."
+last_verified = "2026-12-25"
+update_instructions = "This plugin is API-only (no CLI login). To rotate or override GEMINI_API_KEY, create a new key in Google AI Studio, save it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`) to overwrite atomically without restarting, then delete the old key in AI Studio. Sharing a global key with `acp` or `models` requires an explicit OneWay grant. Disabling this plugin keeps your stored key intact."
 
 [[setup.steps]]
 id = "detect"
 kind = "detect"
-title = "Check for an existing Gemini API key"
-body = "No external CLI is required. Impromptu checks for GEMINI_API_KEY in your OS keychain, encrypted local vault, or environment. If found, you can skip straight to verification."
+title = "Check for an existing Gemini API key (API-only)"
+body = "This provider is API-only: no external CLI or CLI account login is used (for Gemini CLI OAuth or dual CLI/API sessions, enable the `acp` plugin's `gemini` preset). Impromptu checks for GEMINI_API_KEY in your OS keychain, encrypted local vault, or environment."
 
 [[setup.steps]]
 id = "secret"
 kind = "secret"
 secret_key = "GEMINI_API_KEY"
 title = "Get and save your Gemini API key"
-body = "Open Google AI Studio, click Create API key, copy it, and paste it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`). Stored keys override environment variables and are never written to config.toml."
+body = "Open Google AI Studio, click Create API key, copy it, and paste it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`). Stored keys override environment variables and are never written to config.toml. To reuse one key across `acp` or `models`, save it globally and approve an explicit OneWay share grant."
 url = "https://aistudio.google.com/apikey"
 url_label = "Open Google AI Studio API keys"
 
@@ -49,7 +49,7 @@ help_url = "https://aistudio.google.com/apikey"
 find_instructions = "Sign in to Google AI Studio, open API keys, click Create API key, select or create a project, and copy the generated key."
 update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --plugin gemini` (overwrites atomically with no restart; stored keys override ambient env vars), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --plugin gemini` to remove the stored key."
 validate = { kind = "http_get", url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", header = "x-goog-api-key" }
-description = "Gemini Developer API key for `gemini/*` completions and `gemini_discover` (stored in OS keychain or 0600 vault, or read from GEMINI_API_KEY env)."
+description = "API-only Gemini Developer API key for `gemini/*` completions and `gemini_discover` (stored in OS keychain or 0600 vault, or read from GEMINI_API_KEY env). Shareable with `acp` and `models` only via an explicit OneWay grant; never uses Gemini CLI OAuth."
 shared_with = ["acp", "models"]
 
 [config_schema]

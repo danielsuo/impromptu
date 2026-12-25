@@ -782,3 +782,223 @@ async fn m0_2_trace_scopes_default_off_and_chrome_summary_rail_extras() {
     u.end().await;
 }
 
+#[tokio::test] // allow_core_test
+async fn chrome_summary_quota_top_honors_quota_dial_and_config_updates() {
+    use impromptu_models::{
+        QuotaConstraint, QuotaPoolKind, QuotaProfile, SharingScope, QUOTA_UPDATED_EVENT,
+    };
+    use impromptu_telemetry::QuotaProfileRecord;
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "[models]\nquota_dial = \"slot-max\"\n").unwrap();
+    let cp = cfg_path.clone();
+    let u = Ui::start_cfg("chrome_quota_dial.db", move |mut c| {
+        c.poll_ms = 20;
+        c.config_path = Some(cp);
+        c
+    })
+    .await;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let tel = impromptu_telemetry::telemetry_store(&u.store).unwrap();
+    tel.ensure_table(&QuotaProfileRecord::SCHEMA).unwrap();
+    let sys = Caller::new("system");
+    let put_prof = |p: QuotaProfile| {
+        let rec = QuotaProfileRecord::from_profile(&p).unwrap();
+        tel.table_put(&sys, &rec, None, false).unwrap();
+    };
+    let rolling = |id: &str, window_ms: i64, rem: f64| QuotaConstraint::RollingBudget {
+        id: id.into(),
+        window_ms,
+        unit: "tokens".into(),
+        remaining_fraction: Some(rem),
+        remaining_units: None,
+        limit_units: None,
+        reset_at_ms: Some(now_ms + 3_600_000),
+        burn_pct_per_hr: None,
+        eta_to_exhaust_ms: None,
+        scopes_sharing_cap: vec![],
+    };
+
+    // Unrelated per-model pool at 22% (20h), hidden 95% pool, and disabled-provider 90% pool.
+    put_prof(QuotaProfile {
+        bucket_key: "other:api:model-a".into(),
+        provider: "other".into(),
+        display_name: "Other Model".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::SharedUser,
+        updated_ms: now_ms,
+        stale_after_ms: 900_000,
+        constraints: vec![rolling("w20h", 20 * 3_600_000, 0.7752)],
+        ..Default::default()
+    });
+    put_prof(QuotaProfile {
+        bucket_key: "other:api:hidden".into(),
+        provider: "other".into(),
+        display_name: "Hidden".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::SharedUser,
+        updated_ms: now_ms,
+        stale_after_ms: 900_000,
+        constraints: vec![rolling("w1h", 3_600_000, 0.05)],
+        meta: Some(json!({ "hidden": true })),
+        ..Default::default()
+    });
+    put_prof(QuotaProfile {
+        bucket_key: "muted:api:pool".into(),
+        provider: "muted".into(),
+        display_name: "Muted".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::SharedUser,
+        updated_ms: now_ms,
+        stale_after_ms: 900_000,
+        constraints: vec![rolling("w1h", 3_600_000, 0.10)],
+        meta: Some(json!({ "provider_enabled": false })),
+        ..Default::default()
+    });
+    // Two matching `slot-max` plugin-dial pools: fresh 18% beats stale 95%.
+    put_prof(QuotaProfile {
+        bucket_key: "slot:alpha".into(),
+        provider: "router".into(),
+        display_name: "Slot Alpha".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        updated_ms: now_ms,
+        stale_after_ms: 900_000,
+        meta: Some(json!({
+            "dial": {
+                "source": "slot-max",
+                "value": 18.0,
+                "cap": 100.0,
+                "ratio": 0.181,
+                "window": "5m",
+                "tsMs": now_ms,
+                "staleAfterMs": 900_000,
+                "targetRoute": "?view=quota",
+                "warnPct": 75.0,
+                "dangerPct": 90.0
+            }
+        })),
+        ..Default::default()
+    });
+    put_prof(QuotaProfile {
+        bucket_key: "slot:stale".into(),
+        provider: "router".into(),
+        display_name: "Slot Stale".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        updated_ms: now_ms - 1_200_000,
+        stale_after_ms: 900_000,
+        meta: Some(json!({
+            "dial": {
+                "source": "slot-max",
+                "ratio": 0.95,
+                "window": "5m",
+                "tsMs": now_ms - 1_200_000,
+                "staleAfterMs": 900_000
+            }
+        })),
+        ..Default::default()
+    });
+    // Provider-fallback pool with no `dial` on `other`, plus a blocked-provider check later.
+    let mut sse = SseConn::connect(u.addr, "/api/events?chrome_summary=1").await.unwrap();
+    sse.until(
+        3,
+        |b| {
+            parse_chrome_summary_frames(b)
+                .last()
+                .is_some_and(|f| f["quota_top"] == json!({"pct": 18, "window": "5m", "health": "ok"}))
+        },
+        "quota_dial_slot_max_fresh_18",
+    )
+    .await;
+
+    // Provider fallback (`quota_dial = "other"`) via live `config.updated` skips hidden 95% -> 22%.
+    std::fs::write(&cfg_path, "[models]\nquota_dial = \"other\"\n").unwrap();
+    u.store.emit_event(&sys, "config.updated", "ui", None).unwrap();
+    sse.until(
+        3,
+        |b| {
+            parse_chrome_summary_frames(b)
+                .last()
+                .is_some_and(|f| f["quota_top"] == json!({"pct": 22, "window": "20h", "health": "ok"}))
+        },
+        "quota_dial_provider_fallback_22",
+    )
+    .await;
+
+    // Unknown source via `settings.updated` returns null (never leaks unrelated pools).
+    std::fs::write(&cfg_path, "[models]\nquota_dial = \"missing-source\"\n").unwrap();
+    u.store.emit_event(&sys, "settings.updated", "ui", None).unwrap();
+    sse.until(
+        3,
+        |b| parse_chrome_summary_frames(b).last().is_some_and(|f| f["quota_top"].is_null()),
+        "quota_dial_unknown_null",
+    )
+    .await;
+
+    // Explicit `default` ignores `slot-max` and skips hidden/provider_enabled=false/blocked_providers.
+    put_prof(QuotaProfile {
+        bucket_key: "slot:stale".into(),
+        provider: "router".into(),
+        display_name: "Slot Stale".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        updated_ms: now_ms,
+        stale_after_ms: 900_000,
+        meta: Some(json!({
+            "dial": {
+                "source": "slot-max",
+                "cap": 0.0,
+                "window": "5m",
+                "tsMs": now_ms,
+                "staleAfterMs": 900_000
+            }
+        })),
+        ..Default::default()
+    });
+    std::fs::write(&cfg_path, "[models]\nquota_dial = \"default\"\n").unwrap();
+    u.store.emit_event(&sys, "config.updated", "ui", None).unwrap();
+    sse.until(
+        3,
+        |b| {
+            parse_chrome_summary_frames(b)
+                .last()
+                .is_some_and(|f| f["quota_top"] == json!({"pct": 22, "window": "20h", "health": "ok"}))
+        },
+        "quota_dial_default_22",
+    )
+    .await;
+
+    // Switching back to `slot-max` picks the fresh zero-cap blocked slot (100%, blocked) over 18%.
+    std::fs::write(&cfg_path, "[models]\nquota_dial = \"slot-max\"\n").unwrap();
+    u.store.emit_event(&sys, QUOTA_UPDATED_EVENT, "quota", None).unwrap();
+    sse.until(
+        3,
+        |b| {
+            parse_chrome_summary_frames(b).last().is_some_and(|f| {
+                f["quota_top"] == json!({"pct": 100, "window": "5m", "health": "blocked"})
+            })
+        },
+        "quota_dial_blocked_wins",
+    )
+    .await;
+
+    // Malformed config fails closed to null instead of falling back to an unrelated pool.
+    std::fs::write(&cfg_path, "[models]\nquota_dial = [\n").unwrap();
+    u.store.emit_event(&sys, "config.updated", "ui", None).unwrap();
+    sse.until(
+        3,
+        |b| parse_chrome_summary_frames(b).last().is_some_and(|f| f["quota_top"].is_null()),
+        "quota_dial_malformed_null",
+    )
+    .await;
+
+    drop(sse);
+    u.end().await;
+}
+

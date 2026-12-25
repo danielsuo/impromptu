@@ -288,6 +288,7 @@ await runTest('pre-result network error in auto mode falls back to MediaRecorder
   assert.equal(fetchCalls.length, 2);
   assert.equal(fetchCalls[1].url, '/api/transcribe');
   assert.equal(surface.getValue(), 'hi from fallback');
+  assert.equal(surface.getFocusCalls(), 0, 'MediaRecorder /api/transcribe completion must not focus input');
 });
 
 await runTest('readSpeech2TextConfig reads plugins.speech2text hot-reload settings', () => {
@@ -740,6 +741,90 @@ await runTest('cancel() and destroy() stop async-stopping MediaRecorder tracks i
     assert.equal(stoppedTracks, 1);
     assert.equal(uploads, 0);
     assert.equal(surface.getValue(), 'keep me');
+    assert.equal(surface.getFocusCalls(), 0);
     ctrl.destroy();
   }
+});
+
+await runTest('Web Speech and MediaRecorder lifecycles never call surface.focus() and splice at mid-draft caret/selection', async () => {
+  // 1. Web Speech: start -> interim -> final -> stop -> re-dictate -> cancel (0 focus calls).
+  const wsSurface = makeSurface('hello world', 6);
+  const { FakeSpeechRecognition, instances } = makeFakeSpeechRecognitionClass();
+  const wsCtrl = createSpeech2TextController({
+    surface: wsSurface,
+    env: { speechRecognitionCtor: FakeSpeechRecognition },
+    onStateChange: () => {},
+  });
+  wsCtrl.start();
+  instances[0].emitResult([{ isFinal: false, length: 1, 0: { transcript: 'brave' } }], 0);
+  instances[0].emitResult([{ isFinal: true, length: 1, 0: { transcript: 'brave new' } }], 0);
+  assert.equal(wsSurface.getValue(), 'hello brave new world');
+  wsCtrl.toggle();
+  wsCtrl.start();
+  instances[1].emitResult([{ isFinal: true, length: 1, 0: { transcript: 'today' } }], 0);
+  assert.equal(wsSurface.getValue(), 'hello brave new today world');
+  wsCtrl.cancel();
+  assert.equal(wsSurface.getFocusCalls(), 0, 'Web Speech dictation must never focus input');
+  wsCtrl.destroy();
+
+  // 2. MediaRecorder /api/transcribe: selection replacement at (6, 11) with 0 focus calls.
+  let value = 'hello world';
+  let selStart = 6;
+  let selEnd = 11;
+  let mrFocusCalls = 0;
+  const mrSurface = {
+    getValue: () => value,
+    setValue: (next: string, pos: number) => {
+      value = next;
+      selStart = pos;
+      selEnd = pos;
+    },
+    getSelection: () => ({ start: selStart, end: selEnd }),
+    focus: () => {
+      mrFocusCalls += 1;
+    },
+  };
+  const mrCtrl = createSpeech2TextController({
+    surface: mrSurface,
+    initialConfig: {
+      enabled: true,
+      provider: 'server',
+      language: 'en-US',
+      continuous: true,
+      interim_results: true,
+      max_duration_secs: 60,
+    },
+    env: {
+      hasMediaRecorder: true,
+      getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+      createMediaRecorder: () => ({
+        mimeType: 'audio/webm',
+        state: 'recording',
+        ondataavailable: null,
+        onstop: null,
+        onerror: null,
+        start() {},
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({ data: new Blob(['audio'], { type: 'audio/webm' }) });
+          this.onstop?.();
+        },
+      }),
+      fetch: async (url) => {
+        if (url === '/api/transcribe/status') {
+          return new Response(JSON.stringify({ enabled: true, provider: 'server' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ text: 'everyone' }), { status: 200 });
+      },
+    },
+    onStateChange: () => {},
+  });
+  mrCtrl.start();
+  await new Promise((r) => setTimeout(r, 20));
+  mrCtrl.toggle();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(value, 'hello everyone');
+  assert.equal(selStart, 'hello everyone'.length);
+  assert.equal(mrFocusCalls, 0, 'MediaRecorder transcription settle must never focus input');
+  mrCtrl.destroy();
 });

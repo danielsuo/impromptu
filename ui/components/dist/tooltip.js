@@ -11,70 +11,7 @@ let[v,n,e]=[0,null,-1e9];
 const r=()=>(typeof performance!=='undefined'?performance.now():Date.now());
 const m=(e,p)=>e.id||(e.id=`imp-${p}-${++v}`);
 function g(){n=null;e=-1e9}
-export class ImpTooltip extends HTMLElement{static observedAttributes=['text','chord','placement','anchor','open','disabled','arrow'];_ac=null;_trigAc=null;_openAc=null;_floatAc=null;_anchorEl=null;_linked=null;_openT;_closeT;_hovA=false;_hovS=false;_focA=false;_sync=false;_sig=c();get text(){return this.getAttribute('text')??''}
-set text(v){this.setAttribute('text',v);}
-get chord(){return this.getAttribute('chord')??''}
-set chord(v){if(v)
-this.setAttribute('chord',v);else this.removeAttribute('chord');}
-get placement(){return this.getAttribute('placement')??'top'}
-set placement(v){this.setAttribute('placement',v);}
-get anchor(){return this._anchorEl??this.getAttribute('anchor');}
-set anchor(v){this._anchorEl=v instanceof HTMLElement?v:null;if(typeof v==='string')
-this.setAttribute('anchor',v);else if(v===null)
-this.removeAttribute('anchor');if(this._ac){this._bind();if(this.open)
-this._place();}}
-get open(){return this.hasAttribute('open');}
-set open(v){this._setOpen(Boolean(v),false);}
-get disabled(){return this.hasAttribute('disabled');}
-set disabled(v){this.toggleAttribute('disabled',Boolean(v));}
-get arrow(){return this.getAttribute('arrow')!=='false'}
-set arrow(v){this.setAttribute('arrow',v?'true':'false');}
-connectedCallback(){h(this,['anchor','text','chord','placement','disabled','arrow','open']);this._ac?.abort();const e=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','tooltip');m(this,'tip');this._render();this._sig.set(false);l(this,this._sig,{keepAlive: true,onExited: ()=>{if(!this.open){this._floatAc?.abort();this._floatAc=null;t(this);}},signal: e.signal});this._bind();if(this.open){if(!this.disabled&&this.text.trim())
-this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}
-connectedMoveCallback(){}
-disconnectedCallback(){clearTimeout(this._openT);clearTimeout(this._closeT);if(n===this)
-n=null;this._unlink();this._openAc?.abort();this._floatAc?.abort();this._trigAc?.abort();this._ac?.abort();this._openAc=this._floatAc=this._trigAc=this._ac=null;t(this);}
-attributeChangedCallback(n,o,v){if(o===v||!this._ac||this._sync)
-return;if(n==='text'||n==='chord'||n==='arrow'){this._render();if(this.open){if(this.text.trim())
-this._place();else this.hide();}}else if(n==='anchor'){this._bind();if(this.open)
-this._place();}else if(n==='placement'&&this.open)
-this._place();else if(n==='disabled'){if(this.disabled)
-this.hide();else this._bind();}else if(n==='open'){if(!this.open)
-this._deactivate();else if(!this.disabled&&this.text.trim())
-this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}
-_isWarm(){return(n!==null&&n!==this)||r()-e<=f}
-show(e){clearTimeout(this._openT);clearTimeout(this._closeT);if(!this.disabled&&this.text.trim())
-this._setOpen(true,true,Boolean(e?.instant)||this._isWarm());}
-hide(){clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(false,true);}
-_resolveAnchor(){if(this._anchorEl?.isConnected)
-return this._anchorEl;const e=this.getAttribute('anchor')?.trim().replace(/^#/,'');return e?this.ownerDocument.getElementById(e):null}
-_render(){const[n,t]=[this.ownerDocument,[]];if(this.arrow){const e=n.createElement('span');e.className='imp-tooltip-arrow';e.setAttribute('data-imp-arrow','');e.setAttribute('aria-hidden','true');t.push(e);}
-const e=n.createElement('span');e.className='imp-tooltip-text';e.textContent=this.text;t.push(e);if(this.chord.trim()){const k=n.createElement('kbd');k.className='imp-tooltip-kbd';k.textContent=a(this.chord.trim());t.push(k);}
-this.replaceChildren(...t);}
-_unlink(){const a=this._linked;this._linked=null;if(!a||!this.id)
-return;const e=(a.getAttribute('aria-describedby')??'').split(/\s+/).filter((t)=>t&&t!==this.id);if(e.length)
-a.setAttribute('aria-describedby',e.join(' '));else a.removeAttribute('aria-describedby');}
-_bind(){this._trigAc?.abort();this._trigAc=null;this._unlink();this._hovA=this._hovS=this._focA=false;const n=this._resolveAnchor();if(!n)
-return;this._linked=n;const t=new Set((n.getAttribute('aria-describedby')??'').split(/\s+/).filter(Boolean));t.add(this.id);n.setAttribute('aria-describedby',[...t].join(' '));const e=(this._trigAc=new AbortController()).signal;const r=()=>{clearTimeout(this._openT);clearTimeout(this._closeT);this._closeT=setTimeout(()=>{if(!i(this)&&!this._hovA&&!this._hovS&&!this._focA)
-this.hide();},d);};n.addEventListener('pointerenter',(e)=>{if(e.pointerType==='touch'||this.disabled||!this.text.trim())
-return;this._hovA=true;clearTimeout(this._openT);clearTimeout(this._closeT);if(this._isWarm())
-this._setOpen(true,true,true);else this._openT=setTimeout(()=>{if(this._hovA)
-this._setOpen(true,true,false);},p);},{signal: e});n.addEventListener('pointerleave',(e)=>{if(e.pointerType!=='touch'){this._hovA=false;r();}},{signal: e});n.addEventListener('pointerdown',()=>{clearTimeout(this._openT);if(this.open)
-this.hide();},{signal: e});n.addEventListener('focusin',(e)=>{const t=e.target instanceof Element?e.target:n;if(this.disabled||!this.text.trim()||!t.matches(':focus-visible'))
-return;this._focA=true;clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(true,true,this._isWarm());},{signal: e});n.addEventListener('focusout',(e)=>{if(i(this)||(e.relatedTarget instanceof Element&&e.relatedTarget.closest('[data-imp-preserve-overlays]')))
-return;this._focA=false;if(!this._hovA&&!this._hovS)
-this.hide();},{signal: e});this.addEventListener('pointerenter',()=>{this._hovS=true;clearTimeout(this._closeT);},{signal: e});this.addEventListener('pointerleave',(e)=>{if(e.pointerType!=='touch'){this._hovS=false;r();}},{signal: e});}
-_place(){this._floatAc?.abort();this._floatAc=null;const e=this._resolveAnchor();u(this,e);if(!e)
-return;const t=this.querySelector(':scope > [data-imp-arrow]')??undefined;s(e,this,{placement: this.placement,offset: t?8:6,flip: true,shift: true,...(t?{arrow: t}:{}),signal: (this._floatAc=new AbortController()).signal});}
-_setOpen(e,t,n=false){if((e&&(this.disabled||!this.text.trim()))||e===this.open)
-return;this._sync=true;this.toggleAttribute('open',e);this._sync=false;if(this._ac){if(e)
-this._activate(n);else this._deactivate();}
-if(t)
-this.dispatchEvent(new CustomEvent('imp-open-change',{detail: {open: e},bubbles: true,composed: true}));}
-_activate(t){if(n&&n!==this)
-n.hide();n=this;this.toggleAttribute('data-warm',t);this._openAc?.abort();const e=(this._openAc=new AbortController());this.hidden=false;topOn(this);this._place();this._sig.set(true);o(()=>(this.open&&!i(this)?(this.hide(),true):false),e.signal);this.ownerDocument.addEventListener('keydown',(e)=>{if(this.open&&!i(this)&&isEsc(e)){e.preventDefault();e.stopImmediatePropagation();this.hide();}},{capture: true,signal: e.signal});}
-_deactivate(){if(n===this){n=null;e=r();}
-this.removeAttribute('data-warm');this._openAc?.abort();this._openAc=null;this._sig.set(false);}}
+export class ImpTooltip extends HTMLElement{static observedAttributes=['text','chord','placement','anchor','open','disabled','arrow'];_ac=null;_trigAc=null;_openAc=null;_floatAc=null;_anchorEl=null;_linked=null;_openT;_closeT;_hovA=false;_hovS=false;_focA=false;_sync=false;_sig=c();get text(){return this.getAttribute('text')??''}set text(v){this.setAttribute('text',v)}get chord(){return this.getAttribute('chord')??''}set chord(v){if(v)this.setAttribute('chord',v);else this.removeAttribute('chord')}get placement(){return this.getAttribute('placement')??'top'}set placement(v){this.setAttribute('placement',v)}get anchor(){return this._anchorEl??this.getAttribute('anchor')}set anchor(v){this._anchorEl=v instanceof HTMLElement?v:null;if(typeof v==='string')this.setAttribute('anchor',v);else if(v===null)this.removeAttribute('anchor');if(this._ac){this._bind();if(this.open)this._place()}}get open(){return this.hasAttribute('open')}set open(v){this._setOpen(Boolean(v),false)}get disabled(){return this.hasAttribute('disabled')}set disabled(v){this.toggleAttribute('disabled',Boolean(v))}get arrow(){return this.getAttribute('arrow')!=='false'}set arrow(v){this.setAttribute('arrow',v?'true':'false')}connectedCallback(){h(this,['anchor','text','chord','placement','disabled','arrow','open']);this._ac?.abort();const e=(this._ac=new AbortController());this.setAttribute('popover','manual');this.setAttribute('role','tooltip');m(this,'tip');this._render();this._sig.set(false);l(this,this._sig,{keepAlive:true,onExited:()=>{if(!this.open){this._floatAc?.abort();this._floatAc=null;t(this)}},signal:e.signal});this._bind();if(this.open){if(!this.disabled&&this.text.trim())this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}connectedMoveCallback(){}disconnectedCallback(){clearTimeout(this._openT);clearTimeout(this._closeT);if(n===this)n=null;this._unlink();this._openAc?.abort();this._floatAc?.abort();this._trigAc?.abort();this._ac?.abort();this._openAc=this._floatAc=this._trigAc=this._ac=null;t(this)}attributeChangedCallback(n,o,v){if(o===v||!this._ac||this._sync)return;if(n==='text'||n==='chord'||n==='arrow'){this._render();if(this.open){if(this.text.trim())this._place();else this.hide()}}else if(n==='anchor'){this._bind();if(this.open)this._place()}else if(n==='placement'&&this.open)this._place();else if(n==='disabled'){if(this.disabled)this.hide();else this._bind()}else if(n==='open'){if(!this.open)this._deactivate();else if(!this.disabled&&this.text.trim())this._activate(false);else{this._sync=true;this.removeAttribute('open');this._sync=false}}}_isWarm(){return(n!==null&&n!==this)||r()-e<=f}show(e){clearTimeout(this._openT);clearTimeout(this._closeT);if(!this.disabled&&this.text.trim())this._setOpen(true,true,Boolean(e?.instant)||this._isWarm())}hide(){clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(false,true)}_resolveAnchor(){if(this._anchorEl?.isConnected)return this._anchorEl;const e=this.getAttribute('anchor')?.trim().replace(/^#/,'');return e?this.ownerDocument.getElementById(e):null}_render(){const[n,t]=[this.ownerDocument,[]];if(this.arrow){const e=n.createElement('span');e.className='imp-tooltip-arrow';e.setAttribute('data-imp-arrow','');e.setAttribute('aria-hidden','true');t.push(e)}const e=n.createElement('span');e.className='imp-tooltip-text';e.textContent=this.text;t.push(e);if(this.chord.trim()){const k=n.createElement('kbd');k.className='imp-tooltip-kbd';k.textContent=a(this.chord.trim());t.push(k)}this.replaceChildren(...t)}_unlink(){const a=this._linked;this._linked=null;if(!a||!this.id)return;const e=(a.getAttribute('aria-describedby')??'').split(/\s+/).filter(t=>t&&t!==this.id);if(e.length)a.setAttribute('aria-describedby',e.join(' '));else a.removeAttribute('aria-describedby')}_bind(){this._trigAc?.abort();this._trigAc=null;this._unlink();this._hovA=this._hovS=this._focA=false;const n=this._resolveAnchor();if(!n)return;this._linked=n;const t=new Set((n.getAttribute('aria-describedby')??'').split(/\s+/).filter(Boolean));t.add(this.id);n.setAttribute('aria-describedby',[...t].join(' '));const e=(this._trigAc=new AbortController()).signal;const r=()=>{clearTimeout(this._openT);clearTimeout(this._closeT);this._closeT=setTimeout(()=>{if(!i(this)&&!this._hovA&&!this._hovS&&!this._focA)this.hide()},d)};n.addEventListener('pointerenter',e=>{if(e.pointerType==='touch'||this.disabled||!this.text.trim())return;this._hovA=true;clearTimeout(this._openT);clearTimeout(this._closeT);if(this._isWarm())this._setOpen(true,true,true);else this._openT=setTimeout(()=>{if(this._hovA)this._setOpen(true,true,false)},p)},{signal:e});n.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch'){this._hovA=false;r()}},{signal:e});n.addEventListener('pointerdown',()=>{clearTimeout(this._openT);if(this.open)this.hide()},{signal:e});n.addEventListener('focusin',e=>{const t=e.target instanceof Element?e.target:n;if(this.disabled||!this.text.trim()||!t.matches(':focus-visible'))return;this._focA=true;clearTimeout(this._openT);clearTimeout(this._closeT);this._setOpen(true,true,this._isWarm())},{signal:e});n.addEventListener('focusout',e=>{if(i(this)||(e.relatedTarget instanceof Element&&e.relatedTarget.closest('[data-imp-preserve-overlays]')))return;this._focA=false;if(!this._hovA&&!this._hovS)this.hide()},{signal:e});this.addEventListener('pointerenter',()=>{this._hovS=true;clearTimeout(this._closeT)},{signal:e});this.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch'){this._hovS=false;r()}},{signal:e})}_place(){this._floatAc?.abort();this._floatAc=null;const e=this._resolveAnchor();u(this,e);if(!e)return;const t=this.querySelector(':scope > [data-imp-arrow]')??undefined;s(e,this,{placement:this.placement,offset:t?8:6,flip:true,shift:true,...(t?{arrow:t}:{}),signal:(this._floatAc=new AbortController()).signal})}_setOpen(e,t,n=false){if((e&&(this.disabled||!this.text.trim()))||e===this.open)return;this._sync=true;this.toggleAttribute('open',e);this._sync=false;if(this._ac){if(e)this._activate(n);else this._deactivate()}if(t)this.dispatchEvent(new CustomEvent('imp-open-change',{detail:{open:e},bubbles:true,composed:true}))}_activate(t){if(n&&n!==this)n.hide();n=this;this.toggleAttribute('data-warm',t);this._openAc?.abort();const e=(this._openAc=new AbortController());this.hidden=false;topOn(this);this._place();this._sig.set(true);o(()=>(this.open&&!i(this)?(this.hide(),true):false),e.signal);this.ownerDocument.addEventListener('keydown',e=>{if(this.open&&!i(this)&&isEsc(e)){e.preventDefault();e.stopImmediatePropagation();this.hide()}},{capture:true,signal:e.signal})}_deactivate(){if(n===this){n=null;e=r()}this.removeAttribute('data-warm');this._openAc?.abort();this._openAc=null;this._sig.set(false)}}
 if(typeof customElements!=='undefined'&&!customElements.get('imp-tooltip'))
 customElements.define('imp-tooltip',ImpTooltip);
 export{p as TOOLTIP_COLD_DELAY_MS,g as resetTooltipHandoff};

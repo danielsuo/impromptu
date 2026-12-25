@@ -159,11 +159,11 @@ fn build_supervisor(
 #[test]
 fn pure_planner_enforces_disjoint_locks_wip_cap_and_deps() {
     let store = open_memory_store_with_swarm();
-    put_task(&store, "t-ui-1", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t-ui-1", "todo", 1, &["scope:ui"], json!({}));
     put_task(&store, "t-ui-2", "todo", 1, &[], json!({ "file_scopes": ["ui/src/**"] }));
-    put_task(&store, "t-demo", "todo", 2, &["impromptu_demo_tools"], json!({}));
-    put_task(&store, "t-host", "todo", 3, &["host"], json!({}));
-    put_task(&store, "t-dep", "todo", 0, &["core"], json!({}));
+    put_task(&store, "t-demo", "todo", 2, &["scope:impromptu_demo_tools"], json!({}));
+    put_task(&store, "t-host", "todo", 3, &["scope:host"], json!({}));
+    put_task(&store, "t-dep", "todo", 0, &["scope:core"], json!({}));
 
     // Block t-dep on t-host via depends_on.
     store
@@ -237,10 +237,10 @@ async fn dispatcher_serializes_locks_caps_wip_and_spawns_isolated_dev_sandbox() 
     let store = open_memory_store_with_path_locks();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
-    put_task(&store, "t1", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t1", "todo", 1, &["scope:ui"], json!({}));
     put_task(&store, "t2", "todo", 1, &[], json!({ "file_scopes": ["ui/widgets/**"] }));
-    put_task(&store, "t3", "todo", 2, &["impromptu_demo_tools"], json!({}));
-    put_task(&store, "t4", "todo", 3, &["host"], json!({}));
+    put_task(&store, "t3", "todo", 2, &["scope:impromptu_demo_tools"], json!({}));
+    put_task(&store, "t4", "todo", 3, &["scope:host"], json!({}));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -293,7 +293,7 @@ async fn canary_promotion_gates_done_releases_lock_and_unblocks_overlapping_task
     let store = open_memory_store_with_swarm();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
-    put_task(&store, "t-ui-a", "todo", 1, &["ui"], json!({ "required_approvals": 1 }));
+    put_task(&store, "t-ui-a", "todo", 1, &["scope:ui"], json!({ "required_approvals": 1 }));
     put_task(&store, "t-ui-b", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
 
     let cfg = TaskDispatchConfig {
@@ -373,7 +373,7 @@ async fn stale_worker_exit_retries_once_then_parks() {
     let store = open_memory_store_with_swarm();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
-    put_task(&store, "t-crash", "todo", 1, &["core"], json!({}));
+    put_task(&store, "t-crash", "todo", 1, &["scope:core"], json!({}));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -761,7 +761,7 @@ async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
     let store = open_memory_store_with_swarm();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
-    put_task(&store, "t1", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t1", "todo", 1, &["scope:ui"], json!({}));
     let cfg = TaskDispatchConfig {
         enabled: true,
         max_concurrent_tasks: 2,
@@ -797,9 +797,9 @@ async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
         )
         .unwrap();
 
-    // 3. Add overlapping t2 (`ui`): dispatcher must NOT deadlock on leftover `lock-t1`; it must
-    //    GC `lock-t1` and immediately dispatch `t2`!
-    put_task(&store, "t2", "todo", 2, &["ui"], json!({}));
+    // 3. Add overlapping t2 (`scope:ui`): dispatcher must NOT deadlock on leftover `lock-t1`; it
+    //    must GC `lock-t1` and immediately dispatch `t2`!
+    put_task(&store, "t2", "todo", 2, &["scope:ui"], json!({}));
     let r2 = dispatcher.run_once().await.unwrap();
     assert_eq!(r2.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(), vec!["t2"]);
     assert!(r2.deferred_lock_conflicts.is_empty());
@@ -850,8 +850,8 @@ async fn external_pause_override_node_opens_circuit_breaker_and_halts_dispatch()
     let store = open_memory_store_with_swarm();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
-    put_task(&store, "t-todo", "todo", 1, &["ui"], json!({}));
-    put_task(&store, "t-approved", "approved", 0, &["host"], json!({}));
+    put_task(&store, "t-todo", "todo", 1, &["scope:ui"], json!({}));
+    put_task(&store, "t-approved", "approved", 0, &["scope:host"], json!({}));
 
     let pause_id =
         format_state_node_id("human:owner", impromptu_swarm::STATE_TASK_DISPATCH_PAUSE).unwrap();
@@ -975,7 +975,7 @@ async fn reset_circuit_is_one_shot_respects_active_pause_and_claim_clears_stale_
         "t-stale-meta",
         "todo",
         1,
-        &["ui"],
+        &["scope:ui"],
         json!({
             "circuit_open": true,
             "parked_reason": "max child agents (8)",
@@ -1072,7 +1072,7 @@ async fn reset_circuit_is_one_shot_respects_active_pause_and_claim_clears_stale_
     assert!(claimed.body.get("consecutive_failures").is_none());
 
     // Leaving the same reset_circuit node untouched must NOT clear a later internal trip.
-    put_task(&store, "t-after-retrip", "todo", 1, &["host"], json!({}));
+    put_task(&store, "t-after-retrip", "todo", 1, &["scope:host"], json!({}));
     let mut retripped = after_reset;
     retripped.circuit_open = true;
     retripped.circuit_opened_by_external_pause = false;
@@ -1576,7 +1576,7 @@ async fn claim_precondition_failed_preserves_concurrent_claim_lock_and_status() 
                                 tags: vec![
                                     "task".into(),
                                     "status:in_progress".into(),
-                                    "core".into(),
+                                    "scope:core".into(),
                                 ],
                                 owner: "human:owner".into(),
                                 body: json!({
@@ -1613,13 +1613,13 @@ async fn claim_precondition_failed_preserves_concurrent_claim_lock_and_status() 
 
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
-    put_task(&store, "t-first", "todo", 0, &["ui"], json!({}));
+    put_task(&store, "t-first", "todo", 0, &["scope:ui"], json!({}));
     store
         .node_put(
             &Caller::new("human:owner"),
             NodePutReq {
                 id: Some("t-race".into()),
-                tags: vec!["task".into(), "status:todo".into(), "core".into()],
+                tags: vec!["task".into(), "status:todo".into(), "scope:core".into()],
                 body: json!({ "title": "Task t-race", "status": "todo", "priority": 1 }),
                 expected_version: None,
             },
@@ -1722,7 +1722,7 @@ async fn claim_precondition_failed_preserves_concurrent_claim_lock_and_status() 
                         &Caller::new("human:owner"),
                         NodePutReq {
                             id: Some("t-cas-only".into()),
-                            tags: vec!["task".into(), "status:todo".into(), "host".into()],
+                            tags: vec!["task".into(), "status:todo".into(), "scope:host".into()],
                             body: json!({
                                 "title": "Task t-cas-only (edited)",
                                 "status": "todo",
@@ -1744,13 +1744,13 @@ async fn claim_precondition_failed_preserves_concurrent_claim_lock_and_status() 
     }
 
     let store2 = open_memory_store_with_swarm();
-    put_task(&store2, "t-trigger", "todo", 0, &["ui"], json!({}));
+    put_task(&store2, "t-trigger", "todo", 0, &["scope:ui"], json!({}));
     store2
         .node_put(
             &Caller::new("human:owner"),
             NodePutReq {
                 id: Some("t-cas-only".into()),
-                tags: vec!["task".into(), "status:todo".into(), "host".into()],
+                tags: vec!["task".into(), "status:todo".into(), "scope:host".into()],
                 body: json!({ "title": "Task t-cas-only", "status": "todo", "priority": 1 }),
                 expected_version: None,
             },
@@ -1814,8 +1814,8 @@ async fn inproc_worker_idle_without_handoff_exits_and_reclaims_wip_slot() {
     let src_dir = root.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
     let store = open_memory_store_with_swarm();
-    put_task(&store, "t-stall", "todo", 0, &["ui"], json!({ "required_approvals": 1 }));
-    put_task(&store, "t-next", "todo", 1, &["core"], json!({ "required_approvals": 1 }));
+    put_task(&store, "t-stall", "todo", 0, &["scope:ui"], json!({ "required_approvals": 1 }));
+    put_task(&store, "t-next", "todo", 1, &["scope:core"], json!({ "required_approvals": 1 }));
 
     let model = Arc::new(MockModel::static_reply(
         "finished turn without transitioning task out of in_progress",
@@ -2445,10 +2445,14 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
     use std::collections::BTreeMap;
 
     let store = open_memory_store_with_swarm();
-    // Seed tasks using `channel:gpu` tag (no `body.channel`), `cuda` topic tag, and reserved tags
-    // (`standing`, `role:lead`) that must NOT leak onto the spawned ephemeral worker.
+    // Seed tasks using `channel:gpu` tag (no `body.channel`), typed `scope:cuda-*` affinity tags,
+    // freeform `cuda` topic tag (still honored by explicit `model_by_tag` but never copied onto
+    // the worker), and reserved tags (`standing`, `role:lead`) that must NOT leak.
     let human = Caller::human("alice").unwrap();
-    for (id, prio, scope) in [("t-gpu-1", 0, "g1.rs"), ("t-gpu-2", 1, "g2.rs")] {
+    for (id, prio, scope, scope_tag) in [
+        ("t-gpu-1", 0, "g1.rs", "scope:cuda-1"),
+        ("t-gpu-2", 1, "g2.rs", "scope:cuda-2"),
+    ] {
         store
             .node_put(
                 &human,
@@ -2458,6 +2462,7 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
                         "task".into(),
                         "status:todo".into(),
                         "channel:gpu".into(),
+                        scope_tag.into(),
                         "cuda".into(),
                         "standing".into(),
                         "no-page-out".into(),
@@ -2484,12 +2489,20 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
             HostSpec { id: "host-a".into(), uri: "mock://host-a".into(), max_active: Some(1) },
             HostSpec { id: "host-b".into(), uri: "mock://host-b".into(), max_active: Some(1) },
         ],
-        affinity: vec![HostAffinity {
-            channel: Some("gpu".into()),
-            tag: Some("cuda".into()),
-            model: Some("model-gpu".into()),
-            hosts: vec!["host-a".into()],
-        }],
+        affinity: vec![
+            HostAffinity {
+                channel: Some("gpu".into()),
+                tag: Some("scope:cuda-1".into()),
+                model: Some("model-gpu".into()),
+                hosts: vec!["host-a".into()],
+            },
+            HostAffinity {
+                channel: Some("gpu".into()),
+                tag: Some("scope:cuda-2".into()),
+                model: Some("model-gpu".into()),
+                hosts: vec!["host-a".into()],
+            },
+        ],
     })
     .unwrap();
 
@@ -2528,7 +2541,8 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
     assert!(spawned[0].target.starts_with("mock://host-a/"), "target={}", spawned[0].target);
     assert_eq!(spawned[0].model.as_deref(), Some("model-gpu"));
     assert_eq!(spawned[0].channel.as_deref(), Some("gpu"));
-    assert!(spawned[0].tags.contains(&"cuda".to_string()));
+    assert!(spawned[0].tags.contains(&"scope:cuda-1".to_string()));
+    assert!(!spawned[0].tags.contains(&"cuda".to_string()));
     assert!(spawned[0].tags.contains(&"ephemeral_for:t-gpu-1".to_string()));
     assert!(!spawned[0].tags.contains(&"standing".to_string()));
     assert!(!spawned[0].tags.contains(&"no-page-out".to_string()));
@@ -2989,7 +3003,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     put_task(&store, "t-rev", "in_review", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-1", "todo", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-2", "todo", 1, &["scope:viewport"], json!({}));
-    put_task(&store, "t-ui-1", "todo", 2, &["ui"], json!({}));
+    put_task(&store, "t-ui-1", "todo", 2, &["scope:ui"], json!({}));
     put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
     put_task(&store, "t-vp-3", "todo", 3, &["scope:viewport"], json!({}));
 
@@ -3087,7 +3101,7 @@ async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scope
 
     put_task(&store, "t-rev", "in_review", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-1", "todo", 0, &["scope:viewport"], json!({}));
-    put_task(&store, "t-ui-1", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t-ui-1", "todo", 1, &["scope:ui"], json!({}));
     put_task(&store, "t-ui-2", "todo", 2, &[], json!({ "file_scopes": ["ui/src/**"] }));
 
     let cfg = TaskDispatchConfig {
@@ -3148,11 +3162,11 @@ fn isolated_planner_hard_blocks_exclusive_and_missing_or_invalid_mode_locks() {
     // `mode: "bogus"` lock node and verify `plan_dispatch_cycle` fails closed to Exclusive.
     let store = in_memory_store();
     put_task(&store, "t-vp", "todo", 0, &["scope:viewport"], json!({}));
-    put_task(&store, "t-ui", "todo", 0, &["ui"], json!({}));
+    put_task(&store, "t-ui", "todo", 0, &["scope:ui"], json!({}));
     put_task(&store, "t-shell", "todo", 0, &[], json!({ "file_scopes": ["plugins/shell/**"] }));
-    put_task(&store, "t-host", "todo", 1, &["host"], json!({}));
+    put_task(&store, "t-host", "todo", 1, &["scope:host"], json!({}));
     put_task(&store, "t-docs", "todo", 2, &[], json!({ "file_scopes": ["docs/**"] }));
-    put_task(&store, "t-core", "todo", 3, &["core"], json!({}));
+    put_task(&store, "t-core", "todo", 3, &["scope:core"], json!({}));
 
     let caller = Caller::new("other");
     let lock_specs = [
@@ -4586,8 +4600,8 @@ async fn dispatch_disambiguates_preexisting_workspaces_without_failure_or_clobbe
     // Also keep a clean dev-task-8-a1 to prove legacy-name GC never deletes a collided clean ws.
     let pre_t8_a1 = precreate("dev-task-8-a1").await;
 
-    put_task(&store, "task-7", "todo", 0, &["ui"], json!({}));
-    put_task(&store, "task-8", "todo", 1, &["store"], json!({}));
+    put_task(&store, "task-7", "todo", 0, &["scope:ui"], json!({}));
+    put_task(&store, "task-8", "todo", 1, &["scope:plugins/store"], json!({}));
     let cfg = TaskDispatchConfig {
         enabled: true,
         max_concurrent_tasks: 4,
@@ -4767,8 +4781,8 @@ async fn dispatch_disambiguates_prefixed_backend_collision_for_long_task_id_and_
     spawn.handle().sync_context(&ctx);
 
     let long_id = format!("task-{}", "very-long-segment-".repeat(5));
-    put_task(&store, &long_id, "todo", 0, &["ui"], json!({}));
-    put_task(&store, "t-perm", "todo", 1, &["store"], json!({}));
+    put_task(&store, &long_id, "todo", 0, &["scope:ui"], json!({}));
+    put_task(&store, "t-perm", "todo", 1, &["scope:plugins/store"], json!({}));
     put_task(&store, "t-branch", "todo", 2, &[], json!({ "file_scopes": ["branch.rs"] }));
     put_task(&store, "t-post", "todo", 3, &[], json!({ "file_scopes": ["post.rs"] }));
 
@@ -5038,7 +5052,7 @@ worker_target_scheme = "mock"
 
 
 #[test]
-fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
+fn extract_task_file_scopes_uses_only_explicit_fields_and_typed_scope_tags() {
     use impromptu_swarm::task_dispatch::extract_task_file_scopes_in_repo;
 
     let sorted = |mut v: Vec<String>| {
@@ -5047,23 +5061,52 @@ fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
     };
 
     let store = in_memory_store();
-    put_task(&store, "t-wb", "todo", 1, &["swarm", "workbench", "ui"], json!({}));
+    put_task(
+        &store,
+        "t-wb",
+        "todo",
+        1,
+        &["scope:plugins/swarm", "scope:plugins/workbench", "scope:ui", "docs", "verifiers"],
+        json!({}),
+    );
     let wb = store.node_get("t-wb").unwrap().unwrap();
     assert_eq!(
         sorted(extract_task_file_scopes(&wb)),
         vec!["plugins/swarm/**", "plugins/workbench/**", "ui/**"]
     );
 
-    put_task(&store, "t-fw", "todo", 1, &["flywheel", "verifiers"], json!({}));
-    let fw = store.node_get("t-fw").unwrap().unwrap();
-    assert_eq!(sorted(extract_task_file_scopes(&fw)), vec!["plugins/flywheel/**", "verifiers/**"]);
+    put_task(
+        &store,
+        "t-body",
+        "todo",
+        1,
+        &["flywheel", "ui", "swarm"],
+        json!({
+            "paths": ["plugins/flywheel/**"],
+            "scopes": "eval, plugins/registry.toml",
+            "component": "verifiers",
+        }),
+    );
+    let body_node = store.node_get("t-body").unwrap().unwrap();
+    assert_eq!(
+        sorted(extract_task_file_scopes(&body_node)),
+        vec!["eval/**", "plugins/flywheel/**", "plugins/registry.toml", "verifiers/**"]
+    );
 
     put_task(
         &store,
         "t-misc",
         "todo",
         1,
-        &["plugins/workbench", "plugins/registry.toml", "skills", "docs", "eval"],
+        &[
+            "scope:plugins/workbench",
+            "scope:plugins/registry.toml",
+            "scope:skills",
+            "scope:docs",
+            "scope:eval",
+            "scope:viewport",
+            "scope:../escape",
+        ],
         json!({}),
     );
     let misc = store.node_get("t-misc").unwrap().unwrap();
@@ -5073,17 +5116,18 @@ fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
             "docs/**",
             "eval/**",
             "plugins/registry.toml",
-            "plugins/skills/**",
             "plugins/workbench/**",
             "skills/**",
+            "viewport",
         ]
     );
 
-    put_task(&store, "t-unscoped", "todo", 1, &["velocity", "p0"], json!({}));
+    put_task(&store, "t-unscoped", "todo", 1, &["velocity", "p0", "ui", "plugins/swarm"], json!({}));
     let unscoped = store.node_get("t-unscoped").unwrap().unwrap();
     assert_eq!(extract_task_file_scopes(&unscoped), vec!["**"]);
 
-    // Dynamic OSS-pure discovery under a repo root with a downstream stack layer (`vendor/`).
+    // Even when matching repo and downstream stack-layer directories exist, bare freeform tags
+    // never synthesize file-lock scopes in `extract_task_file_scopes_in_repo` or planning.
     let repo = TempDir::new().unwrap();
     for rel in [
         "plugins/swarm",
@@ -5116,19 +5160,8 @@ fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
         json!({}),
     );
     let dyn_node = store.node_get("t-dyn").unwrap().unwrap();
-    assert_eq!(
-        sorted(extract_task_file_scopes_in_repo(&dyn_node, Some(repo.path()))),
-        vec![
-            "plugins/custom_plug/**",
-            "plugins/swarm/**",
-            "vendor/deploy/**",
-            "vendor/plugins/chat_bridge/**",
-            "vendor/plugins/swarm/**",
-            "vendor/swarm/**",
-        ]
-    );
+    assert_eq!(extract_task_file_scopes_in_repo(&dyn_node, Some(repo.path())), vec!["**"]);
 
-    // plan_dispatch_cycle feeds dev_workspace.source_cwd into dynamic scope extraction.
     let cfg = TaskDispatchConfig {
         enabled: true,
         dev_workspace: Some(SpawnWorkspace {
@@ -5149,8 +5182,7 @@ fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
         &DispatchLedger::default(),
     );
     assert_eq!(plan.dispatches.len(), 1);
-    assert!(plan.dispatches[0].scopes.contains(&"vendor/deploy/**".to_string()));
-    assert!(plan.dispatches[0].scopes.contains(&"plugins/custom_plug/**".to_string()));
+    assert_eq!(plan.dispatches[0].scopes, vec!["**"]);
 }
 
 #[test]
@@ -5207,10 +5239,10 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
     // Undispatched task already in `blocked` must never trigger cleanup.
-    put_task(&store, "t-never", "blocked", 1, &["docs"], json!({}));
-    put_task(&store, "t-block", "todo", 1, &["ui"], json!({}));
-    put_task(&store, "t-cancel", "todo", 1, &["store"], json!({}));
-    put_task(&store, "t-ok", "todo", 1, &["tape"], json!({ "required_approvals": 0 }));
+    put_task(&store, "t-never", "blocked", 1, &["scope:docs"], json!({}));
+    put_task(&store, "t-block", "todo", 1, &["scope:ui"], json!({}));
+    put_task(&store, "t-cancel", "todo", 1, &["scope:plugins/store"], json!({}));
+    put_task(&store, "t-ok", "todo", 1, &["scope:plugins/tape"], json!({ "required_approvals": 0 }));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -5235,9 +5267,9 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
     assert!(read_lines().is_empty(), "active dispatches must not trigger stage_cleanup_cmd");
 
     // Move t-block -> blocked, t-cancel -> cancelled, t-ok -> approved (promotes to done).
-    put_task(&store, "t-block", "blocked", 1, &["ui"], json!({}));
-    put_task(&store, "t-cancel", "cancelled", 1, &["store"], json!({}));
-    put_task(&store, "t-ok", "approved", 1, &["tape"], json!({ "required_approvals": 0 }));
+    put_task(&store, "t-block", "blocked", 1, &["scope:ui"], json!({}));
+    put_task(&store, "t-cancel", "cancelled", 1, &["scope:plugins/store"], json!({}));
+    put_task(&store, "t-ok", "approved", 1, &["scope:plugins/tape"], json!({ "required_approvals": 0 }));
 
     let r2 = dispatcher.run_once().await.unwrap();
     assert_eq!(r2.promoted, vec!["t-ok"]);
@@ -5255,14 +5287,14 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
     assert_eq!(read_lines().len(), 2, "stage_cleanup_cmd must be once per abandonment");
 
     // Requeueing t-block -> todo -> dispatched -> blocked again triggers cleanup a second time.
-    put_task(&store, "t-block", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t-block", "todo", 1, &["scope:ui"], json!({}));
     let r_re = dispatcher.run_once().await.unwrap();
     assert_eq!(
         r_re.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
         vec!["t-block"]
     );
     assert_eq!(read_lines().len(), 2);
-    put_task(&store, "t-block", "blocked", 1, &["ui"], json!({}));
+    put_task(&store, "t-block", "blocked", 1, &["scope:ui"], json!({}));
     let _ = dispatcher.run_once().await.unwrap();
     assert_eq!(read_lines().len(), 3);
     assert_eq!(read_lines()[2], "env=t-block args=reset-dev --if-task t-block --json");
@@ -6049,6 +6081,10 @@ fn m1_3_leaf_only_selector_ancestor_deps_and_review_gate_container_skip() {
             backend: Some("tempdir".into()),
             ..Default::default()
         }),
+        dispatch: SwarmDispatchSelector {
+            channel: Some("swarm".into()),
+            ..SwarmDispatchSelector::default()
+        },
         ..TaskDispatchConfig::default()
     };
 
@@ -6058,10 +6094,29 @@ fn m1_3_leaf_only_selector_ancestor_deps_and_review_gate_container_skip() {
     let mut all_edges = store.edge_list_kind(None, None, Some(EDGE_KIND_SUBTASK_OF)).unwrap();
     all_edges.extend(store.edge_list_kind(None, None, Some(EDGE_KIND_DEPENDS_ON)).unwrap());
 
-    // While `t-prereq` is incomplete:
+    // Without a `[swarm.dispatch]` selector, freeform `personal`/`cos` tags are inert, so
+    // `t-personal` and `t-cos` dispatch while `manual`, `status:needs_decision`, and containers do
+    // not.
+    let cfg_unfiltered =
+        TaskDispatchConfig { dispatch: SwarmDispatchSelector::default(), ..cfg.clone() };
+    let plan_unfiltered = plan_dispatch_cycle(
+        now_ms,
+        &cfg_unfiltered,
+        &all_nodes,
+        &impromptu_swarm::path_locks::LockIndex::default(),
+        &all_edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let unfiltered_ids: Vec<&str> =
+        plan_unfiltered.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(unfiltered_ids, vec!["t-personal", "t-cos"]);
+    assert_eq!(plan_unfiltered.deferred_blocked, vec!["t-leaf".to_string()]);
+
+    // With explicit `channel = "swarm"` while `t-prereq` is incomplete:
     // - `t-epic` (container) is skipped completely (neither dispatched nor listed as blocked leaf)
     // - `t-leaf` inherits `t-epic`'s `depends_on t-prereq` so it's deferred_blocked
-    // - `t-personal`, `t-cos`, `t-cos-manual`, `t-needs-decision` are all excluded!
+    // - `main`-channel `t-personal`, `t-cos`, `t-cos-manual`, `t-needs-decision` are excluded!
     let plan1 = plan_dispatch_cycle(
         now_ms,
         &cfg,
@@ -6109,9 +6164,9 @@ fn m1_3_leaf_only_selector_ancestor_deps_and_review_gate_container_skip() {
     let ids2: Vec<&str> = plan2.dispatches.iter().map(|d| d.task_id.as_str()).collect();
     assert_eq!(ids2, vec!["t-leaf"]);
 
-    // Explicit `[swarm.dispatch]` selector opts in matching `cos` task without `manual`,
-    // while keeping `t-cos-manual`, `t-personal` (missing `exec:swarm`), `t-needs-decision`,
-    // and `t-epic` (container) excluded.
+    // Explicit `[swarm.dispatch]` selector filters `main` to typed `exec:swarm` without `manual`,
+    // keeping `t-cos-manual`, `t-personal` (missing `exec:swarm`), `t-needs-decision`,
+    // `t-leaf` (channel `swarm`), and `t-epic` (container) excluded.
     let mut cfg_sel = cfg.clone();
     cfg_sel.dispatch = SwarmDispatchSelector {
         channels: vec!["main".into()],
@@ -6898,7 +6953,7 @@ async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures
         "t-retry",
         "todo",
         1,
-        &["ui"],
+        &["scope:ui"],
         json!({
             "title": "Retried task",
             "circuit_reset_at_ms": 10_000,
@@ -6908,7 +6963,7 @@ async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures
         }),
     );
     // 2. `t-no-reset`: parked only in ledger without `circuit_reset_at_ms` -> must stay parked.
-    put_task(&store, "t-no-reset", "todo", 1, &["store"], json!({ "title": "Veto parked" }));
+    put_task(&store, "t-no-reset", "todo", 1, &["scope:plugins/store"], json!({ "title": "Veto parked" }));
     // 3. `t-pre-reset`: carries a pre-existing `circuit_reset_at_ms = 5_000` with NO prior ledger
     //    entry, then gets vetoed twice -> stale 5_000 must NOT wipe the new failure/park.
     put_task(
@@ -6916,7 +6971,7 @@ async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures
         "t-pre-reset",
         "todo",
         1,
-        &["core"],
+        &["scope:core"],
         json!({ "title": "Pre-reset vetoed", "circuit_reset_at_ms": 5_000 }),
     );
 
@@ -7030,7 +7085,7 @@ async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures
             &human,
             NodePutReq {
                 id: Some("t-pre-reset".into()),
-                tags: vec!["task".into(), "status:todo".into(), "priority:1".into(), "core".into()],
+                tags: vec!["task".into(), "status:todo".into(), "priority:1".into(), "scope:core".into()],
                 body: json!({ "title": "Pre-reset vetoed", "status": "todo", "priority": 1, "circuit_reset_at_ms": 5_001 }),
                 expected_version: None,
             },
@@ -7052,7 +7107,7 @@ fn plan_dispatch_cycle_skips_todo_and_redispatch_with_live_claim_worker() {
         "t-live-body",
         "todo",
         1,
-        &["ui"],
+        &["scope:ui"],
         json!({ "title": "Live dispatched_worker", "dispatched_worker": "worker-t-live-body" }),
     );
     put_task(
@@ -7060,10 +7115,10 @@ fn plan_dispatch_cycle_skips_todo_and_redispatch_with_live_claim_worker() {
         "t-live-slot",
         "in_progress",
         1,
-        &["store"],
+        &["scope:plugins/store"],
         json!({ "title": "Live claim slot", "auto_dispatched": true, "needs_redispatch": true }),
     );
-    put_task(&store, "t-free", "todo", 1, &["swarm"], json!({ "title": "Ready task" }));
+    put_task(&store, "t-free", "todo", 1, &["scope:plugins/swarm"], json!({ "title": "Ready task" }));
 
     let mut ledger = DispatchLedger::default();
     let mut slot_rec = TaskDispatchRecord::default();
@@ -7130,7 +7185,7 @@ async fn operator_retry_and_direct_todo_unpark_circuit_and_stopped_tasks_then_re
     let human = Caller::human("owner").unwrap();
     let tasks_cfg = TasksConfig::default();
 
-    put_task(&store, "t-ui-retry", "todo", 1, &["ui"], json!({ "title": "UI Retry task" }));
+    put_task(&store, "t-ui-retry", "todo", 1, &["scope:ui"], json!({ "title": "UI Retry task" }));
 
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -7407,7 +7462,7 @@ async fn operator_retry_and_direct_todo_unpark_circuit_and_stopped_tasks_then_re
 
     // 5. Non-tripping retry backoff (`consecutive_failures = 1`, `next_retry_at_ms` 120s in the
     //    future) stays held on automatic sweep, then dispatches immediately on operator Retry.
-    put_task(&store, "t-backoff", "todo", 1, &["core"], json!({ "title": "Backoff retry" }));
+    put_task(&store, "t-backoff", "todo", 1, &["scope:core"], json!({ "title": "Backoff retry" }));
     let mut b_ledger = disp.load_ledger().unwrap();
     b_ledger.tasks.insert(
         "t-backoff".into(),
@@ -8737,4 +8792,214 @@ async fn legacy_megabyte_dispatch_ledger_migrates_idempotently_bounds_history_an
     assert_eq!(post_stale.tasks["task-0001"].last_unpark_epoch, 9);
     assert_eq!(post_stale.tasks["task-0050"].dispatch_attempts, 99, "stale migrator must not clobber task-0050");
     assert_eq!(post_stale.tasks["task-0050"].last_worker.as_deref(), Some("agent:worker-live"));
+}
+
+#[test]
+fn typed_tags_only_freeform_tags_never_block_or_alter_dispatch_and_selector_validates() {
+    use impromptu_swarm::edges::EDGE_KIND_SUBTASK_OF;
+    use impromptu_swarm::task_dispatch::{SwarmDispatchSelector, SwarmDispatchTagSelector};
+
+    let freeform_tags = [
+        "personal",
+        "cos",
+        "brief",
+        "urgent",
+        "p0",
+        "interactive",
+        "stalled",
+        "escalated",
+        "needs_decision",
+        "ui",
+        "swarm",
+        "docs",
+        "skills",
+    ];
+    let store = open_memory_store_with_swarm();
+    put_task(&store, "t-untagged", "todo", 2, &[], json!({ "created_ms": 1 }));
+    put_task(&store, "t-freeform", "todo", 2, &freeform_tags, json!({ "created_ms": 2 }));
+    put_task(&store, "t-cos-ch", "todo", 2, &["personal"], json!({ "channel": "cos", "created_ms": 3 }));
+    // Structural & explicit lifecycle holds remain excluded.
+    put_task(&store, "t-nd-status", "needs_decision", 0, &[], json!({ "created_ms": 4 }));
+    put_task(&store, "t-manual", "todo", 0, &["manual"], json!({ "created_ms": 5 }));
+    put_task(&store, "t-parked", "todo", 0, &["parked"], json!({ "created_ms": 6 }));
+    put_task(&store, "t-circuit", "todo", 0, &["circuit-open"], json!({ "created_ms": 7 }));
+    put_task(&store, "t-superseded", "todo", 0, &["superseded"], json!({ "created_ms": 8 }));
+    put_task(&store, "t-pm", "todo", 0, &[], json!({ "owner": "agent:pm-epic", "created_ms": 9 }));
+    put_task(&store, "t-parent", "todo", 0, &["task:container"], json!({ "created_ms": 10 }));
+    put_task(&store, "t-child", "todo", 2, &["manual"], json!({ "created_ms": 11 }));
+    store
+        .commit_as(
+            &Caller::new("lead"),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:lead".into(),
+                src: "t-child".into(),
+                dst: Handle::Node("t-parent".into()),
+                kind: Some(EDGE_KIND_SUBTASK_OF.into()),
+            }],
+        )
+        .unwrap();
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 16,
+        dev_workspace: Some(SpawnWorkspace { backend: Some("tempdir".into()), ..Default::default() }),
+        ..TaskDispatchConfig::default()
+    };
+    let nodes = store
+        .node_query(impromptu_store::NodeQuery { tags: vec!["task".into()], ..Default::default() })
+        .unwrap();
+    let edges = store.edge_list_kind(None, None, Some(EDGE_KIND_SUBTASK_OF)).unwrap();
+    let plan = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        &nodes,
+        &LockIndex::default(),
+        &edges,
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    let ids: Vec<&str> = plan.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(ids, vec!["t-untagged", "t-freeform", "t-cos-ch"]);
+    for d in &plan.dispatches {
+        assert_eq!(d.scopes, vec!["**"], "task {} scopes must match untagged", d.task_id);
+        assert_eq!(d.model, plan.dispatches[0].model);
+        assert_eq!(d.role, plan.dispatches[0].role);
+    }
+
+    // Explicit `[swarm.dispatch]` channel and typed `namespace:value` / `namespace:` selectors pass.
+    let valid_sel = SwarmDispatchSelector {
+        channel: Some("cos".into()),
+        channels: vec!["imp::flywheel".into()],
+        tags: SwarmDispatchTagSelector {
+            all: vec!["exec:swarm".into()],
+            any: vec!["channel:cos".into(), "scope:plugins/swarm".into()],
+            none: vec!["exec:hold".into()],
+            prefix: vec!["scope:".into(), "channel:imp::".into()],
+        },
+    };
+    assert!(valid_sel.validate().is_ok(), "{:?}", valid_sel.validate());
+
+    // Bare freeform or malformed tags in `[swarm.dispatch.tags]` fail closed with guidance,
+    // including through `TaskDispatchConfig::validate()` and TOML loading.
+    for bad in [
+        SwarmDispatchTagSelector { all: vec!["personal".into()], ..Default::default() },
+        SwarmDispatchTagSelector { any: vec!["cos".into()], ..Default::default() },
+        SwarmDispatchTagSelector { none: vec!["urgent".into()], ..Default::default() },
+        SwarmDispatchTagSelector { any: vec!["exec:".into()], ..Default::default() },
+        SwarmDispatchTagSelector { any: vec![":swarm".into()], ..Default::default() },
+        SwarmDispatchTagSelector { any: vec!["exec:bad val".into()], ..Default::default() },
+        SwarmDispatchTagSelector { any: vec!["http://example".into()], ..Default::default() },
+        SwarmDispatchTagSelector { prefix: vec!["ui".into()], ..Default::default() },
+        SwarmDispatchTagSelector { prefix: vec![":foo".into()], ..Default::default() },
+    ] {
+        let mut bad_cfg = TaskDispatchConfig::default();
+        bad_cfg.dispatch.tags = bad.clone();
+        let err = bad_cfg.validate().expect_err(&format!("expected error for {bad:?}"));
+        assert!(err.contains("swarm.dispatch.tags"), "err={err}");
+        assert!(err.contains("exec:") || err.contains("exec:swarm"), "err={err}");
+        assert!(err.contains("scope:"), "err={err}");
+    }
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("bad.toml");
+    std::fs::write(
+        &cfg_path,
+        "[swarm.task_dispatch]\nenabled = true\n[swarm.dispatch.tags]\nany = [\"personal\"]\n",
+    )
+    .unwrap();
+    let toml_err = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap_err();
+    assert!(toml_err.contains("namespace:value") && toml_err.contains("exec:swarm"), "{toml_err}");
+}
+
+#[tokio::test]
+async fn typed_tags_only_scope_locking_and_worker_actor_forwarding_ignore_freeform_tags() {
+    use impromptu_swarm::task_dispatch::extract_task_file_scopes_in_repo;
+
+    let repo = TempDir::new().unwrap();
+    for rel in ["plugins/swarm", "verifiers", "ui", "vendor/plugins/swarm", "vendor/cos"] {
+        std::fs::create_dir_all(repo.path().join(rel)).unwrap();
+    }
+    let store = open_memory_store_with_swarm();
+    put_task(
+        &store,
+        "t-explicit",
+        "todo",
+        1,
+        &["swarm", "ui", "verifiers", "cos", "personal", "docs", "skills"],
+        json!({ "file_scopes": ["ui/src/brief_rpc.rs"] }),
+    );
+    let explicit = store.node_get("t-explicit").unwrap().unwrap();
+    assert_eq!(extract_task_file_scopes(&explicit), vec!["ui/src/brief_rpc.rs"]);
+    assert_eq!(
+        extract_task_file_scopes_in_repo(&explicit, Some(repo.path())),
+        vec!["ui/src/brief_rpc.rs"]
+    );
+
+    // Direct `Node` carrying glob `scope:plugins/swarm/**` locks strictly `["plugins/swarm/**"]`.
+    let glob_node = impromptu_store::Node {
+        id: "t-glob".into(),
+        version: 1,
+        tags: vec![
+            "task".into(),
+            "status:todo".into(),
+            "scope:plugins/swarm/**".into(),
+            "ui".into(),
+            "verifiers".into(),
+        ],
+        owner: "agent:lead".into(),
+        body: json!({ "status": "todo" }),
+        updated_at: 1,
+        deleted: false,
+    };
+    assert_eq!(extract_task_file_scopes(&glob_node), vec!["plugins/swarm/**"]);
+
+    // Freeform-only task falls back conservatively to `["**"]`.
+    put_task(&store, "t-free-only", "todo", 2, &["ui", "swarm", "cos", "personal"], json!({}));
+    let free_only = store.node_get("t-free-only").unwrap().unwrap();
+    assert_eq!(extract_task_file_scopes(&free_only), vec!["**"]);
+    assert_eq!(extract_task_file_scopes_in_repo(&free_only, Some(repo.path())), vec!["**"]);
+
+    // Spawned worker actor node carries zero copied freeform task tags, preserving typed `scope:*`.
+    let spawn_store = open_memory_store_with_swarm();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(spawn_store.clone(), &repo, false);
+    put_task(
+        &spawn_store,
+        "t-fwd",
+        "todo",
+        1,
+        &[
+            "scope:plugins/swarm",
+            "scope:viewport",
+            "ui",
+            "swarm",
+            "personal",
+            "cos",
+            "urgent",
+            "source:human_feedback",
+        ],
+        json!({ "file_scopes": ["plugins/swarm/src/task_dispatch.rs"] }),
+    );
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 1,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(spawn_store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep.dispatched.len(), 1, "{rep:?}");
+    let spawned = remote.spawned.lock().unwrap().clone();
+    assert!(spawned[0].tags.contains(&"scope:plugins/swarm".to_string()), "{:?}", spawned[0].tags);
+    assert!(spawned[0].tags.contains(&"scope:viewport".to_string()), "{:?}", spawned[0].tags);
+    let actor = spawn_store
+        .node_get(&format!("agent:{}", rep.dispatched[0].worker_id))
+        .unwrap()
+        .expect("spawned worker actor node");
+    assert!(actor.has_tag("scope:plugins/swarm"), "{:?}", actor.tags);
+    assert!(actor.has_tag("scope:viewport"), "{:?}", actor.tags);
+    for forbidden in ["ui", "swarm", "personal", "cos", "urgent", "source:human_feedback"] {
+        assert!(!spawned[0].tags.iter().any(|t| t == forbidden), "spec leaked {forbidden}: {:?}", spawned[0].tags);
+        assert!(!actor.has_tag(forbidden), "actor leaked {forbidden}: {:?}", actor.tags);
+    }
 }

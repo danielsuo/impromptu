@@ -1,7 +1,9 @@
 //! Shared `impromptu-store` Unix-socket daemon discovery, PID/lock path resolution, and
 //! top-level `open_store_path` / `open_store_target` entrypoints.
 
-use crate::adapter::{is_memory_target, is_remote_store_target, StoreBackendKind};
+use crate::adapter::{
+    is_memory_target, is_remote_store_target, redact_store_uri, StoreBackendKind,
+};
 use crate::rpc_backend::{RpcStoreOpener, STORE_SOCKET_ENV};
 use crate::store::{Store, StoreOpener, StoreTarget};
 use impromptu_core::config::{opt_trimmed, resolve_path};
@@ -40,13 +42,15 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Returns a canonicalized filesystem path string for local SQLite stores (preserving non-file URIs).
+/// Returns a canonicalized filesystem path string for local SQLite stores, or a
+/// password-redacted URI string for remote store targets (safe for discovery JSON and logs).
 pub fn canonical_store_path_str(store_path: &Path) -> String {
     let raw = store_path.to_string_lossy();
-    if is_memory_target(&raw)
-        || is_remote_store_target(&raw)
-    {
+    if is_memory_target(&raw) {
         return raw.into_owned();
+    }
+    if is_remote_store_target(&raw) {
+        return redact_store_uri(&raw);
     }
     let abs = match (store_path.parent(), store_path.file_name()) {
         (Some(parent), Some(name)) => {
@@ -58,12 +62,15 @@ pub fn canonical_store_path_str(store_path: &Path) -> String {
     abs.to_string_lossy().into_owned()
 }
 
-/// Computes a `sun_path`-safe Unix domain socket path for a SQLite store path.
+/// Computes a `sun_path`-safe Unix domain socket path for a SQLite store path (or hashes remote
+/// store URIs after password redaction so credentials never appear in socket paths).
 pub fn resolve_shared_store_socket_path(db_path: &Path) -> PathBuf {
     let abs = canonical_store_path_str(db_path);
-    let direct = PathBuf::from(format!("{abs}.sock"));
-    if direct.as_os_str().len() <= 96 {
-        return direct;
+    if !is_remote_store_target(&abs) {
+        let direct = PathBuf::from(format!("{abs}.sock"));
+        if direct.as_os_str().len() <= 96 {
+            return direct;
+        }
     }
     let hash = fnv1a_64(abs.as_bytes());
     std::env::temp_dir().join(format!("imp-store-{hash:016x}.sock"))
@@ -251,7 +258,14 @@ pub fn ensure_store_daemon_for_target(
         && std::env::var_os("IMP_STORE_PATH").is_none()
     {
         let implied = store_target
-            .map(canonical_store_path_str)
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                if is_remote_store_target(&raw) {
+                    raw.into_owned()
+                } else {
+                    canonical_store_path_str(p)
+                }
+            })
             .or_else(|| {
                 socket_path
                     .to_string_lossy()

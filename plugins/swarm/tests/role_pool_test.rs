@@ -1135,7 +1135,7 @@ max_consecutive_failures = 2
     let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
 
     // 1. Verdict-less reviewer exit -> fresh `reviewer-rv-a2` (NO `--resume` despite R1 tape!)
-    put_task(&store, "rv", "in_review", 1, &["ui"], json!({}));
+    put_task(&store, "rv", "in_review", 1, &["scope:ui"], json!({}));
     let s1 = dispatcher.run_once().await.unwrap();
     assert_eq!(s1.role_dispatched[0].principal, "reviewer-rv");
     wait_until_stopped(&spawn, "reviewer-rv").await;
@@ -1164,7 +1164,7 @@ max_consecutive_failures = 2
 
     // 2. Worker crashes mid-`in_progress` -> fresh `worker-wk-a2` (NO `--resume` despite R1 tape!).
     fs::write(log_dir.join("rc-worker-wk"), "1").unwrap();
-    put_task(&store, "wk", "todo", 1, &["core"], json!({}));
+    put_task(&store, "wk", "todo", 1, &["scope:core"], json!({}));
     let w1 = dispatcher.run_once().await.unwrap();
     assert_eq!(w1.dispatched.len(), 1, "report={w1:?}");
     assert_eq!(w1.dispatched[0].worker_id, "worker-wk");
@@ -1853,8 +1853,8 @@ command = ["/usr/bin/env", "auditor"]
     assert!(upd_w.updated_legacy_default);
 
     // Live hot-reload on the EXISTING `TaskDispatcher` (no restart!).
-    put_task(&store, "hr-w", "todo", 1, &["core"], json!({}));
-    put_task(&store, "hr-r", "in_review", 1, &["ui"], json!({}));
+    put_task(&store, "hr-w", "todo", 1, &["scope:core"], json!({}));
+    put_task(&store, "hr-r", "in_review", 1, &["scope:ui"], json!({}));
     let rep = dispatcher.run_once().await.unwrap();
     assert_eq!(rep.dispatched.len(), 1, "report={rep:?}");
     assert_eq!(rep.role_dispatched.len(), 1);
@@ -2051,8 +2051,8 @@ workspace_mode = "none"
     assert_eq!(snap_stopped.pools["reviewer"].pause_reason.as_deref(), Some("hold reviews"));
     assert!(!snap_stopped.pools["worker"].stopped && !snap_stopped.pools["worker"].paused);
 
-    put_task(&store, "t-w1", "todo", 1, &["core"], json!({}));
-    put_task(&store, "t-r1", "in_review", 1, &["ui"], json!({}));
+    put_task(&store, "t-w1", "todo", 1, &["scope:core"], json!({}));
+    put_task(&store, "t-r1", "in_review", 1, &["scope:ui"], json!({}));
     let rep1 = dispatcher.run_once().await.unwrap();
     assert_eq!(rep1.dispatched.len(), 1, "worker should still dispatch: {rep1:?}");
     assert_eq!(rep1.role_dispatched.len(), 0, "stopped reviewer must not dispatch: {rep1:?}");
@@ -2095,8 +2095,8 @@ workspace_mode = "none"
         Err(RolePoolConfigError::UnknownRole(_))
     ));
 
-    put_task(&store, "t-w2", "todo", 1, &["net"], json!({}));
-    put_task(&store, "t-r2", "in_review", 1, &["docs"], json!({}));
+    put_task(&store, "t-w2", "todo", 1, &["scope:plugins/net"], json!({}));
+    put_task(&store, "t-r2", "in_review", 1, &["scope:docs"], json!({}));
     let rep3 = dispatcher.run_once().await.unwrap();
     assert_eq!(rep3.dispatched.len(), 0, "deleted worker must not dispatch: {rep3:?}");
     assert_eq!(rep3.role_dispatched.len(), 1, "sibling reviewer must keep dispatching: {rep3:?}");
@@ -2108,7 +2108,7 @@ workspace_mode = "none"
     let snap_after_r =
         read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, 4_000).unwrap();
     assert!(!snap_after_r.enabled && snap_after_r.pools.is_empty());
-    put_task(&store, "t-r3", "in_review", 1, &["fs"], json!({}));
+    put_task(&store, "t-r3", "in_review", 1, &["scope:plugins/fs"], json!({}));
     let rep4 = dispatcher.run_once().await.unwrap();
     assert_eq!(rep4.role_dispatched.len(), 0, "deleted reviewer must not dispatch: {rep4:?}");
 
@@ -3896,7 +3896,7 @@ model = "p-model"
 
     // 1. Clean scoped reviewer + oneshot prover on `t-ok` -> `role_pool.dispatched` + `role_pool.completed`
     //    for BOTH scoped AND oneshot slots!
-    put_task(&store, "t-ok", "in_review", 1, &["ui", "pool:prover"], json!({ "pending_cl": "9001" }));
+    put_task(&store, "t-ok", "in_review", 1, &["scope:ui", "pool:prover"], json!({ "pending_cl": "9001" }));
     let r1 = dispatcher.run_once().await.unwrap();
     assert_eq!(r1.role_dispatched.len(), 2, "r1={r1:?}");
     let rev_ok = r1.role_dispatched.iter().find(|d| d.role == "reviewer").unwrap().principal.clone();
@@ -3918,7 +3918,7 @@ model = "p-model"
     dispatcher.run_once().await.unwrap();
 
     // 2. Verdict-less scoped reviewer crash on `t-fail` -> emits symmetric `role_pool.failed`!
-    put_task(&store, "t-fail", "in_review", 1, &["eval", "pool:prover"], json!({ "pending_cl": "9002" }));
+    put_task(&store, "t-fail", "in_review", 1, &["scope:eval", "pool:prover"], json!({ "pending_cl": "9002" }));
     let r2 = dispatcher.run_once().await.unwrap();
     let rev_fail =
         r2.role_dispatched.iter().find(|d| d.role == "reviewer").unwrap().principal.clone();
@@ -3938,7 +3938,7 @@ model = "p-model"
 
     // 3. `task_claim` worker slot (`todo -> in_progress -> in_review`) -> emits symmetric
     //    `role_pool.dispatched` + `role_pool.completed` (and no duplicate on subsequent sweep).
-    put_task(&store, "t-work", "todo", 1, &["core"], json!({ "required_approvals": 0 }));
+    put_task(&store, "t-work", "todo", 1, &["scope:core"], json!({ "required_approvals": 0 }));
     let r3 = dispatcher.run_once().await.unwrap();
     assert_eq!(r3.dispatched.len(), 1, "r3={r3:?}");
     let w_done = r3.dispatched[0].worker_id.clone();

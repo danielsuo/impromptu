@@ -1757,6 +1757,20 @@ pub(super) fn check_g8_ui_manifests(
     for finding in scan_workbench_page_isolation(root, &sibling_widgets, &sibling_views) {
         push_g8_error(counts, violations, finding);
     }
+    let sc_paths: Vec<String> = plugins.iter().map(|p| format!("{}/plugin.toml", p.rel_dir)).collect();
+    let sc_inputs: Vec<_> = plugins
+        .iter()
+        .zip(&sc_paths)
+        .filter_map(|(p, mp)| {
+            let tbl = p.arch_meta.ui.as_ref()?.as_table()?;
+            let name = p.manifest.as_ref().and_then(|m| m.name.as_deref()).unwrap_or(&p.dir_name);
+            let fp = p.arch_meta.distribution.as_deref() != Some("external-only");
+            Some((name, mp.as_str(), fp, tbl))
+        })
+        .collect();
+    for finding in crate::shortcuts::check_ui_shortcut_manifests(&sc_inputs) {
+        push_g8_error(counts, violations, finding);
+    }
 }
 
 // ---------------------------------------------------------------------------

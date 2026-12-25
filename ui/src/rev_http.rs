@@ -28,21 +28,21 @@ pub(crate) fn wrap_store_with_rev_table(store: &Store, table: Arc<DomainRevTable
 
 impl StoreBackend for DomainRevBackend {
     fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
-        let pre = self.table.capture_db_stamp();
+        // Serialize against `reconcile_store_sync` so additive in-process DDL updates
+        // `schema_version` before a concurrent reconcile can mistake it for an external reset.
+        let _gate = lock_or_recover(&self.table.reconcile_gate);
         let r = self.inner.ensure_table(schema);
         if r.is_ok() {
-            self.table
-                .on_in_process_ddl(self.inner.as_ref(), pre, self.table.capture_db_stamp());
+            self.table.on_in_process_ddl(self.inner.as_ref());
         }
         r
     }
 
     fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
-        let pre = self.table.capture_db_stamp();
+        let _gate = lock_or_recover(&self.table.reconcile_gate);
         let r = self.inner.ensure_table_spec(spec);
         if r.is_ok() {
-            self.table
-                .on_in_process_ddl(self.inner.as_ref(), pre, self.table.capture_db_stamp());
+            self.table.on_in_process_ddl(self.inner.as_ref());
         }
         r
     }
@@ -287,6 +287,13 @@ impl StoreBackend for DomainRevBackend {
             );
         }
         Ok(r)
+    }
+
+    fn export(
+        &self,
+        req: impromptu_store::StoreExportRequest,
+    ) -> Result<impromptu_store::StoreExportResult, String> {
+        self.inner.export(req)
     }
 
     fn cancel_reconnect(&self) {

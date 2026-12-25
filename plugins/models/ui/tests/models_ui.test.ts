@@ -91,6 +91,7 @@ const {
   MODELS_QUOTA_PILL_MANIFEST,
   MODELS_QUOTA_VIEW_ID,
   MODELS_QUOTA_VIEW_MANIFEST,
+  buildChromeSummaryQuotaSnapshot,
   createHttpQuotaTransport,
   createModelsQuotaController,
   formatDialPctNumber,
@@ -5013,20 +5014,22 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     ctl.dispose();
 
     const quotaCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'quota.css'), 'utf8');
-    assert.match(quotaCss, /\[data-part='dial-pct'\]\s*\{[^}]*min-inline-size:\s*72%;/s);
+    const iconCss = readFileSync(join(REPO_ROOT, 'ui/components/icon.css'), 'utf8');
+    assert.match(iconCss, /\[data-part='dial-pct'\]\s*\{[^}]*min-inline-size:\s*72%;/s);
     assert.match(quotaCss, /scrollbar-gutter:\s*stable;/);
   });
 
-  it('keeps quota dial readout centering owned by quota.css with zero cross-plugin dial-pct overrides', () => {
+  it('keeps quota dial readout centering owned by shared ui/components/icon.css with zero plugin dial overrides', () => {
     const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
-    const quotaCss = stripComments(readFileSync(join(UI_DIR, 'quota.css'), 'utf8'));
-    const stageRule = /\[data-part='dial-stage'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    const iconCss = stripComments(readFileSync(join(REPO_ROOT, 'ui/components/icon.css'), 'utf8'));
+    const dialScope = /@scope\s*\(imp-icon\[data-imp-dial\],\s*\[data-imp-dial\]\)\s*\{([\s\S]*)\}/.exec(iconCss)?.[1] ?? '';
+    const stageRule = /:scope\s*\{([^}]*)\}/.exec(dialScope)?.[1] ?? '';
     assert.match(stageRule, /inline-size:\s*var\(--imp-space-8\);/);
     assert.match(stageRule, /block-size:\s*var\(--imp-space-8\);/);
     assert.match(stageRule, /place-items:\s*center;/);
     assert.match(stageRule, /contain:\s*layout style;/);
 
-    const pctRule = /\[data-part='dial-pct'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    const pctRule = /\[data-part='dial-pct'\]\s*\{([^}]*)\}/.exec(dialScope)?.[1] ?? '';
     assert.match(pctRule, /display:\s*block;/);
     assert.match(pctRule, /text-align:\s*center;/);
     assert.match(pctRule, /min-inline-size:\s*72%;/);
@@ -5035,16 +5038,16 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     assert.match(pctRule, /unicode-bidi:\s*isolate;/);
     assert.match(pctRule, /font-size:\s*min\(var\(--imp-fs-2xs\),\s*calc\(var\(--imp-space-8\)\s*\*\s*11\s*\/\s*32\)\);/);
 
-    const emptyRule = /\[data-part='dial-pct'\]\[data-empty\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    const emptyRule = /\[data-part='dial-pct'\]\[data-empty\]\s*\{([^}]*)\}/.exec(dialScope)?.[1] ?? '';
     assert.match(emptyRule, /letter-spacing:\s*0;/);
-    const symRule = /\[data-part='dial-pct-sym'\]\s*\{([^}]*)\}/.exec(quotaCss)?.[1] ?? '';
+    const symRule = /\[data-part='dial-pct-sym'\]\s*\{([^}]*)\}/.exec(dialScope)?.[1] ?? '';
     assert.match(symRule, /letter-spacing:\s*0;/);
     assert.match(symRule, /line-height:\s*0;/);
-    assert.doesNotMatch(quotaCss, /\[data-part=['"]dial-pct-num['"]\]\s*\{[^}]*(?:min-inline-size|text-align:\s*(?:end|right))/s);
+    assert.doesNotMatch(dialScope, /\[data-part=['"]dial-pct-num['"]\]\s*\{[^}]*(?:min-inline-size|text-align:\s*(?:end|right))/s);
 
     const pluginsDir = join(REPO_ROOT, 'plugins');
     for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
-      if (!plugin.isDirectory() || plugin.name === 'models') continue;
+      if (!plugin.isDirectory()) continue;
       const uiDir = join(pluginsDir, plugin.name, 'ui');
       let entries: string[] = [];
       try {
@@ -5058,7 +5061,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
         assert.doesNotMatch(
           css,
           /data-part=['"]dial-(?:stage|pct|pct-num|pct-sym|track|arc)['"]/,
-          `plugins/${plugin.name}/ui/${file} must not override models.quota_pill dial internals`,
+          `plugins/${plugin.name}/ui/${file} must not duplicate or override shared [data-imp-dial] internals`,
         );
       }
     }
@@ -7173,5 +7176,56 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
     const pSnap = buildQuotaPlotSpec(snapOnly, snapOnly.visibleBuckets, { metric: 'guardrail' })!;
     assert.equal(pSnap.metric, 'remaining');
     assert.equal(pSnap.pointCount, 1);
+  });
+
+  it('preserves server-resolved chrome_summary quota_top when routing.quotaDial is configured', () => {
+    const routing = {
+      defaultModel: 'router:slot-a',
+      fallbacks: [],
+      disabledProviders: [],
+      quotaDial: 'slot-max',
+    };
+    const okSnap = buildChromeSummaryQuotaSnapshot(
+      { pct: 18, window: '5m', health: 'ok' },
+      NOW,
+      { routing, models: [{ id: 'router:slot-a', provider: 'router', is_default: true }] },
+    );
+    assert.equal(okSnap.pill.capProximityPct, 18);
+    assert.equal(okSnap.pill.gaugeFraction, 0.18);
+    assert.equal(okSnap.pill.tone, 'ok');
+    assert.equal(okSnap.pill.windowLabel, '5m');
+
+    const unmeteredSnap = buildChromeSummaryQuotaSnapshot(
+      { pct: null, window: '', health: 'unmetered' },
+      NOW,
+      { routing },
+    );
+    assert.equal(unmeteredSnap.pill.health, 'unmetered');
+    assert.equal(unmeteredSnap.pill.gaugeFraction, null);
+
+    const zeroSnap = buildChromeSummaryQuotaSnapshot(
+      { pct: 0, window: '5m', health: 'ok' },
+      NOW,
+      { routing },
+    );
+    assert.equal(zeroSnap.pill.capProximityPct, 0);
+    assert.equal(zeroSnap.pill.gaugeFraction, 0);
+    assert.equal(zeroSnap.pill.tone, 'ok');
+
+    const staleSnap = buildChromeSummaryQuotaSnapshot(
+      { pct: null, window: '5m', health: 'stale' },
+      NOW,
+      { routing },
+    );
+    assert.equal(staleSnap.pill.gaugeFraction, null);
+    assert.equal(staleSnap.pill.health, 'stale');
+
+    const blockedSnap = buildChromeSummaryQuotaSnapshot(
+      { pct: 100, window: '5m', health: 'blocked' },
+      NOW,
+      { routing },
+    );
+    assert.equal(blockedSnap.pill.gaugeFraction, 1);
+    assert.equal(blockedSnap.pill.tone, 'danger');
   });
 });

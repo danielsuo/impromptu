@@ -31,6 +31,7 @@ pub mod asset_pack;
 mod attachments;
 mod auth;
 mod blobs;
+mod brief_rpc;
 mod chrome_summary;
 pub mod config;
 pub mod device_auth;
@@ -44,6 +45,7 @@ mod hot_reload;
 pub mod logo;
 mod multistore;
 mod mvp_pages;
+mod mvp_shortcuts;
 mod plugin_graph;
 mod plugins;
 mod api_boot;
@@ -57,6 +59,7 @@ pub mod shortcuts;
 mod sse;
 mod standalone_assets;
 pub mod surface_verify;
+pub mod tailscale;
 mod tasks_cache;
 mod tasks_pipeline;
 pub mod trace_rpc;
@@ -75,8 +78,8 @@ pub use services::*;
 pub use auth::validate_auth_dir_outside_stores;
 pub use settings::{
     default_auth_dir, normalize_base_path, resolve_ui_auth_token, ui_config_hot_reload,
-    validate_cors_origin, validate_instance_name, validate_public_url, IpCidr,
-    BUILTIN_MOBILE_CORS_ORIGINS,
+    validate_cors_origin, validate_funnel_allow_path, validate_instance_name, validate_public_url,
+    IpCidr, BUILTIN_MOBILE_CORS_ORIGINS,
 };
 pub use shortcuts::{load_ui_shortcuts, validate_shortcuts, ShortcutsConfig};
 pub use ui_construct::{
@@ -466,6 +469,12 @@ pub struct ServerConfig {
     /// Immediate peer IPv4/IPv6 CIDR blocks trusted to supply `X-Forwarded-*` and proxy user
     /// headers (default empty: ignore/strip all forwarded headers).
     pub trusted_proxies: Vec<IpCidr>,
+    /// Permit requests carrying `Tailscale-Funnel-Request` strictly on normalized prefixes in
+    /// [`Self::funnel_allow_paths`] (default `false`: reject all Funnel requests with `403`).
+    pub allow_funnel: bool,
+    /// Normalized `/` path prefixes matched on segment boundaries when [`Self::allow_funnel`] is
+    /// `true` (never allows `/` or `/api/auth/*`).
+    pub funnel_allow_paths: Vec<String>,
     /// Additional explicit `<scheme>://<host>[:<port>]` origins permitted for strict Bearer-only
     /// CORS on `/api/*` and `/.well-known/impromptu` (alongside [`BUILTIN_MOBILE_CORS_ORIGINS`]).
     pub cors_origins: Vec<String>,
@@ -492,6 +501,7 @@ pub struct ServerConfig {
     pub(crate) env_overrides: Vec<api_settings::SettingsOverride>,
     pub(crate) plugin_reload: Option<api_settings::PluginReloadHook>,
     pub(crate) plugin_setup: Option<plugin_setup_rpc::PluginSetupHook>,
+    pub(crate) tailscale_bin: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -518,6 +528,8 @@ impl ServerConfig {
             base_path: String::new(),
             public_url: None,
             trusted_proxies: Vec::new(),
+            allow_funnel: false,
+            funnel_allow_paths: Vec::new(),
             cors_origins: Vec::new(),
             config_path: None,
             plugin_roots: Vec::new(),
@@ -542,7 +554,15 @@ impl ServerConfig {
             env_overrides: Vec::new(),
             plugin_reload: None,
             plugin_setup: None,
+            tailscale_bin: None,
         }
+    }
+
+    /// Overrides the `tailscale` executable invoked by read-only `GET /api/auth/remote-access`
+    /// (defaults to `tailscale` on `PATH`; used for hermetic tests and custom CLI paths).
+    pub fn with_tailscale_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.tailscale_bin = Some(path.into());
+        self
     }
 
     pub fn with_plugin_setup(
@@ -961,6 +981,12 @@ fn apply_ui_toml_to_server_config(
     if cfg.trusted_proxies.is_empty() && !c.trusted_proxies.is_empty() {
         cfg.trusted_proxies = c.trusted_proxies.clone();
     }
+    if !cfg.allow_funnel && c.allow_funnel == Some(true) {
+        cfg.allow_funnel = true;
+    }
+    if cfg.funnel_allow_paths.is_empty() && !c.funnel_allow_paths.is_empty() {
+        cfg.funnel_allow_paths = c.funnel_allow_paths.clone();
+    }
     if cfg.cors_origins.is_empty() && !c.cors_origins.is_empty() {
         cfg.cors_origins = c.cors_origins.clone();
     }
@@ -1211,11 +1237,14 @@ impl Ui {
         if let Some(cli_store) = store_arg {
             cfg.record_cli_override(
                 "store.path",
-                json!(cli_store.to_string_lossy().to_string()),
+                json!(impromptu_store::redact_store_path(cli_store)),
                 "--store",
             );
         }
-        cfg.diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, services.diagnostics);
+        cfg.diagnostics = config::redact_diagnostics(AgentServices::merge_diagnostics(
+            &cfg.diagnostics,
+            services.diagnostics,
+        ));
         if let (Some(store), Some(primary_path), Some(opener)) =
             (services.store, services.store_path, services.store_opener)
         {
@@ -1262,7 +1291,12 @@ impl Ui {
         let (cfg, watch) =
             Self::prepare_cli_server_config(store_arg, cfg_p, ui_args, preset, true)?;
         for d in cfg.diagnostics.iter().filter(|d| d.severity != DiagnosticSeverity::Info) {
-            eprintln!("[ui:diag] {}", AgentServices::format_diagnostic_line(d));
+            eprintln!(
+                "[ui:diag] {}",
+                impromptu_store::redact_uri_passwords_in_text(
+                    &AgentServices::format_diagnostic_line(d)
+                )
+            );
         }
         serve_with_hot_reload(cfg, watch).await
     }
@@ -1328,15 +1362,16 @@ impl Ui {
                 if !was_auto {
                     let (sp, diags) = resolve_sp()?;
                     u.config.store_path = sp;
-                    u.config.diagnostics =
-                        AgentServices::merge_diagnostics(&u.config.diagnostics, diags);
+                    u.config.diagnostics = config::redact_diagnostics(
+                        AgentServices::merge_diagnostics(&u.config.diagnostics, diags),
+                    );
                 }
                 (u, was_auto)
             }
             _ if effective_enabled || ui_port.is_some() => {
                 let (sp, diags) = resolve_sp()?;
                 let mut c = ServerConfig::new(sp);
-                c.diagnostics = diags;
+                c.diagnostics = config::redact_diagnostics(diags);
                 (Ui::new(c), false)
             }
             _ => return Ok((false, None)),
@@ -1378,7 +1413,7 @@ impl Ui {
         if let Some(cli_store) = store_arg {
             ui.config.record_cli_override(
                 "store.path",
-                json!(cli_store.to_string_lossy().to_string()),
+                json!(impromptu_store::redact_store_path(cli_store)),
                 "--store",
             );
         }
@@ -1647,8 +1682,14 @@ pub(crate) async fn poll_trace_cursor(
 }
 
 fn discover_store_paths(sp: &Path) -> Vec<String> {
-    let (def, mut out) = (resolve_store_db_path(None), BTreeSet::from([sp.display().to_string()]));
-    for d in [sp.parent(), def.parent()].into_iter().flatten().filter(|p| !p.as_os_str().is_empty())
+    let (def, mut out) = (
+        resolve_store_db_path(None),
+        BTreeSet::from([impromptu_store::redact_store_path(sp)]),
+    );
+    let sp_parent = (!impromptu_store::is_remote_store_target(&sp.to_string_lossy()))
+        .then(|| sp.parent())
+        .flatten();
+    for d in [sp_parent, def.parent()].into_iter().flatten().filter(|p| !p.as_os_str().is_empty())
     {
         for p in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()) {
             let hid = p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'));
@@ -1784,7 +1825,7 @@ pub(crate) fn collect_ui_state_json_with_context(
     let live_agents = agent_entries.iter().filter(|a| a.0).count();
     let agents: Vec<Value> = agent_entries.into_iter().map(|a| a.3).collect();
     let since = head_seq.saturating_sub(200);
-    let sp = store_path.display().to_string();
+    let sp = impromptu_store::redact_store_path(store_path);
     let obs = api_observatory::get_or_refresh_observatory_snapshot_swr_at(
         cfg,
         store,

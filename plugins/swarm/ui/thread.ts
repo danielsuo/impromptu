@@ -512,7 +512,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const hasBlockingEsc = (): boolean =>
       hasOpenOverlay(doc)
       || Boolean(doc.querySelector?.(
-        'imp-dialog[open],imp-confirm-gate[open],imp-popover[open],imp-menu[open],imp-select[open],imp-sheet[open],imp-drawer[open]:not([pin="docked"]),dialog[open],imp-omnibox[open],imp-omnibox[data-page-search],imp-omnibox [data-part="input"][aria-expanded="true"],.imp-wb-attach-picker[data-state="open"],[data-construct-mode="tab"]',
+        'imp-dialog[open],imp-confirm-gate[open],imp-popover[open],imp-menu[open],imp-select[open],imp-sheet[open],imp-drawer[open]:not([pin="docked"]),dialog[open],imp-omnibox[open],imp-omnibox[data-page-search],imp-omnibox [data-part="input"][aria-expanded="true"],[data-construct-mode="tab"]',
       ));
 
     let clearThreadFilter: () => boolean = () => false;

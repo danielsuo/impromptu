@@ -24,14 +24,14 @@ description = "Native OpenAI Codex peer agent runtime over pooled codex app-serv
 
 [setup]
 docs_url = "https://learn.chatgpt.com/docs/auth"
-last_verified = "2026-12-24"
-update_instructions = "To switch ChatGPT accounts, run `codex logout` then `codex login` (or `codex login --device-auth` on a headless host). To rotate or override OPENAI_API_KEY, create a new secret key in OpenAI Platform, save it here (or run `imp secret set OPENAI_API_KEY --plugin codex`) to overwrite atomically without restarting, then revoke the old key. Disabling this plugin keeps your stored key intact."
+last_verified = "2026-12-25"
+update_instructions = "CLI login and API key coexist independently. To switch ChatGPT accounts, run `codex logout` then `codex login` (or `codex login --device-auth` on a headless host); your stored API key stays intact. To rotate OPENAI_API_KEY, create a new secret key in OpenAI Platform, save it here (or run `imp secret set OPENAI_API_KEY --plugin codex`) to overwrite atomically without restarting, then revoke the old key. Choose which track runs via `credential_mode` (`auto`, `cli_login`, or `api_key`); disabling keeps stored keys intact."
 
 [[setup.steps]]
 id = "detect"
 kind = "detect"
-title = "Check existing Codex setup"
-body = "Impromptu checks for an installed `codex` CLI, an active `codex login` session, or an existing OPENAI_API_KEY in your keychain, vault, or environment. If you are already signed in, you can skip straight to verification."
+title = "Check existing Codex CLI and API setup"
+body = "Impromptu independently checks for an installed `codex` CLI, an active `codex login` ChatGPT session, and OPENAI_API_KEY in your keychain, vault, or environment. You can configure CLI login, an API key, or both side by side."
 
 [[setup.steps]]
 id = "install"
@@ -44,8 +44,8 @@ url_label = "Codex CLI repository"
 [[setup.steps]]
 id = "auth"
 kind = "auth"
-title = "Sign in with ChatGPT (simplest)"
-body = "Run `codex login` to sign in with your ChatGPT account in a browser, or `codex login --device-auth` over SSH or on a headless machine. Prefer API-key billing? Skip to the API key step below."
+title = "Sign in with ChatGPT (CLI login)"
+body = "Run `codex login` in a browser, or `codex login --device-auth` over SSH or on a headless host, for your ChatGPT subscription (`codex:sub:*` quota). Set `credential_mode = \"cli_login\"` (with `auth_mode = \"inherit\"` or `\"overlay\"`, not `\"isolated\"`) to scrub OPENAI_API_KEY and require this login."
 url = "https://learn.chatgpt.com/docs/auth"
 url_label = "Codex auth docs"
 
@@ -54,8 +54,8 @@ id = "secret"
 kind = "secret"
 secret_key = "OPENAI_API_KEY"
 optional = true
-title = "Or add an OpenAI API key"
-body = "Open the OpenAI Platform API keys page, click Create new secret key, copy it once, and paste it here (or run `imp secret set OPENAI_API_KEY --plugin codex`). Stored keys take precedence over environment variables and are never written to config.toml."
+title = "Add an OpenAI API key (metered API, optional or both)"
+body = "Create a secret key in OpenAI Platform and save it here (or run `imp secret set OPENAI_API_KEY --plugin codex`), or approve an explicit OneWay share grant with `acp`/`models`. In `credential_mode = \"auto\"`, a stored key wins, while an active CLI login beats an ambient shell env key. Set `credential_mode = \"api_key\"` to require the key in an isolated CODEX_HOME with no CLI-login fallback. Keys are never written to config.toml."
 url = "https://platform.openai.com/api-keys"
 url_label = "Open OpenAI API keys"
 
@@ -63,7 +63,7 @@ url_label = "Open OpenAI API keys"
 id = "verify"
 kind = "verify"
 title = "Verify and enable"
-body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup codex`), then enable the OpenAI Codex plugin to start running sessions."
+body = "Verify your CLI login, API key, or both (or re-run `imp plugin setup codex`), pick `credential_mode` (overridable per agent in `[agents.<id>].runtime_config`), then enable the OpenAI Codex plugin."
 
 [[setup.requires_binaries]]
 name = "OpenAI Codex CLI"
@@ -104,7 +104,7 @@ device_login_cmd = ["codex", "login", "--device-auth"]
 logout_cmd = ["codex", "logout"]
 satisfies_secrets = ["OPENAI_API_KEY"]
 docs_url = "https://learn.chatgpt.com/docs/auth"
-help = "Sign in with ChatGPT via `codex login`, or store OPENAI_API_KEY for API-metered usage."
+help = "Sign in with ChatGPT via `codex login` (or `--device-auth`), store OPENAI_API_KEY for API-metered usage, or configure both and select `credential_mode` (`auto`, `cli_login`, or `api_key`)."
 
 [[setup.secrets]]
 key = "OPENAI_API_KEY"
@@ -118,8 +118,8 @@ help_url = "https://platform.openai.com/api-keys"
 find_instructions = "Sign in to OpenAI Platform, open API keys, click Create new secret key, pick a project and name, and copy the key immediately (it cannot be viewed again)."
 update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --plugin codex` (overwrites atomically with no restart; stored keys override ambient env vars), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --plugin codex` to remove the stored key."
 validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
-description = "Optional when signed in with `codex login`; required for headless API-key billing and merged via irreversible key_fp8 with native OpenAI models."
-shared_with = ["models"]
+description = "Optional when signed in with `codex login`; required for `credential_mode = \"api_key\"` and headless API-key billing (scrubbed in `cli_login` mode, merged via irreversible key_fp8). Shareable with `acp` and `models` via an explicit OneWay grant."
+shared_with = ["acp", "models"]
 
 [config_schema]
 type = "object"
@@ -139,6 +139,7 @@ approval_policy = { type = "string", enum = ["untrusted", "on-failure", "on-requ
 sandbox_mode = { type = "string", enum = ["read-only", "workspace-write", "danger-full-access"], default = "workspace-write", title = "Sandbox mode", description = "Codex filesystem and process sandbox mode (`read-only`, `workspace-write`, or `danger-full-access`).", "x-reload" = "hot" }
 network_access = { type = "boolean", default = false, title = "Workspace network access", description = "Permit outbound network access inside `workspace-write` sandbox sessions.", "x-reload" = "hot" }
 web_search = { type = "string", enum = ["disabled", "cached", "live"], default = "disabled", title = "Web search mode", description = "Built-in Codex web search mode (`disabled`, `cached`, or `live`).", "x-reload" = "hot" }
+credential_mode = { type = "string", enum = ["auto", "cli_login", "api_key"], default = "auto", title = "Credential mode", description = "Selects CLI login vs API key: `auto` prefers stored SecretStore key > active `codex login` > ambient env key; `cli_login` scrubs OPENAI_API_KEY and requires active CLI login (conflicts with `auth_mode = \"isolated\"`); `api_key` requires OPENAI_API_KEY in an isolated CODEX_HOME and never falls back to CLI login.", "x-reload" = "hot" }
 auth_mode = { type = "string", enum = ["inherit", "overlay", "isolated"], default = "inherit", title = "Auth & home isolation", description = "Codex home layout: `inherit` uses ambient environment untouched, `overlay` isolates per-account CODEX_HOME while pinning shared CODEX_SQLITE_HOME, and `isolated` uses a clean ephemeral CODEX_HOME.", "x-reload" = "hot", "x-advanced" = true }
 codex_home = { type = ["string", "null"], minLength = 1, title = "Shared Codex home override", description = "Optional read-only base Codex home directory used when pinning CODEX_SQLITE_HOME in `overlay` mode (never mutated).", "x-reload" = "hot", "x-advanced" = true }
 extra_args = { type = "array", items = { type = "string", minLength = 1 }, maxItems = 32, default = [], title = "Extra app-server CLI arguments", description = "Additional validated non-secret CLI arguments appended to `codex app-server`.", "x-reload" = "hot", "x-advanced" = true }

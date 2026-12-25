@@ -2,17 +2,19 @@
 //! `[contracts] agent_runtime = 1` over pooled `codex app-server` JSON-RPC 2.0 stdio.
 
 pub mod app_server;
+pub mod auth;
 pub mod config;
 pub mod protocol;
 pub mod usage;
 
-pub use app_server::{codex_capabilities, CodexAuthStatus, CodexCredentials, CodexRuntime};
+pub use app_server::{codex_capabilities, CodexRuntime};
+pub use auth::{CodexAuthStatus, CodexCredentials};
 pub use config::{
     build_app_server_args, build_mcp_cli_overrides, build_session_config_overrides,
     codex_config_schema, default_codex_preset, prepare_codex_home_env, validate_mcp_server_name,
-    CodexApprovalPolicy, CodexAuthMode, CodexHomeEnv, CodexReasoningEffort, CodexRuntimeConfig,
-    CodexSandboxMode, CodexWebSearchMode, DEFAULT_CODEX_BINARY, DEFAULT_CODEX_MCP_CAPABILITIES,
-    DEFAULT_CODEX_MODEL, MCP_BEARER_TOKEN_ENV, OPENAI_API_KEY_ENV,
+    CodexApprovalPolicy, CodexAuthMode, CodexCredentialMode, CodexHomeEnv, CodexReasoningEffort,
+    CodexRuntimeConfig, CodexSandboxMode, CodexWebSearchMode, DEFAULT_CODEX_BINARY,
+    DEFAULT_CODEX_MCP_CAPABILITIES, DEFAULT_CODEX_MODEL, MCP_BEARER_TOKEN_ENV, OPENAI_API_KEY_ENV,
 };
 pub use usage::{
     build_session_usage_event, build_turn_usage_report, codex_effective_bucket_keys,

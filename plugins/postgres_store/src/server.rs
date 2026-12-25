@@ -6,8 +6,8 @@
 
 use crate::backend::PostgresBackend;
 use crate::config::{
-    is_postgres_url, ChannelBindingMode, PostgresConfig, PostgresStoreSection, SslMode,
-    DEFAULT_LISTEN_CATCHUP_POLL_MS, DEFAULT_TX_POOLER_POLL_MS, ENV_DATABASE_URL,
+    is_postgres_url, leading_uri_scheme, ChannelBindingMode, PostgresConfig, PostgresStoreSection,
+    SslMode, DEFAULT_LISTEN_CATCHUP_POLL_MS, DEFAULT_TX_POOLER_POLL_MS, ENV_DATABASE_URL,
     ENV_POSTGRES_DATABASE, ENV_POSTGRES_DIRECT_URL, ENV_POSTGRES_SCHEMA, ENV_POSTGRES_SCOPE,
     ENV_POSTGRES_TARGET, ENV_POSTGRES_URL,
 };
@@ -17,12 +17,13 @@ use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{PluginsConfig, CORE_PLUGIN_RPC_VERSION};
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_store::rpc_server::{
-    run_io_store_server_with_env, run_stdio_store_server, run_unix_store_server_with_opts,
-    OpenedStore, StoreServerOpener, UnixStoreServerOpts,
+    run_io_store_server_with_env_and_init, run_stdio_store_server_with_init,
+    run_unix_store_server_with_opts_and_init, OpenedStore, StoreInitFn, StoreServerOpener,
+    UnixStoreServerOpts,
 };
 use impromptu_store::{
-    ProtectedWrites, StoreBackend, StoreHooks, StoreOpenParams, STORE_BACKEND_ENV_SCOPE,
-    STORE_BACKEND_ENV_TARGET,
+    redact_store_uri, redact_uri_passwords_in_text, ProtectedWrites, StoreBackend, StoreHooks,
+    StoreOpenParams, STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,13 +41,33 @@ const ENV_CONFIG_PATH: &str = "IMP_CONFIG_PATH";
 
 /// Default environment/CLI options merged into [`PostgresStoreOpener`] when opening targets via
 /// `store/open` or seeding the default store on startup.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PostgresStoreOptions {
     pub default_target: Option<String>,
     pub default_scope: Option<String>,
     pub default_schema: Option<String>,
     pub listen_url: Option<String>,
     pub config_path: Option<PathBuf>,
+    pub store_initializer: Option<StoreInitFn>,
+}
+
+impl std::fmt::Debug for PostgresStoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStoreOptions")
+            .field(
+                "default_target",
+                &self.default_target.as_deref().map(redact_store_uri),
+            )
+            .field("default_scope", &self.default_scope)
+            .field("default_schema", &self.default_schema)
+            .field(
+                "listen_url",
+                &self.listen_url.as_deref().map(redact_store_uri),
+            )
+            .field("config_path", &self.config_path)
+            .field("has_store_initializer", &self.store_initializer.is_some())
+            .finish()
+    }
 }
 
 impl PostgresStoreOptions {
@@ -80,6 +101,23 @@ impl PostgresStoreOptions {
         self
     }
 
+    /// Attaches an authoritative [`StoreInitFn`] (e.g. registering graph schemas and applying
+    /// `[store].schema_mode`) invoked once on each newly opened hooked [`PostgresBackend`] store.
+    pub fn with_store_initializer(mut self, init: Option<StoreInitFn>) -> Self {
+        self.store_initializer = init;
+        self
+    }
+
+    fn effective_store_initializer(&self) -> Option<StoreInitFn> {
+        let init = self.store_initializer.clone()?;
+        let Some(operator_cfg) = self.config_path.clone() else {
+            return Some(init);
+        };
+        Some(Arc::new(move |store, _cfg_path| {
+            init(store, Some(operator_cfg.as_path()))
+        }))
+    }
+
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         // `IMP_STORE_TARGET` is shared across all Store backends (including SQLite file paths), so
         // only adopt it as a fallback when it actually carries a `postgres://`/`postgresql://` URI.
@@ -94,6 +132,7 @@ impl PostgresStoreOptions {
             default_schema: lookup(ENV_POSTGRES_SCHEMA),
             listen_url: lookup(ENV_POSTGRES_DIRECT_URL),
             config_path: lookup(ENV_CONFIG_PATH).map(PathBuf::from),
+            store_initializer: None,
         }
     }
 
@@ -160,7 +199,7 @@ impl PostgresStoreOptions {
         if !is_postgres_url(trimmed) {
             return Err(format!(
                 "unsupported postgres store target: expected postgres:// or postgresql:// URI (got scheme '{}')",
-                trimmed.split_once("://").map_or("none", |(s, _)| s)
+                leading_uri_scheme(trimmed).map_or("none", |(s, _)| s)
             ));
         }
 
@@ -410,8 +449,12 @@ impl PostgresStoreOpener {
             }
         }
 
-        let backend =
-            (self.factory)(cfg).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        let backend = (self.factory)(cfg).map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::InternalError,
+                redact_uri_passwords_in_text(&e),
+            )
+        })?;
 
         let mut guard = lock_or_recover(&self.cache);
         guard.retain(|_, (wb, _)| wb.strong_count() > 0);
@@ -455,19 +498,23 @@ impl PostgresStoreOpener {
 
 impl StoreServerOpener for PostgresStoreOpener {
     fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
-        let cfg = self
-            .opts
-            .resolve_open_params(params)
-            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        let cfg = self.opts.resolve_open_params(params).map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::InvalidParams,
+                redact_uri_passwords_in_text(&e),
+            )
+        })?;
         let disable_pw = config_disables_protected_writes(self.opts.effective_config_path(params));
         self.open_resolved(cfg, disable_pw)
     }
 
     fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
-        let Some(cfg) = self
-            .opts
-            .resolve_default_config()
-            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
+        let Some(cfg) = self.opts.resolve_default_config().map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::InvalidParams,
+                redact_uri_passwords_in_text(&e),
+            )
+        })?
         else {
             return Ok(None);
         };
@@ -502,13 +549,27 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let opts =
-        PostgresStoreOptions::from_env_map(env).with_config_path(config_path.map(Into::into));
-    let opener = Arc::new(PostgresStoreOpener::new(opts));
-    run_io_store_server_with_env(
-        PLUGIN_NAME,
-        Some(PLUGIN_VERSION),
-        opener,
+    run_plugin_io_with_config_env_and_init(config_path, env, None, reader, writer).await
+}
+
+/// Variant of [`run_plugin_io_with_config_and_env`] attaching an authoritative [`StoreInitFn`]
+/// invoked once on every opened hooked [`PostgresBackend`] store.
+pub async fn run_plugin_io_with_config_env_and_init<R, W>(
+    config_path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    store_initializer: Option<StoreInitFn>,
+    reader: R,
+    writer: W,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let opts = PostgresStoreOptions::from_env_map(env)
+        .with_config_path(config_path.map(Into::into))
+        .with_store_initializer(store_initializer);
+    run_io_postgres_store_server(
+        Arc::new(PostgresStoreOpener::new(opts)),
         env,
         reader,
         writer,
@@ -516,34 +577,67 @@ where
     .await
 }
 
+/// Runs the `postgres_store` `core::rpc` NDJSON server over `(reader, writer)` using a
+/// pre-configured [`PostgresStoreOpener`] (honoring its [`PostgresStoreOptions::store_initializer`]).
+pub async fn run_io_postgres_store_server<R, W>(
+    opener: Arc<PostgresStoreOpener>,
+    env: &BTreeMap<String, String>,
+    reader: R,
+    writer: W,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let init = opener.options().effective_store_initializer();
+    run_io_store_server_with_env_and_init(
+        PLUGIN_NAME,
+        Some(PLUGIN_VERSION),
+        opener,
+        env,
+        init,
+        reader,
+        writer,
+    )
+    .await
+    .map_err(|e| redact_uri_passwords_in_text(&e))
+}
+
 /// Runs the out-of-process stdio `impromptu-postgres-store` `core::rpc` v1 plugin server.
 pub async fn run_stdio_postgres_store_server() -> Result<(), String> {
     run_stdio_postgres_store_server_with_options(PostgresStoreOptions::from_process_env()).await
 }
 
-/// Runs the stdio `store` v1 plugin server with explicit [`PostgresStoreOptions`].
+/// Runs the stdio `store` v1 plugin server with explicit [`PostgresStoreOptions`] (including any
+/// configured [`StoreInitFn`]).
 pub async fn run_stdio_postgres_store_server_with_options(
     opts: PostgresStoreOptions,
 ) -> Result<(), String> {
+    let init = opts.effective_store_initializer();
     let opener = Arc::new(PostgresStoreOpener::new(opts));
-    run_stdio_store_server(PLUGIN_NAME, Some(PLUGIN_VERSION), opener).await
+    run_stdio_store_server_with_init(PLUGIN_NAME, Some(PLUGIN_VERSION), opener, init)
+        .await
+        .map_err(|e| redact_uri_passwords_in_text(&e))
 }
 
 /// Runs a shared Unix-domain-socket `store` v1 daemon backed by [`PostgresBackend`] (invoked by
-/// `imp store --backend postgres --listen <sock>`).
+/// `imp store --backend postgres --listen <sock>`), honoring [`PostgresStoreOptions::store_initializer`].
 pub async fn run_unix_postgres_store_server_with_options(
     opts: PostgresStoreOptions,
     socket_path: &Path,
 ) -> Result<(), String> {
+    let init = opts.effective_store_initializer();
     let opener = Arc::new(PostgresStoreOpener::new(opts));
-    run_unix_store_server_with_opts(
+    run_unix_store_server_with_opts_and_init(
         PLUGIN_NAME,
         Some(PLUGIN_VERSION),
         opener,
         socket_path,
         UnixStoreServerOpts::default(),
+        init,
     )
     .await
+    .map_err(|e| redact_uri_passwords_in_text(&e))
 }
 
 /// Runs a shared Unix-domain-socket `store` v1 daemon backed by [`PostgresBackend`] (invoked by
@@ -554,14 +648,36 @@ pub async fn run_unix_postgres_store_server(
     default_scope: Option<&str>,
     opts: UnixStoreServerOpts,
 ) -> Result<(), String> {
-    let mut pg_opts = PostgresStoreOptions::from_process_env();
+    run_unix_postgres_store_server_with_init(socket_path, default_target, default_scope, opts, None)
+        .await
+}
+
+/// Variant of [`run_unix_postgres_store_server`] attaching an authoritative [`StoreInitFn`].
+pub async fn run_unix_postgres_store_server_with_init(
+    socket_path: &Path,
+    default_target: Option<&str>,
+    default_scope: Option<&str>,
+    opts: UnixStoreServerOpts,
+    store_initializer: Option<StoreInitFn>,
+) -> Result<(), String> {
+    let mut pg_opts =
+        PostgresStoreOptions::from_process_env().with_store_initializer(store_initializer);
     if let Some(t) = default_target.map(str::trim).filter(|s| !s.is_empty()) {
         pg_opts.default_target = Some(t.to_string());
     }
     if let Some(s) = default_scope.map(str::trim).filter(|s| !s.is_empty()) {
         pg_opts.default_scope = Some(s.to_string());
     }
+    let init = pg_opts.effective_store_initializer();
     let opener = Arc::new(PostgresStoreOpener::new(pg_opts));
-    run_unix_store_server_with_opts(PLUGIN_NAME, Some(PLUGIN_VERSION), opener, socket_path, opts)
-        .await
+    run_unix_store_server_with_opts_and_init(
+        PLUGIN_NAME,
+        Some(PLUGIN_VERSION),
+        opener,
+        socket_path,
+        opts,
+        init,
+    )
+    .await
+    .map_err(|e| redact_uri_passwords_in_text(&e))
 }

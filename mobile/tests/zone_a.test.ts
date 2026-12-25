@@ -52,18 +52,24 @@ const {
   APP_MIN_PROTO,
   DEVICE_PAIR_DISABLED_HINT,
   TAILSCALE_SERVE_HINT,
+  classifyHost,
   evaluateProtocolCompatibility,
   isSafeExternalUrl,
+  isTailscaleHostKind,
   normalizeServerUrl,
   probeServerHttp,
   resolveTailscaleHint,
+  scrubPairingSecrets,
+  scrubPairingUrl,
 } = await import('../src/discovery.ts');
 
 const {
+  DEFAULT_PAIR_TTL_MS,
   classifyPairHttpError,
   describePairError,
   formatShortCode,
   formatShortCodeInput,
+  isPairingUriCandidate,
   normalizeShortCode,
   parsePairingUri,
 } = await import('../src/pairing.ts');
@@ -291,6 +297,176 @@ describe('URL normalization & discovery fallback', () => {
     if (outsideCgnat.ok) assert.equal(outsideCgnat.value.hostKind, 'public');
   });
 
+  it('classifies all four Tailscale address forms strictly, keeps non-Tailscale ULAs/mapped LAN local, and rejects cleartext http://', () => {
+    assert.equal(isTailscaleHostKind('tailscale_dns'), true);
+    assert.equal(isTailscaleHostKind('tailscale_cgnat'), true);
+    assert.equal(isTailscaleHostKind('lan'), false);
+    assert.equal(isTailscaleHostKind('loopback'), false);
+    assert.equal(isTailscaleHostKind('public'), false);
+
+    // Tailscale IPv4 CGNAT (100.64.0.0/10) and IPv6 ULA (fd7a:115c:a1e0::/48),
+    // bracketed/unbracketed, compressed/expanded, mixed case, plus IPv4-mapped CGNAT.
+    for (const host of [
+      '100.64.0.1',
+      '100.100.100.100',
+      '100.127.255.254',
+      'fd7a:115c:a1e0::',
+      'fd7a:115c:a1e0::1',
+      '[fd7a:115c:a1e0::1]',
+      'fd7a:115c:a1e0:0:0:0:0:1',
+      '[FD7A:115C:A1E0:0000:0000:0000:0000:0001]',
+      'fd7a:115c:a1e0:ab12:4843:cd96:6258:b240',
+      '[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]',
+      '[fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff]',
+      '::ffff:100.64.0.1',
+      '[::ffff:6440:1]',
+    ]) {
+      assert.equal(classifyHost(host), 'tailscale_cgnat', `expected tailscale_cgnat for ${host}`);
+    }
+
+    // Non-Tailscale IPv6 ULAs, link-local, and RFC 1918 IPv4-mapped stay `lan`.
+    for (const host of [
+      'fd7a:115c:a1e1::1',
+      '[fd7a:115c:a1e1::1]',
+      'fd7a:115c:a1df::1',
+      'fd7a:115c::1',
+      'fd7a::1',
+      'fd00::1',
+      '[fd00::1]',
+      'fc00::1',
+      'fe80::1',
+      '[fe80::1]',
+      'febf::1',
+      'fd00::ffff:192.168.1.1',
+      '::ffff:192.168.1.10',
+      '[::ffff:c0a8:10a]',
+      '::ffff:10.0.0.5',
+    ]) {
+      assert.equal(classifyHost(host), 'lan', `expected lan for ${host}`);
+    }
+
+    // Loopback IPv6 (compressed/expanded/unbracketed/mapped) and localhost.
+    for (const host of [
+      '::1',
+      '[::1]',
+      '0:0:0:0:0:0:0:1',
+      '[0000:0000:0000:0000:0000:0000:0000:0001]',
+      '::ffff:127.0.0.1',
+      'localhost.',
+      'app.localhost.',
+    ]) {
+      assert.equal(classifyHost(host), 'loopback', `expected loopback for ${host}`);
+    }
+
+    // Tailscale DNS (*.ts.net and *.beta.tailscale.net), mixed case + optional single trailing dot.
+    for (const host of [
+      'box.tail1234.ts.net',
+      'BOX.Tail1234.TS.NET',
+      'box.tail1234.ts.net.',
+      'BOX.TAIL1234.TS.NET.',
+      'box.example.beta.tailscale.net',
+      'Box.Example.BETA.Tailscale.NET.',
+    ]) {
+      assert.equal(classifyHost(host), 'tailscale_dns', `expected tailscale_dns for ${host}`);
+    }
+
+    // Non-Tailscale DNS boundaries, public IPv4-mapped, and malformed IPv6 fail closed to `public`.
+    for (const host of [
+      'ts.net',
+      'ts.net.',
+      '.ts.net',
+      'notts.net',
+      'evil-ts.net',
+      'box.tail1234.ts.net..',
+      'box..tail1234.ts.net',
+      'box.tail1234.ts.net.evil.com',
+      'beta.tailscale.net',
+      'beta.tailscale.net.',
+      '.beta.tailscale.net',
+      'notbeta.tailscale.net',
+      'evil-beta.tailscale.net',
+      'tailscale.net',
+      '100.63.255.255',
+      '100.128.0.0',
+      '::ffff:93.184.216.34',
+      '::ffff:fd7a:115c',
+      'fec0::1',
+      'fd::1',
+      '::',
+      'fd7a:115c:a1e0',
+      'fd7a:115c:a1e0::1::2',
+      '[fd7a:115c:a1e0::1',
+      'fd7a:115c:a1e0::1]',
+      'fe80::1%eth0',
+    ]) {
+      assert.equal(classifyHost(host), 'public', `expected public for ${host}`);
+    }
+
+    // Auto-normalize bare Tailscale hosts (all four forms) to https://.
+    const bareCases: ReadonlyArray<readonly [string, string, 'tailscale_dns' | 'tailscale_cgnat', boolean]> = [
+      ['Box.Tail1234.ts.net', 'https://box.tail1234.ts.net', 'tailscale_dns', false],
+      ['Box.Tail1234.ts.net.', 'https://box.tail1234.ts.net.', 'tailscale_dns', false],
+      ['Box.Example.Beta.Tailscale.net:8443/imp/', 'https://box.example.beta.tailscale.net:8443/imp', 'tailscale_dns', false],
+      ['100.64.0.10', 'https://100.64.0.10', 'tailscale_cgnat', true],
+      ['fd7a:115c:a1e0::1', 'https://[fd7a:115c:a1e0::1]', 'tailscale_cgnat', true],
+      ['[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]:8443', 'https://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]:8443', 'tailscale_cgnat', true],
+    ];
+    for (const [raw, expectedBase, expectedKind, expectHint] of bareCases) {
+      const res = normalizeServerUrl(raw);
+      assert.equal(res.ok, true, `expected ok for bare ${raw}`);
+      if (res.ok) {
+        assert.equal(res.value.baseUrl, expectedBase);
+        assert.equal(res.value.scheme, 'https');
+        assert.equal(res.value.hostKind, expectedKind);
+        assert.equal(res.value.tailscaleHint, expectHint ? TAILSCALE_SERVE_HINT : null);
+      }
+    }
+
+    // Explicit cleartext http:// rejected on all four Tailscale address forms with remediation hint.
+    for (const badHttp of [
+      'http://100.64.0.1:7700',
+      'http://[::ffff:100.64.0.1]:7700',
+      'http://fd7a:115c:a1e0::1',
+      'http://[fd7a:115c:a1e0::1]:7700',
+      'http://[fd7a:115c:a1e0:0:0:0:0:1]',
+      'http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]:7700',
+      'http://box.tail1234.ts.net',
+      'http://BOX.TAIL1234.TS.NET.',
+      'http://box.example.beta.tailscale.net',
+      'http://Box.Example.Beta.Tailscale.net.:8443',
+    ]) {
+      const res = normalizeServerUrl(badHttp);
+      assert.equal(res.ok, false, `expected cleartext rejection for ${badHttp}`);
+      if (!res.ok) {
+        assert.equal(res.tailscaleHint, TAILSCALE_SERVE_HINT, `missing hint for ${badHttp}`);
+        assert.match(res.tailscaleHint ?? '', /imp setup tailscale/);
+        assert.match(res.tailscaleHint ?? '', /imp pair/);
+        assert.match(res.error, /HTTPS is required for Tailscale hosts/);
+      }
+    }
+
+    // Non-Tailscale ULA/link-local remain permitted as cleartext LAN; public IPv4-mapped stays rejected.
+    for (const lanHttp of [
+      'http://[fd7a:115c:a1e1::1]:7700',
+      'http://[fd00::1]:7700',
+      'http://[fe80::1]:7700',
+      'http://[::ffff:192.168.1.10]:7700',
+    ]) {
+      const res = normalizeServerUrl(lanHttp);
+      assert.equal(res.ok, true, `expected LAN http:// allowed for ${lanHttp}`);
+      if (res.ok) {
+        assert.equal(res.value.hostKind, 'lan');
+        assert.equal(res.value.isCleartextLan, true);
+      }
+    }
+    const pubMapped = normalizeServerUrl('http://[::ffff:93.184.216.34]:7700');
+    assert.equal(pubMapped.ok, false);
+    if (!pubMapped.ok) assert.equal(pubMapped.tailscaleHint, undefined);
+    const bareTsNet = normalizeServerUrl('http://ts.net');
+    assert.equal(bareTsNet.ok, false);
+    if (!bareTsNet.ok) assert.equal(bareTsNet.tailscaleHint, undefined);
+  });
+
   it('rejects non-http(s), credentials, queries, fragments, traversal, and public cleartext http://', () => {
     for (const bad of [
       '',
@@ -432,12 +608,204 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
       `impromptu://pair?v=1&url=${encodeURIComponent('a.example.com')}&code=${secret}`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://user:pass@a.example.com')}&code=${secret}`,
       `impromptu://pair?v=1&url=${encodeURIComponent('http://public.example.com')}&code=${secret}`,
+      `impromptu://pair?v=1&url=${encodeURIComponent('http://[fd7a:115c:a1e0::1]:7700')}&code=${secret}`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&url=${encodeURIComponent('https://b.example.com')}&code=${secret}`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&code=bad`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&code=${secret}&iid=../bad`,
     ]) {
-      assert.equal(parsePairingUri(bad).ok, false, `expected rejection for ${bad}`);
+      const res = parsePairingUri(bad);
+      assert.equal(res.ok, false, `expected rejection for ${bad}`);
+      if (!res.ok) assert.equal(res.error.includes(secret), false);
     }
+  });
+
+  it('parses unified https://.../pair#code= links strictly, preserves base_path/port, and never leaks secrets', async () => {
+    const secret = 'Zx9_Qw8-Er7Ty6Ui5Op4As';
+    assert.equal(secret.length, 22);
+
+    const validCases: ReadonlyArray<{
+      readonly uri: string;
+      readonly baseUrl: string;
+      readonly basePath: string;
+      readonly port: number;
+      readonly code: string;
+      readonly codeKind: 'qr_secret' | 'short_code';
+    }> = [
+      {
+        uri: `https://box.tail1234.ts.net/pair#code=${secret}`,
+        baseUrl: 'https://box.tail1234.ts.net',
+        basePath: '',
+        port: 443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `https://box.tail1234.ts.net/pair/#code=${secret}`,
+        baseUrl: 'https://box.tail1234.ts.net',
+        basePath: '',
+        port: 443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `https://box.tail1234.ts.net/imp/pair#code=${secret}`,
+        baseUrl: 'https://box.tail1234.ts.net/imp',
+        basePath: '/imp',
+        port: 443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `https://box.tail1234.ts.net:8443/pair#code=${secret}`,
+        baseUrl: 'https://box.tail1234.ts.net:8443',
+        basePath: '',
+        port: 8443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `https://Box.Example.Beta.Tailscale.net:8443/nested/imp/pair#code=${secret}`,
+        baseUrl: 'https://box.example.beta.tailscale.net:8443/nested/imp',
+        basePath: '/nested/imp',
+        port: 8443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `https://[fd7a:115c:a1e0::1]:8443/pair/pair#code=${secret}`,
+        baseUrl: 'https://[fd7a:115c:a1e0::1]:8443/pair',
+        basePath: '/pair',
+        port: 8443,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: 'https://box.tail1234.ts.net/pair#code=k7m4p9q2',
+        baseUrl: 'https://box.tail1234.ts.net',
+        basePath: '',
+        port: 443,
+        code: 'K7M4-P9Q2',
+        codeKind: 'short_code',
+      },
+      {
+        uri: `http://127.0.0.1:7700/pair#code=${secret}`,
+        baseUrl: 'http://127.0.0.1:7700',
+        basePath: '',
+        port: 7700,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `http://localhost:7700/imp/pair#code=${secret}`,
+        baseUrl: 'http://localhost:7700/imp',
+        basePath: '/imp',
+        port: 7700,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+      {
+        uri: `http://[::1]:7700/pair#code=${secret}`,
+        baseUrl: 'http://[::1]:7700',
+        basePath: '',
+        port: 7700,
+        code: secret,
+        codeKind: 'qr_secret',
+      },
+    ];
+
+    for (const tc of validCases) {
+      assert.equal(isPairingUriCandidate(tc.uri), true, `candidate for ${tc.baseUrl}`);
+      const res = parsePairingUri(`  ${tc.uri}  `);
+      assert.equal(res.ok, true, `expected ok for ${tc.baseUrl}`);
+      if (res.ok) {
+        assert.equal(res.value.v, 1);
+        assert.equal(res.value.url.baseUrl, tc.baseUrl);
+        assert.equal(res.value.url.basePath, tc.basePath);
+        assert.equal(res.value.url.port, tc.port);
+        assert.equal(res.value.url.baseUrl.includes('#code='), false);
+        assert.equal(res.value.url.baseUrl.includes(tc.code), false);
+        assert.equal(res.value.code, tc.code);
+        assert.equal(res.value.codeKind, tc.codeKind);
+        assert.equal(res.value.expectedInstanceId, null);
+      }
+    }
+
+    assert.equal(isPairingUriCandidate('https://box.tail1234.ts.net/pair'), false);
+    assert.equal(isPairingUriCandidate('https://example.com/?token=secret'), false);
+    assert.equal(isPairingUriCandidate(`https://box.tail1234.ts.net/pair?code=${secret}`), true);
+    assert.equal(isPairingUriCandidate('impromptu://pair?v=1'), true);
+
+    const rejected: ReadonlyArray<readonly [string, boolean]> = [
+      [`https://box.tail1234.ts.net/pair?code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair?code=${secret}#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair?foo=1#code=${secret}`, false],
+      [`http://box.tail1234.ts.net/pair#code=${secret}`, true],
+      [`http://box.example.beta.tailscale.net/pair#code=${secret}`, true],
+      [`http://100.64.0.10:7700/pair#code=${secret}`, true],
+      [`http://[fd7a:115c:a1e0::1]:7700/pair#code=${secret}`, true],
+      [`http://public.example.com/pair#code=${secret}`, false],
+      [`http://192.168.1.9:7700/pair#code=${secret}`, false],
+      [`http://macbook:7700/pair#code=${secret}`, false],
+      [`http://[fd00::1]:7700/pair#code=${secret}`, false],
+      [`https://alice:hunter2@box.tail1234.ts.net/pair#code=${secret}`, false],
+      [`https://alice@box.tail1234.ts.net/pair#code=${secret}`, false],
+      [`https://@box.tail1234.ts.net/pair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair`, false],
+      [`https://box.tail1234.ts.net/pair#`, false],
+      [`https://box.tail1234.ts.net/pair#code`, false],
+      [`https://box.tail1234.ts.net/pair#code=`, false],
+      [`https://box.tail1234.ts.net/pair#${secret}`, false],
+      [`https://box.tail1234.ts.net/pair#CODE=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair#token=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}&code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}&extra=1`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}&`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}#dup`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}?x=1`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}=`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}%20`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret}+`, false],
+      [`https://box.tail1234.ts.net/pair#code=short`, false],
+      [`https://box.tail1234.ts.net/pair#code=K7M4-P9QU`, false],
+      [`https://box.tail1234.ts.net/notpair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair/extra#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/imp//pair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair//#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/imp/../pair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/imp/%2e%2e/pair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net\\pair#code=${secret}`, false],
+      [`https://box.tail1234.ts.net/pair#code=${secret} extra`, false],
+    ];
+    for (const [bad, expectTsHint] of rejected) {
+      const res = parsePairingUri(bad);
+      assert.equal(res.ok, false, `expected rejection for ${scrubPairingUrl(bad)}`);
+      if (!res.ok) {
+        assert.equal(res.error.includes(secret), false, `secret leaked in error: ${res.error}`);
+        assert.equal(res.error.includes('hunter2'), false, `password leaked in error: ${res.error}`);
+        assert.equal(res.error.includes('#code='), false, `#code= leaked in error: ${res.error}`);
+        if (expectTsHint) assert.equal(res.tailscaleHint, TAILSCALE_SERVE_HINT);
+        else assert.equal(res.tailscaleHint, undefined);
+      }
+    }
+
+    // Scrubbing helpers and probeServerHttp never echo #code=, ?code=, or userinfo.
+    assert.equal(
+      scrubPairingUrl(`https://alice:hunter2@box.tail1234.ts.net/imp/pair#code=${secret}`),
+      'https://box.tail1234.ts.net/imp/pair',
+    );
+    const scrubbed = scrubPairingSecrets(
+      `Failed https://alice:hunter2@box.tail1234.ts.net/pair#code=${secret} and #code=${secret} and ?code=${secret} and raw ${secret}`,
+      [secret],
+    );
+    assert.equal(scrubbed.includes(secret), false);
+    assert.equal(scrubbed.includes('hunter2'), false);
+    assert.equal(scrubbed.includes('#code='), false);
+
+    const badProbe = await probeServerHttp(`https://alice:hunter2@box.tail1234.ts.net/pair#code=${secret}`);
+    assert.equal(badProbe.status, 'unreachable');
+    assert.equal(badProbe.baseUrl, 'https://box.tail1234.ts.net/pair');
+    assert.equal(JSON.stringify(badProbe).includes(secret), false);
+    assert.equal(JSON.stringify(badProbe).includes('hunter2'), false);
   });
 
   it('gates pair.exchange behind explicit exact-origin confirmation and never stores raw tokens', async () => {
@@ -525,7 +893,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
     }
   });
 
-  it('blocks pairing confirmation when auth_modes omits device_pair and avoids stale imp pair copy', async () => {
+  it('blocks pairing confirmation when auth_modes omits device_pair and keeps pairing hints accurate', async () => {
     let exchangeCalls = 0;
     const bridge = createFallbackZoneABridge({
       storage: new MemoryStorage(),
@@ -553,19 +921,370 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
     await assert.rejects(() => ctrl.confirmPairing('http://macbook:7700'), /Explicit origin confirmation/);
     ctrl.dispose();
 
-    // Ensure Zone A hints reference Settings → Paired Devices / imp setup tailscale,
-    // never the nonexistent `imp pair` CLI command.
+    // Ensure Zone A Tailscale remediation cites imp setup tailscale, Settings → Paired Devices,
+    // and imp pair, while error/revoke copy keeps Settings → Paired Devices actionable.
     assert.match(TAILSCALE_SERVE_HINT, /imp setup tailscale/);
     assert.match(TAILSCALE_SERVE_HINT, /Settings → Paired Devices/);
+    assert.match(TAILSCALE_SERVE_HINT, /imp pair/);
     assert.match(describePairError('code_expired'), /Settings → Paired Devices/);
     assert.match(describePairError('code_burned'), /Settings → Paired Devices/);
     for (const file of readdirSync(join(MOBILE_DIR, 'src'))) {
       if (!file.endsWith('.ts')) continue;
       const src = readFileSync(join(MOBILE_DIR, 'src', file), 'utf8');
-      assert.equal(/\bimp pair\b/.test(src), false, `stale 'imp pair' reference in mobile/src/${file}`);
+      assert.equal(/\bimp pair revoke\b/.test(src), false, `unexpected 'imp pair revoke' in mobile/src/${file}`);
+      if (file !== 'discovery.ts') {
+        assert.equal(/\bimp pair\b/.test(src), false, `unexpected 'imp pair' reference in mobile/src/${file}`);
+      }
     }
     const appSrc = readFileSync(join(MOBILE_DIR, 'src', 'app.ts'), 'utf8');
     assert.ok(appSrc.includes('device-pair-disabled-warning'));
+  });
+
+  it('accepts unified /pair#code= across QR scan, deep link, and manual paste without camera prompt and scrubs failures', async () => {
+    const secret = 'Mn1_Bv2-Cx3Za4Sd5Fg6Hj';
+    const storage = new MemoryStorage();
+    const target = new EventTarget();
+    let scanCalls = 0;
+    let exchangeCalls = 0;
+    let reported: { baseUrl?: string; summary: string } | null = null;
+    const bridge = createFallbackZoneABridge({
+      storage,
+      eventTarget: target,
+      onScanQr: async () => {
+        scanCalls += 1;
+        return `https://box.tail1234.ts.net:8443/imp/pair#code=${secret}`;
+      },
+      onProbe: async ({ baseUrl }) => ({
+        status: 'ok',
+        baseUrl,
+        handshake: makeHandshake({ base_path: baseUrl.endsWith('/imp') ? '/imp' : '' }),
+      }),
+      onExchange: async (args) => {
+        exchangeCalls += 1;
+        assert.equal(args.code, secret);
+        return {
+          pairingId: args.pairingId,
+          deviceId: 'dev_ts',
+          instanceId: args.expectedInstanceId,
+          principal: 'human:owner',
+          scopes: ['owner'],
+        };
+      },
+      onReportIssue: async (args) => {
+        reported = { ...(args.baseUrl !== undefined ? { baseUrl: args.baseUrl } : {}), summary: args.summary };
+        return true;
+      },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    await ctrl.boot();
+
+    // 1. Manual paste into Server URL input (via probeUrl) never triggers scanQr or auto-exchange.
+    ctrl.setUrlInput(`https://box.tail1234.ts.net/imp/pair#code=${secret}`);
+    await ctrl.probeUrl();
+    assert.equal(scanCalls, 0);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(ctrl.state.view, 'confirm_origin');
+    assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net/imp');
+    assert.equal(ctrl.state.pendingConfirmation?.basePath, '/imp');
+    assert.equal(ctrl.state.onboarding.urlInput, 'https://box.tail1234.ts.net/imp');
+    assert.equal(ctrl.state.onboarding.qrUriInput, '');
+    ctrl.cancelOriginConfirmation();
+
+    // 2. Manual paste of rejected ?code= and http:// links fails closed and scrubs secret from state.
+    ctrl.setUrlInput(`https://box.tail1234.ts.net/pair?code=${secret}`);
+    await ctrl.probeUrl();
+    assert.equal(scanCalls, 0);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(ctrl.state.view, 'onboarding');
+    assert.ok(ctrl.state.onboarding.qrError);
+    assert.equal(JSON.stringify(ctrl.state).includes(secret), false);
+
+    assert.equal(await ctrl.handlePairingUri(`http://box.tail1234.ts.net/pair#code=${secret}`), false);
+    assert.equal(ctrl.state.onboarding.tailscaleHint, TAILSCALE_SERVE_HINT);
+    assert.equal(JSON.stringify(ctrl.state).includes(secret), false);
+    assert.equal(JSON.stringify(ctrl.state).includes('#code='), false);
+
+    // 3. Native pair_uri deep link routes to mandatory origin confirmation without camera prompt.
+    await ctrl.handleNativeEvent({
+      type: 'pair_uri',
+      uri: `https://box.tail1234.ts.net/pair#code=${secret}`,
+    });
+    assert.equal(scanCalls, 0);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(ctrl.state.view, 'confirm_origin');
+    assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net');
+    ctrl.cancelOriginConfirmation();
+
+    // 4. Explicit QR scan accepts unified /pair#code=, preserves :8443 + /imp, and exchanges once on confirm.
+    assert.equal(await ctrl.scanQr(), true);
+    assert.equal(scanCalls, 1);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net:8443/imp');
+    assert.equal(ctrl.state.pendingConfirmation?.port, 8443);
+
+    // reportIssue scrubs #code= and any active pairing secret before crossing the bridge.
+    await ctrl.reportIssue({
+      baseUrl: `https://box.tail1234.ts.net/pair#code=${secret}`,
+      summary: `Could not pair with https://box.tail1234.ts.net/pair#code=${secret} (${secret})`,
+    });
+    assert.equal(reported?.baseUrl, 'https://box.tail1234.ts.net/pair');
+    assert.equal(reported?.summary.includes(secret), false);
+    assert.equal(reported?.summary.includes('#code='), false);
+
+    const saved = await ctrl.confirmPairing('https://box.tail1234.ts.net:8443/imp');
+    assert.ok(saved);
+    assert.equal(exchangeCalls, 1);
+    assert.equal(saved.base_url, 'https://box.tail1234.ts.net:8443/imp');
+    const persisted = storage.getItem(ZONE_A_REGISTRY_STORAGE_KEY) ?? '';
+    assert.equal(persisted.includes(secret), false);
+    assert.equal(persisted.includes('#code='), false);
+    ctrl.dispose();
+  });
+
+  it('holds unconsumed pairing code strictly in memory on unreachable Tailscale host and retries to origin confirm -> single exchange', async () => {
+    const secret = 'Kp2_Lm3-Nq4Rs5Tu6Vw7Xy';
+    assert.equal(DEFAULT_PAIR_TTL_MS, 300_000);
+    const storage = new MemoryStorage();
+    let clock = NOW;
+    let reachable = false;
+    let probeCalls = 0;
+    let exchangeCalls = 0;
+    let exchangedCode = '';
+    const fetchUrls: string[] = [];
+    const bridge = createFallbackZoneABridge({
+      storage,
+      eventTarget: new EventTarget(),
+      fetch: (async (url: string, init?: RequestInit) => {
+        fetchUrls.push(url);
+        if (url.endsWith('/api/auth/pair/exchange')) {
+          exchangeCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { code?: string };
+          exchangedCode = body.code ?? '';
+          return jsonRes(200, {
+            device_id: 'dev_retry',
+            instance_id: INST_A,
+            principal: 'human:owner',
+            scopes: ['owner'],
+            access_token: 'tok_a',
+            refresh_token: 'tok_r',
+          });
+        }
+        probeCalls += 1;
+        if (!reachable) {
+          throw new TypeError(`DNS lookup failed for https://box.tail1234.ts.net/imp/pair#code=${secret}`);
+        }
+        return jsonRes(200, makeHandshake({ base_path: '/imp' }));
+      }) as typeof fetch,
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => clock });
+    await ctrl.boot();
+
+    // Unreachable Tailscale host: never calls pair/exchange, never writes storage, never exposes secret in state.
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/imp/pair#code=${secret}`), false);
+    assert.equal(probeCalls, 1);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(fetchUrls.some((u) => u.includes('/api/auth/pair/exchange')), false);
+    assert.equal(storage.writes, 0);
+    assert.equal(ctrl.state.view, 'onboarding');
+    assert.equal(ctrl.state.pendingConfirmation, null);
+    const retry1 = ctrl.state.onboarding.tailscaleRetry;
+    assert.ok(retry1);
+    assert.equal(retry1.url.baseUrl, 'https://box.tail1234.ts.net/imp');
+    assert.equal(retry1.url.hostKind, 'tailscale_dns');
+    assert.equal(retry1.source, 'qr');
+    assert.equal(retry1.codeKind, 'qr_secret');
+    assert.equal(retry1.expiresAt, NOW + DEFAULT_PAIR_TTL_MS);
+    assert.equal(retry1.retrying, false);
+    assert.equal(JSON.stringify(ctrl.state).includes(secret), false);
+    assert.equal(JSON.stringify(ctrl.state).includes('#code='), false);
+
+    // Second failed retry keeps original expiresAt (never extends TTL) and still skips exchange/storage.
+    clock += 60_000;
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    assert.equal(probeCalls, 2);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(storage.writes, 0);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry?.expiresAt, NOW + DEFAULT_PAIR_TTL_MS);
+
+    // Tailnet connects: Retry proceeds to mandatory origin confirmation (still 0 exchanges).
+    reachable = true;
+    clock += 30_000;
+    assert.equal(await ctrl.retryTailscalePairing(), true);
+    assert.equal(probeCalls, 3);
+    assert.equal(exchangeCalls, 0);
+    assert.equal(storage.writes, 0);
+    assert.equal(ctrl.state.view, 'confirm_origin');
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net/imp');
+
+    // Explicit confirm executes a single exchange with the preserved unconsumed code.
+    const saved = await ctrl.confirmPairing('https://box.tail1234.ts.net/imp');
+    assert.ok(saved);
+    assert.equal(exchangeCalls, 1);
+    assert.equal(exchangedCode, secret);
+    assert.equal((storage.getItem(ZONE_A_REGISTRY_STORAGE_KEY) ?? '').includes(secret), false);
+    ctrl.dispose();
+  });
+
+  it('supports 8-char & tailscale_cgnat retry, ignores TLS/non-Tailscale failures, and wipes held code on Cancel, host edit, or TTL expiry', async () => {
+    const secret = 'Qr8_St9-Uv0Wx1Yz2Ab3Cd';
+    const shortCode = 'K7M4-P9Q2';
+    let clock = NOW;
+    let mode: 'offline' | 'tls' | 'ok' | 'hang' = 'offline';
+    let releaseHang: (() => void) | null = null;
+    let probeCalls = 0;
+    let exchangeCalls = 0;
+    const storage = new MemoryStorage();
+    const bridge = createFallbackZoneABridge({
+      storage,
+      eventTarget: new EventTarget(),
+      onProbe: async ({ baseUrl }) => {
+        probeCalls += 1;
+        if (mode === 'hang') {
+          await new Promise<void>((ok) => {
+            releaseHang = ok;
+          });
+          return { status: 'ok', baseUrl, handshake: makeHandshake() };
+        }
+        if (mode === 'tls') {
+          return { status: 'unreachable', baseUrl, error: 'TLS verification failed: bad cert', tlsFailed: true };
+        }
+        if (mode === 'ok') {
+          return { status: 'ok', baseUrl, handshake: makeHandshake() };
+        }
+        return { status: 'unreachable', baseUrl, error: 'Connection timed out after 3000 ms.' };
+      },
+      onExchange: async () => {
+        exchangeCalls += 1;
+        throw new Error('must not exchange');
+      },
+    });
+
+    const ctrl = new ZoneAController({ bridge, now: () => clock });
+    await ctrl.boot();
+
+    // 1. 8-char code against Tailscale IPv6 ULA (tailscale_cgnat) holds in memory, then Cancel wipes immediately.
+    ctrl.setUrlInput('fd7a:115c:a1e0::1');
+    ctrl.setCodeInput('k7m4p9q2');
+    assert.equal(await ctrl.prepareCodePairing(), false);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry?.url.hostKind, 'tailscale_cgnat');
+    assert.equal(ctrl.state.onboarding.tailscaleRetry?.source, 'code');
+    assert.equal(ctrl.state.onboarding.tailscaleRetry?.codeKind, 'short_code');
+    assert.equal(JSON.stringify(ctrl.state).includes(shortCode), false);
+    assert.equal(storage.writes, 0);
+
+    ctrl.cancelTailscaleRetry();
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(ctrl.state.onboarding.codeInput, '');
+    mode = 'ok';
+    const probesAfterCancel = probeCalls;
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    assert.equal(probeCalls, probesAfterCancel);
+    assert.equal(ctrl.state.pendingConfirmation, null);
+
+    // 2. Mid-retry Cancel aborts in-flight probe and dedups concurrent Retry taps.
+    mode = 'offline';
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/pair#code=${secret}`), false);
+    mode = 'hang';
+    const inflight = ctrl.retryTailscalePairing();
+    assert.equal(ctrl.state.onboarding.tailscaleRetry?.retrying, true);
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    ctrl.cancelTailscaleRetry();
+    releaseHang?.();
+    assert.equal(await inflight, false);
+    assert.equal(ctrl.state.view, 'onboarding');
+    assert.equal(ctrl.state.pendingConfirmation, null);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+
+    // 3. Host edit scrubs the held code immediately (even if edited back to original host).
+    mode = 'offline';
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/pair#code=${secret}`), false);
+    assert.ok(ctrl.state.onboarding.tailscaleRetry);
+    ctrl.setUrlInput('https://other.tail1234.ts.net');
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    ctrl.setUrlInput('https://box.tail1234.ts.net');
+    mode = 'ok';
+    const probesAfterEdit = probeCalls;
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    assert.equal(probeCalls, probesAfterEdit);
+
+    // 4. TTL expiry (clock advance) scrubs code and emits code_expired without probing.
+    mode = 'offline';
+    assert.equal(
+      await ctrl.handlePairingUri(
+        `impromptu://pair?v=1&url=${encodeURIComponent('https://box.example.beta.tailscale.net')}&code=${secret}&iid=${INST_A}`,
+      ),
+      false,
+    );
+    assert.ok(ctrl.state.onboarding.tailscaleRetry);
+    clock += DEFAULT_PAIR_TTL_MS;
+    mode = 'ok';
+    const probesBeforeExpiry = probeCalls;
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    assert.equal(probeCalls, probesBeforeExpiry);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(ctrl.state.onboarding.pairErrorCode, 'code_expired');
+    assert.equal(ctrl.state.pendingConfirmation, null);
+
+    // 5. Real timer-driven TTL expiry scrubs automatically and notifies subscribers.
+    const timedCtrl = new ZoneAController({ bridge, pairTtlMs: 25 });
+    await timedCtrl.boot();
+    mode = 'offline';
+    const expiredSeen = new Promise<void>((ok) => {
+      timedCtrl.subscribe((st) => {
+        if (st.onboarding.tailscaleRetry === null && st.onboarding.pairErrorCode === 'code_expired') ok();
+      });
+    });
+    assert.equal(await timedCtrl.handlePairingUri(`https://100.64.0.10/pair#code=${secret}`), false);
+    assert.ok(timedCtrl.state.onboarding.tailscaleRetry);
+    await expiredSeen;
+    mode = 'ok';
+    assert.equal(await timedCtrl.retryTailscalePairing(), false);
+    timedCtrl.dispose();
+
+    // 6. Legacy iid stays pinned across retry (mismatch fails closed and wipes held code).
+    mode = 'offline';
+    assert.equal(
+      await ctrl.handlePairingUri(
+        `impromptu://pair?v=1&url=${encodeURIComponent('https://box.tail1234.ts.net')}&code=${secret}&iid=${INST_B}`,
+      ),
+      false,
+    );
+    assert.ok(ctrl.state.onboarding.tailscaleRetry);
+    mode = 'ok';
+    assert.equal(await ctrl.retryTailscalePairing(), false);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(ctrl.state.onboarding.pairErrorCode, 'identity_mismatch');
+    assert.equal(ctrl.state.pendingConfirmation, null);
+
+    // 7. Editing code input or navigating away wipes the held code immediately.
+    mode = 'offline';
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/pair#code=${secret}`), false);
+    assert.ok(ctrl.state.onboarding.tailscaleRetry);
+    ctrl.setCodeInput('A');
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/pair#code=${secret}`), false);
+    assert.ok(ctrl.state.onboarding.tailscaleRetry);
+    ctrl.showSettings();
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    ctrl.showAddServer();
+
+    // 8. TLS failure on Tailscale host and unreachable non-Tailscale host do not enter tailscaleRetry.
+    mode = 'tls';
+    assert.equal(await ctrl.handlePairingUri(`https://box.tail1234.ts.net/pair#code=${secret}`), false);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+    assert.equal(ctrl.state.onboarding.probe.kind, 'unreachable');
+    if (ctrl.state.onboarding.probe.kind === 'unreachable') {
+      assert.equal(ctrl.state.onboarding.probe.tlsFailed, true);
+    }
+
+    mode = 'offline';
+    assert.equal(await ctrl.handlePairingUri(`https://public.example.com/pair#code=${secret}`), false);
+    assert.equal(ctrl.state.onboarding.tailscaleRetry, null);
+
+    assert.equal(exchangeCalls, 0);
+    assert.equal(storage.writes, 0);
+    ctrl.dispose();
   });
 });
 
@@ -885,6 +1604,146 @@ describe('Protocol-skew matrix ([1, 1]) & loop-free offline fallback', () => {
     assert.equal(ctrl.state.statuses[PAIR_A], 'Connected');
     assert.deepEqual(ctrl.state.offlineBootFailedIds, []);
     assert.equal(ctrl.state.registry.instances[0]!.unread_count, 0);
+    ctrl.dispose();
+  });
+
+  it('preserves Tailscale credentials, queued outbox, and SSE Last-Event-ID across roaming disconnect and reconnect', async () => {
+    const { createFetchEventSource } = await import('@imp/core/host/client');
+    let online = true;
+    let revokes = 0;
+    let wipes = 0;
+    let exchanges = 0;
+    const opens: Array<{ mode: string; hasCredential: boolean }> = [];
+    const initial = makeRegistry(
+      [
+        makeSavedInstance({
+          base_url: 'https://box.tail1234.ts.net',
+          offline_shell: makeOfflineShell(),
+          queued_outbox_count: 2,
+        }),
+      ],
+      PAIR_A,
+    );
+    const bridge = createFallbackZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A],
+      eventTarget: new EventTarget(),
+      onProbe: async ({ baseUrl }) =>
+        online
+          ? { status: 'ok', baseUrl, handshake: makeHandshake() }
+          : { status: 'unreachable', baseUrl, error: 'Network path changed (tailnet reconnecting)' },
+      onOpenInstance: async (args, ctx) => {
+        opens.push({ mode: args.mode ?? 'auto', hasCredential: ctx.hasCredential });
+        return { state: args.mode === 'offline' ? 'opened_offline' : 'opened_online' };
+      },
+      onExchange: async () => {
+        exchanges += 1;
+        throw new Error('roaming reconnect must not re-pair');
+      },
+      onRevoke: async () => {
+        revokes += 1;
+        return true;
+      },
+      onWipePartition: () => {
+        wipes += 1;
+      },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    await ctrl.boot();
+    assert.equal(ctrl.state.statuses[PAIR_A], 'Connected');
+    assert.deepEqual(ctrl.state.credentialPairingIds, [PAIR_A]);
+
+    // Roaming drop (Wi-Fi -> cellular / tunnel switch): status becomes Offline, never Re-pair required.
+    online = false;
+    await ctrl.refreshStatuses();
+    assert.equal(ctrl.state.statuses[PAIR_A], 'Offline');
+    assert.deepEqual(ctrl.state.credentialPairingIds, [PAIR_A]);
+
+    await ctrl.openInstance(PAIR_A);
+    assert.equal(ctrl.state.openedMode, 'offline');
+    assert.deepEqual(ctrl.state.credentialPairingIds, [PAIR_A]);
+    assert.equal(ctrl.state.registry.instances[0]!.queued_outbox_count, 2);
+
+    // Even after a transient network fallback to Zone A, credentials and outbox remain intact.
+    await ctrl.handleNativeEvent({
+      type: 'instance_fallback',
+      pairingId: PAIR_A,
+      reason: 'Network connection lost while roaming.',
+      registry: ctrl.state.registry,
+    });
+    assert.equal(ctrl.state.statusCard?.kind, 'offline');
+    assert.equal(ctrl.state.statuses[PAIR_A], 'Offline');
+    assert.deepEqual(ctrl.state.credentialPairingIds, [PAIR_A]);
+
+    // Tunnel returns: reconnects online with existing credential and zero wipe/revoke/re-pair.
+    online = true;
+    await ctrl.retryStatusCard();
+    assert.equal(ctrl.state.statuses[PAIR_A], 'Connected');
+    assert.equal(ctrl.state.openedMode, 'online');
+    assert.deepEqual(ctrl.state.credentialPairingIds, [PAIR_A]);
+    assert.equal(ctrl.state.registry.instances[0]!.queued_outbox_count, 2);
+    assert.deepEqual(opens, [
+      { mode: 'online', hasCredential: true },
+      { mode: 'offline', hasCredential: true },
+      { mode: 'online', hasCredential: true },
+    ]);
+    assert.equal(revokes, 0);
+    assert.equal(wipes, 0);
+    assert.equal(exchanges, 0);
+
+    // SSE stream drop across roaming resumes with Last-Event-ID.
+    const seenLastIds: Array<string | null> = [];
+    const received: string[] = [];
+    const enc = new TextEncoder();
+    const ac = new AbortController();
+    let sseAttempt = 0;
+    const resumed = new Promise<void>((ok) => {
+      const es = createFetchEventSource(
+        async (init) => {
+          sseAttempt += 1;
+          const hdrs = init.headers as Record<string, string> | undefined;
+          seenLastIds.push(hdrs?.['Last-Event-ID'] ?? null);
+          if (sseAttempt === 1) {
+            let sentFirst = false;
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                pull(c) {
+                  if (!sentFirst) {
+                    sentFirst = true;
+                    c.enqueue(enc.encode('id: 42\ndata: first\n\n'));
+                    return;
+                  }
+                  c.error(new TypeError('roaming socket reset'));
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'text/event-stream' } },
+            );
+          }
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(enc.encode('id: 43\ndata: second\n\n'));
+                c.close();
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          );
+        },
+        { retryMs: 5, maxRetryMs: 10, signal: ac.signal },
+      );
+      es.addEventListener('message', (ev) => {
+        received.push(`${ev.lastEventId}:${String(ev.data)}`);
+        if (received.length === 2) {
+          es.close();
+          ac.abort();
+          ok();
+        }
+      });
+    });
+    await resumed;
+    assert.deepEqual(seenLastIds, [null, '42']);
+    assert.deepEqual(received, ['42:first', '43:second']);
     ctrl.dispose();
   });
 });
@@ -1319,8 +2178,12 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
     const demoCapsMatch = constantsSwift.match(/impHostDemoCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
     assert.ok(demoCapsMatch, 'Constants.swift must declare impHostDemoCapabilities');
     assert.match(demoCapsMatch[1], /"insets\.v1"/);
+    assert.match(demoCapsMatch[1], /"status_bar\.v1"/);
     assert.match(demoCapsMatch[1], /"switcher\.v1"/);
     assert.equal(/auth\.session_v1|offline\.shell_warm_v1/.test(demoCapsMatch[1]), false);
+    const fullCapsMatch = constantsSwift.match(/impHostCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
+    assert.ok(fullCapsMatch, 'Constants.swift must declare impHostCapabilities');
+    assert.match(fullCapsMatch[1], /"status_bar\.v1"/);
     for (const swiftFile of ['RootViewController.swift', 'InstanceViewManager.swift', 'EmbeddedDemoServer.swift']) {
       const swiftSrc = readFileSync(resolve(MOBILE_DIR, 'ios/App', swiftFile), 'utf8');
       assert.match(
@@ -1328,7 +2191,31 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
         /scrollView\.keyboardDismissMode\s*=\s*\.interactive/,
         `${swiftFile} must set scrollView.keyboardDismissMode = .interactive`,
       );
+      assert.match(
+        swiftSrc,
+        /scrollView\.contentInsetAdjustmentBehavior\s*=\s*\.never/,
+        `${swiftFile} must pin WKWebView edge-to-edge with contentInsetAdjustmentBehavior = .never`,
+      );
+      assert.match(
+        swiftSrc,
+        /scrollView\.bounces\s*=\s*false/,
+        `${swiftFile} must disable outer WKWebView scrollView bounce`,
+      );
+      assert.match(
+        swiftSrc,
+        /underPageBackgroundColor\s*=/,
+        `${swiftFile} must sync WKWebView.underPageBackgroundColor to prevent flash`,
+      );
     }
+    const instanceSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/InstanceViewManager.swift'), 'utf8');
+    assert.match(instanceSwift, /case let \.statusBarSetStyle\(appearance\):/);
+    assert.match(instanceSwift, /slot\.updateInsets\(insets\)/, 'Zone B must refresh bootstrap script insets on rotation');
+    assert.match(instanceSwift, /if activePairingId == slot\.pairingId\s*\{\s*delegate\?\.instanceViewManager\(self, didUpdateStatusBar:/);
+    assert.match(demoSwift, /case let \.statusBarSetStyle\(appearance\):/);
+    assert.match(rootVc, /override func viewWillTransition\(to size: CGSize/);
+    assert.match(rootVc, /registryStore\.load\(\)\.prefs\.theme/, 'RootViewController must load persisted theme before first paint');
+    assert.match(rootVc, /activeZoneBStatusBar = nil/, 'RootViewController must clear Zone B status bar override on exit');
+    assert.match(rootVc, /view\.window\?\.backgroundColor = surface/);
   });
 
   it('matches the fixed Rust/TS/Swift cross-language Ed25519 UI bundle manifest vector', async () => {

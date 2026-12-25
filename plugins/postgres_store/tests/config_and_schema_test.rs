@@ -800,4 +800,188 @@ fn tokio_postgres_client_config_maps_host_port_auth_and_keepalives() {
     assert_eq!(pg_cfg.get_connect_timeout(), Some(&Duration::from_secs(12)));
     assert!(pg_cfg.get_keepalives());
     assert_eq!(pg_cfg.get_keepalives_idle(), Duration::from_secs(20));
+
+    // Unix socket maps to Host::Unix with TLS disabled when sslmode is omitted/prefer,
+    // and keepalives_idle=0 disables TCP keepalives instead of passing 0s.
+    let sock = PostgresConfig::parse(
+        "postgresql://pg@/localdb?host=%2Fvar%2Frun%2Fpostgresql&port=5439&options=-c%20timezone%3DUTC&keepalives_idle=0",
+    )
+    .unwrap();
+    let sock_pg = impromptu_postgres_store::build_pg_client_config(&sock);
+    assert_eq!(sock_pg.get_ports(), &[5439]);
+    assert_eq!(sock_pg.get_options(), Some("-c timezone=UTC"));
+    assert!(!sock_pg.get_keepalives());
+    assert_eq!(
+        sock_pg.get_ssl_mode(),
+        tokio_postgres::config::SslMode::Disable
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        sock_pg.get_hosts(),
+        &[tokio_postgres::config::Host::Unix(
+            std::path::PathBuf::from("/var/run/postgresql")
+        )]
+    );
+    // Unix socket with sslmode=prefer downgrades cleanly; sslmode=require fails closed.
+    let sock_prefer =
+        PostgresConfig::parse("postgresql://pg@/localdb?host=/var/run/postgresql&sslmode=prefer")
+            .unwrap();
+    assert_eq!(
+        impromptu_postgres_store::build_pg_client_config(&sock_prefer).get_ssl_mode(),
+        tokio_postgres::config::SslMode::Disable
+    );
+    assert!(impromptu_postgres_store::TokioPostgresDriver::new(sock_prefer).is_ok());
+    let sock_req =
+        PostgresConfig::parse("postgresql://pg@/localdb?host=/var/run/postgresql&sslmode=require")
+            .unwrap();
+    let sock_err = impromptu_postgres_store::TokioPostgresDriver::new(sock_req)
+        .err()
+        .expect("unix socket sslmode=require must fail closed");
+    assert!(sock_err.contains("does not support TLS"), "{sock_err}");
+
+    // Missing custom CA bundle fails closed for verify-ca / verify-full / require.
+    for mode in ["require", "verify-ca", "verify-full"] {
+        let bad_ca = PostgresConfig::parse(&format!(
+            "postgres://u:pw@db.example.com:5432/app?sslmode={mode}&sslrootcert=/nonexistent/ca.pem"
+        ))
+        .unwrap();
+        let err = impromptu_postgres_store::TokioPostgresDriver::new(bad_ca)
+            .err()
+            .expect("missing sslrootcert must fail closed");
+        assert!(
+            err.contains("sslrootcert") && !err.contains(":pw@"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn arbitrary_endpoint_hardening_redaction_and_scope_column_ddl() {
+    // 1. Unix-socket URLs default to sslmode=disable and emit round-trippable redacted URLs.
+    let sock = PostgresConfig::parse(
+        "postgresql://pg:topsecret@/localdb?host=/var/run/postgresql&port=5439&schema=app&scope=s1",
+    )
+    .unwrap();
+    assert_eq!(sock.ssl_mode, SslMode::Disable);
+    let redacted = sock.redacted_url();
+    assert!(
+        !redacted.contains("topsecret"),
+        "leaked password: {redacted}"
+    );
+    assert!(
+        redacted.contains("pg:<redacted>@"),
+        "missing <redacted>: {redacted}"
+    );
+    assert!(
+        redacted.contains("host=%2Fvar%2Frun%2Fpostgresql"),
+        "unix socket host should stay in ?host= query: {redacted}"
+    );
+    let reparsed = PostgresConfig::parse(&redacted).expect("redacted unix socket URL reparses");
+    assert_eq!(reparsed.host, "/var/run/postgresql");
+    assert_eq!(reparsed.port, 5439);
+    assert_eq!(reparsed.dbname.as_deref(), Some("localdb"));
+
+    // 2. effective_listen_config inherits TLS/CA/channel_binding/timeout/app_name from primary
+    //    when direct_url omits those query keys, while explicit direct_url keys still win.
+    let pooled = PostgresConfig::parse(
+        "postgres://u:pw@127.0.0.1:6543/app?pgbouncer=true&sslmode=verify-full\
+         &sslrootcert=/etc/ssl/custom-ca.pem&channel_binding=require&connect_timeout=7\
+         &application_name=imp-custom",
+    )
+    .unwrap()
+    .with_listen_direct_url("postgres://u:dpw@127.0.0.1:5432/app")
+    .unwrap();
+    let listen = pooled.effective_listen_config().unwrap();
+    assert_eq!(listen.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        listen.ssl_root_cert.as_deref(),
+        Some(std::path::Path::new("/etc/ssl/custom-ca.pem"))
+    );
+    assert_eq!(listen.channel_binding, ChannelBindingMode::Require);
+    assert_eq!(listen.connect_timeout, Duration::from_secs(7));
+    assert_eq!(listen.application_name, "imp-custom");
+
+    let override_listen = pooled
+        .clone()
+        .with_listen_direct_url(
+            "postgres://u:dpw@127.0.0.1:5432/app?sslmode=require&sslrootcert=system&channel_binding=disable",
+        )
+        .unwrap()
+        .effective_listen_config()
+        .unwrap();
+    assert_eq!(override_listen.ssl_mode, SslMode::Require);
+    assert_eq!(override_listen.ssl_root_cert, None);
+    assert_eq!(override_listen.channel_binding, ChannelBindingMode::Disable);
+
+    // 3. PostgresStoreOptions Debug and canonical_store_path_str never leak passwords.
+    let opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        (
+            "IMP_POSTGRES_URL".into(),
+            "postgres://alice:hunter2@db.example.com:5432/app?sslmode=require".into(),
+        ),
+        (
+            "IMP_POSTGRES_DIRECT_URL".into(),
+            "postgres://alice:directpw@direct.example.com:5432/app".into(),
+        ),
+    ]));
+    let opts_dbg = format!("{opts:?}");
+    assert!(
+        !opts_dbg.contains("hunter2"),
+        "leaked target pw: {opts_dbg}"
+    );
+    assert!(
+        !opts_dbg.contains("directpw"),
+        "leaked direct pw: {opts_dbg}"
+    );
+    assert!(opts_dbg.contains("<redacted>"));
+
+    let canon = impromptu_store::canonical_store_path_str(std::path::Path::new(
+        "postgres://alice:hunter2@db.example.com:5432/app?sslmode=require",
+    ));
+    assert_eq!(
+        canon,
+        "postgres://alice:<redacted>@db.example.com:5432/app?sslmode=require"
+    );
+
+    // 4. KV DSN containing `://` inside password parses cleanly without leaking the password.
+    let kv = PostgresConfig::parse("host=db.example.com user=u password='p://secret' dbname=app")
+        .expect("kv dsn with :// in password");
+    assert_eq!(kv.password(), Some("p://secret"));
+    assert!(!kv.redacted_url().contains("secret"));
+
+    // 5. Dynamic ORM tables declaring a logical `scope` column (e.g. `tool_grants`) build valid
+    //    DDL without colliding with the physical tenant partition column `"scope"`.
+    let tool_grants = TableSpec {
+        name: "tool_grants".into(),
+        primary_key: "id".into(),
+        columns: vec![
+            ColSpec {
+                name: "id".into(),
+                ty: ColType::Text,
+                nullable: false,
+            },
+            ColSpec {
+                name: "scope".into(),
+                ty: ColType::Text,
+                nullable: false,
+            },
+            ColSpec {
+                name: "revoked".into(),
+                ty: ColType::Bool,
+                nullable: false,
+            },
+        ],
+        indexes: vec![IndexSpec {
+            name: "idx_tg_scope".into(),
+            columns: vec!["scope".into()],
+            unique: false,
+        }],
+        versioned: true,
+    };
+    let ddl = build_table_ddl("public", &tool_grants)
+        .expect("logical scope column must not collide with partition column")
+        .join("\n");
+    assert!(ddl.contains("PRIMARY KEY (\"scope\", \"id\")"));
+    assert!(ddl.contains("\"__imp_col_scope\" TEXT NOT NULL"));
+    assert!(ddl.contains("(\"scope\", \"__imp_col_scope\")"));
 }

@@ -206,6 +206,7 @@ protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool
     func instanceViewManager(_ manager: InstanceViewManager, shareOutTitle title: String?, text: String?, url: URL?) async -> Bool
     func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind)
+    func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?)
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager)
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String)
     func instanceViewManager(_ manager: InstanceViewManager, didFallback pairingId: String, reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
@@ -229,6 +230,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     let pairingUUID: UUID
     let serverURL: NormalizedServerURL
     let containerView: UIView
+    fileprivate(set) var instanceId: String
+    fileprivate(set) var workspaceLabel: String
 
     private let loadingMask: UIView
     private let spinner: UIActivityIndicatorView
@@ -242,6 +245,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private(set) var isBootCancelled = false
     private(set) var bootGeneration: UInt64?
     private(set) var scriptBootGeneration: UInt64?
+    private(set) var statusBarAppearance: StatusBarAppearance?
+    private var latestInsets: SafeInsets
+    private var scriptOfflineGuardEnabled = false
     private var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
     private var isPaused = false
@@ -254,16 +260,26 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     init(
         pairingId: String,
         pairingUUID: UUID,
+        instanceId: String,
+        workspaceLabel: String,
         serverURL: NormalizedServerURL,
+        capabilities: [String],
         initialInsets: SafeInsets,
         owner: InstanceViewManager
     ) {
         self.pairingId = pairingId
         self.pairingUUID = pairingUUID
+        self.instanceId = instanceId
+        self.workspaceLabel = workspaceLabel
         self.serverURL = serverURL
-        self.gate = ImpHostGate(pairedServer: serverURL)
+        self.gate = ImpHostGate(
+            pairedServer: serverURL,
+            capabilities: capabilities,
+            isDemoContext: false
+        )
         self.eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         self.eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        self.latestInsets = initialInsets
         self.owner = owner
 
         let launchSurface = UIColor(named: "LaunchBackground") ?? .systemBackground
@@ -305,9 +321,13 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
+        wv.scrollView.bounces = false
+        wv.scrollView.alwaysBounceVertical = false
+        wv.scrollView.alwaysBounceHorizontal = false
         wv.isOpaque = false
         wv.backgroundColor = launchSurface
         wv.scrollView.backgroundColor = launchSurface
+        wv.underPageBackgroundColor = launchSurface
         #if DEBUG
         wv.isInspectable = true
         #endif
@@ -340,6 +360,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         hasCompletedOnlineLoad && !isOfflineBootActive && webView != nil
     }
 
+    func updateInstanceMetadata(instanceId: String, workspaceLabel: String, capabilities: [String]) {
+        self.instanceId = instanceId
+        self.workspaceLabel = workspaceLabel
+        self.gate.capabilities = capabilities
+    }
+
     func injectSessionCookie(_ session: SessionMintResult) async {
         guard let cookie = session.cookie.makeHTTPCookie(),
               let store = webView?.configuration.websiteDataStore else {
@@ -369,6 +395,10 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             setLoadingMask(visible: false)
             if let route {
                 emitEvent(kind: "deepLink", payload: route.toJSONValue())
+            }
+            if isPaused {
+                emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(0)]))
+                emitEvent(kind: "network", payload: .object(["online": .bool(true)]))
             }
             return
         }
@@ -649,12 +679,36 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         containerView.removeFromSuperview()
     }
 
+    func updateInsets(_ insets: SafeInsets) {
+        if insets != latestInsets {
+            installBootstrapScript(
+                initialInsets: insets,
+                enableOfflineBootGuard: scriptOfflineGuardEnabled,
+                bootGeneration: scriptBootGeneration,
+                rotateEventChannel: false
+            )
+        }
+        emitEvent(kind: "insets", payload: insets.toJSONValue())
+    }
+
+    func applyStatusBarAppearance(_ appearance: StatusBarAppearance) {
+        statusBarAppearance = appearance
+        let surface = appearance.rgb?.uiColor ?? (UIColor(named: "LaunchBackground") ?? .systemBackground)
+        containerView.backgroundColor = surface
+        loadingMask.backgroundColor = surface
+        webView?.backgroundColor = surface
+        webView?.scrollView.backgroundColor = surface
+        webView?.underPageBackgroundColor = surface
+    }
+
     private func installBootstrapScript(
         initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
         rotateEventChannel: Bool = true
     ) {
+        latestInsets = initialInsets
+        scriptOfflineGuardEnabled = enableOfflineBootGuard
         guard let ucc = webView?.configuration.userContentController else { return }
         if rotateEventChannel {
             eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
@@ -667,7 +721,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             eventToken: eventToken,
             initialInsets: initialInsets,
             enableOfflineBootGuard: enableOfflineBootGuard,
-            bootGeneration: bootGeneration
+            bootGeneration: bootGeneration,
+            capabilities: gate.capabilities,
+            isDemoContext: false
         )
         let script = WKUserScript(
             source: source,
@@ -984,20 +1040,46 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 final class InstanceViewManager {
     let coordinator: PairingCoordinator
     let hostContainer: UIView
+    let liveActivityManager: LiveActivityManager
     weak var delegate: InstanceViewManagerDelegate?
 
     private var lru: LRUTracker<String>
     private var slots: [String: InstanceWebViewSlot] = [:]
     private(set) var activePairingId: String?
+    private var lastForegroundInstanceId: String?
 
     init(
         coordinator: PairingCoordinator,
         hostContainer: UIView,
+        liveActivityManager: LiveActivityManager? = nil,
         lruCapacity: Int = ImpromptuConstants.maxInstanceViewLRUCapacity
     ) {
         self.coordinator = coordinator
         self.hostContainer = hostContainer
+        self.liveActivityManager = liveActivityManager ?? .shared
         self.lru = LRUTracker(capacity: lruCapacity)
+    }
+
+    static func workspaceLabel(for instance: SavedInstance) -> String {
+        for candidate in [instance.alias, instance.displayName] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return ImpromptuLiveActivityLimits.defaultWorkspaceLabel
+    }
+
+    func refreshInstanceMetadata(from registry: InstanceRegistry) {
+        let caps = liveActivityManager.capabilities(extending: ImpromptuConstants.impHostCapabilities)
+        for instance in registry.instances {
+            let key = instance.pairingId.lowercased()
+            slots[key]?.updateInstanceMetadata(
+                instanceId: instance.instanceId,
+                workspaceLabel: Self.workspaceLabel(for: instance),
+                capabilities: caps
+            )
+        }
     }
 
     func currentEnvironment() -> NetworkEnvironment {
@@ -1017,7 +1099,7 @@ final class InstanceViewManager {
         isCurrent: @MainActor () -> Bool = { true }
     ) async {
         guard isCurrent(), let uuid = instance.pairingUUID else { return }
-        let slot = acquireSlot(pairingId: instance.pairingId, uuid: uuid, serverURL: serverURL)
+        let slot = acquireSlot(instance: instance, uuid: uuid, serverURL: serverURL)
         if let session {
             await slot.injectSessionCookie(session)
             guard isCurrent(), slots[slot.pairingId] === slot else { return }
@@ -1025,8 +1107,16 @@ final class InstanceViewManager {
         let proxy = await coordinator.proxyHeaders(forPairingId: instance.pairingId, serverURL: serverURL)
         guard isCurrent(), slots[slot.pairingId] === slot else { return }
         activateSlot(slot)
+        let resolvedEntryURL: URL
+        if let route,
+           route.view == LiveActivityView.needsYou.rawValue,
+           let routed = LiveActivityDeepLinkRouter.workbenchEntryURL(for: serverURL, route: route) {
+            resolvedEntryURL = routed
+        } else {
+            resolvedEntryURL = entryURL
+        }
         slot.loadOnline(
-            entryURL: entryURL,
+            entryURL: resolvedEntryURL,
             proxyHeaders: proxy,
             insets: currentInsets(),
             route: route,
@@ -1045,7 +1135,7 @@ final class InstanceViewManager {
         guard let uuid = instance.pairingUUID else {
             return .fallback(reason: .instanceNotFound, registry: registry)
         }
-        let slot = acquireSlot(pairingId: instance.pairingId, uuid: uuid, serverURL: serverURL)
+        let slot = acquireSlot(instance: instance, uuid: uuid, serverURL: serverURL)
         activateSlot(slot)
         let outcome = await slot.loadOffline(
             shellURL: shellURL,
@@ -1069,7 +1159,7 @@ final class InstanceViewManager {
         generation: UInt64
     ) async -> Bool {
         guard let uuid = instance.pairingUUID else { return false }
-        let slot = acquireSlot(pairingId: instance.pairingId, uuid: uuid, serverURL: serverURL)
+        let slot = acquireSlot(instance: instance, uuid: uuid, serverURL: serverURL)
         activateSlot(slot)
         if slot.isWarmOnline {
             slot.reuseWarmForOptimistic(generation: generation)
@@ -1138,13 +1228,30 @@ final class InstanceViewManager {
         slots[pairingId.lowercased()]?.cancelOptimisticBoot(generation: generation)
     }
 
-    func deactivateActiveSlot() {
+    func deactivateActiveSlot(endLiveActivity: Bool = false) {
+        var instanceToRelease: String?
+        var releasedPairingId = ""
         if let id = activePairingId, let slot = slots[id] {
             slot.cancelInFlightWarm()
             slot.emitEvent(kind: "pause", payload: nil)
             slot.containerView.isHidden = true
+            if endLiveActivity {
+                instanceToRelease = slot.instanceId
+                releasedPairingId = id
+            }
+        } else if endLiveActivity, let last = lastForegroundInstanceId {
+            instanceToRelease = last
         }
         activePairingId = nil
+        if endLiveActivity {
+            lastForegroundInstanceId = nil
+            if let instanceToRelease {
+                endLiveActivityIfUnowned(
+                    instanceId: instanceToRelease,
+                    excludingPairingId: releasedPairingId
+                )
+            }
+        }
     }
 
     func destroySlot(pairingId: String) {
@@ -1155,7 +1262,9 @@ final class InstanceViewManager {
             activePairingId = nil
         }
         if let slot = slots.removeValue(forKey: key) {
+            let disconnectedInstanceId = slot.instanceId
             slot.teardown()
+            endLiveActivityIfUnowned(instanceId: disconnectedInstanceId, excludingPairingId: key)
         }
         if wasActive {
             delegate?.instanceViewManager(self, didDetachActiveSlot: key)
@@ -1178,7 +1287,7 @@ final class InstanceViewManager {
 
     func updateInsets(_ insets: SafeInsets) {
         guard let id = activePairingId, let slot = slots[id] else { return }
-        slot.emitEvent(kind: "insets", payload: insets.toJSONValue())
+        slot.updateInsets(insets)
     }
 
     func deliverDeepLinkIfActive(pairingId: String, route: InstanceRoute) async -> Bool {
@@ -1221,6 +1330,9 @@ final class InstanceViewManager {
                 if activePairingId == id {
                     deactivateActiveSlot()
                 }
+                if revoked || Self.shouldEndLiveActivity(for: reason) {
+                    endLiveActivityIfUnowned(instanceId: slot.instanceId, excludingPairingId: id)
+                }
                 delegate?.instanceViewManager(self, didFallback: id, reason: reason, registry: registry, revoked: revoked)
             }
         } catch {
@@ -1254,6 +1366,9 @@ final class InstanceViewManager {
             case let .fallback(reason, registry, revoked):
                 if activePairingId == id {
                     deactivateActiveSlot()
+                }
+                if revoked || Self.shouldEndLiveActivity(for: reason) {
+                    endLiveActivityIfUnowned(instanceId: slot.instanceId, excludingPairingId: id)
                 }
                 delegate?.instanceViewManager(self, didFallback: id, reason: reason, registry: registry, revoked: revoked)
             }
@@ -1333,13 +1448,17 @@ final class InstanceViewManager {
     fileprivate func handleOnlineLoadFailed(for slot: InstanceWebViewSlot, tlsFailed: Bool) async {
         guard slots[slot.pairingId] === slot else { return }
         let registry = (try? await coordinator.currentRegistry()) ?? .empty
+        let reason: FallbackReason = tlsFailed ? .tlsFailed : .serverUnreachable
         if activePairingId == slot.pairingId {
             deactivateActiveSlot()
+        }
+        if Self.shouldEndLiveActivity(for: reason) {
+            endLiveActivityIfUnowned(instanceId: slot.instanceId, excludingPairingId: slot.pairingId)
         }
         delegate?.instanceViewManager(
             self,
             didFallback: slot.pairingId,
-            reason: tlsFailed ? .tlsFailed : .serverUnreachable,
+            reason: reason,
             registry: registry,
             revoked: false
         )
@@ -1407,7 +1526,15 @@ final class InstanceViewManager {
             return .object(["refreshed": .bool(ok)])
 
         case .authSignOut:
+            let signedOutInstanceId = slot.instanceId
             let result = try await coordinator.disconnect(pairingId: slot.pairingId, attemptServerRevoke: true)
+            if !hasAnotherActiveSlot(forInstanceId: signedOutInstanceId, excludingPairingId: slot.pairingId) {
+                let trimmed = signedOutInstanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if lastForegroundInstanceId == trimmed {
+                    lastForegroundInstanceId = nil
+                }
+                await liveActivityManager.endForDisconnect(instanceId: signedOutInstanceId)
+            }
             delegate?.instanceViewManager(self, didSignOut: slot.pairingId, result: result)
             return .object(["ok": .bool(true)])
 
@@ -1427,6 +1554,46 @@ final class InstanceViewManager {
         case let .hapticsTrigger(kind):
             delegate?.instanceViewManager(self, triggerHaptic: kind)
             return .object(["ok": .bool(true)])
+
+        case let .statusBarSetStyle(appearance):
+            slot.applyStatusBarAppearance(appearance)
+            if activePairingId == slot.pairingId {
+                delegate?.instanceViewManager(self, didUpdateStatusBar: appearance)
+            }
+            return .object(["ok": .bool(true)])
+
+        case let .liveActivity(liveRequest):
+            // Never let a paused/backgrounded LRU WebView hijack the foreground instance's or
+            // Demo Mode's Dynamic Island, nor let a backgrounded sibling pairing sharing the
+            // same `instance_id` end the foreground pairing's Live Activity.
+            let isInactiveSlot = activePairingId != slot.pairingId.lowercased()
+            if isInactiveSlot {
+                switch liveRequest {
+                case .sync:
+                    let status = await liveActivityManager.scopedStatus(
+                        forInstanceId: slot.instanceId,
+                        isDemo: false
+                    )
+                    return status.toJSONValue()
+                case .end where hasAnotherActiveSlot(
+                    forInstanceId: slot.instanceId,
+                    excludingPairingId: slot.pairingId
+                ):
+                    let status = await liveActivityManager.scopedStatus(
+                        forInstanceId: slot.instanceId,
+                        isDemo: false
+                    )
+                    return status.toJSONValue()
+                case .getStatus, .end, .startDemo, .stepDemo, .stopDemo:
+                    break
+                }
+            }
+            return await liveActivityManager.handleBridgeRequest(
+                liveRequest,
+                instanceId: slot.instanceId,
+                defaultWorkspaceLabel: slot.workspaceLabel,
+                isDemoContext: false
+            )
 
         case .offlineGetWarmPolicy:
             let policy = try await coordinator.warmPolicy(forPairingId: slot.pairingId, environment: currentEnvironment())
@@ -1481,22 +1648,42 @@ final class InstanceViewManager {
 
     // MARK: - LRU Helpers
 
-    private func acquireSlot(pairingId: String, uuid: UUID, serverURL: NormalizedServerURL) -> InstanceWebViewSlot {
-        let key = pairingId.lowercased()
+    private func acquireSlot(
+        instance: SavedInstance,
+        uuid: UUID,
+        serverURL: NormalizedServerURL
+    ) -> InstanceWebViewSlot {
+        let key = instance.pairingId.lowercased()
+        let label = Self.workspaceLabel(for: instance)
+        let capabilities = liveActivityManager.capabilities(
+            extending: ImpromptuConstants.impHostCapabilities
+        )
         let evicted = lru.touch(key)
         for id in evicted {
             evictSlot(id)
         }
         if let existing = slots[key], existing.serverURL == serverURL {
+            existing.updateInstanceMetadata(
+                instanceId: instance.instanceId,
+                workspaceLabel: label,
+                capabilities: capabilities
+            )
             return existing
         }
         if let stale = slots.removeValue(forKey: key) {
+            let previousInstanceId = stale.instanceId
             stale.teardown()
+            if previousInstanceId != instance.instanceId {
+                endLiveActivityIfUnowned(instanceId: previousInstanceId, excludingPairingId: key)
+            }
         }
         let slot = InstanceWebViewSlot(
             pairingId: key,
             pairingUUID: uuid,
+            instanceId: instance.instanceId,
+            workspaceLabel: label,
             serverURL: serverURL,
+            capabilities: capabilities,
             initialInsets: currentInsets(),
             owner: self
         )
@@ -1514,15 +1701,40 @@ final class InstanceViewManager {
     }
 
     private func activateSlot(_ slot: InstanceWebViewSlot) {
+        let nextInstanceId = slot.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var previousInstanceIdToRelease: String?
+        var previousPairingId = ""
         if let prevId = activePairingId, prevId != slot.pairingId, let prev = slots[prevId] {
             prev.cancelInFlightWarm()
             prev.emitEvent(kind: "pause", payload: nil)
             prev.containerView.isHidden = true
+            let prevTrimmed = prev.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prevTrimmed.isEmpty && prevTrimmed != nextInstanceId {
+                previousInstanceIdToRelease = prevTrimmed
+                previousPairingId = prevId
+            }
+        } else if let priorTrimmed = lastForegroundInstanceId,
+                  !priorTrimmed.isEmpty,
+                  priorTrimmed != nextInstanceId {
+            // Also handles `Instance A -> Zone A switcher -> idle Instance B`, where `activePairingId`
+            // was cleared while on the switcher before promoting `slot`.
+            previousInstanceIdToRelease = priorTrimmed
         }
         activePairingId = slot.pairingId
+        lastForegroundInstanceId = nextInstanceId.isEmpty ? nil : nextInstanceId
+        if let previousInstanceIdToRelease {
+            // Clear the newly paused instance's Live Activity so switching to an idle instance
+            // never leaves a stale previous-workspace Dynamic Island pinned; switching back
+            // emits `resume` and immediately re-syncs from live `chrome_summary`.
+            endLiveActivityIfUnowned(
+                instanceId: previousInstanceIdToRelease,
+                excludingPairingId: previousPairingId
+            )
+        }
         slot.containerView.isHidden = false
         hostContainer.bringSubviewToFront(slot.containerView)
-        slot.emitEvent(kind: "insets", payload: currentInsets().toJSONValue())
+        slot.updateInsets(currentInsets())
+        delegate?.instanceViewManager(self, didUpdateStatusBar: slot.statusBarAppearance)
     }
 
     private func evictSlot(_ pairingId: String) {
@@ -1530,11 +1742,48 @@ final class InstanceViewManager {
         if activePairingId == pairingId {
             activePairingId = nil
         }
+        let evictedInstanceId = slot.instanceId
         // Evicting an idle WebView cancels any in-flight warm and NEVER deletes its
         // persistent WKWebsiteDataStore partition or offline_shell record (§2.4).
         slot.teardown()
+        endLiveActivityIfUnowned(instanceId: evictedInstanceId, excludingPairingId: pairingId)
         Task { [coordinator] in
             await coordinator.markWebViewEvicted(pairingId: pairingId)
+        }
+    }
+
+    func hasAnotherActiveSlot(forInstanceId instanceId: String, excludingPairingId: String) -> Bool {
+        let trimmed = instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let activeId = activePairingId,
+              activeId != excludingPairingId.lowercased(),
+              let activeSlot = slots[activeId] else {
+            return false
+        }
+        return activeSlot.instanceId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+    }
+
+    func endLiveActivityIfUnowned(instanceId: String, excludingPairingId: String) {
+        let trimmed = instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !hasAnotherActiveSlot(forInstanceId: trimmed, excludingPairingId: excludingPairingId) else {
+            return
+        }
+        if lastForegroundInstanceId == trimmed {
+            lastForegroundInstanceId = nil
+        }
+        let manager = liveActivityManager
+        Task { @MainActor in
+            await manager.endForDisconnect(instanceId: trimmed)
+        }
+    }
+
+    static func shouldEndLiveActivity(for reason: FallbackReason) -> Bool {
+        switch reason {
+        case .authRequired, .ssoRequired, .deviceRevoked, .identityMismatch, .instanceNotFound, .tlsFailed:
+            return true
+        default:
+            return false
         }
     }
 }

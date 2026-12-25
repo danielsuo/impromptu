@@ -7,6 +7,7 @@
 
 use crate::api_flywheel_hot::{project_dashboard_json_with_tz, FlywheelWindow};
 use crate::api_observatory::list_quota_profiles_readonly;
+use crate::api_settings::resolve_settings_paths;
 use crate::flywheel_index::refresh_flywheel_snapshot_sync;
 use crate::plugins::disabled_plugin_names_or_warn_with_stamp;
 use crate::server::ApiErr;
@@ -15,6 +16,7 @@ use crate::trace_rpc::TraceEntry;
 use crate::ServerConfig;
 use impromptu_models::{QuotaConstraint, QuotaProfile, QUOTA_UPDATED_EVENT};
 use impromptu_services::plugin_bridge::{PluginRecord, PLUGIN_STATUS_EVENT_KIND};
+use impromptu_services::plugin_setup::load_merged_config_root;
 use impromptu_store::{
     validate_identifier, NodeQuery, Store, StoreEvent, StoreEventKind, StoreRecord,
 };
@@ -22,6 +24,7 @@ use impromptu_swarm::{
     activity::META_ACTIVE_TURN, agent_list, classify_actor_lifecycle, eval_actor_liveness,
     ActorLifecycle, TAG_AGENT, TAG_HUMAN, TAG_OFFLINE,
 };
+use impromptu_telemetry::{QuotaDialSignal, QUOTA_DIAL_DEFAULT_MODE};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -29,6 +32,7 @@ use std::path::Path;
 
 const QUOTA_WARN_PCT: u8 = 75;
 const QUOTA_DANGER_PCT: u8 = 90;
+const QUOTA_DIAL_SKEW_MS: i64 = 60_000;
 const DIFF_REVIEW_TAG: &str = "diff_review";
 const DIFF_REVIEW_SCAN_LIMIT: usize = 5_000;
 
@@ -165,7 +169,7 @@ impl ChromeExtrasState {
         }
         if todo.quota {
             self.last_telemetry_stamp = Some(telemetry_db_stamp(store_path));
-            let (top, exp) = compute_quota_top(store, &disabled, now_ms);
+            let (top, exp) = compute_quota_top(cfg, store, &disabled, now_ms);
             self.value.quota_top = top;
             self.next_quota_expiry_ms = exp;
         }
@@ -282,7 +286,10 @@ pub(crate) fn classify_chrome_extras_event(
         }
         return out;
     }
-    if kind == QUOTA_UPDATED_EVENT || kind == "usage.synced" {
+    if matches!(
+        kind,
+        QUOTA_UPDATED_EVENT | "usage.synced" | "config.updated" | "settings.updated"
+    ) {
         out.quota |= need.quota;
         return out;
     }
@@ -457,7 +464,7 @@ fn fraction_to_pct(used: f64) -> u8 {
 
 /// Projects one `QuotaProfile` to `(health_rank, ChromeQuotaTop)` mirroring `HEALTH_RANK` in
 /// `plugins/models/ui/quota_schema.ts` (`blocked < exhausted < danger < warn < stale < ok < unmetered`).
-fn evaluate_quota_profile(p: &QuotaProfile, now_ms: i64) -> Option<(u8, ChromeQuotaTop)> {
+pub(crate) fn evaluate_quota_profile(p: &QuotaProfile, now_ms: i64) -> Option<(u8, ChromeQuotaTop)> {
     if p.active_block_until_ms(now_ms).is_some() {
         let win = profile_window_for(p, "");
         return Some((0, ChromeQuotaTop { pct: Some(100), window: win, health: "blocked" }));
@@ -501,21 +508,198 @@ fn evaluate_quota_profile(p: &QuotaProfile, now_ms: i64) -> Option<(u8, ChromeQu
     None
 }
 
-fn compute_quota_top(
-    store: &Store,
-    disabled: &BTreeSet<String>,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuotaDialConfig {
+    quota_dial: Option<String>,
+    pub(crate) disabled_providers: BTreeSet<String>,
+}
+
+fn parse_quota_dial_config(
+    root: Option<&serde_json::Map<String, Value>>,
+) -> Result<QuotaDialConfig, String> {
+    let Some(models) = root.and_then(|r| r.get("models")).and_then(Value::as_object) else {
+        return Ok(QuotaDialConfig::default());
+    };
+    let quota_dial = match models.get("quota_dial") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => return Err("invalid [models].quota_dial: expected string or null".to_string()),
+    };
+    let raw_disabled = models
+        .get("disabled_providers")
+        .and_then(Value::as_array)
+        .or_else(|| models.get("blocked_providers").and_then(Value::as_array))
+        .or_else(|| {
+            models
+                .get("policy")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("blocked_providers"))
+                .and_then(Value::as_array)
+        });
+    let disabled_providers = raw_disabled
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(QuotaDialConfig { quota_dial, disabled_providers })
+}
+
+pub(crate) fn resolve_quota_dial_config(cfg: &ServerConfig) -> Result<QuotaDialConfig, String> {
+    let paths = resolve_settings_paths(cfg);
+    let base = paths.bundle_path.as_deref().or(cfg.config_path.as_deref());
+    let overlay = paths.user_path.as_deref().filter(|u| Some(*u) != base);
+    let root = load_merged_config_root(base, overlay)?;
+    parse_quota_dial_config(root.as_ref())
+}
+
+fn effective_provider_lc(p: &QuotaProfile) -> String {
+    let trimmed = p.provider.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+pub(crate) fn is_quota_profile_visible(p: &QuotaProfile, disabled_providers: &BTreeSet<String>) -> bool {
+    if let Some(meta) = p.meta.as_ref().and_then(Value::as_object) {
+        if meta.get("hidden").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let enabled = meta
+            .get("provider_enabled")
+            .or_else(|| meta.get("providerEnabled"))
+            .and_then(Value::as_bool);
+        if enabled == Some(false) {
+            return false;
+        }
+    }
+    !disabled_providers.contains(&effective_provider_lc(p))
+}
+
+fn parse_profile_dial(p: &QuotaProfile) -> Option<QuotaDialSignal> {
+    let raw = p
+        .meta
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("dial"))
+        .filter(|v| !v.is_null())?;
+    serde_json::from_value::<QuotaDialSignal>(raw.clone()).ok()?.normalized().ok()
+}
+
+/// Projects matching `meta.dial` profiles, mirroring `projectQuotaDialSignal` and
+/// `buildPluginWiredPill` in `plugins/models/ui/quota_schema.ts` (blocked > fresh > stale).
+fn select_plugin_dial_top(
+    candidates: &[(&QuotaProfile, &QuotaDialSignal)],
     now_ms: i64,
 ) -> (Option<ChromeQuotaTop>, Option<i64>) {
-    if disabled.contains("models") {
-        return (None, None);
+    let mut next_exp: Option<i64> = None;
+    let mut best: Option<(u8, f64, i64, &str, ChromeQuotaTop)> = None;
+    for &(p, sig) in candidates {
+        let block_until = p.active_block_until_ms(now_ms);
+        fold_future_min(&mut next_exp, block_until, now_ms);
+        let stale_after_ms = sig.stale_after_ms.unwrap_or_else(|| p.effective_stale_after_ms());
+        let ts_ms = sig.ts_ms.or_else(|| (p.updated_ms > 0).then_some(p.updated_ms));
+        if let Some(ts) = ts_ms.filter(|&ts| ts > 0) {
+            if ts > now_ms.saturating_add(QUOTA_DIAL_SKEW_MS) {
+                fold_future_min(&mut next_exp, Some(ts.saturating_sub(QUOTA_DIAL_SKEW_MS)), now_ms);
+            } else {
+                fold_future_min(
+                    &mut next_exp,
+                    Some(ts.saturating_add(stale_after_ms).saturating_add(1)),
+                    now_ms,
+                );
+            }
+        }
+        let is_fresh = ts_ms.is_some_and(|ts| {
+            ts > 0
+                && ts <= now_ms.saturating_add(QUOTA_DIAL_SKEW_MS)
+                && now_ms.saturating_sub(ts) <= stale_after_ms
+        });
+        let window = sig
+            .window
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| profile_window_for(p, ""));
+        let zero_cap_blocked = sig.cap == Some(0.0) && sig.ratio.is_none();
+        let has_sample = zero_cap_blocked
+            || sig.ratio.is_some()
+            || matches!((sig.value, sig.cap), (Some(_), Some(c)) if c > 0.0);
+        let fresh_guardrail_block = is_fresh
+            && p.constraints.iter().any(|c| {
+                matches!(c, QuotaConstraint::SharedPoolGuardrail { would_trigger: Some(true), .. })
+            });
+        let cand = if block_until.is_some()
+            || fresh_guardrail_block
+            || (is_fresh && zero_cap_blocked)
+        {
+            Some((3_u8, 100.0, ChromeQuotaTop { pct: Some(100), window, health: "blocked" }))
+        } else if !has_sample && ts_ms.is_none() {
+            None
+        } else if !is_fresh {
+            Some((1_u8, -1.0, ChromeQuotaTop { pct: None, window, health: "stale" }))
+        } else {
+            let raw_ratio = sig
+                .ratio
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .or(match (sig.value, sig.cap) {
+                    (Some(v), Some(c)) if c > 0.0 => Some(v / c),
+                    _ => None,
+                })
+                .filter(|r| r.is_finite() && *r >= 0.0);
+            raw_ratio.map(|r| {
+                let danger_pct = sig
+                    .danger_pct
+                    .unwrap_or_else(|| f64::from(QUOTA_DANGER_PCT).max(sig.warn_pct.unwrap_or(0.0)));
+                let warn_pct = sig.warn_pct.unwrap_or(f64::from(QUOTA_WARN_PCT)).min(danger_pct);
+                let prox = (r * 10_000.0).round() / 100.0;
+                let health = if prox >= danger_pct {
+                    "danger"
+                } else if prox >= warn_pct {
+                    "warn"
+                } else {
+                    "ok"
+                };
+                (2_u8, prox, ChromeQuotaTop { pct: Some(fraction_to_pct(r)), window, health })
+            })
+        };
+        let Some((rank, prox, top)) = cand else {
+            continue;
+        };
+        let ts_ord = ts_ms.unwrap_or(0);
+        let replace = match &best {
+            None => true,
+            Some((br, bp, bt, bk, _)) => {
+                if rank != *br {
+                    rank > *br
+                } else if (prox - *bp).abs() > 1e-6 {
+                    prox > *bp
+                } else if ts_ord != *bt {
+                    ts_ord > *bt
+                } else {
+                    p.bucket_key.as_str() < *bk
+                }
+            }
+        };
+        if replace {
+            best = Some((rank, prox, ts_ord, p.bucket_key.as_str(), top));
+        }
     }
-    let Ok(rows) = list_quota_profiles_readonly(store) else {
-        return (None, None);
-    };
+    (best.map(|(_, _, _, _, top)| top), next_exp)
+}
+
+fn select_default_quota_top(
+    profiles: &[&QuotaProfile],
+    now_ms: i64,
+) -> (Option<ChromeQuotaTop>, Option<i64>) {
     let mut next_exp: Option<i64> = None;
     let mut best: Option<(u8, i16, &str, ChromeQuotaTop)> = None;
-    for row in &rows {
-        let p = &row.record;
+    for &p in profiles {
         fold_future_min(&mut next_exp, p.active_block_until_ms(now_ms), now_ms);
         if p.updated_ms > 0 && !p.is_purely_unmetered() {
             let stale_at = p
@@ -544,6 +728,73 @@ fn compute_quota_top(
         }
     }
     (best.map(|(_, _, _, top)| top), next_exp)
+}
+
+fn select_quota_top(
+    profiles: &[&QuotaProfile],
+    dial_cfg: &QuotaDialConfig,
+    now_ms: i64,
+) -> (Option<ChromeQuotaTop>, Option<i64>) {
+    let visible: Vec<&QuotaProfile> = profiles
+        .iter()
+        .copied()
+        .filter(|p| is_quota_profile_visible(p, &dial_cfg.disabled_providers))
+        .collect();
+    if let Some(explicit) = dial_cfg
+        .quota_dial
+        .as_deref()
+        .filter(|s| !s.eq_ignore_ascii_case(QUOTA_DIAL_DEFAULT_MODE))
+    {
+        let parsed: Vec<(&QuotaProfile, Option<QuotaDialSignal>)> =
+            visible.iter().map(|&p| (p, parse_profile_dial(p))).collect();
+        let by_source: Vec<(&QuotaProfile, &QuotaDialSignal)> = parsed
+            .iter()
+            .filter_map(|(p, d)| d.as_ref().filter(|s| s.source.eq_ignore_ascii_case(explicit)).map(|s| (*p, s)))
+            .collect();
+        if !by_source.is_empty() {
+            return select_plugin_dial_top(&by_source, now_ms);
+        }
+        let target_lc = explicit.to_ascii_lowercase();
+        let by_prov: Vec<(&QuotaProfile, Option<&QuotaDialSignal>)> = parsed
+            .iter()
+            .filter(|(p, _)| effective_provider_lc(p) == target_lc)
+            .map(|(p, d)| (*p, d.as_ref()))
+            .collect();
+        let by_prov_dial: Vec<(&QuotaProfile, &QuotaDialSignal)> =
+            by_prov.iter().filter_map(|&(p, d)| d.map(|s| (p, s))).collect();
+        if !by_prov_dial.is_empty() {
+            return select_plugin_dial_top(&by_prov_dial, now_ms);
+        }
+        if by_prov.is_empty() {
+            return (None, None);
+        }
+        let prov_profiles: Vec<&QuotaProfile> = by_prov.into_iter().map(|(p, _)| p).collect();
+        return select_default_quota_top(&prov_profiles, now_ms);
+    }
+    select_default_quota_top(&visible, now_ms)
+}
+
+fn compute_quota_top(
+    cfg: &ServerConfig,
+    store: &Store,
+    disabled: &BTreeSet<String>,
+    now_ms: i64,
+) -> (Option<ChromeQuotaTop>, Option<i64>) {
+    if disabled.contains("models") {
+        return (None, None);
+    }
+    let dial_cfg = match resolve_quota_dial_config(cfg) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[ui/chrome_summary] warning: failed to resolve quota_dial config: {err}");
+            return (None, None);
+        }
+    };
+    let Ok(rows) = list_quota_profiles_readonly(store) else {
+        return (None, None);
+    };
+    let profiles: Vec<&QuotaProfile> = rows.iter().map(|r| &r.record).collect();
+    select_quota_top(&profiles, &dial_cfg, now_ms)
 }
 
 fn compute_agents_counts(
@@ -778,4 +1029,159 @@ pub(crate) fn parse_sse_trace_filter(
         }
     };
     Ok(emit_traces.then_some(SseTraceFilter { agent, scopes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impromptu_models::{GuardrailCompleteness, QuotaPoolKind, SharingScope};
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn dial_profile(key: &str, provider: &str, dial: Value) -> QuotaProfile {
+        QuotaProfile {
+            bucket_key: key.into(),
+            provider: provider.into(),
+            display_name: key.into(),
+            pool_kind: QuotaPoolKind::Slot,
+            sharing_scope: SharingScope::SharedPool,
+            updated_ms: NOW,
+            stale_after_ms: 900_000,
+            meta: Some(json!({ "dial": dial })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_quota_dial_config_validates_type_and_blocked_providers() {
+        let bad = json!({ "models": { "quota_dial": 7 } });
+        assert!(parse_quota_dial_config(bad.as_object()).is_err());
+
+        let blank = json!({
+            "models": {
+                "quota_dial": "   ",
+                "policy": { "blocked_providers": [" Acme ", "BETA"] }
+            }
+        });
+        let parsed = parse_quota_dial_config(blank.as_object()).unwrap();
+        assert_eq!(parsed.quota_dial, None);
+        assert_eq!(
+            parsed.disabled_providers,
+            BTreeSet::from(["acme".to_string(), "beta".to_string()])
+        );
+    }
+
+    #[test]
+    fn select_quota_top_handles_dial_thresholds_skew_blocks_and_disabled_providers() {
+        // value/cap fallback + custom warnPct/dangerPct + provider-with-dial fallback + next_exp.
+        let p_warn = dial_profile(
+            "slot:a",
+            "router",
+            json!({
+                "source": "slot-max",
+                "value": 60.0,
+                "cap": 100.0,
+                "window": "5m",
+                "tsMs": NOW - 10_000,
+                "staleAfterMs": 300_000,
+                "warnPct": 50.0,
+                "dangerPct": 80.0
+            }),
+        );
+        let cfg_prov = QuotaDialConfig {
+            quota_dial: Some("router".into()),
+            disabled_providers: BTreeSet::new(),
+        };
+        let (top, exp) = select_quota_top(&[&p_warn], &cfg_prov, NOW);
+        assert_eq!(
+            top,
+            Some(ChromeQuotaTop { pct: Some(60), window: "5m".into(), health: "warn" })
+        );
+        assert_eq!(exp, Some(NOW - 10_000 + 300_000 + 1));
+
+        // Disabled provider suppresses the pool completely.
+        let cfg_blocked_prov = QuotaDialConfig {
+            quota_dial: Some("slot-max".into()),
+            disabled_providers: BTreeSet::from(["router".to_string()]),
+        };
+        assert_eq!(select_quota_top(&[&p_warn], &cfg_blocked_prov, NOW), (None, None));
+
+        // Future-skewed (> 60s) dial is stale with pct=None and wakes when entering skew window.
+        let p_future = dial_profile(
+            "slot:f",
+            "router",
+            json!({
+                "source": "slot-max",
+                "ratio": 0.4,
+                "window": "5m",
+                "tsMs": NOW + 120_000,
+                "staleAfterMs": 300_000
+            }),
+        );
+        let cfg_src = QuotaDialConfig {
+            quota_dial: Some("SLOT-MAX".into()),
+            disabled_providers: BTreeSet::new(),
+        };
+        let (ftop, fexp) = select_quota_top(&[&p_future], &cfg_src, NOW);
+        assert_eq!(
+            ftop,
+            Some(ChromeQuotaTop { pct: None, window: "5m".into(), health: "stale" })
+        );
+        assert_eq!(fexp, Some(NOW + 120_000 - QUOTA_DIAL_SKEW_MS));
+
+        // Active circuit breaker blocks even on a stale dial sample.
+        let mut p_circuit = dial_profile(
+            "slot:c",
+            "router",
+            json!({
+                "source": "slot-max",
+                "ratio": 0.1,
+                "window": "5m",
+                "tsMs": NOW - 1_000_000,
+                "staleAfterMs": 300_000
+            }),
+        );
+        p_circuit.circuit_open_until_ms = Some(NOW + 45_000);
+        let (ctop, cexp) = select_quota_top(&[&p_warn, &p_circuit], &cfg_src, NOW);
+        assert_eq!(
+            ctop,
+            Some(ChromeQuotaTop { pct: Some(100), window: "5m".into(), health: "blocked" })
+        );
+        assert_eq!(cexp, Some(NOW + 45_000));
+
+        // Fresh SharedPoolGuardrail { would_trigger: Some(true) } blocks over warn.
+        let mut p_guard = dial_profile(
+            "slot:g",
+            "router",
+            json!({ "source": "slot-max", "ratio": 0.2, "window": "5m", "tsMs": NOW }),
+        );
+        p_guard.constraints.push(QuotaConstraint::SharedPoolGuardrail {
+            id: "g".into(),
+            window_ms: 300_000,
+            require_overload: false,
+            endpoint_overloaded: None,
+            overload_error_rate: None,
+            volume_floor_met: None,
+            would_trigger: Some(true),
+            sample_ts_ms: Some(NOW),
+            clamp_hours: None,
+            completeness: GuardrailCompleteness::Complete,
+            upstream_lag_ms: None,
+            axes: vec![],
+        });
+        let (gtop, _) = select_quota_top(&[&p_warn, &p_guard], &cfg_src, NOW);
+        assert_eq!(
+            gtop,
+            Some(ChromeQuotaTop { pct: Some(100), window: "5m".into(), health: "blocked" })
+        );
+
+        // Fresh sample without value/cap/ratio stays unknown (None), never fake 0%.
+        let p_empty = dial_profile(
+            "slot:e",
+            "router",
+            json!({ "source": "slot-max", "window": "5m", "tsMs": NOW }),
+        );
+        assert_eq!(select_quota_top(&[&p_empty], &cfg_src, NOW).0, None);
+    }
 }

@@ -1,0 +1,431 @@
+{
+  "schema_version": 1,
+  "canonicalize": [
+    { "input": "a", "expected": "a" },
+    { "input": "z", "expected": "z" },
+    { "input": "0", "expected": "0" },
+    { "input": "9", "expected": "9" },
+    { "input": "A", "expected": "Shift+a" },
+    { "input": "G", "expected": "Shift+g" },
+    { "input": "Z", "expected": "Shift+z" },
+    { "input": "g G", "expected": "g Shift+g" },
+    { "input": "Mod+P", "expected": "Mod+p" },
+    { "input": "Mod+Shift+P", "expected": "Mod+Shift+p" },
+    { "input": "shift+meta+alt+ctrl+mod+K", "expected": "Mod+Ctrl+Alt+Shift+Meta+k" },
+    { "input": "control+k", "expected": "Ctrl+k" },
+    { "input": "option+k", "expected": "Alt+k" },
+    { "input": "opt+k", "expected": "Alt+k" },
+    { "input": "cmd+k", "expected": "Meta+k" },
+    { "input": "command+k", "expected": "Meta+k" },
+    { "input": "super+k", "expected": "Meta+k" },
+    { "input": "win+k", "expected": "Meta+k" },
+    { "input": "Mod+Ctrl+k", "expected": "Mod+Ctrl+k" },
+    { "input": "Mod+Meta+k", "expected": "Mod+Meta+k" },
+    { "input": "Mod+.", "expected": "Mod+Period" },
+    { "input": "Mod+Period", "expected": "Mod+Period" },
+    { "input": "Mod+period", "expected": "Mod+Period" },
+    { "input": "Mod+,", "expected": "Mod+Comma" },
+    { "input": "Mod+Comma", "expected": "Mod+Comma" },
+    { "input": "Mod+COMMA", "expected": "Mod+Comma" },
+    { "input": "Shift+,", "expected": "Shift+Comma" },
+    { "input": "/", "expected": "Slash" },
+    { "input": "Mod+Slash", "expected": "Mod+Slash" },
+    { "input": "\\", "expected": "Backslash" },
+    { "input": "Mod+Backslash", "expected": "Mod+Backslash" },
+    { "input": ";", "expected": "Semicolon" },
+    { "input": "Mod+Semicolon", "expected": "Mod+Semicolon" },
+    { "input": "'", "expected": "Quote" },
+    { "input": "Mod+Quote", "expected": "Mod+Quote" },
+    { "input": "`", "expected": "Backquote" },
+    { "input": "Mod+Backquote", "expected": "Mod+Backquote" },
+    { "input": "-", "expected": "Minus" },
+    { "input": "Mod+Minus", "expected": "Mod+Minus" },
+    { "input": "=", "expected": "Equal" },
+    { "input": "Mod+Equal", "expected": "Mod+Equal" },
+    { "input": "[", "expected": "BracketLeft" },
+    { "input": "Mod+BracketLeft", "expected": "Mod+BracketLeft" },
+    { "input": "]", "expected": "BracketRight" },
+    { "input": "Mod+BracketRight", "expected": "Mod+BracketRight" },
+    { "input": "+", "expected": "+" },
+    { "input": "Plus", "expected": "+" },
+    { "input": "plus", "expected": "+" },
+    { "input": "Shift+Plus", "expected": "+" },
+    { "input": "Shift++", "expected": "+" },
+    { "input": "Mod++", "expected": "Mod++" },
+    { "input": "Mod+Plus", "expected": "Mod++" },
+    { "input": "Mod+Shift++", "expected": "Mod++" },
+    { "input": "Mod+Shift+Plus", "expected": "Mod++" },
+    { "input": "?", "expected": "?" },
+    { "input": "Shift+?", "expected": "?" },
+    { "input": "Mod+Shift+?", "expected": "Mod+?" },
+    { "input": "Shift+!", "expected": "!" },
+    { "input": "Shift+@", "expected": "@" },
+    { "input": "Shift+#", "expected": "#" },
+    { "input": "Shift+$", "expected": "$" },
+    { "input": "Shift+%", "expected": "%" },
+    { "input": "Shift+^", "expected": "^" },
+    { "input": "Shift+&", "expected": "&" },
+    { "input": "Shift+*", "expected": "*" },
+    { "input": "Shift+(", "expected": "(" },
+    { "input": "Shift+)", "expected": ")" },
+    { "input": "Shift+_", "expected": "_" },
+    { "input": "Shift+{", "expected": "{" },
+    { "input": "Shift+}", "expected": "}" },
+    { "input": "Shift+|", "expected": "|" },
+    { "input": "Shift+:", "expected": ":" },
+    { "input": "Shift+\"", "expected": "\"" },
+    { "input": "Shift+<", "expected": "<" },
+    { "input": "Shift+>", "expected": ">" },
+    { "input": "Shift+~", "expected": "~" },
+    { "input": "esc", "expected": "Escape" },
+    { "input": "Escape", "expected": "Escape" },
+    { "input": "return", "expected": "Enter" },
+    { "input": "enter", "expected": "Enter" },
+    { "input": "tab", "expected": "Tab" },
+    { "input": "space", "expected": "Space" },
+    { "input": "backspace", "expected": "Backspace" },
+    { "input": "del", "expected": "Delete" },
+    { "input": "delete", "expected": "Delete" },
+    { "input": "insert", "expected": "Insert" },
+    { "input": "Mod+Insert", "expected": "Mod+Insert" },
+    { "input": "home", "expected": "Home" },
+    { "input": "end", "expected": "End" },
+    { "input": "pageup", "expected": "PageUp" },
+    { "input": "pagedown", "expected": "PageDown" },
+    { "input": "up", "expected": "ArrowUp" },
+    { "input": "arrowup", "expected": "ArrowUp" },
+    { "input": "down", "expected": "ArrowDown" },
+    { "input": "arrowdown", "expected": "ArrowDown" },
+    { "input": "left", "expected": "ArrowLeft" },
+    { "input": "arrowleft", "expected": "ArrowLeft" },
+    { "input": "right", "expected": "ArrowRight" },
+    { "input": "arrowright", "expected": "ArrowRight" },
+    { "input": "f1", "expected": "F1" },
+    { "input": "F2", "expected": "F2" },
+    { "input": "f9", "expected": "F9" },
+    { "input": "f10", "expected": "F10" },
+    { "input": "f12", "expected": "F12" },
+    { "input": "f13", "expected": "F13" },
+    { "input": "F19", "expected": "F19" },
+    { "input": "f20", "expected": "F20" },
+    { "input": "f24", "expected": "F24" },
+    { "input": "Mod+Shift+f24", "expected": "Mod+Shift+F24" },
+    { "input": "  g   t  ", "expected": "g t" },
+    { "input": "Mod+k\tMod+,", "expected": "Mod+k Mod+Comma" },
+    { "input": "Space w s", "expected": "Space w s" },
+    { "input": "g a b c", "expected": "g a b c" },
+    { "input": "g a b c d", "expected": null },
+    { "input": "", "expected": null },
+    { "input": "   ", "expected": null },
+    { "input": "++", "expected": null },
+    { "input": "Mod+++", "expected": null },
+    { "input": "Mod+", "expected": null },
+    { "input": "+k", "expected": null },
+    { "input": "Mod++k", "expected": null },
+    { "input": "Mod + k", "expected": null },
+    { "input": "Mod", "expected": null },
+    { "input": "Shift", "expected": null },
+    { "input": "Ctrl+Ctrl+k", "expected": null },
+    { "input": "Ctrl+Control+k", "expected": null },
+    { "input": "Alt+Opt+k", "expected": null },
+    { "input": "Meta+Cmd+k", "expected": null },
+    { "input": "Super+Win+k", "expected": null },
+    { "input": "Mod+mod+k", "expected": null },
+    { "input": "Bogus+k", "expected": null },
+    { "input": "spacebar", "expected": null },
+    { "input": "F0", "expected": null },
+    { "input": "F01", "expected": null },
+    { "input": "F25", "expected": null },
+    { "input": "F100", "expected": null },
+    { "input": "constructor", "expected": null },
+    { "input": "constructor+a", "expected": null },
+    { "input": "toString", "expected": null },
+    { "input": "__proto__+k", "expected": null },
+    { "input": "é", "expected": null },
+    { "input": "Mod+é", "expected": null },
+    { "input": "ab", "expected": null },
+    { "input": "g Bogus", "expected": null }
+  ],
+  "expand": [
+    { "chord": "Mod+k", "mac": "Meta+k", "other": "Ctrl+k" },
+    { "chord": "Mod+Shift+p", "mac": "Shift+Meta+p", "other": "Ctrl+Shift+p" },
+    { "chord": "Mod+Alt+,", "mac": "Alt+Meta+Comma", "other": "Ctrl+Alt+Comma" },
+    { "chord": "Mod+Ctrl+k", "mac": "Ctrl+Meta+k", "other": "Ctrl+k" },
+    { "chord": "Mod+Meta+k", "mac": "Meta+k", "other": "Ctrl+Meta+k" },
+    { "chord": "Mod+Shift+?", "mac": "Meta+?", "other": "Ctrl+?" },
+    { "chord": "Ctrl+p", "mac": "Ctrl+p", "other": "Ctrl+p" },
+    { "chord": "Meta+p", "mac": "Meta+p", "other": "Meta+p" },
+    { "chord": "G", "mac": "Shift+g", "other": "Shift+g" },
+    { "chord": "Mod+k Mod+s", "mac": "Meta+k Meta+s", "other": "Ctrl+k Ctrl+s" },
+    { "chord": "Mod+1", "mac": "Meta+1", "other": "Ctrl+1" }
+  ],
+  "sacred_raw": [
+    "Mod+c", "Mod+x", "Mod+v", "Mod+a", "Mod+w", "Mod+t", "Mod+n", "Mod+r",
+    "Mod+l", "Mod+q", "Mod+h", "Mod+m", "Mod++", "Mod+=", "Mod+-", "Mod+0",
+    "Mod+Tab",
+    "Mod+Shift+t", "Mod+Shift+n", "Mod+Shift+r", "Mod+Shift+i", "Mod+Shift+j",
+    "Mod+Shift+c", "Mod+Shift+Escape",
+    "Ctrl+w", "Ctrl+t", "Ctrl+n", "Ctrl+Tab", "Ctrl+Shift+Tab",
+    "Ctrl+PageUp", "Ctrl+PageDown",
+    "Alt+Tab", "Alt+F4", "Alt+ArrowLeft", "Alt+ArrowRight", "Alt+Space",
+    "Alt+Escape",
+    "F5", "F11", "F12", "Tab", "Shift+Tab"
+  ],
+  "when_parse": [
+    { "expr": "", "valid": true },
+    { "expr": "   ", "valid": true },
+    { "expr": "true", "valid": true },
+    { "expr": "false", "valid": true },
+    { "expr": "focus.editable && focus.capture && focus.activatable && focus.composite", "valid": true },
+    { "expr": "text.selected || pane.zoomed || overlay.open || sync.offline || agent.driving || platform.mac", "valid": true },
+    { "expr": "focus.layer == 'modal' && pane.kind == 'tasks.board' && pane.count == 2 && view.id == 'tasks' && layout.tier == 'wide'", "valid": true },
+    { "expr": "plugin.tasks.has_selection", "valid": true },
+    { "expr": "plugin.my-notes.editor.mode_1 == 'edit'", "valid": true },
+    { "expr": "PLUGIN.tasks.flag", "valid": true },
+    { "expr": "view.id == 'it\\'s' && pane.kind == \"a\\\\b\\n\"", "valid": true },
+    { "expr": "pane.count == 0 || pane.count == -0 || pane.count == -3 || pane.count == 1.5", "valid": true },
+    { "expr": "view.id in []", "valid": true },
+    { "expr": "view.id in ['tasks', 'diff',]", "valid": true },
+    { "expr": "pane.count in [1, 'two', true, false]", "valid": true },
+    { "expr": "(((((((((((((((((((((((((((((((true)))))))))))))))))))))))))))))))", "valid": true },
+    { "expr": "((((((((((((((((((((((((((((((((true))))))))))))))))))))))))))))))))", "valid": false },
+    { "expr": "plugin.onlyone", "valid": false },
+    { "expr": "plugin.a..b", "valid": false },
+    { "expr": "plugin.a.b.", "valid": false },
+    { "expr": "unknown.key", "valid": false },
+    { "expr": "focus.unknown", "valid": false },
+    { "expr": "view.id == 'unterminated", "valid": false },
+    { "expr": "view.id == \"unterminated", "valid": false },
+    { "expr": "view.id in [,]", "valid": false },
+    { "expr": "view.id in ['a' 'b']", "valid": false },
+    { "expr": "view.id in ['a'", "valid": false },
+    { "expr": "view.id in 'a'", "valid": false },
+    { "expr": "(true", "valid": false },
+    { "expr": "true)", "valid": false },
+    { "expr": "true false", "valid": false },
+    { "expr": "pane.count == 1e5", "valid": false },
+    { "expr": "pane.count > 1", "valid": false },
+    { "expr": "view.id = 'tasks'", "valid": false },
+    { "expr": "view.id == pane.kind", "valid": false },
+    { "expr": "'literal'", "valid": false },
+    { "expr": "42", "valid": false },
+    { "expr": "!", "valid": false },
+    { "expr": "true &&", "valid": false },
+    { "expr": "in", "valid": false }
+  ],
+  "when_eval": [
+    { "expr": "", "ctx": {}, "expected": true },
+    { "expr": "!focus.editable", "ctx": {}, "expected": true },
+    { "expr": "pane.count", "ctx": { "pane.count": 0 }, "expected": false },
+    { "expr": "pane.count", "ctx": { "pane.count": 2 }, "expected": true },
+    { "expr": "view.id", "ctx": { "view.id": "" }, "expected": false },
+    { "expr": "view.id", "ctx": { "view.id": "0" }, "expected": true },
+    { "expr": "pane.count == '2'", "ctx": { "pane.count": 2 }, "expected": false },
+    { "expr": "pane.count != true", "ctx": { "pane.count": 2 }, "expected": true },
+    { "expr": "pane.count == -0", "ctx": { "pane.count": 0 }, "expected": true },
+    { "expr": "view.id == 'a\\nb'", "ctx": { "view.id": "anb" }, "expected": true },
+    { "expr": "view.id in ['a', 'b',]", "ctx": { "view.id": "b" }, "expected": true },
+    { "expr": "view.id in []", "ctx": { "view.id": "a" }, "expected": false },
+    { "expr": "true || false && false", "ctx": {}, "expected": true },
+    { "expr": "(true || false) && false", "ctx": {}, "expected": false },
+    { "expr": "!false && true", "ctx": {}, "expected": true }
+  ],
+  "when_overlap": [
+    { "a": "", "b": "", "expected": true },
+    { "a": "focus.editable", "b": "!focus.editable", "expected": false },
+    { "a": "focus.editable != true", "b": "focus.editable", "expected": false },
+    { "a": "focus.editable == false", "b": "focus.editable", "expected": false },
+    { "a": "focus.editable == true", "b": "!focus.editable", "expected": false },
+    { "a": "!(focus.editable in [true])", "b": "focus.editable", "expected": false },
+    { "a": "pane.count != true", "b": "pane.count == 2", "expected": true },
+    { "a": "pane.count", "b": "pane.count == 0", "expected": false },
+    { "a": "!pane.count", "b": "pane.count == 0", "expected": true },
+    { "a": "pane.count == -0", "b": "pane.count == 0", "expected": true },
+    { "a": "view.id", "b": "view.id == ''", "expected": false },
+    { "a": "view.id", "b": "view.id == '0'", "expected": true },
+    { "a": "pane.kind in ['list', 'feed']", "b": "pane.kind == 'plot'", "expected": false },
+    { "a": "pane.kind in ['list', 'feed']", "b": "pane.kind == 'feed'", "expected": true },
+    { "a": "view.id in []", "b": "true", "expected": false },
+    { "a": "view.id == 'notes'", "b": "!(view.id in ['notes'] || pane.kind in ['notes.panel'])", "expected": false },
+    { "a": "pane.kind == 'notes.panel' && !focus.editable", "b": "!(view.id in ['notes'] || pane.kind in ['notes.panel'])", "expected": false },
+    { "a": "!(view.id != 'notes')", "b": "!(view.id in ['notes'])", "expected": false },
+    { "a": "view.id == 'notes' || true", "b": "!(view.id in ['notes'] || pane.kind in ['notes.panel'])", "expected": true },
+    { "a": "view.id in ['notes', 'tasks']", "b": "!(view.id in ['notes'])", "expected": true },
+    { "a": "view.id != 'tasks'", "b": "!(view.id in ['notes'])", "expected": true },
+    { "a": "view.id", "b": "!(view.id in ['notes'])", "expected": true },
+    { "a": "view.id == 'notes' || pane.kind == 'notes.panel'", "b": "!(view.id in ['notes'] || pane.kind in ['notes.panel'])", "expected": false },
+    { "a": "plugin.diff.has_snapshot", "b": "!plugin.diff.has_snapshot", "expected": false },
+    {
+      "a": "(plugin.a.x0 || plugin.a.y0) && (plugin.a.x1 || plugin.a.y1) && (plugin.a.x2 || plugin.a.y2) && (plugin.a.x3 || plugin.a.y3) && (plugin.a.x4 || plugin.a.y4) && (plugin.a.x5 || plugin.a.y5) && (plugin.a.x6 || plugin.a.y6) && (plugin.a.x7 || plugin.a.y7) && (plugin.a.x8 || plugin.a.y8) && (plugin.a.x9 || plugin.a.y9) && (plugin.a.x10 || plugin.a.y10) && (plugin.a.x11 || plugin.a.y11) && (plugin.a.x12 || plugin.a.y12) && (plugin.a.x13 || plugin.a.y13) && (plugin.a.x14 || plugin.a.y14) && (plugin.a.x15 || plugin.a.y15) && (plugin.a.x16 || plugin.a.y16) && (plugin.a.x17 || plugin.a.y17) && (plugin.a.x18 || plugin.a.y18) && (plugin.a.x19 || plugin.a.y19) && (plugin.a.x20 || plugin.a.y20) && (plugin.a.x21 || plugin.a.y21) && (plugin.a.x22 || plugin.a.y22) && (plugin.a.x23 || plugin.a.y23) && (plugin.a.x24 || plugin.a.y24)",
+      "b": "focus.editable && !focus.editable",
+      "expected": true
+    }
+  ],
+  "validate_bindings": [
+    {
+      "name": "undo_unguarded_sacred",
+      "bindings": [{ "chord": "Mod+z", "command": "a.undo", "layer": "user" }],
+      "expected": [{ "code": "E_SACRED_SHORTCUT", "chord": "Mod+z", "command": "a.undo", "platform": "mac" }]
+    },
+    {
+      "name": "undo_guarded_ok",
+      "bindings": [
+        { "chord": "Mod+z", "command": "a.undo", "when": "!focus.editable", "layer": "user" },
+        { "chord": "Mod+Shift+z", "command": "a.redo", "when": "!focus.editable", "layer": "user" }
+      ],
+      "expected": []
+    },
+    {
+      "name": "ctrl_y_sacred_other_only",
+      "bindings": [{ "chord": "Ctrl+y", "command": "a.y", "layer": "plugin" }],
+      "expected": [{ "code": "E_SACRED_SHORTCUT", "chord": "Ctrl+y", "command": "a.y", "platform": "other" }]
+    },
+    {
+      "name": "ctrl_y_ok_on_mac",
+      "platforms": ["mac"],
+      "bindings": [{ "chord": "Ctrl+y", "command": "a.y", "layer": "plugin" }],
+      "expected": []
+    },
+    {
+      "name": "ctrl_y_guarded_ok_on_other",
+      "platforms": ["other"],
+      "bindings": [{ "chord": "Ctrl+y", "command": "a.y", "when": "!focus.editable", "layer": "plugin" }],
+      "expected": []
+    },
+    {
+      "name": "ctrl_x_2_sacred_on_other_for_plugin",
+      "platforms": ["other"],
+      "bindings": [{ "chord": "Ctrl+x 2", "command": "a.split", "when": "!focus.editable && !focus.capture && !text.selected", "layer": "plugin" }],
+      "expected": [{ "code": "E_SACRED_SHORTCUT", "chord": "Ctrl+x 2", "command": "a.split", "platform": "other" }]
+    },
+    {
+      "name": "ctrl_x_2_ok_on_mac",
+      "platforms": ["mac"],
+      "bindings": [{ "chord": "Ctrl+x 2", "command": "a.split", "layer": "plugin" }],
+      "expected": []
+    },
+    {
+      "name": "sacred_stroke_1_vs_stroke_2",
+      "bindings": [
+        { "chord": "Mod+k Mod+c", "command": "a.ok", "layer": "user" },
+        { "chord": "Mod+c k", "command": "a.bad", "layer": "user" },
+        { "chord": "Mod+Shift+Plus", "command": "a.zoom", "layer": "user" }
+      ],
+      "expected": [
+        { "code": "E_SACRED_SHORTCUT", "chord": "Mod+c k", "command": "a.bad", "platform": "mac" },
+        { "code": "E_SACRED_SHORTCUT", "chord": "Mod++", "command": "a.zoom", "platform": "mac" }
+      ]
+    },
+    {
+      "name": "bare_one_way_rejected",
+      "doors": { "a.del": "one-way", "a.ok": "two-way" },
+      "bindings": [
+        { "chord": "d", "command": "a.del", "layer": "plugin" },
+        { "chord": "D", "command": "a.del", "layer": "plugin" },
+        { "chord": "Shift+,", "command": "a.del", "layer": "plugin" },
+        { "chord": "?", "command": "a.del", "layer": "plugin" },
+        { "chord": "Plus", "command": "a.del", "layer": "plugin" },
+        { "chord": "Delete", "command": "a.del", "layer": "plugin" },
+        { "chord": "Enter", "command": "a.del", "layer": "plugin" },
+        { "chord": "Space", "command": "a.del", "layer": "plugin" },
+        { "chord": "F6", "command": "a.del", "layer": "plugin" },
+        { "chord": "x", "command": "a.ok", "layer": "plugin" }
+      ],
+      "expected": [
+        { "code": "E_BARE_ONE_WAY", "chord": "d", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "Shift+d", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "Shift+Comma", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "?", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "+", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "Delete", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "Enter", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "Space", "command": "a.del" },
+        { "code": "E_BARE_ONE_WAY", "chord": "F6", "command": "a.del" }
+      ]
+    },
+    {
+      "name": "non_bare_one_way_allowed",
+      "doors": { "a.del": "one-way" },
+      "bindings": [
+        { "chord": "Mod+d", "command": "a.del", "layer": "user" },
+        { "chord": "g d", "command": "a.del", "layer": "user" },
+        { "chord": "Shift+Delete", "command": "a.del", "layer": "user" },
+        { "chord": "Shift+F6", "command": "a.del", "layer": "user" },
+        { "chord": "Shift+Space", "command": "a.del", "layer": "user" }
+      ],
+      "expected": []
+    },
+    {
+      "name": "duplicate_same_layer_and_platform_expansion",
+      "bindings": [
+        { "chord": "Mod+k", "command": "a.one", "layer": "user" },
+        { "chord": "Meta+k", "command": "b.two", "layer": "user" },
+        { "chord": "Ctrl+k", "command": "c.three", "layer": "user" }
+      ],
+      "expected": [
+        { "code": "E_DUPLICATE_CHORD", "chord": "Meta+k", "command": "b.two", "existingCommand": "a.one", "platform": "mac" },
+        { "code": "E_DUPLICATE_CHORD", "chord": "Ctrl+k", "command": "c.three", "existingCommand": "a.one", "platform": "other" }
+      ]
+    },
+    {
+      "name": "duplicate_disjoint_when_ok",
+      "bindings": [
+        { "chord": "j", "command": "tasks.next", "when": "view.id == 'tasks'", "layer": "plugin" },
+        { "chord": "j", "command": "diff.next", "when": "view.id == 'diff'", "layer": "plugin" }
+      ],
+      "expected": []
+    },
+    {
+      "name": "cross_layer_exact_shadow_ok",
+      "bindings": [
+        { "chord": "Mod+,", "command": "a.def", "layer": "plugin" },
+        { "chord": "Mod+Comma", "command": "b.usr", "layer": "user" }
+      ],
+      "expected": []
+    },
+    {
+      "name": "prefix_shadow_both_directions",
+      "bindings": [
+        { "chord": "g", "command": "a.g", "layer": "user" },
+        { "chord": "g t", "command": "b.gt", "layer": "user" },
+        { "chord": "Mod+k Mod+s", "command": "a.ks", "layer": "plugin" },
+        { "chord": "Mod+k", "command": "b.k", "layer": "user" }
+      ],
+      "expected": [
+        { "code": "E_PREFIX_SHADOW", "chord": "g t", "command": "b.gt", "existingCommand": "a.g", "platform": "mac" },
+        { "code": "E_PREFIX_SHADOW", "chord": "Mod+k", "command": "b.k", "existingCommand": "a.ks", "platform": "mac" }
+      ]
+    },
+    {
+      "name": "unbind_mutes_lower_layer_prefix_shadow",
+      "bindings": [
+        { "chord": "Mod+k Mod+s", "command": "a.ks", "when": "view.id == 'tasks'", "layer": "plugin" },
+        { "chord": "Mod+k", "command": "b.k", "layer": "user" },
+        { "chord": "Mod+k Mod+s", "command": null, "when": "view.id == 'tasks'", "layer": "user" }
+      ],
+      "expected": []
+    },
+    {
+      "name": "partial_unbind_does_not_mute_prefix_shadow",
+      "bindings": [
+        { "chord": "Mod+k Mod+s", "command": "a.ks", "layer": "plugin" },
+        { "chord": "Mod+k Mod+s", "command": null, "when": "view.id == 'tasks'", "layer": "user" },
+        { "chord": "Mod+k", "command": "b.k", "layer": "user" }
+      ],
+      "expected": [
+        { "code": "E_PREFIX_SHADOW", "chord": "Mod+k", "command": "b.k", "existingCommand": "a.ks", "platform": "mac" }
+      ]
+    },
+    {
+      "name": "invalid_chord_and_when",
+      "bindings": [
+        { "chord": "Mod+F25", "command": "a.bad_chord", "layer": "user" },
+        { "chord": "Mod+,", "command": "a.bad_when", "when": "plugin.a..b", "layer": "user" }
+      ],
+      "expected": [
+        { "code": "E_INVALID_CHORD", "chord": "Mod+F25", "command": "a.bad_chord" },
+        { "code": "E_INVALID_WHEN", "chord": "Mod+Comma", "command": "a.bad_when" }
+      ]
+    }
+  ]
+}

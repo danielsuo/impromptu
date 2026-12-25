@@ -30,7 +30,10 @@ additionalProperties = true
 
 [config_schema.properties]
 servers = { type = "object", default = {}, title = "MCP servers", description = "Configured MCP server definitions keyed by server ID.", "x-reload" = "restart" }
-max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576, default = 32768, title = "Max output bytes", description = "Maximum UTF-8 payload size returned per MCP tool or resource call.", "x-reload" = "restart" }
+max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576, default = 32768, title = "Max output bytes", description = "Maximum UTF-8 text payload size returned per MCP tool or resource call.", "x-reload" = "restart" }
+max_inline_images = { type = "integer", minimum = 0, maximum = 16, default = 4, title = "Max inline images", description = "Maximum validated raster images attached inline per MCP tool or resource call (0 disables inline images).", "x-reload" = "restart" }
+max_inline_image_bytes = { type = "integer", minimum = 0, maximum = 8388608, default = 2097152, title = "Max inline image bytes", description = "Maximum decoded byte size per inline raster image returned by an MCP tool or resource call.", "x-reload" = "restart" }
+max_inline_image_total_bytes = { type = "integer", minimum = 0, maximum = 8388608, default = 4194304, title = "Max total inline image bytes", description = "Maximum combined decoded byte size of inline raster images returned per MCP tool or resource call.", "x-reload" = "restart" }
 connect_timeout_ms = { type = "integer", minimum = 100, default = 5000, title = "Connect timeout (ms)", description = "Initial MCP server connection and initialize handshake timeout in milliseconds.", "x-reload" = "restart" }
 default_timeout_ms = { type = "integer", minimum = 100, default = 30000, title = "Request timeout (ms)", description = "Default per-request MCP RPC timeout in milliseconds.", "x-reload" = "restart" }
 connect_on_hello = { type = "boolean", default = true, title = "Connect on startup", description = "Connect to configured MCP servers eagerly during plugin/hello.", "x-reload" = "restart" }

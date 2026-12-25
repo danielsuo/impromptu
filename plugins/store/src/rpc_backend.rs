@@ -19,6 +19,7 @@ pub use crate::daemon::{
     resolve_shared_store_socket_path, resolve_ui_discovery_path, SharedStoreServer,
     StorePeerEndpoint,
 };
+use crate::export::{StoreExportRequest, StoreExportResult};
 use crate::orm::{TableSchema, TableSpec};
 use crate::policy::{
     generate_store_secret, mint_store_auth_token, read_admin_token_env,
@@ -28,14 +29,16 @@ use crate::pubsub::{PublishHub, StoreSubscription, WatchFilter};
 use crate::rpc::{
     rpc_error_to_commit, StoreCloseParams, StoreCloseResult, StoreCommitParams,
     StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
-    StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams, StoreOpStatusParams,
+    StoreExportParams, StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams,
+    StoreOpStatusParams,
     StoreOpStatusResult, StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams,
     StoreOpenSiblingResult, StorePruneEventsParams, StorePruneEventsResult, StoreReadParams,
     StoreActiveNodesPageParams, StoreReserveOpParams, StoreSimulateScratchParams,
     StoreTaggedPageParams,
     StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded, StoreWatchParams,
     METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP, METHOD_STORE_DROP_TABLE,
-    METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN, METHOD_STORE_FILE_ACTION,
+    METHOD_STORE_ENSURE_TABLE, METHOD_STORE_EXPORT, METHOD_STORE_FAIL_OP_UNKNOWN,
+    METHOD_STORE_FILE_ACTION,
     METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING,
     METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
     METHOD_STORE_ACTIVE_NODES_PAGE, METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TAGGED_PAGE,
@@ -45,7 +48,9 @@ use crate::rpc::{
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::store::{Store, StoreOpener, StoreTarget};
 use crate::adapter::{
-    parse_store_uri_scheme, CoreStoreSection, StoreBackendKind, STORE_BACKEND_ENV_SCOPE,
+    is_remote_store_target, parse_store_uri_scheme, redact_store_uri,
+    redact_uri_passwords_in_text, uri_has_query_key, CoreStoreSection, StoreBackendKind,
+    STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
 };
 use impromptu_core::config::{opt_trimmed, resolve_path};
 use crate::rpc::StoreOkResult;
@@ -98,11 +103,11 @@ struct ConnectError {
 
 impl ConnectError {
     fn disconnected(message: impl Into<String>) -> Self {
-        Self { message: message.into(), disconnected: true }
+        Self { message: redact_uri_passwords_in_text(&message.into()), disconnected: true }
     }
 
     fn other(message: impl Into<String>) -> Self {
-        Self { message: message.into(), disconnected: false }
+        Self { message: redact_uri_passwords_in_text(&message.into()), disconnected: false }
     }
 
     fn from_rpc(err: &RpcError, message: impl Into<String>) -> Self {
@@ -110,7 +115,10 @@ impl ConnectError {
         // `reader_loop` can drop pending calls before `writer_loop` flips `peer.is_closed()`).
         // Auth/protocol/server rejections carry distinct codes (`Forbidden`, `Invalid*`, etc.)
         // and must stay fail-closed even if the peer closes right after replying.
-        Self { message: message.into(), disconnected: err.code == RpcErrorCode::Upstream.code() }
+        Self {
+            message: redact_uri_passwords_in_text(&message.into()),
+            disconnected: err.code == RpcErrorCode::Upstream.code(),
+        }
     }
 }
 
@@ -224,6 +232,10 @@ enum DriverCmd {
     IncomingTree {
         params: StoreIncomingTreeParams,
         reply: std_mpsc::SyncSender<Result<Option<IncomingTreeResult>, String>>,
+    },
+    Export {
+        params: StoreExportParams,
+        reply: std_mpsc::SyncSender<Result<StoreExportResult, String>>,
     },
     Shutdown,
 }
@@ -856,12 +868,30 @@ impl RpcStoreBackend {
 
     fn connect_in_process_factory_filtered(
         entry: BuiltinEntry,
-        mut spec: PluginSpec,
+        spec: PluginSpec,
         env: &[(&str, &str)],
         open: StoreOpenParams,
         watch_filter: Option<WatchFilter>,
     ) -> Result<Self, String> {
         let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
+        Self::connect_in_process_factory_inner(
+            entry,
+            spec,
+            owned_env,
+            hello_token,
+            open,
+            watch_filter,
+        )
+    }
+
+    fn connect_in_process_factory_inner(
+        entry: BuiltinEntry,
+        mut spec: PluginSpec,
+        owned_env: Vec<(String, String)>,
+        hello_token: Option<String>,
+        open: StoreOpenParams,
+        watch_filter: Option<WatchFilter>,
+    ) -> Result<Self, String> {
         for (k, v) in owned_env {
             spec.env.insert(k, v);
         }
@@ -889,7 +919,7 @@ impl RpcStoreBackend {
                 };
                 tokio::spawn(async move {
                     if let Err(e) = factory(launch, server_r, server_w).await {
-                        eprintln!("[plugin:{pname}] {e}");
+                        eprintln!("[plugin:{pname}] {}", redact_uri_passwords_in_text(&e));
                     }
                 });
                 Ok((
@@ -899,7 +929,8 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open, watch_filter).map_err(String::from)
+        Self::open_on_driver(driver, open, watch_filter)
+            .map_err(|e| redact_uri_passwords_in_text(&String::from(e)))
     }
 
     /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
@@ -1269,7 +1300,7 @@ impl RpcStoreOpener {
                 || prog.contains('/')
                 || prog.contains('\\')
             {
-                PathBuf::from(prog)
+                resolve_path(prog).unwrap_or_else(|| PathBuf::from(prog))
             } else {
                 resolve_bare_plugin_exe(prog).unwrap_or_else(|| PathBuf::from(prog))
             };
@@ -1332,8 +1363,9 @@ impl RpcStoreOpener {
                 },
             ),
             StoreTarget::Uri(u) => {
-                let (scheme, _) = parse_store_uri_scheme(u)
-                    .ok_or_else(|| format!("unsupported store URI target '{u}'"))?;
+                let (scheme, _) = parse_store_uri_scheme(u).ok_or_else(|| {
+                    format!("unsupported store URI target '{}'", redact_store_uri(u))
+                })?;
                 let scheme_low = scheme.to_ascii_lowercase();
                 if scheme_low == "memory" {
                     (
@@ -1366,21 +1398,26 @@ impl RpcStoreOpener {
                         _ => StoreBackendKind::Plugin(canonical_scheme.clone()),
                     };
                     let sec = self.cfg.plugin_section(&canonical_scheme);
-                    let eff_scope = scope
-                        .and_then(|s| opt_trimmed(Some(s)))
-                        .or_else(|| sec.as_ref().and_then(|s| opt_trimmed(s.scope.as_deref())))
-                        .or_else(|| {
-                            let up = canonical_scheme.to_ascii_uppercase().replace('-', "_");
-                            std::env::var(format!("IMP_{up}_SCOPE"))
-                                .ok()
-                                .and_then(|v| opt_trimmed(Some(&v)))
-                        })
-                        .or_else(|| {
-                            std::env::var(STORE_BACKEND_ENV_SCOPE)
-                                .ok()
-                                .and_then(|v| opt_trimmed(Some(&v)))
-                        });
-                    let eff_poll = poll_ms.or_else(|| sec.as_ref().and_then(|s| s.poll_ms));
+                    let eff_scope = scope.and_then(|s| opt_trimmed(Some(s))).or_else(|| {
+                        if uri_has_query_key(u, "scope") {
+                            return None;
+                        }
+                        let up = canonical_scheme.to_ascii_uppercase().replace('-', "_");
+                        std::env::var(format!("IMP_{up}_SCOPE"))
+                            .ok()
+                            .and_then(|v| opt_trimmed(Some(&v)))
+                            .or_else(|| {
+                                std::env::var(STORE_BACKEND_ENV_SCOPE)
+                                    .ok()
+                                    .and_then(|v| opt_trimmed(Some(&v)))
+                            })
+                            .or_else(|| sec.as_ref().and_then(|s| opt_trimmed(s.scope.as_deref())))
+                    });
+                    let eff_poll = poll_ms.or_else(|| {
+                        (!uri_has_query_key(u, "poll_ms"))
+                            .then(|| sec.as_ref().and_then(|s| s.poll_ms))
+                            .flatten()
+                    });
                     (
                         kind,
                         StoreOpenParams {
@@ -1539,9 +1576,27 @@ impl RpcStoreOpener {
                 ));
             }
         }
-        let env_refs: Vec<(&str, &str)> =
-            child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         if let Some((entry, spec)) = self.resolve_inproc_builtin(kind) {
+            if let StoreBackendKind::Plugin(pname) = kind {
+                let short = pname
+                    .strip_suffix("_store")
+                    .or_else(|| pname.strip_suffix("-store"))
+                    .unwrap_or(pname);
+                let up = short.to_ascii_uppercase().replace('-', "_");
+                for suffix in ["URL", "DATABASE", "TARGET", "DIRECT_URL", "SCOPE", "SCHEMA"] {
+                    let key = format!("IMP_{up}_{suffix}");
+                    if !spec.env.contains_key(&key) && !child_env.iter().any(|(k, _)| k == &key) {
+                        if let Some(val) = std::env::var(&key)
+                            .ok()
+                            .and_then(|v| opt_trimmed(Some(&v)))
+                        {
+                            child_env.push((key, val));
+                        }
+                    }
+                }
+            }
+            let env_refs: Vec<(&str, &str)> =
+                child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             RpcStoreBackend::connect_in_process_factory_filtered(
                 entry,
                 spec,
@@ -1550,6 +1605,8 @@ impl RpcStoreOpener {
                 watch_filter,
             )
         } else {
+            let env_refs: Vec<(&str, &str)> =
+                child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let (program, args) = self.resolve_plugin_cmd(kind).ok_or_else(|| {
                 format!("no binary configured for store backend '{}'", kind.as_str())
             })?;
@@ -1561,7 +1618,81 @@ impl RpcStoreOpener {
                 open_params,
                 watch_filter,
             )
+            .map_err(|e| redact_uri_passwords_in_text(&e))
         }
+    }
+
+    /// Opens an existing SQLite file (or `file:` URI) strictly read-only (`SQLITE_OPEN_READ_ONLY`)
+    /// through an isolated local `impromptu-store` RPC peer, bypassing `IMP_STORE_SOCKET` and any
+    /// live shared store daemon socket so mirrors never mutate or block a running writer daemon.
+    pub fn open_read_only_sqlite(&self, path: &Path) -> Result<Store, String> {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("read-only SQLite source path must not be empty".into());
+        }
+        let target_str = trimmed.strip_prefix("sqlite://").unwrap_or(trimmed);
+        if is_remote_store_target(target_str) {
+            return Err(format!(
+                "expected local SQLite source path, got remote URI '{}'",
+                redact_store_uri(target_str)
+            ));
+        }
+        let resolved_target = if target_str.starts_with("file:") {
+            target_str.to_string()
+        } else {
+            let p = resolve_path(target_str).unwrap_or_else(|| PathBuf::from(target_str));
+            if !p.is_file() {
+                return Err(format!("SQLite source store does not exist: {}", p.display()));
+            }
+            p.to_string_lossy().into_owned()
+        };
+        let open_params = StoreOpenParams {
+            target: resolved_target,
+            read_only: true,
+            ..Default::default()
+        };
+        let fresh_admin = hex::encode(generate_store_secret()?);
+        let owned_env = vec![
+            (STORE_ADMIN_TOKEN_ENV.to_string(), fresh_admin.clone()),
+            (STORE_BACKEND_ENV_TARGET.to_string(), String::new()),
+            ("IMP_STORE_PATH".to_string(), String::new()),
+            ("IMP_CONFIG_PATH".to_string(), String::new()),
+            ("IMP_STORE_PLUGIN_ROOTS".to_string(), String::new()),
+        ];
+        let kind = StoreBackendKind::Sqlite;
+        let be = if let Some((entry, spec)) = self.resolve_inproc_builtin(&kind) {
+            RpcStoreBackend::connect_in_process_factory_inner(
+                entry,
+                spec,
+                owned_env,
+                Some(fresh_admin),
+                open_params,
+                None,
+            )?
+        } else {
+            let (program, args) = self
+                .resolve_plugin_cmd(&kind)
+                .ok_or_else(|| "no binary configured for sqlite store backend".to_string())?;
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let env_refs: Vec<(&str, &str)> =
+                owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            RpcStoreBackend::connect_stdio_with_token(
+                &program,
+                &arg_refs,
+                &env_refs,
+                Some(fresh_admin),
+                open_params,
+            )
+            .map_err(|e| {
+                format!(
+                    "failed to open read-only SQLite source via '{}': {} (set IMP_STORE_BIN or install impromptu-store on PATH)",
+                    program.display(),
+                    redact_uri_passwords_in_text(&e)
+                )
+            })?
+        };
+        Ok(Store::from_backend(Arc::new(be)))
     }
 
     /// Executes an empty `*scratch*` simulation over `store/simulate_scratch` (`store_id: None`).
@@ -1922,8 +2053,13 @@ impl StoreBackend for RpcStoreBackend {
 
     fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
         let lease = self.fork_lease()?;
-        let primary_base =
-            self.session.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str());
+        let primary_base = self
+            .session
+            .path
+            .as_deref()
+            .filter(|p| !is_remote_store_target(&p.to_string_lossy()))
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
         let clean = validate_sibling_filename(filename, primary_base)?;
         let wrap_sibling = move |session: Arc<RpcStoreSession>| -> Arc<dyn StoreBackend> {
             Arc::new(Self { session, lease })
@@ -1990,6 +2126,14 @@ impl StoreBackend for RpcStoreBackend {
             table: clean,
         };
         self.roundtrip(|reply| DriverCmd::DropTable { params, reply })
+    }
+
+    fn export(&self, req: StoreExportRequest) -> Result<StoreExportResult, String> {
+        let params = StoreExportParams {
+            store_id: self.session.store_id.clone(),
+            req,
+        };
+        self.roundtrip(|reply| DriverCmd::Export { params, reply })
     }
 }
 
@@ -3012,6 +3156,25 @@ async fn driver_loop(
                                 }
                             }
                             let _ = reply.send(res.map(|r| r.dropped).map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::Export { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        let req = params.req;
+                        tokio::spawn(async move {
+                            let res: Result<StoreExportResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &lid,
+                                    METHOD_STORE_EXPORT,
+                                    |rid| StoreExportParams {
+                                        store_id: rid.to_string(),
+                                        req: req.clone(),
+                                    },
+                                )
+                                .await;
+                            let _ = reply.send(res.map_err(|e| e.message));
                         });
                     }
                     DriverCmd::Shutdown => break,

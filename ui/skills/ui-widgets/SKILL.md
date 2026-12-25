@@ -150,7 +150,7 @@ patterns:
     -   *Tables & charts*: `table.ts`, `plot.ts`, `sparkline.ts`, `kpi.ts`.
     -   *Status, doors & Top-Layer overlays*: `meter.ts`, `progress.ts`,
         `spinner.ts`, `skeleton.ts`, `badge.ts`, `chip.ts`, `icon.ts`,
-        `avatar.ts`, `kbd.ts`, `callout.ts`, `state_card.ts`,
+        `dial_helpers.ts`, `avatar.ts`, `kbd.ts`, `callout.ts`, `state_card.ts`,
         `error_boundary.ts`, `confirm_gate.ts`, `select.ts`, `menu.ts`,
         `popover.ts`, `tooltip.ts`, `dialog.ts`, `sheet.ts`, `drawer.ts`,
         `toast.ts`.

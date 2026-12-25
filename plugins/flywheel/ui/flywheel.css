@@ -42,6 +42,14 @@
     gap: var(--imp-space-2);
   }
 
+  html[data-imp-host='ios'] [data-slot='main'] imp-flywheel-view {
+    padding-block-start: 0;
+    .fw-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    .fw-wrap { padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px)); }
+    .fw-band0 { inset-block-start: var(--imp-reserve-top, 0px); }
+    .fw-status-strip { inset-block-start: calc(var(--imp-reserve-top, 0px) + 3rem + var(--imp-space-2)); }
+  }
+
   .fw-main,
   .fw-outbox-banner,
   .fw-drawer-body {

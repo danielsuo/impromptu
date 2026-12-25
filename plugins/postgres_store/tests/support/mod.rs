@@ -277,8 +277,10 @@ pub fn open_fake_store(driver: Arc<FakePgDriver>, dsn: &str) -> (Store, Arc<Post
 
 /// When `IMP_TEST_POSTGRES_URL` is exported (and `postgres-client` feature is enabled), opens a
 /// real `PostgresBackend` against the live PostgreSQL instance in an isolated `pg_schema` + `scope`.
-#[cfg(feature = "postgres-client")]
 pub fn open_live_store_if_configured(test_tag: &str) -> Option<(Store, Arc<PostgresBackend>)> {
+    if !impromptu_postgres_store::HAS_POSTGRES_CLIENT {
+        return None;
+    }
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let raw = std::env::var("IMP_TEST_POSTGRES_URL").ok()?;
     let trimmed = raw.trim();
@@ -308,11 +310,6 @@ pub fn open_live_store_if_configured(test_tag: &str) -> Option<(Store, Arc<Postg
     let backend = Arc::new(PostgresBackend::open(cfg).expect("open live PostgresBackend"));
     let store = Store::from_backend(backend.clone());
     Some((store, backend))
-}
-
-#[cfg(not(feature = "postgres-client"))]
-pub fn open_live_store_if_configured(_test_tag: &str) -> Option<(Store, Arc<PostgresBackend>)> {
-    None
 }
 
 struct FakeListener {
@@ -478,6 +475,33 @@ impl PgTx for FakeTx {
 }
 
 // --- Parameter & SQL helpers ---
+
+fn p_bool(params: &[PgValue], idx1: usize) -> bool {
+    match &params[idx1 - 1] {
+        PgValue::Bool(Some(b)) => *b,
+        other => panic!("expected non-null Bool at ${idx1}, got {other:?}"),
+    }
+}
+
+fn check_no_nul_params(params: &[PgValue]) -> Result<(), PgError> {
+    for p in params {
+        match p {
+            PgValue::Text(Some(s)) => {
+                impromptu_postgres_store::orm::reject_nul_text(s).map_err(PgError::Query)?;
+            }
+            PgValue::Jsonb(Some(v)) => {
+                impromptu_postgres_store::orm::reject_nul_json(v).map_err(PgError::Query)?;
+            }
+            PgValue::TextArray(arr) => {
+                for s in arr {
+                    impromptu_postgres_store::orm::reject_nul_text(s).map_err(PgError::Query)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 fn p_text(params: &[PgValue], idx1: usize) -> String {
     match &params[idx1 - 1] {
@@ -764,7 +788,7 @@ fn exec_ddl(db: &mut DbState, raw_sql: &str) -> Result<(), PgError> {
         }
         return Ok(());
     }
-    if sql.starts_with("CREATE INDEX IF NOT EXISTS ") {
+    if sql.starts_with("CREATE INDEX IF NOT EXISTS ") || sql.starts_with("DROP INDEX IF EXISTS ") {
         return Ok(());
     }
     if sql.starts_with("ALTER TABLE ") {
@@ -789,6 +813,48 @@ fn exec_ddl(db: &mut DbState, raw_sql: &str) -> Result<(), PgError> {
                     }
                     dt.columns
                         .push((col_name, pg_ty.to_string(), nullable, Some(fill)));
+                }
+            } else if let Some(col_rest) = after.trim().strip_prefix("ALTER COLUMN \"") {
+                let end = col_rest.find('"').unwrap();
+                let col_name = col_rest[..end].to_string();
+                let action = col_rest[end + 1..].trim();
+                if action == "DROP DEFAULT" {
+                    if let Some(c) = dt.columns.iter_mut().find(|(n, _, _, _)| n == &col_name) {
+                        c.3 = None;
+                    }
+                } else if let Some(lit) = action.strip_prefix("SET DEFAULT ") {
+                    if let Some(c) = dt.columns.iter_mut().find(|(n, _, _, _)| n == &col_name) {
+                        c.3 = Some(default_value_for_literal(&c.1, lit.trim()));
+                    }
+                } else if let Some(ty_rest) = action.strip_prefix("TYPE ") {
+                    let new_ty = parse_pg_type(ty_rest);
+                    if let Some(c) = dt.columns.iter_mut().find(|(n, _, _, _)| n == &col_name) {
+                        c.1 = new_ty.to_string();
+                    }
+                    for row in dt.rows.values_mut() {
+                        if let Some(val) = row.get_mut(&col_name) {
+                            *val = match (new_ty, &*val) {
+                                ("BOOLEAN", PgValue::Int64(v)) => PgValue::Bool(v.map(|i| i != 0)),
+                                ("BOOLEAN", PgValue::Bool(v)) => PgValue::Bool(*v),
+                                ("JSONB", PgValue::Text(None)) => PgValue::Jsonb(None),
+                                ("JSONB", PgValue::Text(Some(s))) => {
+                                    let parsed: Value = serde_json::from_str(s).map_err(|e| {
+                                        PgError::Query(format!(
+                                            "invalid input syntax for jsonb: {e}"
+                                        ))
+                                    })?;
+                                    PgValue::Jsonb(Some(parsed))
+                                }
+                                ("JSONB", PgValue::Jsonb(v)) => PgValue::Jsonb(v.clone()),
+                                (_, v) if v.is_null() => null_for_pg_type(new_ty),
+                                (ty, other) => {
+                                    return Err(PgError::Query(format!(
+                                        "fake driver cannot cast {other:?} to {ty}"
+                                    )));
+                                }
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -977,6 +1043,39 @@ fn exec_query(
         "events" => query_events(sd, sql, params),
         "blobs" => {
             let scope = p_text(params, 1);
+            if sql.starts_with("SELECT COUNT(*)") {
+                let only_blobs = sql.contains("starts_with(path, 'blobs/')");
+                let cnt = sd
+                    .blobs
+                    .keys()
+                    .filter(|(s, p)| s == &scope && (!only_blobs || p.starts_with("blobs/")))
+                    .count() as i64;
+                return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+            }
+            if sql.starts_with("SELECT path, sha256, size_bytes ") {
+                let after =
+                    parse_param_after(sql, "AND path COLLATE \"C\" > $").map(|i| p_text(params, i));
+                let limit = parse_param_after(sql, "LIMIT $")
+                    .map(|i| p_i64(params, i).max(0) as usize)
+                    .unwrap_or(usize::MAX);
+                return Ok(sd
+                    .blobs
+                    .iter()
+                    .filter(|((s, p), _)| {
+                        s == &scope
+                            && p.starts_with("blobs/")
+                            && after.as_ref().is_none_or(|c| p > c)
+                    })
+                    .take(limit)
+                    .map(|((_, p), b)| {
+                        PgRow::new(vec![
+                            PgValue::text(p.clone()),
+                            PgValue::text(b.sha256.clone()),
+                            PgValue::int64(b.size_bytes),
+                        ])
+                    })
+                    .collect());
+            }
             let path = p_text(params, 2);
             let Some(b) = sd.blobs.get(&(scope, path)) else {
                 return Ok(Vec::new());
@@ -1073,6 +1172,51 @@ fn node_to_pg_row(n: &NodeRec) -> PgRow {
 
 fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
+    if sql.starts_with("SELECT COUNT(*)") {
+        let cnt = sd
+            .nodes
+            .iter()
+            .filter(|((s, _), n)| {
+                if s != &scope {
+                    return false;
+                }
+                if sql.contains("AND NOT deleted") {
+                    !n.deleted
+                } else if sql.contains("AND deleted") {
+                    n.deleted
+                } else {
+                    true
+                }
+            })
+            .count() as i64;
+        return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+    }
+    if sql.contains("AND id = ANY($2)") {
+        let ids: BTreeSet<String> = p_text_arr(params, 2).into_iter().collect();
+        return Ok(ids
+            .into_iter()
+            .filter_map(|id| sd.nodes.get(&(scope.clone(), id)))
+            .map(node_to_pg_row)
+            .collect());
+    }
+    if sql.contains("ORDER BY id COLLATE \"C\" ASC") {
+        let require_live = sql.contains("AND NOT deleted");
+        let after = parse_param_after(sql, "AND id COLLATE \"C\" > $").map(|i| p_text(params, i));
+        let limit = parse_param_after(sql, "LIMIT $")
+            .map(|i| p_i64(params, i).max(0) as usize)
+            .unwrap_or(usize::MAX);
+        return Ok(sd
+            .nodes
+            .iter()
+            .filter(|((s, id), n)| {
+                s == &scope
+                    && (!require_live || !n.deleted)
+                    && after.as_ref().is_none_or(|c| id > c)
+            })
+            .take(limit)
+            .map(|(_, n)| node_to_pg_row(n))
+            .collect());
+    }
     if sql.starts_with("SELECT version FROM ") {
         let id = p_text(params, 2);
         return Ok(sd
@@ -1154,6 +1298,34 @@ fn query_node_tag_index(
     params: &[PgValue],
 ) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
+    if sql.starts_with("SELECT COUNT(*)") {
+        let cnt = sd.tag_index.keys().filter(|(s, _, _)| s == &scope).count() as i64;
+        return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+    }
+    if sql.contains("ORDER BY tag COLLATE \"C\" ASC") {
+        let after = sql
+            .contains("tag COLLATE \"C\" > $2")
+            .then(|| (p_text(params, 2), p_text(params, 3)));
+        let limit = parse_param_after(sql, "LIMIT $")
+            .map(|i| p_i64(params, i).max(0) as usize)
+            .unwrap_or(usize::MAX);
+        return Ok(sd
+            .tag_index
+            .iter()
+            .filter(|((s, tag, nid), _)| {
+                s == &scope && after.as_ref().is_none_or(|(ct, cn)| (tag, nid) > (ct, cn))
+            })
+            .take(limit)
+            .map(|((_, tag, nid), rec)| {
+                PgRow::new(vec![
+                    PgValue::text(tag.clone()),
+                    PgValue::text(nid.clone()),
+                    PgValue::text(rec.source.clone()),
+                    PgValue::int64(rec.created_at),
+                ])
+            })
+            .collect());
+    }
     let is_live = |nid: &str| {
         sd.nodes
             .get(&(scope.clone(), nid.to_string()))
@@ -1245,6 +1417,37 @@ fn query_node_tag_index(
 
 fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
+    if sql.starts_with("SELECT COUNT(*)") {
+        let cnt = sd.edges.keys().filter(|(s, _, _, _)| s == &scope).count() as i64;
+        return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+    }
+    if sql.contains("ORDER BY src COLLATE \"C\" ASC") {
+        let after = sql
+            .contains("src COLLATE \"C\" > $2")
+            .then(|| (p_text(params, 2), p_text(params, 3), p_text(params, 4)));
+        let limit = parse_param_after(sql, "LIMIT $")
+            .map(|i| p_i64(params, i).max(0) as usize)
+            .unwrap_or(usize::MAX);
+        return Ok(sd
+            .edges
+            .iter()
+            .filter(|((s, src, dst, k), _)| {
+                s == &scope
+                    && after
+                        .as_ref()
+                        .is_none_or(|(cs, cd, ck)| (src, dst, k) > (cs, cd, ck))
+            })
+            .take(limit)
+            .map(|((_, src, dst, k), ts)| {
+                PgRow::new(vec![
+                    PgValue::text(src.clone()),
+                    PgValue::text(dst.clone()),
+                    PgValue::text(k.clone()),
+                    PgValue::int64(*ts),
+                ])
+            })
+            .collect());
+    }
     if sql.starts_with("SELECT 1 FROM ") {
         let src = p_text(params, 2);
         let dst = p_text(params, 3);
@@ -1289,14 +1492,40 @@ fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
         .collect())
 }
 
-fn query_events(sd: &SchemaData, _sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+fn query_events(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
+    if sql.starts_with("SELECT COUNT(*), COALESCE(MAX(seq), 0)") {
+        let mut cnt = 0i64;
+        let mut max_seq = 0i64;
+        for (s, seq) in sd.events.keys() {
+            if s == &scope {
+                cnt += 1;
+                max_seq = max_seq.max(*seq);
+            }
+        }
+        return Ok(vec![PgRow::new(vec![
+            PgValue::int64(cnt),
+            PgValue::int64(max_seq),
+        ])]);
+    }
+    if sql.starts_with("SELECT COUNT(*)") {
+        let cutoff = parse_param_after(sql, "AND seq <= $").map(|i| p_i64(params, i));
+        let cnt = sd
+            .events
+            .keys()
+            .filter(|(s, seq)| s == &scope && cutoff.is_none_or(|c| *seq <= c))
+            .count() as i64;
+        return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+    }
     let since = p_i64(params, 2);
-    let limit = p_i64(params, 3).max(0) as usize;
+    let through = parse_param_after(sql, "AND seq <= $").map(|i| p_i64(params, i));
+    let limit = parse_param_after(sql, "LIMIT $")
+        .map(|i| p_i64(params, i).max(0) as usize)
+        .unwrap_or(usize::MAX);
     Ok(sd
         .events
         .iter()
-        .filter(|((s, seq), _)| s == &scope && *seq > since)
+        .filter(|((s, seq), _)| s == &scope && *seq > since && through.is_none_or(|hi| *seq <= hi))
         .take(limit)
         .map(|(_, ev)| {
             PgRow::new(vec![
@@ -1314,12 +1543,23 @@ fn query_events(sd: &SchemaData, _sql: &str, params: &[PgValue]) -> Result<Vec<P
 
 fn eval_proj_expr(row: &BTreeMap<String, PgValue>, expr: &str) -> PgValue {
     let e = expr.trim();
-    if let Some((lhs, _alias)) = e.split_once(" AS ") {
-        let l = lhs.trim();
-        if let Some((lit, pg_ty)) = l.split_once("::") {
-            return default_value_for_literal(pg_ty.trim(), lit.trim());
+    let e = e.split_once(" AS ").map_or(e, |(lhs, _)| lhs.trim());
+    let e = e.strip_suffix(" COLLATE \"C\"").unwrap_or(e).trim();
+    if let Some(inner) = e.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if let Some(col) = inner.strip_suffix(" <> 0") {
+            return match row.get(&unquote(col)) {
+                Some(PgValue::Int64(v)) => PgValue::Bool(v.map(|i| i != 0)),
+                Some(PgValue::Bool(v)) => PgValue::Bool(*v),
+                _ => PgValue::Bool(None),
+            };
         }
-        return row.get(&unquote(l)).cloned().unwrap_or(PgValue::Text(None));
+        if let Some(col) = inner.strip_suffix("::JSONB") {
+            return match row.get(&unquote(col)) {
+                Some(PgValue::Text(Some(s))) => PgValue::Jsonb(serde_json::from_str(s).ok()),
+                Some(PgValue::Jsonb(v)) => PgValue::Jsonb(v.clone()),
+                _ => PgValue::Jsonb(None),
+            };
+        }
     }
     if let Some((lit, pg_ty)) = e.split_once("::") {
         return default_value_for_literal(pg_ty.trim(), lit.trim());
@@ -1345,6 +1585,32 @@ fn query_dynamic(
         .unwrap_or("");
     let stripped_for_update = sql.trim_end_matches(" FOR UPDATE");
 
+    if sel_part == "COUNT(*)" {
+        let cnt = dt.rows.keys().filter(|(s, _)| s == &scope).count() as i64;
+        return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
+    }
+    if sel_part == "COUNT(*), COALESCE(SUM(\"version\"), 0)::TEXT, MAX(\"updated_at\")" {
+        let mut cnt = 0i64;
+        let mut vsum = 0u64;
+        let mut max_ts: Option<i64> = None;
+        for ((s, _), row) in &dt.rows {
+            if s != &scope {
+                continue;
+            }
+            cnt += 1;
+            if let Some(PgValue::Int64(Some(v))) = row.get("version") {
+                vsum = vsum.saturating_add((*v).max(0) as u64);
+            }
+            if let Some(PgValue::Int64(Some(ts))) = row.get("updated_at") {
+                max_ts = Some(max_ts.map_or(*ts, |m| m.max(*ts)));
+            }
+        }
+        return Ok(vec![PgRow::new(vec![
+            PgValue::int64(cnt),
+            PgValue::text(vsum.to_string()),
+            PgValue::opt_int64(max_ts),
+        ])]);
+    }
     if sel_part == "1" {
         let pk = pg_key_str(&params[1]);
         return Ok(dt
@@ -1817,7 +2083,11 @@ fn sync_dynamic_indexes_from_spec(sd: &mut SchemaData, spec_json: &Value) {
             } in spec.indexes
             {
                 if unique && !dt.unique_indexes.iter().any(|(n, _)| n == &name) {
-                    dt.unique_indexes.push((name, columns));
+                    let phys = columns
+                        .into_iter()
+                        .map(|c| impromptu_postgres_store::pg_physical_col_name(&c).to_string())
+                        .collect();
+                    dt.unique_indexes.push((name, phys));
                 }
             }
         }
@@ -1830,79 +2100,114 @@ fn insert_dynamic_row(
     sql: &str,
     params: &[PgValue],
 ) -> Result<(bool, i64), PgError> {
+    let (count, ver) = insert_dynamic_rows(sd, table, sql, params)?;
+    Ok((count > 0, ver))
+}
+
+fn insert_dynamic_rows(
+    sd: &mut SchemaData,
+    table: &str,
+    sql: &str,
+    params: &[PgValue],
+) -> Result<(u64, i64), PgError> {
     let dt = sd
         .dynamic
         .get_mut(table)
         .ok_or_else(|| PgError::Query(format!("missing dynamic table {table}")))?;
-    let after_tbl = sql.split_once(") VALUES (").unwrap();
-    let cols_part = after_tbl.0.rsplit_once('(').unwrap().1;
-    let vals_part = after_tbl.1.split_once(')').unwrap().0;
+    let (before_vals, after_vals) = sql.split_once(") VALUES ").unwrap();
+    let cols_part = before_vals.rsplit_once('(').unwrap().1;
+    let tuples_part = after_vals
+        .split_once(" ON CONFLICT")
+        .map_or(after_vals, |(l, _)| l);
+    let tuples_part = tuples_part
+        .split_once(" RETURNING")
+        .map_or(tuples_part, |(l, _)| l);
     let cols: Vec<String> = cols_part.split(',').map(unquote).collect();
-    let vals: Vec<PgValue> = vals_part
-        .split(',')
-        .map(|tok| {
-            let t = tok.trim();
-            if let Some(idx_s) = t.strip_prefix('$') {
-                let idx: usize = idx_s.parse().unwrap();
-                normalize_null(params[idx - 1].clone())
-            } else if let Ok(n) = t.parse::<i64>() {
-                PgValue::int64(n)
-            } else {
-                PgValue::Text(None)
-            }
-        })
-        .collect();
+    let mut affected = 0u64;
+    let mut last_ver = 0i64;
+    for tuple in split_top_level_commas(tuples_part) {
+        let vals_part = tuple
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(|| PgError::Query(format!("bad VALUES tuple: {tuple}")))?;
+        let vals: Vec<PgValue> = vals_part
+            .split(',')
+            .map(|tok| {
+                let t = tok.trim();
+                if let Some(idx_s) = t.strip_prefix('$') {
+                    let idx: usize = idx_s.parse().unwrap();
+                    normalize_null(params[idx - 1].clone())
+                } else if let Ok(n) = t.parse::<i64>() {
+                    PgValue::int64(n)
+                } else {
+                    PgValue::Text(None)
+                }
+            })
+            .collect();
 
-    let mut row: BTreeMap<String, PgValue> = BTreeMap::new();
-    for (cname, pg_ty, _, def) in &dt.columns {
-        row.insert(
-            cname.clone(),
-            def.clone().unwrap_or_else(|| null_for_pg_type(pg_ty)),
-        );
-    }
-    for (c, v) in cols.into_iter().zip(vals) {
-        row.insert(c, v);
-    }
-    let scope = match row.get("scope") {
-        Some(PgValue::Text(Some(s))) => s.clone(),
-        _ => panic!("dynamic row missing scope"),
-    };
-    let pk_val = row.get(&dt.pk).cloned().unwrap_or(PgValue::Text(None));
-    let pk = pg_key_str(&pk_val);
-    let key = (scope.clone(), pk.clone());
+        let mut row: BTreeMap<String, PgValue> = BTreeMap::new();
+        for (cname, pg_ty, _, def) in &dt.columns {
+            row.insert(
+                cname.clone(),
+                def.clone().unwrap_or_else(|| null_for_pg_type(pg_ty)),
+            );
+        }
+        for (c, v) in cols.iter().cloned().zip(vals) {
+            row.insert(c, v);
+        }
+        let scope = match row.get("scope") {
+            Some(PgValue::Text(Some(s))) => s.clone(),
+            _ => panic!("dynamic row missing scope"),
+        };
+        let pk_val = row.get(&dt.pk).cloned().unwrap_or(PgValue::Text(None));
+        let pk = pg_key_str(&pk_val);
+        let key = (scope.clone(), pk.clone());
 
-    if let Some(existing) = dt.rows.get(&key) {
-        if sql.contains("DO NOTHING") {
-            return Ok((false, 0));
-        }
-        if sql.contains("DO UPDATE SET") {
-            let next_ver = match existing.get("version") {
-                Some(PgValue::Int64(Some(v))) => v + 1,
-                _ => 1,
-            };
-            if sql.contains("\"version\" + 1") {
-                row.insert("version".into(), PgValue::int64(next_ver));
+        if let Some(existing) = dt.rows.get(&key) {
+            if sql.contains("DO NOTHING") {
+                continue;
             }
-            check_dynamic_unique(dt, &scope, &pk, &row)?;
-            dt.rows.insert(key, row);
-            return Ok((true, next_ver));
+            if sql.contains("DO UPDATE SET") {
+                let next_ver = if sql.contains("\"version\" + 1") {
+                    let v = match existing.get("version") {
+                        Some(PgValue::Int64(Some(v))) => v + 1,
+                        _ => 1,
+                    };
+                    row.insert("version".into(), PgValue::int64(v));
+                    v
+                } else {
+                    match row.get("version") {
+                        Some(PgValue::Int64(Some(v))) => *v,
+                        _ => 1,
+                    }
+                };
+                check_dynamic_unique(dt, &scope, &pk, &row)?;
+                dt.rows.insert(key, row);
+                affected += 1;
+                last_ver = next_ver;
+                continue;
+            }
+            return Err(PgError::UniqueViolation(format!(
+                "duplicate primary key on \"{table}\""
+            )));
         }
-        return Err(PgError::UniqueViolation(format!(
-            "duplicate primary key on \"{table}\""
-        )));
+        check_dynamic_unique(dt, &scope, &pk, &row)?;
+        let ver = match row.get("version") {
+            Some(PgValue::Int64(Some(v))) => *v,
+            _ => 1,
+        };
+        dt.rows.insert(key, row);
+        affected += 1;
+        last_ver = ver;
     }
-    check_dynamic_unique(dt, &scope, &pk, &row)?;
-    let ver = match row.get("version") {
-        Some(PgValue::Int64(Some(v))) => *v,
-        _ => 1,
-    };
-    dt.rows.insert(key, row);
-    Ok((true, ver))
+    Ok((affected, last_ver))
 }
 
 // --- Non-RETURNING DML execution ---
 
 fn exec_dml(db: &mut DbState, raw_sql: &str, params: &[PgValue]) -> Result<u64, PgError> {
+    check_no_nul_params(params)?;
     let sql = raw_sql.trim();
     if sql.starts_with("INSERT INTO ") {
         let (schema, table, _) = parse_qualified_after(sql, "INSERT INTO ").unwrap();
@@ -1931,44 +2236,100 @@ fn exec_dml(db: &mut DbState, raw_sql: &str, params: &[PgValue]) -> Result<u64, 
                 sd.meta.insert((scope, key), val);
                 Ok(1)
             }
-            "events" => {
-                let scope = p_text(params, 1);
-                let seq = p_i64(params, 2);
-                if sd.events.contains_key(&(scope.clone(), seq)) {
-                    return Err(PgError::UniqueViolation(
-                        "duplicate events(scope, seq)".into(),
-                    ));
+            "nodes" => {
+                let mut count = 0u64;
+                for chunk in params.as_chunks::<8>().0 {
+                    let scope = p_text(chunk, 1);
+                    let id = p_text(chunk, 2);
+                    let key = (scope, id.clone());
+                    if sql.contains("DO NOTHING") && sd.nodes.contains_key(&key) {
+                        continue;
+                    }
+                    sd.nodes.insert(
+                        key,
+                        NodeRec {
+                            id,
+                            tags: p_text_arr(chunk, 3),
+                            owner: p_text(chunk, 4),
+                            body: p_json(chunk, 5),
+                            version: p_i64(chunk, 6),
+                            updated_at: p_i64(chunk, 7),
+                            deleted: p_bool(chunk, 8),
+                        },
+                    );
+                    count += 1;
                 }
-                sd.events.insert(
-                    (scope, seq),
-                    EventRec {
-                        seq,
-                        kind: p_text(params, 3),
-                        actor: p_text(params, 4),
-                        target: p_text(params, 5),
-                        payload: p_json(params, 6),
-                        created_at: p_i64(params, 7),
-                        client_op_id: p_opt_text(params, 8),
-                    },
-                );
-                Ok(1)
+                Ok(count)
+            }
+            "events" => {
+                let upsert = sql.contains("DO UPDATE SET");
+                let do_nothing = sql.contains("DO NOTHING");
+                let mut count = 0u64;
+                for chunk in params.as_chunks::<8>().0 {
+                    let scope = p_text(chunk, 1);
+                    let seq = p_i64(chunk, 2);
+                    if sd.events.contains_key(&(scope.clone(), seq)) {
+                        if do_nothing {
+                            continue;
+                        }
+                        if !upsert {
+                            return Err(PgError::UniqueViolation(
+                                "duplicate events(scope, seq)".into(),
+                            ));
+                        }
+                    }
+                    sd.events.insert(
+                        (scope, seq),
+                        EventRec {
+                            seq,
+                            kind: p_text(chunk, 3),
+                            actor: p_text(chunk, 4),
+                            target: p_text(chunk, 5),
+                            payload: p_json(chunk, 6),
+                            created_at: p_i64(chunk, 7),
+                            client_op_id: p_opt_text(chunk, 8),
+                        },
+                    );
+                    count += 1;
+                }
+                Ok(count)
             }
             "node_tag_index" => {
-                let rows = exec_insert_returning(sd, "node_tag_index", sql, params)?;
-                Ok(rows.len() as u64)
+                let upsert = sql.contains("DO UPDATE SET");
+                let mut count = 0u64;
+                for chunk in params.as_chunks::<5>().0 {
+                    let key = (p_text(chunk, 1), p_text(chunk, 2), p_text(chunk, 3));
+                    if !upsert && sd.tag_index.contains_key(&key) {
+                        continue;
+                    }
+                    sd.tag_index.insert(
+                        key,
+                        TagIdxRec {
+                            source: p_text(chunk, 4),
+                            created_at: p_i64(chunk, 5),
+                        },
+                    );
+                    count += 1;
+                }
+                Ok(count)
             }
             "edges" => {
-                let key = (
-                    p_text(params, 1),
-                    p_text(params, 2),
-                    p_text(params, 3),
-                    p_text(params, 4),
-                );
-                if sql.contains("DO NOTHING") && sd.edges.contains_key(&key) {
-                    return Ok(0);
+                let do_nothing = sql.contains("DO NOTHING");
+                let mut count = 0u64;
+                for chunk in params.as_chunks::<5>().0 {
+                    let key = (
+                        p_text(chunk, 1),
+                        p_text(chunk, 2),
+                        p_text(chunk, 3),
+                        p_text(chunk, 4),
+                    );
+                    if do_nothing && sd.edges.contains_key(&key) {
+                        continue;
+                    }
+                    sd.edges.insert(key, p_i64(chunk, 5));
+                    count += 1;
                 }
-                sd.edges.insert(key, p_i64(params, 5));
-                Ok(1)
+                Ok(count)
             }
             "blobs" => {
                 let rows = exec_insert_returning(sd, "blobs", sql, params)?;
@@ -2017,8 +2378,8 @@ fn exec_dml(db: &mut DbState, raw_sql: &str, params: &[PgValue]) -> Result<u64, 
                 Ok(1)
             }
             dyn_tbl => {
-                let (inserted, _) = insert_dynamic_row(sd, dyn_tbl, sql, params)?;
-                Ok(u64::from(inserted))
+                let (count, _) = insert_dynamic_rows(sd, dyn_tbl, sql, params)?;
+                Ok(count)
             }
         };
     }
@@ -2072,6 +2433,14 @@ fn exec_dml(db: &mut DbState, raw_sql: &str, params: &[PgValue]) -> Result<u64, 
         let (schema, table, _) = parse_qualified_after(sql, "DELETE FROM ").unwrap();
         let sd = db.schemas.entry(schema).or_default();
         return match table.as_str() {
+            "store_meta" => {
+                let key = (p_text(params, 1), p_text(params, 2));
+                Ok(u64::from(sd.meta.remove(&key).is_some()))
+            }
+            "nodes" => {
+                let key = (p_text(params, 1), p_text(params, 2));
+                Ok(u64::from(sd.nodes.remove(&key).is_some()))
+            }
             "events" => {
                 let scope = p_text(params, 1);
                 let cutoff = p_i64(params, 2);

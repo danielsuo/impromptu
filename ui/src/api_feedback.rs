@@ -88,7 +88,7 @@ fn store_parent_dir(path: &Path) -> Option<&Path> {
         return None;
     }
     let s = path.to_string_lossy();
-    if s.starts_with("file:") && s.contains("mode=memory") {
+    if (s.starts_with("file:") && s.contains("mode=memory")) || impromptu_store::is_remote_store_target(&s) || impromptu_store::is_memory_target(&s) {
         return None;
     }
     path.parent().filter(|p| !p.as_os_str().is_empty())

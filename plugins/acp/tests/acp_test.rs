@@ -58,6 +58,15 @@ fn main() {
         fake_acp_server::run(&mode);
         return;
     }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        raw_args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["login", "--status"] | ["auth", "status"]
+    ) {
+        // When `acp_test` is symlinked as a fake preset binary without `ENV_MODE`,
+        // behave as an unauthenticated CLI instead of recursively running tests.
+        std::process::exit(1);
+    }
 
     let filter: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let list_only = std::env::args().skip(1).any(|a| a == "--list");
@@ -98,6 +107,10 @@ fn main() {
         (
             "inproc_scoped_secrets_inject_override_env_isolate_presets_and_redact",
             || Box::pin(inproc_scoped_secrets_inject_override_env_isolate_presets_and_redact()),
+        ),
+        (
+            "credential_mode_isolation_and_per_preset_cli_auth_probes",
+            || Box::pin(credential_mode_isolation_and_per_preset_cli_auth_probes()),
         ),
     ];
 
@@ -334,6 +347,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         assert!(entry.config_key.is_some());
         assert!(!entry.version_args.is_empty());
     }
+    assert_eq!(setup.last_verified.as_deref(), Some("2026-12-25"));
     assert_eq!(setup.secrets.len(), 4);
     for sec in &setup.secrets {
         assert!(
@@ -342,6 +356,19 @@ async fn manifest_contracts_setup_and_config_boundaries() {
             sec.key
         );
     }
+    let shared_for = |key: &str| {
+        setup
+            .secrets
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .shared_with
+            .clone()
+    };
+    assert_eq!(shared_for("GEMINI_API_KEY"), vec!["gemini", "models"]);
+    assert_eq!(shared_for("ANTHROPIC_API_KEY"), vec!["claude", "models"]);
+    assert_eq!(shared_for("OPENAI_API_KEY"), vec!["codex", "models"]);
+    assert!(shared_for("META_API_KEY").is_empty());
 
     // Edge Case 1: Zero ACP binaries installed -> strictly `NeedsBinary` (never `NeedsAuth`/`Ready`),
     // even when API keys are configured AND `cli_authenticated = true`!
@@ -461,30 +488,26 @@ async fn manifest_contracts_setup_and_config_boundaries() {
             .state,
         AcpSetupState::NeedsAuth
     );
+    // `api_key_fp8` is only a bucket-correlation fingerprint and must NOT satisfy `api_key` mode
+    // without a real matching API key (prevents silent fallback to cached CLI OAuth).
     rt_wrong_env
         .apply_config_value(
             &json!({ "credential_mode": "api_key", "api_key_fp8": "0123abcd" }),
             "plugins.acp",
         )
         .unwrap();
-    assert_eq!(
-        rt_wrong_env
-            .setup_report(setup, &[muse_only_dir.path().to_path_buf()])
-            .state,
-        AcpSetupState::Ready
-    );
+    let fp_only_rep = rt_wrong_env.setup_report(setup, &[muse_only_dir.path().to_path_buf()]);
+    assert_eq!(fp_only_rep.state, AcpSetupState::NeedsAuth);
+    assert!(!fp_only_rep.cli_authenticated);
     rt_wrong_env
         .apply_config_value(
             &json!({ "credential_mode": "enterprise", "enterprise_pool_key": "enterprise:corp" }),
             "plugins.acp",
         )
         .unwrap();
-    assert_eq!(
-        rt_wrong_env
-            .setup_report(setup, &[muse_only_dir.path().to_path_buf()])
-            .state,
-        AcpSetupState::Ready
-    );
+    let ent_rep = rt_wrong_env.setup_report(setup, &[muse_only_dir.path().to_path_buf()]);
+    assert_eq!(ent_rep.state, AcpSetupState::Ready);
+    assert!(!ent_rep.cli_authenticated);
     let rt_meta_env = AcpRuntime::with_options(
         TEST_HOST_SALT.to_vec(),
         Arc::new(|k: &str| (k == "META_API_KEY").then(|| "synthetic-meta".into())),
@@ -543,6 +566,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         json!({ "preset": "nonexistent_preset" }),
         json!({ "handshake_timeout_ms": 10 }),
         json!({ "profiles": { "agy": { "command": "/bin/true" } } }),
+        json!({ "credential_mode": "bogus" }),
         json!({ "credential_mode": "enterprise" }),
         json!({ "credential_mode": "enterprise", "enterprise_pool_key": "sub:fake" }),
         json!({ "credential_mode": "enterprise", "enterprise_pool_key": "api_key:deadbeef" }),
@@ -3168,4 +3192,540 @@ async fn agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry() {
         assert!(!raw_wire.contains("tok-secret-dup-456"), "{label}: token leaked on wire");
         assert!(!raw_wire.contains("session/new"), "{label}: session/new must not be sent");
     }
+}
+
+async fn credential_mode_isolation_and_per_preset_cli_auth_probes() {
+    use impromptu_core::child::ScopedSecretEnv;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let write_script = |path: &Path, body: &str| {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o755)
+            .open(path)
+            .unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg-config");
+    let xdg_data = tmp.path().join("xdg-data");
+    let bin_dir = tmp.path().join("bin");
+    let logs = tmp.path().join("logs");
+    for d in [&cwd, &home, &xdg_cfg, &xdg_data, &bin_dir, &logs] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let agy_flag = tmp.path().join("agy_signed_in");
+    let agy_probe_log = logs.join("agy_probe.log");
+    let muse_hang = tmp.path().join("muse_hang");
+    let muse_flag = tmp.path().join("muse_signed_in");
+    let muse_probe_log = logs.join("muse_probe.log");
+    let sentinel_token = "raw-oauth-refresh-sentinel-must-never-leak-998877";
+
+    let agy_bin = bin_dir.join("agy");
+    write_script(
+        &agy_bin,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "login" && "${{2:-}}" == "--status" ]]; then
+  printf 'G=%s|A=%s|O=%s|M=%s|DISP=%s|BR=%s|NB=%s|HOME=%s\n' \
+    "${{GEMINI_API_KEY-<UNSET>}}" \
+    "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+    "${{OPENAI_API_KEY-<UNSET>}}" \
+    "${{META_API_KEY-<UNSET>}}" \
+    "${{DISPLAY-<UNSET>}}" \
+    "${{BROWSER-<UNSET>}}" \
+    "${{NO_BROWSER-<UNSET>}}" \
+    "${{HOME-<UNSET>}}" >> "{log}"
+  if [[ -f "{flag}" ]]; then
+    echo "Signed in as user@example.com ({tok})."
+    exit 0
+  fi
+  echo "not signed in" >&2
+  exit 1
+fi
+exit 2
+"#,
+            log = agy_probe_log.display(),
+            flag = agy_flag.display(),
+            tok = sentinel_token,
+        ),
+    );
+
+    let muse_bin = bin_dir.join("muse");
+    write_script(
+        &muse_bin,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "auth" && "${{2:-}}" == "status" ]]; then
+  printf 'M=%s|DISP=%s|BR=%s|XCFG=%s\n' \
+    "${{META_API_KEY-<UNSET>}}" \
+    "${{DISPLAY-<UNSET>}}" \
+    "${{BROWSER-<UNSET>}}" \
+    "${{XDG_CONFIG_HOME-<UNSET>}}" >> "{log}"
+  if [[ -f "{hang}" ]]; then
+    sleep 30
+  fi
+  if [[ -f "{flag}" ]]; then
+    echo '{{"loggedIn":true,"note":"{tok}"}}'
+    exit 0
+  fi
+  echo '{{"loggedIn":false}}'
+  exit 0
+fi
+exit 2
+"#,
+            log = muse_probe_log.display(),
+            hang = muse_hang.display(),
+            flag = muse_flag.display(),
+            tok = sentinel_token,
+        ),
+    );
+
+    let gemini_called = logs.join("gemini_called");
+    let gemini_bin = bin_dir.join("gemini");
+    write_script(
+        &gemini_bin,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", gemini_called.display()),
+    );
+    let opencode_called = logs.join("opencode_called");
+    let opencode_bin = bin_dir.join("opencode");
+    write_script(
+        &opencode_bin,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", opencode_called.display()),
+    );
+
+    let make_env = || {
+        let mut m: BTreeMap<String, String> = BTreeMap::new();
+        m.insert("HOME".into(), home.to_string_lossy().into_owned());
+        m.insert("XDG_CONFIG_HOME".into(), xdg_cfg.to_string_lossy().into_owned());
+        m.insert("XDG_DATA_HOME".into(), xdg_data.to_string_lossy().into_owned());
+        m.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        m
+    };
+    let make_rt = |scoped: Vec<ScopedSecretEnv>| {
+        let env = make_env();
+        AcpRuntime::with_options(
+            TEST_HOST_SALT.to_vec(),
+            Arc::new(move |k: &str| env.get(k).cloned()),
+        )
+        .unwrap()
+        .with_scoped_secrets(scoped)
+        .unwrap()
+    };
+    let setup = manifest_setup_from_toml(ACP_PLUGIN_TOML).unwrap();
+    let preset_entry = |rep: &Value, id: &str| -> Value {
+        rep["presets"]
+            .as_array()
+            .expect("presets array")
+            .iter()
+            .find(|p| p["preset"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing preset {id} in {rep}"))
+    };
+
+    // 1. Empty/whitespace/null/inactive auth files & logged-out CLIs -> all false, no browser/spawn.
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::write(home.join(".gemini/oauth_creds.json"), b"{\n  \n}\n").unwrap();
+    fs::write(
+        home.join(".gemini/google_accounts.json"),
+        br#"{"active": null, "old": ["prev@example.com"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(xdg_data.join("opencode")).unwrap();
+    fs::write(xdg_data.join("opencode/auth.json"), b"{}\n").unwrap();
+    // Ignored because explicit XDG_DATA_HOME overrides ~/.local/share!
+    fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
+    fs::write(
+        home.join(".local/share/opencode/auth.json"),
+        br#"{"anthropic":{"type":"oauth","refresh":"ignored"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(xdg_cfg.join("muse")).unwrap();
+    fs::write(xdg_cfg.join("muse/auth.json"), b"[]").unwrap();
+
+    let rt_none = make_rt(Vec::new());
+    let rep0 = serde_json::to_value(rt_none.setup_report(&setup, &rt_none.search_dirs())).unwrap();
+    assert_eq!(rep0["state"], json!("needs_auth"));
+    assert_eq!(rep0["cli_authenticated"], json!(false));
+    assert_eq!(rep0["api_key_present"], json!(false));
+    assert_eq!(rep0["mode"], json!("none"));
+    for (id, cmd) in [
+        ("agy", json!(["agy", "acp", "--login"])),
+        ("gemini", json!(["gemini"])),
+        ("opencode", json!(["opencode", "auth", "login"])),
+        ("muse", json!(["muse", "login"])),
+    ] {
+        let p = preset_entry(&rep0, id);
+        assert_eq!(p["cli_authenticated"], json!(false), "{id}: {p}");
+        assert_eq!(p["present_secret_keys"], json!([]), "{id}: {p}");
+        assert_eq!(p["login_cmd"], cmd, "{id}: {p}");
+        assert_eq!(p["mode"], json!("none"), "{id}: {p}");
+    }
+    assert!(!gemini_called.exists(), "gemini probe must not spawn CLI");
+    assert!(!opencode_called.exists(), "opencode probe must not spawn CLI");
+
+    // 2. Populate valid CLI auth for all 4 presets + mix ambient env & stored API keys.
+    fs::write(
+        home.join(".gemini/oauth_creds.json"),
+        format!(r#"{{"refresh_token":"{sentinel_token}"}}"#),
+    )
+    .unwrap();
+    fs::write(
+        xdg_data.join("opencode/auth.json"),
+        format!(r#"{{"anthropic":{{"type":"oauth","refresh":"{sentinel_token}"}}}}"#),
+    )
+    .unwrap();
+    fs::write(&agy_flag, b"1").unwrap();
+    fs::write(&muse_flag, b"1").unwrap();
+
+    let env_gem = "opaque-acp-env-gemini-111";
+    let stored_meta = "opaque-acp-stored-meta-222";
+    let stored_openai = "opaque-acp-stored-openai-333";
+    let rt_dual = make_rt(vec![
+        ScopedSecretEnv::new("env:acp/GEMINI_API_KEY", "GEMINI_API_KEY", env_gem).unwrap(),
+        ScopedSecretEnv::new("plugin:acp/META_API_KEY", "META_API_KEY", stored_meta).unwrap(),
+        ScopedSecretEnv::new("global/OPENAI_API_KEY", "OPENAI_API_KEY", stored_openai).unwrap(),
+    ]);
+    let rep1 = serde_json::to_value(rt_dual.setup_report(&setup, &rt_dual.search_dirs())).unwrap();
+    let rep1_str = rep1.to_string();
+    assert!(!rep1_str.contains(sentinel_token), "token leaked in report!");
+    assert!(!rep1_str.contains(env_gem) && !rep1_str.contains(stored_meta));
+    assert_eq!(rep1["state"], json!("ready"));
+    assert_eq!(rep1["cli_authenticated"], json!(true));
+    assert_eq!(rep1["api_key_present"], json!(true));
+
+    // gemini & agy have ambient env GEMINI_API_KEY + active CLI login -> auto prefers cli_login!
+    for id in ["gemini", "agy"] {
+        let p = preset_entry(&rep1, id);
+        assert_eq!(p["cli_authenticated"], json!(true), "{id}: {p}");
+        assert_eq!(p["present_secret_keys"], json!(["GEMINI_API_KEY"]));
+        assert_eq!(p["api_key_source"], json!("environment"));
+        assert_eq!(p["mode"], json!("cli_login"), "{id}: {p}");
+    }
+    // muse (plugin:*) & opencode (global/*) have stored key + active CLI login -> auto picks api_key!
+    let p_muse = preset_entry(&rep1, "muse");
+    assert_eq!(p_muse["cli_authenticated"], json!(true));
+    assert_eq!(p_muse["present_secret_keys"], json!(["META_API_KEY"]));
+    assert_eq!(p_muse["api_key_source"], json!("stored"));
+    assert_eq!(p_muse["mode"], json!("api_key"));
+    let p_oc = preset_entry(&rep1, "opencode");
+    assert_eq!(p_oc["cli_authenticated"], json!(true));
+    assert_eq!(p_oc["api_key_source"], json!("stored"));
+    assert_eq!(p_oc["mode"], json!("api_key"));
+
+    // Probes ran with scrubbed API keys, zero DISPLAY/BROWSER, NO_BROWSER=1, explicit HOME/XDG.
+    let agy_log = fs::read_to_string(&agy_probe_log).unwrap();
+    for line in agy_log.lines() {
+        assert_eq!(
+            line,
+            format!(
+                "G=<UNSET>|A=<UNSET>|O=<UNSET>|M=<UNSET>|DISP=<UNSET>|BR=<UNSET>|NB=1|HOME={}",
+                home.display()
+            )
+        );
+    }
+    let muse_log = fs::read_to_string(&muse_probe_log).unwrap();
+    for line in muse_log.lines() {
+        assert_eq!(
+            line,
+            format!(
+                "M=<UNSET>|DISP=<UNSET>|BR=<UNSET>|XCFG={}",
+                xdg_cfg.display()
+            )
+        );
+    }
+
+    // 3. Hanging status probe is strictly bounded (<= 3s + small scheduling slack) & fails closed.
+    fs::write(&muse_hang, b"1").unwrap();
+    let t0 = Instant::now();
+    let rep_hang =
+        serde_json::to_value(rt_none.setup_report(&setup, &rt_none.search_dirs())).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "probe hung for {elapsed:?}");
+    assert_eq!(preset_entry(&rep_hang, "muse")["cli_authenticated"], json!(false));
+    fs::remove_file(&muse_hang).unwrap();
+
+    // 4. `cli_login` and `subscription` never inject/passthrough `api_key_envs` or send
+    //    `authenticate`, even when a stored key exists and `env_passthrough` lists it.
+    let stored_gem = "opaque-acp-stored-gemini-444";
+    let rt_stored_gem = Arc::new(make_rt(vec![ScopedSecretEnv::new(
+        "plugin:acp/GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        stored_gem,
+    )
+    .unwrap()]));
+    let store = Arc::new(in_memory_store());
+    register_agent_schemas_on_store(&store).unwrap();
+    let coord =
+        Arc::new(AgentCoordinator::new(store, Caller::agent("agents").unwrap()).unwrap());
+    coord.register_runtime(rt_stored_gem.clone()).unwrap();
+
+    let exe = fake_server_exe();
+    let mut cfg = AgentsConfigSet::default();
+    for mode in ["cli_login", "subscription"] {
+        let log_p = logs.join(format!("agy-{mode}.jsonl"));
+        let pid_p = logs.join(format!("agy-{mode}.pids"));
+        cfg.agents.insert(
+            format!("agy-{mode}"),
+            AgentProfileConfig {
+                runtime: "acp".into(),
+                runtime_config: json!({
+                    "preset": "agy",
+                    "command": exe,
+                    "credential_mode": mode,
+                    "env_passthrough": ["GEMINI_API_KEY"],
+                    "env": {
+                        ENV_MODE: "auth_required_then_api_key",
+                        ENV_LOG: log_p.to_string_lossy(),
+                        ENV_PIDS: pid_p.to_string_lossy(),
+                    }
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    // `api_key` mode with missing META_API_KEY (even with `api_key_fp8` + active muse login).
+    cfg.agents.insert(
+        "muse-api-missing".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            runtime_config: json!({
+                "preset": "muse",
+                "command": exe,
+                "credential_mode": "api_key",
+                "api_key_fp8": "0123abcd",
+                "env": { ENV_MODE: "full" }
+            }),
+            ..Default::default()
+        },
+    );
+    // Concurrent `gemini-sub` (cli_login) and `gemini-api` (api_key) on same runtime.
+    let sub_log = logs.join("gem-sub.jsonl");
+    let api_log = logs.join("gem-api.jsonl");
+    cfg.agents.insert(
+        "gemini-sub".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            runtime_config: json!({
+                "preset": "gemini",
+                "command": exe,
+                "credential_mode": "cli_login",
+                "env_passthrough": ["GEMINI_API_KEY"],
+                "env": { ENV_MODE: "full", ENV_LOG: sub_log.to_string_lossy() }
+            }),
+            ..Default::default()
+        },
+    );
+    cfg.agents.insert(
+        "gemini-api".into(),
+        AgentProfileConfig {
+            runtime: "acp".into(),
+            runtime_config: json!({
+                "preset": "gemini",
+                "command": exe,
+                "credential_mode": "api_key",
+                "env": { ENV_MODE: "auth_required_then_api_key", ENV_LOG: api_log.to_string_lossy() }
+            }),
+            ..Default::default()
+        },
+    );
+    coord.apply_config(cfg).unwrap();
+
+    for mode in ["cli_login", "subscription"] {
+        let err = Box::pin(coord.create_session(CreateSessionRequest::new(
+            format!("agy-{mode}"),
+            cwd.to_string_lossy().into_owned(),
+        )))
+        .await
+        .expect_err("cli_login/subscription must not fall back to API key authenticate");
+        assert!(err.contains("requires authentication"), "{mode}: {err}");
+        assert_pgid_fully_dead(&logs.join(format!("agy-{mode}.pids")), mode);
+        let wire = read_jsonl(&logs.join(format!("agy-{mode}.jsonl")));
+        let startup = wire.iter().find(|e| e["event"] == "startup").unwrap();
+        assert_eq!(
+            startup["env"]["GEMINI_API_KEY_PRESENT"],
+            json!(false),
+            "{mode} leaked GEMINI_API_KEY"
+        );
+        assert!(
+            !wire
+                .iter()
+                .any(|e| e.get("frame").and_then(|f| f.get("method")) == Some(&json!("authenticate"))),
+            "{mode} must never invoke api_key_auth_method"
+        );
+    }
+
+    let miss_err = Box::pin(coord.create_session(CreateSessionRequest::new(
+        "muse-api-missing",
+        cwd.to_string_lossy().into_owned(),
+    )))
+    .await
+    .expect_err("api_key mode without META_API_KEY must fail closed");
+    assert!(miss_err.contains("META_API_KEY"), "got: {miss_err}");
+
+    let (sub_res, api_res) = tokio::join!(
+        coord.create_session(CreateSessionRequest::new(
+            "gemini-sub",
+            cwd.to_string_lossy().into_owned(),
+        )),
+        coord.create_session(CreateSessionRequest::new(
+            "gemini-api",
+            cwd.to_string_lossy().into_owned(),
+        )),
+    );
+    let sub_s = sub_res.unwrap();
+    let api_s = api_res.unwrap();
+    let sub_t = coord.start_turn(&sub_s.session_id, ti("stream_full")).await.unwrap();
+    let api_t = coord.start_turn(&api_s.session_id, ti("stream_full")).await.unwrap();
+    let (so, ao) = tokio::join!(sub_t.wait(), api_t.wait());
+    assert_eq!(so.unwrap().status, TurnCompletionStatus::Completed);
+    assert_eq!(ao.unwrap().status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        read_jsonl(&sub_log)[0]["env"]["GEMINI_API_KEY_PRESENT"],
+        json!(false)
+    );
+    assert_eq!(
+        read_jsonl(&api_log)[0]["env"]["GEMINI_API_KEY_PRESENT"],
+        json!(true)
+    );
+    let sub_snap = coord.usage_snapshot(&sub_s.session_id).await.unwrap();
+    let api_snap = coord.usage_snapshot(&api_s.session_id).await.unwrap();
+    let gem_fp = compute_key_fp8(TEST_HOST_SALT, stored_gem).unwrap();
+    assert_eq!(
+        sub_snap.events[0].target.effective_bucket_key,
+        "acp:sub:gemini.default:daily"
+    );
+    assert_eq!(
+        api_snap.events[0].target.effective_bucket_key,
+        format!("google:api_key:{gem_fp}:default")
+    );
+    coord.close_session(&sub_s.session_id).await.unwrap();
+    coord.close_session(&api_s.session_id).await.unwrap();
+
+    // 5. Ambient `env:` key + active CLI login + `auto` -> child does NOT get GEMINI_API_KEY;
+    //    once CLI logs out, `auto` injects the ambient env key.
+    let rt_env_gem = Arc::new(make_rt(vec![ScopedSecretEnv::new(
+        "env:acp/GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        env_gem,
+    )
+    .unwrap()]));
+    let open_auto = |rt: Arc<AcpRuntime>, sid: &str, log_p: &Path| {
+        let spec = AgentSessionSpec {
+            session_id: sid.into(),
+            agent_id: "gemini".into(),
+            runtime_id: "acp".into(),
+            open_mode: SessionOpenMode::Create,
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: None,
+            effort: None,
+            mcp_capabilities: Vec::new(),
+            mcp_mounts: Vec::new(),
+            subscribed_hooks: Vec::new(),
+            system_prompt_append: None,
+            isolation: Default::default(),
+            account_id: None,
+            task_id: None,
+            thread_id: None,
+            tool_policy: AgentToolPolicy::default(),
+            spawn_depth: 0,
+            max_stop_continuations: 1,
+            runtime_config: json!({
+                "preset": "gemini",
+                "command": exe,
+                "env": { ENV_MODE: "full", ENV_LOG: log_p.to_string_lossy() }
+            }),
+            bridges: None,
+        };
+        let sink = impromptu_agents::AgentEventSink::new(
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_| Box::pin(async {})),
+        );
+        async move { impromptu_agents::AgentRuntime::open_session(&*rt, spec, sink).await }
+    };
+    let auto_in_log = logs.join("auto-in.jsonl");
+    let h_in = open_auto(Arc::clone(&rt_env_gem), "s-auto-in", &auto_in_log)
+        .await
+        .unwrap();
+    impromptu_agents::AgentRuntime::close_session(&*rt_env_gem, &h_in.runtime_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_jsonl(&auto_in_log)[0]["env"]["GEMINI_API_KEY_PRESENT"],
+        json!(false),
+        "ambient env key must not override active gemini CLI login in auto mode"
+    );
+    fs::remove_file(home.join(".gemini/oauth_creds.json")).unwrap();
+    let auto_out_log = logs.join("auto-out.jsonl");
+    let h_out = open_auto(Arc::clone(&rt_env_gem), "s-auto-out", &auto_out_log)
+        .await
+        .unwrap();
+    impromptu_agents::AgentRuntime::close_session(&*rt_env_gem, &h_out.runtime_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_jsonl(&auto_out_log)[0]["env"]["GEMINI_API_KEY_PRESENT"],
+        json!(true),
+        "ambient env key must work in auto mode when CLI is logged out"
+    );
+
+    // 6. `plugin/config_reload` + `agent_runtime/auth_status` exposes dual-auth & per-preset data.
+    let (hw, pr) = tokio::io::duplex(64 * 1024);
+    let (pw, hr) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(run_plugin_io_with(Arc::new(rt_dual), pr, pw));
+    let peer = RpcPeer::spawn(tokio::io::BufReader::new(hr), hw, RpcRegistry::new());
+    rpc_call(
+        &peer,
+        METHOD_PLUGIN_HELLO,
+        json!({ "rpc_version": CORE_PLUGIN_RPC_VERSION, "config": {}, "group_configs": {} }),
+    )
+    .await
+    .unwrap();
+    assert!(rpc_call(
+        &peer,
+        METHOD_CONFIG_RELOAD,
+        serde_json::to_value(ConfigReloadParams {
+            config: json!({ "credential_mode": "invalid" }),
+            group_configs: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .await
+    .is_err());
+    rpc_call(
+        &peer,
+        METHOD_CONFIG_RELOAD,
+        serde_json::to_value(ConfigReloadParams {
+            config: json!({ "preset": "muse", "credential_mode": "cli_login" }),
+            group_configs: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth_v = rpc_call(&peer, METHOD_AGENT_RUNTIME_AUTH_STATUS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(auth_v["authenticated"], json!(true));
+    assert_eq!(auth_v["credential_mode"], json!("cli_login"));
+    assert_eq!(auth_v["mode"], json!("cli_login"));
+    assert_eq!(auth_v["cli_authenticated"], json!(true));
+    assert_eq!(auth_v["api_key_present"], json!(true));
+    assert_eq!(preset_entry(&auth_v, "muse")["mode"], json!("cli_login"));
+    assert_eq!(preset_entry(&auth_v, "gemini")["mode"], json!("none"));
+    assert!(!auth_v.to_string().contains(sentinel_token));
+    peer.close();
+    drop(peer);
+    srv.await.unwrap().unwrap();
 }

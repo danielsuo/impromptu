@@ -2127,8 +2127,6 @@ fn has_needs_decision(body: &Value) -> bool {
 
 fn is_urgent_signal(tags: &[String], body: &Value) -> bool {
     has_tag(tags, "priority:0")
-        || has_tag(tags, "p0")
-        || has_tag(tags, "urgent")
         || body.get("priority").and_then(Value::as_u64) == Some(0)
         || body.get("urgent").and_then(Value::as_bool) == Some(true)
         || body.get("escalation").and_then(Value::as_bool) == Some(true)

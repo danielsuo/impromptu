@@ -806,8 +806,23 @@
     overflow-wrap: anywhere;
   }
 
-  .imp-za-hint-slot:empty {
+  .imp-za-hint-slot:empty,
+  .imp-za-retry-slot:empty,
+  .imp-za-probe-slot:empty {
     display: none;
+  }
+
+  .imp-za-retry-slot,
+  .imp-za-probe-slot {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .imp-za-qr-paste {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
   }
 
   .imp-za-code-input > [data-part='control'] {
@@ -1034,6 +1049,31 @@
     max-inline-size: 32rem;
     min-inline-size: 0;
     box-sizing: border-box;
+  }
+
+  .imp-za imp-state-card.imp-za-retry-card {
+    margin: 0;
+    max-inline-size: 100%;
+    padding-block: var(--imp-space-4);
+    padding-inline: var(--imp-space-4);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za imp-state-card [data-part='title'],
+  .imp-za imp-state-card [data-part='description'],
+  .imp-za imp-state-card .imp-za-server-url {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za-retry-detail {
+    margin: 0;
+    max-inline-size: 100%;
+    font-size: var(--imp-fs-2xs);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+    overflow-wrap: anywhere;
   }
 
   @media (hover: hover) and (pointer: fine) {

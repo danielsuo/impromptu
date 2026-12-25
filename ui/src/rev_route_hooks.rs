@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 pub(crate) struct PreparedRevResponse {
     table: Arc<DomainRevTable>,
     stamp: DomainRevStamp,
+    redact_uris: bool,
 }
 
 impl PreparedRevResponse {
@@ -36,6 +37,11 @@ impl PreparedRevResponse {
         payload: EncodedPayload,
     ) -> Response {
         let (method, headers, _) = req;
+        let payload = if self.redact_uris {
+            crate::config::redact_encoded_json_payload(payload)
+        } else {
+            payload
+        };
         build_private_weak_etag_response(method, headers, self.stamp.etag, payload.raw, payload.gzip)
     }
 
@@ -88,7 +94,11 @@ async fn prepare_rev(
     };
     match precheck_domain_rev(state, target, method, headers, auth, &spec).await? {
         DomainRevCheck::NotModified(resp) => Ok(Err(resp)),
-        DomainRevCheck::Proceed { table, stamp } => Ok(Ok(PreparedRevResponse { table, stamp })),
+        DomainRevCheck::Proceed { table, stamp } => Ok(Ok(PreparedRevResponse {
+            table,
+            stamp,
+            redact_uris: ticket.domain.starts_with("settings"),
+        })),
     }
 }
 

@@ -328,12 +328,15 @@ impl StoreConfig {
 }
 
 pub fn parse_store_override(raw: &str) -> Result<StoreAttachment, String> {
-    let (lhs, rhs) = raw
-        .split_once('=')
-        .ok_or_else(|| format!("invalid --stores '{raw}': expected ALIAS=PATH"))?;
+    let (lhs, rhs) = raw.split_once('=').ok_or_else(|| {
+        format!("invalid --stores '{}': expected ALIAS=PATH", redact_uri_passwords_in_text(raw))
+    })?;
     let path_raw = rhs.trim();
     if path_raw.is_empty() {
-        return Err(format!("invalid --stores '{raw}': path must not be empty"));
+        return Err(format!(
+            "invalid --stores '{}': path must not be empty",
+            redact_uri_passwords_in_text(raw)
+        ));
     }
     let (alias_raw, principal) = match lhs.split_once(':') {
         Some((a, p)) => (
@@ -943,8 +946,217 @@ pub fn format_store_uri(scheme: &str, target: &str) -> Result<String, String> {
     Ok(format!("{s}://{trimmed}"))
 }
 
+pub const REDACTED_URI_PASSWORD: &str = "<redacted>";
+
+fn is_uri_scheme_str(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_'))
+}
+
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let nib = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (nib(bytes[i + 1]), nib(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn redact_uri_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            out.push_str(pair);
+            continue;
+        };
+        let key_low = percent_decode_lossy(k).trim().to_ascii_lowercase();
+        out.push_str(k);
+        out.push('=');
+        if matches!(key_low.as_str(), "password" | "passwd") {
+            if !v.is_empty() {
+                out.push_str(REDACTED_URI_PASSWORD);
+            }
+        } else if key_low == "direct_url" {
+            let decoded = percent_decode_lossy(v);
+            let dec_red = redact_store_uri(&decoded);
+            if dec_red != decoded {
+                if v.contains("://") && !v.contains('%') {
+                    out.push_str(&dec_red);
+                } else {
+                    out.push_str(REDACTED_URI_PASSWORD);
+                }
+            } else {
+                out.push_str(v);
+            }
+        } else {
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+/// Replaces embedded URI passwords (`scheme://user:pw@host`, `?password=pw`, and credentialed
+/// `?direct_url=...`) with `<redacted>` while leaving local filesystem paths and passwordless
+/// URIs untouched. Idempotent.
+pub fn redact_store_uri(raw: &str) -> String {
+    let trimmed_start = raw.len() - raw.trim_start().len();
+    let trimmed_end = raw.trim_end().len();
+    if trimmed_start >= trimmed_end {
+        return raw.to_string();
+    }
+    let trimmed = &raw[trimmed_start..trimmed_end];
+    let Some(idx) = trimmed.find("://") else {
+        return raw.to_string();
+    };
+    let scheme = &trimmed[..idx];
+    if !is_uri_scheme_str(scheme) {
+        return raw.to_string();
+    }
+    let rest = &trimmed[idx + 3..];
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (rest, None),
+    };
+    let (auth_and_path, query) = match before_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (before_frag, None),
+    };
+    let (authority, path) = match auth_and_path.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (auth_and_path, None),
+    };
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..trimmed_start]);
+    out.push_str(scheme);
+    out.push_str("://");
+    if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+        if let Some((user, _pw)) = userinfo.split_once(':') {
+            out.push_str(user);
+            out.push(':');
+            out.push_str(REDACTED_URI_PASSWORD);
+            out.push('@');
+            out.push_str(hostport);
+        } else {
+            out.push_str(authority);
+        }
+    } else {
+        out.push_str(authority);
+    }
+    if let Some(p) = path {
+        out.push('/');
+        out.push_str(p);
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(&redact_uri_query(q));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out.push_str(&raw[trimmed_end..]);
+    out
+}
+
+/// Redacts embedded URI passwords in a displayable store [`Path`] (leaving local paths intact).
+pub fn redact_store_path(path: &Path) -> String {
+    redact_store_uri(&path.to_string_lossy())
+}
+
+/// Scans arbitrary text (errors, logs, diagnostics, JSON strings) and redacts passwords inside
+/// every embedded `scheme://...` URI to `<redacted>`.
+pub fn redact_uri_passwords_in_text(raw: &str) -> String {
+    if !raw.contains("://") {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = raw[cursor..].find("://") {
+        let sep = cursor + rel;
+        let mut s_start = sep;
+        while s_start > cursor {
+            let b = bytes[s_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_') {
+                s_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if !is_uri_scheme_str(&raw[s_start..sep]) {
+            out.push_str(&raw[cursor..sep + 3]);
+            cursor = sep + 3;
+            continue;
+        }
+        out.push_str(&raw[cursor..s_start]);
+        let mut end = sep + 3;
+        let mut bracket_depth = 0usize;
+        while end < bytes.len() {
+            if bytes[end..].starts_with(REDACTED_URI_PASSWORD.as_bytes()) {
+                end += REDACTED_URI_PASSWORD.len();
+                continue;
+            }
+            let b = bytes[end];
+            if b == b'[' {
+                bracket_depth += 1;
+                end += 1;
+                continue;
+            }
+            if b == b']' && bracket_depth > 0 {
+                bracket_depth -= 1;
+                end += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']' | b',' | b';' | b'\\')
+            {
+                break;
+            }
+            end += 1;
+        }
+        out.push_str(&redact_store_uri(&raw[s_start..end]));
+        cursor = end;
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
+pub(crate) fn uri_has_query_key(raw: &str, wanted: &str) -> bool {
+    let Some((_, rest)) = raw.split_once('?') else {
+        return false;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, _)| percent_decode_lossy(k).trim().eq_ignore_ascii_case(wanted))
+    })
+}
+
 /// `[store.<backend>]` subtable for external OOP store plugins.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct StorePluginSection {
     pub database: Option<String>,
@@ -954,6 +1166,20 @@ pub struct StorePluginSection {
     pub poll_ms: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl std::fmt::Debug for StorePluginSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let extra_keys: Vec<&String> = self.extra.keys().collect();
+        f.debug_struct("StorePluginSection")
+            .field("database", &self.database.as_deref().map(redact_store_uri))
+            .field("target", &self.target.as_deref().map(redact_store_uri))
+            .field("uri", &self.uri.as_deref().map(redact_store_uri))
+            .field("scope", &self.scope)
+            .field("poll_ms", &self.poll_ms)
+            .field("extra_keys", &extra_keys)
+            .finish()
+    }
 }
 
 impl StorePluginSection {
@@ -976,13 +1202,26 @@ pub struct CoreStoreSection {
     pub plugins: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolvedStoreTarget {
     pub kind: StoreBackendKind,
     pub target: Option<String>,
     pub scope: Option<String>,
     pub poll_ms: Option<u64>,
     pub options: BTreeMap<String, Value>,
+}
+
+impl std::fmt::Debug for ResolvedStoreTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let option_keys: Vec<&String> = self.options.keys().collect();
+        f.debug_struct("ResolvedStoreTarget")
+            .field("kind", &self.kind)
+            .field("target", &self.target.as_deref().map(redact_store_uri))
+            .field("scope", &self.scope)
+            .field("poll_ms", &self.poll_ms)
+            .field("option_keys", &option_keys)
+            .finish()
+    }
 }
 
 impl CoreStoreSection {
@@ -1009,9 +1248,10 @@ impl CoreStoreSection {
         scheme: &str,
         sec: Option<&StorePluginSection>,
         env_scope: Option<&str>,
+        lookup: &impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let env_prefix = format!("IMP_{}", scheme.to_ascii_uppercase().replace('-', "_"));
-        let plugin_env_scope = std::env::var(format!("{env_prefix}_SCOPE")).ok();
+        let plugin_env_scope = lookup(&format!("{env_prefix}_SCOPE"));
         opt_trimmed(env_scope)
             .or_else(|| opt_trimmed(plugin_env_scope.as_deref()))
             .or_else(|| sec.and_then(|s| opt_trimmed(s.scope.as_deref())))
@@ -1068,6 +1308,21 @@ impl CoreStoreSection {
         env_target: Option<&str>,
         env_scope: Option<&str>,
     ) -> Result<ResolvedStoreTarget, String> {
+        self.resolve_primary_target_with_env_lookup(cli_override, env_target, env_scope, |k| {
+            std::env::var(k).ok()
+        })
+    }
+
+    /// Like [`Self::resolve_primary_target_with_env`], reading plugin-scoped environment variables
+    /// (`IMP_<BACKEND>_URL`, `IMP_<BACKEND>_DATABASE`, `IMP_<BACKEND>_TARGET`,
+    /// `IMP_<BACKEND>_SCOPE`) through `lookup` without reading or mutating process environment.
+    pub fn resolve_primary_target_with_env_lookup(
+        &self,
+        cli_override: Option<&str>,
+        env_target: Option<&str>,
+        env_scope: Option<&str>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedStoreTarget, String> {
         if let Some(ov) = opt_trimmed(cli_override) {
             if is_memory_target(&ov) {
                 return Ok(ResolvedStoreTarget {
@@ -1080,12 +1335,17 @@ impl CoreStoreSection {
                 let kind = StoreBackendKind::parse(scheme)?;
                 let canon = kind.as_str();
                 let sec = self.plugin_section(canon);
-                let scope = Self::resolve_plugin_scope(canon, sec.as_ref(), env_scope);
+                let scope = (!uri_has_query_key(&ov, "scope"))
+                    .then(|| Self::resolve_plugin_scope(canon, sec.as_ref(), env_scope, &lookup))
+                    .flatten();
+                let poll_ms = (!uri_has_query_key(&ov, "poll_ms"))
+                    .then(|| sec.as_ref().and_then(|s| s.poll_ms))
+                    .flatten();
                 return Ok(ResolvedStoreTarget {
                     kind,
                     target: Some(ov),
                     scope,
-                    poll_ms: sec.as_ref().and_then(|s| s.poll_ms),
+                    poll_ms,
                     options: sec.map(|s| s.extra).unwrap_or_default(),
                 });
             }
@@ -1108,7 +1368,8 @@ impl CoreStoreSection {
                 let raw_p = opt_trimmed(self.path.as_deref());
                 if let Some(p) = raw_p.as_deref().filter(|p| is_remote_store_target(p)) {
                     return Err(format!(
-                        "[store] backend = 'sqlite' conflicts with remote store URI '{p}'"
+                        "[store] backend = 'sqlite' conflicts with remote store URI '{}'",
+                        redact_store_uri(p)
                     ));
                 }
                 let resolved = raw_p.and_then(|p| resolve_path(&p)).map(|p| p.to_string_lossy().into_owned());
@@ -1127,25 +1388,43 @@ impl CoreStoreSection {
                     ));
                 }
                 let env_prefix = format!("IMP_{}", scheme.to_ascii_uppercase().replace('-', "_"));
-                let plugin_env_target = std::env::var(format!("{env_prefix}_DATABASE"))
-                    .ok()
-                    .or_else(|| std::env::var(format!("{env_prefix}_TARGET")).ok());
-                let raw_target = opt_trimmed(env_target)
-                    .or_else(|| opt_trimmed(plugin_env_target.as_deref()))
+                let plugin_env_target = [
+                    format!("{env_prefix}_URL"),
+                    format!("{env_prefix}_DATABASE"),
+                    format!("{env_prefix}_TARGET"),
+                ]
+                .into_iter()
+                .find_map(|k| lookup(&k).and_then(|v| opt_trimmed(Some(&v))));
+                // `IMP_STORE_TARGET` is shared across backends (including SQLite file paths), so
+                // for PostgreSQL only adopt it when it carries a `postgres://`/`postgresql://` URI.
+                let shared_env_target = opt_trimmed(env_target).filter(|t| {
+                    scheme != "postgres"
+                        || parse_store_uri_scheme(t).is_some_and(|(s, _)| {
+                            s.eq_ignore_ascii_case("postgres")
+                                || s.eq_ignore_ascii_case("postgresql")
+                        })
+                });
+                let raw_target = shared_env_target
+                    .or(plugin_env_target)
                     .or_else(|| raw_path.filter(|p| parse_store_uri_scheme(p).is_some()))
                     .or_else(|| sec.as_ref().and_then(StorePluginSection::configured_target))
                     .ok_or_else(|| {
                         format!(
-                            "[store] backend = '{name}' requires [store.{scheme}].database (or [store].path URI)"
+                            "[store] backend = '{name}' requires [store.{scheme}].database/target, {env_prefix}_URL, or [store].path URI"
                         )
                     })?;
                 let uri = format_store_uri(scheme, &raw_target)?;
-                let scope = Self::resolve_plugin_scope(scheme, sec.as_ref(), env_scope);
+                let scope = (!uri_has_query_key(&uri, "scope"))
+                    .then(|| Self::resolve_plugin_scope(scheme, sec.as_ref(), env_scope, &lookup))
+                    .flatten();
+                let poll_ms = (!uri_has_query_key(&uri, "poll_ms"))
+                    .then(|| sec.as_ref().and_then(|s| s.poll_ms))
+                    .flatten();
                 Ok(ResolvedStoreTarget {
                     kind,
                     target: Some(uri),
                     scope,
-                    poll_ms: sec.as_ref().and_then(|s| s.poll_ms),
+                    poll_ms,
                     options: sec.map(|s| s.extra).unwrap_or_default(),
                 })
             }
@@ -1216,12 +1495,14 @@ mod backend_config_tests {
         };
         assert_eq!(uri_cfg.resolve_backend().unwrap(), StoreBackendKind::Plugin("remote".into()));
 
-        // Explicit sqlite backend + remote URI path conflicts loudly.
+        // Explicit sqlite backend + remote URI path conflicts loudly without leaking passwords.
         let conflict = CoreStoreSection {
             backend: Some("store".into()),
-            path: Some("remote:///projects/p/instances/i/databases/d".into()),
+            path: Some("postgres://alice:s3cr3t@db.example.com:5432/app".into()),
             ..Default::default()
         };
-        assert!(conflict.resolve_primary_target_with_env(None, None, None).is_err());
+        let err = conflict.resolve_primary_target_with_env(None, None, None).unwrap_err();
+        assert!(!err.contains("s3cr3t"), "leaked password: {err}");
+        assert!(err.contains("alice:<redacted>@"), "expected <redacted>: {err}");
     }
 }

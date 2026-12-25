@@ -6,11 +6,14 @@
 //! `[contracts] agent_runtime = 1` ([`impromptu_agents::AgentRuntime`]) and an out-of-process
 //! `core::rpc` v1 server binary (`impromptu-acp`).
 
+pub mod auth;
 pub mod config;
 pub mod presets;
 pub mod protocol;
 pub mod runtime;
 pub mod transport;
+
+pub use auth::{AcpPresetAuthStatus, ACP_AUTH_PROBE_TIMEOUT};
 
 pub use config::{
     ambient_present_secret_keys, default_runtime_config_value, default_search_dirs,
@@ -28,6 +31,7 @@ pub use presets::{
 pub use protocol::ACP_PROTOCOL_VERSION;
 pub use runtime::{acp_runtime_descriptor, AcpRuntime};
 
+use crate::auth::default_auth_mode_none;
 use impromptu_agents::wire::{
     agent_origin, AckResult, AgentEvent, AgentEventEnvelope, AgentSessionSpec, CancelReason,
     EmptyParams, InteractionDecision, RuntimeSessionCall, RuntimeSessionIdParams,
@@ -37,7 +41,7 @@ use impromptu_agents::wire::{
     METHOD_RUNTIME_TURN_START, METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT,
     NOTIFY_AGENT_EVENT,
 };
-use impromptu_agents::{AgentCoordinator, AgentEventSink, AgentRuntime};
+use impromptu_agents::{AgentCoordinator, AgentEventSink, AgentRuntime, ApiKeySource};
 use impromptu_core::contracts::{
     ContextContractExt, EntityScope, PluginContractMeta, PluginGroupKind,
 };
@@ -73,8 +77,20 @@ pub const METHOD_ACP_SETUP_STATUS: &str = "acp/setup_status";
 pub struct AcpAuthStatus {
     pub authenticated: bool,
     pub state: AcpSetupState,
+    #[serde(default = "default_auth_mode_none")]
+    pub mode: String,
+    #[serde(default)]
+    pub credential_mode: AcpCredentialMode,
+    #[serde(default)]
+    pub cli_authenticated: bool,
+    #[serde(default)]
+    pub api_key_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_source: Option<ApiKeySource>,
     pub installed_presets: Vec<String>,
     pub present_secret_keys: Vec<String>,
+    #[serde(default)]
+    pub presets: Vec<AcpPresetAuthStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -296,12 +312,18 @@ pub fn plugin_builder_with(runtime: Arc<AcpRuntime>) -> PluginBuilder {
             move |_: EmptyParams| {
                 let rt = Arc::clone(&rt);
                 async move {
-                    let report = current_setup_report(&rt)?;
+                    let report = current_setup_report_async(rt).await?;
                     Ok(AcpAuthStatus {
                         authenticated: report.state == AcpSetupState::Ready,
                         state: report.state,
+                        mode: report.mode,
+                        credential_mode: report.credential_mode,
+                        cli_authenticated: report.cli_authenticated,
+                        api_key_present: report.api_key_present,
+                        api_key_source: report.api_key_source,
                         installed_presets: report.installed_presets,
                         present_secret_keys: report.present_secret_keys,
+                        presets: report.presets,
                         detail: report.detail,
                     })
                 }
@@ -313,7 +335,7 @@ pub fn plugin_builder_with(runtime: Arc<AcpRuntime>) -> PluginBuilder {
         })
         .rpc_method(METHOD_ACP_SETUP_STATUS, move |_: EmptyParams| {
             let rt = Arc::clone(&rt_setup);
-            async move { current_setup_report(&rt) }
+            async move { current_setup_report_async(rt).await }
         })
         .rpc_method(
             METHOD_RUNTIME_SESSION_OPEN,
@@ -457,10 +479,17 @@ where
     run_plugin_io_with(runtime, reader, writer).await
 }
 
-fn current_setup_report(rt: &AcpRuntime) -> Result<AcpSetupReport, RpcError> {
+async fn current_setup_report_async(rt: Arc<AcpRuntime>) -> Result<AcpSetupReport, RpcError> {
     let setup = manifest_setup_from_toml(ACP_PLUGIN_TOML)
         .map_err(|e| rerr(RpcErrorCode::InternalError, e))?;
-    Ok(rt.setup_report(&setup, &rt.search_dirs()))
+    tokio::task::spawn_blocking(move || rt.setup_report(&setup, &rt.search_dirs()))
+        .await
+        .map_err(|e| {
+            rerr(
+                RpcErrorCode::InternalError,
+                format!("ACP setup probe join failed: {e}"),
+            )
+        })
 }
 
 pub async fn run_stdio_plugin() -> Result<(), String> {

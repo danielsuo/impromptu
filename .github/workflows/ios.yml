@@ -148,6 +148,8 @@ jobs:
           set -euo pipefail
           plutil -lint \
             mobile/ios/Info.plist \
+            mobile/ios/LiveActivity/Info.plist \
+            mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
             mobile/ios/PrivacyInfo.xcprivacy \
             mobile/ios/Impromptu.entitlements \
             mobile/ios/ExportOptions.plist \
@@ -198,6 +200,9 @@ jobs:
           test -s "${APP_BUNDLE}/ui-bundle/ui-bundle-manifest.json"
           test -s "${APP_BUNDLE}/ui-bundle/ui/dist/asset_manifest.json"
           test -s "${APP_BUNDLE}/demo.sqlite"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"
 
   testflight:
     name: Archive & Upload to TestFlight

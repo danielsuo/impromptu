@@ -613,6 +613,206 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     }
   });
 
+  it('handles dual-format /pair#code= paste, symmetric toggle, and Tailscale-unreachable retry card @ 375x812 & 443x862 (LTR & RTL)', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+
+    const secret = 'Cd3_Ef4-Gh5Ij6Kl7Mn8Op';
+    const injected = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const hs = ${JSON.stringify(SAMPLE_HANDSHAKE)};
+        const emptyReg = {
+          v: 1,
+          active_pairing_id: null,
+          instances: [],
+          prefs: { theme: 'dark', biometric_lock: false, auto_open_last_instance: false },
+        };
+        window.__tsBridge = {
+          reachable: false,
+          scans: 0,
+          probes: [],
+          exchanges: [],
+          saves: [],
+          reg: emptyReg,
+          creds: [],
+        };
+        window.webkit = {
+          messageHandlers: {
+            impZoneA: {
+              async postMessage(env) {
+                const st = window.__tsBridge;
+                switch (env.op) {
+                  case 'registry.load':
+                    return { registry: st.reg, credentialPairingIds: st.creds };
+                  case 'registry.save':
+                    st.reg = env.args.registry;
+                    st.saves.push(JSON.stringify(env.args.registry));
+                    return { ok: true };
+                  case 'pair.scanQr':
+                    st.scans += 1;
+                    return { uri: null };
+                  case 'server.probe':
+                    st.probes.push(env.args.baseUrl);
+                    if (!st.reachable) {
+                      return { status: 'unreachable', baseUrl: env.args.baseUrl, error: 'DNS lookup failed (tailnet offline).' };
+                    }
+                    return {
+                      status: 'ok',
+                      baseUrl: env.args.baseUrl,
+                      handshake: { ...hs, base_path: env.args.baseUrl.endsWith('/imp') ? '/imp' : '' },
+                    };
+                  case 'pair.exchange':
+                    st.exchanges.push({ baseUrl: env.args.baseUrl, code: env.args.code });
+                    st.creds = [env.args.pairingId];
+                    return {
+                      pairingId: env.args.pairingId,
+                      deviceId: 'dev_cdp_ts',
+                      instanceId: env.args.expectedInstanceId,
+                      principal: 'human:owner',
+                      scopes: ['owner'],
+                    };
+                  case 'instance.open':
+                    return { state: 'opened_online' };
+                  default:
+                    return { ok: true };
+                }
+              },
+            },
+          },
+        };
+      })();`,
+    });
+
+    try {
+      const phoneVps: readonly ViewportSpec[] = [
+        { width: 375, height: 812, mobile: true, insetTop: 47, insetBottom: 34, shoot: true },
+        { width: 443, height: 862, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
+      ];
+      for (const vp of phoneVps) {
+        httpErrors.length = 0;
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: 2,
+          mobile: true,
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+        await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
+        await cdp.send('Page.reload', { ignoreCache: true });
+        await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady (ts)');
+        await applyInsets(vp.insetTop, vp.insetBottom);
+
+        // Symmetric Paste link toggle: 1st click opens, 2nd closes + restores focus, 3rd reopens, Escape closes.
+        assert.equal(await cdp.eval<string>(`document.querySelector('[data-testid="toggle-qr-paste"]').getAttribute('aria-expanded')`), 'false');
+        await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="qr-uri-input"]'))`, 'qr paste open 1');
+        assert.equal(await cdp.eval<string>(`document.querySelector('[data-testid="toggle-qr-paste"]').getAttribute('aria-expanded')`), 'true');
+        await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"] imp-icon').click()`);
+        await waitFor(`!document.querySelector('[data-testid="qr-uri-input"]')`, 'qr paste closed 2');
+        assert.equal(await cdp.eval<boolean>(`document.activeElement?.closest('[data-testid="toggle-qr-paste"]') !== null`), true);
+        await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="qr-uri-input"]'))`, 'qr paste open 3');
+        await cdp.eval(`document.querySelector('[data-testid="qr-uri-input"] input, [data-testid="qr-uri-input"] [data-part="control"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await waitFor(`!document.querySelector('[data-testid="qr-uri-input"]')`, 'qr paste closed Escape');
+        assert.equal(await cdp.eval<boolean>(`document.activeElement?.closest('[data-testid="toggle-qr-paste"]') !== null`), true);
+
+        // Long IPv6 Tailscale ULA via manual paste: unreachable card fits 0px overflow in LTR & RTL, >= 44px targets.
+        await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="qr-uri-input"]'))`, 'qr paste open ipv6');
+        await typeIntoImpInput('qr-uri-input', `https://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]:8443/pair#code=${secret}`);
+        await cdp.eval(`document.querySelector('[data-testid="qr-uri-submit"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="tailscale-retry-card"]'))`, 'tailscale retry card ipv6');
+        await checkView('tailscale-retry-ipv6', 'onboarding', vp, { capture: false });
+        await cdp.eval(`document.documentElement.setAttribute('dir', 'rtl')`);
+        await checkView('tailscale-retry-ipv6-rtl', 'onboarding', vp, { capture: false });
+        await cdp.eval(`document.documentElement.removeAttribute('dir')`);
+
+        // Cancel dismisses immediately and wipes held code without storage writes or exchange.
+        await cdp.eval(`document.querySelector('[data-testid="tailscale-cancel-btn"]').click()`);
+        await waitFor(`!document.querySelector('[data-testid="tailscale-retry-card"]')`, 'retry card cancelled');
+
+        // Host edit while retry card is shown clears the card immediately without losing input focus.
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'pair_uri', uri: ${JSON.stringify(`https://box.tail1234.ts.net/imp/pair#code=${secret}`)} } }))`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="tailscale-retry-card"]'))`, 'tailscale retry card dns');
+        await checkView('tailscale-retry', 'onboarding', vp);
+        const cardAudit = await cdp.eval<{
+          text: string;
+          hasSecretInDom: boolean;
+          retryW: number;
+          retryH: number;
+          cancelW: number;
+          cancelH: number;
+          scans: number;
+          exchanges: number;
+          saves: number;
+          storageWrites: string[];
+        }>(`(() => {
+          const card = document.querySelector('[data-testid="tailscale-retry-card"]');
+          const rr = document.querySelector('[data-testid="tailscale-retry-btn"]').getBoundingClientRect();
+          const cr = document.querySelector('[data-testid="tailscale-cancel-btn"]').getBoundingClientRect();
+          const vals = [...document.querySelectorAll('input, textarea')].map((n) => n.value).join(' ');
+          return {
+            text: card?.textContent || '',
+            hasSecretInDom: document.body.innerHTML.includes(${JSON.stringify(secret)}) || vals.includes(${JSON.stringify(secret)}),
+            retryW: rr.width,
+            retryH: rr.height,
+            cancelW: cr.width,
+            cancelH: cr.height,
+            scans: window.__tsBridge.scans,
+            exchanges: window.__tsBridge.exchanges.length,
+            saves: window.__tsBridge.saves.length,
+            storageWrites: window.__zaStorageWrites,
+          };
+        })()`);
+        assert.match(cardAudit.text, /installed/i);
+        assert.match(cardAudit.text, /same tailnet/i);
+        assert.match(cardAudit.text, /connected/i);
+        assert.equal(cardAudit.hasSecretInDom, false);
+        assert.ok(cardAudit.retryW + 0.5 >= 44 && cardAudit.retryH + 0.5 >= 44);
+        assert.ok(cardAudit.cancelW + 0.5 >= 44 && cardAudit.cancelH + 0.5 >= 44);
+        assert.equal(cardAudit.scans, 0);
+        assert.equal(cardAudit.exchanges, 0);
+        assert.equal(cardAudit.saves, 0);
+        assert.deepEqual(cardAudit.storageWrites, []);
+
+        await typeIntoImpInput('server-url-input', 'https://other.tail1234.ts.net');
+        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="tailscale-retry-card"]'))`), false);
+        assert.equal(await cdp.eval<boolean>(`document.activeElement?.closest('[data-testid="server-url-input"]') !== null`), true);
+
+        // Paste unified /pair#code= again -> unreachable -> Retry -> confirm_origin -> single exchange.
+        await typeIntoImpInput('server-url-input', `https://box.tail1234.ts.net/imp/pair#code=${secret}`);
+        await cdp.eval(`document.querySelector('[data-testid="probe-server-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="tailscale-retry-card"]'))`, 'tailscale retry card 2');
+        await cdp.eval(`window.__tsBridge.reachable = true; document.querySelector('[data-testid="tailscale-retry-btn"]').click();`);
+        await checkView('tailscale-confirm-origin', 'confirm_origin', vp, { capture: false });
+        assert.equal(await cdp.eval<number>(`window.__tsBridge.exchanges.length`), 0);
+        await cdp.eval(`document.querySelector('[data-testid="confirm-pair-btn"]').click()`);
+        await waitForView('switcher');
+        const finalState = await cdp.eval<{
+          scans: number;
+          exchanges: Array<{ baseUrl: string; code: string }>;
+          saves: string[];
+          errs: string[];
+        }>(`({
+          scans: window.__tsBridge.scans,
+          exchanges: window.__tsBridge.exchanges,
+          saves: window.__tsBridge.saves,
+          errs: window.__zaErrs || [],
+        })`);
+        assert.equal(finalState.scans, 0);
+        assert.deepEqual(finalState.exchanges, [{ baseUrl: 'https://box.tail1234.ts.net/imp', code: secret }]);
+        assert.equal(finalState.saves.some((s) => s.includes(secret) || s.includes('#code=')), false);
+        assert.deepEqual(finalState.errs, []);
+        assert.deepEqual(httpErrors, []);
+      }
+    } finally {
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected.identifier });
+    }
+  });
+
   it('boots the exact full Impromptu Web UI against seeded demo.sqlite @ 375x812 Dark + Light with 0 console/CSP errors, 0px overflow, live mutations, and clean reset', async (t) => {
     if (!CHROME || !cdp) {
       t.skip('Chrome/Chromium unavailable');
@@ -890,6 +1090,226 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       })()`);
       assert.ok(diffAudit.overflow <= 1, `Diff tour detail horizontal overflow @ 375x812: ${diffAudit.overflow}px`);
       assert.deepEqual(diffAudit.errs, [], 'zero errors on Diff tour detail');
+
+      // Non-iOS mobile web must keep opaque docked chrome (no data-imp-host, no backdrop-filter).
+      const nonIosChrome = await cdp.eval<{ host: string | null; tbBf: string; bbBf: string }>(`(() => ({
+        host: document.documentElement.getAttribute('data-imp-host'),
+        tbBf: getComputedStyle(document.getElementById('pane-topbar')).backdropFilter,
+        bbBf: getComputedStyle(document.getElementById('pane-bottombar')).backdropFilter,
+      }))()`);
+      assert.equal(nonIosChrome.host, null);
+      assert.equal(nonIosChrome.tbBf, 'none');
+      assert.equal(nonIosChrome.bbBf, 'none');
+
+      // Verify native iOS full-bleed edge-to-edge chrome @ 393x852 (59/34pt safe area) using the
+      // real ImpHostScripts.makeBootstrapScript from BridgeEnvelope.swift.
+      const bridgeSwift = readFileSync(resolve(HERE, '../ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+      const bootStartMarker = '        return """\n';
+      const bootEndMarker = '\n        """\n    }\n\n    private static func jsonLiteral';
+      const bootStart = bridgeSwift.indexOf(bootStartMarker);
+      const bootEnd = bridgeSwift.indexOf(bootEndMarker, bootStart);
+      assert.ok(bootStart >= 0 && bootEnd > bootStart, 'expected ImpHost bootstrap literal in BridgeEnvelope.swift');
+      const iosCh = '__imp_cdp_ev';
+      const iosTok = 'imp_cdp_tok';
+      const iosCaps = ['share.out_v1', 'haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1'];
+      const iosBootstrap = bridgeSwift
+        .slice(bootStart + bootStartMarker.length, bootEnd)
+        .split('\n')
+        .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
+        .join('\n')
+        .replace('\\(originJSON)', JSON.stringify(new URL(started.base_url).origin))
+        .replace('\\(basePathJSON)', JSON.stringify(''))
+        .replace('\\(channelJSON)', JSON.stringify(iosCh))
+        .replace('\\(tokenJSON)', JSON.stringify(iosTok))
+        .replace('\\(guardFlag)', 'false')
+        .replace('\\(bootGenJSON)', 'null')
+        .replace('\\(capsJSON)', JSON.stringify(iosCaps))
+        .replace('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
+        .replace(/\\\\/g, '\\');
+      const injected = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
+        source: `
+          window.__impHostCalls = [];
+          window.webkit = window.webkit || {};
+          window.webkit.messageHandlers = window.webkit.messageHandlers || {};
+          window.webkit.messageHandlers.impHost = {
+            postMessage: (msg) => { window.__impHostCalls.push(msg); return Promise.resolve({ ok: true }); },
+          };
+          ${iosBootstrap}
+        `,
+      });
+      try {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 393, height: 852, deviceScaleFactor: 2, mobile: true });
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+        await cdp.send('Page.navigate', { url: `${started.base_url}/?channel=sudoku` });
+        await waitFor(
+          `(() => document.readyState === 'complete' && /9x9 Sudoku|unique-solution/i.test(document.body?.innerText || ''))()`,
+          'iOS full-bleed #sudoku feed hydrated @ 393x852',
+        );
+        await new Promise((r) => setTimeout(r, 350));
+
+        const iosAudit = await cdp.eval<{
+          host: string | null;
+          mainT: number;
+          mainB: number;
+          tbT: number;
+          tbB: number;
+          tbH: number;
+          tbPadT: string;
+          tbBf: string;
+          bbB: number;
+          bbH: number;
+          bbBf: string;
+          firstItemT: number | null;
+          badBtns: Array<{ label: string; t: number; w: number; h: number }>;
+          btnCount: number;
+          overflow: number;
+          errs: string[];
+        }>(`(() => {
+          const tb = document.getElementById('pane-topbar');
+          const bb = document.getElementById('pane-bottombar');
+          const main = document.querySelector('#shell > [data-slot="main"]');
+          const first = document.querySelector('.swarm-feed .imp-feed-item');
+          const tbr = tb.getBoundingClientRect();
+          const bbr = bb.getBoundingClientRect();
+          const mr = main.getBoundingClientRect();
+          const btns = [...tb.querySelectorAll('button, a, [role="button"]')]
+            .filter((el) => {
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            })
+            .map((el) => {
+              const r = el.getBoundingClientRect();
+              return {
+                label: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 32),
+                t: Math.round(r.top),
+                w: Math.round(r.width),
+                h: Math.round(r.height),
+              };
+            });
+          return {
+            host: document.documentElement.getAttribute('data-imp-host'),
+            mainT: Math.round(mr.top),
+            mainB: Math.round(mr.bottom),
+            tbT: Math.round(tbr.top),
+            tbB: Math.round(tbr.bottom),
+            tbH: Math.round(tbr.height),
+            tbPadT: getComputedStyle(tb).paddingBlockStart,
+            tbBf: getComputedStyle(tb).backdropFilter,
+            bbB: Math.round(bbr.bottom),
+            bbH: Math.round(bbr.height),
+            bbBf: getComputedStyle(bb).backdropFilter,
+            firstItemT: first ? Math.round(first.getBoundingClientRect().top) : null,
+            badBtns: btns.filter((b) => b.t < 59 || b.w < 44 || b.h < 44),
+            btnCount: btns.length,
+            overflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+            errs: (window.__zaErrs || []).slice(),
+          };
+        })()`);
+        assert.equal(iosAudit.host, 'ios');
+        assert.equal(iosAudit.mainT, 0, 'main slot must start at y=0 behind translucent topbar');
+        assert.equal(iosAudit.mainB, 852, 'main slot must reach y=852 behind translucent bottombar');
+        assert.equal(iosAudit.tbT, 0);
+        assert.equal(iosAudit.tbPadT, '59px');
+        assert.equal(iosAudit.bbB, 852);
+        assert.ok(iosAudit.tbH + iosAudit.bbH <= 225, `expected reclaimed chrome <= 225pt (was 251pt), got ${iosAudit.tbH}+${iosAudit.bbH}`);
+        assert.match(iosAudit.tbBf, /blur\(/);
+        assert.match(iosAudit.bbBf, /blur\(/);
+        assert.ok(iosAudit.firstItemT !== null && iosAudit.firstItemT >= iosAudit.tbB, 'first feed item must clear topbar');
+        assert.ok(iosAudit.btnCount >= 4, 'expected visible topbar controls');
+        assert.deepEqual(iosAudit.badBtns, [], 'all visible topbar controls must sit >= 59pt with >= 44x44pt targets');
+        assert.equal(iosAudit.overflow, 0, '0px horizontal overflow @ 393x852 iOS');
+        assert.deepEqual(iosAudit.errs, [], 'zero errors @ 393x852 iOS');
+
+        // Live theme switch syncs statusBar.setStyle (dark boot -> light-content, light toggle -> dark-content).
+        await cdp.eval(`(async () => { const m = await import('@imp/theme'); m.setUserPrefs({ colorScheme: 'light' }); })()`);
+        await new Promise((r) => setTimeout(r, 200));
+        const sbCalls = await cdp.eval<Array<{ style: string; backgroundColor?: string }>>(
+          `(window.__impHostCalls || []).filter((c) => c.op === 'statusBar.setStyle').map((c) => c.args)`,
+        );
+        assert.deepEqual(sbCalls, [
+          { style: 'light-content', backgroundColor: '#282c34' },
+          { style: 'dark-content', backgroundColor: '#f3f4f6' },
+        ]);
+        await cdp.eval(`(async () => { const m = await import('@imp/theme'); m.setUserPrefs({ colorScheme: 'dark' }); })()`);
+        await new Promise((r) => setTimeout(r, 150));
+
+        // Reduced transparency and high contrast fall back to opaque chrome.
+        const readBf = () => cdp!.eval<[string, string]>(`(() => [
+          getComputedStyle(document.getElementById('pane-topbar')).backdropFilter,
+          getComputedStyle(document.getElementById('pane-bottombar')).backdropFilter,
+        ])()`);
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: 'dark' }, { name: 'prefers-reduced-transparency', value: 'reduce' }],
+        });
+        assert.deepEqual(await readBf(), ['none', 'none']);
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: 'dark' }, { name: 'prefers-contrast', value: 'more' }],
+        });
+        assert.deepEqual(await readBf(), ['none', 'none']);
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+        await new Promise((r) => setTimeout(r, 100));
+        const attrContrastBf = await cdp.eval<[string, string]>(`(() => {
+          document.documentElement.setAttribute('data-contrast', 'more');
+          const out = [
+            getComputedStyle(document.getElementById('pane-topbar')).backdropFilter,
+            getComputedStyle(document.getElementById('pane-bottombar')).backdropFilter,
+          ];
+          document.documentElement.removeAttribute('data-contrast');
+          return out;
+        })()`);
+        assert.deepEqual(attrContrastBf, ['none', 'none']);
+
+        // Soft keyboard open (336pt): collapse bottom icon dock and zero safe-bottom chin flush at y=516.
+        const emitIosInsets = (payload: { top: number; right: number; bottom: number; left: number; keyboard: number }) =>
+          cdp!.eval(
+            `window.dispatchEvent(new CustomEvent(${JSON.stringify(iosCh)}, { detail: { token: ${JSON.stringify(iosTok)}, kind: 'insets', payload: ${JSON.stringify(payload)} } }))`,
+          );
+        await emitIosInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
+        await new Promise((r) => setTimeout(r, 250));
+        const kbAudit = await cdp.eval<{ bbB: number; bbPadB: string; navDisplay: string; mainB: number }>(`(() => {
+          const bb = document.getElementById('pane-bottombar');
+          const nav = bb.querySelector('.imp-wb-nav[data-orientation="horizontal"]');
+          const main = document.querySelector('#shell > [data-slot="main"]');
+          return {
+            bbB: Math.round(bb.getBoundingClientRect().bottom),
+            bbPadB: getComputedStyle(bb).paddingBlockEnd,
+            navDisplay: nav ? getComputedStyle(nav).display : 'none',
+            mainB: Math.round(main.getBoundingClientRect().bottom),
+          };
+        })()`);
+        assert.equal(kbAudit.bbB, 516);
+        assert.equal(kbAudit.mainB, 516);
+        assert.equal(kbAudit.bbPadB, '0px');
+        assert.equal(kbAudit.navDisplay, 'none');
+
+        await emitIosInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
+
+        // Rotation to landscape (852x393, 0/59/21/59) and iPhone SE (375x667, 20/0/0/0) updates insets cleanly.
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 852, height: 393, deviceScaleFactor: 2, mobile: true });
+        await emitIosInsets({ top: 0, right: 59, bottom: 21, left: 59, keyboard: 0 });
+        await new Promise((r) => setTimeout(r, 200));
+        const landAudit = await cdp.eval<{ tbPadT: string; tbPadR: string; bbPadB: string; overflow: number }>(`(() => ({
+          tbPadT: getComputedStyle(document.getElementById('pane-topbar')).paddingBlockStart,
+          tbPadR: getComputedStyle(document.getElementById('pane-topbar')).paddingInlineEnd,
+          bbPadB: getComputedStyle(document.getElementById('pane-bottombar')).paddingBlockEnd,
+          overflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        }))()`);
+        assert.deepEqual(landAudit, { tbPadT: '0px', tbPadR: '59px', bbPadB: '21px', overflow: 0 });
+
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
+        await emitIosInsets({ top: 20, right: 0, bottom: 0, left: 0, keyboard: 0 });
+        await new Promise((r) => setTimeout(r, 200));
+        const seAudit = await cdp.eval<{ tbPadT: string; bbPadB: string; mainH: number; overflow: number }>(`(() => ({
+          tbPadT: getComputedStyle(document.getElementById('pane-topbar')).paddingBlockStart,
+          bbPadB: getComputedStyle(document.getElementById('pane-bottombar')).paddingBlockEnd,
+          mainH: Math.round(document.querySelector('#shell > [data-slot="main"]').getBoundingClientRect().height),
+          overflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        }))()`);
+        assert.deepEqual(seAudit, { tbPadT: '20px', bbPadB: '0px', mainH: 667, overflow: 0 });
+      } finally {
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected.identifier });
+      }
 
       // Verify live offline mutation against the writable Application Support copy of demo.sqlite.
       const createRes = await fetch(`${started.base_url}/api/tasks`, {

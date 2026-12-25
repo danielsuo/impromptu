@@ -9,14 +9,9 @@ const N='Tags';
 const r='view:';
 const e=32;
 const R=/^[a-z](?:[a-z0-9_-]{0,30}[a-z0-9_])?$/;
-const a=(v)=>typeof v==='string'&&v.length<=e&&R.test(v)&&v!=='constructor'&&v!=='prototype'&&v!=='__proto__';
-function $(v){if(v===undefined||v===null)
-return undefined;if(!a(v)){throw new Error('Invalid source_view: expected canonical single-segment lowercase view slug');}
-return v}
-function ee(n){let e;for(const t of n){if(!t.startsWith(r))
-continue;const s=t.slice(r.length);if(a(s)&&(e===undefined||s<e))
-e=s}
-return e}
+const a=v=>typeof v==='string'&&v.length<=e&&R.test(v)&&v!=='constructor'&&v!=='prototype'&&v!=='__proto__';
+function $(v){if(v===undefined||v===null)return undefined;if(!a(v)){throw new Error('Invalid source_view: expected canonical single-segment lowercase view slug')}return v}
+function ee(n){let e;for(const t of n){if(!t.startsWith(r))continue;const s=t.slice(r.length);if(a(s)&&(e===undefined||s<e))e=s}return e}
 const h=96;
 const I=40;
 const S=4;
@@ -24,280 +19,61 @@ const p=/(?:^|\s)(#[\p{L}\p{N}_][\p{L}\p{N}_.:/@-]*)(?=$|\s)/gu;
 const O=/(?:^|[:._/-])(?:secrets?|password|passwd|api[-_]?key|private[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer|credentials?|redacted)(?:$|[:._/-])/;
 const U=['_','wl:','internal:','sys:','system:','secret:','token:','auth:','cred:','credential:','password:','passwd:','api_key:','apikey:','api-key:','private_key:','private-key:','key:','bearer:','session:','cookie:','state:','telemetry:','quota:','hook:','artifact:','blob:','trace:','debug:','meta:','imp_internal:'];
 const A=new Set(['secret','secrets','internal','private','redacted','token','password','passwd','api_key','apikey','api-key','credential','credentials','auth','ui_state','state','heartbeat','telemetry','metric','telemetry_snapshot','quota_snapshot','metric_snapshot','blob','blob_ref','artifact_version','hook','tape','auto-audit','demo-audit']);
-const y=(e)=>e.length>0&&e.length<=h&&E.test(e);
-const f=(e)=>e.length>0&&e[0]==='#'&&e.length-1<=h&&l.test(e.slice(1));
-function te(n,e){const t=n.trim().replace(/^#/,'').toLowerCase();if(!y(t)||A.has(t)||O.test(t))
-return null;for(const p of U)
-if(t.startsWith(p))
-return null;if(e?.tags?.has(t))
-return null;if(e?.prefixes){for(const p of e.prefixes)
-if(t.startsWith(p))
-return null}
-return t}
-function w(f,n=-1){const s=[];const o=new Set();const t=[];const u=[];let i=null;let a=null;const c=n<0?-1:Math.min(n,f.length);const e=/\S+/g;let m;while((m=e.exec(f))!==null){const e=m[0];const n=m.index;const end=n+e.length;const r=c>n&&c<=end;if(e.startsWith('#')){const t=e.slice(1);if(r){const e=f.slice(n+1,c);if(e.length<=h&&l.test(e)&&l.test(t)){i={query: e.toLowerCase(),full: t.toLowerCase(),start: n,end};continue}}
-if(y(t)){const e=t.toLowerCase();if(!o.has(e)){o.add(e);s.push(e);}
-continue}
-if(t===''&&c<0)
-continue}
-t.push(e);if(r&&e.length>=2&&e.length<=h&&!/^[/?@#]/.test(e)&&l.test(e)){a={text: e.toLowerCase(),start: n,end}}else{u.push(e);}}
-return{raw: f,tags: s,text: t.join(' '),textWithoutPlain: u.join(' '),activeTag: i,plainToken: i?null:a}}
-function ne(e){if(!e.includes('#'))
-return{tags: [],rest: e};const p=w(e,-1);return{tags: p.tags,rest: p.text}}
-function F(t){const e=t.trim().replace(/\s+/g,' ');if(!e)
-return'';const p=w(e,-1);if(p.tags.length===0&&!p.text)
-return'';return[...p.tags.map((t)=>`#${t}`),p.text].filter(Boolean).join(' ');}
-function re(n,r){const e=r.trim().replace(/^#+/,'').toLowerCase();if(!y(e))
-return F(n);const p=w(n.trim().replace(/\s+/g,' '),-1);const t=p.tags.includes(e)?p.tags.filter((t)=>t!==e):[...p.tags,e];return[...t.map((t)=>`#${t}`),p.text].filter(Boolean).join(' ');}
-function L(t,n,e=''){if(n.length===0&&!e)
-return true;if(!t||t.length===0)
-return false;for(const e of n){if(!t.includes(e))
-return false}
-if(e){return t.some((t)=>t===e||t.startsWith(e));}
-return true}
-function C(r,q,t){if(!q)
-return t?null:500;if(r===q)
-return 950;if(r.startsWith(q))
-return 800-Math.min(40,r.length-q.length);if(t)
-return null;const e=q.indexOf(':');if(e>0){const t=q.slice(0,e+1);const n=q.slice(e+1).replace(/^@/,'');if(r.startsWith(t)&&n){const e=r.indexOf(n,t.length);if(e>=0)
-return 600-Math.min(40,e);}}
-if(q.length>=2){for(let i=1;i<=r.length-q.length;i++){const e=r[i-1];if((e===':'||e==='_'||e==='-'||e==='/')&&r.startsWith(q,i)){return 660-Math.min(40,i);}}}
-return null}
-function ie(g,v,m={}){const e=v.activeTag!==null;const o=!e;const t=m.rangeOffset??0;const q=e?v.activeTag.query:(v.plainToken?.text??'');const r=e?[v.activeTag.start+t,v.activeTag.end+t]:(v.plainToken?[v.plainToken.start+t,v.plainToken.end+t]:null);if(!r||(o&&!q))
-return[];const u=new Map();const f=m.declared??[];for(let i=0;i<f.length;i++){const d=f[i];const e=d.tag.trim().replace(/^#/,'').toLowerCase();if(y(e)&&!u.has(e))
-u.set(e,{desc: d,order: i});}
-const l=e?v.text:v.textWithoutPlain;const i=new Map();for(const t of g){const e=t.tags;if(!e||e.length===0)
-continue;if(!L(e,v.tags))
-continue;if(l&&m.matchesText&&!m.matchesText(t,l))
-continue;const n=new Set();for(const t of e){if(!t||n.has(t))
-continue;n.add(t);i.set(t,(i.get(t)??0)+1);}}
-const h=new Set(v.tags);const a=m.activeTags;const c=m.exclude;const n=new Set(i.keys());for(const[k,m]of u)
-if(m.desc.alwaysShow)
-n.add(k);if(a)
-for(const t of a)
-if(y(t))
-n.add(t);const s=[];for(const r of n){if(h.has(r))
-continue;if(c?.tags?.has(r)||c?.prefixes?.some((p)=>r.startsWith(p)))
-continue;const e=i.get(r)??0;const m=u.get(r);const t=Boolean(a?.has(r));if(e===0&&!t&&!m?.desc.alwaysShow)
-continue;const n=C(r,q,o);if(n===null)
-continue;s.push({tag: r,count: e,rank: n,order: m?m.order:10_000,active: t,...(m?{desc: m.desc}:{})});}
-if(s.length===0)
-return[];if(m.preferDeclared){s.sort((a,b)=>b.rank-a.rank||(b.active?1:0)-(a.active?1:0)||(b.order<10_000?1:0)-(a.order<10_000?1:0)||(b.count>0?1:0)-(a.count>0?1:0)||a.order-b.order||b.count-a.count||a.tag.localeCompare(b.tag));}else{s.sort((a,b)=>(b.count>0?1:0)-(a.count>0?1:0)||b.rank-a.rank||a.order-b.order||b.count-a.count||a.tag.localeCompare(b.tag));}
-const p=o?S:I;const d=[];for(let i=0;i<s.length&&i<p;i++){const h=s[i];const e=`#${h.tag}`;const t=h.desc?'Filter by state':'Tag on this page';d.push({id: `${T}${h.tag}`,label: e,description: h.desc?.description??t,category: N,icon: h.desc?.icon??'filter',badge: String(h.count),insertText: e,replaceRange: r,tagToken: h.tag,preferPassive: o,scoreBoost: 10_000+(p-i)});}
-return d}
-function se(s,i,o,u,a=false){const e=u.trimEnd();const n=s.slice(0,i);const t=s.slice(o);if(a&&/^[ \u00a0]/.test(t)){return{next: `${n}${e}${t}`,pos: i+e.length+1}}
-const r=`${e} `;return{next: `${n}${r}${t}`,pos: i+r.length}}
-function oe(n){let t=-1;for(let i=0;i<n.length;i++){const e=n[i].item;if(e.disabled)
-continue;if(t<0)
-t=i;if(!e.preferPassive)
-return i}
-return t}
+const y=e=>e.length>0&&e.length<=h&&E.test(e);
+const f=e=>e.length>0&&e[0]==='#'&&e.length-1<=h&&l.test(e.slice(1));
+function te(n,e){const t=n.trim().replace(/^#/,'').toLowerCase();if(!y(t)||A.has(t)||O.test(t))return null;for(const p of U)if(t.startsWith(p))return null;if(e?.tags?.has(t))return null;if(e?.prefixes){for(const p of e.prefixes)if(t.startsWith(p))return null}return t}
+function w(f,n=-1){const s=[];const o=new Set();const t=[];const u=[];let i=null;let a=null;const c=n<0?-1:Math.min(n,f.length);const e=/\S+/g;let m;while((m=e.exec(f))!==null){const e=m[0];const n=m.index;const end=n+e.length;const r=c>n&&c<=end;if(e.startsWith('#')){const t=e.slice(1);if(r){const e=f.slice(n+1,c);if(e.length<=h&&l.test(e)&&l.test(t)){i={query:e.toLowerCase(),full:t.toLowerCase(),start:n,end};continue}}if(y(t)){const e=t.toLowerCase();if(!o.has(e)){o.add(e);s.push(e)}continue}if(t===''&&c<0)continue}t.push(e);if(r&&e.length>=2&&e.length<=h&&!/^[/?@#]/.test(e)&&l.test(e)){a={text:e.toLowerCase(),start:n,end}}else{u.push(e)}}return{raw:f,tags:s,text:t.join(' '),textWithoutPlain:u.join(' '),activeTag:i,plainToken:i?null:a}}
+function ne(e){if(!e.includes('#'))return{tags:[],rest:e};const p=w(e,-1);return{tags:p.tags,rest:p.text}}
+function F(t){const e=t.trim().replace(/\s+/g,' ');if(!e)return'';const p=w(e,-1);if(p.tags.length===0&&!p.text)return'';return[...p.tags.map(t=>`#${t}`),p.text].filter(Boolean).join(' ')}
+function re(n,r){const e=r.trim().replace(/^#+/,'').toLowerCase();if(!y(e))return F(n);const p=w(n.trim().replace(/\s+/g,' '),-1);const t=p.tags.includes(e)?p.tags.filter(t=>t!==e):[...p.tags,e];return[...t.map(t=>`#${t}`),p.text].filter(Boolean).join(' ')}
+function L(t,n,e=''){if(n.length===0&&!e)return true;if(!t||t.length===0)return false;for(const e of n){if(!t.includes(e))return false}if(e){return t.some(t=>t===e||t.startsWith(e))}return true}
+function C(r,q,t){if(!q)return t?null:500;if(r===q)return 950;if(r.startsWith(q))return 800-Math.min(40,r.length-q.length);if(t)return null;const e=q.indexOf(':');if(e>0){const t=q.slice(0,e+1);const n=q.slice(e+1).replace(/^@/,'');if(r.startsWith(t)&&n){const e=r.indexOf(n,t.length);if(e>=0)return 600-Math.min(40,e)}}if(q.length>=2){for(let i=1;i<=r.length-q.length;i++){const e=r[i-1];if((e===':'||e==='_'||e==='-'||e==='/')&&r.startsWith(q,i)){return 660-Math.min(40,i)}}}return null}
+function ie(g,v,m={}){const e=v.activeTag!==null;const o=!e;const t=m.rangeOffset??0;const q=e?v.activeTag.query:(v.plainToken?.text??'');const r=e?[v.activeTag.start+t,v.activeTag.end+t]:(v.plainToken?[v.plainToken.start+t,v.plainToken.end+t]:null);if(!r||(o&&!q))return[];const u=new Map();const f=m.declared??[];for(let i=0;i<f.length;i++){const d=f[i];const e=d.tag.trim().replace(/^#/,'').toLowerCase();if(y(e)&&!u.has(e))u.set(e,{desc:d,order:i})}const l=e?v.text:v.textWithoutPlain;const i=new Map();for(const t of g){const e=t.tags;if(!e||e.length===0)continue;if(!L(e,v.tags))continue;if(l&&m.matchesText&&!m.matchesText(t,l))continue;const n=new Set();for(const t of e){if(!t||n.has(t))continue;n.add(t);i.set(t,(i.get(t)??0)+1)}}const h=new Set(v.tags);const a=m.activeTags;const c=m.exclude;const n=new Set(i.keys());for(const[k,m]of u)if(m.desc.alwaysShow)n.add(k);if(a)for(const t of a)if(y(t))n.add(t);const s=[];for(const r of n){if(h.has(r))continue;if(c?.tags?.has(r)||c?.prefixes?.some(p=>r.startsWith(p)))continue;const e=i.get(r)??0;const m=u.get(r);const t=Boolean(a?.has(r));if(e===0&&!t&&!m?.desc.alwaysShow)continue;const n=C(r,q,o);if(n===null)continue;s.push({tag:r,count:e,rank:n,order:m?m.order:10000,active:t,...(m?{desc:m.desc}:{})})}if(s.length===0)return[];if(m.preferDeclared){s.sort((a,b)=>b.rank-a.rank||(b.active?1:0)-(a.active?1:0)||(b.order<10000?1:0)-(a.order<10000?1:0)||(b.count>0?1:0)-(a.count>0?1:0)||a.order-b.order||b.count-a.count||a.tag.localeCompare(b.tag))}else{s.sort((a,b)=>(b.count>0?1:0)-(a.count>0?1:0)||b.rank-a.rank||a.order-b.order||b.count-a.count||a.tag.localeCompare(b.tag))}const p=o?S:I;const d=[];for(let i=0;i<s.length&&i<p;i++){const h=s[i];const e=`#${h.tag}`;const t=h.desc?'Filter by state':'Tag on this page';d.push({id:`${T}${h.tag}`,label:e,description:h.desc?.description??t,category:N,icon:h.desc?.icon??'filter',badge:String(h.count),insertText:e,replaceRange:r,tagToken:h.tag,preferPassive:o,scoreBoost:10000+(p-i)})}return d}
+function se(s,i,o,u,a=false){const e=u.trimEnd();const n=s.slice(0,i);const t=s.slice(o);if(a&&/^[ \u00a0]/.test(t)){return{next:`${n}${e}${t}`,pos:i+e.length+1}}const r=`${e} `;return{next:`${n}${r}${t}`,pos:i+r.length}}
+function oe(n){let t=-1;for(let i=0;i<n.length;i++){const e=n[i].item;if(e.disabled)continue;if(t<0)t=i;if(!e.preferPassive)return i}return t}
 const c=new Map();
-function k(t,e){for(let c=t.firstChild;c;c=c.nextSibling){if(c.nodeType===3)
-e.push(c);else if(c.nodeType===1)
-k(c,e);}}
-function H(f,o,l=0){if(!f)
-return;const a=f.ownerDocument;const r=(a?.defaultView??globalThis);const e=r.CSS?.highlights;const t=r.Highlight;const i=l>0?o.slice(l):o;const s=i.includes('#');if(!s||!f.isConnected){if(f.dataset['hasTagTokens'])
-delete f.dataset['hasTagTokens'];if(!c.delete(f)||!e||!t)
-return}else{const u=[];if(e&&t&&typeof a?.createRange==='function'){const e=[];k(f,e);const o=[];let r='';for(const n of e){const t=n.nodeValue??'';for(let i=0;i<t.length;i++){const e=t[i];if(e==='\u200B')
-continue;o.push({n: n,o: i});r+=e}}
-const t=l>0?r.slice(l):r;p.lastIndex=0;let m;while((m=p.exec(t))!==null){const i=m[1];const n=l+m.index+m[0].length;const s=n-i.length;const e=o[s],t=o[n-1];if(!e||!t)
-continue;const r=a.createRange();r.setStart(e.n,e.o);r.setEnd(t.n,t.o+1);u.push(r);}}
-p.lastIndex=0;if(u.length>0||p.test(i))
-f.dataset['hasTagTokens']='true';else if(f.dataset['hasTagTokens'])
-delete f.dataset['hasTagTokens'];if(!e||!t)
-return;if(u.length>0)
-c.set(f,u);else c.delete(f);}
-const n=[];for(const[e,t]of c){if(!e.isConnected){c.delete(e);continue}
-for(const r of t)
-n.push(r);}
-if(n.length===0)
-e.delete(u);else e.set(u,new t(...n));}
+function k(t,e){for(let c=t.firstChild;c;c=c.nextSibling){if(c.nodeType===3)e.push(c);else if(c.nodeType===1)k(c,e)}}
+function H(f,o,l=0){if(!f)return;const a=f.ownerDocument;const r=(a?.defaultView??globalThis);const e=r.CSS?.highlights;const t=r.Highlight;const i=l>0?o.slice(l):o;const s=i.includes('#');if(!s||!f.isConnected){if(f.dataset.hasTagTokens)delete f.dataset.hasTagTokens;if(!c.delete(f)||!e||!t)return}else{const u=[];if(e&&t&&typeof a?.createRange==='function'){const e=[];k(f,e);const o=[];let r='';for(const n of e){const t=n.nodeValue??'';for(let i=0;i<t.length;i++){const e=t[i];if(e==='\u200B')continue;o.push({n:n,o:i});r+=e}}const t=l>0?r.slice(l):r;p.lastIndex=0;let m;while((m=p.exec(t))!==null){const i=m[1];const n=l+m.index+m[0].length;const s=n-i.length;const e=o[s],t=o[n-1];if(!e||!t)continue;const r=a.createRange();r.setStart(e.n,e.o);r.setEnd(t.n,t.o+1);u.push(r)}}p.lastIndex=0;if(u.length>0||p.test(i))f.dataset.hasTagTokens='true';else if(f.dataset.hasTagTokens)delete f.dataset.hasTagTokens;if(!e||!t)return;if(u.length>0)c.set(f,u);else c.delete(f)}const n=[];for(const[e,t]of c){if(!e.isConnected){c.delete(e);continue}for(const r of t)n.push(r)}if(n.length===0)e.delete(u);else e.set(u,new t(...n))}
 const ue=(s,e)=>!s.includes('\n')&&(s.startsWith('?')||s.startsWith('/')||(s.startsWith('>')&&e.has('>'))||(f(s)&&e.has('#')));
 const ae=(d,v)=>(d==='>'||d==='#')&&v.startsWith(d)?d:null;
-function fe(t,e,n){if(n)
-return'';if(t.label.startsWith('/'))
-return`slash:${t.label.toLowerCase()}`;if(e==='#'){const e=(t.tagToken??(t.label.startsWith('#')?t.label.slice(1):'')).trim().toLowerCase();if(e)
-return`tag:${e}`}
-if(e==='@'&&!t.commandId&&!t.onSelect){const e=(t.insertText??t.label).trim().replace(/^@+/,'').toLowerCase();if(e)
-return`at:${e}`}
-return''}
-function le(i,s,o){if(o!=='@')
-return i;const e=i.description??s.description,t=i.category??s.category;const n=i.icon??s.icon,r=i.badge??s.badge;return e===i.description&&t===i.category&&n===i.icon&&r===i.badge?i:{...i,...(e!==undefined?{description: e}:{}),...(t!==undefined?{category: t}:{}),...(n!==undefined?{icon: n}:{}),...(r!==undefined?{badge: r}:{})}}
-function ce(e,n,i,r,t,s){if(t){e?.setAttribute('role','dialog');e?.setAttribute('aria-label',s??'Search this page');r?.setAttribute('role','status');}else{e?.removeAttribute('role');e?.removeAttribute('aria-label');r?.removeAttribute('role');}
-n?.setAttribute('aria-multiline',t?'false':'true');if(!t)
-H(n,'');i?.setAttribute('aria-label',t?'Page search results':'Suggestions');}
-function he(n,r,e,i,t){if(n>0)
-return'Searching…';if(r)
-return i?.trim()||(e?'No matches on this page':'Nothing to search on this page');if(t==='>')
-return'No matching destinations — Esc to quote';if(t==='#')
-return e?'No matching tags — Esc to keep text':'No tags for this view — Esc to keep text';return'No matches — try ?, >, #, /, or @'}
-function pe(r,n){const t=r?.closest('[data-trig]');if(!t||t.hidden)
-return null;const e=t.dataset['trig'];if(e!=='?'&&e!=='>'&&e!=='#'&&e!=='/'&&e!=='@')
-return null;if(e==='#'){const e=`#${(n.trim().split(/\s+/)[0]??'').replace(/^#+/,'')}`;return f(e)?e:'#'}
-return`${e}${e==='@'?n.trim().replace(/\s+/g,''):n}`}
-function de(o,m,u){const n=u.insertText??(u.label.startsWith('/')?u.label:undefined);const e=n?.trimEnd();const s=m?o.slice(m.start,m.end).trimEnd():o.trimEnd();if(!e||s===e)
-return null;const t=Boolean(m&&m.trigger==='@');const r=t||Boolean(n&&/\s$/.test(n))?`${e} `:e;const i=t&&m?`${o.slice(0,m.start)}${r}${o.slice(m.end)}`:r;return{next: i,pos: t&&m?m.start+r.length:i.length,inline: t}}
+function fe(t,e,n){if(n)return'';if(t.label.startsWith('/'))return`slash:${t.label.toLowerCase()}`;if(e==='#'){const e=(t.tagToken??(t.label.startsWith('#')?t.label.slice(1):'')).trim().toLowerCase();if(e)return`tag:${e}`}if(e==='@'&&!t.commandId&&!t.onSelect){const e=(t.insertText??t.label).trim().replace(/^@+/,'').toLowerCase();if(e)return`at:${e}`}return''}
+function le(i,s,o){if(o!=='@')return i;const e=i.description??s.description,t=i.category??s.category;const n=i.icon??s.icon,r=i.badge??s.badge;return e===i.description&&t===i.category&&n===i.icon&&r===i.badge?i:{...i,...(e!==undefined?{description:e}:{}),...(t!==undefined?{category:t}:{}),...(n!==undefined?{icon:n}:{}),...(r!==undefined?{badge:r}:{})}}
+function ce(e,n,i,r,t,s){if(t){e?.setAttribute('role','dialog');e?.setAttribute('aria-label',s??'Search this page');r?.setAttribute('role','status')}else{e?.removeAttribute('role');e?.removeAttribute('aria-label');r?.removeAttribute('role')}n?.setAttribute('aria-multiline',t?'false':'true');if(!t)H(n,'');i?.setAttribute('aria-label',t?'Page search results':'Suggestions')}
+function he(n,r,e,i,t){if(n>0)return'Searching…';if(r)return i?.trim()||(e?'No matches on this page':'Nothing to search on this page');if(t==='>')return'No matching destinations — Esc to quote';if(t==='#')return e?'No matching tags — Esc to keep text':'No tags for this view — Esc to keep text';return'No matches — try ?, >, #, /, or @'}
+function pe(r,n){const t=r?.closest('[data-trig]');if(!t||t.hidden)return null;const e=t.dataset.trig;if(e!=='?'&&e!=='>'&&e!=='#'&&e!=='/'&&e!=='@')return null;if(e==='#'){const e=`#${(n.trim().split(/\s+/)[0]??'').replace(/^#+/,'')}`;return f(e)?e:'#'}return`${e}${e==='@'?n.trim().replace(/\s+/g,''):n}`}
+function de(o,m,u){const n=u.insertText??(u.label.startsWith('/')?u.label:undefined);const e=n?.trimEnd();const s=m?o.slice(m.start,m.end).trimEnd():o.trimEnd();if(!e||s===e)return null;const t=Boolean(m&&m.trigger==='@');const r=t||Boolean(n&&/\s$/.test(n))?`${e} `:e;const i=t&&m?`${o.slice(0,m.start)}${r}${o.slice(m.end)}`:r;return{next:i,pos:t&&m?m.start+r.length:i.length,inline:t}}
 const o='data-imp-page-search';
 const i=new WeakMap();
 const s=new WeakMap();
-function ve(t,n,r){if(r?.aborted)
-return()=>{};i.set(t,n);t.setAttribute?.(o,'');const e=()=>{if(i.get(t)!==n)
-return;i.delete(t);t.removeAttribute?.(o);};r?.addEventListener('abort',e,{once: true});return e}
-function P(r){if(!r)
-return null;const e=i.get(r);if(e)
-return e;for(const n of r.querySelectorAll?.(`[${o}]`)??[]){const e=i.get(n);if(!e)
-continue;let t=false;for(let e=n;e&&e!==r;e=e.parentElement){if(e.hidden||e.hasAttribute('hidden')){t=true;break}}
-if(!t)
-return e}
-return null}
-function me(t,n,r){if(r?.aborted)
-return()=>{};s.set(t,n);const e=()=>{if(s.get(t)===n)
-s.delete(t);};r?.addEventListener('abort',e,{once: true});return e}
-function n(e){for(let t=e;t;t=t.parentElement){const e=s.get(t);if(e)
-return e}
-return null}
+function ve(t,n,r){if(r?.aborted)return()=>{};i.set(t,n);t.setAttribute?.(o,'');const e=()=>{if(i.get(t)!==n)return;i.delete(t);t.removeAttribute?.(o)};r?.addEventListener('abort',e,{once:true});return e}
+function P(r){if(!r)return null;const e=i.get(r);if(e)return e;for(const n of r.querySelectorAll?.(`[${o}]`)??[]){const e=i.get(n);if(!e)continue;let t=false;for(let e=n;e&&e!==r;e=e.parentElement){if(e.hidden||e.hasAttribute('hidden')){t=true;break}}if(!t)return e}return null}
+function me(t,n,r){if(r?.aborted)return()=>{};s.set(t,n);const e=()=>{if(s.get(t)===n)s.delete(t)};r?.addEventListener('abort',e,{once:true});return e}
+function n(e){for(let t=e;t;t=t.parentElement){const e=s.get(t);if(e)return e}return null}
 const ge=(e,t=false)=>e.key==='Escape'&&!t&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey;
-function m(n,e){if(!e||e===n.body||e===n.documentElement)
-return false;const h=e;if(!h.isConnected||h.hidden||h.closest?.('[hidden]'))
-return false;if(n.documentElement&&typeof n.documentElement.contains==='function'&&!n.documentElement.contains(h))
-return false;const t=n.defaultView?.getComputedStyle;if(typeof t==='function'){for(let c=h;c&&c!==n.body&&c!==n.documentElement;c=c.parentElement){const e=t.call(n.defaultView,c);if(e&&(e.display==='none'||(c===h&&e.visibility==='hidden')))
-return false}}
-return true}
-function D(n,r,t){if(!r||r===n.body||r===n.documentElement||!t)
-return;if(m(n,n.activeElement)||!m(n,t))
-return;const e=!t.hasAttribute?.('tabindex');if(e){t.setAttribute?.('tabindex','-1');t.addEventListener?.('blur',()=>{if(t.getAttribute?.('tabindex')==='-1')
-t.removeAttribute?.('tabindex');},{once: true});}
-t.focus?.({preventScroll: true});}
+function m(n,e){if(!e||e===n.body||e===n.documentElement)return false;const h=e;if(!h.isConnected||h.hidden||h.closest?.('[hidden]'))return false;if(n.documentElement&&typeof n.documentElement.contains==='function'&&!n.documentElement.contains(h))return false;const t=n.defaultView?.getComputedStyle;if(typeof t==='function'){for(let c=h;c&&c!==n.body&&c!==n.documentElement;c=c.parentElement){const e=t.call(n.defaultView,c);if(e&&(e.display==='none'||(c===h&&e.visibility==='hidden')))return false}}return true}
+function D(n,r,t){if(!r||r===n.body||r===n.documentElement||!t)return;if(m(n,n.activeElement)||!m(n,t))return;const e=!t.hasAttribute?.('tabindex');if(e){t.setAttribute?.('tabindex','-1');t.addEventListener?.('blur',()=>{if(t.getAttribute?.('tabindex')==='-1')t.removeAttribute?.('tabindex')},{once:true})}t.focus?.({preventScroll:true})}
 function ye(e){return n(e)!==null}
-function be(t){const e=n(t.scopeRoot)??n(t.trigger);if(!e)
-return false;e(t);return true}
-const V=(e)=>e?.querySelector?.('imp-filter-box')??null;
-const M=(t,n)=>{for(let e=t.parentElement;e&&e!==n;e=e.parentElement){if(e.hidden||e.hasAttribute('hidden'))
-return true}
-return false};
-const G=(n)=>{if(!n)
-return[];const t=[];for(const e of n.querySelectorAll?.('imp-filter-box')??[]){if(!M(e,n))
-t.push(e);}
-return t};
-const j=(e)=>!e.disabled&&(Boolean(e.active)||(typeof e.value==='string'&&e.value.length>0));
-const Y=(e,t,n='button')=>{if(e?.clearFilter)
-e.clearFilter();else if(t)
-t.clear(n);else if(e?.applyFilter)
-e.applyFilter('');};
-function we(f,s,c,l){const u=f.omnibox.ownerDocument;const o=(o)=>{if(!o)
-return{src: null,canClearSrc: false,fb: null,fbs: []};const e=d(s).find((s)=>s.root===o);const t=P(o);const r=Boolean(t?.clearFilter||t?.applyFilter);const i=e!==undefined&&e.filterBox!==undefined;const n=i?(e.filterBox??null):V(o);const fbs=i||r?(n?[n]:[]):G(o);return{src: t,canClearSrc: r,fb: n,fbs}};const e=(t=f.getViewRoot())=>{if(f.signal.aborted)
-return false;const{canClearSrc: e,fbs}=o(t);return e||fbs.some((b)=>!b.disabled);};const a=(i=f.getViewRoot())=>d(()=>{if(f.signal.aborted)
-return false;const{src: e,canClearSrc: n,fbs}=o(i);const t=e?.getFilter?.();const r=Boolean(e?.filterActive?.peek()||(typeof t==='string'&&t.length>0));return(n&&r)||fbs.some(j);});const t=(i=f.getViewRoot(),s)=>{if(f.signal.aborted||!i||!a(i))
-return false;const{src,canClearSrc: n,fb,fbs}=o(i);const t=s?.reason??'button';const r=u.activeElement;let e=false;batch(()=>{if(n){Y(src,fb,t);e=true}else{for(const b of fbs){if(j(b)&&b.clear(t))
-e=true}}
-if(e)
-c?.();});if(!e)
-return false;if(l)
-d(l);if(s?.restoreFocus){const e=Boolean(i.isConnected&&!i.hidden&&!i.closest?.('[hidden]'));D(u,r,e?i:f.shell);}
-return true};return{hasFilterController: e,hasActiveFilter: a,clearFilter: t}}
+function be(t){const e=n(t.scopeRoot)??n(t.trigger);if(!e)return false;e(t);return true}
+const V=e=>e?.querySelector?.('imp-filter-box')??null;
+const M=(t,n)=>{for(let e=t.parentElement;e&&e!==n;e=e.parentElement){if(e.hidden||e.hasAttribute('hidden'))return true}return false};
+const G=n=>{if(!n)return[];const t=[];for(const e of n.querySelectorAll?.('imp-filter-box')??[]){if(!M(e,n))t.push(e)}return t};
+const j=e=>!e.disabled&&(Boolean(e.active)||(typeof e.value==='string'&&e.value.length>0));
+const Y=(e,t,n='button')=>{if(e?.clearFilter)e.clearFilter();else if(t)t.clear(n);else if(e?.applyFilter)e.applyFilter('')};
+function we(f,s,c,l){const u=f.omnibox.ownerDocument;const o=o=>{if(!o)return{src:null,canClearSrc:false,fb:null,fbs:[]};const e=d(s).find(s=>s.root===o);const t=P(o);const r=Boolean(t?.clearFilter||t?.applyFilter);const i=e!==undefined&&e.filterBox!==undefined;const n=i?(e.filterBox??null):V(o);const fbs=i||r?(n?[n]:[]):G(o);return{src:t,canClearSrc:r,fb:n,fbs}};const e=(t=f.getViewRoot())=>{if(f.signal.aborted)return false;const{canClearSrc:e,fbs}=o(t);return e||fbs.some(b=>!b.disabled)};const a=(i=f.getViewRoot())=>d(()=>{if(f.signal.aborted)return false;const{src:e,canClearSrc:n,fbs}=o(i);const t=e?.getFilter?.();const r=Boolean(e?.filterActive?.peek()||(typeof t==='string'&&t.length>0));return(n&&r)||fbs.some(j)});const t=(i=f.getViewRoot(),s)=>{if(f.signal.aborted||!i||!a(i))return false;const{src,canClearSrc:n,fb,fbs}=o(i);const t=s?.reason??'button';const r=u.activeElement;let e=false;batch(()=>{if(n){Y(src,fb,t);e=true}else{for(const b of fbs){if(j(b)&&b.clear(t))e=true}}if(e)c?.()});if(!e)return false;if(l)d(l);if(s?.restoreFocus){const e=Boolean(i.isConnected&&!i.hidden&&!i.closest?.('[hidden]'));D(u,r,e?i:f.shell)}return true};return{hasFilterController:e,hasActiveFilter:a,clearFilter:t}}
 const x=['code','pre','script','html-inline','html-widget'];
 const v=/^[\t\n\f\r ]$/;
 const g=/^[\t\r ]*$/;
 const q=/^[\t\n\v\f\r "'<>`]$/;
-function b(e,n,t,r){let p=n;let d=0;while(d<r){let s=p;while(s<t&&s-p<3&&e[s]===' ')
-s++;if(s>=t||e[s]!=='>')
-break;d++;p=s+1;if(p<t&&(e[p]===' '||e[p]==='\t'))
-p++}
-return[p,d]}
-function z(u,f,a){const[p,i]=b(u,f,a,a-f+1);let s=p;while(s<a&&s-p<3&&u[s]===' ')
-s++;let r=0;const n=u[s];if(n!==undefined){let t=-1;if(n==='-'||n==='*'||n==='+'){t=s+1}else if(n>='0'&&n<='9'){let d=s+1;while(d<a&&d-s<9&&u[d]>='0'&&u[d]<='9')
-d++;if(u[d]==='.'||u[d]===')')
-t=d+1}
-if(t>=0){let e=t;while(e<a&&e-t<4&&u[e]===' ')
-e++;if(e>t){s=e;r=e-p}}}
-const t=u[s];if(t!=='`'&&t!=='~')
-return null;let e=s+1;while(e<a&&u[e]===t)
-e++;if(e-s<3||(t==='`'&&u.slice(e,a).includes('`')))
-return null;const o=r===0&&g.test(u.slice(e,a))?s:f-1;return[t,e-s,i,o,r]}
-function B(m){if(!m.includes('`')&&!m.includes('~'))
-return m;const n=m.length;const f=[];const c=new Map();const d=new Map();const u=[];let h=0;let o=m.indexOf('`');for(let r=0;r<n;){const e=m.indexOf('\n',r);const s=e<0?n:e;const[p,t]=b(m,r,s,s-r+1);if(g.test(m.slice(p,s))){u.push(r);h=0}else{if(t>h){u.push(r);}else{const e=z(m,r,s);if(e)
-u.push(e[3]);}
-h=t;if(o>=0&&o<p)
-o=m.indexOf('`',p);while(o>=0&&o<s){const k=o;let t=k;while(t>p&&m[t-1]==='\\')
-t--;let e=k+1;while(e<s&&m[e]==='`')
-e++;const i=f.length;const r=e-k;f.push([k,r,(k-t)%2===1]);d.set(k,i);let n=c.get(r);if(!n){n=[];c.set(r,n);}
-n.push(i);o=m.indexOf('`',e);}}
-r=e<0?n:e+1}
-const s=[];const p=new Map();let r=0;let i=0;let l=true;let a=0;const v=(e,t)=>{if(e>r)
-s.push(m.slice(r,e));s.push(m.slice(e,t).replace(/[^\n]/g,' '));r=t};while(i<n){if(l){const e=m.indexOf('\n',i);const r=e<0?n:e;const t=z(m,i,r);if(t){const[h,p,c,,f]=t;let a=e<0?n:e+1;let l=n;while(a<n){const t=m.indexOf('\n',a);const i=t<0?n:t;const[o,u]=b(m,a,i,c);if(u<c){l=a;break}
-let e=o;let r=0;while(e<i&&r<f+3){if(m[e]===' '){r++;e++}else if(f>0&&m[e]==='\t'){r+=4-(r%4);e++}else break}
-if(f>0&&r<f&&!g.test(m.slice(e,i))){l=a;break}
-let s=e;while(s<i&&m[s]===h)
-s++;if(r<=f+3&&s-e>=p&&g.test(m.slice(s,i))){l=t<0?n:t+1;break}
-a=t<0?n:t+1}
-v(i,l);i=l;continue}}
-if(m[i]==='`'){const o=d.get(i);if(o!==undefined){const[e,t,r]=f[o];const s=r?e+1:e;const n=r?t-1:t;if(n>0){const e=c.get(n);if(e){let c=p.get(n)??0;while(c<e.length&&e[c]<=o)
-c++;p.set(n,c);const t=e[c];if(t!==undefined){const e=f[t][0];while(a<u.length&&u[a]<=s)
-a++;if(a>=u.length||u[a]>=e){p.set(n,c+1);v(s,e+n);i=e+n;l=false;continue}}}}
-i=e+t;l=false;continue}}
-l=m[i]==='\n';i++}
-return r===0?m:(s.push(m.slice(r)),s.join(''));}
-function W(d){if(!d.includes('<'))
-return d;const n=d.length;const a=(e,u,f)=>{for(let k=0;k<x.length;k++){const t=x[k];const a=e+1+t.length;if(a>=n||d.slice(e+1,a).toLowerCase()!==t)
-continue;const b=d[a];if(b==='>')
-return[k,a+1,false];if(b==='/')
-return d[a+1]==='>'?[k,a+2,true]:null;if(!v.test(b))
-continue;let j=a+1;let s=j;let r=0;if(j>=u[0])
-return null;let o;const i=()=>{if(o){for(const e of o)
-f.add(e);}
-return null};while(j<n){const c=d[j];if(r===5)
-return c==='>'?[k,j+1,true]:i();if(c==='>')
-return[k,j+1,false];if(c==='<')
-return i();if((r===0||r===3)&&(c==='"'||c==="'")){const e=c==='"'?1:2;if(f.has(j)||j+1>=u[e])
-return i();(o??=[]).push(j);const q=d.indexOf(c,j+1);if(q<0){u[e]=j+1;return i();}
-j=s=q+1;r=0;if(j>=u[0])
-return i();}else if(c==='/'&&r<3){r=5;j++}else if(c==='='&&(r===1||r===2)){r=3;j++}else if(v.test(c)){if(r===1)
-r=2;else if(r===4)
-r=0;j++}else{if(r===0||r===2)
-r=1;else if(r===3)
-r=4;j++}}
-if(s<u[0])
-u[0]=s;return i();}
-return null};const f=(e,t)=>{if(d[e+1]!=='/')
-return-1;let j=e+2;while(j<n&&v.test(d[j]))
-j++;if(j+t.length>=n||d.slice(j,j+t.length).toLowerCase()!==t)
-return-1;j+=t.length;while(j<n&&v.test(d[j]))
-j++;return d[j]==='>'?j+1:-1};const l=(e,t)=>{if(t[0])
-return-1;if(t[1]>=e)
-return t[2];for(let p=Math.max(e,t[2]);(p=d.indexOf('<',p))>=0;p++){const e=f(p,'script');if(e>=0){t[1]=p;t[2]=e;return e}}
-t[0]=1;return-1};const o=[];const u=(u,r)=>{const t=x[u];const i=new Map();const s=[];const m=[n+1,n+1,n+1];const e=new Set();const o=[0,-1,-1];for(let p=r;(p=d.indexOf('<',p))>=0;){const r=f(p,t);if(r>=0){const e=s.pop();if(e!==undefined)
-i.set(e,r);p=r;continue}
-const n=a(p,m,e);if(n){if(n[0]===u&&!n[2])
-s.push(p);else if(n[0]===2&&!n[2]){const e=l(n[1],o);if(e>=0){p=e;continue}}
-p=n[1];continue}
-p++}
-return i};const c=[n+1,n+1,n+1];const h=new Set();const p=[0,-1,-1];const s=[];let r=0;for(let i=0;(i=d.indexOf('<',i))>=0;){const e=a(i,c,h);if(!e){i++;continue}
-const t=e[2]?e[1]:e[0]===2?l(e[1],p):((o[e[0]]??=u(e[0],i)).get(i)??-1);if(t>=0){s.push(d.slice(r,i),d.slice(i,t).replace(/[^\n]/g,' '));r=i=t}else{i=e[1]}}
-return r===0?d:(s.push(d.slice(r)),s.join(''));}
-function K(e){return W(B(e));}
-function X(a,u,o){if(u<o[0]||u>=o[1]){let s=u;let e=u+1;while(s>0&&!q.test(a[s-1]))
-s--;while(e<a.length&&!q.test(a[e]))
-e++;const n=a.slice(s,e);let t=n.length+1;const r=n.search(/mailto:/i);const i=n.search(/www\./i);if(r>=0)
-t=Math.min(t,r+7);if(i>=0)
-t=Math.min(t,i+4);for(let p=0;(p=n.indexOf('://',p))>=0&&p<t;p+=3){let k=p;while(k>0&&/[a-z0-9+.-]/i.test(n[k-1]))
-k--;if(/[a-z]/i.test(n.slice(k,p))){t=Math.min(t,p+3);break}}
-o[0]=s;o[1]=e;o[2]=t<=n.length?s+t:-1}
-return o[2]>=0&&o[2]<=u}
+function b(e,n,t,r){let p=n;let d=0;while(d<r){let s=p;while(s<t&&s-p<3&&e[s]===' ')s++;if(s>=t||e[s]!=='>')break;d++;p=s+1;if(p<t&&(e[p]===' '||e[p]==='\t'))p++}return[p,d]}
+function z(u,f,a){const[p,i]=b(u,f,a,a-f+1);let s=p;while(s<a&&s-p<3&&u[s]===' ')s++;let r=0;const n=u[s];if(n!==undefined){let t=-1;if(n==='-'||n==='*'||n==='+'){t=s+1}else if(n>='0'&&n<='9'){let d=s+1;while(d<a&&d-s<9&&u[d]>='0'&&u[d]<='9')d++;if(u[d]==='.'||u[d]===')')t=d+1}if(t>=0){let e=t;while(e<a&&e-t<4&&u[e]===' ')e++;if(e>t){s=e;r=e-p}}}const t=u[s];if(t!=='`'&&t!=='~')return null;let e=s+1;while(e<a&&u[e]===t)e++;if(e-s<3||(t==='`'&&u.slice(e,a).includes('`')))return null;const o=r===0&&g.test(u.slice(e,a))?s:f-1;return[t,e-s,i,o,r]}
+function B(m){if(!m.includes('`')&&!m.includes('~'))return m;const n=m.length;const f=[];const c=new Map();const d=new Map();const u=[];let h=0;let o=m.indexOf('`');for(let r=0;r<n;){const e=m.indexOf('\n',r);const s=e<0?n:e;const[p,t]=b(m,r,s,s-r+1);if(g.test(m.slice(p,s))){u.push(r);h=0}else{if(t>h){u.push(r)}else{const e=z(m,r,s);if(e)u.push(e[3])}h=t;if(o>=0&&o<p)o=m.indexOf('`',p);while(o>=0&&o<s){const k=o;let t=k;while(t>p&&m[t-1]==='\\')t--;let e=k+1;while(e<s&&m[e]==='`')e++;const i=f.length;const r=e-k;f.push([k,r,(k-t)%2===1]);d.set(k,i);let n=c.get(r);if(!n){n=[];c.set(r,n)}n.push(i);o=m.indexOf('`',e)}}r=e<0?n:e+1}const s=[];const p=new Map();let r=0;let i=0;let l=true;let a=0;const v=(e,t)=>{if(e>r)s.push(m.slice(r,e));s.push(m.slice(e,t).replace(/[^\n]/g,' '));r=t};while(i<n){if(l){const e=m.indexOf('\n',i);const r=e<0?n:e;const t=z(m,i,r);if(t){const[h,p,c,,f]=t;let a=e<0?n:e+1;let l=n;while(a<n){const t=m.indexOf('\n',a);const i=t<0?n:t;const[o,u]=b(m,a,i,c);if(u<c){l=a;break}let e=o;let r=0;while(e<i&&r<f+3){if(m[e]===' '){r++;e++}else if(f>0&&m[e]==='\t'){r+=4-(r%4);e++}else break}if(f>0&&r<f&&!g.test(m.slice(e,i))){l=a;break}let s=e;while(s<i&&m[s]===h)s++;if(r<=f+3&&s-e>=p&&g.test(m.slice(s,i))){l=t<0?n:t+1;break}a=t<0?n:t+1}v(i,l);i=l;continue}}if(m[i]==='`'){const o=d.get(i);if(o!==undefined){const[e,t,r]=f[o];const s=r?e+1:e;const n=r?t-1:t;if(n>0){const e=c.get(n);if(e){let c=p.get(n)??0;while(c<e.length&&e[c]<=o)c++;p.set(n,c);const t=e[c];if(t!==undefined){const e=f[t][0];while(a<u.length&&u[a]<=s)a++;if(a>=u.length||u[a]>=e){p.set(n,c+1);v(s,e+n);i=e+n;l=false;continue}}}}i=e+t;l=false;continue}}l=m[i]==='\n';i++}return r===0?m:(s.push(m.slice(r)),s.join(''))}
+function W(d){if(!d.includes('<'))return d;const n=d.length;const a=(e,u,f)=>{for(let k=0;k<x.length;k++){const t=x[k];const a=e+1+t.length;if(a>=n||d.slice(e+1,a).toLowerCase()!==t)continue;const b=d[a];if(b==='>')return[k,a+1,false];if(b==='/')return d[a+1]==='>'?[k,a+2,true]:null;if(!v.test(b))continue;let j=a+1;let s=j;let r=0;if(j>=u[0])return null;let o;const i=()=>{if(o){for(const e of o)f.add(e)}return null};while(j<n){const c=d[j];if(r===5)return c==='>'?[k,j+1,true]:i();if(c==='>')return[k,j+1,false];if(c==='<')return i();if((r===0||r===3)&&(c==='"'||c==="'")){const e=c==='"'?1:2;if(f.has(j)||j+1>=u[e])return i();(o??=[]).push(j);const q=d.indexOf(c,j+1);if(q<0){u[e]=j+1;return i()}j=s=q+1;r=0;if(j>=u[0])return i()}else if(c==='/'&&r<3){r=5;j++}else if(c==='='&&(r===1||r===2)){r=3;j++}else if(v.test(c)){if(r===1)r=2;else if(r===4)r=0;j++}else{if(r===0||r===2)r=1;else if(r===3)r=4;j++}}if(s<u[0])u[0]=s;return i()}return null};const f=(e,t)=>{if(d[e+1]!=='/')return-1;let j=e+2;while(j<n&&v.test(d[j]))j++;if(j+t.length>=n||d.slice(j,j+t.length).toLowerCase()!==t)return-1;j+=t.length;while(j<n&&v.test(d[j]))j++;return d[j]==='>'?j+1:-1};const l=(e,t)=>{if(t[0])return-1;if(t[1]>=e)return t[2];for(let p=Math.max(e,t[2]);(p=d.indexOf('<',p))>=0;p++){const e=f(p,'script');if(e>=0){t[1]=p;t[2]=e;return e}}t[0]=1;return-1};const o=[];const u=(u,r)=>{const t=x[u];const i=new Map();const s=[];const m=[n+1,n+1,n+1];const e=new Set();const o=[0,-1,-1];for(let p=r;(p=d.indexOf('<',p))>=0;){const r=f(p,t);if(r>=0){const e=s.pop();if(e!==undefined)i.set(e,r);p=r;continue}const n=a(p,m,e);if(n){if(n[0]===u&&!n[2])s.push(p);else if(n[0]===2&&!n[2]){const e=l(n[1],o);if(e>=0){p=e;continue}}p=n[1];continue}p++}return i};const c=[n+1,n+1,n+1];const h=new Set();const p=[0,-1,-1];const s=[];let r=0;for(let i=0;(i=d.indexOf('<',i))>=0;){const e=a(i,c,h);if(!e){i++;continue}const t=e[2]?e[1]:e[0]===2?l(e[1],p):((o[e[0]]??=u(e[0],i)).get(i)??-1);if(t>=0){s.push(d.slice(r,i),d.slice(i,t).replace(/[^\n]/g,' '));r=i=t}else{i=e[1]}}return r===0?d:(s.push(d.slice(r)),s.join(''))}
+function K(e){return W(B(e))}
+function X(a,u,o){if(u<o[0]||u>=o[1]){let s=u;let e=u+1;while(s>0&&!q.test(a[s-1]))s--;while(e<a.length&&!q.test(a[e]))e++;const n=a.slice(s,e);let t=n.length+1;const r=n.search(/mailto:/i);const i=n.search(/www\./i);if(r>=0)t=Math.min(t,r+7);if(i>=0)t=Math.min(t,i+4);for(let p=0;(p=n.indexOf('://',p))>=0&&p<t;p+=3){let k=p;while(k>0&&/[a-z0-9+.-]/i.test(n[k-1]))k--;if(/[a-z]/i.test(n.slice(k,p))){t=Math.min(t,p+3);break}}o[0]=s;o[1]=e;o[2]=t<=n.length?s+t:-1}return o[2]>=0&&o[2]<=u}
 const J=96;
 const Q=/[.:-]+$/;
 const Z='(^|[^a-zA-Z0-9._%+/=:&?#@\\\\-])@(role:[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?![a-zA-Z0-9._@-])';
 const t=new RegExp(Z,'gi');
-function _(r,n,i){if(r.length===4&&r.toLowerCase()==='role'&&n[i]===':')
-return null;const e=r.replace(Q,'');if(!e||e.length>J)
-return null;const t=e.toLowerCase().startsWith('role:');if(t&&(e.length<=5||!/[a-z0-9]/i.test(e[5])))
-return null;if(n[i]===':'){let k=i+1;while(k<n.length&&(n[k]==='.'||n[k]===':'||n[k]==='-'))
-k++;if(k<n.length&&/[a-z0-9_]/i.test(n[k]))
-return null}
-return{target: t?e.toLowerCase():e,isRole: t,trail: r.slice(e.length)}}
-function ke(e){if(!e.includes('@'))
-return Object.freeze([]);const n=K(e);if(!n.includes('@'))
-return Object.freeze([]);const s=[0,0,-1];const r=new Set();const i=[];t.lastIndex=0;let m;while((m=t.exec(n))!==null){if(X(n,m.index+(m[1]?.length??0),s))
-continue;const e=_(m[2],n,m.index+m[0].length);if(!e)
-continue;const t=e.target.toLowerCase();if(!r.has(t)){r.add(t);i.push(e.target);}}
-return Object.freeze(i);}
+function _(r,n,i){if(r.length===4&&r.toLowerCase()==='role'&&n[i]===':')return null;const e=r.replace(Q,'');if(!e||e.length>J)return null;const t=e.toLowerCase().startsWith('role:');if(t&&(e.length<=5||!/[a-z0-9]/i.test(e[5])))return null;if(n[i]===':'){let k=i+1;while(k<n.length&&(n[k]==='.'||n[k]===':'||n[k]==='-'))k++;if(k<n.length&&/[a-z0-9_]/i.test(n[k]))return null}return{target:t?e.toLowerCase():e,isRole:t,trail:r.slice(e.length)}}
+function ke(e){if(!e.includes('@'))return Object.freeze([]);const n=K(e);if(!n.includes('@'))return Object.freeze([]);const s=[0,0,-1];const r=new Set();const i=[];t.lastIndex=0;let m;while((m=t.exec(n))!==null){if(X(n,m.index+(m[1]?.length??0),s))continue;const e=_(m[2],n,m.index+m[0].length);if(!e)continue;const t=e.target.toLowerCase();if(!r.has(t)){r.add(t);i.push(e.target)}}return Object.freeze(i)}
 export{r as VIEW_TAG_PREFIX,e as MAX_SOURCE_VIEW_LEN,a as isValidSourceView,$ as parseOptionalSourceView,ee as sourceViewFromTags,y as isSearchTagBody,f as isLeadingTagQuery,te as sanitizeNodeSearchTag,w as parsePageSearchQuery,ne as splitSearchTagTokens,F as normalizeApplicableSearchQuery,re as toggleSearchTagQuery,L as matchesSearchTags,ie as buildPageSearchTagItems,se as spliceOmniboxInsert,oe as pickInitialOmniboxIndex,H as syncSearchTagHighlights,ue as isOmniboxCommandText,ae as keepStickyDismiss,fe as omniboxDedupKey,le as mergeOmniboxMention,ce as syncOmniboxModeChrome,he as resolveOmniboxEmptyText,pe as resolveOmniboxFilterSwitch,de as resolveOmniboxTabFill,o as PAGE_SEARCH_HOST_ATTR,ve as registerPageSearch,P as findPageSearch,me as registerPageSearchHost,ge as isPlainEscape,D as recoverFilterFocus,ye as hasPageSearchHost,be as requestPageSearch,V as findScopeFilterBox,Y as clearScopeFilter,we as createScopeFilterOps,B as maskCodeSpans,K as maskCodeAndEmbeds,X as isInsideUrl,Z as MENTION_RE_SRC,_ as normalizeMentionMatch,ke as extractMentions};

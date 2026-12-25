@@ -1,12 +1,14 @@
 //! Native Claude Code peer agent runtime plugin (`plugins/claude/`, `impromptu_claude`,
 //! `[contracts] agent_runtime = 1`) over bidirectional stdio `stream-json` and `core::rpc` v1.
 
+pub mod auth;
 pub mod config;
 pub mod control;
 pub mod protocol;
 pub mod transport;
 pub mod usage;
 
+pub use auth::ClaudeAuthStatus;
 pub use config::*;
 pub use protocol::{
     classify_claude_tool_door, classify_failure_code, encode_control_interrupt,

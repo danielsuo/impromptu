@@ -105,6 +105,9 @@ description = "Maximum duration of a single dictation or recording session."
 entry = "ui/dist/index.js"
 styles = ["ui/speech2text.css"]
 
+[ui.omnibox]
+enabled = true
+
 [ui.capabilities]
 capabilities = [
   "ui.read",

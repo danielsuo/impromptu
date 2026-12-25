@@ -67,6 +67,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "codemode",
     "codex",
     "compaction",
+    "computer",
     "cron",
     "diff",
     "feedback",
@@ -449,6 +450,68 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         &CompactionConfig::default(),
         &[],
     );
+
+    // ── 2b. `plugins.computer` + `computer_policy` (`distribution = "external-only"`) ──
+    check_default(&mut errs, &catalog, "plugins.computer.enabled", json!(false));
+    check_default(&mut errs, &catalog, "plugins.computer_policy.enabled", json!(false));
+    let computer_defaults = [
+        ("action_timeout_ms", json!(15_000)),
+        ("allow_without_policy", json!(false)),
+        ("browser_bin", Value::Null),
+        ("browser_no_sandbox", json!(false)),
+        ("device_scale_factor", json!(1.0)),
+        ("draw_cursor", json!(true)),
+        ("headless", json!(true)),
+        ("idle_ttl_secs", json!(600)),
+        ("image_format", json!("png")),
+        ("max_capture_height", json!(800)),
+        ("max_capture_width", json!(1280)),
+        ("max_inline_image_bytes", json!(2_097_152)),
+        ("max_sessions", json!(4)),
+        ("max_snapshot_bytes", json!(32_768)),
+        ("max_snapshot_nodes", json!(400)),
+        ("navigation_timeout_ms", json!(30_000)),
+        ("settle_ms", json!(200)),
+        ("state_dir", Value::Null),
+        ("viewport_height", json!(800)),
+        ("viewport_width", json!(1280)),
+    ];
+    let computer_policy_defaults = [
+        ("allow_attach", json!(false)),
+        ("allow_attach_hosts", json!(["127.0.0.1", "::1", "localhost"])),
+        ("allow_credential_fields", json!(false)),
+        ("allow_downloads", json!(false)),
+        ("allow_file_uploads", json!(false)),
+        ("allow_hosts", json!([])),
+        ("allow_http", json!(true)),
+        ("allow_net_grants", json!(true)),
+        ("allow_persistent_profiles", json!(true)),
+        ("deny_hosts", json!([])),
+        ("deny_metadata", json!(true)),
+        ("deny_private_cidrs", json!(true)),
+        ("dns_timeout_ms", json!(3_000)),
+        ("keep_last_screenshots", json!(3)),
+    ];
+    for (sec_id, expected, rust_ty) in [
+        ("plugins.computer", computer_defaults.as_slice(), "ComputerConfig"),
+        ("plugins.computer_policy", computer_policy_defaults.as_slice(), "ComputerPolicyConfig"),
+    ] {
+        for (key, val) in expected {
+            check_default(&mut errs, &catalog, &format!("{sec_id}.{key}"), val.clone());
+        }
+        let sec = catalog.section(sec_id).unwrap_or_else(|| panic!("{sec_id} section"));
+        let keys: BTreeSet<&str> = sec.fields.iter().map(|f| f.key.as_str()).collect();
+        let want: BTreeSet<&str> = expected.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, want, "{sec_id} field set must stay in exact parity with {rust_ty}");
+        for field in &sec.fields {
+            assert_eq!(
+                field.reload,
+                ReloadMode::Hot,
+                "{sec_id}.{} must stay hot-reloadable (matches on_config_reload)",
+                field.key
+            );
+        }
+    }
 
     // ── 3. `cron` ──
     check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
@@ -1011,12 +1074,15 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
     let sc: StoreConfig = try_load_config_section(&cfg, "store").expect("load [store]");
     assert_eq!(serde_json::to_value(&sc.backend).unwrap(), json!("spanner_custom"));
 
-    // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.diff`, `plugins.tool_policy`,
-    //    `plugins.rbac`, `plugins.views`) must reject unknown sub-keys in `patch_user_config_toml`.
+    // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.computer`,
+    //    `plugins.computer_policy`, `plugins.diff`, `plugins.tool_policy`, `plugins.rbac`,
+    //    `plugins.views`) must reject unknown sub-keys in `patch_user_config_toml`.
     let raw = fs::read_to_string(&cfg).unwrap();
     let base = sha256_hex(raw.as_bytes());
     for bogus in [
         "gemini.bogus_field",
+        "plugins.computer.bogus_field",
+        "plugins.computer_policy.bogus_field",
         "plugins.diff.bogus_field",
         "plugins.tool_policy.bogus_field",
         "plugins.rbac.bogus_field",

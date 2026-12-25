@@ -195,3 +195,74 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     dumps and `<= 2` warm boot/reconnect `POST /api/read` calls by
     `verifiers/perf_ratchet.sh` and
     `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
+
+--------------------------------------------------------------------------------
+
+## 6. Remote Endpoints, URI Redaction & Streaming Export (`store/export`)
+
+-   **Environment-first plugin target resolution**
+    (`plugins/store/src/{adapter,rpc_backend}.rs`):
+    `CoreStoreSection::resolve_primary_target_with_env` (and
+    `resolve_primary_target_with_env_lookup`) resolves `[store] backend =
+    "<name>"` targets from `IMP_<BACKEND>_URL`, `IMP_<BACKEND>_DATABASE`, and
+    `IMP_<BACKEND>_TARGET` before `[store].path` and
+    `[store.<backend>].{uri,target,database}`, so `[store] backend = "postgres"`
+    works with `IMP_POSTGRES_URL` and zero secrets in `config.toml`. For
+    `postgres`, a shared `IMP_STORE_TARGET` is adopted only when it carries a
+    `postgres://` or `postgresql://` scheme, and explicit URI `?scope=` /
+    `?poll_ms=` parameters are not shadowed by `[store.postgres]` defaults.
+    `RpcStoreOpener` routes to an out-of-process binary when
+    `IMP_<BACKEND>_STORE_BIN` (e.g. `IMP_POSTGRES_STORE_BIN`) or
+    `[plugins.<backend>_store].cmd` is set, expanding `~/` paths and forwarding
+    `IMP_CONFIG_PATH` (plus `IMP_<BACKEND>_{URL,DATABASE,TARGET,DIRECT_URL,
+    SCOPE,SCHEMA}` for in-process builtins).
+-   **URI password redaction**: `redact_store_uri`, `redact_store_path`, and
+    `redact_uri_passwords_in_text` idempotently replace embedded URI userinfo
+    passwords, `?password=` / `?passwd=`, and credentialed `?direct_url=`
+    values with `<redacted>` while leaving local paths and passwordless URIs
+    unchanged. `canonical_store_path_str`, `resolve_shared_store_socket_path`,
+    and `resolve_ui_discovery_path` redact and hash remote URIs so credentials
+    never appear in socket filenames, `.ui.json` discovery files, `Debug`
+    output, RPC errors, diagnostics, or UI JSON routes (`/api/config`,
+    `/api/settings`, `/api/settings/raw`, `/api/state`, `/api/stores`,
+    `/api/inspect`, and SSE `store_changed`). `POST /api/config` restores
+    unchanged on-disk `<redacted>` URIs, drops unchanged redacted runtime
+    `[store].path` and `[[stores]]` defaults, and rejects unresolved
+    `<redacted>` placeholders.
+-   **Bounded read-only `store/export` RPC**
+    (`plugins/store/src/{rpc,sqlite_orm,rpc_server}.rs`):
+    Admin/unarmed-gated `METHOD_STORE_EXPORT` (`store/export`, rejecting scoped
+    or unauthenticated sessions with `Forbidden`) returns cursor-paginated pages
+    (`limit` clamped to `1..=5000`, `<= 8 MiB` soft byte cap per SQLite page)
+    for `Manifest`, `Nodes` (active and deleted tombstones, optional
+    `min_updated_at`), `NodeTagEntries`, `Edges`, `Events` (`after_seq`,
+    optional `through_seq`), `TableRows`, `TableKeys`, and `Blobs` (regular
+    non-symlink files under `blobs/` with SHA-256 and size). SQLite
+    `ensure_table` persists exact `TableSpec` JSON under
+    `store_meta.__table_spec__:<table>` (removed on `drop_table`); legacy tables
+    without persisted metadata are discovered via `PRAGMA table_info` /
+    `index_list` and flagged `affinity_inferred = true`. Versioned table
+    manifests include `version_sum` and `max_updated_at` to detect in-place
+    `silent: true` mutations. `RpcStoreOpener::open_read_only_sqlite` opens a
+    local SQLite file via an isolated `impromptu-store` peer with
+    `read_only = true` (`SQLITE_OPEN_READ_ONLY`) and a fresh admin token,
+    bypassing `IMP_STORE_SOCKET` and live shared daemon sockets.
+-   **PostgreSQL backend & streaming mirror** (`plugins/postgres_store/`):
+    Pure-Rust (`0` `rusqlite`/`openssl`/`pq-sys`; optional `postgres-client`
+    feature enabled by default in Cargo, disabled for driverless builds).
+    Supports TCP, IPv6, Unix sockets (`?host=/path`, defaulting to
+    `sslmode=disable`), custom port/schema/scope, `options`, `sslmode`
+    (`disable|prefer|require|verify-ca|verify-full`) + `sslrootcert`, SCRAM
+    `channel_binding`, pooled endpoints (`statement_cache_capacity = 0` +
+    `direct_url` inheriting omitted TLS/timeout/app-name settings), and
+    `StoreInitFn` schema initialization on stdio, duplex, and Unix-socket
+    servers. Logical ORM columns named `scope` map to `"__imp_col_scope"`, and
+    affinity-inferred `Int`/`Text` columns refine losslessly to `Bool`/`Json`
+    when an authoritative `TableSpec` is registered. Running
+    `impromptu-postgres-store` (or `--config <path>`) serves stdio `store` v1
+    RPC; `impromptu-postgres-store mirror` streams `store/export` pages with
+    isolated `__mirror__:<scope>` watermarks, `--redact-secrets` mode fencing,
+    `--dry-run`, `--include-blobs`, `--json` (pure stdout, bounded stderr
+    progress, non-zero exit on `!parity_ok`), `\u0000 -> U+FFFD` sanitization
+    counts, zero passwords in `argv`, and compacted `events_floor_seq` /
+    `head_seq` / `after_cursor` continuity (next commit `head_seq + 1`).

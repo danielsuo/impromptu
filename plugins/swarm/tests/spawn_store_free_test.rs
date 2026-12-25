@@ -3277,11 +3277,11 @@ system_prompt = "Role: worker."
         &fake_imp,
         format!(
             r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
+printf '%s\n' "$@" > "{0}"
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--config" ]; then
-    cp "$a" "{}"
+    cp "$a" "{1}.tmp" && mv "{1}.tmp" "{1}"
   fi
   prev="$a"
 done
@@ -3400,7 +3400,7 @@ token_job = "scouting"
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--config" ]; then
-    cp "$a" "{}"
+    cp "$a" "{0}.tmp" && mv "{0}.tmp" "{0}"
   fi
   prev="$a"
 done

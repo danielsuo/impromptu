@@ -10,6 +10,7 @@ pub mod backend;
 pub mod config;
 pub mod driver;
 pub mod listen;
+pub mod mirror;
 pub mod orm;
 pub mod schema;
 pub mod server;
@@ -33,21 +34,37 @@ pub use driver::{
     PgValue, StatementCacheStats,
 };
 pub use listen::{reconnect_backoff_delay, ListenStats, NotifyPayload};
-pub use orm::{build_table_ddl, pg_col_type, pg_default_literal, sql_val_to_pg, TableScope};
+pub use mirror::{
+    mirror_meta_scope, mirror_sqlite_to_postgres, mirror_sqlite_to_postgres_with_opener,
+    mirror_store_backend_to_postgres, read_mirror_watermark, redact_json_value, redact_text_value,
+    resolve_mirror_target_config, sanitize_nul_json, sanitize_nul_text,
+    validate_argv_url_no_password, MirrorOptions, MirrorReport, MirrorTargetArgs, MirrorWatermark,
+    NulSanitizationCounts, TableParityReport, DEFAULT_MIRROR_BATCH_SIZE, MAX_MIRROR_BATCH_SIZE,
+    MIRROR_META_PREFIX, NUL_REPLACEMENT,
+};
+pub use orm::{
+    build_table_ddl, pg_col_type, pg_default_literal, pg_physical_col_name, quote_col_ident,
+    sql_val_to_pg, TableScope, ESCAPED_SCOPE_COLUMN,
+};
 pub use schema::{
     advisory_lock_key, build_migrations, is_core_table, migration_statements, qualify_table,
     quote_ident, run_migrations, validate_dynamic_table_name, validate_pg_schema, Migration,
     CORE_TABLES, POSTGRES_SCHEMA_VERSION,
 };
 pub use server::{
-    run_plugin_io_with_config_and_env, run_plugin_io_with_env, run_stdio_postgres_store_server,
-    run_stdio_postgres_store_server_with_options, run_unix_postgres_store_server,
+    run_io_postgres_store_server, run_plugin_io_with_config_and_env,
+    run_plugin_io_with_config_env_and_init, run_plugin_io_with_env,
+    run_stdio_postgres_store_server, run_stdio_postgres_store_server_with_options,
+    run_unix_postgres_store_server, run_unix_postgres_store_server_with_init,
     run_unix_postgres_store_server_with_options, PostgresBackendFactory, PostgresStoreOpener,
     PostgresStoreOptions, PLUGIN_CMD, PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION,
     STORE_BACKEND_POSTGRES, STORE_DEFAULT_ID,
 };
 #[cfg(feature = "postgres-client")]
 pub use tokio_driver::{build_pg_client_config, TokioPostgresDriver};
+
+/// `true` when compiled with the live `tokio-postgres` + `rustls` driver feature.
+pub const HAS_POSTGRES_CLIENT: bool = cfg!(feature = "postgres-client");
 
 /// Embedded `plugins/postgres_store/plugin.toml` manifest for in-process builtin registration.
 pub const POSTGRES_STORE_PLUGIN_TOML: &str = include_str!("../plugin.toml");

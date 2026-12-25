@@ -65,6 +65,15 @@ else
 fi
 
 PYTHON_BIN="${PYTHON3_BIN:-python3}"
+# When PYTHON3_BIN is unset, prefer /usr/bin/python3 over a PATH python3 linked
+# against zlib-ng (e.g. Homebrew zlib-ng-compat), whose zlib/gzip level-9 bytes
+# differ from the stock zlib baselines (AppIcon.png IDAT and gzip budgets).
+if [[ -z "${PYTHON3_BIN:-}" && -x /usr/bin/python3 ]] \
+  && command -v "${PYTHON_BIN}" >/dev/null 2>&1 \
+  && "${PYTHON_BIN}" -c 'import sys, zlib; sys.exit(0 if "zlib-ng" in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null \
+  && /usr/bin/python3 -c 'import sys, tomllib, zlib; sys.exit(0 if "zlib-ng" not in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null; then
+  PYTHON_BIN="/usr/bin/python3"
+fi
 
 if [[ "${UI_ONLY}" == "1" ]]; then
   echo "=== [doctor] Checking Impromptu UI frontend & hygiene (--ui-only) ==="
@@ -2262,8 +2271,43 @@ for css_path in _v2_motion_css:
             lineno = css_nc.count("\n", 0, ms.start()) + 1
             add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "quantized `steps()` timing function prohibited in 120Hz v2 CSS")
     if "backdrop-filter" in css_nc:
-        for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:\s*(?!none\b)", css_nc):
-            lineno = css_nc.count("\n", 0, mb.start()) + 1
+        # Narrow exception: native iOS edge-to-edge topbar/bottombar frosted chrome only,
+        # strictly gated on @supports + html[data-imp-host='ios'] #pane-{topbar,bottombar}
+        # with a prefers-reduced-transparency: reduce fallback resetting backdrop-filter: none.
+        _css_bf = re.sub(
+            r"/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+            lambda m: "\n" * m.group(0).count("\n")
+            if m.group(0).startswith("/*")
+            else ("'ios'" if m.group(0) in ("'ios'", '"ios"') else '""'),
+            css_path.read_text(encoding="utf-8", errors="ignore"),
+            flags=re.S,
+        )
+        _ios_glass_sel = {
+            "plugins/workbench/ui/topbar.css": "html[data-imp-host='ios'] #pane-topbar",
+            "plugins/workbench/ui/bottombar.css": "html[data-imp-host='ios'] #pane-bottombar",
+        }.get(rel_css)
+        _has_rt_fallback = bool(
+            _ios_glass_sel
+            and re.search(
+                r"@media\s+[^{]*prefers-reduced-transparency\s*:\s*reduce[^{]*\{\s*"
+                + re.escape(_ios_glass_sel)
+                + r"\s*\{[^}]*(?<![-\w])backdrop-filter\s*:\s*none\b",
+                _css_bf,
+            )
+        )
+        _allowed_bf_spans: list[tuple[int, int]] = []
+        if _ios_glass_sel and _has_rt_fallback:
+            for _ms in re.finditer(
+                r"@supports\s*\([^{]*backdrop-filter\s*:\s*blur\([^)]+\)[^{]*\)\s*\{\s*"
+                + re.escape(_ios_glass_sel)
+                + r"\s*\{[^{}]*\}\s*\}",
+                _css_bf,
+            ):
+                _allowed_bf_spans.append((_ms.start(), _ms.end()))
+        for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)", _css_bf):
+            if any(_s <= mb.start() < _e for _s, _e in _allowed_bf_spans):
+                continue
+            lineno = _css_bf.count("\n", 0, mb.start()) + 1
             add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "`backdrop-filter` prohibited in 120Hz v2 CSS (mobile 4x-CPU frame-drop hazard)")
     if "will-change" in css_nc:
         # Locate each will-change declaration directly and slice its enclosing
@@ -2609,14 +2653,8 @@ for _cp in _scroll_css_files:
 # deleted files fail closed so stale entries cannot linger).
 _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS = 250.0
 _UI_PRIMITIVE_DRIFT_LEGACY: dict[tuple[str, str], int] = {
-    # Legacy reaction picker (`div[popover="manual"][role="dialog"]` + fixed scrim/sheet) -> `<imp-popover>` / `<imp-sheet>`.
-    ("plugins/swarm/ui/reactions.ts", "bespoke-overlay-role"): 1,
-    ("plugins/swarm/ui/reactions.css", "fixed-overlay"): 2,
     # Off-DOM foreignObject screenshot-clone top-layer hoisting in `hoistCaptureTopLayer` (count-capped; not a live overlay).
     ("plugins/workbench/ui/feedback.ts", "fixed-overlay"): 2,
-    # Legacy omnibox attach picker (`div[popover="manual"][role="dialog"]` + fixed card) -> `<imp-popover>` / `<imp-sheet>`.
-    ("plugins/workbench/ui/omnibox.ts", "bespoke-overlay-role"): 1,
-    ("plugins/workbench/ui/omnibox.css", "fixed-overlay"): 1,
 }
 _PD_TS_JUMP_RE = re.compile(r"""//|/\*|["'`/]|[{}]""")
 _PD_TS_JUMP_FLAT_RE = re.compile(r"""//|/\*|["'`/]""")
@@ -7401,17 +7439,19 @@ if not ui_only:
     # +4 audited RustCrypto/zeroize crates for M1.2 0600 ChaCha20-Poly1305/HKDF-SHA256 secret vault
     # & HMAC-SHA256 bucket fingerprinting (chacha20poly1305, hkdf, hmac, zeroize).
     # +1 audited pure-Rust image crate (png/jpeg/gif/webp, zero C FFI) for bounded blob thumbnails.
-    MAX_WORKSPACE_EXTERNAL_CRATES = 47
+    # +2 audited async WebSocket crates (tokio-tungstenite, futures-util) for plugins/computer CDP.
+    MAX_WORKSPACE_EXTERNAL_CRATES = 49
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
         "arc-swap", "async-trait", "axum", "base64", "boa_engine",
-        "chacha20poly1305", "chrono", "clap", "dirs", "flate2", "globset",
-        "grep-matcher", "grep-regex", "grep-searcher", "hex", "hkdf", "hmac",
-        "ignore", "image", "infer", "json5", "nix", "notify", "process-wrap",
-        "pulldown-cmark", "reqwest", "rusqlite", "rustls",
+        "chacha20poly1305", "chrono", "clap", "dirs", "flate2", "futures-util",
+        "globset", "grep-matcher", "grep-regex", "grep-searcher", "hex", "hkdf",
+        "hmac", "ignore", "image", "infer", "json5", "nix", "notify",
+        "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "rustls",
         "rustls-platform-verifier", "schemars", "serde", "serde_json",
         "serde_yaml", "sha2", "shellexpand", "shlex", "subtle", "tempfile",
         "tokio", "tokio-postgres", "tokio-postgres-rustls", "tokio-stream",
-        "tokio-util", "toml", "toml_edit", "walkdir", "zeroize",
+        "tokio-tungstenite", "tokio-util", "toml", "toml_edit", "walkdir",
+        "zeroize",
     })
     MAX_MEMBER_DIRECT_PROD_CRATES = 2
     AUDITED_MEMBER_DIRECT_PROD_CRATES = frozenset({"strsim", "url"})
@@ -13752,4 +13792,4 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
   fi
 fi
 
-if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/verifiers/perf_ratchet.toml" || ( -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor; fi
+if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/verifiers/perf_ratchet.toml" || ( -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then PYTHON3_BIN="${PYTHON_BIN}" PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor; fi

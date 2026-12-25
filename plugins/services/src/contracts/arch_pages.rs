@@ -1603,7 +1603,7 @@ const VIEW_BRANCH_IDENTS: &[&str] = &[
 
 /// Structured `[[ui.pages]]` validation or Workbench isolation finding returned to G8.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PageGateFinding {
+pub(crate) struct PageGateFinding {
     pub path: String,
     pub line: Option<usize>,
     pub subject: String,

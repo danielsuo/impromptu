@@ -24,6 +24,7 @@ pub const MAX_BASE_PATH_BYTES: usize = 128;
 pub const MAX_INSTANCE_NAME_CHARS: usize = 128;
 pub const MAX_PUBLIC_URL_BYTES: usize = 2048;
 pub const MAX_CORS_ORIGIN_BYTES: usize = 512;
+pub use crate::tailscale::{validate_funnel_allow_path, MAX_FUNNEL_ALLOW_PATH_BYTES};
 
 /// Built-in bundled mobile shell origins always permitted for strict Bearer-only CORS
 /// (`specs/mobile-native.md` §3.2; never paired with `Access-Control-Allow-Credentials: true`).
@@ -465,6 +466,10 @@ pub struct UiConfig {
     pub public_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<IpCidr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_funnel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub funnel_allow_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cors_origins: Vec<String>,
     pub hot_reload: Option<bool>,
@@ -520,6 +525,8 @@ impl UiConfig {
         if let Some(ref raw) = self.public_url {
             self.public_url = Some(validate_public_url(raw)?);
         }
+        self.funnel_allow_paths =
+            crate::tailscale::normalize_funnel_allow_paths(&self.funnel_allow_paths, &self.base_path)?;
         self.cors_origins = normalize_cors_origins(&self.cors_origins)?;
         Ok(())
     }
@@ -559,6 +566,8 @@ pub(crate) const UI_RESTART_REQUIRED_KEYS: &[&str] = &[
     "ui.base_path",
     "ui.public_url",
     "ui.trusted_proxies",
+    "ui.allow_funnel",
+    "ui.funnel_allow_paths",
     "ui.cors_origins",
     "ui.hot_reload",
     "ui.allow_restart",
@@ -792,6 +801,8 @@ pub(crate) fn apply_ui_runtime_defaults(cfg: &ServerConfig, disk: &mut Map<Strin
         cfg.public_url.as_ref().map_or(Value::Null, |u| json!(u)),
     );
     set_if_missing(ui_obj, "trusted_proxies", json!(cfg.trusted_proxies));
+    set_if_missing(ui_obj, "allow_funnel", json!(cfg.allow_funnel));
+    set_if_missing(ui_obj, "funnel_allow_paths", json!(cfg.funnel_allow_paths));
     set_if_missing(ui_obj, "cors_origins", json!(cfg.cors_origins));
     set_if_missing(ui_obj, "hot_reload", json!(cfg.hot_reload));
     set_if_missing(ui_obj, "allow_restart", json!(cfg.allow_restart));
@@ -862,6 +873,7 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
         "allow_remote",
         "allow_unauthenticated",
         "device_auth",
+        "allow_funnel",
         "hot_reload",
         "allow_restart",
         "construction_mode",
@@ -914,6 +926,23 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             raw.parse::<IpCidr>()
                 .map_err(|e| format!("ui.trusted_proxies[{idx}]: {e}"))?;
         }
+    }
+    if let Some(fp) = ui_obj.get("funnel_allow_paths").filter(|v| !v.is_null()) {
+        let arr = fp
+            .as_array()
+            .ok_or_else(|| "ui.funnel_allow_paths must be an array of path strings".to_string())?;
+        let mut raw_paths = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| format!("ui.funnel_allow_paths[{idx}] must be a string"))?;
+            raw_paths.push(raw.to_string());
+        }
+        let base = match ui_obj.get("base_path").and_then(Value::as_str) {
+            Some(raw) => normalize_base_path(raw)?,
+            None => String::new(),
+        };
+        crate::tailscale::normalize_funnel_allow_paths(&raw_paths, &base)?;
     }
     if let Some(co) = ui_obj.get("cors_origins").filter(|v| !v.is_null()) {
         let arr = co
@@ -1045,6 +1074,8 @@ pub(crate) fn ui_schema_sections() -> Vec<Value> {
                 { "key": "base_path", "type": "string", "default": "", "restart_required": true, "description": "Optional URL subpath prefix (empty for root, e.g. /imp)" },
                 { "key": "public_url", "type": "string", "nullable": true, "default": Value::Null, "restart_required": true, "description": "Optional externally reachable http(s):// base URL" },
                 { "key": "trusted_proxies", "type": "array", "default": [], "restart_required": true, "description": "Immediate peer IPv4/IPv6 CIDR blocks trusted for X-Forwarded-* and proxy user headers" },
+                { "key": "allow_funnel", "type": "boolean", "default": false, "restart_required": true, "description": "Permit Tailscale-Funnel-Request strictly on ui.funnel_allow_paths (default false rejects all Funnel requests with 403)" },
+                { "key": "funnel_allow_paths", "type": "array", "default": [], "restart_required": true, "description": "Normalized '/' path prefixes allowed when ui.allow_funnel is true (never / or /api/auth/*)" },
                 { "key": "cors_origins", "type": "array", "default": [], "restart_required": true, "description": "Additional explicit <scheme>://<host>[:<port>] origins allowed for strict Bearer-only CORS" },
                 { "key": "hot_reload", "type": "boolean", "default": true, "restart_required": true, "description": "Watch frontend assets and server binary for live reload" },
                 { "key": "allow_restart", "type": "boolean", "default": true, "restart_required": true, "description": "Allow in-UI server hot restart via /api/restart" },

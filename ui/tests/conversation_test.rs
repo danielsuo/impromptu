@@ -339,7 +339,8 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
         "served graph.js must emit typed putRepliesToEdge(...) on reply writes"
     );
     assert!(
-        !graph_js.body().contains("kind: EDGE_REPLY_TO")
+        !graph_js.body().contains("kind:EDGE_REPLY_TO")
+            && !graph_js.body().contains("kind: EDGE_REPLY_TO")
             && !graph_js.body().contains("export const EDGE_REPLY_TO")
             && !graph_js.body().contains("as EDGE_REPLY_TO"),
         "served graph.js must not emit or export retired EDGE_REPLY_TO"
@@ -387,8 +388,8 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
     assert!(
         msg_body_js.body().lines().any(|l| {
             l.contains(&format!("const {thread_manifest_local}="))
-                && l.contains("entry: 'ui/dist/thread.js'")
-                && l.contains(&format!("writes: {msg_writes_local}"))
+                && l.contains("entry:'ui/dist/thread.js'")
+                && l.contains(&format!("writes:{msg_writes_local}"))
         }),
         "served message_body.js SWARM_THREAD_MANIFEST capabilities.writes must bind SWARM_CHAT_WRITES"
     );
@@ -405,7 +406,7 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
     assert!(
         feed_js
             .body()
-            .contains(&format!("writes: {feed_writes_local}"))
+            .contains(&format!("writes:{feed_writes_local}"))
             && !feed_js.body().contains("'reply_to'"),
         "served feed.js capabilities.writes must bind SWARM_CHAT_WRITES"
     );
@@ -744,7 +745,7 @@ async fn ts_canonical_write_edge_kinds_match_rust_graph_schema_registry() {
         (idb_src.contains(&format!("export function {put_local}("))
             || idb_src.contains(&format!("\nfunction {put_local}("))
             || idb_src.contains(&format!("}}function {put_local}(")))
-            && idb_src.contains("kind: 'replies_to'"),
+            && idb_src.contains("kind:'replies_to'"),
         "ui/core/idb.js must export typed putRepliesToEdge emitting canonical 'replies_to'"
     );
 }

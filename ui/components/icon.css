@@ -54,4 +54,94 @@
       }
     }
   }
+
+  @scope (imp-icon[data-imp-dial], [data-imp-dial]) {
+    :scope {
+      display: inline-grid;
+      place-items: center;
+      inline-size: var(--imp-space-8);
+      block-size: var(--imp-space-8);
+      flex: 0 0 auto;
+      contain: layout style;
+      pointer-events: none;
+    }
+
+    :scope[hidden],
+    :scope [hidden] {
+      display: none;
+    }
+
+    :scope[data-tone='neutral'] { color: var(--imp-fg-muted); }
+    :scope[data-tone='accent'] { color: var(--imp-accent); }
+    :scope[data-tone='ok'] { color: var(--imp-ok); }
+    :scope[data-tone='warn'] { color: var(--imp-warn); }
+    :scope[data-tone='danger'] { color: var(--imp-danger); }
+
+    [data-part='dial'] {
+      grid-area: 1 / 1;
+      display: block;
+      inline-size: 100%;
+      block-size: 100%;
+      overflow: visible;
+    }
+
+    /* Inline spans inside a stationary centered block keep single digits centered with CLS = 0. */
+    [data-part='dial-pct'] {
+      grid-area: 1 / 1;
+      display: block;
+      text-align: center;
+      direction: ltr;
+      unicode-bidi: isolate;
+      min-inline-size: 72%;
+      color: currentcolor;
+      font-family: var(--imp-font-mono);
+      font-size: min(var(--imp-fs-2xs), calc(var(--imp-space-8) * 11 / 32));
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      letter-spacing: -0.04em;
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    [data-part='dial-pct'][data-wide] {
+      letter-spacing: -0.06em;
+    }
+
+    [data-part='dial-pct'][data-empty] {
+      color: var(--imp-fg-subtle);
+      letter-spacing: 0;
+    }
+
+    [data-part='dial-pct-sym'] {
+      font-size: 0.62em;
+      font-weight: var(--imp-fw-medium);
+      line-height: 0;
+      letter-spacing: 0;
+      margin-inline-start: 0.5px;
+    }
+
+    [data-part='dial-track'] {
+      stroke: color-mix(in oklab, currentcolor 24%, var(--imp-border));
+    }
+
+    [data-part='dial-arc'] {
+      stroke: currentcolor;
+    }
+
+    @media (forced-colors: active) {
+      :scope,
+      :scope[data-tone],
+      [data-part='dial-pct'][data-empty] {
+        color: ButtonText;
+      }
+
+      [data-part='dial-track'] {
+        stroke: GrayText;
+      }
+
+      [data-part='dial-arc'] {
+        stroke: ButtonText;
+      }
+    }
+  }
 }

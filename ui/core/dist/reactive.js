@@ -5,115 +5,24 @@ const v=0,N=1,j=2;
 const i=new WeakMap(),d=[];
 let m=null,y=null,r=null;
 let b=0,k=0,O=0,q=0,R=0,x=false,e=false,g=false;
-const w=(o)=>i.get(o)??(i.set(o,{x: false,d: new Set()}),i.get(o));
-const U=(o,e)=>{const r=w(o);r.x=true;for(const f of[...r.d])
-f();r.d.clear();o.onError(e);};
-const I=()=>{throw Object.assign(new Error('Write in computed'),{code: 'E_SIGNAL_WRITE'});};
-function z(u,f){if(!f)
-return;if(f.pd)
-f.pd.nd=null;else u.dh=null;u.dt=f.pd;for(let l=f,e;l;l=e){e=l.nd;const s=l.s;if(l.ps)
-l.ps.ns=l.ns;else s.sh=l.ns;if(l.ns)
-l.ns.ps=l.ps;else s.st=l.ps;l.ps=l.ns=l.pd=l.nd=null;if(s.l===l)
-s.l=null;if(!--s.n){s.slp?.();s.hk?.(false);}}}
-function A(s){const c=m;if(!c){if(s.w&&!s.n)
-g=true;return null}
-if(s.l?.u===c&&s.l.t===c.t)
-return s.l;const e=c.dc;if(e?.s===s){e.v=s.v;e.t=c.t;c.dc=e.nd;return(s.l=e);}
-for(let p=c.dh;p&&p!==e;p=p.nd)
-if(p.s===s&&p.t===c.t)
-return(s.l=p);const t=e?e.pd:c.dt,l={s,u: c,v: s.v,t: c.t,ps: s.st,ns: null,pd: t,nd: e};if(t)
-t.nd=l;else c.dh=l;if(e)
-e.pd=l;else c.dt=l;if(s.st)
-s.st.ns=l;else s.sh=l;s.st=l;if(++s.n===1){s.hk?.(true);l.v=s.v}
-return(s.l=l);}
-const F=(l)=>{for(;l;l=l.nd){if(l.s.k){try{l.s.ref();}catch{}}
-if(l.s.v!==l.v)
-return true}
-return false};
-function E(){if(r){while(d.length&&r)
-for(const e of d.splice(0)){e.q=false;if(!e.disposed)(r?r.schedule(e):((e.q=true),d.push(e)));}
-if(!d.length)
-return}
-if(e||!d.length)
-return;e=true;let n,t=false;try{L(()=>{while(d.length&&!r){const e=d.shift();e.q=false;if(!e.disposed&&e.s)
-try{e.run();}catch(x){if(!t){t=true;n=x}}}});}finally{e=false;if(r&&d.length)
-E();}
-if(t)
-throw n}
+const w=o=>i.get(o)??(i.set(o,{x:false,d:new Set()}),i.get(o));
+const U=(o,e)=>{const r=w(o);r.x=true;for(const f of[...r.d])f();r.d.clear();o.onError(e)};
+const I=()=>{throw Object.assign(new Error('Write in computed'),{code:'E_SIGNAL_WRITE'})};
+function z(u,f){if(!f)return;if(f.pd)f.pd.nd=null;else u.dh=null;u.dt=f.pd;for(let l=f,e;l;l=e){e=l.nd;const s=l.s;if(l.ps)l.ps.ns=l.ns;else s.sh=l.ns;if(l.ns)l.ns.ps=l.ps;else s.st=l.ps;l.ps=l.ns=l.pd=l.nd=null;if(s.l===l)s.l=null;if(!--s.n){s.slp?.();s.hk?.(false)}}}
+function A(s){const c=m;if(!c){if(s.w&&!s.n)g=true;return null}if(s.l?.u===c&&s.l.t===c.t)return s.l;const e=c.dc;if(e?.s===s){e.v=s.v;e.t=c.t;c.dc=e.nd;return(s.l=e)}for(let p=c.dh;p&&p!==e;p=p.nd)if(p.s===s&&p.t===c.t)return(s.l=p);const t=e?e.pd:c.dt,l={s,u:c,v:s.v,t:c.t,ps:s.st,ns:null,pd:t,nd:e};if(t)t.nd=l;else c.dh=l;if(e)e.pd=l;else c.dt=l;if(s.st)s.st.ns=l;else s.sh=l;s.st=l;if(++s.n===1){s.hk?.(true);l.v=s.v}return(s.l=l)}
+const F=l=>{for(;l;l=l.nd){if(l.s.k){try{l.s.ref()}catch{}}if(l.s.v!==l.v)return true}return false};
+function E(){if(r){while(d.length&&r)for(const e of d.splice(0)){e.q=false;if(!e.disposed)(r?r.schedule(e):((e.q=true),d.push(e)))}if(!d.length)return}if(e||!d.length)return;e=true;let n,t=false;try{L(()=>{while(d.length&&!r){const e=d.shift();e.q=false;if(!e.disposed&&e.s)try{e.run()}catch(x){if(!t){t=true;n=x}}}})}finally{e=false;if(r&&d.length)E()}if(t)throw n}
 const t=()=>m!==null||((g=true),false);
-const n=(e)=>{const p=r;r=e;return p};
-function L(e){if(x)
-return e();x=true;R++;try{return e();}finally{x=false}}
-function P(n,o){const t=o?.equals??Object.is;const s={k: 0,v: 0,n: 0,sh: null,st: null,l: null,w: Boolean(o?.onWatched),hk(e){if(e)
-o?.onWatched?.((x)=>{if(!t(n,x)){n=x;s.v++;q++}});else o?.onUnwatched?.((x)=>{n=x});},get value(){A(s);return n},set value(x){if(b)
-I();if(t(n,x))
-return;n=x;s.v++;q++;for(const k=s.sh?[[s.sh,j]]:[];k.length;){const a=k[k.length-1],l=a[0];if(!l){k.pop();continue}
-a[0]=l.ns;const u=l.u,p=u.s;if(u.r&&u.k===1)
-continue;if(a[1]>p)
-u.s=a[1];if(u.k===1){if(!p&&u.sh)
-k.push([u.sh,N]);}else if(!u.disposed&&!u.r&&!u.q){u.q=true;d.push(u);}}
-if(!k)
-E();},peek: ()=>n};return s}
-function D(d,o){const p=o?.equals??Object.is;let f,u=false,s=false,a,l=-1,h=false;const c={k: 1,v: 0,n: 0,s: j,r: false,t: 0,sh: null,st: null,l: null,dh: null,dt: null,dc: null,slp(){z(c,c.dh);c.s=j;l=-1},ref(){if(c.r)
-throw new ReactiveCycleError();const w=c.n>0;if(w?(!c.s||(c.s===N&&!F(c.dh))):(u&&!h&&l===q)){if(w)
-c.s=v;if(s)
-throw a;return}
-const r=m,i=g;m=w?c:null;g=false;if(w){c.t=++O;c.dc=c.dh}
-c.r=true;b++;let e,n=false,t;try{e=d();}catch(e){n=true;t=e}finally{b--;c.r=false;h=!w&&g;g=i||h;m=r;if(w){z(c,c.dc);c.dc=null;c.s=v}else l=q}
-if(n){if(!s||!Object.is(a,t)){u=s=true;a=t;c.v++}
-throw t}
-if(s||!u||!p(f,e)){f=e;u=true;s=false;a=undefined;c.v++}},get value(){const l=!c.r&&m?A(c):null;try{c.ref();}finally{if(l)
-l.v=c.v}
-return f},peek: ()=>S(()=>c.value)};return c}
-function V(e){if(b)
-I();k++;try{return e();}finally{if(!--k)
-E();}}
-function S(e){const p=m,v=g;m=null;try{return e();}finally{m=p;g=v}}
-const C=(p,t,n,e)=>{p?.d.add(e);if(t)
-w(t).d.add(e);n?.addEventListener('abort',e,{once: true});return()=>{n?.removeEventListener('abort',e);p?.d.delete(e);if(t)
-i.get(t)?.d.delete(e);}};
-function M(p,o){if(b)
-I();const t=y,i=o?.owner??t?.o,n=o?.signal;if(n?.aborted||t?.x||(i&&w(i).x))
-return()=>{};let a=p,l=null,f=-1,c=0;const s=(x)=>{if(i)
-U(i,x);else throw x};const h=()=>{const f=l;if(f){l=null;S(f);}};const u=()=>{if(e.disposed)
-return;e.disposed=true;e.s=v;a=null;r();z(e,e.dh);try{h();}catch(x){s(x);}};const e={k: 2,s: j,r: false,t: 0,dh: null,dt: null,dc: null,q: false,disposed: false,lane: o?.lane??'P1',paneId: i?.id,key: o?.key,run(){if(e.disposed||e.r)
-return;if(i&&w(i).x){u();return}
-if(!e.s||(e.s===N&&!F(e.dh))){e.s=v;return}
-if(x&&(c=f===R?c+1:((f=R),1))>64){const x=new ReactiveCycleError();if(i){U(i,x);return}
-u();throw x}
-try{h();}catch(x){s(x);return}
-if(e.disposed||!a)
-return;const p=m;m=e;e.s=v;e.r=true;e.t=++O;e.dc=e.dh;let t=undefined,n=false,r;try{t=a();}catch(x){n=true;r=x}finally{e.r=false;z(e,e.disposed?e.dh:e.dc);e.dc=null;m=p}
-if(n)
-s(r);else if(typeof t==='function'){if(e.disposed){try{S(t);}catch(x){s(x);}}else l=t}
-if(!e.disposed&&e.s&&!e.q){e.q=true;d.push(e);if(!k)
-E();}}};const r=C(t,i,n,u);L(e.run);return u}
-function G(o){const t=y,r=o.signal,e=o.owner??t?.o;const i=()=>{if(n.x)
-return;n.x=true;s?.();let t,e=false;for(const f of[...n.d].reverse())
-try{f();}catch(x){if(!e){e=true;t=x}}
-n.d.clear();if(e)
-throw t};const n={o: e,d: new Set(),x: Boolean(r.aborted||t?.x||(e&&w(e).x)),dispose: i,run(e){if(n.x)
-throw new Error('Disposed scope');const p=y;y=n;try{return e();}finally{y=p}}};const s=n.x?null:C(t,e,r,i);return n}
+const n=e=>{const p=r;r=e;return p};
+function L(e){if(x)return e();x=true;R++;try{return e()}finally{x=false}}
+function P(n,o){const t=o?.equals??Object.is;const s={k:0,v:0,n:0,sh:null,st:null,l:null,w:Boolean(o?.onWatched),hk(e){if(e)o?.onWatched?.(x=>{if(!t(n,x)){n=x;s.v++;q++}});else o?.onUnwatched?.(x=>{n=x})},get value(){A(s);return n},set value(x){if(b)I();if(t(n,x))return;n=x;s.v++;q++;for(const k=s.sh?[[s.sh,j]]:[];k.length;){const a=k[k.length-1],l=a[0];if(!l){k.pop();continue}a[0]=l.ns;const u=l.u,p=u.s;if(u.r&&u.k===1)continue;if(a[1]>p)u.s=a[1];if(u.k===1){if(!p&&u.sh)k.push([u.sh,N])}else if(!u.disposed&&!u.r&&!u.q){u.q=true;d.push(u)}}if(!k)E()},peek:()=>n};return s}
+function D(d,o){const p=o?.equals??Object.is;let f,u=false,s=false,a,l=-1,h=false;const c={k:1,v:0,n:0,s:j,r:false,t:0,sh:null,st:null,l:null,dh:null,dt:null,dc:null,slp(){z(c,c.dh);c.s=j;l=-1},ref(){if(c.r)throw new ReactiveCycleError();const w=c.n>0;if(w?(!c.s||(c.s===N&&!F(c.dh))):(u&&!h&&l===q)){if(w)c.s=v;if(s)throw a;return}const r=m,i=g;m=w?c:null;g=false;if(w){c.t=++O;c.dc=c.dh}c.r=true;b++;let e,n=false,t;try{e=d()}catch(e){n=true;t=e}finally{b--;c.r=false;h=!w&&g;g=i||h;m=r;if(w){z(c,c.dc);c.dc=null;c.s=v}else l=q}if(n){if(!s||!Object.is(a,t)){u=s=true;a=t;c.v++}throw t}if(s||!u||!p(f,e)){f=e;u=true;s=false;a=undefined;c.v++}},get value(){const l=!c.r&&m?A(c):null;try{c.ref()}finally{if(l)l.v=c.v}return f},peek:()=>S(()=>c.value)};return c}
+function V(e){if(b)I();k++;try{return e()}finally{if(!--k)E()}}
+function S(e){const p=m,v=g;m=null;try{return e()}finally{m=p;g=v}}
+const C=(p,t,n,e)=>{p?.d.add(e);if(t)w(t).d.add(e);n?.addEventListener('abort',e,{once:true});return()=>{n?.removeEventListener('abort',e);p?.d.delete(e);if(t)i.get(t)?.d.delete(e)}};
+function M(p,o){if(b)I();const t=y,i=o?.owner??t?.o,n=o?.signal;if(n?.aborted||t?.x||(i&&w(i).x))return()=>{};let a=p,l=null,f=-1,c=0;const s=x=>{if(i)U(i,x);else throw x};const h=()=>{const f=l;if(f){l=null;S(f)}};const u=()=>{if(e.disposed)return;e.disposed=true;e.s=v;a=null;r();z(e,e.dh);try{h()}catch(x){s(x)}};const e={k:2,s:j,r:false,t:0,dh:null,dt:null,dc:null,q:false,disposed:false,lane:o?.lane??'P1',paneId:i?.id,key:o?.key,run(){if(e.disposed||e.r)return;if(i&&w(i).x){u();return}if(!e.s||(e.s===N&&!F(e.dh))){e.s=v;return}if(x&&(c=f===R?c+1:((f=R),1))>64){const x=new ReactiveCycleError();if(i){U(i,x);return}u();throw x}try{h()}catch(x){s(x);return}if(e.disposed||!a)return;const p=m;m=e;e.s=v;e.r=true;e.t=++O;e.dc=e.dh;let t=undefined,n=false,r;try{t=a()}catch(x){n=true;r=x}finally{e.r=false;z(e,e.disposed?e.dh:e.dc);e.dc=null;m=p}if(n)s(r);else if(typeof t==='function'){if(e.disposed){try{S(t)}catch(x){s(x)}}else l=t}if(!e.disposed&&e.s&&!e.q){e.q=true;d.push(e);if(!k)E()}}};const r=C(t,i,n,u);L(e.run);return u}
+function G(o){const t=y,r=o.signal,e=o.owner??t?.o;const i=()=>{if(n.x)return;n.x=true;s?.();let t,e=false;for(const f of[...n.d].reverse())try{f()}catch(x){if(!e){e=true;t=x}}n.d.clear();if(e)throw t};const n={o:e,d:new Set(),x:Boolean(r.aborted||t?.x||(e&&w(e).x)),dispose:i,run(e){if(n.x)throw new Error('Disposed scope');const p=y;y=n;try{return e()}finally{y=p}}};const s=n.x?null:C(t,e,r,i);return n}
 const T=new WeakMap();
-const H=(r,n)=>{for(;n;n=n.parentNode)
-if(n===r)
-return true;return false};
-function Y(g,y,w,b,k){const n=y.length;if(!n){while(g.firstChild)
-g.removeChild(g.firstChild);return[]}
-const s=new Map(),v=y.map((e,i)=>{const r=w(e,i),b=`${typeof r==='number'?'n':'s'}:${r}`,c=s.get(b)??0;s.set(b,c+1);return c?`d:${c}:${b}`:b});const c=g.ownerDocument,e=c?.activeElement??null;const f=e&&e!==g&&H(g,e)?e:null;let i=null;try{if(f&&f.selectionStart!=null&&f.selectionEnd!=null)
-i=[f.selectionStart,f.selectionEnd,f.selectionDirection??undefined]}catch{}
-const l=Array.from(g.children),o=new Map(),u=new Array(n),m=k?.update;l.forEach((e,i)=>{const k=T.get(e);if(k)
-o.set(k,i);});const a=new Int32Array(n).fill(-1),h=new Uint8Array(n),p=new Int32Array(n).fill(-1),t=[];for(let i=0;i<n;i++){const k=v[i],s=o.get(k);if(s!==undefined){o.delete(k);a[i]=s;const e=(u[i]=l[s]);m?.(e,i);let n=0,r=t.length;while(n<r){const e=(n+r)>>1;if(a[t[e]]<s)
-n=e+1;else r=e}
-if(n)
-p[i]=t[n-1];t[n]=i}else T.set((u[i]=b(y[i],i)),k);}
-for(const e of l)
-if(!T.has(e)||o.has(T.get(e)))
-g.removeChild(e);for(let k=t.length?t[t.length-1]:-1;k>=0;k=p[k])
-h[k]=1;const d=g.moveBefore;let r=null;for(let i=n-1;i>=0;i--){const e=u[i];if(a[i]<0||!h[i]){try{if(a[i]>=0&&d)
-d.call(g,e,r);else g.insertBefore(e,r);}catch{g.insertBefore(e,r);}}
-r=e}
-if(f&&c?.activeElement!==f&&H(g,f)){f.focus?.({preventScroll: true});try{if(i)
-f.setSelectionRange?.(...i);}catch{}}
-return u}
+const H=(r,n)=>{for(;n;n=n.parentNode)if(n===r)return true;return false};
+function Y(g,y,w,b,k){const n=y.length;if(!n){while(g.firstChild)g.removeChild(g.firstChild);return[]}const s=new Map(),v=y.map((e,i)=>{const r=w(e,i),b=`${typeof r==='number'?'n':'s'}:${r}`,c=s.get(b)??0;s.set(b,c+1);return c?`d:${c}:${b}`:b});const c=g.ownerDocument,e=c?.activeElement??null;const f=e&&e!==g&&H(g,e)?e:null;let i=null;try{if(f&&f.selectionStart!=null&&f.selectionEnd!=null)i=[f.selectionStart,f.selectionEnd,f.selectionDirection??undefined]}catch{}const l=Array.from(g.children),o=new Map(),u=new Array(n),m=k?.update;l.forEach((e,i)=>{const k=T.get(e);if(k)o.set(k,i)});const a=new Int32Array(n).fill(-1),h=new Uint8Array(n),p=new Int32Array(n).fill(-1),t=[];for(let i=0;i<n;i++){const k=v[i],s=o.get(k);if(s!==undefined){o.delete(k);a[i]=s;const e=(u[i]=l[s]);m?.(e,i);let n=0,r=t.length;while(n<r){const e=(n+r)>>1;if(a[t[e]]<s)n=e+1;else r=e}if(n)p[i]=t[n-1];t[n]=i}else T.set((u[i]=b(y[i],i)),k)}for(const e of l)if(!T.has(e)||o.has(T.get(e)))g.removeChild(e);for(let k=t.length?t[t.length-1]:-1;k>=0;k=p[k])h[k]=1;const d=g.moveBefore;let r=null;for(let i=n-1;i>=0;i--){const e=u[i];if(a[i]<0||!h[i]){try{if(a[i]>=0&&d)d.call(g,e,r);else g.insertBefore(e,r)}catch{g.insertBefore(e,r)}}r=e}if(f&&c?.activeElement!==f&&H(g,f)){f.focus?.({preventScroll:true});try{if(i)f.setSelectionRange?.(...i)}catch{}}return u}
 export{t as isTracking,n as setEffectScheduler,L as runInFlushEpoch,P as signal,D as computed,V as batch,S as untrack,M as effect,G as createScope,Y as reconcileKeyed};

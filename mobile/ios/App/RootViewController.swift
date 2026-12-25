@@ -13,6 +13,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let coordinator: PairingCoordinator
     private let uiBundleChannelConfig: UIBundleChannelConfig
     private let uiBundleManager: UIBundleManager
+    private let liveActivityManager: LiveActivityManager
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
     private lazy var ssoController = SSOAuthController(presenter: self)
@@ -29,6 +30,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let probeTask: Task<OptimisticOpenOutcome, Error>?
     }
 
+    private let initialTheme: ThemePreference
+    private var activeZoneBStatusBar: StatusBarAppearance?
     private var keyboardHeight: CGFloat = 0
     private var backgroundedAtMs: Int64?
     private var lastMemoryWarningUptime: TimeInterval?
@@ -37,13 +40,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var lastAutoUIBundleCheckUptime: TimeInterval?
     private var uiBundleChecksInFlight = 0
 
-    init(configuration: AppConfiguration) {
+    init(
+        configuration: AppConfiguration,
+        liveActivityManager: LiveActivityManager? = nil
+    ) {
         self.configuration = configuration
+        self.liveActivityManager = liveActivityManager ?? .shared
         let partitionManager = WebKitPartitionManager()
         let credentialStore = KeychainCredentialStore(
             service: configuration.keychainService
         )
         let registryStore = UserDefaultsRegistryStore()
+        self.initialTheme = (try? registryStore.load().prefs.theme) ?? RegistryPrefs().theme
         let apiClient = ImpromptuAPIClient(appVersion: configuration.appVersion)
         self.coordinator = PairingCoordinator(
             apiClient: apiClient,
@@ -65,14 +73,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             defaultManifestURL: channelConfig.defaultManifestURL
         )
         super.init(nibName: nil, bundle: nil)
-        let manager = InstanceViewManager(coordinator: coordinator, hostContainer: zoneBContainer)
+        let manager = InstanceViewManager(
+            coordinator: coordinator,
+            hostContainer: zoneBContainer,
+            liveActivityManager: liveActivityManager
+        )
         manager.delegate = self
         self.instanceManager = manager
         partitionManager.attach(manager: manager)
         let demo = EmbeddedDemoController(
             appVersion: configuration.appVersion,
             uiBundleManager: uiBundleManager,
-            hostContainer: zoneBContainer
+            hostContainer: zoneBContainer,
+            liveActivityManager: liveActivityManager
         )
         demo.delegate = self
         self.demoController = demo
@@ -91,6 +104,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
+        if !zoneBContainer.isHidden, let appearance = activeZoneBStatusBar {
+            switch appearance.style {
+            case .lightContent: return .lightContent
+            case .darkContent: return .darkContent
+            case .auto: break
+            }
+        }
         switch overrideUserInterfaceStyle {
         case .dark: return .lightContent
         case .light: return .darkContent
@@ -100,7 +120,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        applyTheme(RegistryPrefs().theme)
+        applyTheme(initialTheme)
         view.backgroundColor = Self.launchSurfaceColor
         setupZoneA()
         setupZoneBAndEscapeHatch()
@@ -113,6 +133,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         }
         networkMonitor.start()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.liveActivityManager.reconcileOnLaunch()
+        }
         loadZoneA()
     }
 
@@ -121,8 +145,22 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         syncInsets()
     }
 
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(
+            alongsideTransition: { [weak self] _ in
+                self?.syncInsets()
+            },
+            completion: { [weak self] _ in
+                self?.syncInsets()
+            }
+        )
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        view.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
+        syncHostSurfaceAppearance()
         syncInsets()
         scheduleAutomaticUIBundleCheckIfDue()
     }
@@ -174,6 +212,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         wv.isOpaque = false
         wv.backgroundColor = Self.launchSurfaceColor
         wv.scrollView.backgroundColor = Self.launchSurfaceColor
+        wv.underPageBackgroundColor = Self.launchSurfaceColor
         #if DEBUG
         wv.isInspectable = true
         #endif
@@ -304,6 +343,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.bringSubviewToFront(zoneBContainer)
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
+        syncHostSurfaceAppearance()
     }
 
     private func showZoneA() {
@@ -323,6 +363,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func hideZoneBContainer() {
         zoneBContainer.isHidden = true
+        activeZoneBStatusBar = nil
+        syncHostSurfaceAppearance()
         zoneAWebView.accessibilityElementsHidden = false
         updateZoneAInsets(currentSafeInsets())
     }
@@ -356,97 +398,192 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case .dark: overrideUserInterfaceStyle = .dark
         }
         viewIfLoaded?.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
+        syncHostSurfaceAppearance()
+    }
+
+    private func applyZoneBStatusBar(_ appearance: StatusBarAppearance?) {
+        // Keep overrideUserInterfaceStyle untouched so a `system` page theme continues
+        // tracking the OS `prefers-color-scheme` while status-bar icons & surfaces match live.
+        activeZoneBStatusBar = appearance
+        syncHostSurfaceAppearance()
+    }
+
+    private func syncHostSurfaceAppearance() {
+        guard isViewLoaded else { return }
+        let surface: UIColor
+        if !zoneBContainer.isHidden, let rgb = activeZoneBStatusBar?.rgb {
+            surface = rgb.uiColor
+        } else {
+            surface = Self.launchSurfaceColor
+        }
+        view.backgroundColor = surface
+        zoneBContainer.backgroundColor = surface
+        view.window?.backgroundColor = surface
         setNeedsStatusBarAppearanceUpdate()
     }
 
     // MARK: - Scene Lifecycle & Deep Links
 
     func handleSceneDidEnterBackground() {
+        guard isViewLoaded else { return }
         // Use wall-clock ms because ProcessInfo.systemUptime pauses during iOS deep sleep.
         backgroundedAtMs = EpochClock.nowMs()
         instanceManager.handlePause()
+        liveActivityManager.beginBackgroundFlush()
+    }
+
+    func handleSceneDidDisconnect() {
+        guard isViewLoaded else { return }
+        let wasDemo = demoController.isActive
+        instanceManager.handlePause()
+        let demo = demoController
+        liveActivityManager.beginBackgroundFlush {
+            if wasDemo {
+                await demo?.close()
+            }
+        }
     }
 
     func handleSceneDidBecomeActive() {
-        guard let started = backgroundedAtMs else { return }
+        guard isViewLoaded, let started = backgroundedAtMs else { return }
         backgroundedAtMs = nil
         let hiddenMs = max(0, EpochClock.nowMs() - started)
-        Task { @MainActor in
-            await instanceManager.handleResume(hiddenMs: hiddenMs)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.liveActivityManager.reconcileOnLaunch()
+            await self.instanceManager.handleResume(hiddenMs: hiddenMs)
         }
         scheduleAutomaticUIBundleCheckIfDue()
     }
 
-    func handleIncomingURL(_ url: URL) {
+    @discardableResult
+    func handleIncomingURL(_ url: URL) -> Bool {
+        guard let classified = IncomingImpromptuURL.classify(
+            url,
+            resolvedLiveActivity: liveActivityManager.resolveDeepLink(url)
+        ) else {
+            return false
+        }
         guard isViewLoaded else {
+            if pendingIncomingURLs.count >= 16 {
+                pendingIncomingURLs.removeFirst()
+            }
             pendingIncomingURLs.append(url)
-            return
+            return true
         }
-        guard let parsed = try? ImpromptuURI.parse(url.absoluteString) else {
-            return
-        }
-        switch parsed {
-        case let .pair(rawURI, _, _, _):
+        switch classified {
+        case let .openLiveActivity(liveLink):
+            Task { @MainActor in
+                await self.routeLiveActivityDeepLink(liveLink)
+            }
+
+        case let .pair(rawURI):
             // Always route pairing URIs to Zone A for mandatory exact-origin confirmation (§4.2).
             showZoneA()
             emitZoneAEvent(.pairURI(uri: rawURI))
-
-        case let .open(instanceId, route):
-            Task { @MainActor in
-                await self.routeOpenDeepLink(instanceId: instanceId, route: route)
-            }
 
         case .authCallback:
             // Handled directly by ASWebAuthenticationSession.
             break
         }
+        return true
     }
 
-    private func routeOpenDeepLink(instanceId: String, route: InstanceRoute) async {
-        guard let snapshot = try? await coordinator.loadReconciledRegistry() else { return }
-        let matches = snapshot.registry.instances(matchingInstanceId: instanceId)
-        guard !matches.isEmpty else { return }
-        if matches.count == 1, let target = matches.first {
-            if await instanceManager.deliverDeepLinkIfActive(pairingId: target.pairingId, route: route) {
+    private func routeLiveActivityDeepLink(_ link: LiveActivityDeepLink) async {
+        let registry = (try? await coordinator.loadReconciledRegistry().registry) ?? .empty
+        let activeOwner = await liveActivityManager.activeLiveOwnerInstanceId()
+        let resolution = LiveActivityDeepLinkRouter.resolve(
+            link,
+            registry: registry,
+            activePairingId: instanceManager.activePairingId,
+            activeLiveOwnerInstanceId: activeOwner,
+            isDemoActive: demoController.isActive
+        )
+        switch resolution {
+        case let .navigateActiveDemo(_, route):
+            showZoneB()
+            demoController.deliverDeepLink(route)
+
+        case let .openDemo(demoLink, _):
+            _ = await openDemoWorkspace(initialDeepLink: demoLink)
+
+        case let .navigateActiveInstance(pairingId, _, route):
+            if await instanceManager.deliverDeepLinkIfActive(pairingId: pairingId, route: route) {
+                showZoneB()
                 return
             }
-            if snapshot.registry.prefs.biometricLock {
-                let unlocked = await evaluateBiometric(reason: "Unlock Impromptu to open link")
-                guard unlocked else { return }
-            }
-            showZoneA()
-            emitZoneAEvent(.deepLink(instanceId: instanceId, route: route))
+            await openPairedInstanceFromDeepLink(
+                pairingId: pairingId,
+                route: route,
+                biometricLock: registry.prefs.biometricLock
+            )
+
+        case let .openInstance(instance, _, route):
+            await openPairedInstanceFromDeepLink(
+                pairingId: instance.pairingId,
+                route: route,
+                biometricLock: registry.prefs.biometricLock
+            )
+
+        case let .chooseInstance(candidates, _, route):
+            presentInstanceChooser(
+                candidates: candidates,
+                route: route,
+                biometricLock: registry.prefs.biometricLock
+            )
+
+        case .rejected:
             return
         }
-        // Multiple pairings share the same instance_id: prompt the user to pick (§5.4).
+    }
+
+    private func openPairedInstanceFromDeepLink(
+        pairingId: String,
+        route: InstanceRoute,
+        biometricLock: Bool
+    ) async {
+        if biometricLock {
+            let unlocked = await evaluateBiometric(reason: "Unlock Impromptu to open link")
+            guard unlocked else { return }
+        }
+        let outcome = try? await openInstance(pairingId: pairingId, mode: .auto, route: route)
+        if let outcome,
+           !outcome.superseded,
+           let obj = outcome.reply.objectValue,
+           obj["state"]?.stringValue == "fallback",
+           let reason = obj["reason"]?.stringValue,
+           let reg = try? await coordinator.currentRegistry() {
+            showZoneA()
+            emitZoneAEvent(.instanceFallback(pairingId: pairingId, reason: reason, registry: reg))
+        }
+    }
+
+    private func presentInstanceChooser(
+        candidates: [SavedInstance],
+        route: InstanceRoute,
+        biometricLock: Bool
+    ) {
         let sheet = UIAlertController(
             title: "Choose Server",
             message: "Multiple saved servers match this link.",
             preferredStyle: .actionSheet
         )
-        for inst in matches {
+        for inst in candidates {
             sheet.addAction(UIAlertAction(title: "\(inst.effectiveDisplayName) (\(inst.baseURL))", style: .default) { [weak self] _ in
                 guard let self else { return }
                 Task { @MainActor in
-                    if snapshot.registry.prefs.biometricLock {
-                        guard await self.evaluateBiometric(reason: "Unlock Impromptu to open link") else { return }
-                    }
-                    let outcome = try? await self.openInstance(pairingId: inst.pairingId, mode: .auto, route: route)
-                    if let outcome,
-                       !outcome.superseded,
-                       let obj = outcome.reply.objectValue,
-                       obj["state"]?.stringValue == "fallback",
-                       let reason = obj["reason"]?.stringValue,
-                       let reg = try? await self.coordinator.currentRegistry() {
-                        self.showZoneA()
-                        self.emitZoneAEvent(.instanceFallback(pairingId: inst.pairingId, reason: reason, registry: reg))
-                    }
+                    await self.openPairedInstanceFromDeepLink(
+                        pairingId: inst.pairingId,
+                        route: route,
+                        biometricLock: biometricLock
+                    )
                 }
             })
         }
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        configurePopover(sheet, sourceView: view)
-        present(sheet, animated: true)
+        let host = topPresenter()
+        configurePopover(sheet, sourceView: host.view)
+        host.present(sheet, animated: true)
     }
 
     // MARK: - Native Escape Hatch (§4.4, §6)
@@ -472,14 +609,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                   self.demoController.isActive,
                   self.presentedViewController == nil else { return }
             let bundleStatus = await self.uiBundleManager.status()
+            let liveStatus = await self.liveActivityManager.currentStatus()
             guard self.demoController.isActive,
                   self.presentedViewController == nil else { return }
             let sourceLabel = bundleStatus.activeSource == .hotReload ? "Live UI" : "Bundled UI"
+            let islandSuffix = (liveStatus.active && liveStatus.isDemo) ? " · Dynamic Island active" : ""
             let sheet = UIAlertController(
                 title: "Demo Workspace",
-                message: "Offline sample SQLite Store · \(sourceLabel) \(bundleStatus.activeVersion)",
+                message: "Offline sample SQLite Store · \(sourceLabel) \(bundleStatus.activeVersion)\(islandSuffix)",
                 preferredStyle: .actionSheet
             )
+            if self.liveActivityManager.isSupported {
+                sheet.addAction(UIAlertAction(title: "Dynamic Island Preview…", style: .default) { [weak self] _ in
+                    self?.presentDemoLiveActivityPreviewSheet()
+                })
+            }
             sheet.addAction(UIAlertAction(title: "Reset Demo Store", style: .default) { [weak self] _ in
                 guard let self else { return }
                 Task { @MainActor in
@@ -513,6 +657,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             self.configurePopover(sheet, sourceView: self.view)
             self.present(sheet, animated: true)
         }
+    }
+
+    private func presentDemoLiveActivityPreviewSheet() {
+        guard demoController.isActive,
+              liveActivityManager.isSupported,
+              presentedViewController == nil else {
+            return
+        }
+        let anchorRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        let preview = liveActivityManager.makeDemoPreviewSheet(
+            workspaceLabel: ImpromptuLiveActivityLimits.defaultDemoWorkspaceLabel,
+            sourceView: view,
+            sourceRect: anchorRect
+        )
+        present(preview, animated: true)
     }
 
     private func scheduleAutomaticUIBundleCheckIfDue() {
@@ -612,6 +771,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case let .registrySave(registry):
             let saved = try await coordinator.saveRegistry(registry)
             applyTheme(saved.prefs.theme)
+            instanceManager.refreshInstanceMetadata(from: saved)
             return .object(["ok": .bool(true)])
 
         case let .serverProbe(baseURL, timeoutMs):
@@ -636,7 +796,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return try await openInstance(pairingId: pairingId, mode: mode, route: route).reply
 
         case let .instanceDisconnect(pairingId):
+            let priorInstanceId = (try? await coordinator.currentRegistry())?
+                .instance(forPairingId: pairingId)?
+                .instanceId
             let result = try await coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: true)
+            if let priorInstanceId,
+               !instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: pairingId) {
+                await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
+            }
             await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             if instanceManager.activePairingId == nil {
                 showZoneA()
@@ -668,18 +835,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return .object(["unlocked": .bool(unlocked)])
 
         case .demoOpen:
-            cancelActiveOpen(advanceToken: true)
-            instanceManager.deactivateActiveSlot()
-            demoController.updateInsets(currentSafeInsets())
-            let reply = await demoController.open()
-            if reply.objectValue?["state"]?.stringValue == "opened" {
-                showZoneB()
-            }
-            return reply
+            return await openDemoWorkspace(initialDeepLink: nil)
 
         case .demoReset:
             let wasActive = demoController.isActive
-            let reply = await demoController.reset()
+            let reply = await demoController.reset(autoStartLiveActivity: wasActive)
             if !wasActive && reply.objectValue?["state"]?.stringValue == "opened" {
                 // Keep Zone A visible when reset is triggered from Settings.
                 await demoController.close()
@@ -725,6 +885,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let canonical = pairingId.lowercased()
         activeOpen = ActiveOpen(token: openToken, pairingId: canonical, generation: nil, probeTask: nil)
         let env = networkMonitor.snapshot()
+        let priorInstanceId = (try? await coordinator.currentRegistry())?
+            .instance(forPairingId: canonical)?
+            .instanceId
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
 
         let initial = try await coordinator.beginOpen(
             pairingId: pairingId,
@@ -819,6 +985,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             case let .fallback(reason, registry, revoked):
                 clearActiveOpen(token: openToken)
                 showZoneA()
+                if (revoked || InstanceViewManager.shouldEndLiveActivity(for: reason)),
+                   let priorInstanceId,
+                   !instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: canonical) {
+                    await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
+                }
                 if revoked {
                     await clearStalePairedHostUIBundleManifest(remaining: registry)
                     await emitRegistryUpdated(registry)
@@ -829,6 +1000,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case let .fallback(reason, registry, revoked):
             clearActiveOpen(token: openToken)
             showZoneA()
+            if (revoked || InstanceViewManager.shouldEndLiveActivity(for: reason)),
+               let priorInstanceId,
+               !instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: canonical) {
+                await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
+            }
             if revoked {
                 await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await emitRegistryUpdated(registry)
@@ -1147,7 +1323,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
     }
 
+    private func openDemoWorkspace(initialDeepLink: LiveActivityDeepLink?) async -> JSONValue {
+        cancelActiveOpen(advanceToken: true)
+        instanceManager.deactivateActiveSlot(endLiveActivity: true)
+        activeZoneBStatusBar = nil
+        demoController.updateInsets(currentSafeInsets())
+        let reply = await demoController.open(initialDeepLink: initialDeepLink)
+        if reply.objectValue?["state"]?.stringValue == "opened" {
+            activeZoneBStatusBar = demoController.statusBarAppearance
+            showZoneB()
+        }
+        return reply
+    }
+
     private func emitRegistryUpdated(_ registry: InstanceRegistry) async {
+        instanceManager.refreshInstanceMetadata(from: registry)
         let credIds = (try? await coordinator.listCredentialPairingIds()) ?? []
         emitZoneAEvent(.registryUpdated(registry: registry, credentialPairingIds: credIds))
     }
@@ -1257,6 +1447,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         triggerNativeHaptic(kind)
     }
 
+    func embeddedDemoDidUpdateStatusBar(_ appearance: StatusBarAppearance) {
+        guard demoController.isActive, !zoneBContainer.isHidden else { return }
+        applyZoneBStatusBar(appearance)
+    }
+
     func embeddedDemoDidRequestSwitcher() {
         presentDemoEscapeSheet()
     }
@@ -1277,6 +1472,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind) {
         triggerNativeHaptic(kind)
+    }
+
+    func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?) {
+        guard !demoController.isActive else { return }
+        applyZoneBStatusBar(appearance)
     }
 
     private func shareOut(title: String?, text: String?, url: URL?) async -> Bool {
@@ -1474,5 +1674,16 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             popover.sourceRect = CGRect(x: sourceView.bounds.midX, y: sourceView.bounds.midY, width: 1, height: 1)
             popover.permittedArrowDirections = []
         }
+    }
+}
+
+extension StatusBarRGB {
+    var uiColor: UIColor {
+        UIColor(
+            red: CGFloat(red) / 255.0,
+            green: CGFloat(green) / 255.0,
+            blue: CGFloat(blue) / 255.0,
+            alpha: 1.0
+        )
     }
 }

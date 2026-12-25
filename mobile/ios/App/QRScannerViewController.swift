@@ -3,7 +3,8 @@ import Foundation
 import ImpromptuIOSCore
 import UIKit
 
-/// Just-in-time `AVCaptureSession` QR code scanner for `impromptu://pair?v=1&...` URIs (§2.4, §4.2).
+/// Just-in-time `AVCaptureSession` QR code scanner for `impromptu://pair?v=1&...`
+/// and unified `https://.../pair#code=...` pairing URIs.
 /// Never exchanges a pairing code directly; returns the scanned URI to Zone A for mandatory
 /// exact-origin user confirmation.
 final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {

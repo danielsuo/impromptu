@@ -1,0 +1,246 @@
+name = "computer"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+default_enabled = false
+description = "Opt-in computer-use plugin with backend-agnostic DisplayBackend/AccessibilityBackend, direct CDP browser backend, normalized 0..1000 HiDPI/zoom capture, and decoupled computer_policy (SSRF/grants, sensitive-action gates, monotonic taint, rolling screenshot pruning)."
+cmd = ["impromptu-computer"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["tool.call", "tool.done", "step.start"]
+
+[contracts]
+computer_use = 1
+
+[capabilities]
+allow = ["tools", "events.blocking"]
+allow_in_subagent = false
+
+[[groups]]
+name = "computer"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Computer-use sessions, bounded @eN accessibility snapshots, normalized 0..1000 screenshots/zoom crops, pointer/keyboard actions, and direct CDP browser navigation/tabs."
+tools = [
+    "computer_session",
+    "computer_snapshot",
+    "computer_screenshot",
+    "computer_zoom",
+    "computer_act",
+    "computer_navigate",
+]
+state_reads = ["computer.taint_pending"]
+state_writes = ["computer.taint_pending"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.computer"
+"x-category" = "plugins"
+"x-title" = "Computer Use"
+"x-description" = "Managed Chromium/CDP browser defaults, viewport and capture bounds, session limits, and idle TTL."
+"x-order" = 62
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+browser_bin = { type = ["string", "null"], minLength = 1, title = "Browser executable", description = "Optional Chromium/Chrome executable name or path override (auto-discovered when unset).", "x-reload" = "hot", "x-advanced" = true }
+state_dir = { type = ["string", "null"], minLength = 1, title = "State directory", description = "Optional override for the state directory holding 0700-confined persistent profiles under computer/profiles/.", "x-reload" = "hot", "x-advanced" = true }
+headless = { type = "boolean", default = true, title = "Headless browser", description = "Launch managed Chromium instances with --headless=new.", "x-reload" = "hot" }
+browser_no_sandbox = { type = "boolean", default = false, title = "Disable Chromium sandbox", description = "Pass --no-sandbox to managed Chromium (only for restricted containers lacking user namespaces).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+allow_without_policy = { type = "boolean", default = false, title = "Allow without computer_policy", description = "Permit computer operations when computer_policy is disabled (reserved for swapping in a replacement policy plugin; fails closed with E_POLICY_DISABLED by default).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+viewport_width = { type = "integer", minimum = 320, maximum = 4096, default = 1280, title = "Viewport width (px)", description = "Default browser viewport width in CSS/logical pixels.", "x-reload" = "hot" }
+viewport_height = { type = "integer", minimum = 240, maximum = 4096, default = 800, title = "Viewport height (px)", description = "Default browser viewport height in CSS/logical pixels.", "x-reload" = "hot" }
+device_scale_factor = { type = "number", minimum = 0.5, maximum = 4.0, default = 1.0, title = "Device scale factor", description = "Default browser HiDPI deviceScaleFactor (e.g. 1.0 or 2.0).", "x-reload" = "hot" }
+max_capture_width = { type = "integer", minimum = 160, maximum = 4096, default = 1280, title = "Max capture width (px)", description = "Maximum inline screenshot or zoom crop width in pixels.", "x-reload" = "hot", "x-advanced" = true }
+max_capture_height = { type = "integer", minimum = 120, maximum = 4096, default = 800, title = "Max capture height (px)", description = "Maximum inline screenshot or zoom crop height in pixels.", "x-reload" = "hot", "x-advanced" = true }
+max_inline_image_bytes = { type = "integer", minimum = 16384, maximum = 8388608, default = 2097152, title = "Max inline image bytes", description = "Maximum decoded byte size per inline screenshot payload (default 2 MiB).", "x-reload" = "hot", "x-advanced" = true }
+image_format = { type = "string", enum = ["png", "webp", "jpeg"], default = "png", title = "Image format", description = "Preferred inline raster format for screenshots and zoom crops.", "x-reload" = "hot" }
+draw_cursor = { type = "boolean", default = true, title = "Draw cursor overlay", description = "Draw a subtle crosshair/ring marker at the last pointer position on captures.", "x-reload" = "hot" }
+max_sessions = { type = "integer", minimum = 1, maximum = 16, default = 4, title = "Max concurrent sessions", description = "Maximum simultaneously open computer-use sessions.", "x-reload" = "hot" }
+idle_ttl_secs = { type = "integer", minimum = 1, maximum = 86400, default = 600, title = "Idle session TTL (s)", description = "Seconds of inactivity before a session is automatically closed and reaped.", "x-reload" = "hot" }
+action_timeout_ms = { type = "integer", minimum = 200, maximum = 120000, default = 15000, title = "Action timeout (ms)", description = "Per-action and capture timeout in milliseconds.", "x-reload" = "hot", "x-advanced" = true }
+navigation_timeout_ms = { type = "integer", minimum = 500, maximum = 180000, default = 30000, title = "Navigation timeout (ms)", description = "Per-navigation timeout in milliseconds.", "x-reload" = "hot", "x-advanced" = true }
+settle_ms = { type = "integer", minimum = 0, maximum = 5000, default = 200, title = "Post-action settle (ms)", description = "Default post-action UI/frame settle budget in milliseconds.", "x-reload" = "hot", "x-advanced" = true }
+max_snapshot_nodes = { type = "integer", minimum = 10, maximum = 5000, default = 400, title = "Max snapshot nodes", description = "Maximum accessibility-tree nodes emitted per computer_snapshot.", "x-reload" = "hot", "x-advanced" = true }
+max_snapshot_bytes = { type = "integer", minimum = 1024, maximum = 262144, default = 32768, title = "Max snapshot bytes", description = "Maximum UTF-8 bytes of accessibility-tree text per computer_snapshot.", "x-reload" = "hot", "x-advanced" = true }
+
+[[groups]]
+name = "computer_policy"
+scope = "agent"
+kind = "policy"
+default_enabled = false
+requires = ["computer"]
+description = "Fail-closed URL scheme, two-phase DNS/IP SSRF, domain allowlist and net-grant policy, sensitive-action gates, monotonic turn taint, and rolling inline screenshot pruning."
+on = ["tool.call", "tool.done", "step.start"]
+emits = []
+state_reads = ["computer.taint_pending"]
+state_writes = ["computer.taint_pending"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.computer_policy"
+"x-category" = "plugins"
+"x-title" = "Computer Use Policy"
+"x-description" = "SSRF/domain allowlists, sensitive-action gates, CDP attach controls, and rolling screenshot retention."
+"x-order" = 63
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+allow_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed hosts", description = "Explicitly permitted outbound hosts, host:port, IP literals, or *.example.com wildcards (empty denies all unless granted via request_tool_access).", "x-reload" = "hot", "x-door" = "one-way" }
+deny_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied hosts", description = "Unconditionally blocked outbound hosts or patterns (wins over allow_hosts and net grants).", "x-reload" = "hot" }
+deny_private_cidrs = { type = "boolean", default = true, title = "Deny private CIDRs", description = "Block loopback, RFC1918, CGNAT, link-local, ULA, and IPv4-mapped/transition IPv6 ranges unless explicitly allowlisted.", "x-reload" = "hot", "x-door" = "one-way" }
+deny_metadata = { type = "boolean", default = true, title = "Deny cloud metadata", description = "Unconditionally block cloud instance metadata endpoints such as 169.254.169.254 and fd00:ec2::254.", "x-reload" = "hot", "x-door" = "one-way" }
+allow_http = { type = "boolean", default = true, title = "Allow plaintext HTTP", description = "Permit http:// in addition to https:// (file://, javascript:, data:, chrome://, and devtools:// remain blocked).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_net_grants = { type = "boolean", default = true, title = "Honor net grants", description = "Consult active human-issued request_tool_access(action=\"net\") grants in tool_grants (read-only; deny always wins).", "x-reload" = "hot" }
+allow_attach = { type = "boolean", default = false, title = "Allow external CDP attach", description = "Permit attaching to an existing external CDP browser endpoint (opt-in; detaches without killing on close).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_attach_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = ["127.0.0.1", "::1", "localhost"], title = "Allowed CDP attach hosts", description = "Hosts permitted for external CDP attach when allow_attach is true (defaults to loopback).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+allow_downloads = { type = "boolean", default = false, title = "Allow downloads", description = "Permit unattended browser file downloads (denied by default).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_file_uploads = { type = "boolean", default = false, title = "Allow file uploads", description = "Permit interacting with file-upload inputs and file choosers (denied by default).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_credential_fields = { type = "boolean", default = false, title = "Allow credential fields", description = "Permit interacting with password, OTP, and payment-card fields (denied by default; prefer human takeover).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_persistent_profiles = { type = "boolean", default = true, title = "Allow persistent profiles", description = "Permit named 0700-confined persistent browser profiles under state_dir/computer/profiles/.", "x-reload" = "hot", "x-door" = "one-way" }
+keep_last_screenshots = { type = "integer", minimum = 0, maximum = 20, default = 3, title = "Keep last screenshots", description = "Number of newest inline computer_* screenshot frames kept in turn context on step.start (older frames become compact text receipts).", "x-reload" = "hot" }
+dns_timeout_ms = { type = "integer", minimum = 100, maximum = 30000, default = 3000, title = "DNS timeout (ms)", description = "Timeout in milliseconds for phase-2 DNS resolution during SSRF checks.", "x-reload" = "hot", "x-advanced" = true }
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "blocking"
+priority = -50
+state = "none"
+on_timeout = "fail_closed"
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "blocking"
+priority = -50
+state = "none"
+on_timeout = "fail_closed"
+
+[[callbacks]]
+pattern = "step.start"
+mode = "blocking"
+priority = -10
+state = "meta"
+on_timeout = "fail_closed"
+
+[[tools]]
+name = "computer_session"
+description = "Open, inspect, pause, take over, resume, list, or close a computer-use session (isolated ephemeral browser by default; persistent profile and opt-in CDP attach supported)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["action"]
+
+[tools.parameters.properties]
+action = { type = "string", enum = ["open", "close", "list", "status", "pause", "takeover", "resume"] }
+session_id = { type = ["string", "null"] }
+backend = { anyOf = [{ type = "string", enum = ["browser", "desktop", "host"] }, { type = "null" }] }
+mode = { anyOf = [{ type = "string", enum = ["isolated", "persistent", "attach"] }, { type = "null" }] }
+profile = { type = ["string", "null"] }
+cdp_url = { type = ["string", "null"] }
+url = { type = ["string", "null"] }
+viewport_width = { type = ["integer", "null"], minimum = 320, maximum = 4096 }
+viewport_height = { type = ["integer", "null"], minimum = 240, maximum = 4096 }
+device_scale_factor = { type = ["number", "null"], minimum = 0.5, maximum = 4.0 }
+reason = { type = ["string", "null"] }
+
+[[tools]]
+name = "computer_snapshot"
+description = "Capture a compact, bounded @eN accessibility tree snapshot of the active session wrapped in nonced untrusted-content delimiters."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+session_id = { type = ["string", "null"] }
+interactive_only = { type = "boolean", default = false }
+max_nodes = { type = ["integer", "null"], minimum = 1 }
+max_bytes = { type = ["integer", "null"], minimum = 128 }
+
+[[tools]]
+name = "computer_screenshot"
+description = "Capture a downscaled inline screenshot (with optional cursor overlay) mapped to the normalized 0..1000 coordinate grid."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+session_id = { type = ["string", "null"] }
+format = { anyOf = [{ type = "string", enum = ["png", "webp", "jpeg"] }, { type = "null" }] }
+draw_cursor = { type = ["boolean", "null"] }
+
+[[tools]]
+name = "computer_zoom"
+description = "Crop a full-resolution inline screenshot region from normalized 0..1000 coordinates and return a zoom_id for follow-up crop-relative actions."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["x1", "y1", "x2", "y2"]
+
+[tools.parameters.properties]
+session_id = { type = ["string", "null"] }
+x1 = { type = "number", minimum = 0.0, maximum = 1000.0 }
+y1 = { type = "number", minimum = 0.0, maximum = 1000.0 }
+x2 = { type = "number", minimum = 0.0, maximum = 1000.0 }
+y2 = { type = "number", minimum = 0.0, maximum = 1000.0 }
+refresh = { type = "boolean", default = false }
+format = { anyOf = [{ type = "string", enum = ["png", "webp", "jpeg"] }, { type = "null" }] }
+draw_cursor = { type = ["boolean", "null"] }
+
+[[tools]]
+name = "computer_act"
+description = "Perform a pointer, keyboard, scroll, or wait action by @eN ref or normalized 0..1000 (x, y) coordinates (screen or zoom space) with post-action settle and held-input cleanup."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["action"]
+
+[tools.parameters.properties]
+action = { type = "string", enum = ["click", "double_click", "triple_click", "right_click", "move", "drag", "scroll", "type", "key", "wait"] }
+session_id = { type = ["string", "null"] }
+ref = { type = ["string", "null"] }
+x = { type = ["number", "null"], minimum = 0.0, maximum = 1000.0 }
+y = { type = ["number", "null"], minimum = 0.0, maximum = 1000.0 }
+to_x = { type = ["number", "null"], minimum = 0.0, maximum = 1000.0 }
+to_y = { type = ["number", "null"], minimum = 0.0, maximum = 1000.0 }
+to_ref = { type = ["string", "null"] }
+coord_space = { anyOf = [{ type = "string", enum = ["screen", "zoom"] }, { type = "null" }] }
+zoom_id = { type = ["string", "null"] }
+button = { anyOf = [{ type = "string", enum = ["left", "right", "middle"] }, { type = "null" }] }
+steps = { type = ["integer", "null"], minimum = 1, maximum = 64 }
+delta_x = { type = ["number", "null"] }
+delta_y = { type = ["number", "null"] }
+text = { type = ["string", "null"] }
+clear_first = { type = "boolean", default = false }
+key = { type = ["string", "null"] }
+modifiers = { type = "array", items = { type = "string", enum = ["alt", "control", "meta", "shift"] }, default = [] }
+wait_ms = { type = ["integer", "null"], minimum = 0, maximum = 30000 }
+settle_ms = { type = ["integer", "null"], minimum = 0, maximum = 5000 }
+screenshot = { type = "boolean", default = false }
+
+[[tools]]
+name = "computer_navigate"
+description = "Navigate the active browser session (goto, back, forward, reload) or manage tabs (list_tabs, new_tab, switch_tab, close_tab)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["action"]
+
+[tools.parameters.properties]
+action = { type = "string", enum = ["goto", "back", "forward", "reload", "list_tabs", "new_tab", "switch_tab", "close_tab"] }
+session_id = { type = ["string", "null"] }
+url = { type = ["string", "null"] }
+tab_id = { type = ["string", "null"] }

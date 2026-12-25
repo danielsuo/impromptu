@@ -90,6 +90,10 @@ pub struct SettingDiagnostic {
     pub column: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<crate::shortcuts::ShortcutDiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<Box<crate::shortcuts::ShortcutDiagnostic>>,
 }
 
 impl SettingDiagnostic {
@@ -101,6 +105,28 @@ impl SettingDiagnostic {
             line: None,
             column: None,
             lock_reason: None,
+            detail_code: None,
+            shortcut: None,
+        }
+    }
+
+    pub fn from_shortcut(mut diag: crate::shortcuts::ShortcutDiagnostic) -> Self {
+        diag.message = redact_secrets(&diag.message);
+        if let Some(ref mut c) = diag.chord {
+            *c = redact_secrets(c);
+        }
+        if let Some(ref mut c) = diag.existing_chord {
+            *c = redact_secrets(c);
+        }
+        Self {
+            path: diag.path.clone(),
+            code: SettingsErrorCode::SettingInvalid,
+            message: diag.message.clone(),
+            line: None,
+            column: None,
+            lock_reason: None,
+            detail_code: Some(diag.code),
+            shortcut: Some(Box::new(diag)),
         }
     }
 
@@ -114,6 +140,8 @@ impl SettingDiagnostic {
             line: None,
             column: None,
             lock_reason: Some(reason),
+            detail_code: None,
+            shortcut: None,
         }
     }
 }
@@ -226,6 +254,8 @@ impl SettingsPatchError {
             line,
             column,
             lock_reason: None,
+            detail_code: None,
+            shortcut: None,
         };
         Self {
             code: SettingsErrorCode::TomlSyntax,
@@ -283,8 +313,9 @@ pub struct SettingsPatchOutcome {
     pub candidate_user_config: Value,
 }
 
-/// Cross-field validator invoked on the merged candidate user config before writing.
-pub type MergedConfigValidator<'a> = &'a (dyn Fn(&Value) -> Result<(), SettingDiagnostic> + Sync);
+/// Cross-field validator invoked on `(merged_config, candidate_user_config)` before writing.
+pub type MergedConfigValidator<'a> =
+    &'a (dyn Fn(&Value, &Value) -> Result<(), Vec<SettingDiagnostic>> + Sync);
 
 /// Optional validation/policy hooks for [`patch_user_config_toml`].
 #[derive(Default)]
@@ -692,8 +723,8 @@ pub fn patch_user_config_toml(
         }
     }
     if let Some(validate_fn) = options.validate_merged {
-        if let Err(diag) = validate_fn(&merged) {
-            return Err(SettingsPatchError::single(diag));
+        if let Err(diags) = validate_fn(&merged, &candidate_user) {
+            return Err(SettingsPatchError::from_diagnostics(diags));
         }
     }
 
@@ -954,16 +985,48 @@ fn apply_single_op(
         }
     }
 
-    let target = catalog
+    let target = match catalog
         .resolve_target(raw_path)
         .map_err(|e| SettingDiagnostic::new(raw_path, SettingsErrorCode::SettingUnknown, e))?
-        .ok_or_else(|| {
-            SettingDiagnostic::new(
+    {
+        Some(t) => t,
+        None => {
+            // Allow `unset` to clear preserved `[ui.shortcuts.plugins.<uninstalled>]` overrides
+            // while keeping `set` on unregistered plugins fail-closed (`E_SETTING_UNKNOWN`).
+            if matches!(op, SettingsPatchOp::Unset { .. })
+                && catalog.section("ui.shortcuts.plugins").is_some()
+            {
+                if let Ok(segs) = crate::settings::split_setting_path(raw_path) {
+                    if segs.len() >= 4
+                        && segs[0] == "ui"
+                        && segs[1] == "shortcuts"
+                        && segs[2] == "plugins"
+                    {
+                        let canon = crate::settings::join_setting_path(&segs);
+                        if !options.allow_secret_writes
+                            && (catalog.is_secret_segments(&segs)
+                                || doc_subtree_contains_secret(doc.as_table(), &segs, catalog))
+                        {
+                            return Err(SettingDiagnostic::new(
+                                &canon,
+                                SettingsErrorCode::Forbidden,
+                                "secret settings require a direct human request",
+                            ));
+                        }
+                        if remove_segments_from_table(doc.as_table_mut(), &segs) {
+                            touched.insert(canon, true);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(SettingDiagnostic::new(
                 raw_path,
                 SettingsErrorCode::SettingUnknown,
                 format!("unknown setting path '{raw_path}'"),
-            )
-        })?;
+            ));
+        }
+    };
 
     match (op, target) {
         (SettingsPatchOp::Unset { .. }, ResolvedSettingTarget::Field(field)) => {
@@ -1211,8 +1274,16 @@ fn apply_single_op(
                 }
                 return Ok(());
             }
-            let item = json_to_toml_item(value)
-                .map_err(|e| SettingDiagnostic::new(&path, SettingsErrorCode::SettingInvalid, e))?;
+            let is_shortcut_entry = segments.len() == 5
+                && segments[0] == "ui"
+                && segments[1] == "shortcuts"
+                && segments[2] == "plugins";
+            let item = if is_shortcut_entry {
+                json_to_toml_value(value).map(Item::Value)
+            } else {
+                json_to_toml_item(value)
+            }
+            .map_err(|e| SettingDiagnostic::new(&path, SettingsErrorCode::SettingInvalid, e))?;
             if set_item_in_doc(doc, &segments, item)
                 .map_err(|e| SettingDiagnostic::new(&path, SettingsErrorCode::SettingInvalid, e))?
             {

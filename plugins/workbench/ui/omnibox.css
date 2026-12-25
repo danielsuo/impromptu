@@ -331,30 +331,21 @@
   .imp-wb-attach-picker {
     --imp-radius-outer: var(--imp-radius-lg);
     --imp-radius-pad: var(--imp-space-2);
-    position: fixed;
-    inset: auto;
-    margin: 0;
     display: flex;
     flex-direction: column;
     gap: var(--imp-space-1);
     inline-size: min(22rem, calc(100vi - 2 * var(--imp-space-3)));
-    /* Let attachFloating own max-inline-size / max-block-size so pre/post-clamp height matches;
+    /* Let <imp-popover> / attachFloating own positioning and max-inline-size / max-block-size;
        .imp-wb-attach-tray caps tray width and .imp-wb-attach-list caps scrollable row height. */
     min-inline-size: 0;
     padding: var(--imp-space-2);
-    border: var(--imp-border-width) solid var(--imp-border-strong);
-    border-radius: var(--imp-radius-lg);
-    background-color: var(--imp-surface-overlay);
-    color: var(--imp-fg);
+    border-color: var(--imp-border-strong);
     font-family: var(--imp-font-sans);
     font-size: var(--imp-fs-sm);
-    box-shadow: var(--imp-shadow-2);
     overflow: hidden;
+    scrollbar-gutter: auto;
     box-sizing: border-box;
     transform-origin: var(--imp-attach-origin, var(--imp-transform-origin, 100% 100%));
-    transition-property: opacity, transform;
-    transition-duration: var(--imp-duration-normal);
-    transition-timing-function: var(--imp-ease-standard);
   }
 
   .imp-wb-attach-picker[data-view='tray'] {
@@ -976,11 +967,13 @@
     }
 
     .imp-wb-attach-btn,
-    .imp-wb-attach-icon-btn {
+    .imp-wb-attach-icon-btn,
+    .imp-wb-attach-up {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);
     }
 
+    .imp-wb-attach-search-wrap,
     .imp-wb-attach-row,
     .imp-wb-attach-upload-btn {
       min-block-size: var(--imp-touch-min);

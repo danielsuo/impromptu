@@ -1151,7 +1151,12 @@ export async function auditOverlayRoundtrip(
       }
       verifyExpanded(step, later.ariaExpanded, 'false');
     } else {
-      verifyExpanded(step, st.ariaExpanded, 'false');
+      // Allow P1 rAF-scheduled reactive effects to flush before reading aria-expanded.
+      await waitFrames(cdp, 2);
+      const settled = await probeOverlay(
+        cdp, spec.triggerSelector, ovSel, baseline.openOverlays, point,
+      );
+      verifyExpanded(step, settled.ariaExpanded, 'false');
     }
     if (opts.focus) {
       const fp = await waitForTriggerFocus(cdp, spec.triggerSelector, timeoutMs);

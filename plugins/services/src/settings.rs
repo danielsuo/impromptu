@@ -312,6 +312,10 @@ pub struct SettingsSnapshot {
     pub allow_restart: bool,
     pub sections: Vec<SettingsSectionView>,
     pub unmodeled_sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<crate::shortcuts::ShortcutDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inactive_shortcut_overrides: Vec<crate::shortcuts::InactivePluginShortcuts>,
 }
 
 /// Canonical definition of one leaf field inside [`SettingsCatalog`].
@@ -930,7 +934,10 @@ fn build_field_spec(
 }
 
 fn default_category_for_section(section_id: &str) -> SettingsCategory {
-    if section_id == "ui" || section_id == "ui.shortcuts" {
+    if section_id == "ui"
+        || section_id == "ui.shortcuts"
+        || section_id.starts_with("ui.shortcuts.")
+    {
         SettingsCategory::Appearance
     } else if section_id == "general"
         || section_id.starts_with("ui.")
@@ -1265,6 +1272,38 @@ impl SettingsCatalog {
         }
     }
 
+    /// Inserts or replaces one explicitly owned leaf field inside an existing section (used by
+    /// the host to mount `SettingOwner::plugin` `[ui.shortcuts.plugins.<name>]` fields inside the
+    /// core-guarded `ui.shortcuts.plugins` section without letting plugins overwrite the section).
+    pub fn add_owned_field(
+        &mut self,
+        section_id: &str,
+        owner: SettingOwner,
+        key: &str,
+        prop_schema: &Value,
+    ) {
+        let Some(sec) = self.sections.iter_mut().find(|s| s.id == section_id) else {
+            return;
+        };
+        let Some(spec) = build_field_spec(
+            &sec.id,
+            &sec.segments,
+            key,
+            prop_schema,
+            &owner,
+            sec.default_reload,
+        ) else {
+            return;
+        };
+        self.by_path.insert(spec.path.clone(), spec.clone());
+        if let Some(prev) = sec.fields.iter_mut().find(|f| f.key == spec.key) {
+            *prev = spec;
+        } else {
+            sec.fields.push(spec);
+            sec.fields.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+    }
+
     /// Registers a discovered [`PluginSpec`]'s `[config_schema]` and every `[[groups]]` schema.
     pub fn add_plugin_spec(&mut self, spec: &PluginSpec) {
         if let Some(ref setup) = spec.setup {
@@ -1391,6 +1430,13 @@ impl SettingsCatalog {
 
     fn upsert_section(&mut self, mut incoming: SettingsSectionSpec) {
         let incoming_is_core = incoming.owner.kind == SettingOwnerKind::Core;
+        // Host owns `ui.shortcuts` and all `ui.shortcuts.*` sections; plugins cannot hijack them
+        // via `[config_schema]` `x-section` (per-plugin fields are mounted via `add_owned_field`).
+        if !incoming_is_core
+            && (incoming.id == "ui.shortcuts" || incoming.id.starts_with("ui.shortcuts."))
+        {
+            return;
+        }
         let can_write_path = |by_path: &BTreeMap<String, SettingFieldSpec>, path: &str| -> bool {
             incoming_is_core
                 || by_path
@@ -2071,6 +2117,27 @@ impl ConfigProvenance {
                 }
                 continue;
             }
+            if k == "ui" {
+                if let Some(sp_obj) = v
+                    .get("shortcuts")
+                    .and_then(|s| s.get("plugins"))
+                    .and_then(Value::as_object)
+                {
+                    if known_sections.contains("ui.shortcuts.plugins") {
+                        for (pk, pv) in sp_obj {
+                            if pv.as_object().is_some_and(Map::is_empty) {
+                                continue;
+                            }
+                            let path = format!("ui.shortcuts.plugins.{}", format_setting_segment(pk));
+                            if !known_sections.contains(path.as_str())
+                                && catalog.field(&path).is_none()
+                            {
+                                out.insert(path);
+                            }
+                        }
+                    }
+                }
+            }
             if v.is_object() {
                 if !known_top.contains(k.as_str()) {
                     out.insert(format_setting_segment(k));
@@ -2297,6 +2364,8 @@ pub fn build_settings_snapshot(params: SnapshotBuildParams<'_>) -> SettingsSnaps
         allow_restart: params.allow_restart,
         sections,
         unmodeled_sections,
+        warnings: Vec::new(),
+        inactive_shortcut_overrides: Vec::new(),
     }
 }
 

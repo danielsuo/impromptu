@@ -3,47 +3,8 @@
 import {formatNumber as m,formatValue as g} from '../core/format.js';
 const t=new Set(['neutral','accent','ok','warn','danger','info']);
 const n=new Set(['si','bytes','iec','duration','percent','rate','date']);
-const e=(t,n)=>{const e=t.getAttribute(n);return e===null||e.trim()===''?NaN:Number(e);};
-export class ImpMeter extends HTMLElement{static observedAttributes=['value','min','max','warn-at','danger-at','label','format','unit','tone','disabled','aria-invalid'];_lbl=null;_val=null;_fill=null;_wTick=null;_dTick=null;get value(){return e(this,'value');}
-set value(v){this.setAttribute('value',String(v));}
-get min(){const n=e(this,'min');return Number.isFinite(n)?n:0}
-set min(v){if(Number.isFinite(v))
-this.setAttribute('min',String(v));else this.removeAttribute('min');}
-get max(){const n=e(this,'max');return Number.isFinite(n)?n:100}
-set max(v){if(Number.isFinite(v))
-this.setAttribute('max',String(v));else this.removeAttribute('max');}
-get warnAt(){const n=e(this,'warn-at');return Number.isFinite(n)?n:undefined}
-set warnAt(v){if(v!==undefined&&Number.isFinite(v))
-this.setAttribute('warn-at',String(v));else this.removeAttribute('warn-at');}
-get dangerAt(){const n=e(this,'danger-at');return Number.isFinite(n)?n:undefined}
-set dangerAt(v){if(v!==undefined&&Number.isFinite(v))
-this.setAttribute('danger-at',String(v));else this.removeAttribute('danger-at');}
-get label(){return this.getAttribute('label')??''}
-set label(v){if(v)
-this.setAttribute('label',v);else this.removeAttribute('label');}
-get format(){const v=this.getAttribute('format');return v&&n.has(v)?v:undefined}
-set format(v){if(v&&n.has(v))
-this.setAttribute('format',v);else this.removeAttribute('format');}
-get unit(){return this.getAttribute('unit')??''}
-set unit(v){if(v)
-this.setAttribute('unit',v);else this.removeAttribute('unit');}
-get tone(){const v=this.getAttribute('tone');return v&&t.has(v)?v:undefined}
-set tone(v){if(v&&t.has(v))
-this.setAttribute('tone',v);else this.removeAttribute('tone');}
-get disabled(){return this.hasAttribute('disabled');}
-set disabled(v){this.toggleAttribute('disabled',v);}
-get status(){return this.dataset['status']??'accent'}
-connectedCallback(){for(const k of['value','min','max','warnAt','dangerAt','label','format','unit','tone','disabled']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this._fill){const r=document.createElement('div'),i=document.createElement('span'),s=document.createElement('span');r.dataset['part']='header';i.dataset['part']='label';s.dataset['part']='value';r.append(i,s);const e=document.createElement('div'),o=document.createElement('div');const t=document.createElement('span'),n=document.createElement('span');e.dataset['part']='track';o.dataset['part']='fill';t.dataset['part']='warn-tick';n.dataset['part']='danger-tick';e.setAttribute('aria-hidden','true');t.hidden=n.hidden=true;e.append(o,t,n);this.append(r,e);this._lbl=i;this._val=s;this._fill=o;this._wTick=t;this._dTick=n}
-this.setAttribute('role','meter');this._sync();}
-attributeChangedCallback(n,e,t){if(e!==t)
-this._sync();}
-_sync(){if(!this._fill||!this.isConnected)
-return;const r=this.min,s=Math.max(r,this.max),o=s-r;const l=this.value,e=Number.isFinite(l);const t=e?Math.min(s,Math.max(r,l)):r;const c=e&&o>0?(t-r)/o:0;const n=this.warnAt,i=this.dangerAt,h=this.tone;let p=h??'accent';if(!h&&e&&(n!==undefined||i!==undefined)){const e=n!==undefined&&i!==undefined&&n>i;p=e?(t<=i?'danger':t<=n?'warn':'ok'):(i!==undefined&&t>=i?'danger':n!==undefined&&t>=n?'warn':'ok');}
-const a=this.format,u=this.unit;const d=!e?'—':a==='percent'?g(c,'percent'):a?g(t,a,u?{unit: u}:undefined):u?`${m(t,{maxDecimals: 1})} ${u}`:m(t,{maxDecimals: 1});this.dataset['status']=p;this.toggleAttribute('data-empty',!e);const f=this.label;if(f)
-this.setAttribute('aria-label',f);this.setAttribute('aria-valuemin',String(r));this.setAttribute('aria-valuemax',String(s));this.setAttribute('aria-valuenow',String(t));this.setAttribute('aria-valuetext',e?d:'No data');this._lbl.textContent=f;this._val.textContent=d;this._fill.style.setProperty('--_ratio',c.toFixed(4));const v=(n,t)=>{const e=t!==undefined&&o>0&&t>r&&t<s;n.hidden=!e;if(e)
-n.style.setProperty('--_at',`${(((t-r)/o)*100).toFixed(2)}%`);};v(this._wTick,n);v(this._dTick,i);}}
-function y(){if(typeof customElements!=='undefined'&&!customElements.get('imp-meter'))
-customElements.define('imp-meter',ImpMeter);}
+const e=(t,n)=>{const e=t.getAttribute(n);return e===null||e.trim()===''?NaN:Number(e)};
+export class ImpMeter extends HTMLElement{static observedAttributes=['value','min','max','warn-at','danger-at','label','format','unit','tone','disabled','aria-invalid'];_lbl=null;_val=null;_fill=null;_wTick=null;_dTick=null;get value(){return e(this,'value')}set value(v){this.setAttribute('value',String(v))}get min(){const n=e(this,'min');return Number.isFinite(n)?n:0}set min(v){if(Number.isFinite(v))this.setAttribute('min',String(v));else this.removeAttribute('min')}get max(){const n=e(this,'max');return Number.isFinite(n)?n:100}set max(v){if(Number.isFinite(v))this.setAttribute('max',String(v));else this.removeAttribute('max')}get warnAt(){const n=e(this,'warn-at');return Number.isFinite(n)?n:undefined}set warnAt(v){if(v!==undefined&&Number.isFinite(v))this.setAttribute('warn-at',String(v));else this.removeAttribute('warn-at')}get dangerAt(){const n=e(this,'danger-at');return Number.isFinite(n)?n:undefined}set dangerAt(v){if(v!==undefined&&Number.isFinite(v))this.setAttribute('danger-at',String(v));else this.removeAttribute('danger-at')}get label(){return this.getAttribute('label')??''}set label(v){if(v)this.setAttribute('label',v);else this.removeAttribute('label')}get format(){const v=this.getAttribute('format');return v&&n.has(v)?v:undefined}set format(v){if(v&&n.has(v))this.setAttribute('format',v);else this.removeAttribute('format')}get unit(){return this.getAttribute('unit')??''}set unit(v){if(v)this.setAttribute('unit',v);else this.removeAttribute('unit')}get tone(){const v=this.getAttribute('tone');return v&&t.has(v)?v:undefined}set tone(v){if(v&&t.has(v))this.setAttribute('tone',v);else this.removeAttribute('tone')}get disabled(){return this.hasAttribute('disabled')}set disabled(v){this.toggleAttribute('disabled',v)}get status(){return this.dataset.status??'accent'}connectedCallback(){for(const k of['value','min','max','warnAt','dangerAt','label','format','unit','tone','disabled']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this._fill){const r=document.createElement('div'),i=document.createElement('span'),s=document.createElement('span');r.dataset.part='header';i.dataset.part='label';s.dataset.part='value';r.append(i,s);const e=document.createElement('div'),o=document.createElement('div');const t=document.createElement('span'),n=document.createElement('span');e.dataset.part='track';o.dataset.part='fill';t.dataset.part='warn-tick';n.dataset.part='danger-tick';e.setAttribute('aria-hidden','true');t.hidden=n.hidden=true;e.append(o,t,n);this.append(r,e);this._lbl=i;this._val=s;this._fill=o;this._wTick=t;this._dTick=n}this.setAttribute('role','meter');this._sync()}attributeChangedCallback(n,e,t){if(e!==t)this._sync()}_sync(){if(!this._fill||!this.isConnected)return;const r=this.min,s=Math.max(r,this.max),o=s-r;const l=this.value,e=Number.isFinite(l);const t=e?Math.min(s,Math.max(r,l)):r;const c=e&&o>0?(t-r)/o:0;const n=this.warnAt,i=this.dangerAt,h=this.tone;let p=h??'accent';if(!h&&e&&(n!==undefined||i!==undefined)){const e=n!==undefined&&i!==undefined&&n>i;p=e?(t<=i?'danger':t<=n?'warn':'ok'):(i!==undefined&&t>=i?'danger':n!==undefined&&t>=n?'warn':'ok')}const a=this.format,u=this.unit;const d=!e?'—':a==='percent'?g(c,'percent'):a?g(t,a,u?{unit:u}:undefined):u?`${m(t,{maxDecimals:1})} ${u}`:m(t,{maxDecimals:1});this.dataset.status=p;this.toggleAttribute('data-empty',!e);const f=this.label;if(f)this.setAttribute('aria-label',f);this.setAttribute('aria-valuemin',String(r));this.setAttribute('aria-valuemax',String(s));this.setAttribute('aria-valuenow',String(t));this.setAttribute('aria-valuetext',e?d:'No data');this._lbl.textContent=f;this._val.textContent=d;this._fill.style.setProperty('--_ratio',c.toFixed(4));const v=(n,t)=>{const e=t!==undefined&&o>0&&t>r&&t<s;n.hidden=!e;if(e)n.style.setProperty('--_at',`${(((t-r)/o)*100).toFixed(2)}%`)};v(this._wTick,n);v(this._dTick,i)}}
+function y(){if(typeof customElements!=='undefined'&&!customElements.get('imp-meter'))customElements.define('imp-meter',ImpMeter)}
 y();
 export{y as defineMeter};

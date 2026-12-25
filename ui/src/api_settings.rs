@@ -8,7 +8,6 @@ use crate::settings::{
     BUILTIN_UI_THEME_IDS, DEFAULT_UI_COLOR_SCHEME, DEFAULT_UI_THEME_ID, UI_COLOR_SCHEME_VALUES,
     UI_CONTRAST_VALUES, UI_DENSITY_VALUES,
 };
-use crate::shortcuts::{ShortcutsConfig, SHORTCUT_SCHEMA_KEYS};
 use crate::upgrade::{DevConfig, UpgradeConfig};
 use crate::{load_plugin_roots, ServerConfig, DEFAULT_STALE_AFTER_SECS, DEFAULT_STORE_POLL_MS};
 use axum::body::Bytes;
@@ -216,7 +215,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
         "ui",
         None,
         None,
-        &json!({
+        &crate::tailscale::with_tailscale_ui_schema(json!({
             "type": "object",
             "x-section": "ui",
             "x-category": "appearance",
@@ -453,77 +452,10 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "x-advanced": true
                 }
             }
-        }),
+        })),
     );
 
-    // `[ui.shortcuts]` — defaults taken directly from `ShortcutsConfig::default()`.
-    let sc_defaults = serde_json::to_value(ShortcutsConfig::default()).unwrap_or_else(|_| json!({}));
-    let mut sc_props = Map::new();
-    sc_props.insert(
-        "preset".to_string(),
-        json!({
-            "type": "string",
-            "enum": crate::shortcuts::SHORTCUT_PRESETS,
-            "default": sc_defaults.get("preset").and_then(Value::as_str).unwrap_or("minimal"),
-            "title": "Shortcut preset",
-            "description": "Default keymap preset (`minimal` binds `Mod+1..9` nav view slots, `Mod+Shift+f` Feedback, `Mod+Shift+p` Omnibox palette, and `Mod+p` Omnibox input).",
-            "x-reload": "hot"
-        }),
-    );
-    sc_props.insert(
-        "bindings".to_string(),
-        json!({
-            "type": "object",
-            "additionalProperties": { "type": "string" },
-            "default": {},
-            "title": "Shortcut bindings",
-            "description": "Command-to-chord map (e.g. `\"workbench.view.settings\" = \"Mod+,\"`, `\"layout.switch_view_1\" = \"Alt+1\"`, `\"layout.switch_view\" = \"\"` to unbind all view slots; empty string disables a binding).",
-            "x-reload": "hot"
-        }),
-    );
-    for &(key, fallback_default, desc) in SHORTCUT_SCHEMA_KEYS {
-        let def = sc_defaults
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or(fallback_default);
-        sc_props.insert(
-            key.to_string(),
-            json!({
-                "type": "string",
-                "default": def,
-                "description": desc,
-                "x-control": "chord",
-                "x-reload": "hot"
-            }),
-        );
-    }
-    sc_props.insert(
-        "custom".to_string(),
-        json!({
-            "type": "object",
-            "additionalProperties": { "type": "string" },
-            "default": {},
-            "title": "Custom shortcuts",
-            "description": "Custom command-to-chord bindings (empty string disables a binding).",
-            "x-reload": "hot",
-            "x-advanced": true
-        }),
-    );
-    catalog.add_section_schema(
-        SettingOwner::core("ui.shortcuts"),
-        "ui.shortcuts",
-        None,
-        None,
-        &json!({
-            "type": "object",
-            "x-section": "ui.shortcuts",
-            "x-category": "appearance",
-            "x-title": "Keyboard Shortcuts",
-            "x-description": "Global keyboard chords (`Mod` maps to Cmd on macOS and Ctrl elsewhere; empty string unbinds).",
-            "x-order": 20,
-            "properties": sc_props
-        }),
-    );
+    crate::mvp_shortcuts::register_shortcut_sections(&mut catalog);
 
     catalog.add_section_schema(
         SettingOwner::core("ui.feedback"),
@@ -808,6 +740,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
     for spec in plugin_specs {
         catalog.add_plugin_spec(spec);
     }
+    crate::mvp_shortcuts::register_plugin_shortcut_fields(&mut catalog, plugin_specs);
     catalog
 }
 
@@ -1235,6 +1168,7 @@ struct LoadedSettingsContext {
     user_json: Value,
     catalog: SettingsCatalog,
     provenance: ConfigProvenance,
+    shortcuts: crate::mvp_shortcuts::ShortcutSettingsContext,
 }
 
 fn load_settings_context(
@@ -1272,7 +1206,9 @@ fn load_settings_context(
         .filter(|_| exists)
         .or(paths.bundle_path.as_deref());
     let specs = collect_plugin_specs_for_settings(cfg, plugin_host, effective_cfg);
-    let catalog = build_core_settings_catalog(&specs);
+    let mut catalog = build_core_settings_catalog(&specs);
+    crate::mvp_shortcuts::register_embedded_plugin_shortcut_fields(&mut catalog, &cfg.embedded_plugin_assets);
+    let shortcuts = crate::mvp_shortcuts::ShortcutSettingsContext::load(cfg, &specs, effective_cfg);
     let provenance = build_settings_provenance(cfg, &catalog, &paths, &user_json)?;
     Ok(LoadedSettingsContext {
         paths,
@@ -1283,6 +1219,7 @@ fn load_settings_context(
         user_json,
         catalog,
         provenance,
+        shortcuts,
     })
 }
 
@@ -1293,7 +1230,7 @@ fn snapshot_from_context(
 ) -> SettingsSnapshot {
     let boot = runtime.snapshot_and_extend(&ctx.catalog, &ctx.provenance);
     let display_path = ctx.paths.user_path.as_deref().unwrap_or_else(|| Path::new(""));
-    build_settings_snapshot(SnapshotBuildParams {
+    let mut snap = build_settings_snapshot(SnapshotBuildParams {
         user_config_path: display_path,
         exists: ctx.exists,
         writable: ctx.writable,
@@ -1303,7 +1240,9 @@ fn snapshot_from_context(
         catalog: &ctx.catalog,
         provenance: &ctx.provenance,
         boot: Some(&boot),
-    })
+    });
+    crate::mvp_shortcuts::enrich_settings_snapshot(&mut snap, &ctx.shortcuts, &ctx.provenance, &ctx.user_json);
+    snap
 }
 
 /// Captures the boot-time restart baseline immediately after the UI server initializes.
@@ -1819,8 +1758,12 @@ pub(crate) async fn handle_patch_settings(
                     None,
                 )));
             };
-            let validate_with_stores = |merged: &Value| -> Result<(), SettingDiagnostic> {
-                validate_merged_settings(merged, Some(&user_path))?;
+            let written_sc = crate::mvp_shortcuts::prepare_shortcut_patch_ops(
+                &mut req.ops, &ctx.shortcuts, &ctx.catalog, &ctx.provenance, &ctx.user_json,
+            );
+            let validate_with_stores = |merged: &Value, candidate_user: &Value| -> Result<(), Vec<SettingDiagnostic>> {
+                validate_merged_settings(merged, Some(&user_path)).map_err(|d| vec![d])?;
+                crate::mvp_shortcuts::validate_settings_shortcuts(&ctx.shortcuts, &ctx.provenance, candidate_user, &written_sc)?;
                 if let Some(raw_auth_dir) = crate::settings::effective_config_auth_dir(
                     merged.get("ui"),
                     cfg.auth_dir.as_deref(),
@@ -1830,11 +1773,11 @@ pub(crate) async fn handle_patch_settings(
                         mounted_store_paths.iter().map(PathBuf::as_path),
                     )
                     .map_err(|msg| {
-                        SettingDiagnostic::new(
+                        vec![SettingDiagnostic::new(
                             "ui.auth_dir",
                             SettingsErrorCode::SettingInvalid,
                             redact_secrets(&msg),
-                        )
+                        )]
                     })?;
                 }
                 Ok(())
@@ -1875,7 +1818,7 @@ pub(crate) async fn handle_patch_settings(
                     Ok(p) => p,
                     Err(e) => return Ok(Err((e, None))),
                 };
-                build_settings_snapshot(SnapshotBuildParams {
+                let mut snap = build_settings_snapshot(SnapshotBuildParams {
                     user_config_path: &user_path,
                     exists: ctx.exists,
                     writable: ctx.writable,
@@ -1885,7 +1828,9 @@ pub(crate) async fn handle_patch_settings(
                     catalog: &ctx.catalog,
                     provenance: &candidate_prov,
                     boot: Some(&boot),
-                })
+                });
+                crate::mvp_shortcuts::enrich_settings_snapshot(&mut snap, &ctx.shortcuts, &candidate_prov, &outcome.candidate_user_config);
+                snap
             } else {
                 match load_settings_context(&cfg, &host) {
                     Ok(after) => snapshot_from_context(&cfg, &runtime, &after),
@@ -2067,7 +2012,10 @@ mod tests {
             "ui.logo_accent",
             "ui.shortcuts",
             "ui.shortcuts.preset",
+            "ui.shortcuts.chord_timeout_ms",
             "ui.shortcuts.bindings.\"workbench.view.chat\"",
+            "ui.shortcuts.plugins.views",
+            "ui.shortcuts.plugins.views.\"views.switch_slot_1\"",
         ] {
             assert!(is_browser_only_ui_setting(p), "expected browser-only: {p}");
         }

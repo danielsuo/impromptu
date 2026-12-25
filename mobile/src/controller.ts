@@ -9,8 +9,11 @@ import {
   type NormalizedServerUrl,
   type ProtocolCompatibility,
   evaluateProtocolCompatibility,
+  isTailscaleHostKind,
   normalizeServerUrl,
   resolveTailscaleHint,
+  scrubPairingSecrets,
+  scrubPairingUrl,
 } from './discovery.js';
 import {
   type DemoOpenResult,
@@ -24,12 +27,15 @@ import {
   ZoneABridgeError,
 } from './host_bridge.js';
 import {
+  DEFAULT_PAIR_TTL_MS,
   type OriginConfirmation,
   type PairErrorCode,
+  type PairingCodeKind,
   buildOriginConfirmation,
   describePairError,
   formatShortCodeInput,
   isPairErrorCode,
+  isPairingUriCandidate,
   normalizeDeviceLabel,
   normalizeShortCode,
   parsePairingUri,
@@ -120,6 +126,27 @@ export interface ZoneANotice {
   readonly message: string;
 }
 
+/** Secret-free UI metadata for an unconsumed pairing code held in memory while a Tailscale host is unreachable. */
+export interface TailscaleRetryState {
+  readonly url: NormalizedServerUrl;
+  readonly source: 'qr' | 'code';
+  readonly codeKind: PairingCodeKind;
+  readonly error: string;
+  readonly expiresAt: number;
+  readonly retrying: boolean;
+}
+
+interface HeldTailscalePairing {
+  readonly url: NormalizedServerUrl;
+  readonly source: 'qr' | 'code';
+  readonly code: string;
+  readonly codeKind: PairingCodeKind;
+  readonly expectedInstanceId: string | null;
+  readonly expiresAt: number;
+}
+
+const MAX_PAIR_TTL_MS = 3_600_000;
+
 export interface OnboardingDraft {
   readonly urlInput: string;
   readonly urlError: string | null;
@@ -132,6 +159,7 @@ export interface OnboardingDraft {
   readonly qrUriInput: string;
   readonly qrError: string | null;
   readonly probe: ProbeUiState;
+  readonly tailscaleRetry: TailscaleRetryState | null;
   readonly replacingPairingId: string | null;
   readonly busy: boolean;
 }
@@ -168,6 +196,7 @@ export interface ZoneAControllerOptions {
   readonly bridge: ZoneAHostBridge;
   readonly now?: () => number;
   readonly probeTimeoutMs?: number;
+  readonly pairTtlMs?: number;
   readonly mintId?: (existing: ReadonlySet<string>) => string;
   readonly autoOpenOnBoot?: boolean;
   readonly signal?: AbortSignal;
@@ -186,6 +215,7 @@ function emptyOnboarding(replacingPairingId: string | null = null, urlInput = ''
     qrUriInput: '',
     qrError: null,
     probe: Object.freeze({ kind: 'idle' }),
+    tailscaleRetry: null,
     replacingPairingId,
     busy: false,
   });
@@ -204,6 +234,7 @@ export class ZoneAController {
   readonly #bridge: ZoneAHostBridge;
   readonly #now: () => number;
   readonly #probeTimeoutMs: number;
+  readonly #pairTtlMs: number;
   readonly #mintId: (existing: ReadonlySet<string>) => string;
   readonly #autoOpenOnBoot: boolean;
   readonly #listeners = new Set<(state: ZoneAState) => void>();
@@ -230,6 +261,10 @@ export class ZoneAController {
   #uiBundle: UiBundleStatus | null = null;
   #uiBundleBusy = false;
   #notice: ZoneANotice | null = null;
+  // Transient in-memory pairing code held only during Tailscale-unreachable retry (never persisted or exposed in state).
+  #heldPairing: HeldTailscalePairing | null = null;
+  #heldPairingTimer: ReturnType<typeof setTimeout> | null = null;
+  #heldPairingGen = 0;
   #probeGen = 0;
   #openGen = 0;
   #disposed = false;
@@ -238,6 +273,10 @@ export class ZoneAController {
     this.#bridge = opts.bridge;
     this.#now = opts.now ?? Date.now;
     this.#probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.#pairTtlMs =
+      opts.pairTtlMs !== undefined && Number.isFinite(opts.pairTtlMs) && opts.pairTtlMs > 0
+        ? Math.max(1, Math.min(Math.trunc(opts.pairTtlMs), MAX_PAIR_TTL_MS))
+        : DEFAULT_PAIR_TTL_MS;
     this.#mintId = opts.mintId ?? mintPairingId;
     this.#autoOpenOnBoot = opts.autoOpenOnBoot ?? true;
     this.#unsubscribeBridge = this.#bridge.onEvent(
@@ -250,6 +289,7 @@ export class ZoneAController {
   }
 
   get state(): ZoneAState {
+    this.#expireHeldPairing(false);
     const statusObj: Record<string, InstanceStatus> = {};
     for (const inst of this.#registry.instances) {
       statusObj[inst.pairing_id] = this.#computeStatus(inst);
@@ -285,8 +325,82 @@ export class ZoneAController {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#clearHeldPairing();
+    this.#pendingConfirmation = null;
     this.#unsubscribeBridge();
     this.#listeners.clear();
+  }
+
+  #clearHeldPairingTimer(): void {
+    if (this.#heldPairingTimer !== null) {
+      clearTimeout(this.#heldPairingTimer);
+      this.#heldPairingTimer = null;
+    }
+  }
+
+  #clearHeldPairing(): void {
+    this.#clearHeldPairingTimer();
+    this.#heldPairing = null;
+    this.#heldPairingGen += 1;
+  }
+
+  #discardHeldPairing(): void {
+    const hadRetry = this.#onboarding.tailscaleRetry !== null;
+    const wasProbing = this.#onboarding.probe.kind === 'probing';
+    this.#clearHeldPairing();
+    if (hadRetry || wasProbing) {
+      this.#probeGen += 1;
+    }
+    if (hadRetry) {
+      this.#patchOnboarding({
+        tailscaleRetry: null,
+        codeInput: '',
+        qrUriInput: '',
+        ...(wasProbing ? { probe: Object.freeze({ kind: 'idle' }), busy: false } : {}),
+      });
+    } else if (wasProbing) {
+      this.#patchOnboarding({ probe: Object.freeze({ kind: 'idle' }), busy: false });
+    }
+  }
+
+  #scheduleHeldPairingExpiry(delayMs: number): void {
+    this.#clearHeldPairingTimer();
+    if (this.#disposed) return;
+    const waitMs = Math.max(1, Math.min(Math.ceil(delayMs), MAX_PAIR_TTL_MS));
+    this.#heldPairingTimer = setTimeout(() => {
+      this.#heldPairingTimer = null;
+      if (this.#disposed || !this.#heldPairing) return;
+      const remaining = this.#heldPairing.expiresAt - this.#now();
+      if (remaining <= 0) {
+        this.#expireHeldPairing(true);
+      } else {
+        this.#scheduleHeldPairingExpiry(remaining);
+      }
+    }, waitMs);
+  }
+
+  #expireHeldPairing(emit: boolean): boolean {
+    if (!this.#heldPairing || this.#now() < this.#heldPairing.expiresAt) return false;
+    const wasProbing = this.#onboarding.probe.kind === 'probing';
+    this.#clearHeldPairing();
+    this.#probeGen += 1;
+    this.#patchOnboarding({
+      codeInput: '',
+      qrUriInput: '',
+      tailscaleRetry: null,
+      pairErrorCode: 'code_expired',
+      pairErrorMessage: describePairError('code_expired'),
+      busy: false,
+      ...(wasProbing ? { probe: Object.freeze({ kind: 'idle' }) } : {}),
+    });
+    if (emit) this.#emit();
+    return true;
+  }
+
+  /** Scrub an expired in-memory Tailscale-retry pairing code (for example after resuming from sleep). */
+  expireHeldPairingIfNeeded(): boolean {
+    if (this.#disposed) return false;
+    return this.#expireHeldPairing(true);
   }
 
   #emit(): void {
@@ -476,6 +590,7 @@ export class ZoneAController {
   }
 
   showSwitcher(): void {
+    this.#discardHeldPairing();
     this.#pendingConfirmation = null;
     this.#statusCard = null;
     this.#view = this.#registry.instances.length > 0 ? 'switcher' : 'onboarding';
@@ -483,6 +598,7 @@ export class ZoneAController {
   }
 
   showAddServer(opts: { readonly replacingPairingId?: string; readonly url?: string } = {}): void {
+    this.#clearHeldPairing();
     this.#probeGen += 1;
     this.#pendingConfirmation = null;
     this.#statusCard = null;
@@ -495,6 +611,7 @@ export class ZoneAController {
   }
 
   showSettings(): void {
+    this.#discardHeldPairing();
     this.#pendingConfirmation = null;
     this.#view = 'settings';
     this.#emit();
@@ -519,8 +636,20 @@ export class ZoneAController {
     const trimmed = raw.trim();
     let hint: string | null = null;
     if (trimmed) {
-      const norm = normalizeServerUrl(trimmed);
-      hint = norm.ok ? norm.value.tailscaleHint : (norm.tailscaleHint ?? null);
+      if (isPairingUriCandidate(trimmed)) {
+        const parsed = parsePairingUri(trimmed);
+        hint = parsed.ok ? parsed.value.url.tailscaleHint : (parsed.tailscaleHint ?? null);
+      } else {
+        const norm = normalizeServerUrl(trimmed);
+        hint = norm.ok ? norm.value.tailscaleHint : (norm.tailscaleHint ?? null);
+      }
+    }
+    const changed = raw !== this.#onboarding.urlInput;
+    const hadHeld = this.#heldPairing !== null || this.#onboarding.tailscaleRetry !== null;
+    const wasProbing = this.#onboarding.probe.kind === 'probing';
+    if (changed && (hadHeld || wasProbing)) {
+      this.#clearHeldPairing();
+      this.#probeGen += 1;
     }
     this.#patchOnboarding({
       urlInput: raw,
@@ -529,16 +658,32 @@ export class ZoneAController {
       pairErrorCode: null,
       pairErrorMessage: null,
       probe: Object.freeze({ kind: 'idle' }),
+      ...(changed && hadHeld ? { tailscaleRetry: null, codeInput: '', qrUriInput: '', busy: false } : {}),
+      ...(changed && !hadHeld && wasProbing ? { busy: false } : {}),
     });
     this.#emit();
   }
 
   setCodeInput(raw: string): void {
+    const hadHeld = this.#heldPairing !== null || this.#onboarding.tailscaleRetry !== null;
+    const wasProbing = this.#onboarding.probe.kind === 'probing';
+    if (hadHeld) {
+      this.#clearHeldPairing();
+      this.#probeGen += 1;
+    }
     this.#patchOnboarding({
       codeInput: formatShortCodeInput(raw),
       codeError: null,
       pairErrorCode: null,
       pairErrorMessage: null,
+      ...(hadHeld
+        ? {
+            tailscaleRetry: null,
+            qrUriInput: '',
+            busy: false,
+            ...(wasProbing ? { probe: Object.freeze({ kind: 'idle' }) } : {}),
+          }
+        : {}),
     });
     this.#emit();
   }
@@ -553,23 +698,45 @@ export class ZoneAController {
     this.#emit();
   }
 
-  /** Normalize and probe the server URL via `server.probe` (§2.4, §3.1). */
+  /** Normalize and probe the server URL via `server.probe` (or route a pasted pairing link without camera access). */
   async probeUrl(rawOverride?: string): Promise<ProbeUiState> {
     const raw = rawOverride ?? this.#onboarding.urlInput;
+    if (isPairingUriCandidate(raw)) {
+      this.#patchOnboarding({ urlInput: scrubPairingUrl(raw), urlError: null });
+      await this.handlePairingUri(raw);
+      return this.#onboarding.probe;
+    }
+    this.#clearHeldPairing();
     const norm = normalizeServerUrl(raw);
     if (!norm.ok) {
+      this.#probeGen += 1;
       this.#patchOnboarding({
-        urlInput: raw,
-        urlError: norm.error,
+        urlInput: scrubPairingUrl(raw),
+        urlError: scrubPairingSecrets(norm.error),
         tailscaleHint: norm.tailscaleHint ?? null,
         probe: Object.freeze({ kind: 'idle' }),
+        tailscaleRetry: null,
+        busy: false,
       });
       this.#emit();
       return this.#onboarding.probe;
     }
 
+    const { probe, stale } = await this.#runProbe(norm.value, [], false);
+    if (!stale) this.#emit();
+    return probe;
+  }
+
+  async #runProbe(
+    url: NormalizedServerUrl,
+    extraSecrets: readonly string[],
+    preserveRetry: boolean,
+  ): Promise<{ readonly probe: ProbeUiState; readonly stale: boolean }> {
     const gen = ++this.#probeGen;
-    const url = norm.value;
+    const activeRetry =
+      preserveRetry && this.#onboarding.tailscaleRetry
+        ? Object.freeze({ ...this.#onboarding.tailscaleRetry, retrying: true })
+        : null;
     this.#patchOnboarding({
       urlInput: url.baseUrl,
       urlError: null,
@@ -577,6 +744,7 @@ export class ZoneAController {
       pairErrorCode: null,
       pairErrorMessage: null,
       probe: Object.freeze({ kind: 'probing', url }),
+      tailscaleRetry: activeRetry,
       busy: true,
     });
     this.#emit();
@@ -588,7 +756,9 @@ export class ZoneAController {
         baseUrl: url.baseUrl,
         timeoutMs: this.#probeTimeoutMs,
       });
-      if (gen !== this.#probeGen) return this.#onboarding.probe;
+      if (this.#disposed || gen !== this.#probeGen) {
+        return { probe: this.#onboarding.probe, stale: true };
+      }
       if (res.status === 'ok') {
         const compatibility = evaluateProtocolCompatibility(res.handshake);
         const dup = findDuplicatePairing(this.#registry, url.baseUrl, res.handshake.instance_id);
@@ -606,7 +776,7 @@ export class ZoneAController {
           kind: 'sso_required',
           url,
           httpStatus: res.httpStatus,
-          ...(res.location !== undefined ? { location: res.location } : {}),
+          ...(res.location !== undefined ? { location: scrubPairingSecrets(res.location, extraSecrets) } : {}),
         });
       } else if (res.status === 'legacy') {
         nextProbe = Object.freeze({ kind: 'legacy', url, httpStatus: res.httpStatus });
@@ -615,28 +785,121 @@ export class ZoneAController {
         nextProbe = Object.freeze({
           kind: 'unreachable',
           url,
-          error: res.error,
+          error: scrubPairingSecrets(res.error, extraSecrets),
           tlsFailed: res.tlsFailed === true,
         });
       }
     } catch (err) {
-      if (gen !== this.#probeGen) return this.#onboarding.probe;
+      if (this.#disposed || gen !== this.#probeGen) {
+        return { probe: this.#onboarding.probe, stale: true };
+      }
       hint = resolveTailscaleHint(url, true);
+      const rawErr = err instanceof Error ? err.message : 'Discovery probe failed.';
       nextProbe = Object.freeze({
         kind: 'unreachable',
         url,
-        error: err instanceof Error ? err.message : 'Discovery probe failed.',
+        error: scrubPairingSecrets(rawErr, extraSecrets),
         tlsFailed: false,
       });
     }
 
     this.#patchOnboarding({ probe: nextProbe, tailscaleHint: hint, busy: false });
+    return { probe: nextProbe, stale: false };
+  }
+
+  async #probeForPairing(candidate: HeldTailscalePairing, isRetry: boolean): Promise<boolean> {
+    if (!isRetry) {
+      this.#clearHeldPairing();
+    }
+    const heldGen = this.#heldPairingGen;
+    const { probe, stale } = await this.#runProbe(candidate.url, [candidate.code], isRetry);
+    if (this.#disposed || stale || heldGen !== this.#heldPairingGen) return false;
+
+    const remaining = candidate.expiresAt - this.#now();
+    if (remaining <= 0) {
+      this.#clearHeldPairing();
+      this.#patchOnboarding({
+        codeInput: '',
+        qrUriInput: '',
+        tailscaleRetry: null,
+        pairErrorCode: 'code_expired',
+        pairErrorMessage: describePairError('code_expired'),
+        busy: false,
+      });
+      this.#emit();
+      return false;
+    }
+
+    if (probe.kind === 'verified') {
+      this.#clearHeldPairing();
+      this.#patchOnboarding({ tailscaleRetry: null });
+      return this.#enterOriginConfirmation({
+        probe,
+        source: candidate.source,
+        code: candidate.code,
+        codeKind: candidate.codeKind,
+        expectedInstanceId: candidate.expectedInstanceId,
+      });
+    }
+
+    if (probe.kind === 'unreachable' && !probe.tlsFailed && isTailscaleHostKind(probe.url.hostKind)) {
+      this.#heldPairing = Object.freeze(candidate);
+      this.#scheduleHeldPairingExpiry(remaining);
+      this.#patchOnboarding({
+        codeInput: '',
+        qrUriInput: '',
+        tailscaleRetry: Object.freeze({
+          url: probe.url,
+          source: candidate.source,
+          codeKind: candidate.codeKind,
+          error: probe.error,
+          expiresAt: candidate.expiresAt,
+          retrying: false,
+        }),
+      });
+      this.#emit();
+      return false;
+    }
+
+    this.#clearHeldPairing();
+    this.#patchOnboarding({ tailscaleRetry: null });
     this.#emit();
-    return nextProbe;
+    return false;
+  }
+
+  /** Retry discovery for an unconsumed pairing code held in memory after a Tailscale-unreachable failure. */
+  async retryTailscalePairing(): Promise<boolean> {
+    if (this.#disposed) return false;
+    if (this.#expireHeldPairing(true)) return false;
+    const held = this.#heldPairing;
+    if (!held || this.#onboarding.busy || this.#onboarding.tailscaleRetry?.retrying) return false;
+    return this.#probeForPairing(held, true);
+  }
+
+  /** Cancel a pending Tailscale-unreachable retry and immediately wipe the held pairing code from memory. */
+  cancelTailscaleRetry(): void {
+    if (!this.#heldPairing && !this.#onboarding.tailscaleRetry) return;
+    this.#clearHeldPairing();
+    this.#probeGen += 1;
+    this.#patchOnboarding({
+      codeInput: '',
+      qrUriInput: '',
+      tailscaleRetry: null,
+      probe: Object.freeze({ kind: 'idle' }),
+      pairErrorCode: null,
+      pairErrorMessage: null,
+      busy: false,
+    });
+    this.#emit();
   }
 
   /** Validate URL + 8-char Crockford code and pause on mandatory origin confirmation. */
   async prepareCodePairing(): Promise<boolean> {
+    if (!this.#onboarding.codeInput.trim() && isPairingUriCandidate(this.#onboarding.urlInput)) {
+      const rawLink = this.#onboarding.urlInput;
+      this.#patchOnboarding({ urlInput: scrubPairingUrl(rawLink), urlError: null });
+      return this.handlePairingUri(rawLink);
+    }
     const canonical = normalizeShortCode(this.#onboarding.codeInput);
     if (!canonical) {
       this.#patchOnboarding({
@@ -650,19 +913,46 @@ export class ZoneAController {
     const formatted = `${canonical.slice(0, 4)}-${canonical.slice(4)}`;
     this.#patchOnboarding({ codeInput: formatted, codeError: null });
 
-    const probe =
-      this.#onboarding.probe.kind === 'verified'
-        ? this.#onboarding.probe
-        : await this.probeUrl();
-    if (probe.kind !== 'verified') return false;
+    if (this.#onboarding.probe.kind === 'verified') {
+      this.#clearHeldPairing();
+      this.#patchOnboarding({ tailscaleRetry: null });
+      return this.#enterOriginConfirmation({
+        probe: this.#onboarding.probe,
+        source: 'code',
+        code: formatted,
+        codeKind: 'short_code',
+        expectedInstanceId: null,
+      });
+    }
 
-    return this.#enterOriginConfirmation({
-      probe,
-      source: 'code',
-      code: formatted,
-      codeKind: 'short_code',
-      expectedInstanceId: null,
-    });
+    const rawUrl = this.#onboarding.urlInput;
+    const norm = normalizeServerUrl(rawUrl);
+    if (!norm.ok) {
+      this.#clearHeldPairing();
+      this.#probeGen += 1;
+      this.#patchOnboarding({
+        urlInput: scrubPairingUrl(rawUrl),
+        urlError: scrubPairingSecrets(norm.error, [formatted]),
+        tailscaleHint: norm.tailscaleHint ?? null,
+        probe: Object.freeze({ kind: 'idle' }),
+        tailscaleRetry: null,
+        busy: false,
+      });
+      this.#emit();
+      return false;
+    }
+
+    return this.#probeForPairing(
+      {
+        url: norm.value,
+        source: 'code',
+        code: formatted,
+        codeKind: 'short_code',
+        expectedInstanceId: null,
+        expiresAt: this.#now() + this.#pairTtlMs,
+      },
+      false,
+    );
   }
 
   /** Trigger native QR scan and pause on mandatory origin confirmation (never auto-exchanges). */
@@ -676,7 +966,7 @@ export class ZoneAController {
     } catch (err) {
       this.#patchOnboarding({
         busy: false,
-        qrError: err instanceof Error ? err.message : 'QR scanner is unavailable.',
+        qrError: scrubPairingSecrets(err instanceof Error ? err.message : 'QR scanner is unavailable.'),
       });
       this.#emit();
       return false;
@@ -689,16 +979,21 @@ export class ZoneAController {
     return this.handlePairingUri(uri);
   }
 
-  /** Parse an `impromptu://pair?v=1&...` URI, probe, and gate on origin confirmation. */
+  /** Parse an `impromptu://pair?v=1&...` or `https://.../pair#code=...` link, probe, and gate on origin confirmation. */
   async handlePairingUri(rawUri: string): Promise<boolean> {
     this.#pendingConfirmation = null;
+    this.#clearHeldPairing();
+    this.#probeGen += 1;
     this.#view = 'onboarding';
     const parsed = parsePairingUri(rawUri);
     if (!parsed.ok) {
       this.#patchOnboarding({
-        qrUriInput: rawUri,
-        qrError: parsed.error,
+        qrUriInput: scrubPairingUrl(rawUri),
+        qrError: scrubPairingSecrets(parsed.error),
         tailscaleHint: parsed.tailscaleHint ?? this.#onboarding.tailscaleHint,
+        tailscaleRetry: null,
+        busy: false,
+        ...(this.#onboarding.probe.kind === 'probing' ? { probe: Object.freeze({ kind: 'idle' }) } : {}),
       });
       this.#emit();
       return false;
@@ -713,17 +1008,19 @@ export class ZoneAController {
       pairErrorMessage: null,
       urlInput: parsed.value.url.baseUrl,
       tailscaleHint: parsed.value.url.tailscaleHint,
+      tailscaleRetry: null,
     });
-    const probe = await this.probeUrl(parsed.value.url.baseUrl);
-    if (probe.kind !== 'verified') return false;
-
-    return this.#enterOriginConfirmation({
-      probe,
-      source: 'qr',
-      code: parsed.value.code,
-      codeKind: parsed.value.codeKind,
-      expectedInstanceId: parsed.value.expectedInstanceId,
-    });
+    return this.#probeForPairing(
+      {
+        url: parsed.value.url,
+        source: 'qr',
+        code: parsed.value.code,
+        codeKind: parsed.value.codeKind,
+        expectedInstanceId: parsed.value.expectedInstanceId,
+        expiresAt: this.#now() + this.#pairTtlMs,
+      },
+      false,
+    );
   }
 
   #enterOriginConfirmation(args: {
@@ -792,6 +1089,7 @@ export class ZoneAController {
   }
 
   cancelOriginConfirmation(): void {
+    this.#clearHeldPairing();
     this.#pendingConfirmation = null;
     this.#view = 'onboarding';
     this.#emit();
@@ -851,6 +1149,7 @@ export class ZoneAController {
       const next = upsertInstance(this.#registry, saved, { makeActive: true });
       await this.#persistRegistry(next);
       this.#statuses.set(pairingId, 'Online');
+      this.#clearHeldPairing();
       this.#pendingConfirmation = null;
       this.#onboarding = emptyOnboarding();
 
@@ -862,7 +1161,7 @@ export class ZoneAController {
         err instanceof ZoneABridgeError && isPairErrorCode(err.code) ? err.code : 'network_error';
       const message =
         err instanceof ZoneABridgeError && !isPairErrorCode(err.code)
-          ? err.message
+          ? scrubPairingSecrets(err.message, [pending.code])
           : describePairError(code);
       this.#pendingConfirmation = null;
       this.#patchOnboarding({ busy: false, pairErrorCode: code, pairErrorMessage: message });
@@ -1323,10 +1622,16 @@ export class ZoneAController {
   }): Promise<boolean> {
     const clean = args.summary.trim();
     if (!clean) return false;
+    const secrets: string[] = [];
+    if (this.#heldPairing?.code) secrets.push(this.#heldPairing.code);
+    if (this.#pendingConfirmation?.code) secrets.push(this.#pendingConfirmation.code);
+    if (normalizeShortCode(this.#onboarding.codeInput) !== null) {
+      secrets.push(this.#onboarding.codeInput);
+    }
     const res = await this.#bridge.reportIssue({
       ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
-      ...(args.baseUrl !== undefined ? { baseUrl: args.baseUrl } : {}),
-      summary: clean,
+      ...(args.baseUrl !== undefined ? { baseUrl: scrubPairingUrl(args.baseUrl) } : {}),
+      summary: scrubPairingSecrets(clean, secrets),
     });
     this.#notice = res.submitted
       ? { tone: 'success', message: 'Report submitted.' }
@@ -1353,7 +1658,12 @@ export class ZoneAController {
         if (this.#view !== 'confirm_origin') {
           if (this.#registry.instances.length === 0) {
             this.#view = 'onboarding';
-          } else if (this.#view === 'onboarding' && this.#onboarding.probe.kind === 'idle' && !this.#onboarding.urlInput) {
+          } else if (
+            this.#view === 'onboarding' &&
+            this.#onboarding.probe.kind === 'idle' &&
+            !this.#onboarding.urlInput &&
+            !this.#onboarding.tailscaleRetry
+          ) {
             this.#view = 'switcher';
           }
         }
@@ -1422,6 +1732,7 @@ export class ZoneAController {
       const res = await this.#bridge.openDemo();
       if (this.#disposed) return res;
       if (res.state === 'opened') {
+        this.#discardHeldPairing();
         this.#pendingConfirmation = null;
         this.#demoSession = Object.freeze({
           active: true,

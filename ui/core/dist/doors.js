@@ -2,54 +2,30 @@
 // @generated
 import {computed as e} from './reactive.js';
 export class DoorError extends Error{code;constructor(e,t){super(t);this.name='DoorError';this.code=e}}
-const i=120_000;
+const i=120000;
 const l=50;
 const c=32;
 const h=600;
 const b=4;
 const g=Object.freeze;
-const d=g({capabilities: g(['ui.read','ui.navigate','ui.select','ui.layout','ui.clipboard','state.read','state.write','plugin.action','agent.spawn','shell']),reads: g(['*']),writes: g(['*'])});
+const d=g({capabilities:g(['ui.read','ui.navigate','ui.select','ui.layout','ui.clipboard','state.read','state.write','plugin.action','agent.spawn','shell']),reads:g(['*']),writes:g(['*'])});
 const m=(s,n)=>s.replace(/[\x00-\x1f\x7f]/g,' ').trim().slice(0,n);
-function w(){let p=null;let[v,d]=[Promise.resolve(),0];return{seal(h){if(p)
-throw new DoorError('E_CONFIRM_SEALED','Sealed');if(typeof h!=='function')
-throw new TypeError('Expected function');p=h},isSealed: ()=>p!==null,async request(l,c,h=i){if(!p||l.caller.tainted||c.aborted||d>b)
-return false;const e=l.details?.map((d)=>g({key: m(d.key,64),value: m(d.value,256)}));const o=g({commandId: m(l.commandId,128),title: m(l.title,160),summary: m(l.summary,512),...(l.target!==undefined?{target: m(l.target,256)}:{}),actionLabel: m(l.actionLabel,24)||'Confirm',tone: l.tone==='danger'?'danger':'warn',capabilities: g([...l.capabilities]),...(e?{details: g(e)}:{}),caller: g({source: l.caller.source,actorLabel: m(l.caller.actorLabel,96)||l.caller.source,paneId: l.caller.paneId,tainted: false})});const u=v;d++;let i;const f=new Promise((r)=>{i=r});v=u.then(()=>f);const s=new AbortController();const r=()=>s.abort(c.reason);c.addEventListener('abort',r,{once: true});let t;let n;const a=new Promise((e)=>{n=()=>e(false);s.signal.addEventListener('abort',n,{once: true});});try{const n=await Promise.race([u.then(()=>true),a]);if(!n||s.signal.aborted)
-return false;const r=Promise.resolve().then(()=>p(o,s.signal)).catch(()=>false);const e=[r,a];if(h>0&&Number.isFinite(h)){e.push(new Promise((_,e)=>{t=setTimeout(()=>{e(new DoorError('E_CONFIRM_TIMEOUT',o.commandId));s.abort();},h);}));}
-const i=await Promise.race(e);return!c.aborted&&i===true}finally{d--;clearTimeout(t);s.signal.removeEventListener('abort',n);c.removeEventListener('abort',r);i();}}}}
+function w(){let p=null;let[v,d]=[Promise.resolve(),0];return{seal(h){if(p)throw new DoorError('E_CONFIRM_SEALED','Sealed');if(typeof h!=='function')throw new TypeError('Expected function');p=h},isSealed:()=>p!==null,async request(l,c,h=i){if(!p||l.caller.tainted||c.aborted||d>b)return false;const e=l.details?.map(d=>g({key:m(d.key,64),value:m(d.value,256)}));const o=g({commandId:m(l.commandId,128),title:m(l.title,160),summary:m(l.summary,512),...(l.target!==undefined?{target:m(l.target,256)}:{}),actionLabel:m(l.actionLabel,24)||'Confirm',tone:l.tone==='danger'?'danger':'warn',capabilities:g([...l.capabilities]),...(e?{details:g(e)}:{}),caller:g({source:l.caller.source,actorLabel:m(l.caller.actorLabel,96)||l.caller.source,paneId:l.caller.paneId,tainted:false})});const u=v;d++;let i;const f=new Promise(r=>{i=r});v=u.then(()=>f);const s=new AbortController();const r=()=>s.abort(c.reason);c.addEventListener('abort',r,{once:true});let t;let n;const a=new Promise(e=>{n=()=>e(false);s.signal.addEventListener('abort',n,{once:true})});try{const n=await Promise.race([u.then(()=>true),a]);if(!n||s.signal.aborted)return false;const r=Promise.resolve().then(()=>p(o,s.signal)).catch(()=>false);const e=[r,a];if(h>0&&Number.isFinite(h)){e.push(new Promise((_,e)=>{t=setTimeout(()=>{e(new DoorError('E_CONFIRM_TIMEOUT',o.commandId));s.abort()},h)}))}const i=await Promise.race(e);return!c.aborted&&i===true}finally{d--;clearTimeout(t);s.signal.removeEventListener('abort',n);c.removeEventListener('abort',r);i()}}}}
 const t=w();
-const v=(h)=>t.seal(h);
+const v=h=>t.seal(h);
 const k=()=>t.isSealed();
 const x=(i,s,e)=>t.request(i,s,e);
-const p=(s)=>s==='webmcp'||s==='server';
-const s=(c)=>c==='ui.read'||c==='state.read'||c.startsWith('state.read:');
-function y(m){if(!m.tainted)
-return m;return g({capabilities: g(m.capabilities.filter(s)),...(m.reads?{reads: g([...m.reads])}:{}),tainted: true});}
-const r=(s,e)=>Boolean(s&&e?.some((p)=>p==='*'||p===s||(p.endsWith(':*')&&s.startsWith(p.slice(0,-1)))));
-const o=(e,b,s)=>e.some((c)=>c===`${b}:${s}`||(c.startsWith(`${b}:`)&&c.endsWith(':*')&&s.startsWith(c.slice(b.length+1,-1))));
+const p=s=>s==='webmcp'||s==='server';
+const s=c=>c==='ui.read'||c==='state.read'||c.startsWith('state.read:');
+function y(m){if(!m.tainted)return m;return g({capabilities:g(m.capabilities.filter(s)),...(m.reads?{reads:g([...m.reads])}:{}),tainted:true})}
+const r=(s,e)=>Boolean(s&&e?.some(p=>p==='*'||p===s||(p.endsWith(':*')&&s.startsWith(p.slice(0,-1)))));
+const o=(e,b,s)=>e.some(c=>c===`${b}:${s}`||(c.startsWith(`${b}:`)&&c.endsWith(':*')&&s.startsWith(c.slice(b.length+1,-1))));
 const n=(e,b,s)=>e.includes(b)||o(e,b,s);
-const u=(t,m)=>{const e=y(m);return n(e.capabilities,'state.read',t)&&r(t,e.reads);};
+const u=(t,m)=>{const e=y(m);return n(e.capabilities,'state.read',t)&&r(t,e.reads)};
 const a=(e,m)=>!m.tainted&&n(m.capabilities,'state.write',e)&&r(e,m.writes);
-export function can(t,m){if(!m)
-return false;const e=y(m);const i=t.indexOf(':');if(i<0){if((t==='state.read'&&!e.reads?.length)||(t==='state.write'&&!e.writes?.length))
-return false;return e.capabilities.includes(t);}
-const[b,s]=[t.slice(0,i),t.slice(i+1)];if(!s)
-return false;if(b==='state.read')
-return u(s,e);if(b==='state.write')
-return a(s,e);return b==='plugin.action'&&n(e.capabilities,b,s);}
-function j(a={}){const[u,f]=[Math.max(1,a.humanLimit??l),Math.max(1,a.agentBatchLimit??c)];let[r,i]=[[],[]];const n=new Map();const s=(x)=>{const e=x.e.expectedVersion;const n=x.v??e?.version;const t=e?a.getVersion?.(e.key):undefined;if(e&&t!==undefined&&t!==n)
-throw new DoorError('E_VERSION_CONFLICT',e.key);};const e=async(e,n,f,t)=>{for(let i=e.length-1;i>=0;i--){const x=e[i];if((!f?.source||x.e.source===f.source)&&(!f?.scopeId||x.s===f.scopeId)&&(!t||x.e.redo)){s(x);e.splice(i,1);await(t?x.e.redo():x.e.undo());if(t||x.e.redo){const e=x.e.expectedVersion?a.getVersion?.(x.e.expectedVersion.key):undefined;n.push({e: x.e,...(x.s?{s: x.s}:{}),...(e!==undefined?{v: e}:{})});}
-return x.e}}
-return null};const t=(p)=>{r=r.filter((x)=>!p(x));i=i.filter((x)=>!p(x));for(const[k,a]of n){const r=a.filter((x)=>!p(x));if(r.length)
-n.set(k,r);else n.delete(k);}};const o=(e,a)=>({batchId: e,source: a[0].e.source,timestamp: a[a.length-1].e.timestamp,entries: a.map((x)=>x.e)});return{push(e,o={}){const x={e,...(o.scopeId?{s: o.scopeId}:{}),...(o.coalesceKey?{k: o.coalesceKey}:{})};if(p(e.source)){const t=e.batchId||e.id;const a=n.get(t)??[];n.delete(t);if(!a.length&&n.size>=f)
-n.delete(n.keys().next().value);a.push(x);n.set(t,a);return}
-i=[];const t=r[r.length-1];if(t&&o.coalesceKey&&t.k===o.coalesceKey&&t.s===o.scopeId&&t.e.source===e.source&&t.e.commandId===e.commandId&&e.timestamp-t.e.timestamp<=(o.coalesceWindowMs??h)){t.e={...e,id: t.e.id,undo: t.e.undo};delete t.v}else if(r.push(x)>u)
-r.shift();},undo: (f)=>e(r,i,f,false),redo: (f)=>e(i,r,f,true),async undoAgentBatch(e=Array.from(n.keys()).pop()){const a=e?n.get(e):undefined;if(!e||!a?.length)
-return null;const t=new Set();for(let i=a.length-1;i>=0;i--){const e=a[i].e.expectedVersion?.key;if(e&&!t.has(e)){t.add(e);s(a[i]);}}
-n.delete(e);for(let i=a.length-1;i>=0;i--)
-await a[i].e.undo();return o(e,a);},humanEntries: ()=>r.map((x)=>x.e),redoEntries: ()=>i.map((x)=>x.e),agentBatches: ()=>Array.from(n,([e,a])=>o(e,a)),pruneScope: (e)=>t((x)=>x.s===e),pruneEntity: (e)=>t((x)=>x.e.expectedVersion?.key===e),clear(){r=[];i=[];n.clear();}}}
+export function can(t,m){if(!m)return false;const e=y(m);const i=t.indexOf(':');if(i<0){if((t==='state.read'&&!e.reads?.length)||(t==='state.write'&&!e.writes?.length))return false;return e.capabilities.includes(t)}const[b,s]=[t.slice(0,i),t.slice(i+1)];if(!s)return false;if(b==='state.read')return u(s,e);if(b==='state.write')return a(s,e);return b==='plugin.action'&&n(e.capabilities,b,s)}
+function j(a={}){const[u,f]=[Math.max(1,a.humanLimit??l),Math.max(1,a.agentBatchLimit??c)];let[r,i]=[[],[]];const n=new Map();const s=x=>{const e=x.e.expectedVersion;const n=x.v??e?.version;const t=e?a.getVersion?.(e.key):undefined;if(e&&t!==undefined&&t!==n)throw new DoorError('E_VERSION_CONFLICT',e.key)};const e=async(e,n,f,t)=>{for(let i=e.length-1;i>=0;i--){const x=e[i];if((!f?.source||x.e.source===f.source)&&(!f?.scopeId||x.s===f.scopeId)&&(!t||x.e.redo)){s(x);e.splice(i,1);await(t?x.e.redo():x.e.undo());if(t||x.e.redo){const e=x.e.expectedVersion?a.getVersion?.(x.e.expectedVersion.key):undefined;n.push({e:x.e,...(x.s?{s:x.s}:{}),...(e!==undefined?{v:e}:{})})}return x.e}}return null};const t=p=>{r=r.filter(x=>!p(x));i=i.filter(x=>!p(x));for(const[k,a]of n){const r=a.filter(x=>!p(x));if(r.length)n.set(k,r);else n.delete(k)}};const o=(e,a)=>({batchId:e,source:a[0].e.source,timestamp:a[a.length-1].e.timestamp,entries:a.map(x=>x.e)});return{push(e,o={}){const x={e,...(o.scopeId?{s:o.scopeId}:{}),...(o.coalesceKey?{k:o.coalesceKey}:{})};if(p(e.source)){const t=e.batchId||e.id;const a=n.get(t)??[];n.delete(t);if(!a.length&&n.size>=f)n.delete(n.keys().next().value);a.push(x);n.set(t,a);return}i=[];const t=r[r.length-1];if(t&&o.coalesceKey&&t.k===o.coalesceKey&&t.s===o.scopeId&&t.e.source===e.source&&t.e.commandId===e.commandId&&e.timestamp-t.e.timestamp<=(o.coalesceWindowMs??h)){t.e={...e,id:t.e.id,undo:t.e.undo};delete t.v}else if(r.push(x)>u)r.shift()},undo:f=>e(r,i,f,false),redo:f=>e(i,r,f,true),async undoAgentBatch(e=Array.from(n.keys()).pop()){const a=e?n.get(e):undefined;if(!e||!a?.length)return null;const t=new Set();for(let i=a.length-1;i>=0;i--){const e=a[i].e.expectedVersion?.key;if(e&&!t.has(e)){t.add(e);s(a[i])}}n.delete(e);for(let i=a.length-1;i>=0;i--)await a[i].e.undo();return o(e,a)},humanEntries:()=>r.map(x=>x.e),redoEntries:()=>i.map(x=>x.e),agentBatches:()=>Array.from(n,([e,a])=>o(e,a)),pruneScope:e=>t(x=>x.s===e),pruneEntity:e=>t(x=>x.e.expectedVersion?.key===e),clear(){r=[];i=[];n.clear()}}}
 const f=j();
-const q=(e)=>f.undoAgentBatch(e);
-function z(u){let c,s=-1,i,o=0;return e(()=>{const{lastSeq: q,lastSyncedAt: t,...r}=u.value,e=typeof q==='number';if(!c||r.storeId!==c.storeId){s=-1;i=r.storeEpoch;o=0}else if(e&&q<s&&r.storeEpoch===i)
-o++;if(e)
-s=q;i=r.storeEpoch;const n={...r,...(r.phase==='offline'&&typeof t==='number'&&{lastSyncedAt: t}),storeEpoch: (typeof i==='number'?i:0)+o},k=Object.keys(n);return(c&&k.length===Object.keys(c).length&&k.every((x)=>Object.is(c[x],n[x]))?c:(c=g(n)));});}
+const q=e=>f.undoAgentBatch(e);
+function z(u){let c,s=-1,i,o=0;return e(()=>{const{lastSeq:q,lastSyncedAt:t,...r}=u.value,e=typeof q==='number';if(!c||r.storeId!==c.storeId){s=-1;i=r.storeEpoch;o=0}else if(e&&q<s&&r.storeEpoch===i)o++;if(e)s=q;i=r.storeEpoch;const n={...r,...(r.phase==='offline'&&typeof t==='number'&&{lastSyncedAt:t}),storeEpoch:(typeof i==='number'?i:0)+o},k=Object.keys(n);return(c&&k.length===Object.keys(c).length&&k.every(x=>Object.is(c[x],n[x]))?c:(c=g(n)))})}
 export{i as CONFIRM_TIMEOUT_MS,l as HUMAN_UNDO_LIMIT,c as AGENT_BATCH_LIMIT,h as DEFAULT_COALESCE_MS,b as CONFIRM_MAX_QUEUED,d as FIRST_PARTY_MANIFEST,w as createConfirmSeal,v as sealConfirmHandler,k as isConfirmSealed,x as requestConfirm,p as isAgentSource,s as isReadOnlyCapability,y as clampTaintedManifest,u as canRead,a as canWrite,j as createUndoStack,f as defaultUndoStack,q as undoAgentBatch,z as projectPluginSync};

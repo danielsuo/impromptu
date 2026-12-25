@@ -132,6 +132,7 @@ pub const TAG_STATUS_IN_REVIEW: &str = "status:in_review";
 pub const TAG_STATUS_APPROVED: &str = "status:approved";
 pub const TAG_STATUS_BLOCKED: &str = "status:blocked";
 pub const TAG_STATUS_DONE: &str = "status:done";
+const TAG_STATUS_NEEDS_DECISION: &str = "status:needs_decision";
 pub const TAG_PARKED: &str = "parked";
 pub const TAG_CIRCUIT_OPEN: &str = "circuit-open";
 pub const TAG_MANUAL: &str = "manual";
@@ -377,10 +378,6 @@ impl SwarmDispatchTagSelector {
             && self.prefix.is_empty()
     }
 
-    pub fn has_positive_filter(&self) -> bool {
-        !self.all.is_empty() || !self.any.is_empty() || !self.prefix.is_empty()
-    }
-
     pub fn matches(&self, tags: &[String]) -> bool {
         if !self.all.is_empty() && !self.all.iter().all(|w| has_tag(tags, w.trim())) {
             return false;
@@ -403,13 +400,46 @@ impl SwarmDispatchTagSelector {
     }
 }
 
+fn validate_typed_dispatch_tag(
+    field: &str,
+    raw: &str,
+    allow_empty_value: bool,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("swarm.dispatch.tags entries must not be blank".into());
+    }
+    let valid = !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !trimmed.contains(":::")
+        && !trimmed.contains("://")
+        && trimmed.split_once(':').is_some_and(|(ns, val)| {
+            !ns.is_empty()
+                && ns
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !val.starts_with(':')
+                && (allow_empty_value || (!val.is_empty() && !val.ends_with(':')))
+        });
+    if !valid {
+        let prefix_hint =
+            if allow_empty_value { ", or a 'namespace:' prefix such as 'scope:'" } else { "" };
+        return Err(format!(
+            "swarm.dispatch.tags.{field} entry '{trimmed}' must be an explicit typed \
+             namespace:value tag (e.g. 'exec:swarm', 'channel:main', or 'scope:*'{prefix_hint}); \
+             bare freeform tags are reserved for search and filtering"
+        ));
+    }
+    Ok(())
+}
+
 /// Optional explicit selector under `[swarm.dispatch]` controlling which leaf tasks
 /// [`TaskDispatcher`] claims and reviews.
 ///
-/// When unset/empty, non-`manual`, non-`personal`/`cos` coding leaf tasks are eligible.
-/// `personal` / `cos` tasks in a shared Store are ALWAYS excluded unless an explicit positive
-/// selector (`channel` / `channels` / `tags.{all,any,prefix}`) is configured and matches them
-/// (and they lack `manual` / `needs_decision` / `parked` / `circuit-open`).
+/// When unset/empty, all ready leaf tasks without structural or explicit lifecycle holds
+/// (containers, PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`,
+/// `superseded`) are eligible; freeform tags stay inert for search and filtering. Tag entries
+/// under `[swarm.dispatch.tags]` must use explicit typed `namespace:value` selectors (or
+/// `namespace:` prefixes in `prefix`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SwarmDispatchSelector {
@@ -449,12 +479,17 @@ impl SwarmDispatchSelector {
                 return Err("swarm.dispatch.channels entries must not be blank".into());
             }
         }
-        for list in [&self.tags.all, &self.tags.any, &self.tags.none, &self.tags.prefix] {
+        for (field, list) in [
+            ("all", &self.tags.all),
+            ("any", &self.tags.any),
+            ("none", &self.tags.none),
+        ] {
             for item in list {
-                if item.trim().is_empty() {
-                    return Err("swarm.dispatch.tags entries must not be blank".into());
-                }
+                validate_typed_dispatch_tag(field, item, false)?;
             }
+        }
+        for item in &self.tags.prefix {
+            validate_typed_dispatch_tag("prefix", item, true)?;
         }
         Ok(())
     }
@@ -477,10 +512,6 @@ impl SwarmDispatchSelector {
             }
         }
         out
-    }
-
-    pub fn has_positive_filter(&self) -> bool {
-        !self.allowed_channels().is_empty() || self.tags.has_positive_filter()
     }
 
     pub fn matches_node(&self, node: &Node) -> bool {
@@ -613,6 +644,7 @@ impl TaskDispatchConfig {
             pool.validate(&norm)?;
         }
         self.review_fast_track.validate()?;
+        self.dispatch.validate()?;
         if self.enabled {
             for pool in self.resolved_pools().values() {
                 if pool.lifecycle.is_ephemeral()
@@ -2246,84 +2278,12 @@ pub struct DispatchSweepReport {
     pub global_circuit_reason: Option<String>,
 }
 
-const KNOWN_PLUGIN_SCOPE_TAGS: &[&str] = &[
-    "codemode",
-    "compaction",
-    "cron",
-    "feedback",
-    "flywheel",
-    "fs",
-    "knowledge",
-    "mcp",
-    "models",
-    "net",
-    "services",
-    "shell",
-    "speech2text",
-    "store",
-    "swarm",
-    "tape",
-    "telemetry",
-    "turn",
-    "workbench",
-    "workspace",
-];
-
 fn is_safe_scope_segment(seg: &str) -> bool {
     !seg.is_empty()
         && !seg.starts_with('-')
         && seg
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-fn is_excluded_dynamic_scope_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "task"
-            | "todo"
-            | "in_progress"
-            | "in_review"
-            | "approved"
-            | "blocked"
-            | "done"
-            | "lock"
-            | "state"
-            | "parked"
-            | "circuit-open"
-            | "manual"
-            | "ephemeral"
-            | "plugins"
-            | "target"
-            | "node_modules"
-            | "src"
-            | "tests"
-            | "scripts"
-    )
-}
-
-/// Discovers immediate non-hidden downstream stack-layer directories under `repo_root` that carry
-/// their own `plugins/` subdirectory (sorted for deterministic scope ordering, OSS-pure).
-fn discover_stack_layer_dirs(repo_root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(repo_root) else {
-        return Vec::new();
-    };
-    let mut layers = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if !is_safe_scope_segment(&name)
-            || matches!(name.as_str(), "plugins" | "target" | "node_modules")
-        {
-            continue;
-        }
-        if entry.path().join("plugins").is_dir() {
-            layers.push(name);
-        }
-    }
-    layers.sort();
-    layers
 }
 
 /// Canonicalizes a component/path token into a file-scope glob suitable for `PathLocks`.
@@ -2346,7 +2306,6 @@ fn normalize_scope_token(raw: &str) -> Option<String> {
         "docs" => "docs/**".to_string(),
         "eval" => "eval/**".to_string(),
         "skills" => "skills/**".to_string(),
-        other if KNOWN_PLUGIN_SCOPE_TAGS.contains(&other) => format!("plugins/{other}/**"),
         other => match other.strip_prefix("plugins/") {
             Some(seg) if is_safe_scope_segment(seg) => format!("plugins/{seg}/**"),
             _ => slash_norm,
@@ -2363,42 +2322,10 @@ fn push_scope(out: &mut Vec<String>, raw: &str) {
     }
 }
 
-fn push_discovered_tag_scopes(
-    out: &mut Vec<String>,
-    repo_root: &Path,
-    layers: &[String],
-    lower_tag: &str,
-) {
-    if !is_safe_scope_segment(lower_tag) || is_excluded_dynamic_scope_tag(lower_tag) {
-        return;
-    }
-    let underscored = lower_tag.replace('-', "_");
-    let pair = [lower_tag, underscored.as_str()];
-    let candidates = if underscored != lower_tag { &pair[..] } else { &pair[..1] };
-    for cand in candidates {
-        if repo_root.join("plugins").join(cand).is_dir() {
-            push_scope(out, &format!("plugins/{cand}/**"));
-        }
-        if repo_root.join(cand).is_dir() {
-            push_scope(out, &format!("{cand}/**"));
-        }
-        for layer in layers {
-            let layer_dir = repo_root.join(layer);
-            if layer_dir.join("plugins").join(cand).is_dir() {
-                push_scope(out, &format!("{layer}/plugins/{cand}/**"));
-            }
-            if layer_dir.join(cand).is_dir() {
-                push_scope(out, &format!("{layer}/{cand}/**"));
-            }
-        }
-    }
-}
-
-fn extract_task_file_scopes_with_layers(
-    node: &Node,
-    repo_root: Option<&Path>,
-    layers: &[String],
-) -> Vec<String> {
+/// Extracts disjoint file-scope patterns for a `task` node strictly from explicit
+/// `body.{file_scopes,paths,scopes,component}` fields and typed `scope:<pattern>` tags,
+/// defaulting conservatively to `["**"]` when unscoped. Bare freeform tags are ignored.
+pub fn extract_task_file_scopes(node: &Node) -> Vec<String> {
     let mut scopes = Vec::new();
     for key in ["file_scopes", "paths", "scopes"] {
         match node.body.get(key) {
@@ -2424,32 +2351,6 @@ fn extract_task_file_scopes_with_layers(
         let lower = tag.trim().to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("scope:") {
             push_scope(&mut scopes, rest);
-            continue;
-        }
-        if lower == "ui" || lower.starts_with("ui-") {
-            push_scope(&mut scopes, "ui");
-        } else if lower == "skills" {
-            push_scope(&mut scopes, "skills");
-            push_scope(&mut scopes, "plugins/skills");
-        } else if matches!(
-            lower.as_str(),
-            "impromptu_demo_tools"
-                | "demo_tools"
-                | "demo-tools"
-                | "host"
-                | "core"
-                | "imp"
-                | "verifiers"
-                | "verifier"
-                | "docs"
-                | "eval"
-        ) || KNOWN_PLUGIN_SCOPE_TAGS.contains(&lower.as_str())
-            || lower.starts_with("plugins/")
-        {
-            push_scope(&mut scopes, &lower);
-        }
-        if let Some(root) = repo_root {
-            push_discovered_tag_scopes(&mut scopes, root, layers, &lower);
         }
     }
     if scopes.is_empty() {
@@ -2458,19 +2359,10 @@ fn extract_task_file_scopes_with_layers(
     scopes
 }
 
-/// Extracts disjoint file-scope patterns for a `task` node from `body.{file_scopes,paths,scopes,component}`
-/// and `scope:*` / component tags, defaulting conservatively to `["**"]` when unscoped.
-pub fn extract_task_file_scopes(node: &Node) -> Vec<String> {
-    extract_task_file_scopes_with_layers(node, None, &[])
-}
-
-/// Like [`extract_task_file_scopes`], additionally discovering existing `plugins/<tag>/**`,
-/// `<tag>/**`, and downstream stack-layer `<layer>/plugins/<tag>/**` / `<layer>/<tag>/**`
-/// directories under `repo_root` when present.
-pub fn extract_task_file_scopes_in_repo(node: &Node, repo_root: Option<&Path>) -> Vec<String> {
-    let root = repo_root.filter(|p| p.is_dir());
-    let layers = root.map(discover_stack_layer_dirs).unwrap_or_default();
-    extract_task_file_scopes_with_layers(node, root, &layers)
+/// Delegates to [`extract_task_file_scopes`]; bare freeform tags never trigger directory
+/// discovery under `_repo_root`.
+pub fn extract_task_file_scopes_in_repo(node: &Node, _repo_root: Option<&Path>) -> Vec<String> {
+    extract_task_file_scopes(node)
 }
 
 fn scopes_overlap(a: &[String], b: &[String]) -> bool {
@@ -2704,36 +2596,8 @@ fn container_task_ids<'a>(edges: &'a [Edge], node_map: &HashMap<&str, &Node>) ->
     parents
 }
 
-fn is_personal_or_cos_task(node: &Node) -> bool {
-    const PERSONAL_TAGS: &[&str] = &[
-        "personal",
-        "cos",
-        "scope:personal",
-        "scope:cos",
-        "channel:cos",
-        "agent:cos",
-        "exec:personal",
-        "exec:cos",
-    ];
-    if PERSONAL_TAGS.iter().any(|t| has_tag(&node.tags, t)) {
-        return true;
-    }
-    if node.body.get("personal").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    for key in ["scope", "channel", "exec"] {
-        if let Some(val) = node.body.get(key).and_then(Value::as_str) {
-            let low = val.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "personal" | "cos") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn is_needs_decision_status(node: &Node, status: &str) -> bool {
-    status == TAG_NEEDS_DECISION || has_tag(&node.tags, TAG_NEEDS_DECISION)
+    status == TAG_NEEDS_DECISION || has_tag(&node.tags, TAG_STATUS_NEEDS_DECISION)
 }
 
 fn task_is_dispatch_eligible(
@@ -2748,9 +2612,6 @@ fn task_is_dispatch_eligible(
         return false;
     }
     if has_tag(&node.tags, TAG_MANUAL) || is_needs_decision_status(node, status) {
-        return false;
-    }
-    if is_personal_or_cos_task(node) && !cfg.dispatch.has_positive_filter() {
         return false;
     }
     cfg.dispatch.matches_node(node)
@@ -3244,104 +3105,16 @@ fn extract_task_channel(task: &Node) -> Option<String> {
     })
 }
 
-fn is_reserved_worker_tag(tag: &str) -> bool {
-    impromptu_store::is_known_node_kind_tag(tag)
-        || matches!(
-            tag,
-            "task"
-                | "lock"
-                | "state"
-                | "store"
-                | "actor"
-                | "agent"
-                | "human"
-                | "offline"
-                | "retired"
-                | "standing"
-                | "service"
-                | "user_created"
-                | "disabled"
-                | "pinned"
-                | "tool"
-                | "no-page-out"
-                | "no_page_out"
-                | "parked"
-                | "circuit-open"
-                | "manual"
-                | "ephemeral"
-                | "goal"
-                | "channel"
-        )
-        || matches!(
-            tag,
-            "message"
-                | "branch"
-                | "note"
-                | "review"
-                | "task_proposal"
-                | "task_seq"
-                | "task_dag_epoch"
-                | "task_migration"
-                | "defect_rollup"
-                | "swarm_wake"
-                | "fork_receipt"
-                | "feedback_record"
-                | "flywheel_binding"
-                | "shift_left_state"
-                | "flywheel_health_snapshot"
-                | "media_cursor"
-                | "media_item"
-                | "media_cluster"
-                | "media_proposal"
-                | "media_budget"
-                | "media_calibration"
-                | "proposal"
-                | "health_baseline"
-                | "inbox"
-                | "blob_ref"
-                | "ui_construction"
-                | "onboarding_state"
-                | "artifact"
-                | "artifact_version"
-                | "idea"
-                | "decision"
-                | "cron_trigger"
-                | "reply"
-                | "entry"
-                | "event"
-                | "tape_compact"
-                | "github_issue"
-                | "github_comment"
-                | "github_sync_state"
-                | "github_comment_idem"
-                | "github_issue_idem"
-                | "github_pr"
-                | "github_ci_run"
-        )
-        || [
-        "kind:",
-        "status:",
-        "wl:",
-        "model:",
-        "channel:",
-        "channel-kind:",
-        "role:",
-        "pool:",
-        "fork_of:",
-        "ephemeral_for:",
-        "sandbox:",
-        "priority:",
-    ]
-    .iter()
-    .any(|p| tag.starts_with(p))
-}
-
+/// Forwards only explicit typed `scope:<pattern>` tags from a scope node onto a spawned
+/// ephemeral worker so freeform search/filter tags and sibling node-kind/control tags never leak.
 fn collect_forwarded_scope_tags(node: &Node) -> Vec<String> {
     let mut tags = Vec::new();
     for raw in &node.tags {
         let norm = raw.trim().to_ascii_lowercase();
-        if !norm.is_empty() && !is_reserved_worker_tag(&norm) && !tags.contains(&norm) {
-            tags.push(norm);
+        if let Some(rest) = norm.strip_prefix("scope:") {
+            if normalize_scope_token(rest).is_some() && !tags.contains(&norm) {
+                tags.push(norm);
+            }
         }
     }
     tags
@@ -3462,12 +3235,6 @@ pub fn plan_dispatch_cycle(
         }
     }
 
-    let scope_repo_root = primary_claim
-        .and_then(|p| p.workspace.as_ref())
-        .or(cfg.dev_workspace.as_ref())
-        .and_then(|ws| ws.source_cwd.as_deref())
-        .filter(|p| p.is_dir());
-    let scope_layers = scope_repo_root.map(discover_stack_layer_dirs).unwrap_or_default();
     let container_ids = container_task_ids(edges, &node_map);
     let paused_by_amend = tasks_paused_by_active_amend(nodes, edges);
     let mut todo_candidates: Vec<&Node> = Vec::new();
@@ -3506,7 +3273,7 @@ pub fn plan_dispatch_cycle(
                     *claim_active_by_role.entry(cpool.role.clone()).or_insert(0) += 1;
                 }
                 let target = if isolated { &mut soft_scopes } else { &mut exclusive_scopes };
-                for s in extract_task_file_scopes_with_layers(node, scope_repo_root, &scope_layers) {
+                for s in extract_task_file_scopes(node) {
                     push_scope(target, &s);
                 }
                 if st == "in_progress"
@@ -3544,7 +3311,7 @@ pub fn plan_dispatch_cycle(
                     continue;
                 }
                 let target = if isolated { &mut soft_scopes } else { &mut exclusive_scopes };
-                for s in extract_task_file_scopes_with_layers(node, scope_repo_root, &scope_layers) {
+                for s in extract_task_file_scopes(node) {
                     push_scope(target, &s);
                 }
                 let terminal_close_ready = task_effective_submitted_cl(node, ledger).is_none()
@@ -3669,7 +3436,7 @@ pub fn plan_dispatch_cycle(
             plan.deferred_cooldown.push(cand.id.clone());
             continue;
         }
-        let scopes = extract_task_file_scopes_with_layers(cand, scope_repo_root, &scope_layers);
+        let scopes = extract_task_file_scopes(cand);
         if scopes_overlap(&scopes, &exclusive_scopes) {
             plan.deferred_lock_conflicts.push(cand.id.clone());
             continue;

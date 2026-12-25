@@ -1,10 +1,10 @@
 // workbench.omnibox — Deterministic Omni/Thread targeting, per-target drafts, @ & / providers, and durable FIFO outbox.
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
-import { attachFloating, resolveSafeWorkRect } from '@imp/core/floating';
+import { resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
 import { extractMentions, isValidSourceView, parseOptionalSourceView } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
-import { presence, tierDurationMs } from '@imp/core/motion';
+import { tierDurationMs } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
 import type {
   JsonObject,
@@ -20,7 +20,8 @@ import type { ImpFeed } from '@imp/components/feed';
 import type { FilterBoxClearReason, FilterBoxShortcut, ImpFilterBox } from '@imp/components/filter_box';
 import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
 import type { ImpList } from '@imp/components/list';
-import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
+import { type ImpPopover, clampPopoverSafeRect } from '@imp/components/popover';
+import { attachKeyboardScrollAnchor, isEsc, isTopEsc } from '@imp/components/scroll_helpers';
 import { type ImpSpinner, defineSpinner } from '@imp/components/spinner';
 import {
   type ImpOmnibox,
@@ -33,12 +34,10 @@ import {
   bindOmniboxHost,
   defineOmnibox,
   findPageSearch,
-  hidePopoverSafe,
   isImeComposing,
   prefersEnterNewline,
   resolveEnterKeyAction,
   shouldSuppressAutoFocus,
-  showPopoverSafe,
 } from '@imp/components/omnibox';
 import {
   type SearchTagExclude,
@@ -5222,13 +5221,16 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     rootSignal.addEventListener('abort', () => actionsObs.disconnect(), { once: true });
   }
 
-  const pickerEl = doc.createElement('div');
+  const pickerEl = doc.createElement('imp-popover') as ImpPopover;
   pickerEl.id = pickerId;
   pickerEl.className = 'imp-wb-attach-picker';
   pickerEl.dataset['part'] = 'attach-picker';
+  pickerEl.dataset['passive'] = '';
+  pickerEl.trigger = 'manual';
+  pickerEl.placement = 'top-end';
   pickerEl.setAttribute('role', 'dialog');
   pickerEl.setAttribute('aria-label', 'Attach');
-  pickerEl.setAttribute('popover', 'manual');
+  pickerEl.anchor = bar;
   pickerEl.hidden = true;
 
   // Single-row horizontal attachment tray: scrollable square recents + trailing icon actions.
@@ -5379,8 +5381,8 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let listAc: AbortController | null = null;
   let actionAc: AbortController | null = null;
-  let floatAc: AbortController | null = null;
-  let floatUpdate: (() => void) | null = null;
+  let openAc: AbortController | null = null;
+  let exitObs: MutationObserver | null = null;
   let currentSources: readonly OmniboxAttachmentSource[] = [];
   let recentItems: readonly OmniboxRecentAttachment[] = Object.freeze([]);
   let recentRefreshSeq = 0;
@@ -5394,7 +5396,6 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   const warmPreviewLru = new Set<string>();
   const sourceUploadLimiter = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
   const prefetchThumbLimiter = createConcurrencyLimiter(RECENT_PREFETCH_THUMB_CONCURRENCY);
-  const pickerOpenSig = signal(false);
 
   const isTilePreviewStale = (node: RecentTileNode): boolean =>
     node.previewLease?.revoked === true || !node.mediaEl || !node.mediaEl.getAttribute('src');
@@ -5662,7 +5663,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   const syncTrayMaxWidth = (): void => {
     const barW = bar.offsetWidth;
     if (barW <= 0) return;
-    const sr = resolveSafeWorkRect(bar);
+    const sr = clampPopoverSafeRect(bar);
     const safeW = sr.width > 16 ? sr.width - 16 : barW;
     const cs = doc.defaultView?.getComputedStyle(pickerEl);
     const chrome = cs
@@ -5696,7 +5697,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
 
   const syncFloat = (): void => {
     syncTrayMaxWidth();
-    floatUpdate?.();
+    pickerEl.updatePosition();
     syncFloatOrigin();
   };
 
@@ -5770,31 +5771,28 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
 
   const finalizeClose = (): void => {
     if (isOpen) return;
+    exitObs?.disconnect();
     pauseTilePreviews();
     clearError();
     listEl.replaceChildren();
-    floatAc?.abort();
-    floatAc = null;
-    floatUpdate = null;
-    hidePopoverSafe(pickerEl);
     pickerEl.hidden = true;
     delete pickerEl.dataset['view'];
     delete pickerEl.dataset['source'];
     delete pickerEl.dataset['hasRecents'];
   };
 
-  presence(pickerEl, pickerOpenSig, {
-    keepAlive: true,
-    maxExitMs: 250,
-    effect,
-    signal: rootSignal,
-    onExited: finalizeClose,
-  });
+  if (typeof MutationObserver === 'function') {
+    exitObs = new MutationObserver(() => {
+      if (!isOpen && (pickerEl.hidden || pickerEl.dataset['state'] === 'closed')) finalizeClose();
+    });
+  }
 
   const close = (restoreFocus = false): void => {
     if (!isOpen) return;
     isOpen = false;
     activeView = null;
+    openAc?.abort();
+    openAc = null;
     cancelPending();
     activeSourceKey = null;
     currentPath = '';
@@ -5802,7 +5800,12 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     currentQuery = '';
     searchInput.value = '';
     attachBtn.setAttribute('aria-expanded', 'false');
-    pickerOpenSig.value = false;
+    if (pickerEl.open) pickerEl.hide();
+    if (pickerEl.hidden || pickerEl.dataset['state'] === 'closed' || !exitObs) {
+      finalizeClose();
+    } else {
+      exitObs.observe(pickerEl, { attributes: true, attributeFilter: ['hidden', 'data-state'] });
+    }
     if (restoreFocus && !attachBtn.hidden && !rootSignal.aborted) {
       attachBtn.focus({ preventScroll: true });
     }
@@ -5811,26 +5814,32 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   const ensureOpenShell = (): void => {
     if (!isOpen) {
       isOpen = true;
-      pickerEl.hidden = false;
-      showPopoverSafe(pickerEl);
-      attachBtn.setAttribute('aria-expanded', 'true');
+      exitObs?.disconnect();
+      openAc?.abort();
+      const ac = (openAc = new AbortController());
       syncTrayMaxWidth();
-      floatAc?.abort();
-      floatAc = new AbortController();
-      // attachFloating runs an initial synchronous update(), so only compute transform-origin after it.
-      floatUpdate = attachFloating(bar, pickerEl, {
-        placement: 'top-end',
-        offset: 8,
-        flip: true,
-        shift: true,
-        signal: floatAc.signal,
-      }).update;
+      attachBtn.setAttribute('aria-expanded', 'true');
+      // <imp-popover>.show() runs attachFloating synchronously, so compute transform-origin right after it.
+      pickerEl.show();
       syncFloatOrigin();
-      pickerOpenSig.value = true;
+      // Register after show() so focus-scope Escape preemptors run first, while preempting parent dialogs/threads.
+      doc.addEventListener('keydown', (ev) => {
+        if (!isOpen || !isEsc(ev) || !isTopEsc(pickerEl)) return;
+        if (ev.target instanceof Element && ev.target.closest('[data-imp-preserve-overlays]')) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        close(true);
+      }, { capture: true, signal: ac.signal });
       return;
     }
     syncFloat();
   };
+
+  pickerEl.addEventListener('imp-close', (ev) => {
+    if (ev.target !== pickerEl) return;
+    ev.stopPropagation();
+    if (isOpen) close(true);
+  }, { signal: rootSignal });
 
   const findSource = (key: string | null): OmniboxAttachmentSource | undefined =>
     key ? currentSources.find((s) => s.key === key) : undefined;
@@ -6090,11 +6099,16 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   };
 
   const syncSelected = (): void => {
-    if (!isOpen || activeView !== 'tray') return;
-    const selected = opts.getSelectedBlobIds();
-    const off = isOfflineNow();
-    for (const node of tileNodes.values()) syncTileState(node, selected, off);
-    syncTrayTabStops();
+    if (!isOpen) return;
+    if (activeView === 'tray') {
+      const selected = opts.getSelectedBlobIds();
+      const off = isOfflineNow();
+      for (const node of tileNodes.values()) syncTileState(node, selected, off);
+      syncTrayTabStops();
+    }
+    // Flush shell safe-rect immediately so chip-strip changes reposition the open popover on the same frame.
+    untrack(() => (wrap.closest?.('imp-shell') as (HTMLElement & { measure?: () => void }) | null)?.measure?.());
+    syncFloatOrigin();
   };
 
   const noteRecent = (att: OmniboxAttachment, cached?: boolean): void => {
@@ -6925,9 +6939,11 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
 
   pickerEl.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
-      ev.preventDefault();
-      ev.stopPropagation();
-      close(true);
+      if (isEsc(ev) && isTopEsc(pickerEl)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close(true);
+      }
       return;
     }
     if (activeView === 'tray') return;
@@ -6988,16 +7004,6 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         openTray(true);
       }
     }
-  }, { signal: rootSignal });
-
-  doc.addEventListener('keydown', (ev) => {
-    if (!isOpen || ev.key !== 'Escape' || ev.defaultPrevented) return;
-    const t = ev.target as Node | null;
-    if (t && pickerEl.contains(t)) return;
-    if (t instanceof Element && t.closest('[data-imp-preserve-overlays]')) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    close(true);
   }, { signal: rootSignal });
 
   doc.addEventListener('pointerdown', (ev) => {

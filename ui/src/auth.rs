@@ -29,6 +29,7 @@ use tokio_stream::StreamExt;
 
 const AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 pub(crate) const SESSION_COOKIE_NAME: &str = "imp_ui_session";
+pub(crate) const DEVICE_COOKIE_NAME: &str = "imp_ui_device";
 const INSTANCE_ID_PREFIX: &str = "inst_";
 const INSTANCE_ID_FILENAME: &str = "instance_id";
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -92,28 +93,114 @@ const LOGIN_HTML: &str = r##"<!doctype html>
   p { margin: 0 0 12px; font-size: 13px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
   .hint { margin: 0 0 14px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-2, rgba(0,0,0,0.04)); font-size: 12px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
   code { font-family: var(--imp-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--imp-fg, #141416); }
-  input { width: 100%; box-sizing: border-box; min-height: 36px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); border: 1px solid var(--imp-border, rgba(0,0,0,0.12)); background: var(--imp-bg, #fbfbfa); color: var(--imp-fg, #141416); margin-bottom: 10px; font: inherit; }
-  button { width: 100%; min-height: 36px; padding: 8px 12px; border: 0; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-accent, #1e62d0); color: var(--imp-accent-fg, #ffffff); font: inherit; font-weight: 600; cursor: pointer; }
+  input { width: 100%; box-sizing: border-box; min-height: 44px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); border: 1px solid var(--imp-border, rgba(0,0,0,0.12)); background: var(--imp-bg, #fbfbfa); color: var(--imp-fg, #141416); margin-bottom: 10px; font: inherit; }
+  #pair-code { font-family: var(--imp-font-mono, ui-monospace, monospace); letter-spacing: 0.08em; }
+  button { width: 100%; min-height: 44px; padding: 8px 12px; border: 0; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-accent, #1e62d0); color: var(--imp-accent-fg, #ffffff); font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-block-end: 12px; }
+  .tab { background: var(--imp-surface-2, rgba(0,0,0,0.04)); color: var(--imp-fg-muted, #5c5c66); border: 1px solid var(--imp-border, #424854); font-size: 13px; }
+  .tab[aria-selected="true"] { background: var(--imp-accent, #1e62d0); color: var(--imp-accent-fg, #ffffff); border-color: var(--imp-accent, #1e62d0); }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--imp-focus-ring, var(--imp-accent, #1e62d0)); outline-offset: 2px; }
+  [hidden] { display: none; }
   #err { color: var(--imp-danger, #c62828); font-size: 12px; min-height: 16px; margin-top: 8px; }
 </style></head>
-<body><form class="card" id="f"><h1>Impromptu UI Sign In</h1>
-<p>Remote access requires your Impromptu UI access token.</p>
-<div class="hint">Find your token in <code>[ui].auth_token</code> in <code>config.toml</code> or the <code>IMP_UI_TOKEN</code> server environment variable.</div>
-<input id="tok" type="password" placeholder="Access token" aria-label="Access token" autocomplete="current-password" required autofocus />
-<button type="submit">Sign In</button><div id="err" role="alert" aria-live="polite"></div></form>
+<body><main class="card"><h1>Impromptu UI Sign In</h1>
+__IMP_LOGIN_BODY__
+<div id="err" role="alert" aria-live="polite"></div></main>
 <script>
-document.getElementById('f').onsubmit = async (e) => {
-  e.preventDefault();
+(function(){
   const err = document.getElementById('err');
-  err.textContent = '';
-  const r = await fetch('__IMP_BASE_PATH__/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: document.getElementById('tok').value })
+  const f = document.getElementById('f');
+  const pf = document.getElementById('pair-f');
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  function selectTab(mode, focusInput) {
+    err.textContent = '';
+    tabs.forEach((t) => {
+      const on = t.getAttribute('data-mode') === mode;
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.tabIndex = on ? 0 : -1;
+    });
+    if (pf) pf.hidden = mode !== 'pair';
+    if (f) f.hidden = mode !== 'token';
+    if (focusInput) {
+      const el = document.getElementById(mode === 'pair' ? 'pair-code' : 'tok');
+      if (el) el.focus();
+    }
+  }
+  tabs.forEach((t, idx) => {
+    t.addEventListener('click', () => selectTab(t.getAttribute('data-mode'), true));
+    t.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const next = tabs[(idx + 1) % tabs.length];
+        selectTab(next.getAttribute('data-mode'), false);
+        next.focus();
+      }
+    });
   });
-  if (r.ok) { location.replace('__IMP_BASE_PATH__/'); return; }
-  err.textContent = 'Invalid access token. Verify [ui].auth_token in config.toml or IMP_UI_TOKEN.';
-};
+  if (pf) {
+    const ua = navigator.userAgent || '';
+    const sa = !!(navigator.standalone || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches));
+    const det = /iPhone/i.test(ua) ? (sa ? ['iPhone Home Screen', 'ios_pwa'] : ['iPhone Safari', 'ios_web'])
+      : /iPad/i.test(ua) ? (sa ? ['iPad Home Screen', 'ios_pwa'] : ['iPad Safari', 'ios_web'])
+      : /Android/i.test(ua) ? (sa ? ['Android PWA', 'android_pwa'] : ['Android Browser', 'android_web'])
+      : /Macintosh|Mac OS X/i.test(ua) ? ['Mac Browser', 'macos_web']
+      : /Windows/i.test(ua) ? ['Windows Browser', 'windows_web']
+      : /Linux/i.test(ua) ? ['Linux Browser', 'linux_web']
+      : ['Web Browser', 'web'];
+    const codeEl = document.getElementById('pair-code');
+    const labelEl = document.getElementById('pair-label');
+    if (labelEl) labelEl.value = det[0];
+    codeEl.addEventListener('input', (e) => {
+      if (e && e.isComposing) return;
+      const v = codeEl.value;
+      if (/^[0-9A-Za-z -]*$/.test(v) && v.replace(/[-\s]/g, '').length <= 8 && v.length <= 10) {
+        const c = v.replace(/[-\s]/g, '').toUpperCase();
+        codeEl.value = c.length > 4 ? c.slice(0, 4) + '-' + c.slice(4) : c;
+      }
+    });
+    pf.onsubmit = async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      const btn = pf.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      try {
+        const r = await fetch('__IMP_BASE_PATH__/api/auth/pair/web', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: codeEl.value.trim(),
+            device_label: (labelEl && labelEl.value.trim()) || det[0],
+            platform: det[1]
+          })
+        });
+        if (r.ok) { codeEl.value = ''; location.replace('__IMP_BASE_PATH__/'); return; }
+        let msg = 'Invalid or expired pairing code. Run imp pair for a fresh code.';
+        try { const d = await r.json(); if (d && typeof d.error === 'string' && d.error) msg = d.error; } catch (_) {}
+        err.textContent = msg;
+      } catch (_) {
+        err.textContent = 'Could not reach server. Check your connection and try again.';
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+  }
+  if (f) {
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      const r = await fetch('__IMP_BASE_PATH__/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: document.getElementById('tok').value })
+      });
+      if (r.ok) { location.replace('__IMP_BASE_PATH__/'); return; }
+      err.textContent = 'Invalid access token. Verify [ui].auth_token in config.toml or IMP_UI_TOKEN.';
+    };
+  }
+})();
 </script></body></html>"##;
 
 pub(crate) fn authority_host(s: &str) -> Option<String> {
@@ -205,6 +292,10 @@ fn extract_named_cookie<'a>(headers: &'a HeaderMap, name: &str) -> ParsedCookie<
     found.map_or(ParsedCookie::Absent, ParsedCookie::Value)
 }
 
+pub(crate) fn has_named_cookie(headers: &HeaderMap, name: &str) -> bool {
+    !matches!(extract_named_cookie(headers, name), ParsedCookie::Absent)
+}
+
 pub(crate) fn has_any_cookie(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::COOKIE)
@@ -248,7 +339,8 @@ fn is_local_cleartext_host(host: &str) -> bool {
                     v4.is_loopback() || v4.is_private() || v4.is_link_local()
                 } else {
                     v6.is_loopback()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || ((v6.segments()[0] & 0xfe00) == 0xfc00
+                            && !crate::tailscale::is_tailscale_ipv6_ula(v6))
                         || (v6.segments()[0] & 0xffc0) == 0xfe80
                 }
             }
@@ -279,6 +371,39 @@ pub(crate) fn should_set_session_cookie_secure(headers: &HeaderMap, trusted_prox
     !is_local_cleartext_host(&host)
 }
 
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+/// Returns `true` when `imp_ui_device` must carry `; Secure` — omitted strictly on direct,
+/// unproxied loopback HTTP for `imp pair --open` (`specs/tailscale.md` sec. 3.2).
+pub(crate) fn should_set_device_cookie_secure(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if is_https_request(headers) {
+        return true;
+    }
+    if trusted_proxy
+        && ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-for", "forwarded", "x-real-ip"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
+    {
+        return true;
+    }
+    if !peer_ip.is_some_and(is_loopback_ip) {
+        return true;
+    }
+    let Some(host) = effective_request_host(headers, trusted_proxy) else {
+        return true;
+    };
+    !is_loopback_host(&host)
+}
+
 pub(crate) fn auth_cookie_header(token: &str, secure: bool, clear: bool, base_path: &str) -> String {
     let sec = if secure { "; Secure" } else { "" };
     let path = if base_path.is_empty() { "/" } else { base_path };
@@ -289,7 +414,8 @@ pub(crate) fn auth_cookie_header(token: &str, secure: bool, clear: bool, base_pa
     }
 }
 
-pub(crate) fn session_cookie_header(
+fn scoped_cookie_header(
+    name: &str,
     token: &str,
     max_age_secs: u64,
     secure: bool,
@@ -299,12 +425,30 @@ pub(crate) fn session_cookie_header(
     let sec = if secure { "; Secure" } else { "" };
     let path = if base_path.is_empty() { "/" } else { base_path };
     if clear {
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path={path}; Max-Age=0{sec}")
+        format!("{name}=; HttpOnly; SameSite=Lax; Path={path}; Max-Age=0{sec}")
     } else {
-        format!(
-            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age_secs}{sec}"
-        )
+        format!("{name}={token}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age_secs}{sec}")
     }
+}
+
+pub(crate) fn session_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    scoped_cookie_header(SESSION_COOKIE_NAME, token, max_age_secs, secure, clear, base_path)
+}
+
+pub(crate) fn device_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    scoped_cookie_header(DEVICE_COOKIE_NAME, token, max_age_secs, secure, clear, base_path)
 }
 
 /// Resolves the client IP for rate limiting. When the immediate peer is in `[ui].trusted_proxies`,
@@ -350,6 +494,10 @@ const PROXY_USER_HEADERS: &[&str] = &[
     "x-auth-request-user",
     "x-auth-request-email",
     "x-forwarded-email",
+    crate::tailscale::TAILSCALE_USER_LOGIN_HEADER,
+    crate::tailscale::TAILSCALE_USER_NAME_HEADER,
+    crate::tailscale::TAILSCALE_USER_PIC_HEADER,
+    crate::tailscale::TAILSCALE_HEADERS_INFO_HEADER,
 ];
 
 fn normalize_forwarded_proto(headers: &HeaderMap) -> Option<&'static str> {
@@ -431,6 +579,7 @@ pub(crate) fn sanitize_forwarded_headers(headers: &mut HeaderMap, trusted: bool)
         for name in to_remove {
             headers.remove(&name);
         }
+        crate::tailscale::strip_tailscale_identity_headers(headers);
         return;
     }
 
@@ -461,20 +610,44 @@ pub(crate) fn sanitize_forwarded_headers(headers: &mut HeaderMap, trusted: bool)
             }
         }
     }
+    crate::tailscale::sanitize_trusted_tailscale_headers(headers);
 }
 
-/// Outermost middleware enforcing `[ui].trusted_proxies` against the immediate TCP peer IP.
+/// Outermost middleware enforcing the fail-closed `Tailscale-Funnel-Request` guard and
+/// `[ui].trusted_proxies` against the immediate TCP peer IP.
 pub(crate) async fn trusted_proxy_middleware(
     State(s): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    let is_funnel = req
+        .headers()
+        .contains_key(crate::tailscale::TAILSCALE_FUNNEL_HEADER);
+    if is_funnel
+        && !crate::tailscale::is_funnel_path_allowed(
+            req.uri().path(),
+            &s.cfg.base_path,
+            s.cfg.allow_funnel,
+            &s.cfg.funnel_allow_paths,
+        )
+    {
+        let mut resp = ApiErr(
+            StatusCode::FORBIDDEN,
+            "Tailscale Funnel requests are not accepted".into(),
+        )
+        .into_response();
+        crate::asset_pack::stamp_hardening_headers(resp.headers_mut());
+        return resp;
+    }
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
     let trusted = is_trusted_proxy_peer(peer_ip, &s.cfg.trusted_proxies);
     sanitize_forwarded_headers(req.headers_mut(), trusted);
+    if is_funnel {
+        crate::tailscale::strip_tailscale_identity_headers(req.headers_mut());
+    }
     req.extensions_mut().insert(TrustedProxy(trusted));
     next.run(req).await
 }
@@ -528,7 +701,7 @@ pub(crate) fn match_allowed_cors_origin(raw: &str, extra_origins: &[String]) -> 
     }
 }
 
-fn parse_single_origin_header(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+pub(crate) fn parse_single_origin_header(headers: &HeaderMap) -> Result<Option<&str>, ()> {
     let mut vals = headers.get_all(header::ORIGIN).iter();
     let Some(first) = vals.next() else {
         return Ok(None);
@@ -1015,6 +1188,7 @@ pub(crate) fn is_auth_required(state: &AppState) -> bool {
 enum DeviceLookup {
     Access(String),
     Session(String),
+    WebDevice(String),
 }
 
 enum AuthStep {
@@ -1046,8 +1220,10 @@ fn classify_request_auth(state: &AppState, headers: &HeaderMap) -> AuthStep {
     }
 
     let session_cookie = extract_named_cookie(headers, SESSION_COOKIE_NAME);
+    let device_cookie = extract_named_cookie(headers, DEVICE_COOKIE_NAME);
     let static_cookie = extract_named_cookie(headers, AUTH_COOKIE_NAME);
     if matches!(session_cookie, ParsedCookie::Malformed)
+        || matches!(device_cookie, ParsedCookie::Malformed)
         || matches!(static_cookie, ParsedCookie::Malformed)
     {
         return AuthStep::Resolved(None);
@@ -1056,6 +1232,12 @@ fn classify_request_auth(state: &AppState, headers: &HeaderMap) -> AuthStep {
         if let ParsedCookie::Value(sess) = session_cookie {
             if crate::device_auth::is_valid_opaque_token(sess) {
                 return AuthStep::NeedDevice(DeviceLookup::Session(sess.to_string()));
+            }
+            return AuthStep::Resolved(None);
+        }
+        if let ParsedCookie::Value(dev) = device_cookie {
+            if crate::device_auth::is_valid_opaque_token(dev) {
+                return AuthStep::NeedDevice(DeviceLookup::WebDevice(dev.to_string()));
             }
             return AuthStep::Resolved(None);
         }
@@ -1076,6 +1258,7 @@ fn finish_device_lookup(store: &DeviceAuthStore, lookup: DeviceLookup) -> Option
     match lookup {
         DeviceLookup::Access(tok) => store.authenticate_access_token(&tok),
         DeviceLookup::Session(sess) => store.authenticate_session_token(&sess),
+        DeviceLookup::WebDevice(dev) => store.authenticate_web_device_token(&dev),
     }
     .map(AuthContext::Device)
 }
@@ -1340,7 +1523,30 @@ fn login_html(cfg: &crate::ServerConfig) -> String {
     let logo_v = crate::logo::resolve_server_logo_colors(cfg).cache_key();
     let overlay = crate::asset_pack::UiAssetOverlay::from_config(cfg);
     let theme_css = crate::asset_pack::read_theme_css(&overlay);
+    let has_pair = cfg.device_auth;
+    let has_token = cfg.auth_token.is_some() || !has_pair;
+    let mut body = String::new();
+    let both = has_pair && has_token;
+    if both {
+        body.push_str(
+            r#"<div class="tabs" role="tablist" aria-label="Sign-in method"><button type="button" id="tab-pair" class="tab" role="tab" data-mode="pair" aria-selected="true" aria-controls="pair-f" tabindex="0">Pairing code</button><button type="button" id="tab-token" class="tab" role="tab" data-mode="token" aria-selected="false" aria-controls="f" tabindex="-1">Access token</button></div>"#,
+        );
+    }
+    if has_pair {
+        let role = if both { r#" role="tabpanel" aria-labelledby="tab-pair""# } else { "" };
+        body.push_str(&format!(
+            r#"<form id="pair-f"{role}><p>Pair this browser or Home Screen app with a one-time code.</p><div class="hint">Run <code>imp pair</code> and enter the 8-character code (single use).</div><input id="pair-code" type="text" placeholder="K7M4-P9Q2" aria-label="Pairing code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="64" required autofocus /><input id="pair-label" type="text" placeholder="Device label" aria-label="Device label" autocomplete="off" maxlength="128" /><button type="submit">Connect This Browser</button></form>"#
+        ));
+    }
+    if has_token {
+        let role = if both { r#" role="tabpanel" aria-labelledby="tab-token""# } else { "" };
+        let (hidden, focus) = if has_pair { (" hidden", "") } else { ("", " autofocus") };
+        body.push_str(&format!(
+            r#"<form id="f"{role}{hidden}><p>Remote access requires your Impromptu UI access token.</p><div class="hint">Find your token in <code>[ui].auth_token</code> in <code>config.toml</code> or the <code>IMP_UI_TOKEN</code> server environment variable.</div><input id="tok" type="password" placeholder="Access token" aria-label="Access token" autocomplete="current-password" required{focus} /><button type="submit">Sign In</button></form>"#
+        ));
+    }
     LOGIN_HTML
+        .replace("__IMP_LOGIN_BODY__", &body)
         .replace("__IMP_BASE_PATH__", &cfg.base_path)
         .replace("__IMP_LOGO_V__", &logo_v)
         .replacen("/*__IMP_THEME_CSS__*/", &theme_css.replace("</", "<\\/"), 1)
@@ -1353,10 +1559,12 @@ fn is_public_auth_exempt_path(path: &str) -> bool {
             | "/readyz"
             | "/.well-known/impromptu"
             | "/api/hello"
+            | "/pair"
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/auth/status"
             | "/api/auth/pair/exchange"
+            | "/api/auth/pair/web"
             | "/api/auth/token"
             | "/shell.html"
             | "/manifest.webmanifest"
@@ -1440,6 +1648,16 @@ pub(crate) async fn auth_middleware(
                     "permission denied: read_only device scope cannot mutate".into(),
                 )
                 .into_response();
+            }
+            let is_trusted = req
+                .extensions()
+                .get::<TrustedProxy>()
+                .is_some_and(|tp| tp.0);
+            if let (Some(login), Some(store)) = (
+                crate::tailscale::extract_trusted_tailscale_login(req.headers(), is_trusted),
+                s.device_auth.as_ref(),
+            ) {
+                store.record_tailscale_login(&dev.device_id, login);
             }
             Some(dev.clone())
         }
@@ -1586,33 +1804,58 @@ pub(crate) async fn handle_post_auth_login(
 
 pub(crate) async fn handle_post_auth_logout(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     trusted_proxy: Option<Extension<TrustedProxy>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
     let mut session_tokens = Vec::new();
+    let mut device_tokens = Vec::new();
     let mut had_session_cookie = false;
+    let mut had_device_cookie = false;
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else {
             continue;
         };
         for part in raw.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
-                if k.trim() == SESSION_COOKIE_NAME {
-                    had_session_cookie = true;
-                    let tok = v.trim();
-                    if crate::device_auth::is_valid_opaque_token(tok) {
-                        session_tokens.push(tok.to_string());
+                let tok = v.trim();
+                match k.trim() {
+                    SESSION_COOKIE_NAME => {
+                        had_session_cookie = true;
+                        if crate::device_auth::is_valid_opaque_token(tok) {
+                            session_tokens.push(tok.to_string());
+                        }
                     }
+                    DEVICE_COOKIE_NAME => {
+                        had_device_cookie = true;
+                        if crate::device_auth::is_valid_opaque_token(tok) {
+                            device_tokens.push(tok.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    if let Some(store) = state.device_auth.as_ref().filter(|_| !session_tokens.is_empty()) {
+    if let Some(store) = state
+        .device_auth
+        .as_ref()
+        .filter(|_| !session_tokens.is_empty() || !device_tokens.is_empty())
+    {
         let store = Arc::clone(store);
         blocking(move || {
             for tok in session_tokens {
                 if let Err(err) = store.revoke_session_token(&tok) {
                     eprintln!("[ui] failed to revoke session cookie on logout: {err}");
+                    return Err(ApiErr(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to revoke session".into(),
+                    ));
+                }
+            }
+            for tok in device_tokens {
+                if let Err(err) = store.revoke_web_device_token(&tok) {
+                    eprintln!("[ui] failed to revoke device cookie on logout: {err}");
                     return Err(ApiErr(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "failed to revoke session".into(),
@@ -1628,11 +1871,19 @@ pub(crate) async fn handle_post_auth_logout(
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
+    let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
     if state.device_auth.is_some() || had_session_cookie {
-        let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
         let secure = should_set_session_cookie_secure(&headers, is_trusted);
         let clear_sess = session_cookie_header("", 0, secure, true, &state.cfg.base_path);
         if let Ok(v) = HeaderValue::from_str(&clear_sess) {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    if state.device_auth.is_some() || had_device_cookie {
+        let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+        let secure = should_set_device_cookie_secure(&headers, is_trusted, peer_ip);
+        let clear_dev = device_cookie_header("", 0, secure, true, &state.cfg.base_path);
+        if let Ok(v) = HeaderValue::from_str(&clear_dev) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
     }

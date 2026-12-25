@@ -2157,4 +2157,331 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
 
     assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
   });
+
+  it('renders cold quota_top as a centered radial gauge (not a badge), evicts stale L1 "22", handles More overflow, and upgrades cleanly', async () => {
+    errors.length = 0;
+    const { DatabaseSync } = await import('node:sqlite');
+    const telPath = join(srvTmp, 'data', 'telemetry.db');
+    const ensureTel = (fn: (db: InstanceType<typeof DatabaseSync>) => void): void => {
+      const db = new DatabaseSync(telPath, { timeout: 5_000 });
+      try {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS quota_profiles (
+            bucket_key TEXT PRIMARY KEY,
+            provider TEXT,
+            surface TEXT,
+            bucket_id TEXT,
+            rollup_group TEXT,
+            display_name TEXT NOT NULL,
+            pool_kind TEXT NOT NULL,
+            sharing_scope TEXT NOT NULL,
+            stale_after_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            errors_429_tracked INTEGER NOT NULL,
+            circuit_open_until_ms INTEGER,
+            constraints TEXT NOT NULL,
+            health_signals TEXT,
+            meta TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL DEFAULT 0
+          );
+        `);
+        fn(db);
+      } finally {
+        db.close();
+      }
+    };
+    const setQuota = async (rem: number | null, opts?: { stale?: boolean; blocked?: boolean }): Promise<void> => {
+      const now = Date.now();
+      ensureTel((db) => {
+        db.exec('DELETE FROM quota_profiles');
+        if (rem === null && !opts?.stale && !opts?.blocked) return;
+        const updated = opts?.stale ? now - 1_200_000 : now;
+        db.prepare(`
+          INSERT INTO quota_profiles (
+            bucket_key, provider, display_name, pool_kind, sharing_scope,
+            stale_after_ms, updated_ms, errors_429_tracked, circuit_open_until_ms, constraints, version, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?)
+        `).run(
+          'nr-quota', 'acme', 'Primary 5m', 'account', 'shared_user',
+          600_000, updated, opts?.blocked ? now + 600_000 : null,
+          JSON.stringify([{
+            kind: 'rolling_budget', id: '5m', window_ms: 300_000, unit: 'tokens',
+            remaining_fraction: rem, reset_at_ms: now + 300_000,
+          }]),
+          now,
+        );
+      });
+      await postJson('/api/commit', { ops: [{ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: {} } }] });
+    };
+
+    let probeId = '';
+    try {
+      await setQuota(null);
+      await setVp(443, 862, true);
+      if ((await ev<string>('return location.origin;')) !== baseUrl) {
+        await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
+        await waitNavReady();
+        await waitFor(`Object.keys(localStorage).some((k) => k.startsWith('imp-ui-v2:badges:'))`, 'initial L1 badge key');
+      }
+      // Seed a legacy "22" badge into every existing L1 badge key, then cold-load /?view=agents.
+      const seededKey = await ev<string>(`
+        const keys = Object.keys(localStorage).filter((k) => k.startsWith('imp-ui-v2:badges:'));
+        for (const k of keys) {
+          const cur = JSON.parse(localStorage.getItem(k) || '{}');
+          cur.quota = { text: '22', tone: 'accent', variant: 'solid' };
+          localStorage.setItem(k, JSON.stringify(cur));
+        }
+        return keys[0] || '';
+      `);
+      assert.ok(seededKey, 'expected active imp-ui-v2:badges:* key to seed');
+      const badgeProbe = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.__sawQuotaBadge = false;
+          window.__quotaBadgeProbeArmed = false;
+          new MutationObserver(() => {
+            const b = document.querySelector('button[data-slot-id="quota"] imp-badge[data-part="count"]');
+            if (b && !b.hidden && (b.textContent || '').trim()) window.__sawQuotaBadge = true;
+          }).observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
+          window.__quotaBadgeProbeArmed = true;`,
+      });
+      probeId = String(badgeProbe['identifier'] ?? '');
+      // Bypass any warm SW app-shell cached by earlier tests so this navigation is a true cold server boot.
+      await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await waitFor(`location.href === 'about:blank'`, 'blank before cold /?view=agents');
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
+      await waitNavReady();
+      await waitFor(`location.search === '?view=agents' && Boolean(window.__impWorkbench?.chromeSummary.peek())`, 'chromeSummary ready on /?view=agents');
+
+      const inspectDial = () => ev<{
+        text: string; fill: string | null; tone: string | null; badgeHidden: boolean; badgeText: string;
+        iconHidden: boolean; pip: string; pipTone: string; pipDx: number; pipOverlap: boolean;
+        dx: number; dy: number; stageW: number; stageH: number; stageCx: number; stageCy: number;
+        btnW: number; btnH: number; ovX: number; sameNode: boolean; modelsUrls: string[];
+        sawBadge: boolean; cachedQuota: unknown; aria: string;
+      }>(`
+        const btn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]');
+        const stage = btn.querySelector('[data-imp-dial]');
+        if (!window.__qStage) window.__qStage = stage;
+        const svg = stage.querySelector('[data-part="dial"]');
+        const pct = stage.querySelector('[data-part="dial-pct"]');
+        const badge = btn.querySelector('imp-badge[data-part="count"]');
+        const icon = btn.querySelector('.imp-wb-icon-wrap > imp-icon');
+        const pip = btn.querySelector('.imp-wb-slot-pip');
+        const sr = svg.getBoundingClientRect(), pr = pct.getBoundingClientRect(), br = btn.getBoundingClientRect();
+        const pipVis = Boolean(pip && !pip.hidden);
+        const pipR = pipVis ? pip.getBoundingClientRect() : null;
+        const res = performance.getEntriesByType('resource').map((e) => e.name);
+        const rawCache = localStorage.getItem(${JSON.stringify(seededKey)});
+        return {
+          text: (pct.textContent || '').trim(),
+          fill: svg.getAttribute('data-fill-pct'),
+          tone: stage.getAttribute('data-tone'),
+          badgeHidden: !badge || badge.hidden,
+          badgeText: badge ? (badge.textContent || '').trim() : '',
+          iconHidden: Boolean(icon?.hidden),
+          pip: pipVis ? (pip.getAttribute('data-glyph') || '') : '',
+          pipTone: pipVis ? (pip.getAttribute('data-tone') || '') : '',
+          pipDx: pipR ? Math.abs((pipR.left + pipR.width / 2) - (sr.left + sr.width / 2)) : 0,
+          pipOverlap: pipR ? pipR.top < pr.bottom - 0.5 : false,
+          dx: Math.abs((pr.left + pr.width / 2) - (sr.left + sr.width / 2)),
+          dy: Math.abs((pr.top + pr.height / 2) - (sr.top + sr.height / 2)),
+          stageW: sr.width, stageH: sr.height,
+          stageCx: sr.left + sr.width / 2, stageCy: sr.top + sr.height / 2,
+          btnW: br.width, btnH: br.height,
+          ovX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          sameNode: window.__qStage === stage,
+          modelsUrls: res.filter((u) => u.includes('/plugin-assets/models/') || u.includes('/plugins/models/') || u.includes('/api/quota/summary')),
+          sawBadge: Boolean(window.__sawQuotaBadge),
+          cachedQuota: rawCache ? JSON.parse(rawCache).quota ?? null : null,
+          aria: btn.getAttribute('aria-label') || '',
+        };
+      `);
+
+      const empty = await inspectDial();
+      assert.equal(empty.text, '\u2014');
+      assert.equal(empty.fill, null);
+      assert.equal(empty.tone, 'neutral');
+      assert.equal(empty.badgeHidden, true);
+      assert.equal(await ev<boolean>('return Boolean(window.__quotaBadgeProbeArmed);'), true, 'badge flash observer armed');
+      assert.equal(empty.sawBadge, false, 'legacy 22 badge never flashed');
+      assert.equal(empty.cachedQuota, null, 'legacy 22 badge evicted from localStorage');
+      assert.deepEqual(empty.modelsUrls, [], '0 models JS/CSS/GETs on cold /?view=agents');
+      assert.ok(empty.btnW >= 44 && empty.btnH >= 44, `mobile hit target ${empty.btnW}x${empty.btnH}`);
+
+      const clsBefore = await ev<number>('return Number(window.__railCls || 0);');
+      const steps: Array<{ rem: number | null; opts?: { stale?: boolean; blocked?: boolean }; text: string; tone: string; pip: string; shot?: string }> = [
+        { rem: 1.0, text: '0%', tone: 'ok', pip: '' },
+        { rem: 0.78, text: '22%', tone: 'ok', pip: '', shot: 'quota-gauge-443-22.png' },
+        { rem: 0.18, text: '82%', tone: 'warn', pip: 'triangle', shot: 'quota-gauge-443-82.png' },
+        { rem: 0.0, opts: { blocked: true }, text: '100%', tone: 'danger', pip: 'dot' },
+        { rem: 0.18, opts: { stale: true }, text: '\u2014', tone: 'neutral', pip: 'ring' },
+        { rem: 0.78, text: '22%', tone: 'ok', pip: '' },
+      ];
+      for (const st of steps) {
+        await setQuota(st.rem, st.opts);
+        await waitFor(
+          `document.querySelector('button[data-slot-id="quota"] [data-part="dial-pct"]')?.textContent?.trim() === ${JSON.stringify(st.text)} && document.querySelector('button[data-slot-id="quota"] [data-imp-dial]')?.getAttribute('data-tone') === ${JSON.stringify(st.tone)}`,
+          `quota gauge -> ${st.text} (${st.tone})`,
+        );
+        const m = await inspectDial();
+        assert.equal(m.sameNode, true, `preserveDom at ${st.text}`);
+        assert.equal(m.badgeHidden, true, `no count badge at ${st.text}`);
+        assert.equal(m.iconHidden, true);
+        assert.equal(m.pip, st.pip, `pip at ${st.text}`);
+        assert.ok(m.dx <= 1 && m.dy <= 1, `centered at ${st.text}: dx=${m.dx} dy=${m.dy}`);
+        assert.ok(m.pipDx <= 1, `pip centered at ${st.text}: pipDx=${m.pipDx}`);
+        assert.equal(m.pipOverlap, false, `pip clears readout at ${st.text}`);
+        assert.deepEqual(m.modelsUrls, [], `0 models JS/CSS/GETs at ${st.text}`);
+        assert.ok(m.ovX <= 0);
+        if (st.shot) await shot(st.shot);
+      }
+      const clsAfter = await ev<number>('return Number(window.__railCls || 0);');
+      assert.equal(clsAfter - clsBefore, 0, `CLS during gauge transitions: ${clsAfter - clsBefore}`);
+
+      // Centering across 375/443/1024/1440, LTR/RTL, warn pip, collapsed/expanded rail, light theme, forced-colors.
+      await setQuota(0.18);
+      await waitFor(`document.querySelector('button[data-slot-id="quota"] [data-part="dial-pct"]')?.textContent?.trim() === '82%'`, '82% for matrix');
+      for (const [w, h, mob] of [[375, 812, true], [443, 862, true], [1024, 768, false], [1440, 900, false]] as const) {
+        await setVp(w, h, mob);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await ev(`document.documentElement.setAttribute('dir', ${JSON.stringify(dir)}); await new Promise((r) => requestAnimationFrame(r));`);
+          const m = await inspectDial();
+          assert.ok(m.dx <= 1 && m.dy <= 1, `${w}x${h} ${dir} centered: dx=${m.dx} dy=${m.dy}`);
+          assert.ok(m.pipDx <= 1, `${w}x${h} ${dir} pip centered: pipDx=${m.pipDx}`);
+          assert.equal(m.pipOverlap, false, `${w}x${h} ${dir} pip overlap`);
+          assert.ok(m.ovX <= 0, `${w}x${h} ${dir} overflow ${m.ovX}`);
+          if (w === 1440 && dir === 'ltr') await shot('quota-gauge-1440-82.png');
+        }
+      }
+      await ev(`document.documentElement.removeAttribute('dir');`);
+      // Collapsed rail at 1440x900 + forced-colors + density/text-scale.
+      await clickSelector('#imp-wb-rail-toggle');
+      await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+      const colM = await inspectDial();
+      assert.ok(colM.dx <= 1 && colM.dy <= 1 && colM.pipDx <= 1, `collapsed 1440: ${JSON.stringify(colM)}`);
+      await clickSelector('#imp-wb-rail-toggle');
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      await ev(`document.documentElement.style.setProperty('--imp-density', '0.85'); document.documentElement.style.setProperty('--imp-text-scale', '1.2'); await new Promise((r) => requestAnimationFrame(r));`);
+      const fcM = await inspectDial();
+      assert.ok(fcM.dx <= 1 && fcM.dy <= 1, `forced-colors/density: dx=${fcM.dx} dy=${fcM.dy}`);
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      await ev(`document.documentElement.style.removeProperty('--imp-density'); document.documentElement.style.removeProperty('--imp-text-scale');`);
+
+      // Light theme check + screenshot at 1440x900.
+      await ev(`const { setTheme } = await import('@imp/theme'); setTheme({ theme: 'default', scheme: 'light', contrast: 'normal' }, { persist: false }); await new Promise((r) => requestAnimationFrame(r));`);
+      await shot('quota-gauge-1440-light.png');
+      await ev(`const { setTheme } = await import('@imp/theme'); setTheme({ theme: 'terminal-one-dark', scheme: 'dark', contrast: 'normal' }, { persist: false }); await new Promise((r) => requestAnimationFrame(r));`);
+
+      // 320x568 More overflow: quota adds 0 to More count, shows leading [data-imp-dial] in More sheet, Escape closes.
+      await setQuota(0.78);
+      await waitFor(`document.querySelector('button[data-slot-id="quota"] [data-part="dial-pct"]')?.textContent?.trim() === '22%'`, '22% before 320 overflow');
+      await setVp(320, 568, true);
+      const moreOk = await ev<{ ov: string; inBar: boolean; count: string; pip: string }>(`
+        const more = document.getElementById('imp-wb-nav-customize');
+        const bd = more.querySelector('imp-badge[data-part="count"]');
+        const pip = more.querySelector('.imp-wb-slot-pip');
+        return {
+          ov: more.dataset.overflow || '',
+          inBar: Boolean(document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]')),
+          count: bd && !bd.hidden ? (bd.textContent || '').trim() : '',
+          pip: pip && !pip.hidden ? (pip.getAttribute('data-glyph') || '') : '',
+        };
+      `);
+      assert.equal(moreOk.ov, 'true');
+      assert.equal(moreOk.inBar, false, 'quota overflows into More at 320px');
+      assert.equal(moreOk.count, '', 'ok 22% quota adds 0 to More count badge');
+      assert.equal(moreOk.pip, '', 'ok 22% quota adds no More pip');
+      await clickSelector('#imp-wb-nav-customize');
+      await waitFor(`Boolean(document.querySelector('imp-row[data-nav-overflow-id="quota"] [data-imp-dial]'))`, 'More sheet quota gauge');
+      const moreRow = await ev<{ text: string; display: string; trailing: string; dx: number; dy: number; rowH: number }>(`
+        const row = document.querySelector('imp-row[data-nav-overflow-id="quota"]');
+        const d = row.querySelector('[data-imp-dial]');
+        const sr = d.querySelector('[data-part="dial"]').getBoundingClientRect();
+        const pr = d.querySelector('[data-part="dial-pct"]').getBoundingClientRect();
+        const tr = row.querySelector('imp-badge[data-slot="trailing"]');
+        return {
+          text: (d.querySelector('[data-part="dial-pct"]')?.textContent || '').trim(),
+          display: getComputedStyle(d).display,
+          trailing: tr ? (tr.textContent || '').trim() : '',
+          dx: Math.abs((pr.left + pr.width / 2) - (sr.left + sr.width / 2)),
+          dy: Math.abs((pr.top + pr.height / 2) - (sr.top + sr.height / 2)),
+          rowH: row.getBoundingClientRect().height,
+        };
+      `);
+      assert.equal(moreRow.text, '22%');
+      assert.match(moreRow.display, /^(?:inline-)?grid$/);
+      assert.equal(moreRow.trailing, '');
+      assert.ok(moreRow.dx <= 1 && moreRow.dy <= 1, `More row gauge centered: ${JSON.stringify(moreRow)}`);
+      assert.ok(moreRow.rowH <= 56, `More row mobile height ${moreRow.rowH}px`);
+      await shot('quota-gauge-320-more.png');
+      await pressKey('Escape', 'Escape', 27);
+      await waitFor(`!document.querySelector('imp-sheet[data-part="nav-more-overlay"][open]')`, 'More sheet closed on Escape');
+
+      // Seamless upgrade to models.quota_pill on click -> /?view=quota at 443x862.
+      await setVp(443, 862, true);
+      const beforeUp = await inspectDial();
+      await clickSelector('button[data-slot-id="quota"]');
+      await waitFor(`Boolean(document.querySelector('[data-widget="workbench.nav"] imp-models-quota-pill [data-imp-dial]')) && document.querySelector('[data-widget="workbench.nav"] imp-models-quota-pill [data-part="dial-pct"]')?.textContent?.trim() === '22%'`, 'upgraded models.quota_pill 22%');
+      const afterUp = await inspectDial();
+      assert.ok(Math.abs(afterUp.stageCx - beforeUp.stageCx) <= 1, `upgrade cx ${beforeUp.stageCx} -> ${afterUp.stageCx}`);
+      assert.ok(Math.abs(afterUp.stageCy - beforeUp.stageCy) <= 1, `upgrade cy ${beforeUp.stageCy} -> ${afterUp.stageCy}`);
+      assert.equal(afterUp.stageW, beforeUp.stageW);
+      assert.equal(afterUp.stageH, beforeUp.stageH);
+      await shot('quota-gauge-443-upgraded.png');
+
+      // top-status ChromeIndicator.gauge also renders [data-imp-dial] and hides static icon.
+      const topGauge = await ev<{ text: string; iconHidden: boolean; pip: string; dx: number }>(`
+        const { signal } = await import('@imp/core/reactive.js');
+        const wbBase = [...document.querySelectorAll('script[src], link[href]')]
+          .map((e) => e.getAttribute('src') || e.getAttribute('href') || '')
+          .map((u) => u.match(/\\/plugin-assets\\/workbench\\/[0-9a-f]+/)?.[0] || '')
+          .find(Boolean);
+        if (!wbBase) throw new Error('workbench plugin-assets base URL not found');
+        const { mountWorkbenchTopbar } = await import(wbBase + '/ui/dist/index.js');
+        const host = document.createElement('div');
+        document.body.append(host);
+        const ac = new AbortController();
+        mountWorkbenchTopbar(host, {
+          view: signal('chat'),
+          canGoBack: signal(false),
+          breadcrumbs: signal([{ label: 'Chat' }]),
+          navigateView: () => {},
+          dispatcher: window.__impWorkbench.dispatcher,
+          slots: signal([{
+            id: 'demo.gauge', plugin: 'demo', region: 'top-status', order: 1, icon: 'gauge', ariaLabel: 'Demo',
+            action: { kind: 'view', viewId: 'chat' },
+            indicator: signal({ tone: 'warn', gauge: 64, glyph: 'triangle', tooltip: 'Demo: 64%', ariaLabel: 'Demo — 64%' }),
+          }]),
+          signal: ac.signal,
+          feedback: { enabled: signal(true), open: signal(false) },
+        });
+        await new Promise((r) => requestAnimationFrame(r));
+        const b = host.querySelector('button[data-slot-id="demo.gauge"]');
+        const svg = b.querySelector('[data-imp-dial] [data-part="dial"]');
+        const pct = b.querySelector('[data-imp-dial] [data-part="dial-pct"]');
+        const sr = svg.getBoundingClientRect(), pr = pct.getBoundingClientRect();
+        const out = {
+          text: (pct.textContent || '').trim(),
+          iconHidden: Boolean(b.querySelector(':scope > imp-icon')?.hidden),
+          pip: b.querySelector('.imp-wb-slot-pip:not([hidden])')?.getAttribute('data-glyph') || '',
+          dx: Math.abs((pr.left + pr.width / 2) - (sr.left + sr.width / 2)),
+        };
+        ac.abort();
+        host.remove();
+        return out;
+      `);
+      assert.equal(topGauge.text, '64%');
+      assert.equal(topGauge.iconHidden, true);
+      assert.equal(topGauge.pip, 'triangle');
+      assert.ok(topGauge.dx <= 1);
+      assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
+    } finally {
+      if (probeId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: probeId }).catch(() => {});
+      await cdp.send('Network.setBypassServiceWorker', { bypass: false }).catch(() => {});
+      await setQuota(null);
+      await ev(`document.documentElement.removeAttribute('dir'); delete window.__qStage;`).catch(() => {});
+    }
+  });
 });

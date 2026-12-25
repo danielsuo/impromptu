@@ -5,38 +5,9 @@ const s=/^(?:0|\d+(?:\.\d+)?(?:px|rem|em|ch|%)|var\(--imp-space-(?:0h?|\d+)\))$/
 const u=/^[a-zA-Z0-9\s.,()%_-]+$/;
 const t=/^[1-9]\d*$/;
 const i=24;
-const f=(e)=>(e&&t.test(e.trim())?Math.min(i,Math.max(1,Number(e))):1);
-const l=(r,i,e,s)=>{const t=r.trim(),n=Number.parseFloat(t);if(!Number.isFinite(n)||n<=0)
-return 180;return t.endsWith('rem')?n*i:t.endsWith('em')?n*e:t.endsWith('ch')?n*e*0.6:t.endsWith('%')?(n/100)*s:n};
-export class ImpGrid extends HTMLElement{static observedAttributes=['columns','min-col-width','gap'];_ro=null;_mo=null;_activeCols=1;get columns(){const r=this.getAttribute('columns')?.trim();return!r?undefined:t.test(r)?Number(r):r}
-set columns(v){if(v===undefined||v===''||(typeof v==='number'&&!Number.isFinite(v)))
-this.removeAttribute('columns');else this.setAttribute('columns',typeof v==='number'?String(Math.max(1,Math.trunc(v))):v.trim());}
-get minColWidth(){return this.getAttribute('min-col-width')??'180px'}
-set minColWidth(v){const t=v.trim();if(t)
-this.setAttribute('min-col-width',t);else this.removeAttribute('min-col-width');}
-get gap(){return this.getAttribute('gap')??''}
-set gap(v){const t=v.trim();if(t)
-this.setAttribute('gap',t);else this.removeAttribute('gap');}
-get activeColumns(){return this._activeCols}
-connectedCallback(){for(const k of['columns','minColWidth','gap']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-this._sync();if(typeof ResizeObserver==='function'){this._ro=new ResizeObserver(()=>this._clamp());this._ro.observe(this);}
-if(typeof MutationObserver==='function'){this._mo=new MutationObserver((e)=>{if(e.some((m)=>(m.type==='childList'&&m.target===this)||(m.type==='attributes'&&m.target.parentElement===this)))
-this._clamp();});this._mo.observe(this,{childList: true,subtree: true,attributes: true,attributeFilter: ['data-col-span','data-row-span']});}}
-disconnectedCallback(){this._ro?.disconnect();this._ro=null;this._mo?.disconnect();this._mo=null}
-attributeChangedCallback(n,e,t){if(e!==t&&this.isConnected)
-this._sync();}
-_sync(){const t=this.getAttribute('gap')?.trim()??'';const n=o.has(t)?`var(--imp-space-${t})`:s.test(t)?t:'';if(n)
-this.style.setProperty('--_gap',n);else this.style.removeProperty('--_gap');const r=this.minColWidth.trim();if(s.test(r))
-this.style.setProperty('--_min-col',r);else this.style.removeProperty('--_min-col');const e=this.columns;if(typeof e==='number')
-this.style.setProperty('--_cols',`repeat(${Math.min(i,e)}, minmax(0, 1fr))`);else if(typeof e==='string'&&u.test(e))
-this.style.setProperty('--_cols',e);else this.style.removeProperty('--_cols');this._clamp();}
-_clamp(){const a=this.ownerDocument?.defaultView,o=a?.getComputedStyle?.(this),e=this.columns;let u=1;if(typeof e==='number')
-u=Math.min(i,Math.max(1,e));else if(typeof e==='string'){const r=o?.gridTemplateColumns?.trim()??'';u=Math.max(1,(r&&r!=='none'?r:e).split(/\s+/).filter(Boolean).length);}else{const i=o?(Number.parseFloat(o.paddingInlineStart)||0)+(Number.parseFloat(o.paddingInlineEnd)||0):0;const t=Math.max(0,this.clientWidth-i),n=o?Number.parseFloat(o.columnGap)||0:0,e=this.minColWidth.trim();const s=e.startsWith('var(')&&o?o.getPropertyValue(e.slice(4,-1).trim())||e:e;const r=l(s,a?Number.parseFloat(a.getComputedStyle(this.ownerDocument.documentElement).fontSize)||16:16,o?Number.parseFloat(o.fontSize)||16:16,t);u=t>0&&r>0?Math.max(1,Math.floor((t+n)/(r+n))):1}
-this._activeCols=u;this.dataset['activeColumns']=String(u);for(let i=0;i<this.children.length;i++){const e=this.children[i];if(!(e instanceof HTMLElement))
-continue;const c=Math.min(u,f(e.dataset['colSpan'])),r=f(e.dataset['rowSpan']);const t=c>1?`span ${c}`:'',n=r>1?`span ${r}`:'';if(e.style.gridColumn!==t)
-e.style.gridColumn=t;if(e.style.gridRow!==n)
-e.style.gridRow=n}}}
-function h(){if(typeof customElements!=='undefined'&&!customElements.get('imp-grid'))
-customElements.define('imp-grid',ImpGrid);}
+const f=e=>(e&&t.test(e.trim())?Math.min(i,Math.max(1,Number(e))):1);
+const l=(r,i,e,s)=>{const t=r.trim(),n=Number.parseFloat(t);if(!Number.isFinite(n)||n<=0)return 180;return t.endsWith('rem')?n*i:t.endsWith('em')?n*e:t.endsWith('ch')?n*e*0.6:t.endsWith('%')?(n/100)*s:n};
+export class ImpGrid extends HTMLElement{static observedAttributes=['columns','min-col-width','gap'];_ro=null;_mo=null;_activeCols=1;get columns(){const r=this.getAttribute('columns')?.trim();return!r?undefined:t.test(r)?Number(r):r}set columns(v){if(v===undefined||v===''||(typeof v==='number'&&!Number.isFinite(v)))this.removeAttribute('columns');else this.setAttribute('columns',typeof v==='number'?String(Math.max(1,Math.trunc(v))):v.trim())}get minColWidth(){return this.getAttribute('min-col-width')??'180px'}set minColWidth(v){const t=v.trim();if(t)this.setAttribute('min-col-width',t);else this.removeAttribute('min-col-width')}get gap(){return this.getAttribute('gap')??''}set gap(v){const t=v.trim();if(t)this.setAttribute('gap',t);else this.removeAttribute('gap')}get activeColumns(){return this._activeCols}connectedCallback(){for(const k of['columns','minColWidth','gap']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}this._sync();if(typeof ResizeObserver==='function'){this._ro=new ResizeObserver(()=>this._clamp());this._ro.observe(this)}if(typeof MutationObserver==='function'){this._mo=new MutationObserver(e=>{if(e.some(m=>(m.type==='childList'&&m.target===this)||(m.type==='attributes'&&m.target.parentElement===this)))this._clamp()});this._mo.observe(this,{childList:true,subtree:true,attributes:true,attributeFilter:['data-col-span','data-row-span']})}}disconnectedCallback(){this._ro?.disconnect();this._ro=null;this._mo?.disconnect();this._mo=null}attributeChangedCallback(n,e,t){if(e!==t&&this.isConnected)this._sync()}_sync(){const t=this.getAttribute('gap')?.trim()??'';const n=o.has(t)?`var(--imp-space-${t})`:s.test(t)?t:'';if(n)this.style.setProperty('--_gap',n);else this.style.removeProperty('--_gap');const r=this.minColWidth.trim();if(s.test(r))this.style.setProperty('--_min-col',r);else this.style.removeProperty('--_min-col');const e=this.columns;if(typeof e==='number')this.style.setProperty('--_cols',`repeat(${Math.min(i,e)}, minmax(0, 1fr))`);else if(typeof e==='string'&&u.test(e))this.style.setProperty('--_cols',e);else this.style.removeProperty('--_cols');this._clamp()}_clamp(){const a=this.ownerDocument?.defaultView,o=a?.getComputedStyle?.(this),e=this.columns;let u=1;if(typeof e==='number')u=Math.min(i,Math.max(1,e));else if(typeof e==='string'){const r=o?.gridTemplateColumns?.trim()??'';u=Math.max(1,(r&&r!=='none'?r:e).split(/\s+/).filter(Boolean).length)}else{const i=o?(Number.parseFloat(o.paddingInlineStart)||0)+(Number.parseFloat(o.paddingInlineEnd)||0):0;const t=Math.max(0,this.clientWidth-i),n=o?Number.parseFloat(o.columnGap)||0:0,e=this.minColWidth.trim();const s=e.startsWith('var(')&&o?o.getPropertyValue(e.slice(4,-1).trim())||e:e;const r=l(s,a?Number.parseFloat(a.getComputedStyle(this.ownerDocument.documentElement).fontSize)||16:16,o?Number.parseFloat(o.fontSize)||16:16,t);u=t>0&&r>0?Math.max(1,Math.floor((t+n)/(r+n))):1}this._activeCols=u;this.dataset.activeColumns=String(u);for(let i=0;i<this.children.length;i++){const e=this.children[i];if(!(e instanceof HTMLElement))continue;const c=Math.min(u,f(e.dataset.colSpan)),r=f(e.dataset.rowSpan);const t=c>1?`span ${c}`:'',n=r>1?`span ${r}`:'';if(e.style.gridColumn!==t)e.style.gridColumn=t;if(e.style.gridRow!==n)e.style.gridRow=n}}}
+function h(){if(typeof customElements!=='undefined'&&!customElements.get('imp-grid'))customElements.define('imp-grid',ImpGrid)}
 h();
 export{h as defineGrid};

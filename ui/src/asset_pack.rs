@@ -1809,11 +1809,14 @@ fn serialize_mvp_plugins_json(
             let has_frame_page = b.pages.iter().any(|p| {
                 p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some()
             });
+            let declarative_only = b.provenance.tainted
+                || b.provenance.ring == impromptu_services::blocks::TrustRing::Ring3b;
             if first_party {
                 if entry_url.is_none()
                     && boot_url.is_none()
                     && !has_frame_page
                     && b.blocks.is_empty()
+                    && (declarative_only || b.shortcuts.is_empty())
                 {
                     return None;
                 }
@@ -1863,21 +1866,40 @@ fn serialize_mvp_plugins_json(
             if first_party && !b.layouts.is_empty() {
                 obj.insert("layouts".into(), serde_json::json!(b.layouts));
             }
-            if !b.pages.is_empty() {
-                let wire_pages: Vec<crate::mvp_pages::MvpPluginPageDecl> = b
-                    .pages
+            let wire_pages: Vec<crate::mvp_pages::MvpPluginPageDecl> = if b.pages.is_empty() {
+                Vec::new()
+            } else {
+                b.pages
                     .iter()
                     .filter(|p| {
                         first_party
-                            || (!b.provenance.tainted
-                                && b.provenance.ring != impromptu_services::blocks::TrustRing::Ring3b
+                            || (!declarative_only
                                 && p.mode == crate::mvp_pages::MvpPageMode::Frame
                                 && p.frame_url.is_some())
                     })
                     .map(|p| p.for_wire(base_path))
-                    .collect();
-                if !wire_pages.is_empty() {
-                    obj.insert("pages".into(), serde_json::json!(wire_pages));
+                    .collect()
+            };
+            if !wire_pages.is_empty() {
+                obj.insert("pages".into(), serde_json::json!(wire_pages));
+            }
+            if !b.shortcuts.is_empty() && !declarative_only {
+                let mut ignored = Vec::new();
+                let wire_shortcuts = crate::mvp_shortcuts::filter_shortcuts_for_provenance(
+                    &crate::mvp_shortcuts::ShortcutProvenance {
+                        plugin: &b.name,
+                        source: "wire",
+                        first_party,
+                        widgets_granted: b.provenance.widgets_granted,
+                        declarative_only,
+                        pages: &wire_pages,
+                        blocks: &b.blocks,
+                    },
+                    b.shortcuts.clone(),
+                    &mut ignored,
+                );
+                if !wire_shortcuts.is_empty() {
+                    obj.insert("shortcuts".into(), serde_json::json!(wire_shortcuts));
                 }
             }
             obj.insert("blocks".into(), serde_json::json!(b.blocks));
@@ -5533,6 +5555,7 @@ pub(crate) struct MvpPluginBundle {
     pub layouts: Vec<MvpPluginLayoutDecl>,
     pub pages: Vec<crate::mvp_pages::MvpPluginPageDecl>,
     pub blocks: Vec<BlockKindDecl>,
+    pub shortcuts: Vec<crate::mvp_shortcuts::MvpPluginShortcutDecl>,
     tree: Option<Arc<CachedPluginTree>>,
     esm_pack: Option<Arc<CachedPluginEsmPack>>,
 }
@@ -5758,6 +5781,7 @@ fn empty_view_only_bundle(
         layouts: Vec::new(),
         pages: Vec::new(),
         blocks: Vec::new(),
+        shortcuts: Vec::new(),
         tree,
         esm_pack: None,
     }
@@ -6816,6 +6840,10 @@ struct TomlPluginUi {
     layouts: Vec<TomlPluginLayout>,
     #[serde(default)]
     pages: Vec<serde_json::Value>,
+    #[serde(default)]
+    shortcuts: Option<serde_json::Value>,
+    #[serde(default)]
+    commands: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -6834,6 +6862,8 @@ struct ParsedMvpPluginTomlMeta {
     omnibox: MvpPluginOmniboxManifest,
     layouts: Vec<MvpPluginLayoutDecl>,
     pages: Vec<crate::mvp_pages::MvpPluginPageDecl>,
+    shortcuts: Vec<crate::mvp_shortcuts::MvpPluginShortcutDecl>,
+    command_doors: BTreeMap<String, crate::mvp_shortcuts::ShortcutDoor>,
 }
 
 fn clean_opt_str(raw: Option<String>) -> Option<String> {
@@ -6897,10 +6927,26 @@ fn parse_mvp_plugin_toml_meta_checked(
     let (omnibox, layouts) =
         build_omnibox_and_layouts(parsed.ui.omnibox, parsed.layouts, parsed.ui.layouts);
     let pages = crate::mvp_pages::parse_plugin_pages_checked(plugin, parsed.ui.pages)?;
+    let mut command_doors =
+        crate::mvp_shortcuts::extract_ui_command_doors(parsed.ui.commands.as_ref());
+    let shortcuts = match parsed.ui.shortcuts {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            crate::mvp_shortcuts::parse_plugin_shortcuts_checked(plugin, arr, &command_doors)?
+        }
+        Some(_) => return Err("[[ui.shortcuts]] must be an array of tables".into()),
+    };
+    for sc in &shortcuts {
+        if let Some(door) = sc.door {
+            crate::mvp_shortcuts::record_strictest_door(&mut command_doors, &sc.command, door);
+        }
+    }
     Ok(ParsedMvpPluginTomlMeta {
         omnibox,
         layouts,
         pages,
+        shortcuts,
+        command_doors,
     })
 }
 
@@ -6913,7 +6959,7 @@ fn parse_mvp_plugin_toml_meta_logged(
         Ok(p) => p,
         Err(err) => {
             eprintln!(
-                "[impromptu-ui] warning: ignoring malformed [ui.omnibox]/[[ui.layouts]]/[[ui.pages]] metadata in {source}: {err}"
+                "[impromptu-ui] warning: ignoring malformed [ui.omnibox]/[[ui.layouts]]/[[ui.pages]]/[[ui.shortcuts]] metadata in {source}: {err}"
             );
             return ParsedMvpPluginTomlMeta::default();
         }
@@ -6923,6 +6969,20 @@ fn parse_mvp_plugin_toml_meta_logged(
     let mut warnings = Vec::new();
     let pages =
         crate::mvp_pages::parse_plugin_pages_isolated(plugin, source, parsed.ui.pages, &mut warnings);
+    let mut command_doors =
+        crate::mvp_shortcuts::extract_ui_command_doors(parsed.ui.commands.as_ref());
+    let shortcuts = crate::mvp_shortcuts::parse_plugin_shortcuts_isolated(
+        plugin,
+        source,
+        parsed.ui.shortcuts,
+        &command_doors,
+        &mut warnings,
+    );
+    for sc in &shortcuts {
+        if let Some(door) = sc.door {
+            crate::mvp_shortcuts::record_strictest_door(&mut command_doors, &sc.command, door);
+        }
+    }
     for w in warnings {
         eprintln!("{w}");
     }
@@ -6930,6 +6990,8 @@ fn parse_mvp_plugin_toml_meta_logged(
         omnibox,
         layouts,
         pages,
+        shortcuts,
+        command_doors,
     }
 }
 
@@ -6941,8 +7003,31 @@ fn bundle_from_resolved(
     meta: mvp_blocks::MvpPluginManifestMeta,
 ) -> Option<MvpPluginBundle> {
     let first_party = provenance.is_first_party();
+    let declarative_only =
+        provenance.tainted || provenance.ring == impromptu_services::blocks::TrustRing::Ring3b;
     if first_party {
-        let tree = tree?;
+        let Some(tree) = tree else {
+            if declarative_only || meta.shortcuts.is_empty() {
+                return None;
+            }
+            return Some(MvpPluginBundle {
+                name: name.to_string(),
+                tree_sha16: mvp_blocks::manifest_sha16(fallback_raw_toml.unwrap_or(name)),
+                provenance,
+                boot_url: None,
+                entry_url: None,
+                layout_url: None,
+                style_urls: Vec::new(),
+                style_bundle_url: None,
+                omnibox: meta.omnibox,
+                layouts: meta.layouts,
+                pages: Vec::new(),
+                blocks: meta.blocks,
+                shortcuts: meta.shortcuts,
+                tree: None,
+                esm_pack: None,
+            });
+        };
         let esm_pack = tree.first_party_esm_pack();
         let active_sha16 = esm_pack
             .as_deref()
@@ -6974,13 +7059,31 @@ fn bundle_from_resolved(
             &mut pages,
             &mut bind_warnings,
         );
+        let shortcuts = crate::mvp_shortcuts::filter_shortcuts_for_provenance(
+            &crate::mvp_shortcuts::ShortcutProvenance {
+                plugin: name,
+                source: "plugin.toml",
+                first_party: true,
+                widgets_granted: provenance.widgets_granted,
+                declarative_only,
+                pages: &pages,
+                blocks: &meta.blocks,
+            },
+            meta.shortcuts,
+            &mut bind_warnings,
+        );
         for w in bind_warnings {
             eprintln!("{w}");
         }
         let has_frame_pages = pages
             .iter()
             .any(|p| p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some());
-        if boot_url.is_none() && entry_url.is_none() && !has_frame_pages && meta.blocks.is_empty() {
+        if boot_url.is_none()
+            && entry_url.is_none()
+            && !has_frame_pages
+            && meta.blocks.is_empty()
+            && shortcuts.is_empty()
+        {
             return None;
         }
         let layout_url = has("ui/layouts/default.layout.json")
@@ -7008,6 +7111,7 @@ fn bundle_from_resolved(
             layouts: meta.layouts,
             pages,
             blocks: meta.blocks,
+            shortcuts,
             tree: Some(tree),
             esm_pack,
         });
@@ -7021,8 +7125,6 @@ fn bundle_from_resolved(
     if !provenance.allows_sandboxed_ui() {
         return None;
     }
-    let declarative_only =
-        provenance.tainted || provenance.ring == impromptu_services::blocks::TrustRing::Ring3b;
     let mut page_warnings = Vec::new();
     let allowed_pages = crate::mvp_pages::filter_pages_for_provenance(
         name,
@@ -7058,6 +7160,19 @@ fn bundle_from_resolved(
             &mut page_warnings,
         );
     }
+    let shortcuts = crate::mvp_shortcuts::filter_shortcuts_for_provenance(
+        &crate::mvp_shortcuts::ShortcutProvenance {
+            plugin: name,
+            source: "plugin.toml",
+            first_party: false,
+            widgets_granted: provenance.widgets_granted,
+            declarative_only,
+            pages: &pages,
+            blocks: &meta.blocks,
+        },
+        meta.shortcuts,
+        &mut page_warnings,
+    );
     for w in page_warnings {
         eprintln!("{w}");
     }
@@ -7084,6 +7199,7 @@ fn bundle_from_resolved(
         layouts: Vec::new(),
         pages,
         blocks: meta.blocks,
+        shortcuts,
         tree,
         esm_pack: None,
     })
@@ -7128,6 +7244,103 @@ fn fallback_manifest_for_embedded_pack(
         }
     }
     crate::plugins::builtin_manifest_toml(pack.plugin).map(str::to_string)
+}
+
+/// Collects provenance-filtered `[[ui.shortcuts]]` declarations and `[[ui.commands]]` door
+/// metadata for all installed plugins (including currently disabled ones so `PATCH /api/settings`
+/// can evaluate candidate enable/disable toggles without opening the Store).
+pub(crate) fn collect_plugin_shortcut_catalog(
+    cfg: &crate::ServerConfig,
+    plugin_specs: &[impromptu_core::plugin::PluginSpec],
+    effective_cfg_path: Option<&Path>,
+) -> Vec<crate::mvp_shortcuts::DiscoveredPluginShortcuts> {
+    let cfg_snap = match mvp_blocks::ConfigPolicySnapshot::load(effective_cfg_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "[impromptu-ui] warning: shortcut catalog policy snapshot failed closed: {}",
+                impromptu_core::redact::redact_secrets(&err)
+            );
+            return Vec::new();
+        }
+    };
+    let no_disabled = BTreeSet::new();
+    let verify_ctx = mvp_blocks::DiskVerifyContext {
+        builtin_roots: &cfg.builtin_plugin_roots,
+        cfg_path: effective_cfg_path,
+        store_path: &cfg.store_path,
+        disabled: &no_disabled,
+        cfg_snap: &cfg_snap,
+    };
+    let mut out: BTreeMap<String, crate::mvp_shortcuts::DiscoveredPluginShortcuts> =
+        BTreeMap::new();
+    for spec in plugin_specs {
+        let name = spec.name.as_str();
+        if !is_valid_plugin_ident(name) || spec.root_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let has_embedded = cfg
+            .embedded_plugin_assets
+            .iter()
+            .any(|p| p.plugin == name);
+        let in_builtin =
+            mvp_blocks::classify_builtin_root_ring(&spec.root_dir, &cfg.builtin_plugin_roots)
+                .is_some();
+        let in_ext_root = !in_builtin
+            && cfg
+                .plugin_roots
+                .iter()
+                .any(|r| spec.root_dir == *r || spec.root_dir.starts_with(r));
+        let source = if in_builtin {
+            "builtin"
+        } else if in_ext_root {
+            "root"
+        } else {
+            "config"
+        };
+        let Some(verified) =
+            mvp_blocks::verify_disk_plugin_dir(&spec.root_dir, name, source, has_embedded, &verify_ctx)
+        else {
+            continue;
+        };
+        let meta = mvp_blocks::cached_disk_manifest_meta(name, &spec.root_dir, &verified);
+        out.insert(
+            name.to_string(),
+            crate::mvp_shortcuts::DiscoveredPluginShortcuts {
+                plugin: name.to_string(),
+                first_party: verified.provenance.is_first_party(),
+                page_ids: meta.pages.iter().map(|p| p.id.clone()).collect(),
+                block_kinds: meta.blocks.iter().map(|b| b.kind.clone()).collect(),
+                shortcuts: meta.shortcuts,
+                command_doors: meta.command_doors,
+            },
+        );
+    }
+    for pack in &cfg.embedded_plugin_assets {
+        let name = pack.plugin;
+        if out.contains_key(name) || !is_valid_plugin_ident(name) {
+            continue;
+        }
+        let fb_toml = if mvp_blocks::embedded_pack_raw_toml(pack).is_none() {
+            crate::plugins::builtin_manifest_toml(name)
+        } else {
+            None
+        };
+        let provenance = mvp_blocks::derive_embedded_provenance(pack, fb_toml, &cfg_snap);
+        let meta = mvp_blocks::cached_embedded_manifest_meta(pack, fb_toml, provenance);
+        out.insert(
+            name.to_string(),
+            crate::mvp_shortcuts::DiscoveredPluginShortcuts {
+                plugin: name.to_string(),
+                first_party: provenance.is_first_party(),
+                page_ids: meta.pages.iter().map(|p| p.id.clone()).collect(),
+                block_kinds: meta.blocks.iter().map(|b| b.kind.clone()).collect(),
+                shortcuts: meta.shortcuts,
+                command_doors: meta.command_doors,
+            },
+        );
+    }
+    out.into_values().collect()
 }
 
 type DiscoveredMvpPluginBundles = (
@@ -7343,8 +7556,11 @@ fn discover_mvp_plugin_bundles(
     for warning in crate::mvp_pages::resolve_mvp_plugin_pages(&mut out_bundles) {
         eprintln!("{warning}");
     }
-    // Drop any block-only or frame-only bundle whose last surviving block or frame page lost a
-    // cross-plugin collision so empty no-entryUrl shells are never advertised.
+    for warning in crate::mvp_shortcuts::resolve_mvp_plugin_shortcuts(&mut out_bundles) {
+        eprintln!("{warning}");
+    }
+    // Drop any block-only, frame-only, or shortcut-only bundle whose last surviving contribution
+    // lost a cross-plugin collision so empty no-entryUrl shells are never advertised.
     out_bundles.retain(|b| {
         let has_frame_page = b
             .pages
@@ -7355,6 +7571,7 @@ fn discover_mvp_plugin_bundles(
                 || b.boot_url.is_some()
                 || has_frame_page
                 || !b.blocks.is_empty()
+                || !b.shortcuts.is_empty()
         } else {
             b.provenance.allows_sandboxed_ui() && (!b.blocks.is_empty() || has_frame_page)
         }
@@ -8147,6 +8364,7 @@ mod tests {
             )
             .unwrap(),
             blocks: Vec::new(),
+            shortcuts: Vec::new(),
             tree: Some(Arc::new(CachedPluginTree {
                 tree_sha16: "0123456789abcdef".to_string(),
                 keys: vec!["ui/dist/index.js".to_string()],
@@ -8314,6 +8532,7 @@ mod tests {
                 layouts: Vec::new(),
                 pages,
                 blocks: Vec::new(),
+                shortcuts: Vec::new(),
                 tree: Some(Arc::new(CachedPluginTree {
                     tree_sha16: sha.to_string(),
                     keys: files.keys().cloned().collect(),
@@ -8994,6 +9213,8 @@ slash_arg_param = "q"
             layouts: p.layouts.clone(),
             pages: p.pages.clone(),
             blocks: Vec::new(),
+            shortcuts: p.shortcuts.clone(),
+            command_doors: p.command_doors.clone(),
         };
         // Ungranted Ring 2 and tainted Ring 3b drop all non-1P pages fail-closed.
         assert!(bundle_from_resolved(
@@ -9215,6 +9436,7 @@ slash_arg_param = "q"
                 layouts: meta.layouts,
                 pages: meta.pages,
                 blocks: Vec::new(),
+                shortcuts: meta.shortcuts,
                 tree: None,
                 esm_pack: None,
             }
@@ -10145,6 +10367,7 @@ door = "two_way"
                 layouts: Vec::new(),
                 pages: Vec::new(),
                 blocks: Vec::new(),
+                shortcuts: Vec::new(),
                 tree: Some(tree),
                 esm_pack,
             }

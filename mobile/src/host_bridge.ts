@@ -10,6 +10,8 @@ import {
   normalizeServerUrl,
   parseDiscoveryHandshake,
   probeServerHttp,
+  scrubPairingSecrets,
+  scrubPairingUrl,
 } from './discovery.js';
 import {
   type PairErrorCode,
@@ -636,8 +638,8 @@ function validateResponse<K extends ZoneAOp>(
       if (status === 'unreachable' && typeof rec['error'] === 'string') {
         return {
           status: 'unreachable',
-          baseUrl,
-          error: rec['error'],
+          baseUrl: scrubPairingUrl(baseUrl),
+          error: scrubPairingSecrets(rec['error']),
           ...(typeof rec['tlsFailed'] === 'boolean' ? { tlsFailed: rec['tlsFailed'] } : {}),
         } as ZoneAOpMap[K]['result'];
       }
@@ -763,11 +765,17 @@ function validateResponse<K extends ZoneAOp>(
 
 /** Extract a typed `ZoneABridgeError` from a `WKScriptMessageHandlerWithReply` rejection. */
 export function normalizeBridgeError(op: ZoneAOp, err: unknown): ZoneABridgeError {
-  if (err instanceof ZoneABridgeError) return err;
+  if (err instanceof ZoneABridgeError) {
+    const clean = scrubPairingSecrets(err.message);
+    return clean === err.message ? err : new ZoneABridgeError(err.code, clean);
+  }
   if (err && typeof err === 'object') {
     const rec = err as Record<string, unknown>;
     if (isPairErrorCode(rec['code'])) {
-      const msg = typeof rec['message'] === 'string' && rec['message'] ? rec['message'] : describePairError(rec['code']);
+      const msg =
+        typeof rec['message'] === 'string' && rec['message']
+          ? scrubPairingSecrets(rec['message'])
+          : describePairError(rec['code']);
       return new ZoneABridgeError(rec['code'], msg);
     }
   }
@@ -779,11 +787,17 @@ export function normalizeBridgeError(op: ZoneAOp, err: unknown): ZoneABridgeErro
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const rec = parsed as Record<string, unknown>;
         if (isPairErrorCode(rec['code'])) {
-          const msg = typeof rec['message'] === 'string' && rec['message'] ? rec['message'] : describePairError(rec['code']);
+          const msg =
+            typeof rec['message'] === 'string' && rec['message']
+              ? scrubPairingSecrets(rec['message'])
+              : describePairError(rec['code']);
           return new ZoneABridgeError(rec['code'], msg);
         }
         if (typeof rec['message'] === 'string' && rec['message']) {
-          return new ZoneABridgeError(op === 'pair.exchange' ? 'network_error' : 'bridge_error', rec['message']);
+          return new ZoneABridgeError(
+            op === 'pair.exchange' ? 'network_error' : 'bridge_error',
+            scrubPairingSecrets(rec['message']),
+          );
         }
       }
     } catch {
@@ -798,7 +812,7 @@ export function normalizeBridgeError(op: ZoneAOp, err: unknown): ZoneABridgeErro
     const code: PairErrorCode = TLS_ERR_RE.test(trimmed) ? 'tls_failed' : 'network_error';
     return new ZoneABridgeError(code, describePairError(code));
   }
-  return new ZoneABridgeError('bridge_error', trimmed || `impZoneA ${op} failed.`);
+  return new ZoneABridgeError('bridge_error', scrubPairingSecrets(trimmed) || `impZoneA ${op} failed.`);
 }
 
 /** Validate a native -> Zone A `imp:zone-a` `CustomEvent.detail` payload. */
@@ -821,7 +835,7 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       return Object.freeze({
         type: 'instance_fallback',
         pairingId: pairingId.toLowerCase(),
-        reason,
+        reason: scrubPairingSecrets(reason),
         registry: parseInstanceRegistry(rec['registry']),
       });
     }

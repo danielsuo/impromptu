@@ -1487,6 +1487,225 @@ impl StoreBackend for MemoryBackend {
         }
         Ok(removed)
     }
+
+    fn export(
+        &self,
+        req: crate::export::StoreExportRequest,
+    ) -> Result<crate::export::StoreExportResult, String> {
+        let st = lock_or_recover(&self.state);
+        export_mem_state(&st, req)
+    }
+}
+
+fn export_mem_state(
+    st: &MemoryState,
+    req: crate::export::StoreExportRequest,
+) -> Result<crate::export::StoreExportResult, String> {
+    use crate::export::{
+        clamp_export_limit, count_memory_blobs, export_memory_blobs, ExportEdgeCursor,
+        ExportTableInfo, ExportTableKey, ExportTagCursor, StoreExportManifest,
+        StoreExportRequest as Q, StoreExportResult as R,
+    };
+    use std::ops::Bound;
+
+    match req {
+        Q::Manifest { include_blobs } => {
+            let mut active_nodes = 0u64;
+            let mut deleted_nodes = 0u64;
+            let mut max_node_updated_at: Option<i64> = None;
+            for n in st.nodes.values() {
+                if n.deleted {
+                    deleted_nodes += 1;
+                } else {
+                    active_nodes += 1;
+                }
+                max_node_updated_at =
+                    Some(max_node_updated_at.map_or(n.updated_at, |m| m.max(n.updated_at)));
+            }
+            let mut tables: Vec<ExportTableInfo> = st
+                .tables
+                .values()
+                .map(|t| {
+                    let (version_sum, max_updated_at) = if t.spec.versioned {
+                        let mut sum = Some(0u64);
+                        let mut max_ts: Option<i64> = None;
+                        for r in t.rows.values() {
+                            sum = sum.and_then(|acc| acc.checked_add(r.version.unwrap_or(1)));
+                            if let Some(ts) = r.updated_at {
+                                max_ts = Some(max_ts.map_or(ts, |m| m.max(ts)));
+                            }
+                        }
+                        (sum, max_ts)
+                    } else {
+                        (None, None)
+                    };
+                    ExportTableInfo {
+                        spec: t.spec.clone(),
+                        row_count: t.rows.len() as u64,
+                        version_sum,
+                        max_updated_at,
+                        affinity_inferred: false,
+                    }
+                })
+                .collect();
+            tables.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
+            Ok(R::Manifest(StoreExportManifest {
+                source_kind: "memory".to_string(),
+                sync_meta: st.sync_meta(),
+                after_cursor: st.after_cursor,
+                active_nodes,
+                deleted_nodes,
+                node_tag_entries: st.node_tag_index.len() as u64,
+                edges: st.edges.len() as u64,
+                events: st.events.len() as u64,
+                min_event_seq: st.events.first().map(|e| e.seq),
+                max_event_seq: st.events.last().map(|e| e.seq),
+                max_node_updated_at,
+                tables,
+                blobs: include_blobs.then(|| count_memory_blobs(st.files.keys())),
+            }))
+        }
+        Q::Nodes { after_id, min_updated_at, limit } => {
+            let cap = clamp_export_limit(limit);
+            let start = after_id.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let mut rows: Vec<Node> = st
+                .nodes
+                .range::<str, _>((start, Bound::Unbounded))
+                .filter(|(_, n)| min_updated_at.is_none_or(|ts| n.updated_at >= ts))
+                .map(|(_, n)| n.clone())
+                .take(cap + 1)
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more.then(|| rows.last().map(|n| n.id.clone())).flatten();
+            Ok(R::Nodes { rows, next_cursor })
+        }
+        Q::NodeTagEntries { after, limit } => {
+            let cap = clamp_export_limit(limit);
+            let start_key = after.map(|c| (c.tag, c.node_id));
+            let start = start_key.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            let mut rows: Vec<NodeTagEntry> = st
+                .node_tag_index
+                .range((start, Bound::Unbounded))
+                .map(|((tag, node_id), (source, created_at))| NodeTagEntry {
+                    tag: tag.clone(),
+                    node_id: node_id.clone(),
+                    source: source.clone(),
+                    created_at: *created_at,
+                })
+                .take(cap + 1)
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more
+                .then(|| {
+                    rows.last()
+                        .map(|e| ExportTagCursor { tag: e.tag.clone(), node_id: e.node_id.clone() })
+                })
+                .flatten();
+            Ok(R::NodeTagEntries { rows, next_cursor })
+        }
+        Q::Edges { after, limit } => {
+            let cap = clamp_export_limit(limit);
+            let start_key = after.map(|c| (c.src, c.dst, c.kind));
+            let start = start_key.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            let mut rows: Vec<Edge> = st
+                .edges
+                .range((start, Bound::Unbounded))
+                .map(|(_, e)| e.clone())
+                .take(cap + 1)
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more
+                .then(|| {
+                    rows.last().map(|e| ExportEdgeCursor {
+                        src: e.src.clone(),
+                        dst: e.dst.clone(),
+                        kind: e.kind.clone(),
+                    })
+                })
+                .flatten();
+            Ok(R::Edges { rows, next_cursor })
+        }
+        Q::Events { after_seq, through_seq, limit } => {
+            let cap = clamp_export_limit(limit);
+            let idx = st.events.partition_point(|e| e.seq <= after_seq);
+            let mut rows: Vec<StoreEvent> = st.events[idx..]
+                .iter()
+                .take_while(|e| through_seq.is_none_or(|hi| e.seq <= hi))
+                .take(cap + 1)
+                .cloned()
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more.then(|| rows.last().map(|e| e.seq)).flatten();
+            Ok(R::Events { rows, next_cursor })
+        }
+        Q::TableRows { table, after_pk, min_updated_at, limit } => {
+            let clean = crate::backend::validate_noncore_table(&table)?;
+            let tbl = st
+                .tables
+                .get(&clean)
+                .ok_or_else(|| format!("table '{clean}' does not exist"))?;
+            let cap = clamp_export_limit(limit);
+            let start_key = after_pk
+                .map(|pk| {
+                    let valid = tbl.spec.validate_pk(pk)?;
+                    MemKey::from_pk(&valid, &clean)
+                })
+                .transpose()?;
+            let start = start_key.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            let min_ts = min_updated_at.filter(|_| tbl.spec.versioned);
+            let mut rows: Vec<RowData> = tbl
+                .rows
+                .range((start, Bound::Unbounded))
+                .filter(|(_, r)| min_ts.is_none_or(|ts| r.updated_at.unwrap_or(0) >= ts))
+                .map(|(_, r)| r.clone())
+                .take(cap + 1)
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more
+                .then(|| rows.last().and_then(|r| r.columns.get(&tbl.spec.primary_key).cloned()))
+                .flatten();
+            Ok(R::TableRows { rows, next_cursor })
+        }
+        Q::TableKeys { table, after_pk, limit } => {
+            let clean = crate::backend::validate_noncore_table(&table)?;
+            let tbl = st
+                .tables
+                .get(&clean)
+                .ok_or_else(|| format!("table '{clean}' does not exist"))?;
+            let cap = clamp_export_limit(limit);
+            let start_key = after_pk
+                .map(|pk| {
+                    let valid = tbl.spec.validate_pk(pk)?;
+                    MemKey::from_pk(&valid, &clean)
+                })
+                .transpose()?;
+            let start = start_key.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            let mut rows: Vec<ExportTableKey> = tbl
+                .rows
+                .range((start, Bound::Unbounded))
+                .filter_map(|(_, r)| {
+                    r.columns.get(&tbl.spec.primary_key).cloned().map(|pk| ExportTableKey {
+                        pk,
+                        version: r.version,
+                        updated_at: r.updated_at,
+                    })
+                })
+                .take(cap + 1)
+                .collect();
+            let has_more = rows.len() > cap;
+            rows.truncate(cap);
+            let next_cursor = has_more.then(|| rows.last().map(|k| k.pk.clone())).flatten();
+            Ok(R::TableKeys { rows, next_cursor })
+        }
+        Q::Blobs { after_path, limit } => {
+            Ok(export_memory_blobs(&st.files, after_path.as_deref(), limit))
+        }
+    }
 }
 
 fn read_mem_single(st: &MemoryState, req: StoreRead) -> Result<StoreReadResult, String> {

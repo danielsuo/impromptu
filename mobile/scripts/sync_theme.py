@@ -16,6 +16,8 @@ import zlib
 
 APP_ICON_SIZE = 1024
 APP_ICON_AA = 8  # 8x8 linear-light supersampling on rounded cursor corners
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_MAX_CHUNK_LEN = 0x7FFFFFFF
 LAUNCH_BG_REL = (
     "mobile/ios/App/Assets.xcassets/LaunchBackground.colorset/Contents.json"
 )
@@ -494,22 +496,214 @@ def render_app_icon_png(
   )  # 8-bit truecolor RGB (no alpha)
   idat = zlib.compress(raw, level=9)
   return (
-      b"\x89PNG\r\n\x1a\n"
+      PNG_SIGNATURE
       + _png_chunk(b"IHDR", ihdr)
       + _png_chunk(b"IDAT", idat)
       + _png_chunk(b"IEND", b"")
   )
 
 
-def inspect_png_ihdr(data: bytes) -> tuple[int, int, int, int] | None:
-  if (
-      len(data) < 33
-      or data[:8] != b"\x89PNG\r\n\x1a\n"
-      or data[12:16] != b"IHDR"
-  ):
-    return None
-  w, h, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", data[16:29])
-  return (w, h, bit_depth, color_type)
+def _validate_png_ihdr(payload: bytes, size: int) -> None:
+  """Validates a 13-byte IHDR payload as non-interlaced 8-bit opaque RGB."""
+  w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+      ">IIBBBBB", payload
+  )
+  if (w, h, bit_depth, color_type) != (size, size, 8, 2):
+    raise ThemeSyncError(
+        f"must be {size}x{size} 8-bit opaque RGB (color_type=2, no alpha), got"
+        f" {(w, h, bit_depth, color_type)}"
+    )
+  if (comp, filt, interlace) != (0, 0, 0):
+    raise ThemeSyncError(
+        "must use standard non-interlaced IHDR methods (compression=0,"
+        f" filter=0, interlace=0), got {(comp, filt, interlace)}"
+    )
+
+
+def _unfilter_rgb_scanlines(raw: bytearray, size: int) -> bytes:
+  """Reconstructs packed 8-bit RGB pixels from PNG scanlines (filters 0..4)."""
+  row_bytes = size * 3
+  stride = 1 + row_bytes
+  rgb = bytearray(size * row_bytes)
+  prev: bytes | bytearray = bytes(row_bytes)
+  for y in range(size):
+    src_off = y * stride
+    ftype = raw[src_off]
+    src = raw[src_off + 1 : src_off + stride]
+    if ftype == 0:
+      row: bytes | bytearray = src
+    elif ftype == 1:
+      for i in range(3, row_bytes):
+        src[i] = (src[i] + src[i - 3]) & 0xFF
+      row = src
+    elif ftype == 2:
+      row = bytes((s + b) & 0xFF for s, b in zip(src, prev))
+    elif ftype == 3:
+      for i in range(row_bytes):
+        a = src[i - 3] if i >= 3 else 0
+        src[i] = (src[i] + ((a + prev[i]) >> 1)) & 0xFF
+      row = src
+    elif ftype == 4:
+      for i in range(row_bytes):
+        a = src[i - 3] if i >= 3 else 0
+        b = prev[i]
+        c = prev[i - 3] if i >= 3 else 0
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+        src[i] = (src[i] + pred) & 0xFF
+      row = src
+    else:
+      raise ThemeSyncError(
+          f"unsupported PNG scanline filter {ftype} at row {y}"
+      )
+    dst_off = y * row_bytes
+    rgb[dst_off : dst_off + row_bytes] = row
+    prev = row
+  return bytes(rgb)
+
+
+def decode_opaque_rgb_png(data: bytes, size: int = APP_ICON_SIZE) -> bytes:
+  """Validates and decodes a `size`x`size` 8-bit opaque RGB PNG to raw RGB.
+
+  Requires exact `IHDR`, one or more `IDAT`, and `IEND` chunks with valid CRCs,
+  non-interlaced `color_type=2` (no alpha or ancillary chunks), zero trailing
+  bytes, and a zlib stream decompressing to exactly `size * (1 + size * 3)`
+  bytes (bounded with a 1-byte overflow probe to prevent zip-bombs).
+
+  Args:
+    data: Raw PNG file bytes to validate and decode.
+    size: Expected positive square width and height in pixels.
+
+  Returns:
+    Packed row-major 8-bit RGB raster bytes of length `size * size * 3`.
+
+  Raises:
+    ThemeSyncError: If `size` is invalid or the PNG signature, chunks, CRCs,
+      IHDR fields, zlib stream, decompressed length, or scanline filters fail
+      validation.
+  """
+  if size <= 0:
+    raise ThemeSyncError(f"invalid expected PNG size: {size}")
+  if not data.startswith(PNG_SIGNATURE):
+    raise ThemeSyncError("invalid PNG signature")
+
+  expected_raw_len = size * (1 + size * 3)
+  view = memoryview(data)
+  total = len(data)
+  pos = len(PNG_SIGNATURE)
+  saw_ihdr = False
+  saw_idat = False
+  saw_iend = False
+  decomp = zlib.decompressobj(zlib.MAX_WBITS)
+  raw = bytearray()
+
+  while pos < total:
+    if total - pos < 12:
+      raise ThemeSyncError(f"truncated PNG chunk header/CRC at byte {pos}")
+    (length,) = struct.unpack_from(">I", data, pos)
+    tag = data[pos + 4 : pos + 8]
+    if length > PNG_MAX_CHUNK_LEN:
+      raise ThemeSyncError(f"oversized PNG chunk {tag!r} length {length}")
+    if length > total - pos - 12:
+      raise ThemeSyncError(
+          f"truncated PNG chunk {tag!r} at byte {pos} (need {length} bytes,"
+          f" have {total - pos - 12})"
+      )
+    payload = view[pos + 8 : pos + 8 + length]
+    (stored_crc,) = struct.unpack_from(">I", data, pos + 8 + length)
+    actual_crc = binascii.crc32(payload, binascii.crc32(tag)) & 0xFFFFFFFF
+    if actual_crc != stored_crc:
+      raise ThemeSyncError(
+          f"corrupt PNG {tag!r} chunk CRC (expected 0x{actual_crc:08x}, got"
+          f" 0x{stored_crc:08x})"
+      )
+    pos += 12 + length
+
+    if not saw_ihdr:
+      if tag != b"IHDR":
+        raise ThemeSyncError(f"first PNG chunk must be IHDR, got {tag!r}")
+      if length != 13:
+        raise ThemeSyncError(f"invalid PNG IHDR length {length} (expected 13)")
+      _validate_png_ihdr(bytes(payload), size)
+      saw_ihdr = True
+    elif tag == b"IHDR":
+      raise ThemeSyncError("duplicate PNG IHDR chunk")
+    elif tag == b"IDAT":
+      saw_idat = True
+      if decomp.eof:
+        if length:
+          raise ThemeSyncError(
+              f"unexpected trailing data in PNG IDAT ({length} bytes after"
+              " zlib stream end)"
+          )
+        continue
+      remaining = expected_raw_len - len(raw)
+      try:
+        # Request 1 extra byte so zlib can consume EOF/Adler-32 at the exact
+        # limit while immediately rejecting any stream longer than expected.
+        chunk_out = decomp.decompress(payload, remaining + 1)
+      except zlib.error as exc:
+        raise ThemeSyncError(f"corrupt PNG IDAT zlib stream: {exc}") from exc
+      if len(chunk_out) > remaining or decomp.unconsumed_tail:
+        raise ThemeSyncError(
+            f"decompressed PNG IDAT exceeds expected {expected_raw_len} bytes"
+        )
+      raw.extend(chunk_out)
+      if decomp.unused_data:
+        raise ThemeSyncError(
+            "unexpected trailing data in PNG IDAT"
+            f" ({len(decomp.unused_data)} bytes after zlib stream end)"
+        )
+    elif tag == b"IEND":
+      if length != 0:
+        raise ThemeSyncError(f"invalid PNG IEND length {length} (expected 0)")
+      if not saw_idat:
+        raise ThemeSyncError("missing PNG IDAT chunk")
+      if pos != total:
+        raise ThemeSyncError(
+            f"unexpected trailing data after PNG IEND ({total - pos} bytes)"
+        )
+      saw_iend = True
+      break
+    else:
+      raise ThemeSyncError(
+          f"unexpected PNG chunk {tag!r} (only IHDR, IDAT, IEND allowed)"
+      )
+
+  if not saw_ihdr:
+    raise ThemeSyncError("missing PNG IHDR chunk")
+  if not saw_idat:
+    raise ThemeSyncError("missing PNG IDAT chunk")
+  if not saw_iend:
+    raise ThemeSyncError("missing PNG IEND chunk")
+  if not decomp.eof:
+    raise ThemeSyncError(
+        "truncated PNG IDAT zlib stream (missing EOF/checksum)"
+    )
+  if len(raw) != expected_raw_len:
+    raise ThemeSyncError(
+        f"invalid decompressed PNG IDAT size {len(raw)} (expected"
+        f" {expected_raw_len})"
+    )
+  return _unfilter_rgb_scanlines(raw, size)
+
+
+def _app_icon_drift(
+    actual_png: bytes, expected_png: bytes, size: int = APP_ICON_SIZE
+) -> str | None:
+  """Returns a drift message when `actual_png` is invalid or differs in RGB."""
+  try:
+    actual_rgb = decode_opaque_rgb_png(actual_png, size=size)
+  except ThemeSyncError as exc:
+    return f"{exc} (run `python3 mobile/scripts/sync_theme.py`)"
+  expected_rgb = decode_opaque_rgb_png(expected_png, size=size)
+  if actual_rgb != expected_rgb:
+    return (
+        "out of sync with canonical Concept B5 logo in ui/src/logo.rs (run"
+        " `python3 mobile/scripts/sync_theme.py`)"
+    )
+  return None
 
 
 def _write_if_changed(path: pathlib.Path, data: bytes) -> bool:
@@ -523,6 +717,7 @@ def _write_if_changed(path: pathlib.Path, data: bytes) -> bool:
 
 
 def sync_assets(root: pathlib.Path) -> list[str]:
+  """Writes drifted mobile theme & icon assets atomically and returns paths."""
   theme = read_theme_spec(root)
   logo = read_logo_spec(root)
   changed: list[str] = []
@@ -530,7 +725,12 @@ def sync_assets(root: pathlib.Path) -> list[str]:
       root / LAUNCH_BG_REL, build_launch_background_json(theme)
   ):
     changed.append(LAUNCH_BG_REL)
-  if _write_if_changed(root / APP_ICON_REL, render_app_icon_png(logo)):
+  icon_path = root / APP_ICON_REL
+  expected_icon = render_app_icon_png(logo)
+  if (
+      not icon_path.is_file()
+      or _app_icon_drift(icon_path.read_bytes(), expected_icon) is not None
+  ) and _write_if_changed(icon_path, expected_icon):
     changed.append(APP_ICON_REL)
   return changed
 
@@ -591,18 +791,9 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
         f"{APP_ICON_REL}: missing (run `python3 mobile/scripts/sync_theme.py`)"
     )
   else:
-    actual_icon = icon_path.read_bytes()
-    ihdr = inspect_png_ihdr(actual_icon)
-    if ihdr != (APP_ICON_SIZE, APP_ICON_SIZE, 8, 2):
-      findings.append(
-          f"{APP_ICON_REL}: must be {APP_ICON_SIZE}x{APP_ICON_SIZE} 8-bit"
-          f" opaque RGB (color_type=2, no alpha), got {ihdr}"
-      )
-    elif actual_icon != expected_icon:
-      findings.append(
-          f"{APP_ICON_REL}: out of sync with canonical Concept B5 logo in"
-          " ui/src/logo.rs (run `python3 mobile/scripts/sync_theme.py`)"
-      )
+    icon_drift = _app_icon_drift(icon_path.read_bytes(), expected_icon)
+    if icon_drift is not None:
+      findings.append(f"{APP_ICON_REL}: {icon_drift}")
 
   icon_meta = root / APP_ICON_META_REL
   if icon_meta.is_file():

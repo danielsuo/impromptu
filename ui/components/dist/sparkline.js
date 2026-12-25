@@ -3,51 +3,8 @@
 import {formatNumber as x} from '../core/format.js';
 const r='http://www.w3.org/2000/svg',W=96,H=24,P=2;
 const e=new Set(['neutral','accent','ok','warn','danger','info']);
-const k=(t,e)=>{const n=document.createElementNS(r,t);if(e)
-n.dataset['part']=e;return n};
-export class ImpSparkline extends HTMLElement{static observedAttributes=['kind','baseline','tone','threshold','label','values'];_vals=[];_svg=null;get values(){return this._vals}
-set values(v){this._vals=v??[];this._render();}
-get kind(){const v=this.getAttribute('kind');return v==='area'||v==='bar'?v:'line'}
-set kind(v){this.setAttribute('kind',v==='area'||v==='bar'?v:'line');}
-get baseline(){return this.getAttribute('baseline')==='zero'?'zero':'auto'}
-set baseline(v){this.setAttribute('baseline',v==='zero'?'zero':'auto');}
-get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'accent'}
-set tone(v){this.setAttribute('tone',e.has(v)?v:'accent');}
-get threshold(){const r=this.getAttribute('threshold'),n=r===null||r===''?NaN:Number(r);return Number.isFinite(n)?n:undefined}
-set threshold(v){if(v!==undefined&&Number.isFinite(v))
-this.setAttribute('threshold',String(v));else this.removeAttribute('threshold');}
-get label(){return this.getAttribute('label')??''}
-set label(v){if(v)
-this.setAttribute('label',v);else this.removeAttribute('label');}
-connectedCallback(){for(const k of['values','kind','baseline','tone','threshold','label']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-if(!this._svg){const s=(this._svg=k('svg'));s.setAttribute('viewBox',`0 0 ${W} ${H}`);s.setAttribute('preserveAspectRatio','none');s.setAttribute('aria-hidden','true');this.appendChild(s);}
-this.setAttribute('role','img');const e=this.getAttribute('values');if(e&&!this._vals.length)
-this._vals=e.split(',').map((t)=>(t.trim()===''?null:Number(t)));this._render();}
-attributeChangedCallback(n,t,e){if(t===e)
-return;if(n==='values'&&e!==null)
-this._vals=e?e.split(',').map((t)=>(t.trim()===''?null:Number(t))):[];this._render();}
-_render(){const s=this._svg;if(!s||!this.isConnected)
-return;const a=this._vals,r=this.threshold,c=this.kind,n=a.length;let e=Infinity,t=-Infinity,o=0,m=NaN,h=0,p=0;for(let i=0;i<n;i++){const v=a[i];if(typeof v==='number'&&Number.isFinite(v)){o++;m=v;if(v<e)
-e=v;if(v>t)
-t=v}}
-const v=e,w=t;if(o&&(this.baseline==='zero'||c==='bar')){if(e>0)
-e=0;if(t<0)
-t=0}
-if(o&&r!==undefined){if(r<e)
-e=r;if(r>t)
-t=r}
-this.toggleAttribute('data-empty',!o);this.setAttribute('aria-label',o?`${this.label||'Sparkline'}: ${x(m)} (min ${x(v)}, max ${x(w)})`:`${this.label||'Sparkline'}: no data`);s.replaceChildren();if(!o){const e=k('line','empty');e.setAttribute('x1',`${P}`);e.setAttribute('x2',`${W-P}`);e.setAttribute('y1',`${H/2}`);e.setAttribute('y2',`${H/2}`);s.appendChild(e);return}
-const g=W-P*2,y=H-P*2,b=t-e;const f=(v)=>(b?P+y-((v-e)/b)*y:H/2);const l=f(Math.min(t,Math.max(e,0)));if(r!==undefined){const e=k('line','threshold'),t=f(r).toFixed(2);e.setAttribute('x1',`${P}`);e.setAttribute('x2',`${W-P}`);e.setAttribute('y1',t);e.setAttribute('y2',t);s.appendChild(e);}
-if(c==='bar'){const e=g/Math.max(1,n),t=Math.max(1,e*0.72);for(let i=0;i<n;i++){const v=a[i];if(typeof v!=='number'||!Number.isFinite(v))
-continue;const r=k('rect','bar'),y=f(v);r.setAttribute('x',(P+i*e+(e-t)/2).toFixed(2));r.setAttribute('width',t.toFixed(2));r.setAttribute('y',Math.min(y,l).toFixed(2));r.setAttribute('height',Math.max(1,Math.abs(l-y)).toFixed(2));s.appendChild(r);}
-return}
-const d=[];let u=[];for(let i=0;i<n;i++){const v=a[i];if(typeof v==='number'&&Number.isFinite(v)){h=n<2?W/2:P+(i/(n-1))*g;p=f(v);u.push([h,p]);}else if(u.length){d.push(u);u=[]}}
-if(u.length)
-d.push(u);for(const t of d)
-if(t.length>1){const d=t.map(([x,y],j)=>`${j?'L':'M'}${x.toFixed(2)} ${y.toFixed(2)}`).join(' ');if(c==='area'){const a=k('path','area');a.setAttribute('d',`${d} L${t[t.length-1][0].toFixed(2)} ${l.toFixed(2)} L${t[0][0].toFixed(2)} ${l.toFixed(2)} Z`);s.appendChild(a);}
-const e=k('path','line');e.setAttribute('d',d);s.appendChild(e);}
-const i=k('circle','dot');i.setAttribute('cx',h.toFixed(2));i.setAttribute('cy',p.toFixed(2));i.setAttribute('r','2');s.appendChild(i);}}
-function q(){if(typeof customElements!=='undefined'&&!customElements.get('imp-sparkline'))
-customElements.define('imp-sparkline',ImpSparkline);}
+const k=(t,e)=>{const n=document.createElementNS(r,t);if(e)n.dataset.part=e;return n};
+export class ImpSparkline extends HTMLElement{static observedAttributes=['kind','baseline','tone','threshold','label','values'];_vals=[];_svg=null;get values(){return this._vals}set values(v){this._vals=v??[];this._render()}get kind(){const v=this.getAttribute('kind');return v==='area'||v==='bar'?v:'line'}set kind(v){this.setAttribute('kind',v==='area'||v==='bar'?v:'line')}get baseline(){return this.getAttribute('baseline')==='zero'?'zero':'auto'}set baseline(v){this.setAttribute('baseline',v==='zero'?'zero':'auto')}get tone(){const v=this.getAttribute('tone');return v&&e.has(v)?v:'accent'}set tone(v){this.setAttribute('tone',e.has(v)?v:'accent')}get threshold(){const r=this.getAttribute('threshold'),n=r===null||r===''?NaN:Number(r);return Number.isFinite(n)?n:undefined}set threshold(v){if(v!==undefined&&Number.isFinite(v))this.setAttribute('threshold',String(v));else this.removeAttribute('threshold')}get label(){return this.getAttribute('label')??''}set label(v){if(v)this.setAttribute('label',v);else this.removeAttribute('label')}connectedCallback(){for(const k of['values','kind','baseline','tone','threshold','label']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}if(!this._svg){const s=(this._svg=k('svg'));s.setAttribute('viewBox',`0 0 ${W} ${H}`);s.setAttribute('preserveAspectRatio','none');s.setAttribute('aria-hidden','true');this.appendChild(s)}this.setAttribute('role','img');const e=this.getAttribute('values');if(e&&!this._vals.length)this._vals=e.split(',').map(t=>(t.trim()===''?null:Number(t)));this._render()}attributeChangedCallback(n,t,e){if(t===e)return;if(n==='values'&&e!==null)this._vals=e?e.split(',').map(t=>(t.trim()===''?null:Number(t))):[];this._render()}_render(){const s=this._svg;if(!s||!this.isConnected)return;const a=this._vals,r=this.threshold,c=this.kind,n=a.length;let e=Infinity,t=-Infinity,o=0,m=NaN,h=0,p=0;for(let i=0;i<n;i++){const v=a[i];if(typeof v==='number'&&Number.isFinite(v)){o++;m=v;if(v<e)e=v;if(v>t)t=v}}const v=e,w=t;if(o&&(this.baseline==='zero'||c==='bar')){if(e>0)e=0;if(t<0)t=0}if(o&&r!==undefined){if(r<e)e=r;if(r>t)t=r}this.toggleAttribute('data-empty',!o);this.setAttribute('aria-label',o?`${this.label||'Sparkline'}: ${x(m)} (min ${x(v)}, max ${x(w)})`:`${this.label||'Sparkline'}: no data`);s.replaceChildren();if(!o){const e=k('line','empty');e.setAttribute('x1',`${P}`);e.setAttribute('x2',`${W-P}`);e.setAttribute('y1',`${H/2}`);e.setAttribute('y2',`${H/2}`);s.appendChild(e);return}const g=W-P*2,y=H-P*2,b=t-e;const f=v=>(b?P+y-((v-e)/b)*y:H/2);const l=f(Math.min(t,Math.max(e,0)));if(r!==undefined){const e=k('line','threshold'),t=f(r).toFixed(2);e.setAttribute('x1',`${P}`);e.setAttribute('x2',`${W-P}`);e.setAttribute('y1',t);e.setAttribute('y2',t);s.appendChild(e)}if(c==='bar'){const e=g/Math.max(1,n),t=Math.max(1,e*0.72);for(let i=0;i<n;i++){const v=a[i];if(typeof v!=='number'||!Number.isFinite(v))continue;const r=k('rect','bar'),y=f(v);r.setAttribute('x',(P+i*e+(e-t)/2).toFixed(2));r.setAttribute('width',t.toFixed(2));r.setAttribute('y',Math.min(y,l).toFixed(2));r.setAttribute('height',Math.max(1,Math.abs(l-y)).toFixed(2));s.appendChild(r)}return}const d=[];let u=[];for(let i=0;i<n;i++){const v=a[i];if(typeof v==='number'&&Number.isFinite(v)){h=n<2?W/2:P+(i/(n-1))*g;p=f(v);u.push([h,p])}else if(u.length){d.push(u);u=[]}}if(u.length)d.push(u);for(const t of d)if(t.length>1){const d=t.map(([x,y],j)=>`${j?'L':'M'}${x.toFixed(2)} ${y.toFixed(2)}`).join(' ');if(c==='area'){const a=k('path','area');a.setAttribute('d',`${d} L${t[t.length-1][0].toFixed(2)} ${l.toFixed(2)} L${t[0][0].toFixed(2)} ${l.toFixed(2)} Z`);s.appendChild(a)}const e=k('path','line');e.setAttribute('d',d);s.appendChild(e)}const i=k('circle','dot');i.setAttribute('cx',h.toFixed(2));i.setAttribute('cy',p.toFixed(2));i.setAttribute('r','2');s.appendChild(i)}}
+function q(){if(typeof customElements!=='undefined'&&!customElements.get('imp-sparkline'))customElements.define('imp-sparkline',ImpSparkline)}
 q();
 export{q as defineSparkline};

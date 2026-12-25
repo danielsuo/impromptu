@@ -22,6 +22,7 @@
     EmbeddedUiAsset { path: "ui/components/composer.js", bytes: include_bytes!("../components/dist/composer.js") },
     EmbeddedUiAsset { path: "ui/components/confirm_gate.css", bytes: include_bytes!("../components/confirm_gate.css") },
     EmbeddedUiAsset { path: "ui/components/confirm_gate.js", bytes: include_bytes!("../components/dist/confirm_gate.js") },
+    EmbeddedUiAsset { path: "ui/components/dial_helpers.js", bytes: include_bytes!("../components/dist/dial_helpers.js") },
     EmbeddedUiAsset { path: "ui/components/dialog.css", bytes: include_bytes!("../components/dialog.css") },
     EmbeddedUiAsset { path: "ui/components/dialog.js", bytes: include_bytes!("../components/dist/dialog.js") },
     EmbeddedUiAsset { path: "ui/components/diff_view.css", bytes: include_bytes!("../components/diff_view.css") },

@@ -63,6 +63,10 @@ pub fn note_node_kind() -> NodeKind {
     node_kind(NOTE_TAG)
 }
 
+pub fn brief_note_node_kind() -> NodeKind {
+    node_kind(BRIEF_NOTE_NODE_KIND)
+}
+
 pub fn goal_node_kind() -> NodeKind {
     node_kind(TAG_GOAL)
 }
@@ -163,6 +167,54 @@ impl TypedNode for NoteGraphNode {
             .with_field_type("target", FieldType::String)
             .with_field_type("node_id", FieldType::String)
             .with_field_type(BODY_FIELD_REPLY_TO, FieldType::String)
+    }
+}
+
+/// Optional asynchronous Chief of Staff narrative overlay node (`KIND = "brief_note"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefNoteGraphNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl TypedNode for BriefNoteGraphNode {
+    const KIND: &'static str = BRIEF_NOTE_NODE_KIND;
+
+    fn schema() -> NodeSchema {
+        NodeSchema::new(brief_note_node_kind())
+            .with_field_type("schema_version", FieldType::Integer)
+            .with_field_type("summary", FieldType::String)
+            .with_field_type("highlights", FieldType::Array)
+            .with_field_type("as_of_ms", FieldType::Integer)
+            .with_field_type("as_of_seq", FieldType::Integer)
+            .with_field_type("since_ms", FieldType::Integer)
+            .with_field_type("since_seq", FieldType::Integer)
+            .with_field_type("expires_at_ms", FieldType::Integer)
+            .with_field_type("principal", FieldType::String)
+            .with_field_type("store_id", FieldType::String)
+            .with_field_type("author", FieldType::String)
     }
 }
 
@@ -379,6 +431,10 @@ impl TypedEdge for DismissesEdge {
 
 /// Canonical channel metadata node kind (`channel:<name>`, `KIND = "channel"`).
 pub const CHANNEL_NODE_KIND: &str = "channel";
+/// Canonical asynchronous Chief of Staff Brief narrative node kind (`KIND = "brief_note"`).
+pub const BRIEF_NOTE_NODE_KIND: &str = "brief_note";
+/// Canonical actor-scoped state-key prefix for per-`(store, principal)` Brief state.
+pub const STATE_BRIEF_PREFIX: &str = "swarm.brief.";
 /// Canonical path-lock coordination node kind (`KIND = "lock"`).
 pub const LOCK_NODE_KIND: &str = "lock";
 /// Retained legacy fork-receipt node kind (`KIND = "fork_receipt"`) kept readable under strict mode.
@@ -497,6 +553,7 @@ pub fn register_swarm_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(),
     register_typed_node_idempotent::<MessageGraphNode>(reg)?;
     register_typed_node_idempotent::<BranchGraphNode>(reg)?;
     register_typed_node_idempotent::<NoteGraphNode>(reg)?;
+    register_typed_node_idempotent::<BriefNoteGraphNode>(reg)?;
     register_node_schema_idempotent(
         reg,
         NodeSchema::new(node_kind(TAG_ACTOR))

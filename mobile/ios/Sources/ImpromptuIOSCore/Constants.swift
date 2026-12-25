@@ -7,7 +7,7 @@ import CoreFoundation
 /// iOS companion app (`specs/mobile-native.md` and `specs/offline.md`).
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.1639"
+    public static let defaultAppVersion = "0.0.1663"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -45,16 +45,21 @@ public enum ImpromptuConstants {
         "haptics.v1",
         "lifecycle.v1",
         "insets.v1",
+        "status_bar.v1",
+        "live_activity.v1",
         "offline.shell_warm_v1",
         "switcher.v1",
     ]
     /// Capabilities exposed in embedded offline Demo Mode (`EmbeddedDemoServer.swift`):
-    /// activates inline Workbench `Switch server`, document-start safe-area insets, share, and haptics,
-    /// while omitting remote session auth and offline SW warming.
+    /// activates inline Workbench `Switch server`, document-start safe-area insets, live status-bar
+    /// theme sync, local Dynamic Island Live Activities, share, and haptics, while omitting remote
+    /// session auth and offline SW warming.
     public static let impHostDemoCapabilities: [String] = [
         "share.out_v1",
         "haptics.v1",
         "insets.v1",
+        "status_bar.v1",
+        "live_activity.v1",
         "switcher.v1",
     ]
 

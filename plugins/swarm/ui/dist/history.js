@@ -15,98 +15,20 @@ const n=Object.freeze([]);
 const r=new Map();
 const i=new Map();
 const s=Object.freeze([]);
-const h=Object.freeze({nodes: L,edges: n,replySummaries: r,derivedGoals: i,threadOrigins: s,rootId: '',channel: ''});
-function qe(n){if(!n)
-return h;const e=n.derivedGoals&&n.derivedGoals.size>0?n.derivedGoals:i;const t=n.threadOrigins&&n.threadOrigins.length>0?n.threadOrigins:s;if(n.nodes.length===0&&n.edges.length===0&&n.replySummaries.size===0&&e.size===0&&t.length===0&&!n.rootId&&!n.channel){return h}
-return{nodes: n.nodes,edges: n.edges,replySummaries: n.replySummaries,derivedGoals: e,threadOrigins: t,rootId: n.rootId??'',channel: n.channel??''}}
-function ze(a,b){return a===b||(a.nodes===b.nodes&&a.edges===b.edges&&a.replySummaries===b.replySummaries&&a.derivedGoals===b.derivedGoals&&a.threadOrigins===b.threadOrigins&&a.rootId===b.rootId&&a.channel===b.channel);}
-function He(e,t){return g(()=>qe(Ee(e.value,t.value)),{equals: ze});}
-function Pe(t,n){const e=t?.().trim();if(e)
-return e;const p=n['store_id'];return typeof p==='string'?p.trim():''}
+const h=Object.freeze({nodes:L,edges:n,replySummaries:r,derivedGoals:i,threadOrigins:s,rootId:'',channel:''});
+function qe(n){if(!n)return h;const e=n.derivedGoals&&n.derivedGoals.size>0?n.derivedGoals:i;const t=n.threadOrigins&&n.threadOrigins.length>0?n.threadOrigins:s;if(n.nodes.length===0&&n.edges.length===0&&n.replySummaries.size===0&&e.size===0&&t.length===0&&!n.rootId&&!n.channel){return h}return{nodes:n.nodes,edges:n.edges,replySummaries:n.replySummaries,derivedGoals:e,threadOrigins:t,rootId:n.rootId??'',channel:n.channel??''}}
+function ze(a,b){return a===b||(a.nodes===b.nodes&&a.edges===b.edges&&a.replySummaries===b.replySummaries&&a.derivedGoals===b.derivedGoals&&a.threadOrigins===b.threadOrigins&&a.rootId===b.rootId&&a.channel===b.channel)}
+function He(e,t){return g(()=>qe(Ee(e.value,t.value)),{equals:ze})}
+function Pe(t,n){const e=t?.().trim();if(e)return e;const p=n.store_id;return typeof p==='string'?p.trim():''}
 function Ee(t,n){const e=D(n);return e&&t.scopeKey===e?t:null}
-function Te(t,n,r){const e=Boolean(n);if(e&&r!=null)
-return true;if(t&&t.hasMore!==null)
-return t.hasMore;return e}
-function Ne(e,t,n,r,i){if(!r||i||!t||n!=null)
-return false;return y(e,false);}
-function De(E){const{snap: e,syncPhase: s,completeness: l,hasFilter: c,freshChannel: b,channelCount: r,rowCount: o}=E;const h=l==='complete';const t=s==='offline'||l==='stale-offline';const i=t||s==='error'||s==='paused_auth';const u=E.channelResolving&&!i;const w=r<J;const p=!u&&w&&(Ne(e,E.queryHasMore,E.queryNextCursor,h,i)||N(e,t,E.hasCache));const a=Boolean(e?.fetched||e?.nodes.length);const k=p||Boolean(e?.loading);const x=k&&(!i||(t&&E.hasCache&&!a))&&o===0&&(!a||r===0);const d=Boolean(e?.fetched&&e.hasMore===false&&r===0);const j=!i&&!d&&!a&&!h&&o===0;const n=u||j||x;const q=n&&!u&&!c&&!b&&E.hasRenderedRows;const f=!n&&r===0&&!d&&t;const v=!n&&!f&&o===0;const m=n&&!q;const g=!c&&!m&&!f&&!v;const y=g&&t&&Boolean(e?.offlineUncached);const z=g&&!y&&Te(e,E.queryHasMore,E.queryNextCursor);return{isOffline: t,wantBackfill: p,isHydrating: n,isOfflineEmpty: f,isEmpty: v,showLoader: m,offlineOlder: y,hasMore: z}}
-function F(t,e=false){return Object.freeze({scopeKey: t,nodes: L,edges: n,replySummaries: r,cursor: null,hasMore: e?false:null,fetched: e,loading: false,error: false,notFound: false});}
-function Re(e,i){if(i.aborted){e.catch(()=>undefined);return Promise.resolve(null);}
-return new Promise((n,r)=>{const t=()=>n(null);i.addEventListener('abort',t,{once: true});e.then((v)=>{i.removeEventListener('abort',t);n(i.aborted?null:v);},(e)=>{i.removeEventListener('abort',t);if(i.aborted)
-n(null);else r(e);});});}
-function Ve(e,r){if(e.length===0)
-return r;if(r.length===0)
-return e;const t=new Map();for(const n of e)
-t.set(n.id,n);for(const n of r){const e=t.get(n.id);if(!e||n.version>=e.version||n.deleted)
-t.set(n.id,n);}
-return Array.from(t.values());}
-function Me(e,i){if(i.length===0)
-return e;if(e.length===0)
-return i;const n=new Set();const r=[];for(const t of[e,i]){for(const e of t){const k=`${e.src}\0${e.kind}\0${e.dst}`;if(!n.has(k)){n.add(k);r.push(e);}}}
-return r}
-function Ge(A){const v=A.api??oe({...(A.client?{client: A.client}:{}),...(A.cache!==undefined?{cache: A.cache}:{}),...(A.isOnline?{isOnline: A.isOnline}:{}),...(A.getPartition?{getPartition: A.getPartition}:{})});const n=()=>A.cache!==undefined?A.cache:(A.api?null:ae());const p=()=>n()!==null;const R=()=>A.isOnline?A.isOnline():globalThis.navigator?.onLine!==false;const w=()=>A.isAuthBlocked?.()===true;const E=Math.max(1,Math.min(100,Math.trunc(A.pageSize??J)));const I=Math.max(1,Math.trunc(A.maxBridgePages??je));const g=H(F(''));let y=null;let m='';let b=0;let T=new AbortController();let s=null;let l=null;let x=false;const f=(t)=>{const c=n(),e=A.getPartition?.(),s=t?.storeId?.trim();return{c,part: se(c,s||'default',s&&e?{...e,storeId: s}:e),v: A.getViewer?.()??''}};const j=(n,r)=>{if(w()||!v.peekPage)
-return null;const{c,part: t}=f(n);if(c&&(!re(c,t.storeId)||(c.partition&&(c.partition.instanceId!==t.instanceId||c.partition.principalHash!==t.principalHash)))){return null}
-const e=v.peekPage({scope: n,cursor: r,limit: E});return e&&!e.page.notFound&&!V(n,e.page)?e:null};const N=(p,e=0)=>A.onPageReactions?.(p.reactions,[...(p.root?[p.root.id]:[]),...p.items.map((x)=>x.id)],e);const q=(p,e,t)=>{if(A.onPageMeta&&(p.readMarkers||p.storeUid))
-M(()=>A.onPageMeta(p,e,t));};const i=()=>{b+=1;s=null;l=null;x=false;const e=T;T=new AbortController();e.abort();};const r=new Set();const t=()=>{const e=g.peek();if(e.scopeKey!==m||e.nodes.length||e.edges.length||e.fetched||e.loading||e.error||e.notFound||e.offlineUncached){g.value=F(m);}};const a=ie({max: A.lruMax??ne,signal: A.signal,onWipe: ()=>{i();r.clear();t();}});const k=(i,s,r,o)=>{if(A.signal.aborted||w()||!r.fetched||r.notFound||r.error)
-return;const{c,part: t,v}=f(i);const e=o??j(i,null);const n=r.loading?Object.freeze({...r,loading: false}):r;a.set(s,{snap: n,...(e?{cacheKey: e.cacheKey,payloadRef: e.payloadRef}:{})},t,v,c);};const o=(o,u)=>{if(A.signal.aborted||w())
-return null;const{c,part: r,v}=f(o);const t=a.get(u,r,v,c);const e=j(o,null);if(t){if(t.cacheKey&&!e){a.delete(u);return null}
-if((!e&&!t.cacheKey)||(e&&t.payloadRef===e.payloadRef))
-return t.snap}
-const s=!e&&o.kind==='thread'?ke(A.warmBus,u,r,v,c,e):null;const n=e?.page??s?.page;if(!n)
-return null;const{snap: i}=P(F(u),n,A.getKnownNodes?.()??L);N(n,0);q(n,o,true);k(o,u,i,e);if(e&&fe(n)){const t=b;void ue().then(()=>{if(t!==b||A.signal.aborted)
-return;const e=j(o,null);if(e)
-z(t,o,u,e.page,0);},()=>undefined);}
-return i};const e=(n,r)=>{const e=D(n);if(!e||e===m||A.signal.aborted||w()||r.notFound||V(n,r))
-return;if(y&&f(n).part.storeId!==f(y).part.storeId)
-return;const{snap: t}=P(F(e),r,A.getKnownNodes?.()??L);k(n,e,t);};if(A.warmBus)
-xe(A.warmBus,A.signal,e);const u=(e)=>{x=true;queueMicrotask(()=>{if(e===b&&!A.signal.aborted&&R())
-void c();});};const d=()=>{i();if(m){r.delete(m);a.delete(m);}
-g.value=F(m);};const h=(e=false)=>{i();a.clear();r.clear();if(e&&y&&m){const e=o(y,m);if(e){g.value=e;u(b);return}}
-t();};const S=(n)=>{const e=D(n);if(e===m){if(y){const{c,part: e,v}=f(y);if(a.syncPartition(e,v,c))
-h(true);}
-return}
-y=n&&e?n:null;m=y?e:'';i();if(m&&r.delete(m)){a.delete(m);g.value=F(m,true);return}
-const t=y&&m?o(y,m):null;g.value=t??F(m);if(t&&y){let t=false;if(A.warmBus&&y.kind==='thread'){const{c,part: e,v}=f(y);t=ge(A.warmBus,m,e,v,c,A.getSeq?.(),j(y,null));}
-if(!t)
-u(b);}};const O=(t)=>{const e=D(t);if(!e)
-return;a.delete(e);if(e===m){i();r.delete(e);g.value=F(e,true);return}
-r.add(e);};A.signal.addEventListener('abort',()=>{i();r.clear();},{once: true});const z=(v,p,d,h,m=0)=>{if(v!==b||A.signal.aborted||w()||h.notFound||V(p,h))
-return false;const e=g.peek();if(e.scopeKey!==d)
-return false;const c=h.root||h.childBranches?[...(h.root?[h.root]:[]),...h.items,...(h.childBranches??[])]:h.items;N(h,m);const o=K(e.nodes,c,A.getKnownNodes?.());const u=he(e.edges,h.edges);let i=e.replySummaries;if(h.replySummaries){const n=new Map(i);let r=false;for(const[e,t]of h.replySummaries)
-if(!pe(n.get(e),t)){n.set(e,t);r=true}
-if(r)
-i=n}
-let t=e.derivedGoals;if(h.derivedGoals){const n=new Map(t??[]);let r=false;for(const[e,t]of h.derivedGoals)
-if(JSON.stringify(n.get(e))!==JSON.stringify(t)){n.set(e,t);r=true}
-if(r&&n.size>0)
-t=n}
-const n=h.threadOrigins!==undefined&&JSON.stringify(e.threadOrigins)!==JSON.stringify(h.threadOrigins)?h.threadOrigins:e.threadOrigins;const r=e.rootId||h.rootId||h.root?.id;const s=e.channel||h.channel;const a=e.cursor===null&&e.hasMore===false&&h.hasMore&&h.nextCursor!==null;const f=h.fromCache===true;if(o===e.nodes&&u===e.edges&&i===e.replySummaries&&t===e.derivedGoals&&n===e.threadOrigins&&r===e.rootId&&s===e.channel&&!a){q(h,p,f);k(p,d,e);return false}
-const l=Object.freeze({...e,nodes: o,edges: u,replySummaries: i,...(a?{hasMore: true,cursor: h.nextCursor}:{}),...(r?{rootId: r}:{}),...(s?{channel: s}:{}),...(t&&t.size>0?{derivedGoals: t}:{}),...(n&&n.length>0?{threadOrigins: n}:{})});C(()=>{q(h,p,f);g.value=l});k(p,d,l);return true};const c=(u)=>{const e=u?.force===true;if(A.signal.aborted||!y||(!x&&!e)||!R()||w())
-return Promise.resolve(false);if(l&&!e)
-return l;x=false;const r=b,t=y,i=m,o=T,s=A.getStartSeq?.()??0;const n=Promise.resolve().then(()=>v.fetchPage({scope: t,cursor: null,limit: E,signal: o.signal,...(e?{bypassCache: true}:{}),onRevalidated: (e)=>{z(r,t,i,e,s);}})).then((e)=>z(r,t,i,e,s),()=>false).finally(()=>{if(l===n)
-l=null});l=n;return n};const U=(t)=>{if(A.signal.aborted||!y)
-return Promise.resolve(false);if(s)
-return s;let o=g.peek();if(o.hasMore===false)
-return Promise.resolve(false);const f=b,u=y,h=m,l=T,n=A.getStartSeq?.()??0;const p=t?.cacheOnly===true;const d=(e)=>{z(f,u,h,e,n);};let a=0,c=0;const i=[];while(c<I){const t=o.cursor;const e=j(u,t);if(!e)
-break;const r=P(o,e.page,A.getKnownNodes?.()??L);N(e.page,0);i.push(e.page);o=r.snap;a+=r.added;c+=1;if(!p&&R()&&(t===null||e.stale)){if(t===null)
-x=false;void Promise.resolve().then(()=>v.fetchPage({scope: u,cursor: t,limit: E,signal: l.signal,onRevalidated: d})).then((p)=>{z(f,u,h,p,n);},()=>undefined);}
-if(a>0||o.hasMore===false)
-break}
-if(c>0){C(()=>{for(const e of i)
-q(e,u,true);g.value=o});k(u,h,o);if(a>0||o.hasMore===false||c>=I)
-return Promise.resolve(a>0);}
-g.value=Object.freeze({...o,loading: true,error: false,offlineUncached: false});const e=(async()=>{try{let n=o;let i=false;const s=[];for(;c<I;c++){const t=A.getStartSeq?.()??Number.POSITIVE_INFINITY;const e=await Re(Promise.resolve().then(()=>v.fetchPage({scope: u,cursor: n.cursor,limit: E,signal: l.signal,...(p?{cacheOnly: true}:{}),onRevalidated: d})),l.signal);if(!e||f!==b||l.signal.aborted||A.signal.aborted)
-return false;if(e.notFound||V(u,e)){i=true;n=Object.freeze({...n,cursor: null,hasMore: false,fetched: true,loading: false,error: false,offlineUncached: false,notFound: Boolean(e.notFound)});break}
-const r=P(n,e,A.getKnownNodes?.()??L);N(e,t);s.push(e);n=r.snap;a+=r.added;if(!n.hasMore||a>0)
-break}
-if(f!==b||l.signal.aborted||A.signal.aborted)
-return false;const e=g.peek();if(e.scopeKey===h&&e.nodes!==o.nodes){n=Object.freeze({...n,nodes: K(n.nodes,e.nodes,A.getKnownNodes?.())});}
-C(()=>{for(const e of s)
-q(e,u,e.fromCache===true);g.value=n});if(!i)
-k(u,h,n);return a>0}catch(t){if(f!==b||l.signal.aborted||A.signal.aborted||le(t))
-return false;const e=g.peek();if(ce(t)){g.value=Object.freeze({...e,loading: false,error: false,offlineUncached: true});return false}
-g.value=Object.freeze({...e,loading: false,error: true});throw t}finally{if(f===b)
-s=null}})();s=e;return e};return{api: v,state: g,get hasCache(){return p();},get lruSize(){return a.size},setScope: S,seedEmpty: O,seedPage: e,loadMore: U,revalidate: c,wipe: h,reset: d}}
+function Te(t,n,r){const e=Boolean(n);if(e&&r!=null)return true;if(t&&t.hasMore!==null)return t.hasMore;return e}
+function Ne(e,t,n,r,i){if(!r||i||!t||n!=null)return false;return y(e,false)}
+function De(E){const{snap:e,syncPhase:s,completeness:l,hasFilter:c,freshChannel:b,channelCount:r,rowCount:o}=E;const h=l==='complete';const t=s==='offline'||l==='stale-offline';const i=t||s==='error'||s==='paused_auth';const u=E.channelResolving&&!i;const w=r<J;const p=!u&&w&&(Ne(e,E.queryHasMore,E.queryNextCursor,h,i)||N(e,t,E.hasCache));const a=Boolean(e?.fetched||e?.nodes.length);const k=p||Boolean(e?.loading);const x=k&&(!i||(t&&E.hasCache&&!a))&&o===0&&(!a||r===0);const d=Boolean(e?.fetched&&e.hasMore===false&&r===0);const j=!i&&!d&&!a&&!h&&o===0;const n=u||j||x;const q=n&&!u&&!c&&!b&&E.hasRenderedRows;const f=!n&&r===0&&!d&&t;const v=!n&&!f&&o===0;const m=n&&!q;const g=!c&&!m&&!f&&!v;const y=g&&t&&Boolean(e?.offlineUncached);const z=g&&!y&&Te(e,E.queryHasMore,E.queryNextCursor);return{isOffline:t,wantBackfill:p,isHydrating:n,isOfflineEmpty:f,isEmpty:v,showLoader:m,offlineOlder:y,hasMore:z}}
+function F(t,e=false){return Object.freeze({scopeKey:t,nodes:L,edges:n,replySummaries:r,cursor:null,hasMore:e?false:null,fetched:e,loading:false,error:false,notFound:false})}
+function Re(e,i){if(i.aborted){e.catch(()=>undefined);return Promise.resolve(null)}return new Promise((n,r)=>{const t=()=>n(null);i.addEventListener('abort',t,{once:true});e.then(v=>{i.removeEventListener('abort',t);n(i.aborted?null:v)},e=>{i.removeEventListener('abort',t);if(i.aborted)n(null);else r(e)})})}
+function Ve(e,r){if(e.length===0)return r;if(r.length===0)return e;const t=new Map();for(const n of e)t.set(n.id,n);for(const n of r){const e=t.get(n.id);if(!e||n.version>=e.version||n.deleted)t.set(n.id,n)}return Array.from(t.values())}
+function Me(e,i){if(i.length===0)return e;if(e.length===0)return i;const n=new Set();const r=[];for(const t of[e,i]){for(const e of t){const k=`${e.src}\0${e.kind}\0${e.dst}`;if(!n.has(k)){n.add(k);r.push(e)}}}return r}
+function Ge(A){const v=A.api??oe({...(A.client?{client:A.client}:{}),...(A.cache!==undefined?{cache:A.cache}:{}),...(A.isOnline?{isOnline:A.isOnline}:{}),...(A.getPartition?{getPartition:A.getPartition}:{})});const n=()=>A.cache!==undefined?A.cache:(A.api?null:ae());const p=()=>n()!==null;const R=()=>A.isOnline?A.isOnline():globalThis.navigator?.onLine!==false;const w=()=>A.isAuthBlocked?.()===true;const E=Math.max(1,Math.min(100,Math.trunc(A.pageSize??J)));const I=Math.max(1,Math.trunc(A.maxBridgePages??je));const g=H(F(''));let y=null;let m='';let b=0;let T=new AbortController();let s=null;let l=null;let x=false;const f=t=>{const c=n(),e=A.getPartition?.(),s=t?.storeId?.trim();return{c,part:se(c,s||'default',s&&e?{...e,storeId:s}:e),v:A.getViewer?.()??''}};const j=(n,r)=>{if(w()||!v.peekPage)return null;const{c,part:t}=f(n);if(c&&(!re(c,t.storeId)||(c.partition&&(c.partition.instanceId!==t.instanceId||c.partition.principalHash!==t.principalHash)))){return null}const e=v.peekPage({scope:n,cursor:r,limit:E});return e&&!e.page.notFound&&!V(n,e.page)?e:null};const N=(p,e=0)=>A.onPageReactions?.(p.reactions,[...(p.root?[p.root.id]:[]),...p.items.map(x=>x.id)],e);const q=(p,e,t)=>{if(A.onPageMeta&&(p.readMarkers||p.storeUid))M(()=>A.onPageMeta(p,e,t))};const i=()=>{b+=1;s=null;l=null;x=false;const e=T;T=new AbortController();e.abort()};const r=new Set();const t=()=>{const e=g.peek();if(e.scopeKey!==m||e.nodes.length||e.edges.length||e.fetched||e.loading||e.error||e.notFound||e.offlineUncached){g.value=F(m)}};const a=ie({max:A.lruMax??ne,signal:A.signal,onWipe:()=>{i();r.clear();t()}});const k=(i,s,r,o)=>{if(A.signal.aborted||w()||!r.fetched||r.notFound||r.error)return;const{c,part:t,v}=f(i);const e=o??j(i,null);const n=r.loading?Object.freeze({...r,loading:false}):r;a.set(s,{snap:n,...(e?{cacheKey:e.cacheKey,payloadRef:e.payloadRef}:{})},t,v,c)};const o=(o,u)=>{if(A.signal.aborted||w())return null;const{c,part:r,v}=f(o);const t=a.get(u,r,v,c);const e=j(o,null);if(t){if(t.cacheKey&&!e){a.delete(u);return null}if((!e&&!t.cacheKey)||(e&&t.payloadRef===e.payloadRef))return t.snap}const s=!e&&o.kind==='thread'?ke(A.warmBus,u,r,v,c,e):null;const n=e?.page??s?.page;if(!n)return null;const{snap:i}=P(F(u),n,A.getKnownNodes?.()??L);N(n,0);q(n,o,true);k(o,u,i,e);if(e&&fe(n)){const t=b;void ue().then(()=>{if(t!==b||A.signal.aborted)return;const e=j(o,null);if(e)z(t,o,u,e.page,0)},()=>undefined)}return i};const e=(n,r)=>{const e=D(n);if(!e||e===m||A.signal.aborted||w()||r.notFound||V(n,r))return;if(y&&f(n).part.storeId!==f(y).part.storeId)return;const{snap:t}=P(F(e),r,A.getKnownNodes?.()??L);k(n,e,t)};if(A.warmBus)xe(A.warmBus,A.signal,e);const u=e=>{x=true;queueMicrotask(()=>{if(e===b&&!A.signal.aborted&&R())void c()})};const d=()=>{i();if(m){r.delete(m);a.delete(m)}g.value=F(m)};const h=(e=false)=>{i();a.clear();r.clear();if(e&&y&&m){const e=o(y,m);if(e){g.value=e;u(b);return}}t()};const S=n=>{const e=D(n);if(e===m){if(y){const{c,part:e,v}=f(y);if(a.syncPartition(e,v,c))h(true)}return}y=n&&e?n:null;m=y?e:'';i();if(m&&r.delete(m)){a.delete(m);g.value=F(m,true);return}const t=y&&m?o(y,m):null;g.value=t??F(m);if(t&&y){let t=false;if(A.warmBus&&y.kind==='thread'){const{c,part:e,v}=f(y);t=ge(A.warmBus,m,e,v,c,A.getSeq?.(),j(y,null))}if(!t)u(b)}};const O=t=>{const e=D(t);if(!e)return;a.delete(e);if(e===m){i();r.delete(e);g.value=F(e,true);return}r.add(e)};A.signal.addEventListener('abort',()=>{i();r.clear()},{once:true});const z=(v,p,d,h,m=0)=>{if(v!==b||A.signal.aborted||w()||h.notFound||V(p,h))return false;const e=g.peek();if(e.scopeKey!==d)return false;const c=h.root||h.childBranches?[...(h.root?[h.root]:[]),...h.items,...(h.childBranches??[])]:h.items;N(h,m);const o=K(e.nodes,c,A.getKnownNodes?.());const u=he(e.edges,h.edges);let i=e.replySummaries;if(h.replySummaries){const n=new Map(i);let r=false;for(const[e,t]of h.replySummaries)if(!pe(n.get(e),t)){n.set(e,t);r=true}if(r)i=n}let t=e.derivedGoals;if(h.derivedGoals){const n=new Map(t??[]);let r=false;for(const[e,t]of h.derivedGoals)if(JSON.stringify(n.get(e))!==JSON.stringify(t)){n.set(e,t);r=true}if(r&&n.size>0)t=n}const n=h.threadOrigins!==undefined&&JSON.stringify(e.threadOrigins)!==JSON.stringify(h.threadOrigins)?h.threadOrigins:e.threadOrigins;const r=e.rootId||h.rootId||h.root?.id;const s=e.channel||h.channel;const a=e.cursor===null&&e.hasMore===false&&h.hasMore&&h.nextCursor!==null;const f=h.fromCache===true;if(o===e.nodes&&u===e.edges&&i===e.replySummaries&&t===e.derivedGoals&&n===e.threadOrigins&&r===e.rootId&&s===e.channel&&!a){q(h,p,f);k(p,d,e);return false}const l=Object.freeze({...e,nodes:o,edges:u,replySummaries:i,...(a?{hasMore:true,cursor:h.nextCursor}:{}),...(r?{rootId:r}:{}),...(s?{channel:s}:{}),...(t&&t.size>0?{derivedGoals:t}:{}),...(n&&n.length>0?{threadOrigins:n}:{})});C(()=>{q(h,p,f);g.value=l});k(p,d,l);return true};const c=u=>{const e=u?.force===true;if(A.signal.aborted||!y||(!x&&!e)||!R()||w())return Promise.resolve(false);if(l&&!e)return l;x=false;const r=b,t=y,i=m,o=T,s=A.getStartSeq?.()??0;const n=Promise.resolve().then(()=>v.fetchPage({scope:t,cursor:null,limit:E,signal:o.signal,...(e?{bypassCache:true}:{}),onRevalidated:e=>{z(r,t,i,e,s)}})).then(e=>z(r,t,i,e,s),()=>false).finally(()=>{if(l===n)l=null});l=n;return n};const U=t=>{if(A.signal.aborted||!y)return Promise.resolve(false);if(s)return s;let o=g.peek();if(o.hasMore===false)return Promise.resolve(false);const f=b,u=y,h=m,l=T,n=A.getStartSeq?.()??0;const p=t?.cacheOnly===true;const d=e=>{z(f,u,h,e,n)};let a=0,c=0;const i=[];while(c<I){const t=o.cursor;const e=j(u,t);if(!e)break;const r=P(o,e.page,A.getKnownNodes?.()??L);N(e.page,0);i.push(e.page);o=r.snap;a+=r.added;c+=1;if(!p&&R()&&(t===null||e.stale)){if(t===null)x=false;void Promise.resolve().then(()=>v.fetchPage({scope:u,cursor:t,limit:E,signal:l.signal,onRevalidated:d})).then(p=>{z(f,u,h,p,n)},()=>undefined)}if(a>0||o.hasMore===false)break}if(c>0){C(()=>{for(const e of i)q(e,u,true);g.value=o});k(u,h,o);if(a>0||o.hasMore===false||c>=I)return Promise.resolve(a>0)}g.value=Object.freeze({...o,loading:true,error:false,offlineUncached:false});const e=(async()=>{try{let n=o;let i=false;const s=[];for(;c<I;c++){const t=A.getStartSeq?.()??Number.POSITIVE_INFINITY;const e=await Re(Promise.resolve().then(()=>v.fetchPage({scope:u,cursor:n.cursor,limit:E,signal:l.signal,...(p?{cacheOnly:true}:{}),onRevalidated:d})),l.signal);if(!e||f!==b||l.signal.aborted||A.signal.aborted)return false;if(e.notFound||V(u,e)){i=true;n=Object.freeze({...n,cursor:null,hasMore:false,fetched:true,loading:false,error:false,offlineUncached:false,notFound:Boolean(e.notFound)});break}const r=P(n,e,A.getKnownNodes?.()??L);N(e,t);s.push(e);n=r.snap;a+=r.added;if(!n.hasMore||a>0)break}if(f!==b||l.signal.aborted||A.signal.aborted)return false;const e=g.peek();if(e.scopeKey===h&&e.nodes!==o.nodes){n=Object.freeze({...n,nodes:K(n.nodes,e.nodes,A.getKnownNodes?.())})}C(()=>{for(const e of s)q(e,u,e.fromCache===true);g.value=n});if(!i)k(u,h,n);return a>0}catch(t){if(f!==b||l.signal.aborted||A.signal.aborted||le(t))return false;const e=g.peek();if(ce(t)){g.value=Object.freeze({...e,loading:false,error:false,offlineUncached:true});return false}g.value=Object.freeze({...e,loading:false,error:true});throw t}finally{if(f===b)s=null}})();s=e;return e};return{api:v,state:g,get hasCache(){return p()},get lruSize(){return a.size},setScope:S,seedEmpty:O,seedPage:e,loadMore:U,revalidate:c,wipe:h,reset:d}}
 const Ie='swarm.channel.read';
 const e='swarm.feed.lastReadSeq';
 const t=1e11;
@@ -119,173 +41,37 @@ const Ue=Object.freeze([]);
 const p=new WeakMap();
 const d=new WeakMap();
 const u=new WeakMap();
-function I(t,e){let c=u.get(t);if(!c){c={sid: e||'default',summaries: new Map(),rootChannels: new Map(),counts: H(R)};u.set(t,c);}else if(e&&c.sid!==e){c.sid=e;c.summaries.clear();c.rootChannels.clear();if(c.counts.peek()!==R)
-c.counts.value=R}
-return c}
-function U(t,e,n,r){if(t.has(e))
-t.delete(e);else if(t.size>=r){const e=t.keys().next().value;if(e!==undefined)
-t.delete(e);}
-t.set(e,n);}
-function Q(t){let e=p.get(t);if(!e){e=b();p.set(t,e);}
-return e}
-function Ae(t){let e=d.get(t);if(!e){e=H(0);d.set(t,e);}
-return e}
-function Ye(s){const t=s.live===true;const e=t||Boolean(s.hasMore)||s.nextCursor!=null;const i=!e||(t?Boolean(s.historyFetched):(Boolean(s.historyFetched)||s.itemCount>0));const n=s.complete&&s.localReady!==false&&i;const r=s.storeUid?.trim();return r?{canSeed: n,partial: e,storeUid: r}:{canSeed: n,partial: e}}
-function Be(a,b){return a.canSeed===b.canSeed&&a.partial===b.partial&&(a.storeUid??'')===(b.storeUid??'');}
+function I(t,e){let c=u.get(t);if(!c){c={sid:e||'default',summaries:new Map(),rootChannels:new Map(),counts:H(R)};u.set(t,c)}else if(e&&c.sid!==e){c.sid=e;c.summaries.clear();c.rootChannels.clear();if(c.counts.peek()!==R)c.counts.value=R}return c}
+function U(t,e,n,r){if(t.has(e))t.delete(e);else if(t.size>=r){const e=t.keys().next().value;if(e!==undefined)t.delete(e)}t.set(e,n)}
+function Q(t){let e=p.get(t);if(!e){e=b();p.set(t,e)}return e}
+function Ae(t){let e=d.get(t);if(!e){e=H(0);d.set(t,e)}return e}
+function Ye(s){const t=s.live===true;const e=t||Boolean(s.hasMore)||s.nextCursor!=null;const i=!e||(t?Boolean(s.historyFetched):(Boolean(s.historyFetched)||s.itemCount>0));const n=s.complete&&s.localReady!==false&&i;const r=s.storeUid?.trim();return r?{canSeed:n,partial:e,storeUid:r}:{canSeed:n,partial:e}}
+function Be(a,b){return a.canSeed===b.canSeed&&a.partial===b.partial&&(a.storeUid??'')===(b.storeUid??'')}
 const f=new WeakMap();
-function We(e,t,n){if(n===null){if(f.get(e)?.owner===t)
-f.delete(e);return}
-f.set(e,{owner: t,gate: n});}
-function Ke(t){const e=f.get(t);if(e&&e.gate.canSeed)
-f.set(t,{owner: e.owner,gate: {...e.gate,canSeed: false}});}
-function Xe(e){const c=u.get(e);if(!c)
-return;c.summaries.clear();c.rootChannels.clear();if(c.counts.peek()!==R)
-c.counts.value=R}
-function Fe(i,s){if(!i||i.size===0)
-return undefined;let r=s;let n;const t=(e,t)=>{if(!o(e)||e<r||!j(s,e))
-return;if(e>r||(e===r&&!t)){r=e;n=[a(t,e)]}else if(!n){n=[a(t,e)]}else if(n[0]?.id&&n.length<z&&!n.some((m)=>m.id===t)){n.push(a(t,e));}};for(const e of i.values()){if(e.lastReplyAt!==null)
-t(e.lastReplyAt,e.lastReplyId||'');if(e.replies)
-for(const r of e.replies)
-t(r.seq,r.id||'');}
-return n}
-const a=(id,seq)=>({id,seq,author: '',pending: false});
-const B=(v)=>(o(v)?v:null);
+function We(e,t,n){if(n===null){if(f.get(e)?.owner===t)f.delete(e);return}f.set(e,{owner:t,gate:n})}
+function Ke(t){const e=f.get(t);if(e&&e.gate.canSeed)f.set(t,{owner:e.owner,gate:{...e.gate,canSeed:false}})}
+function Xe(e){const c=u.get(e);if(!c)return;c.summaries.clear();c.rootChannels.clear();if(c.counts.peek()!==R)c.counts.value=R}
+function Fe(i,s){if(!i||i.size===0)return undefined;let r=s;let n;const t=(e,t)=>{if(!o(e)||e<r||!j(s,e))return;if(e>r||(e===r&&!t)){r=e;n=[a(t,e)]}else if(!n){n=[a(t,e)]}else if(n[0]?.id&&n.length<z&&!n.some(m=>m.id===t)){n.push(a(t,e))}};for(const e of i.values()){if(e.lastReplyAt!==null)t(e.lastReplyAt,e.lastReplyId||'');if(e.replies)for(const r of e.replies)t(r.seq,r.id||'')}return n}
+const a=(id,seq)=>({id,seq,author:'',pending:false});
+const B=v=>(o(v)?v:null);
 function v(e){return e.seq>=t&&o(e.updatedAt)&&e.updatedAt>e.seq?e.updatedAt:e.seq}
-function m(o,u,e){let n=-1;let r=[];const i=(e,t)=>{if(!Number.isFinite(e)||e<0)
-return;if(e>n||(e===n&&!t)){n=e;r=[a(t,e)]}else if(e===n&&r[0]?.id&&r.length<z&&!r.some((m)=>m.id===t)){r.push(a(t,e));}};for(const e of o.messagesById.values()){if(S(e))
-i(v(e),e.id);}
-const s=n>0?n:e;const t=(t)=>{const e=c(t,s);if(e)
-i(e.seq,e.id);};if(o.replySummaries)
-for(const e of o.replySummaries.values())
-t(e);if(u)
-for(const e of u.summaries.values())
-t(e.summary);if(o.headSeq>n)
-i(o.headSeq,'');return r}
-function Z(s,o,u,a){const r=Q(s);const e=l(s);const i=I(s,e.state.peek()?.sid??a);const t=m(u,i,e.state.peek()?.b??u.headSeq);if(!t.length)
-return false;let n=false;C(()=>{if(r.markThreadRead(o,t))
-n=true;if(e.markChannelRead(o,t))
-n=true});return n}
-function Je(r){const{bus: g,state: e,signal: t,classify: j}=r;const n=r.keyPrefix??'';const b=Q(g);const y=l(g);if(!t.aborted){b.bind(e.local('persisted',`${n}${Ie}`,null),t);y.bind(e.local('persisted',`${n}${de}`,null),t);if(r.claimOwner!==false){const e=Ae(g);e.value=e.peek()+1;t.addEventListener('abort',()=>{e.value=Math.max(0,e.peek()-1);},{once: true});}}
-let u=false;let c=false;let k='';const w=()=>e.sync?.peek().storeId?.trim()||'default';const s=(t)=>{const e=c;c=true;try{return M(t);}finally{c=e}};const q=(s,o)=>{if(s.complete){const r=f.get(g)?.gate;const i=w();if(!r||r.canSeed){const e=r?.partial===true;const t=e?Fe(s.replySummaries,s.headSeq):undefined;const n={storeId: i,...(r?.storeUid?{storeUid: r.storeUid}:{}),messagesById: s.messagesById,headSeq: s.headSeq,complete: true,...(e?{partial: true}:{}),...(t?{headMarkers: t}:{}),watermark: o};b.seed(n);y.seed(n);u=true;return true}
-const e=b.state.peek();const t=y.state.peek();if((e&&e.sid===i)||(t&&t.sid===i))
-return true}
-return u||o!==null};const x=(e,t,n)=>j(e,t,n)?.ch??null;const o=(v,r,m,i)=>s(()=>{if(r.length===0)
-return R;const t=B(v.watermark);if(!q(v,t))
-return R;const s=new Set();for(const c of r)
-s.add(c.id);const l=i&&s.has(m);const c=y.pinnedThread.peek();const o=I(g,y.state.peek()?.sid??w());const e=W(g,v.messagesById,v.selfId,v.replySummaries,v.workNodes,false);const h=e.viewerIds;const n=new Map();const a=new Map();const p=new Map();let f=-1;let u=[];const d=(e)=>{let c=n.get(e);if(c===undefined){c=b.cursorFor(e,t);n.set(e,c);}
-return c};for(const i of v.messagesById.values()){const t=i.rootId;const n=Boolean(t&&t!==i.id);const r=n?(o.rootChannels.get(t)??lookupHydratedThreadChannel(g,t)):undefined;const e=j(i,v,r);if(!e)
-continue;if(!n)
-U(o.rootChannels,i.id,e.ch,Y);if(!s.has(e.ch))
-continue;if(e.threadRootId){if(e.threadRootId!==c)
-ee(p,e.ch,e.threadRootId,i);continue}
-if(!me(i,d(e.ch),v.selfId))
-continue;if(l&&e.ch===m){if(i.seq>f){f=i.seq;u=[i]}else if(i.seq===f&&u.length<z){u.push(i);}
-continue}
-if(!n&&te(i,y))
-continue;G(a,e.ch,i,v.selfId,h);}
-if(l&&u.length>0){b.markThreadRead(m,u);}
-if(m)
-k=m;A(v,o,m,g,x);$(a,p,o,v,y,t,c,s,h);return _(a,e,v,o,g,m,s,x);});return{update: o,markChannelRead(r,e,i){const n=k||i;s(()=>{q(r,B(r.watermark));const e=w();const t=I(g,y.state.peek()?.sid??e);A(r,t,n,g,x);Z(g,i,r,e);});return o(r,e,n,false);},markAllRead(t,n){s(()=>{const e=w();C(()=>{b.markAllRead(t.messagesById,t.headSeq,e);y.markAllRead(t.messagesById,t.headSeq,e);Ce(g,y,t.headSeq,t.replySummaries,t.messagesById);for(const c of n)
-Z(g,c.id,t,e);});u=true});return o(t,n,k,false);},subscribe(l,f){if(f.aborted)
-return;let i=false,s,o,u='';let a=null;effect(()=>{const e=b.state.value,t=y.state.value,n=y.pinnedThread.value,w=T(g);const r=i&&e===s&&t===o&&n===u&&E(a,w);s=e;o=t;u=n;a=w;if(!i)
-i=true;else if(!r&&!c&&!f.aborted)
-M(l);},{signal: f});}}}
-function _(s,e,o,u,a,f,l,c){for(const[r,i]of e.viewerByThread){if(!i.size)
-continue;const e=o.messagesById.get(r);const n=e?undefined:(u?.rootChannels.get(r)??(a?lookupHydratedThreadChannel(a,r):undefined));const t=e?c(e,o):(u?.summaries.get(r)?.channel||(n!==f?n:undefined));if(t&&l.has(t))
-k(s,t,i.size);}
-return we(s)?s:R}
-function $(u,n,s,o,a,f,r,l,c){const i=(t,i,n,r,s)=>{const e=a.cursorFor(i,f,t);w(u,t,Le(n,e,o.selfId,r,s),n,e,o.selfId,r,c);};for(const[r,e]of n){for(const[t,n]of e){const e=s.summaries.get(t);i(r,t,n,e?.channel===r?e.summary:undefined,o.messagesById.get(t)?.seq??e?.rootSeq);}}
-for(const[t,e]of s.summaries){if(t!==r&&l.has(e.channel)&&!n.get(e.channel)?.has(t)){i(e.channel,t,Ue,e.summary,e.rootSeq);}}}
-function A(a,u,f,t,l){const i=(e)=>u.rootChannels.get(e)??(t?lookupHydratedThreadChannel(t,e):undefined);const s=a.replySummaries;let o=null;if(s&&s.size>0){o=new Set();for(const[n,r]of s){const e=a.messagesById.get(n);const t=e?(l(e,a)??f):(i(n)??f);o.add(t);U(u.rootChannels,n,t,Y);U(u.summaries,n,{channel: t,summary: r,...(e?{rootSeq: e.seq}:{})},Se);}}
-if(u.summaries.size>0){for(const[r,i]of u.summaries){if(s?.has(r))
-continue;const e=a.messagesById.get(r);if(!e)
-continue;const t=l(e,a)??i.channel;const n=s!==undefined&&(s.size===0?t===f:Boolean(o?.has(t)));if(n&&e.replyCount===0){u.summaries.delete(r);}else{i.channel=t;i.rootSeq=e.seq}}}}
-function ee(n,r,i,s){let e=n.get(r);if(!e){e=new Map();n.set(r,e);}
-let t=e.get(i);if(!t){t=[];e.set(i,t);}
-t.push(s);}
-function te(e,n){if(!n||!e.id)
-return false;const t=n.state.peek()?.t;const c=t?(Object.hasOwn(t,e.id)?t[e.id]:undefined):n.cursorFor(e.id);return Boolean(c&&q(c,e.seq,e.id));}
+function m(o,u,e){let n=-1;let r=[];const i=(e,t)=>{if(!Number.isFinite(e)||e<0)return;if(e>n||(e===n&&!t)){n=e;r=[a(t,e)]}else if(e===n&&r[0]?.id&&r.length<z&&!r.some(m=>m.id===t)){r.push(a(t,e))}};for(const e of o.messagesById.values()){if(S(e))i(v(e),e.id)}const s=n>0?n:e;const t=t=>{const e=c(t,s);if(e)i(e.seq,e.id)};if(o.replySummaries)for(const e of o.replySummaries.values())t(e);if(u)for(const e of u.summaries.values())t(e.summary);if(o.headSeq>n)i(o.headSeq,'');return r}
+function Z(s,o,u,a){const r=Q(s);const e=l(s);const i=I(s,e.state.peek()?.sid??a);const t=m(u,i,e.state.peek()?.b??u.headSeq);if(!t.length)return false;let n=false;C(()=>{if(r.markThreadRead(o,t))n=true;if(e.markChannelRead(o,t))n=true});return n}
+function Je(r){const{bus:g,state:e,signal:t,classify:j}=r;const n=r.keyPrefix??'';const b=Q(g);const y=l(g);if(!t.aborted){b.bind(e.local('persisted',`${n}${Ie}`,null),t);y.bind(e.local('persisted',`${n}${de}`,null),t);if(r.claimOwner!==false){const e=Ae(g);e.value=e.peek()+1;t.addEventListener('abort',()=>{e.value=Math.max(0,e.peek()-1)},{once:true})}}let u=false;let c=false;let k='';const w=()=>e.sync?.peek().storeId?.trim()||'default';const s=t=>{const e=c;c=true;try{return M(t)}finally{c=e}};const q=(s,o)=>{if(s.complete){const r=f.get(g)?.gate;const i=w();if(!r||r.canSeed){const e=r?.partial===true;const t=e?Fe(s.replySummaries,s.headSeq):undefined;const n={storeId:i,...(r?.storeUid?{storeUid:r.storeUid}:{}),messagesById:s.messagesById,headSeq:s.headSeq,complete:true,...(e?{partial:true}:{}),...(t?{headMarkers:t}:{}),watermark:o};b.seed(n);y.seed(n);u=true;return true}const e=b.state.peek();const t=y.state.peek();if((e&&e.sid===i)||(t&&t.sid===i))return true}return u||o!==null};const x=(e,t,n)=>j(e,t,n)?.ch??null;const o=(v,r,m,i)=>s(()=>{if(r.length===0)return R;const t=B(v.watermark);if(!q(v,t))return R;const s=new Set();for(const c of r)s.add(c.id);const l=i&&s.has(m);const c=y.pinnedThread.peek();const o=I(g,y.state.peek()?.sid??w());const e=W(g,v.messagesById,v.selfId,v.replySummaries,v.workNodes,false);const h=e.viewerIds;const n=new Map();const a=new Map();const p=new Map();let f=-1;let u=[];const d=e=>{let c=n.get(e);if(c===undefined){c=b.cursorFor(e,t);n.set(e,c)}return c};for(const i of v.messagesById.values()){const t=i.rootId;const n=Boolean(t&&t!==i.id);const r=n?(o.rootChannels.get(t)??lookupHydratedThreadChannel(g,t)):undefined;const e=j(i,v,r);if(!e)continue;if(!n)U(o.rootChannels,i.id,e.ch,Y);if(!s.has(e.ch))continue;if(e.threadRootId){if(e.threadRootId!==c)ee(p,e.ch,e.threadRootId,i);continue}if(!me(i,d(e.ch),v.selfId))continue;if(l&&e.ch===m){if(i.seq>f){f=i.seq;u=[i]}else if(i.seq===f&&u.length<z){u.push(i)}continue}if(!n&&te(i,y))continue;G(a,e.ch,i,v.selfId,h)}if(l&&u.length>0){b.markThreadRead(m,u)}if(m)k=m;A(v,o,m,g,x);$(a,p,o,v,y,t,c,s,h);return _(a,e,v,o,g,m,s,x)});return{update:o,markChannelRead(r,e,i){const n=k||i;s(()=>{q(r,B(r.watermark));const e=w();const t=I(g,y.state.peek()?.sid??e);A(r,t,n,g,x);Z(g,i,r,e)});return o(r,e,n,false)},markAllRead(t,n){s(()=>{const e=w();C(()=>{b.markAllRead(t.messagesById,t.headSeq,e);y.markAllRead(t.messagesById,t.headSeq,e);Ce(g,y,t.headSeq,t.replySummaries,t.messagesById);for(const c of n)Z(g,c.id,t,e)});u=true});return o(t,n,k,false)},subscribe(l,f){if(f.aborted)return;let i=false,s,o,u='';let a=null;effect(()=>{const e=b.state.value,t=y.state.value,n=y.pinnedThread.value,w=T(g);const r=i&&e===s&&t===o&&n===u&&E(a,w);s=e;o=t;u=n;a=w;if(!i)i=true;else if(!r&&!c&&!f.aborted)M(l)},{signal:f})}}}
+function _(s,e,o,u,a,f,l,c){for(const[r,i]of e.viewerByThread){if(!i.size)continue;const e=o.messagesById.get(r);const n=e?undefined:(u?.rootChannels.get(r)??(a?lookupHydratedThreadChannel(a,r):undefined));const t=e?c(e,o):(u?.summaries.get(r)?.channel||(n!==f?n:undefined));if(t&&l.has(t))k(s,t,i.size)}return we(s)?s:R}
+function $(u,n,s,o,a,f,r,l,c){const i=(t,i,n,r,s)=>{const e=a.cursorFor(i,f,t);w(u,t,Le(n,e,o.selfId,r,s),n,e,o.selfId,r,c)};for(const[r,e]of n){for(const[t,n]of e){const e=s.summaries.get(t);i(r,t,n,e?.channel===r?e.summary:undefined,o.messagesById.get(t)?.seq??e?.rootSeq)}}for(const[t,e]of s.summaries){if(t!==r&&l.has(e.channel)&&!n.get(e.channel)?.has(t)){i(e.channel,t,Ue,e.summary,e.rootSeq)}}}
+function A(a,u,f,t,l){const i=e=>u.rootChannels.get(e)??(t?lookupHydratedThreadChannel(t,e):undefined);const s=a.replySummaries;let o=null;if(s&&s.size>0){o=new Set();for(const[n,r]of s){const e=a.messagesById.get(n);const t=e?(l(e,a)??f):(i(n)??f);o.add(t);U(u.rootChannels,n,t,Y);U(u.summaries,n,{channel:t,summary:r,...(e?{rootSeq:e.seq}:{})},Se)}}if(u.summaries.size>0){for(const[r,i]of u.summaries){if(s?.has(r))continue;const e=a.messagesById.get(r);if(!e)continue;const t=l(e,a)??i.channel;const n=s!==undefined&&(s.size===0?t===f:Boolean(o?.has(t)));if(n&&e.replyCount===0){u.summaries.delete(r)}else{i.channel=t;i.rootSeq=e.seq}}}}
+function ee(n,r,i,s){let e=n.get(r);if(!e){e=new Map();n.set(r,e)}let t=e.get(i);if(!t){t=[];e.set(i,t)}t.push(s)}
+function te(e,n){if(!n||!e.id)return false;const t=n.state.peek()?.t;const c=t?(Object.hasOwn(t,e.id)?t[e.id]:undefined):n.cursorFor(e.id);return Boolean(c&&q(c,e.seq,e.id))}
 function Qe(t,n,e){const c=u.get(t);return c&&(!e||c.sid===e)?c.summaries.get(n):undefined}
-function Ze(t,e){const s=I(t).counts;if(s.peek()!==e)
-s.value=e}
+function Ze(t,e){const s=I(t).counts;if(s.peek()!==e)s.value=e}
 function _e(e,n,t=false){const s=(t?I(e):u.get(e))?.counts;return(t?s?.value:s?.peek())?.get(n)??0}
 function $e(e,t){return be(u.get(e)?.counts.peek()).get(t)??0}
-function et(e,t){return x(u.get(e)?.counts.peek(),t);}
+function et(e,t){return x(u.get(e)?.counts.peek(),t)}
 const j=(a,b)=>a===0||b===0||(a>=t)===(b>=t);
-function Le(k,b,x,y,w){if(!b)
-return 0;const e=ve(k,b,x);if(!y||y.count<=0)
-return e;const u=y.replies;const l=u!==undefined;const n=l?e+ye(k,b,x,y).unread:e;if((l&&!y.repliesTruncated)||y.lastReplyAt===null)
-return n;const s=y.lastReplyAt;const o=y.lastReplyId;if(!Number.isFinite(s)||s<0||!j(b.s,s))
-return n;if(typeof w==='number'&&Number.isFinite(w)&&w>0&&!j(w,s)){return n}
-if(q(b,s,o)||(o&&b.h?.includes(o)))
-return n;const c=X(x)||'user';let p=0;let d=0;let h=0;let v=false;let a=null;for(let i=0;i<k.length;i++){const r=k[i];if(!S(r))
-continue;if(r.seq>0&&!j(r.seq,s))
-return n;if(k.length>1&&r.id){if(!a)
-a=new Set();if(a.has(r.id))
-continue;a.add(r.id);}
-if(o!==undefined&&r.id===o){if(q(b,r.seq,r.id))
-return n;v=true}
-const e=r.version===1&&typeof r.updatedAt==='number'&&r.updatedAt>0?r.updatedAt:(typeof r.createdAt==='number'&&Number.isFinite(r.createdAt)?r.createdAt:r.seq);const t=r.id!==o&&(e>s||(e===s&&o!==undefined&&r.id>o));if(!t){p++;if(O(r,c))
-d++;else h++}}
-const i=y.count-p;if(i<=0)
-return n;const t=y.authors;const m=t.length>0&&(t.length<3||t.length>=y.count);let r=false;let f=0;for(let i=0;i<t.length;i++){if(O({author: t[i]},c))
-r=true;else f++}
-if(u){for(let i=0;i<u.length;i++){const e=u[i];if(e.seq>0&&!j(e.seq,s))
-return n;if(!r&&O({author: e.author},c))
-r=true}}
-if(m&&f===0)
-return n;if(r&&d===0&&i===1)
-return n;const g=typeof w==='number'&&Number.isFinite(w)&&w>b.s;if(g&&m&&!r)
-return Math.max(n,e+i);if(g&&f>h){return Math.max(n,e+Math.min(i,f-h));}
-return l||v?n:e+1}
-function c(t,n){const e=t.lastReplyAt;if(e===null||!Number.isFinite(e)||e<0||!j(n,e))
-return null;return a(t.lastReplyId||'',e);}
-function tt(e,s,r,i){const n=u.get(e)?.summaries.get(r)?.summary;if(n&&n.lastReplyAt!==null&&n.lastReplyId){const t=i.find((r)=>S(r)&&r.id===n.lastReplyId);if(t&&n.lastReplyAt>=t.seq){const e=c(n,t.seq);if(e)
-return s.markThreadRead(r,[...i,e]);}}
-return s.markThreadRead(r,i);}
-function Ce(t,s,i,o,e){const n=(n,t)=>{if(t.lastReplyAt===null||t.lastReplyAt<i)
-return;const e=c(t,i);if(e)
-s.markThreadRead(n,[e]);};if(o)
-for(const[e,t]of o)
-n(e,t);const r=u.get(t)?.summaries;if(r)
-for(const[e,t]of r)
-n(e,t.summary);if(e){for(const n of e.values()){const e=n.rootId;if(!e||e===n.id||!S(n))
-continue;const t=v(n);if(t>=i&&t>n.seq)
-s.markThreadRead(e,[a(n.id,t)]);}}}
-function nt(N){const g=N.threadRead??(N.bus?l(N.bus):undefined);const t=g&&!N.bus?{sid: 'default',summaries: new Map(),rootChannels: new Map(),counts: H(R)}:null;const z=(e)=>{if(N.bus)
-return I(N.bus,e);if(!t)
-return null;if(e&&t.sid!==e){t.sid=e;t.summaries.clear();t.rootChannels.clear();}
-return t};const T=(t,e)=>t?.rootChannels.get(e)??(N.bus?lookupHydratedThreadChannel(N.bus,e):undefined);let x=false;let y=0;let k=new Set();let j=-Infinity;let q=null;let E='';const b=new Map();const w=new Map();const o=(d,r,v,m)=>{if(r.length===0)
-return R;const n=B(d.watermark);if(!x){if(!d.complete&&n===null)
-return R;x=true;y=n??d.headSeq;q=n;if(n!==null){j=n}else{k=new Set();for(const e of d.messagesById.values()){if(!e.pending&&e.status!=='failed'&&e.seq===y)
-k.add(e.id);}}}else if(n!==null){if(q===null||n>q){if(n>j)
-j=n;if(n>y){y=n;k=new Set();}
-for(const[e,t]of b){if(t<n){b.set(e,n);w.delete(e);}}}
-q=n}
-const i=new Set();for(const c of r)
-i.add(c.id);if(b.size>Oe){for(const e of b.keys()){if(!i.has(e)){b.delete(e);w.delete(e);}}}
-const t=g?.state.peek()??null;const s=g?z(t?.sid):null;const h=g?.pinnedThread.peek()??'';const a=new Map();const e=W(N.bus,d.messagesById,d.selfId,d.replySummaries,d.workNodes,false);const l=e.viewerIds;const f=g?new Map():null;const p=X(d.selfId)||'user';const c=m&&i.has(v);let o=b.get(v)??y;let u=c?(w.get(v)??new Set(o===y?k:[])):null;for(const r of d.messagesById.values()){if(r.pending||r.status==='failed')
-continue;const e=Boolean(r.rootId&&r.rootId!==r.id);if(f&&e){const e=r.rootId;if(e===h)
-continue;const t=N.classify(r,d,T(s,e));if(i.has(t))
-ee(f,t,e,r);continue}
-const t=N.classify(r,d);if(s&&!e)
-U(s.rootChannels,r.id,t,Y);if(!i.has(t))
-continue;if(c&&t===v){if(r.seq>o){o=r.seq;u=new Set([r.id]);}else if(r.seq===o&&u){u.add(r.id);}
-continue}
-if(O(r,p)||(!e&&te(r,g)))
-continue;const n=b.get(t)??y;if(r.seq>n){G(a,t,r,d.selfId,l);}else if(r.seq===n&&n>j){const e=w.get(t)??(n===y?k:undefined);if(!e?.has('')&&!e?.has(r.id))
-G(a,t,r,d.selfId,l);}}
-if(c){b.set(v,o);if(u)
-w.set(v,u);}
-if(v)
-E=v;if(g&&f&&s){A(d,s,v,N.bus,N.classify);$(a,f,s,d,g,n,h,i,l);}
-return _(a,e,d,s,N.bus,v,i,N.classify);};const e=(i,n,s)=>{const e=E||s;if(!x){o(i,n,e,false);if(!x)
-return R}
-const t=g?z(g.state.peek()?.sid):null;if(t)
-A(i,t,e,N.bus,N.classify);const r=m(i,t,g?.state.peek()?.b??i.headSeq);if(r.length>0){const t=r[0].seq;const n=b.get(s)??y;if(t>=n){const e=t===n?(w.get(s)??new Set(n===y?k:[])):new Set();for(const m of r)
-e.add(m.id);for(const m of i.messagesById.values())
-if(S(m)&&m.seq===t&&m.id)
-e.add(m.id);b.set(s,t);w.set(s,e);}
-g?.markChannelRead(s,r);}
-return o(i,n,e,false);};return{update: o,markChannelRead: e}}
+function Le(k,b,x,y,w){if(!b)return 0;const e=ve(k,b,x);if(!y||y.count<=0)return e;const u=y.replies;const l=u!==undefined;const n=l?e+ye(k,b,x,y).unread:e;if((l&&!y.repliesTruncated)||y.lastReplyAt===null)return n;const s=y.lastReplyAt;const o=y.lastReplyId;if(!Number.isFinite(s)||s<0||!j(b.s,s))return n;if(typeof w==='number'&&Number.isFinite(w)&&w>0&&!j(w,s)){return n}if(q(b,s,o)||(o&&b.h?.includes(o)))return n;const c=X(x)||'user';let p=0;let d=0;let h=0;let v=false;let a=null;for(let i=0;i<k.length;i++){const r=k[i];if(!S(r))continue;if(r.seq>0&&!j(r.seq,s))return n;if(k.length>1&&r.id){if(!a)a=new Set();if(a.has(r.id))continue;a.add(r.id)}if(o!==undefined&&r.id===o){if(q(b,r.seq,r.id))return n;v=true}const e=r.version===1&&typeof r.updatedAt==='number'&&r.updatedAt>0?r.updatedAt:(typeof r.createdAt==='number'&&Number.isFinite(r.createdAt)?r.createdAt:r.seq);const t=r.id!==o&&(e>s||(e===s&&o!==undefined&&r.id>o));if(!t){p++;if(O(r,c))d++;else h++}}const i=y.count-p;if(i<=0)return n;const t=y.authors;const m=t.length>0&&(t.length<3||t.length>=y.count);let r=false;let f=0;for(let i=0;i<t.length;i++){if(O({author:t[i]},c))r=true;else f++}if(u){for(let i=0;i<u.length;i++){const e=u[i];if(e.seq>0&&!j(e.seq,s))return n;if(!r&&O({author:e.author},c))r=true}}if(m&&f===0)return n;if(r&&d===0&&i===1)return n;const g=typeof w==='number'&&Number.isFinite(w)&&w>b.s;if(g&&m&&!r)return Math.max(n,e+i);if(g&&f>h){return Math.max(n,e+Math.min(i,f-h))}return l||v?n:e+1}
+function c(t,n){const e=t.lastReplyAt;if(e===null||!Number.isFinite(e)||e<0||!j(n,e))return null;return a(t.lastReplyId||'',e)}
+function tt(e,s,r,i){const n=u.get(e)?.summaries.get(r)?.summary;if(n&&n.lastReplyAt!==null&&n.lastReplyId){const t=i.find(r=>S(r)&&r.id===n.lastReplyId);if(t&&n.lastReplyAt>=t.seq){const e=c(n,t.seq);if(e)return s.markThreadRead(r,[...i,e])}}return s.markThreadRead(r,i)}
+function Ce(t,s,i,o,e){const n=(n,t)=>{if(t.lastReplyAt===null||t.lastReplyAt<i)return;const e=c(t,i);if(e)s.markThreadRead(n,[e])};if(o)for(const[e,t]of o)n(e,t);const r=u.get(t)?.summaries;if(r)for(const[e,t]of r)n(e,t.summary);if(e){for(const n of e.values()){const e=n.rootId;if(!e||e===n.id||!S(n))continue;const t=v(n);if(t>=i&&t>n.seq)s.markThreadRead(e,[a(n.id,t)])}}}
+function nt(N){const g=N.threadRead??(N.bus?l(N.bus):undefined);const t=g&&!N.bus?{sid:'default',summaries:new Map(),rootChannels:new Map(),counts:H(R)}:null;const z=e=>{if(N.bus)return I(N.bus,e);if(!t)return null;if(e&&t.sid!==e){t.sid=e;t.summaries.clear();t.rootChannels.clear()}return t};const T=(t,e)=>t?.rootChannels.get(e)??(N.bus?lookupHydratedThreadChannel(N.bus,e):undefined);let x=false;let y=0;let k=new Set();let j=-Infinity;let q=null;let E='';const b=new Map();const w=new Map();const o=(d,r,v,m)=>{if(r.length===0)return R;const n=B(d.watermark);if(!x){if(!d.complete&&n===null)return R;x=true;y=n??d.headSeq;q=n;if(n!==null){j=n}else{k=new Set();for(const e of d.messagesById.values()){if(!e.pending&&e.status!=='failed'&&e.seq===y)k.add(e.id)}}}else if(n!==null){if(q===null||n>q){if(n>j)j=n;if(n>y){y=n;k=new Set()}for(const[e,t]of b){if(t<n){b.set(e,n);w.delete(e)}}}q=n}const i=new Set();for(const c of r)i.add(c.id);if(b.size>Oe){for(const e of b.keys()){if(!i.has(e)){b.delete(e);w.delete(e)}}}const t=g?.state.peek()??null;const s=g?z(t?.sid):null;const h=g?.pinnedThread.peek()??'';const a=new Map();const e=W(N.bus,d.messagesById,d.selfId,d.replySummaries,d.workNodes,false);const l=e.viewerIds;const f=g?new Map():null;const p=X(d.selfId)||'user';const c=m&&i.has(v);let o=b.get(v)??y;let u=c?(w.get(v)??new Set(o===y?k:[])):null;for(const r of d.messagesById.values()){if(r.pending||r.status==='failed')continue;const e=Boolean(r.rootId&&r.rootId!==r.id);if(f&&e){const e=r.rootId;if(e===h)continue;const t=N.classify(r,d,T(s,e));if(i.has(t))ee(f,t,e,r);continue}const t=N.classify(r,d);if(s&&!e)U(s.rootChannels,r.id,t,Y);if(!i.has(t))continue;if(c&&t===v){if(r.seq>o){o=r.seq;u=new Set([r.id])}else if(r.seq===o&&u){u.add(r.id)}continue}if(O(r,p)||(!e&&te(r,g)))continue;const n=b.get(t)??y;if(r.seq>n){G(a,t,r,d.selfId,l)}else if(r.seq===n&&n>j){const e=w.get(t)??(n===y?k:undefined);if(!e?.has('')&&!e?.has(r.id))G(a,t,r,d.selfId,l)}}if(c){b.set(v,o);if(u)w.set(v,u)}if(v)E=v;if(g&&f&&s){A(d,s,v,N.bus,N.classify);$(a,f,s,d,g,n,h,i,l)}return _(a,e,d,s,N.bus,v,i,N.classify)};const e=(i,n,s)=>{const e=E||s;if(!x){o(i,n,e,false);if(!x)return R}const t=g?z(g.state.peek()?.sid):null;if(t)A(i,t,e,N.bus,N.classify);const r=m(i,t,g?.state.peek()?.b??i.headSeq);if(r.length>0){const t=r[0].seq;const n=b.get(s)??y;if(t>=n){const e=t===n?(w.get(s)??new Set(n===y?k:[])):new Set();for(const m of r)e.add(m.id);for(const m of i.messagesById.values())if(S(m)&&m.seq===t&&m.id)e.add(m.id);b.set(s,t);w.set(s,e)}g?.markChannelRead(s,r)}return o(i,n,e,false)};return{update:o,markChannelRead:e}}
 export{J as DEFAULT_HISTORY_PAGE_SIZE,qe as toHistoryDataSlice,ze as sameHistoryDataSlice,He as selectHistoryData,Pe as resolveHistoryStoreId,Ee as scopedHistory,Te as resolveHistoryHasMore,Ne as shouldAutoFetchHistory,De as resolveFeedHydration,Ve as mergeHistoryNodes,Me as mergeHistoryEdges,Ge as createHistoryPager,Ie as CHANNEL_READ_STORAGE_KEY,e as FEED_LAST_READ_STORAGE_KEY,Q as acquireChannelReadStore,Ae as acquireFeedUnreadOwners,Ye as resolveReadSeedGate,Be as sameReadSeedGate,We as setBusReadSeedGate,Ke as pauseBusReadSeedGate,Xe as clearBusUnreadCache,Fe as collectSummarySeedMarkers,Z as markBusChannelRead,Je as createPersistedUnreadTracker,te as isRootReadByThread,Qe as getBusReplySummary,Ze as setBusChannelUnread,_e as getBusChannelUnread,$e as getBusChannelMentions,et as getBusChannelRawUnread,Le as countThreadUnread,tt as markThreadReadWithSummary,Ce as markSummariesRead,nt as createChannelUnreadTrackerCore};

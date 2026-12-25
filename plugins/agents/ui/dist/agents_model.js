@@ -2,77 +2,34 @@
 // @generated
 import {getDefaultImpClient as e} from '@imp/core/host/client.js';
 const a=(v,e='')=>(typeof v==='string'?v:e);
-const c=(v)=>(Array.isArray(v)?v.filter((x)=>typeof x==='string'):[]);
-const l=(v)=>typeof v==='number'&&Number.isFinite(v);
-const h=(v)=>Math.max(0,Math.min(100,Math.round(v*100)));
-const u=(n)=>Math.max(0,Math.trunc(n));
-async function f(r,i,s){const t=await r.fetch(i,s);const e=await t.text();let n=null;if(e.trim()){try{n=JSON.parse(e);}catch{}}
-if(!t.ok){const o=g(n)?n:null;const e=a(o?.['error']);throw new AgentsApiError(t.status,a(o?.['code'])||'http_error',e.trim()?e:`HTTP ${t.status}`);}
-return(n??{});}
+const c=v=>(Array.isArray(v)?v.filter(x=>typeof x==='string'):[]);
+const l=v=>typeof v==='number'&&Number.isFinite(v);
+const h=v=>Math.max(0,Math.min(100,Math.round(v*100)));
+const u=n=>Math.max(0,Math.trunc(n));
+async function f(r,i,s){const t=await r.fetch(i,s);const e=await t.text();let n=null;if(e.trim()){try{n=JSON.parse(e)}catch{}}if(!t.ok){const o=g(n)?n:null;const e=a(o?.error);throw new AgentsApiError(t.status,a(o?.code)||'http_error',e.trim()?e:`HTTP ${t.status}`)}return(n??{})}
 export class AgentsApiError extends Error{status;code;constructor(e,t,n){super(n);this.name='AgentsApiError';this.status=e;this.code=t}}
 const p='E_OFFLINE_ONE_WAY';
 const d=new Set(['conflict','E_CAS_CONFLICT','E_CONFIG_CHANGED','superseded','invalid_session_state']);
-function T(o){const r=g(o)?o:null;const t=r?.['status'],e=a(r?.['code']),n=a(r?.['name']);const i=o instanceof Error&&o.message.trim()?o.message:String(o);const s=n==='AbortError'||e==='E_ABORTED'?'abort':t===401||e==='auth_required'||n==='AuthRequiredError'?'auth':e===p?'offline':t===409||d.has(e)?'conflict':e==='E_TAINT_BLOCKED'?'taint':t===404?'not_found':'error';return{kind: s,code: e,message: i}}
-function j(e){return g(e)&&(e['authRequired']===true||e['phase']==='paused_auth');}
-function N(e){if(!g(e))
-return false;const p=e['phase']??e['state'];return p==='offline'||p==='reconnecting'||j(e);}
-function g(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
-function R(a=e()){const e=encodeURIComponent;const i=(t,n='')=>`/api/agents/sessions/${e(t)}${n}`;const s=(p,t)=>`/api/plugins/${e(p)}${t}`;const n=(u,e)=>f(a,u,e?{method: 'GET',signal: e}:{method: 'GET'});const r=(u,e,t='POST')=>f(a,u,{method: t,headers: {'content-type':'application/json'},body: JSON.stringify(e)});const o=async(u,e)=>(await r(u,e)).session;return{fetchRuntimes: (s)=>n('/api/agents/runtimes',s),fetchPluginsSetup: (s)=>n('/api/plugins/setup',s),togglePlugin: async(p,e)=>{await r(s(p,'/toggle'),{enabled: e});},installBinary: (p,e)=>r(s(p,'/setup/install'),e),uninstallBinary: (p,e)=>r(s(p,'/setup/uninstall'),e),putSecret: (p,e)=>r(s(p,'/secrets'),e,'PUT'),deleteSecret: (p,t,n=false)=>f(a,s(p,`/secrets?key=${e(t)}${n?'&global=true':''}`),{method: 'DELETE'}),fetchSessions: (s)=>n('/api/agents/sessions',s),fetchSession: (e,s)=>n(i(e),s),fetchTape: async(e,t=0,s)=>(await n(i(e,`/tape?after_seq=${u(t)}&limit=300`),s)).events??[],createSession: (e)=>o('/api/agents/sessions',e),startTurn: (n,e,t)=>r(i(n,'/turn'),t?{prompt: e,model_override: t}:{prompt: e}),steerTurn: async(n,e,t)=>{await r(i(n,'/steer'),t?{prompt: e,turn_id: t}:{prompt: e});},cancelTurn: (t,e)=>o(i(t,'/cancel'),e?{reason: e}:{}),revertSession: (e,t)=>r(i(e,'/revert'),{checkpoint_id: t}),closeSession: (e)=>o(i(e,'/close'),{}),cancelQuotaWake: async(e)=>{const c=(await r(i(e,'/quota-wake/cancel'),{})).cancelled;return typeof c==='number'?c:0},replyInteraction: async(t,d)=>{await r(`/api/agents/interactions/${e(t)}/reply`,d);},fetchQuota: (t,s)=>n(t?`/api/agents/quota?session_id=${e(t)}`:'/api/agents/quota',s),openEvents: (e,t,n)=>a.openSse(i(e,`/events?after_seq=${u(t)}`),{signal: n})}}
-const i={ready: ['Ready','ok'],needs_binary: ['Needs CLI','warn'],outdated: ['Outdated CLI','warn'],needs_auth: ['Needs Auth','warn'],needs_secret: ['Needs API Key','warn'],error: ['Setup Error','danger']};
-function I(r,n){const s=r??'ready';const[e,t]=i[s];return{state: s,label: e,tone: !n&&s==='ready'?'neutral':t,needsAttention: s!=='ready',optInDisabled: !n}}
-const r={creating: ['Creating','accent'],running: ['Running','accent'],waiting_interaction: ['Needs Input','warn'],interrupted: ['Interrupted','info'],disconnected: ['Disconnected','warn'],failed: ['Failed','danger'],closed: ['Closed','neutral'],ready: ['Ready','ok']};
-function S(n){const[e,t]=(Object.hasOwn(r,n)?r[n]:undefined)??['Unknown','neutral'];return{label: e,tone: t}}
-function y(t,n){if(!l(t)||t<=0||!Number.isFinite(n))
-return null;const d=t-n;if(d<=0)
-return'due now';const s=Math.ceil(d/1000);if(s<60)
-return`${s}s`;const m=Math.floor(s/60),h=Math.floor(m/60),e=(a,e,b,t)=>(b?`${a}${e} ${b}${t}`:`${a}${e}`);return m<60?e(m,'m',s%60,'s'):h<24?e(h,'h',m%60,'m'):e(Math.floor(h/24),'d',h%24,'h');}
-function O(n){if(!Number.isFinite(n)||n<=0)
-return'0';return n<1e3?`${Math.round(n)}`:n<1e6?`${(n/1e3).toFixed(n<1e4?1:0)}k`:`${(n/1e6).toFixed(2)}M`}
-function U(b){if(!Number.isFinite(b)||b<=0)
-return'0 B';return b<1024?`${Math.round(b)} B`:b<1048576?`${(b/1024).toFixed(1)} KB`:`${(b / 1048576).toFixed(2)} MB`}
-function z(t){if(!t)
-return 0;if(l(t.total_tokens))
-return t.total_tokens;return(t.uncached_input_tokens??0)+(t.cache_read_tokens??0)+(t.cache_write_5m_tokens??0)+(t.cache_write_1h_tokens??0)+(t.output_tokens??0)+(t.thinking_tokens??0)+(t.tool_input_tokens??0);}
-function E(r){const e=r.split(':').filter((p)=>p.length>0);if(e.length<=2)
-return r;const t=e.slice(2).join(':');const n=t.length>14?`${t.slice(0,12)}…`:t;return`${e[0]}:${e[1]}:${n}`}
-function A(e,f){if(!e)
-return[];const a=new Map();const o=new Map();const u=new Map();for(const b of e.buckets??[])
-if(b.effective_bucket_key)
-a.set(b.effective_bucket_key,b);for(const s of e.quota_snapshots??[]){const p=s.bucket_key?o.get(s.bucket_key):undefined;if(s.bucket_key&&(!p||s.ts_ms>=p.ts_ms))
-o.set(s.bucket_key,s);}
-for(const w of e.quota_wakes??[]){const k=w.effective_bucket_key,p=k?u.get(k):undefined;if(k&&w.status==='active'&&(!p||w.wake_at_ms<p.wake_at_ms))
-u.set(k,w);}
-return[...new Set([...a.keys(),...o.keys(),...u.keys()])].sort().map((s)=>{const b=a.get(s),e=o.get(s)??b?.latest_quota,t=u.get(s)??null;const n=l(e?.remaining_fraction)?h(e.remaining_fraction):l(e?.remaining_units)&&l(e?.limit_units)&&e.limit_units>0?h(e.remaining_units/e.limit_units):null;const r=(l(e?.errors_429)&&e.errors_429>0)||n===0||t!==null;const i=l(e?.reset_at_ms)&&e.reset_at_ms>0?e.reset_at_ms:t&&l(t.reset_at_ms)&&t.reset_at_ms>0?t.reset_at_ms:null;return{bucketKey: s,shortLabel: E(s),isSubscription: b?.is_subscription??/:(subscription|oauth|enterprise):/.test(s),constraintId: e?.constraint_id??t?.constraint_id??null,remainingPct: n,exhausted: r,totalTokens: z(b?.totals),billedUsd: b?.billed_usd??0,shadowUsd: b?.shadow_usd??0,resetAtMs: i,resetCountdown: y(i,f),activeWake: t,wakeCountdown: t?y(t.wake_at_ms,f):null,tone: r?'danger':n!==null&&n<=20?'warn':'ok'}});}
-function F(t,n,r){const e=r?.trim()??'';return e?{interaction_id: t,verdict: n,reason: e}:{interaction_id: t,verdict: n}}
-function L(e,n,r,i){const t={};for(const q of n){const n=[];for(const e of r[q.id]??[]){const t=e.trim();if(t&&!n.includes(t))
-n.push(t);}
-const e=(i[q.id]??'').trim();if(e&&!n.includes(e))
-n.push(e);if(n.length===0){throw new Error(`Answer required for "${q.prompt}"`);}
-t[q.id]=n}
-return{interaction_id: e,verdict: 'answer',answers: t}}
-function C(e){if(!e||!g(e['properties']))
-return[];const u=new Set(c(e['required']));const o=[];for(const[s,i]of Object.entries(e['properties'])){if(!g(i))
-continue;const t=c(i['enum']),e=a(i['type'],'string'),n=a(i['title']);const r=t.length?'enum':e==='boolean'||e==='integer'||e==='number'?e:'string';o.push({key: s,label: n.trim()?n:s,description: a(i['description']),kind: r,enumValues: t,required: u.has(s)});}
-return o}
-function H(e,t,n,i){if(t!=='accept'){return{interaction_id: e,verdict: t}}
-const r={};for(const f of n){const t=i[f.key];if(f.kind==='boolean'){r[f.key]=Boolean(t);continue}
-const e=typeof t==='string'?t.trim():'';if(!e){if(f.required)
-throw new Error(`Field "${f.label}" is required`);continue}
-if(f.kind==='integer'){const n=Number(e);if(!Number.isInteger(n))
-throw new Error(`Field "${f.label}" must be an integer`);r[f.key]=n}else if(f.kind==='number'){const n=Number(e);if(!Number.isFinite(n))
-throw new Error(`Field "${f.label}" must be a number`);r[f.key]=n}else{r[f.key]=e}}
-return{interaction_id: e,verdict: 'accept',content: r}}
-function P(r,i,n){const e=r.trim();if(!e)
-throw new Error('Secret key is required');if(n?.grantExisting){return{key: e,global: true,grant_existing: true,confirmed: true}}
-const t=i.trim();if(!t)
-throw new Error(`Enter a value for ${e} before saving`);return n?.global?{key: e,value: t,global: true,confirmed: true}:{key: e,value: t}}
-function D(n,r,i=300){if(r.length===0)
-return n;const t=new Map();for(const e of n)
-t.set(e.seq,e);for(const e of r){if(typeof e.seq==='number'&&e.seq>0)
-t.set(e.seq,e);}
-const e=[...t.values()].sort((a,b)=>a.seq-b.seq);return e.length>i?e.slice(e.length-i):e}
-function V(e){const u=[];for(const{seq,event: o}of e){const i=a(o['kind'],'event');const s=(e,t,n)=>{u.push({seq,kind: i,badge: e,tone: t,body: n});};if(i==='message_delta'||i==='thought_delta'){const n=a(o['delta']);if(!n)
-continue;const t=i==='thought_delta'?'thought':a(o['role'],'assistant');const r=t==='user'?'User':t==='thought'?'Thinking':'Assistant';const e=u[u.length-1];if(e&&e.kind===i&&e.badge===r)
-u[u.length-1]={...e,body: e.body+n};else s(r,t==='user'?'info':t==='thought'?'neutral':'accent',n);}else if(i==='tool_call'){const e=Boolean(o['is_error']);s('Tool',e?'danger':'neutral',`${a(o['tool_name'],'tool')} · ${a(o['phase'],'call')}${e?' (error)':''}`);}else if(i==='diff_updated'){const e=a(o['checkpoint_id']);s('Diff','info',`${Array.isArray(o['files'])?o['files'].length:0} file(s) updated${e?` · ${e}`:''}`);}else if(i==='interaction_requested'){s('Action','warn',a(g(o['request'])?o['request']['title']:null,'Interaction requested'));}else if(i==='turn_completed'){const e=a(o['status'],'completed');const t=a(g(o['error'])?o['error']['message']:'');s(`Turn ${e}`,e==='completed'?'ok':e==='interrupted'?'neutral':'danger',t||a(o['message']).trim()||`Turn finished (${e})`);}else if(i==='subagent_updated'){s('Subagent','info',`${a(o['name'])||a(o['subagent_id'],'subagent')} · ${a(o['status'],'updated')}`);}else if(i==='hook_fired'){const e=Boolean(o['blocked']);s('Hook',e?'warn':'neutral',`${a(o['hook_name'],'hook')}${e?' (blocked)':''}`);}}
-return u}
+function T(o){const r=g(o)?o:null;const t=r?.status,e=a(r?.code),n=a(r?.name);const i=o instanceof Error&&o.message.trim()?o.message:String(o);const s=n==='AbortError'||e==='E_ABORTED'?'abort':t===401||e==='auth_required'||n==='AuthRequiredError'?'auth':e===p?'offline':t===409||d.has(e)?'conflict':e==='E_TAINT_BLOCKED'?'taint':t===404?'not_found':'error';return{kind:s,code:e,message:i}}
+function j(e){return g(e)&&(e.authRequired===true||e.phase==='paused_auth')}
+function N(e){if(!g(e))return false;const p=e.phase??e.state;return p==='offline'||p==='reconnecting'||j(e)}
+function g(v){return typeof v==='object'&&v!==null&&!Array.isArray(v)}
+function R(a=e()){const e=encodeURIComponent;const i=(t,n='')=>`/api/agents/sessions/${e(t)}${n}`;const s=(p,t)=>`/api/plugins/${e(p)}${t}`;const n=(u,e)=>f(a,u,e?{method:'GET',signal:e}:{method:'GET'});const r=(u,e,t='POST')=>f(a,u,{method:t,headers:{'content-type':'application/json'},body:JSON.stringify(e)});const o=async(u,e)=>(await r(u,e)).session;return{fetchRuntimes:s=>n('/api/agents/runtimes',s),fetchPluginsSetup:s=>n('/api/plugins/setup',s),togglePlugin:async(p,e)=>{await r(s(p,'/toggle'),{enabled:e})},installBinary:(p,e)=>r(s(p,'/setup/install'),e),uninstallBinary:(p,e)=>r(s(p,'/setup/uninstall'),e),putSecret:(p,e)=>r(s(p,'/secrets'),e,'PUT'),deleteSecret:(p,t,n=false)=>f(a,s(p,`/secrets?key=${e(t)}${n?'&global=true':''}`),{method:'DELETE'}),fetchSessions:s=>n('/api/agents/sessions',s),fetchSession:(e,s)=>n(i(e),s),fetchTape:async(e,t=0,s)=>(await n(i(e,`/tape?after_seq=${u(t)}&limit=300`),s)).events??[],createSession:e=>o('/api/agents/sessions',e),startTurn:(n,e,t)=>r(i(n,'/turn'),t?{prompt:e,model_override:t}:{prompt:e}),steerTurn:async(n,e,t)=>{await r(i(n,'/steer'),t?{prompt:e,turn_id:t}:{prompt:e})},cancelTurn:(t,e)=>o(i(t,'/cancel'),e?{reason:e}:{}),revertSession:(e,t)=>r(i(e,'/revert'),{checkpoint_id:t}),closeSession:e=>o(i(e,'/close'),{}),cancelQuotaWake:async e=>{const c=(await r(i(e,'/quota-wake/cancel'),{})).cancelled;return typeof c==='number'?c:0},replyInteraction:async(t,d)=>{await r(`/api/agents/interactions/${e(t)}/reply`,d)},fetchQuota:(t,s)=>n(t?`/api/agents/quota?session_id=${e(t)}`:'/api/agents/quota',s),openEvents:(e,t,n)=>a.openSse(i(e,`/events?after_seq=${u(t)}`),{signal:n})}}
+const i={ready:['Ready','ok'],needs_binary:['Needs CLI','warn'],outdated:['Outdated CLI','warn'],needs_auth:['Needs Auth','warn'],needs_secret:['Needs API Key','warn'],error:['Setup Error','danger']};
+function I(r,n){const s=r??'ready';const[e,t]=i[s];return{state:s,label:e,tone:!n&&s==='ready'?'neutral':t,needsAttention:s!=='ready',optInDisabled:!n}}
+const r={creating:['Creating','accent'],running:['Running','accent'],waiting_interaction:['Needs Input','warn'],interrupted:['Interrupted','info'],disconnected:['Disconnected','warn'],failed:['Failed','danger'],closed:['Closed','neutral'],ready:['Ready','ok']};
+function S(n){const[e,t]=(Object.hasOwn(r,n)?r[n]:undefined)??['Unknown','neutral'];return{label:e,tone:t}}
+function y(t,n){if(!l(t)||t<=0||!Number.isFinite(n))return null;const d=t-n;if(d<=0)return'due now';const s=Math.ceil(d/1000);if(s<60)return`${s}s`;const m=Math.floor(s/60),h=Math.floor(m/60),e=(a,e,b,t)=>(b?`${a}${e} ${b}${t}`:`${a}${e}`);return m<60?e(m,'m',s%60,'s'):h<24?e(h,'h',m%60,'m'):e(Math.floor(h/24),'d',h%24,'h')}
+function O(n){if(!Number.isFinite(n)||n<=0)return'0';return n<1e3?`${Math.round(n)}`:n<1e6?`${(n/1e3).toFixed(n<1e4?1:0)}k`:`${(n/1e6).toFixed(2)}M`}
+function U(b){if(!Number.isFinite(b)||b<=0)return'0 B';return b<1024?`${Math.round(b)} B`:b<1048576?`${(b/1024).toFixed(1)} KB`:`${(b / 1048576).toFixed(2)} MB`}
+function z(t){if(!t)return 0;if(l(t.total_tokens))return t.total_tokens;return(t.uncached_input_tokens??0)+(t.cache_read_tokens??0)+(t.cache_write_5m_tokens??0)+(t.cache_write_1h_tokens??0)+(t.output_tokens??0)+(t.thinking_tokens??0)+(t.tool_input_tokens??0)}
+function E(r){const e=r.split(':').filter(p=>p.length>0);if(e.length<=2)return r;const t=e.slice(2).join(':');const n=t.length>14?`${t.slice(0,12)}…`:t;return`${e[0]}:${e[1]}:${n}`}
+function A(e,f){if(!e)return[];const a=new Map();const o=new Map();const u=new Map();for(const b of e.buckets??[])if(b.effective_bucket_key)a.set(b.effective_bucket_key,b);for(const s of e.quota_snapshots??[]){const p=s.bucket_key?o.get(s.bucket_key):undefined;if(s.bucket_key&&(!p||s.ts_ms>=p.ts_ms))o.set(s.bucket_key,s)}for(const w of e.quota_wakes??[]){const k=w.effective_bucket_key,p=k?u.get(k):undefined;if(k&&w.status==='active'&&(!p||w.wake_at_ms<p.wake_at_ms))u.set(k,w)}return[...new Set([...a.keys(),...o.keys(),...u.keys()])].sort().map(s=>{const b=a.get(s),e=o.get(s)??b?.latest_quota,t=u.get(s)??null;const n=l(e?.remaining_fraction)?h(e.remaining_fraction):l(e?.remaining_units)&&l(e?.limit_units)&&e.limit_units>0?h(e.remaining_units/e.limit_units):null;const r=(l(e?.errors_429)&&e.errors_429>0)||n===0||t!==null;const i=l(e?.reset_at_ms)&&e.reset_at_ms>0?e.reset_at_ms:t&&l(t.reset_at_ms)&&t.reset_at_ms>0?t.reset_at_ms:null;return{bucketKey:s,shortLabel:E(s),isSubscription:b?.is_subscription??/:(subscription|oauth|enterprise):/.test(s),constraintId:e?.constraint_id??t?.constraint_id??null,remainingPct:n,exhausted:r,totalTokens:z(b?.totals),billedUsd:b?.billed_usd??0,shadowUsd:b?.shadow_usd??0,resetAtMs:i,resetCountdown:y(i,f),activeWake:t,wakeCountdown:t?y(t.wake_at_ms,f):null,tone:r?'danger':n!==null&&n<=20?'warn':'ok'}})}
+function F(t,n,r){const e=r?.trim()??'';return e?{interaction_id:t,verdict:n,reason:e}:{interaction_id:t,verdict:n}}
+function L(e,n,r,i){const t={};for(const q of n){const n=[];for(const e of r[q.id]??[]){const t=e.trim();if(t&&!n.includes(t))n.push(t)}const e=(i[q.id]??'').trim();if(e&&!n.includes(e))n.push(e);if(n.length===0){throw new Error(`Answer required for "${q.prompt}"`)}t[q.id]=n}return{interaction_id:e,verdict:'answer',answers:t}}
+function C(e){if(!e||!g(e.properties))return[];const u=new Set(c(e.required));const o=[];for(const[s,i]of Object.entries(e.properties)){if(!g(i))continue;const t=c(i.enum),e=a(i.type,'string'),n=a(i.title);const r=t.length?'enum':e==='boolean'||e==='integer'||e==='number'?e:'string';o.push({key:s,label:n.trim()?n:s,description:a(i.description),kind:r,enumValues:t,required:u.has(s)})}return o}
+function H(e,t,n,i){if(t!=='accept'){return{interaction_id:e,verdict:t}}const r={};for(const f of n){const t=i[f.key];if(f.kind==='boolean'){r[f.key]=Boolean(t);continue}const e=typeof t==='string'?t.trim():'';if(!e){if(f.required)throw new Error(`Field "${f.label}" is required`);continue}if(f.kind==='integer'){const n=Number(e);if(!Number.isInteger(n))throw new Error(`Field "${f.label}" must be an integer`);r[f.key]=n}else if(f.kind==='number'){const n=Number(e);if(!Number.isFinite(n))throw new Error(`Field "${f.label}" must be a number`);r[f.key]=n}else{r[f.key]=e}}return{interaction_id:e,verdict:'accept',content:r}}
+function P(r,i,n){const e=r.trim();if(!e)throw new Error('Secret key is required');if(n?.grantExisting){return{key:e,global:true,grant_existing:true,confirmed:true}}const t=i.trim();if(!t)throw new Error(`Enter a value for ${e} before saving`);return n?.global?{key:e,value:t,global:true,confirmed:true}:{key:e,value:t}}
+function D(n,r,i=300){if(r.length===0)return n;const t=new Map();for(const e of n)t.set(e.seq,e);for(const e of r){if(typeof e.seq==='number'&&e.seq>0)t.set(e.seq,e)}const e=[...t.values()].sort((a,b)=>a.seq-b.seq);return e.length>i?e.slice(e.length-i):e}
+function V(e){const u=[];for(const{seq,event:o}of e){const i=a(o.kind,'event');const s=(e,t,n)=>{u.push({seq,kind:i,badge:e,tone:t,body:n})};if(i==='message_delta'||i==='thought_delta'){const n=a(o.delta);if(!n)continue;const t=i==='thought_delta'?'thought':a(o.role,'assistant');const r=t==='user'?'User':t==='thought'?'Thinking':'Assistant';const e=u[u.length-1];if(e&&e.kind===i&&e.badge===r)u[u.length-1]={...e,body:e.body+n};else s(r,t==='user'?'info':t==='thought'?'neutral':'accent',n)}else if(i==='tool_call'){const e=Boolean(o.is_error);s('Tool',e?'danger':'neutral',`${a(o.tool_name,'tool')} · ${a(o.phase,'call')}${e?' (error)':''}`)}else if(i==='diff_updated'){const e=a(o.checkpoint_id);s('Diff','info',`${Array.isArray(o.files)?o.files.length:0} file(s) updated${e?` · ${e}`:''}`)}else if(i==='interaction_requested'){s('Action','warn',a(g(o.request)?o.request.title:null,'Interaction requested'))}else if(i==='turn_completed'){const e=a(o.status,'completed');const t=a(g(o.error)?o.error.message:'');s(`Turn ${e}`,e==='completed'?'ok':e==='interrupted'?'neutral':'danger',t||a(o.message).trim()||`Turn finished (${e})`)}else if(i==='subagent_updated'){s('Subagent','info',`${a(o.name)||a(o.subagent_id,'subagent')} · ${a(o.status,'updated')}`)}else if(i==='hook_fired'){const e=Boolean(o.blocked);s('Hook',e?'warn':'neutral',`${a(o.hook_name,'hook')}${e?' (blocked)':''}`)}}return u}
 export{p as AGENTS_OFFLINE_CODE,T as classifyAgentsError,j as isAgentsSyncAuthRequired,N as isAgentsSyncOffline,g as isPlainRecord,R as createHttpAgentsTransport,I as setupStateMeta,S as sessionStatusMeta,y as formatResetCountdown,O as formatCompactTokens,U as formatBytes,z as sumDisjointTokens,E as shortenBucketKey,A as mergeQuotaPills,F as buildPermissionDecision,L as buildQuestionDecision,C as extractElicitationFields,H as buildElicitationDecision,P as buildSecretWriteRequest,D as mergeTapeEnvelopes,V as summarizeTape};

@@ -45,6 +45,248 @@ pub(crate) fn set_if_missing(map: &mut Map<String, Value>, key: &str, value: Val
     }
 }
 
+pub(crate) fn redact_json_uri_passwords(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(impromptu_store::redact_uri_passwords_in_text(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_uri_passwords).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_uri_passwords(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn redact_config_json(val: &Value) -> Value {
+    let uri_scrubbed = redact_json_uri_passwords(val);
+    impromptu_core::redact::redact_json(&uri_scrubbed)
+}
+
+/// Restores `<redacted>` URI passwords from `existing` when the submitted string matches the
+/// redacted form of the on-disk value, preventing `GET` -> `POST /api/config` round-trips from
+/// overwriting stored connection credentials with the literal placeholder.
+pub(crate) fn restore_redacted_uri_passwords(next: &Value, existing: &Value) -> Value {
+    match (next, existing) {
+        (Value::String(ns), Value::String(es))
+            if ns.contains(impromptu_store::REDACTED_URI_PASSWORD)
+                && impromptu_store::redact_uri_passwords_in_text(es) == *ns =>
+        {
+            existing.clone()
+        }
+        (Value::Object(nm), Value::Object(em)) => Value::Object(
+            nm.iter()
+                .map(|(k, nv)| {
+                    let rv = match em.get(k) {
+                        Some(ev) => restore_redacted_uri_passwords(nv, ev),
+                        None => nv.clone(),
+                    };
+                    (k.clone(), rv)
+                })
+                .collect(),
+        ),
+        (Value::Array(na), Value::Array(ea)) => Value::Array(
+            na.iter()
+                .enumerate()
+                .map(|(i, nv)| match ea.get(i) {
+                    Some(ev) => restore_redacted_uri_passwords(nv, ev),
+                    None => nv.clone(),
+                })
+                .collect(),
+        ),
+        _ => next.clone(),
+    }
+}
+
+fn find_unresolved_uri_redacted(val: &Value, prefix: &str) -> Option<String> {
+    match val {
+        Value::String(s)
+            if s.contains("://")
+                && (s.contains(":<redacted>@") || s.contains("=<redacted>")) =>
+        {
+            Some(if prefix.is_empty() { "<root>".into() } else { prefix.into() })
+        }
+        Value::Object(map) => map.iter().find_map(|(k, v)| {
+            let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            find_unresolved_uri_redacted(v, &p)
+        }),
+        Value::Array(arr) => arr.iter().enumerate().find_map(|(i, v)| {
+            find_unresolved_uri_redacted(v, &format!("{prefix}[{i}]"))
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn restore_ui_config_secrets(
+    next: &Value,
+    existing: &Value,
+    runtime_store_path: Option<&std::path::Path>,
+    runtime_mounted: &[MountedStore],
+) -> Result<Value, String> {
+    let mut restored_uris = restore_redacted_uri_passwords(next, existing);
+    // When `[store].path` or `[[stores]]` is absent on disk (e.g. sourced from
+    // `IMP_POSTGRES_URL`), `GET /api/config` merges the redacted active URI(s) as
+    // display defaults. Drop unchanged redacted runtime defaults on save so
+    // round-trips neither fail nor write `<redacted>` placeholders to disk.
+    if let Some(sp) = runtime_store_path {
+        let red_sp = impromptu_store::redact_store_path(sp);
+        let disk_has_path = existing
+            .get("store")
+            .and_then(|s| s.get("path"))
+            .is_some_and(|v| !v.is_null());
+        if !disk_has_path && red_sp.contains(impromptu_store::REDACTED_URI_PASSWORD) {
+            if let Some(st) = restored_uris.get_mut("store").and_then(Value::as_object_mut) {
+                if st.get("path").and_then(Value::as_str) == Some(red_sp.as_str()) {
+                    st.remove("path");
+                }
+            }
+        }
+    }
+    if existing.get("stores").is_none_or(Value::is_null) {
+        let synth: Vec<(&str, String)> = runtime_mounted
+            .iter()
+            .filter(|m| m.store_id != "primary")
+            .map(|m| (m.store_id.as_str(), impromptu_store::redact_store_path(&m.store_path)))
+            .filter(|(_, p)| p.contains(impromptu_store::REDACTED_URI_PASSWORD))
+            .collect();
+        if !synth.is_empty() {
+            let mut drop_key = false;
+            if let Some(arr) = restored_uris.get_mut("stores").and_then(Value::as_array_mut) {
+                arr.retain(|entry| {
+                    let Some(obj) = entry.as_object() else { return true };
+                    if obj.len() != 2 {
+                        return true;
+                    }
+                    let alias = obj.get("alias").and_then(Value::as_str);
+                    let path = obj.get("path").and_then(Value::as_str);
+                    !synth.iter().any(|(a, p)| alias == Some(*a) && path == Some(p.as_str()))
+                });
+                drop_key = arr.is_empty();
+            }
+            if drop_key {
+                if let Some(root) = restored_uris.as_object_mut() {
+                    root.remove("stores");
+                }
+            }
+        }
+    }
+    let resolved = impromptu_core::config::restore_redacted_secrets(&restored_uris, existing);
+    if let Some(bad_path) = find_unresolved_uri_redacted(&resolved, "") {
+        return Err(format!(
+            "unresolved <redacted> URI password placeholder at '{bad_path}': enter a real value, use an environment variable, or remove the key"
+        ));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn save_ui_config_json(
+    path: &std::path::Path,
+    next: &Value,
+    existing: &Value,
+    runtime_store_path: Option<&std::path::Path>,
+    runtime_mounted: &[MountedStore],
+) -> Result<Value, String> {
+    let restored = restore_ui_config_secrets(next, existing, runtime_store_path, runtime_mounted)?;
+    impromptu_core::config::save_config_json(path, &restored, Some(existing))
+}
+
+pub(crate) fn redact_serialize_uri_passwords<T: serde::Serialize>(
+    val: &T,
+) -> Result<Value, crate::server::ApiErr> {
+    let v = serde_json::to_value(val)
+        .map_err(|e| crate::server::ApiErr(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(redact_json_uri_passwords(&v))
+}
+
+pub(crate) fn redact_diagnostics(
+    mut diags: Vec<crate::StartupDiagnostic>,
+) -> Vec<crate::StartupDiagnostic> {
+    for d in &mut diags {
+        d.source = impromptu_store::redact_uri_passwords_in_text(&d.source);
+        d.message = impromptu_store::redact_uri_passwords_in_text(&d.message);
+        if let Some(ref mut det) = d.detail {
+            *det = impromptu_store::redact_uri_passwords_in_text(det);
+        }
+    }
+    diags
+}
+
+fn may_contain_uri_password(raw: &[u8]) -> bool {
+    raw.windows(3).any(|w| w == b"://") && raw.iter().any(|&b| b == b'@' || b == b'?')
+}
+
+pub(crate) fn redact_encoded_json_payload(
+    payload: crate::flywheel_index::EncodedPayload,
+) -> crate::flywheel_index::EncodedPayload {
+    if !may_contain_uri_password(&payload.raw) {
+        return payload;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&payload.raw) else {
+        return payload;
+    };
+    let scrubbed = redact_json_uri_passwords(&val);
+    if scrubbed == val {
+        return payload;
+    }
+    crate::tasks_cache::encode_json_payload(&scrubbed).unwrap_or_else(|_| {
+        crate::flywheel_index::EncodedPayload {
+            raw: axum::body::Bytes::from_static(
+                br#"{"ok":false,"error":"failed to encode redacted response"}"#,
+            ),
+            gzip: None,
+        }
+    })
+}
+
+pub(crate) async fn redact_settings_response_mw(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header;
+    let resp = next.run(req).await;
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        parts.status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return axum::response::Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if !may_contain_uri_password(&bytes) {
+        return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let out = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(val) => {
+            let scrubbed = redact_json_uri_passwords(&val);
+            if scrubbed == val {
+                bytes
+            } else {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                match serde_json::to_vec(&scrubbed) {
+                    Ok(buf) => axum::body::Bytes::from(buf),
+                    Err(_) => {
+                        parts.status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                        axum::body::Bytes::from_static(
+                            br#"{"ok":false,"error":"failed to encode redacted response"}"#,
+                        )
+                    }
+                }
+            }
+        }
+        Err(_) => bytes,
+    };
+    axum::response::Response::from_parts(parts, axum::body::Body::from(out))
+}
+
 pub(crate) fn merge_runtime_defaults(
     cfg: &ServerConfig,
     act: &ActiveStore,
@@ -56,7 +298,7 @@ pub(crate) fn merge_runtime_defaults(
     set_if_missing(
         store_obj,
         "path",
-        json!(act.store_path.to_string_lossy().to_string()),
+        json!(impromptu_store::redact_store_path(&act.store_path)),
     );
     set_if_missing(store_obj, "principal", Value::Null);
     set_if_missing(store_obj, "role", Value::Null);
@@ -71,7 +313,7 @@ pub(crate) fn merge_runtime_defaults(
         let extra: Vec<Value> = mounted
             .iter()
             .filter(|m| m.store_id != "primary")
-            .map(|m| json!({ "alias": m.store_id, "path": m.store_path.to_string_lossy() }))
+            .map(|m| json!({ "alias": m.store_id, "path": impromptu_store::redact_store_path(&m.store_path) }))
             .collect();
         disk.insert("stores".into(), Value::Array(extra));
     }

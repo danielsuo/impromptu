@@ -33,7 +33,7 @@ import '@imp/components/switch';
 import type { ImpSwitch, SwitchChangeDetail } from '@imp/components/switch';
 import '@imp/components/textarea';
 import type { ImpTextarea, TextareaValueDetail } from '@imp/components/textarea';
-import { formatRelativeTime } from '@imp/core/format';
+import { formatDuration, formatRelativeTime } from '@imp/core/format';
 import { getWebStorage } from '@imp/core/idb';
 import {
   BUILTIN_THEME_IDS,
@@ -47,7 +47,9 @@ import {
 } from '@imp/theme';
 
 import {
+  type ProbeUiState,
   type StatusCardState,
+  type TailscaleRetryState,
   type ZoneAController,
   type ZoneAState,
   type ZoneAView,
@@ -58,6 +60,7 @@ import {
   APP_VERSION,
   DEVICE_PAIR_DISABLED_HINT,
   IMP_HOST_VERSION,
+  isTailscaleHostKind,
   normalizeServerUrl,
 } from './discovery.js';
 import { ZONE_A_BRIDGE_VERSION } from './host_bridge.js';
@@ -458,7 +461,7 @@ function transportBadge(doc: Document, baseUrl: string): ImpBadge {
   if (parsed.ok && parsed.value.isCleartextLan) {
     return badge(doc, 'Cleartext LAN HTTP', 'warn', { dot: true, size: 'sm' });
   }
-  if (parsed.ok && parsed.value.hostKind === 'tailscale_dns') {
+  if (parsed.ok && isTailscaleHostKind(parsed.value.hostKind)) {
     return badge(doc, 'HTTPS · Tailscale', 'ok', { size: 'sm' });
   }
   return badge(doc, 'HTTPS · TLS', 'ok', { size: 'sm' });
@@ -759,123 +762,97 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     });
   }
 
-  function renderOnboarding(state: ZoneAState): ViewFrame {
-    const ob = state.onboarding;
-    const hasServers = state.registry.instances.length > 0;
-    const leafLabel = ob.replacingPairingId ? 'Re-pair' : hasServers ? 'Add server' : 'Connect';
-    const crumbs: BreadcrumbItem[] = hasServers
-      ? [
-          { label: 'Servers', onPress: () => controller.showSwitcher(), testId: 'header-back' },
-          { label: leafLabel },
-        ]
-      : [{ label: leafLabel }];
+  function focusInputControl(testId: string): void {
+    root
+      .querySelector<HTMLElement>(`[data-testid="${testId}"] input, [data-testid="${testId}"] [data-part="control"]`)
+      ?.focus();
+  }
 
-    const topbar = renderTopbar(crumbs, [
-      iconBtn(doc, 'settings', 'App settings', () => controller.showSettings(), { testId: 'open-settings' }),
-    ]);
+  function closeQrPaste(restoreFocus = true): void {
+    showQrPaste = false;
+    const ob = controller.state.onboarding;
+    if (ob.qrError !== null || ob.qrUriInput !== '') {
+      controller.setQrUriInput('');
+    } else {
+      render(controller.state);
+    }
+    if (restoreFocus) {
+      root.querySelector<HTMLElement>('[data-testid="toggle-qr-paste"]')?.focus();
+    }
+  }
 
-    const nodes: HTMLElement[] = [];
-    const notice = renderNotice(state);
-    if (notice) nodes.push(notice);
+  function submitQrPaste(): void {
+    const raw = controller.state.onboarding.qrUriInput;
+    showQrPaste = false;
+    void controller.handlePairingUri(raw);
+  }
 
-    if (ob.pairErrorMessage) {
-      nodes.push(
-        callout(
-          doc,
-          ob.pairErrorCode === 'rate_limited' ? 'warning' : 'danger',
-          ob.pairErrorCode === 'identity_mismatch' ? 'Identity changed' : 'Pairing failed',
-          ob.pairErrorMessage,
-          { testId: 'pair-error' },
-        ),
-      );
+  function formatRetryExpiry(expiresAt: number): string {
+    const remainingMs = Math.max(1_000, Math.ceil((expiresAt - now()) / 1_000) * 1_000);
+    return `Expires in ${formatDuration(remainingMs, { maxDecimals: 0 })}`;
+  }
+
+  function renderTailscaleRetryCard(retry: TailscaleRetryState, busy: boolean): ImpStateCard {
+    const sc = doc.createElement('imp-state-card') as ImpStateCard;
+    sc.className = 'imp-za-retry-card';
+    sc.setAttribute('kind', 'offline');
+    sc.setAttribute('title', 'Can’t reach Tailscale host');
+    sc.setAttribute(
+      'description',
+      'Make sure Tailscale is installed, signed in to the same tailnet, and connected on this device. Your pairing code stays unconsumed in memory until you retry or cancel.',
+    );
+    sc.dataset['testid'] = 'tailscale-retry-card';
+
+    const expiryBadge = badge(doc, formatRetryExpiry(retry.expiresAt), 'neutral', {
+      size: 'sm',
+      className: 'imp-za-tabular',
+    });
+    expiryBadge.dataset['testid'] = 'tailscale-retry-expiry';
+    const meta = el(doc, 'div', 'imp-za-badges imp-za-badges-center');
+    meta.append(
+      badge(doc, retry.codeKind === 'short_code' ? 'Code held' : 'QR code held', 'warn', { dot: true, size: 'sm' }),
+      expiryBadge,
+    );
+    sc.appendChild(meta);
+
+    const urlEl = el(doc, 'span', 'imp-za-server-url', retry.url.baseUrl);
+    urlEl.dir = 'ltr';
+    sc.appendChild(urlEl);
+
+    if (retry.error) {
+      sc.appendChild(el(doc, 'p', 'imp-za-retry-detail', retry.error));
     }
 
-    const cat = category(doc, 'Pair & Connect');
-    const desc = el(doc, 'p', 'imp-za-sec-desc');
-    desc.append(
-      doc.createTextNode('Pair with a self-hosted Impromptu server using a QR code or an 8-character code from '),
-      el(doc, 'code', 'imp-za-inline-code', 'Settings → Paired Devices'),
-      doc.createTextNode(' in the server web UI.'),
-    );
-    cat.appendChild(
-      sectionHead(
+    const actions = el(doc, 'div', 'imp-za-btn-row imp-za-btn-row-center');
+    actions.dataset['slot'] = 'actions';
+    actions.append(
+      button(doc, retry.retrying ? 'Retrying…' : 'Retry', () => void controller.retryTailscalePairing(), {
+        variant: 'primary',
+        leadingIcon: 'refresh-cw',
+        loading: retry.retrying,
+        disabled: retry.retrying || busy,
+        testId: 'tailscale-retry-btn',
+      }),
+      button(
         doc,
-        ob.replacingPairingId ? 'Re-pair server' : hasServers ? 'Add server' : 'Connect to your server',
-        desc,
+        'Cancel',
+        () => {
+          controller.cancelTailscaleRetry();
+          focusInputControl('server-url-input');
+        },
+        {
+          variant: 'ghost',
+          testId: 'tailscale-cancel-btn',
+        },
       ),
     );
+    sc.appendChild(actions);
+    return sc;
+  }
 
-    // Server address & discovery row.
-    const urlRow = el(doc, 'div', 'imp-za-form-row');
-    const urlHintSlot = el(doc, 'div', 'imp-za-hint-slot');
-    const syncHintSlot = (hint: string | null): void => {
-      urlHintSlot.replaceChildren();
-      if (hint) {
-        urlHintSlot.appendChild(callout(doc, 'info', 'Tailscale HTTPS tip', hint, { testId: 'tailscale-hint' }));
-      }
-    };
-    syncHintSlot(ob.tailscaleHint);
-
-    const urlInp = input(doc, {
-      value: ob.urlInput,
-      type: 'url',
-      name: 'server_url',
-      inputmode: 'url',
-      autocomplete: 'url',
-      placeholder: 'https://home.example.ts.net',
-      invalid: ob.urlError !== null,
-      disabled: ob.busy,
-      testId: 'server-url-input',
-      onInput: (v) => {
-        mutateDraftQuietly(() => controller.setUrlInput(v));
-        syncHintSlot(controller.state.onboarding.tailscaleHint);
-      },
-      onEnter: () => void controller.probeUrl(),
-    });
-    urlRow.appendChild(
-      field(doc, 'Server URL', urlInp, {
-        hint: 'Defaults to https://. Cleartext http:// is allowed only on LAN or loopback.',
-        error: ob.urlError,
-        required: true,
-      }),
-    );
-
-    const urlActions = el(doc, 'div', 'imp-za-btn-row');
-    urlActions.append(
-      button(doc, ob.probe.kind === 'probing' ? 'Checking…' : 'Check server', () => void controller.probeUrl(), {
-        variant: 'secondary',
-        loading: ob.probe.kind === 'probing',
-        disabled: ob.busy,
-        testId: 'probe-server-btn',
-      }),
-      button(doc, 'Scan QR', () => void controller.scanQr(), {
-        variant: 'outline',
-        disabled: ob.busy,
-        testId: 'scan-qr-btn',
-      }),
-    );
-    if (!showQrPaste && !ob.qrError) {
-      urlActions.appendChild(
-        button(
-          doc,
-          'Paste link',
-          () => {
-            showQrPaste = true;
-            render(controller.state);
-          },
-          {
-            variant: 'ghost',
-            leadingIcon: 'link',
-            ariaLabel: 'Paste pairing link',
-            testId: 'toggle-qr-paste',
-          },
-        ),
-      );
-    }
-    urlRow.append(urlActions, urlHintSlot);
-
-    if (ob.probe.kind === 'verified') {
-      const { url, handshake, compatibility, duplicatePairingId } = ob.probe;
+  function renderProbeStatus(probe: ProbeUiState, suppressUnreachable: boolean): HTMLElement | null {
+    if (probe.kind === 'verified') {
+      const { url, handshake, compatibility, duplicatePairingId } = probe;
       const box = el(doc, 'div', 'imp-za-probe');
       box.dataset['testid'] = 'probe-verified';
       const head = el(doc, 'div', 'imp-za-row-between');
@@ -936,14 +913,15 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         );
         box.appendChild(ssoRow);
       }
-      urlRow.appendChild(box);
-    } else if (ob.probe.kind === 'sso_required') {
-      const ssoUrl = ob.probe.url.baseUrl;
+      return box;
+    }
+    if (probe.kind === 'sso_required') {
+      const ssoUrl = probe.url.baseUrl;
       const co = callout(
         doc,
         'info',
         'Proxy SSO sign-in required',
-        `Discovery received an identity-provider gate (HTTP ${ob.probe.httpStatus}). Sign in via the isolated auth sheet, then re-check.`,
+        `Discovery received an identity-provider gate (HTTP ${probe.httpStatus}). Sign in via the isolated auth sheet, then re-check.`,
         { testId: 'probe-sso' },
       );
       const act = el(doc, 'div', 'imp-za-btn-row');
@@ -956,9 +934,10 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         }),
       );
       co.appendChild(act);
-      urlRow.appendChild(co);
-    } else if (ob.probe.kind === 'legacy') {
-      const legacyUrl = ob.probe.url.baseUrl;
+      return co;
+    }
+    if (probe.kind === 'legacy') {
+      const legacyUrl = probe.url.baseUrl;
       const co = callout(
         doc,
         'warning',
@@ -976,48 +955,211 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         }),
       );
       co.appendChild(act);
-      urlRow.appendChild(co);
-    } else if (ob.probe.kind === 'unreachable') {
-      urlRow.appendChild(
+      return co;
+    }
+    if (probe.kind === 'unreachable' && !suppressUnreachable) {
+      return callout(
+        doc,
+        'danger',
+        probe.tlsFailed ? 'TLS verification failed' : 'Server unreachable',
+        probe.error,
+        { testId: 'probe-unreachable' },
+      );
+    }
+    return null;
+  }
+
+  function renderOnboarding(state: ZoneAState): ViewFrame {
+    const ob = state.onboarding;
+    const hasServers = state.registry.instances.length > 0;
+    const leafLabel = ob.replacingPairingId ? 'Re-pair' : hasServers ? 'Add server' : 'Connect';
+    const crumbs: BreadcrumbItem[] = hasServers
+      ? [
+          { label: 'Servers', onPress: () => controller.showSwitcher(), testId: 'header-back' },
+          { label: leafLabel },
+        ]
+      : [{ label: leafLabel }];
+
+    const topbar = renderTopbar(crumbs, [
+      iconBtn(doc, 'settings', 'App settings', () => controller.showSettings(), { testId: 'open-settings' }),
+    ]);
+
+    const nodes: HTMLElement[] = [];
+    const notice = renderNotice(state);
+    if (notice) nodes.push(notice);
+
+    if (ob.pairErrorMessage) {
+      nodes.push(
         callout(
           doc,
-          'danger',
-          ob.probe.tlsFailed ? 'TLS verification failed' : 'Server unreachable',
-          ob.probe.error,
-          { testId: 'probe-unreachable' },
+          ob.pairErrorCode === 'rate_limited' ? 'warning' : 'danger',
+          ob.pairErrorCode === 'identity_mismatch' ? 'Identity changed' : 'Pairing failed',
+          ob.pairErrorMessage,
+          { testId: 'pair-error' },
         ),
       );
     }
 
-    if (showQrPaste || ob.qrError) {
+    const retrySlot = el(doc, 'div', 'imp-za-retry-slot');
+    const syncRetrySlot = (retry: TailscaleRetryState | null, busy: boolean): void => {
+      if (retry) {
+        retrySlot.replaceChildren(renderTailscaleRetryCard(retry, busy));
+      } else {
+        retrySlot.replaceChildren();
+      }
+    };
+    syncRetrySlot(ob.tailscaleRetry, ob.busy);
+    nodes.push(retrySlot);
+
+    const cat = category(doc, 'Pair & Connect');
+    const desc = el(doc, 'p', 'imp-za-sec-desc');
+    desc.append(
+      doc.createTextNode('Pair with a self-hosted Impromptu server using a QR code or an 8-character code from '),
+      el(doc, 'code', 'imp-za-inline-code', 'Settings → Paired Devices'),
+      doc.createTextNode(' in the server web UI.'),
+    );
+    cat.appendChild(
+      sectionHead(
+        doc,
+        ob.replacingPairingId ? 'Re-pair server' : hasServers ? 'Add server' : 'Connect to your server',
+        desc,
+      ),
+    );
+
+    // Server address & discovery row.
+    const urlRow = el(doc, 'div', 'imp-za-form-row');
+    const urlHintSlot = el(doc, 'div', 'imp-za-hint-slot');
+    const syncHintSlot = (hint: string | null): void => {
+      urlHintSlot.replaceChildren();
+      if (hint) {
+        urlHintSlot.appendChild(callout(doc, 'info', 'Tailscale HTTPS tip', hint, { testId: 'tailscale-hint' }));
+      }
+    };
+    syncHintSlot(ob.tailscaleHint);
+
+    const probeSlot = el(doc, 'div', 'imp-za-probe-slot');
+    const syncProbeSlot = (probe: ProbeUiState, suppressUnreachable: boolean): void => {
+      const card = renderProbeStatus(probe, suppressUnreachable);
+      if (card) probeSlot.replaceChildren(card);
+      else probeSlot.replaceChildren();
+    };
+    syncProbeSlot(ob.probe, ob.tailscaleRetry !== null);
+
+    let qrInpRef: ImpInput | null = null;
+    let codeInpRef: ImpInput | null = null;
+
+    const urlInp = input(doc, {
+      value: ob.urlInput,
+      type: 'url',
+      name: 'server_url',
+      inputmode: 'url',
+      autocomplete: 'url',
+      placeholder: 'https://home.example.ts.net',
+      invalid: ob.urlError !== null,
+      disabled: ob.busy,
+      testId: 'server-url-input',
+      onInput: (v) => {
+        mutateDraftQuietly(() => controller.setUrlInput(v));
+        const next = controller.state.onboarding;
+        syncHintSlot(next.tailscaleHint);
+        if (next.tailscaleRetry === null && retrySlot.childElementCount > 0) {
+          retrySlot.replaceChildren();
+        }
+        syncProbeSlot(next.probe, next.tailscaleRetry !== null);
+        if (codeInpRef && codeInpRef.value !== next.codeInput) codeInpRef.value = next.codeInput;
+        if (qrInpRef && qrInpRef.value !== next.qrUriInput) qrInpRef.value = next.qrUriInput;
+      },
+      onEnter: () => void controller.probeUrl(),
+    });
+    urlRow.appendChild(
+      field(doc, 'Server URL', urlInp, {
+        hint: 'Defaults to https://. Cleartext http:// is allowed only on LAN or loopback.',
+        error: ob.urlError,
+        required: true,
+      }),
+    );
+
+    const qrPasteOpen = showQrPaste || ob.qrError !== null;
+    const qrPasteId = 'imp-za-qr-paste';
+    const togglePasteBtn = button(
+      doc,
+      'Paste link',
+      () => {
+        if (qrPasteOpen) {
+          closeQrPaste(true);
+        } else {
+          showQrPaste = true;
+          render(controller.state);
+          focusInputControl('qr-uri-input');
+        }
+      },
+      {
+        variant: 'ghost',
+        leadingIcon: 'link',
+        ariaLabel: 'Paste pairing link',
+        testId: 'toggle-qr-paste',
+      },
+    );
+    togglePasteBtn.setAttribute('aria-expanded', qrPasteOpen ? 'true' : 'false');
+    if (qrPasteOpen) togglePasteBtn.setAttribute('aria-controls', qrPasteId);
+
+    const urlActions = el(doc, 'div', 'imp-za-btn-row');
+    urlActions.append(
+      button(doc, ob.probe.kind === 'probing' ? 'Checking…' : 'Check server', () => void controller.probeUrl(), {
+        variant: 'secondary',
+        loading: ob.probe.kind === 'probing',
+        disabled: ob.busy,
+        testId: 'probe-server-btn',
+      }),
+      button(doc, 'Scan QR', () => void controller.scanQr(), {
+        variant: 'outline',
+        disabled: ob.busy,
+        testId: 'scan-qr-btn',
+      }),
+      togglePasteBtn,
+    );
+    urlRow.append(urlActions, urlHintSlot, probeSlot);
+
+    if (qrPasteOpen) {
+      const qrGroup = el(doc, 'div', 'imp-za-qr-paste');
+      qrGroup.id = qrPasteId;
+      qrGroup.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && !ev.isComposing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeQrPaste(true);
+        }
+      });
       const qrInp = input(doc, {
         value: ob.qrUriInput,
-        placeholder: 'impromptu://pair?v=1&url=…&code=…',
+        placeholder: 'https://home.example.ts.net/pair#code=…',
         invalid: ob.qrError !== null,
+        disabled: ob.busy,
         testId: 'qr-uri-input',
-        onInput: (v) => mutateDraftQuietly(() => controller.setQrUriInput(v)),
-        onEnter: () => void controller.handlePairingUri(controller.state.onboarding.qrUriInput),
+        onInput: (v) => {
+          showQrPaste = true;
+          mutateDraftQuietly(() => controller.setQrUriInput(v));
+        },
+        onEnter: submitQrPaste,
       });
+      qrInpRef = qrInp;
       const qrActions = el(doc, 'div', 'imp-za-btn-row');
       qrActions.append(
-        button(
-          doc,
-          'Review pairing link',
-          () => void controller.handlePairingUri(controller.state.onboarding.qrUriInput),
-          { variant: 'secondary', testId: 'qr-uri-submit' },
-        ),
-        button(
-          doc,
-          'Hide',
-          () => {
-            showQrPaste = false;
-            if (ob.qrError) controller.setQrUriInput('');
-            else render(controller.state);
-          },
-          { variant: 'ghost' },
-        ),
+        button(doc, 'Review pairing link', submitQrPaste, {
+          variant: 'secondary',
+          disabled: ob.busy,
+          testId: 'qr-uri-submit',
+        }),
+        button(doc, 'Hide', () => closeQrPaste(true), { variant: 'ghost', testId: 'qr-uri-hide' }),
       );
-      urlRow.append(field(doc, 'Pairing link', qrInp, { error: ob.qrError }), qrActions);
+      qrGroup.append(
+        field(doc, 'Pairing link', qrInp, {
+          hint: 'Accepts https://…/pair#code=… or impromptu://pair?v=1&… without camera access.',
+          error: ob.qrError,
+        }),
+        qrActions,
+      );
+      urlRow.appendChild(qrGroup);
     }
     cat.appendChild(urlRow);
 
@@ -1037,10 +1179,18 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       onInput: (v, target) => {
         const formatted = formatShortCodeInput(v);
         if (target.value !== formatted) target.value = formatted;
+        const hadRetryCard = retrySlot.childElementCount > 0;
         mutateDraftQuietly(() => controller.setCodeInput(formatted));
+        const next = controller.state.onboarding;
+        if (hadRetryCard && next.tailscaleRetry === null) {
+          retrySlot.replaceChildren();
+          syncProbeSlot(next.probe, false);
+        }
+        if (qrInpRef && qrInpRef.value !== next.qrUriInput) qrInpRef.value = next.qrUriInput;
       },
       onEnter: () => void controller.prepareCodePairing(),
     });
+    codeInpRef = codeInp;
     const labelInp = input(doc, {
       value: ob.deviceLabel,
       name: 'device_label',
@@ -1773,6 +1923,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     if (suppressRender || ac.signal.aborted) return;
     if (prevView !== null && prevView !== state.view) {
       closeOverlays();
+      if (state.view !== 'onboarding') showQrPaste = false;
     }
     prevView = state.view;
     syncTheme(state.registry.prefs.theme);
@@ -1825,6 +1976,18 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       bottombarSlot.replaceChildren();
     }
   }
+
+  const checkHeldExpiry = (): void => {
+    if (doc.visibilityState === 'hidden') return;
+    if (controller.expireHeldPairingIfNeeded()) return;
+    const retry = controller.state.onboarding.tailscaleRetry;
+    const expiryEl = root.querySelector<HTMLElement>('[data-testid="tailscale-retry-expiry"]');
+    if (retry && expiryEl) {
+      expiryEl.textContent = formatRetryExpiry(retry.expiresAt);
+    }
+  };
+  doc.addEventListener('visibilitychange', checkHeldExpiry, { signal: ac.signal });
+  win?.addEventListener('focus', checkHeldExpiry, { signal: ac.signal });
 
   const unsubTheme = onThemeChange(() => syncThemeColorMeta());
 

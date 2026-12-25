@@ -258,6 +258,7 @@ fn hermetic_opts(
                 None
             }
         }),
+        secret_lookup_source: impromptu_agents::ApiKeySource::Stored,
         runtime_dir: Some(runtime_dir),
         projects_dir: Some(projects_dir),
         child_env,
@@ -420,7 +421,8 @@ fn ac1_manifest_descriptor_setup_and_config_schema_contract() {
     assert_eq!(typed_setup.secrets.len(), 1);
     assert_eq!(typed_setup.secrets[0].key, ANTHROPIC_API_KEY_ENV);
     assert!(typed_setup.secrets[0].optional);
-    assert_eq!(typed_setup.secrets[0].shared_with, vec!["models"]);
+    assert_eq!(typed_setup.last_verified.as_deref(), Some("2026-12-25"));
+    assert_eq!(typed_setup.secrets[0].shared_with, vec!["acp", "models"]);
 
     // Exact 1:1 parity between `plugin.toml` `[config_schema]` and `claude_config_schema()`.
     let manifest_schema: Value = serde_json::to_value(
@@ -471,6 +473,8 @@ fn ac1_manifest_descriptor_setup_and_config_schema_contract() {
         json!({"max_budget_usd": 0.0}),
         json!({"max_budget_usd": -1.5}),
         json!({"permission_mode": "bypassPermissions"}),
+        json!({"credential_mode": "subscription"}),
+        json!({"credential_mode": "oauth"}),
         json!({"interrupt_grace_ms": 10}),
         json!({"interrupt_grace_ms": 120_000}),
         json!({"extra_args": ["--dangerously-skip-permissions"]}),
@@ -3364,5 +3368,366 @@ async fn loopback_mcp_bearer_rejects_duplicate_and_colliding_mounts_before_spawn
         );
         assert!(!err.contains(secret), "{label}: {err}");
         assert!(!spawned.exists(), "{label}: child must not spawn on colliding mount");
+    }
+}
+
+#[tokio::test]
+async fn claude_credential_mode_isolation_dual_auth_status_concurrent_and_reload() {
+    use impromptu_core::child::ScopedSecretEnv;
+    use impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    let log_dir = tmp.path().join("logs");
+    let login_flag = tmp.path().join("logged_in");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(&login_flag, b"1").unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "auth" && "${{2:-}}" == "status" ]]; then
+  printf 'A=%s|O=%s|G=%s|M=%s\n' \
+    "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+    "${{OPENAI_API_KEY-<UNSET>}}" \
+    "${{GEMINI_API_KEY-<UNSET>}}" \
+    "${{META_API_KEY-<UNSET>}}" >> "{logs}/probe_env.log"
+  if [[ -f "{flag}" ]]; then
+    printf '{{"loggedIn":true,"authMethod":"claude.ai","email":"alice@example.com","subscriptionType":"max_20x"}}\n'
+    exit 0
+  fi
+  printf '{{"loggedIn":false}}\n'
+  exit 1
+fi
+sid="unknown-$$"
+prev=""
+for a in "$@"; do
+  if [[ "$prev" == "--session-id" || "$prev" == "--resume" ]]; then
+    sid="$a"
+  fi
+  prev="$a"
+done
+printf 'A=%s|O=%s|G=%s|M=%s|OAUTH=%s' \
+  "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+  "${{OPENAI_API_KEY-<UNSET>}}" \
+  "${{GEMINI_API_KEY-<UNSET>}}" \
+  "${{META_API_KEY-<UNSET>}}" \
+  "${{CLAUDE_CODE_OAUTH_TOKEN-<UNSET>}}" > "{logs}/env.$sid"
+printf '{{"type":"system","subtype":"init","session_id":"%s","model":"claude-sonnet-4-6"}}\n' "$sid"
+n=0
+while IFS= read -r line; do
+  if [[ "$line" == *'"type":"user"'* ]]; then
+    n=$((n + 1))
+    printf '{{"type":"assistant","requestId":"req_%s_%s","message":{{"id":"m_%s_%s","model":"claude-sonnet-4-6","content":[{{"type":"text","text":"ok-%s"}}]}}}}' "$sid" "$n" "$sid" "$n" "$sid"
+    printf '\n'
+    printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.01,"usage":{{"input_tokens":50,"output_tokens":10}}}}\n'
+  fi
+done
+"#,
+        logs = log_dir.display(),
+        flag = login_flag.display(),
+    );
+    let cli = write_mock_cli(tmp.path(), "mock-claude-dual-auth", &script);
+
+    let stored_key = "opaque-claude-stored-dual-key-112233";
+    let global_key = "opaque-claude-global-dual-key-445566";
+    let env_key = "opaque-claude-ambient-env-key-778899";
+    let stored_fp = compute_key_fp8(TEST_SALT, stored_key).unwrap();
+    let env_fp = compute_key_fp8(TEST_SALT, env_key).unwrap();
+
+    let make_rt = |mode: &str, scoped: Vec<ScopedSecretEnv>| {
+        let mut opts = hermetic_opts(tmp.path(), &cli, BTreeMap::new(), None);
+        opts.config = opts
+            .config
+            .overlay_json("plugins.claude", &json!({ "credential_mode": mode }))
+            .expect("valid credential_mode");
+        ClaudeRuntime::new(opts).unwrap().with_scoped_secrets(scoped)
+    };
+
+    // 1. Stored key + active CLI login + auto -> stored key wins, both tracks reported.
+    let rt_stored_auto = make_rt(
+        "auto",
+        vec![ScopedSecretEnv::new("plugin:claude/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, stored_key).unwrap()],
+    );
+    let st = serde_json::to_value(rt_stored_auto.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st["authenticated"], json!(true));
+    assert_eq!(st["mode"], json!("api_key"));
+    assert_eq!(st["credential_mode"], json!("auto"));
+    assert_eq!(st["cli_authenticated"], json!(true));
+    assert_eq!(st["api_key_present"], json!(true));
+    assert_eq!(st["api_key_source"], json!("stored"));
+    assert_eq!(
+        st["bucket_keys"],
+        json!([format!("anthropic:api_key:{stored_fp}:default")])
+    );
+    assert!(!st.to_string().contains(stored_key));
+
+    // Global slot (`global/*`) also counts as stored and wins in auto.
+    let rt_global_auto = make_rt(
+        "auto",
+        vec![ScopedSecretEnv::new("global/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, global_key).unwrap()],
+    );
+    let st_g = serde_json::to_value(rt_global_auto.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_g["mode"], json!("api_key"));
+    assert_eq!(st_g["api_key_source"], json!("stored"));
+    assert_eq!(st_g["cli_authenticated"], json!(true));
+
+    // 2. Ambient `env:` key + active CLI login + auto -> prefers CLI login, scrubs key!
+    let rt_env_auto = make_rt(
+        "auto",
+        vec![ScopedSecretEnv::new("env:claude/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, env_key).unwrap()],
+    );
+    let st_env_in = serde_json::to_value(rt_env_auto.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_env_in["authenticated"], json!(true));
+    assert_eq!(st_env_in["mode"], json!("cli_login"));
+    assert_eq!(st_env_in["cli_authenticated"], json!(true));
+    assert_eq!(st_env_in["api_key_present"], json!(true));
+    assert_eq!(st_env_in["api_key_source"], json!("environment"));
+    let (sink, mut col) = EventCollector::pair();
+    let h_env_in = rt_env_auto
+        .open_session(base_spec("s-env-in", &cwd), sink)
+        .await
+        .unwrap();
+    rt_env_auto
+        .start_turn(&h_env_in.runtime_session_id, turn_text("t1", "hi"))
+        .await
+        .unwrap();
+    let _ = col.recv_until_turn_completed(4_000).await;
+    assert_eq!(
+        fs::read_to_string(log_dir.join(format!("env.{}", h_env_in.runtime_session_id))).unwrap(),
+        "A=<UNSET>|O=<UNSET>|G=<UNSET>|M=<UNSET>|OAUTH=<UNSET>"
+    );
+    let snap_env_in = rt_env_auto
+        .usage_snapshot(&h_env_in.runtime_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_env_in.events[0].target.effective_bucket_key,
+        "claude:sub:alice:window_5h"
+    );
+    rt_env_auto
+        .close_session(&h_env_in.runtime_session_id)
+        .await
+        .unwrap();
+
+    // 3. Ambient `env:` key + logged-out CLI + auto -> uses ambient env key seamlessly.
+    fs::remove_file(&login_flag).unwrap();
+    let st_env_out =
+        serde_json::to_value(rt_env_auto.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_env_out["authenticated"], json!(true));
+    assert_eq!(st_env_out["mode"], json!("api_key"));
+    assert_eq!(st_env_out["cli_authenticated"], json!(false));
+    assert_eq!(st_env_out["api_key_present"], json!(true));
+    assert_eq!(st_env_out["api_key_source"], json!("environment"));
+    let (sink, mut col) = EventCollector::pair();
+    let mut spec_out = base_spec("s-env-out", &cwd);
+    spec_out.account_id = None;
+    let h_env_out = rt_env_auto.open_session(spec_out, sink).await.unwrap();
+    rt_env_auto
+        .start_turn(&h_env_out.runtime_session_id, turn_text("t2", "hi"))
+        .await
+        .unwrap();
+    let _ = col.recv_until_turn_completed(4_000).await;
+    assert_eq!(
+        fs::read_to_string(log_dir.join(format!("env.{}", h_env_out.runtime_session_id))).unwrap(),
+        format!("A={env_key}|O=<UNSET>|G=<UNSET>|M=<UNSET>|OAUTH=<UNSET>")
+    );
+    let snap_env_out = rt_env_auto
+        .usage_snapshot(&h_env_out.runtime_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_env_out.events[0].target.effective_bucket_key,
+        format!("anthropic:api_key:{env_fp}:default")
+    );
+    rt_env_auto
+        .close_session(&h_env_out.runtime_session_id)
+        .await
+        .unwrap();
+
+    // 4. Stored key + logged-out CLI + cli_login -> fails closed (never silently bills API).
+    let rt_cli_only = make_rt(
+        "cli_login",
+        vec![ScopedSecretEnv::new("plugin:claude/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, stored_key).unwrap()],
+    );
+    let st_cli_out =
+        serde_json::to_value(rt_cli_only.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_cli_out["authenticated"], json!(false));
+    assert_eq!(st_cli_out["mode"], json!("none"));
+    assert_eq!(st_cli_out["cli_authenticated"], json!(false));
+    assert_eq!(st_cli_out["api_key_present"], json!(true));
+    assert_eq!(st_cli_out["api_key_source"], json!("stored"));
+    let (sink, _) = EventCollector::pair();
+    let err = rt_cli_only
+        .open_session(base_spec("s-cli-fail", &cwd), sink)
+        .await
+        .expect_err("cli_login without active login must fail closed");
+    assert!(err.contains("claude auth login"), "got: {err}");
+    assert!(!err.contains(stored_key));
+
+    // 5. Missing key + active CLI login + api_key -> fails closed (never uses personal CLI login).
+    fs::write(&login_flag, b"1").unwrap();
+    let rt_api_missing = make_rt("api_key", Vec::new());
+    let st_api_miss =
+        serde_json::to_value(rt_api_missing.probe_auth_status(None).await.unwrap()).unwrap();
+    assert_eq!(st_api_miss["authenticated"], json!(false));
+    assert_eq!(st_api_miss["mode"], json!("none"));
+    assert_eq!(st_api_miss["cli_authenticated"], json!(true));
+    assert_eq!(st_api_miss["api_key_present"], json!(false));
+    assert!(st_api_miss.get("api_key_source").is_none());
+    let (sink, _) = EventCollector::pair();
+    let err = rt_api_missing
+        .open_session(base_spec("s-api-fail", &cwd), sink)
+        .await
+        .expect_err("api_key without key must fail closed");
+    assert!(err.contains(ANTHROPIC_API_KEY_ENV), "got: {err}");
+
+    // 6. Concurrent `claude-sub` (cli_login) and `claude-api` (api_key) in one coordinator.
+    let shared_rt = Arc::new(make_rt(
+        "auto",
+        vec![
+            ScopedSecretEnv::new("plugin:claude/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, stored_key).unwrap(),
+            ScopedSecretEnv::new("plugin:codex/OPENAI_API_KEY", "OPENAI_API_KEY", "sibling-must-drop").unwrap(),
+        ],
+    ));
+    let store = Arc::new(in_memory_store());
+    let coord =
+        Arc::new(AgentCoordinator::new(store, Caller::agent("agents").unwrap()).unwrap());
+    coord
+        .register_runtime(Arc::clone(&shared_rt) as Arc<dyn AgentRuntime>)
+        .unwrap();
+    let mut cfg_set = AgentsConfigSet::default();
+    cfg_set.agents.insert(
+        "claude-sub".into(),
+        AgentProfileConfig {
+            runtime: PLUGIN_NAME.into(),
+            account_id: Some("alice".into()),
+            runtime_config: json!({ "credential_mode": "cli_login" }),
+            ..Default::default()
+        },
+    );
+    cfg_set.agents.insert(
+        "claude-api".into(),
+        AgentProfileConfig {
+            runtime: PLUGIN_NAME.into(),
+            runtime_config: json!({ "credential_mode": "api_key" }),
+            ..Default::default()
+        },
+    );
+    coord.apply_config(cfg_set).unwrap();
+
+    let (sub_res, api_res) = tokio::join!(
+        coord.create_session(CreateSessionRequest::new(
+            "claude-sub",
+            cwd.to_string_lossy().into_owned(),
+        )),
+        coord.create_session(CreateSessionRequest::new(
+            "claude-api",
+            cwd.to_string_lossy().into_owned(),
+        )),
+    );
+    let sub_s = sub_res.expect("open claude-sub");
+    let api_s = api_res.expect("open claude-api");
+    let sub_rsid = sub_s.runtime_session_id.clone().unwrap();
+    let api_rsid = api_s.runtime_session_id.clone().unwrap();
+    assert_ne!(
+        shared_rt.session_child_pid(&sub_rsid),
+        shared_rt.session_child_pid(&api_rsid)
+    );
+    let sub_turn = coord
+        .start_turn(&sub_s.session_id, turn_text("ts", "sub"))
+        .await
+        .unwrap();
+    let api_turn = coord
+        .start_turn(&api_s.session_id, turn_text("ta", "api"))
+        .await
+        .unwrap();
+    let (sub_out, api_out) = tokio::join!(sub_turn.wait(), api_turn.wait());
+    assert_eq!(sub_out.unwrap().status, TurnCompletionStatus::Completed);
+    assert_eq!(api_out.unwrap().status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        fs::read_to_string(log_dir.join(format!("env.{sub_rsid}"))).unwrap(),
+        "A=<UNSET>|O=<UNSET>|G=<UNSET>|M=<UNSET>|OAUTH=<UNSET>"
+    );
+    assert_eq!(
+        fs::read_to_string(log_dir.join(format!("env.{api_rsid}"))).unwrap(),
+        format!("A={stored_key}|O=<UNSET>|G=<UNSET>|M=<UNSET>|OAUTH=<UNSET>")
+    );
+    let sub_snap = shared_rt.usage_snapshot(&sub_rsid).await.unwrap();
+    let api_snap = shared_rt.usage_snapshot(&api_rsid).await.unwrap();
+    assert_eq!(
+        sub_snap.events[0].target.effective_bucket_key,
+        "claude:sub:alice:window_5h"
+    );
+    assert_eq!(
+        api_snap.events[0].target.effective_bucket_key,
+        format!("anthropic:api_key:{stored_fp}:default")
+    );
+    coord.close_session(&sub_s.session_id).await.unwrap();
+    coord.close_session(&api_s.session_id).await.unwrap();
+
+    // 7. `plugin/config_reload` hot-updates default `credential_mode` & rejects invalid enum.
+    let (hw, pr) = tokio::io::duplex(64 * 1024);
+    let (pw, hr) = tokio::io::duplex(64 * 1024);
+    let rt_rpc = Arc::new(make_rt(
+        "auto",
+        vec![ScopedSecretEnv::new("plugin:claude/ANTHROPIC_API_KEY", ANTHROPIC_API_KEY_ENV, stored_key).unwrap()],
+    ));
+    let srv = tokio::spawn(plugin_builder_with(rt_rpc).serve_io(pr, pw));
+    let peer = RpcPeer::spawn(BufReader::new(hr), hw, RpcRegistry::new());
+    let _: HelloReply = rpc_call(
+        &peer,
+        METHOD_PLUGIN_HELLO,
+        &HelloParams {
+            rpc_version: CORE_PLUGIN_RPC_VERSION,
+            config: json!({ "binary_path": cli.to_string_lossy() }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bad: Result<ConfigReloadResult, _> = rpc_call(
+        &peer,
+        METHOD_CONFIG_RELOAD,
+        &ConfigReloadParams {
+            config: json!({ "binary_path": cli.to_string_lossy(), "credential_mode": "bogus" }),
+            group_configs: BTreeMap::new(),
+        },
+    )
+    .await;
+    assert!(bad.is_err(), "invalid credential_mode must fail closed");
+    let ok: ConfigReloadResult = rpc_call(
+        &peer,
+        METHOD_CONFIG_RELOAD,
+        &ConfigReloadParams {
+            config: json!({ "binary_path": cli.to_string_lossy(), "credential_mode": "cli_login" }),
+            group_configs: BTreeMap::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok.ok);
+    let auth_after: Value = rpc_call(
+        &peer,
+        METHOD_RUNTIME_AUTH_STATUS,
+        &AuthStatusParams::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth_after["mode"], json!("cli_login"));
+    assert_eq!(auth_after["credential_mode"], json!("cli_login"));
+    assert_eq!(auth_after["cli_authenticated"], json!(true));
+    assert_eq!(auth_after["api_key_present"], json!(true));
+    assert_eq!(auth_after["api_key_source"], json!("stored"));
+    peer.close();
+    drop(peer);
+    srv.await.unwrap().unwrap();
+
+    // Every `claude auth status` probe ran with strictly scrubbed API-key env.
+    let probe_lines = read_lines(&log_dir.join("probe_env.log"));
+    assert!(!probe_lines.is_empty());
+    for line in probe_lines {
+        assert_eq!(line, "A=<UNSET>|O=<UNSET>|G=<UNSET>|M=<UNSET>");
     }
 }

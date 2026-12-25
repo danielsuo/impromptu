@@ -471,9 +471,9 @@ done
 
 # Deterministically minify staged dist/*.js bodies with verifiers/_js_minify.py
 # while keeping the 2-line generated banner, single-line spaced top-level static
-# ESM import/export-from statements, newlines after top-level semicolons (so
-# line-based ESM scanners stay exact), and `export const <id> =` / object
-# `<id>: ` spacing expected by compiled-asset substring assertions.
+# ESM import/export-from statements, depth-0 newlines (so line-based ESM
+# scanners and per-statement source maps stay exact), true ASI newlines, and
+# `export const <id> =` spacing.
 if [[ "${HAS_JS_MINIFY}" == "1" ]]; then
   if [[ "${HAS_JS_MANGLE}" == "1" ]]; then
     if [[ -z "${RESOLVED_NODE}" ]]; then
@@ -503,6 +503,25 @@ from _js_minify import minify_js, tokenize_js  # noqa: E402
 
 _NS_AS_RE = re.compile(r"^(\*|[A-Za-z_$][A-Za-z0-9_$]*,\*)as\b")
 _LONG_DIGITS_RE = re.compile(r"^[0-9]{6,}")
+_IDENT_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_NUM_LIT_RE = re.compile(
+    r"^(?:0[xX][0-9a-fA-F_]+n?|0[bB][01_]+n?|0[oO][0-7_]+n?"
+    r"|(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?n?)$"
+)
+_COND_KW = frozenset({"if", "while", "for", "with"})
+_BLOCK_PREV_KW = frozenset({"else", "do", "try", "catch", "finally", "static"})
+_STMT_START_PREV_PUNCT = frozenset({"{", "}", ";"})
+_NO_BRACKET_PREV_KW = frozenset({
+    "accessor", "as", "async", "await", "break", "case", "catch", "class",
+    "const", "continue", "debugger", "default", "delete", "do", "else",
+    "export", "extends", "finally", "for", "from", "function", "get", "if",
+    "import", "in", "instanceof", "let", "new", "of", "return", "set",
+    "static", "switch", "throw", "try", "typeof", "using", "var", "void",
+    "while", "with", "yield",
+})
+_NO_BARE_ARROW_PARAM = frozenset({
+    "arguments", "async", "await", "eval", "let", "static", "yield",
+})
 
 
 def format_dist_js(src: str) -> str:
@@ -511,10 +530,80 @@ def format_dist_js(src: str) -> str:
         return ""
     toks = tokenize_js(minified)
     n = len(toks)
+
+    def is_after_dot(idx: int) -> bool:
+        return idx > 0 and toks[idx - 1][0] == "punct" and toks[idx - 1][1] in (".", "?.")
+
+    # Classify closing parens (control-flow conditions, possible do-while, and
+    # function expressions) and closing braces that definitely end a block or
+    # declaration/method body rather than an expression needing ASI.
+    paren_is_cond: dict[int, bool] = {}
+    paren_maybe_do_while: dict[int, bool] = {}
+    paren_is_expr_fn: dict[int, bool] = {}
+    brace_is_block: dict[int, bool] = {}
+    pstack: list[tuple[bool, bool, bool]] = []
+    bstack: list[bool] = []
+    for idx, (tk, tv, _, _, _) in enumerate(toks):
+        if tk != "punct":
+            continue
+        if tv == "(":
+            is_cond = False
+            maybe_dw = False
+            if idx > 0 and toks[idx - 1][0] == "id" and toks[idx - 1][1] in _COND_KW and not is_after_dot(idx - 1):
+                is_cond = True
+                if toks[idx - 1][1] == "while" and idx >= 2 and toks[idx - 2][:2] == ("punct", "}"):
+                    maybe_dw = True
+            elif (
+                idx > 1
+                and toks[idx - 1][:2] == ("id", "await")
+                and toks[idx - 2][:2] == ("id", "for")
+                and not is_after_dot(idx - 2)
+            ):
+                is_cond = True
+            # Walk back over optional `name` and `*` to detect `function` expressions.
+            is_expr_fn = False
+            fi = idx - 1
+            if fi >= 0 and toks[fi][0] == "id" and toks[fi][1] != "function":
+                fi -= 1
+            if fi >= 0 and toks[fi][:2] == ("punct", "*"):
+                fi -= 1
+            if fi >= 0 and toks[fi][:2] == ("id", "function") and not is_after_dot(fi):
+                lead = fi - 1 if (fi > 0 and toks[fi - 1][:2] == ("id", "async") and not is_after_dot(fi - 1)) else fi
+                if lead > 0:
+                    lk, lv = toks[lead - 1][0], toks[lead - 1][1]
+                    is_decl = (lk == "punct" and lv in _STMT_START_PREV_PUNCT) or (
+                        lk == "id" and lv in ("export", "default")
+                    )
+                    is_expr_fn = not is_decl
+            pstack.append((is_cond, maybe_dw, is_expr_fn))
+        elif tv == ")" and pstack:
+            ic, mdw, ief = pstack.pop()
+            if ic:
+                paren_is_cond[idx] = True
+            if mdw:
+                paren_maybe_do_while[idx] = True
+            if ief:
+                paren_is_expr_fn[idx] = True
+        elif tv == "{":
+            if idx == 0:
+                is_blk = True
+            else:
+                pk, pv = toks[idx - 1][0], toks[idx - 1][1]
+                is_blk = (
+                    (pk == "punct" and pv in _STMT_START_PREV_PUNCT)
+                    or (pk == "id" and pv in _BLOCK_PREV_KW and not is_after_dot(idx - 1))
+                    or (pk == "punct" and pv == ")" and not paren_is_expr_fn.get(idx - 1, False))
+                )
+            bstack.append(is_blk)
+        elif tv == "}" and bstack:
+            if bstack.pop():
+                brace_is_block[idx] = True
+
     stack: list[str] = []
     out: list[str] = []
     pos = 0
     i = 0
+    prev_short_id = False
 
     def ensure_nl() -> None:
         if out and not out[-1].endswith("\n"):
@@ -537,7 +626,7 @@ def format_dist_js(src: str) -> str:
     while i < n:
         k, v, _, s, e = toks[i]
         depth = len(stack)
-        after_dot = i > 0 and toks[i - 1][0] == "punct" and toks[i - 1][1] in (".", "?.")
+        after_dot = is_after_dot(i)
         if depth == 0 and not after_dot and k == "id" and v == "import" and i + 1 < n:
             nk, nv = toks[i + 1][0], toks[i + 1][1]
             if not (nk == "punct" and nv in ("(", ".")):
@@ -600,8 +689,78 @@ def format_dist_js(src: str) -> str:
         gap = minified[pos:s]
         if out and out[-1].endswith("\n"):
             gap = gap.lstrip(" \n")
+        elif depth > 0 and i > 0 and "\n" in gap:
+            pk, pv = toks[i - 1][0], toks[i - 1][1]
+            # Drop conservative ASI newlines inside nested bodies after control-flow
+            # condition `)` and non-expression block `}`; keep all other ASI newlines.
+            if (
+                pk == "punct"
+                and pv == ")"
+                and paren_is_cond.get(i - 1, False)
+                and not paren_maybe_do_while.get(i - 1, False)
+            ) or (
+                pk == "punct"
+                and pv == "}"
+                and brace_is_block.get(i - 1, False)
+                and not (k == "punct" and v in ("++", "--"))
+            ):
+                gap = ""
         if gap:
             out.append(gap)
+
+        # Rewrite `x['ident']` -> `x.ident` and `x?.['ident']` -> `x?.ident`.
+        if (
+            i > 0
+            and i + 2 < n
+            and k == "punct"
+            and v == "["
+            and not toks[i][2]
+            and toks[i + 1][0] == "str"
+            and toks[i + 2][:2] == ("punct", "]")
+        ):
+            pk, pv = toks[i - 1][0], toks[i - 1][1]
+            prev_ok = (
+                (pk == "id" and (pv not in _NO_BRACKET_PREV_KW or is_after_dot(i - 1)))
+                or (pk == "punct" and pv == ")" and not paren_is_cond.get(i - 1, False))
+                or (pk == "punct" and pv in ("]", "?."))
+            )
+            inner = toks[i + 1][1][1:-1]
+            if prev_ok and inner != "__proto__" and _IDENT_NAME_RE.match(inner):
+                out.append(inner if pv == "?." else f".{inner}")
+                if (
+                    i + 3 < n
+                    and toks[i + 3][0] in ("id", "num")
+                    and toks[i + 2][4] == toks[i + 3][3]
+                ):
+                    out.append(" ")
+                prev_short_id = len(inner) <= 2
+                pos = toks[i + 2][4]
+                i += 3
+                continue
+
+        # Rewrite single-identifier arrow parameters `(e)=>` -> `e=>`.
+        if (
+            i + 3 < n
+            and k == "punct"
+            and v == "("
+            and toks[i + 1][0] == "id"
+            and toks[i + 2][:2] == ("punct", ")")
+            and toks[i + 3][:2] == ("punct", "=>")
+            and not toks[i + 3][2]
+        ):
+            param = toks[i + 1][1]
+            if param not in _NO_BARE_ARROW_PARAM and _IDENT_NAME_RE.match(param):
+                if (
+                    i > 0
+                    and toks[i - 1][0] in ("id", "num", "re")
+                    and not (out and out[-1].endswith((" ", "\n")))
+                ):
+                    out.append(" ")
+                out.append(param)
+                prev_short_id = len(param) <= 2
+                pos = toks[i + 2][4]
+                i += 3
+                continue
 
         if k == "tpl_head":
             stack.append("tpl")
@@ -628,27 +787,14 @@ def format_dist_js(src: str) -> str:
             out.append("=")
             if e < len(minified) and minified[e] not in (" ", "\n"):
                 out.append(" ")
-        elif (
-            k == "punct"
-            and v == ":"
-            and stack
-            and stack[-1] == "{"
-            and i >= 2
-            and toks[i - 1][0] == "id"
-            and toks[i - 2][0] == "punct"
-            and toks[i - 2][1] in ("{", ",")
-        ):
-            out.append(":")
-            if e < len(minified) and minified[e] not in (" ", "\n"):
-                out.append(" ")
+            prev_short_id = False
         elif (
             k == "punct"
             and v == "/"
             and 0 < i < n - 1
-            and toks[i - 1][0] == "id"
-            and len(toks[i - 1][1]) <= 2
+            and prev_short_id
             and toks[i + 1][0] == "num"
-            and _LONG_DIGITS_RE.match(toks[i + 1][1])
+            and _LONG_DIGITS_RE.match(toks[i + 1][1].replace("_", ""))
         ):
             # Keep short `<id> / <6+ digits>` divisions from resembling issue/change shortlinks.
             if not (out and out[-1].endswith((" ", "\n"))):
@@ -656,6 +802,7 @@ def format_dist_js(src: str) -> str:
             out.append("/")
             if e < len(minified) and minified[e] not in (" ", "\n"):
                 out.append(" ")
+            prev_short_id = False
         elif (
             k == "punct"
             and v == ","
@@ -678,13 +825,19 @@ def format_dist_js(src: str) -> str:
             and v == ";"
             and 0 < i < n - 1
             and toks[i + 1][:2] == ("punct", "}")
-            and toks[i - 1][:2] not in (("punct", ")"), ("punct", ":"), ("id", "else"), ("id", "do"))
+            and toks[i - 1][:2] not in (("punct", ":"), ("id", "else"), ("id", "do"))
+            and not (toks[i - 1][:2] == ("punct", ")") and paren_is_cond.get(i - 1, False))
         ):
             pass
         elif depth == 0 and k == "punct" and v == ";":
             out.append(";\n")
+            prev_short_id = False
+        elif k == "num" and "_" in v and _NUM_LIT_RE.match(v):
+            out.append(v.replace("_", ""))
+            prev_short_id = False
         else:
             out.append(v)
+            prev_short_id = k == "id" and len(v) <= 2
         pos = e
         i += 1
 
@@ -853,7 +1006,16 @@ check_stale_dist_dir() {
 
 pack_v2_assets() {
   [[ -f "${ROOT}/ui/theme/tokens.css" ]] || return 0
-  PYTHONDONTWRITEBYTECODE=1 python3 - "${ROOT}" "${CHECK_ONLY}" "${TMP_OUT}" <<'PY'
+  local py_bin="${PYTHON3_BIN:-python3}"
+  # Prefer stock zlib over zlib-ng (e.g. Homebrew zlib-ng-compat) so recorded
+  # gzip -9 sizes in asset_manifest.json (and shell.html) stay deterministic.
+  if [[ -z "${PYTHON3_BIN:-}" && -x /usr/bin/python3 ]] \
+    && command -v "${py_bin}" >/dev/null 2>&1 \
+    && "${py_bin}" -c 'import sys, zlib; sys.exit(0 if "zlib-ng" in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null \
+    && /usr/bin/python3 -c 'import sys, tomllib, zlib; sys.exit(0 if "zlib-ng" not in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null; then
+    py_bin="/usr/bin/python3"
+  fi
+  PYTHONDONTWRITEBYTECODE=1 "${py_bin}" - "${ROOT}" "${CHECK_ONLY}" "${TMP_OUT}" <<'PY'
 import ast
 import base64
 import gzip
@@ -1343,7 +1505,7 @@ def extract_theme_bootstrap(theme_js_path: pathlib.Path) -> str:
         raise SystemExit("  ✗ Missing THEME_STORAGE_KEY in ui/theme/dist/theme.js")
     storage_key = ast.literal_eval(m_key.group(1))
     m_fn = re.search(
-        rf"(?:^|(?<=[;}}]))(?:export\s+)?function\s+{fn_local}\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)(?![A-Za-z0-9_$])[\s\S]*?return\s*\[([\s\S]*?)\]\.join\(('\\n'|\"\\n\")\)\s*;",
+        rf"(?:^|(?<=[;}}]))(?:export\s+)?function\s+{fn_local}\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)(?![A-Za-z0-9_$])[\s\S]*?return\s*\[([\s\S]*?)\]\.join\(('\\n'|\"\\n\")\)\s*[;}}]",
         src,
         re.M,
     )

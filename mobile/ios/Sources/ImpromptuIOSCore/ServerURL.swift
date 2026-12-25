@@ -29,7 +29,7 @@ public enum URLValidationError: Error, Equatable, Sendable, CustomStringConverti
         case .missingScheme: return "URL must include an explicit http:// or https:// scheme."
         case let .cleartextForbidden(isTailscale):
             if isTailscale {
-                return "HTTPS is required for Tailscale hosts (100.64.0.0/10 and *.ts.net). Run `tailscale serve --bg 7700`."
+                return "HTTPS is required for Tailscale hosts (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, and *.beta.tailscale.net). Run `imp setup tailscale` (or `tailscale serve --bg 7700`), then open Settings -> Paired Devices or run `imp pair`."
             }
             return "HTTPS is required for public server hosts. Cleartext http:// is allowed only on local LAN or loopback."
         case .userInfoForbidden: return "URLs containing embedded credentials (user:pass@) are not allowed."
@@ -106,6 +106,54 @@ public enum Identifiers {
             }
         }
         return true
+    }
+
+    private static let crockfordAlphabet = Set("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
+
+    /// Strictly normalizes an 8-char Crockford Base32 short code (`XXXX-XXXX`) or validates
+    /// a 16..128-char base64url QR secret, matching `parsePairingCode` in `mobile/src/pairing.ts`.
+    public static func normalizePairingCode(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let short = normalizeShortCode(trimmed) {
+            return short
+        }
+        let bytes = trimmed.utf8
+        guard (16...128).contains(bytes.count) else { return nil }
+        for byte in bytes {
+            let ok = (0x30...0x39).contains(byte)
+                || (0x41...0x5A).contains(byte)
+                || (0x61...0x7A).contains(byte)
+                || byte == 0x5F || byte == 0x2D
+            if !ok { return nil }
+        }
+        return trimmed
+    }
+
+    private static func normalizeShortCode(_ trimmed: String) -> String? {
+        let bytes = trimmed.utf8
+        guard !bytes.isEmpty, bytes.count <= 16 else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(8)
+        for byte in bytes {
+            if byte == 0x2D || byte == 0x20 { continue }
+            let upper = (0x61...0x7A).contains(byte) ? byte - 0x20 : byte
+            let mapped: UInt8
+            if upper == 0x4F {
+                mapped = 0x30 // O -> 0
+            } else if upper == 0x49 || upper == 0x4C {
+                mapped = 0x31 // I/L -> 1
+            } else if crockfordAlphabet.contains(upper) {
+                mapped = upper
+            } else {
+                return nil
+            }
+            guard out.count < 8 else { return nil }
+            out.append(mapped)
+        }
+        guard out.count == 8 else { return nil }
+        let formatted = Array(out[0..<4]) + [0x2D] + Array(out[4..<8])
+        return String(decoding: formatted, as: UTF8.self)
     }
 
     private static func matchesToken(_ value: String, maxLength: Int, allowColon: Bool) -> Bool {
@@ -205,58 +253,40 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         origin.scheme == "https"
     }
 
-    /// True when the host is in the Tailscale/CGNAT `100.64.0.0/10` range.
+    private enum HostKind {
+        case tailscaleDNS
+        case tailscaleCGNAT
+        case loopback
+        case lan
+        case publicHost
+    }
+
+    private static let tailscaleDNSSuffixes = [".ts.net", ".beta.tailscale.net"]
+
+    /// True when the host is in Tailscale CGNAT (`100.64.0.0/10`) or IPv6 ULA (`fd7a:115c:a1e0::/48`),
+    /// including IPv4-mapped `::ffff:100.64.0.0/10`.
     public var isTailscaleCGNAT: Bool {
-        let parts = origin.host.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4,
-              let a = UInt8(parts[0]),
-              let b = UInt8(parts[1]),
-              UInt8(parts[2]) != nil,
-              UInt8(parts[3]) != nil else {
-            return false
-        }
-        return a == 100 && (64...127).contains(b)
+        Self.classifyHost(origin.host) == .tailscaleCGNAT
+    }
+
+    /// True when the host is a `*.ts.net` or `*.beta.tailscale.net` subdomain (optional trailing dot).
+    public var isTailscaleDNS: Bool {
+        Self.classifyHost(origin.host) == .tailscaleDNS
+    }
+
+    /// True for loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`).
+    public var isLoopbackHost: Bool {
+        Self.classifyHost(origin.host) == .loopback
     }
 
     /// True for loopback, `.localhost`, `.local`, unqualified hostnames, RFC 1918/link-local IPv4,
-    /// and IPv6 ULA (`fc00::/7`) / link-local (`fe80::/10`) addresses (matching ATS local networking).
+    /// and non-Tailscale IPv6 ULA (`fc00::/7` excluding `fd7a:115c:a1e0::/48`) / link-local (`fe80::/10`).
     public var isLocalNetworkHost: Bool {
-        let host = origin.host
-        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
-            return true
-        }
-        if host.contains(":") {
-            if host == "::1" || host == "0:0:0:0:0:0:0:1" {
-                return true
-            }
-            if let firstGroup = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first,
-               firstGroup.count == 4 {
-                if firstGroup.hasPrefix("fc") || firstGroup.hasPrefix("fd")
-                    || firstGroup.hasPrefix("fe8") || firstGroup.hasPrefix("fe9")
-                    || firstGroup.hasPrefix("fea") || firstGroup.hasPrefix("feb") {
-                    return true
-                }
-            }
-            return false
-        }
-        if !host.contains(".") {
-            return true
-        }
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        if parts.count == 4,
-           let a = UInt8(parts[0]),
-           let b = UInt8(parts[1]),
-           UInt8(parts[2]) != nil,
-           UInt8(parts[3]) != nil {
-            if a == 127 || a == 10 { return true }
-            if a == 172 && (16...31).contains(b) { return true }
-            if a == 192 && b == 168 { return true }
-            if a == 169 && b == 254 { return true }
-        }
-        return false
+        let kind = Self.classifyHost(origin.host)
+        return kind == .loopback || kind == .lan
     }
 
-    /// Normalizes user-entered or persisted server base URLs (§2.4, §3.1).
+    /// Normalizes user-entered or persisted server base URLs.
     public static func parse(
         _ raw: String,
         requireExplicitScheme: Bool = false
@@ -274,8 +304,16 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             throw URLValidationError.pathTraversalForbidden
         }
 
-        let candidate: String
-        if let scheme = extractExplicitScheme(from: trimmed) {
+        var candidate: String
+        let bareAuthEnd = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
+        let bareAuthority = String(trimmed[..<bareAuthEnd])
+        let bareRest = String(trimmed[bareAuthEnd...])
+        if !trimmed.contains("://"), parseIPv6(bareAuthority) != nil {
+            guard !requireExplicitScheme else {
+                throw URLValidationError.missingScheme
+            }
+            candidate = "https://[\(bareAuthority)]\(bareRest)"
+        } else if let scheme = extractExplicitScheme(from: trimmed) {
             let lower = scheme.lowercased()
             guard lower == "http" || lower == "https" else {
                 throw URLValidationError.unsupportedScheme(lower)
@@ -288,6 +326,19 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             throw URLValidationError.missingScheme
         } else {
             candidate = "https://\(trimmed)"
+        }
+
+        if let schemeRange = candidate.range(of: "://") {
+            let afterScheme = candidate[schemeRange.upperBound...]
+            let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+            let rawAuthority = String(afterScheme[..<authEnd])
+            if !rawAuthority.contains("@"),
+               !rawAuthority.hasPrefix("["),
+               parseIPv6(rawAuthority) != nil {
+                let schemePrefix = String(candidate[..<schemeRange.lowerBound]).lowercased()
+                let rawRest = String(afterScheme[authEnd...])
+                candidate = "\(schemePrefix)://[\(rawAuthority)]\(rawRest)"
+            }
         }
 
         guard let components = URLComponents(string: candidate) else {
@@ -318,7 +369,7 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         }
         let normalized = NormalizedServerURL(origin: origin, basePath: normalizedPath)
         if !normalized.isHTTPS && !normalized.isLocalNetworkHost {
-            let isTailscale = normalized.isTailscaleCGNAT || origin.host.hasSuffix(".ts.net")
+            let isTailscale = normalized.isTailscaleCGNAT || normalized.isTailscaleDNS
             throw URLValidationError.cleartextForbidden(isTailscale: isTailscale)
         }
         return normalized
@@ -470,6 +521,153 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         return components.url
     }
 
+    private static func parseIPv4(_ host: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var nums: [UInt8] = []
+        nums.reserveCapacity(4)
+        for part in parts {
+            let bytes = part.utf8
+            guard (1...3).contains(bytes.count),
+                  bytes.allSatisfy({ (0x30...0x39).contains($0) }),
+                  !(bytes.count > 1 && bytes.first == 0x30),
+                  let n = UInt8(part) else {
+                return nil
+            }
+            nums.append(n)
+        }
+        return (nums[0], nums[1], nums[2], nums[3])
+    }
+
+    private static func classifyIPv4(_ v4: (UInt8, UInt8, UInt8, UInt8)) -> HostKind {
+        let (a, b, _, _) = v4
+        if a == 127 { return .loopback }
+        if a == 100 && (64...127).contains(b) { return .tailscaleCGNAT }
+        if a == 10
+            || (a == 172 && (16...31).contains(b))
+            || (a == 192 && b == 168)
+            || (a == 169 && b == 254) {
+            return .lan
+        }
+        return .publicHost
+    }
+
+    private static func parseIPv6GroupList(_ part: String, allowTrailingIPv4: Bool) -> [UInt16]? {
+        if part.isEmpty { return [] }
+        let tokens = part.split(separator: ":", omittingEmptySubsequences: false)
+        var out: [UInt16] = []
+        for (index, token) in tokens.enumerated() {
+            if token.contains(".") {
+                guard allowTrailingIPv4,
+                      index == tokens.count - 1,
+                      let v4 = parseIPv4(String(token)) else {
+                    return nil
+                }
+                out.append((UInt16(v4.0) << 8) | UInt16(v4.1))
+                out.append((UInt16(v4.2) << 8) | UInt16(v4.3))
+                continue
+            }
+            let bytes = token.utf8
+            guard (1...4).contains(bytes.count),
+                  bytes.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }),
+                  let value = UInt16(token, radix: 16) else {
+                return nil
+            }
+            out.append(value)
+        }
+        return out
+    }
+
+    private static func parseIPv6(_ raw: String) -> [UInt16]? {
+        let lower = raw.lowercased()
+        guard !lower.isEmpty,
+              lower.contains(":"),
+              !lower.contains("%"),
+              !lower.contains("["),
+              !lower.contains("]") else {
+            return nil
+        }
+        let halves = lower.components(separatedBy: "::")
+        guard halves.count <= 2 else { return nil }
+        if halves.count == 1 {
+            guard let groups = parseIPv6GroupList(halves[0], allowTrailingIPv4: true),
+                  groups.count == 8 else {
+                return nil
+            }
+            return groups
+        }
+        guard let left = parseIPv6GroupList(halves[0], allowTrailingIPv4: false),
+              let right = parseIPv6GroupList(halves[1], allowTrailingIPv4: true),
+              left.count + right.count < 8 else {
+            return nil
+        }
+        return left + Array(repeating: 0, count: 8 - left.count - right.count) + right
+    }
+
+    private static func classifyIPv6(_ g: [UInt16]) -> HostKind {
+        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 {
+            if g[5] == 0 && g[6] == 0 && g[7] == 1 { return .loopback }
+            if g[5] == 0xFFFF {
+                return classifyIPv4((
+                    UInt8((g[6] >> 8) & 0xFF),
+                    UInt8(g[6] & 0xFF),
+                    UInt8((g[7] >> 8) & 0xFF),
+                    UInt8(g[7] & 0xFF)
+                ))
+            }
+            return .publicHost
+        }
+        if g[0] == 0xFD7A && g[1] == 0x115C && g[2] == 0xA1E0 {
+            return .tailscaleCGNAT
+        }
+        if (g[0] & 0xFE00) == 0xFC00 || (g[0] & 0xFFC0) == 0xFE80 {
+            return .lan
+        }
+        return .publicHost
+    }
+
+    private static func hasValidSubdomainSuffix(_ host: String, suffix: String) -> Bool {
+        guard host.hasSuffix(suffix), host.count > suffix.count else { return false }
+        let prefix = host.dropLast(suffix.count)
+        return prefix.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty }
+    }
+
+    private static func classifyHost(_ rawHost: String) -> HostKind {
+        let h = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !h.isEmpty else { return .publicHost }
+        if h.hasPrefix("[") || h.hasSuffix("]") {
+            guard h.hasPrefix("["), h.hasSuffix("]"), h.count >= 2,
+                  let v6 = parseIPv6(String(h.dropFirst().dropLast())) else {
+                return .publicHost
+            }
+            return classifyIPv6(v6)
+        }
+        if h.contains(":") {
+            guard let v6 = parseIPv6(h) else { return .publicHost }
+            return classifyIPv6(v6)
+        }
+        let dns = h.hasSuffix(".") ? String(h.dropLast()) : h
+        guard !dns.isEmpty,
+              !dns.hasPrefix("."),
+              !dns.hasSuffix("."),
+              !dns.contains("..") else {
+            return .publicHost
+        }
+        if let v4 = parseIPv4(dns) {
+            return classifyIPv4(v4)
+        }
+        if dns == "localhost" || hasValidSubdomainSuffix(dns, suffix: ".localhost") {
+            return .loopback
+        }
+        if tailscaleDNSSuffixes.contains(where: { hasValidSubdomainSuffix(dns, suffix: $0) }) {
+            return .tailscaleDNS
+        }
+        if hasValidSubdomainSuffix(dns, suffix: ".local") || !dns.contains(".") {
+            return .lan
+        }
+        return .publicHost
+    }
+
     private static func containsEncodedTraversal(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
@@ -587,11 +785,13 @@ public struct InstanceRoute: Equatable, Sendable {
     }
 }
 
-/// Parsed `impromptu://` custom-scheme URI (§4.2, §4.3, §5.4).
+/// Parsed `impromptu://` custom-scheme URI or unified `https://.../pair#code=...` pairing link.
 public enum ImpromptuURI: Equatable, Sendable {
     case pair(rawURI: String, serverURL: NormalizedServerURL, code: String, instanceId: String?)
     case open(instanceId: String, route: InstanceRoute)
     case authCallback(code: String?, state: String?, error: String?)
+
+    private static let forbiddenFragmentCodeBytes = Set("&#?=%+".utf8)
 
     public static func parse(_ raw: String) throws -> ImpromptuURI {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -602,6 +802,10 @@ public enum ImpromptuURI: Equatable, Sendable {
             if scalar.value <= 0x20 || scalar.value == 0x7F {
                 throw URLValidationError.containsControlOrWhitespace
             }
+        }
+        let lowerPrefix = trimmed.prefix(8).lowercased()
+        if lowerPrefix.hasPrefix("https://") || lowerPrefix.hasPrefix("http://") {
+            return try parseWebPairingURI(trimmed)
         }
         guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased() else {
@@ -679,5 +883,73 @@ public enum ImpromptuURI: Equatable, Sendable {
         default:
             throw URLValidationError.unsupportedURIAction(action)
         }
+    }
+
+    private static func parseWebPairingURI(_ trimmed: String) throws -> ImpromptuURI {
+        if trimmed.contains("\\") {
+            throw URLValidationError.pathTraversalForbidden
+        }
+        guard let schemeRange = trimmed.range(of: "://") else {
+            throw URLValidationError.invalidURL
+        }
+        let scheme = String(trimmed[..<schemeRange.lowerBound]).lowercased()
+        let afterScheme = trimmed[schemeRange.upperBound...]
+        let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let rawAuthority = String(afterScheme[..<authEnd])
+        let rawRest = String(afterScheme[authEnd...])
+
+        guard !rawAuthority.isEmpty else {
+            throw URLValidationError.missingHost
+        }
+        if rawAuthority.contains("@") {
+            throw URLValidationError.userInfoForbidden
+        }
+
+        let beforeHash: String
+        let rawFragment: String?
+        if let hashIdx = rawRest.firstIndex(of: "#") {
+            beforeHash = String(rawRest[..<hashIdx])
+            rawFragment = String(rawRest[rawRest.index(after: hashIdx)...])
+        } else {
+            beforeHash = rawRest
+            rawFragment = nil
+        }
+
+        if beforeHash.contains("?") {
+            throw URLValidationError.queryOrFragmentForbidden
+        }
+
+        let cleanPath = (beforeHash.count > 1 && beforeHash.hasSuffix("/"))
+            ? String(beforeHash.dropLast())
+            : beforeHash
+        guard !cleanPath.isEmpty, !cleanPath.hasSuffix("/") else {
+            throw URLValidationError.invalidBasePath
+        }
+        let validatedPath = try NormalizedServerURL.normalizeBasePath(cleanPath)
+        guard validatedPath == "/pair" || validatedPath.hasSuffix("/pair") else {
+            throw URLValidationError.invalidURL
+        }
+        let basePath = validatedPath == "/pair" ? "" : String(validatedPath.dropLast("/pair".count))
+
+        let serverURL = try NormalizedServerURL.parse(
+            "\(scheme)://\(rawAuthority)\(basePath)",
+            requireExplicitScheme: true
+        )
+        if !serverURL.isHTTPS && !serverURL.isLoopbackHost {
+            throw URLValidationError.cleartextForbidden(
+                isTailscale: serverURL.isTailscaleCGNAT || serverURL.isTailscaleDNS
+            )
+        }
+
+        guard let rawFragment, rawFragment.hasPrefix("code=") else {
+            throw URLValidationError.invalidPairingCode
+        }
+        let rawCode = String(rawFragment.dropFirst("code=".count))
+        guard !rawCode.isEmpty,
+              !rawCode.utf8.contains(where: { forbiddenFragmentCodeBytes.contains($0) }),
+              let code = Identifiers.normalizePairingCode(rawCode) else {
+            throw URLValidationError.invalidPairingCode
+        }
+        return .pair(rawURI: trimmed, serverURL: serverURL, code: code, instanceId: nil)
     }
 }

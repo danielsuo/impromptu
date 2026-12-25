@@ -4,52 +4,31 @@ const u=768;
 const d=/^[a-z0-9][a-z0-9_-]{0,127}$/i;
 const a=/^(?:\/(?!\.\.?(?:\/|$))[a-z0-9._-]+)+$/i;
 const f=new Set(['image/png','image/jpeg','image/gif','image/webp']);
-function m(t){const e=(typeof t==='string'?t:'').split(';')[0]?.trim().toLowerCase()??'';return f.has(e);}
+function m(t){const e=(typeof t==='string'?t:'').split(';')[0]?.trim().toLowerCase()??'';return f.has(e)}
 function y(e){return typeof e==='number'&&Number.isFinite(e)&&e>0&&e<u?320:640}
-function g(r,i,o){if(typeof r!=='string'||!d.test(i))
-return null;const s=r.trim();if(!s)
-return null;const e=`/api/blobs/${encodeURIComponent(i)}`;const t=(e)=>s===`${e}?w=320`?320:(s===`${e}?w=640`?640:null);const n=t(e);if(n)
-return n;if(typeof o==='string'){const u=o.trim();if(u.endsWith(e)&&a.test(u.slice(0,u.length-e.length))){return t(u);}}
-return null}
-function x(i,s){if(!m(i.mime))
-return null;const r=i.blobId?.trim()||(i.url.startsWith('/api/blobs/')?i.url.slice(11):'');if(!d.test(r))
-return null;const n=y(s);const w=typeof i.width==='number'&&Number.isFinite(i.width)&&i.width>0?i.width:null;const e=g(i.thumbUrl,r,i.url);let t=null;if(w!==null){if(w>n)
-t=n;else if(e!==null&&e<=n&&w>e)
-t=e}else if(e!==null){t=e<n?e:n}
-return t?{thumbUrl: `/api/blobs/${encodeURIComponent(r)}?w=${t}`,thumbWidth: t}:null}
-function j(e){if(!Array.isArray(e))
-return[];const c=(v)=>(typeof v==='string'?v.trim():'');const h=(v)=>(typeof v==='number'&&Number.isFinite(v)?v:null);const p=[];for(const l of e){if(typeof l!=='object'||l===null||Array.isArray(l))
-continue;const n=l;const r=c(n['blobId']??n['blob_id']??n['sha256']);if(!r||!d.test(r))
-continue;const e=(c(n['name']??n['filename']??n['title'])||r.slice(0,12)).replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim();const f=e.length<=120?e:`${e.slice(0,119).trimEnd()}…`;const u=c(n['mime']??n['mime_type']??n['content_type'])||'application/octet-stream';const t=h(n['size']??n['size_bytes']??n['bytes']);const s=h(n['width']);const o=h(n['height']);const a=`/api/blobs/${encodeURIComponent(r)}`;const w=s!==null&&s>0?s:null;let i=null;if(m(u)){const e=g(n['thumb_url']??n['thumbUrl'],r,n['url']);const t=e!==null&&(w===null||w>e)?e:null;i=t??(w!==null&&w>640?640:null);}
-p.push({blobId: r,name: f,mime: u,url: a,...(t!==null&&t>=0?{size: t}:{}),...(w!==null?{width: w}:{}),...(o!==null&&o>0?{height: o}:{}),...(i?{thumbUrl: `${a}?w=${i}`,thumbWidth: i}:{})});}
-return p}
+function g(r,i,o){if(typeof r!=='string'||!d.test(i))return null;const s=r.trim();if(!s)return null;const e=`/api/blobs/${encodeURIComponent(i)}`;const t=e=>s===`${e}?w=320`?320:(s===`${e}?w=640`?640:null);const n=t(e);if(n)return n;if(typeof o==='string'){const u=o.trim();if(u.endsWith(e)&&a.test(u.slice(0,u.length-e.length))){return t(u)}}return null}
+function x(i,s){if(!m(i.mime))return null;const r=i.blobId?.trim()||(i.url.startsWith('/api/blobs/')?i.url.slice(11):'');if(!d.test(r))return null;const n=y(s);const w=typeof i.width==='number'&&Number.isFinite(i.width)&&i.width>0?i.width:null;const e=g(i.thumbUrl,r,i.url);let t=null;if(w!==null){if(w>n)t=n;else if(e!==null&&e<=n&&w>e)t=e}else if(e!==null){t=e<n?e:n}return t?{thumbUrl:`/api/blobs/${encodeURIComponent(r)}?w=${t}`,thumbWidth:t}:null}
+function j(e){if(!Array.isArray(e))return[];const c=v=>(typeof v==='string'?v.trim():'');const h=v=>(typeof v==='number'&&Number.isFinite(v)?v:null);const p=[];for(const l of e){if(typeof l!=='object'||l===null||Array.isArray(l))continue;const n=l;const r=c(n.blobId??n.blob_id??n.sha256);if(!r||!d.test(r))continue;const e=(c(n.name??n.filename??n.title)||r.slice(0,12)).replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim();const f=e.length<=120?e:`${e.slice(0,119).trimEnd()}…`;const u=c(n.mime??n.mime_type??n.content_type)||'application/octet-stream';const t=h(n.size??n.size_bytes??n.bytes);const s=h(n.width);const o=h(n.height);const a=`/api/blobs/${encodeURIComponent(r)}`;const w=s!==null&&s>0?s:null;let i=null;if(m(u)){const e=g(n.thumb_url??n.thumbUrl,r,n.url);const t=e!==null&&(w===null||w>e)?e:null;i=t??(w!==null&&w>640?640:null)}p.push({blobId:r,name:f,mime:u,url:a,...(t!==null&&t>=0?{size:t}:{}),...(w!==null?{width:w}:{}),...(o!==null&&o>0?{height:o}:{}),...(i?{thumbUrl:`${a}?w=${i}`,thumbWidth:i}:{})})}return p}
 const q='swarm.thread';
-function z(e){if(e<768)
-return'stack';if(e<1024)
-return'drawer';return'split'}
+function z(e){if(e<768)return'stack';if(e<1024)return'drawer';return'split'}
 const t=Object.freeze;
-const e=(e)=>t({type: 'string',maxLength: e});
-const n=(e)=>t({type: 'number',minimum: e});
-const r=(e)=>t({type: 'object',additionalProperties: true,properties: t(e)});
-const s=(e)=>t({capabilities: t(e),reads: t(['*'])});
+const e=e=>t({type:'string',maxLength:e});
+const n=e=>t({type:'number',minimum:e});
+const r=e=>t({type:'object',additionalProperties:true,properties:t(e)});
+const s=e=>t({capabilities:t(e),reads:t(['*'])});
 const o=s(['ui.read','ui.navigate','ui.select','state.read']);
-const i=(e)=>t({schemaVersion: 1,mode: 'module',...e});
-const E=r({thread: e(128),selfId: e(64)});
+const i=e=>t({schemaVersion:1,mode:'module',...e});
+const E=r({thread:e(128),selfId:e(64)});
 const l='swarm.agents';
-const h=r({status: t({type: 'string',enum: ['','all','attention','working','idle','offline']}),q: e(256),focus: e(128),agent: e(128),human: e(128),selfId: e(64),models: t({type: 'array',maxItems: 64,items: e(128)}),staleAfterMs: n(1_000),offlineTtlMs: n(1_000),now: n(0)});
-const T=i({kind: l,title: 'Agents',description: 'Live agent projection roster with attention sorting, instant filters, deep-linkable detail page, and Omni-Chat links.',icon: 'bot',entry: 'ui/dist/agents.js',slot: 'main',order: 20,paramsSchema: h,capabilities: o});
+const h=r({status:t({type:'string',enum:['','all','attention','working','idle','offline']}),q:e(256),focus:e(128),agent:e(128),human:e(128),selfId:e(64),models:t({type:'array',maxItems:64,items:e(128)}),staleAfterMs:n(1000),offlineTtlMs:n(1000),now:n(0)});
+const T=i({kind:l,title:'Agents',description:'Live agent projection roster with attention sorting, instant filters, deep-linkable detail page, and Omni-Chat links.',icon:'bot',entry:'ui/dist/agents.js',slot:'main',order:20,paramsSchema:h,capabilities:o});
 const p='swarm.agent_detail';
-const v=r({agent: e(128),focus: e(128),human: e(128)});
-const N=i({kind: p,title: 'Agent',description: 'Collapsible agent detail side pane docked beside the live Agents roster across desktop split, compact drawer, and mobile stack.',icon: 'bot',entry: 'ui/dist/agent_pane.js',slot: 'main',order: 21,paramsSchema: v,capabilities: o});
+const v=r({agent:e(128),focus:e(128),human:e(128)});
+const N=i({kind:p,title:'Agent',description:'Collapsible agent detail side pane docked beside the live Agents roster across desktop split, compact drawer, and mobile stack.',icon:'bot',entry:'ui/dist/agent_pane.js',slot:'main',order:21,paramsSchema:v,capabilities:o});
 const b='swarm.agents_pet';
-const w=r({quiet: t({type: 'boolean'}),staleAfterMs: n(1_000),offlineTtlMs: n(1_000),workingHoldMs: n(0),now: n(0)});
-const R=i({kind: b,title: 'Agents',description: 'Passive top-right icon-only 4-mood animated cat companion reflecting live agent health.',icon: 'cat',entry: 'ui/dist/agents_pet.js',slot: 'bottom-nav',order: 40,paramsSchema: w,capabilities: s(['ui.read','ui.navigate','state.read'])});
+const w=r({quiet:t({type:'boolean'}),staleAfterMs:n(1000),offlineTtlMs:n(1000),workingHoldMs:n(0),now:n(0)});
+const R=i({kind:b,title:'Agents',description:'Passive top-right icon-only 4-mood animated cat companion reflecting live agent health.',icon:'cat',entry:'ui/dist/agents_pet.js',slot:'bottom-nav',order:40,paramsSchema:w,capabilities:s(['ui.read','ui.navigate','state.read'])});
 const c='http://www.w3.org/2000/svg';
 const k=['M22 11v1a10 10 0 1 1-9-10','M8 14s1.5 2 4 2 4-2 4-2','M9 9h.01','M15 9h.01','M16 5h6','M19 2v6'];
-function I(o,u,a,f,l){const s=a?null:u.querySelector(':scope > imp-message');const n=s??u;let e=n.querySelector(':scope > .swarm-row-actions');if(!e){e=o.createElement('div');e.className='swarm-row-actions';e.dataset['part']='row-actions';e.dataset['impChrome']='';e.setAttribute('role','toolbar');e.setAttribute('aria-label','Message actions');n.insertBefore(e,n.querySelector(':scope > .swarm-entry-actions'));}
-const r=e.querySelector(':scope > .swarm-rx-trigger');if(r)
-return r;let t=f();if(!t){t=o.createElement('button');t.type='button';t.className='swarm-rx-trigger';t.dataset['action']='add-reaction';t.setAttribute('aria-label','Add reaction');t.setAttribute('aria-haspopup','true');t.setAttribute('aria-expanded','false');t.title='Add reaction';const e=o.createElementNS(c,'svg');for(const[k,v]of[['viewBox','0 0 24 24'],['width','14'],['height','14'],['fill','none'],['stroke','currentColor'],['stroke-width','1.75'],['stroke-linecap','round'],['stroke-linejoin','round'],['aria-hidden','true'],['focusable','false']])
-e.setAttribute(k,v);for(const d of k){const p=o.createElementNS(c,'path');p.setAttribute('d',d);e.appendChild(p);}
-t.appendChild(e);l(t);}
-const i=t.cloneNode(true);e.appendChild(i);return i}
+function I(o,u,a,f,l){const s=a?null:u.querySelector(':scope > imp-message');const n=s??u;let e=n.querySelector(':scope > .swarm-row-actions');if(!e){e=o.createElement('div');e.className='swarm-row-actions';e.dataset.part='row-actions';e.dataset.impChrome='';e.setAttribute('role','toolbar');e.setAttribute('aria-label','Message actions');n.insertBefore(e,n.querySelector(':scope > .swarm-entry-actions'))}const r=e.querySelector(':scope > .swarm-rx-trigger');if(r)return r;let t=f();if(!t){t=o.createElement('button');t.type='button';t.className='swarm-rx-trigger';t.dataset.action='add-reaction';t.setAttribute('aria-label','Add reaction');t.setAttribute('aria-haspopup','true');t.setAttribute('aria-expanded','false');t.title='Add reaction';const e=o.createElementNS(c,'svg');for(const[k,v]of[['viewBox','0 0 24 24'],['width','14'],['height','14'],['fill','none'],['stroke','currentColor'],['stroke-width','1.75'],['stroke-linecap','round'],['stroke-linejoin','round'],['aria-hidden','true'],['focusable','false']])e.setAttribute(k,v);for(const d of k){const p=o.createElementNS(c,'path');p.setAttribute('d',d);e.appendChild(p)}t.appendChild(e);l(t)}const i=t.cloneNode(true);e.appendChild(i);return i}
 export{u as SWARM_THUMB_MOBILE_BREAKPOINT_PX,m as isRasterThumbMime,y as resolveThumbTier,g as parseBlobThumbWidth,x as resolveAttachmentThumb,j as parseMessageAttachments,q as SWARM_THREAD_KIND,z as resolveThreadLayout,E as SWARM_THREAD_PARAMS_SCHEMA,l as SWARM_AGENTS_KIND,h as SWARM_AGENTS_PARAMS_SCHEMA,T as SWARM_AGENTS_MANIFEST,p as SWARM_AGENT_DETAIL_KIND,v as SWARM_AGENT_DETAIL_PARAMS_SCHEMA,N as SWARM_AGENT_DETAIL_MANIFEST,b as SWARM_AGENTS_PET_KIND,w as SWARM_AGENTS_PET_PARAMS_SCHEMA,R as SWARM_AGENTS_PET_MANIFEST,I as ensureReactionTrigger};

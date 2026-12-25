@@ -32,6 +32,10 @@ path = "tests/backend_parity_test.rs"
 name = "rpc_and_listen_test"
 path = "tests/rpc_and_listen_test.rs"
 
+[[test]]
+name = "mirror_test"
+path = "tests/mirror_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true

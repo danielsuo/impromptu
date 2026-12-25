@@ -13,184 +13,36 @@ const w='cites';
 const z='produces';
 const _='working_on';
 const f='derived_from';
-const E=5*60_000;
+const E=5*60000;
 const n=80;
 const r=/^(?:#{1,6}(?:\s|$)|>|`{3}|~{3}|(?:[-*+]|\d{1,9}[.)])\s|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|.+\|$)|<html-(?:inline|widget)\b|<br\s*\/?>|!\[[^\]]*\]\([^)]+\)/i;
-function T(t){if(t.authorKind==='human'||t.attachments.length>0||t.tainted)
-return false;const e=t.body.trim();if(e.length===0||e.length>n||e.includes('\n')||e.includes('\r')){return false}
-return!r.test(e);}
+function T(t){if(t.authorKind==='human'||t.attachments.length>0||t.tainted)return false;const e=t.body.trim();if(e.length===0||e.length>n||e.includes('\n')||e.includes('\r')){return false}return!r.test(e)}
 const $=/^[0-9a-f]{64}$/i;
 const g=new Set(['doc','report','plot','dataset','snapshot','decision','runbook','note','artifact','knowledge']);
 const ee=new Set(['audit','system','lifecycle']);
-const O=(v)=>typeof v==='object'&&v!==null&&!Array.isArray(v);
-const C=(v)=>(typeof v==='string'?v.trim():'');
-const P=(v)=>(typeof v==='number'&&Number.isFinite(v)?v:null);
-const V=(v)=>v===true;
+const O=v=>typeof v==='object'&&v!==null&&!Array.isArray(v);
+const C=v=>(typeof v==='string'?v.trim():'');
+const P=v=>(typeof v==='number'&&Number.isFinite(v)?v:null);
+const V=v=>v===true;
 const x=(s,t)=>{const e=s.replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim();return e.length<=t?e:`${e.slice(0,Math.max(1,t-1)).trimEnd()}…`};
-const H=(e,v)=>{if(v&&!e.includes(v))
-e.push(v);};
-function j(h){const i=h.indexOf(':');return i>0?{prefix: h.slice(0,i),id: h.slice(i+1)}:{prefix: 'node',id: h}}
-function K(r,i,s){const e=typeof r==='string'?r.trim():'';const t=typeof i==='string'?i.trim():'';if(!e)
-return t||s;const n=/^human:/i.test(e)||o(e);if(n&&o(k(e))&&/^human:/i.test(t)){const e=k(t);if(e&&!o(e))
-return t}
-return e}
-function te(v,m){if(v.deleted)
-return null;const b=v.body;const e=new Set(v.tags.map((t)=>t.toLowerCase()));if(e.has('message')||e.has('actor')||e.has('artifact_version'))
-return null;const t=C(b['kind']).toLowerCase();const u=v.id.startsWith('kn-')||e.has('knowledge')||e.has('artifact')||e.has('aux')||g.has(t);if(!u)
-return null;const a=(g.has(t)&&t!=='knowledge'?t:e.has('report')?'report':e.has('plot')?'plot':e.has('decision')?'decision':e.has('runbook')?'runbook':e.has('note')?'note':e.has('dataset')?'dataset':e.has('snapshot')?'snapshot':e.has('artifact')?'artifact':'doc');const f=x(C(b['title']??b['name'])||I('aux',v.id),160);const l=x(C(b['summary']??b['description']),280);const c=D(K(C(b['author']),v.owner,'unknown'),m).id;const n=C(b['format']).toLowerCase();const i=C(b['mime']??b['content_type']).toLowerCase();const h=n==='plot-json'?'plot-json':n==='html'?'html':i.startsWith('image/')?'image':n==='text'||i.startsWith('text/plain')?'text':'markdown';const p=typeof b['body']==='string'?b['body']:typeof b['content']==='string'?b['content']:'';const s=C(b['blob_id']??b['blobId']??b['sha256']);const r=O(b['links'])?b['links']:null;const o=!s&&r&&Array.isArray(r['blobs'])?C(r['blobs'][0]):s;const d=Math.max(1,Math.trunc(P(b['version'])??v.version??1));return{id: v.id,uri: `aux://${v.id}`,kind: a,title: f,summary: l,author: c,version: d,format: h,body: p,...(o?{blobId: o}:{}),updatedAt: v.updated_at,tags: v.tags}}
+const H=(e,v)=>{if(v&&!e.includes(v))e.push(v)};
+function j(h){const i=h.indexOf(':');return i>0?{prefix:h.slice(0,i),id:h.slice(i+1)}:{prefix:'node',id:h}}
+function K(r,i,s){const e=typeof r==='string'?r.trim():'';const t=typeof i==='string'?i.trim():'';if(!e)return t||s;const n=/^human:/i.test(e)||o(e);if(n&&o(k(e))&&/^human:/i.test(t)){const e=k(t);if(e&&!o(e))return t}return e}
+function te(v,m){if(v.deleted)return null;const b=v.body;const e=new Set(v.tags.map(t=>t.toLowerCase()));if(e.has('message')||e.has('actor')||e.has('artifact_version'))return null;const t=C(b.kind).toLowerCase();const u=v.id.startsWith('kn-')||e.has('knowledge')||e.has('artifact')||e.has('aux')||g.has(t);if(!u)return null;const a=(g.has(t)&&t!=='knowledge'?t:e.has('report')?'report':e.has('plot')?'plot':e.has('decision')?'decision':e.has('runbook')?'runbook':e.has('note')?'note':e.has('dataset')?'dataset':e.has('snapshot')?'snapshot':e.has('artifact')?'artifact':'doc');const f=x(C(b.title??b.name)||I('aux',v.id),160);const l=x(C(b.summary??b.description),280);const c=D(K(C(b.author),v.owner,'unknown'),m).id;const n=C(b.format).toLowerCase();const i=C(b.mime??b.content_type).toLowerCase();const h=n==='plot-json'?'plot-json':n==='html'?'html':i.startsWith('image/')?'image':n==='text'||i.startsWith('text/plain')?'text':'markdown';const p=typeof b.body==='string'?b.body:typeof b.content==='string'?b.content:'';const s=C(b.blob_id??b.blobId??b.sha256);const r=O(b.links)?b.links:null;const o=!s&&r&&Array.isArray(r.blobs)?C(r.blobs[0]):s;const d=Math.max(1,Math.trunc(P(b.version)??v.version??1));return{id:v.id,uri:`aux://${v.id}`,kind:a,title:f,summary:l,author:c,version:d,format:h,body:p,...(o?{blobId:o}:{}),updatedAt:v.updated_at,tags:v.tags}}
 const i=new Set(['actor','agent','blob_ref','human','model','window','health','roadmap','project','tool','state','lock','branch','feedback','idea','onboarding_state','ui_tmux_state','ui_construction','task','goal','review','channel','artifact_version','knowledge','artifact','aux','doc','report','plot','dataset','snapshot','decision','runbook','note']);
-function ne(r){if(r.deleted)
-return false;let e=false;let n=false;for(const t of r.tags){if(t==='message')
-return true;if(t==='post')
-e=true;else if(i.has(t))
-n=true}
-return e&&!n}
+function ne(r){if(r.deleted)return false;let e=false;let n=false;for(const t of r.tags){if(t==='message')return true;if(t==='post')e=true;else if(i.has(t))n=true}return e&&!n}
 const M=1e11;
 function e(a,b){return a<b?-1:a>b?1:0}
-function q(a,b){if(a.pending!==b.pending&&a.createdAt!==b.createdAt)
-return a.createdAt-b.createdAt;if(a.explicitSeq!==null&&b.explicitSeq!==null&&a.explicitSeq!==b.explicitSeq){return a.explicitSeq-b.explicitSeq}
-if(a.explicitSeq===null||b.explicitSeq===null){if(a.createdAt!==b.createdAt)
-return a.createdAt-b.createdAt;if(a.explicitSeq!==null&&b.explicitSeq===null)
-return-1;if(a.explicitSeq===null&&b.explicitSeq!==null)
-return 1;return e(a.id,b.id);}
-return(a.seq-b.seq)||(a.createdAt-b.createdAt)||e(a.id,b.id);}
-function re(n){let e=0;let t=0;for(const d of n){if(d.explicitSeq!==null&&d.explicitSeq<M){if(d.explicitSeq>=e){e=d.explicitSeq;t=0}
-d.seq=d.explicitSeq}else{t++;d.seq=e+(1-1/(t+1));}}}
-function se(m,g,d={}){const I=new Map();const R=new Map();const U=new Map();const S=new Set();const A=new Map();const O=X(d.selfId);const e=d.outbox??[];for(const t of e){for(const e of t.ops){if('PutNode'in e&&e.PutNode.id&&(e.PutNode.tags?.includes('message')||e.PutNode.tags?.includes('post'))){A.set(e.PutNode.id,t);}}}
-let t=0;let F=false;let L=false;for(const N of m){if(N.deleted){const t=U.get(N.id);if(t===undefined||N.version>t)
-U.set(N.id,N.version);const n=R.get(N.id);if(n&&n.version<=N.version)
-R.delete(N.id);const e=I.get(N.id);if(e&&e.version<=N.version){I.delete(N.id);if(e.blobId&&I.get(`blob:${e.blobId}`)===e){I.delete(`blob:${e.blobId}`);}}
-continue}
-const c=U.get(N.id);if(c!==undefined&&N.version<=c)
-continue;if(!ne(N)){const t=te(N,O);if(t){const e=I.get(t.id);if(e&&e.version>t.version)
-continue;I.set(t.id,t);if(t.blobId&&$.test(t.blobId)&&!I.has(`blob:${t.blobId}`)){I.set(`blob:${t.blobId}`,t);}}
-continue}
-const s=R.get(N.id);if(s&&s.version>N.version)
-continue;const b=N.body;const i=N.tags.includes('feedback')&&typeof b['text']==='string'&&b['text'].trim()?b['text']:typeof b['body']==='string'&&b['body'].trim()?b['body']:typeof b['text']==='string'?b['text']:'';const h=W(b['attachments']);if(!i.trim()&&h.length===0){if(s)
-R.delete(N.id);continue}
-const y=K(C(b['author'])||C(b['from']),N.owner,'human');const o=D(y,O);const p=P(b['created_at']??b['createdAt']??b['created_ms']??b['createdMs'])??N.updated_at;const n=P(b['seq']);const seq=n??p;const u=C(b['client_op_id']??b['clientOpId']);const e=A.get(N.id);const w=e?.preconditions?.find((p)=>'NodeVersion'in p&&p.NodeVersion.id===N.id)?.NodeVersion.expected??0;const t=e!==undefined&&e.status!=='acked'&&n===null&&N.version<=w;if(!t&&u)
-S.add(u);if(!t&&n!==null&&n<M){F=true}else if(!t&&(n===null||n>=M)){L=true}
-const a=[];if(Array.isArray(b['to'])){for(const t of b['to']){const e=C(t).replace(/^@/,'');if(e)
-H(a,e.startsWith('agent:')?e.slice(6):e);}}
-for(const m of B(i))
-H(a,m);const r=[];const d=C(b['node_id']??b['nodeId']??b['about']);if(d)
-H(r,d.replace(/^node:/,''));const v=C(b['task_id']??b['taskId']);if(v)
-H(r,v.replace(/^node:/,''));if(Array.isArray(b['about'])){for(const x of b['about']){const e=C(x).replace(/^node:/,'');if(e)
-H(r,e);}}
-const f=[];if(Array.isArray(b['cites'])){for(const x of b['cites']){const e=C(x).replace(/^(?:node:|aux:\/\/|artifact:\/\/)/,'');if(e)
-H(f,e);}}
-for(const r of Y(i))
-H(f,r.id);const k=C(b['parent_id']??b['parentId']).replace(/^node:/,'');const x=C(b['thread_id']??b['threadId']).replace(/^node:/,'');const l=C(b['reply_to']??b['replyTo']??b['parent_id']??b['parentId']??b['thread_id']??b['threadId']).replace(/^node:/,'');const j=V(b['streaming']);const q=V(b['edited'])||P(b['edited_at'])!==null;const m=t&&(e.status==='failed'||e.status==='conflict');const g=t&&!m;const z=m?'failed':g?'sending':j?'streaming':q?'edited':'sent';const E=o.kind==='system'||V(b['audit'])||C(b['kind'])==='audit'||N.tags.some((t)=>ee.has(t));const T=Array.isArray(b['tags'])?(()=>{const n=[...N.tags];for(const t of b['tags']){const e=C(t).trim().toLowerCase();if(e&&!n.includes(e))
-n.push(e);}
-return n})():N.tags;R.set(N.id,{id: N.id,seq,explicitSeq: n,isOptimisticOnly: t,author: o.id,authorKind: o.kind,avatar: C(b['avatar']),body: i,createdAt: p,updatedAt: N.updated_at,version: N.version,tags: T,channel: C(b['channel']),sourceView: G(N.tags),replyTo: l&&l!==N.id?l:null,threadRef: x,parentRef: k,mentions: a,about: r,cites: f,attachments: h,status: z,pending: g,pendingStatus: t?e?.status:undefined,clientOpId: e?.clientOpId??u,errorMessage: t?(e?.error?.message??e?.conflict?.reason??''):'',tainted: V(b['tainted'])||N.tags.includes('tainted'),isAudit: E});}
-for(const m of e){if(m.status==='acked'||S.has(m.clientOpId))
-continue;for(const v of m.ops){if(!('PutNode'in v))
-continue;const e=v.PutNode;if(!e.tags?.includes('message')&&!e.tags?.includes('post'))
-continue;const r=e.id??`pending-${m.clientOpId}`;const i=C(e.body['client_op_id']??e.body['clientOpId'])||m.clientOpId;if(S.has(i)){const e=R.get(r);if(e&&(e.pending||e.status==='failed'))
-R.delete(r);continue}
-if(R.has(r)||U.has(r))
-continue;const s=typeof e.body['body']==='string'?e.body['body']:typeof e.body['text']==='string'?e.body['text']:'';const o=W(e.body['attachments']);if(!s.trim()&&o.length===0)
-continue;const u=D(C(e.body['author'])||O,O);const t=P(e.body['created_at']??e.body['createdAt'])??m.createdAt;const h=C(e.body['parent_id']??e.body['parentId']).replace(/^node:/,'');const p=C(e.body['thread_id']??e.body['threadId']).replace(/^node:/,'');const n=C(e.body['reply_to']??e.body['replyTo']??e.body['thread_id']??e.body['threadId']).replace(/^node:/,'');const a=m.status==='failed'||m.status==='conflict';const f=[];const l=[];const c=[];for(const n of m.ops){if(!('PutEdge'in n)||n.PutEdge.src!==r)
-continue;const t=n.PutEdge.kind;const e=j(n.PutEdge.dst);if(t===y)
-H(f,e.prefix==='role'?`role:${e.id}`:e.id);else if(t===b)
-H(l,e.id);else if(t===w||t===z)
-H(c,e.id);}
-const d=Array.isArray(e.body['tags'])?(()=>{const n=[...e.tags];for(const t of e.body['tags']){const e=C(t).trim().toLowerCase();if(e&&!n.includes(e))
-n.push(e);}
-return n})():e.tags;R.set(r,{id: r,seq: t,explicitSeq: null,isOptimisticOnly: true,author: u.id,authorKind: u.kind,avatar: C(e.body['avatar']),body: s,createdAt: t,updatedAt: t,version: 0,tags: d,channel: C(e.body['channel']),sourceView: G(e.tags),replyTo: n&&n!==r?n:null,threadRef: p,parentRef: h,mentions: f,about: l,cites: c,attachments: o,status: a?'failed':'sending',pending: !a,pendingStatus: m.status,clientOpId: i,errorMessage: m.error?.message??m.conflict?.reason??'',tainted: false,isAudit: false});}}
-if(S.size>0){for(const[e,d]of R){if((d.pending||d.status==='failed')&&d.clientOpId&&S.has(d.clientOpId)){R.delete(e);}}}
-const i=new Map();for(const r of g){const k=r.kind;const d=R.get(r.src);if(d){const t=j(r.dst);if(k===Q||k===Z){if(t.id&&t.id!==d.id)
-d.replyTo=t.id}else if(k===y){H(d.mentions,t.prefix==='role'||t.prefix==='human'?`${t.prefix}:${t.id}`:t.id);}else if(k===b){H(d.about,t.id);if(t.prefix==='agent'){const e=i.get(t.id)??[];H(e,d.id);i.set(t.id,e);}}else if(k===w||k===z){H(d.cites,t.id);}
-continue}
-if(k===_&&r.src.startsWith('agent:')){const e=r.src.slice(6);const n=j(r.dst);const t=i.get(e)??[];H(t,n.id);i.set(e,t);}}
-const r=new Map();const v=(d)=>{if(!d.replyTo)
-return null;const e=r.get(d.id);if(e!==undefined)
-return e;let t=d.replyTo;let n=0;while(n++<32){const e=R.get(t);if(!e||!e.replyTo||e.replyTo===d.id||e.replyTo===t)
-break;t=e.replyTo}
-r.set(d.id,t);return t};const o=new Map();const n=[];for(const d of R.values()){const t=v(d);if(t){let e=o.get(t);if(!e){e=[];o.set(t,e);}
-e.push(d);}else{n.push(d);}}
-n.sort(q);for(const e of o.values())
-e.sort(q);if(F&&(L||e.length>0)){const e=[...R.values()].sort(q);re(e);}
-for(const d of R.values()){if(!d.isOptimisticOnly&&d.seq>t)
-t=d.seq}
-const u=d.replySummaries;const a=(d,o,s)=>{const t=s?.length??0;const e=o===null?u?.get(d.id):undefined;let r=t;let i=e?.lastReplyAt??null;const n=[];if(e&&e.count>0){for(const t of e.authors){if(n.length>=3)
-break;const e=D(t,O).id;if(e&&!n.includes(e))
-n.push(e);}
-let i=0;if(s&&t>0){const t=e.lastReplyAt;const n=e.lastReplyId;for(const r of s){if(r.isOptimisticOnly){i+=1}else if(t!==null&&r.id!==n){const e=r.version===1&&r.updatedAt>0?r.updatedAt:r.createdAt;if(e>t||(e===t&&n!==undefined&&r.id>n))
-i+=1}}}
-r=Math.max(t,e.count+i);}
-if(s&&t>0){for(const r of s){if(i===null||r.createdAt>i)
-i=r.createdAt;if(n.length<3&&!n.includes(r.author))
-n.push(r.author);}}
-return{id: d.id,shortId: J(d.id),seq: d.seq,author: d.author,authorKind: d.authorKind,...(d.avatar?{avatar: d.avatar}:{}),body: d.body,createdAt: d.createdAt,updatedAt: d.updatedAt,version: d.version,tags: d.tags,...(d.channel?{channel: d.channel}:{}),...(d.sourceView?{sourceView: d.sourceView}:{}),replyTo: d.replyTo,rootId: o,mentions: d.mentions,about: d.about.length===0?d.about:d.about.filter((e)=>(e!==d.id&&e!==d.replyTo&&e!==o&&e!==d.threadRef&&e!==d.parentRef&&!R.has(e))),cites: d.cites,attachments: d.attachments,replyCount: r,replyAuthors: n,lastReplyAt: i,status: d.status,pending: d.pending,...(d.pendingStatus?{pendingStatus: d.pendingStatus}:{}),...(d.clientOpId?{clientOpId: d.clientOpId}:{}),...(d.errorMessage?{errorMessage: d.errorMessage}:{}),tainted: d.tainted,isAudit: d.isAudit}};const s=new Map();const l=new Array(n.length);for(let i=0;i<n.length;i++){const t=n[i];const e=a(t,null,o.get(t.id));l[i]=e;s.set(e.id,e);}
-const c=new Map();for(const[r,n]of o){const t=new Array(n.length);for(let i=0;i<n.length;i++){const e=a(n[i],r,undefined);t[i]=e;s.set(e.id,e);}
-c.set(r,t);}
-const f=new Map();const h=(e,t,n)=>{if(!e||e.startsWith('role:'))
-return;let a=f.get(e);if(!a){a={last: null,recent: [],linked: i.get(e)?.slice()??[]};f.set(e,a);}
-if(n||!a.last||t.createdAt>=a.last.createdAt){if(!a.last||t.createdAt>=a.last.createdAt)
-a.last=t}
-a.recent.push(t.id);for(const e of t.about)
-H(a.linked,e);};for(const t of s.values()){if(t.isAudit)
-continue;if(t.authorKind==='agent')
-h(t.author,t,true);for(const e of t.about){if(f.has(e)||i.has(e))
-h(e,t,false);}}
-const p=new Map();for(const[r,a]of f){const t=a.recent.slice().sort((x,y)=>(s.get(y).createdAt-s.get(x).createdAt)).slice(0,5);const e=a.last;const n=e?(e.rootId??(e.replyCount>0?e.id:null)):null;p.set(r,{agentId: r,lastMessageId: e?.id??null,lastThreadId: n,lastMessageAt: e?.createdAt??null,lastPreview: e?x(e.body.replace(/<html-(?:inline|widget)[\s\S]*?<\/html-(?:inline|widget)>/gi,'[widget]'),80):'',recentMessageIds: t,linkedNodeIds: a.linked});}
-return{messagesById: s,omniMessages: l,repliesByRoot: c,knowledgeById: I,agentActivityById: p,headSeq: t,...(u&&u.size>0?{replySummaries: u}:{})}}
-function oe(r,i){if(r.about.length===0)
-return[];const n=[];for(const t of r.about){const e=t.trim().replace(/^node:/i,'');if(!e||e===r.id||e===r.replyTo||e===r.rootId)
-continue;if(s.test(e)&&!i?.has(e))
-continue;if(r.body.includes(`about:${e}`)||n.includes(e))
-continue;n.push(e);}
-return n}
-function a(i,r){if(r.startsWith('@')){const e=r.slice(1);if(!e)
-return true;return i.author.toLowerCase()===e||i.author.toLowerCase().includes(e)||i.mentions.some((m)=>m.toLowerCase()===e||m.toLowerCase().includes(e));}
-if(r.startsWith('from:')){const e=r.slice(5);return!e||i.author.toLowerCase().includes(e);}
-if(r.startsWith('about:')){const e=r.slice(6);return!e||i.about.some((a)=>a.toLowerCase()===e||a.toLowerCase().includes(e));}
-if(r.startsWith('cites:')||r.startsWith('aux:')||r.startsWith('artifact:')){const t=r.startsWith('cites:')?r.slice(6):r.startsWith('artifact:')?r.slice(9):r.slice(4);const e=t.replace(/^(?:(?:aux|artifact):)?\/\//,'');return!e||i.cites.some((c)=>c.toLowerCase().includes(e))||i.body.toLowerCase().includes(e);}
-if(r.startsWith('tag:')||r.startsWith('#')){const n=r.startsWith('tag:')?r.slice(4):r.slice(1);if(!n)
-return true;if(n.startsWith(d)){const e=n.slice(d.length);return t(e)&&i.sourceView===e}
-return i.tags.some((t)=>{const e=t.toLowerCase();return!e.startsWith(d)&&(e===n||e.includes(n));});}
-return i.body.toLowerCase().includes(r)||i.author.toLowerCase().includes(r)||i.id.toLowerCase()===r||i.about.some((a)=>a.toLowerCase().includes(r))||i.cites.some((c)=>c.toLowerCase().includes(r))||i.mentions.some((m)=>m.toLowerCase().includes(r))||i.tags.some((t)=>{const e=t.toLowerCase();return t!=='message'&&!e.startsWith(d)&&e.includes(r);});}
-function ue(t,n,u,o){const q=n.trim().toLowerCase();if(!q)
-return t;const e=q.split(/\s+/).filter(Boolean);if(e.length===0)
-return t;const s=Boolean(o?.isWorking)&&e.includes('is:working');const i=s?e.filter((t)=>t!=='is:working'):e;const r=[];for(const n of t){if(s&&!o.isWorking(n))
-continue;if(i.length===0){r.push(n);continue}
-const t=i.every((t)=>a(n,t));if(t){r.push(n);continue}
-const e=u?.get(n.id);if(e&&e.some((r)=>i.every((t)=>a(r,t)))){r.push(n);}}
-return r}
-function ie(w,s={}){const n=w.length;if(n===0)
-return{rows: [],unreadAfterKey: null,unreadCount: 0,unreadMentionCount: 0};const e=typeof s.unreadWatermarkSeq==='number'&&Number.isFinite(s.unreadWatermarkSeq)?s.unreadWatermarkSeq:null;const h=k(s.selfId??'')||'user';const g=s.groupWindowMs??E;const y=s.expandedAuditKeys;const r=new Date().getTimezoneOffset()*60_000;const b=(e)=>Math.floor((e-r)/86_400_000);const f=[];let l=null;let c=false;let a=0;let p=0;let u=null;let d=0;let v=false;const t=s.isUnread??null;const m=(m)=>t?t(m):(e!==null&&!m.pending&&m.status!=='failed'&&m.author.toLowerCase()!==h&&m.seq>e);for(let i=0;i<n;i++){const s=w[i];const o=m(s);if(s.isAudit){let j=i+1;while(j<n&&w[j].isAudit){if(m(w[j])!==o)
-break;j++}
-if(j-i>=2){const t=w.slice(i,j);const e=`audit:${s.id}`;const n=y?.has(e)===true;f.push({kind: 'audit-cluster',key: e,messages: t,expanded: n});if(n){for(const e of t)
-f.push({kind: 'audit',key: e.id,message: e});}
-const r=n?t[t.length-1].id:e;if(!o){c=true;if(a===0)
-l=r}else a+=t.length;u=null;i=j-1;continue}
-f.push({kind: 'audit',key: s.id,message: s});if(!o){c=true;if(a===0)
-l=s.id}else a++;u=null;continue}
-if(o){a++;if(h&&s.mentions.some((m)=>S(m,h)))
-p++}else{c=true;if(a===0)
-l=s.id}
-const e=b(s.createdAt);const t=v&&o;const r=u!==null&&!t&&u.author===s.author&&u.authorKind===s.authorKind&&u.replyCount===0&&u.status!=='failed'&&s.status!=='failed'&&e===d&&s.createdAt>=u.createdAt&&s.createdAt-u.createdAt<=g&&T(u)&&T(s);f.push({kind: 'message',key: s.id,message: s,compact: r});u=s;d=e;v=!o}
-const i=(t!==null||e!==null)&&c&&a>0?l:null;return{rows: f,unreadAfterKey: i,unreadCount: a,unreadMentionCount: p}}
-function ae(n,r,s=E,i){const e=[{kind: 'message',key: `root:${n.id}`,message: n,compact: false,isRoot: true},{kind: 'replies-divider',key: `divider:${n.id}`,count: r.length}];const t=ie(r,{groupWindowMs: s,...(i?{expandedAuditKeys: i}:{})});for(const r of t.rows)
-e.push(r);return e}
-function fe(p){const r=B(p.text);const u=Y(p.text);const e=p.replyTo?.trim()||null;const c=R(p.author);const s=m(p.sourceView);const o=[];for(const t of p.tags??[]){const e=t.trim().toLowerCase();if(e&&e!=='message'&&!e.startsWith(d)&&!o.includes(e))
-o.push(e);}
-const i=[];for(const t of p.about??[]){const e=t.trim().replace(/^node:/,'');if(e&&!i.includes(e))
-i.push(e);}
-const f=(p.attachments??[]).map((a)=>({blobId: a.blobId,name: a.name,mime: a.mime,...(typeof a.size==='number'?{size: a.size}:{}),...(typeof a.width==='number'?{width: a.width}:{}),...(typeof a.height==='number'?{height: a.height}:{})}));const a=p.channel?.trim().toLowerCase()??'';const t=a.startsWith('channel:')?a.slice(8).trim():a.replace(/^#/,'').trim();const h={body: p.text,author: c,created_at: p.createdAt,client_op_id: p.clientOpId,...(t&&t!=='main'?{channel: t}:{}),...(r.length>0?{to: [...r]}:{}),...(e?{thread_id: e,reply_to: e}:{}),...(i.length>0?{about: [...i]}:{}),...(u.length>0?{cites: u.map((r)=>r.id)}:{}),...(o.length>0?{tags: [...o]}:{}),...(f.length>0?{attachments: f}:{})};const l=t&&t!=='main'?['message',`channel:${t}`]:['message'];if(s)
-l.push(`${d}${s}`);const n=[{PutNode: {id: p.id,tags: l,body: h}}];if(e){n.push(N(p.id,e));}
-for(const m of r){const e=m.toLowerCase();const t=e.startsWith('role:')?`role:${e.slice(5)}`:p.knownRoles?.has(e)?`role:${e}`:`agent:${m}`;n.push(v(p.id,t,y));}
-for(const e of u){n.push(v(p.id,`node:${e.id}`,w));}
-for(const e of i){n.push(v(p.id,`node:${e}`,b));}
-n.push({EmitEvent: {kind: 'message',target: e??p.id,payload: {message_id: p.id,client_op_id: p.clientOpId,...(e?{reply_to: e}:{}),...(s?{source_view: s}:{}),...(r.length>0?{to: [...r]}:{})}}});return n}
-function le(s){const t=s.toLowerCase();if(!t.includes('](aux://')&&!t.includes('](artifact://'))
-return s;const r=u(s);const i=/\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;let n='';let e=0;let m;while((m=i.exec(r))!==null){n+=`${s.slice(e,m.index)}${m[2].toLowerCase()}://${m[3]}`;e=m.index+m[0].length}
-return e===0?s:`${n}${s.slice(e)}`}
-function l(e,t){const v=e[t];if(typeof v==='string')
-return v.trim();if(Array.isArray(v)){for(let i=v.length-1;i>=0;i--){const e=v[i];if(typeof e==='string'&&e.trim())
-return e.trim();}}
-return''}
-function ce(u,f,a){if(!u)
-return'';const e=(f??'').trim().toLowerCase();const o=a?.preferReviewer??(e==='in_review'||e==='review');const t=l(u,'dispatched_reviewer')||l(u,'dispatched_reviewers');const n=l(u,'dispatched_worker')||l(u,'dispatched_workers')||l(u,'dispatched_agent')||l(u,'dispatched_pm');const r=l(u,'assignee');const i=l(u,'owner');const s=o?[t,n,r,i]:[n,r,i,...(a?.preferReviewer===false?[]:[t])];return s.find((c)=>!h(c))??s.find(Boolean)??''}
+function q(a,b){if(a.pending!==b.pending&&a.createdAt!==b.createdAt)return a.createdAt-b.createdAt;if(a.explicitSeq!==null&&b.explicitSeq!==null&&a.explicitSeq!==b.explicitSeq){return a.explicitSeq-b.explicitSeq}if(a.explicitSeq===null||b.explicitSeq===null){if(a.createdAt!==b.createdAt)return a.createdAt-b.createdAt;if(a.explicitSeq!==null&&b.explicitSeq===null)return-1;if(a.explicitSeq===null&&b.explicitSeq!==null)return 1;return e(a.id,b.id)}return(a.seq-b.seq)||(a.createdAt-b.createdAt)||e(a.id,b.id)}
+function re(n){let e=0;let t=0;for(const d of n){if(d.explicitSeq!==null&&d.explicitSeq<M){if(d.explicitSeq>=e){e=d.explicitSeq;t=0}d.seq=d.explicitSeq}else{t++;d.seq=e+(1-1/(t+1))}}}
+function se(m,g,d={}){const I=new Map();const R=new Map();const U=new Map();const S=new Set();const A=new Map();const O=X(d.selfId);const e=d.outbox??[];for(const t of e){for(const e of t.ops){if('PutNode'in e&&e.PutNode.id&&(e.PutNode.tags?.includes('message')||e.PutNode.tags?.includes('post'))){A.set(e.PutNode.id,t)}}}let t=0;let F=false;let L=false;for(const N of m){if(N.deleted){const t=U.get(N.id);if(t===undefined||N.version>t)U.set(N.id,N.version);const n=R.get(N.id);if(n&&n.version<=N.version)R.delete(N.id);const e=I.get(N.id);if(e&&e.version<=N.version){I.delete(N.id);if(e.blobId&&I.get(`blob:${e.blobId}`)===e){I.delete(`blob:${e.blobId}`)}}continue}const c=U.get(N.id);if(c!==undefined&&N.version<=c)continue;if(!ne(N)){const t=te(N,O);if(t){const e=I.get(t.id);if(e&&e.version>t.version)continue;I.set(t.id,t);if(t.blobId&&$.test(t.blobId)&&!I.has(`blob:${t.blobId}`)){I.set(`blob:${t.blobId}`,t)}}continue}const s=R.get(N.id);if(s&&s.version>N.version)continue;const b=N.body;const i=N.tags.includes('feedback')&&typeof b.text==='string'&&b.text.trim()?b.text:typeof b.body==='string'&&b.body.trim()?b.body:typeof b.text==='string'?b.text:'';const h=W(b.attachments);if(!i.trim()&&h.length===0){if(s)R.delete(N.id);continue}const y=K(C(b.author)||C(b.from),N.owner,'human');const o=D(y,O);const p=P(b.created_at??b.createdAt??b.created_ms??b.createdMs)??N.updated_at;const n=P(b.seq);const seq=n??p;const u=C(b.client_op_id??b.clientOpId);const e=A.get(N.id);const w=e?.preconditions?.find(p=>'NodeVersion'in p&&p.NodeVersion.id===N.id)?.NodeVersion.expected??0;const t=e!==undefined&&e.status!=='acked'&&n===null&&N.version<=w;if(!t&&u)S.add(u);if(!t&&n!==null&&n<M){F=true}else if(!t&&(n===null||n>=M)){L=true}const a=[];if(Array.isArray(b.to)){for(const t of b.to){const e=C(t).replace(/^@/,'');if(e)H(a,e.startsWith('agent:')?e.slice(6):e)}}for(const m of B(i))H(a,m);const r=[];const d=C(b.node_id??b.nodeId??b.about);if(d)H(r,d.replace(/^node:/,''));const v=C(b.task_id??b.taskId);if(v)H(r,v.replace(/^node:/,''));if(Array.isArray(b.about)){for(const x of b.about){const e=C(x).replace(/^node:/,'');if(e)H(r,e)}}const f=[];if(Array.isArray(b.cites)){for(const x of b.cites){const e=C(x).replace(/^(?:node:|aux:\/\/|artifact:\/\/)/,'');if(e)H(f,e)}}for(const r of Y(i))H(f,r.id);const k=C(b.parent_id??b.parentId).replace(/^node:/,'');const x=C(b.thread_id??b.threadId).replace(/^node:/,'');const l=C(b.reply_to??b.replyTo??b.parent_id??b.parentId??b.thread_id??b.threadId).replace(/^node:/,'');const j=V(b.streaming);const q=V(b.edited)||P(b.edited_at)!==null;const m=t&&(e.status==='failed'||e.status==='conflict');const g=t&&!m;const z=m?'failed':g?'sending':j?'streaming':q?'edited':'sent';const E=o.kind==='system'||V(b.audit)||C(b.kind)==='audit'||N.tags.some(t=>ee.has(t));const T=Array.isArray(b.tags)?(()=>{const n=[...N.tags];for(const t of b.tags){const e=C(t).trim().toLowerCase();if(e&&!n.includes(e))n.push(e)}return n})():N.tags;R.set(N.id,{id:N.id,seq,explicitSeq:n,isOptimisticOnly:t,author:o.id,authorKind:o.kind,avatar:C(b.avatar),body:i,createdAt:p,updatedAt:N.updated_at,version:N.version,tags:T,channel:C(b.channel),sourceView:G(N.tags),replyTo:l&&l!==N.id?l:null,threadRef:x,parentRef:k,mentions:a,about:r,cites:f,attachments:h,status:z,pending:g,pendingStatus:t?e?.status:undefined,clientOpId:e?.clientOpId??u,errorMessage:t?(e?.error?.message??e?.conflict?.reason??''):'',tainted:V(b.tainted)||N.tags.includes('tainted'),isAudit:E})}for(const m of e){if(m.status==='acked'||S.has(m.clientOpId))continue;for(const v of m.ops){if(!('PutNode'in v))continue;const e=v.PutNode;if(!e.tags?.includes('message')&&!e.tags?.includes('post'))continue;const r=e.id??`pending-${m.clientOpId}`;const i=C(e.body.client_op_id??e.body.clientOpId)||m.clientOpId;if(S.has(i)){const e=R.get(r);if(e&&(e.pending||e.status==='failed'))R.delete(r);continue}if(R.has(r)||U.has(r))continue;const s=typeof e.body.body==='string'?e.body.body:typeof e.body.text==='string'?e.body.text:'';const o=W(e.body.attachments);if(!s.trim()&&o.length===0)continue;const u=D(C(e.body.author)||O,O);const t=P(e.body.created_at??e.body.createdAt)??m.createdAt;const h=C(e.body.parent_id??e.body.parentId).replace(/^node:/,'');const p=C(e.body.thread_id??e.body.threadId).replace(/^node:/,'');const n=C(e.body.reply_to??e.body.replyTo??e.body.thread_id??e.body.threadId).replace(/^node:/,'');const a=m.status==='failed'||m.status==='conflict';const f=[];const l=[];const c=[];for(const n of m.ops){if(!('PutEdge'in n)||n.PutEdge.src!==r)continue;const t=n.PutEdge.kind;const e=j(n.PutEdge.dst);if(t===y)H(f,e.prefix==='role'?`role:${e.id}`:e.id);else if(t===b)H(l,e.id);else if(t===w||t===z)H(c,e.id)}const d=Array.isArray(e.body.tags)?(()=>{const n=[...e.tags];for(const t of e.body.tags){const e=C(t).trim().toLowerCase();if(e&&!n.includes(e))n.push(e)}return n})():e.tags;R.set(r,{id:r,seq:t,explicitSeq:null,isOptimisticOnly:true,author:u.id,authorKind:u.kind,avatar:C(e.body.avatar),body:s,createdAt:t,updatedAt:t,version:0,tags:d,channel:C(e.body.channel),sourceView:G(e.tags),replyTo:n&&n!==r?n:null,threadRef:p,parentRef:h,mentions:f,about:l,cites:c,attachments:o,status:a?'failed':'sending',pending:!a,pendingStatus:m.status,clientOpId:i,errorMessage:m.error?.message??m.conflict?.reason??'',tainted:false,isAudit:false})}}if(S.size>0){for(const[e,d]of R){if((d.pending||d.status==='failed')&&d.clientOpId&&S.has(d.clientOpId)){R.delete(e)}}}const i=new Map();for(const r of g){const k=r.kind;const d=R.get(r.src);if(d){const t=j(r.dst);if(k===Q||k===Z){if(t.id&&t.id!==d.id)d.replyTo=t.id}else if(k===y){H(d.mentions,t.prefix==='role'||t.prefix==='human'?`${t.prefix}:${t.id}`:t.id)}else if(k===b){H(d.about,t.id);if(t.prefix==='agent'){const e=i.get(t.id)??[];H(e,d.id);i.set(t.id,e)}}else if(k===w||k===z){H(d.cites,t.id)}continue}if(k===_&&r.src.startsWith('agent:')){const e=r.src.slice(6);const n=j(r.dst);const t=i.get(e)??[];H(t,n.id);i.set(e,t)}}const r=new Map();const v=d=>{if(!d.replyTo)return null;const e=r.get(d.id);if(e!==undefined)return e;let t=d.replyTo;let n=0;while(n++<32){const e=R.get(t);if(!e||!e.replyTo||e.replyTo===d.id||e.replyTo===t)break;t=e.replyTo}r.set(d.id,t);return t};const o=new Map();const n=[];for(const d of R.values()){const t=v(d);if(t){let e=o.get(t);if(!e){e=[];o.set(t,e)}e.push(d)}else{n.push(d)}}n.sort(q);for(const e of o.values())e.sort(q);if(F&&(L||e.length>0)){const e=[...R.values()].sort(q);re(e)}for(const d of R.values()){if(!d.isOptimisticOnly&&d.seq>t)t=d.seq}const u=d.replySummaries;const a=(d,o,s)=>{const t=s?.length??0;const e=o===null?u?.get(d.id):undefined;let r=t;let i=e?.lastReplyAt??null;const n=[];if(e&&e.count>0){for(const t of e.authors){if(n.length>=3)break;const e=D(t,O).id;if(e&&!n.includes(e))n.push(e)}let i=0;if(s&&t>0){const t=e.lastReplyAt;const n=e.lastReplyId;for(const r of s){if(r.isOptimisticOnly){i+=1}else if(t!==null&&r.id!==n){const e=r.version===1&&r.updatedAt>0?r.updatedAt:r.createdAt;if(e>t||(e===t&&n!==undefined&&r.id>n))i+=1}}}r=Math.max(t,e.count+i)}if(s&&t>0){for(const r of s){if(i===null||r.createdAt>i)i=r.createdAt;if(n.length<3&&!n.includes(r.author))n.push(r.author)}}return{id:d.id,shortId:J(d.id),seq:d.seq,author:d.author,authorKind:d.authorKind,...(d.avatar?{avatar:d.avatar}:{}),body:d.body,createdAt:d.createdAt,updatedAt:d.updatedAt,version:d.version,tags:d.tags,...(d.channel?{channel:d.channel}:{}),...(d.sourceView?{sourceView:d.sourceView}:{}),replyTo:d.replyTo,rootId:o,mentions:d.mentions,about:d.about.length===0?d.about:d.about.filter(e=>(e!==d.id&&e!==d.replyTo&&e!==o&&e!==d.threadRef&&e!==d.parentRef&&!R.has(e))),cites:d.cites,attachments:d.attachments,replyCount:r,replyAuthors:n,lastReplyAt:i,status:d.status,pending:d.pending,...(d.pendingStatus?{pendingStatus:d.pendingStatus}:{}),...(d.clientOpId?{clientOpId:d.clientOpId}:{}),...(d.errorMessage?{errorMessage:d.errorMessage}:{}),tainted:d.tainted,isAudit:d.isAudit}};const s=new Map();const l=new Array(n.length);for(let i=0;i<n.length;i++){const t=n[i];const e=a(t,null,o.get(t.id));l[i]=e;s.set(e.id,e)}const c=new Map();for(const[r,n]of o){const t=new Array(n.length);for(let i=0;i<n.length;i++){const e=a(n[i],r,undefined);t[i]=e;s.set(e.id,e)}c.set(r,t)}const f=new Map();const h=(e,t,n)=>{if(!e||e.startsWith('role:'))return;let a=f.get(e);if(!a){a={last:null,recent:[],linked:i.get(e)?.slice()??[]};f.set(e,a)}if(n||!a.last||t.createdAt>=a.last.createdAt){if(!a.last||t.createdAt>=a.last.createdAt)a.last=t}a.recent.push(t.id);for(const e of t.about)H(a.linked,e)};for(const t of s.values()){if(t.isAudit)continue;if(t.authorKind==='agent')h(t.author,t,true);for(const e of t.about){if(f.has(e)||i.has(e))h(e,t,false)}}const p=new Map();for(const[r,a]of f){const t=a.recent.slice().sort((x,y)=>(s.get(y).createdAt-s.get(x).createdAt)).slice(0,5);const e=a.last;const n=e?(e.rootId??(e.replyCount>0?e.id:null)):null;p.set(r,{agentId:r,lastMessageId:e?.id??null,lastThreadId:n,lastMessageAt:e?.createdAt??null,lastPreview:e?x(e.body.replace(/<html-(?:inline|widget)[\s\S]*?<\/html-(?:inline|widget)>/gi,'[widget]'),80):'',recentMessageIds:t,linkedNodeIds:a.linked})}return{messagesById:s,omniMessages:l,repliesByRoot:c,knowledgeById:I,agentActivityById:p,headSeq:t,...(u&&u.size>0?{replySummaries:u}:{})}}
+function oe(r,i){if(r.about.length===0)return[];const n=[];for(const t of r.about){const e=t.trim().replace(/^node:/i,'');if(!e||e===r.id||e===r.replyTo||e===r.rootId)continue;if(s.test(e)&&!i?.has(e))continue;if(r.body.includes(`about:${e}`)||n.includes(e))continue;n.push(e)}return n}
+function a(i,r){if(r.startsWith('@')){const e=r.slice(1);if(!e)return true;return i.author.toLowerCase()===e||i.author.toLowerCase().includes(e)||i.mentions.some(m=>m.toLowerCase()===e||m.toLowerCase().includes(e))}if(r.startsWith('from:')){const e=r.slice(5);return!e||i.author.toLowerCase().includes(e)}if(r.startsWith('about:')){const e=r.slice(6);return!e||i.about.some(a=>a.toLowerCase()===e||a.toLowerCase().includes(e))}if(r.startsWith('cites:')||r.startsWith('aux:')||r.startsWith('artifact:')){const t=r.startsWith('cites:')?r.slice(6):r.startsWith('artifact:')?r.slice(9):r.slice(4);const e=t.replace(/^(?:(?:aux|artifact):)?\/\//,'');return!e||i.cites.some(c=>c.toLowerCase().includes(e))||i.body.toLowerCase().includes(e)}if(r.startsWith('tag:')||r.startsWith('#')){const n=r.startsWith('tag:')?r.slice(4):r.slice(1);if(!n)return true;if(n.startsWith(d)){const e=n.slice(d.length);return t(e)&&i.sourceView===e}return i.tags.some(t=>{const e=t.toLowerCase();return!e.startsWith(d)&&(e===n||e.includes(n))})}return i.body.toLowerCase().includes(r)||i.author.toLowerCase().includes(r)||i.id.toLowerCase()===r||i.about.some(a=>a.toLowerCase().includes(r))||i.cites.some(c=>c.toLowerCase().includes(r))||i.mentions.some(m=>m.toLowerCase().includes(r))||i.tags.some(t=>{const e=t.toLowerCase();return t!=='message'&&!e.startsWith(d)&&e.includes(r)})}
+function ue(t,n,u,o){const q=n.trim().toLowerCase();if(!q)return t;const e=q.split(/\s+/).filter(Boolean);if(e.length===0)return t;const s=Boolean(o?.isWorking)&&e.includes('is:working');const i=s?e.filter(t=>t!=='is:working'):e;const r=[];for(const n of t){if(s&&!o.isWorking(n))continue;if(i.length===0){r.push(n);continue}const t=i.every(t=>a(n,t));if(t){r.push(n);continue}const e=u?.get(n.id);if(e&&e.some(r=>i.every(t=>a(r,t)))){r.push(n)}}return r}
+function ie(w,s={}){const n=w.length;if(n===0)return{rows:[],unreadAfterKey:null,unreadCount:0,unreadMentionCount:0};const e=typeof s.unreadWatermarkSeq==='number'&&Number.isFinite(s.unreadWatermarkSeq)?s.unreadWatermarkSeq:null;const h=k(s.selfId??'')||'user';const g=s.groupWindowMs??E;const y=s.expandedAuditKeys;const r=new Date().getTimezoneOffset()*60000;const b=e=>Math.floor((e-r)/86400000);const f=[];let l=null;let c=false;let a=0;let p=0;let u=null;let d=0;let v=false;const t=s.isUnread??null;const m=m=>t?t(m):(e!==null&&!m.pending&&m.status!=='failed'&&m.author.toLowerCase()!==h&&m.seq>e);for(let i=0;i<n;i++){const s=w[i];const o=m(s);if(s.isAudit){let j=i+1;while(j<n&&w[j].isAudit){if(m(w[j])!==o)break;j++}if(j-i>=2){const t=w.slice(i,j);const e=`audit:${s.id}`;const n=y?.has(e)===true;f.push({kind:'audit-cluster',key:e,messages:t,expanded:n});if(n){for(const e of t)f.push({kind:'audit',key:e.id,message:e})}const r=n?t[t.length-1].id:e;if(!o){c=true;if(a===0)l=r}else a+=t.length;u=null;i=j-1;continue}f.push({kind:'audit',key:s.id,message:s});if(!o){c=true;if(a===0)l=s.id}else a++;u=null;continue}if(o){a++;if(h&&s.mentions.some(m=>S(m,h)))p++}else{c=true;if(a===0)l=s.id}const e=b(s.createdAt);const t=v&&o;const r=u!==null&&!t&&u.author===s.author&&u.authorKind===s.authorKind&&u.replyCount===0&&u.status!=='failed'&&s.status!=='failed'&&e===d&&s.createdAt>=u.createdAt&&s.createdAt-u.createdAt<=g&&T(u)&&T(s);f.push({kind:'message',key:s.id,message:s,compact:r});u=s;d=e;v=!o}const i=(t!==null||e!==null)&&c&&a>0?l:null;return{rows:f,unreadAfterKey:i,unreadCount:a,unreadMentionCount:p}}
+function ae(n,r,s=E,i){const e=[{kind:'message',key:`root:${n.id}`,message:n,compact:false,isRoot:true},{kind:'replies-divider',key:`divider:${n.id}`,count:r.length}];const t=ie(r,{groupWindowMs:s,...(i?{expandedAuditKeys:i}:{})});for(const r of t.rows)e.push(r);return e}
+function fe(p){const r=B(p.text);const u=Y(p.text);const e=p.replyTo?.trim()||null;const c=R(p.author);const s=m(p.sourceView);const o=[];for(const t of p.tags??[]){const e=t.trim().toLowerCase();if(e&&e!=='message'&&!e.startsWith(d)&&!o.includes(e))o.push(e)}const i=[];for(const t of p.about??[]){const e=t.trim().replace(/^node:/,'');if(e&&!i.includes(e))i.push(e)}const f=(p.attachments??[]).map(a=>({blobId:a.blobId,name:a.name,mime:a.mime,...(typeof a.size==='number'?{size:a.size}:{}),...(typeof a.width==='number'?{width:a.width}:{}),...(typeof a.height==='number'?{height:a.height}:{})}));const a=p.channel?.trim().toLowerCase()??'';const t=a.startsWith('channel:')?a.slice(8).trim():a.replace(/^#/,'').trim();const h={body:p.text,author:c,created_at:p.createdAt,client_op_id:p.clientOpId,...(t&&t!=='main'?{channel:t}:{}),...(r.length>0?{to:[...r]}:{}),...(e?{thread_id:e,reply_to:e}:{}),...(i.length>0?{about:[...i]}:{}),...(u.length>0?{cites:u.map(r=>r.id)}:{}),...(o.length>0?{tags:[...o]}:{}),...(f.length>0?{attachments:f}:{})};const l=t&&t!=='main'?['message',`channel:${t}`]:['message'];if(s)l.push(`${d}${s}`);const n=[{PutNode:{id:p.id,tags:l,body:h}}];if(e){n.push(N(p.id,e))}for(const m of r){const e=m.toLowerCase();const t=e.startsWith('role:')?`role:${e.slice(5)}`:p.knownRoles?.has(e)?`role:${e}`:`agent:${m}`;n.push(v(p.id,t,y))}for(const e of u){n.push(v(p.id,`node:${e.id}`,w))}for(const e of i){n.push(v(p.id,`node:${e}`,b))}n.push({EmitEvent:{kind:'message',target:e??p.id,payload:{message_id:p.id,client_op_id:p.clientOpId,...(e?{reply_to:e}:{}),...(s?{source_view:s}:{}),...(r.length>0?{to:[...r]}:{})}}});return n}
+function le(s){const t=s.toLowerCase();if(!t.includes('](aux://')&&!t.includes('](artifact://'))return s;const r=u(s);const i=/\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;let n='';let e=0;let m;while((m=i.exec(r))!==null){n+=`${s.slice(e,m.index)}${m[2].toLowerCase()}://${m[3]}`;e=m.index+m[0].length}return e===0?s:`${n}${s.slice(e)}`}
+function l(e,t){const v=e[t];if(typeof v==='string')return v.trim();if(Array.isArray(v)){for(let i=v.length-1;i>=0;i--){const e=v[i];if(typeof e==='string'&&e.trim())return e.trim()}}return''}
+function ce(u,f,a){if(!u)return'';const e=(f??'').trim().toLowerCase();const o=a?.preferReviewer??(e==='in_review'||e==='review');const t=l(u,'dispatched_reviewer')||l(u,'dispatched_reviewers');const n=l(u,'dispatched_worker')||l(u,'dispatched_workers')||l(u,'dispatched_agent')||l(u,'dispatched_pm');const r=l(u,'assignee');const i=l(u,'owner');const s=o?[t,n,r,i]:[n,r,i,...(a?.preferReviewer===false?[]:[t])];return s.find(c=>!h(c))??s.find(Boolean)??''}
 export{Z as EDGE_REPLIES_TO,y as EDGE_MENTIONS,b as EDGE_ABOUT,w as EDGE_CITES,z as EDGE_PRODUCES,_ as EDGE_WORKING_ON,f as EDGE_DERIVED_FROM,E as AUTHOR_GROUP_WINDOW_MS,n as COMPACT_GROUP_MAX_CHARS,se as projectStoreGraph,oe as visibleAboutRefs,ue as filterOmniMessages,ie as buildOmniRows,ae as buildThreadRows,fe as buildSendMessageOps,le as normalizeMarkdownAuxLinks,ce as resolveWorkAssignee};

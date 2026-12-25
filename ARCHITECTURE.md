@@ -60,6 +60,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `muse`), custom profiles, permission/elicitation bridging, and usage.
     -   `plugins/codemode/` (`impromptu_codemode`): Opt-in `CodeMode` plugin
         exposing `tool_search` and bounded `boa_engine` `tool_execute`.
+    -   `plugins/computer/` (`impromptu_computer`): Opt-in external-only
+        computer-use plugin (`Computer`, `ComputerPolicy`, `impromptu-computer`)
+        providing `DisplayBackend` / `AccessibilityBackend`, direct CDP
+        `browser` backend, SSRF/grant/taint policy, and rolling frame pruning.
     - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
     -   `plugins/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
         `edit_file`, `glob`, `grep`), `SafeFs` policy, and `notify` watcher /

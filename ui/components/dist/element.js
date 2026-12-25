@@ -5,57 +5,16 @@ import {createScope as s,effect as n,signal} from '../core/reactive.js';
 const t=Object.freeze(['leading','default','trailing','header','actions','footer','empty']);
 const o='http://www.w3.org/2000/svg';
 const e=(typeof HTMLElement!=='undefined'?HTMLElement:class{});
-const u=(e)=>e.replace(/[A-Z]/g,(c)=>`-${c.toLowerCase()}`);
-const l=(e)=>e.replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
-function i(t,e){if(t.kind==='boolean')
-return e!==null;if(t.kind==='number'){const n=e===null||!e.trim()?NaN:Number(e);return Number.isFinite(n)?n:t.default}
-return e===null||(t.values&&!t.values.includes(e))?t.default:e}
-function a(e,v){if(e.kind==='boolean')
-return Boolean(v);if(e.kind==='number'){const n=Number(v);return Number.isFinite(n)?n:e.default}
-const s=v==null?'':String(v);return e.values&&!e.values.includes(s)?e.default:s}
-function f(t,n,r,i){const e=new CustomEvent(n,{detail: r,bubbles: true,composed: true,cancelable: Boolean(i?.cancelable)});t.dispatchEvent(e);return e}
-function h(e,t='default'){return[...e.children].filter((e)=>!e.hasAttribute('data-part')&&(t==='default'?!e.getAttribute('data-slot')||e.getAttribute('data-slot')==='default':e.getAttribute('data-slot')===t));}
-function p(t,n,r=null){if(n.parentNode===t&&n.nextSibling===r)
-return;const e=t.moveBefore;if(typeof e==='function'&&n.parentNode===t&&t.isConnected)
-e.call(t,n,r);else t.insertBefore(n,r);}
-function d(r,t,n){const e=r.createElementNS(o,t);if(t==='svg'){e.setAttribute('aria-hidden','true');e.setAttribute('focusable','false');e.setAttribute('data-imp-icon','');}
-if(n)
-for(const[k,v]of Object.entries(n))
-e.setAttribute(k,v);return e}
-function m(i,r){const e=i.getAttribute('aria-labelledby'),t=i.getAttribute('aria-label');if(e!==null)
-r.setAttribute('aria-labelledby',e);else if(!i.closest('imp-field'))
-r.removeAttribute('aria-labelledby');if(t!==null){r.removeAttribute('data-auto-label');r.setAttribute('aria-label',t);return}
-const n=!e&&!r.labels?.length&&!i.closest('imp-field')?.getAttribute('label')?.trim()?(i.textContent??'').replace(/\s+/g,' ').trim():'';if(n){r.setAttribute('aria-label',n);r.setAttribute('data-auto-label','');}else{r.removeAttribute('data-auto-label');r.removeAttribute('aria-label');}}
-function g(n,r,i,s=false){const e=n.getAttribute('aria-label')?.trim()||r?.getAttribute('aria-label')?.trim();if(e)
-return e;const t=r?.id?n.ownerDocument.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.textContent?.replace(/\*\s*$/,'').trim():'';return t||(s?(n.textContent??'').replace(/\s+/g,' ').trim():'')||i}
-export class ImpElement extends e{static props;#sigs=new Map();#ac=null;#scope=null;#drv=null;#reflecting=null;get connectSignal(){return this.#ac?.signal??null}
-get drivableRef(){return this.#drv?.ref??null}
-#sig(w){let s=this.#sigs.get(w.prop);if(!s){s=signal(this.hasAttribute(w.attr)?i(w.spec,this.getAttribute(w.attr)):(w.spec.default??false));this.#sigs.set(w.prop,s);}
-return s}
-_readProp(w){return this.#sig(w).value}
-_writeProp(w,n){const e=a(w.spec,n),s=this.#sig(w),t=!Object.is(s.peek(),e);if(w.spec.reflect!==false&&this.#reflecting!==w.attr){this.#reflecting=w.attr;try{if(w.spec.kind==='boolean')
-this.toggleAttribute(w.attr,Boolean(e));else if(e===''&&w.spec.default==='')
-this.removeAttribute(w.attr);else if(this.getAttribute(w.attr)!==String(e))
-this.setAttribute(w.attr,String(e));}finally{this.#reflecting=null}}
-s.value=e;if(t)
-this.bumpEpoch();}
-attributeChangedCallback(t,r,n){if(r===n||this.#reflecting===t)
-return;const w=this.constructor.__impByAttr?.get(t);if(!w)
-return;const e=i(w.spec,n),s=this.#sig(w);if(!Object.is(s.peek(),e)){s.value=e;this.bumpEpoch();}}
-connectedCallback(){if(this.#ac&&!this.#ac.signal.aborted)
-return;const t=this;for(const w of this.constructor.__impProps?.values()??[]){if(Object.prototype.hasOwnProperty.call(this,w.prop)){const v=t[w.prop];delete t[w.prop];this._writeProp(w,v);}}
-const e=new AbortController();this.#ac=e;this.#scope=s({signal: e.signal});this.setup(e.signal);const n=this.drivable();if(n&&!e.signal.aborted)
-this.#drv=r(this,n,{signal: e.signal});}
-disconnectedCallback(){if(this.isConnected||!this.#ac)
-return;const e=this.#ac;this.#ac=null;this.#scope=null;this.#drv=null;e.abort();this.teardown();}
-setup(e){}
-teardown(){}
-drivable(){return null}
-bumpEpoch(){this.#drv?.bumpEpoch();}
-effect(t){const e=()=>n(t,this.#ac?{signal: this.#ac.signal}:undefined);return this.#scope?this.#scope.run(e):e();}
-emit(e,t,n){return f(this,e,t,n);}}
-function y(t,i){const c=i;if(!Object.prototype.hasOwnProperty.call(c,'__impProps')){const r=new Map(),n=new Map();for(const[e,t]of Object.entries(c.props??{})){const w={prop: e,attr: u(e),spec: t};r.set(e,w);n.set(w.attr,w);if(!Object.getOwnPropertyDescriptor(i.prototype,e)){Object.defineProperty(i.prototype,e,{configurable: true,enumerable: true,get(){return this._readProp(w);},set(v){this._writeProp(w,v);}});}}
-const e=Object.prototype.hasOwnProperty.call(c,'observedAttributes')?(c.observedAttributes??[]):[];c.__impProps=r;c.__impByAttr=n;c.observedAttributes=Object.freeze([...new Set([...n.keys(),...e])]);}
-const e=globalThis.customElements;if(e&&!e.get(t))
-e.define(t,i);return i}
+const u=e=>e.replace(/[A-Z]/g,c=>`-${c.toLowerCase()}`);
+const l=e=>e.replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+function i(t,e){if(t.kind==='boolean')return e!==null;if(t.kind==='number'){const n=e===null||!e.trim()?NaN:Number(e);return Number.isFinite(n)?n:t.default}return e===null||(t.values&&!t.values.includes(e))?t.default:e}
+function a(e,v){if(e.kind==='boolean')return Boolean(v);if(e.kind==='number'){const n=Number(v);return Number.isFinite(n)?n:e.default}const s=v==null?'':String(v);return e.values&&!e.values.includes(s)?e.default:s}
+function f(t,n,r,i){const e=new CustomEvent(n,{detail:r,bubbles:true,composed:true,cancelable:Boolean(i?.cancelable)});t.dispatchEvent(e);return e}
+function h(e,t='default'){return[...e.children].filter(e=>!e.hasAttribute('data-part')&&(t==='default'?!e.getAttribute('data-slot')||e.getAttribute('data-slot')==='default':e.getAttribute('data-slot')===t))}
+function p(t,n,r=null){if(n.parentNode===t&&n.nextSibling===r)return;const e=t.moveBefore;if(typeof e==='function'&&n.parentNode===t&&t.isConnected)e.call(t,n,r);else t.insertBefore(n,r)}
+function d(r,t,n){const e=r.createElementNS(o,t);if(t==='svg'){e.setAttribute('aria-hidden','true');e.setAttribute('focusable','false');e.setAttribute('data-imp-icon','')}if(n)for(const[k,v]of Object.entries(n))e.setAttribute(k,v);return e}
+function m(i,r){const e=i.getAttribute('aria-labelledby'),t=i.getAttribute('aria-label');if(e!==null)r.setAttribute('aria-labelledby',e);else if(!i.closest('imp-field'))r.removeAttribute('aria-labelledby');if(t!==null){r.removeAttribute('data-auto-label');r.setAttribute('aria-label',t);return}const n=!e&&!r.labels?.length&&!i.closest('imp-field')?.getAttribute('label')?.trim()?(i.textContent??'').replace(/\s+/g,' ').trim():'';if(n){r.setAttribute('aria-label',n);r.setAttribute('data-auto-label','')}else{r.removeAttribute('data-auto-label');r.removeAttribute('aria-label')}}
+function g(n,r,i,s=false){const e=n.getAttribute('aria-label')?.trim()||r?.getAttribute('aria-label')?.trim();if(e)return e;const t=r?.id?n.ownerDocument.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.textContent?.replace(/\*\s*$/,'').trim():'';return t||(s?(n.textContent??'').replace(/\s+/g,' ').trim():'')||i}
+export class ImpElement extends e{static props;#sigs=new Map();#ac=null;#scope=null;#drv=null;#reflecting=null;get connectSignal(){return this.#ac?.signal??null}get drivableRef(){return this.#drv?.ref??null}#sig(w){let s=this.#sigs.get(w.prop);if(!s){s=signal(this.hasAttribute(w.attr)?i(w.spec,this.getAttribute(w.attr)):(w.spec.default??false));this.#sigs.set(w.prop,s)}return s}_readProp(w){return this.#sig(w).value}_writeProp(w,n){const e=a(w.spec,n),s=this.#sig(w),t=!Object.is(s.peek(),e);if(w.spec.reflect!==false&&this.#reflecting!==w.attr){this.#reflecting=w.attr;try{if(w.spec.kind==='boolean')this.toggleAttribute(w.attr,Boolean(e));else if(e===''&&w.spec.default==='')this.removeAttribute(w.attr);else if(this.getAttribute(w.attr)!==String(e))this.setAttribute(w.attr,String(e))}finally{this.#reflecting=null}}s.value=e;if(t)this.bumpEpoch()}attributeChangedCallback(t,r,n){if(r===n||this.#reflecting===t)return;const w=this.constructor.__impByAttr?.get(t);if(!w)return;const e=i(w.spec,n),s=this.#sig(w);if(!Object.is(s.peek(),e)){s.value=e;this.bumpEpoch()}}connectedCallback(){if(this.#ac&&!this.#ac.signal.aborted)return;const t=this;for(const w of this.constructor.__impProps?.values()??[]){if(Object.prototype.hasOwnProperty.call(this,w.prop)){const v=t[w.prop];delete t[w.prop];this._writeProp(w,v)}}const e=new AbortController();this.#ac=e;this.#scope=s({signal:e.signal});this.setup(e.signal);const n=this.drivable();if(n&&!e.signal.aborted)this.#drv=r(this,n,{signal:e.signal})}disconnectedCallback(){if(this.isConnected||!this.#ac)return;const e=this.#ac;this.#ac=null;this.#scope=null;this.#drv=null;e.abort();this.teardown()}setup(e){}teardown(){}drivable(){return null}bumpEpoch(){this.#drv?.bumpEpoch()}effect(t){const e=()=>n(t,this.#ac?{signal:this.#ac.signal}:undefined);return this.#scope?this.#scope.run(e):e()}emit(e,t,n){return f(this,e,t,n)}}
+function y(t,i){const c=i;if(!Object.prototype.hasOwnProperty.call(c,'__impProps')){const r=new Map(),n=new Map();for(const[e,t]of Object.entries(c.props??{})){const w={prop:e,attr:u(e),spec:t};r.set(e,w);n.set(w.attr,w);if(!Object.getOwnPropertyDescriptor(i.prototype,e)){Object.defineProperty(i.prototype,e,{configurable:true,enumerable:true,get(){return this._readProp(w)},set(v){this._writeProp(w,v)}})}}const e=Object.prototype.hasOwnProperty.call(c,'observedAttributes')?(c.observedAttributes??[]):[];c.__impProps=r;c.__impByAttr=n;c.observedAttributes=Object.freeze([...new Set([...n.keys(),...e])])}const e=globalThis.customElements;if(e&&!e.get(t))e.define(t,i);return i}
 export{t as SLOT_NAMES,u as propToAttr,l as attrToProp,f as emitEvent,h as slotChildren,p as moveChild,d as svgEl,m as syncControlName,g as controlLabel,y as defineComponent};

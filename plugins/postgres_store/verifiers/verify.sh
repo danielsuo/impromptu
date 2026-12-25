@@ -12,6 +12,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
 PKG="impromptu_postgres_store"
+if [[ -f "${REPO_ROOT}/verifiers/_cargo_env.sh" ]]; then
+  # shellcheck source=../../../verifiers/_cargo_env.sh
+  source "${REPO_ROOT}/verifiers/_cargo_env.sh"
+  scope_cargo_target_dir "${REPO_ROOT}"
+fi
 
 stage() {
   printf '\n==> [%s] %s\n' "${PKG}" "$1"
@@ -35,6 +40,7 @@ for required in \
   "${PLUGIN_DIR}/tests/config_and_schema_test.rs" \
   "${PLUGIN_DIR}/tests/backend_parity_test.rs" \
   "${PLUGIN_DIR}/tests/rpc_and_listen_test.rs" \
+  "${PLUGIN_DIR}/tests/mirror_test.rs" \
   "${PLUGIN_DIR}/verifiers/verify.sh"; do
   [[ -f "${required}" ]] || fail "missing required file: ${required}"
 done
@@ -120,6 +126,9 @@ if [[ -n "${IMP_TEST_POSTGRES_URL:-}" ]]; then
 else
   printf 'IMP_TEST_POSTGRES_URL unset (running hermetic parity; set IMP_TEST_POSTGRES_URL for live PG)\n'
 fi
+# Build the standalone SQLite RPC peer used by read-only SQLite mirror tests
+# (kept strictly outside `impromptu_postgres_store`'s own dependency tree).
+cargo build -q -p impromptu_store --features sqlite --bin impromptu-store
 cargo test -p "${PKG}" --all-targets
 cargo test -p "${PKG}" --no-default-features --all-targets
 

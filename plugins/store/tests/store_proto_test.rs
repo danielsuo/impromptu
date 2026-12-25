@@ -1230,3 +1230,90 @@ fn shared_store_opener_shares_colon_memory_and_isolates_ephemeral_memory_targets
         via_open.shared_hooks.as_ref().unwrap()
     ));
 }
+
+#[test]
+fn resolves_imp_postgres_url_and_redacts_uri_passwords() {
+    use impromptu_store::adapter::{
+        redact_store_uri, redact_uri_passwords_in_text, CoreStoreSection, StoreBackendKind,
+    };
+    use std::collections::BTreeMap;
+
+    let mut plugins = BTreeMap::new();
+    plugins.insert(
+        "postgres".into(),
+        json!({ "scope": "cfg-scope", "poll_ms": 400 }),
+    );
+    let cfg = CoreStoreSection {
+        backend: Some("postgres".into()),
+        plugins,
+        ..Default::default()
+    };
+    let env = BTreeMap::from([(
+        "IMP_POSTGRES_URL".to_string(),
+        "postgres://user:pw@db.example.com:5432/app?sslmode=require".to_string(),
+    )]);
+    // Non-postgres shared IMP_STORE_TARGET (e.g. a SQLite path) is ignored for postgres.
+    let resolved = cfg
+        .resolve_primary_target_with_env_lookup(
+            None,
+            Some("/tmp/live/store.db"),
+            None,
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+    assert_eq!(resolved.kind, StoreBackendKind::Plugin("postgres".into()));
+    assert_eq!(
+        resolved.target.as_deref(),
+        Some("postgres://user:pw@db.example.com:5432/app?sslmode=require")
+    );
+    assert_eq!(resolved.scope.as_deref(), Some("cfg-scope"));
+    assert_eq!(resolved.poll_ms, Some(400));
+    let dbg = format!("{resolved:?}");
+    assert!(!dbg.contains(":pw@") && dbg.contains("user:<redacted>@"), "{dbg}");
+
+    // Explicit URI ?scope= and ?poll_ms= are not shadowed by [store.postgres] defaults.
+    let env_q = BTreeMap::from([(
+        "IMP_POSTGRES_URL".to_string(),
+        "postgresql://user:pw@[::1]:5433/app?scope=uri-s&poll_ms=90".to_string(),
+    )]);
+    let res_q = cfg
+        .resolve_primary_target_with_env_lookup(None, None, None, |k| env_q.get(k).cloned())
+        .unwrap();
+    assert_eq!(res_q.scope, None);
+    assert_eq!(res_q.poll_ms, None);
+
+    // Redaction covers userinfo, IPv6, Unix socket, ?password=, and ?direct_url=, idempotently.
+    let cases = [
+        (
+            "postgres://alice:p@ss:word@[::1]:5432/db?sslmode=require",
+            "postgres://alice:<redacted>@[::1]:5432/db?sslmode=require",
+        ),
+        (
+            "postgresql://pg:pw@/db?host=/var/run/postgresql&password=pw2",
+            "postgresql://pg:<redacted>@/db?host=/var/run/postgresql&password=<redacted>",
+        ),
+        (
+            "postgres://u:pw@pool:6543/db?direct_url=postgres%3A%2F%2Fu%3Adpw%40dir%3A5432%2Fdb",
+            "postgres://u:<redacted>@pool:6543/db?direct_url=<redacted>",
+        ),
+        ("postgres://alice@db.example.com:5432/db", "postgres://alice@db.example.com:5432/db"),
+        ("/tmp/store.db", "/tmp/store.db"),
+        ("   ", "   "),
+        ("", ""),
+    ];
+    for (input, want) in cases {
+        let once = redact_store_uri(input);
+        assert_eq!(once, want, "input={input}");
+        assert_eq!(redact_store_uri(&once), want, "idempotent input={input}");
+    }
+    let msg = "open failed for 'postgres://u:secret@[::1]:5432/app?password=q' (retry)";
+    assert_eq!(
+        redact_uri_passwords_in_text(msg),
+        "open failed for 'postgres://u:<redacted>@[::1]:5432/app?password=<redacted>' (retry)"
+    );
+    let utf8_msg = "err: postgres://u:päss@db.example.com/café?password=clé done";
+    assert_eq!(
+        redact_uri_passwords_in_text(utf8_msg),
+        "err: postgres://u:<redacted>@db.example.com/café?password=<redacted> done"
+    );
+}

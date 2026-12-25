@@ -4133,3 +4133,81 @@ fn task_reviewed_spoof_fails_closed_and_standalone_tasks_emits_no_wait_mutations
     assert!(events_of(&raw_evs, EVENT_WAIT_RESOLVED).is_empty());
     assert!(events_of(&raw_evs, EVENT_WAIT_OPENED).is_empty());
 }
+
+#[test]
+fn typed_tags_only_attention_ignores_freeform_stalled_escalated_and_needs_decision() {
+    use impromptu_swarm::{
+        classify_human_attention, infer_default_human_attention, node_is_stalled, AttentionReason,
+    };
+
+    let make_node = |id: &str, tags: &[&str], body: Value| impromptu_store::Node {
+        id: id.into(),
+        version: 1,
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        owner: "agent:worker1".into(),
+        body,
+        updated_at: 1,
+        deleted: false,
+    };
+
+    // Freeform `stalled`, `escalated`, and `needs_decision` never override AttentionReason.
+    let msg_free = make_node(
+        "m-free",
+        &["message", "waiting:human:alice", "stalled", "escalated", "needs_decision"],
+        json!({ "body": "FYI" }),
+    );
+    assert!(!node_is_stalled(&msg_free));
+    assert_eq!(infer_default_human_attention(&msg_free), AttentionReason::Triage);
+    assert_eq!(classify_human_attention(&msg_free), Some(AttentionReason::Triage));
+
+    let review_free = make_node(
+        "t-rev-free",
+        &[
+            "task",
+            "status:in_review",
+            "waiting:human:alice",
+            "stalled",
+            "escalated",
+            "needs_decision",
+        ],
+        json!({ "status": "in_review", "reviewers": ["human:alice"] }),
+    );
+    assert!(!node_is_stalled(&review_free));
+    assert_eq!(classify_human_attention(&review_free), Some(AttentionReason::Review));
+
+    let agent_wait_free = make_node(
+        "t-agent-free",
+        &["task", "status:in_review", "waiting:role:reviewer", "stalled", "escalated"],
+        json!({ "status": "in_review" }),
+    );
+    assert!(!node_is_stalled(&agent_wait_free));
+    assert_eq!(classify_human_attention(&agent_wait_free), None);
+
+    // Typed stalled tags and typed body fields still classify as Stalled.
+    for (id, tags, body) in [
+        ("s-attn", &["message", "waiting:human:alice", "attention:stalled"][..], json!({})),
+        ("s-status", &["task", "status:stalled", "waiting:role:reviewer"][..], json!({})),
+        ("s-body", &["message", "waiting:human:alice"][..], json!({ "stalled": true })),
+        ("s-esc", &["message", "waiting:human:alice"][..], json!({ "escalation": true })),
+    ] {
+        let n = make_node(id, tags, body);
+        assert!(node_is_stalled(&n), "case {id}");
+        assert_eq!(classify_human_attention(&n), Some(AttentionReason::Stalled), "case {id}");
+    }
+
+    // Typed decision tags, `decision` node-kind, and typed body fields still classify as Decision.
+    for (id, tags, body) in [
+        ("d-attn", &["message", "waiting:human:alice", "attention:decision"][..], json!({})),
+        (
+            "d-status",
+            &["task", "status:in_review", "status:needs_decision", "waiting:human:alice"][..],
+            json!({ "reviewers": ["human:alice"] }),
+        ),
+        ("d-kind", &["decision", "waiting:human:alice"][..], json!({})),
+        ("d-body-nd", &["message", "waiting:human:alice"][..], json!({ "needs_decision": true })),
+        ("d-body-obj", &["message", "waiting:human:alice"][..], json!({ "decision": { "q": "a?" } })),
+    ] {
+        let n = make_node(id, tags, body);
+        assert_eq!(classify_human_attention(&n), Some(AttentionReason::Decision), "case {id}");
+    }
+}

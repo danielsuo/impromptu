@@ -291,9 +291,21 @@ impl AcpChildTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let is_scrubbed_key = |name: &str| {
+            launch
+                .scrubbed_api_key_envs
+                .iter()
+                .any(|blocked| blocked == name)
+        };
+        let effective_passthrough: Vec<String> = launch
+            .env_passthrough
+            .iter()
+            .filter(|k| !is_scrubbed_key(k))
+            .cloned()
+            .collect();
         match secret_policy {
             AcpChildSecretPolicy::AmbientPassthrough => {
-                scrub_std_child_env(&mut cmd, &launch.env_passthrough);
+                scrub_std_child_env(&mut cmd, &effective_passthrough);
                 for (k, v) in &launch.env {
                     cmd.env(k, v);
                 }
@@ -303,17 +315,27 @@ impl AcpChildTransport {
                 for (k, v) in &launch.env {
                     cmd.env(k, v);
                 }
-                let allowed: Vec<ScopedSecretEnv> = scoped_secrets
-                    .iter()
-                    .filter(|s| launch.env_passthrough.iter().any(|p| p == s.env_var()))
-                    .cloned()
-                    .collect();
+                let allowed: Vec<ScopedSecretEnv> = if launch.credential_mode.is_cli_login() {
+                    Vec::new()
+                } else {
+                    scoped_secrets
+                        .iter()
+                        .filter(|s| {
+                            !is_scrubbed_key(s.env_var())
+                                && effective_passthrough.iter().any(|p| p == s.env_var())
+                        })
+                        .cloned()
+                        .collect()
+                };
                 if !allowed.is_empty() {
                     let decl: Vec<&str> =
-                        launch.env_passthrough.iter().map(String::as_str).collect();
+                        effective_passthrough.iter().map(String::as_str).collect();
                     inject_scoped_std_child_env(&mut cmd, &decl, &allowed)?;
                 }
             }
+        }
+        for blocked in &launch.scrubbed_api_key_envs {
+            cmd.env_remove(blocked);
         }
         #[cfg(unix)]
         {
@@ -415,7 +437,10 @@ impl AcpChildTransport {
         }
     }
 
-    fn decorate_with_stderr(&self, base: String) -> String {
+    /// Shuts down the child (joining `stderr_thread` so buffered stderr drains
+    /// to EOF) before appending the redacted stderr tail to `base`.
+    fn shutdown_with_stderr(&mut self, base: String) -> String {
+        self.shutdown();
         match self.stderr_summary() {
             Some(tail) => format!("{base} (stderr: {tail})"),
             None => base,
@@ -472,9 +497,7 @@ impl AcpChildTransport {
         let encoded =
             encode_jsonrpc_request(req_id, method, params).map_err(CallFailure::Protocol)?;
         if let Err(e) = self.control.write_raw_line(&encoded) {
-            let msg = self.decorate_with_stderr(e);
-            self.shutdown();
-            return Err(CallFailure::Transport(msg));
+            return Err(CallFailure::Transport(self.shutdown_with_stderr(e)));
         }
 
         let hard_deadline = Instant::now() + timeout;
@@ -492,11 +515,10 @@ impl AcpChildTransport {
                 }
             }
             if now >= hard_deadline {
-                let msg = self.decorate_with_stderr(format!(
+                let msg = self.shutdown_with_stderr(format!(
                     "ACP '{method}' timed out after {}ms (PGID terminated)",
                     timeout.as_millis()
                 ));
-                self.shutdown();
                 return Err(CallFailure::Timeout(msg));
             }
 
@@ -514,10 +536,9 @@ impl AcpChildTransport {
             match self.rx.recv_timeout(wait) {
                 Ok(ReaderEvent::Frame(AcpInboundFrame::Response { id, outcome })) => {
                     if id != expected_id {
-                        let msg = self.decorate_with_stderr(format!(
+                        let msg = self.shutdown_with_stderr(format!(
                             "ACP protocol error: unexpected JSON-RPC response id {id:?} while awaiting '{method}' ({expected_id:?})"
                         ));
-                        self.shutdown();
                         return Err(CallFailure::Protocol(msg));
                     }
                     return outcome.map_err(CallFailure::Rpc);
@@ -536,13 +557,10 @@ impl AcpChildTransport {
                     on_request(self, id, &req_method, req_params)?;
                 }
                 Ok(ReaderEvent::ProtocolError(err)) => {
-                    let msg = self.decorate_with_stderr(err);
-                    self.shutdown();
-                    return Err(CallFailure::Protocol(msg));
+                    return Err(CallFailure::Protocol(self.shutdown_with_stderr(err)));
                 }
                 Ok(ReaderEvent::IoError(err)) => {
-                    let msg = self.decorate_with_stderr(format!("ACP stdout read failed: {err}"));
-                    self.shutdown();
+                    let msg = self.shutdown_with_stderr(format!("ACP stdout read failed: {err}"));
                     return Err(CallFailure::Transport(msg));
                 }
                 Ok(ReaderEvent::Eof) => {
@@ -552,13 +570,13 @@ impl AcpChildTransport {
                             "ACP '{method}' cancelled (subprocess exited)"
                         )));
                     }
+                    // Read exit status before shutdown takes the child handle.
                     let status = self
                         .exit_status_label()
                         .unwrap_or_else(|| "closed stdout".into());
-                    let msg = self.decorate_with_stderr(format!(
+                    let msg = self.shutdown_with_stderr(format!(
                         "ACP subprocess exited unexpectedly during '{method}' ({status})"
                     ));
-                    self.shutdown();
                     return Err(CallFailure::Transport(msg));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -567,10 +585,9 @@ impl AcpChildTransport {
                         self.shutdown();
                         return Err(CallFailure::Cancelled(format!("ACP '{method}' cancelled")));
                     }
-                    let msg = self.decorate_with_stderr(format!(
+                    let msg = self.shutdown_with_stderr(format!(
                         "ACP stdout channel disconnected during '{method}'"
                     ));
-                    self.shutdown();
                     return Err(CallFailure::Transport(msg));
                 }
             }

@@ -5,6 +5,7 @@ use impromptu_agents::wire::{
     validate_agent_runtime_contracts, AgentCapabilities, AgentRuntimeDescriptor, AgentSessionSpec,
     AgentToolPolicy, DefaultAgentPreset, SessionIsolation,
 };
+pub use impromptu_agents::RuntimeCredentialMode as ClaudeCredentialMode;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::{validate_json_schema, validate_schema_definition};
 use schemars::JsonSchema;
@@ -213,6 +214,7 @@ pub struct ClaudeRuntimeConfig {
     pub model: String,
     pub effort: ClaudeEffort,
     pub permission_mode: ClaudePermissionMode,
+    pub credential_mode: ClaudeCredentialMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_budget_usd: Option<f64>,
     pub allowed_tools: Vec<String>,
@@ -243,6 +245,7 @@ impl Default for ClaudeRuntimeConfig {
             model: default_model(),
             effort: ClaudeEffort::High,
             permission_mode: ClaudePermissionMode::Default,
+            credential_mode: ClaudeCredentialMode::Auto,
             max_budget_usd: None,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),

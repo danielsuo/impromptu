@@ -37,12 +37,15 @@ import {
   type RoutingContext,
   type SlotMetricKey,
   DEFAULT_QUOTA_WINDOW,
+  cleanPercent,
   evaluateQuotaRisk,
   isLegacyQuotaTab,
   isRecord,
   isSafeRecordKey,
   normalizeScopeFilter,
   normalizeWindowId,
+  parseWindowDurationMs,
+  strOf as trimStr,
 } from './quota_model';
 import {
   type SlotPlotSeriesMode,
@@ -246,10 +249,6 @@ const UNAVAILABLE_OFFLINE = 'Unavailable offline';
 const AUTH_REQUIRED_ERROR = 'Authentication required to load quota telemetry.';
 const OFFLINE_QUOTA_ERROR = 'Store connection is offline. Reconnect or retry to load quota telemetry.';
 const CATALOG_QUERY = Object.freeze({ include_unavailable: 'true' });
-
-function trimStr(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
 
 function recordList(v: unknown): Record<string, unknown>[] {
   return Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => isRecord(x)) : [];
@@ -1075,24 +1074,15 @@ function safeQueryTable(
 function extractRoutingFromRow(row: JsonObject | undefined): RoutingContext | undefined {
   if (!row || !isRecord(row)) return undefined;
   const src = isRecord(row['models']) ? row['models'] : row;
-  const defaultModel =
-    typeof src['default'] === 'string'
-      ? src['default']
-      : typeof src['default_model'] === 'string'
-        ? src['default_model']
-        : typeof src['defaultModel'] === 'string'
-          ? src['defaultModel']
-          : null;
-  const fallbacks = Array.isArray(src['fallbacks'])
-    ? src['fallbacks'].filter((x): x is string => typeof x === 'string')
-    : [];
-  const disabledProviders = Array.isArray(src['disabled_providers'])
-    ? src['disabled_providers'].filter((x): x is string => typeof x === 'string')
-    : Array.isArray(src['blocked_providers'])
-      ? src['blocked_providers'].filter((x): x is string => typeof x === 'string')
-      : isRecord(src['policy']) && Array.isArray(src['policy']['blocked_providers'])
-        ? src['policy']['blocked_providers'].filter((x): x is string => typeof x === 'string')
-        : [];
+  const isStr = (x: unknown): x is string => typeof x === 'string';
+  const strArr = (v: unknown): string[] | null => (Array.isArray(v) ? v.filter(isStr) : null);
+  const defaultModel = [src['default'], src['default_model'], src['defaultModel']].find(isStr) ?? null;
+  const fallbacks = strArr(src['fallbacks']) ?? [];
+  const disabledProviders =
+    strArr(src['disabled_providers'])
+    ?? strArr(src['blocked_providers'])
+    ?? (isRecord(src['policy']) ? strArr(src['policy']['blocked_providers']) : null)
+    ?? [];
   const vmRaw = isRecord(src['virtual_models'])
     ? src['virtual_models']
     : isRecord(src['virtualModels'])
@@ -1102,14 +1092,11 @@ function extractRoutingFromRow(row: JsonObject | undefined): RoutingContext | un
   if (vmRaw) {
     const set = new Set<string>();
     for (const v of Object.values(vmRaw)) {
-      if (Array.isArray(v)) {
-        for (const x of v) if (typeof x === 'string') set.add(x);
-      }
+      for (const x of strArr(v) ?? []) set.add(x);
     }
     if (set.size > 0) virtualTargets = [...set];
   }
-  const rawDial = typeof src['quota_dial'] === 'string' ? src['quota_dial'].trim() : '';
-  const quotaDial = rawDial || null;
+  const quotaDial = trimStr(src['quota_dial']) || null;
   return {
     defaultModel,
     fallbacks,
@@ -1117,6 +1104,12 @@ function extractRoutingFromRow(row: JsonObject | undefined): RoutingContext | un
     ...(virtualTargets ? { virtualTargets } : {}),
     ...(quotaDial ? { quotaDial } : {}),
   };
+}
+
+function mergeRouting(base: RoutingContext | undefined, defaultModel: string | null): RoutingContext | undefined {
+  return base || defaultModel
+    ? { fallbacks: [], disabledProviders: [], ...base, defaultModel }
+    : undefined;
 }
 
 interface HttpQuotaFeedSource {
@@ -1890,6 +1883,19 @@ function createHttpQuotaFeedSource(opts: {
     return promise;
   };
 
+  const saveHistory = (bucket: string, key: string, data: Readonly<Record<string, unknown>>): void => {
+    historyByBucket.set(bucket, {
+      key,
+      samples: recordList(data['quota_snapshots']),
+      bucketRows: recordList(data['quota_profiles']),
+      rollups: recordList(data['slot_rollups']),
+    });
+  };
+  const nextHistorySig = (): AbortSignal => {
+    if (!historyAc || historyAc.signal.aborted) historyAc = new AbortController();
+    return historyAc.signal;
+  };
+
   const ensureBucketHistory = (bucketKey: string, win: QuotaWindowId, slotsOnly = false): Promise<void> => {
     const clean = bucketKey.trim();
     if (!clean || disposed || isOffline()) return Promise.resolve();
@@ -1902,8 +1908,7 @@ function createHttpQuotaFeedSource(opts: {
     if (historyByBucket.get(clean)?.key === cacheKey) return Promise.resolve();
     const existing = historyInFlight.get(cacheKey);
     if (existing) return existing;
-    if (!historyAc || historyAc.signal.aborted) historyAc = new AbortController();
-    const hSig = historyAc.signal;
+    const hSig = nextHistorySig();
     const myEpoch = epoch;
     const url = withStoreQuery(
       '/api/usage/series',
@@ -1918,12 +1923,7 @@ function createHttpQuotaFeedSource(opts: {
         .then((data) => {
           if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq()) return;
           if (getScopeGen(st, scope) !== curGen) return;
-          historyByBucket.set(clean, {
-            key: cacheKey,
-            samples: recordList(data['quota_snapshots']),
-            bucketRows: recordList(data['quota_profiles']),
-            rollups: recordList(data['slot_rollups']),
-          });
+          saveHistory(clean, cacheKey, data);
           rebuildHistorySignals();
         })
         .catch((err: unknown) => {
@@ -1963,8 +1963,7 @@ function createHttpQuotaFeedSource(opts: {
       if (slotsHistoryActive.key !== cacheKey) slotsHistoryPending = { win, force };
       return slotsHistoryActive.promise;
     }
-    if (!historyAc || historyAc.signal.aborted) historyAc = new AbortController();
-    const hSig = historyAc.signal;
+    const hSig = nextHistorySig();
     slotsHistoryFailedKey = '';
     const url = withStoreQuery('/api/usage/series', { window: histWin, slots_only: '1' }, scope.storeId);
     const job = enqueueSeries(() => {
@@ -1979,12 +1978,7 @@ function createHttpQuotaFeedSource(opts: {
             historyLoadingSig.value = false;
             return;
           }
-          historyByBucket.set(SLOTS_HISTORY_KEY, {
-            key: cacheKey,
-            samples: recordList(data['quota_snapshots']),
-            bucketRows: recordList(data['quota_profiles']),
-            rollups: recordList(data['slot_rollups']),
-          });
+          saveHistory(SLOTS_HISTORY_KEY, cacheKey, data);
           batch(() => {
             historyLoadingSig.value = false;
             historyErrorSig.value = '';
@@ -2537,16 +2531,7 @@ function createStateFeed(
     const baseRouting = extractRoutingFromRow(cfg);
     const httpDefault = http?.defaultModel.value ?? null;
     const optModel = optDefault.model.value;
-    const effDefault = optModel ?? baseRouting?.defaultModel ?? httpDefault;
-    const routing: RoutingContext | undefined =
-      baseRouting || effDefault
-        ? {
-            fallbacks: baseRouting?.fallbacks ?? [],
-            disabledProviders: baseRouting?.disabledProviders ?? [],
-            ...baseRouting,
-            defaultModel: effDefault,
-          }
-        : undefined;
+    const routing = mergeRouting(baseRouting, optModel ?? baseRouting?.defaultModel ?? httpDefault);
 
     const next = evaluateQuotaRisk(
       {
@@ -2653,13 +2638,7 @@ function readChromeQuotaTop(
 ): ChromeQuotaTopHeadline | null {
   const raw = summary?.extras?.['quota_top'];
   if (!isRecord(raw) || typeof raw['health'] !== 'string') return null;
-  const rawPct = raw['pct'];
-  const pct =
-    typeof rawPct === 'number' && Number.isFinite(rawPct)
-      ? Math.max(0, Math.min(100, rawPct))
-      : null;
-  const window = typeof raw['window'] === 'string' ? raw['window'].trim() : '';
-  return { pct, window, health: raw['health'] };
+  return { pct: cleanPercent(raw['pct']), window: trimStr(raw['window']), health: raw['health'] };
 }
 
 /**
@@ -2679,51 +2658,39 @@ export function buildChromeSummaryQuotaSnapshot(
   const profiles: Record<string, unknown>[] = [];
   if (quotaTop) {
     const h = quotaTop.health;
-    const win = quotaTop.window || undefined;
+    const base = { bucket_key: 'chrome:top', provider: 'quota', display_name: 'Quota', sharing_scope: 'shared_user' };
     if (h === 'unmetered') {
-      profiles.push({
-        bucket_key: 'chrome:top',
-        provider: 'quota',
-        display_name: 'Quota',
-        sharing_scope: 'per_user',
-        updated_ms: nowMs,
-        constraints: [{ kind: 'unmetered' }],
-      });
+      profiles.push({ ...base, updated_ms: nowMs, constraints: [{ kind: 'unmetered', id: 'top' }] });
     } else {
-      const blocked = h === 'blocked';
       const stale = h === 'stale';
       const staleAfterMs = 900_000;
       const obsMs = stale ? Math.max(1, nowMs - staleAfterMs - 60_000) : nowMs;
-      const rem = quotaTop.pct !== null ? Math.max(0, Math.min(100, 100 - quotaTop.pct)) : null;
+      const remPct = !stale && quotaTop.pct !== null ? cleanPercent(100 - quotaTop.pct) : null;
+      const rem = remPct !== null ? remPct / 100 : (h === 'exhausted' ? 0 : null);
+      const wMs = Math.round(parseWindowDurationMs(quotaTop.window) ?? 0);
       profiles.push({
-        bucket_key: 'chrome:top',
-        provider: 'quota',
-        display_name: 'Quota',
-        sharing_scope: 'per_user',
+        ...base,
+        active: true,
         stale_after_ms: staleAfterMs,
         updated_ms: obsMs,
-        ...(win ? { window_label: win } : {}),
-        ...(blocked ? { blocked_until_ms: nowMs + 60_000 } : {}),
-        ...(rem !== null ? { remaining_pct: rem } : {}),
-        ...(h === 'warn' && rem === null ? { errors_429: 1 } : {}),
-        constraints: [
-          {
-            kind: 'rolling_budget',
-            ...(win ? { window_label: win } : {}),
-            ...(rem !== null ? { remaining_pct: rem, remaining_fraction: rem / 100 } : {}),
-            ...(h === 'warn' && rem === null ? { errors_429: 1 } : {}),
-            ...(blocked ? { blocked_until_ms: nowMs + 60_000 } : {}),
-            observed_at_ms: obsMs,
-          },
-        ],
+        ...(h === 'blocked' ? { circuit_open_until_ms: nowMs + 60_000 } : {}),
+        constraints: [{
+          kind: 'rolling_budget',
+          id: 'top',
+          ...(wMs ? { window_ms: wMs } : {}),
+          ...(rem !== null ? { remaining_fraction: rem } : {}),
+        }],
       });
     }
   }
+  // `quota_top` is already resolved server-side against `[models].quota_dial`, so do not
+  // let a configured plugin dial source filter out the synthetic `chrome:top` bucket.
+  const routing = extra?.routing ? { ...extra.routing, quotaDial: 'default' } : undefined;
   return evaluateQuotaRisk(
     {
       ...(profiles.length > 0 ? { profiles } : {}),
       ...(extra?.models && extra.models.length > 0 ? { models: extra.models } : {}),
-      ...(extra?.routing ? { routing: extra.routing } : {}),
+      ...(routing ? { routing } : {}),
     },
     { nowMs, window: '5m', ...(extra?.previous ? { previous: extra.previous } : {}) },
   );
@@ -2778,16 +2745,7 @@ function createPassiveChromePillFeed(
     }
     const baseRouting = extractRoutingFromRow(opts.getRouting?.());
     const optModel = optDefault.model.value;
-    const effDefault = optModel ?? baseRouting?.defaultModel ?? http.defaultModel.value;
-    const routing: RoutingContext | undefined =
-      baseRouting || effDefault
-        ? {
-            fallbacks: baseRouting?.fallbacks ?? [],
-            disabledProviders: baseRouting?.disabledProviders ?? [],
-            ...baseRouting,
-            defaultModel: effDefault,
-          }
-        : undefined;
+    const routing = mergeRouting(baseRouting, optModel ?? baseRouting?.defaultModel ?? http.defaultModel.value);
     const loaded = !auth && http.hasLoaded.value;
     const models = loaded ? stripDefaultFlag(http.models.value, optModel) : [];
     const useHttpBuckets =

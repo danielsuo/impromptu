@@ -4,229 +4,64 @@ import {parseWaitingOn as H,readNodeWaiting as d} from './waiting.js';
 const N=160;
 const S='Blocked — no reason recorded';
 const u=new Set(['waiting','dependency','parked','failure','other']);
-const j={promote: ['promote','Promote failed'],canary: ['canary','Promote failed'],submit: ['submit','Submit failed'],dispatch: ['dispatch','Dispatch failed']};
+const j={promote:['promote','Promote failed'],canary:['canary','Promote failed'],submit:['submit','Submit failed'],dispatch:['dispatch','Dispatch failed']};
 const M=new Set(['done','archived','shipped','superseded']);
-const U={human: 0,external: 1,role: 2,agent: 3};
-const T=(v)=>typeof v==='object'&&v!==null&&!Array.isArray(v);
-const a=(v)=>(typeof v==='string'?v.trim():'');
-const e=(v)=>(Array.isArray(v)?v.map(a).filter(Boolean):[]);
-const f=(v)=>a(v).replace(/^node:/i,'').trim();
-const c=(e)=>e.replace(/`([^`]+)`/g,'$1').replace(/\*\*|__|~~/g,'');
+const U={human:0,external:1,role:2,agent:3};
+const T=v=>typeof v==='object'&&v!==null&&!Array.isArray(v);
+const a=v=>(typeof v==='string'?v.trim():'');
+const e=v=>(Array.isArray(v)?v.map(a).filter(Boolean):[]);
+const f=v=>a(v).replace(/^node:/i,'').trim();
+const c=e=>e.replace(/`([^`]+)`/g,'$1').replace(/\*\*|__|~~/g,'');
 const n=(t,e)=>{const c=t.replace(/\s+/g,' ').trim();return c.length<=e?c:`${c.slice(0,e).trimEnd()}\u2026`};
 const z=a;
 const o=f;
-const l=(n)=>(Number.isFinite(n)&&n>0?Math.floor(n):0);
+const l=n=>(Number.isFinite(n)&&n>0?Math.floor(n):0);
 function P(e){const n=l(e);return n===1?'1 task blocked':`${n} tasks blocked`}
 function F(e){const n=l(e);return n===1?'Blocked by 1 task':`Blocked by ${n} tasks`}
 function J(e){const n=l(e);return n===1?'Unblocks 1 task':`Unblocks ${n} tasks`}
-function Q(e,t='danger'){if(e==='failure')
-return'danger';if(e==='waiting')
-return'warn';if(e==='dependency')
-return'info';if(e==='parked')
-return'neutral';return t}
-function E(n,e){const t=n.replace(/\s+/g,' ').trim();if(e<=0)
-return'';if(t.length<=e)
-return t;return`${t.slice(0,e-1).trimEnd()}…`}
-function b(r){const t=r.trim().replace(/^[`"',;]+|[`"',;]+$/g,'');const e=t.lastIndexOf(':');if(e>=0&&e+1<t.length)
-return t.slice(e+1);const n=t.lastIndexOf('/');return n>=0&&n+1<t.length?t.slice(n+1):t}
-function w(t){let s=t.trimStart();const e=/^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;while(e.test(s)){s=s.replace(e,'').trim();if(s.length>=2&&s.startsWith('"')&&s.endsWith('"'))
-s=s.slice(1,-1);else if(s.startsWith('"'))
-s=s.slice(1);s=s.trimStart();}
-return s}
-function y(e){let s=e.trim();for(const m of['; server log tail:','; run `','; dev lkg rollback:',' (initial submit error:']){const i=s.toLowerCase().indexOf(m);if(i>0)
-s=s.slice(0,i).trim();}
-return s.replace(/"$/,'').trim();}
-function D(m,g=N){const i=m.trim();if(!i)
-return'';const e=i.split(/\r?\n/).map((l)=>l.trim()).filter(Boolean);const t=e.find((l)=>/^error:/i.test(l))??e.find((l)=>l.toLowerCase().includes(': error:'))??e[0]??i;const v=t.includes('\\n')||t.includes('\\"')?t.replace(/\\n/g,'\n').replace(/\\"/g,'"'):t;const a=v.split(/\r?\n/).map((l)=>l.trim()).filter(Boolean);const o=a.length<=1&&e.length>1?e:a;const f=a[0]??t;const c=f.toLowerCase().indexOf(': error:');const s=w(c>=0?f.slice(c+2):f);const h=s.toLowerCase().indexOf('merge conflict');if(h>=0){const e=(s.slice(h).split(';')[0]??'').trim();const n=e.indexOf(':');if(n>=0){const t=e.slice(n+1).split(',').map(b).filter(Boolean);if(t.length){const e=t.length<=2?t.join(', '):`${t[0]}, ${t[1]} (+${t.length-2} more)`;return E(`merge conflict in ${e}`,g);}}
-return E(e,g);}
-const p=s.toLowerCase().indexOf('failed health probe');if(p>=0){const e=s.slice(p).split(';')[0]??'';const t=e.indexOf(':');const n=t>=0?e.slice(t+1).trim().replace(/[")]+$/,''):'';if(n)
-return E(n,g);}
-const d=s.toLowerCase().indexOf('turn step cap reached');if(d>=0){const e=s.slice(d);const t=e.indexOf(']');const n=(t>=0?e.slice(0,t):e).trim();if(n)
-return E(n,g);}
-const r=[];for(const l of o){const p=l.split(/\s+/);const e=p[0]??'';const t=p[1]??'';if((t==='FAILED'||t==='TIMEOUT')&&(e.includes(':')||e.includes('/'))){const n=b(e);if(n&&!r.includes(n))
-r.push(n);}else if(e==='test'&&l.endsWith('... FAILED')){const n=b(t);if(n&&!r.includes(n))
-r.push(n);}
-if(r.length>=4)
-break}
-let n='';for(let i=o.length-1;i>=0;i--){const t=o[i].replace(/"$/,'').trim();if(/^executed /i.test(t)&&/tests:/i.test(t)){const e=t.indexOf(':');if(e>=0){n=t.slice(e+1).trim().replace(/\.$/,'');break}}else if(/^test result: failed\./i.test(t)){n=t.replace(/^test result: failed\./i,'').split(';').map((s)=>s.trim()).filter(Boolean).slice(0,2).join(', ');if(n)
-break}}
-if(r.length){const e=r.length<=2?`${r.join(', ')} failed`:`${r[0]} (+${r.length-1} more) failed`;return E(n?`${e} (${n})`:e,g);}
-if(n)
-return E(n,g);for(let i=o.length-1;i>=0;i--){const m=/^invocation failed with message:(.*)$/i.exec(o[i]);if(m){const e=y(m[1]??'');if(e)
-return E(e,g);}}
-let l=y(s);const u=s.toLowerCase().indexOf('failed (exit');if(u>=0){const n=s.slice(u);const r=s.slice(0,u).trim().split(/\s+/)[0]??'';const i=n.indexOf('):');if(i>=0){const e=y(n.slice(i+2));const t=`${n.slice(0,i)})`;l=e&&!e.includes('PASSED in')?e:(r?`${r} ${t}`:t);}else if(r&&u>48){l=`${r} ${y(n)}`}}
-return E(w(l)||i,g);}
-function G(s){if(!T(s))
-return null;const e=z(s['category']).toLowerCase();const t=z(s['summary']);if(!u.has(e)||!t)
-return null;const n=z(s['stage']);const r=z(s['target']);const i=typeof s['dependency_count']==='number'?l(s['dependency_count']):0;return Object.freeze({category: e,label: z(s['label'])||'Blocked',summary: t,...(n?{stage: n}:{}),...(r?{target: r}:{}),...(i>0?{dependencyCount: i}:{}),...(s['circuit_open']===true?{circuitOpen: true}:{})});}
-function R(n,r){const c=r.trim();if(!c)
-return E(n,N);const e=`${n}: `;const t=N-e.length;return t<12?E(`${e}${c}`,N):`${e}${E(c,t)}`}
-function A(w){const t=w.id.trim().replace(/^@+/,'');if(w.kind==='human'){const e=t.replace(/^human:/i,'');return!e||/^(?:owner|human)$/i.test(e)?'owner':`@${e}`}
-if(w.kind==='agent')
-return`@${t.replace(/^agent:/i,'')}`;if(w.kind==='role')
-return`role:${t.replace(/^role:/i,'')}`;return t.replace(/^external:/i,'');}
-function I(t,n){const e=`Waiting on ${t}`;const c=n.trim();if(!c)
-return E(e,N);if(c.toLowerCase().startsWith(e.toLowerCase()))
-return E(c,N);if((t==='owner'||t==='external')&&/^waiting on /i.test(c))
-return E(c,N);return R(e,c);}
-function L(n){const t=F(n.length);const e=n.slice(0,2).map((d)=>E(d.title?.trim()||d.id.trim(),56)).filter(Boolean);if(!e.length)
-return t;return R(t,`${e.join(', ')}${n.length>e.length?` (+${n.length-e.length} more)`:''}`);}
-function V(b,g){const e=(g??[]).map((t)=>t.toLowerCase());const r=z(b['last_promote_error']);const i=z(b['last_canary_error']);const o=z(b['last_submit_error']);const u=z(b['last_dispatch_error']);const l=[r,i,o,u].filter(Boolean);const s=z(b['parked_stage']);const p=s.toLowerCase()==='stopped';const c=e.includes('cancelled')||e.includes('canceled');const a=b['circuit_open']===true||e.includes('circuit-open');const n=s?j[s.toLowerCase()]:undefined;const f=z(b['parked_reason']);const d=f&&(p||c||(!l.includes(f)&&!(a&&n&&!l.length)))?f:'';const h=z(b['blocked_reason'])||z(b['blocker']);const v=h&&!l.includes(h)?h:'';const m=T(b['decision'])?z(b['decision']['question']):'';let t=null;if(n){const[s,e]=n;const m=s==='promote'?(r||i):s==='canary'?(i||r):s==='submit'?o:u;if(m)
-t={stage: s,label: e,raw: m}}
-if(!t){if(r)
-t={stage: 'promote',label: 'Promote failed',raw: r};else if(i)
-t={stage: 'canary',label: 'Promote failed',raw: i};else if(o)
-t={stage: 'submit',label: 'Submit failed',raw: o};else if(u)
-t={stage: 'dispatch',label: 'Dispatch failed',raw: u};else if(n)
-t={stage: n[0],label: n[1],raw: a&&!c?f:''};else if(a)
-t={stage: 'dispatch',label: 'Dispatch failed',raw: ''}}
-return{tags: e,parkedStage: s,isStopped: p,hasCancelled: c,circuitOpen: a,explicitParked: d,explicitBlocked: v,decQ: m,fail: t}}
-function C(q){const i=q.status.trim().toLowerCase();if(M.has(i))
-return null;const b=q.body;const s=q.deps??[];const d=i==='blocked'||i==='awaiting_trust'||q.needsDecision===true;const u=G(b['blocker']);if(u&&(d||u.category==='dependency'))
-return u;if(!d){return s.length?Object.freeze({category: 'dependency',label: 'Dependency',summary: L(s),dependencyCount: s.length}):null}
-const{tags: v,parkedStage: a,isStopped: f,hasCancelled: x,circuitOpen: m,explicitParked: o,explicitBlocked: r,decQ: l,fail: n}=V(b,q.tags);const c=n?(()=>{let e=n.raw?D(n.raw,N-n.label.length-2):(m?'retry limit reached (circuit open)':(n.stage==='canary'?'canary check failed':'stopped after stage error'));if(n.raw&&n.stage==='canary'&&e&&!/canary/i.test(e))
-e=`canary — ${e}`;return R(n.label,e);})():'';const t=(n,r,i,e,t)=>Object.freeze({category: n,label: r,summary: i,...(e?{stage: e}:{}),...(t?{target: t}:{}),...(s.length?{dependencyCount: s.length}:{}),...(m?{circuitOpen: true}:{})});const j=q.waitingOn??H(b['waiting_on']);const g=(e)=>j.filter((w)=>w.id.trim()&&(e||w.kind!=='agent')).sort((a,c)=>(U[a.kind]??4)-(U[c.kind]??4));const y=(e)=>{const f=A(e[0]);return e.length===1?f:(e.length===2?`${f}, ${A(e[1])}`:`${f} (+${e.length-1} more)`);};const w=g(false);if(w.length){const e=y(w);return t('waiting','Waiting',I(e,l||r||o||c),undefined,e);}
-if(l)
-return t('waiting','Waiting',I('owner',l),undefined,'owner');const e=z(b['blocked_kind']).toLowerCase();if(r){if(e==='owner')
-return t('waiting','Waiting',I('owner',r),undefined,'owner');if(e==='external')
-return t('waiting','Waiting',I('external',r),undefined,'external');if(e==='parked')
-return t('parked','Parked',R('Parked',r.replace(/^parked:/i,'')),a||undefined);if(e==='dependency')
-return t('dependency','Dependency',s.length?L(s):R('Blocked by dependency',r));return t('other','Blocked',E(r,N));}
-if(f||x){const r=(o||(f?'stopped by operator':'cancelled')).replace(/^parked:/i,'');return t('parked','Parked',R('Parked',r),f?'stopped':undefined);}
-if(s.length)
-return t('dependency','Dependency',L(s));if(o)
-return t('parked','Parked',R('Parked',o.replace(/^parked:/i,'')),a||undefined);if(n&&c)
-return t('failure',n.label,c,n.stage);const h=z(b['waiting_on']);if(h)
-return t('waiting','Waiting',I(h,''),undefined,h);const k=g(true);if(k.length){const e=y(k);return t('waiting','Waiting',I(e,''),undefined,e);}
-if(v.includes('parked')||e==='parked')
-return t('parked','Parked','Parked: no reason recorded',a||undefined);if(i==='awaiting_trust')
-return t('waiting','Waiting','Waiting on owner: trust approval needed',undefined,'owner');if(q.needsDecision||e==='owner')
-return t('waiting','Waiting','Waiting on owner: decision or input needed',undefined,'owner');if(e==='external')
-return t('waiting','Waiting','Waiting on external input',undefined,'external');if(e==='dependency')
-return t('dependency','Dependency','Blocked by prerequisite task');const p=T(b['rollup'])&&T(b['rollup']['leaf_counts'])?b['rollup']['leaf_counts']['blocked']:0;if(typeof p==='number'&&p>0&&(b['is_container']===true||v.includes('task:container'))){const n=Math.floor(p);return t('dependency','Dependency',n===1?'1 subtask blocked':`${n} subtasks blocked`);}
-return t('other','Blocked',S);}
-function Y(n,r,i){const b=T(n.body)?n.body:{};const e=(n.tags.find((t)=>t.startsWith('status:'))?.slice(7)||z(b['status'])||'todo').trim().toLowerCase();const t=d(n);return C({status: i??e,body: b,tags: n.tags,...(t?{waitingOn: t}:{}),...(r?{deps: r}:{}),needsDecision: e==='needs_decision'});}
-function Z(e,t){let i=null;for(const e of t){if(e.kind!=='depends_on')
-continue;const t=o(e.src);const n=o(e.dst);if(!t||!n)
-continue;i??=new Map();const r=i.get(t)??[];if(!r.includes(n))
-r.push(n);i.set(t,r);}
-if(!i)
-return new Map();const r=new Map();for(const n of e)
-if(!n.deleted&&n.tags.includes('task'))
-r.set(n.id,n);const s=new Map();for(const[e,t]of i){const n=[];for(const id of t){const e=r.get(id);if(!e){n.push({id});continue}
-const b=T(e.body)?e.body:{};const t=(e.tags.find((t)=>t.startsWith('status:'))?.slice(7)||z(b['status'])||'todo').trim().toLowerCase();if(t!=='done'){const e=z(b['title']);n.push(e?{id,title: e}:{id});}}
-if(n.length)
-s.set(e,Object.freeze(n));}
-return s}
-function _(n,r,i=false,s){const b=T(n.body)?n.body:{};const e=Y(n,s,r);if(r==='blocked'||e)
-return e?.summary??S;const t=z(b['active_form']??b['activeForm']);return t||(i?z(b['summary']):'');}
-function $(i,e,b,s,n,r){const t=C({status: i,body: b,waitingOn: s,...(n?{tags: n}:{}),...(r?{deps: r}:{}),needsDecision: e==='needs_decision'});if(t&&(e==='blocked'||t.category==='dependency')){return{summary: t.summary,blocker: t}}
-if(e==='needs_decision'){const e=z(b['blocked_reason'])||z(b['blocker'])||z(b['parked_reason'])||z(b['waiting_on']);return{summary: e||z(b['summary'])||t?.summary||''}}
-return{summary: z(b['summary'])}}
-function ee(s){const r=s.filter((e)=>e.status.toLowerCase()==='blocked');if(!r.length)
-return'';if(r.length===1){const e=r[0];const b=e.blocker;const n=c(b?.summary||z(e.summary)||S);const t=n===S?'no reason recorded yet.':n;if(s.length===1){const e=b&&b.label!=='Blocked'&&!t.toLowerCase().startsWith(b.label.toLowerCase())?`${b.label} — `:'';return`Why blocked: ${e}${t}`}
-return`1 task is in Blocked status — ${t}`}
-const e=new Map();const t=(k)=>{e.set(k,(e.get(k)??0)+1);};for(const e of r){const b=e.blocker;if(!b||b.category==='other')
-t('other');else if(b.category==='waiting')
-t('waiting on input');else if(b.category==='dependency')
-t('blocked by prerequisites');else if(b.category==='parked')
-t('parked/sequenced');else t(b.label.toLowerCase());}
-const n=['waiting on input','blocked by prerequisites','parked/sequenced','promote failed','submit failed','dispatch failed','other'];const i=[];for(const k of n){const n=e.get(k);if(n){i.push(`${n} ${k}`);e.delete(k);}}
-for(const[k,n]of e)
-i.push(`${n} ${k}`);return`${r.length} tasks are in Blocked status: ${i.join(', ')}. Counts blocked tasks, not tests or blockers on one task.`}
-function te(o,u){const n=o.updatedAt<=u.updatedAt;const r=!o.goalId&&u.goalId;const i=n&&!o.waitingOn&&u.waitingOn;const e=u.blocker;const t=o.blocker;const s=n&&o.status===u.status&&e&&(!t||(t.category==='other'&&e.category!=='other')||(e.category==='waiting'&&!o.waitingOn)||(e.category==='dependency'&&t.category!=='waiting'&&!t.dependencyCount));if(!r&&!i&&!s)
-return o;return Object.freeze({...o,...(r?{goalId: u.goalId}:{}),...(i?{waitingOn: u.waitingOn}:{}),...(s?{blocker: e,summary: e.summary}:{})});}
-function ne(e){const v=e.trim().toLowerCase();if(v==='approve'||v==='approved'||v==='approves'){return{label: 'Approved',tone: 'ok',verb: 'Approved'}}
-if(v==='changes'||v==='changes_requested'||v==='requests_changes'||v==='request_changes'){return{label: 'Changes',tone: 'warn',verb: 'Requested changes on'}}
-return{label: 'Review',tone: 'info',verb: 'Reviewed'}}
-function re(i,n,s,o){const e={};for(const b of n)
-e[b]=0;for(const b of i)
-e[b]=(e[b]??0)+1;const t=[];let r=o;for(const b of n){const n=e[b];if(n<=0)
-continue;if(!t.length)
-r=b;t.push(b==='blocked'?P(n):`${n} ${s[b]}`);}
-return{counts: e,top: r,label: t.join(' \u00b7 ')}}
-function ie(r,s){const e=new Set(s);for(const c of Array.from(r.children))
-if(!e.has(c))
-c.remove();const t=r.ownerDocument.activeElement;for(let i=0;i<s.length;i++){const n=s[i];const e=r.children[i];if(e===n)
-continue;if(r.insertBefore)
-r.insertBefore(n,e??null);else r.appendChild(n);if(t===n)
-n.focus?.({preventScroll: true});}}
+function Q(e,t='danger'){if(e==='failure')return'danger';if(e==='waiting')return'warn';if(e==='dependency')return'info';if(e==='parked')return'neutral';return t}
+function E(n,e){const t=n.replace(/\s+/g,' ').trim();if(e<=0)return'';if(t.length<=e)return t;return`${t.slice(0,e-1).trimEnd()}…`}
+function b(r){const t=r.trim().replace(/^[`"',;]+|[`"',;]+$/g,'');const e=t.lastIndexOf(':');if(e>=0&&e+1<t.length)return t.slice(e+1);const n=t.lastIndexOf('/');return n>=0&&n+1<t.length?t.slice(n+1):t}
+function w(t){let s=t.trimStart();const e=/^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;while(e.test(s)){s=s.replace(e,'').trim();if(s.length>=2&&s.startsWith('"')&&s.endsWith('"'))s=s.slice(1,-1);else if(s.startsWith('"'))s=s.slice(1);s=s.trimStart()}return s}
+function y(e){let s=e.trim();for(const m of['; server log tail:','; run `','; dev lkg rollback:',' (initial submit error:']){const i=s.toLowerCase().indexOf(m);if(i>0)s=s.slice(0,i).trim()}return s.replace(/"$/,'').trim()}
+function D(m,g=N){const i=m.trim();if(!i)return'';const e=i.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);const t=e.find(l=>/^error:/i.test(l))??e.find(l=>l.toLowerCase().includes(': error:'))??e[0]??i;const v=t.includes('\\n')||t.includes('\\"')?t.replace(/\\n/g,'\n').replace(/\\"/g,'"'):t;const a=v.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);const o=a.length<=1&&e.length>1?e:a;const f=a[0]??t;const c=f.toLowerCase().indexOf(': error:');const s=w(c>=0?f.slice(c+2):f);const h=s.toLowerCase().indexOf('merge conflict');if(h>=0){const e=(s.slice(h).split(';')[0]??'').trim();const n=e.indexOf(':');if(n>=0){const t=e.slice(n+1).split(',').map(b).filter(Boolean);if(t.length){const e=t.length<=2?t.join(', '):`${t[0]}, ${t[1]} (+${t.length-2} more)`;return E(`merge conflict in ${e}`,g)}}return E(e,g)}const p=s.toLowerCase().indexOf('failed health probe');if(p>=0){const e=s.slice(p).split(';')[0]??'';const t=e.indexOf(':');const n=t>=0?e.slice(t+1).trim().replace(/[")]+$/,''):'';if(n)return E(n,g)}const d=s.toLowerCase().indexOf('turn step cap reached');if(d>=0){const e=s.slice(d);const t=e.indexOf(']');const n=(t>=0?e.slice(0,t):e).trim();if(n)return E(n,g)}const r=[];for(const l of o){const p=l.split(/\s+/);const e=p[0]??'';const t=p[1]??'';if((t==='FAILED'||t==='TIMEOUT')&&(e.includes(':')||e.includes('/'))){const n=b(e);if(n&&!r.includes(n))r.push(n)}else if(e==='test'&&l.endsWith('... FAILED')){const n=b(t);if(n&&!r.includes(n))r.push(n)}if(r.length>=4)break}let n='';for(let i=o.length-1;i>=0;i--){const t=o[i].replace(/"$/,'').trim();if(/^executed /i.test(t)&&/tests:/i.test(t)){const e=t.indexOf(':');if(e>=0){n=t.slice(e+1).trim().replace(/\.$/,'');break}}else if(/^test result: failed\./i.test(t)){n=t.replace(/^test result: failed\./i,'').split(';').map(s=>s.trim()).filter(Boolean).slice(0,2).join(', ');if(n)break}}if(r.length){const e=r.length<=2?`${r.join(', ')} failed`:`${r[0]} (+${r.length-1} more) failed`;return E(n?`${e} (${n})`:e,g)}if(n)return E(n,g);for(let i=o.length-1;i>=0;i--){const m=/^invocation failed with message:(.*)$/i.exec(o[i]);if(m){const e=y(m[1]??'');if(e)return E(e,g)}}let l=y(s);const u=s.toLowerCase().indexOf('failed (exit');if(u>=0){const n=s.slice(u);const r=s.slice(0,u).trim().split(/\s+/)[0]??'';const i=n.indexOf('):');if(i>=0){const e=y(n.slice(i+2));const t=`${n.slice(0,i)})`;l=e&&!e.includes('PASSED in')?e:(r?`${r} ${t}`:t)}else if(r&&u>48){l=`${r} ${y(n)}`}}return E(w(l)||i,g)}
+function G(s){if(!T(s))return null;const e=z(s.category).toLowerCase();const t=z(s.summary);if(!u.has(e)||!t)return null;const n=z(s.stage);const r=z(s.target);const i=typeof s.dependency_count==='number'?l(s.dependency_count):0;return Object.freeze({category:e,label:z(s.label)||'Blocked',summary:t,...(n?{stage:n}:{}),...(r?{target:r}:{}),...(i>0?{dependencyCount:i}:{}),...(s.circuit_open===true?{circuitOpen:true}:{})})}
+function R(n,r){const c=r.trim();if(!c)return E(n,N);const e=`${n}: `;const t=N-e.length;return t<12?E(`${e}${c}`,N):`${e}${E(c,t)}`}
+function A(w){const t=w.id.trim().replace(/^@+/,'');if(w.kind==='human'){const e=t.replace(/^human:/i,'');return!e||/^(?:owner|human)$/i.test(e)?'owner':`@${e}`}if(w.kind==='agent')return`@${t.replace(/^agent:/i,'')}`;if(w.kind==='role')return`role:${t.replace(/^role:/i,'')}`;return t.replace(/^external:/i,'')}
+function I(t,n){const e=`Waiting on ${t}`;const c=n.trim();if(!c)return E(e,N);if(c.toLowerCase().startsWith(e.toLowerCase()))return E(c,N);if((t==='owner'||t==='external')&&/^waiting on /i.test(c))return E(c,N);return R(e,c)}
+function L(n){const t=F(n.length);const e=n.slice(0,2).map(d=>E(d.title?.trim()||d.id.trim(),56)).filter(Boolean);if(!e.length)return t;return R(t,`${e.join(', ')}${n.length>e.length?` (+${n.length-e.length} more)`:''}`)}
+function V(b,g){const e=(g??[]).map(t=>t.toLowerCase());const r=z(b.last_promote_error);const i=z(b.last_canary_error);const o=z(b.last_submit_error);const u=z(b.last_dispatch_error);const l=[r,i,o,u].filter(Boolean);const s=z(b.parked_stage);const p=s.toLowerCase()==='stopped';const c=e.includes('cancelled')||e.includes('canceled');const a=b.circuit_open===true||e.includes('circuit-open');const n=s?j[s.toLowerCase()]:undefined;const f=z(b.parked_reason);const d=f&&(p||c||(!l.includes(f)&&!(a&&n&&!l.length)))?f:'';const h=z(b.blocked_reason)||z(b.blocker);const v=h&&!l.includes(h)?h:'';const m=T(b.decision)?z(b.decision.question):'';let t=null;if(n){const[s,e]=n;const m=s==='promote'?(r||i):s==='canary'?(i||r):s==='submit'?o:u;if(m)t={stage:s,label:e,raw:m}}if(!t){if(r)t={stage:'promote',label:'Promote failed',raw:r};else if(i)t={stage:'canary',label:'Promote failed',raw:i};else if(o)t={stage:'submit',label:'Submit failed',raw:o};else if(u)t={stage:'dispatch',label:'Dispatch failed',raw:u};else if(n)t={stage:n[0],label:n[1],raw:a&&!c?f:''};else if(a)t={stage:'dispatch',label:'Dispatch failed',raw:''}}return{tags:e,parkedStage:s,isStopped:p,hasCancelled:c,circuitOpen:a,explicitParked:d,explicitBlocked:v,decQ:m,fail:t}}
+function C(q){const i=q.status.trim().toLowerCase();if(M.has(i))return null;const b=q.body;const s=q.deps??[];const d=i==='blocked'||i==='awaiting_trust'||q.needsDecision===true;const u=G(b.blocker);if(u&&(d||u.category==='dependency'))return u;if(!d){return s.length?Object.freeze({category:'dependency',label:'Dependency',summary:L(s),dependencyCount:s.length}):null}const{tags:v,parkedStage:a,isStopped:f,hasCancelled:x,circuitOpen:m,explicitParked:o,explicitBlocked:r,decQ:l,fail:n}=V(b,q.tags);const c=n?(()=>{let e=n.raw?D(n.raw,N-n.label.length-2):(m?'retry limit reached (circuit open)':(n.stage==='canary'?'canary check failed':'stopped after stage error'));if(n.raw&&n.stage==='canary'&&e&&!/canary/i.test(e))e=`canary — ${e}`;return R(n.label,e)})():'';const t=(n,r,i,e,t)=>Object.freeze({category:n,label:r,summary:i,...(e?{stage:e}:{}),...(t?{target:t}:{}),...(s.length?{dependencyCount:s.length}:{}),...(m?{circuitOpen:true}:{})});const j=q.waitingOn??H(b.waiting_on);const g=e=>j.filter(w=>w.id.trim()&&(e||w.kind!=='agent')).sort((a,c)=>(U[a.kind]??4)-(U[c.kind]??4));const y=e=>{const f=A(e[0]);return e.length===1?f:(e.length===2?`${f}, ${A(e[1])}`:`${f} (+${e.length-1} more)`)};const w=g(false);if(w.length){const e=y(w);return t('waiting','Waiting',I(e,l||r||o||c),undefined,e)}if(l)return t('waiting','Waiting',I('owner',l),undefined,'owner');const e=z(b.blocked_kind).toLowerCase();if(r){if(e==='owner')return t('waiting','Waiting',I('owner',r),undefined,'owner');if(e==='external')return t('waiting','Waiting',I('external',r),undefined,'external');if(e==='parked')return t('parked','Parked',R('Parked',r.replace(/^parked:/i,'')),a||undefined);if(e==='dependency')return t('dependency','Dependency',s.length?L(s):R('Blocked by dependency',r));return t('other','Blocked',E(r,N))}if(f||x){const r=(o||(f?'stopped by operator':'cancelled')).replace(/^parked:/i,'');return t('parked','Parked',R('Parked',r),f?'stopped':undefined)}if(s.length)return t('dependency','Dependency',L(s));if(o)return t('parked','Parked',R('Parked',o.replace(/^parked:/i,'')),a||undefined);if(n&&c)return t('failure',n.label,c,n.stage);const h=z(b.waiting_on);if(h)return t('waiting','Waiting',I(h,''),undefined,h);const k=g(true);if(k.length){const e=y(k);return t('waiting','Waiting',I(e,''),undefined,e)}if(v.includes('parked')||e==='parked')return t('parked','Parked','Parked: no reason recorded',a||undefined);if(i==='awaiting_trust')return t('waiting','Waiting','Waiting on owner: trust approval needed',undefined,'owner');if(q.needsDecision||e==='owner')return t('waiting','Waiting','Waiting on owner: decision or input needed',undefined,'owner');if(e==='external')return t('waiting','Waiting','Waiting on external input',undefined,'external');if(e==='dependency')return t('dependency','Dependency','Blocked by prerequisite task');const p=T(b.rollup)&&T(b.rollup.leaf_counts)?b.rollup.leaf_counts.blocked:0;if(typeof p==='number'&&p>0&&(b.is_container===true||v.includes('task:container'))){const n=Math.floor(p);return t('dependency','Dependency',n===1?'1 subtask blocked':`${n} subtasks blocked`)}return t('other','Blocked',S)}
+function Y(n,r,i){const b=T(n.body)?n.body:{};const e=(n.tags.find(t=>t.startsWith('status:'))?.slice(7)||z(b.status)||'todo').trim().toLowerCase();const t=d(n);return C({status:i??e,body:b,tags:n.tags,...(t?{waitingOn:t}:{}),...(r?{deps:r}:{}),needsDecision:e==='needs_decision'})}
+function Z(e,t){let i=null;for(const e of t){if(e.kind!=='depends_on')continue;const t=o(e.src);const n=o(e.dst);if(!t||!n)continue;i??=new Map();const r=i.get(t)??[];if(!r.includes(n))r.push(n);i.set(t,r)}if(!i)return new Map();const r=new Map();for(const n of e)if(!n.deleted&&n.tags.includes('task'))r.set(n.id,n);const s=new Map();for(const[e,t]of i){const n=[];for(const id of t){const e=r.get(id);if(!e){n.push({id});continue}const b=T(e.body)?e.body:{};const t=(e.tags.find(t=>t.startsWith('status:'))?.slice(7)||z(b.status)||'todo').trim().toLowerCase();if(t!=='done'){const e=z(b.title);n.push(e?{id,title:e}:{id})}}if(n.length)s.set(e,Object.freeze(n))}return s}
+function _(n,r,i=false,s){const b=T(n.body)?n.body:{};const e=Y(n,s,r);if(r==='blocked'||e)return e?.summary??S;const t=z(b.active_form??b.activeForm);return t||(i?z(b.summary):'')}
+function $(i,e,b,s,n,r){const t=C({status:i,body:b,waitingOn:s,...(n?{tags:n}:{}),...(r?{deps:r}:{}),needsDecision:e==='needs_decision'});if(t&&(e==='blocked'||t.category==='dependency')){return{summary:t.summary,blocker:t}}if(e==='needs_decision'){const e=z(b.blocked_reason)||z(b.blocker)||z(b.parked_reason)||z(b.waiting_on);return{summary:e||z(b.summary)||t?.summary||''}}return{summary:z(b.summary)}}
+function ee(s){const r=s.filter(e=>e.status.toLowerCase()==='blocked');if(!r.length)return'';if(r.length===1){const e=r[0];const b=e.blocker;const n=c(b?.summary||z(e.summary)||S);const t=n===S?'no reason recorded yet.':n;if(s.length===1){const e=b&&b.label!=='Blocked'&&!t.toLowerCase().startsWith(b.label.toLowerCase())?`${b.label} — `:'';return`Why blocked: ${e}${t}`}return`1 task is in Blocked status — ${t}`}const e=new Map();const t=k=>{e.set(k,(e.get(k)??0)+1)};for(const e of r){const b=e.blocker;if(!b||b.category==='other')t('other');else if(b.category==='waiting')t('waiting on input');else if(b.category==='dependency')t('blocked by prerequisites');else if(b.category==='parked')t('parked/sequenced');else t(b.label.toLowerCase())}const n=['waiting on input','blocked by prerequisites','parked/sequenced','promote failed','submit failed','dispatch failed','other'];const i=[];for(const k of n){const n=e.get(k);if(n){i.push(`${n} ${k}`);e.delete(k)}}for(const[k,n]of e)i.push(`${n} ${k}`);return`${r.length} tasks are in Blocked status: ${i.join(', ')}. Counts blocked tasks, not tests or blockers on one task.`}
+function te(o,u){const n=o.updatedAt<=u.updatedAt;const r=!o.goalId&&u.goalId;const i=n&&!o.waitingOn&&u.waitingOn;const e=u.blocker;const t=o.blocker;const s=n&&o.status===u.status&&e&&(!t||(t.category==='other'&&e.category!=='other')||(e.category==='waiting'&&!o.waitingOn)||(e.category==='dependency'&&t.category!=='waiting'&&!t.dependencyCount));if(!r&&!i&&!s)return o;return Object.freeze({...o,...(r?{goalId:u.goalId}:{}),...(i?{waitingOn:u.waitingOn}:{}),...(s?{blocker:e,summary:e.summary}:{})})}
+function ne(e){const v=e.trim().toLowerCase();if(v==='approve'||v==='approved'||v==='approves'){return{label:'Approved',tone:'ok',verb:'Approved'}}if(v==='changes'||v==='changes_requested'||v==='requests_changes'||v==='request_changes'){return{label:'Changes',tone:'warn',verb:'Requested changes on'}}return{label:'Review',tone:'info',verb:'Reviewed'}}
+function re(i,n,s,o){const e={};for(const b of n)e[b]=0;for(const b of i)e[b]=(e[b]??0)+1;const t=[];let r=o;for(const b of n){const n=e[b];if(n<=0)continue;if(!t.length)r=b;t.push(b==='blocked'?P(n):`${n} ${s[b]}`)}return{counts:e,top:r,label:t.join(' \u00b7 ')}}
+function ie(r,s){const e=new Set(s);for(const c of Array.from(r.children))if(!e.has(c))c.remove();const t=r.ownerDocument.activeElement;for(let i=0;i<s.length;i++){const n=s[i];const e=r.children[i];if(e===n)continue;if(r.insertBefore)r.insertBefore(n,e??null);else r.appendChild(n);if(t===n)n.focus?.({preventScroll:true})}}
 const q=1200;
-function se(l,t,c,h){if(t==='done')
-return null;const b=c&&T(c.body)?c.body:{};const f=V(b,c?.tags);const o=(l.waitingOn??(c?d(c):undefined)??H(b['waiting_on'])).filter((w)=>w.id.trim()).sort((a,c)=>(U[a.kind]??4)-(U[c.kind]??4));const s=o.filter((w)=>w.kind!=='agent');const i=[];const r=(e)=>{const t=n(e,q);if(t&&!i.some((x)=>x.toLowerCase().includes(t.toLowerCase())))
-i.push(t);};const u=(t)=>{if(!f.fail)
-return;const e=f.fail.raw?D(f.fail.raw,600):(f.circuitOpen?'':(f.fail.stage==='canary'?'Canary check failed.':'Stopped after stage error.'));if(e)
-r(t?`${f.fail.label}: ${e}`:e);};const a=(t)=>{if(!t.length)
-return;const e=`Waiting on ${t.map(A).join(', ')}`;r(f.decQ?`${e}: ${f.decQ}`:e);};if(t==='blocked'){const t=c?C({status: l.status,body: b,tags: c.tags,waitingOn: o,deps: h}):null;const e=t&&(t.category!=='other'||!l.blocker||h.length)?t:(l.blocker??t??undefined);const n=e&&e.label!=='Blocked'?`Why blocked \u00b7 ${e.label}`:'Why blocked';a(s.length?s:(e?.category==='waiting'?o:[]));r(f.decQ);r(e?.category==='parked'?f.explicitBlocked.replace(/^parked:\s*/i,''):f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));if(f.isStopped&&!f.explicitParked)
-r('Stopped by operator.');if(f.hasCancelled&&!f.explicitParked)
-r('Cancelled.');u(e?.label!==f.fail?.label);if(f.circuitOpen)
-r('Retry limit reached (circuit open).');if(!i.length&&h.length)
-r(`${F(h.length)} below.`);if(!i.length)
-r(e?.summary||l.summary||S);return{tone: 'danger',head: n,lines: i,...(e?{blk: e}:{})}}
-if(t==='needs_decision'){a(s.length?s:o);r(f.decQ);r(f.explicitBlocked);r(f.explicitParked);if(!i.length)
-r(l.summary||'Waiting on owner decision or input.');return{tone: 'warn',head: 'Needs decision',lines: i}}
-const e=t==='queued'&&(f.circuitOpen||Boolean(f.fail));if(h.length||l.blocker?.category==='dependency'){r(f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));if(e){u(true);if(f.circuitOpen)
-r('Retry limit reached (circuit open).');}
-if(!i.length)
-r(h.length?`${F(h.length)} below.`:(l.blocker?.summary??''));return{tone: e?'warn':'info',head: 'Blocked by prerequisites',lines: i,...(l.blocker?{blk: l.blocker}:{})}}
-if(e||(t==='queued'&&(f.explicitParked||f.explicitBlocked))){r(f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));u(false);if(f.circuitOpen)
-r('Retry limit reached (circuit open).');return{tone: 'warn',head: f.fail?`Last attempt \u00b7 ${f.fail.label}`:'Parked',lines: i}}
-if(s.length){r(f.decQ||f.explicitBlocked||f.explicitParked);return{tone: 'warn',head: `Waiting on ${s.map(A).join(', ')}`,lines: i}}
-return null}
+function se(l,t,c,h){if(t==='done')return null;const b=c&&T(c.body)?c.body:{};const f=V(b,c?.tags);const o=(l.waitingOn??(c?d(c):undefined)??H(b.waiting_on)).filter(w=>w.id.trim()).sort((a,c)=>(U[a.kind]??4)-(U[c.kind]??4));const s=o.filter(w=>w.kind!=='agent');const i=[];const r=e=>{const t=n(e,q);if(t&&!i.some(x=>x.toLowerCase().includes(t.toLowerCase())))i.push(t)};const u=t=>{if(!f.fail)return;const e=f.fail.raw?D(f.fail.raw,600):(f.circuitOpen?'':(f.fail.stage==='canary'?'Canary check failed.':'Stopped after stage error.'));if(e)r(t?`${f.fail.label}: ${e}`:e)};const a=t=>{if(!t.length)return;const e=`Waiting on ${t.map(A).join(', ')}`;r(f.decQ?`${e}: ${f.decQ}`:e)};if(t==='blocked'){const t=c?C({status:l.status,body:b,tags:c.tags,waitingOn:o,deps:h}):null;const e=t&&(t.category!=='other'||!l.blocker||h.length)?t:(l.blocker??t??undefined);const n=e&&e.label!=='Blocked'?`Why blocked \u00b7 ${e.label}`:'Why blocked';a(s.length?s:(e?.category==='waiting'?o:[]));r(f.decQ);r(e?.category==='parked'?f.explicitBlocked.replace(/^parked:\s*/i,''):f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));if(f.isStopped&&!f.explicitParked)r('Stopped by operator.');if(f.hasCancelled&&!f.explicitParked)r('Cancelled.');u(e?.label!==f.fail?.label);if(f.circuitOpen)r('Retry limit reached (circuit open).');if(!i.length&&h.length)r(`${F(h.length)} below.`);if(!i.length)r(e?.summary||l.summary||S);return{tone:'danger',head:n,lines:i,...(e?{blk:e}:{})}}if(t==='needs_decision'){a(s.length?s:o);r(f.decQ);r(f.explicitBlocked);r(f.explicitParked);if(!i.length)r(l.summary||'Waiting on owner decision or input.');return{tone:'warn',head:'Needs decision',lines:i}}const e=t==='queued'&&(f.circuitOpen||Boolean(f.fail));if(h.length||l.blocker?.category==='dependency'){r(f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));if(e){u(true);if(f.circuitOpen)r('Retry limit reached (circuit open).')}if(!i.length)r(h.length?`${F(h.length)} below.`:(l.blocker?.summary??''));return{tone:e?'warn':'info',head:'Blocked by prerequisites',lines:i,...(l.blocker?{blk:l.blocker}:{})}}if(e||(t==='queued'&&(f.explicitParked||f.explicitBlocked))){r(f.explicitBlocked);r(f.explicitParked.replace(/^parked:\s*/i,''));u(false);if(f.circuitOpen)r('Retry limit reached (circuit open).');return{tone:'warn',head:f.fail?`Last attempt \u00b7 ${f.fail.label}`:'Parked',lines:i}}if(s.length){r(f.decQ||f.explicitBlocked||f.explicitParked);return{tone:'warn',head:`Waiting on ${s.map(A).join(', ')}`,lines:i}}return null}
 const i=/^(?:task|goal)-[a-z0-9][a-z0-9._-]*$/i;
 const v=/^\[\s*[xX]\s*\]\s*/;
 const m=/^\[\s*~\s*\]\s*/;
 const g=/^\[\s*\]\s*/;
 const h=8;
 const p=6;
-const r=4_000;
-const B={active: 'Active',waiting_on_human: 'Needs input',needs_decision: 'Needs decision',in_progress: 'In progress',blocked: 'Blocked',in_review: 'In review',approved: 'Approved',todo: 'To do',done: 'Done',completed: 'Done',closed: 'Done',shipped: 'Shipped',archived: 'Archived'};
-const k={blocked: 0,needs_decision: 0,waiting_on_human: 0,in_progress: 1,active: 1,in_review: 2,approved: 3,todo: 4,done: 5,shipped: 5};
-const t=(t,e)=>t.find((t)=>t.startsWith(e))?.slice(e.length).trim()??'';
-function oe(v){if(typeof v==='number'&&Number.isFinite(v)&&v>0)
-return v;const s=a(v);if(!s)
-return null;const p=Date.parse(s);return Number.isFinite(p)&&p>0?p:null}
-const s=(e)=>i.test(e.trim());
-const W=(e)=>(e.toLowerCase()==='main'?'':e);
-const K=(e)=>a(e.body['channel'])||t(e.tags,'channel:');
-function O(n){const e=!n.tags.includes('task')&&n.tags.includes('goal');return(a(n.body['status'])||t(n.tags,'status:')||(e?'active':'todo')).toLowerCase();}
-function ue(n){const t=n.replace(/\r\n?/g,'\n').trim();if(!t)
-return'';const e=t.replace(/^#{1,6}\s+/gm,'').replace(/^>\s?/gm,'').replace(/!\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,'$1').replace(/\n{3,}/g,'\n\n').trim();return e.length<=r?e:`${e.slice(0,r-1).trimEnd()}\u2026`}
-function ae(e){if(!Array.isArray(e)||e.length===0)
-return{current: '',progress: '',done: 0,total: 0,items: []};let o=0;let r=0;let u='';const i=[];for(const n of e){const s=a(n);if(!s)
-continue;r++;let t='todo';let e=s;if(v.test(s)){o++;t='done';e=s.replace(v,'');}else if(m.test(s)){t='active';e=s.replace(m,'');if(!u)
-u=E(c(e),120);}else if(g.test(s)){e=s.replace(g,'');}
-if(i.length<h)
-i.push({state: t,text: e.trim()||s});}
-if(r>h)
-i.push({state: 'more',text: `+${r-h} more`});return{current: u,progress: r>0?`${o}/${r} steps`:'',done: o,total: r,items: i}}
-function X(i,s='',o='',u=''){const n=f(i);const e=f(s);const t=f(u);const r=a(o);if(!n&&!e&&!t)
-return null;return{...(n?{taskId: n}:{}),...(e?{threadId: e}:{}),...(t?{focusId: t}:{}),...(r&&(e||t)?{channel: W(r)}:{})}}
-function x(f){const n=(k)=>l(f[k]??0);const a=n('done')+n('completed')+n('closed')+n('shipped');const t=n('in_progress')+n('active');const r=n('in_review');const i=n('approved');const s=n('blocked')+n('needs_decision')+n('waiting_on_human');const o=n('todo');const u=a+t+r+i+s+o;if(!u)
-return{summary: '',total: 0};const e=[`${a}/${u} done`];if(t)
-e.push(`${t} in progress`);if(r)
-e.push(`${r} in review`);if(i)
-e.push(`${i} approved`);if(s)
-e.push(P(s));if(o)
-e.push(`${o} to do`);return{summary: e.join(' · '),total: u}}
-function fe(n){const r=T(n['rollup'])?n['rollup']:null;const e=r&&T(r['leaf_counts'])?r['leaf_counts']:(r&&T(r['counts'])?r['counts']:null);if(!e)
-return null;const t={};for(const[k,v]of Object.entries(e)){if(typeof v==='number'&&Number.isFinite(v)&&v>0)
-t[k]=v}
-const{summary,total}=x(t);return total>0?{summary,total,items: []}:null}
-function le(e,n){const s=new Map();const o=new Map();const t=(t,n)=>{if(!t||!n||t===n||/^(?:new|none)$/i.test(t))
-return;let e=o.get(t);if(!e){e=new Set();o.set(t,e);}
-e.add(n);};for(const n of e){if(n.deleted||s.has(n.id)||n.tags.includes('message')||n.tags.includes('superseded'))
-continue;if(!n.tags.includes('task')&&!n.tags.includes('goal'))
-continue;const e=O(n);if(e==='superseded'||e==='archived'||a(n.body['superseded_by']))
-continue;s.set(n.id,n);t(f(n.body['parent_id']),n.id);t(f(n.body['goal_id']),n.id);}
-for(const e of n){if(e.kind==='subtask_of'||e.kind==='step_of')
-t(f(e.dst),f(e.src));}
-const u=new Map();for(const[r,i]of o){const n=[];for(const t of i){const e=s.get(t);if(e)
-n.push(e);}
-if(!n.length)
-continue;const t={};for(const k of n){const e=O(k);t[e]=(t[e]??0)+1}
-const{summary,total}=x(t);if(!total)
-continue;n.sort((a,b)=>((k[O(a)]??9)-(k[O(b)]??9))||(b.updated_at-a.updated_at)||a.id.localeCompare(b.id));const e=n.slice(0,p).map((k)=>{const e=O(k);const t=E(c(a(k.body['title']??k.body['summary'])||k.id),100);const n=f(k.body['thread_id']||k.body['threadId']||k.body['origin_thread_id']);return{key: k.id,label: t===k.id?k.id:`${k.id} · ${t}`,meta: B[e]??e,target: X(k.id,n,K(k))}});if(n.length>p)
-e.push({key: '__more',label: `+${n.length-p} more subtasks`});u.set(r,{summary,total,items: e});}
-return u}
+const r=4000;
+const B={active:'Active',waiting_on_human:'Needs input',needs_decision:'Needs decision',in_progress:'In progress',blocked:'Blocked',in_review:'In review',approved:'Approved',todo:'To do',done:'Done',completed:'Done',closed:'Done',shipped:'Shipped',archived:'Archived'};
+const k={blocked:0,needs_decision:0,waiting_on_human:0,in_progress:1,active:1,in_review:2,approved:3,todo:4,done:5,shipped:5};
+const t=(t,e)=>t.find(t=>t.startsWith(e))?.slice(e.length).trim()??'';
+function oe(v){if(typeof v==='number'&&Number.isFinite(v)&&v>0)return v;const s=a(v);if(!s)return null;const p=Date.parse(s);return Number.isFinite(p)&&p>0?p:null}
+const s=e=>i.test(e.trim());
+const W=e=>(e.toLowerCase()==='main'?'':e);
+const K=e=>a(e.body.channel)||t(e.tags,'channel:');
+function O(n){const e=!n.tags.includes('task')&&n.tags.includes('goal');return(a(n.body.status)||t(n.tags,'status:')||(e?'active':'todo')).toLowerCase()}
+function ue(n){const t=n.replace(/\r\n?/g,'\n').trim();if(!t)return'';const e=t.replace(/^#{1,6}\s+/gm,'').replace(/^>\s?/gm,'').replace(/!\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,'$1').replace(/\n{3,}/g,'\n\n').trim();return e.length<=r?e:`${e.slice(0,r-1).trimEnd()}\u2026`}
+function ae(e){if(!Array.isArray(e)||e.length===0)return{current:'',progress:'',done:0,total:0,items:[]};let o=0;let r=0;let u='';const i=[];for(const n of e){const s=a(n);if(!s)continue;r++;let t='todo';let e=s;if(v.test(s)){o++;t='done';e=s.replace(v,'')}else if(m.test(s)){t='active';e=s.replace(m,'');if(!u)u=E(c(e),120)}else if(g.test(s)){e=s.replace(g,'')}if(i.length<h)i.push({state:t,text:e.trim()||s})}if(r>h)i.push({state:'more',text:`+${r-h} more`});return{current:u,progress:r>0?`${o}/${r} steps`:'',done:o,total:r,items:i}}
+function X(i,s='',o='',u=''){const n=f(i);const e=f(s);const t=f(u);const r=a(o);if(!n&&!e&&!t)return null;return{...(n?{taskId:n}:{}),...(e?{threadId:e}:{}),...(t?{focusId:t}:{}),...(r&&(e||t)?{channel:W(r)}:{})}}
+function x(f){const n=k=>l(f[k]??0);const a=n('done')+n('completed')+n('closed')+n('shipped');const t=n('in_progress')+n('active');const r=n('in_review');const i=n('approved');const s=n('blocked')+n('needs_decision')+n('waiting_on_human');const o=n('todo');const u=a+t+r+i+s+o;if(!u)return{summary:'',total:0};const e=[`${a}/${u} done`];if(t)e.push(`${t} in progress`);if(r)e.push(`${r} in review`);if(i)e.push(`${i} approved`);if(s)e.push(P(s));if(o)e.push(`${o} to do`);return{summary:e.join(' · '),total:u}}
+function fe(n){const r=T(n.rollup)?n.rollup:null;const e=r&&T(r.leaf_counts)?r.leaf_counts:(r&&T(r.counts)?r.counts:null);if(!e)return null;const t={};for(const[k,v]of Object.entries(e)){if(typeof v==='number'&&Number.isFinite(v)&&v>0)t[k]=v}const{summary,total}=x(t);return total>0?{summary,total,items:[]}:null}
+function le(e,n){const s=new Map();const o=new Map();const t=(t,n)=>{if(!t||!n||t===n||/^(?:new|none)$/i.test(t))return;let e=o.get(t);if(!e){e=new Set();o.set(t,e)}e.add(n)};for(const n of e){if(n.deleted||s.has(n.id)||n.tags.includes('message')||n.tags.includes('superseded'))continue;if(!n.tags.includes('task')&&!n.tags.includes('goal'))continue;const e=O(n);if(e==='superseded'||e==='archived'||a(n.body.superseded_by))continue;s.set(n.id,n);t(f(n.body.parent_id),n.id);t(f(n.body.goal_id),n.id)}for(const e of n){if(e.kind==='subtask_of'||e.kind==='step_of')t(f(e.dst),f(e.src))}const u=new Map();for(const[r,i]of o){const n=[];for(const t of i){const e=s.get(t);if(e)n.push(e)}if(!n.length)continue;const t={};for(const k of n){const e=O(k);t[e]=(t[e]??0)+1}const{summary,total}=x(t);if(!total)continue;n.sort((a,b)=>((k[O(a)]??9)-(k[O(b)]??9))||(b.updated_at-a.updated_at)||a.id.localeCompare(b.id));const e=n.slice(0,p).map(k=>{const e=O(k);const t=E(c(a(k.body.title??k.body.summary)||k.id),100);const n=f(k.body.thread_id||k.body.threadId||k.body.origin_thread_id);return{key:k.id,label:t===k.id?k.id:`${k.id} · ${t}`,meta:B[e]??e,target:X(k.id,n,K(k))}});if(n.length>p)e.push({key:'__more',label:`+${n.length-p} more subtasks`});u.set(r,{summary,total,items:e})}return u}
 export{S as NO_BLOCKER_REASON,T as isRec,a as cleanStr,e as cleanStrList,f as stripNodeRef,c as stripInlineMd,n as clipText,P as formatTasksBlocked,F as formatBlockedByTasks,J as formatUnblocksTasks,Q as blockerBadgeTone,D as summarizeBlockerError,G as parseTaskBlocker,C as resolveTaskBlocker,Y as resolveNodeBlocker,Z as indexUnresolvedDeps,_ as resolveTaskWorkLine,$ as resolveProvWorkBlocker,ee as formatBlockedPreviewNote,te as mergeSeededWorkRef,ne as formatReviewVerdict,re as countProvBuckets,ie as reconcileDomChildren,se as buildWorkBanner,B as WORK_STATUS_LABELS,t as readTagValue,oe as parseDetailTs,s as isWorkId,W as normChannelParam,K as readNodeChannel,O as rawWorkStatus,ue as cleanDetailProse,ae as parseTaskSteps,X as makeWorkTarget,fe as readEmbeddedRollup,le as indexSubtaskRollups};

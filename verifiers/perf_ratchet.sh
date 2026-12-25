@@ -102,6 +102,14 @@ if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
   echo "  ✗ Missing required binary in PATH: ${PYTHON_BIN}" >&2
   exit 1
 fi
+# When PYTHON3_BIN is unset, prefer /usr/bin/python3 over a PATH python3 linked
+# against zlib-ng (e.g. Homebrew zlib-ng-compat), whose gzip -9 output differs
+# slightly from the stock zlib baseline recorded in perf_ratchet.toml and CI.
+if [[ -z "${PYTHON3_BIN:-}" && -x /usr/bin/python3 ]] \
+  && "${PYTHON_BIN}" -c 'import sys, zlib; sys.exit(0 if "zlib-ng" in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null \
+  && /usr/bin/python3 -c 'import sys, tomllib, zlib; sys.exit(0 if "zlib-ng" not in zlib.ZLIB_RUNTIME_VERSION else 1)' 2>/dev/null; then
+  PYTHON_BIN="/usr/bin/python3"
+fi
 
 exec "${PYTHON_BIN}" - \
   "${ROOT}" \

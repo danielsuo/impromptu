@@ -14,117 +14,27 @@ export {collectWorkingRootIds,createWaitingFilterChip,filterChatMessages,} from 
 export {isActiveWorkNode} from './waiting.js';
 const T=new Set(['assigned_to','review_by','working_on','claims']);
 function te(t){const e=t.trim().replace(/^@/,'').replace(/^agent:/i,'').trim().toLowerCase();return e?`agent:${e}`:''}
-function se(n){const e=n.trim().replace(/^node:/i,'').trim();if(!/^agent:/i.test(e))
-return'';const t=e.slice('agent:'.length).trim().toLowerCase();return t?`agent:${t}`:''}
-function fe(n,r){if(r.size===0||!T.has(n.kind))
-return false;const e=se(n.src);const t=se(n.dst);return(e!==''&&r.has(e))||(t!==''&&r.has(t));}
-function oe(e,o,u,a){if(o.size===0&&u.size===0)
-return{upserts: o,deletes: u};const s=new Map();for(const t of e){const e=te(t.id);if(e)
-s.set(e,t);}
-let r=null;for(const[t,n]of o){const e=s.get(t);if(e&&e.version>=n.version){if(!r)
-r=new Map(o);r.delete(t);}}
-let i=null;for(const[n,r]of u){const e=s.get(n);const t=!e&&Boolean(a?.complete)&&(!a?.seenDeleted||a.seenDeleted.has(n));if((e&&e.version>r)||t){if(!i)
-i=new Map(u);i.delete(n);}}
-return{upserts: r??o,deletes: i??u}}
-function le(e,o,u){if(o.size===0&&u.size===0)
-return e;const i=[];const s=new Set();for(const r of e){const e=te(r.id);if(!e){i.push(r);continue}
-const n=u.get(e);const t=o.get(e);if(n!==undefined&&!t&&r.version<=n)
-continue;s.add(e);i.push(t&&r.version<t.version?t:r);}
-for(const[e,t]of o)
-if(!s.has(e))
-i.push(t);return i}
-function ce(t){if(t.length===0)
-return'';const e=t.map((r)=>{const e=r.fields??{};const t=Object.keys(e).sort().map((k)=>`${k}=${String(e[k]??'')}`).join('\x03');return`${String(r.pk)}\x01${r.version??''}\x01${t}`});e.sort();return e.join('\x02');}
-function h(i){let t=null;let r=false;const n=async()=>{let n=i.getCurrent();try{while(!i.signal.aborted){r=false;const e=i.getEpoch?.()??0;const t=await i.load(i.signal);if(i.signal.aborted)
-return i.getCurrent();if(i.getEpoch&&i.getEpoch()!==e){n=i.getCurrent();if(!r)
-break;continue}
-n=t;i.onUpdate(n);if(!r)
-break}
-return n}finally{t=null;r=false}};return(e=true)=>{if(i.signal.aborted)
-return Promise.resolve(i.getCurrent());if(t){if(e)
-r=true;return t}
-t=n();return t}}
-function he(t){return h({signal: t.signal,getCurrent: t.getCurrent,onUpdate: t.onUpdate,load: async(s)=>{const e=await t.fetchCatalog(s);return e.ok?e.data:{...t.getCurrent(),loaded: true,error: e.error}}});}
-function d(s,i){if(!i||typeof i!=='object')
-return null;const e=i;const pk=e['pk'];if(typeof pk!=='string'&&typeof pk!=='number')
-return null;const t=e['fields'];const n=(t&&typeof t==='object'&&!Array.isArray(t)?t:{});const r=typeof e['version']==='number'?e['version']:undefined;return r!==undefined?{table: s,pk,fields: n,version: r}:{table: s,pk,fields: n}}
-function ve(ee){const{ctx: Y,doc: i,api: G,autoLoadCatalog: W}=ee;const s=Y.signal;const f=()=>re(Y.state.sync?.peek());const e=W&&!f();const r=e?(G.peekModelCatalog?.()??null):null;const t=e?(G.peekRolePools?.()??null):null;const o=l(r??c);const K=l(t);const u=l(!W||!G.getRolePools||t!==null);const M=l(new Map());const B=l(new Map());const X=new Set();let Z=null;const J=he({signal: s,fetchCatalog: (s)=>G.getModelCatalog(s),getCurrent: ()=>o.peek(),onUpdate: (e)=>{o.value=e;ee.onCatalog(e);}});let a=0;const Q=h({signal: s,getCurrent: ()=>K.peek(),getEpoch: ()=>a,onUpdate: (e)=>{K.value=e;u.value=true},load: async(s)=>{if(!G.getRolePools)
-return K.peek();const e=await G.getRolePools(s);return e.ok?e.data:K.peek();}});const _=(r=false,i=false)=>{X.clear();if(M.peek().size>0)
-M.value=new Map();if(B.peek().size>0)
-B.value=new Map();a++;const t=r&&W&&!f();if(i){const e=t?(G.peekModelCatalog?.()??c):c;if(o.peek()!==e)
-o.value=e}
-const e=t?(G.peekRolePools?.()??null):null;if(K.peek()!==e)
-K.value=e;const n=!W||!G.getRolePools||e!==null;if(u.peek()!==n)
-u.value=n};let $=ie(ne(),ee.getStoreId?.()||Y.state.sync?.peek().storeId);y(()=>_(false,true),()=>$,s);const n=(i)=>{if(!W||typeof Y.state.queryTable!=='function')
-return()=>'';try{const e=j(Y.state,{kind: 'table',table: i},s);return()=>{try{const q=e.value;if(q.completeness==='loading'&&q.items.length===0)
-return null;const r=[];for(const n of q.items){const e=d(i,n);if(!e)
-continue;let t=null;if(typeof Y.state.row==='function'){try{t=d(i,Y.state.row(i,String(e.pk)).value);}catch{t=null}}
-r.push(t??e);}
-return ce(r);}catch{return''}}}catch{return()=>''}};return{catalog: o,refreshCatalog: J,rolePools: K,rolePoolsLoaded: u,refreshRolePools: Q,recordRolePools(e){a++;K.value=e;u.value=true},checkPaneVisibility(r,n){if(s.aborted)
-return;const e=i.visibilityState!=='hidden'&&!n.hidden&&!r.hidden&&n.clientWidth>0&&n.clientHeight>0;const t=Z===false&&e;Z=e;if(t&&W){void J(false);if(G.getRolePools)
-void Q(false);}},recordUpsert(o,a,u,f){const e=b(o.agent);if(!e)
-return;const t=te(e.id);const n=typeof o.agent.version==='number'&&Number.isFinite(o.agent.version)&&o.agent.version>0;const r=!n&&u&&e.version<=u.version&&a!=='create'?{...e,version: u.version+1,updated_at: Math.max(e.updated_at,u.updated_at+1)}:e;const i=f.find((n)=>te(n.id)===t);const s=B.peek().has(t);if(!s&&n&&i&&i.version>=r.version){if(M.peek().has(t)){const e=new Map(M.peek());e.delete(t);M.value=e}}else{const e=new Map(M.peek());e.set(t,r);M.value=e}
-X.delete(t);if(s){const e=new Map(B.peek());e.delete(t);B.value=e}},recordDelete(n,r,i){const t=te(n);if(!t)
-return;if(i.some((n)=>te(n.id)===t)){X.add(t);}
-if(M.peek().has(t)){const e=new Map(M.peek());e.delete(t);M.value=e}
-const e=new Map(B.peek());e.set(t,Math.max(r,e.get(t)??0));B.value=e},project(t,n){const e=oe(t,M.value,B.value,{complete: n,seenDeleted: X});return{actorNodes: le(t,e.upserts,e.deletes),deletes: e.deletes}},filterEdges(e,t){return t.size===0?e:e.filter((e)=>!fe(e,t));},bind({actorsQuery: D,paramsSig: V,readActiveView: P,bus: e,onResume: t}){if(e){k(i,Y,e,()=>{t?.();if(W&&P()==='agents'){void J(false);if(G.getRolePools)
-void Q(false);}},P);}
-const L=n('plugins');const C=n('models');const H=Y.state.node?.('state:human:owner:swarm.pool.stopped');let T=null;let N=null;let R=null;let I=null;let S=null;let F=null;let O=null;let U=null;let A=false;effect(()=>{const e=Y.state.sync?.value;const c=V.value;const h=typeof c['store_id']==='string'?c['store_id'].trim():'';const x=h||ee.getStoreId?.().trim()||e?.storeId||'';$=ie(ne(),x);const p=`${e?.storeId??''}\x01${h||ee.getStoreId?.().trim()||''}\x01${ae($)}`;const u=e?.phase??'live';const n=re(e);const d=typeof e?.storeEpoch==='number'?e.storeEpoch:0;const t=I!==null&&p!==I;const v=!t&&S!==null&&d!==S;const j=!n&&((R!==null&&R!=='live'&&u==='live')||(A&&u==='live'));const a=P()==='agents';const f=F===false&&a;const q=n&&!A;I=p;R=u;A=n;S=d;F=a;if(q)
-_(false,true);else if(t||v)
-_(t,t);const r=D.value;const l=M.peek();const i=B.peek();if(l.size>0||i.size>0){for(const n of r.items){const k=te(n.id);if(k&&i.has(k))
-X.add(k);}
-const e=oe(r.items,l,i,{complete: r.completeness==='complete',seenDeleted: X});if(e.upserts!==l)
-M.value=e.upserts;if(e.deletes!==i){for(const k of[...X]){if(!e.deletes.has(k))
-X.delete(k);}
-B.value=e.deletes}}
-const s=L();const o=C();if(t){T=null;N=null}
-const m=(s!==null&&T!==null&&s!==T)||(o!==null&&N!==null&&o!==N);if(s!==null)
-T=s;if(o!==null)
-N=o;const g=r.items.map((n)=>`${n.id}:${n.deleted?1:0}:${n.tags.includes('offline')?1:0}:${n.tags.includes('retired')?1:0}`).sort().join('\x01');const z=O!==null&&g!==O;O=g;const y=H?.value?.version??0;const E=U!==null&&y!==U;U=y;const b=j||t||v;const w=m||b;const k=b||((z||E||m)&&a&&K.peek()?.enabled===true);if(W&&!n&&(w||f)){if(f)
-Z=true;void J(w);}
-if(W&&!n&&G.getRolePools&&(k||f)){void Q(k);}},{signal: s,owner: Y.owner});}}}
-function me(s,e,t,o){if(!x(s))
-return e;const r=[...e];const i=new Set(e.map((e)=>`${e.src}\0${e.kind}\0${e.dst}`));const n=(t)=>{for(const e of t){const t=`${e.src}\0${e.kind}\0${e.dst}`;if(!i.has(t)){i.add(t);r.push(e);}}};for(const e of t){n(s.edges(e,'in').value);n(s.edges(e,'out').value);}
-if(o.length<=w){for(const t of o){if(!t.deleted)
-n(s.edges(t.id,'out').value);}}
-return r}
-function ge(p){const{wrap: n,bar: f,tools: l,addBtn: o,filterBox: t,signal: a}=p;let r='';const u=m(t,{signal: a,isActive: ()=>p.getQuery().trim().length>0,isAlwaysOpen: ()=>n.dataset['inShell']!=='true',isVisible: ()=>!l.hidden&&!f.hidden});if(p.search){const{list,viewModel,setQuery: e}=p.search;de({wrap: n,list,signal: a,viewModel,applyFilter: (q)=>{u.dismiss(q.trim().length>0);e(q);},clearFilter: ()=>{u.dismiss(false);if('value'in t)
-t.value='';e('');}});}
-const c=()=>{const e=Boolean(n.closest('[data-widget="workbench.shell"]'));n.dataset['inShell']=e?'true':'false';return e};const h=(e,t)=>{if(e===r)
-return;r=e;n.dispatchEvent(new CustomEvent('imp-workbench-view-actions',{bubbles: true,detail: t}));};return{syncDetail(){if(!c())
-return;u.reset();g(()=>u.sync(false,false));h('D',{view: 'agents',signal: a,actions: [],tabs: null});},syncRoster(s=false){const e=c();const t=u.sync(false,!e);const n=s?'New agent (Unavailable offline)':'New agent';const r=s?'Unavailable offline':'New agent';o.hidden=e;o.disabled=s;o.title=r;o.setAttribute?.('aria-label',n);if(e)
-delete o.dataset['action'];else o.dataset['action']='add-agent';l.hidden=!t;f.hidden=!t;if(!e)
-return;const i=`R:${s?1:0}`;h(i,{view: 'agents',signal: a,actions: [{id: 'add-agent',role: 'create',icon: 'plus',action: 'add-agent',ariaLabel: n,title: r,disabled: s,hasPopup: 'dialog',onActivate: p.onAdd}],tabs: null});}}}
+function se(n){const e=n.trim().replace(/^node:/i,'').trim();if(!/^agent:/i.test(e))return'';const t=e.slice('agent:'.length).trim().toLowerCase();return t?`agent:${t}`:''}
+function fe(n,r){if(r.size===0||!T.has(n.kind))return false;const e=se(n.src);const t=se(n.dst);return(e!==''&&r.has(e))||(t!==''&&r.has(t))}
+function oe(e,o,u,a){if(o.size===0&&u.size===0)return{upserts:o,deletes:u};const s=new Map();for(const t of e){const e=te(t.id);if(e)s.set(e,t)}let r=null;for(const[t,n]of o){const e=s.get(t);if(e&&e.version>=n.version){if(!r)r=new Map(o);r.delete(t)}}let i=null;for(const[n,r]of u){const e=s.get(n);const t=!e&&Boolean(a?.complete)&&(!a?.seenDeleted||a.seenDeleted.has(n));if((e&&e.version>r)||t){if(!i)i=new Map(u);i.delete(n)}}return{upserts:r??o,deletes:i??u}}
+function le(e,o,u){if(o.size===0&&u.size===0)return e;const i=[];const s=new Set();for(const r of e){const e=te(r.id);if(!e){i.push(r);continue}const n=u.get(e);const t=o.get(e);if(n!==undefined&&!t&&r.version<=n)continue;s.add(e);i.push(t&&r.version<t.version?t:r)}for(const[e,t]of o)if(!s.has(e))i.push(t);return i}
+function ce(t){if(t.length===0)return'';const e=t.map(r=>{const e=r.fields??{};const t=Object.keys(e).sort().map(k=>`${k}=${String(e[k]??'')}`).join('\x03');return`${String(r.pk)}\x01${r.version??''}\x01${t}`});e.sort();return e.join('\x02')}
+function h(i){let t=null;let r=false;const n=async()=>{let n=i.getCurrent();try{while(!i.signal.aborted){r=false;const e=i.getEpoch?.()??0;const t=await i.load(i.signal);if(i.signal.aborted)return i.getCurrent();if(i.getEpoch&&i.getEpoch()!==e){n=i.getCurrent();if(!r)break;continue}n=t;i.onUpdate(n);if(!r)break}return n}finally{t=null;r=false}};return(e=true)=>{if(i.signal.aborted)return Promise.resolve(i.getCurrent());if(t){if(e)r=true;return t}t=n();return t}}
+function he(t){return h({signal:t.signal,getCurrent:t.getCurrent,onUpdate:t.onUpdate,load:async s=>{const e=await t.fetchCatalog(s);return e.ok?e.data:{...t.getCurrent(),loaded:true,error:e.error}}})}
+function d(s,i){if(!i||typeof i!=='object')return null;const e=i;const pk=e.pk;if(typeof pk!=='string'&&typeof pk!=='number')return null;const t=e.fields;const n=(t&&typeof t==='object'&&!Array.isArray(t)?t:{});const r=typeof e.version==='number'?e.version:undefined;return r!==undefined?{table:s,pk,fields:n,version:r}:{table:s,pk,fields:n}}
+function ve(ee){const{ctx:Y,doc:i,api:G,autoLoadCatalog:W}=ee;const s=Y.signal;const f=()=>re(Y.state.sync?.peek());const e=W&&!f();const r=e?(G.peekModelCatalog?.()??null):null;const t=e?(G.peekRolePools?.()??null):null;const o=l(r??c);const K=l(t);const u=l(!W||!G.getRolePools||t!==null);const M=l(new Map());const B=l(new Map());const X=new Set();let Z=null;const J=he({signal:s,fetchCatalog:s=>G.getModelCatalog(s),getCurrent:()=>o.peek(),onUpdate:e=>{o.value=e;ee.onCatalog(e)}});let a=0;const Q=h({signal:s,getCurrent:()=>K.peek(),getEpoch:()=>a,onUpdate:e=>{K.value=e;u.value=true},load:async s=>{if(!G.getRolePools)return K.peek();const e=await G.getRolePools(s);return e.ok?e.data:K.peek()}});const _=(r=false,i=false)=>{X.clear();if(M.peek().size>0)M.value=new Map();if(B.peek().size>0)B.value=new Map();a++;const t=r&&W&&!f();if(i){const e=t?(G.peekModelCatalog?.()??c):c;if(o.peek()!==e)o.value=e}const e=t?(G.peekRolePools?.()??null):null;if(K.peek()!==e)K.value=e;const n=!W||!G.getRolePools||e!==null;if(u.peek()!==n)u.value=n};let $=ie(ne(),ee.getStoreId?.()||Y.state.sync?.peek().storeId);y(()=>_(false,true),()=>$,s);const n=i=>{if(!W||typeof Y.state.queryTable!=='function')return()=>'';try{const e=j(Y.state,{kind:'table',table:i},s);return()=>{try{const q=e.value;if(q.completeness==='loading'&&q.items.length===0)return null;const r=[];for(const n of q.items){const e=d(i,n);if(!e)continue;let t=null;if(typeof Y.state.row==='function'){try{t=d(i,Y.state.row(i,String(e.pk)).value)}catch{t=null}}r.push(t??e)}return ce(r)}catch{return''}}}catch{return()=>''}};return{catalog:o,refreshCatalog:J,rolePools:K,rolePoolsLoaded:u,refreshRolePools:Q,recordRolePools(e){a++;K.value=e;u.value=true},checkPaneVisibility(r,n){if(s.aborted)return;const e=i.visibilityState!=='hidden'&&!n.hidden&&!r.hidden&&n.clientWidth>0&&n.clientHeight>0;const t=Z===false&&e;Z=e;if(t&&W){void J(false);if(G.getRolePools)void Q(false)}},recordUpsert(o,a,u,f){const e=b(o.agent);if(!e)return;const t=te(e.id);const n=typeof o.agent.version==='number'&&Number.isFinite(o.agent.version)&&o.agent.version>0;const r=!n&&u&&e.version<=u.version&&a!=='create'?{...e,version:u.version+1,updated_at:Math.max(e.updated_at,u.updated_at+1)}:e;const i=f.find(n=>te(n.id)===t);const s=B.peek().has(t);if(!s&&n&&i&&i.version>=r.version){if(M.peek().has(t)){const e=new Map(M.peek());e.delete(t);M.value=e}}else{const e=new Map(M.peek());e.set(t,r);M.value=e}X.delete(t);if(s){const e=new Map(B.peek());e.delete(t);B.value=e}},recordDelete(n,r,i){const t=te(n);if(!t)return;if(i.some(n=>te(n.id)===t)){X.add(t)}if(M.peek().has(t)){const e=new Map(M.peek());e.delete(t);M.value=e}const e=new Map(B.peek());e.set(t,Math.max(r,e.get(t)??0));B.value=e},project(t,n){const e=oe(t,M.value,B.value,{complete:n,seenDeleted:X});return{actorNodes:le(t,e.upserts,e.deletes),deletes:e.deletes}},filterEdges(e,t){return t.size===0?e:e.filter(e=>!fe(e,t))},bind({actorsQuery:D,paramsSig:V,readActiveView:P,bus:e,onResume:t}){if(e){k(i,Y,e,()=>{t?.();if(W&&P()==='agents'){void J(false);if(G.getRolePools)void Q(false)}},P)}const L=n('plugins');const C=n('models');const H=Y.state.node?.('state:human:owner:swarm.pool.stopped');let T=null;let N=null;let R=null;let I=null;let S=null;let F=null;let O=null;let U=null;let A=false;effect(()=>{const e=Y.state.sync?.value;const c=V.value;const h=typeof c.store_id==='string'?c.store_id.trim():'';const x=h||ee.getStoreId?.().trim()||e?.storeId||'';$=ie(ne(),x);const p=`${e?.storeId??''}\x01${h||ee.getStoreId?.().trim()||''}\x01${ae($)}`;const u=e?.phase??'live';const n=re(e);const d=typeof e?.storeEpoch==='number'?e.storeEpoch:0;const t=I!==null&&p!==I;const v=!t&&S!==null&&d!==S;const j=!n&&((R!==null&&R!=='live'&&u==='live')||(A&&u==='live'));const a=P()==='agents';const f=F===false&&a;const q=n&&!A;I=p;R=u;A=n;S=d;F=a;if(q)_(false,true);else if(t||v)_(t,t);const r=D.value;const l=M.peek();const i=B.peek();if(l.size>0||i.size>0){for(const n of r.items){const k=te(n.id);if(k&&i.has(k))X.add(k)}const e=oe(r.items,l,i,{complete:r.completeness==='complete',seenDeleted:X});if(e.upserts!==l)M.value=e.upserts;if(e.deletes!==i){for(const k of[...X]){if(!e.deletes.has(k))X.delete(k)}B.value=e.deletes}}const s=L();const o=C();if(t){T=null;N=null}const m=(s!==null&&T!==null&&s!==T)||(o!==null&&N!==null&&o!==N);if(s!==null)T=s;if(o!==null)N=o;const g=r.items.map(n=>`${n.id}:${n.deleted?1:0}:${n.tags.includes('offline')?1:0}:${n.tags.includes('retired')?1:0}`).sort().join('\x01');const z=O!==null&&g!==O;O=g;const y=H?.value?.version??0;const E=U!==null&&y!==U;U=y;const b=j||t||v;const w=m||b;const k=b||((z||E||m)&&a&&K.peek()?.enabled===true);if(W&&!n&&(w||f)){if(f)Z=true;void J(w)}if(W&&!n&&G.getRolePools&&(k||f)){void Q(k)}},{signal:s,owner:Y.owner})}}}
+function me(s,e,t,o){if(!x(s))return e;const r=[...e];const i=new Set(e.map(e=>`${e.src}\0${e.kind}\0${e.dst}`));const n=t=>{for(const e of t){const t=`${e.src}\0${e.kind}\0${e.dst}`;if(!i.has(t)){i.add(t);r.push(e)}}};for(const e of t){n(s.edges(e,'in').value);n(s.edges(e,'out').value)}if(o.length<=w){for(const t of o){if(!t.deleted)n(s.edges(t.id,'out').value)}}return r}
+function ge(p){const{wrap:n,bar:f,tools:l,addBtn:o,filterBox:t,signal:a}=p;let r='';const u=m(t,{signal:a,isActive:()=>p.getQuery().trim().length>0,isAlwaysOpen:()=>n.dataset.inShell!=='true',isVisible:()=>!l.hidden&&!f.hidden});if(p.search){const{list,viewModel,setQuery:e}=p.search;de({wrap:n,list,signal:a,viewModel,applyFilter:q=>{u.dismiss(q.trim().length>0);e(q)},clearFilter:()=>{u.dismiss(false);if('value'in t)t.value='';e('')}})}const c=()=>{const e=Boolean(n.closest('[data-widget="workbench.shell"]'));n.dataset.inShell=e?'true':'false';return e};const h=(e,t)=>{if(e===r)return;r=e;n.dispatchEvent(new CustomEvent('imp-workbench-view-actions',{bubbles:true,detail:t}))};return{syncDetail(){if(!c())return;u.reset();g(()=>u.sync(false,false));h('D',{view:'agents',signal:a,actions:[],tabs:null})},syncRoster(s=false){const e=c();const t=u.sync(false,!e);const n=s?'New agent (Unavailable offline)':'New agent';const r=s?'Unavailable offline':'New agent';o.hidden=e;o.disabled=s;o.title=r;o.setAttribute?.('aria-label',n);if(e)delete o.dataset.action;else o.dataset.action='add-agent';l.hidden=!t;f.hidden=!t;if(!e)return;const i=`R:${s?1:0}`;h(i,{view:'agents',signal:a,actions:[{id:'add-agent',role:'create',icon:'plus',action:'add-agent',ariaLabel:n,title:r,disabled:s,hasPopup:'dialog',onActivate:p.onAdd}],tabs:null})}}}
 const t=500;
-const s={tags: new Set(['actor','agent','human','waiting',e]),prefixes: ['waiting:','swarm:',`${e}:`,'ephemeral_for:']};
-const N=Object.freeze([{tag: 'attention',description: 'Needs attention',icon: 'alert-triangle',alwaysShow: true},{tag: 'working',description: 'Working',icon: 'bot',alwaysShow: true},{tag: 'idle',description: 'Idle',icon: 'check-circle',alwaysShow: true},{tag: 'blocked',description: 'Blocked agents',icon: 'alert-triangle'},{tag: 'offline',description: 'Offline',icon: 'wifi-off',alwaysShow: true},{tag: 'error',description: 'Error state',icon: 'x-circle'},{tag: 'throttled',description: 'Rate-limited or throttled',icon: 'gauge'},{tag: 'stale',description: 'Stale heartbeat',icon: 'alert-circle'},{tag: 'paused',description: 'Paused role pool',icon: 'square'},{tag: 'pool',description: 'Role pool',icon: 'bot'},{tag: 'ephemeral',description: 'Ephemeral instance',icon: 'bot'},{tag: 'fork',description: 'Prefix fork',icon: 'bot'}]);
+const s={tags:new Set(['actor','agent','human','waiting',e]),prefixes:['waiting:','swarm:',`${e}:`,'ephemeral_for:']};
+const N=Object.freeze([{tag:'attention',description:'Needs attention',icon:'alert-triangle',alwaysShow:true},{tag:'working',description:'Working',icon:'bot',alwaysShow:true},{tag:'idle',description:'Idle',icon:'check-circle',alwaysShow:true},{tag:'blocked',description:'Blocked agents',icon:'alert-triangle'},{tag:'offline',description:'Offline',icon:'wifi-off',alwaysShow:true},{tag:'error',description:'Error state',icon:'x-circle'},{tag:'throttled',description:'Rate-limited or throttled',icon:'gauge'},{tag:'stale',description:'Stale heartbeat',icon:'alert-circle'},{tag:'paused',description:'Paused role pool',icon:'square'},{tag:'pool',description:'Role pool',icon:'bot'},{tag:'ephemeral',description:'Ephemeral instance',icon:'bot'},{tag:'fork',description:'Prefix fork',icon:'bot'}]);
 const p=(s,e)=>(s.length<=e?s:`${s.slice(0,e-1).trimEnd()}\u2026`);
-const R=(v)=>typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(v):v.replace(/["\\]/g,'\\$&');
-const I=(r)=>{const t=[];const n=new Set();for(const e of r){const s=e.trim();if(!s||n.has(s))
-continue;n.add(s);t.push(s);}
-return t};
-const S=()=>new Promise((r)=>queueMicrotask(r));
-function v(a){const n=new Set();for(const e of a.tags){const t=r(e,s);if(t)
-n.add(t);}
-return[...n]}
-function ue(a){const n=new Set();const e=(e)=>{const t=r(e,s);if(t)
-n.add(t);};n.add(a.state);n.add(`status:${a.state}`);if(a.attention){n.add('attention');n.add('status:attention');}
-if(a.isPool&&(a.state==='blocked'||a.state==='offline')){n.add('paused');n.add('status:paused');}
-if(a.role)
-e(`role:${a.role}`);if(a.isPool){n.add('pool');if(a.role)
-e(`pool:${a.role}`);if(a.poolLifecycle)
-e(a.poolLifecycle);}
-if(a.poolRole)
-e(`pool:${a.poolRole}`);if(a.isEphemeral)
-n.add('ephemeral');if(a.forkOf)
-n.add('fork');if(a.model)
-e(`model:${a.model}`);for(const t of v(a))
-n.add(t);return[...n]}
-function ye(r,s='all',i='',o){if(!i.includes('#'))
-return u(r,s,i,o);const{tags: e,rest: t}=a(i);const n=e.length>0?r.filter((a)=>f(ue(a),e)):r;return u(n,s,t,o);}
-function pe(h,c={}){const a=[];const l=c.category?.trim()||'Agents';const f=c.list??null;for(let i=0;i<h.length&&a.length<t;i++){const n=h[i];const e=q(n)?.label||n.state;const t=z(n,c.getTaskWork?.(n)??null,c.activeThreads?.get(n.nodeId)??null);const r=p([n.model||n.poolCommand||'',t.text].filter(Boolean).join(' \u00b7 '),200);const s=v(n);const o=ue(n);const u=I([n.nodeId,n.id,`@${n.id}`,n.role,n.model,n.host,n.state,n.stateLabel,t.text,n.poolCommand??'',n.poolTraceId??'',n.forkOf??'',...s]);a.push({id: `list:0:${n.nodeId}`,label: p(`@${n.id}`,120),...(r?{description: r}:{}),category: l,...(e?{badge: p(e,24)}:{}),icon: 'bot',keywords: u,tags: o,...(f?{resolveTarget: async()=>{f.scrollToKey?.(n.nodeId,'center');const e=()=>f.querySelector(`:scope > [data-key="${R(n.nodeId)}"]`);const t=e();if(t)
-return t;await S();return e();}}:{})});}
-return a}
-function de(r){let e=0;const t=i(()=>{void r.viewModel.value;return++e});const n=i(()=>r.viewModel.value.q.trim().length>0);return o(r.wrap,{id: 'swarm.agents',label: 'Search Agents',placeholder: 'Search agents or #tag\u2026',version: t,filterActive: n,getTags: ()=>N,getFilter: ()=>r.viewModel.peek().q,applyFilter: r.applyFilter,clearFilter: r.clearFilter,getItems: ()=>{const e=r.viewModel.peek();if(e.detail)
-return[];return pe(e.filtered,{category: r.list.getAttribute('aria-label')?.trim()||'Agents',getTaskWork: (r)=>E(r,e.taskIndex),activeThreads: e.activeThreads,list: r.list});}},r.signal);}
+const R=v=>typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(v):v.replace(/["\\]/g,'\\$&');
+const I=r=>{const t=[];const n=new Set();for(const e of r){const s=e.trim();if(!s||n.has(s))continue;n.add(s);t.push(s)}return t};
+const S=()=>new Promise(r=>queueMicrotask(r));
+function v(a){const n=new Set();for(const e of a.tags){const t=r(e,s);if(t)n.add(t)}return[...n]}
+function ue(a){const n=new Set();const e=e=>{const t=r(e,s);if(t)n.add(t)};n.add(a.state);n.add(`status:${a.state}`);if(a.attention){n.add('attention');n.add('status:attention')}if(a.isPool&&(a.state==='blocked'||a.state==='offline')){n.add('paused');n.add('status:paused')}if(a.role)e(`role:${a.role}`);if(a.isPool){n.add('pool');if(a.role)e(`pool:${a.role}`);if(a.poolLifecycle)e(a.poolLifecycle)}if(a.poolRole)e(`pool:${a.poolRole}`);if(a.isEphemeral)n.add('ephemeral');if(a.forkOf)n.add('fork');if(a.model)e(`model:${a.model}`);for(const t of v(a))n.add(t);return[...n]}
+function ye(r,s='all',i='',o){if(!i.includes('#'))return u(r,s,i,o);const{tags:e,rest:t}=a(i);const n=e.length>0?r.filter(a=>f(ue(a),e)):r;return u(n,s,t,o)}
+function pe(h,c={}){const a=[];const l=c.category?.trim()||'Agents';const f=c.list??null;for(let i=0;i<h.length&&a.length<t;i++){const n=h[i];const e=q(n)?.label||n.state;const t=z(n,c.getTaskWork?.(n)??null,c.activeThreads?.get(n.nodeId)??null);const r=p([n.model||n.poolCommand||'',t.text].filter(Boolean).join(' \u00b7 '),200);const s=v(n);const o=ue(n);const u=I([n.nodeId,n.id,`@${n.id}`,n.role,n.model,n.host,n.state,n.stateLabel,t.text,n.poolCommand??'',n.poolTraceId??'',n.forkOf??'',...s]);a.push({id:`list:0:${n.nodeId}`,label:p(`@${n.id}`,120),...(r?{description:r}:{}),category:l,...(e?{badge:p(e,24)}:{}),icon:'bot',keywords:u,tags:o,...(f?{resolveTarget:async()=>{f.scrollToKey?.(n.nodeId,'center');const e=()=>f.querySelector(`:scope > [data-key="${R(n.nodeId)}"]`);const t=e();if(t)return t;await S();return e()}}:{})})}return a}
+function de(r){let e=0;const t=i(()=>{void r.viewModel.value;return++e});const n=i(()=>r.viewModel.value.q.trim().length>0);return o(r.wrap,{id:'swarm.agents',label:'Search Agents',placeholder:'Search agents or #tag\u2026',version:t,filterActive:n,getTags:()=>N,getFilter:()=>r.viewModel.peek().q,applyFilter:r.applyFilter,clearFilter:r.clearFilter,getItems:()=>{const e=r.viewModel.peek();if(e.detail)return[];return pe(e.filtered,{category:r.list.getAttribute('aria-label')?.trim()||'Agents',getTaskWork:r=>E(r,e.taskIndex),activeThreads:e.activeThreads,list:r.list})}},r.signal)}
 export{T as DELETED_AGENT_EDGE_KINDS,te as actorNodeKey,se as agentHandleKey,fe as isDeletedAgentEdge,oe as reconcileActorOverlay,le as mergeActorNodes,ce as tableRowsDigest,he as createCatalogRefresher,ve as createAgentsSyncController,me as collectAgentDetailEdges,ge as createAgentsTopbarSync,N as AGENT_SEARCH_TAGS,ue as collectAgentSearchTags,ye as filterAgentsWithTags,pe as buildAgentSearchItems,de as registerAgentsPageSearch};

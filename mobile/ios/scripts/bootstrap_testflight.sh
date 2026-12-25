@@ -16,6 +16,8 @@ set +x
 readonly DEFAULT_REPO="danielsuo/impromptu"
 readonly DEFAULT_BUNDLE_ID="is.suo.impromptu"
 readonly DEFAULT_APP_NAME="Impromptu"
+readonly DEFAULT_LIVE_ACTIVITY_NAME="Impromptu Live Activity"
+readonly LIVE_ACTIVITY_BUNDLE_SUFFIX=".LiveActivity"
 readonly DEFAULT_APP_SKU="impromptu-ios"
 readonly ASC_API_BASE="https://api.appstoreconnect.apple.com/v1"
 readonly ASC_APPS_URL="https://appstoreconnect.apple.com/apps"
@@ -484,7 +486,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   asc-jwt:     ES256 P-256 signature generated & staged in 0600 temp config
 
 Planned steps:
-  1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID}, platform=IOS)
+  1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID} + ${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX}, platform=IOS)
   2. gh secret set --repo ${REPO} (via stdin): APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64
 EOF
   if [[ "${BUNDLE_ID}" != "${DEFAULT_BUNDLE_ID}" ]]; then
@@ -507,11 +509,12 @@ if ! gh auth status >/dev/null 2>&1; then
 fi
 
 find_exact_bundle_id() {
+  local target_id="$1"
   local encoded_id
-  encoded_id="$(urlencode "${BUNDLE_ID}")"
+  encoded_id="$(urlencode "${target_id}")"
   asc_request GET "/bundleIds?filter%5Bidentifier%5D=${encoded_id}&limit=200"
   [[ "${ASC_HTTP_STATUS}" == "200" ]] || asc_fail_with_hint "failed to query Bundle IDs"
-  python3 - "${RESP_BODY}" "${BUNDLE_ID}" <<'PY'
+  python3 - "${RESP_BODY}" "${target_id}" <<'PY'
 import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 target = sys.argv[2]
@@ -523,12 +526,16 @@ for item in doc.get("data") or []:
 PY
 }
 
-printf '[1/4] Checking Bundle ID %s in App Store Connect...\n' "${BUNDLE_ID}"
-BUNDLE_RESOURCE_ID="$(find_exact_bundle_id)"
-if [[ -n "${BUNDLE_RESOURCE_ID}" ]]; then
-  printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${BUNDLE_ID}" "${BUNDLE_RESOURCE_ID}"
-else
-  python3 - "${REQ_BODY}" "${BUNDLE_ID}" "${DEFAULT_APP_NAME}" <<'PY'
+ensure_bundle_id() {
+  local target_id="$1"
+  local display_name="$2"
+  local resource_id
+  resource_id="$(find_exact_bundle_id "${target_id}")"
+  if [[ -n "${resource_id}" ]]; then
+    printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${target_id}" "${resource_id}"
+    return 0
+  fi
+  python3 - "${REQ_BODY}" "${target_id}" "${display_name}" <<'PY'
 import json, pathlib, sys
 out, identifier, name = sys.argv[1:4]
 payload = {
@@ -551,21 +558,26 @@ import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 print((doc.get("data") or {}).get("id") or "")
 PY
-    BUNDLE_RESOURCE_ID="$(cat "${BUNDLE_ID_FILE}")"
-    [[ -n "${BUNDLE_RESOURCE_ID}" ]] || die "Bundle ID creation succeeded but returned no resource ID."
-    printf '  [ok] Registered Bundle ID: %s (id=%s)\n' "${BUNDLE_ID}" "${BUNDLE_RESOURCE_ID}"
+    resource_id="$(cat "${BUNDLE_ID_FILE}")"
+    [[ -n "${resource_id}" ]] || die "Bundle ID creation succeeded for '${target_id}' but returned no resource ID."
+    printf '  [ok] Registered Bundle ID: %s (id=%s)\n' "${target_id}" "${resource_id}"
   elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then
     CREATE_ERR="$(asc_error_summary)"
-    BUNDLE_RESOURCE_ID="$(find_exact_bundle_id)"
-    if [[ -n "${BUNDLE_RESOURCE_ID}" ]]; then
-      printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${BUNDLE_ID}" "${BUNDLE_RESOURCE_ID}"
+    resource_id="$(find_exact_bundle_id "${target_id}")"
+    if [[ -n "${resource_id}" ]]; then
+      printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${target_id}" "${resource_id}"
     else
-      die "Bundle ID '${BUNDLE_ID}' is unavailable (HTTP 409): ${CREATE_ERR}. Pass --bundle-id <your.reverse.dns> if another team owns it."
+      die "Bundle ID '${target_id}' is unavailable (HTTP 409): ${CREATE_ERR}. Pass --bundle-id <your.reverse.dns> if another team owns it."
     fi
   else
-    asc_fail_with_hint "failed to register Bundle ID '${BUNDLE_ID}'"
+    asc_fail_with_hint "failed to register Bundle ID '${target_id}'"
   fi
-fi
+}
+
+LIVE_ACTIVITY_BUNDLE_ID="${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX}"
+printf '[1/4] Checking Bundle IDs %s and %s in App Store Connect...\n' "${BUNDLE_ID}" "${LIVE_ACTIVITY_BUNDLE_ID}"
+ensure_bundle_id "${BUNDLE_ID}" "${DEFAULT_APP_NAME}"
+ensure_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "${DEFAULT_LIVE_ACTIVITY_NAME}"
 
 printf '[2/4] Uploading 4 GitHub Actions signing secrets to %s (via stdin)...\n' "${REPO}"
 printf '%s' "${TEAM_ID}" | gh secret set APPLE_DEVELOPMENT_TEAM --repo "${REPO}"

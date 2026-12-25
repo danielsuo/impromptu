@@ -12,6 +12,107 @@ use impromptu_store::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Physical PostgreSQL column name used when a dynamic ORM [`TableSpec`] declares a logical
+/// column named `"scope"` (avoiding collision with the tenant partition column `"scope"`).
+pub const ESCAPED_SCOPE_COLUMN: &str = "__imp_col_scope";
+const AFFINITY_INFERRED_META_PREFIX: &str = "__imp_affinity_inferred__:";
+
+/// Maps a logical ORM column name to its physical PostgreSQL column name.
+pub fn pg_physical_col_name(logical: &str) -> &str {
+    if logical == "scope" {
+        ESCAPED_SCOPE_COLUMN
+    } else {
+        logical
+    }
+}
+
+/// Validates and quotes a logical ORM column identifier, mapping `"scope"` to
+/// [`ESCAPED_SCOPE_COLUMN`] so it never collides with the tenant partition column `"scope"`.
+pub fn quote_col_ident(label: &str, logical: &str) -> Result<String, String> {
+    let ident = validate_sql_ident(label, logical)?;
+    if ident == ESCAPED_SCOPE_COLUMN {
+        return Err(format!(
+            "{label} '{ident}' is reserved for internal postgres_store column escaping"
+        ));
+    }
+    Ok(format!("\"{}\"", pg_physical_col_name(ident)))
+}
+
+fn affinity_meta_key(table: &str) -> String {
+    format!("{AFFINITY_INFERRED_META_PREFIX}{table}")
+}
+
+fn is_affinity_refinement(from: ColType, to: ColType) -> bool {
+    matches!(
+        (from, to),
+        (ColType::Int, ColType::Bool) | (ColType::Text, ColType::Json)
+    )
+}
+
+fn has_affinity_candidate(stored: &TableSpec, requested: &TableSpec) -> bool {
+    requested.columns.iter().any(|rc| {
+        stored
+            .find_col(&rc.name)
+            .is_some_and(|sc| is_affinity_refinement(sc.ty, rc.ty))
+    })
+}
+
+async fn load_inferred_cols_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    table: &str,
+) -> Result<BTreeSet<String>, PgError> {
+    let meta_tbl = qualify_table(pg_schema, "store_meta").map_err(PgError::Query)?;
+    let sql = format!("SELECT value FROM {meta_tbl} WHERE scope = $1 AND key = $2");
+    let rows = tx
+        .query(
+            &sql,
+            &[
+                PgValue::text(scope),
+                PgValue::text(affinity_meta_key(table)),
+            ],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(BTreeSet::new());
+    };
+    let raw = row.get_text(0).map_err(PgError::Query)?;
+    serde_json::from_str::<BTreeSet<String>>(&raw).map_err(|e| {
+        PgError::Query(format!(
+            "corrupt affinity metadata for table '{table}' (scope '{scope}'): {e}"
+        ))
+    })
+}
+
+async fn save_inferred_cols_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    table: &str,
+    cols: &BTreeSet<String>,
+) -> Result<(), PgError> {
+    let meta_tbl = qualify_table(pg_schema, "store_meta").map_err(PgError::Query)?;
+    let key = affinity_meta_key(table);
+    if cols.is_empty() {
+        let sql = format!("DELETE FROM {meta_tbl} WHERE scope = $1 AND key = $2");
+        tx.execute(&sql, &[PgValue::text(scope), PgValue::text(key)])
+            .await?;
+        return Ok(());
+    }
+    let raw = serde_json::to_string(cols).map_err(|e| PgError::Query(e.to_string()))?;
+    let sql = format!(
+        "INSERT INTO {meta_tbl} (scope, key, value) VALUES ($1, $2, $3) \
+         ON CONFLICT (scope, key) DO UPDATE SET value = EXCLUDED.value"
+    );
+    tx.execute(
+        &sql,
+        &[PgValue::text(scope), PgValue::text(key), PgValue::text(raw)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Maps an [`impromptu_store::ColType`] to its native PostgreSQL column type.
 pub const fn pg_col_type(ty: ColType) -> &'static str {
     match ty {
@@ -118,7 +219,7 @@ fn pg_decode_col(row: &PgRow, idx: usize, ty: ColType, nullable: bool) -> Result
     })
 }
 
-fn decode_row_data(row: &PgRow, spec: &TableSpec) -> Result<RowData, String> {
+pub(crate) fn decode_row_data(row: &PgRow, spec: &TableSpec) -> Result<RowData, String> {
     let mut columns = BTreeMap::new();
     for (idx, col) in spec.columns.iter().enumerate() {
         columns.insert(
@@ -145,17 +246,17 @@ pub fn build_table_ddl(pg_schema: &str, spec: &TableSpec) -> Result<Vec<String>,
     spec.validate()?;
     validate_pg_schema(pg_schema)?;
     validate_dynamic_table_name(&spec.name)?;
-    if spec.columns.iter().any(|c| c.name == "scope") {
+    if spec.columns.iter().any(|c| c.name == ESCAPED_SCOPE_COLUMN) {
         return Err(format!(
-            "table '{}' cannot declare reserved partition column 'scope'",
+            "table '{}' cannot declare reserved internal column '{ESCAPED_SCOPE_COLUMN}'",
             spec.name
         ));
     }
     let qt = qualify_table(pg_schema, &spec.name)?;
-    let pk_q = quote_ident("primary_key", &spec.primary_key)?;
+    let pk_q = quote_col_ident("primary_key", &spec.primary_key)?;
     let mut col_defs = vec!["\"scope\" TEXT NOT NULL".to_string()];
     for col in &spec.columns {
-        let cq = quote_ident("column", &col.name)?;
+        let cq = quote_col_ident("column", &col.name)?;
         let ty = pg_col_type(col.ty);
         if col.name == spec.primary_key {
             col_defs.push(format!("{cq} {ty} NOT NULL"));
@@ -193,7 +294,7 @@ pub fn build_table_ddl(pg_schema: &str, spec: &TableSpec) -> Result<Vec<String>,
                 .find_col(&idx.columns[0])
                 .is_some_and(|col| col.ty == ColType::Json)
         {
-            let col_q = quote_ident("index column", &idx.columns[0])?;
+            let col_q = quote_col_ident("index column", &idx.columns[0])?;
             stmts.push(format!(
                 "CREATE INDEX IF NOT EXISTS {idx_q} ON {qt} USING GIN ({col_q} jsonb_path_ops)"
             ));
@@ -202,7 +303,7 @@ pub fn build_table_ddl(pg_schema: &str, spec: &TableSpec) -> Result<Vec<String>,
         let uniq = if idx.unique { "UNIQUE " } else { "" };
         let mut idx_cols = vec!["\"scope\"".to_string()];
         for c in &idx.columns {
-            idx_cols.push(quote_ident("index column", c)?);
+            idx_cols.push(quote_col_ident("index column", c)?);
         }
         stmts.push(format!(
             "CREATE {uniq}INDEX IF NOT EXISTS {idx_q} ON {qt} ({})",
@@ -216,6 +317,15 @@ fn validate_spec_compat(
     context: &str,
     existing: &TableSpec,
     requested: &TableSpec,
+) -> Result<(), String> {
+    validate_spec_compat_with_inferred(context, existing, requested, &BTreeSet::new())
+}
+
+fn validate_spec_compat_with_inferred(
+    context: &str,
+    existing: &TableSpec,
+    requested: &TableSpec,
+    inferred_cols: &BTreeSet<String>,
 ) -> Result<(), String> {
     if existing.primary_key != requested.primary_key {
         return Err(format!(
@@ -232,10 +342,15 @@ fn validate_spec_compat(
     for col in &requested.columns {
         if let Some(prev) = existing.find_col(&col.name) {
             if prev.ty != col.ty {
-                return Err(format!(
-                    "table '{}.{}' column type mismatch{context}: existing {:?}, requested {:?}",
-                    requested.name, col.name, prev.ty, col.ty
-                ));
+                let can_refine = col.name != requested.primary_key
+                    && inferred_cols.contains(&col.name)
+                    && is_affinity_refinement(prev.ty, col.ty);
+                if !can_refine {
+                    return Err(format!(
+                        "table '{}.{}' column type mismatch{context}: existing {:?}, requested {:?}",
+                        requested.name, col.name, prev.ty, col.ty
+                    ));
+                }
             }
             if prev.nullable != col.nullable {
                 return Err(format!(
@@ -303,12 +418,19 @@ fn validate_peer_scope_compat(
 fn merge_table_spec(
     existing: &TableSpec,
     requested: &TableSpec,
-) -> Result<(TableSpec, Vec<String>), String> {
-    validate_spec_compat("", existing, requested)?;
+    inferred_cols: &BTreeSet<String>,
+) -> Result<(TableSpec, Vec<String>, Vec<ColSpec>), String> {
+    validate_spec_compat_with_inferred("", existing, requested, inferred_cols)?;
     let mut merged = existing.clone();
     let mut added_cols = Vec::new();
+    let mut refined_cols = Vec::new();
     for col in &requested.columns {
-        if merged.find_col(&col.name).is_none() {
+        if let Some(prev) = merged.columns.iter_mut().find(|c| c.name == col.name) {
+            if prev.ty != col.ty {
+                prev.ty = col.ty;
+                refined_cols.push(col.clone());
+            }
+        } else {
             merged.columns.push(col.clone());
             added_cols.push(col.name.clone());
         }
@@ -318,11 +440,76 @@ fn merge_table_spec(
             merged.indexes.push(idx.clone());
         }
     }
-    Ok((merged, added_cols))
+    Ok((merged, added_cols, refined_cols))
+}
+
+fn build_refine_column_sql(
+    pg_schema: &str,
+    qt: &str,
+    spec: &TableSpec,
+    col: &ColSpec,
+) -> Result<Vec<String>, String> {
+    let cq = quote_col_ident("column", &col.name)?;
+    let mut stmts = Vec::new();
+    if col.ty == ColType::Json {
+        for idx in &spec.indexes {
+            if !idx.unique && idx.columns.len() == 1 && idx.columns[0] == col.name {
+                let idx_q = qualify_table(pg_schema, &idx.name)?;
+                stmts.push(format!("DROP INDEX IF EXISTS {idx_q}"));
+            }
+        }
+    }
+    if !col.nullable {
+        stmts.push(format!("ALTER TABLE {qt} ALTER COLUMN {cq} DROP DEFAULT"));
+    }
+    let using_expr = match col.ty {
+        ColType::Bool => format!("({cq} <> 0)"),
+        ColType::Json => format!("({cq}::JSONB)"),
+        other => {
+            return Err(format!(
+                "unsupported affinity refinement target {other:?} for '{}.{}'",
+                spec.name, col.name
+            ));
+        }
+    };
+    stmts.push(format!(
+        "ALTER TABLE {qt} ALTER COLUMN {cq} TYPE {} USING {using_expr}",
+        pg_col_type(col.ty)
+    ));
+    if !col.nullable {
+        stmts.push(format!(
+            "ALTER TABLE {qt} ALTER COLUMN {cq} SET DEFAULT {}",
+            pg_default_literal(col.ty)
+        ));
+    }
+    Ok(stmts)
+}
+
+fn adopt_known_refined_types(
+    spec: &TableSpec,
+    existing: Option<&TableSpec>,
+    peers: &[(String, TableSpec)],
+) -> TableSpec {
+    let mut out = spec.clone();
+    for col in &mut out.columns {
+        if col.name == out.primary_key {
+            continue;
+        }
+        let known = existing
+            .into_iter()
+            .chain(peers.iter().map(|(_, s)| s))
+            .find_map(|s| s.find_col(&col.name));
+        if let Some(k) = known {
+            if is_affinity_refinement(col.ty, k.ty) {
+                col.ty = k.ty;
+            }
+        }
+    }
+    out
 }
 
 fn build_add_column_sql(qt: &str, col: &ColSpec) -> Result<String, String> {
-    let cq = quote_ident("column", &col.name)?;
+    let cq = quote_col_ident("column", &col.name)?;
     if col.nullable {
         Ok(format!(
             "ALTER TABLE {qt} ADD COLUMN IF NOT EXISTS {cq} {}",
@@ -370,19 +557,34 @@ pub async fn ensure_table_tx(
     spec: &TableSpec,
     now_ms: i64,
 ) -> Result<(TableSpec, bool), ReadTxFailure> {
-    let base_ddl = build_table_ddl(pg_schema, spec)?;
-    let lock_key = advisory_lock_key(&["ensure_table", pg_schema, &spec.name]);
+    ensure_table_with_affinity_tx(tx, pg_schema, scope, spec, false, now_ms).await
+}
+
+/// Like [`ensure_table_tx`], optionally marking newly-created `Int`/`Text` columns as
+/// affinity-inferred (from a legacy SQLite export lacking persisted `TableSpec` metadata) so a
+/// subsequent authoritative `ensure_table_tx` can losslessly refine `Int -> Bool` and
+/// `Text -> Json`, while explicit column-type mismatches on non-inferred tables stay fail-closed.
+pub(crate) async fn ensure_table_with_affinity_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    raw_spec: &TableSpec,
+    affinity_inferred: bool,
+    now_ms: i64,
+) -> Result<(TableSpec, bool), ReadTxFailure> {
+    let _ = build_table_ddl(pg_schema, raw_spec)?;
+    let lock_key = advisory_lock_key(&["ensure_table", pg_schema, &raw_spec.name]);
     tx.query(
         "SELECT pg_advisory_xact_lock($1)",
         &[PgValue::int64(lock_key)],
     )
     .await
     .map_err(|e| {
-        ReadTxFailure::from(e).with_context(format!("ensure_table '{}' lock", spec.name))
+        ReadTxFailure::from(e).with_context(format!("ensure_table '{}' lock", raw_spec.name))
     })?;
 
     let catalog = qualify_table(pg_schema, "store_tables")?;
-    let all_specs = load_all_table_specs_tx(tx, pg_schema, &spec.name).await?;
+    let all_specs = load_all_table_specs_tx(tx, pg_schema, &raw_spec.name).await?;
     let mut existing: Option<(TableSpec, u64)> = None;
     let mut peers: Vec<(String, TableSpec)> = Vec::new();
     let mut physical_cols: BTreeSet<String> = BTreeSet::new();
@@ -396,6 +598,14 @@ pub async fn ensure_table_tx(
             peers.push((row_scope, row_spec));
         }
     }
+    let adopted;
+    let spec = if affinity_inferred {
+        adopted = adopt_known_refined_types(raw_spec, existing.as_ref().map(|(s, _)| s), &peers);
+        &adopted
+    } else {
+        raw_spec
+    };
+    let base_ddl = build_table_ddl(pg_schema, spec)?;
     for (peer_scope, peer_spec) in &peers {
         validate_peer_scope_compat(peer_scope, peer_spec, spec)?;
     }
@@ -455,12 +665,49 @@ pub async fn ensure_table_tx(
                     spec.name
                 )));
             }
+            if affinity_inferred {
+                let inferred: BTreeSet<String> = spec
+                    .columns
+                    .iter()
+                    .filter(|c| {
+                        c.name != spec.primary_key
+                            && !physical_cols.contains(&c.name)
+                            && matches!(c.ty, ColType::Int | ColType::Text)
+                    })
+                    .map(|c| c.name.clone())
+                    .collect();
+                if !inferred.is_empty() {
+                    save_inferred_cols_tx(tx, pg_schema, scope, &spec.name, &inferred).await?;
+                }
+            }
             (spec.clone(), true)
         }
         Some((prev_spec, prev_ver)) => {
-            let (merged, added_cols) = merge_table_spec(&prev_spec, spec)?;
+            let mut inferred = if affinity_inferred || has_affinity_candidate(&prev_spec, spec) {
+                load_inferred_cols_tx(tx, pg_schema, scope, &spec.name).await?
+            } else {
+                BTreeSet::new()
+            };
+            let empty_inferred = BTreeSet::new();
+            let allow_refine = if !affinity_inferred {
+                &inferred
+            } else {
+                &empty_inferred
+            };
+            let (merged, added_cols, refined_cols) =
+                merge_table_spec(&prev_spec, spec, allow_refine)?;
             for (peer_scope, peer_spec) in &peers {
                 validate_peer_scope_compat(peer_scope, peer_spec, &merged)?;
+            }
+            for col in &refined_cols {
+                for stmt in build_refine_column_sql(pg_schema, &qt, &prev_spec, col)? {
+                    tx.batch_execute(&stmt).await.map_err(|e| {
+                        ReadTxFailure::from(e).with_context(format!(
+                            "ensure_table '{}' refine {}",
+                            spec.name, col.name
+                        ))
+                    })?;
+                }
             }
             for col_name in &added_cols {
                 if let Some(col) = merged.find_col(col_name) {
@@ -470,6 +717,26 @@ pub async fn ensure_table_tx(
                             .with_context(format!("ensure_table '{}' ALTER", spec.name))
                     })?;
                 }
+            }
+            if affinity_inferred {
+                let before = inferred.len();
+                for col_name in &added_cols {
+                    if !physical_cols.contains(col_name)
+                        && merged
+                            .find_col(col_name)
+                            .is_some_and(|c| matches!(c.ty, ColType::Int | ColType::Text))
+                    {
+                        inferred.insert(col_name.clone());
+                    }
+                }
+                if inferred.len() != before {
+                    save_inferred_cols_tx(tx, pg_schema, scope, &spec.name, &inferred).await?;
+                }
+            } else if !refined_cols.is_empty() {
+                for col in &spec.columns {
+                    inferred.remove(&col.name);
+                }
+                save_inferred_cols_tx(tx, pg_schema, scope, &spec.name, &inferred).await?;
             }
             let merged_ddl = build_table_ddl(pg_schema, &merged)?;
             for idx_stmt in merged_ddl.iter().skip(1) {
@@ -561,6 +828,7 @@ pub async fn drop_table_tx(
     if removed == 0 {
         return Ok(false);
     }
+    save_inferred_cols_tx(tx, pg_schema, scope, table, &BTreeSet::new()).await?;
     let rem_sql = format!("SELECT COUNT(*) FROM {catalog} WHERE name = $1");
     let rem_rows = tx.query(&rem_sql, &[PgValue::text(table)]).await?;
     let other_scopes = rem_rows
@@ -596,7 +864,8 @@ pub async fn check_table_version_tx(
         .map_err(CommitError::Validation)?;
     let pk_pg = sql_val_to_pg(&pk, spec.pk_col().ty).map_err(CommitError::Validation)?;
     let qt = qualify_table(pg_schema, &spec.name).map_err(CommitError::Validation)?;
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
 
     if !spec.versioned {
         if expected != 0 {
@@ -732,7 +1001,8 @@ async fn apply_table_put_inner(
     }
 
     let qt = qualify_table(pg_schema, &spec.name).map_err(CommitError::Validation)?;
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
     let pk_pg = sql_val_to_pg(&pk, spec.pk_col().ty).map_err(CommitError::Validation)?;
 
     let (version, updated_at) = if spec.versioned {
@@ -765,7 +1035,8 @@ async fn apply_table_put_inner(
                         continue;
                     }
                     params.push(pv);
-                    let cq = quote_ident("column", &col.name).map_err(CommitError::Validation)?;
+                    let cq =
+                        quote_col_ident("column", &col.name).map_err(CommitError::Validation)?;
                     sets.push(format!("{cq} = ${}", params.len()));
                 }
                 params.push(PgValue::int64(now_ms));
@@ -836,13 +1107,14 @@ fn build_versioned_insert_sql(
     now_ms: i64,
     upsert: bool,
 ) -> Result<(String, Vec<PgValue>), CommitError> {
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
     let mut col_names = vec!["\"scope\"".to_string()];
     let mut params = vec![PgValue::text(scope)];
     let mut placeholders = vec!["$1".to_string()];
     let mut update_sets = Vec::new();
     for (col, pv) in spec.columns.iter().zip(ordered_pg) {
-        let cq = quote_ident("column", &col.name).map_err(CommitError::Validation)?;
+        let cq = quote_col_ident("column", &col.name).map_err(CommitError::Validation)?;
         params.push(pv);
         placeholders.push(format!("${}", params.len()));
         if col.name != spec.primary_key {
@@ -881,13 +1153,14 @@ fn build_unversioned_insert_sql(
     ordered_pg: Vec<PgValue>,
     upsert: bool,
 ) -> Result<(String, Vec<PgValue>), CommitError> {
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
     let mut col_names = vec!["\"scope\"".to_string()];
     let mut params = vec![PgValue::text(scope)];
     let mut placeholders = vec!["$1".to_string()];
     let mut update_sets = Vec::new();
     for (col, pv) in spec.columns.iter().zip(ordered_pg) {
-        let cq = quote_ident("column", &col.name).map_err(CommitError::Validation)?;
+        let cq = quote_col_ident("column", &col.name).map_err(CommitError::Validation)?;
         params.push(pv);
         placeholders.push(format!("${}", params.len()));
         if col.name != spec.primary_key {
@@ -955,14 +1228,15 @@ pub async fn apply_table_patch_tx(
             .coerce_for_col(col.ty, col.nullable, &col.name)
             .map_err(CommitError::Validation)?;
         let pv = sql_val_to_pg(&coerced, col.ty).map_err(CommitError::Validation)?;
-        let cq = quote_ident("column", &col.name).map_err(CommitError::Validation)?;
+        let cq = quote_col_ident("column", &col.name).map_err(CommitError::Validation)?;
         params.push(pv);
         sets.push(format!("{cq} = ${}", params.len()));
         patched_names.push(col_name.as_str());
     }
 
     let qt = qualify_table(pg_schema, &spec.name).map_err(CommitError::Validation)?;
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
     let returning = select_cols_sql(spec).map_err(CommitError::Validation)?;
 
     if spec.versioned {
@@ -1041,7 +1315,8 @@ pub async fn apply_table_delete_tx(
         .map_err(CommitError::Validation)?;
     let pk_pg = sql_val_to_pg(&pk, spec.pk_col().ty).map_err(CommitError::Validation)?;
     let qt = qualify_table(pg_schema, &spec.name).map_err(CommitError::Validation)?;
-    let pk_q = quote_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
+    let pk_q =
+        quote_col_ident("primary_key", &spec.primary_key).map_err(CommitError::Validation)?;
 
     let affected = match (spec.versioned, cas_expected) {
         (true, Some(0)) => {
@@ -1091,10 +1366,10 @@ pub async fn apply_table_delete_tx(
     }))
 }
 
-fn select_cols_sql(spec: &TableSpec) -> Result<String, String> {
+pub(crate) fn select_cols_sql(spec: &TableSpec) -> Result<String, String> {
     let mut cols = Vec::with_capacity(spec.columns.len() + 2);
     for col in &spec.columns {
-        cols.push(quote_ident("column", &col.name)?);
+        cols.push(quote_col_ident("column", &col.name)?);
     }
     if spec.versioned {
         cols.push("\"version\"".into());
@@ -1103,12 +1378,38 @@ fn select_cols_sql(spec: &TableSpec) -> Result<String, String> {
     Ok(cols.join(", "))
 }
 
-fn select_projected_cols_sql(requested: &TableSpec, stored: &TableSpec) -> Result<String, String> {
+fn projected_col_expr(
+    cq: &str,
+    col_name: &str,
+    stored_ty: ColType,
+    req_ty: ColType,
+    inferred: &BTreeSet<String>,
+) -> String {
+    if stored_ty != req_ty && inferred.contains(col_name) {
+        match (stored_ty, req_ty) {
+            (ColType::Int, ColType::Bool) => return format!("({cq} <> 0)"),
+            (ColType::Text, ColType::Json) => return format!("({cq}::JSONB)"),
+            _ => {}
+        }
+    }
+    cq.to_string()
+}
+
+fn select_projected_cols_sql(
+    requested: &TableSpec,
+    stored: &TableSpec,
+    inferred: &BTreeSet<String>,
+) -> Result<String, String> {
     let mut cols = Vec::with_capacity(requested.columns.len() + 2);
     for col in &requested.columns {
-        let cq = quote_ident("column", &col.name)?;
-        if stored.find_col(&col.name).is_some() {
-            cols.push(cq);
+        let cq = quote_col_ident("column", &col.name)?;
+        if let Some(sc) = stored.find_col(&col.name) {
+            let expr = projected_col_expr(&cq, &col.name, sc.ty, col.ty, inferred);
+            if expr == cq {
+                cols.push(cq);
+            } else {
+                cols.push(format!("{expr} AS {cq}"));
+            }
         } else if col.nullable {
             cols.push(format!("NULL::{} AS {cq}", pg_col_type(col.ty)));
         } else {
@@ -1155,8 +1456,13 @@ pub async fn table_get_projected_tx(
     let pk = requested.validate_pk(pk)?;
     let pk_pg = sql_val_to_pg(&pk, requested.pk_col().ty)?;
     let qt = qualify_table(pg_schema, &requested.name)?;
-    let pk_q = quote_ident("primary_key", &requested.primary_key)?;
-    let cols = select_projected_cols_sql(requested, stored)?;
+    let pk_q = quote_col_ident("primary_key", &requested.primary_key)?;
+    let inferred = if has_affinity_candidate(stored, requested) {
+        load_inferred_cols_tx(tx, pg_schema, scope, &requested.name).await?
+    } else {
+        BTreeSet::new()
+    };
+    let cols = select_projected_cols_sql(requested, stored, &inferred)?;
     let sql = format!("SELECT {cols} FROM {qt} WHERE \"scope\" = $1 AND {pk_q} = $2");
     let rows = tx.query(&sql, &[PgValue::text(scope), pk_pg]).await?;
     Ok(rows
@@ -1182,7 +1488,12 @@ pub async fn table_query_projected_tx(
     }
     query.validate_against(requested)?;
     let qt = qualify_table(pg_schema, &requested.name)?;
-    let cols = select_projected_cols_sql(requested, stored)?;
+    let inferred = if has_affinity_candidate(stored, requested) {
+        load_inferred_cols_tx(tx, pg_schema, scope, &requested.name).await?
+    } else {
+        BTreeSet::new()
+    };
+    let cols = select_projected_cols_sql(requested, stored, &inferred)?;
     let mut sql = format!("SELECT {cols} FROM {qt} WHERE \"scope\" = $1");
     let mut params = vec![PgValue::text(scope)];
 
@@ -1193,7 +1504,7 @@ pub async fn table_query_projected_tx(
                 f.column, requested.name
             )
         })?;
-        let col_expr = filter_col_expr(&f.column, ty, requested, stored)?;
+        let col_expr = filter_col_expr(&f.column, ty, requested, stored, &inferred)?;
         match &f.op {
             FilterOp::Eq(v) => push_bin_filter(&mut sql, &mut params, &col_expr, "=", v, ty)?,
             FilterOp::Ne(v) => push_bin_filter(&mut sql, &mut params, &col_expr, "<>", v, ty)?,
@@ -1217,7 +1528,7 @@ pub async fn table_query_projected_tx(
         }
     }
 
-    let pk_q = quote_ident("primary_key", &requested.primary_key)?;
+    let pk_q = quote_col_ident("primary_key", &requested.primary_key)?;
     if !query.order_by.is_empty() {
         let mut clauses = Vec::with_capacity(query.order_by.len() + 1);
         for o in &query.order_by {
@@ -1227,7 +1538,7 @@ pub async fn table_query_projected_tx(
                     o.column, requested.name
                 )
             })?;
-            let expr = filter_col_expr(&o.column, ty, requested, stored)?;
+            let expr = filter_col_expr(&o.column, ty, requested, stored, &inferred)?;
             // Match SQLite/MemoryBackend NULL-first ordering on ASC and NULL-last on DESC.
             let dir = if o.desc {
                 "DESC NULLS LAST"
@@ -1258,9 +1569,11 @@ fn filter_col_expr(
     ty: ColType,
     requested: &TableSpec,
     stored: &TableSpec,
+    inferred: &BTreeSet<String>,
 ) -> Result<String, String> {
-    if stored.col_type(col_name).is_some() {
-        return quote_ident("column", col_name);
+    if let Some((stored_ty, _)) = stored.col_type(col_name) {
+        let cq = quote_col_ident("column", col_name)?;
+        return Ok(projected_col_expr(&cq, col_name, stored_ty, ty, inferred));
     }
     if matches!(col_name, "version") {
         return Ok("1::BIGINT".into());

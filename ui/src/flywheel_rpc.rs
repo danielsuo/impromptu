@@ -15,7 +15,8 @@ use crate::api_ops::{
 use crate::auth::{is_http_untrusted, resolve_http_caller, AuthContext};
 use crate::device_auth::DeviceScope;
 use crate::flywheel_index::{
-    current_binding_gen, invalidate_flywheel_health, invalidate_flywheel_store, EncodedPayload,
+    current_binding_gen, invalidate_flywheel_health, invalidate_flywheel_store,
+    load_flywheel_routing_strict, ConfiguredExecutor, ConfiguredSource, EncodedPayload,
 };
 use crate::multistore::{extract_store_id_param, resolve_target_store, MountedStore};
 use crate::plugins::disabled_plugin_names_or_warn;
@@ -243,6 +244,90 @@ pub(crate) fn sanitize_triage_https_url(raw: Option<&str>) -> Option<String> {
     let rest = trimmed.strip_prefix("https://")?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     (!host.is_empty() && !host.contains('@')).then(|| trimmed.to_string())
+}
+
+/// Strictly loads merged Flywheel executor/source routing for `cfg`, including the distinct user
+/// settings overlay when present, failing closed on malformed config or `[[stack]]` errors.
+pub(crate) fn load_flywheel_routing_for_server(
+    cfg: &crate::ServerConfig,
+) -> Result<(Vec<ConfiguredExecutor>, Vec<ConfiguredSource>), String> {
+    let cfg_path = cfg.config_path.as_deref();
+    let user_overlay = crate::api_settings::resolve_settings_paths(cfg)
+        .user_path
+        .filter(|up| cfg_path != Some(up.as_path()));
+    load_flywheel_routing_strict(cfg_path, user_overlay.as_deref())
+}
+
+/// Returns `true` when a Flywheel triage `accept` or `reject` targets an external
+/// (`kind = "external"`) executor and therefore requires a `one_way` confirmation gate.
+pub(crate) fn triage_action_requires_one_way(
+    executors: &[ConfiguredExecutor],
+    sources: &[ConfiguredSource],
+    action: &str,
+    binding_body: Option<&Value>,
+    requested_executor: Option<&str>,
+) -> bool {
+    if !matches!(action, "accept" | "reject") {
+        return false;
+    }
+    let is_external = |id: Option<&str>| {
+        id.map(str::trim).filter(|s| !s.is_empty()).is_some_and(|clean| {
+            executors
+                .iter()
+                .find(|e| e.id.eq_ignore_ascii_case(clean))
+                .is_some_and(|e| e.kind.eq_ignore_ascii_case("external"))
+        })
+    };
+    let body_str = |k: &str| {
+        binding_body
+            .and_then(|b| b.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let bound_exec = body_str("executor_name");
+    let has_execution_id = body_str("execution_id").is_some();
+    if action == "reject" {
+        return has_execution_id && is_external(bound_exec);
+    }
+    // `triage.rs` keeps an already-dispatched binding's `executor_name` on accept.
+    if has_execution_id && is_external(bound_exec) {
+        return true;
+    }
+    let enabled_exec = |id: &str| {
+        executors
+            .iter()
+            .find(|e| e.enabled && e.id.eq_ignore_ascii_case(id))
+            .map(|e| e.id.as_str())
+    };
+    let fallback_exec = || {
+        let src_name = body_str("source_name")?;
+        let from_src = sources
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(src_name))
+            .and_then(|s| enabled_exec(&s.executor));
+        let from_self = || {
+            (src_name.starts_with("health:") || src_name.eq_ignore_ascii_case("shift_left"))
+                .then(|| {
+                    sources
+                        .iter()
+                        .find(|s| s.enabled && s.kind == "self")
+                        .and_then(|s| enabled_exec(&s.executor))
+                })
+                .flatten()
+        };
+        let default_exec = || {
+            executors
+                .iter()
+                .find(|e| e.enabled && (e.kind == "impromptu" || e.id == "impromptu"))
+                .or_else(|| executors.iter().find(|e| e.enabled))
+                .map(|e| e.id.as_str())
+        };
+        from_src.or_else(from_self).or_else(default_exec)
+    };
+    let req_exec = requested_executor.map(str::trim).filter(|s| !s.is_empty());
+    let eff_exec = req_exec.or(bound_exec).or_else(fallback_exec);
+    is_external(eff_exec)
 }
 
 fn spawn_triage_cache_refresh(

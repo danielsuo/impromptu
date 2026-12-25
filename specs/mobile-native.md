@@ -265,11 +265,14 @@ server-list metadata comes from the device-only `InstanceRegistry` (§3.5).
         `GET /api/hello`, §3.1) with inline status: probing, verified
         (`display_name`, `ui_version`, TLS badge or explicit cleartext-LAN
         warning), pre-M1 legacy / version-skew message (§3.4), or unreachable.
-    -   *Scan QR:* requests camera permission just-in-time to scan an
-        `impromptu://pair?v=1&...` code from `imp pair` or Workbench Settings.
-        Always pauses on an **origin confirmation** screen showing exact scheme,
-        host, port, `base_path`, TLS status, and `display_name` before calling
-        `POST /api/auth/pair/exchange` (§4.2).
+    -   *Scan QR / paste link:* requests camera permission just-in-time to scan
+        an `impromptu://pair?v=1&...` or unified
+        `https://<host>[:port][<base_path>]/pair#code=<secret>` code from
+        `imp pair` or Workbench Settings (manual paste accepts both formats
+        without requesting camera permission). Always pauses on an **origin
+        confirmation** screen showing exact scheme, host, port, `base_path`, TLS
+        status, and `display_name` before calling `POST /api/auth/pair/exchange`
+        (§4.2).
     -   *8-char `imp pair` device code:* paired with URL entry (e.g.
         `K7M4-P9Q2`, Crockford Base32, case-insensitive, auto-hyphenated), with
         an optional editable device label and clear errors for expired,
@@ -279,9 +282,16 @@ server-list metadata comes from the device-only `InstanceRegistry` (§3.5).
         Chrome Custom Tabs PKCE, §4.3). If discovery returns a `302` or HTML IdP
         gate, offers the bridge-less proxy-SSO auth sheet or optional
         per-instance proxy service-token headers (stored strictly in Tier 1).
-        Tailscale `https://<node>.<tailnet>.ts.net` URLs pair directly; entering
-        a bare `100.64.0.0/10` or unreachable LAN address surfaces a concise
-        `tailscale serve --bg 7700` + `imp pair` hint.
+        Tailscale `https://<node>.<tailnet>.ts.net` and `*.beta.tailscale.net`
+        URLs pair directly (bare hosts normalize to `https://`; cleartext
+        `http://` is rejected on `100.64.0.0/10`, `fd7a:115c:a1e0::/48`,
+        `*.ts.net`, and `*.beta.tailscale.net`); entering a bare Tailscale
+        CGNAT/ULA or unreachable LAN address surfaces a concise
+        `imp setup tailscale` + `imp pair` hint. When non-TLS discovery fails on
+        a Tailscale host while holding a pairing code, Zone A keeps the
+        unconsumed code strictly in memory (300 s default TTL, never persisted
+        or exchanged) and shows a Tailscale check card with **Retry** and
+        **Cancel** (wiping on cancel, host/code edit, or expiry).
     -   *One-tap offline `Try Demo`:* visible on first launch (and in the
         switcher footer). Launches the **exact full Impromptu Web UI** (`ui/` +
         `plugins/*/ui/dist/`, zero bespoke mock screens) in an isolated Demo
@@ -1104,9 +1114,13 @@ Operator (CLI / Web)          Impromptu Server              Mobile App (Zone A)
 ```
 
 -   **QR URI:** `impromptu://pair?v=1&url=<url-encoded-base>&code=<b64url>`
-    (optional `&iid=<instance_id>`). Opening a pairing URI **always** presents a
-    confirmation dialog showing the exact scheme, host, port, subpath, and TLS
-    status before exchanging the code.
+    (optional `&iid=<instance_id>`) or unified
+    `https://<host>[:port][<base_path>]/pair#code=<secret>` (`http://` allowed
+    only on loopback; `?code=` query secrets, embedded userinfo, and malformed
+    fragments fail closed with `#code=` scrubbed from stored URLs and errors).
+    Opening a pairing URI **always** presents a confirmation dialog showing the
+    exact scheme, host, port, subpath, and TLS status before exchanging the
+    code.
 -   **Short device code:** 8 Crockford Base32 characters (e.g. `K7M4-P9Q2`, 40
     bits), single-use, 300s TTL, burned after 5 failed attempts, plus per-IP
     exponential backoff on `POST /api/auth/pair/exchange`.

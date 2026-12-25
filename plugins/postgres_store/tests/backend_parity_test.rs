@@ -1570,8 +1570,10 @@ fn mid_op_serialization_and_deadlock_errors_retry_across_precondition_mutation_d
 fn node_deleted_stamps_pre_delete_tags_and_supports_watch_filter_across_recreate() {
     use impromptu_store::{Precondition, StoreBackend, StoreEvent, WatchFilter};
 
-    let (store, backend) =
-        open_fake_store(Arc::new(FakePgDriver::new()), "postgres://localhost/imp?scope=del_tags");
+    let (store, backend) = open_fake_store(
+        Arc::new(FakePgDriver::new()),
+        "postgres://localhost/imp?scope=del_tags",
+    );
     let put = |id: &str, tags: &[&str]| CommitOp::PutNode {
         id: Some(id.into()),
         tags: tags.iter().map(|s| (*s).to_string()).collect(),
@@ -1633,13 +1635,17 @@ fn node_deleted_stamps_pre_delete_tags_and_supports_watch_filter_across_recreate
     let evs = store.events_since(0, None).unwrap();
     let inc_del: Vec<&str> = evs
         .iter()
-        .filter(|e| e.kind == "node.deleted" && inc.matches_event_with_backend(backend.as_ref(), e, &[]))
+        .filter(|e| {
+            e.kind == "node.deleted" && inc.matches_event_with_backend(backend.as_ref(), e, &[])
+        })
         .map(|e| e.target.as_str())
         .collect();
     assert_eq!(inc_del, vec!["card-1", "legacy-t"]);
     let exc_del: Vec<&str> = evs
         .iter()
-        .filter(|e| e.kind == "node.deleted" && exc.matches_event_with_backend(backend.as_ref(), e, &[]))
+        .filter(|e| {
+            e.kind == "node.deleted" && exc.matches_event_with_backend(backend.as_ref(), e, &[])
+        })
         .map(|e| e.target.as_str())
         .collect();
     assert_eq!(exc_del, vec!["card-1", "legacy-t"]);

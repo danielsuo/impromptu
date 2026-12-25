@@ -2815,6 +2815,16 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
     assert.match(css, /@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?:scope:hover\s+\.swarm-row-actions\s*\{[^}]*opacity:\s*1;/);
     assert.match(css, /@media\s*\(pointer:\s*coarse\),\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.swarm-row-actions\s*\{\s*display:\s*none;/);
   });
+
+  it('task-408: reactions uses canonical <imp-popover>/<imp-sheet> with zero bespoke fixed/scrim/popover wrappers', () => {
+    const css = readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const ts = readFileSync(join(SWARM_UI_ROOT, 'reactions.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.doesNotMatch(css, /position\s*:\s*fixed\b/);
+    assert.doesNotMatch(css, /\.swarm-rx-(?:scrim|handle)\b/);
+    assert.doesNotMatch(ts, /setAttribute\(\s*['"]popover['"]|\b(?:showPopover|hidePopover)\b/);
+    assert.match(ts, /createElement\(\s*'imp-popover'\s*\)/);
+    assert.match(ts, /createElement\(\s*'imp-sheet'\s*\)/);
+  });
 });
 
 describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () => {

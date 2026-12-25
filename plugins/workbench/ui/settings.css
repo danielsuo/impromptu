@@ -17,6 +17,11 @@
     background: var(--imp-surface-2);
   }
 
+  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-settings {
+    padding-block-start: var(--imp-reserve-top, 0px);
+    scroll-padding-block-start: var(--imp-reserve-top, 0px);
+  }
+
   .imp-wb-settings[hidden],
   .imp-wb-setting-row[hidden],
   .imp-wb-disc-panel[hidden],

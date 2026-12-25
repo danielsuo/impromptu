@@ -3,54 +3,10 @@
 import {ACTIVE_AGENT_STATUSES as U,boolOf as T,cleanPercent as b,isRecord as m,nonNegNum as w,parseJsonRecord as N,posTimestamp as R,strOf as E,WINDOW_5M_MS as A,} from './quota_schema.js';
 const I=new Set(['retired','exited','dead','reaped','terminated']);
 const S=new Set(['offline','stopped']);
-function l(t){const e=t['fields'];return m(e)?e:t}
-function O(e){return e.replace(/^model:/,'');}
-function F(e,t,z){const w=new Map();const k=new Map();if(!e?.length)
-return{active: w,assigned: k};const u=new Map();const f=new Map();const a=new Map();for(const s of t??[]){const r=l(s);const t=O(E(r['id']));if(!t)
-continue;u.set(t,t);const e=E(r['slug']);if(e&&!u.has(e))
-u.set(e,t);const n=E(r['provider']).toLowerCase();if(n){const e=t.includes(':')?t.slice(t.indexOf(':')+1):t;a.set(`${n}:${e}`,t);a.set(`${n}:${t}`,t);}
-const i=N(r['meta']);for(const e of[r['aliases'],i['aliases']]){if(!Array.isArray(e))
-continue;for(const a of e){const e=E(a);if(e&&!f.has(e))
-f.set(e,t);}}}
-const q=(o)=>{const e=O(o.trim());if(!e)
-return null;const s=u.get(e)??f.get(e);if(s)
-return s;const t=e.indexOf(':');const r=t>0?e.slice(0,t).toLowerCase():'';const n=t>0?e.slice(t+1):e;if(r){const e=a.get(`${r}:${n}`)??u.get(n)??f.get(n);if(e)
-return e}
-const i=n.lastIndexOf('/');if(i>0&&i+1<n.length){const e=n.slice(i+1);const t=(r?a.get(`${r}:${e}`):undefined)??u.get(e)??f.get(e);if(t)
-return t}
-return null};const j=(r,u)=>{const i=m(r['spec'])?r['spec']:null;const t=N(r['meta']);const o=[];const e=(v)=>{const s=E(v);if(s&&!o.includes(s))
-o.push(s);};e(t['resolved_model']);e(r['resolved_model']);e(t['runtime_model']);e(r['runtime_model']);e(t['active_model']);e(r['active_model']);e(r['model']);e(t['model']);if(i)
-e(i['model']);for(const t of u){if(t.startsWith('model:'))
-e(t.slice(6));}
-e(t['last_model']);const s=E(r['provider'])||E(t['provider'])||(i?E(i['provider']):'');if(!s)
-return o;const n=[];for(const c of o){if(!c.includes(':')){const p=`${s}:${c}`;if(!n.includes(p))
-n.push(p);}
-if(!n.includes(c))
-n.push(c);}
-return n};const x=new Map();const o=[];for(const s of e){const r=l(s);const t=E(r['id'])||E(r['name']);if(!t||t.startsWith('human:'))
-continue;const e=t.replace(/^agent:/,'');const n=Array.isArray(r['tags'])?r['tags'].map((t)=>E(t)).filter(Boolean):[];if(!e||x.has(e)||E(r['actor_kind'])==='human'||n.includes('human'))
-continue;const i={id: e,r,tags: n};o.push(i);x.set(e,i);}
-for(const{r,tags: b}of o){const n=N(r['meta']);const e=E(r['live_status']).toLowerCase();const s=(E(r['status'])||E(r['state'])).toLowerCase();const o=E(n['status']).toLowerCase();const u=E(r['lifecycle']).toLowerCase();const p=T(r['retired'])===true||T(n['retired'])===true||b.includes('retired')||u==='ephemeral_retired'||I.has(e)||I.has(s)||I.has(o);if(p)
-continue;const d=T(r['ephemeral'])===true||T(n['ephemeral'])===true||b.includes('ephemeral')||u==='ephemeral_active';const a=T(r['offline'])===true||T(n['offline'])===true||T(n['manually_stopped'])===true||b.includes('offline')||S.has(e)||S.has(s)||S.has(o);const f=R(r['heartbeat_ms'])??R(n['heartbeat_ms'])??R(n['last_turn_ms']);const l=T(r['stale'])===true||e==='stale'||(f!==null&&z-f>A);const c=T(r['online']);const v=T(n['paged_out'])===true||b.includes('paged_out');if(d&&!v&&(a||l||c===false))
-continue;let i=j(r,b);if(i.length===0){const t=(E(r['parent_agent_id'])||E(n['parent_agent_id'])||E(n['parent_actor_id'])).replace(/^agent:/,'')||(b.find((t)=>t.startsWith('fork_of:'))?.slice(8)??'');const e=t?x.get(t):undefined;if(e)
-i=j(e.r,e.tags);}
-if(i.length===0)
-continue;let t='';for(const c of i){const e=q(c);if(e){t=e;break}}
-if(!t)
-t=O(i[0]);if(!t)
-continue;k.set(t,(k.get(t)??0)+1);if(a||l||c===false)
-continue;const h=e||s||o;const m=T(n['active_turn']);const g=Boolean(E(r['working_on']));const y=h?U.has(h):g||m===true;if(y){w.set(t,(w.get(t)??0)+1);}}
-return{active: w,assigned: k}}
-function g(r){if(!Array.isArray(r))
-return[];const t=[];const n=new Set();for(const e of r){const s=E(e);if(s&&!n.has(s)){n.add(s);t.push(s);}}
-return t}
-function y(n){if(!n)
-return null;const t=/->\s*([^\s,;)]+)/.exec(n);const e=t?.[1]?.trim()??'';return e.length>0?e:null}
-function L(v,d){const l=g(d['surfaces']);const s=[];const o=new Set();let u=0;let n='';let r='';let i='';if(Array.isArray(d['endpoints'])){for(const t of d['endpoints']){if(!m(t))
-continue;u+=1;const e=E(t['surface']);if(e&&!o.has(e)){o.add(e);s.push(e);}
-if(!n)
-n=E(t['serving_path']);if(!r)
-r=E(t['backing_model']);if(!i)
-i=E(t['transport']);}}
-const t=g(d['rewrites']);const c=g(d['dropped_from']);const e=E(v['probe_detail'])||null;const a=E(v['last_error'])||null;const f=t[0]??y(e)??y(a);const h=t.length>0||/\bdropped\s+(?:fallback|model|alias|in\s+favor)\b/i.test(e??'')||(f!==null&&/\bdropped\b/i.test(`${e??''} ${a??''}`));const p=E(d['serving_path_display'])||E(d['serving_path'])||n||null;return{surfaces: l,endpointSurfaces: s,endpointCount: u,bucketDisplayName: E(v['bucket_display_name'])||null,metering: E(v['metering'])||null,probeDetail: e,rewrites: t,droppedFrom: c,fallbackTarget: f,isDropped: h,servingPath: p,backingModel: r||null,transport: i||null,aggregateRpm: w(d['aggregate_rpm']),aggregateThrottlePct: b(d['aggregate_throttle_pct']),sheddable: T(d['sheddable'])===true}}
+function l(t){const e=t.fields;return m(e)?e:t}
+function O(e){return e.replace(/^model:/,'')}
+function F(e,t,z){const w=new Map();const k=new Map();if(!e?.length)return{active:w,assigned:k};const u=new Map();const f=new Map();const a=new Map();for(const s of t??[]){const r=l(s);const t=O(E(r.id));if(!t)continue;u.set(t,t);const e=E(r.slug);if(e&&!u.has(e))u.set(e,t);const n=E(r.provider).toLowerCase();if(n){const e=t.includes(':')?t.slice(t.indexOf(':')+1):t;a.set(`${n}:${e}`,t);a.set(`${n}:${t}`,t)}const i=N(r.meta);for(const e of[r.aliases,i.aliases]){if(!Array.isArray(e))continue;for(const a of e){const e=E(a);if(e&&!f.has(e))f.set(e,t)}}}const q=o=>{const e=O(o.trim());if(!e)return null;const s=u.get(e)??f.get(e);if(s)return s;const t=e.indexOf(':');const r=t>0?e.slice(0,t).toLowerCase():'';const n=t>0?e.slice(t+1):e;if(r){const e=a.get(`${r}:${n}`)??u.get(n)??f.get(n);if(e)return e}const i=n.lastIndexOf('/');if(i>0&&i+1<n.length){const e=n.slice(i+1);const t=(r?a.get(`${r}:${e}`):undefined)??u.get(e)??f.get(e);if(t)return t}return null};const j=(r,u)=>{const i=m(r.spec)?r.spec:null;const t=N(r.meta);const o=[];const e=v=>{const s=E(v);if(s&&!o.includes(s))o.push(s)};e(t.resolved_model);e(r.resolved_model);e(t.runtime_model);e(r.runtime_model);e(t.active_model);e(r.active_model);e(r.model);e(t.model);if(i)e(i.model);for(const t of u){if(t.startsWith('model:'))e(t.slice(6))}e(t.last_model);const s=E(r.provider)||E(t.provider)||(i?E(i.provider):'');if(!s)return o;const n=[];for(const c of o){if(!c.includes(':')){const p=`${s}:${c}`;if(!n.includes(p))n.push(p)}if(!n.includes(c))n.push(c)}return n};const x=new Map();const o=[];for(const s of e){const r=l(s);const t=E(r.id)||E(r.name);if(!t||t.startsWith('human:'))continue;const e=t.replace(/^agent:/,'');const n=Array.isArray(r.tags)?r.tags.map(t=>E(t)).filter(Boolean):[];if(!e||x.has(e)||E(r.actor_kind)==='human'||n.includes('human'))continue;const i={id:e,r,tags:n};o.push(i);x.set(e,i)}for(const{r,tags:b}of o){const n=N(r.meta);const e=E(r.live_status).toLowerCase();const s=(E(r.status)||E(r.state)).toLowerCase();const o=E(n.status).toLowerCase();const u=E(r.lifecycle).toLowerCase();const p=T(r.retired)===true||T(n.retired)===true||b.includes('retired')||u==='ephemeral_retired'||I.has(e)||I.has(s)||I.has(o);if(p)continue;const d=T(r.ephemeral)===true||T(n.ephemeral)===true||b.includes('ephemeral')||u==='ephemeral_active';const a=T(r.offline)===true||T(n.offline)===true||T(n.manually_stopped)===true||b.includes('offline')||S.has(e)||S.has(s)||S.has(o);const f=R(r.heartbeat_ms)??R(n.heartbeat_ms)??R(n.last_turn_ms);const l=T(r.stale)===true||e==='stale'||(f!==null&&z-f>A);const c=T(r.online);const v=T(n.paged_out)===true||b.includes('paged_out');if(d&&!v&&(a||l||c===false))continue;let i=j(r,b);if(i.length===0){const t=(E(r.parent_agent_id)||E(n.parent_agent_id)||E(n.parent_actor_id)).replace(/^agent:/,'')||(b.find(t=>t.startsWith('fork_of:'))?.slice(8)??'');const e=t?x.get(t):undefined;if(e)i=j(e.r,e.tags)}if(i.length===0)continue;let t='';for(const c of i){const e=q(c);if(e){t=e;break}}if(!t)t=O(i[0]);if(!t)continue;k.set(t,(k.get(t)??0)+1);if(a||l||c===false)continue;const h=e||s||o;const m=T(n.active_turn);const g=Boolean(E(r.working_on));const y=h?U.has(h):g||m===true;if(y){w.set(t,(w.get(t)??0)+1)}}return{active:w,assigned:k}}
+function g(r){if(!Array.isArray(r))return[];const t=[];const n=new Set();for(const e of r){const s=E(e);if(s&&!n.has(s)){n.add(s);t.push(s)}}return t}
+function y(n){if(!n)return null;const t=/->\s*([^\s,;)]+)/.exec(n);const e=t?.[1]?.trim()??'';return e.length>0?e:null}
+function L(v,d){const l=g(d.surfaces);const s=[];const o=new Set();let u=0;let n='';let r='';let i='';if(Array.isArray(d.endpoints)){for(const t of d.endpoints){if(!m(t))continue;u+=1;const e=E(t.surface);if(e&&!o.has(e)){o.add(e);s.push(e)}if(!n)n=E(t.serving_path);if(!r)r=E(t.backing_model);if(!i)i=E(t.transport)}}const t=g(d.rewrites);const c=g(d.dropped_from);const e=E(v.probe_detail)||null;const a=E(v.last_error)||null;const f=t[0]??y(e)??y(a);const h=t.length>0||/\bdropped\s+(?:fallback|model|alias|in\s+favor)\b/i.test(e??'')||(f!==null&&/\bdropped\b/i.test(`${e??''} ${a??''}`));const p=E(d.serving_path_display)||E(d.serving_path)||n||null;return{surfaces:l,endpointSurfaces:s,endpointCount:u,bucketDisplayName:E(v.bucket_display_name)||null,metering:E(v.metering)||null,probeDetail:e,rewrites:t,droppedFrom:c,fallbackTarget:f,isDropped:h,servingPath:p,backingModel:r||null,transport:i||null,aggregateRpm:w(d.aggregate_rpm),aggregateThrottlePct:b(d.aggregate_throttle_pct),sheddable:T(d.sheddable)===true}}
 export{F as indexAgentModelCounts,L as parseModelEndpointMeta};

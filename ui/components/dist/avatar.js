@@ -6,44 +6,11 @@ const t=new Set(['online','busy','idle','offline']);
 const n=6;
 const s=/\p{Extended_Pictographic}/u;
 const o=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}]/u;
-const u=typeof Intl!=='undefined'&&typeof Intl.Segmenter==='function'?new Intl.Segmenter(undefined,{granularity: 'grapheme'}):null;
-function i(n,r){const t=[];for(const e of u?Array.from(u.segment(n),(s)=>s.segment):n){t.push(e);if(t.length>=r)
-break}
-return t}
-function f(r){const e=(typeof r==='string'?r:'').trim().split(/\s+/).filter(Boolean);if(e.length===0)
-return'–';if(e.length>=2){const a=i(e[0],1)[0]??'',b=i(e[e.length-1],1)[0]??'';return(s.test(a)?a:s.test(b)?a:a+b).toLocaleUpperCase();}
-const t=i(e[0],2),n=t[0]??'–';if(o.test(n)||t.length<2||o.test(t[1]))
-return n.toLocaleUpperCase();return(n+t[1]).toLocaleUpperCase();}
-function l(t){const e=(typeof t==='string'?t:'').trim().toLowerCase();if(!e)
-return 0;let h=0x811c9dc5;for(let i=0;i<e.length;i++)
-h=Math.imul(h^e.charCodeAt(i),0x01000193);return(h>>>0)%n}
-export class ImpAvatar extends HTMLElement{static observedAttributes=['src','name','size','status'];_ac=null;_init=null;_img=null;_dot=null;_curSrc='';get src(){return this.getAttribute('src')??''}
-set src(v){if(v)
-this.setAttribute('src',v);else this.removeAttribute('src');}
-get name(){return this.getAttribute('name')??''}
-set name(v){if(v)
-this.setAttribute('name',v);else this.removeAttribute('name');}
-get size(){const v=this.getAttribute('size');return v&&e.has(v)?v:'md'}
-set size(v){this.setAttribute('size',e.has(v)?v:'md');}
-get status(){const v=this.getAttribute('status');return v&&t.has(v)?v:undefined}
-set status(v){if(v&&t.has(v))
-this.setAttribute('status',v);else this.removeAttribute('status');}
-connectedCallback(){for(const k of['src','name','size','status']){if(Object.prototype.hasOwnProperty.call(this,k)){const r=this,v=r[k];delete r[k];r[k]=v}}
-this._ac?.abort();const t=(this._ac=new AbortController());if(!this._init){const e=this.ownerDocument;this._init=Object.assign(e.createElement('span'),{className: 'imp-avatar-initials'});this._init.dataset['part']='initials';this._init.setAttribute('aria-hidden','true');this._img=Object.assign(e.createElement('img'),{className: 'imp-avatar-img',alt: '',loading: 'lazy',decoding: 'async',referrerPolicy: 'no-referrer'});this._img.dataset['part']='image';this._dot=Object.assign(e.createElement('span'),{className: 'imp-avatar-status',hidden: true});this._dot.dataset['part']='status';this._dot.setAttribute('aria-hidden','true');this.replaceChildren(this._init,this._img,this._dot);}
-const e=this._img;e.addEventListener('load',()=>{if(this._curSrc&&e.naturalWidth>0)
-this._setLoaded(true);},{signal: t.signal});e.addEventListener('error',()=>this._setLoaded(false),{signal: t.signal});this.setAttribute('role','img');this._sync();}
-connectedMoveCallback(){}
-disconnectedCallback(){this._ac?.abort();this._ac=null}
-attributeChangedCallback(e,o,v){if(o!==v&&this._ac)
-this._sync();}
-_setLoaded(e){if(!this._img||!this._init)
-return;this.toggleAttribute('data-loaded',e);this.toggleAttribute('data-fallback',!e);this._init.hidden=e}
-_sync(){if(!this._init||!this._img||!this._dot)
-return;const r=this.name.trim(),e=this.status,t=this.src.trim();this._init.textContent=f(r);this.dataset['palette']=String(l(r));this.setAttribute('aria-label',e?`${r||'Avatar'} (${e})`:(r||'Avatar'));this._dot.hidden=!e;if(e)
-this._dot.dataset['status']=e;else delete this._dot.dataset['status'];const n=t!==''&&a(t)&&!/^mailto:/i.test(t)&&!t.startsWith('#')?t:'';if(n!==this._curSrc){this._curSrc=n;this._setLoaded(false);if(n){this._img.src=n;if(this._img.complete&&this._img.naturalWidth>0)
-this._setLoaded(true);}else this._img.removeAttribute('src');}else if(!n)
-this._setLoaded(false);}}
-function c(){if(typeof customElements!=='undefined'&&!customElements.get('imp-avatar'))
-customElements.define('imp-avatar',ImpAvatar);}
+const u=typeof Intl!=='undefined'&&typeof Intl.Segmenter==='function'?new Intl.Segmenter(undefined,{granularity:'grapheme'}):null;
+function i(n,r){const t=[];for(const e of u?Array.from(u.segment(n),s=>s.segment):n){t.push(e);if(t.length>=r)break}return t}
+function f(r){const e=(typeof r==='string'?r:'').trim().split(/\s+/).filter(Boolean);if(e.length===0)return'–';if(e.length>=2){const a=i(e[0],1)[0]??'',b=i(e[e.length-1],1)[0]??'';return(s.test(a)?a:s.test(b)?a:a+b).toLocaleUpperCase()}const t=i(e[0],2),n=t[0]??'–';if(o.test(n)||t.length<2||o.test(t[1]))return n.toLocaleUpperCase();return(n+t[1]).toLocaleUpperCase()}
+function l(t){const e=(typeof t==='string'?t:'').trim().toLowerCase();if(!e)return 0;let h=0x811c9dc5;for(let i=0;i<e.length;i++)h=Math.imul(h^e.charCodeAt(i),0x01000193);return(h>>>0)%n}
+export class ImpAvatar extends HTMLElement{static observedAttributes=['src','name','size','status'];_ac=null;_init=null;_img=null;_dot=null;_curSrc='';get src(){return this.getAttribute('src')??''}set src(v){if(v)this.setAttribute('src',v);else this.removeAttribute('src')}get name(){return this.getAttribute('name')??''}set name(v){if(v)this.setAttribute('name',v);else this.removeAttribute('name')}get size(){const v=this.getAttribute('size');return v&&e.has(v)?v:'md'}set size(v){this.setAttribute('size',e.has(v)?v:'md')}get status(){const v=this.getAttribute('status');return v&&t.has(v)?v:undefined}set status(v){if(v&&t.has(v))this.setAttribute('status',v);else this.removeAttribute('status')}connectedCallback(){for(const k of['src','name','size','status']){if(Object.prototype.hasOwnProperty.call(this,k)){const r=this,v=r[k];delete r[k];r[k]=v}}this._ac?.abort();const t=(this._ac=new AbortController());if(!this._init){const e=this.ownerDocument;this._init=Object.assign(e.createElement('span'),{className:'imp-avatar-initials'});this._init.dataset.part='initials';this._init.setAttribute('aria-hidden','true');this._img=Object.assign(e.createElement('img'),{className:'imp-avatar-img',alt:'',loading:'lazy',decoding:'async',referrerPolicy:'no-referrer'});this._img.dataset.part='image';this._dot=Object.assign(e.createElement('span'),{className:'imp-avatar-status',hidden:true});this._dot.dataset.part='status';this._dot.setAttribute('aria-hidden','true');this.replaceChildren(this._init,this._img,this._dot)}const e=this._img;e.addEventListener('load',()=>{if(this._curSrc&&e.naturalWidth>0)this._setLoaded(true)},{signal:t.signal});e.addEventListener('error',()=>this._setLoaded(false),{signal:t.signal});this.setAttribute('role','img');this._sync()}connectedMoveCallback(){}disconnectedCallback(){this._ac?.abort();this._ac=null}attributeChangedCallback(e,o,v){if(o!==v&&this._ac)this._sync()}_setLoaded(e){if(!this._img||!this._init)return;this.toggleAttribute('data-loaded',e);this.toggleAttribute('data-fallback',!e);this._init.hidden=e}_sync(){if(!this._init||!this._img||!this._dot)return;const r=this.name.trim(),e=this.status,t=this.src.trim();this._init.textContent=f(r);this.dataset.palette=String(l(r));this.setAttribute('aria-label',e?`${r||'Avatar'} (${e})`:(r||'Avatar'));this._dot.hidden=!e;if(e)this._dot.dataset.status=e;else delete this._dot.dataset.status;const n=t!==''&&a(t)&&!/^mailto:/i.test(t)&&!t.startsWith('#')?t:'';if(n!==this._curSrc){this._curSrc=n;this._setLoaded(false);if(n){this._img.src=n;if(this._img.complete&&this._img.naturalWidth>0)this._setLoaded(true)}else this._img.removeAttribute('src')}else if(!n)this._setLoaded(false)}}
+function c(){if(typeof customElements!=='undefined'&&!customElements.get('imp-avatar'))customElements.define('imp-avatar',ImpAvatar)}
 c();
 export{f as computeInitials,l as avatarPaletteIndex,c as defineAvatar};

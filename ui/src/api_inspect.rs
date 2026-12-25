@@ -164,8 +164,8 @@ fn build_ui_config_provenance(
     });
 
     let mut runtime = Map::new();
-    let active_path = act.store_path.display().to_string();
-    if exists && disk["store"]["path"].as_str().is_some_and(|p| p != active_path) {
+    let active_path = impromptu_store::redact_store_path(&act.store_path);
+    if exists && disk["store"]["path"].as_str().is_some_and(|p| impromptu_store::redact_store_uri(p) != active_path) {
         let mut st = Map::new();
         st.insert("path".into(), json!(active_path));
         runtime.insert("store".into(), Value::Object(st));
@@ -422,8 +422,8 @@ async fn assemble_runtime_inspection(
     insp.summary.tools_active = insp.tools.iter().filter(|t| t.enabled && t.permitted).count();
     insp.store = Some(json!({
         "store_id": target.store_id,
-        "path": target.store_path.display().to_string(),
-        "exists": target.store_path.is_file(),
+        "path": impromptu_store::redact_store_path(&target.store_path),
+        "exists": target.store_path.is_file() || impromptu_store::is_remote_store_target(&target.store_path.to_string_lossy()),
     }));
     Ok((insp, tables))
 }
@@ -476,7 +476,7 @@ pub(crate) async fn handle_get_inspect(
         recent_events,
         recent_traces,
     };
-    Ok(json_ok(StatusCode::OK, payload))
+    Ok(json_ok(StatusCode::OK, crate::config::redact_serialize_uri_passwords(&payload)?))
 }
 
 pub(crate) async fn handle_post_inspect_dry_run(

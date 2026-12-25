@@ -38,6 +38,7 @@
   .vw-banners{gap:var(--imp-space-1)}
   .vw-field{gap:var(--imp-space-0h)}
   .vw-scroll{min-block-size:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:var(--imp-space-2) var(--imp-space-2) calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px))}
+  html[data-imp-host='ios'] [data-slot='main'] .vw-root:has(> .vw-scroll:not([hidden])):not(:has(> :not([hidden]) ~ .vw-scroll)){padding-block-start:0;>.vw-scroll{padding-block-start:calc(var(--imp-space-2) + var(--imp-reserve-top, 0px));scroll-padding-block-start:var(--imp-reserve-top, 0px)}}
   :is(.vw-banners,.vw-fault-bar) imp-callout,.vw-undo-bar{padding:var(--imp-space-1) var(--imp-space-2);gap:var(--imp-space-2)}
   .vw-inline-bar>imp-input{flex:1 1 8rem;inline-size:auto;min-inline-size:0}
   .vw-toolbar-group:last-child,.vw-dialog-actions{justify-content:flex-end}

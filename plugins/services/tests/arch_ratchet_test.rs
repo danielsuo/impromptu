@@ -598,6 +598,176 @@ frame_entry = "ui/dist/page.js"
 }
 
 #[test]
+fn g8_validates_ui_shortcuts_schema_ownership_and_collisions() {
+    let dir = build_clean_fixture();
+    let r = dir.path();
+    let alpha_manifest = r.join("plugins/alpha/plugin.toml");
+    let mut alpha_body = fs::read_to_string(&alpha_manifest).unwrap();
+    alpha_body.push_str(
+        r#"
+[ui]
+
+[[ui.shortcuts]]
+command = "alpha.next"
+chord = "j"
+when = "view.id == 'alpha'"
+title = "Next alpha"
+door = "read"
+
+[[ui.shortcuts]]
+command = "alpha.jump"
+chord = "g a"
+title = "Jump alpha"
+
+[[ui.shortcuts]]
+command = "alpha.global"
+chord = "Mod+,"
+title = "Alpha global"
+
+[[ui.shortcuts]]
+command = "alpha.unbound"
+chord = ""
+title = "Unbound alpha"
+door = "one-way"
+"#,
+    );
+    write(&alpha_manifest, &alpha_body);
+
+    let beta_manifest = r.join("plugins/beta/plugin.toml");
+    let beta_orig = fs::read_to_string(&beta_manifest).unwrap();
+    // Disjoint `when`, disjoint `platform`, disjoint `presets`, and unbound `""` all pass G8.
+    write(
+        &beta_manifest,
+        &format!(
+            r#"{beta_orig}
+[ui]
+
+[[ui.shortcuts]]
+command = "beta.next"
+chord = "j"
+when = "view.id == 'beta'"
+
+[[ui.shortcuts]]
+command = "beta.mac_only"
+chord = "Ctrl+j"
+platform = "mac"
+
+[[ui.shortcuts]]
+command = "beta.other_only"
+chord = "Ctrl+j"
+platform = "other"
+
+[[ui.shortcuts]]
+command = "beta.vim_only"
+chord = "Alt+v"
+presets = ["vim"]
+
+[[ui.shortcuts]]
+command = "beta.min_only"
+chord = "Alt+v"
+presets = ["minimal"]
+
+[[ui.shortcuts]]
+command = "beta.unbound"
+chord = ""
+"#
+        ),
+    );
+    let ok = check(r);
+    assert_eq!(metric(&ok, "ui_manifest_drift"), 0, "{:?}", g8_summaries(&ok));
+
+    let bad_cases = [
+        (
+            "not array of tables",
+            "[ui]\n[ui.shortcuts]\ncommand = \"beta.x\"\nchord = \"Alt+x\"\n",
+            "must be an array of tables",
+        ),
+        (
+            "unknown field",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.x\"\nchord = \"Alt+x\"\nextra = true\n",
+            "unknown field `extra`",
+        ),
+        (
+            "cross-plugin command hijack",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"alpha.x\"\nchord = \"Alt+x\"\n",
+            "E_NAMESPACE_VIOLATION",
+        ),
+        (
+            "cross-plugin context key",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.x\"\nchord = \"Alt+x\"\nwhen = \"plugin.alpha.open\"\n",
+            "E_NAMESPACE_VIOLATION",
+        ),
+        (
+            "invalid chord",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.x\"\nchord = \"Mod+F25\"\n",
+            "E_INVALID_CHORD",
+        ),
+        (
+            "invalid when",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.x\"\nchord = \"Alt+x\"\nwhen = \"plugin.beta..bad\"\n",
+            "E_INVALID_WHEN",
+        ),
+        (
+            "sacred chord",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.x\"\nchord = \"Mod+0\"\n",
+            "E_SACRED_SHORTCUT",
+        ),
+        (
+            "bare one-way declared door",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.del\"\nchord = \"d\"\ndoor = \"one-way\"\n",
+            "E_BARE_ONE_WAY",
+        ),
+        (
+            "bare one-way inherited from ui.commands",
+            "[ui]\n[[ui.commands]]\nid = \"beta.purge\"\ntitle = \"Purge\"\ndoor = \"one_way\"\n[[ui.shortcuts]]\ncommand = \"beta.purge\"\nchord = \"D\"\n",
+            "E_BARE_ONE_WAY",
+        ),
+        (
+            "cross-plugin duplicate chord",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.dup\"\nchord = \"Mod+Comma\"\n",
+            "W_PLUGIN_COLLISION",
+        ),
+        (
+            "cross-plugin prefix shadow",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.prefix\"\nchord = \"g\"\n",
+            "W_PLUGIN_COLLISION",
+        ),
+        (
+            "intra-plugin duplicate chord",
+            "[ui]\n[[ui.shortcuts]]\ncommand = \"beta.one\"\nchord = \"Alt+1\"\n[[ui.shortcuts]]\ncommand = \"beta.two\"\nchord = \"alt+1\"\n",
+            "E_DUPLICATE_CHORD",
+        ),
+    ];
+    for (label, snippet, needle) in bad_cases {
+        write(&beta_manifest, &format!("{beta_orig}\n{snippet}"));
+        let rep = check(r);
+        assert_eq!(rep.status, HealthStatus::Fail, "{label} should fail G8");
+        assert!(metric(&rep, "ui_manifest_drift") >= 1, "{label}");
+        let hits = g8_summaries(&rep);
+        assert!(
+            hits.iter().any(|s| s.contains(needle)),
+            "{label}: expected {needle:?} in {hits:?}"
+        );
+    }
+
+    // Cap of 32 [[ui.shortcuts]] per plugin fails closed in G8.
+    let mut over_cap = format!("{beta_orig}\n[ui]\n");
+    for i in 0..33 {
+        over_cap.push_str(&format!(
+            "[[ui.shortcuts]]\ncommand = \"beta.cmd_{i}\"\nchord = \"\"\n"
+        ));
+    }
+    write(&beta_manifest, &over_cap);
+    let cap_rep = check(r);
+    assert_eq!(cap_rep.status, HealthStatus::Fail, "33 shortcuts must fail G8");
+    assert!(
+        g8_summaries(&cap_rep).iter().any(|s| s.contains("max 32")),
+        "{:?}",
+        g8_summaries(&cap_rep)
+    );
+}
+
+#[test]
 fn g8_enforces_workbench_page_isolation_and_ignores_tests_and_allowlisted_keys() {
     let dir = build_clean_fixture();
     let r = dir.path();

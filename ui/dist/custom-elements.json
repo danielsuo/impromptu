@@ -6218,10 +6218,27 @@
               "attribute": "size"
             }
           ],
+          "cssParts": [
+            {
+              "name": "dial"
+            },
+            {
+              "name": "dial-arc"
+            },
+            {
+              "name": "dial-pct"
+            },
+            {
+              "name": "dial-pct-sym"
+            },
+            {
+              "name": "dial-track"
+            }
+          ],
           "custom": {
             "stylesheet": "ui/components/icon.css",
             "cssLayer": "components",
-            "cssScope": "@scope (imp-icon)",
+            "cssScope": "@scope (imp-icon); @scope (imp-icon[data-imp-dial], [data-imp-dial])",
             "drivable": {
               "registered": false,
               "commands": []

@@ -719,6 +719,20 @@ pub(super) fn classify_viewer_state_node(
         return Some((principal, vec![CoreDomain::Tasks.as_str().to_string()]));
     }
 
+    // 4b. Viewer-local Chief of Staff Brief watermark / snooze / dismiss state
+    if extract_suffix(&["swarm.brief"]).is_some() {
+        let target = if principal == impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL {
+            body.and_then(|b| b.get("viewer_principal"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|vp| !vp.is_empty() && impromptu_store::is_human_principal(vp))
+                .map_or(principal, str::to_string)
+        } else {
+            principal
+        };
+        return Some((target, vec!["brief".to_string()]));
+    }
+
     // 5. Per-user preferences
     if extract_suffix(&[
         "ui.prefs",
@@ -2108,6 +2122,11 @@ pub(super) fn classify_node_upsert_event(st: &mut ClassifierState, ev: &StoreEve
     }
     if has_either("model") || id.starts_with("model:") {
         bumps.add_core(CoreDomain::Models);
+        bumps.add_core(CoreDomain::Tags);
+        return;
+    }
+    if has_either(impromptu_swarm::BRIEF_NOTE_NODE_KIND) {
+        bumps.add_plugin_scope("swarm", "brief");
         bumps.add_core(CoreDomain::Tags);
         return;
     }

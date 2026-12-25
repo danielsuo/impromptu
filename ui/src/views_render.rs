@@ -470,64 +470,14 @@ async fn triage_requires_one_way(
             user_overlay.as_deref(),
         )
         .map_err(internal_err)?;
-        let is_external = |id: Option<&str>| {
-            id.map(str::trim).filter(|s| !s.is_empty()).is_some_and(|clean| {
-                executors
-                    .iter()
-                    .find(|e| e.id.eq_ignore_ascii_case(clean))
-                    .is_some_and(|e| e.kind.eq_ignore_ascii_case("external"))
-            })
-        };
         let node = st.node_get(&bid).map_err(ApiErr::from)?.filter(|n| !n.deleted);
-        let body_str = |k: &str| {
-            node.as_ref()
-                .and_then(|n| n.body.get(k))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
-        let bound_exec = body_str("executor_name");
-        let has_execution_id = body_str("execution_id").is_some();
-        if act == "reject" {
-            return Ok(has_execution_id && is_external(bound_exec));
-        }
-        // `triage.rs` keeps an already-dispatched binding's `executor_name` on accept.
-        if has_execution_id && is_external(bound_exec) {
-            return Ok(true);
-        }
-        let enabled_exec = |id: &str| {
-            executors
-                .iter()
-                .find(|e| e.enabled && e.id.eq_ignore_ascii_case(id))
-                .map(|e| e.id.as_str())
-        };
-        let fallback_exec = || {
-            let src_name = body_str("source_name")?;
-            let from_src = sources
-                .iter()
-                .find(|s| s.id.eq_ignore_ascii_case(src_name))
-                .and_then(|s| enabled_exec(&s.executor));
-            let from_self = || {
-                (src_name.starts_with("health:") || src_name.eq_ignore_ascii_case("shift_left"))
-                    .then(|| {
-                        sources
-                            .iter()
-                            .find(|s| s.enabled && s.kind == "self")
-                            .and_then(|s| enabled_exec(&s.executor))
-                    })
-                    .flatten()
-            };
-            let default_exec = || {
-                executors
-                    .iter()
-                    .find(|e| e.enabled && (e.kind == "impromptu" || e.id == "impromptu"))
-                    .or_else(|| executors.iter().find(|e| e.enabled))
-                    .map(|e| e.id.as_str())
-            };
-            from_src.or_else(from_self).or_else(default_exec)
-        };
-        let eff_exec = req_exec.as_deref().or(bound_exec).or_else(fallback_exec);
-        Ok(is_external(eff_exec))
+        Ok(crate::flywheel_rpc::triage_action_requires_one_way(
+            &executors,
+            &sources,
+            &act,
+            node.as_ref().map(|n| &n.body),
+            req_exec.as_deref(),
+        ))
     })
     .await
 }

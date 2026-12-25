@@ -2,18 +2,18 @@
 // @generated
 import {MISSING_VALUE as q,formatPercent as t,formatRelativeTime as r,formatSI as x,} from '@imp/core/format.js';
 import {capDerivation as Z,capValue as g,formatUnavailableReason as _,} from './quota_constraints.js';
-const A=900_000;
-const ve=2_700_000;
+const A=900000;
+const ve=2700000;
 const me='models.omnibox.models';
 const ge='429 rate limits not tracked for this source';
 const ye='Reset passed · awaiting refresh';
-const l=3_600_000;
-const p=600_000;
+const l=3600000;
+const p=600000;
 const d=1.0;
-const w=300_000;
-const F=60_000;
-const be=900_000;
-const s=86_400_000;
+const w=300000;
+const F=60000;
+const be=900000;
+const s=86400000;
 const $=75;
 const ee=90;
 const te=75;
@@ -24,256 +24,72 @@ const n='5m';
 const we=new Set(['exhausted','429_exhausted','dead','error','unavailable','no_access','non_agent','excluded','deprecated','unsupported']);
 const ke=new Set(['working','running','busy','streaming','thinking','active','in_progress']);
 const re=['qps','input_tps','output_tps'];
-const xe={qps: 'QPS',input_tps: 'in tok/s',output_tps: 'out tok/s'};
+const xe={qps:'QPS',input_tps:'in tok/s',output_tps:'out tok/s'};
 const e=['w5m','w15m','w1h','w6h','w24h','w7d','w30d','all','peak_hour'];
-const je={blocked: 0,exhausted: 1,danger: 2,warn: 3,stale: 4,ok: 5,unmetered: 6,empty: 7};
-const qe={'5m':w,'1h':3_600_000,'6h':21_600_000,'24h':86_400_000,'7d':604_800_000};
-function c(s){for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c<=0x1f||c===0x7f)
-return true}
-return false}
+const je={blocked:0,exhausted:1,danger:2,warn:3,stale:4,ok:5,unmetered:6,empty:7};
+const qe={'5m':w,'1h':3600000,'6h':21600000,'24h':86400000,'7d':604800000};
+function c(s){for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c<=0x1f||c===0x7f)return true}return false}
 function Y(e){return e!=='__proto__'&&e!=='constructor'&&e!=='prototype'}
 function ze(e,t){return`${e.trim().toLowerCase()}\u0000${t}`}
-function T(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
+function T(v){return typeof v==='object'&&v!==null&&!Array.isArray(v)}
 const u=128;
 const i=new Map();
-function Ee(r){const t=typeof r==='string'&&r.length>=256?r:null;if(t!==null){const e=i.get(t);if(e)
-return e}
-let n=r;if(typeof r==='string'){const e=r.trim();if(!e.startsWith('{'))
-return{};try{n=JSON.parse(e);}catch{return{}}}
-if(!T(n))
-return{};const e={};for(const[k,v]of Object.entries(n)){if(!o.has(k))
-e[k]=v}
-if(t!==null){if(i.size>=u){const e=i.keys().next().value;if(e!==undefined)
-i.delete(e);}
-i.set(t,Object.freeze(e));}
-return e}
+function Ee(r){const t=typeof r==='string'&&r.length>=256?r:null;if(t!==null){const e=i.get(t);if(e)return e}let n=r;if(typeof r==='string'){const e=r.trim();if(!e.startsWith('{'))return{};try{n=JSON.parse(e)}catch{return{}}}if(!T(n))return{};const e={};for(const[k,v]of Object.entries(n)){if(!o.has(k))e[k]=v}if(t!==null){if(i.size>=u){const e=i.keys().next().value;if(e!==undefined)i.delete(e)}i.set(t,Object.freeze(e))}return e}
 function z(v){return typeof v==='string'?v.trim():''}
-function L(v){if(typeof v==='boolean')
-return v;if(v===1)
-return true;if(v===0)
-return false;return undefined}
+function L(v){if(typeof v==='boolean')return v;if(v===1)return true;if(v===0)return false;return undefined}
 function I(v){return typeof v==='number'&&Number.isFinite(v)?v:null}
 function j(v){const n=I(v);return n!==null&&n>=0?n:null}
-function P(v){const n=I(v);if(n===null)
-return null;return n<=0?0:n>=1?1:n}
-function O(v){const n=I(v);if(n===null)
-return null;return n<=0?0:n>=100?100:n}
-function ie(v){const n=j(v);return n===null?null:Math.trunc(n);}
+function P(v){const n=I(v);if(n===null)return null;return n<=0?0:n>=1?1:n}
+function O(v){const n=I(v);if(n===null)return null;return n<=0?0:n>=100?100:n}
+function ie(v){const n=j(v);return n===null?null:Math.trunc(n)}
 function S(v){const n=I(v);return n!==null&&n>0?Math.trunc(n):null}
 function E(n){return Math.round(n*100)/100}
-function se(e){if(typeof e!=='string')
-return null;const t=e.trim();if(!t||t.length>2048||c(t))
-return null;if(!/^https?:\/\//i.test(t))
-return null;try{const e=new URL(t);if((e.protocol!=='https:'&&e.protocol!=='http:')||!e.hostname)
-return null;if(e.username||e.password)
-return null;return e.href}catch{return null}}
-function B(e){if(!Array.isArray(e))
-return[];const r=[];const i=new Set();for(const n of e){if(!T(n))
-continue;const e=se(n['url']);const t=z(n['label']).replace(/[\x00-\x1f\x7f]/g,'');if(!e||!t||i.has(e))
-continue;i.add(e);r.push({label: t,url: e});}
-return r}
-function h(f){if(!T(f))
-return null;const e=j(f['mine']);const t=j(f['pool']);const n=j(f['minFloor']);const r=I(f['shareFraction']);if(e===null||t===null||n===null||r===null||r<0)
-return null;const s=Math.min(1,r);const o=Math.max(n,s*t);const i=j(f['effectiveCeiling'])??o;const u=j(f['proximity']);const a=u??(i>0?e/i:0);return{mine: e,pool: t,minFloor: n,shareFraction: s,effectiveCeiling: i,proximity: a}}
-function y(e){if(!Array.isArray(e))
-return[];const o=[];for(const p of e){if(!T(p))
-continue;const e=S(p['tsMs']);if(e===null)
-continue;const r=j(p['accountMineQps'])??j(p['localMineQps'])??j(p['mineQps'])??0;const i=j(p['accountMineInTps'])??j(p['localMineInTps'])??j(p['mineInTps'])??0;const t=j(p['accountMineUncachedInTps'])??j(p['localMineUncachedInTps'])??j(p['mineUncachedInTps']);const n=j(p['poolUncachedInTps']);const s=j(p['accountMineOutTps'])??j(p['localMineOutTps'])??j(p['mineOutTps'])??0;o.push({tsMs: e,mineQps: r,poolQps: j(p['poolQps'])??0,mineInTps: i,poolInTps: j(p['poolInTps'])??0,...(t!==null?{mineUncachedInTps: t}:{}),...(n!==null?{poolUncachedInTps: n}:{}),mineOutTps: s,poolOutTps: j(p['poolOutTps'])??0});}
-o.sort((a,b)=>a.tsMs-b.tsMs);return o}
-const a={w5m: ['5m','w5m'],w15m: ['15m','w15m'],w1h: ['1h','w1h'],w6h: ['6h','w6h'],w24h: ['24h','w24h'],w7d: ['7d','w7d'],w30d: ['30d','w30d'],all: ['all'],peak_hour: ['peak_hour']};
-function b(o){if(!T(o))
-return undefined;const i={};let s=0;for(const r of e){let w=null;for(const e of a[r]){if(T(o[e])){w=o[e];break}}
-if(!w)
-continue;const t=(e,t,n)=>j(w[e])??j(w[t])??j(w[n]);const n={mineRequests: t('accountMineRequests','localMineRequests','mineRequests')??0,poolRequests: j(w['poolRequests'])??0,mineTokensIn: t('accountMineTokensIn','localMineTokensIn','mineTokensIn')??0,poolTokensIn: j(w['poolTokensIn'])??0,mineTokensOut: t('accountMineTokensOut','localMineTokensOut','mineTokensOut')??0,poolTokensOut: j(w['poolTokensOut'])??0};const e=(k,v)=>{if(v!==null)
-n[k]=v};e('tsMs',S(w['tsMs']));for(const k of['observedHours','totalHours'])
-e(k,ie(w[k]));e('mineErrors429',t('accountMineErrors429','localMineErrors429','mineErrors429'));e('mineTokensCached',t('accountMineTokensCached','localMineTokensCached','mineTokensCached'));e('mineUncachedIn',t('accountMineUncachedIn','localMineUncachedIn','mineUncachedIn'));e('mineTokensThought',t('accountMineTokensThought','localMineTokensThought','mineTokensThought'));for(const k of['poolErrors429','poolUncachedIn','poolTokensThought','ttftP50Ms']){e(k,j(w[k]));}
-for(const k of['requestSharePct','tokenSharePct','cacheHitPct','decodeUtilPct'])
-e(k,O(w[k]));i[r]=n;s++}
-return s>0?i:undefined}
-function Te(c){if(!T(c))
-return null;const t=z(c['slotId']);const e=c['dims'];if(!t||!T(e))
-return null;const n=h(e['qps']);const s=h(e['input_tps']);const o=h(e['output_tps']);if(!n||!s||!o)
-return null;const u=y(c['series24h']);const a=b(c['windows']);const r=c['health'];let i;if(T(r)){const e=O(r['cacheHitPct']);const t=j(r['ttftP50Ms']);const n=O(r['decodeUtilPct']);if(e!==null||t!==null||n!==null){i={cacheHitPct: e,ttftP50Ms: t,decodeUtilPct: n}}}
-const f=j(c['clampHours']);const l=S(c['sampleTsMs']);return{slotId: t,updatedMs: S(c['updatedMs'])??0,...(l!==null?{sampleTsMs: l}:{}),requireOverload: L(c['requireOverload'])??false,endpointOverloaded: L(c['endpointOverloaded'])??false,volumeFloorMet: L(c['volumeFloorMet'])??false,wouldTrigger: L(c['wouldTrigger'])??false,...(f!==null?{clampHours: f}:{}),dims: {qps: n,input_tps: s,output_tps: o},...(u.length>0?{series24h: u}:{}),...(a?{windows: a}:{}),...(i?{health: i}:{}),sourceLinks: B(c['sourceLinks'])}}
-function Ne(e){if(!Array.isArray(e))
-return[];const f=[];const l=new Set();for(const a of e){if(!T(a))
-continue;const e=z(a['id']);if(!e||c(e)||!Y(e)||l.has(e))
-continue;l.add(e);const t=z(a['label']);const s=t&&!c(t)?t:e;const n=z(a['unit']);const o=n&&!c(n)?n:null;const r=j(a['accountMine']);const i=j(a['localMine']);const u=r??i??j(a['usage']);f.push({id: e,label: s,usage: u,...(i!==null?{localMine: i}:{}),...(r!==null?{accountMine: r}:{}),level: j(a['level']),unit: o,shareLimit: P(a['shareLimit']),shareUsage: j(a['shareUsage']),pool: j(a['pool']),minFloor: j(a['minFloor']),tsMs: S(a['tsMs'])});}
-return f}
-function Re(t,n,r,i){const e=z(n['poolKind'])||z(i);if(e==='slot')
-return'slot';if(e==='model')
-return'model';return r||t.startsWith('slot:')?'slot':'model'}
-function Ie(e,t){const s=e.trim().toLowerCase();if(s.startsWith('isolated'))
-return'isolated';if(s==='shared_pool'||s.includes('pool')||s.includes('slot')||t==='slot')
-return'shared_pool';if(s==='shared_user'||s.startsWith('shared'))
-return'shared_user';return'isolated'}
-function Se(h,p,v,d,m){if(h===null)
-return p;const e=()=>({mine: 0,localMine: null,accountMine: null,pool: 0,minFloor: 0,shareFraction: 0,effectiveCeiling: 0,proximity: 0,isLocalFallback: false,accountUnavailableText: null});const c={qps: p?.dims.qps??e(),input_tps: p?.dims.input_tps??e(),output_tps: p?.dims.output_tps??e()};for(const l of h.axes){if(l.axis!=='qps'&&l.axis!=='input_tps'&&l.axis!=='output_tps')
-continue;const t=g(l.localMine);const n=g(l.accountMine);const i=g(l.poolTotal);if(t===null&&n===null&&i===null&&g(l.share)===null){continue}
-const s=i??0;const o=n??t??0;const u=l.minFloor??0;const e=l.limitShare??0;const r=Math.max(u,e*s);const a=g(l.share);const f=r>0?o/r:a!==null&&e>0?a/e:0;c[l.axis]={mine: o,localMine: t,accountMine: n,pool: s,minFloor: u,shareFraction: e,effectiveCeiling: r,proximity: f,isLocalFallback: Z(l.share)==='account_fallback_to_local_mine',accountUnavailableText: l.accountMine.origin==='unavailable'?_(l.accountMine.reason):null}}
-const u=d?B(d['sourceLinks']??d['source_links']):[];const n=[];const r=new Set();for(const e of[...h.sourceLinks,...u,...(p?.sourceLinks??[])]){if(!r.has(e.url)){r.add(e.url);n.push(e);}}
-const s=d?y(d['series24h']??d['series_24h']):[];const t=s.length>0?s:p?.series24h;const o=(d?b(d['windows']):undefined)??p?.windows;let i=p?.health??null;if(!i&&d){const r=d['guardrailHealth']??d['guardrail_health'];if(T(r)){const e=O(r['cacheHitPct']);const t=j(r['ttftP50Ms']);const n=O(r['decodeUtilPct']);if(e!==null||t!==null||n!==null){i={cacheHitPct: e,ttftP50Ms: t,decodeUtilPct: n}}}}
-const a=m&&m.startsWith('slot:')?m.slice(5):'';const f=p?.slotId||(h.poolId&&h.poolId!==h.id?h.poolId:'')||a||h.poolId;const l=h.sampleTsMs??(p&&p.updatedMs>0?p.updatedMs:v);return{slotId: f,updatedMs: l,sampleTsMs: h.sampleTsMs??p?.sampleTsMs??(v>0?v:null),requireOverload: h.requireOverload,endpointOverloaded: h.endpointOverloaded,volumeFloorMet: h.volumeFloorMet,wouldTrigger: h.wouldTrigger,clampHours: h.clampHours??p?.clampHours??null,dims: c,...(t!==undefined&&t.length>0?{series24h: t}:{}),...(o!==undefined?{windows: o}:{}),health: i,sourceLinks: n}}
-function Oe(f,a,u){const o=a-l;const e=[];for(const s of f){if(u!==undefined&&u!==null&&s.constraint_id!==u)
-continue;const f=P(s.remaining_fraction);if(f===null||!Number.isFinite(s.ts_ms)||s.ts_ms<o||s.ts_ms>a)
-continue;e.push([s.ts_ms,f,s.reset_at_ms??null]);}
-if(e.length<2)
-return null;e.sort((a,b)=>a[0]-b[0]);let r=[];for(const n of e){const e=r[r.length-1];if(e&&n[0]===e[0]&&Math.abs(n[1]-e[1])<=1e-9)
-continue;const t=e!==undefined&&e[2]!==null&&n[2]!==null&&Math.abs(n[2]-e[2])>60_000;if(t||(e&&n[1]>e[1]+1e-4))
-r=[];r.push(n);}
-if(r.length<2)
-return null;const t=r[0];const n=r[r.length-1];const i=n[0]-t[0];const s=(t[1]-n[1])*100;if(i<p||s<d)
-return null;return E(s/(i/3_600_000));}
+function se(e){if(typeof e!=='string')return null;const t=e.trim();if(!t||t.length>2048||c(t))return null;if(!/^https?:\/\//i.test(t))return null;try{const e=new URL(t);if((e.protocol!=='https:'&&e.protocol!=='http:')||!e.hostname)return null;if(e.username||e.password)return null;return e.href}catch{return null}}
+function B(e){if(!Array.isArray(e))return[];const r=[];const i=new Set();for(const n of e){if(!T(n))continue;const e=se(n.url);const t=z(n.label).replace(/[\x00-\x1f\x7f]/g,'');if(!e||!t||i.has(e))continue;i.add(e);r.push({label:t,url:e})}return r}
+function h(f){if(!T(f))return null;const e=j(f.mine);const t=j(f.pool);const n=j(f.minFloor);const r=I(f.shareFraction);if(e===null||t===null||n===null||r===null||r<0)return null;const s=Math.min(1,r);const o=Math.max(n,s*t);const i=j(f.effectiveCeiling)??o;const u=j(f.proximity);const a=u??(i>0?e/i:0);return{mine:e,pool:t,minFloor:n,shareFraction:s,effectiveCeiling:i,proximity:a}}
+function y(e){if(!Array.isArray(e))return[];const o=[];for(const p of e){if(!T(p))continue;const e=S(p.tsMs);if(e===null)continue;const r=j(p.accountMineQps)??j(p.localMineQps)??j(p.mineQps)??0;const i=j(p.accountMineInTps)??j(p.localMineInTps)??j(p.mineInTps)??0;const t=j(p.accountMineUncachedInTps)??j(p.localMineUncachedInTps)??j(p.mineUncachedInTps);const n=j(p.poolUncachedInTps);const s=j(p.accountMineOutTps)??j(p.localMineOutTps)??j(p.mineOutTps)??0;o.push({tsMs:e,mineQps:r,poolQps:j(p.poolQps)??0,mineInTps:i,poolInTps:j(p.poolInTps)??0,...(t!==null?{mineUncachedInTps:t}:{}),...(n!==null?{poolUncachedInTps:n}:{}),mineOutTps:s,poolOutTps:j(p.poolOutTps)??0})}o.sort((a,b)=>a.tsMs-b.tsMs);return o}
+const a={w5m:['5m','w5m'],w15m:['15m','w15m'],w1h:['1h','w1h'],w6h:['6h','w6h'],w24h:['24h','w24h'],w7d:['7d','w7d'],w30d:['30d','w30d'],all:['all'],peak_hour:['peak_hour']};
+function b(o){if(!T(o))return undefined;const i={};let s=0;for(const r of e){let w=null;for(const e of a[r]){if(T(o[e])){w=o[e];break}}if(!w)continue;const t=(e,t,n)=>j(w[e])??j(w[t])??j(w[n]);const n={mineRequests:t('accountMineRequests','localMineRequests','mineRequests')??0,poolRequests:j(w.poolRequests)??0,mineTokensIn:t('accountMineTokensIn','localMineTokensIn','mineTokensIn')??0,poolTokensIn:j(w.poolTokensIn)??0,mineTokensOut:t('accountMineTokensOut','localMineTokensOut','mineTokensOut')??0,poolTokensOut:j(w.poolTokensOut)??0};const e=(k,v)=>{if(v!==null)n[k]=v};e('tsMs',S(w.tsMs));for(const k of['observedHours','totalHours'])e(k,ie(w[k]));e('mineErrors429',t('accountMineErrors429','localMineErrors429','mineErrors429'));e('mineTokensCached',t('accountMineTokensCached','localMineTokensCached','mineTokensCached'));e('mineUncachedIn',t('accountMineUncachedIn','localMineUncachedIn','mineUncachedIn'));e('mineTokensThought',t('accountMineTokensThought','localMineTokensThought','mineTokensThought'));for(const k of['poolErrors429','poolUncachedIn','poolTokensThought','ttftP50Ms']){e(k,j(w[k]))}for(const k of['requestSharePct','tokenSharePct','cacheHitPct','decodeUtilPct'])e(k,O(w[k]));i[r]=n;s++}return s>0?i:undefined}
+function Te(c){if(!T(c))return null;const t=z(c.slotId);const e=c.dims;if(!t||!T(e))return null;const n=h(e.qps);const s=h(e.input_tps);const o=h(e.output_tps);if(!n||!s||!o)return null;const u=y(c.series24h);const a=b(c.windows);const r=c.health;let i;if(T(r)){const e=O(r.cacheHitPct);const t=j(r.ttftP50Ms);const n=O(r.decodeUtilPct);if(e!==null||t!==null||n!==null){i={cacheHitPct:e,ttftP50Ms:t,decodeUtilPct:n}}}const f=j(c.clampHours);const l=S(c.sampleTsMs);return{slotId:t,updatedMs:S(c.updatedMs)??0,...(l!==null?{sampleTsMs:l}:{}),requireOverload:L(c.requireOverload)??false,endpointOverloaded:L(c.endpointOverloaded)??false,volumeFloorMet:L(c.volumeFloorMet)??false,wouldTrigger:L(c.wouldTrigger)??false,...(f!==null?{clampHours:f}:{}),dims:{qps:n,input_tps:s,output_tps:o},...(u.length>0?{series24h:u}:{}),...(a?{windows:a}:{}),...(i?{health:i}:{}),sourceLinks:B(c.sourceLinks)}}
+function Ne(e){if(!Array.isArray(e))return[];const f=[];const l=new Set();for(const a of e){if(!T(a))continue;const e=z(a.id);if(!e||c(e)||!Y(e)||l.has(e))continue;l.add(e);const t=z(a.label);const s=t&&!c(t)?t:e;const n=z(a.unit);const o=n&&!c(n)?n:null;const r=j(a.accountMine);const i=j(a.localMine);const u=r??i??j(a.usage);f.push({id:e,label:s,usage:u,...(i!==null?{localMine:i}:{}),...(r!==null?{accountMine:r}:{}),level:j(a.level),unit:o,shareLimit:P(a.shareLimit),shareUsage:j(a.shareUsage),pool:j(a.pool),minFloor:j(a.minFloor),tsMs:S(a.tsMs)})}return f}
+function Re(t,n,r,i){const e=z(n.poolKind)||z(i);if(e==='slot')return'slot';if(e==='model')return'model';return r||t.startsWith('slot:')?'slot':'model'}
+function Ie(e,t){const s=e.trim().toLowerCase();if(s.startsWith('isolated'))return'isolated';if(s==='shared_pool'||s.includes('pool')||s.includes('slot')||t==='slot')return'shared_pool';if(s==='shared_user'||s.startsWith('shared'))return'shared_user';return'isolated'}
+function Se(h,p,v,d,m){if(h===null)return p;const e=()=>({mine:0,localMine:null,accountMine:null,pool:0,minFloor:0,shareFraction:0,effectiveCeiling:0,proximity:0,isLocalFallback:false,accountUnavailableText:null});const c={qps:p?.dims.qps??e(),input_tps:p?.dims.input_tps??e(),output_tps:p?.dims.output_tps??e()};for(const l of h.axes){if(l.axis!=='qps'&&l.axis!=='input_tps'&&l.axis!=='output_tps')continue;const t=g(l.localMine);const n=g(l.accountMine);const i=g(l.poolTotal);if(t===null&&n===null&&i===null&&g(l.share)===null){continue}const s=i??0;const o=n??t??0;const u=l.minFloor??0;const e=l.limitShare??0;const r=Math.max(u,e*s);const a=g(l.share);const f=r>0?o/r:a!==null&&e>0?a/e:0;c[l.axis]={mine:o,localMine:t,accountMine:n,pool:s,minFloor:u,shareFraction:e,effectiveCeiling:r,proximity:f,isLocalFallback:Z(l.share)==='account_fallback_to_local_mine',accountUnavailableText:l.accountMine.origin==='unavailable'?_(l.accountMine.reason):null}}const u=d?B(d.sourceLinks??d.source_links):[];const n=[];const r=new Set();for(const e of[...h.sourceLinks,...u,...(p?.sourceLinks??[])]){if(!r.has(e.url)){r.add(e.url);n.push(e)}}const s=d?y(d.series24h??d.series_24h):[];const t=s.length>0?s:p?.series24h;const o=(d?b(d.windows):undefined)??p?.windows;let i=p?.health??null;if(!i&&d){const r=d.guardrailHealth??d.guardrail_health;if(T(r)){const e=O(r.cacheHitPct);const t=j(r.ttftP50Ms);const n=O(r.decodeUtilPct);if(e!==null||t!==null||n!==null){i={cacheHitPct:e,ttftP50Ms:t,decodeUtilPct:n}}}}const a=m&&m.startsWith('slot:')?m.slice(5):'';const f=p?.slotId||(h.poolId&&h.poolId!==h.id?h.poolId:'')||a||h.poolId;const l=h.sampleTsMs??(p&&p.updatedMs>0?p.updatedMs:v);return{slotId:f,updatedMs:l,sampleTsMs:h.sampleTsMs??p?.sampleTsMs??(v>0?v:null),requireOverload:h.requireOverload,endpointOverloaded:h.endpointOverloaded,volumeFloorMet:h.volumeFloorMet,wouldTrigger:h.wouldTrigger,clampHours:h.clampHours??p?.clampHours??null,dims:c,...(t!==undefined&&t.length>0?{series24h:t}:{}),...(o!==undefined?{windows:o}:{}),health:i,sourceLinks:n}}
+function Oe(f,a,u){const o=a-l;const e=[];for(const s of f){if(u!==undefined&&u!==null&&s.constraint_id!==u)continue;const f=P(s.remaining_fraction);if(f===null||!Number.isFinite(s.ts_ms)||s.ts_ms<o||s.ts_ms>a)continue;e.push([s.ts_ms,f,s.reset_at_ms??null])}if(e.length<2)return null;e.sort((a,b)=>a[0]-b[0]);let r=[];for(const n of e){const e=r[r.length-1];if(e&&n[0]===e[0]&&Math.abs(n[1]-e[1])<=1e-9)continue;const t=e!==undefined&&e[2]!==null&&n[2]!==null&&Math.abs(n[2]-e[2])>60000;if(t||(e&&n[1]>e[1]+1e-4))r=[];r.push(n)}if(r.length<2)return null;const t=r[0];const n=r[r.length-1];const i=n[0]-t[0];const s=(t[1]-n[1])*100;if(i<p||s<d)return null;return E(s/(i / 3600000))}
 function Ue(e){const s=z(e).toLowerCase();return s==='5m'||s==='1h'||s==='6h'||s==='24h'||s==='7d'?s:n}
 const f=new Set(['all','user','per-user','per_user','rules','rule','guardrails','guardrail','buckets','bucket','models','model','endpoints','endpoint']);
-function Ae(e){return f.has(z(e).toLowerCase());}
+function Ae(e){return f.has(z(e).toLowerCase())}
 function Fe(e){return'shared-slot'}
-function oe(o){if(typeof o!=='number'||!Number.isFinite(o)||o<0)
-return q;if(o<1000)
-return'<1s';const n=Math.floor(o/1000);if(n<60)
-return`${n}s`;const t=Math.floor(n/60);if(t<60){const e=n%60;return t<10&&e>0?`${t}m ${e}s`:`${t}m`}
-const e=Math.floor(t/60);const r=t%60;if(e<24)
-return r>0?`${e}h ${r}m`:`${e}h`;const i=Math.floor(e/24);const s=e%24;return s>0?`${i}d ${s}h`:`${i}d`}
-function D(e,n,t){if(e===null||t<=0)
-return'Never sampled';if(e<45_000)
-return'Just now';if(e<s)
-return`${oe(e)} ago`;return r(t,{now: n,style: 'short',numeric: 'always'});}
-function Le(e){return t(e/100,{decimals: e>0&&e<10?1:e%1===0?0:1});}
-function N(t){if(!Number.isFinite(t)||t<0)
-return q;const r=Math.round(t*100)/100;if(r===0)
-return'0%';if(Math.abs(r-Math.round(r))<1e-6)
-return`${Math.round(r)}%`;const e=Math.round(r*10)/10;if(Math.abs(r-e)<1e-6||r>=100)
-return`${e.toFixed(1)}%`;return`${r.toFixed(2)}%`}
-function ue(e){const s=e.trim().toLowerCase();if(!s)
-return null;if(s==='per_second')
-return 1_000;if(s==='per_minute')
-return 60_000;const m=/^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)$/.exec(s);if(!m)
-return null;const n=Number(m[1]);if(!Number.isFinite(n)||n<=0)
-return null;const u=m[2];if(u==='ms')
-return n;if(u==='s'||u==='sec'||u==='secs')
-return n*1_000;if(u==='m'||u==='min'||u==='mins')
-return n*60_000;if(u==='h'||u==='hr'||u==='hrs')
-return n*3_600_000;return n*86_400_000}
-const W={qps: 'QPS',input_tps: 'Input tok/s',output_tps: 'Output tok/s'};
-function V(e,s,r=null,i=A){if(e===null||!Number.isFinite(e)||e<=0)
-return false;const n=s-e;if(n<-F)
-return false;if(n<=w)
-return true;if(r!==null&&Number.isFinite(r)&&r>0){const e=s-r;const t=Math.min(w*2,Number.isFinite(i)&&i>0?i:A);if(e>=-F&&e<=w&&n<=t){return true}}
-return false}
-function C(v){return Math.round(v*10_000)/10_000}
-function ae(m){if(m.minFloor!==null&&m.minFloor>0)
-return false;if(m.level!==null&&m.shareLimit!==null)
-return m.level===0&&m.shareLimit===0;if(m.level!==null)
-return m.level===0;return m.shareLimit===0}
+function oe(o){if(typeof o!=='number'||!Number.isFinite(o)||o<0)return q;if(o<1000)return'<1s';const n=Math.floor(o/1000);if(n<60)return`${n}s`;const t=Math.floor(n/60);if(t<60){const e=n%60;return t<10&&e>0?`${t}m ${e}s`:`${t}m`}const e=Math.floor(t/60);const r=t%60;if(e<24)return r>0?`${e}h ${r}m`:`${e}h`;const i=Math.floor(e/24);const s=e%24;return s>0?`${i}d ${s}h`:`${i}d`}
+function D(e,n,t){if(e===null||t<=0)return'Never sampled';if(e<45000)return'Just now';if(e<s)return`${oe(e)} ago`;return r(t,{now:n,style:'short',numeric:'always'})}
+function Le(e){return t(e/100,{decimals:e>0&&e<10?1:e%1===0?0:1})}
+function N(t){if(!Number.isFinite(t)||t<0)return q;const r=Math.round(t*100)/100;if(r===0)return'0%';if(Math.abs(r-Math.round(r))<1e-6)return`${Math.round(r)}%`;const e=Math.round(r*10)/10;if(Math.abs(r-e)<1e-6||r>=100)return`${e.toFixed(1)}%`;return`${r.toFixed(2)}%`}
+function ue(e){const s=e.trim().toLowerCase();if(!s)return null;if(s==='per_second')return 1000;if(s==='per_minute')return 60000;const m=/^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)$/.exec(s);if(!m)return null;const n=Number(m[1]);if(!Number.isFinite(n)||n<=0)return null;const u=m[2];if(u==='ms')return n;if(u==='s'||u==='sec'||u==='secs')return n*1000;if(u==='m'||u==='min'||u==='mins')return n*60000;if(u==='h'||u==='hr'||u==='hrs')return n*3600000;return n*86400000}
+const W={qps:'QPS',input_tps:'Input tok/s',output_tps:'Output tok/s'};
+function V(e,s,r=null,i=A){if(e===null||!Number.isFinite(e)||e<=0)return false;const n=s-e;if(n<-F)return false;if(n<=w)return true;if(r!==null&&Number.isFinite(r)&&r>0){const e=s-r;const t=Math.min(w*2,Number.isFinite(i)&&i>0?i:A);if(e>=-F&&e<=w&&n<=t){return true}}return false}
+function C(v){return Math.round(v*10000)/10000}
+function ae(m){if(m.minFloor!==null&&m.minFloor>0)return false;if(m.level!==null&&m.shareLimit!==null)return m.level===0&&m.shareLimit===0;if(m.level!==null)return m.level===0;return m.shareLimit===0}
 function R(v,e){const s=x(v);return!e||e==='%'?s:`${s} ${e}`}
-function fe(id,e,t,n,r,i){return{id,label: e,usage: t,level: n,unit: r,shareLimit: null,shareUsage: null,pool: null,minFloor: null,tsMs: i}}
-function k(m,b,y,g,w=null,k=A){const a=m.tsMs??b;const c=a!==null?Math.max(0,y-a):null;const h=V(a,y,w,k);const v=ae(m);const p=m.minFloor!==null&&m.minFloor>0&&m.shareLimit!==null&&m.pool!==null&&m.minFloor>m.shareLimit*m.pool+1e-12;const d=m.shareLimit===null&&m.unit==='%'&&m.level!==null&&m.level>=0&&m.level<100;const r=m.shareLimit!==null?E(m.shareLimit*100):d&&m.level!==null?E(m.level):null;const s=m.shareUsage!==null?E(m.shareUsage*100):m.shareLimit!==null&&m.usage!==null&&m.pool!==null&&m.pool>0?E((m.usage/Math.max(m.pool,m.usage))*100):m.shareLimit!==null&&m.usage===0?0:d&&m.usage!==null?E(m.usage):null;let o=null;let f=null;let u='unknown';let l='neutral';if(!h){u='stale'}else if(v){u='blocked';l='danger';o=100;f=1}else if(m.usage!==null||m.shareUsage!==null||(g!=null&&Number.isFinite(g))){let e=null;if(g!=null&&Number.isFinite(g)&&g>=0)
-e=g;else if(m.level!==null&&m.level>0&&m.usage!==null)
-e=m.usage/m.level;else if(m.shareLimit!==null&&m.shareLimit>0&&m.shareUsage!==null)
-e=m.shareUsage/m.shareLimit;else if(m.shareLimit!==null&&m.shareLimit>0&&m.usage!==null)
-e=m.usage===0?0:null;if(e!==null&&Number.isFinite(e)&&e>=0){o=E(e*100);f=C(Math.min(1,Math.max(0,e)));u=o>=ee?'danger':o>=$?'warn':'ok';l=u}}
-let n=q;let e=r!==null?`${N(r)} level`:m.level!==null?(m.unit==='%'&&m.level===100?'5m level':`${R(m.level,m.unit)} level`):q;let t=null;let i=q;if(u==='blocked'){n='Blocked';e=r!==null?'0% level':`${R(0,m.unit)} level`;if(s!==null&&s>0)
-t=`${N(s)} / 0%`;else if(m.usage!==null&&m.usage>0)
-t=`${x(m.usage)} / ${R(0,m.unit)}`;i=t?`Blocked · ${e} (${t})`:`Blocked · ${e}`}else if(u==='stale'){const e=a!==null?D(c,y,a):'awaiting sample';i=`${q} · Stale (${e})`}else if(o!==null){n=N(o);if(p&&m.level!==null){e=`${R(m.level,m.unit)} floor`;t=r!==null&&s!==null?`${N(s)} / ${N(r)} share`:m.usage!==null?`${x(m.usage)} / ${R(m.level,m.unit)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else if(r!==null){e=`${N(r)} level`;t=s!==null?`${N(s)} / ${N(r)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else if(m.unit==='%'&&m.level===100){e='5m level';i=`${n} of 5m level`}else if(m.level!==null){e=`${R(m.level,m.unit)} level`;t=m.usage!==null?`${x(m.usage)} / ${R(m.level,m.unit)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else{i=`${n} of level`}}
-return{id: m.id,label: m.label,usage: m.usage,level: m.level,unit: m.unit,shareLimit: m.shareLimit,shareUsage: m.shareUsage,pool: m.pool,minFloor: m.minFloor,tsMs: a,ageMs: c,isFresh5m: h,floorProtected: p,pctOfLevel: o,clampedFraction: f,state: u,tone: l,pctText: n,levelText: e,rawPairText: t,summaryText: i}}
-function K(e,t){if(t==='qps')
-return[e.mineQps,e.poolQps];return t==='input_tps'?[e.mineInTps,e.poolInTps]:[e.mineOutTps,e.poolOutTps]}
-function le(o,s,i){const t=s-w;const n=s+F;const e=[];for(const s of o){if(i!==undefined&&i!==null&&s.constraint_id!==i)
-continue;const f=P(s.remaining_fraction);if(f===null||!Number.isFinite(s.ts_ms)||s.ts_ms<t||s.ts_ms>n)
-continue;e.push([s.ts_ms,f,s.reset_at_ms??null]);}
-if(e.length<2)
-return null;e.sort((a,b)=>a[0]-b[0]);let r=[];for(const n of e){const e=r[r.length-1];const t=e!==undefined&&e[2]!==null&&n[2]!==null&&Math.abs(n[2]-e[2])>60_000;if(t||(e&&n[1]>e[1]+1e-4))
-r=[];r.push(n);}
-if(r.length<2||r[r.length-1][0]<=r[0][0])
-return null;return[E(Math.max(0,(r[0][1]-r[r.length-1][1])*100)),r[r.length-1][0]]}
-function Ce(t,e){if(t.pctOfLevel===null)
-return false;if(e===null||e.pctOfLevel===null)
-return true;if(t.state==='blocked'&&e.state!=='blocked')
-return true;if(e.state==='blocked'&&t.state!=='blocked')
-return false;if(Math.abs(t.pctOfLevel-e.pctOfLevel)>1e-6)
-return t.pctOfLevel>e.pctOfLevel;return(t.shareUsage??-1)>(e.shareUsage??-1)+1e-9}
-function He(b){const{constraints: r,isUnmetered: u,guardrail: o,rawMetrics5m: a,uStats: e,nowMs: c}=b;if(u)
-return[];const h=b.staleAfterMs!==undefined&&Number.isFinite(b.staleAfterMs)&&b.staleAfterMs>0?b.staleAfterMs:A;const p=b.updatedMs>0?b.updatedMs:o&&o.updatedMs>0?o.updatedMs:null;const m=o?.sampleTsMs??(o&&o.updatedMs>0?o.updatedMs:b.updatedMs>0?b.updatedMs:null);const v=m??(b.updatedMs>0?b.updatedMs:null);const l=[];const g=new Set();for(const m of a){g.add(m.id);l.push(k(m,v,c,undefined,p,h));}
-if(o){const a=(o.series24h??[]).filter((e)=>V(e.tsMs,c));const f=V(m,c,p,h);for(const u of re){if(g.has(u))
-continue;g.add(u);const d=o.dims[u];if(d.shareFraction<=0&&d.minFloor<=0&&d.effectiveCeiling<=0&&d.pool<=0&&d.mine<=0){continue}
-let e=d.mine;let t=d.pool;let n=d.effectiveCeiling;let r=d.effectiveCeiling>0?d.proximity:null;let i=m;if(a.length>0){let s=null;let o=f&&r!==null?r:-1;for(const i of a){const[e,n]=K(i,u);const t=Math.max(d.minFloor,d.shareFraction*n);const r=t>0?e/t:e>0?Number.POSITIVE_INFINITY:0;if(r>o+1e-12||(s!==null&&Math.abs(r-o)<=1e-12&&i.tsMs>s.tsMs)){s=i;o=r}}
-if(s!==null){[e,t]=K(s,u);n=Math.max(d.minFloor,d.shareFraction*t);r=n>0?e/n:null;i=s.tsMs}}
-const s=t>0?e/t:e===0&&d.shareFraction>0?0:null;l.push(k({id: u,label: W[u],usage: e,level: n,unit: u==='qps'?'req/s':'tok/s',shareLimit: d.shareFraction,shareUsage: s,pool: t,minFloor: d.minFloor>0?d.minFloor:null,tsMs: i},v,c,r,p,h));}}
-if(l.length>0)
-return l;const i=w/60_000;const f=w/1_000;const s=ue(b.window);const n=b.capacityUnit.trim().toLowerCase();const t=(e,t,n,r,i,s)=>{l.push(k(fe(e,t,n,r,i,s),v,c,undefined,p,h));};const d=r.some((c)=>c.kind==='rate_limit');const y=r.some((c)=>c.kind==='rolling_budget');if(d&&e.has5m){if(b.rpmLimit!==null)
-t('rpm','RPM',e.req5m/i,b.rpmLimit,'rpm',e.latest5mTsMs);if(b.tpmLimit!==null)
-t('tpm','TPM',e.tok5m/i,b.tpmLimit,'tpm',e.latest5mTsMs);if(b.qpsLimit!==undefined&&b.qpsLimit!==null){t('qps','QPS',e.req5m/f,b.qpsLimit,'req/s',e.latest5mTsMs);}}
-if(y&&!b.windowExpired){if(b.rawRem!==null&&s!==null&&s<=w){const e=b.capacity!==null&&b.capacity>0&&b.remainingUnitsEst!==null?b.capacity:null;t('window',b.capacityUnit||'Window usage',e!==null?Math.max(0,e-b.remainingUnitsEst):E((1-b.rawRem)*100),e??100,e!==null?b.capacityUnit||null:'%',v);}else if(e.has5m&&b.capacity!==null){if(n===''||n==='req'||n==='reqs'||n==='requests'){t('requests','Requests',e.req5m,b.capacity,b.capacityUnit||'req',e.latest5mTsMs);}else if(n==='tok'||n==='tokens'){t('tokens','Tokens',e.tok5m,b.capacity,b.capacityUnit,e.latest5mTsMs);}}else if(l.length===0){const e=le(b.bucketSnapshots,c,b.primaryConstraintId);if(e!==null)
-t('burn_5m','5m consumption',e[0],100,'%',e[1]);}}
-return l}
-const ce=Object.freeze({view: 'quota'});
+function fe(id,e,t,n,r,i){return{id,label:e,usage:t,level:n,unit:r,shareLimit:null,shareUsage:null,pool:null,minFloor:null,tsMs:i}}
+function k(m,b,y,g,w=null,k=A){const a=m.tsMs??b;const c=a!==null?Math.max(0,y-a):null;const h=V(a,y,w,k);const v=ae(m);const p=m.minFloor!==null&&m.minFloor>0&&m.shareLimit!==null&&m.pool!==null&&m.minFloor>m.shareLimit*m.pool+1e-12;const d=m.shareLimit===null&&m.unit==='%'&&m.level!==null&&m.level>=0&&m.level<100;const r=m.shareLimit!==null?E(m.shareLimit*100):d&&m.level!==null?E(m.level):null;const s=m.shareUsage!==null?E(m.shareUsage*100):m.shareLimit!==null&&m.usage!==null&&m.pool!==null&&m.pool>0?E((m.usage/Math.max(m.pool,m.usage))*100):m.shareLimit!==null&&m.usage===0?0:d&&m.usage!==null?E(m.usage):null;let o=null;let f=null;let u='unknown';let l='neutral';if(!h){u='stale'}else if(v){u='blocked';l='danger';o=100;f=1}else if(m.usage!==null||m.shareUsage!==null||(g!=null&&Number.isFinite(g))){let e=null;if(g!=null&&Number.isFinite(g)&&g>=0)e=g;else if(m.level!==null&&m.level>0&&m.usage!==null)e=m.usage/m.level;else if(m.shareLimit!==null&&m.shareLimit>0&&m.shareUsage!==null)e=m.shareUsage/m.shareLimit;else if(m.shareLimit!==null&&m.shareLimit>0&&m.usage!==null)e=m.usage===0?0:null;if(e!==null&&Number.isFinite(e)&&e>=0){o=E(e*100);f=C(Math.min(1,Math.max(0,e)));u=o>=ee?'danger':o>=$?'warn':'ok';l=u}}let n=q;let e=r!==null?`${N(r)} level`:m.level!==null?(m.unit==='%'&&m.level===100?'5m level':`${R(m.level,m.unit)} level`):q;let t=null;let i=q;if(u==='blocked'){n='Blocked';e=r!==null?'0% level':`${R(0,m.unit)} level`;if(s!==null&&s>0)t=`${N(s)} / 0%`;else if(m.usage!==null&&m.usage>0)t=`${x(m.usage)} / ${R(0,m.unit)}`;i=t?`Blocked · ${e} (${t})`:`Blocked · ${e}`}else if(u==='stale'){const e=a!==null?D(c,y,a):'awaiting sample';i=`${q} · Stale (${e})`}else if(o!==null){n=N(o);if(p&&m.level!==null){e=`${R(m.level,m.unit)} floor`;t=r!==null&&s!==null?`${N(s)} / ${N(r)} share`:m.usage!==null?`${x(m.usage)} / ${R(m.level,m.unit)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else if(r!==null){e=`${N(r)} level`;t=s!==null?`${N(s)} / ${N(r)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else if(m.unit==='%'&&m.level===100){e='5m level';i=`${n} of 5m level`}else if(m.level!==null){e=`${R(m.level,m.unit)} level`;t=m.usage!==null?`${x(m.usage)} / ${R(m.level,m.unit)}`:null;i=t?`${n} of ${e} (${t})`:`${n} of ${e}`}else{i=`${n} of level`}}return{id:m.id,label:m.label,usage:m.usage,level:m.level,unit:m.unit,shareLimit:m.shareLimit,shareUsage:m.shareUsage,pool:m.pool,minFloor:m.minFloor,tsMs:a,ageMs:c,isFresh5m:h,floorProtected:p,pctOfLevel:o,clampedFraction:f,state:u,tone:l,pctText:n,levelText:e,rawPairText:t,summaryText:i}}
+function K(e,t){if(t==='qps')return[e.mineQps,e.poolQps];return t==='input_tps'?[e.mineInTps,e.poolInTps]:[e.mineOutTps,e.poolOutTps]}
+function le(o,s,i){const t=s-w;const n=s+F;const e=[];for(const s of o){if(i!==undefined&&i!==null&&s.constraint_id!==i)continue;const f=P(s.remaining_fraction);if(f===null||!Number.isFinite(s.ts_ms)||s.ts_ms<t||s.ts_ms>n)continue;e.push([s.ts_ms,f,s.reset_at_ms??null])}if(e.length<2)return null;e.sort((a,b)=>a[0]-b[0]);let r=[];for(const n of e){const e=r[r.length-1];const t=e!==undefined&&e[2]!==null&&n[2]!==null&&Math.abs(n[2]-e[2])>60000;if(t||(e&&n[1]>e[1]+1e-4))r=[];r.push(n)}if(r.length<2||r[r.length-1][0]<=r[0][0])return null;return[E(Math.max(0,(r[0][1]-r[r.length-1][1])*100)),r[r.length-1][0]]}
+function Ce(t,e){if(t.pctOfLevel===null)return false;if(e===null||e.pctOfLevel===null)return true;if(t.state==='blocked'&&e.state!=='blocked')return true;if(e.state==='blocked'&&t.state!=='blocked')return false;if(Math.abs(t.pctOfLevel-e.pctOfLevel)>1e-6)return t.pctOfLevel>e.pctOfLevel;return(t.shareUsage??-1)>(e.shareUsage??-1)+1e-9}
+function He(b){const{constraints:r,isUnmetered:u,guardrail:o,rawMetrics5m:a,uStats:e,nowMs:c}=b;if(u)return[];const h=b.staleAfterMs!==undefined&&Number.isFinite(b.staleAfterMs)&&b.staleAfterMs>0?b.staleAfterMs:A;const p=b.updatedMs>0?b.updatedMs:o&&o.updatedMs>0?o.updatedMs:null;const m=o?.sampleTsMs??(o&&o.updatedMs>0?o.updatedMs:b.updatedMs>0?b.updatedMs:null);const v=m??(b.updatedMs>0?b.updatedMs:null);const l=[];const g=new Set();for(const m of a){g.add(m.id);l.push(k(m,v,c,undefined,p,h))}if(o){const a=(o.series24h??[]).filter(e=>V(e.tsMs,c));const f=V(m,c,p,h);for(const u of re){if(g.has(u))continue;g.add(u);const d=o.dims[u];if(d.shareFraction<=0&&d.minFloor<=0&&d.effectiveCeiling<=0&&d.pool<=0&&d.mine<=0){continue}let e=d.mine;let t=d.pool;let n=d.effectiveCeiling;let r=d.effectiveCeiling>0?d.proximity:null;let i=m;if(a.length>0){let s=null;let o=f&&r!==null?r:-1;for(const i of a){const[e,n]=K(i,u);const t=Math.max(d.minFloor,d.shareFraction*n);const r=t>0?e/t:e>0?Number.POSITIVE_INFINITY:0;if(r>o+1e-12||(s!==null&&Math.abs(r-o)<=1e-12&&i.tsMs>s.tsMs)){s=i;o=r}}if(s!==null){[e,t]=K(s,u);n=Math.max(d.minFloor,d.shareFraction*t);r=n>0?e/n:null;i=s.tsMs}}const s=t>0?e/t:e===0&&d.shareFraction>0?0:null;l.push(k({id:u,label:W[u],usage:e,level:n,unit:u==='qps'?'req/s':'tok/s',shareLimit:d.shareFraction,shareUsage:s,pool:t,minFloor:d.minFloor>0?d.minFloor:null,tsMs:i},v,c,r,p,h))}}if(l.length>0)return l;const i=w/60000;const f=w/1000;const s=ue(b.window);const n=b.capacityUnit.trim().toLowerCase();const t=(e,t,n,r,i,s)=>{l.push(k(fe(e,t,n,r,i,s),v,c,undefined,p,h))};const d=r.some(c=>c.kind==='rate_limit');const y=r.some(c=>c.kind==='rolling_budget');if(d&&e.has5m){if(b.rpmLimit!==null)t('rpm','RPM',e.req5m/i,b.rpmLimit,'rpm',e.latest5mTsMs);if(b.tpmLimit!==null)t('tpm','TPM',e.tok5m/i,b.tpmLimit,'tpm',e.latest5mTsMs);if(b.qpsLimit!==undefined&&b.qpsLimit!==null){t('qps','QPS',e.req5m/f,b.qpsLimit,'req/s',e.latest5mTsMs)}}if(y&&!b.windowExpired){if(b.rawRem!==null&&s!==null&&s<=w){const e=b.capacity!==null&&b.capacity>0&&b.remainingUnitsEst!==null?b.capacity:null;t('window',b.capacityUnit||'Window usage',e!==null?Math.max(0,e-b.remainingUnitsEst):E((1-b.rawRem)*100),e??100,e!==null?b.capacityUnit||null:'%',v)}else if(e.has5m&&b.capacity!==null){if(n===''||n==='req'||n==='reqs'||n==='requests'){t('requests','Requests',e.req5m,b.capacity,b.capacityUnit||'req',e.latest5mTsMs)}else if(n==='tok'||n==='tokens'){t('tokens','Tokens',e.tok5m,b.capacity,b.capacityUnit,e.latest5mTsMs)}}else if(l.length===0){const e=le(b.bucketSnapshots,c,b.primaryConstraintId);if(e!==null)t('burn_5m','5m consumption',e[0],100,'%',e[1])}}return l}
+const ce=Object.freeze({view:'quota'});
 function m(v){const n=I(v);return n!==null&&n>0&&n<=100?E(n):null}
-function X(n){for(const t of['?view=quota','?view=guardrails']){if(n.startsWith(t)){const e=n.slice(t.length);return e.length===0||e.startsWith('&');}}
-return false}
-function J(e,n,t,s){const i=e&&e.trim()?e.trim():null;const r=typeof t==='string'?t.trim():'';if(r&&X(r)){const e=new URLSearchParams(r.slice(1));const t={view: 'quota'};if(e.get('view')==='guardrails'&&!e.get('tab')&&!e.get('scope'))
-t['tab']='slots';for(const[k,v]of e.entries()){if(k==='view'||k==='focus'||k==='pool'||!Y(k)||!v)
-continue;t[k]=v}
-const n=new URLSearchParams();n.set('view','quota');for(const[k,v]of Object.entries(t)){if(k!=='view')
-n.set(k,v);}
-return{targetPool: i,targetUrl: `?${n.toString()}`,targetParams: Object.freeze(t)}}
-return{targetPool: i,targetUrl: '?view=quota',targetParams: ce}}
-function M(t){const u=(t??'').trim();if(!u)
-return null;const e=u.toLowerCase();if(e==='request'||e==='requests'||e==='reqs')
-return'req';if(e==='token'||e==='tokens')
-return'tok';return u}
-function G(t,n,r){const e=M(r);if(e==='%')
-return`${N(E(t))} / ${N(E(n))}`;return`${x(t)} / ${R(n,e)}`}
-function Pe(d){if(!T(d))
-return null;const n=z(d['source']);if(!n||n.toLowerCase()===v)
-return null;const s=j(d['value']);const cap=j(d['cap']);const o=j(d['ratio']);const u=z(d['unit'])||null;const a=z(d['label'])||null;const f=z(d['window'])||null;const l=S(d['tsMs']);const r=I(d['staleAfterMs']);const c=r!==null&&r>0?Math.trunc(r):null;const h=z(d['targetPool'])||null;const i=z(d['targetRoute']);const p=i&&X(i)?i:null;let e=m(d['warnPct']);let t=m(d['dangerPct']);if(e!==null&&t!==null&&e>t){e=null;t=null}
-return{source: n,value: s,cap,ratio: o,unit: u,label: a,window: f,tsMs: l,staleAfterMs: c,targetPool: h,targetRoute: p,warnPct: e,dangerPct: t}}
-function De(k,x){if(!k)
-return null;const p=k.staleAfterMs??x.staleAfterMs;const t=k.tsMs??(x.updatedMs>0?x.updatedMs:null);const d=t!==null?Math.max(0,x.nowMs-t):null;const v=t!==null&&t>0&&t<=x.nowMs+F&&x.nowMs-t<=p;const l=k.dangerPct??Math.max(ne,k.warnPct??0);const m=Math.min(k.warnPct??te,l);const r=k.value??null;const n=k.cap??null;const u=k.unit??null;const b=k.label??null;const g=k.window??(x.window||null);const y=n===0&&(k.ratio===undefined||k.ratio===null);let s=null;let c=null;let o='unknown';let h='neutral';let a=q;let i=null;let f=q;const w=y||k.ratio!=null||(r!==null&&n!==null&&n>0);if(!w&&t===null){o='unknown'}else if(!v){o='stale';const e=t!==null?D(d,x.nowMs,t):'awaiting sample';f=`${q} · Stale (${e})`}else if(y){o='blocked';h='danger';s=100;c=1;a='Blocked';const e=u==='%'?'0% cap':`${R(0,M(u))} cap`;i=r!==null&&r>0?G(r,0,u):null;f=i?`Blocked · ${e} (${i})`:`Blocked · ${e}`}else{const e=k.ratio!=null&&Number.isFinite(k.ratio)&&k.ratio>=0?k.ratio:r!==null&&n!==null&&n>0?r/n:null;if(e!==null&&Number.isFinite(e)&&e>=0){s=E(e*100);c=C(Math.min(1,Math.max(0,e)));o=s>=l?'danger':s>=m?'warn':'ok';h=o;a=N(s);if(r!==null&&n!==null&&n>0)
-i=G(r,n,u);f=i?`${a} of cap (${i})`:`${a} of cap`}}
-const e=J(k.targetPool??x.bucketKey,x.poolKind,k.targetRoute,g);return{source: k.source,value: r,cap: n,unit: u,label: b,window: g,tsMs: t,ageMs: d,staleAfterMs: p,isFresh: v,warnPct: m,dangerPct: l,proximityPct: s,clampedFraction: c,state: o,tone: h,pctText: a,usagePairText: i,summaryText: f,targetPool: e.targetPool??x.bucketKey,targetUrl: e.targetUrl,targetParams: e.targetParams}}
-function Ve(l){const a={pct: null,fraction: null,pairText: null,summaryText: null,metricLabel: null,windowLabel: null,blocked: false};const{constraintRows: u,maxMetric5m: e}=l;if(l.isUnmetered||(!l.hasMeteredConstraint&&e===null))
-return a;const i=l.window||null;const s=(r,n,i,s,o)=>{const e=E(Math.max(0,r));const t=N(e);return{pct: e,fraction: C(Math.min(1,e/100)),pairText: n,summaryText: o??(n?`${t} of cap (${n})`:`${t} of cap`),metricLabel: i,windowLabel: s,blocked: false}};const t=(e,t,n,r)=>({pct: 100,fraction: 1,pairText: null,summaryText: r??`Blocked · ${e==='%'?'0% cap':`${R(0,M(e))} cap`}`,metricLabel: t,windowLabel: n,blocked: true});let n=a;const r=(e)=>{if(e.pct===null)
-return;if(e.blocked||n.pct===null||(!n.blocked&&e.pct>n.pct+1e-6)){n=e}};const o=u.some((r)=>r.kind==='shared_pool_guardrail')||u.length===0;const f=u.some((r)=>r.kind==='rolling_budget');if(e!==null&&e.pctOfLevel!==null&&(o||(e.id!=='burn_5m'&&!(f&&e.id==='share')))){r(e.state==='blocked'?t(e.unit,e.label,o?'5m':i||'5m',o?e.summaryText:undefined):s(e.pctOfLevel,e.rawPairText,e.label,o?'5m':i||'5m',o?e.summaryText:undefined));}
-if(!l.isStale){for(const n of u){if(n.kind==='unmetered'||n.windowExpired)
-continue;if(n.health==='blocked'){r(t(n.unit||null,n.label,n.windowLabel||i,n.primaryText));continue}
-if(n.kind==='shared_pool_guardrail'){if(!l.hasStale5m&&l.maxProximity!==null){r(s(l.maxProximity*100,null,l.dominantDim?W[l.dominantDim]:n.label,n.windowLabel||'5m'));}else if(!l.hasStale5m&&n.proximityPct!==null){r(s(n.proximityPct,null,n.label,n.windowLabel||'5m'));}
-continue}
-if(n.limitUnits===0&&(n.kind==='rolling_budget'||n.kind==='credit_balance')){r(t(n.unit||null,n.label,n.windowLabel||i));continue}
-if(n.proximityPct!==null){const e=n.limitUnits!==null&&n.limitUnits>0&&n.remainingUnits!==null&&n.unit!=='fraction'&&n.unit!=='%'?G(Math.max(0,n.limitUnits-n.remainingUnits),n.limitUnits,n.unit||null):null;const t=n.label&&n.label!==n.id?n.label:null;r(s(n.proximityPct,e,t,n.windowLabel||i));}}
-if(l.rpmLimit===0)
-r(t('rpm','RPM',i||'1m'));if(l.tpmLimit===0)
-r(t('tpm','TPM',i||'1m'));if(l.utilizationPct15m!==null){r(s(l.utilizationPct15m,null,null,i||'15m'));}}
-return n}
-function Q(i,r){const e=i==='blocked'?'blocked':r==='danger'?'dot':r==='warn'?'triangle':r==='stale'?'ring':'none';const t=r==='danger'?'dot':r==='warn'?'triangle':r==='stale'?'ring':undefined;const n=i==='blocked'?'blocked':i==='exhausted'?'exhausted':r==='danger'?'critical':r==='warn'?'warning':r==='stale'?'stale':'healthy';return{marker: e,glyph: t,word: n}}
-function U(t){const e=J(null);return{health: 'ok',severity: 'ok',tone: 'neutral',marker: 'none',glyph: undefined,dialMode: 'default',dialSource: null,gaugeFraction: null,capProximityPct: null,metricLabel: null,windowLabel: null,governingBucket: null,...e,worstBucket: null,popoverBuckets: [],hasStale: false,eligibleCount: 0,totalBuckets: 0,...t}}
-function he(a,b){const e=a.dial;const t=b.dial;const n=(d)=>d.state==='blocked'?3:d.isFresh&&d.proximityPct!==null?2:d.state==='stale'?1:0;const r=n(t)-n(e);if(r!==0)
-return r;const i=(t.proximityPct??-1)-(e.proximityPct??-1);if(Math.abs(i)>1e-6)
-return i;return(t.tsMs??0)-(e.tsMs??0)||a.bucketKey.localeCompare(b.bucketKey);}
-function pe(a,l,f){const t=l.find((m)=>m.isDefault)??null;if(!f&&!t)
-return null;const e=a.find((b)=>b.models.some((m)=>m.isDefault))??null;if(e?.dial)
-return e.dial.source;if(t?.slotId){const e=a.find((b)=>b.dial!==null&&(b.guardrail?.slotId===t.slotId||b.bucketKey===`slot:${t.slotId}`));if(e?.dial)
-return e.dial.source}
-const r=f??t?.id??'';const i=r.search(/[:/]/);const n=(t?.provider||(i>0?r.slice(0,i):'')).trim().toLowerCase();if(!n)
-return null;const s=a.find((b)=>b.dial!==null&&b.dial.source.toLowerCase()===n);if(s?.dial)
-return s.dial.source;if(e!==null&&e.hasMeteredConstraint&&!e.isUnmetered)
-return null;const o=new Set();let u=null;for(const b of a){if(b.dial&&b.provider.toLowerCase()===n){o.add(b.dial.source.toLowerCase());u=b.dial.source}}
-return o.size===1?u:null}
-function H(i,s,g,o){const t=[...s].sort(he);const h=t.slice(0,5);const p=t.length;const m=t.filter((b)=>b.dial!==null&&b.dial.isFresh&&b.dial.proximityPct!==null);const d=t.filter((b)=>b.dial?.state==='stale');const v=t.find((b)=>b.dial?.state==='blocked'||b.circuitRemainingMs!==null||(b.health==='blocked'&&b.dial?.isFresh))??null;if(m.length>0||v!==null){const t=v??m[0];const e=t.dial;const n=v!==null;const u=n&&e.proximityPct===null?100:e.proximityPct;const r=n?'blocked':e.state==='danger'||e.state==='warn'?e.state:'ok';const i=r==='blocked'||r==='danger'?'danger':r==='warn'?'warn':'ok';const{marker,glyph,word: f}=Q(r,i);const s=n&&e.state!=='blocked'?(e.proximityPct!==null?`Blocked · ${e.summaryText}`:'Blocked'):e.summaryText;const o=e.label?[t.displayName,e.label]:[t.displayName];const l=e.window?` (${e.window})`:'';const c=n&&e.state!=='blocked'&&t.reasonText?`${t.displayName} · ${t.reasonText}`:(e.window?[...o,e.window]:o).join(' · ');const a=`${o.join(' · ')}${l}`;return U({health: r,severity: i,tone: i,marker,glyph,dialMode: 'plugin',dialSource: e.source,gaugeFraction: n?1:(e.clampedFraction??C(Math.min(1,Math.max(0,u/100)))),capProximityPct: u,metricLabel: e.label,windowLabel: e.window,governingBucket: t,targetPool: e.targetPool,targetUrl: e.targetUrl,targetParams: e.targetParams,headlineText: s,subheadlineText: c,ariaLabel: `Quota: ${s}, ${a}, ${f}`,tooltip: `Quota · ${s} · ${a}`,worstBucket: t,popoverBuckets: h,hasStale: d.length>0,eligibleCount: p,totalBuckets: g});}
-if(d.length>0){const t=d[0];const e=t.dial;const n=e.tsMs!==null?D(e.ageMs,o,e.tsMs):t.freshnessText;const r=`${t.displayName}${e.window?` (${e.window})`:''}`;const{marker,glyph}=Q('stale','stale');return U({health: 'stale',severity: 'stale',marker,glyph,dialMode: 'plugin',dialSource: e.source,metricLabel: e.label,windowLabel: e.window,governingBucket: t,targetPool: e.targetPool,targetUrl: e.targetUrl,targetParams: e.targetParams,headlineText: q,subheadlineText: `Stale · ${r} (${n})`,ariaLabel: `Quota: stale, ${r} (${n})`,tooltip: `Quota · ${q} (stale · ${r}: ${n})`,worstBucket: t,popoverBuckets: h,hasStale: true,eligibleCount: p,totalBuckets: g});}
-const n=t[0]??null;const e=n?.dial??null;const r=`${n?n.displayName:i}${e?.window?` (${e.window})`:''}`;return U({dialMode: 'plugin',dialSource: e?.source??i,metricLabel: e?.label??null,windowLabel: e?.window??null,governingBucket: n,...(e?{targetPool: e.targetPool,targetUrl: e.targetUrl,targetParams: e.targetParams}:{}),headlineText: q,subheadlineText: `No usage reported · ${r}`,ariaLabel: `Quota: no usage reported for ${r}`,tooltip: `Quota · ${q} (no usage reported · ${r})`,worstBucket: n,popoverBuckets: h,eligibleCount: p,totalBuckets: g});}
-function de(a,b){if(a.sortRank!==b.sortRank)
-return a.sortRank-b.sortRank;const e=a.etaHrs??Infinity;const t=b.etaHrs??Infinity;if(e!==t)
-return e-t;const n=a.remainingPct??Infinity;const r=b.remainingPct??Infinity;if(n!==r)
-return n-r;const i=(b.maxUsage5mPct??-1)-(a.maxUsage5mPct??-1);if(Math.abs(i)>1e-6)
-return i;const s=(b.maxProximity??-1)-(a.maxProximity??-1);if(s!==0)
-return s;if(a.isStale!==b.isStale)
-return a.isStale?-1:1;return a.displayName.localeCompare(b.displayName)||a.bucketKey.localeCompare(b.bucketKey);}
-function Me(n,u,f,l,c,r,a){const o=u.length;const i=r?.trim()||null;const e=i!==null&&i.toLowerCase()===v;let s=null;if(i&&!e){const e=i.toLowerCase();const n=u.filter((b)=>f(b)&&b.dial!==null&&b.dial.source.toLowerCase()===e);if(n.length>0)
-return H(i,n,o,a);const r=u.filter((b)=>b.provider.toLowerCase()===e);const t=r.filter((b)=>f(b)&&b.dial!==null);if(t.length>0)
-return H(t[0].dial.source,t,o,a);if(r.length===0)
-return H(i,[],o,a);s=e}else if(!e){const r=u.filter(f);const n=pe(r,l,c);if(n){const t=n.toLowerCase();const e=r.filter((b)=>b.dial!==null&&b.dial.source.toLowerCase()===t);if(e.length>0)
-return H(n,e,o,a);}}
-const t=s?u.filter((b)=>b.provider.toLowerCase()===s):u;if(n.length===0){return U({health: 'empty',dialSource: s,headlineText: q,subheadlineText: 'No model pools configured',ariaLabel: 'Quota: no model pools configured',tooltip: `Quota · ${q} (no pools configured)`});}
-if(t.length>0&&t.every((b)=>b.isUnmetered)){const e=[...t].sort(de).slice(0,5);return U({health: 'unmetered',dialSource: s,headlineText: q,subheadlineText: 'Unmetered · no active limits',ariaLabel: 'Quota: unmetered, no active limits',tooltip: `Quota · ${q} (unmetered)`,worstBucket: e[0]??null,popoverBuckets: e,totalBuckets: o});}
-return{dialSource: s,nonHidden: t}}
+function X(n){for(const t of['?view=quota','?view=guardrails']){if(n.startsWith(t)){const e=n.slice(t.length);return e.length===0||e.startsWith('&')}}return false}
+function J(e,n,t,s){const i=e&&e.trim()?e.trim():null;const r=typeof t==='string'?t.trim():'';if(r&&X(r)){const e=new URLSearchParams(r.slice(1));const t={view:'quota'};if(e.get('view')==='guardrails'&&!e.get('tab')&&!e.get('scope'))t.tab='slots';for(const[k,v]of e.entries()){if(k==='view'||k==='focus'||k==='pool'||!Y(k)||!v)continue;t[k]=v}const n=new URLSearchParams();n.set('view','quota');for(const[k,v]of Object.entries(t)){if(k!=='view')n.set(k,v)}return{targetPool:i,targetUrl:`?${n.toString()}`,targetParams:Object.freeze(t)}}return{targetPool:i,targetUrl:'?view=quota',targetParams:ce}}
+function M(t){const u=(t??'').trim();if(!u)return null;const e=u.toLowerCase();if(e==='request'||e==='requests'||e==='reqs')return'req';if(e==='token'||e==='tokens')return'tok';return u}
+function G(t,n,r){const e=M(r);if(e==='%')return`${N(E(t))} / ${N(E(n))}`;return`${x(t)} / ${R(n,e)}`}
+function Pe(d){if(!T(d))return null;const n=z(d.source);if(!n||n.toLowerCase()===v)return null;const s=j(d.value);const cap=j(d.cap);const o=j(d.ratio);const u=z(d.unit)||null;const a=z(d.label)||null;const f=z(d.window)||null;const l=S(d.tsMs);const r=I(d.staleAfterMs);const c=r!==null&&r>0?Math.trunc(r):null;const h=z(d.targetPool)||null;const i=z(d.targetRoute);const p=i&&X(i)?i:null;let e=m(d.warnPct);let t=m(d.dangerPct);if(e!==null&&t!==null&&e>t){e=null;t=null}return{source:n,value:s,cap,ratio:o,unit:u,label:a,window:f,tsMs:l,staleAfterMs:c,targetPool:h,targetRoute:p,warnPct:e,dangerPct:t}}
+function De(k,x){if(!k)return null;const p=k.staleAfterMs??x.staleAfterMs;const t=k.tsMs??(x.updatedMs>0?x.updatedMs:null);const d=t!==null?Math.max(0,x.nowMs-t):null;const v=t!==null&&t>0&&t<=x.nowMs+F&&x.nowMs-t<=p;const l=k.dangerPct??Math.max(ne,k.warnPct??0);const m=Math.min(k.warnPct??te,l);const r=k.value??null;const n=k.cap??null;const u=k.unit??null;const b=k.label??null;const g=k.window??(x.window||null);const y=n===0&&(k.ratio===undefined||k.ratio===null);let s=null;let c=null;let o='unknown';let h='neutral';let a=q;let i=null;let f=q;const w=y||k.ratio!=null||(r!==null&&n!==null&&n>0);if(!w&&t===null){o='unknown'}else if(!v){o='stale';const e=t!==null?D(d,x.nowMs,t):'awaiting sample';f=`${q} · Stale (${e})`}else if(y){o='blocked';h='danger';s=100;c=1;a='Blocked';const e=u==='%'?'0% cap':`${R(0,M(u))} cap`;i=r!==null&&r>0?G(r,0,u):null;f=i?`Blocked · ${e} (${i})`:`Blocked · ${e}`}else{const e=k.ratio!=null&&Number.isFinite(k.ratio)&&k.ratio>=0?k.ratio:r!==null&&n!==null&&n>0?r/n:null;if(e!==null&&Number.isFinite(e)&&e>=0){s=E(e*100);c=C(Math.min(1,Math.max(0,e)));o=s>=l?'danger':s>=m?'warn':'ok';h=o;a=N(s);if(r!==null&&n!==null&&n>0)i=G(r,n,u);f=i?`${a} of cap (${i})`:`${a} of cap`}}const e=J(k.targetPool??x.bucketKey,x.poolKind,k.targetRoute,g);return{source:k.source,value:r,cap:n,unit:u,label:b,window:g,tsMs:t,ageMs:d,staleAfterMs:p,isFresh:v,warnPct:m,dangerPct:l,proximityPct:s,clampedFraction:c,state:o,tone:h,pctText:a,usagePairText:i,summaryText:f,targetPool:e.targetPool??x.bucketKey,targetUrl:e.targetUrl,targetParams:e.targetParams}}
+function Ve(l){const a={pct:null,fraction:null,pairText:null,summaryText:null,metricLabel:null,windowLabel:null,blocked:false};const{constraintRows:u,maxMetric5m:e}=l;if(l.isUnmetered||(!l.hasMeteredConstraint&&e===null))return a;const i=l.window||null;const s=(r,n,i,s,o)=>{const e=E(Math.max(0,r));const t=N(e);return{pct:e,fraction:C(Math.min(1,e/100)),pairText:n,summaryText:o??(n?`${t} of cap (${n})`:`${t} of cap`),metricLabel:i,windowLabel:s,blocked:false}};const t=(e,t,n,r)=>({pct:100,fraction:1,pairText:null,summaryText:r??`Blocked · ${e==='%'?'0% cap':`${R(0,M(e))} cap`}`,metricLabel:t,windowLabel:n,blocked:true});let n=a;const r=e=>{if(e.pct===null)return;if(e.blocked||n.pct===null||(!n.blocked&&e.pct>n.pct+1e-6)){n=e}};const o=u.some(r=>r.kind==='shared_pool_guardrail')||u.length===0;const f=u.some(r=>r.kind==='rolling_budget');if(e!==null&&e.pctOfLevel!==null&&(o||(e.id!=='burn_5m'&&!(f&&e.id==='share')))){r(e.state==='blocked'?t(e.unit,e.label,o?'5m':i||'5m',o?e.summaryText:undefined):s(e.pctOfLevel,e.rawPairText,e.label,o?'5m':i||'5m',o?e.summaryText:undefined))}if(!l.isStale){for(const n of u){if(n.kind==='unmetered'||n.windowExpired)continue;if(n.health==='blocked'){r(t(n.unit||null,n.label,n.windowLabel||i,n.primaryText));continue}if(n.kind==='shared_pool_guardrail'){if(!l.hasStale5m&&l.maxProximity!==null){r(s(l.maxProximity*100,null,l.dominantDim?W[l.dominantDim]:n.label,n.windowLabel||'5m'))}else if(!l.hasStale5m&&n.proximityPct!==null){r(s(n.proximityPct,null,n.label,n.windowLabel||'5m'))}continue}if(n.limitUnits===0&&(n.kind==='rolling_budget'||n.kind==='credit_balance')){r(t(n.unit||null,n.label,n.windowLabel||i));continue}if(n.proximityPct!==null){const e=n.limitUnits!==null&&n.limitUnits>0&&n.remainingUnits!==null&&n.unit!=='fraction'&&n.unit!=='%'?G(Math.max(0,n.limitUnits-n.remainingUnits),n.limitUnits,n.unit||null):null;const t=n.label&&n.label!==n.id?n.label:null;r(s(n.proximityPct,e,t,n.windowLabel||i))}}if(l.rpmLimit===0)r(t('rpm','RPM',i||'1m'));if(l.tpmLimit===0)r(t('tpm','TPM',i||'1m'));if(l.utilizationPct15m!==null){r(s(l.utilizationPct15m,null,null,i||'15m'))}}return n}
+function Q(i,r){const e=i==='blocked'?'blocked':r==='danger'?'dot':r==='warn'?'triangle':r==='stale'?'ring':'none';const t=r==='danger'?'dot':r==='warn'?'triangle':r==='stale'?'ring':undefined;const n=i==='blocked'?'blocked':i==='exhausted'?'exhausted':r==='danger'?'critical':r==='warn'?'warning':r==='stale'?'stale':'healthy';return{marker:e,glyph:t,word:n}}
+function U(t){const e=J(null);return{health:'ok',severity:'ok',tone:'neutral',marker:'none',glyph:undefined,dialMode:'default',dialSource:null,gaugeFraction:null,capProximityPct:null,metricLabel:null,windowLabel:null,governingBucket:null,...e,worstBucket:null,popoverBuckets:[],hasStale:false,eligibleCount:0,totalBuckets:0,...t}}
+function he(a,b){const e=a.dial;const t=b.dial;const n=d=>d.state==='blocked'?3:d.isFresh&&d.proximityPct!==null?2:d.state==='stale'?1:0;const r=n(t)-n(e);if(r!==0)return r;const i=(t.proximityPct??-1)-(e.proximityPct??-1);if(Math.abs(i)>1e-6)return i;return(t.tsMs??0)-(e.tsMs??0)||a.bucketKey.localeCompare(b.bucketKey)}
+function pe(a,l,f){const t=l.find(m=>m.isDefault)??null;if(!f&&!t)return null;const e=a.find(b=>b.models.some(m=>m.isDefault))??null;if(e?.dial)return e.dial.source;if(t?.slotId){const e=a.find(b=>b.dial!==null&&(b.guardrail?.slotId===t.slotId||b.bucketKey===`slot:${t.slotId}`));if(e?.dial)return e.dial.source}const r=f??t?.id??'';const i=r.search(/[:/]/);const n=(t?.provider||(i>0?r.slice(0,i):'')).trim().toLowerCase();if(!n)return null;const s=a.find(b=>b.dial!==null&&b.dial.source.toLowerCase()===n);if(s?.dial)return s.dial.source;if(e!==null&&e.hasMeteredConstraint&&!e.isUnmetered)return null;const o=new Set();let u=null;for(const b of a){if(b.dial&&b.provider.toLowerCase()===n){o.add(b.dial.source.toLowerCase());u=b.dial.source}}return o.size===1?u:null}
+function H(i,s,g,o){const t=[...s].sort(he);const h=t.slice(0,5);const p=t.length;const m=t.filter(b=>b.dial!==null&&b.dial.isFresh&&b.dial.proximityPct!==null);const d=t.filter(b=>b.dial?.state==='stale');const v=t.find(b=>b.dial?.state==='blocked'||b.circuitRemainingMs!==null||(b.health==='blocked'&&b.dial?.isFresh))??null;if(m.length>0||v!==null){const t=v??m[0];const e=t.dial;const n=v!==null;const u=n&&e.proximityPct===null?100:e.proximityPct;const r=n?'blocked':e.state==='danger'||e.state==='warn'?e.state:'ok';const i=r==='blocked'||r==='danger'?'danger':r==='warn'?'warn':'ok';const{marker,glyph,word:f}=Q(r,i);const s=n&&e.state!=='blocked'?(e.proximityPct!==null?`Blocked · ${e.summaryText}`:'Blocked'):e.summaryText;const o=e.label?[t.displayName,e.label]:[t.displayName];const l=e.window?` (${e.window})`:'';const c=n&&e.state!=='blocked'&&t.reasonText?`${t.displayName} · ${t.reasonText}`:(e.window?[...o,e.window]:o).join(' · ');const a=`${o.join(' · ')}${l}`;return U({health:r,severity:i,tone:i,marker,glyph,dialMode:'plugin',dialSource:e.source,gaugeFraction:n?1:(e.clampedFraction??C(Math.min(1,Math.max(0,u/100)))),capProximityPct:u,metricLabel:e.label,windowLabel:e.window,governingBucket:t,targetPool:e.targetPool,targetUrl:e.targetUrl,targetParams:e.targetParams,headlineText:s,subheadlineText:c,ariaLabel:`Quota: ${s}, ${a}, ${f}`,tooltip:`Quota · ${s} · ${a}`,worstBucket:t,popoverBuckets:h,hasStale:d.length>0,eligibleCount:p,totalBuckets:g})}if(d.length>0){const t=d[0];const e=t.dial;const n=e.tsMs!==null?D(e.ageMs,o,e.tsMs):t.freshnessText;const r=`${t.displayName}${e.window?` (${e.window})`:''}`;const{marker,glyph}=Q('stale','stale');return U({health:'stale',severity:'stale',marker,glyph,dialMode:'plugin',dialSource:e.source,metricLabel:e.label,windowLabel:e.window,governingBucket:t,targetPool:e.targetPool,targetUrl:e.targetUrl,targetParams:e.targetParams,headlineText:q,subheadlineText:`Stale · ${r} (${n})`,ariaLabel:`Quota: stale, ${r} (${n})`,tooltip:`Quota · ${q} (stale · ${r}: ${n})`,worstBucket:t,popoverBuckets:h,hasStale:true,eligibleCount:p,totalBuckets:g})}const n=t[0]??null;const e=n?.dial??null;const r=`${n?n.displayName:i}${e?.window?` (${e.window})`:''}`;return U({dialMode:'plugin',dialSource:e?.source??i,metricLabel:e?.label??null,windowLabel:e?.window??null,governingBucket:n,...(e?{targetPool:e.targetPool,targetUrl:e.targetUrl,targetParams:e.targetParams}:{}),headlineText:q,subheadlineText:`No usage reported · ${r}`,ariaLabel:`Quota: no usage reported for ${r}`,tooltip:`Quota · ${q} (no usage reported · ${r})`,worstBucket:n,popoverBuckets:h,eligibleCount:p,totalBuckets:g})}
+function de(a,b){if(a.sortRank!==b.sortRank)return a.sortRank-b.sortRank;const e=a.etaHrs??Infinity;const t=b.etaHrs??Infinity;if(e!==t)return e-t;const n=a.remainingPct??Infinity;const r=b.remainingPct??Infinity;if(n!==r)return n-r;const i=(b.maxUsage5mPct??-1)-(a.maxUsage5mPct??-1);if(Math.abs(i)>1e-6)return i;const s=(b.maxProximity??-1)-(a.maxProximity??-1);if(s!==0)return s;if(a.isStale!==b.isStale)return a.isStale?-1:1;return a.displayName.localeCompare(b.displayName)||a.bucketKey.localeCompare(b.bucketKey)}
+function Me(n,u,f,l,c,r,a){const o=u.length;const i=r?.trim()||null;const e=i!==null&&i.toLowerCase()===v;let s=null;if(i&&!e){const e=i.toLowerCase();const n=u.filter(b=>f(b)&&b.dial!==null&&b.dial.source.toLowerCase()===e);if(n.length>0)return H(i,n,o,a);const r=u.filter(b=>b.provider.toLowerCase()===e);const t=r.filter(b=>f(b)&&b.dial!==null);if(t.length>0)return H(t[0].dial.source,t,o,a);if(r.length===0)return H(i,[],o,a);s=e}else if(!e){const r=u.filter(f);const n=pe(r,l,c);if(n){const t=n.toLowerCase();const e=r.filter(b=>b.dial!==null&&b.dial.source.toLowerCase()===t);if(e.length>0)return H(n,e,o,a)}}const t=s?u.filter(b=>b.provider.toLowerCase()===s):u;if(n.length===0){return U({health:'empty',dialSource:s,headlineText:q,subheadlineText:'No model pools configured',ariaLabel:'Quota: no model pools configured',tooltip:`Quota · ${q} (no pools configured)`})}if(t.length>0&&t.every(b=>b.isUnmetered)){const e=[...t].sort(de).slice(0,5);return U({health:'unmetered',dialSource:s,headlineText:q,subheadlineText:'Unmetered · no active limits',ariaLabel:'Quota: unmetered, no active limits',tooltip:`Quota · ${q} (unmetered)`,worstBucket:e[0]??null,popoverBuckets:e,totalBuckets:o})}return{dialSource:s,nonHidden:t}}
 export{A as DEFAULT_QUOTA_STALE_AFTER_MS,ve as COARSE_QUOTA_STALE_AFTER_MS,me as MODELS_OMNIBOX_PROVIDER_ID,ge as UNTRACKED_429_HINT,ye as RESET_PASSED_LABEL,l as BURN_WINDOW_MS,w as WINDOW_5M_MS,F as WINDOW_5M_SKEW_MS,be as WINDOW_15M_MS,s as WINDOW_24H_MS,$ as USAGE_5M_WARN_PCT,ee as USAGE_5M_DANGER_PCT,te as DEFAULT_DIAL_WARN_PCT,ne as DEFAULT_DIAL_DANGER_PCT,v as QUOTA_DIAL_DEFAULT_MODE,n as DEFAULT_QUOTA_WINDOW,we as UNAVAILABLE_STATUSES,ke as ACTIVE_AGENT_STATUSES,re as DIM_KEYS,xe as DIM_LABELS,je as HEALTH_RANK,qe as WINDOW_MS,Y as isSafeRecordKey,ze as providerBucketIdKey,T as isRecord,Ee as parseJsonRecord,z as strOf,L as boolOf,I as finiteNum,j as nonNegNum,P as cleanUnitFraction,O as cleanPercent,ie as cleanNonNegCount,S as posTimestamp,E as round2,se as sanitizeHttpUrl,B as sanitizeSourceLinks,Te as parseGuardrail,Ne as parseMetrics5m,Re as resolvePoolKind,Ie as resolveSharingScope,Se as mergeGuardrailFromConstraint,Oe as computeBurnPctPerHr1h,Ue as normalizeWindowId,Ae as isLegacyQuotaTab,Fe as normalizeScopeFilter,oe as formatShortDuration,D as formatAgeText,Le as formatPct1,N as formatCompactPct,ue as parseWindowDurationMs,V as isFresh5mTimestamp,C as round4,Ce as isBetterMetric5m,He as projectBucketMetrics5m,J as buildQuotaTarget,Pe as parseQuotaDialSignal,De as projectQuotaDialSignal,Ve as projectBucketCapProximity,Q as pillMarkers,U as makePillState,pe as resolveAutoPluginDialSource,H as buildPluginWiredPill,de as compareBucketsByRisk,Me as resolveConfiguredPillOverride};

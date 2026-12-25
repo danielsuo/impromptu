@@ -4,25 +4,8 @@ const n=new Set(['0','0h','1','2','3','4','5','6','8','10','11','12','16']);
 const e=new Set(['stretch','start','center','end','baseline']);
 const t=new Set(['start','center','end','between','around','evenly']);
 const r=/^(?:0|\d+(?:\.\d+)?(?:px|rem|em|ch|%)|var\(--imp-space-(?:0h?|\d+)\))$/;
-const i=(e)=>{const v=e?.trim()??'';return!v?'':n.has(v)?`var(--imp-space-${v})`:r.test(v)?v:''};
-export class ImpStack extends HTMLElement{static observedAttributes=['direction','gap','align','justify','wrap'];get direction(){return this.getAttribute('direction')==='row'?'row':'column'}
-set direction(v){this.setAttribute('direction',v==='row'?'row':'column');}
-get gap(){return this.getAttribute('gap')??''}
-set gap(v){const t=v.trim();if(t)
-this.setAttribute('gap',t);else this.removeAttribute('gap');}
-get align(){const v=this.getAttribute('align');return v&&e.has(v)?v:'stretch'}
-set align(v){this.setAttribute('align',e.has(v)?v:'stretch');}
-get justify(){const v=this.getAttribute('justify');return v&&t.has(v)?v:'start'}
-set justify(v){this.setAttribute('justify',t.has(v)?v:'start');}
-get wrap(){return this.hasAttribute('wrap')&&this.getAttribute('wrap')!=='false'}
-set wrap(v){this.toggleAttribute('wrap',v);}
-connectedCallback(){for(const k of['direction','gap','align','justify','wrap']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}
-this._sync();}
-attributeChangedCallback(e,t,n){if(t!==n&&e==='gap')
-this._sync();}
-_sync(){const g=i(this.getAttribute('gap'));if(g)
-this.style.setProperty('--_gap',g);else this.style.removeProperty('--_gap');}}
-function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-stack'))
-customElements.define('imp-stack',ImpStack);}
+const i=e=>{const v=e?.trim()??'';return!v?'':n.has(v)?`var(--imp-space-${v})`:r.test(v)?v:''};
+export class ImpStack extends HTMLElement{static observedAttributes=['direction','gap','align','justify','wrap'];get direction(){return this.getAttribute('direction')==='row'?'row':'column'}set direction(v){this.setAttribute('direction',v==='row'?'row':'column')}get gap(){return this.getAttribute('gap')??''}set gap(v){const t=v.trim();if(t)this.setAttribute('gap',t);else this.removeAttribute('gap')}get align(){const v=this.getAttribute('align');return v&&e.has(v)?v:'stretch'}set align(v){this.setAttribute('align',e.has(v)?v:'stretch')}get justify(){const v=this.getAttribute('justify');return v&&t.has(v)?v:'start'}set justify(v){this.setAttribute('justify',t.has(v)?v:'start')}get wrap(){return this.hasAttribute('wrap')&&this.getAttribute('wrap')!=='false'}set wrap(v){this.toggleAttribute('wrap',v)}connectedCallback(){for(const k of['direction','gap','align','justify','wrap']){if(Object.prototype.hasOwnProperty.call(this,k)){const s=this,v=s[k];delete s[k];s[k]=v}}this._sync()}attributeChangedCallback(e,t,n){if(t!==n&&e==='gap')this._sync()}_sync(){const g=i(this.getAttribute('gap'));if(g)this.style.setProperty('--_gap',g);else this.style.removeProperty('--_gap')}}
+function o(){if(typeof customElements!=='undefined'&&!customElements.get('imp-stack'))customElements.define('imp-stack',ImpStack)}
 o();
 export{o as defineStack};

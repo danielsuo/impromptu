@@ -2,8 +2,8 @@
 //! (Neon, Supabase Session Pooler, transaction poolers), and credential redaction.
 
 use crate::schema::validate_pg_schema;
-use impromptu_core::config::try_load_config_section;
-use impromptu_store::validate_sql_ident;
+use impromptu_core::config::{resolve_path, try_load_config_section};
+use impromptu_store::{redact_uri_passwords_in_text, validate_sql_ident};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,8 +234,10 @@ impl PostgresStoreSection {
     /// is absent) from `path`. Missing files or missing sections yield `Self::default()`; unknown
     /// fields or malformed values fail closed.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let primary: Self = try_load_config_section(path, "store.postgres")?;
-        let alt: Self = try_load_config_section(path, "store.postgres_store")?;
+        let primary: Self = try_load_config_section(path, "store.postgres")
+            .map_err(|e| redact_uri_passwords_in_text(&e))?;
+        let alt: Self = try_load_config_section(path, "store.postgres_store")
+            .map_err(|e| redact_uri_passwords_in_text(&e))?;
         if primary != Self::default() && alt != Self::default() {
             return Err(format!(
                 "ambiguous config in {}: specify [store.postgres] only (not both [store.postgres] and [store.postgres_store])",
@@ -371,13 +373,44 @@ pub fn is_postgres_url(raw: &str) -> bool {
     strip_postgres_scheme(raw.trim()).is_some()
 }
 
-fn strip_postgres_scheme(raw: &str) -> Option<&str> {
+/// Returns the leading URI scheme of `raw` only when it matches `[A-Za-z][A-Za-z0-9+.-]*://`
+/// (avoiding misclassifying key-value DSNs whose values contain `://`).
+pub(crate) fn leading_uri_scheme(raw: &str) -> Option<(&str, &str)> {
     let idx = raw.find("://")?;
     let scheme = &raw[..idx];
+    let bytes = scheme.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((scheme, &raw[idx + 3..]))
+}
+
+fn strip_postgres_scheme(raw: &str) -> Option<&str> {
+    let (scheme, rest) = leading_uri_scheme(raw)?;
     if scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql") {
-        Some(&raw[idx + 3..])
+        Some(rest)
     } else {
         None
+    }
+}
+
+fn parse_ssl_root_cert(raw: &str) -> Result<Option<PathBuf>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("postgres sslrootcert must not be empty".into());
+    }
+    if t.eq_ignore_ascii_case("system") {
+        return Ok(None);
+    }
+    if t.starts_with("~/") {
+        Ok(Some(resolve_path(t).unwrap_or_else(|| PathBuf::from(t))))
+    } else {
+        Ok(Some(PathBuf::from(t)))
     }
 }
 
@@ -403,8 +436,7 @@ impl PostgresConfig {
         }
         let parsed = if let Some(rest) = strip_postgres_scheme(trimmed) {
             parse_url_body(rest)?
-        } else if trimmed.contains("://") {
-            let scheme = trimmed.split("://").next().unwrap_or("");
+        } else if let Some((scheme, _)) = leading_uri_scheme(trimmed) {
             return Err(format!(
                 "unsupported postgres URL scheme '{scheme}://' (expected postgres:// or postgresql://)"
             ));
@@ -461,25 +493,18 @@ impl PostgresConfig {
 
         let ssl_mode = match p.params.remove("sslmode") {
             Some(v) => SslMode::parse(&v)?,
+            None if host.starts_with('/') => SslMode::Disable,
             None if pooler_mode.defaults_to_require_tls() || is_supabase_direct_host(&host) => {
                 SslMode::Require
             }
             None => SslMode::Prefer,
         };
-        let ssl_root_cert = match p.params.remove("sslrootcert") {
-            Some(v) => {
-                let t = v.trim();
-                if t.is_empty() {
-                    return Err("postgres sslrootcert must not be empty".into());
-                }
-                if t.eq_ignore_ascii_case("system") {
-                    None
-                } else {
-                    Some(PathBuf::from(t))
-                }
-            }
-            None => None,
-        };
+        let ssl_root_cert = p
+            .params
+            .remove("sslrootcert")
+            .map(|v| parse_ssl_root_cert(&v))
+            .transpose()?
+            .flatten();
         let channel_binding = match p.params.remove("channel_binding") {
             Some(v) => ChannelBindingMode::parse(&v)?,
             None => ChannelBindingMode::Prefer,
@@ -622,6 +647,22 @@ impl PostgresConfig {
         self.password.as_deref()
     }
 
+    /// Returns `true` when this config (or its embedded `direct_url`) carries a non-empty password.
+    pub fn has_embedded_password(&self) -> bool {
+        if self.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            return true;
+        }
+        self.listen_direct_url
+            .as_deref()
+            .and_then(|u| Self::parse(u).ok())
+            .is_some_and(|d| d.password.as_deref().is_some_and(|p| !p.is_empty()))
+    }
+
+    /// Returns `true` when `host` refers to a local Unix-domain socket directory (`/...`).
+    pub fn is_unix_socket(&self) -> bool {
+        self.host.starts_with('/')
+    }
+
     pub fn with_scope(mut self, scope: impl AsRef<str>) -> Result<Self, String> {
         self.scope = validate_scope(scope.as_ref())?;
         Ok(self)
@@ -640,15 +681,7 @@ impl PostgresConfig {
     }
 
     pub fn with_ssl_root_cert(mut self, raw: impl AsRef<str>) -> Result<Self, String> {
-        let t = raw.as_ref().trim();
-        if t.is_empty() {
-            return Err("postgres sslrootcert must not be empty".into());
-        }
-        self.ssl_root_cert = if t.eq_ignore_ascii_case("system") {
-            None
-        } else {
-            Some(PathBuf::from(t))
-        };
+        self.ssl_root_cert = parse_ssl_root_cert(raw.as_ref())?;
         Ok(self)
     }
 
@@ -749,10 +782,34 @@ impl PostgresConfig {
 
     /// Resolves the effective configuration used for the dedicated `LISTEN` socket
     /// (`listen_direct_url` when configured, otherwise a 1-connection clone of `self`).
+    /// Inherits TLS/CA/channel-binding/timeout/keepalive/application-name settings from `self`
+    /// whenever `listen_direct_url` omits those query parameters (without forcing TLS onto a
+    /// Unix-socket listener or downgrading a TLS-required managed host).
     pub fn effective_listen_config(&self) -> Result<Self, String> {
         match self.listen_direct_url.as_deref() {
             Some(raw) => {
-                let mut c = Self::parse(raw)?;
+                let (mut c, keys) = Self::parse_with_explicit_keys(raw)?;
+                if !keys.contains("sslmode")
+                    && !c.is_unix_socket()
+                    && (!c.ssl_mode.requires_tls() || self.ssl_mode.requires_tls())
+                {
+                    c.ssl_mode = self.ssl_mode;
+                }
+                if !keys.contains("sslrootcert") {
+                    c.ssl_root_cert = self.ssl_root_cert.clone();
+                }
+                if !keys.contains("channel_binding") {
+                    c.channel_binding = self.channel_binding;
+                }
+                if !keys.contains("connect_timeout") {
+                    c.connect_timeout = self.connect_timeout;
+                }
+                if !keys.contains("keepalives_idle") {
+                    c.keepalive_idle = self.keepalive_idle;
+                }
+                if !keys.contains("application_name") {
+                    c.application_name = self.application_name.clone();
+                }
                 c.pg_schema = self.pg_schema.clone();
                 c.scope = self.scope.clone();
                 c.notify_channel = self.notify_channel.clone();
@@ -772,12 +829,21 @@ impl PostgresConfig {
 
     /// Canonical credential-free cache & anchor key identifying `(host, port, user, dbname, schema, scope)`.
     pub fn canonical_target_key(&self) -> String {
+        let user = self.user.as_deref().unwrap_or("");
+        let db = self.dbname.as_deref().unwrap_or("");
+        if self.is_unix_socket() {
+            return format!(
+                "postgres://{user}@:{}/{db}?host={}&schema={}&scope={}",
+                self.port,
+                percent_encode_component(&self.host),
+                self.pg_schema,
+                self.scope,
+            );
+        }
         format!(
-            "postgres://{}@{}:{}/{}?schema={}&scope={}",
-            self.user.as_deref().unwrap_or(""),
+            "postgres://{user}@{}:{}/{db}?schema={}&scope={}",
             format_host_for_url(&self.host),
             self.port,
-            self.dbname.as_deref().unwrap_or(""),
             self.pg_schema,
             self.scope,
         )
@@ -791,8 +857,18 @@ impl PostgresConfig {
             (None, Some(_)) => ":<redacted>@".to_string(),
             (None, None) => String::new(),
         };
-        let host = format_host_for_url(&self.host);
         let db = self.dbname.as_deref().unwrap_or("");
+        if self.is_unix_socket() {
+            return format!(
+                "postgres://{auth}:{}/{db}?host={}&sslmode={}&schema={}&scope={}",
+                self.port,
+                percent_encode_component(&self.host),
+                self.ssl_mode.as_str(),
+                self.pg_schema,
+                self.scope,
+            );
+        }
+        let host = format_host_for_url(&self.host);
         format!(
             "postgres://{auth}{host}:{}/{db}?sslmode={}&schema={}&scope={}",
             self.port,
@@ -820,6 +896,19 @@ fn format_host_for_url(host: &str) -> String {
     } else {
         host.to_string()
     }
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn parse_bool_param(name: &str, raw: &str) -> Result<bool, String> {
@@ -927,7 +1016,10 @@ fn parse_url_body(rest: &str) -> Result<RawDsnParts, String> {
                 continue;
             }
             let (k, v) = pair.split_once('=').ok_or_else(|| {
-                format!("postgres URL query parameter '{pair}' must have key=value form")
+                format!(
+                    "postgres URL query parameter '{}' must have key=value form",
+                    redact_uri_passwords_in_text(pair)
+                )
             })?;
             let key = percent_decode("query key", k)?.trim().to_ascii_lowercase();
             if key.is_empty() {
@@ -962,9 +1054,10 @@ fn parse_kv_dsn(raw: &str) -> Result<RawDsnParts, String> {
             i += 1;
         }
         if key.is_empty() || i >= bytes.len() || bytes[i] != b'=' {
-            return Err(format!(
-                "invalid postgres key-value DSN near '{key}' (expected key=value or postgres:// URL)"
-            ));
+            return Err(
+                "invalid postgres key-value DSN (expected key=value pairs or postgres:// URL)"
+                    .into(),
+            );
         }
         i += 1; // skip '='
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {

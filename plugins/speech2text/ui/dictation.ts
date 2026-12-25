@@ -43,7 +43,7 @@ export interface TextInputSurface {
   getValue(): string;
   setValue(next: string, cursorPos: number): void;
   getSelection(): { readonly start: number; readonly end: number };
-  focus(): void;
+  focus?(): void;
 }
 
 export interface SpeechRecognitionAlternativeLike {
@@ -787,7 +787,6 @@ export function createSpeech2TextController(opts: {
           if (text) {
             const sel = opts.surface.getSelection();
             applySplice(s, sel.start, sel.end, text);
-            opts.surface.focus();
           }
         })
         .catch(() => {

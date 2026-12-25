@@ -9,8 +9,10 @@ updated: 2026-12-23
 
 <!-- disableFinding(SNIPPET_EM_DASH) -->
 
-**Status:** Review — awaiting owner decisions (`OD-1`–`OD-5`) before
-implementation slices `K1`–`K6`. \
+**Status:** Active rollout — `OD-1(A)`–`OD-5(A)` adopted with uniform plugin
+ownership (every shortcut, including `workbench` and `views`, is owned by its
+declaring plugin; `K1` backend validator, discovery, G8 gate, and Settings
+schema landed; `K2`–`K3` frontend cutover and plugin migrations follow). \
 **Scope:** End-to-end keyboard navigation, command-driven manipulation,
 declarative plugin shortcut contributions (`[[ui.shortcuts]]`), and
 plugin-modular sparse user configuration overrides in `config.toml`, built
@@ -310,10 +312,10 @@ traversal, dismissal, and feedback:
 
 | Canonical Chord | Apple | Linux / Win | Command ID | `when` | Purpose |
 |---|---|---|---|---|---|
-| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `layout.switch_view` (`layout.switch_view_1..9` in Workbench) | `!focus.capture && !(focus.layer in ['modal', 'confirm'])` | Switch to 1-based Nth live `resolvedNav.pinned` view (`0 ms`, `preventDefault()`, preserves drafts, closes transient `?`/omnibox popup; no-ops when `N > pinned.length` or already active; rebind/unbind per slot via `layout.switch_view_N` or all via `layout.switch_view = ""`). |
-| `Mod+p` | `⌘P` | `Ctrl+P` | `omnibox.focus` | *(global, non-modal-inert)* | Plain focus of docked omnibox (clears untouched bare `?`, preserves prose draft & caret; unbind `""` to restore Print). |
-| `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | *(global, non-modal-inert)* | Open omnibox browse (`?` search/commands on empty draft; select-all when already focused with text). |
-| `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | *(global when feedback enabled)* | Silent secret-masked viewport capture & Feedback dialog. |
+| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `views.switch_slot_1..9` (plus unbound `views.switch_slot_10`; legacy `layout.switch_view*`) | `!focus.capture && !(focus.layer in ['modal', 'confirm'])` | Owned by `views`: switch to 1-based Nth live `resolvedNav.pinned` view (`0 ms`, `preventDefault()`, preserves drafts, closes transient `?`/omnibox popup; no-ops when `N > pinned.length` or already active; slot 10 defaults to `""` so `Mod+0` zoom reset stays sacred; rebind/unbind per slot in `[ui.shortcuts.plugins.views]` or all via `views.switch_slot = ""`). |
+| `Mod+p` | `⌘P` | `Ctrl+P` | `workbench.omnibox.input` (legacy `omnibox.focus`) | *(global, non-modal-inert)* | Owned by `workbench`: plain focus of docked omnibox (clears untouched bare `?`, preserves prose draft & caret; unbind `""` to restore Print). |
+| `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | *(global, non-modal-inert)* | Owned by `workbench`: open omnibox browse (`?` search/commands on empty draft; select-all when already focused with text). |
+| `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | *(global when feedback enabled)* | Owned by `workbench`: silent secret-masked viewport capture & Feedback dialog. |
 | `Mod+Period` | `⌘.` | `Ctrl+.` | `agent.stop_driving` | `agent.driving` | Immediately abort active agent UI-driving turn. |
 | `F6` / `Shift+F6` | `F6` / `⇧F6` | `F6` / `Shift+F6` | `focus.cycle_region` | *(global, non-modal-inert)* | Cycle focus forward/backward across topbar/nav, primary pane, split detail pane, and omnibox (and escape `<imp-frame>`). |
 | `Escape` | `⎋` | `Esc` | *(focus stack + step unwind)* | *(contextual)* | Strict one-step dismiss: active chord/hydra → topmost popover/omnibox popup → active dictation → confirm/modal/drawer → active inline edit/selection/filter → collapsible detail/thread pane → editable blur. |
@@ -447,14 +449,15 @@ Parsed in `ui/src/mvp_shortcuts.rs` (new in `K1`, backed by a pure validator in
 
 | Field | Type (Default) | Validation & Semantics |
 |---|---|---|
-| `command` | `string` *(required)* | Canonical command ID matching `^[a-z][a-z0-9_-]{0,62}(\.[a-z][a-z0-9_-]{0,62})+$` (`<= 128` bytes). `MUST` start with `<plugin>.` or `<plugin_snake>.` (except `workbench`, which also owns shell-standard `omnibox.*`, `ui.*`, `focus.*`, `layout.*`, `key.*`, `theme.*`, `agent.*`, `list.*`). |
-| `chord` | `string` *(required)* | Canonical `1..=4` space-separated strokes (`Mod+Ctrl+Alt+Shift+Meta+<Key>`). `MUST` be non-empty, `MUST NOT` match `SACRED_RAW` on any target platform, and `MUST NOT` be a bare single-stroke chord (unmodified or `Shift+<char>`) for a `door = "one-way"` command. To contribute multiple default chords for one command, declare multiple `[[ui.shortcuts]]` entries. |
+| `command` | `string` *(required)* | Canonical command ID matching `^[a-z][a-z0-9_-]{0,62}(\.[a-z][a-z0-9_-]{0,62})+$` (`<= 128` bytes, zero prototype segments). `MUST` start with `<plugin>.` or `<plugin_snake>.` uniformly across every plugin, including `workbench.*` and `views.*` (no unprefixed base exceptions). |
+| `chord` | `string` *(required)* | Canonical `1..=4` space-separated strokes (`Mod+Ctrl+Alt+Shift+Meta+<Key>`), or exact `""` to declare a default-unbound bindable command (whitespace-only strings are rejected). Non-empty chords `MUST NOT` match `SACRED_RAW` on any target platform and `MUST NOT` be a bare single-stroke chord (unmodified or `Shift+<char>`) for a `door = "one-way"` command. To contribute multiple default chords for one command, declare multiple `[[ui.shortcuts]]` entries. |
 | `when` | `string?` (`""`) | Optional `WhenExpr` validated at parse time against the closed `ContextKey` set (`focus.*`, `text.selected`, `pane.*`, `view.id`, `layout.tier`, `overlay.open`, `sync.offline`, `agent.driving`, `platform.mac`, `plugin.<own_plugin>.*`). **Auto-safety guard:** any bare or `Shift+<char>` single-key `chord` automatically intersects at compile time with `!focus.editable && !focus.capture && !overlay.open` so plugins can never accidentally break typing, IME, typeahead, or modals (see `OD-5` on `focus.activatable`). |
 | `args` | `table?` (`none`) | Optional static JSON/TOML object passed to `dispatcher.dispatch(command, args)`. Max nesting depth `4`, max serialized size `1,024` bytes, zero `__proto__`/`constructor`/`prototype` keys. |
 | `title` | `string?` (`none`) | Optional single-line display label (`1..=64` chars, no control chars) for which-key HUD & Settings before runtime `CommandSpec.title` mounts. |
 | `description` | `string?` (`none`) | Optional single-line description (`1..=160` chars, no control chars). |
 | `platform` | `"all" \| "mac" \| "other"` (`"all"`) | Restricts binding activation and platform conflict checks to macOS/iOS (`"mac"`), Linux/Windows/ChromeOS (`"other"`), or all platforms (`"all"`). |
-| `presets` | `string[]?` (all 4) | Optional subset of `["minimal", "standard", "vim", "emacs"]` in which this default activates (lets plugins ship `vim`-only extras without crowding `minimal`). |
+| `presets` | `string[]?` (all 4) | Optional non-empty, duplicate-free subset of `["minimal", "standard", "vim", "emacs"]` in which this default activates (lets plugins ship `vim`-only extras without crowding `minimal`). |
+| `door` | `"read" \| "two-way" \| "one-way"` (`none`) | Optional door classification (also accepts `two_way` / `one_way` aliases). Combined with any matching `[[ui.commands]]` entry using the strictest door so `E_BARE_ONE_WAY` cannot be downgraded. |
 
 <!-- mdformat on -->
 
@@ -495,15 +498,16 @@ with `0` default chords; users can bind any of them via config overrides (§5).
             `is_builtin && !cmd_overridden`) before external `plugin_roots`
             (`false`),
         3.  ascending lexical `plugin` name, then manifest declaration order.
-    -   **Pass 1 (vs. base):** Any non-`workbench` plugin binding whose expanded
-        chord collides with or prefix-shadows an active `base` binding in an
-        overlapping `when` scope (for the same preset & platform) is dropped
-        with warning `W_BASE_SHADOWED_BY_PLUGIN`.
-    -   **Pass 2 (plugin vs. plugin):** Walking the sorted plugin order, the
-        first claimant wins for any overlapping `(expanded_chord, when)` or
-        prefix-shadow; colliding later plugin bindings are dropped with
-        `[impromptu-ui] warning: plugin '<loser>' [[ui.shortcuts]] chord '<c>'
-        for '<cmd>' ignored (owned by '<winner>')` (`W_PLUGIN_COLLISION`).
+    -   **Uniform plugin-vs-plugin resolution:** Because every default shortcut
+        (including `workbench.*` and `views.*`) is declared by its owning
+        plugin, walking the sorted plugin order resolves all overlapping
+        `(expanded_chord, when)` and prefix-shadow collisions (for shared preset
+        and platform) in one pass. Default-unbound (`chord = ""`) entries never
+        collide and stay retained. The first claimant wins; colliding later
+        entries are dropped with `[impromptu-ui] warning: plugin '<loser>'
+        [[ui.shortcuts]] chord '<c>' for '<cmd>' ignored (owned by '<winner>')`
+        (`W_PLUGIN_COLLISION` cross-plugin, or `E_DUPLICATE_CHORD` /
+        `E_PREFIX_SHADOW` intra-plugin).
 4.  **Malformed manifest isolation vs. strict CI check:** Matching
     `specs/workbench.md` §7.5.4, runtime discovery isolates invalid
     `[[ui.shortcuts]]` entries to a `[impromptu-ui] warning:` without degrading
@@ -519,7 +523,8 @@ with `0` default chords; users can bind any of them via config overrides (§5).
 -   **Wire projection (`GET /api/mvp/plugins` & inline `#imp-mvp-plugins`):**
     `MvpPluginBundle` (`ui/src/asset_pack.rs`) carries validated,
     trust-filtered, collision-resolved `shortcuts: Vec<MvpPluginShortcutDecl>`
-    (camelCase on the wire, omitted when empty) and persists it inside
+    (camelCase on the wire, omitted when empty; `effectiveWhen` is emitted only
+    when `OD-5(A)` narrows the declared `when`) and persists it inside
     `snap:mvp_plugins` for zero-RTT cold offline boot.
 -   **Runtime command & context parity:**
     -   The scoped `pluginHost` passed to `registerWidgets(registry, host)` (and
@@ -559,9 +564,11 @@ with `0` default chords; users can bind any of them via config overrides (§5).
 
 User shortcut overrides live sparsely in the single user `config.toml` (never
 `~/.config/impromptu/ui/keymap.json` or `state_dir()/*.default.toml`), strictly
-modularized by owner: **one base section** plus **one dedicated table per
-plugin** so adding, disabling, uninstalling, or sharing a plugin's config never
-tangles with unrelated plugins.
+modularized by owner: **one global options section** (`[ui.shortcuts]`) plus
+**one dedicated table per plugin** (`[ui.shortcuts.plugins.<name>]`, including
+`workbench` and `views`, with no monolithic `[ui.shortcuts.base]` map) so
+adding, disabling, uninstalling, or sharing a plugin's config never tangles with
+unrelated plugins.
 
 Audit of `HEAD` uncovered a concrete Rust boundary that determines the exact
 parent TOML table path for per-plugin shortcut overrides:
@@ -588,8 +595,8 @@ contract** with two clean placement options for owner sign-off in `OD-1`:
 
 | Option | TOML Paths | `core/` & `imp/` Delta | Trade-off |
 |---|---|---|---|
-| **`OD-1(A)` (Recommended default)** | Base: `[ui.shortcuts]` (options) + `[ui.shortcuts.base]` (base chord overrides)<br>Per-plugin: `[ui.shortcuts.plugins.<name>]` | **`0 LOC` in `core/` and `imp/`.** | Strictly plugin-modular (`[ui.shortcuts.plugins.tasks]`, `[ui.shortcuts.plugins.swarm]`, ...), zero risk to `deny_unknown_fields` plugins or rollback binaries, keeps all UI shortcuts under `[ui.shortcuts.*]` (preserving `is_browser_only_ui_setting` fast path without restarting/reloading backend OOP plugin processes), and still mounts each plugin's shortcut section under `SettingOwner::plugin` in Settings! |
-| **`OD-1(B)` (Co-located under `[plugins.<name>]`)** | Base: `[ui.shortcuts]` + `[ui.shortcuts.base]`<br>Per-plugin: `[plugins.<name>.shortcuts]` | **1-line owner-approved edit** adding `"shortcuts"` to `PLUGIN_POLICY_KEYS` (`core/src/plugin/lifecycle.rs`) + carving it out from `is_plugin_host_policy_key` (`plugins/services/src/settings.rs`, keeping `shortcuts` preserved as a child section on parent-section reset in `settings_patch.rs`) + `is_browser_only_ui_setting` match on `plugins.*.shortcuts`. | Co-locates a plugin's shortcut overrides directly next to `[plugins.<name>]` settings in `config.toml`; requires explicit `IMPROMPTU_OWNER_APPROVED_CORE=1` sign-off and two-step rollback awareness (older binaries without `"shortcuts"` in `PLUGIN_POLICY_KEYS` would reject a `config.toml` containing `[plugins.<name>.shortcuts]`). |
+| **`OD-1(A)` (Adopted)** | Options: `[ui.shortcuts]` (`preset`, `chord_timeout_ms`)<br>Per-plugin: `[ui.shortcuts.plugins.<name>]` (uniform for all plugins, including `workbench` and `views`) | **`0 LOC` in `core/` and `imp/`.** | Strictly plugin-modular (`[ui.shortcuts.plugins.workbench]`, `[ui.shortcuts.plugins.views]`, `[ui.shortcuts.plugins.tasks]`, ...), zero risk to `deny_unknown_fields` plugins or rollback binaries, keeps all UI shortcuts under `[ui.shortcuts.*]` (preserving `is_browser_only_ui_setting` fast path without restarting/reloading backend OOP plugin processes), and mounts each plugin's override field under `SettingOwner::plugin` in Settings. |
+| **`OD-1(B)` (Not chosen)** | Options: `[ui.shortcuts]`<br>Per-plugin: `[plugins.<name>.shortcuts]` | **1-line owner-approved edit** adding `"shortcuts"` to `PLUGIN_POLICY_KEYS` (`core/src/plugin/lifecycle.rs`) + carving it out from `is_plugin_host_policy_key` (`plugins/services/src/settings.rs`, keeping `shortcuts` preserved as a child section on parent-section reset in `settings_patch.rs`) + `is_browser_only_ui_setting` match on `plugins.*.shortcuts`. | Co-locates a plugin's shortcut overrides directly next to `[plugins.<name>]` settings in `config.toml`; requires explicit `IMPROMPTU_OWNER_APPROVED_CORE=1` sign-off and two-step rollback awareness (older binaries without `"shortcuts"` in `PLUGIN_POLICY_KEYS` would reject a `config.toml` containing `[plugins.<name>.shortcuts]`). |
 
 <!-- mdformat on -->
 
@@ -617,8 +624,7 @@ annotate the 1:1 `OD-1(B)` table header equivalent.
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-**Override tables (`[ui.shortcuts.base]` and per-plugin
-`[ui.shortcuts.plugins.<name>]` / `[plugins.<name>.shortcuts]`):**
+**Per-plugin override tables (`[ui.shortcuts.plugins.<name>]`):**
 
 Each entry maps a canonical `<command_id>` to one of four value shapes:
 
@@ -632,7 +638,7 @@ Each entry maps a canonical `<command_id>` to one of four value shapes:
 2.  **Explicit unbind (command remains reachable via omnibox):**
 
     ```toml
-    "omnibox.focus" = ""     # restores native browser Print on Mod+p
+    "workbench.omnibox.input" = ""  # restores native browser Print on Mod+p
     "tasks.search" = ""      # unbinds '/' on Tasks; omnibox '?' still works
     ```
 3.  **Multi-binding (array of `1..=4` chords for one command):**
@@ -672,23 +678,28 @@ tables when no comments remain (`specs/workbench.md` §3.3).
 
 ### 5.3 Namespace & Ownership Isolation
 
--   **Per-plugin table (`<name>`):** Every key `MUST` match `<name>.*` (or
-    `<name_snake>.*`). Putting `"models.refresh"` or `"workbench.feedback.open"`
-    inside `tasks`'s shortcuts table fails closed with `E_NAMESPACE_VIOLATION`
-    (`400 E_SETTING_INVALID` on `PATCH /api/settings`).
--   **Base table (`[ui.shortcuts.base]`):** Every key `MUST` belong to a
-    shell/base namespace (`workbench.*`, `omnibox.*`, `ui.*`, `focus.*`,
-    `layout.*`, `key.*`, `theme.*`, `agent.*`, `list.*`) and `MUST NOT` target a
-    sibling plugin command (legacy `[ui.shortcuts.bindings]` entries targeting
-    plugin commands are handled only by the §9 migration shim). To avoid split
-    ownership, `workbench.*` lives solely in `[ui.shortcuts.base]`; a separate
-    `workbench` per-plugin shortcuts table is rejected with
-    `E_NAMESPACE_VIOLATION`.
--   **Settings schema ownership (`SettingOwner`):** Base `[ui.shortcuts]` and
-    `[ui.shortcuts.base]` carry `SettingOwner::core("ui.shortcuts")`. Each
-    discovered plugin's override table carries `SettingOwner::plugin(name, ...)`
-    so provenance, reset-section, and enable/disable lifecycle track the plugin
-    1:1.
+-   **Uniform per-plugin table (`[ui.shortcuts.plugins.<name>]`):** Every key
+    `MUST` match `<name>.*` (or `<name_snake>.*`), and any `plugin.*` context
+    key in `when` `MUST` match `plugin.<name>.*` (or `plugin.<name_snake>.*`).
+    Putting `"models.refresh"` or `"workbench.feedback.open"` inside `tasks`'s
+    shortcuts table fails closed with `E_NAMESPACE_VIOLATION` (`400
+    E_SETTING_INVALID` with `diagnostics[].detailCode` and `shortcut` on `PATCH
+    /api/settings`).
+-   **No monolithic base table:** Shell shortcuts live in
+    `[ui.shortcuts.plugins.workbench]` (`workbench.*`), and navigation view-slot
+    shortcuts live in `[ui.shortcuts.plugins.views]` (`views.switch_slot`,
+    `views.switch_slot_1..10`). Legacy unprefixed keys in
+    `[ui.shortcuts.{bindings,custom}]` are handled strictly by the §9
+    compatibility and migration shim.
+-   **Settings schema ownership (`SettingOwner`):** Global `[ui.shortcuts]`
+    options and the host-guarded `ui.shortcuts.plugins` container section carry
+    `SettingOwner::core(...)` (blocking third-party `x-section` hijacking). Each
+    discovered plugin's `ui.shortcuts.plugins.<name>` `record_map` field carries
+    `SettingOwner::plugin(name, ...)` so provenance, per-plugin reset, and
+    enable/disable lifecycle track the plugin 1:1. Disabled and uninstalled
+    tables are surfaced secret-scrubbed in `inactiveShortcutOverrides` (and
+    uninstalled tables also appear in `unmodeledSections`, permitting `unset`
+    cleanup while keeping `set` fail-closed with `E_SETTING_UNKNOWN`).
 
 ### 5.4 Plugin Lifecycle Modularity (Add, Disable, Uninstall, Re-Enable)
 
@@ -720,7 +731,7 @@ tables when no comments remain (`specs/workbench.md` §3.3).
 | `E_INVALID_WHEN` | Error | Malformed `WhenExpr`, unknown `ContextKey`, or depth `> 32`. | `400 E_SETTING_INVALID`, `0` writes. | Skip offending binding, emit diagnostic banner. |
 | `E_SACRED_SHORTCUT` | Error | Stroke-1 matches platform `SACRED_RAW` or unguarded editable `UNDO_KEYS`. | `400 E_SETTING_INVALID`, `0` writes (names platform & chord). | Reject binding in all layers (`base`, `plugin`, `user`). |
 | `E_BARE_ONE_WAY` | Error | Bare single-stroke chord (unmodified or `Shift+<char>`) bound to a `door: 'one-way'` command. | `400 E_SETTING_INVALID`, `0` writes (suggests adding `Mod+` or 2-stroke chord). | Reject binding at compile & dispatch time (`ui/core/key.ts`). |
-| `E_NAMESPACE_VIOLATION` | Error | Command ID outside owning plugin's `<plugin>.*` (or non-base key in base table, or `workbench` per-plugin table). | `400 E_SETTING_INVALID`, `0` writes. | Ignore offending entry with loud diagnostic; never mutates sibling plugin. |
+| `E_NAMESPACE_VIOLATION` | Error | Command ID outside owning plugin's `<plugin>.*` / `<plugin_snake>.*`, or `when` referencing another plugin's `plugin.<other>.*` context key. | `400 E_SETTING_INVALID`, `0` writes. | Ignore offending entry with loud diagnostic; never mutates sibling plugin. |
 | `E_DUPLICATE_CHORD` | Error | Two **same-layer** active user bindings (within base, within one plugin, or across two enabled plugins' user tables) claim the same expanded chord with overlapping `WhenExpr`. | `400 E_SETTING_INVALID`, `0` writes (identifies both command IDs & conflicting scope, offers swap/rebind in UI). | Deterministic winner (`base` > lexical plugin name > key order); loser skipped with Settings error banner. |
 | `E_PREFIX_SHADOW` | Error | One active binding's chord is a strict prefix of another unmuted active binding's chord in an overlapping `WhenExpr` (e.g., `Mod+k` leaf vs. `Mod+k Mod+s` sequence). | `400 E_SETTING_INVALID`, `0` writes (names conflicting chords; UI offers atomic unbind of conflicting bindings or narrowing `when`). | Matching `ui/core/key.ts` `compile()`, never silently drops a whole leader subtree: skips the later/unmuted shadowing entry (`base` > lexical plugin name > key order within `user`) with a Settings error banner and one-click `[Unbind conflicting]`. |
 | `W_USER_SHADOWED_DEFAULT` | Info / Warn | User binding shadows a lower-layer `base` or `plugin` default for a different command in an overlapping `when` scope (`OD-3`). | Allowed (`200 OK`); response includes `warnings[]` noting which default was displaced (still reachable in omnibox). | Active user binding wins; displaced default shown as `shadowedBy` in `inspectKey()` & Settings. |
@@ -940,13 +951,13 @@ and two overlapping maps (`bindings` and `custom`), plus
 
 | Legacy Key at `HEAD` | Disposition | Migration Behavior |
 |---|---|---|
-| `toggle_omni` / `focus_omni` | **Migrate & delete** | On read (if explicitly set in user `config.toml` and not already in `[ui.shortcuts.base]`), map to `[ui.shortcuts.base]."workbench.omnibox.focus"` with `W_LEGACY_KEY`. |
-| `toggle_feedback` / `open_feedback` | **Migrate & delete** | Map to `[ui.shortcuts.base]."workbench.feedback.open"` with `W_LEGACY_KEY`. |
-| `open_settings` | **Migrate & delete** | If explicitly customized by user (non-default), map to `[ui.shortcuts.base]."workbench.view.settings"` with `W_LEGACY_KEY`; untouched default is dropped cleanly. |
-| `refresh` | **Migrate & delete** | If explicitly customized by user to a non-default, non-sacred chord, map to `[ui.shortcuts.base]."workbench.refresh"` with `W_LEGACY_KEY`; untouched `Mod+Shift+r` default (sacred) is dropped cleanly. |
-| `toggle_aux`, `focus_tmux_cmd`, `next_window`, `prev_window`, `dismiss` | **Delete** | Retired legacy tmux/multi-window defaults (never bound in v2 Workbench); ignored with `W_LEGACY_KEY` if explicitly present in old user `config.toml` and stripped on next shortcut save. |
-| `[ui.shortcuts.bindings]` & `[ui.shortcuts.custom]` | **Migrate & delete** | Entries partitioned by command namespace: base namespaces → `[ui.shortcuts.base]`, `<plugin>.*` → per-plugin override table (`[ui.shortcuts.plugins.<plugin>]` / `[plugins.<plugin>.shortcuts]`); `bindings` wins over `custom` if both exist for the same ID. |
-| `[ui.commands.<id>].shortcut` | **Deprecate & subtract** | Warn `W_LEGACY_KEY`; fold into `[ui.shortcuts.base]` or matching plugin table if non-colliding, then remove from `ui/src/shortcuts.rs` once legacy callers finish migrating. (`CommandDescriptor.shortcut` in `core/src/plugin/protocol.rs` stays untouched for `0 LOC` in `core/`; `ui/src/plugins.rs` treats `[[ui.shortcuts]]` as canonical.) |
+| `toggle_omni` / `focus_omni` | **Migrate & delete** | On read (if explicitly customized in user `config.toml` and not already in `[ui.shortcuts.plugins.workbench]`), map to `[ui.shortcuts.plugins.workbench]."workbench.omnibox.focus"` with `W_LEGACY_KEY`. |
+| `toggle_feedback` / `open_feedback` | **Migrate & delete** | Map to `[ui.shortcuts.plugins.workbench]."workbench.feedback.open"` with `W_LEGACY_KEY`. |
+| `open_settings` | **Migrate & delete** | If explicitly customized by user (non-default), map to `[ui.shortcuts.plugins.workbench]."workbench.view.settings"` with `W_LEGACY_KEY`; untouched default is dropped cleanly. |
+| `refresh` | **Migrate & delete** | If explicitly customized by user to a non-default, non-sacred chord, map to `[ui.shortcuts.plugins.workbench]."workbench.refresh"` with `W_LEGACY_KEY`; untouched `Mod+Shift+r` default (sacred) is dropped cleanly. |
+| `toggle_aux`, `focus_tmux_cmd`, `next_window`, `prev_window`, `dismiss` | **Delete** | Retired legacy tmux/multi-window defaults (never bound in v2 Workbench); ignored with `W_LEGACY_KEY` if explicitly present in old user `config.toml` and stripped on migration. |
+| `[ui.shortcuts.bindings]` & `[ui.shortcuts.custom]` | **Migrate & delete** | Entries partitioned by owning plugin: `layout.switch_view` / `layout.switch_view_<N>` ↔ `[ui.shortcuts.plugins.views]."views.switch_slot[_<N>]"`, `omnibox.focus` ↔ `[ui.shortcuts.plugins.workbench]."workbench.omnibox.input"`, `ui.open_settings` → `workbench.view.settings`, `ui.report_issue` → `workbench.feedback.open`, `key.show_help` ↔ `workbench.shortcuts.help`, other legacy shell namespaces (`omnibox`, `ui`, `focus`, `layout`, `key`, `theme`, `agent`, `list`) → `workbench.<cmd>`, `workbench.*` ↔ `workbench`, and `<plugin>.*` ↔ `[ui.shortcuts.plugins.<plugin>]`; `bindings` wins over `custom` if both exist for the same ID. |
+| `[ui.commands.<id>].shortcut` | **Deprecate & subtract** | Warn `W_LEGACY_KEY`; fold into the matching `[ui.shortcuts.plugins.<plugin>]` table if non-colliding, then remove from `ui/src/shortcuts.rs` once legacy callers finish migrating. (`CommandDescriptor.shortcut` in `core/src/plugin/protocol.rs` stays untouched for `0 LOC` in `core/`; `ui/src/plugins.rs` treats `[[ui.shortcuts]]` as canonical.) |
 | `~/.config/impromptu/ui/keymap.json` (prose in `ui/SPEC.md`) | **Delete doc reference** | Zero code ever implemented it; `config.toml` is the sole user config file. |
 
 <!-- mdformat on -->
@@ -982,16 +993,19 @@ preset = "minimal"
 chord_timeout_ms = 1500
 single_key_prefixes = true
 
-[ui.shortcuts.base]
-"omnibox.focus" = "Mod+p"                   # plain focus; "" restores Print
+[ui.shortcuts.plugins.workbench]
+"workbench.omnibox.input" = "Mod+p"         # plain focus; "" restores Print
 "workbench.omnibox.focus" = "Mod+Shift+p"   # '?' browse / select-all
 "workbench.feedback.open" = "Mod+Shift+f"   # masked screenshot & Feedback
-"layout.switch_view_1" = "Mod+1"            # .. layout.switch_view_9 = "Mod+9"
-"agent.stop_driving" = { chord = "Mod+Period", when = "agent.driving" }
-"focus.cycle_region" = [
+"workbench.agent.stop_driving" = { chord = "Mod+.", when = "agent.driving" }
+"workbench.focus.cycle_region" = [
   { chord = "F6", args = { dir = 1 } },
   { chord = "Shift+F6", args = { dir = -1 } },
 ]
+
+[ui.shortcuts.plugins.views]
+"views.switch_slot_1" = "Mod+1"             # .. views.switch_slot_9 = "Mod+9"
+"views.switch_slot_10" = ""                 # unbound; keeps Mod+0 zoom reset
 ```
 
 ### 10.2 First-Party Plugin (`plugins/tasks/plugin.toml`)
@@ -1104,14 +1118,14 @@ title = "Pin active note"
 # preset = "minimal" omitted because it equals the default.
 chord_timeout_ms = 2000
 
-[ui.shortcuts.base]
+[ui.shortcuts.plugins.workbench]
 # Restore native Print on Mod+p (omnibox stays reachable via Mod+Shift+p):
-"omnibox.focus" = ""
+"workbench.omnibox.input" = ""
 # Multi-binding for omnibox browse (Firefox private-window friendly):
 "workbench.omnibox.focus" = ["Mod+Shift+p", "Mod+k Mod+k"]
-# Bind default-unbound base commands without opting into full `standard`:
+# Bind default-unbound workbench commands without opting into full `standard`:
 "workbench.view.settings" = "Mod+,"
-"key.show_help" = "?"
+"workbench.shortcuts.help" = "?"
 
 [ui.shortcuts.plugins.tasks]
 # Rebind Tasks defaults (inheriting view/pane `when`) & add a 2-stroke jump:
@@ -1153,7 +1167,7 @@ open_settings = "Alt+s"
 ```toml
 # AFTER (canonical sparse config.toml after one-shot migration;
 # preset = "minimal" and retired toggle_aux are pruned):
-[ui.shortcuts.base]
+[ui.shortcuts.plugins.workbench]
 "workbench.omnibox.focus" = "Mod+Shift+o"
 "workbench.view.settings" = "Alt+s"
 "workbench.feedback.open" = ""
@@ -1179,7 +1193,7 @@ disjoint file slices:
 
 | Slice | Single-Concern Scope | Mandatory Verification Oracle |
 |---|---|---|
-| **`K1`** | **Shared Pure Shortcut Validator, `[[ui.shortcuts]]` Discovery & Legacy Subtraction (`plugins/services/`, `ui/src/`):** Add pure chord + `WhenExpr` + namespace validator (`plugins/services/src/shortcuts.rs`) with shared Rust/TS golden parity fixture; parse/validate/trust-filter/collision-resolve `[[ui.shortcuts]]` in `ui/src/mvp_shortcuts.rs` + `ui/src/asset_pack.rs` (`GET /api/mvp/plugins` & `#imp-mvp-plugins`); register `[ui.shortcuts.base]` + per-plugin shortcut override tables in `SettingsCatalog` (`ui/src/api_settings.rs`) with `is_browser_only_ui_setting`, inert disabled/uninstalled preservation, and §9 one-shot legacy read-migration. *(If `OD-1(B)` is approved, include the 1-line `PLUGIN_POLICY_KEYS` update first.)* | Rust unit + integration tests: valid/invalid chords & `WhenExpr`, `E_SACRED_SHORTCUT`/`E_BARE_ONE_WAY`/`E_NAMESPACE_VIOLATION`/`E_DUPLICATE_CHORD`/`E_PREFIX_SHADOW`, deterministic `workbench` > 1P > lexical collision order, `Ring2`/`Ring3b` trust gating, disabled/uninstalled plugin inert preservation, atomic swap `PATCH /api/settings`, legacy migration round-trip, and `0` regression on `settings_api_test.rs`. |
+| **`K1`** | **Shared Pure Shortcut Validator, `[[ui.shortcuts]]` Discovery, G8 & Settings Schema (`plugins/services/`, `ui/src/`):** Pure chord + `WhenExpr` + namespace validator (`plugins/services/src/shortcuts.rs` + `shortcuts/{manifest,overrides}.rs`) with shared Rust/TS golden parity fixture (`plugins/services/tests/shortcuts_golden.json`, `ui/tests/shortcuts_parity.test.ts`) and G8 manifest validation (`check_g8_ui_manifests`); parse/validate/trust-filter/collision-resolve `[[ui.shortcuts]]` in `ui/src/mvp_shortcuts.rs` + `ui/src/asset_pack.rs` (`GET /api/mvp/plugins` & `#imp-mvp-plugins`); register `[ui.shortcuts]` (`preset`, `chord_timeout_ms`) and uniform per-plugin `[ui.shortcuts.plugins.<plugin>]` override tables in `SettingsCatalog` (`SettingOwner::plugin`, `is_browser_only_ui_setting`), inert disabled/uninstalled preservation, and §9 lossless legacy read/patch compatibility + `legacy_shortcut_migration_ops`. | Rust unit + integration tests: valid/invalid chords & `WhenExpr`, `E_SACRED_SHORTCUT`/`E_BARE_ONE_WAY`/`E_NAMESPACE_VIOLATION`/`E_DUPLICATE_CHORD`/`E_PREFIX_SHADOW`, deterministic `workbench` > 1P > lexical collision order, `Ring2`/`Ring3b` trust gating, disabled/uninstalled plugin inert preservation, atomic swap `PATCH /api/settings`, legacy migration round-trip, and `0` regression on `settings_api_test.rs`. |
 | **`K2`** | **Unified Shell Keymap Engine, Omnibox Context Handoff, Which-Key HUD & Frame Bridge (`ui/core/`, `ui/components/omnibox.ts`, `plugins/workbench/ui/`, `ui/src/frame.rs`):** Wire 3-layer resolver (`base` < `plugin` < `user`) into `plugins/workbench/ui/shell.ts` with `lastFocusedTarget` responder-chain handoff for omnibox listing/dispatch & focus return (§3.4); mount `<imp-popover chordSource={keyEngine}>` HUD; implement `key.show_help` dialog; populate `pane.kind`/`pane.zoomed`/`layout.tier`/`sync.offline`/`agent.driving` context keys and wire `standard`/`vim`/`emacs` base commands; unify `<imp-frame>` `imp-frame-chord` (delete `imp-frame-key` drift) and platform-gate `ui/src/frame.rs`; keep offline `snap:mvp_plugins` + `snap:settings` parity. | Unit + CDP tests: 3-layer precedence (`user` overrides `base` & `plugin`; `plugin` adds without shadowing `base`), `""` unbind preserving omnibox reachability, omnibox pane-scoped command dispatch + focus restore, which-key HUD `220 ms` / `0 ms` non-focus-stealing appearance, `key.show_help` live updates, platform-safe `<imp-frame>` chord forwarding (macOS `Ctrl+p` unblocked), WCAG 2.1.4/2.2.1 toggles, and `invariants*.test.ts` green. |
 | **`K3`** | **First-Party `[[ui.shortcuts]]` Cutover & Press-to-Record Settings UI (`plugins/{tasks,workbench,swarm,models,speech2text}/`, `plugins/workbench/ui/settings.ts`):** Declare `plugins/tasks/plugin.toml` `[[ui.shortcuts]]` and delete `tasks_board.ts`'s private `KeyEngine`; ship the grouped `Keyboard Shortcuts` Settings UI with press-to-record (`data-focus-capture`), `validateOnly` live conflict preview, atomic `[Swap]`, `[Unbind]`, `[Reset]`, collapsed inactive-plugin overrides, and cross-tab SSE hot-reload; hide `<imp-kbd>` on coarse touch while supporting attached hardware keyboards. | Unit + CDP tests: rebind/unbind/reset `tasks.cursor.next` live without reload; disable/re-enable `tasks` preserving user overrides inertly; press-to-record rejects `Mod+w` (`E_SACRED_SHORTCUT`) and offers atomic swap on duplicate; mobile coarse viewport hides `<imp-kbd>` while hardware `keydown` fires bindings. |
 | **`K4`** | **Keyboard-Complete Chat, Threads, Channels & Approvals (`plugins/swarm/ui/`, `plugins/workbench/ui/approvals.ts`):** Expose omnibox-first + optional view-scoped commands for active feed message reply/react/inspect/copy, feed ↔ open-thread pane focus switch, channel switching via omnibox, and keyboard-accessible pending approval focus/resolution (`workbench.approvals.focus` / confirm-gated actions). | Pointer-free CDP walkthroughs: navigate Chat feed, open thread, reply, react, close thread restoring row focus, switch channel via omnibox, and resolve an approval card with zero pointer events. |
@@ -1223,10 +1237,7 @@ checklist in review before landing:
 
 ### 12.1 Explicit Non-Goals
 
--   **No production Rust or TypeScript implementation in this card** — spec
-    only; `K1`–`K6` execute after owner sign-off on `OD-1`–`OD-5`.
--   **Zero `core/` or `imp/` changes** (unless owner explicitly approves
-    `OD-1(B)`'s 1-line `PLUGIN_POLICY_KEYS` update).
+-   **Zero `core/` or `imp/` changes** (under adopted `OD-1(A)`).
 -   **No CLI/TUI (`imp` REPL) keymap unification** — terminal Emacs/Vi editing
     remains isolated inside `imp/src/repl/`.
 -   **No OS-global hotkeys** outside active browser/WebView focus and no
@@ -1234,7 +1245,7 @@ checklist in review before landing:
 -   **No separate `~/.config/impromptu/ui/keymap.json` file** — user
     `config.toml` is the single source of truth.
 
-### 12.2 Open Decisions for Owner Review (`OD-1`–`OD-5`)
+### 12.2 Design Decisions (`OD-1`–`OD-5` — All `(A)` Adopted)
 
 <!-- disableFinding(LINE_OVER_80) -->
 

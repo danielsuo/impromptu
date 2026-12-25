@@ -1280,7 +1280,7 @@ async fn run_sse_loop(
                     }
                     let chg = json!({
                         "store_id": c.active_store_id,
-                        "store_path": next.store_path.display().to_string(),
+                        "store_path": impromptu_store::redact_store_path(&next.store_path),
                         "store_uid": meta.store_uid,
                         "schema_version": meta.schema_version,
                         "seq": meta.head_seq,

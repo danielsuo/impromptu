@@ -83,7 +83,8 @@ pub(crate) fn mount_configured_stores(
 }
 
 fn derive_store_id(path: &Path, mounted: &[MountedStore]) -> String {
-    let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("store");
+    let safe = impromptu_store::redact_store_path(path);
+    let raw_stem = Path::new(&safe).file_stem().and_then(|s| s.to_str()).unwrap_or("store");
     let mut base: String = raw_stem
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '-' })
@@ -147,7 +148,7 @@ pub(crate) fn mounted_stores_json(mounted: &[MountedStore], active_id: &str) -> 
         .map(|m| {
             json!({
                 "store_id": m.store_id,
-                "path": m.store_path.display().to_string(),
+                "path": impromptu_store::redact_store_path(&m.store_path),
                 "active": m.store_id == active_id,
                 "primary": m.is_primary,
             })
@@ -396,7 +397,7 @@ fn collect_federated_state_with_catalog(
     )?;
     let mut avail: BTreeSet<String> = cat.available_stores.iter().cloned().collect();
     for m in all_mounted {
-        avail.insert(m.store_path.display().to_string());
+        avail.insert(impromptu_store::redact_store_path(&m.store_path));
     }
     let store_ids: Vec<&str> = selected.iter().map(|m| m.store_id.as_str()).collect();
     let mut disabled_set = BTreeSet::new();
@@ -418,7 +419,7 @@ fn collect_federated_state_with_catalog(
     );
     let user_name = crate::resolve_human_user(cfg);
     let mut out = json!({
-        "store_path": active.store_path.display().to_string(),
+        "store_path": impromptu_store::redact_store_path(&active.store_path),
         "active_store_id": active.store_id,
         "stores": store_ids,
         "mounted_stores": mounted_stores_json(all_mounted, &active.store_id),

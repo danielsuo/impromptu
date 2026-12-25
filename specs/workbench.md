@@ -551,6 +551,7 @@ export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
 export interface ChromeIndicator {
   readonly tone: 'neutral' | 'accent' | 'ok' | 'warn' | 'danger';
   readonly glyph?: 'dot' | 'triangle' | 'ring'; // filled ● (danger), ▲ (warn), ◌ (stale/ring) — CVD-safe shape redundancy
+  readonly gauge?: number | null;               // optional 0..100 radial [data-imp-dial] % (null -> —); replaces static icon & suppresses primary count badge
   readonly sprite?: () => SVGSVGElement;        // optional 18x18 token-styled animated SVG (used by swarm.agents_pet cat glyph)
   readonly tooltip: string;                     // concise hover/focus readout, e.g. 'Quota · warning (18% left)' or 'Agents · 6 working'
   readonly ariaLabel: string;                   // complete screen-reader readout (mandatory — all chrome slots are icon-only)

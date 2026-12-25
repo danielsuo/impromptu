@@ -83,6 +83,10 @@ path = "tests/plugin_setup_test.rs"
 name = "blobs_thumbnail_test"
 path = "tests/blobs_thumbnail_test.rs"
 
+[[test]]
+name = "shortcuts_test"
+path = "tests/shortcuts_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 base64.workspace = true

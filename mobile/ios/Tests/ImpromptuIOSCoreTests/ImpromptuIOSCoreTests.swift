@@ -378,6 +378,115 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertThrowsError(try ImpromptuURI.parse("impromptu://exec?cmd=ls"))
     }
 
+    func testTailscaleClassificationAndUnifiedWebPairingURI() throws {
+        // Tailscale IPv6 ULA (fd7a:115c:a1e0::/48), CGNAT, and *.ts.net / *.beta.tailscale.net.
+        let bareUla = try NormalizedServerURL.parse("fd7a:115c:a1e0::1")
+        XCTAssertEqual(bareUla.baseURLString, "https://[fd7a:115c:a1e0::1]")
+        XCTAssertTrue(bareUla.isTailscaleCGNAT)
+        XCTAssertFalse(bareUla.isLocalNetworkHost)
+
+        let fullUla = try NormalizedServerURL.parse("[FD7A:115C:A1E0:AB12:4843:CD96:6258:B240]:8443")
+        XCTAssertTrue(fullUla.isTailscaleCGNAT)
+        XCTAssertFalse(fullUla.isLocalNetworkHost)
+
+        let expandedUla = try NormalizedServerURL.parse("https://[fd7a:115c:a1e0:0000:0000:0000:0000:0001]")
+        XCTAssertTrue(expandedUla.isTailscaleCGNAT)
+        XCTAssertFalse(expandedUla.isLocalNetworkHost)
+
+        let betaDns = try NormalizedServerURL.parse("Box.Example.Beta.Tailscale.NET.")
+        XCTAssertTrue(betaDns.isTailscaleDNS)
+        XCTAssertFalse(betaDns.isLocalNetworkHost)
+
+        let tsDnsDot = try NormalizedServerURL.parse("BOX.Tail1234.TS.NET.")
+        XCTAssertTrue(tsDnsDot.isTailscaleDNS)
+
+        for nonTs in ["https://ts.net", "https://notts.net", "https://evil-ts.net", "https://beta.tailscale.net", "https://evil-beta.tailscale.net"] {
+            let parsed = try NormalizedServerURL.parse(nonTs)
+            XCTAssertFalse(parsed.isTailscaleDNS, nonTs)
+            XCTAssertFalse(parsed.isTailscaleCGNAT, nonTs)
+        }
+
+        for badHttp in [
+            "http://100.64.0.1:7700",
+            "http://[::ffff:100.64.0.1]:7700",
+            "http://fd7a:115c:a1e0::1",
+            "http://[fd7a:115c:a1e0::1]:7700",
+            "http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]:7700",
+            "http://box.tail1234.ts.net",
+            "http://BOX.TAIL1234.TS.NET.",
+            "http://box.example.beta.tailscale.net",
+            "http://box.example.beta.tailscale.net.",
+        ] {
+            XCTAssertThrowsError(try NormalizedServerURL.parse(badHttp), badHttp) { err in
+                XCTAssertEqual(err as? URLValidationError, .cleartextForbidden(isTailscale: true), badHttp)
+            }
+        }
+
+        // Non-Tailscale ULA, link-local, and RFC 1918 IPv4-mapped remain local LAN.
+        for lanHttp in [
+            "http://[fd7a:115c:a1e1::1]:7700",
+            "http://[fd00::1]:7700",
+            "http://[fe80::1]:7700",
+            "http://[::ffff:192.168.1.10]:7700",
+        ] {
+            let parsed = try NormalizedServerURL.parse(lanHttp)
+            XCTAssertTrue(parsed.isLocalNetworkHost, lanHttp)
+            XCTAssertFalse(parsed.isTailscaleCGNAT, lanHttp)
+        }
+        XCTAssertThrowsError(try NormalizedServerURL.parse("http://[::ffff:93.184.216.34]:7700")) { err in
+            XCTAssertEqual(err as? URLValidationError, .cleartextForbidden(isTailscale: false))
+        }
+
+        // Unified https://<host>[:port][<base_path>]/pair#code=<secret> (http:// loopback only).
+        let secret = "Zx9_Qw8-Er7Ty6Ui5Op4As"
+        let validWeb: [(String, String, String)] = [
+            ("https://box.tail1234.ts.net/pair#code=\(secret)", "https://box.tail1234.ts.net", secret),
+            ("https://box.tail1234.ts.net/pair/#code=\(secret)", "https://box.tail1234.ts.net", secret),
+            ("https://box.tail1234.ts.net/imp/pair#code=\(secret)", "https://box.tail1234.ts.net/imp", secret),
+            ("https://box.tail1234.ts.net:8443/pair#code=\(secret)", "https://box.tail1234.ts.net:8443", secret),
+            ("https://box.tail1234.ts.net/pair#code=k7m4p9q2", "https://box.tail1234.ts.net", "K7M4-P9Q2"),
+            ("http://127.0.0.1:7700/pair#code=\(secret)", "http://127.0.0.1:7700", secret),
+            ("http://localhost:7700/imp/pair#code=\(secret)", "http://localhost:7700/imp", secret),
+            ("http://[::1]:7700/pair#code=\(secret)", "http://[::1]:7700", secret),
+        ]
+        for (uri, expectedBase, expectedCode) in validWeb {
+            guard case let .pair(rawURI, serverURL, code, iid) = try ImpromptuURI.parse(uri) else {
+                return XCTFail("Expected pair URI for \(expectedBase)")
+            }
+            XCTAssertEqual(rawURI, uri)
+            XCTAssertEqual(serverURL.baseURLString, expectedBase)
+            XCTAssertEqual(code, expectedCode)
+            XCTAssertNil(iid)
+        }
+
+        let invalidWeb = [
+            "https://box.tail1234.ts.net/pair?code=\(secret)",
+            "https://box.tail1234.ts.net/pair?foo=1#code=\(secret)",
+            "http://box.tail1234.ts.net/pair#code=\(secret)",
+            "http://[fd7a:115c:a1e0::1]:7700/pair#code=\(secret)",
+            "http://192.168.1.9:7700/pair#code=\(secret)",
+            "https://alice:hunter2@box.tail1234.ts.net/pair#code=\(secret)",
+            "https://@box.tail1234.ts.net/pair#code=\(secret)",
+            "https://box.tail1234.ts.net/pair",
+            "https://box.tail1234.ts.net/pair#code=",
+            "https://box.tail1234.ts.net/pair#code=\(secret)&extra=1",
+            "https://box.tail1234.ts.net/pair#code=\(secret)#dup",
+            "https://box.tail1234.ts.net/pair#code=short",
+            "https://box.tail1234.ts.net/pair#code=K7M4-P9QU",
+            "https://box.tail1234.ts.net/notpair#code=\(secret)",
+            "https://box.tail1234.ts.net/imp/../pair#code=\(secret)",
+            "https://box.tail1234.ts.net/pair//#code=\(secret)",
+            "https://box.tail1234.ts.net/pair#\(secret)",
+        ]
+        for bad in invalidWeb {
+            XCTAssertThrowsError(try ImpromptuURI.parse(bad)) { err in
+                let desc = String(describing: err)
+                XCTAssertFalse(desc.contains(secret), "secret leaked in error")
+                XCTAssertFalse(desc.contains("hunter2"), "password leaked in error")
+            }
+        }
+    }
+
     // MARK: - InstanceRegistry v1 & Missing-Keychain Restore
 
     func testRegistryRoundTripExplicitNullsAndMissingKeychainRestore() async throws {

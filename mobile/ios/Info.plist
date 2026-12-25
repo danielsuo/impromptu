@@ -56,6 +56,8 @@
   <string>Impromptu connects to self-hosted Impromptu servers that you add on your local network.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Impromptu uses the microphone only when you start voice input or record a video attachment on a paired server.</string>
+  <key>NSSupportsLiveActivities</key>
+  <true/>
   <key>UIApplicationSceneManifest</key>
   <dict>
     <key>UIApplicationSupportsMultipleScenes</key>

@@ -19,6 +19,7 @@ use crate::driver::{
 use crate::schema::quote_ident;
 use async_trait::async_trait;
 use impromptu_core::lock_or_recover;
+use impromptu_store::redact_uri_passwords_in_text;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -471,10 +472,15 @@ pub fn build_pg_client_config(cfg: &PostgresConfig) -> PgClientConfig {
     }
     pg.application_name(&cfg.application_name);
     pg.connect_timeout(cfg.connect_timeout);
-    pg.keepalives(true);
-    pg.keepalives_idle(cfg.keepalive_idle);
+    if cfg.is_unix_socket() || cfg.keepalive_idle.is_zero() {
+        pg.keepalives(false);
+    } else {
+        pg.keepalives(true);
+        pg.keepalives_idle(cfg.keepalive_idle);
+    }
     pg.ssl_mode(match cfg.ssl_mode {
         SslMode::Disable => PgSslMode::Disable,
+        SslMode::Prefer if cfg.is_unix_socket() => PgSslMode::Disable,
         SslMode::Prefer => PgSslMode::Prefer,
         SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => PgSslMode::Require,
     });
@@ -488,6 +494,16 @@ pub fn build_pg_client_config(cfg: &PostgresConfig) -> PgClientConfig {
 
 fn build_tls_connector(cfg: &PostgresConfig) -> Result<Option<MakeRustlsConnect>, String> {
     if cfg.ssl_mode == SslMode::Disable {
+        return Ok(None);
+    }
+    if cfg.is_unix_socket() {
+        if cfg.ssl_mode.requires_tls() {
+            return Err(format!(
+                "postgres Unix socket '{}' does not support TLS (sslmode={}); use sslmode=disable or a TCP host",
+                cfg.host,
+                cfg.ssl_mode.as_str()
+            ));
+        }
         return Ok(None);
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -586,7 +602,9 @@ async fn connect_listener(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            let _ = tx.send(Err(PgError::ConnectionClosed(e.to_string()))).await;
+                            let _ = tx
+                                .send(Err(PgError::ConnectionClosed(format_pg_err(&e))))
+                                .await;
                             return;
                         }
                     }
@@ -610,7 +628,9 @@ async fn connect_listener(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            let _ = tx.send(Err(PgError::ConnectionClosed(e.to_string()))).await;
+                            let _ = tx
+                                .send(Err(PgError::ConnectionClosed(format_pg_err(&e))))
+                                .await;
                             return;
                         }
                     }
@@ -710,7 +730,7 @@ fn format_pg_err(err: &tokio_postgres::Error) -> String {
         }
         cur = src.source();
     }
-    out
+    redact_uri_passwords_in_text(&out)
 }
 
 fn map_pg_err(err: tokio_postgres::Error) -> PgError {

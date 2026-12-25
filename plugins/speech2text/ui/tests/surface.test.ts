@@ -103,7 +103,7 @@ class FakeTarget {
       ctrlKey: false,
       altKey: false,
       preventDefault() { ev['defaultPrevented'] = true; },
-      stopPropagation() {},
+      stopPropagation() { ev['stoppedPropagation'] = true; },
       stopImmediatePropagation() { stopped = true; },
       ...init,
     };
@@ -143,6 +143,7 @@ class FakeEl extends FakeTarget {
   selectionStart: number | null = 0;
   selectionEnd: number | null = 0;
   focusCalls = 0;
+  blurCalls = 0;
 
   constructor(tag: string, doc: FakeDoc) {
     super();
@@ -241,6 +242,14 @@ class FakeEl extends FakeTarget {
     this.emit('focus');
   }
 
+  blur(): void {
+    this.blurCalls += 1;
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+    this.emit('blur');
+  }
+
   click(): void {
     this.emit('click', { detail: 0 });
   }
@@ -252,7 +261,16 @@ class FakeEl extends FakeTarget {
 
 class FakeDoc extends FakeTarget {
   readonly defaultView = new FakeTarget();
+  readonly body: FakeEl;
+  readonly documentElement: FakeEl;
   activeElement: FakeEl | null = null;
+
+  constructor() {
+    super();
+    this.documentElement = new FakeEl('html', this);
+    this.body = new FakeEl('body', this);
+    this.activeElement = this.body;
+  }
 
   createElement(tag: string): FakeEl {
     return new FakeEl(tag, this);
@@ -521,12 +539,15 @@ describe('shared dictation target hook & speech2text surface', () => {
     assert.equal(fb.meta.hidden, true);
     assert.deepEqual(activeChanges, [true, false]);
 
-    // Clicking mic after Details was focused (even after mic takes focus) keeps targeting Details.
+    // Clicking mic after Details was focused keeps targeting Details WITHOUT re-focusing it.
+    const detailsFocusBefore = fb.details.focusCalls;
     doc.activeElement = mic;
     mic.click();
-    assert.equal(doc.activeElement, fb.details);
+    assert.equal(doc.activeElement, mic);
+    assert.equal(fb.details.focusCalls, detailsFocusBefore);
     recs[1]!.emitResult([{ isFinal: true, transcript: 'three' }]);
     assert.equal(fb.details.value, 'Draft two three');
+    assert.equal(fb.details.focusCalls, detailsFocusBefore);
 
     // Root imp-before-submit stops synchronously; root imp-close cancels.
     fb.root.emit('imp-before-submit');
@@ -620,16 +641,31 @@ describe('shared dictation target hook & speech2text surface', () => {
       thread.value = 't2';
       assert.equal(fbMic.dataset['recording'], 'true');
 
-      // speech2text.toggle targets the focused Feedback surface (stopping it).
-      assert.equal(doc.activeElement, fb.summary);
+      // speech2text.toggle targets the active Feedback surface (stopping it) even without focusing fb.summary.
+      assert.notEqual(doc.activeElement, fb.summary);
+      assert.notEqual(doc.activeElement, om.inp);
+      assert.equal(om.inp.focusCalls, 0);
+      assert.equal(fb.summary.focusCalls, 0);
       assert.deepEqual(registeredRun?.(), { value: { ok: true } });
       assert.equal(fbMic.dataset['recording'], 'false');
+
+      // Starting via speech2text.toggle while omnibox input is focused blurs the input and moves focus to mic.
+      om.inp.focus();
+      const omFocusBeforeCmd = om.inp.focusCalls;
+      assert.deepEqual(registeredRun?.(), { value: { ok: true } });
+      assert.equal(omMic.dataset['recording'], 'true');
+      assert.equal(om.inp.blurCalls, 1);
+      assert.equal(doc.activeElement, omMic);
+      assert.equal(om.inp.focusCalls, omFocusBeforeCmd);
+      assert.deepEqual(registeredRun?.(), { value: { ok: true } });
+      assert.equal(omMic.dataset['recording'], 'false');
+      assert.equal(om.inp.focusCalls, omFocusBeforeCmd);
 
       // Hot-disable while Feedback is recording aborts and hides both mic buttons.
       fbMic.click();
       assert.equal(fbMic.dataset['recording'], 'true');
       disabledPlugins.value = ['speech2text'];
-      assert.equal(recs[2]!.aborted, true);
+      assert.equal(recs.at(-1)!.aborted, true);
       assert.equal(fbMic.hidden, true);
       assert.equal(omMic.hidden, true);
       assert.equal(fbReg.cancelActive(), false);
@@ -647,5 +683,117 @@ describe('shared dictation target hook & speech2text surface', () => {
       if (prevSr === undefined) delete g['SpeechRecognition'];
       else g['SpeechRecognition'] = prevSr;
     }
+  });
+
+  it('never focuses text inputs on mic start/stream/stop/cancel, blurs pre-focused inputs preserving caret, and cancels on unfocused Escape', () => {
+    const doc = new FakeDoc();
+    const om = makeOmnibox(doc);
+    const recs: FakeSpeechRec[] = [];
+    class Rec extends FakeSpeechRec {
+      constructor() { super(); recs.push(this); }
+    }
+    const handle = s2t.attachSpeech2TextSurface(
+      {
+        root: om.box as unknown as HTMLElement,
+        insertBefore: om.send as unknown as HTMLElement,
+        statusContainer: om.meta as unknown as HTMLElement,
+        inputs: [om.inp] as unknown as HTMLInputElement[],
+      },
+      {
+        initialConfig: s2t.DEFAULT_SPEECH2TEXT_CONFIG,
+        env: { speechRecognitionCtor: Rec, isCoarsePointer: false },
+      },
+    );
+    assert.ok(handle);
+    const mic = handle.micButton as unknown as FakeEl;
+    const micIcon = mic.querySelector('imp-icon')!;
+
+    // 1. Unfocused start -> stream -> stop: 0 focus calls, no inputmode/readonly lock, input event emitted.
+    let inputEvents = 0;
+    om.inp.addEventListener('input', () => { inputEvents += 1; });
+    doc.activeElement = doc.body;
+    mic.emit('click', { target: micIcon, detail: 1 });
+    assert.equal(om.inp.focusCalls, 0);
+    assert.equal(om.inp.hasAttribute('inputmode'), false);
+    assert.equal(om.inp.hasAttribute('readonly'), false);
+    assert.notEqual(doc.activeElement, om.inp);
+    recs[0]!.emitResult([{ isFinal: false, transcript: 'voice' }]);
+    recs[0]!.emitResult([{ isFinal: true, transcript: 'voice check' }]);
+    assert.equal(om.inp.value, 'voice check');
+    assert.ok(inputEvents >= 2);
+    assert.equal(om.inp.focusCalls, 0);
+    mic.click();
+    assert.equal(om.inp.focusCalls, 0);
+    assert.equal(handle.controller.isActive(), false);
+
+    // 2. Pre-focused mid-draft caret ('hello |world') -> tapping mic blurs input, focuses mic,
+    //    splices at exact caret without re-focusing, and re-dictating appends after inserted text.
+    om.inp.value = 'hello world';
+    om.inp.focus();
+    om.inp.setSelectionRange(6, 6);
+    const focusAfterManual = om.inp.focusCalls;
+    const blurBeforeMic = om.inp.blurCalls;
+    mic.emit('pointerdown', { isPrimary: true, pointerId: 1, pointerType: 'touch', button: 0, clientX: 10, clientY: 10 });
+    mic.click();
+    assert.equal(om.inp.blurCalls, blurBeforeMic + 1, 'pre-focused input must blur on mic start');
+    assert.equal(doc.activeElement, mic, 'focus hands off cleanly to mic button');
+    assert.equal(om.inp.focusCalls, focusAfterManual, 'mic start must not re-focus input');
+    recs[1]!.emitResult([{ isFinal: true, transcript: 'quiet' }]);
+    assert.equal(om.inp.value, 'hello quiet world');
+    assert.equal(om.inp.focusCalls, focusAfterManual);
+    // Stop and re-dictate without focusing input -> appends right after 'quiet'.
+    mic.click();
+    mic.click();
+    recs[2]!.emitResult([{ isFinal: true, transcript: 'mic' }]);
+    assert.equal(om.inp.value, 'hello quiet mic world');
+    assert.equal(om.inp.focusCalls, focusAfterManual);
+
+    // 3. Escape cancels active dictation when activeElement is mic OR document.body.
+    doc.activeElement = mic;
+    const escMic = doc.defaultView.emit('keydown', { key: 'Escape', keyCode: 27, isComposing: false });
+    assert.equal(escMic['defaultPrevented'], true);
+    assert.equal(handle.controller.isActive(), false);
+    assert.equal(recs[2]!.aborted, true);
+
+    mic.click();
+    assert.equal(handle.controller.isActive(), true);
+    doc.activeElement = doc.body;
+    const escBody = doc.defaultView.emit('keydown', { key: 'Escape', keyCode: 27, isComposing: false });
+    assert.equal(escBody['defaultPrevented'], true);
+    assert.equal(handle.controller.isActive(), false);
+    assert.equal(recs[3]!.aborted, true);
+
+    // 4. Keyboard Enter/Space on mic keeps focus on mic (0 focus loss to body, 0 input focus).
+    mic.focus();
+    mic.emit('keydown', { key: 'Enter', isComposing: false, repeat: false });
+    mic.emit('click', { detail: 0 });
+    mic.emit('keyup', { key: 'Enter' });
+    assert.equal(handle.controller.isActive(), true);
+    assert.equal(doc.activeElement, mic);
+    assert.equal(om.inp.focusCalls, focusAfterManual);
+    mic.emit('keydown', { key: ' ', isComposing: false, repeat: false });
+    mic.emit('keyup', { key: ' ' });
+    mic.emit('click', { detail: 0 });
+    assert.equal(handle.controller.isActive(), false);
+    assert.equal(doc.activeElement, mic);
+    assert.equal(om.inp.focusCalls, focusAfterManual);
+
+    // 5. Clicking mic (or inner icon) stops click propagation so parent click-to-focus never fires.
+    const clickEv = mic.emit('click', { target: micIcon, detail: 1 });
+    assert.equal(clickEv['stoppedPropagation'], true);
+    handle.cancelActive();
+
+    // 6. User deliberately focusing input mid-dictation syncs edits/cursor normally.
+    mic.click();
+    recs[6]!.emitResult([{ isFinal: false, transcript: 'alpha' }]);
+    om.inp.focus();
+    om.inp.value = 'manual';
+    om.inp.setSelectionRange(6, 6);
+    om.inp.emit('input');
+    recs[6]!.emitResult([{ isFinal: true, transcript: 'alpha beta' }]);
+    assert.equal(om.inp.value, 'manual beta');
+    assert.equal(doc.activeElement, om.inp);
+
+    handle.destroy();
   });
 });

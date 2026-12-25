@@ -6,212 +6,53 @@ import {ACTIVITY_META_KEYS as f,ACTIVITY_PHASE as _,DEFAULT_ACTIVITY_STALE_AFTER
 import {extractMentions as a,linkifyMarkdownMentions as se,setMentionText as $,} from './tokens.js';
 const N='imp-trace-progress';
 const R='imp-trace-reset';
-const v=8_000;
+const v=8000;
 const I=32;
-const z=2_000;
+const z=2000;
 const e=94;
 const S=6;
 const w=24;
-const g=2_000;
+const g=2000;
 const O=60;
 const s=/(?:\bstate:store:|\[store(?::[^\]]*)?\s+seq=|\[fork_(?:wake|recovery|followup)\]|\bswarm_wake\b|\bclient_op_id\b|\bswarm\.attention\.wake\b)/i;
-const p=(v)=>v!==null&&typeof v==='object'&&!Array.isArray(v)?v:null;
-const c=(v)=>typeof v==='string'&&v.trim()?v.trim():null;
-const h=(v)=>typeof v==='number'&&Number.isFinite(v)?v:null;
+const p=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)?v:null;
+const c=v=>typeof v==='string'&&v.trim()?v.trim():null;
+const h=v=>typeof v==='number'&&Number.isFinite(v)?v:null;
 const U=new Set(['turn.start','step.start','model.thought','tool.call','tool.done','step.done','model.error','turn.done','turn.preempted']);
 function ne(e){const s=c(e);return s?(s.replace(/[^A-Za-z0-9_.:/-]/g,'').slice(0,64)||null):null}
 const t=/^ {0,3}(`{3,}|~{3,})(.*)$/;
-const k=(e,n,r)=>{const t=e.trim();return t.length>=r&&!t.replaceAll(n,'');};
-const x=(s)=>(s.startsWith('…')?s:`…${s}`);
-function l(a,f){if(a.length<=f)
-return{text: a,truncated: false};let i=a.length-f;if(i>0&&a[i-1]!=='\n'){const e=a.slice(i,i+Math.min(160,f>>2));const n=e.indexOf('\n\n');const t=n>=0?n+1:e.indexOf('\n');const r=t<0?e.slice(0,40).search(/[ \t]/):-1;if(t>=0)
-i+=t+1;else if(r>=0)
-i+=r+1}
-const o=a.slice(0,i);const u=o.lastIndexOf('\n')+1;const s=i===0||a[i-1]==='\n';let r=s?a.slice(i).replace(/^\n+/,''):a.slice(i).trimStart();let n=null;for(const e of o.slice(0,u).split('\n')){if(n){if(k(e,n.ch,n.len))
-n=null;continue}
-const m=t.exec(e);if(m&&!(m[1][0]==='`'&&m[2].includes('`')))
-n={ch: m[1][0],len: m[1].length,hdr: e.trim()}}
-if(n){const e=r.indexOf('\n');const t=e>=0?r.slice(0,e):r;r=s&&k(t,n.ch,n.len)?(e>=0?r.slice(e+1).replace(/^\n+/,''):''):`${n.hdr}\n${s?r:x(r)}`}else if(!s&&r){let e=0;for(const m of o.slice(u).matchAll(/`+/g))
-e=!e?m[0].length:(m[0].length===e?0:e);const t=e?'`'.repeat(e):'';const n=r.split('\n',1)[0]??'';if(e&&r.startsWith(t)&&r[e]!=='`')
-r=`…${r.slice(e)}`;else if(e&&[...n.matchAll(/`+/g)].some((m)=>m[0].length===e))
-r=`${t}…${r}`;else r=x(r);}
-return{text: r,truncated: true}}
-function oe(t,n=z){if(!t)
-return{text: '',truncated: false};const e=t.replace(/\r\n?/g,'\n').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,'').split('\n').filter((e)=>!s.test(e)).join('\n').trim();return l(e,n);}
+const k=(e,n,r)=>{const t=e.trim();return t.length>=r&&!t.replaceAll(n,'')};
+const x=s=>(s.startsWith('…')?s:`…${s}`);
+function l(a,f){if(a.length<=f)return{text:a,truncated:false};let i=a.length-f;if(i>0&&a[i-1]!=='\n'){const e=a.slice(i,i+Math.min(160,f>>2));const n=e.indexOf('\n\n');const t=n>=0?n+1:e.indexOf('\n');const r=t<0?e.slice(0,40).search(/[ \t]/):-1;if(t>=0)i+=t+1;else if(r>=0)i+=r+1}const o=a.slice(0,i);const u=o.lastIndexOf('\n')+1;const s=i===0||a[i-1]==='\n';let r=s?a.slice(i).replace(/^\n+/,''):a.slice(i).trimStart();let n=null;for(const e of o.slice(0,u).split('\n')){if(n){if(k(e,n.ch,n.len))n=null;continue}const m=t.exec(e);if(m&&!(m[1][0]==='`'&&m[2].includes('`')))n={ch:m[1][0],len:m[1].length,hdr:e.trim()}}if(n){const e=r.indexOf('\n');const t=e>=0?r.slice(0,e):r;r=s&&k(t,n.ch,n.len)?(e>=0?r.slice(e+1).replace(/^\n+/,''):''):`${n.hdr}\n${s?r:x(r)}`}else if(!s&&r){let e=0;for(const m of o.slice(u).matchAll(/`+/g))e=!e?m[0].length:(m[0].length===e?0:e);const t=e?'`'.repeat(e):'';const n=r.split('\n',1)[0]??'';if(e&&r.startsWith(t)&&r[e]!=='`')r=`…${r.slice(e)}`;else if(e&&[...n.matchAll(/`+/g)].some(m=>m[0].length===e))r=`${t}…${r}`;else r=x(r)}return{text:r,truncated:true}}
+function oe(t,n=z){if(!t)return{text:'',truncated:false};const e=t.replace(/\r\n?/g,'\n').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,'').split('\n').filter(e=>!s.test(e)).join('\n').trim();return l(e,n)}
 function le(e,t=z){return oe(e,t).text}
-function ue(i,r=e){const e=le(i,z);if(!e)
-return'';const n=e.split('\n');let t='';for(let i=n.length-1;i>=0;i--){const e=(n[i]??'').replace(/^\s*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX~]\]\s+)?|\d+\.\s+|>\s*)/,'').replace(/[*_`~]+/g,'').replace(/\s+/g,' ').trim();if(!e||e==='…'||s.test(e))
-continue;if(!t||e.length>=6)
-t=e;if(e.length>=6)
-break}
-if(!t||t.length<=r)
-return t;return`${t.slice(0,Math.max(1,r-1)).trimEnd()}…`}
-function ce(s,o){if(!Number.isFinite(s)||s<=0||!Number.isFinite(o))
-return'';const e=Math.max(0,Math.floor((o-s)/1000));if(e<1)
-return'';if(e<60)
-return`${e}s`;const t=Math.floor(e/60),n=e%60;if(t<60)
-return n>0?`${t}m ${n}s`:`${t}m`;const r=Math.floor(t/60),i=t%60;return i>0?`${r}h ${i}m`:`${r}h`}
-function A(l){const o=p(l);if(!o)
-return null;const e=c(o['kind']);const t=d(c(o['agentId'])??c(o['agent_id'])??'');if(!e||!U.has(e)||!t)
-return null;const seq=h(o['seq'])??0;const u=h(o['turn'])??0;const a=h(o['step'])??0;const f=h(o['createdAt'])??h(o['created_at'])??0;const n=typeof o['text']==='string'?o['text']:undefined;const r=ne(o['tool'])??undefined;const i=c(o['callId'])??undefined;const ok=typeof o['ok']==='boolean'?o['ok']:undefined;const s=c(o['status'])??undefined;return{seq,agentId: t,turn: u,step: a,kind: e,createdAt: f,...(n!==undefined?{text: n}:{}),...(r!==undefined?{tool: r}:{}),...(i!==undefined?{callId: i}:{}),...(ok!==undefined?{ok}:{}),...(s!==undefined?{status: s}:{})}}
-function he(n,f){if(n&&f.seq>0&&n.lastSeq>0&&f.seq<=n.lastSeq)
-return n;if(f.kind==='turn.done'||f.kind==='turn.preempted'){return n&&f.turn>0&&n.turn>0&&f.turn<n.turn?n:null}
-const e=f.createdAt>0?f.createdAt:(n?.updatedAt??0);const t=!n||n.done||f.kind==='turn.start'||(f.turn>0&&n.turn>0&&f.turn!==n.turn);const s=t?{agentId: f.agentId,turn: f.turn,step: f.step,lastSeq: f.seq,startedAt: e,updatedAt: e,thought: '',thoughtStep: 0,activeTool: null,steps: [],stepCount: 0,sawStep: false,sawThought: false,done: false}:n;const i=f.seq>s.lastSeq?f.seq:s.lastSeq;const u=f.turn>0?f.turn:s.turn;const r=f.step>0?f.step:s.step;const o={...s,lastSeq: i,turn: u,step: r,updatedAt: e>0?Math.max(s.updatedAt,e):s.updatedAt};const a=z*2;if(f.kind==='turn.start')
-return o;if(f.kind==='step.start'){return{...o,activeTool: null,sawStep: true,stepCount: Math.max(s.stepCount,r>0?r:s.stepCount+1)}}
-if(f.kind==='model.thought'){const e=f.text??'';if(!e)
-return{...o,sawStep: true};const t=s.thoughtStep===r||r===0||s.thoughtStep===0;const n=l(t?`${s.thought}${e}`:e,a).text;return{...o,thought: n,thoughtStep: r||s.thoughtStep,activeTool: null,sawStep: true,sawThought: true,stepCount: Math.max(s.stepCount,r>0?r:1)}}
-if(f.kind==='step.done'){const t=f.text?.trim();const e=Boolean(t&&(!s.thought||(r>0&&s.thoughtStep!==r)));return{...o,thought: e?l(t,a).text:s.thought,thoughtStep: e?(r||s.thoughtStep):s.thoughtStep,sawStep: true,sawThought: e||s.sawThought,stepCount: Math.max(s.stepCount,r>0?r:s.stepCount)}}
-if(f.kind==='tool.call'){const e=ne(f.tool);if(!e)
-return o;const t=f.callId||`${u}:${r}:${i||s.steps.length}:${e}`;const n=[...s.steps.filter((s)=>s.key!==t),{key: t,name: e,state: 'running'}].slice(-S);return{...o,activeTool: e,steps: n,sawStep: true,stepCount: Math.max(s.stepCount,r>0?r:1)}}
-if(f.kind==='tool.done'){const n=ne(f.tool);const r=f.ok===false?'error':'done';const e=[...s.steps];let t=f.callId?e.findIndex((s)=>s.key===f.callId):-1;if(t<0&&n){for(let i=e.length-1;i>=0;i--)
-if(e[i].name===n&&e[i].state==='running'){t=i;break}}
-if(t>=0)
-e[t]={key: e[t].key,name: e[t].name,state: r};const i=[...e].reverse().find((s)=>s.state==='running')?.name??null;return{...o,activeTool: i,steps: e}}
-return{...o,thought: '',activeTool: null}}
-function j(a){if(a.deleted||T(a))
-return null;const t=d(a.id);if(!t)
-return null;const e=p(a.body)??{};const n=p(e['meta']);const r=p(e['spec']);const i=(c(n?.['role'])??c(r?.['role'])??c(e['role'])??'').toLowerCase();const s=t.toLowerCase()==='lead'||i==='lead'||a.tags.some((t)=>t.trim().toLowerCase()==='role:lead');const o=n?.[f.activeTurn]===true||e[f.activeTurn]===true;const u=h(n?.[f.lastTurnDoneMs])??h(e[f.lastTurnDoneMs])??0;return{handle: t,isLead: s,activeTurn: o,lastDoneMs: u}}
-function pe(i,s,o,u=y){const n=new Map();for(const t of i){if(!b(t,o,u))
-continue;const e=j(t);if(e)
-n.set(e.handle.toLowerCase(),e);}
-if(!n.size)
-return null;const r=(c)=>({handle: c.handle,targetWasIdle: !c.activeTurn,baseDoneMs: c.lastDoneMs});for(const t of a(s)){const e=n.get(t.toLowerCase());if(e)
-return r(e);}
-const e=n.get('lead')??[...n.values()].find((c)=>c.isLead);return e?r(e):null}
-function ye(r,n){if(!r||!n.isLive)
-return;const e=pe(n.actors,n.text,n.sentAtMs,n.staleAfterSecs);if(!e)
-return;let t;if(n.messagesById){let e=0;if(n.replyTo){for(const m of n.messagesById.values()){if(m.authorKind==='agent'&&(m.rootId??m.id)===n.rootId&&m.createdAt>e)
-e=m.createdAt}}
-t=e}
-r.recordOptimisticSend({messageId: n.messageId,rootId: n.rootId,sentAtMs: n.sentAtMs,...e,...(t!==undefined?{baseAgentReplyAtMs: t}:{})});}
-function re(n,t){if(!t||t.done||!n.exclusiveThread)
-return null;const e=n.turnStartedMs-g;if(n.turnStartedMs>0&&((t.startedAt>0&&t.startedAt<e)||(t.updatedAt>0&&t.updatedAt<e))){return null}
-return t}
-function E(t,n,e){if(!e)
-return t;if(e.activeTool){return n.isReviewer?_.reviewing:_.working}
-if(t===_.looking&&(e.sawThought||e.sawStep)){return _.thinking}
-return t}
-function ae(f,a){let r=null;const u=()=>(r??=new Map(f));if(a.activeTurnsByThread&&a.getTrace&&a.activeTurnsByThread.size>0){const o=a.keyBy==='message';for(const[s,i]of f){const n=i.agents[0];if(!n)
-continue;const t=a.activeTurnsByThread.get(o?(a.threadRootId??''):s);if(!t)
-continue;const e=t.find((t)=>t.handle===n&&(!o||t.messageIds?.includes(s)===true));if(!e)
-continue;const r=E(i.phase,e,re(e,a.getTrace(e.actorId)));if(r!==i.phase)
-u().set(s,{phase: r,agents: i.agents});}}
-if(a.optimistic&&a.optimistic.length>0){const n=a.keyBy==='message';for(const w of a.optimistic){const e=n?w.messageId:w.rootId;if(!e)
-continue;const t=(r??f).get(e);if(!t){u().set(e,{phase: _.looking,agents: [w.handle]});}}}
-return r??f}
-function be(f,a){let r=null;const i=a.state&&typeof a.state.node==='function'?a.state.node.bind(a.state):null;const s=(t)=>{if(!r&&a.nodeLists.some((e)=>e.length>0)){r=new Map();for(const e of a.nodeLists)
-for(const n of e)
-r.set(n.id,n);}
-const e=r?.get(t);if(e)
-return e;return i?i(t).value:undefined};const e=q({actors: a.actors,wakeNodes: a.wakeNodes,messagesById: a.messagesById,edges: a.edges,lookupNode: s,nowMs: a.nowMs,...(a.previousByThread?{previousByThread: a.previousByThread}:{}),...(a.previousByMessage?{previousByMessage: a.previousByMessage}:{}),...(a.staleAfterSecs!==undefined?{staleAfterSecs: a.staleAfterSecs}:{}),...(a.pendingWakeTtlMs!==undefined?{pendingWakeTtlMs: a.pendingWakeTtlMs}:{})});const t=a.rawOptimistic.length>0?f.pruneOptimistic(a.nowMs,e.byThread,e.byMessage,a.actors,a.messagesById,v,a.staleAfterSecs):a.rawOptimistic;const o=ae(e.byThread,{activeTurnsByThread: e.activeTurnsByThread,getTrace: f.getTrace,optimistic: t,keyBy: 'root'});const u=a.threadRootId!==undefined?ae(e.byMessage,{activeTurnsByThread: e.activeTurnsByThread,threadRootId: a.threadRootId,getTrace: f.getTrace,optimistic: t,keyBy: 'message'}):e.byMessage;let n=e.nextExpiryMs;for(const w of t){const e=w.sentAtMs+v;if(n===null||e<n)
-n=e}
-return{res: e,optimistic: t,byThread: o,byMessage: u,lookupNode: s,nextExpiryMs: n}}
-function we(t,r,n,i){if(t===null||n.aborted)
-return null;const e=Math.max(25,Math.min(60_000,t-r+25));return setTimeout(()=>{if(!n.aborted)
-i();},e);}
-function ke(q){const e=q.activity;if(!e||e.agents.length===0)
-return null;const h=e.agents[0];const p=q.turns??[];const n=p.find((t)=>t.handle===h)??null;const t=n??p[0]??null;const d=n?re(n,q.getTrace(n.actorId)):null;const i=t===n?d:(t?re(t,q.getTrace(t.actorId)):null);const v=n?E(e.phase,n,d):e.phase;const k=v===e.phase?e:{phase: v,agents: e.agents};const s=t&&t.handle!==h?`@${t.handle}: `:'';let r=n?.startedMs??q.startedMs??t?.startedMs??0;if(q.startedMs&&q.startedMs>0&&(r<=0||q.startedMs<r)){r=q.startedMs}
-if(r<=0){for(const w of q.optimistic){if(w.rootId===q.rootId&&(r<=0||w.sentAtMs<r))
-r=w.sentAtMs}}
-const o=i?i.activeTool:(t?.activeTool?ne(t.activeTool):null);const m=i?.steps??[];const g=i?.stepCount??0;const y=i?.thought?oe(i.thought,z):null;const u=y?.text??'';const x=y?.truncated??false;const b=u?ue(u):'';let a='';if(t?.taskId&&q.lookupTaskActiveForm){const e=q.lookupTaskActiveForm(t.taskId);if(e)
-a=ue(e,120);}
-const c=[];if(o)
-c.push(`${s}running ${o}`);if(g>1)
-c.push(`${g} steps`);const w=c.join(' · ');let f=null;let l='';if(b){f='thought';l=`${s}${b}`}else if(a){f='step';l=`${s}${a}`}else if(o&&!w){f='tool';l=`${s}${o}`}
-const j=u.length>0||m.length>0;return{activity: k,startedMs: r,metaText: w,previewKind: f,previewText: l,thoughtText: u,thoughtTruncated: x,taskForm: a,steps: m,hasDetails: j}}
-function de(l,h){const i=new Map();const n=m(0);const c=m([]);let t=null;const r=()=>{if(t!==null){clearTimeout(t);t=null}
-n.value=n.peek()+1};const s=(e)=>{if(e){r();return}
-if(t!==null)
-return;t=setTimeout(()=>{t=null;if(!h?.aborted)
-n.value=n.peek()+1},O);};const o=(r)=>{const e=i.get(r.agentId);const t=he(e,r);if(t===e)
-return false;if(t===null){i.delete(r.agentId);s(true);return true}
-if(i.has(r.agentId))
-i.delete(r.agentId);i.set(r.agentId,t);if(i.size>I){const e=i.keys().next().value;if(e!==undefined)
-i.delete(e);}
-const n=r.kind!=='model.thought'||!e?.sawThought;s(n);return true};const u=()=>{if(i.size===0)
-return;i.clear();r();};const e=(t)=>{const e=c.peek().filter((w)=>w.messageId!==t.messageId);e.push(t);if(e.length>w)
-e.splice(0,e.length-w);c.value=e};const a=(t)=>{const e=c.peek();if(!e.some((w)=>w.messageId===t))
-return;c.value=e.filter((w)=>w.messageId!==t);};const f=(o,a,f,n,u,l=v,r=y)=>{const e=c.peek();if(e.length===0)
-return e;const s=new Map();for(const t of n){const e=j(t);if(!e)
-continue;s.set(e.handle,{wakeable: b(t,o,r),activeTurn: e.activeTurn,lastDoneMs: e.lastDoneMs});}
-const i=[];for(const w of e){if(o-w.sentAtMs>=l)
-continue;const n=u.get(w.messageId);if(n?.status==='failed')
-continue;if(f.has(w.messageId)||a.has(w.rootId))
-continue;const e=s.get(w.handle);if(!e||!e.wakeable)
-continue;if(w.targetWasIdle&&!e.activeTurn&&e.lastDoneMs>w.baseDoneMs&&e.lastDoneMs>=w.sentAtMs-g){continue}
-let t=false;const r=w.baseAgentReplyAtMs??w.sentAtMs;for(const m of u.values()){if(m.id===w.messageId||m.authorKind!=='agent')
-continue;if((m.rootId??m.id)===w.rootId&&m.createdAt>r&&m.createdAt>=w.sentAtMs-g){t=true;break}}
-if(t)
-continue;i.push(w);}
-if(i.length!==e.length){const n=new Set(e.filter((w)=>!i.includes(w)).map((w)=>w.messageId));queueMicrotask(()=>{if(h?.aborted)
-return;const e=c.peek();const t=e.filter((w)=>!n.has(w.messageId));if(t.length!==e.length)
-c.value=t});}
-return i};if(l&&typeof l.addEventListener==='function'){const e=(e)=>{const t=A(e.detail);if(t)
-o(t);};const t=()=>{u();};l.addEventListener(N,e,h?{signal: h}:undefined);l.addEventListener(R,t,h?{signal: h}:undefined);}
-h?.addEventListener('abort',()=>{if(t!==null){clearTimeout(t);t=null}},{once: true});return{version: n,optimisticWakes: c,getTrace: (e)=>i.get(d(e)),ingestTrace: o,resetTraces: u,recordOptimisticSend: e,clearOptimisticSend: a,pruneOptimistic: f}}
+function ue(i,r=e){const e=le(i,z);if(!e)return'';const n=e.split('\n');let t='';for(let i=n.length-1;i>=0;i--){const e=(n[i]??'').replace(/^\s*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX~]\]\s+)?|\d+\.\s+|>\s*)/,'').replace(/[*_`~]+/g,'').replace(/\s+/g,' ').trim();if(!e||e==='…'||s.test(e))continue;if(!t||e.length>=6)t=e;if(e.length>=6)break}if(!t||t.length<=r)return t;return`${t.slice(0,Math.max(1,r-1)).trimEnd()}…`}
+function ce(s,o){if(!Number.isFinite(s)||s<=0||!Number.isFinite(o))return'';const e=Math.max(0,Math.floor((o-s)/1000));if(e<1)return'';if(e<60)return`${e}s`;const t=Math.floor(e/60),n=e%60;if(t<60)return n>0?`${t}m ${n}s`:`${t}m`;const r=Math.floor(t/60),i=t%60;return i>0?`${r}h ${i}m`:`${r}h`}
+function A(l){const o=p(l);if(!o)return null;const e=c(o.kind);const t=d(c(o.agentId)??c(o.agent_id)??'');if(!e||!U.has(e)||!t)return null;const seq=h(o.seq)??0;const u=h(o.turn)??0;const a=h(o.step)??0;const f=h(o.createdAt)??h(o.created_at)??0;const n=typeof o.text==='string'?o.text:undefined;const r=ne(o.tool)??undefined;const i=c(o.callId)??undefined;const ok=typeof o.ok==='boolean'?o.ok:undefined;const s=c(o.status)??undefined;return{seq,agentId:t,turn:u,step:a,kind:e,createdAt:f,...(n!==undefined?{text:n}:{}),...(r!==undefined?{tool:r}:{}),...(i!==undefined?{callId:i}:{}),...(ok!==undefined?{ok}:{}),...(s!==undefined?{status:s}:{})}}
+function he(n,f){if(n&&f.seq>0&&n.lastSeq>0&&f.seq<=n.lastSeq)return n;if(f.kind==='turn.done'||f.kind==='turn.preempted'){return n&&f.turn>0&&n.turn>0&&f.turn<n.turn?n:null}const e=f.createdAt>0?f.createdAt:(n?.updatedAt??0);const t=!n||n.done||f.kind==='turn.start'||(f.turn>0&&n.turn>0&&f.turn!==n.turn);const s=t?{agentId:f.agentId,turn:f.turn,step:f.step,lastSeq:f.seq,startedAt:e,updatedAt:e,thought:'',thoughtStep:0,activeTool:null,steps:[],stepCount:0,sawStep:false,sawThought:false,done:false}:n;const i=f.seq>s.lastSeq?f.seq:s.lastSeq;const u=f.turn>0?f.turn:s.turn;const r=f.step>0?f.step:s.step;const o={...s,lastSeq:i,turn:u,step:r,updatedAt:e>0?Math.max(s.updatedAt,e):s.updatedAt};const a=z*2;if(f.kind==='turn.start')return o;if(f.kind==='step.start'){return{...o,activeTool:null,sawStep:true,stepCount:Math.max(s.stepCount,r>0?r:s.stepCount+1)}}if(f.kind==='model.thought'){const e=f.text??'';if(!e)return{...o,sawStep:true};const t=s.thoughtStep===r||r===0||s.thoughtStep===0;const n=l(t?`${s.thought}${e}`:e,a).text;return{...o,thought:n,thoughtStep:r||s.thoughtStep,activeTool:null,sawStep:true,sawThought:true,stepCount:Math.max(s.stepCount,r>0?r:1)}}if(f.kind==='step.done'){const t=f.text?.trim();const e=Boolean(t&&(!s.thought||(r>0&&s.thoughtStep!==r)));return{...o,thought:e?l(t,a).text:s.thought,thoughtStep:e?(r||s.thoughtStep):s.thoughtStep,sawStep:true,sawThought:e||s.sawThought,stepCount:Math.max(s.stepCount,r>0?r:s.stepCount)}}if(f.kind==='tool.call'){const e=ne(f.tool);if(!e)return o;const t=f.callId||`${u}:${r}:${i||s.steps.length}:${e}`;const n=[...s.steps.filter(s=>s.key!==t),{key:t,name:e,state:'running'}].slice(-S);return{...o,activeTool:e,steps:n,sawStep:true,stepCount:Math.max(s.stepCount,r>0?r:1)}}if(f.kind==='tool.done'){const n=ne(f.tool);const r=f.ok===false?'error':'done';const e=[...s.steps];let t=f.callId?e.findIndex(s=>s.key===f.callId):-1;if(t<0&&n){for(let i=e.length-1;i>=0;i--)if(e[i].name===n&&e[i].state==='running'){t=i;break}}if(t>=0)e[t]={key:e[t].key,name:e[t].name,state:r};const i=[...e].reverse().find(s=>s.state==='running')?.name??null;return{...o,activeTool:i,steps:e}}return{...o,thought:'',activeTool:null}}
+function j(a){if(a.deleted||T(a))return null;const t=d(a.id);if(!t)return null;const e=p(a.body)??{};const n=p(e.meta);const r=p(e.spec);const i=(c(n?.role)??c(r?.role)??c(e.role)??'').toLowerCase();const s=t.toLowerCase()==='lead'||i==='lead'||a.tags.some(t=>t.trim().toLowerCase()==='role:lead');const o=n?.[f.activeTurn]===true||e[f.activeTurn]===true;const u=h(n?.[f.lastTurnDoneMs])??h(e[f.lastTurnDoneMs])??0;return{handle:t,isLead:s,activeTurn:o,lastDoneMs:u}}
+function pe(i,s,o,u=y){const n=new Map();for(const t of i){if(!b(t,o,u))continue;const e=j(t);if(e)n.set(e.handle.toLowerCase(),e)}if(!n.size)return null;const r=c=>({handle:c.handle,targetWasIdle:!c.activeTurn,baseDoneMs:c.lastDoneMs});for(const t of a(s)){const e=n.get(t.toLowerCase());if(e)return r(e)}const e=n.get('lead')??[...n.values()].find(c=>c.isLead);return e?r(e):null}
+function ye(r,n){if(!r||!n.isLive)return;const e=pe(n.actors,n.text,n.sentAtMs,n.staleAfterSecs);if(!e)return;let t;if(n.messagesById){let e=0;if(n.replyTo){for(const m of n.messagesById.values()){if(m.authorKind==='agent'&&(m.rootId??m.id)===n.rootId&&m.createdAt>e)e=m.createdAt}}t=e}r.recordOptimisticSend({messageId:n.messageId,rootId:n.rootId,sentAtMs:n.sentAtMs,...e,...(t!==undefined?{baseAgentReplyAtMs:t}:{})})}
+function re(n,t){if(!t||t.done||!n.exclusiveThread)return null;const e=n.turnStartedMs-g;if(n.turnStartedMs>0&&((t.startedAt>0&&t.startedAt<e)||(t.updatedAt>0&&t.updatedAt<e))){return null}return t}
+function E(t,n,e){if(!e)return t;if(e.activeTool){return n.isReviewer?_.reviewing:_.working}if(t===_.looking&&(e.sawThought||e.sawStep)){return _.thinking}return t}
+function ae(f,a){let r=null;const u=()=>(r??=new Map(f));if(a.activeTurnsByThread&&a.getTrace&&a.activeTurnsByThread.size>0){const o=a.keyBy==='message';for(const[s,i]of f){const n=i.agents[0];if(!n)continue;const t=a.activeTurnsByThread.get(o?(a.threadRootId??''):s);if(!t)continue;const e=t.find(t=>t.handle===n&&(!o||t.messageIds?.includes(s)===true));if(!e)continue;const r=E(i.phase,e,re(e,a.getTrace(e.actorId)));if(r!==i.phase)u().set(s,{phase:r,agents:i.agents})}}if(a.optimistic&&a.optimistic.length>0){const n=a.keyBy==='message';for(const w of a.optimistic){const e=n?w.messageId:w.rootId;if(!e)continue;const t=(r??f).get(e);if(!t){u().set(e,{phase:_.looking,agents:[w.handle]})}}}return r??f}
+function be(f,a){let r=null;const i=a.state&&typeof a.state.node==='function'?a.state.node.bind(a.state):null;const s=t=>{if(!r&&a.nodeLists.some(e=>e.length>0)){r=new Map();for(const e of a.nodeLists)for(const n of e)r.set(n.id,n)}const e=r?.get(t);if(e)return e;return i?i(t).value:undefined};const e=q({actors:a.actors,wakeNodes:a.wakeNodes,messagesById:a.messagesById,edges:a.edges,lookupNode:s,nowMs:a.nowMs,...(a.previousByThread?{previousByThread:a.previousByThread}:{}),...(a.previousByMessage?{previousByMessage:a.previousByMessage}:{}),...(a.staleAfterSecs!==undefined?{staleAfterSecs:a.staleAfterSecs}:{}),...(a.pendingWakeTtlMs!==undefined?{pendingWakeTtlMs:a.pendingWakeTtlMs}:{})});const t=a.rawOptimistic.length>0?f.pruneOptimistic(a.nowMs,e.byThread,e.byMessage,a.actors,a.messagesById,v,a.staleAfterSecs):a.rawOptimistic;const o=ae(e.byThread,{activeTurnsByThread:e.activeTurnsByThread,getTrace:f.getTrace,optimistic:t,keyBy:'root'});const u=a.threadRootId!==undefined?ae(e.byMessage,{activeTurnsByThread:e.activeTurnsByThread,threadRootId:a.threadRootId,getTrace:f.getTrace,optimistic:t,keyBy:'message'}):e.byMessage;let n=e.nextExpiryMs;for(const w of t){const e=w.sentAtMs+v;if(n===null||e<n)n=e}return{res:e,optimistic:t,byThread:o,byMessage:u,lookupNode:s,nextExpiryMs:n}}
+function we(t,r,n,i){if(t===null||n.aborted)return null;const e=Math.max(25,Math.min(60000,t-r+25));return setTimeout(()=>{if(!n.aborted)i()},e)}
+function ke(q){const e=q.activity;if(!e||e.agents.length===0)return null;const h=e.agents[0];const p=q.turns??[];const n=p.find(t=>t.handle===h)??null;const t=n??p[0]??null;const d=n?re(n,q.getTrace(n.actorId)):null;const i=t===n?d:(t?re(t,q.getTrace(t.actorId)):null);const v=n?E(e.phase,n,d):e.phase;const k=v===e.phase?e:{phase:v,agents:e.agents};const s=t&&t.handle!==h?`@${t.handle}: `:'';let r=n?.startedMs??q.startedMs??t?.startedMs??0;if(q.startedMs&&q.startedMs>0&&(r<=0||q.startedMs<r)){r=q.startedMs}if(r<=0){for(const w of q.optimistic){if(w.rootId===q.rootId&&(r<=0||w.sentAtMs<r))r=w.sentAtMs}}const o=i?i.activeTool:(t?.activeTool?ne(t.activeTool):null);const m=i?.steps??[];const g=i?.stepCount??0;const y=i?.thought?oe(i.thought,z):null;const u=y?.text??'';const x=y?.truncated??false;const b=u?ue(u):'';let a='';if(t?.taskId&&q.lookupTaskActiveForm){const e=q.lookupTaskActiveForm(t.taskId);if(e)a=ue(e,120)}const c=[];if(o)c.push(`${s}running ${o}`);if(g>1)c.push(`${g} steps`);const w=c.join(' · ');let f=null;let l='';if(b){f='thought';l=`${s}${b}`}else if(a){f='step';l=`${s}${a}`}else if(o&&!w){f='tool';l=`${s}${o}`}const j=u.length>0||m.length>0;return{activity:k,startedMs:r,metaText:w,previewKind:f,previewText:l,thoughtText:u,thoughtTruncated:x,taskForm:a,steps:m,hasDetails:j}}
+function de(l,h){const i=new Map();const n=m(0);const c=m([]);let t=null;const r=()=>{if(t!==null){clearTimeout(t);t=null}n.value=n.peek()+1};const s=e=>{if(e){r();return}if(t!==null)return;t=setTimeout(()=>{t=null;if(!h?.aborted)n.value=n.peek()+1},O)};const o=r=>{const e=i.get(r.agentId);const t=he(e,r);if(t===e)return false;if(t===null){i.delete(r.agentId);s(true);return true}if(i.has(r.agentId))i.delete(r.agentId);i.set(r.agentId,t);if(i.size>I){const e=i.keys().next().value;if(e!==undefined)i.delete(e)}const n=r.kind!=='model.thought'||!e?.sawThought;s(n);return true};const u=()=>{if(i.size===0)return;i.clear();r()};const e=t=>{const e=c.peek().filter(w=>w.messageId!==t.messageId);e.push(t);if(e.length>w)e.splice(0,e.length-w);c.value=e};const a=t=>{const e=c.peek();if(!e.some(w=>w.messageId===t))return;c.value=e.filter(w=>w.messageId!==t)};const f=(o,a,f,n,u,l=v,r=y)=>{const e=c.peek();if(e.length===0)return e;const s=new Map();for(const t of n){const e=j(t);if(!e)continue;s.set(e.handle,{wakeable:b(t,o,r),activeTurn:e.activeTurn,lastDoneMs:e.lastDoneMs})}const i=[];for(const w of e){if(o-w.sentAtMs>=l)continue;const n=u.get(w.messageId);if(n?.status==='failed')continue;if(f.has(w.messageId)||a.has(w.rootId))continue;const e=s.get(w.handle);if(!e||!e.wakeable)continue;if(w.targetWasIdle&&!e.activeTurn&&e.lastDoneMs>w.baseDoneMs&&e.lastDoneMs>=w.sentAtMs-g){continue}let t=false;const r=w.baseAgentReplyAtMs??w.sentAtMs;for(const m of u.values()){if(m.id===w.messageId||m.authorKind!=='agent')continue;if((m.rootId??m.id)===w.rootId&&m.createdAt>r&&m.createdAt>=w.sentAtMs-g){t=true;break}}if(t)continue;i.push(w)}if(i.length!==e.length){const n=new Set(e.filter(w=>!i.includes(w)).map(w=>w.messageId));queueMicrotask(()=>{if(h?.aborted)return;const e=c.peek();const t=e.filter(w=>!n.has(w.messageId));if(t.length!==e.length)c.value=t})}return i};if(l&&typeof l.addEventListener==='function'){const e=e=>{const t=A(e.detail);if(t)o(t)};const t=()=>{u()};l.addEventListener(N,e,h?{signal:h}:undefined);l.addEventListener(R,t,h?{signal:h}:undefined)}h?.addEventListener('abort',()=>{if(t!==null){clearTimeout(t);t=null}},{once:true});return{version:n,optimisticWakes:c,getTrace:e=>i.get(d(e)),ingestTrace:o,resetTraces:u,recordOptimisticSend:e,clearOptimisticSend:a,pruneOptimistic:f}}
 const i=new WeakMap();
-function xe(n,r){let t=i.get(n);if(!t){const ac=new AbortController();t={store: de(n,ac.signal),ac,refs: 0};i.set(n,t);}
-t.refs++;const e=()=>{const e=i.get(n);if(!e||e!==t)
-return;e.refs--;if(e.refs<=0){i.delete(n);e.ac.abort();}};if(r.aborted)
-e();else r.addEventListener('abort',e,{once: true});return t.store}
+function xe(n,r){let t=i.get(n);if(!t){const ac=new AbortController();t={store:de(n,ac.signal),ac,refs:0};i.set(n,t)}t.refs++;const e=()=>{const e=i.get(n);if(!e||e!==t)return;e.refs--;if(e.refs<=0){i.delete(n);e.ac.abort()}};if(r.aborted)e();else r.addEventListener('abort',e,{once:true});return t.store}
 let ve=0;
-const me=Object.freeze({thought: 'Thought',tool: 'Tool',step: 'Step'});
-const ge=Object.freeze({running: 'Running',done: 'Done',error: 'Failed'});
+const me=Object.freeze({thought:'Thought',tool:'Tool',step:'Step'});
+const ge=Object.freeze({running:'Running',done:'Done',error:'Failed'});
 const Z=(n,v)=>(n.textContent===v?false:((n.textContent=v),true));
 const J=(n,v)=>(n.hidden===v?false:((n.hidden=v),true));
 const ee=(n,k,v)=>v?(n.getAttribute(k)===v?false:(n.setAttribute(k,v),true)):(n.hasAttribute(k)?(n.removeAttribute(k),true):false);
 const Q=(n,k,v)=>v?(n.dataset[k]===v?false:((n.dataset[k]=v),true)):(k in n.dataset?(delete n.dataset[k],true):false);
-function je(X,K){const G=K.now??Date.now;const Y={...K,forceAgent: true};const l=`swarm-activity-details-${++ve}`;const a=(t,r,e)=>{const n=X.createElement(t);n.className=r;if(e)
-n.dataset['part']=e;return n};const h=(t,n)=>{const e=X.createElement('imp-icon');e.className=t;e.setAttribute('name',n);e.setAttribute('size','sm');e.setAttribute('aria-hidden','true');return e};const t=(s,o,u)=>{const e=a('section','swarm-activity-section',s);e.hidden=true;const r=`${l}-${s}`;e.setAttribute('aria-labelledby',r);const i=a('div','swarm-activity-section-head');const t=a('h3','swarm-activity-section-title');t.id=r;t.textContent=o;const n=a('span','swarm-activity-section-note',u);n.hidden=true;i.append(t,n);e.appendChild(i);return{sec: e,note: n}};const y=a('div','swarm-thread-activity','thread-activity');y.hidden=true;const E=a('span','swarm-activity-sr');E.setAttribute('role','status');E.setAttribute('aria-live','polite');E.setAttribute('aria-atomic','true');const o=a('div','swarm-activity-head');const c=a('div','swarm-activity-head-main');const p=a('div','swarm-activity-head-row');const d=a('span','swarm-activity-dot');d.setAttribute('aria-hidden','true');const R=a('span','swarm-activity-label','activity-label');const r=a('span','swarm-activity-elapsed','activity-elapsed');r.setAttribute('aria-hidden','true');r.hidden=true;p.append(d,R,r);const x=a('span','swarm-activity-meta','activity-meta');x.hidden=true;c.append(p,x);const k=a('button','swarm-activity-toggle','activity-toggle');k.type='button';k.setAttribute('aria-expanded','false');k.setAttribute('aria-controls',l);k.hidden=true;const v=a('span','swarm-activity-toggle-pill');const n=a('span','swarm-activity-toggle-text');n.textContent='Details';v.append(n,h('swarm-activity-toggle-icon','chevron-down'));k.appendChild(v);o.append(c,k);const T=a('div','swarm-activity-preview','activity-preview');T.hidden=true;const P=a('span','swarm-activity-preview-kind','activity-preview-kind');const I=a('span','swarm-activity-preview-text','activity-preview-text');T.append(P,I);const g=a('div','swarm-activity-details','activity-details');g.id=l;g.setAttribute('role','region');fe(g,{signal: K.signal});g.setAttribute('aria-label','Activity details');g.tabIndex=0;g.hidden=true;const S=t('activity-task-section','Current step');const F=a('p','swarm-activity-task-step','activity-task-step');S.sec.appendChild(F);const j=t('activity-thought-section','Thought','activity-thought-note');j.note.textContent='Earlier trimmed';const b=X.createElement('imp-markdown');b.className='swarm-activity-thought';b.dataset['part']='activity-thought';b.hidden=true;j.sec.appendChild(b);const i=t('activity-steps-section','Tool calls','activity-steps-count');const u=a('ol','swarm-activity-steps','activity-steps');u.hidden=true;i.sec.appendChild(u);g.append(S.sec,j.sec,i.sec);y.append(E,o,T,g);let L='';let q=false;let O='';let z=0;let N=false;let C=false;let w='';let s='';let U=false;let e=null;const f=new Map();const m=()=>{let c=false;if(s!==w){s=w;b.src=w;c=true}
-if(b.streaming!==U){b.streaming=U;c=true}
-if(c&&w.includes('@')){se(b,K);queueMicrotask(()=>{if(!K.signal.aborted&&s.includes('@'))
-se(b,K);});}
-return c};const D=(t)=>{const e=z>0?ce(z,t):'';const c=Z(r,e);return J(r,!e)||c};const A=()=>{if(e!==null){clearInterval(e);e=null}};const B=()=>{if(e!==null||K.signal.aborted||z<=0)
-return;e=setInterval(()=>{if(K.signal.aborted||y.hidden||z<=0){A();return}
-if(y.ownerDocument?.visibilityState==='hidden'||(typeof y.closest==='function'&&y.closest('[hidden],[data-pane-inactive="true"]')))
-return;D(G());},1_000);};K.signal.addEventListener('abort',A,{once: true});const H=()=>{const e=q&&N;let c=e&&m();c=J(k,!N)||c;c=ee(k,'aria-expanded',e?'true':'false')||c;c=Z(n,e?'Hide':'Details')||c;c=J(g,!e)||c;c=J(T,e||!C)||c;return Q(y,'expanded',e?'true':'')||c};k.addEventListener('click',()=>{if(!N)
-return;const e=()=>{q=!q;H();};if(K.onLayoutToggle)
-K.onLayoutToggle(e);else e();},{signal: K.signal});const V=(n)=>{const e=!n.length;let c=J(u,e);c=J(i.sec,e)||c;c=J(i.note,e)||c;c=Z(i.note,e?'':String(n.length))||c;const t=new Set();for(let i=0;i<n.length;i++){const s=n[i];t.add(s.key);let o=f.get(s.key);if(!o){const li=a('li','swarm-activity-step');const e=a('span','swarm-activity-step-mark');e.setAttribute('aria-hidden','true');const t=h('swarm-activity-step-icon','check');const n=a('span','swarm-activity-step-name');const r=a('span','swarm-activity-step-state');li.append(e,t,n,r);o={li,mark: e,icon: t,name: n,state: r};f.set(s.key,o);c=true}
-if(Q(o.li,'state',s.state)){const e=s.state==='running';o.mark.hidden=!e;o.icon.hidden=e;if(!e)
-o.icon.setAttribute('name',s.state==='error'?'x-circle':'check');c=true}
-c=Z(o.name,s.name)||c;c=Z(o.state,ge[s.state])||c;if(u.children[i]!==o.li){u.insertBefore(o.li,u.children[i]??null);c=true}}
-for(const[k,e]of f)
-if(!t.has(k)){e.li.remove();f.delete(k);c=true}
-return c};const M=()=>{A();const e=!y.hidden;L=O=w='';q=N=C=U=false;z=0;let c=false;for(const n of[E,R,x,r,I,F])
-c=$(n,'',K)||c;for(const n of[y,x,r,S.sec,b,j.sec,j.note])
-c=J(n,true)||c;c=m()||c;c=V([])||c;c=H()||c;c=Q(y,'phase','')||c;g.scrollTop=0;return c||e};const W=(v,d,m)=>{const e=d?ie(d.activity):null;if(!v||!d||!e){const e=!y.hidden;return{changed: M(),layoutChanged: e}}
-const i=[y,x,T,g,k];const l=i.map((n)=>n.hidden);if(L!==v){L=v;q=false;O='';g.scrollTop=0}
-let c=J(y,false);c=Q(y,'phase',e.phase)||c;c=$(R,e.label,Y)||c;c=ee(R,'title',e.label)||c;if(O!==e.label){O=e.label;c=Z(E,e.label)||c}
-c=$(x,d.metaText,K)||c;c=J(x,!d.metaText)||c;ee(x,'title',d.metaText);z=d.startedMs;c=D(m)||c;if(z>0)
-B();else A();const t=d.previewKind&&d.previewText?d.previewKind:null;C=Boolean(t);c=Q(T,'kind',t??'')||c;c=Z(P,t?me[t]:'')||c;c=$(I,t?d.previewText:'',K)||c;ee(I,'title',t?d.previewText:'');const n=!g.hidden;const r=n?g.scrollTop:0;const h=n&&(g.scrollHeight-g.clientHeight-r<=16);const s=d.taskForm??'';const o=$(F,s,K);c=J(S.sec,!s)||o||c;const u=d.thoughtText!==w;w=d.thoughtText;U=Boolean(w)&&d.activity.phase===_.thinking;c=J(b,!w)||u||c;c=J(j.sec,!w)||c;c=J(j.note,!(w&&d.thoughtTruncated))||c;const a=V(d.steps);c=a||c;N=d.hasDetails;if(!N)
-q=false;c=H()||c;const f=u||a||o;if(n&&!g.hidden&&f){if(h)
-g.scrollTop=g.scrollHeight;else if(g.scrollTop!==r)
-g.scrollTop=r}
-const p=i.some((n,i)=>n.hidden!==l[i])||(!g.hidden&&f);return{changed: c,layoutChanged: p}};return{el: y,update: W,clear: M,isExpanded: ()=>q&&!g.hidden}}
-function F(e){if(typeof CSS!=='undefined'&&typeof CSS.escape==='function')
-return CSS.escape(e);return e.replace(/["\\]/g,'\\$&');}
-function u(r,i){const e=r.querySelector(':scope > imp-message > .imp-message-header');if(!e&&!r.isConnected&&r.querySelector(':scope > imp-message'))
-return null;const n=r.dataset['compact']==='true';if(!e&&!i&&!n)
-return null;let t=r.querySelector('.swarm-entry-status');if(!t){t=r.ownerDocument.createElement('span');t.className='swarm-entry-status';t.dataset['part']='message-status';t.setAttribute('role','status');t.setAttribute('aria-live','polite');t.setAttribute('aria-atomic','true');t.hidden=true}
-if(e){if(t.parentElement!==e||e.lastElementChild!==t)
-e.appendChild(t);}else if(i){const e=i.querySelector(':scope > .swarm-reply-action, :scope > .swarm-reply-bar');if(t.parentElement!==i||(e?t.nextElementSibling!==e:i.firstElementChild!==t)){i.insertBefore(t,e??i.firstChild);}}else if(t.parentElement!==r){r.appendChild(t);}
-return t}
-function te(i,s,o){const n=i.querySelector('.swarm-entry-actions');const e=i.dataset['status']==='failed'?null:ie(s);const t=e?u(i,n):i.querySelector('.swarm-entry-status');if(e&&!t)
-return false;let c=false;if(t){c=$(t,e?.text??'',{...o,forceAgent: true})||c;c=ee(t,'title',e?.label??'')||c;c=ee(t,'aria-label',e?.label??'')||c;c=Q(t,'phase',e?.phase??'')||c;c=Q(t,'agentCount',e?String(e.count):'')||c;c=J(t,!e)||c}
-const r=e?'true':'';if(n)
-c=Q(n,'hasActivity',r)||c;return Q(i,'hasActivity',r)||c}
-function qe(t,r,i,s,n){const e=i().get(r);if(!e){if(t.dataset['hasActivity'])
-te(t,null,n);return}
-if(te(t,e,n)||t.isConnected)
-return;queueMicrotask(()=>{if(s.aborted)
-return;if(t.isConnected)
-te(t,i().get(r),n);else if(typeof requestAnimationFrame==='function'){requestAnimationFrame(()=>{if(!s.aborted&&t.isConnected)
-te(t,i().get(r),n);});}});}
-function ze(o,t,s,u){if(t.size===0&&s.size===0)
-return false;let r=false;const i=new Set();const n=(t,n)=>{if(i.has(t))
-return;i.add(t);const e=o.querySelector(`article.swarm-entry[data-message-id="${F(t)}"]`);if(e&&te(e,n,u))
-r=true};for(const[e,t]of s)
-n(e,t);for(const e of t.keys())
-if(!s.has(e))
-n(e,null);return r}
+function je(X,K){const G=K.now??Date.now;const Y={...K,forceAgent:true};const l=`swarm-activity-details-${++ve}`;const a=(t,r,e)=>{const n=X.createElement(t);n.className=r;if(e)n.dataset.part=e;return n};const h=(t,n)=>{const e=X.createElement('imp-icon');e.className=t;e.setAttribute('name',n);e.setAttribute('size','sm');e.setAttribute('aria-hidden','true');return e};const t=(s,o,u)=>{const e=a('section','swarm-activity-section',s);e.hidden=true;const r=`${l}-${s}`;e.setAttribute('aria-labelledby',r);const i=a('div','swarm-activity-section-head');const t=a('h3','swarm-activity-section-title');t.id=r;t.textContent=o;const n=a('span','swarm-activity-section-note',u);n.hidden=true;i.append(t,n);e.appendChild(i);return{sec:e,note:n}};const y=a('div','swarm-thread-activity','thread-activity');y.hidden=true;const E=a('span','swarm-activity-sr');E.setAttribute('role','status');E.setAttribute('aria-live','polite');E.setAttribute('aria-atomic','true');const o=a('div','swarm-activity-head');const c=a('div','swarm-activity-head-main');const p=a('div','swarm-activity-head-row');const d=a('span','swarm-activity-dot');d.setAttribute('aria-hidden','true');const R=a('span','swarm-activity-label','activity-label');const r=a('span','swarm-activity-elapsed','activity-elapsed');r.setAttribute('aria-hidden','true');r.hidden=true;p.append(d,R,r);const x=a('span','swarm-activity-meta','activity-meta');x.hidden=true;c.append(p,x);const k=a('button','swarm-activity-toggle','activity-toggle');k.type='button';k.setAttribute('aria-expanded','false');k.setAttribute('aria-controls',l);k.hidden=true;const v=a('span','swarm-activity-toggle-pill');const n=a('span','swarm-activity-toggle-text');n.textContent='Details';v.append(n,h('swarm-activity-toggle-icon','chevron-down'));k.appendChild(v);o.append(c,k);const T=a('div','swarm-activity-preview','activity-preview');T.hidden=true;const P=a('span','swarm-activity-preview-kind','activity-preview-kind');const I=a('span','swarm-activity-preview-text','activity-preview-text');T.append(P,I);const g=a('div','swarm-activity-details','activity-details');g.id=l;g.setAttribute('role','region');fe(g,{signal:K.signal});g.setAttribute('aria-label','Activity details');g.tabIndex=0;g.hidden=true;const S=t('activity-task-section','Current step');const F=a('p','swarm-activity-task-step','activity-task-step');S.sec.appendChild(F);const j=t('activity-thought-section','Thought','activity-thought-note');j.note.textContent='Earlier trimmed';const b=X.createElement('imp-markdown');b.className='swarm-activity-thought';b.dataset.part='activity-thought';b.hidden=true;j.sec.appendChild(b);const i=t('activity-steps-section','Tool calls','activity-steps-count');const u=a('ol','swarm-activity-steps','activity-steps');u.hidden=true;i.sec.appendChild(u);g.append(S.sec,j.sec,i.sec);y.append(E,o,T,g);let L='';let q=false;let O='';let z=0;let N=false;let C=false;let w='';let s='';let U=false;let e=null;const f=new Map();const m=()=>{let c=false;if(s!==w){s=w;b.src=w;c=true}if(b.streaming!==U){b.streaming=U;c=true}if(c&&w.includes('@')){se(b,K);queueMicrotask(()=>{if(!K.signal.aborted&&s.includes('@'))se(b,K)})}return c};const D=t=>{const e=z>0?ce(z,t):'';const c=Z(r,e);return J(r,!e)||c};const A=()=>{if(e!==null){clearInterval(e);e=null}};const B=()=>{if(e!==null||K.signal.aborted||z<=0)return;e=setInterval(()=>{if(K.signal.aborted||y.hidden||z<=0){A();return}if(y.ownerDocument?.visibilityState==='hidden'||(typeof y.closest==='function'&&y.closest('[hidden],[data-pane-inactive="true"]')))return;D(G())},1000)};K.signal.addEventListener('abort',A,{once:true});const H=()=>{const e=q&&N;let c=e&&m();c=J(k,!N)||c;c=ee(k,'aria-expanded',e?'true':'false')||c;c=Z(n,e?'Hide':'Details')||c;c=J(g,!e)||c;c=J(T,e||!C)||c;return Q(y,'expanded',e?'true':'')||c};k.addEventListener('click',()=>{if(!N)return;const e=()=>{q=!q;H()};if(K.onLayoutToggle)K.onLayoutToggle(e);else e()},{signal:K.signal});const V=n=>{const e=!n.length;let c=J(u,e);c=J(i.sec,e)||c;c=J(i.note,e)||c;c=Z(i.note,e?'':String(n.length))||c;const t=new Set();for(let i=0;i<n.length;i++){const s=n[i];t.add(s.key);let o=f.get(s.key);if(!o){const li=a('li','swarm-activity-step');const e=a('span','swarm-activity-step-mark');e.setAttribute('aria-hidden','true');const t=h('swarm-activity-step-icon','check');const n=a('span','swarm-activity-step-name');const r=a('span','swarm-activity-step-state');li.append(e,t,n,r);o={li,mark:e,icon:t,name:n,state:r};f.set(s.key,o);c=true}if(Q(o.li,'state',s.state)){const e=s.state==='running';o.mark.hidden=!e;o.icon.hidden=e;if(!e)o.icon.setAttribute('name',s.state==='error'?'x-circle':'check');c=true}c=Z(o.name,s.name)||c;c=Z(o.state,ge[s.state])||c;if(u.children[i]!==o.li){u.insertBefore(o.li,u.children[i]??null);c=true}}for(const[k,e]of f)if(!t.has(k)){e.li.remove();f.delete(k);c=true}return c};const M=()=>{A();const e=!y.hidden;L=O=w='';q=N=C=U=false;z=0;let c=false;for(const n of[E,R,x,r,I,F])c=$(n,'',K)||c;for(const n of[y,x,r,S.sec,b,j.sec,j.note])c=J(n,true)||c;c=m()||c;c=V([])||c;c=H()||c;c=Q(y,'phase','')||c;g.scrollTop=0;return c||e};const W=(v,d,m)=>{const e=d?ie(d.activity):null;if(!v||!d||!e){const e=!y.hidden;return{changed:M(),layoutChanged:e}}const i=[y,x,T,g,k];const l=i.map(n=>n.hidden);if(L!==v){L=v;q=false;O='';g.scrollTop=0}let c=J(y,false);c=Q(y,'phase',e.phase)||c;c=$(R,e.label,Y)||c;c=ee(R,'title',e.label)||c;if(O!==e.label){O=e.label;c=Z(E,e.label)||c}c=$(x,d.metaText,K)||c;c=J(x,!d.metaText)||c;ee(x,'title',d.metaText);z=d.startedMs;c=D(m)||c;if(z>0)B();else A();const t=d.previewKind&&d.previewText?d.previewKind:null;C=Boolean(t);c=Q(T,'kind',t??'')||c;c=Z(P,t?me[t]:'')||c;c=$(I,t?d.previewText:'',K)||c;ee(I,'title',t?d.previewText:'');const n=!g.hidden;const r=n?g.scrollTop:0;const h=n&&(g.scrollHeight-g.clientHeight-r<=16);const s=d.taskForm??'';const o=$(F,s,K);c=J(S.sec,!s)||o||c;const u=d.thoughtText!==w;w=d.thoughtText;U=Boolean(w)&&d.activity.phase===_.thinking;c=J(b,!w)||u||c;c=J(j.sec,!w)||c;c=J(j.note,!(w&&d.thoughtTruncated))||c;const a=V(d.steps);c=a||c;N=d.hasDetails;if(!N)q=false;c=H()||c;const f=u||a||o;if(n&&!g.hidden&&f){if(h)g.scrollTop=g.scrollHeight;else if(g.scrollTop!==r)g.scrollTop=r}const p=i.some((n,i)=>n.hidden!==l[i])||(!g.hidden&&f);return{changed:c,layoutChanged:p}};return{el:y,update:W,clear:M,isExpanded:()=>q&&!g.hidden}}
+function F(e){if(typeof CSS!=='undefined'&&typeof CSS.escape==='function')return CSS.escape(e);return e.replace(/["\\]/g,'\\$&')}
+function u(r,i){const e=r.querySelector(':scope > imp-message > .imp-message-header');if(!e&&!r.isConnected&&r.querySelector(':scope > imp-message'))return null;const n=r.dataset.compact==='true';if(!e&&!i&&!n)return null;let t=r.querySelector('.swarm-entry-status');if(!t){t=r.ownerDocument.createElement('span');t.className='swarm-entry-status';t.dataset.part='message-status';t.setAttribute('role','status');t.setAttribute('aria-live','polite');t.setAttribute('aria-atomic','true');t.hidden=true}if(e){if(t.parentElement!==e||e.lastElementChild!==t)e.appendChild(t)}else if(i){const e=i.querySelector(':scope > .swarm-reply-action, :scope > .swarm-reply-bar');if(t.parentElement!==i||(e?t.nextElementSibling!==e:i.firstElementChild!==t)){i.insertBefore(t,e??i.firstChild)}}else if(t.parentElement!==r){r.appendChild(t)}return t}
+function te(i,s,o){const n=i.querySelector('.swarm-entry-actions');const e=i.dataset.status==='failed'?null:ie(s);const t=e?u(i,n):i.querySelector('.swarm-entry-status');if(e&&!t)return false;let c=false;if(t){c=$(t,e?.text??'',{...o,forceAgent:true})||c;c=ee(t,'title',e?.label??'')||c;c=ee(t,'aria-label',e?.label??'')||c;c=Q(t,'phase',e?.phase??'')||c;c=Q(t,'agentCount',e?String(e.count):'')||c;c=J(t,!e)||c}const r=e?'true':'';if(n)c=Q(n,'hasActivity',r)||c;return Q(i,'hasActivity',r)||c}
+function qe(t,r,i,s,n){const e=i().get(r);if(!e){if(t.dataset.hasActivity)te(t,null,n);return}if(te(t,e,n)||t.isConnected)return;queueMicrotask(()=>{if(s.aborted)return;if(t.isConnected)te(t,i().get(r),n);else if(typeof requestAnimationFrame==='function'){requestAnimationFrame(()=>{if(!s.aborted&&t.isConnected)te(t,i().get(r),n)})}})}
+function ze(o,t,s,u){if(t.size===0&&s.size===0)return false;let r=false;const i=new Set();const n=(t,n)=>{if(i.has(t))return;i.add(t);const e=o.querySelector(`article.swarm-entry[data-message-id="${F(t)}"]`);if(e&&te(e,n,u))r=true};for(const[e,t]of s)n(e,t);for(const e of t.keys())if(!s.has(e))n(e,null);return r}
 export{N as TRACE_PROGRESS_EVENT,R as TRACE_RESET_EVENT,v as DEFAULT_OPTIMISTIC_WAKE_TTL_MS,ne as sanitizeToolLabel,oe as formatPreviewThought,le as sanitizePreviewProse,ue as summarizeThoughtText,ce as formatElapsed,he as reduceAgentTrace,pe as resolveOptimisticWakeTarget,ye as recordLiveOptimisticSend,re as matchTraceForTurn,ae as mergeLiveActivity,be as projectLiveActivity,we as scheduleActivityExpiry,ke as resolveThreadPreview,de as createActivityPreviewStore,xe as acquireActivityPreviewStore,je as createThreadActivityBar,te as applyEntryActivity,qe as applyRowActivityWhenConnected,ze as syncMountedFeedActivity};

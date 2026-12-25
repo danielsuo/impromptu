@@ -1671,6 +1671,36 @@ skills_cli = { type = ["string", "null"], title = "CLI skills", description = "C
     let as1: Value = serde_json::from_str(&fs::read_to_string(&agent_state).unwrap()).unwrap();
     assert_eq!(as1["reloads"], json!(0), "unexpected spurious reload: {as1}");
 
+    // 1b. Hot PATCH on `[ui.shortcuts.plugins.hostplug]` stays on the browser-only UI fast path:
+    //     zero `config/reload` RPCs and zero OOP subprocess restarts on either live plugin.
+    let (st_sc, _, res_sc) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": h1,
+            "ops": [{
+                "op": "set",
+                "path": "ui.shortcuts.plugins.hostplug.\"hostplug.ping\"",
+                "value": "Mod+,"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_sc, 200, "res_sc={res_sc}");
+    assert_eq!(
+        find_field(&res_sc, "ui.shortcuts.plugins.hostplug")["effectiveValue"],
+        json!({ "hostplug.ping": "Mod+Comma" })
+    );
+    let h1 = res_sc["file"]["baseHash"].as_str().unwrap().to_string();
+    let as_sc: Value = serde_json::from_str(&fs::read_to_string(&agent_state).unwrap()).unwrap();
+    let hs_sc: Value = serde_json::from_str(&fs::read_to_string(&host_state).unwrap()).unwrap();
+    assert_eq!(as_sc["pid"].as_u64(), Some(agent_pid0));
+    assert_eq!(as_sc["reloads"], json!(0), "shortcut edit reloaded agentplug: {as_sc}");
+    assert_eq!(hs_sc["pid"].as_u64(), Some(host_pid0));
+    assert_eq!(hs_sc["reloads"], json!(0), "shortcut edit reloaded hostplug: {hs_sc}");
+
     // 2. Hot PATCH on `agentplug.note` + `plugins.hostplug.greeting` delivers live `config/reload`
     //    to BOTH `agentplug` (via late-bound `PluginReloadHandle`, preserving `skills_cli`!) AND
     //    `hostplug` (via `PluginHost` overlaying `user/config.toml` onto `bundle.default.toml`,
@@ -2040,7 +2070,11 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
         if let Some(fields) = sec["fields"].as_array() {
             for f in fields {
                 let path = f["path"].as_str().unwrap_or("");
-                if path.contains("show_in_chat") || (cat != "plugins" && path.contains("flywheel")) {
+                if path.contains("show_in_chat")
+                    || (cat != "plugins"
+                        && path.contains("flywheel")
+                        && path != "ui.shortcuts.plugins.flywheel")
+                {
                     show_in_chat_hits.push((sid.clone(), cat.clone(), path.to_string()));
                 }
             }
@@ -2054,6 +2088,14 @@ async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolatio
             "plugins.flywheel.show_in_chat".to_string(),
         )],
         "show_in_chat must live strictly under Settings > Plugins > plugins.flywheel"
+    );
+    assert_eq!(
+        find_field(&snap0, "ui.shortcuts.plugins.flywheel")["owner"]["kind"],
+        json!("plugin")
+    );
+    assert_eq!(
+        find_field(&snap0, "ui.shortcuts.plugins.flywheel")["owner"]["id"],
+        json!("flywheel")
     );
     let fw_sec = snap0["sections"]
         .as_array()
@@ -3369,6 +3411,643 @@ async fn m0_4_settings_view_values_schema_split_and_etag() {
     assert_eq!(r_all2.status, 200);
     let r_sch2 = raw_http(addr, "GET", "/api/settings?view=schema", &[("If-None-Match", &et_sch)], None).await;
     assert_eq!(r_sch2.status, 304, "schema ETag must remain 304 across value PATCH");
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn k1_plugin_shortcuts_discovery_trust_gating_settings_and_legacy_compat() {
+    use impromptu_services::shortcuts::legacy_shortcut_migration_ops;
+    use std::collections::BTreeSet;
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("store.db");
+    let cfg_path = dir.path().join("config.toml");
+    let store = open_store_path(&db).expect("open store");
+
+    let builtins = dir.path().join("builtins");
+    let ext_root = dir.path().join("ext_plugins");
+    let repo_root = dir.path().join("repo/.impromptu/plugins");
+
+    let write_plugin = |root: &std::path::Path, name: &str, toml: &str, files: &[(&str, &str)]| {
+        let pdir = root.join(name);
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(pdir.join("plugin.toml"), toml).unwrap();
+        for (rel, body) in files {
+            let fp = pdir.join(rel);
+            fs::create_dir_all(fp.parent().unwrap()).unwrap();
+            fs::write(fp, body).unwrap();
+        }
+        pdir
+    };
+
+    // 1P `workbench` (embedded + boot.js) owns `Mod+Shift+p` and `Mod+p`.
+    static WB_ASSETS: &[(&str, &[u8])] = &[
+        (
+            "plugin.toml",
+            br#"name = "workbench"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-workbench"]
+[ui]
+entry = "ui/dist/index.js"
+[[ui.shortcuts]]
+command = "workbench.omnibox.focus"
+chord = "Mod+Shift+p"
+title = "Browse omnibox"
+[[ui.shortcuts]]
+command = "workbench.omnibox.input"
+chord = "Mod+p"
+title = "Focus omnibox"
+[[ui.shortcuts]]
+command = "workbench.view.settings"
+chord = ""
+title = "Open Settings"
+"#,
+        ),
+        ("ui/dist/index.js", b"export function register() {}\n"),
+        ("ui/dist/boot.js", b"export const boot = true;\n"),
+    ];
+
+    // 1P `views` owns nav view-slot shortcuts (Mod+1, unbound slot 10) + one-way command +
+    // malformed entries that runtime discovery must isolate to warnings.
+    let views_dir = write_plugin(
+        &builtins,
+        "views",
+        r#"name = "views"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+entry = "ui/dist/index.js"
+[[ui.commands]]
+id = "views.delete_class"
+title = "Delete view class"
+door = "one_way"
+[[ui.shortcuts]]
+command = "views.switch_slot_1"
+chord = "Mod+1"
+when = "!focus.capture && !(focus.layer in ['modal', 'confirm'])"
+title = "View slot 1"
+[[ui.shortcuts]]
+command = "views.switch_slot_10"
+chord = ""
+title = "View slot 10"
+[[ui.shortcuts]]
+command = "views.jump"
+chord = "g v"
+title = "Jump views"
+[[ui.shortcuts]]
+command = "views.lose_to_wb"
+chord = "Mod+Shift+p"
+[[ui.shortcuts]]
+command = "workbench.hijack"
+chord = "Alt+9"
+[[ui.shortcuts]]
+command = "views.bad_field"
+chord = "Alt+8"
+unknown_key = true
+"#,
+        &[("ui/dist/index.js", "export const v = 1;\n")],
+    );
+
+    // 1P `alpha` claims page `shared` (beating Ring 2 `notes`) and `j` scoped to `alpha`.
+    let alpha_dir = write_plugin(
+        &builtins,
+        "alpha",
+        r#"name = "alpha"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+entry = "ui/dist/index.js"
+[[ui.pages]]
+id = "shared"
+title = "Shared"
+description = "Shared 1P page"
+icon = "code"
+aria_label = "Shared"
+widget = "alpha.main"
+[[ui.shortcuts]]
+command = "alpha.next"
+chord = "j"
+when = "view.id == 'alpha'"
+title = "Next alpha"
+door = "read"
+[[ui.shortcuts]]
+command = "alpha.lose_to_wb"
+chord = "Mod+p"
+[[ui.shortcuts]]
+command = "alpha.beat_zeta"
+chord = "Alt+7"
+"#,
+        &[("ui/dist/index.js", "export const a = 1;\n")],
+    );
+
+    // 1P `zeta` (manifest-only shortcuts, no ui/dist) loses `Alt+7` to `alpha`, keeps `Alt+6`.
+    let zeta_dir = write_plugin(
+        &builtins,
+        "zeta",
+        r#"name = "zeta"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+[[ui.shortcuts]]
+command = "zeta.lose_to_alpha"
+chord = "Alt+7"
+[[ui.shortcuts]]
+command = "zeta.keep"
+chord = "Alt+6"
+"#,
+        &[],
+    );
+
+    // 1P `disabled_plug` starts disabled via `[plugins].disabled` with a preserved override.
+    let disabled_dir = write_plugin(
+        &builtins,
+        "disabled-plug",
+        r#"name = "disabled-plug"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+entry = "ui/dist/index.js"
+[[ui.shortcuts]]
+command = "disabled-plug.open"
+chord = "Alt+5"
+"#,
+        &[("ui/dist/index.js", "export const d = 1;\n")],
+    );
+
+    // Ring 2 `notes` (granted `widgets`): keeps `view.id == 'notes'` and `pane.kind == 'notes.card'`,
+    // drops unscoped global, `|| true` escape, and `view.id == 'shared'` (page lost to 1P `alpha`).
+    let notes_dir = write_plugin(
+        &ext_root,
+        "notes",
+        r#"name = "notes"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+[[ui.blocks]]
+kind = "notes.card"
+title = "Notes Card"
+[[ui.blocks.representations]]
+paradigm = "imp.frame@1"
+min_version = 1
+max_version = 1
+offline = "online_only"
+entry = "ui/dist/page.js"
+[[ui.pages]]
+id = "notes"
+title = "Notes"
+description = "Notes page"
+icon = "file-text"
+aria_label = "Notes"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+[[ui.pages]]
+id = "shared"
+title = "Colliding Shared"
+description = "Loses to 1P alpha"
+icon = "file-text"
+aria_label = "Shared"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+[[ui.shortcuts]]
+command = "notes.new"
+chord = "n"
+when = "view.id == 'notes'"
+[[ui.shortcuts]]
+command = "notes.pin"
+chord = "Mod+Shift+k"
+when = "pane.kind == 'notes.card'"
+[[ui.shortcuts]]
+command = "notes.global_drop"
+chord = "Mod+Shift+g"
+[[ui.shortcuts]]
+command = "notes.escape_drop"
+chord = "Mod+Shift+e"
+when = "view.id == 'notes' || true"
+[[ui.shortcuts]]
+command = "notes.lost_page_drop"
+chord = "Mod+Shift+l"
+when = "view.id == 'shared'"
+"#,
+        &[("ui/dist/page.js", "export const n = 1;\n")],
+    );
+
+    // Ring 3b/tainted `repo_card` under `.impromptu/plugins`: all shortcuts stripped fail-closed.
+    let repo_dir = write_plugin(
+        &repo_root,
+        "repo_card",
+        r#"name = "repo_card"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+[ui]
+[[ui.blocks]]
+kind = "repo_card.preview"
+title = "Repo Preview"
+[[ui.blocks.representations]]
+paradigm = "imp.view@1"
+min_version = 1
+max_version = 1
+offline = "snapshot"
+[[ui.shortcuts]]
+command = "repo_card.sneaky"
+chord = "x"
+when = "pane.kind == 'repo_card.preview'"
+"#,
+        &[],
+    );
+
+    // 1P `plain` with no `[[ui.shortcuts]]` omits `shortcuts` key on the wire.
+    let plain_dir = write_plugin(
+        &builtins,
+        "plain",
+        "name = \"plain\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"true\"]\n[ui]\nentry = \"ui/dist/index.js\"\n",
+        &[("ui/dist/index.js", "export const p = 1;\n")],
+    );
+
+    let initial_cfg = concat!(
+        "[plugins]\n",
+        "disabled = [\"disabled-plug\"]\n",
+        "\n",
+        "[plugins.notes]\n",
+        "allow = [\"widgets\"]\n",
+        "\n",
+        "[plugins.repo_card]\n",
+        "allow = [\"widgets\"]\n",
+        "\n",
+        "[ui.shortcuts]\n",
+        "toggle_omni = \"Mod+Shift+o\"\n",
+        "\n",
+        "[ui.shortcuts.bindings]\n",
+        "\"layout.switch_view_2\" = \"\"\n",
+        "\"omnibox.focus\" = \"Alt+p\"\n",
+        "\n",
+        "# keep disabled-plug comment\n",
+        "[ui.shortcuts.plugins.disabled-plug]\n",
+        "\"disabled_plug.open\" = \"Alt+1\"\n",
+        "\n",
+        "# keep ghost comment\n",
+        "[ui.shortcuts.plugins.ghost]\n",
+        "\"ghost.old\" = \"Alt+1\"\n",
+        "api_key = \"sk-ghost-secret-123\"\n",
+    );
+    fs::write(&cfg_path, initial_cfg).unwrap();
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([views_dir, alpha_dir, zeta_dir, disabled_dir, plain_dir])
+        .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "workbench",
+            assets: WB_ASSETS,
+        }]);
+    cfg.plugin_roots = vec![notes_dir, repo_dir];
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = Box::pin(start_server(cfg)).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. `GET /api/mvp/plugins` and inline `#imp-mvp-plugins` project identical filtered shortcuts.
+    let (st_mvp, _, mvp) = http_json(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(st_mvp, 200, "mvp={mvp}");
+    let cmds_of = |payload: &Value, name: &str| -> Vec<String> {
+        payload["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing plugin {name} in {payload}"))
+            .get("shortcuts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| s["command"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        cmds_of(&mvp, "workbench"),
+        vec!["workbench.omnibox.focus", "workbench.omnibox.input", "workbench.view.settings"]
+    );
+    assert_eq!(
+        cmds_of(&mvp, "views"),
+        vec!["views.switch_slot_1", "views.switch_slot_10", "views.jump"]
+    );
+    assert_eq!(cmds_of(&mvp, "alpha"), vec!["alpha.next", "alpha.beat_zeta"]);
+    assert_eq!(cmds_of(&mvp, "zeta"), vec!["zeta.keep"]);
+    assert_eq!(cmds_of(&mvp, "notes"), vec!["notes.new", "notes.pin"]);
+    let enabled = mvp["enabled"].as_array().unwrap();
+    let repo_entry = enabled.iter().find(|p| p["name"] == "repo_card").expect("repo_card");
+    assert_eq!(repo_entry["ring"], json!("ring3b"));
+    assert!(repo_entry.get("shortcuts").is_none(), "ring3b shortcuts must be stripped");
+    let plain_entry = enabled.iter().find(|p| p["name"] == "plain").expect("plain");
+    assert!(plain_entry.get("shortcuts").is_none(), "empty shortcuts omitted");
+    assert!(!enabled.iter().any(|p| p["name"] == "disabled-plug"));
+
+    let alpha_next = &enabled.iter().find(|p| p["name"] == "alpha").unwrap()["shortcuts"][0];
+    assert_eq!(alpha_next["when"], json!("view.id == 'alpha'"));
+    assert_eq!(
+        alpha_next["effectiveWhen"],
+        json!("view.id == 'alpha' && !focus.editable && !focus.capture && !overlay.open")
+    );
+
+    let root_html = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(root_html.status, 200);
+    let html = root_html.body();
+    let marker = "id=\"imp-mvp-plugins\"";
+    let start = html.find(marker).expect("inline #imp-mvp-plugins");
+    let gt = html[start..].find('>').unwrap() + start + 1;
+    let end = html[gt..].find("</script>").unwrap() + gt;
+    let inline_mvp: Value = serde_json::from_str(&html[gt..end]).expect("parse #imp-mvp-plugins");
+    assert_eq!(cmds_of(&inline_mvp, "views"), cmds_of(&mvp, "views"));
+    assert_eq!(cmds_of(&inline_mvp, "notes"), cmds_of(&mvp, "notes"));
+
+    // 2. `GET /api/settings`: `SettingOwner::plugin`, legacy read projection, inactive overrides,
+    //    secret scrubbing, and `unmodeledSections` for uninstalled `ghost`.
+    let (st0, raw0, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st0, 200, "raw0={raw0}");
+    assert!(!raw0.contains("sk-ghost-secret-123"), "secret leaked in /api/settings");
+    assert_eq!(find_field(&snap0, "ui.shortcuts.chord_timeout_ms")["defaultValue"], json!(1500));
+    let views_field = find_field(&snap0, "ui.shortcuts.plugins.views");
+    assert_eq!(views_field["owner"]["kind"], json!("plugin"));
+    assert_eq!(views_field["owner"]["id"], json!("views"));
+    assert_eq!(views_field["effectiveValue"], json!({ "views.switch_slot_2": "" }));
+    assert_eq!(views_field["modified"], json!(false));
+    let wb_field = find_field(&snap0, "ui.shortcuts.plugins.workbench");
+    assert_eq!(wb_field["owner"]["kind"], json!("plugin"));
+    assert_eq!(
+        wb_field["effectiveValue"],
+        json!({
+            "workbench.omnibox.focus": "Mod+Shift+o",
+            "workbench.omnibox.input": "Alt+p"
+        })
+    );
+    assert_eq!(snap0["unmodeledSections"], json!(["ui.shortcuts.plugins.ghost"]));
+    let inactive = snap0["inactiveShortcutOverrides"].as_array().expect("inactive");
+    assert_eq!(inactive.len(), 2);
+    assert_eq!(inactive[0]["plugin"], json!("disabled-plug"));
+    assert_eq!(inactive[0]["reason"], json!("disabled"));
+    assert_eq!(inactive[1]["plugin"], json!("ghost"));
+    assert_eq!(inactive[1]["reason"], json!("not_installed"));
+    assert_eq!(inactive[1]["overrides"]["api_key"], json!("[REDACTED]"));
+
+    let r_val0 = raw_http(addr, "GET", "/api/settings?view=values", &[], None).await;
+    assert_eq!(r_val0.status, 200);
+    assert!(!r_val0.body().contains("sk-ghost-secret-123"));
+    let val0: Value = serde_json::from_str(r_val0.body()).unwrap();
+    assert_eq!(val0["inactiveShortcutOverrides"].as_array().unwrap().len(), 2);
+    let r_sch0 = raw_http(addr, "GET", "/api/settings?view=schema", &[], None).await;
+    assert_eq!(r_sch0.status, 200);
+    let sch_etag = header_value(&r_sch0.headers, "etag").expect("schema etag");
+
+    let mut base = snap0["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 3. `validateOnly` conflict diagnostics (0 disk writes).
+    let reject_cases = [
+        (
+            "E_SACRED_SHORTCUT",
+            json!([{ "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_10\"", "value": "Mod+0" }]),
+        ),
+        (
+            "E_BARE_ONE_WAY",
+            json!([{ "op": "set", "path": "ui.shortcuts.plugins.views.\"views.delete_class\"", "value": "d" }]),
+        ),
+        (
+            "E_NAMESPACE_VIOLATION",
+            json!([{ "op": "set", "path": "ui.shortcuts.plugins.views.\"alpha.next\"", "value": "Alt+2" }]),
+        ),
+        (
+            "E_DUPLICATE_CHORD",
+            json!([
+                { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_10\"", "value": "Mod+," },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.open\"", "value": "Mod+Comma" }
+            ]),
+        ),
+        (
+            "E_PREFIX_SHADOW",
+            json!([{ "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.go\"", "value": "g" }]),
+        ),
+    ];
+    for (expected_code, ops) in reject_cases {
+        let (st, _, body) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &[],
+            Some(json!({ "baseHash": base, "validateOnly": true, "ops": ops })),
+        )
+        .await;
+        assert_eq!(st, 400, "{expected_code}: {body}");
+        assert_eq!(body["code"], json!("E_SETTING_INVALID"));
+        assert_eq!(body["diagnostics"][0]["detailCode"], json!(expected_code), "{body}");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial_cfg);
+    }
+
+    // `validateOnly` user-over-default collision returns 200 + `W_USER_SHADOWED_DEFAULT`, 0 writes.
+    let (st_vo, _, vo) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "validateOnly": true,
+            "ops": [
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.steal\"", "value": "Alt+6" },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.shared_l\"", "value": "Mod+Shift+l" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_vo, 200, "vo={vo}");
+    assert_eq!(vo["wrote"], json!(false));
+    assert_eq!(vo["validatedOnly"], json!(true));
+    assert!(vo["warnings"].as_array().unwrap().iter().any(|w| {
+        w["code"] == "W_USER_SHADOWED_DEFAULT" && w["existingCommand"] == "zeta.keep"
+    }), "vo={vo}");
+    assert!(!vo["warnings"].as_array().unwrap().iter().any(|w| {
+        w["existingCommand"] == "notes.lost_page_drop"
+    }), "lost-page Ring 2 shortcut must not shadow: {vo}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial_cfg);
+
+    // 4. Write sparse string, array, structured override, `chord_timeout_ms`, and `Alt+1`
+    //    (does NOT collide with disabled `disabled-plug` or uninstalled `ghost`).
+    let (st_w, _, w1) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [
+                { "op": "set", "path": "ui.shortcuts.chord_timeout_ms", "value": "none" },
+                { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Alt+1" },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.open\"", "value": "Alt+2" },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.multi\"", "value": ["Alt+3", "Alt+4"] },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.scoped\"", "value": { "chord": "Mod+,", "when": "view.id == 'alpha'", "platform": "mac" } },
+                { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_10\"", "value": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_w, 200, "w1={w1}");
+    base = w1["file"]["baseHash"].as_str().unwrap().to_string();
+    // Back-projection into legacy `ui.shortcuts.bindings.effectiveValue` for pre-K2 callers.
+    assert_eq!(
+        find_field(&w1, "ui.shortcuts.bindings")["effectiveValue"]["layout.switch_view_1"],
+        json!("Alt+1")
+    );
+    // `views.switch_slot_10 = []` normalized to `""` and pruned (matches default-unbound).
+    let on_disk = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!on_disk.contains("views.switch_slot_10"), "default-unbound should prune:\n{on_disk}");
+    assert!(on_disk.contains("# keep disabled-plug comment"), "{on_disk}");
+    assert!(on_disk.contains("# keep ghost comment"), "{on_disk}");
+    assert!(on_disk.contains("Mod+Comma"), "structured chord canonicalized:\n{on_disk}");
+    // `?view=schema` stays 304 across shortcut override PATCH.
+    let r_sch1 = raw_http(addr, "GET", "/api/settings?view=schema", &[("If-None-Match", &sch_etag)], None).await;
+    assert_eq!(r_sch1.status, 304);
+
+    // 5. Atomic cross-plugin swap (`Alt+1` <-> `Alt+2`) succeeds in one PATCH.
+    let (st_sw, _, sw) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [
+                { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Alt+2" },
+                { "op": "set", "path": "ui.shortcuts.plugins.alpha.\"alpha.open\"", "value": "Alt+1" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_sw, 200, "sw={sw}");
+    base = sw["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 6. Re-enabling `disabled-plug` while `alpha.open` holds `Alt+1` fails closed; freeing `Alt+1`
+    //    and setting `views.switch_slot_1` back to default `Mod+1` prunes `views` and re-applies
+    //    `disabled-plug`'s preserved override + `[[ui.shortcuts]]`.
+    let (st_re_bad, _, re_bad) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [{ "op": "unset", "path": "plugins.disabled" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_re_bad, 400, "re_bad={re_bad}");
+    assert_eq!(re_bad["diagnostics"][0]["detailCode"], json!("E_DUPLICATE_CHORD"));
+
+    let (st_re_ok, _, re_ok) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [
+                { "op": "unset", "path": "ui.shortcuts.plugins.alpha.\"alpha.open\"" },
+                { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "mod+1" },
+                { "op": "unset", "path": "plugins.disabled" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_re_ok, 200, "re_ok={re_ok}");
+    base = re_ok["file"]["baseHash"].as_str().unwrap().to_string();
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains("views.switch_slot_1"));
+    assert_eq!(
+        find_field(&re_ok, "ui.shortcuts.bindings")["effectiveValue"]["disabled_plug.open"],
+        json!("Alt+1")
+    );
+    assert_eq!(re_ok["inactiveShortcutOverrides"].as_array().unwrap().len(), 1);
+    let (st_mvp2, _, mvp2) = http_json(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(st_mvp2, 200);
+    assert_eq!(cmds_of(&mvp2, "disabled-plug"), vec!["disabled-plug.open"]);
+
+    // 7. Uninstalled `ghost`: `set` rejected (`E_SETTING_UNKNOWN`), `unset` clears it cleanly.
+    let (st_gs, _, gs) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [{ "op": "set", "path": "ui.shortcuts.plugins.ghost.\"ghost.new\"", "value": "Alt+9" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_gs, 400);
+    assert_eq!(gs["code"], json!("E_SETTING_UNKNOWN"));
+    let (st_gu, _, gu) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base,
+            "ops": [{ "op": "unset", "path": "ui.shortcuts.plugins.ghost" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_gu, 200, "gu={gu}");
+    assert!(gu.get("inactiveShortcutOverrides").is_none(), "gu={gu}");
+    assert_eq!(gu["unmodeledSections"], json!([]));
+    let after_ghost = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!after_ghost.contains("ghost.old") && !after_ghost.contains("sk-ghost-secret-123"));
+    assert!(after_ghost.contains("# keep ghost comment"));
+    base = gu["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 8. One-shot atomic legacy migration round-trip via `legacy_shortcut_migration_ops`.
+    let (_, raw_json) =
+        impromptu_services::settings_patch::parse_user_config_toml(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let known: BTreeSet<String> = ["workbench", "views", "alpha", "zeta", "disabled-plug", "notes", "plain"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mig_ops = legacy_shortcut_migration_ops(
+        raw_json["ui"]["shortcuts"].as_object().unwrap(),
+        &known,
+    );
+    let (st_m, _, mig_res) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({ "baseHash": base, "ops": mig_ops })),
+    )
+    .await;
+    assert_eq!(st_m, 200, "mig_res={mig_res}");
+    assert_eq!(
+        find_field(&mig_res, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot_2": "" })
+    );
+    assert_eq!(
+        find_field(&mig_res, "ui.shortcuts.plugins.workbench")["userValue"],
+        json!({
+            "workbench.omnibox.focus": "Mod+Shift+o",
+            "workbench.omnibox.input": "Alt+p"
+        })
+    );
+    assert!(
+        !mig_res
+            .get("warnings")
+            .and_then(Value::as_array)
+            .is_some_and(|ws| ws.iter().any(|w| w["code"] == "W_LEGACY_KEY")),
+        "legacy warnings should clear after migration: {mig_res}"
+    );
+    let events = store.events_since(0, Some(64)).unwrap();
+    assert!(events.iter().any(|e| e.kind == "config.updated"));
 
     srv.shutdown().await;
 }

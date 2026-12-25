@@ -215,6 +215,12 @@ impl ListenState {
         }
     }
 
+    /// Advances the local high-water cursor after a bulk out-of-band mirror so subsequent
+    /// subscribers do not replay already-mirrored historical events from `0`.
+    pub(crate) fn advance_notified_seq(&self, seq: u64) {
+        self.notified_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
     /// Spawns the background `LISTEN/NOTIFY` + catch-up supervisor once onto `handle`.
     pub(crate) fn ensure_started(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         if self.shutdown.is_cancelled() {

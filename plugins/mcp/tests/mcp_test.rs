@@ -1,5 +1,6 @@
 //! Hermetic integration tests for `impromptu_mcp` (`plugins/mcp/`).
 
+mod image_test;
 mod reconnect_test;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, StatusCode};

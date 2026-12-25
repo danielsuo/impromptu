@@ -2,11 +2,8 @@
 // @generated
 const t='diff';
 const e='diff.view';
-const n=Object.freeze({schemaVersion: 1,kind: e,title: 'Diff',description: 'Physical and conceptual 100%-coverage diff viewer, multi-party reviews, and comment-to-task loop.',icon: 'code',mode: 'module',slot: 'view',capabilities: Object.freeze({capabilities: Object.freeze(['ui.read','ui.navigate','state.read:diff','state.read:tasks','state.write:diff']),reads: Object.freeze(['diff','tasks']),writes: Object.freeze(['diff'])})});
+const n=Object.freeze({schemaVersion:1,kind:e,title:'Diff',description:'Physical and conceptual 100%-coverage diff viewer, multi-party reviews, and comment-to-task loop.',icon:'code',mode:'module',slot:'view',capabilities:Object.freeze({capabilities:Object.freeze(['ui.read','ui.navigate','state.read:diff','state.read:tasks','state.write:diff']),reads:Object.freeze(['diff','tasks']),writes:Object.freeze(['diff'])})});
 let i=null;
-function s(e,r){e.register(n,{trust: 'first-party',replace: true,...(r?.signal?{signal: r.signal}:{}),factory(n,t){if(t.signal.aborted||r?.signal?.aborted)
-return;if(i){i.mountDiffView(n,t,r);return}
-return import('./diff_app.js').then((e)=>{i=e;if(t.signal.aborted||r?.signal?.aborted)
-return;e.mountDiffView(n,t,r);});}});}
-function o(e){return e.registerPlugin({plugin: t,chrome: []});}
+function s(e,r){e.register(n,{trust:'first-party',replace:true,...(r?.signal?{signal:r.signal}:{}),factory(n,t){if(t.signal.aborted||r?.signal?.aborted)return;if(i){i.mountDiffView(n,t,r);return}return import('./diff_app.js').then(e=>{i=e;if(t.signal.aborted||r?.signal?.aborted)return;e.mountDiffView(n,t,r)})}})}
+function o(e){return e.registerPlugin({plugin:t,chrome:[]})}
 export{t as DIFF_PLUGIN_NAME,e as DIFF_WIDGET_KIND,n as DIFF_VIEW_MANIFEST,s as registerWidgets,o as registerWorkbenchPlugin};

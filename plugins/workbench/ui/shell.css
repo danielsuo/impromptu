@@ -74,6 +74,46 @@
     min-block-size: 0;
   }
 
+  /* Native iOS edge-to-edge host: run main 0..100dvh beneath translucent top/bottom chrome. */
+  html[data-imp-host='ios'] #shell[data-widget='workbench.shell'] > [data-slot='main'] {
+    grid-row: 1 / 4;
+  }
+
+  html[data-imp-host='ios'] :where([data-slot='main'] .imp-wb-slot > :not(imp-dialog, [popover])) {
+    box-sizing: border-box;
+    padding-block-start: var(--imp-reserve-top, 0px);
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-dr {
+    padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px));
+    scroll-padding-block-start: var(--imp-reserve-top, 0px);
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-placeholder {
+    padding-block-start: calc(var(--imp-space-6) + var(--imp-reserve-top, 0px));
+    padding-block-end: calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+  }
+
+  html[data-imp-host='ios'] .imp-wb-approval {
+    max-block-size: calc(100% - 2 * var(--imp-space-3) - var(--imp-reserve-top, 0px) - var(--imp-reserve-bottom, 0px));
+  }
+
+  /* Keep split slide-out/peek/float overlays beneath the frosted iOS top/bottom chrome. */
+  html[data-imp-host='ios'] [data-slot='main'] :is(
+    imp-split > [data-slide-state='exiting'],
+    imp-split > [data-peeking],
+    .imp-wb-page-split > imp-pane[data-page-role='detail'][data-wb-peeking='true'],
+    .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'],
+    .imp-wb-construct[data-slide-state='exiting']
+  ) {
+    z-index: calc(var(--imp-z-chrome) - 1);
+  }
+
+  html[data-imp-host='ios'] [data-slot='main'] imp-split > [data-part='zoom-chip'] {
+    inset-block-start: calc(var(--imp-space-2) + var(--imp-reserve-top, 0px));
+    z-index: calc(var(--imp-z-chrome) - 1);
+  }
+
   .imp-wb-page-pane,
   .imp-wb-page-split > imp-pane[data-page-role='primary'] {
     background: var(--imp-surface-2);

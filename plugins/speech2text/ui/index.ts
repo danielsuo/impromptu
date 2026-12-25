@@ -1,5 +1,6 @@
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import { type CommandSpec, type Dispatcher } from '@imp/core/dispatch';
+import { hasOpenOverlay, isElementInert } from '@imp/core/focus';
 import { attachPress } from '@imp/core/press';
 import { type ReadonlySignal, effect } from '@imp/core/reactive';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
@@ -66,31 +67,54 @@ export interface Speech2TextSurfaceOptions {
 export interface Speech2TextSurfaceHandle extends Speech2TextMountHandle {
   readonly root: HTMLElement;
   getUiState(): DictationUiState;
-  toggleAndFocus(): boolean;
+  toggle(): boolean;
   cancelActive(): boolean;
 }
 
-function makeSurface(getInput: () => DictationInputElement): TextInputSurface {
+interface FallbackSelection {
+  readonly value: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function makeSurface(
+  getInput: () => DictationInputElement,
+  fallbackSel: WeakMap<DictationInputElement, FallbackSelection>,
+  setApplying: (applying: boolean) => void,
+): TextInputSurface {
   return {
     getValue: () => getInput().value,
     setValue: (next: string, cursorPos: number) => {
       const inp = getInput();
       inp.value = next;
       const clamped = Math.max(0, Math.min(inp.value.length, cursorPos));
+      let applied = false;
       try {
         inp.setSelectionRange(clamped, clamped);
+        applied = inp.selectionStart === clamped && inp.selectionEnd === clamped;
       } catch {}
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      if (applied) {
+        fallbackSel.delete(inp);
+      } else {
+        fallbackSel.set(inp, { value: inp.value, start: clamped, end: clamped });
+      }
+      setApplying(true);
+      try {
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      } finally {
+        setApplying(false);
+      }
     },
     getSelection: () => {
       const inp = getInput();
+      const fb = fallbackSel.get(inp);
+      if (fb && fb.value === inp.value) {
+        return { start: fb.start, end: fb.end };
+      }
       return {
         start: inp.selectionStart ?? inp.value.length,
         end: inp.selectionEnd ?? inp.value.length,
       };
-    },
-    focus: () => {
-      getInput().focus({ preventScroll: true });
     },
   };
 }
@@ -108,18 +132,46 @@ export function attachSpeech2TextSurface(
   const { root, inputs } = target;
   const doc = root.ownerDocument;
   const ac = new AbortController();
-  let activeInput: DictationInputElement =
-    inputs.find((el) => doc.activeElement === el) ?? firstInput;
+  const fallbackSel = new WeakMap<DictationInputElement, FallbackSelection>();
+  const isInputFocused = (el: DictationInputElement): boolean => {
+    const ae = doc.activeElement;
+    return Boolean(ae && (ae === el || el.contains(ae)));
+  };
+  const matchInput = (candidate: Element | null): DictationInputElement | undefined =>
+    candidate ? inputs.find((el) => el === candidate || el.contains(candidate)) : undefined;
+  let activeInput: DictationInputElement = matchInput(doc.activeElement) ?? firstInput;
   let controller: Speech2TextController | null = null;
   const syncActiveInput = (candidate: Element | null = doc.activeElement): DictationInputElement => {
-    if (candidate && candidate !== activeInput) {
-      const match = inputs.find((el) => el === candidate);
-      if (match) {
-        activeInput = match;
-        controller?.syncExternalChange(true);
-      }
+    const match = matchInput(candidate);
+    if (match && match !== activeInput) {
+      activeInput = match;
+      controller?.syncExternalChange(true);
     }
     return activeInput;
+  };
+  const captureSelection = (inp: DictationInputElement): { readonly start: number; readonly end: number } | null => {
+    const start = inp.selectionStart;
+    const end = inp.selectionEnd;
+    if (start === null || end === null) return null;
+    return { start, end };
+  };
+  const blurInputPreservingSelection = (inp: DictationInputElement): void => {
+    const sel = captureSelection(inp);
+    inp.blur();
+    if (sel) {
+      let preserved = inp.selectionStart === sel.start && inp.selectionEnd === sel.end;
+      if (!preserved) {
+        try {
+          inp.setSelectionRange(sel.start, sel.end);
+          preserved = inp.selectionStart === sel.start && inp.selectionEnd === sel.end;
+        } catch {}
+      }
+      if (preserved) {
+        fallbackSel.delete(inp);
+      } else {
+        fallbackSel.set(inp, { value: inp.value, start: sel.start, end: sel.end });
+      }
+    }
   };
 
   const micBtn = doc.createElement('button');
@@ -219,8 +271,9 @@ export function attachSpeech2TextSurface(
     }
   };
 
+  let applyingSurface = false;
   const ctrl = createSpeech2TextController({
-    surface: makeSurface(() => syncActiveInput()),
+    surface: makeSurface(() => syncActiveInput(), fallbackSel, (v) => { applyingSurface = v; }),
     ...(opts.client ? { client: opts.client } : {}),
     ...(opts.env ? { env: opts.env } : {}),
     initialConfig: opts.initialConfig,
@@ -229,14 +282,21 @@ export function attachSpeech2TextSurface(
   controller = ctrl;
   applyUiState(ctrl.getState());
 
-  const toggleAndFocus = (): boolean => {
+  const toggle = (): boolean => {
     if (!lastUi.enabled || ((!lastUi.supported || lastUi.offline === true) && lastUi.phase !== 'recording')) {
       return false;
     }
     const inp = syncActiveInput();
-    if (!ctrl.isActive()) opts.onBeforeStart?.();
+    const wasActive = ctrl.isActive();
+    const hadInputFocus = isInputFocused(inp);
+    if (!wasActive) {
+      if (hadInputFocus) blurInputPreservingSelection(inp);
+      opts.onBeforeStart?.();
+    }
     ctrl.toggle();
-    inp.focus({ preventScroll: true });
+    if (!wasActive && hadInputFocus && !micBtn.hidden && !micBtn.disabled) {
+      micBtn.focus({ preventScroll: true });
+    }
     return true;
   };
 
@@ -246,19 +306,45 @@ export function attachSpeech2TextSurface(
     return true;
   };
 
-  micBtn.addEventListener('pointerdown', () => { syncActiveInput(); }, { passive: true, signal: ac.signal });
+  micBtn.addEventListener(
+    'pointerdown',
+    () => {
+      const inp = syncActiveInput();
+      if (isInputFocused(inp)) {
+        const sel = captureSelection(inp);
+        if (sel) fallbackSel.set(inp, { value: inp.value, start: sel.start, end: sel.end });
+      }
+    },
+    { passive: true, signal: ac.signal },
+  );
+  micBtn.addEventListener(
+    'click',
+    (ev: Event) => {
+      ev.stopPropagation();
+    },
+    { signal: ac.signal },
+  );
   attachPress(micBtn, {
     signal: ac.signal,
     disabled: () => micBtn.disabled,
     onPress: () => {
-      toggleAndFocus();
+      toggle();
     },
   });
 
   // Track active-field switches, user edits, and cursor moves without clobbering streaming speech.
   for (const inp of inputs) {
-    inp.addEventListener('focus', () => { syncActiveInput(inp); }, { signal: ac.signal });
+    inp.addEventListener(
+      'focus',
+      () => {
+        fallbackSel.delete(inp);
+        syncActiveInput(inp);
+      },
+      { signal: ac.signal },
+    );
     const onExternal = (): void => {
+      if (applyingSurface) return;
+      fallbackSel.delete(inp);
       if (syncActiveInput() === inp) ctrl.syncExternalChange();
     };
     inp.addEventListener('input', onExternal, { signal: ac.signal });
@@ -269,7 +355,9 @@ export function attachSpeech2TextSurface(
   doc.addEventListener(
     'selectionchange',
     () => {
-      if (doc.activeElement === syncActiveInput()) {
+      const cur = syncActiveInput();
+      if (isInputFocused(cur)) {
+        fallbackSel.delete(cur);
         ctrl.syncExternalChange();
       }
     },
@@ -294,9 +382,11 @@ export function attachSpeech2TextSurface(
       ) {
         return;
       }
+      if (isElementInert(root)) return;
       const ae = doc.activeElement;
       const inRoot = ae === syncActiveInput() || (ae !== null && root.contains(ae));
-      if (!inRoot) return;
+      const atBody = ae === null || ae === doc.body || ae === doc.documentElement;
+      if (!inRoot && !(atBody && !hasOpenOverlay(doc))) return;
       ev.preventDefault();
       ev.stopImmediatePropagation();
       ctrl.cancel();
@@ -358,7 +448,7 @@ export function attachSpeech2TextSurface(
     micButton: micBtn,
     statusEl,
     getUiState: () => lastUi,
-    toggleAndFocus,
+    toggle,
     cancelActive,
     destroy,
   };
@@ -522,15 +612,17 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
         icon: 'mic',
         run: () => {
           const ae = doc.activeElement;
+          const allSurfaces = Array.from(surfaces).reverse();
           const activeSurface =
-            (ae ? Array.from(surfaces).reverse().find((s) => s.root.contains(ae)) : undefined) ??
+            (ae ? allSurfaces.find((s) => s.root.contains(ae)) : undefined) ??
+            allSurfaces.find((s) => s.controller.isActive()) ??
             primary;
           if (readOffline(false) && !activeSurface.controller.isActive()) {
             throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
           }
           const st = activeSurface.getUiState();
           if (!st.enabled || !st.supported) return { value: { ok: false } };
-          return { value: { ok: activeSurface.toggleAndFocus() } };
+          return { value: { ok: activeSurface.toggle() } };
         },
       },
     ],

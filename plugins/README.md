@@ -137,6 +137,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`compaction`** (`plugins/compaction/`): Non-native `plugin.toml`
     `CompactionRuntime` (`impromptu-compaction` NDJSON plugin: `step.start` /
     `step.done` proactive compaction, `model.error` retry + `StatePatch`).
+-   **`computer`** (`plugins/computer/`): Opt-in (`default_enabled = false`,
+    `distribution = "external-only"`) `plugin.toml` + `Computer` /
+    `ComputerPolicy` (`impromptu-computer`, `inproc` + `oop`) providing
+    `DisplayBackend` / `AccessibilityBackend`, direct CDP `browser` backend,
+    normalized `0..1000` HiDPI/zoom capture, SSRF/grant/sensitive-action gates,
+    monotonic turn taint, and rolling `keep_last_screenshots` pruning.
 -   **`cron`** (`plugins/cron/`): Non-native `plugin.toml` `Cron` scheduler
     (`impromptu-cron` NDJSON binary) loading `[[cron]]` via `IMP_CONFIG_PATH`.
 -   **`diff`** (`plugins/diff/`): Provider-agnostic Diff Mode `plugin.toml` +

@@ -3,86 +3,20 @@
 import {DoorError as H,FIRST_PARTY_MANIFEST as P,can,canRead as D,canWrite as V,clampTaintedManifest as U,defaultUndoStack as c,isAgentSource as A,isReadOnlyCapability as M,requestConfirm as G,} from './doors.js';
 import {getResponderChain as l,isEditableElement as F,resolvePaneId as L,setDefaultCommandSink as s} from './focus.js';
 import {compileWhen as h} from './key.js';
-const p=3_000;
+const p=3000;
 const e=5;
 const i=new Set(['__proto__','constructor','prototype']);
 const Y=new Set(['value','undo','redo','expectedVersion','undoToast','outcome']);
-const I=(v)=>typeof v==='object'&&v!==null&&!Array.isArray(v);
-const B=(v)=>{if(!I(v))
-return false;const p=Object.getPrototypeOf(v);return p===Object.prototype||p===null};
+const I=v=>typeof v==='object'&&v!==null&&!Array.isArray(v);
+const B=v=>{if(!I(v))return false;const p=Object.getPrototypeOf(v);return p===Object.prototype||p===null};
 let[r,n]=[0,0];
-function C(e=Date.now()){const b=new Uint8Array(16);globalThis.crypto.getRandomValues(b);let t=Math.max(r,Math.trunc(e));if(t===r){n=(n+1)&0xfff;if(!n)
-t=++r}else{r=t;n=((b[6]<<8)|b[7])&0xfff}
-for(let i=5,x=t;i>=0;i--,x=Math.floor(x/256))
-b[i]=x&255;b[6]=0x70|(n>>8);b[7]=n&255;b[8]=0x80|(b[8]&0x3f);const h=Array.from(b,(x)=>x.toString(16).padStart(2,'0')).join('');return`${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`}
-const S=(v,d=0)=>{if(typeof v!=='object'||!v)
-return null;if(d>16)
-return'Args depth > 16';if(Array.isArray(v)){for(const x of v){const e=S(x,d+1);if(e)
-return e}
-return null}
-for(const k of Object.keys(v)){if(i.has(k))
-return`Forbidden key ${k}`;const e=S(v[k],d+1);if(e)
-return e}
-return null};
-function O(s,v,n='$',d=0){if(d>e)
-return`${n}: depth > ${e}`;const t=s.type;if(t&&!(t==='null'?v===null:t==='array'?Array.isArray(v):t==='object'?I(v):t==='integer'?typeof v==='number'&&Number.isInteger(v):t==='number'?typeof v==='number'&&Number.isFinite(v):typeof v===t))
-return`${n}: expected ${t}`;if(s.enum&&!s.enum.includes(v))
-return`${n}: invalid enum`;if(typeof v==='string'&&s.maxLength!==undefined&&v.length>s.maxLength)
-return`${n}: too long`;if(typeof v==='number'&&(!Number.isFinite(v)||(s.minimum!==undefined&&v<s.minimum)||(s.maximum!==undefined&&v>s.maximum)))
-return`${n}: out of range`;if(Array.isArray(v)){if(s.maxItems!==undefined&&v.length>s.maxItems)
-return`${n}: too many items`;if(s.items)
-for(let i=0;i<v.length;i++){const e=O(s.items,v[i],`${n}[${i}]`,d+1);if(e)
-return e}}else if(I(v)){for(const r of s.required??[])
-if(!Object.hasOwn(v,r))
-return`${n}.${r}: required`;for(const k of Object.keys(v)){if(i.has(k))
-return`${n}.${k}: forbidden`;const t=s.properties&&Object.hasOwn(s.properties,k)?s.properties[k]:undefined;if(t){const e=O(t,v[k],`${n}.${k}`,d+1);if(e)
-return e}else if(s.additionalProperties===false)
-return`${n}.${k}: unexpected`}}
-return null}
-const W=(s)=>/^(layout\.(switch_view|focus)|omnibox\.focus)$/.test(s.id)||s.capabilities.some((c)=>c==='ui.navigate'||c==='ui.layout');
-function K(R={}){const[E,j,i]=[R.undoStack??c,R.now??Date.now,R.humanActiveWindowMs??p];const T=R.isOffline??(()=>typeof navigator!=='undefined'&&navigator.onLine===false);const o=new Map();const s=new WeakMap();const n=new Set();const x=new Set();const t=new Map();const u={pointer: new Set(),composition: new Set()};let r=-1e9;const q=(e)=>{for(const f of[...n])
-f(e);};const z=(n,t)=>{for(const e of l(t??null)){const a=s.get(e)?.get(n);if(a?.length)
-return{reg: a[a.length-1],scope: e}}
-const g=o.get(n);return g?.length?{reg: g[g.length-1],scope: null}:null};const a=(p)=>{t.set(p||'*',(r=j()));};const f=(k,e,p)=>{if(e){u[k].add(p||'*');a(p);}else u[k].delete(p||'*');};const N=(p,e=false)=>{if([u.pointer,u.composition].some((s)=>s.size>0&&(e||!p||s.has('*')||s.has(p))))
-return true;return j()-(e||!p?r:Math.max(t.get(p)??-1e9,t.get('*')??-1e9))<i};return{undoStack: E,registerCommand(n,i,r){const e=i;if(!/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/.test(e.id))
-throw new TypeError(`Bad id '${e.id}'`);if(e.description.length>200||/[\x00-\x1f\x7f]/.test(e.description))
-throw new TypeError(`Bad description '${e.id}'`);if(e.door==='one-way'&&typeof e.confirm!=='function')
-throw new TypeError(`one-way '${e.id}' needs confirm`);const t={spec: e,when: h(e.when)};if(r.aborted)
-return;const m=n?(s.get(n)??(s.set(n,new Map()),s.get(n))):o;const a=m.get(e.id)??[];a.push(t);m.set(e.id,a);r.addEventListener('abort',()=>{const i=a.indexOf(t);if(i>=0)
-a.splice(i,1);},{once: true});},resolveCommand: (e,t)=>{const h=z(e,t);return h?{spec: h.reg.spec,scope: h.scope}:null},listCommands(t){const r=new Map();for(const n of l(t??null))
-for(const[e,a]of s.get(n)??[])
-if(a.length&&!r.has(e))
-r.set(e,a[a.length-1].spec);for(const[e,a]of o)
-if(a.length&&!r.has(e))
-r.set(e,a[a.length-1].spec);return[...r.values()]},getDoor: (e,t)=>z(e,t)?.reg.spec.door,async dispatch(w,k,o={}){const h=C(j());const u=(t,n,e)=>({ok: false,code: t,message: n,clientOpId: h,...(e!==undefined?{snapshot: e}:{})});if(o.signal?.aborted)
-return u('E_ABORTED',w);const a=o.source??'pointer';const m=(o.actorLabel??a).trim()||a;const c=o.target!==undefined?o.target:(typeof document!=='undefined'?document.activeElement:null);const t=z(w,c);if(!t)
-return u('E_NOT_FOUND',w);const{reg: {spec: s,when: n},scope}=t;const p=o.paneId!==undefined?o.paneId:L(c??scope);const v=k===undefined?{}:k;const r=S(v)??(s.argsSchema?O(s.argsSchema,v):null);if(r)
-return u('E_INVALID_ARGS',r);if(s.when){const e=o.context?n.eval((k)=>o.context[k]):R.evaluateWhen?R.evaluateWhen(s.when,c):n.eval((k)=>(k==='focus.editable'?F(c):k==='sync.offline'?T():k==='agent.driving'?x.size>0:undefined));if(!e)
-return u('E_DISABLED_WHEN',s.when);}
-const b=a==='pointer'||a==='keyboard'||a==='omnibox';const d=U(o.manifest??(b?P:{capabilities: []}));if(d.tainted&&(s.door!=='read'||s.capabilities.some((c)=>!M(c))||o.writeScopes?.length)){return u('E_TAINT_BLOCKED',w);}
-if(s.capabilities.some((c)=>!can(c,d))||o.readScopes?.some((r)=>!D(r,d))||o.writeScopes?.some((w)=>!V(w,d))){return u('E_CAP_DENIED',w);}
-const e=A(a);if(e&&s.expose?.webmcp==='never')
-return u('E_CAP_DENIED',w);if(e&&s.door!=='read'&&N(p,W(s)))
-return u('E_HUMAN_ACTIVE',w);const f=new AbortController();const i=()=>f.abort(o.signal?.reason);o.signal?.addEventListener('abort',i,{once: true});if(e)
-x.add(f);const g={commandId: w,door: s.door,source: a,actorLabel: m,paneId: p,clientOpId: h,...(o.batchId?{batchId: o.batchId}:{})};let y=false;const l=(e)=>(q({phase: 'after',...g,result: e,undoToast: y}),e);try{q({phase: 'before',...g});const r={target: c,scope,paneId: p,source: a,actorLabel: m,manifest: d,signal: f.signal,clientOpId: h,...(o.batchId?{batchId: o.batchId}:{})};if(s.door==='one-way'){if(T())
-return l(u('E_OFFLINE_ONE_WAY',w));const c=s.confirm(v,r);const t=Object.freeze({commandId: w,title: c.title,summary: c.summary,...(c.target!==undefined?{target: c.target}:{}),actionLabel: (c.actionLabel??'Confirm').slice(0,24),tone: c.tone??'warn',capabilities: s.capabilities,...(c.details?{details: c.details}:{}),caller: Object.freeze({source: a,actorLabel: m,paneId: p,tainted: Boolean(d.tainted)})});q({phase: 'confirm',commandId: w,intent: t,clientOpId: h});try{const e=await(R.confirmSeal?R.confirmSeal.request(t,f.signal,R.confirmTimeoutMs):G(t,f.signal,R.confirmTimeoutMs));if(!e)
-return l(u(f.signal.aborted?'E_ABORTED':'E_CANCELLED',w));}catch(e){if(e instanceof H&&e.code==='E_CONFIRM_TIMEOUT')
-return l(u('E_CONFIRM_TIMEOUT',e.message));throw e}}
-if(f.signal.aborted)
-return l(u('E_ABORTED',w));const n=o.verifyBeforeRun?.();if(n)
-return l(u(n.code,n.message,n.snapshot));const t=await s.run(v,r);if(f.signal.aborted)
-return l(u('E_ABORTED',w));const e=B(t)&&Object.hasOwn(t,'value')&&Object.keys(t).every((k)=>Y.has(k))?t:{value: t};const i=e.outcome??'applied';if(i==='unknown')
-return l(u('E_OUTCOME_UNKNOWN',w));if(s.door==='two-way'&&e.undo){y=Boolean(e.undoToast);E.push({id: h,commandId: w,label: s.title,timestamp: j(),source: a,undo: e.undo,...(o.batchId?{batchId: o.batchId}:{}),...(e.redo?{redo: e.redo}:{}),...(e.expectedVersion?{expectedVersion: e.expectedVersion}:{})},{...(p?{scopeId: p}:{}),...(o.coalesceKey?{coalesceKey: o.coalesceKey}:{}),...(o.coalesceWindowMs!==undefined?{coalesceWindowMs: o.coalesceWindowMs}:{})});}
-return l({ok: true,value: e.value,clientOpId: h,outcome: i});}catch(e){return l(u(f.signal.aborted?'E_ABORTED':I(e)&&e['code']==='E_OFFLINE_ONE_WAY'?'E_OFFLINE_ONE_WAY':'E_HANDLER_FAILED',e instanceof Error?e.message:String(e)));}finally{x.delete(f);o.signal?.removeEventListener('abort',i);}},onDispatch(e,t){if(!t.aborted){n.add(e);t.addEventListener('abort',()=>{n.delete(e);},{once: true});}},noteHumanInput: a,setHumanLock: f,isHumanActive: N,observeHumanActivity(s,o){if(o.aborted)
-return;const t=(e)=>L(e.target);const e=(e)=>{if(u.pointer.size){a(t(e));u.pointer.clear();}};const n=()=>{u.pointer.clear();u.composition.clear();};const r=s.defaultView??s.ownerDocument?.defaultView??null;const i=[['keydown',(e)=>{if(F(e.target))
-a(t(e));}],['input',(e)=>a(t(e))],['pointerdown',(e)=>f('pointer',true,t(e))],['pointerup',e],['pointercancel',e],['lostpointercapture',e],['compositionstart',(e)=>f('composition',true,t(e))],['compositionend',(e)=>f('composition',false,t(e))],['focusout',(e)=>{if(u.composition.size)
-f('composition',false,t(e));}],['blur',(e)=>{if(e.target===s||e.target===r)
-n();}],['visibilitychange',n]];for(const[t,f]of i)
-s.addEventListener(t,f,true);r?.addEventListener('blur',n);o.addEventListener('abort',()=>{for(const[t,f]of i)
-s.removeEventListener(t,f,true);r?.removeEventListener('blur',n);n();},{once: true});},isAgentDriving: ()=>x.size>0,stopAgentDriving(){const n=x.size;for(const a of[...x])
-a.abort();x.clear();return n}}}
+function C(e=Date.now()){const b=new Uint8Array(16);globalThis.crypto.getRandomValues(b);let t=Math.max(r,Math.trunc(e));if(t===r){n=(n+1)&0xfff;if(!n)t=++r}else{r=t;n=((b[6]<<8)|b[7])&0xfff}for(let i=5,x=t;i>=0;i--,x=Math.floor(x/256))b[i]=x&255;b[6]=0x70|(n>>8);b[7]=n&255;b[8]=0x80|(b[8]&0x3f);const h=Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');return`${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`}
+const S=(v,d=0)=>{if(typeof v!=='object'||!v)return null;if(d>16)return'Args depth > 16';if(Array.isArray(v)){for(const x of v){const e=S(x,d+1);if(e)return e}return null}for(const k of Object.keys(v)){if(i.has(k))return`Forbidden key ${k}`;const e=S(v[k],d+1);if(e)return e}return null};
+function O(s,v,n='$',d=0){if(d>e)return`${n}: depth > ${e}`;const t=s.type;if(t&&!(t==='null'?v===null:t==='array'?Array.isArray(v):t==='object'?I(v):t==='integer'?typeof v==='number'&&Number.isInteger(v):t==='number'?typeof v==='number'&&Number.isFinite(v):typeof v===t))return`${n}: expected ${t}`;if(s.enum&&!s.enum.includes(v))return`${n}: invalid enum`;if(typeof v==='string'&&s.maxLength!==undefined&&v.length>s.maxLength)return`${n}: too long`;if(typeof v==='number'&&(!Number.isFinite(v)||(s.minimum!==undefined&&v<s.minimum)||(s.maximum!==undefined&&v>s.maximum)))return`${n}: out of range`;if(Array.isArray(v)){if(s.maxItems!==undefined&&v.length>s.maxItems)return`${n}: too many items`;if(s.items)for(let i=0;i<v.length;i++){const e=O(s.items,v[i],`${n}[${i}]`,d+1);if(e)return e}}else if(I(v)){for(const r of s.required??[])if(!Object.hasOwn(v,r))return`${n}.${r}: required`;for(const k of Object.keys(v)){if(i.has(k))return`${n}.${k}: forbidden`;const t=s.properties&&Object.hasOwn(s.properties,k)?s.properties[k]:undefined;if(t){const e=O(t,v[k],`${n}.${k}`,d+1);if(e)return e}else if(s.additionalProperties===false)return`${n}.${k}: unexpected`}}return null}
+const W=s=>/^(layout\.(switch_view|focus)|omnibox\.focus)$/.test(s.id)||s.capabilities.some(c=>c==='ui.navigate'||c==='ui.layout');
+function K(R={}){const[E,j,i]=[R.undoStack??c,R.now??Date.now,R.humanActiveWindowMs??p];const T=R.isOffline??(()=>typeof navigator!=='undefined'&&navigator.onLine===false);const o=new Map();const s=new WeakMap();const n=new Set();const x=new Set();const t=new Map();const u={pointer:new Set(),composition:new Set()};let r=-1e9;const q=e=>{for(const f of[...n])f(e)};const z=(n,t)=>{for(const e of l(t??null)){const a=s.get(e)?.get(n);if(a?.length)return{reg:a[a.length-1],scope:e}}const g=o.get(n);return g?.length?{reg:g[g.length-1],scope:null}:null};const a=p=>{t.set(p||'*',(r=j()))};const f=(k,e,p)=>{if(e){u[k].add(p||'*');a(p)}else u[k].delete(p||'*')};const N=(p,e=false)=>{if([u.pointer,u.composition].some(s=>s.size>0&&(e||!p||s.has('*')||s.has(p))))return true;return j()-(e||!p?r:Math.max(t.get(p)??-1e9,t.get('*')??-1e9))<i};return{undoStack:E,registerCommand(n,i,r){const e=i;if(!/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/.test(e.id))throw new TypeError(`Bad id '${e.id}'`);if(e.description.length>200||/[\x00-\x1f\x7f]/.test(e.description))throw new TypeError(`Bad description '${e.id}'`);if(e.door==='one-way'&&typeof e.confirm!=='function')throw new TypeError(`one-way '${e.id}' needs confirm`);const t={spec:e,when:h(e.when)};if(r.aborted)return;const m=n?(s.get(n)??(s.set(n,new Map()),s.get(n))):o;const a=m.get(e.id)??[];a.push(t);m.set(e.id,a);r.addEventListener('abort',()=>{const i=a.indexOf(t);if(i>=0)a.splice(i,1)},{once:true})},resolveCommand:(e,t)=>{const h=z(e,t);return h?{spec:h.reg.spec,scope:h.scope}:null},listCommands(t){const r=new Map();for(const n of l(t??null))for(const[e,a]of s.get(n)??[])if(a.length&&!r.has(e))r.set(e,a[a.length-1].spec);for(const[e,a]of o)if(a.length&&!r.has(e))r.set(e,a[a.length-1].spec);return[...r.values()]},getDoor:(e,t)=>z(e,t)?.reg.spec.door,async dispatch(w,k,o={}){const h=C(j());const u=(t,n,e)=>({ok:false,code:t,message:n,clientOpId:h,...(e!==undefined?{snapshot:e}:{})});if(o.signal?.aborted)return u('E_ABORTED',w);const a=o.source??'pointer';const m=(o.actorLabel??a).trim()||a;const c=o.target!==undefined?o.target:(typeof document!=='undefined'?document.activeElement:null);const t=z(w,c);if(!t)return u('E_NOT_FOUND',w);const{reg:{spec:s,when:n},scope}=t;const p=o.paneId!==undefined?o.paneId:L(c??scope);const v=k===undefined?{}:k;const r=S(v)??(s.argsSchema?O(s.argsSchema,v):null);if(r)return u('E_INVALID_ARGS',r);if(s.when){const e=o.context?n.eval(k=>o.context[k]):R.evaluateWhen?R.evaluateWhen(s.when,c):n.eval(k=>(k==='focus.editable'?F(c):k==='sync.offline'?T():k==='agent.driving'?x.size>0:undefined));if(!e)return u('E_DISABLED_WHEN',s.when)}const b=a==='pointer'||a==='keyboard'||a==='omnibox';const d=U(o.manifest??(b?P:{capabilities:[]}));if(d.tainted&&(s.door!=='read'||s.capabilities.some(c=>!M(c))||o.writeScopes?.length)){return u('E_TAINT_BLOCKED',w)}if(s.capabilities.some(c=>!can(c,d))||o.readScopes?.some(r=>!D(r,d))||o.writeScopes?.some(w=>!V(w,d))){return u('E_CAP_DENIED',w)}const e=A(a);if(e&&s.expose?.webmcp==='never')return u('E_CAP_DENIED',w);if(e&&s.door!=='read'&&N(p,W(s)))return u('E_HUMAN_ACTIVE',w);const f=new AbortController();const i=()=>f.abort(o.signal?.reason);o.signal?.addEventListener('abort',i,{once:true});if(e)x.add(f);const g={commandId:w,door:s.door,source:a,actorLabel:m,paneId:p,clientOpId:h,...(o.batchId?{batchId:o.batchId}:{})};let y=false;const l=e=>(q({phase:'after',...g,result:e,undoToast:y}),e);try{q({phase:'before',...g});const r={target:c,scope,paneId:p,source:a,actorLabel:m,manifest:d,signal:f.signal,clientOpId:h,...(o.batchId?{batchId:o.batchId}:{})};if(s.door==='one-way'){if(T())return l(u('E_OFFLINE_ONE_WAY',w));const c=s.confirm(v,r);const t=Object.freeze({commandId:w,title:c.title,summary:c.summary,...(c.target!==undefined?{target:c.target}:{}),actionLabel:(c.actionLabel??'Confirm').slice(0,24),tone:c.tone??'warn',capabilities:s.capabilities,...(c.details?{details:c.details}:{}),caller:Object.freeze({source:a,actorLabel:m,paneId:p,tainted:Boolean(d.tainted)})});q({phase:'confirm',commandId:w,intent:t,clientOpId:h});try{const e=await(R.confirmSeal?R.confirmSeal.request(t,f.signal,R.confirmTimeoutMs):G(t,f.signal,R.confirmTimeoutMs));if(!e)return l(u(f.signal.aborted?'E_ABORTED':'E_CANCELLED',w))}catch(e){if(e instanceof H&&e.code==='E_CONFIRM_TIMEOUT')return l(u('E_CONFIRM_TIMEOUT',e.message));throw e}}if(f.signal.aborted)return l(u('E_ABORTED',w));const n=o.verifyBeforeRun?.();if(n)return l(u(n.code,n.message,n.snapshot));const t=await s.run(v,r);if(f.signal.aborted)return l(u('E_ABORTED',w));const e=B(t)&&Object.hasOwn(t,'value')&&Object.keys(t).every(k=>Y.has(k))?t:{value:t};const i=e.outcome??'applied';if(i==='unknown')return l(u('E_OUTCOME_UNKNOWN',w));if(s.door==='two-way'&&e.undo){y=Boolean(e.undoToast);E.push({id:h,commandId:w,label:s.title,timestamp:j(),source:a,undo:e.undo,...(o.batchId?{batchId:o.batchId}:{}),...(e.redo?{redo:e.redo}:{}),...(e.expectedVersion?{expectedVersion:e.expectedVersion}:{})},{...(p?{scopeId:p}:{}),...(o.coalesceKey?{coalesceKey:o.coalesceKey}:{}),...(o.coalesceWindowMs!==undefined?{coalesceWindowMs:o.coalesceWindowMs}:{})})}return l({ok:true,value:e.value,clientOpId:h,outcome:i})}catch(e){return l(u(f.signal.aborted?'E_ABORTED':I(e)&&e.code==='E_OFFLINE_ONE_WAY'?'E_OFFLINE_ONE_WAY':'E_HANDLER_FAILED',e instanceof Error?e.message:String(e)))}finally{x.delete(f);o.signal?.removeEventListener('abort',i)}},onDispatch(e,t){if(!t.aborted){n.add(e);t.addEventListener('abort',()=>{n.delete(e)},{once:true})}},noteHumanInput:a,setHumanLock:f,isHumanActive:N,observeHumanActivity(s,o){if(o.aborted)return;const t=e=>L(e.target);const e=e=>{if(u.pointer.size){a(t(e));u.pointer.clear()}};const n=()=>{u.pointer.clear();u.composition.clear()};const r=s.defaultView??s.ownerDocument?.defaultView??null;const i=[['keydown',e=>{if(F(e.target))a(t(e))}],['input',e=>a(t(e))],['pointerdown',e=>f('pointer',true,t(e))],['pointerup',e],['pointercancel',e],['lostpointercapture',e],['compositionstart',e=>f('composition',true,t(e))],['compositionend',e=>f('composition',false,t(e))],['focusout',e=>{if(u.composition.size)f('composition',false,t(e))}],['blur',e=>{if(e.target===s||e.target===r)n()}],['visibilitychange',n]];for(const[t,f]of i)s.addEventListener(t,f,true);r?.addEventListener('blur',n);o.addEventListener('abort',()=>{for(const[t,f]of i)s.removeEventListener(t,f,true);r?.removeEventListener('blur',n);n()},{once:true})},isAgentDriving:()=>x.size>0,stopAgentDriving(){const n=x.size;for(const a of[...x])a.abort();x.clear();return n}}}
 const t=K();
-s((s,c,e)=>t.registerCommand(s,c,e),{defaultDispatcher: t,mintClientOpId: C,clampTaintedManifest: U,isAgentSource: A});
+s((s,c,e)=>t.registerCommand(s,c,e),{defaultDispatcher:t,mintClientOpId:C,clampTaintedManifest:U,isAgentSource:A});
 const o=(s,c,e)=>t.registerCommand(s,c,e);
 const u=(e,a,o)=>t.dispatch(e,a,o);
 const a=()=>t.stopAgentDriving();

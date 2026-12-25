@@ -5,173 +5,65 @@ const ce=Object.freeze(['minimal','standard','vim','emacs']);
 const J=1500;
 const oe=4000;
 const ue=600;
-const r=(o)=>Object.assign(Object.create(null),o);
-const k={builtin: 0,preset: 1,plugin: 2,user: 3,hydra: 4};
+const r=o=>Object.assign(Object.create(null),o);
+const k={builtin:0,preset:1,plugin:2,user:3,hydra:4};
 const x=['Mod','Ctrl','Alt','Shift','Meta'];
-const j=r({mod: 'Mod',ctrl: 'Ctrl',control: 'Ctrl',alt: 'Alt',option: 'Alt',opt: 'Alt',shift: 'Shift',meta: 'Meta',cmd: 'Meta',command: 'Meta',super: 'Meta',win: 'Meta'});
-const o=r({Period: '.',Comma: ',',Slash: '/',Backslash: '\\',Semicolon: ';',Quote: "'",Backquote: '`',Minus: '-',Equal: '=',BracketLeft: '[',BracketRight: ']'});
-const f=r({escape: 'Escape',esc: 'Escape',enter: 'Enter',return: 'Enter',tab: 'Tab',space: 'Space',' ':'Space',backspace: 'Backspace',delete: 'Delete',del: 'Delete',insert: 'Insert',home: 'Home',end: 'End',pageup: 'PageUp',pagedown: 'PageDown',arrowup: 'ArrowUp',up: 'ArrowUp',arrowdown: 'ArrowDown',down: 'ArrowDown',arrowleft: 'ArrowLeft',left: 'ArrowLeft',arrowright: 'ArrowRight',right: 'ArrowRight',plus: '+'});
+const j=r({mod:'Mod',ctrl:'Ctrl',control:'Ctrl',alt:'Alt',option:'Alt',opt:'Alt',shift:'Shift',meta:'Meta',cmd:'Meta',command:'Meta',super:'Meta',win:'Meta'});
+const o=r({Period:'.',Comma:',',Slash:'/',Backslash:'\\',Semicolon:';',Quote:"'",Backquote:'`',Minus:'-',Equal:'=',BracketLeft:'[',BracketRight:']'});
+const f=r({escape:'Escape',esc:'Escape',enter:'Enter',return:'Enter',tab:'Tab',space:'Space',' ':'Space',backspace:'Backspace',delete:'Delete',del:'Delete',insert:'Insert',home:'Home',end:'End',pageup:'PageUp',pagedown:'PageDown',arrowup:'ArrowUp',up:'ArrowUp',arrowdown:'ArrowDown',down:'ArrowDown',arrowleft:'ArrowLeft',left:'ArrowLeft',arrowright:'ArrowRight',right:'ArrowRight',plus:'+'});
 for(const[k,v]of Object.entries(o)){f[k.toLowerCase()]=k;f[v]=k}
-const q=r({...o,ArrowUp: '↑',ArrowDown: '↓',ArrowLeft: '←',ArrowRight: '→',Escape: 'Esc'});
-const z=r({Enter: '↩',Tab: '⇥',Backspace: '⌫',Delete: '⌦',Space: '␣',Escape: '⎋'});
+const q=r({...o,ArrowUp:'↑',ArrowDown:'↓',ArrowLeft:'←',ArrowRight:'→',Escape:'Esc'});
+const z=r({Enter:'↩',Tab:'⇥',Backspace:'⌫',Delete:'⌦',Space:'␣',Escape:'⎋'});
 const u=new Set('?!@#$%^&*()_+{}|:"<>~');
 const E=new Set(['Control','Shift','Alt','Meta','AltGraph','CapsLock','NumLock','ScrollLock','Fn','Hyper','Super','OS','Compose']);
-const P=(v)=>(v&&typeof v==='object'&&v.nodeType===1?v:null);
+const P=v=>(v&&typeof v==='object'&&v.nodeType===1?v:null);
 const B=()=>typeof navigator!=='undefined'&&/mac|iphone|ipad|ipod/i.test(`${navigator.platform??''} ${navigator.userAgent??''}`)?'mac':'other';
-const v=(r)=>{if(r.length===1){const l=r.toLowerCase();if((l>='a'&&l<='z')||(r>='0'&&r<='9')||u.has(r))
-return l}
-return f[r.toLowerCase()]??(/^f([1-9]|1\d|2[0-4])$/i.test(r)?`F${r.slice(1)}`:null);};
-function W(n){const s=n.trim();if(!s)
-return null;const e=s==='+'?['+']:s.endsWith('++')?[...s.slice(0,-2).split('+'),'+']:s.split('+');if(e.some((p)=>!p))
-return null;const m=new Set();for(const p of e.slice(0,-1)){const x=j[p.toLowerCase()];if(!x||m.has(x))
-return null;m.add(x);}
-const t=e[e.length-1];if(e.length===1&&t.length===1&&t>='A'&&t<='Z')
-m.add('Shift');const k=v(t);if(!k)
-return null;if(u.has(k))
-m.delete('Shift');const o=x.filter((x)=>m.has(x));return{m,k,t: o.length?`${o.join('+')}+${k}`:k}}
-function V(c){const e=c.trim().split(/\s+/).filter(Boolean);if(!e.length||e.length>4)
-return null;const t=e.map(W);return t.every(Boolean)?t:null}
-const he=(c)=>V(c)?.map((s)=>s.t).join(' ')??null;
-const g=(m,p)=>new Set(Array.from(m,(x)=>(x==='Mod'?(p==='mac'?'Meta':'Ctrl'):x)));
-const H=(s,p)=>{const m=g(s.m,p);if(u.has(s.k))
-m.delete('Shift');return[...['Ctrl','Alt','Shift','Meta'].filter((x)=>m.has(x)),s.k].join('+');};
-const K=(s)=>!s.m.size||(s.m.size===1&&s.m.has('Shift')&&(s.k.length===1||s.k in o));
-const T=(s)=>K(s)&&(s.k.length===1||s.k==='Space'||s.k in o);
-function M(t,p=B()){const e=V(t);return!e?t:e.map((s)=>{const m=g(s.m,p);const k=(p==='mac'?z[s.k]:undefined)??q[s.k]??(s.k.length===1&&m.size?s.k.toUpperCase():s.k);return p==='mac'?`${m.has('Ctrl')?'⌃':''}${m.has('Alt')?'⌥':''}${m.has('Meta')?'⌘':''}${m.has('Shift')?'⇧':''}${k}`:[...['Ctrl','Alt','Shift','Meta'].filter((x)=>m.has(x)),k].join('+');}).join(' ');}
-function ae(n,p=B(),r){if(n.isComposing||n.keyCode===229||!n.key||n.key==='Process'||n.key==='Unidentified')
-return null;if(E.has(n.key)||n.getModifierState?.('AltGraph')||(p!=='mac'&&n.ctrlKey&&n.altKey&&!n.metaKey))
-return null;let t=n.key;if(p==='mac'&&n.altKey&&!n.ctrlKey&&!n.metaKey&&n.code){const e=r?.get(n.code);t=e?.length===1?e:/^Key[A-Z]$/.test(n.code)?n.code[3].toLowerCase():/^Digit\d$/.test(n.code)?n.code[5]:t}
-const k=t==='Dead'?null:v(t);if(!k)
-return null;const m=[n.ctrlKey&&'Ctrl',n.altKey&&'Alt',n.shiftKey&&!u.has(k)&&'Shift',n.metaKey&&'Meta'].filter(Boolean);return[...m,k].join('+');}
+const v=r=>{if(r.length===1){const l=r.toLowerCase();if((l>='a'&&l<='z')||(r>='0'&&r<='9')||u.has(r))return l}return f[r.toLowerCase()]??(/^f([1-9]|1\d|2[0-4])$/i.test(r)?`F${r.slice(1)}`:null)};
+function W(n){const s=n.trim();if(!s)return null;const e=s==='+'?['+']:s.endsWith('++')?[...s.slice(0,-2).split('+'),'+']:s.split('+');if(e.some(p=>!p))return null;const m=new Set();for(const p of e.slice(0,-1)){const x=j[p.toLowerCase()];if(!x||m.has(x))return null;m.add(x)}const t=e[e.length-1];if(e.length===1&&t.length===1&&t>='A'&&t<='Z')m.add('Shift');const k=v(t);if(!k)return null;if(u.has(k))m.delete('Shift');const o=x.filter(x=>m.has(x));return{m,k,t:o.length?`${o.join('+')}+${k}`:k}}
+function V(c){const e=c.trim().split(/\s+/).filter(Boolean);if(!e.length||e.length>4)return null;const t=e.map(W);return t.every(Boolean)?t:null}
+const he=c=>V(c)?.map(s=>s.t).join(' ')??null;
+const g=(m,p)=>new Set(Array.from(m,x=>(x==='Mod'?(p==='mac'?'Meta':'Ctrl'):x)));
+const H=(s,p)=>{const m=g(s.m,p);if(u.has(s.k))m.delete('Shift');return[...['Ctrl','Alt','Shift','Meta'].filter(x=>m.has(x)),s.k].join('+')};
+const K=s=>!s.m.size||(s.m.size===1&&s.m.has('Shift')&&(s.k.length===1||s.k in o));
+const T=s=>K(s)&&(s.k.length===1||s.k==='Space'||s.k in o);
+function M(t,p=B()){const e=V(t);return!e?t:e.map(s=>{const m=g(s.m,p);const k=(p==='mac'?z[s.k]:undefined)??q[s.k]??(s.k.length===1&&m.size?s.k.toUpperCase():s.k);return p==='mac'?`${m.has('Ctrl')?'⌃':''}${m.has('Alt')?'⌥':''}${m.has('Meta')?'⌘':''}${m.has('Shift')?'⇧':''}${k}`:[...['Ctrl','Alt','Shift','Meta'].filter(x=>m.has(x)),k].join('+')}).join(' ')}
+function ae(n,p=B(),r){if(n.isComposing||n.keyCode===229||!n.key||n.key==='Process'||n.key==='Unidentified')return null;if(E.has(n.key)||n.getModifierState?.('AltGraph')||(p!=='mac'&&n.ctrlKey&&n.altKey&&!n.metaKey))return null;let t=n.key;if(p==='mac'&&n.altKey&&!n.ctrlKey&&!n.metaKey&&n.code){const e=r?.get(n.code);t=e?.length===1?e:/^Key[A-Z]$/.test(n.code)?n.code[3].toLowerCase():/^Digit\d$/.test(n.code)?n.code[5]:t}const k=t==='Dead'?null:v(t);if(!k)return null;const m=[n.ctrlKey&&'Ctrl',n.altKey&&'Alt',n.shiftKey&&!u.has(k)&&'Shift',n.metaKey&&'Meta'].filter(Boolean);return[...m,k].join('+')}
 const l=new Set(['focus.editable','focus.capture','focus.activatable','focus.composite','text.selected','pane.zoomed','overlay.open','sync.offline','agent.driving','platform.mac']);
 const N=new Set([...l,'focus.layer','pane.kind','pane.count','view.id','layout.tier']);
-const X=(k)=>N.has(k)||/^plugin\.[\w-]+(\.[\w-]+)+$/i.test(k);
-function R(f){const s=f.trim();if(!s)
-return[0,true];const n=[];const u=/\s+|(&&|\|\||==|!=|[!()[\],])|'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|(-?\d+(?:\.\d+)?)|([a-zA-Z_][\w.-]*)|(.)/gy;for(let m;(m=u.exec(s));){if(m[1])
-n.push([m[1],m[1]]);else if(m[2]!==undefined||m[3]!==undefined)
-n.push(['v',(m[2]??m[3]).replace(/\\(.)/g,'$1')]);else if(m[4])
-n.push(['v',Number(m[4])]);else if(m[5])
-n.push(m[5]==='true'||m[5]==='false'?['v',m[5]==='true']:[m[5]==='in'?'in':'id',m[5]]);else if(m[6])
-throw new SyntaxError(`Bad token '${m[6]}'`);}
-let[p,e]=[0,0];const r=()=>{const t=n[p++];if(t?.[0]!=='v')
-throw new SyntaxError('Expected literal');return t[1]};const o=()=>{let l=t();while(n[p]?.[0]==='||'){p++;l=[4,l,t()]}return l};const t=()=>{let l=i();while(n[p]?.[0]==='&&'){p++;l=[3,l,i()]}return l};const i=()=>{if(++e>32)
-throw new SyntaxError('Expr too deep');try{const t=n[p++];if(!t)
-throw new SyntaxError('Unexpected end');if(t[0]==='!')
-return[2,i()];if(t[0]==='('){const x=o();if(n[p++]?.[0]!==')')
-throw new SyntaxError('Missing )');return x}
-if(t[0]==='v'&&typeof t[1]==='boolean')
-return[0,t[1]];if(t[0]!=='id'||!X(t[1]))
-throw new SyntaxError(`Unknown key '${String(t[1])}'`);const[k,e]=[t[1],n[p]?.[0]];if(e==='=='||e==='!='){p++;return e==='=='?[5,k,r()]:[6,k,r()]}
-if(e==='in'){if(p++,n[p++]?.[0]!=='[')
-throw new SyntaxError('Expected [');const e=[];while(n[p]&&n[p][0]!==']'){if(e.length&&n[p++]?.[0]!==',')
-throw new SyntaxError('Expected ,');if(n[p]?.[0]!==']')
-e.push(r());}
-if(n[p++]?.[0]!==']')
-throw new SyntaxError('Missing ]');return[7,k,e]}
-return[1,k]}finally{e--}};const a=o();if(p!==n.length)
-throw new SyntaxError('Trailing token');return a}
-const n=(a,g)=>{switch(a[0]){case 0:return a[1];case 1:return Boolean(g(a[1]));case 2:return!n(a[1],g);case 3:return n(a[1],g)&&n(a[2],g);case 4:return n(a[1],g)||n(a[2],g);case 5:return g(a[1])===a[2];case 6:return g(a[1])!==a[2];case 7:return a[2].includes(g(a[1]));}};
+const X=k=>N.has(k)||/^plugin\.[\w-]+(\.[\w-]+)+$/i.test(k);
+function R(f){const s=f.trim();if(!s)return[0,true];const n=[];const u=/\s+|(&&|\|\||==|!=|[!()[\],])|'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|(-?\d+(?:\.\d+)?)|([a-zA-Z_][\w.-]*)|(.)/gy;for(let m;(m=u.exec(s));){if(m[1])n.push([m[1],m[1]]);else if(m[2]!==undefined||m[3]!==undefined)n.push(['v',(m[2]??m[3]).replace(/\\(.)/g,'$1')]);else if(m[4])n.push(['v',Number(m[4])]);else if(m[5])n.push(m[5]==='true'||m[5]==='false'?['v',m[5]==='true']:[m[5]==='in'?'in':'id',m[5]]);else if(m[6])throw new SyntaxError(`Bad token '${m[6]}'`)}let[p,e]=[0,0];const r=()=>{const t=n[p++];if(t?.[0]!=='v')throw new SyntaxError('Expected literal');return t[1]};const o=()=>{let l=t();while(n[p]?.[0]==='||'){p++;l=[4,l,t()]}return l};const t=()=>{let l=i();while(n[p]?.[0]==='&&'){p++;l=[3,l,i()]}return l};const i=()=>{if(++e>32)throw new SyntaxError('Expr too deep');try{const t=n[p++];if(!t)throw new SyntaxError('Unexpected end');if(t[0]==='!')return[2,i()];if(t[0]==='('){const x=o();if(n[p++]?.[0]!==')')throw new SyntaxError('Missing )');return x}if(t[0]==='v'&&typeof t[1]==='boolean')return[0,t[1]];if(t[0]!=='id'||!X(t[1]))throw new SyntaxError(`Unknown key '${String(t[1])}'`);const[k,e]=[t[1],n[p]?.[0]];if(e==='=='||e==='!='){p++;return e==='=='?[5,k,r()]:[6,k,r()]}if(e==='in'){if(p++,n[p++]?.[0]!=='[')throw new SyntaxError('Expected [');const e=[];while(n[p]&&n[p][0]!==']'){if(e.length&&n[p++]?.[0]!==',')throw new SyntaxError('Expected ,');if(n[p]?.[0]!==']')e.push(r())}if(n[p++]?.[0]!==']')throw new SyntaxError('Missing ]');return[7,k,e]}return[1,k]}finally{e--}};const a=o();if(p!==n.length)throw new SyntaxError('Trailing token');return a}
+const n=(a,g)=>{switch(a[0]){case 0:return a[1];case 1:return Boolean(g(a[1]));case 2:return!n(a[1],g);case 3:return n(a[1],g)&&n(a[2],g);case 4:return n(a[1],g)||n(a[2],g);case 5:return g(a[1])===a[2];case 6:return g(a[1])!==a[2];case 7:return a[2].includes(g(a[1]))}};
 const i=new Map();
-const I={source: '',a: [0,true],eval: ()=>true};
-function D(e){const s=(e??'').trim();if(!s)
-return I;let w=i.get(s);if(!w){const a=R(s);if(i.size>=512)
-i.delete(i.keys().next().value);w={source: s,a,eval: (g)=>n(a,g)};i.set(s,w);}
-return w}
-const pe=(e)=>D(e);
-function C(u,o={n: 4096},b=new Map(),s=new Map(),i=new Map()){if(--o.n<=0)
-return true;if(!u.length){return Array.from(s).every(([k,e])=>e.some((v)=>!(i.get(k)??[]).includes(v)&&(!b.has(k)||Boolean(v)===b.get(k))))&&Array.from(b).every(([k,v])=>!l.has(k)||!(i.get(k)??[]).includes(v));}
-const[[a,t],...n]=u;if(a[0]===0)
-return a[1]===t&&C(n,o,b,s,i);if(a[0]===2)
-return C([[a[1],!t],...n],o,b,s,i);if(a[0]===3||a[0]===4){return(a[0]===3)===t?C([[a[1],t],[a[2],t],...n],o,b,s,i):C([[a[1],t],...n],o,new Map(b),new Map(s),new Map(i))||C([[a[2],t],...n],o,b,s,i);}
-if(a[0]===1)
-return(!b.has(a[1])||b.get(a[1])===t)&&(b.set(a[1],t),C(n,o,b,s,i));if((a[0]===5||a[0]===6)&&typeof a[2]==='boolean'&&l.has(a[1])){const e=((a[0]===5)===t)===a[2];return(!b.has(a[1])||b.get(a[1])===e)&&(b.set(a[1],e),C(n,o,b,s,i));}
-const[k,r,e]=a[0]===7?[a[1],a[2],t]:a[0]===5?[a[1],[a[2]],t]:[a[1],[a[2]],!t];if(e){const e=s.get(k);const t=e?r.filter((v)=>e.includes(v)):r;if(!t.length)
-return false;s.set(k,t);}else i.set(k,[...(i.get(k)??[]),...r]);return C(n,o,b,s,i);}
+const I={source:'',a:[0,true],eval:()=>true};
+function D(e){const s=(e??'').trim();if(!s)return I;let w=i.get(s);if(!w){const a=R(s);if(i.size>=512)i.delete(i.keys().next().value);w={source:s,a,eval:g=>n(a,g)};i.set(s,w)}return w}
+const pe=e=>D(e);
+function C(u,o={n:4096},b=new Map(),s=new Map(),i=new Map()){if(--o.n<=0)return true;if(!u.length){return Array.from(s).every(([k,e])=>e.some(v=>!(i.get(k)??[]).includes(v)&&(!b.has(k)||Boolean(v)===b.get(k))))&&Array.from(b).every(([k,v])=>!l.has(k)||!(i.get(k)??[]).includes(v))}const[[a,t],...n]=u;if(a[0]===0)return a[1]===t&&C(n,o,b,s,i);if(a[0]===2)return C([[a[1],!t],...n],o,b,s,i);if(a[0]===3||a[0]===4){return(a[0]===3)===t?C([[a[1],t],[a[2],t],...n],o,b,s,i):C([[a[1],t],...n],o,new Map(b),new Map(s),new Map(i))||C([[a[2],t],...n],o,b,s,i)}if(a[0]===1)return(!b.has(a[1])||b.get(a[1])===t)&&(b.set(a[1],t),C(n,o,b,s,i));if((a[0]===5||a[0]===6)&&typeof a[2]==='boolean'&&l.has(a[1])){const e=((a[0]===5)===t)===a[2];return(!b.has(a[1])||b.get(a[1])===e)&&(b.set(a[1],e),C(n,o,b,s,i))}const[k,r,e]=a[0]===7?[a[1],a[2],t]:a[0]===5?[a[1],[a[2]],t]:[a[1],[a[2]],!t];if(e){const e=s.get(k);const t=e?r.filter(v=>e.includes(v)):r;if(!t.length)return false;s.set(k,t)}else i.set(k,[...(i.get(k)??[]),...r]);return C(n,o,b,s,i)}
 const c=(a,b)=>C([[D(a).a,true],[D(b).a,true]]);
-const m=[...'c x v a w t n r l q h m + = - 0 Tab'.split(' ').map((k)=>`Mod+${k}`),...'t n r i j c Escape'.split(' ').map((k)=>`Mod+Shift+${k}`),...'w t n Tab Shift+Tab PageUp PageDown'.split(' ').map((k)=>`Ctrl+${k}`),...'Tab F4 ArrowLeft ArrowRight Space Escape'.split(' ').map((k)=>`Alt+${k}`),'F5','F11','F12','Tab','Shift+Tab'];
-const a=(e,p)=>new Set(e.map((c)=>H(W(c),p)));
-const S={mac: a(m,'mac'),other: a(m,'other')};
-const Q={mac: a(['Mod+z','Mod+Shift+z'],'mac'),other: a(['Mod+z','Mod+Shift+z','Ctrl+y'],'other')};
+const m=[...'c x v a w t n r l q h m + = - 0 Tab'.split(' ').map(k=>`Mod+${k}`),...'t n r i j c Escape'.split(' ').map(k=>`Mod+Shift+${k}`),...'w t n Tab Shift+Tab PageUp PageDown'.split(' ').map(k=>`Ctrl+${k}`),...'Tab F4 ArrowLeft ArrowRight Space Escape'.split(' ').map(k=>`Alt+${k}`),'F5','F11','F12','Tab','Shift+Tab'];
+const a=(e,p)=>new Set(e.map(c=>H(W(c),p)));
+const S={mac:a(m,'mac'),other:a(m,'other')};
+const Q={mac:a(['Mod+z','Mod+Shift+z'],'mac'),other:a(['Mod+z','Mod+Shift+z','Ctrl+y'],'other')};
 const h=[['h','left'],['j','down'],['k','up'],['l','right'],['ArrowLeft','left'],['ArrowDown','down'],['ArrowUp','up'],['ArrowRight','right']];
 const s='!focus.capture';
 const e='!focus.editable && !focus.capture && !focus.activatable && !focus.composite && !overlay.open';
 const O=`${e} && pane.kind in ['list', 'feed', 'table']`;
 const p='!focus.editable && !focus.capture && !text.selected';
-const t=(n,r,e,t)=>({chord: n,command: r,layer: 'preset',...(t?{args: t}:{}),...(e?{when: e}:{})});
-const Z=Object.freeze({id: 'layout.resize_mode',title: 'Resize pane',heads: Object.freeze([...[24,96].flatMap((t)=>h.map(([k,e])=>({key: t>24?`Shift+${k}`:k,label: `${e} ${t}px`,command: 'layout.resize',args: {dir: e,px: t}}))),{key: '=',label: 'Equalize',command: 'layout.equalize',exit: true}])});
+const t=(n,r,e,t)=>({chord:n,command:r,layer:'preset',...(t?{args:t}:{}),...(e?{when:e}:{})});
+const Z=Object.freeze({id:'layout.resize_mode',title:'Resize pane',heads:Object.freeze([...[24,96].flatMap(t=>h.map(([k,e])=>({key:t>24?`Shift+${k}`:k,label:`${e} ${t}px`,command:'layout.resize',args:{dir:e,px:t}}))),{key:'=',label:'Equalize',command:'layout.equalize',exit:true}])});
 const U=`${s} && !(focus.layer in ['modal', 'confirm'])`;
-const y=(p,w)=>[1,2,3,4,5,6,7,8,9].map((e)=>t(p+e,'layout.switch_view',w,{slot: e}));
+const y=(p,w)=>[1,2,3,4,5,6,7,8,9].map(e=>t(p+e,'layout.switch_view',w,{slot:e}));
 const b=[t('Mod+Shift+p','omnibox.focus'),t('Mod+p','omnibox.focus'),t('Mod+Shift+f','ui.report_issue'),...y('Mod+',U),t('Mod+Period','agent.stop_driving','agent.driving')];
-const d=[...b,t('F6','focus.cycle_region',undefined,{dir: 1}),t('Shift+F6','focus.cycle_region',undefined,{dir: -1}),t('Mod+z','ui.undo','!focus.editable'),t('Mod+Shift+z','ui.redo','!focus.editable'),t('Mod+k \\','layout.split',s,{orientation: 'horizontal'}),t('Mod+k -','layout.split',s,{orientation: 'vertical'}),...h.map(([k,dir])=>t(`Mod+k ${k}`,'layout.focus',s,{dir})),...[['Mod+k','omnibox.focus'],['z','layout.zoom'],['=','layout.equalize'],['x','layout.close_pane'],['p','layout.toggle_pin'],['d','layout.toggle_float'],['r','layout.resize_mode'],['t','theme.cycle_scheme'],['s','ui.open_settings'],['?','key.show_help']].map(([k,c])=>t(`Mod+k ${k}`,c,s)),...y('g ',e),t('g i','focus.primary_input',e),t('?','key.show_help',e)];
-const A=[...d,t('Space w s','layout.split',e,{orientation: 'vertical'}),t('Space w v','layout.split',e,{orientation: 'horizontal'}),...h.slice(0,4).map(([k,dir])=>t(`Space w ${k}`,'layout.focus',e,{dir})),...[['z','layout.zoom'],['=','layout.equalize'],['c','layout.close_pane'],['r','layout.resize_mode'],['p','layout.toggle_pin'],['d','layout.toggle_float']].map(([k,c])=>t(`Space w ${k}`,c,e)),...[['j','list.next'],['k','list.prev'],['g g','list.first'],['Shift+g','list.last'],['/','list.filter']].map(([k,c])=>t(k,c,O))];
-const w=[...d,t('Ctrl+x 2','layout.split',p,{orientation: 'vertical'}),t('Ctrl+x 3','layout.split',p,{orientation: 'horizontal'}),...[['0','layout.close_pane'],['1','layout.zoom'],['o','layout.next_pane'],['+','layout.equalize'],['b','omnibox.focus']].map(([k,c])=>t(`Ctrl+x ${k}`,c,p))];
-const _={minimal: b,standard: d,vim: A,emacs: w};
+const d=[...b,t('F6','focus.cycle_region',undefined,{dir:1}),t('Shift+F6','focus.cycle_region',undefined,{dir:-1}),t('Mod+z','ui.undo','!focus.editable'),t('Mod+Shift+z','ui.redo','!focus.editable'),t('Mod+k \\','layout.split',s,{orientation:'horizontal'}),t('Mod+k -','layout.split',s,{orientation:'vertical'}),...h.map(([k,dir])=>t(`Mod+k ${k}`,'layout.focus',s,{dir})),...[['Mod+k','omnibox.focus'],['z','layout.zoom'],['=','layout.equalize'],['x','layout.close_pane'],['p','layout.toggle_pin'],['d','layout.toggle_float'],['r','layout.resize_mode'],['t','theme.cycle_scheme'],['s','ui.open_settings'],['?','key.show_help']].map(([k,c])=>t(`Mod+k ${k}`,c,s)),...y('g ',e),t('g i','focus.primary_input',e),t('?','key.show_help',e)];
+const A=[...d,t('Space w s','layout.split',e,{orientation:'vertical'}),t('Space w v','layout.split',e,{orientation:'horizontal'}),...h.slice(0,4).map(([k,dir])=>t(`Space w ${k}`,'layout.focus',e,{dir})),...[['z','layout.zoom'],['=','layout.equalize'],['c','layout.close_pane'],['r','layout.resize_mode'],['p','layout.toggle_pin'],['d','layout.toggle_float']].map(([k,c])=>t(`Space w ${k}`,c,e)),...[['j','list.next'],['k','list.prev'],['g g','list.first'],['Shift+g','list.last'],['/','list.filter']].map(([k,c])=>t(k,c,O))];
+const w=[...d,t('Ctrl+x 2','layout.split',p,{orientation:'vertical'}),t('Ctrl+x 3','layout.split',p,{orientation:'horizontal'}),...[['0','layout.close_pane'],['1','layout.zoom'],['o','layout.next_pane'],['+','layout.equalize'],['b','omnibox.focus']].map(([k,c])=>t(`Ctrl+x ${k}`,c,p))];
+const _={minimal:b,standard:d,vim:A,emacs:w};
 const F=new Set(w);
-const de=(e)=>[..._[e]];
-function L(s,e,p,b){const r=H(s,p);if(Q[p].has(r))
-return c(b.when,'focus.editable');if(r==='Ctrl+x'&&p!=='mac'&&e>=2&&F.has(b)&&s.m.has('Ctrl')&&!s.m.has('Mod')&&!c(b.when,'focus.editable || focus.capture || text.selected'))
-return false;return S[p].has(r);}
-function $(t,i,a){const[r,u,n]=[a.platforms??[i],[],[]];const e=t.map((b,i)=>({b,i,rank: k[b.layer??'user'],u: b.command===null?0:1})).sort((a,c)=>a.rank-c.rank||a.u-c.u||a.i-c.i);for(const{b,rank}of e){const[o,t]=[b.layer??'user',V(b.chord)];if(!t){n.push({code: 'E_INVALID_CHORD',chord: b.chord,binding: b,message: b.chord});continue}
-const s=t.map((s)=>s.t).join(' ');let w;try{w=D(b.when);}catch(e){n.push({code: 'E_INVALID_WHEN',chord: s,binding: b,message: e.message});continue}
-if(b.command!==null){const e=r.find((p)=>L(t[0],t.length,p,b));if(e){n.push({code: 'E_SACRED_SHORTCUT',chord: s,binding: b,platform: e,message: s});continue}
-if(t.length===1&&K(t[0])&&a.getDoor?.(b.command)==='one-way'){n.push({code: 'E_BARE_ONE_WAY',chord: s,binding: b,message: s});continue}
-let i;for(const p of r){const r=t.map((s)=>H(s,p));for(const t of u){if(t.b.command===null)
-continue;const e=t.st.map((s)=>H(s,p));const n=Math.min(r.length,e.length);if(!r.slice(0,n).every((v,i)=>v===e[i])||!c(t.b.when,b.when))
-continue;if(u.some((u)=>u.b.command===null&&u.rank>t.rank&&u.rank<=rank&&u.st.map((s)=>H(s,p)).join(' ')===e.join(' ')&&!C([[t.w.a,true],[u.w.a,false]])))
-continue;if(r.length===e.length&&t.layer===o)
-i={code: 'E_DUPLICATE_CHORD',chord: s,binding: b,existing: t.b,platform: p,message: s};else if(r.length!==e.length)
-i={code: 'E_PREFIX_SHADOW',chord: s,binding: b,existing: t.b,platform: p,message: s};if(i)
-break}
-if(i)
-break}
-if(i){n.push(i);continue}}
-u.push({b,layer: o,rank,st: t,seq: t.map((s)=>H(s,i)),canon: s,w,single: T(t[0])});}
-return{ok: u,bad: n}}
-const ve=(t,e={})=>$(t,e.platforms?.[0]??'other',{...e,platforms: e.platforms??['mac','other']}).bad;
+const de=e=>[..._[e]];
+function L(s,e,p,b){const r=H(s,p);if(Q[p].has(r))return c(b.when,'focus.editable');if(r==='Ctrl+x'&&p!=='mac'&&e>=2&&F.has(b)&&s.m.has('Ctrl')&&!s.m.has('Mod')&&!c(b.when,'focus.editable || focus.capture || text.selected'))return false;return S[p].has(r)}
+function $(t,i,a){const[r,u,n]=[a.platforms??[i],[],[]];const e=t.map((b,i)=>({b,i,rank:k[b.layer??'user'],u:b.command===null?0:1})).sort((a,c)=>a.rank-c.rank||a.u-c.u||a.i-c.i);for(const{b,rank}of e){const[o,t]=[b.layer??'user',V(b.chord)];if(!t){n.push({code:'E_INVALID_CHORD',chord:b.chord,binding:b,message:b.chord});continue}const s=t.map(s=>s.t).join(' ');let w;try{w=D(b.when)}catch(e){n.push({code:'E_INVALID_WHEN',chord:s,binding:b,message:e.message});continue}if(b.command!==null){const e=r.find(p=>L(t[0],t.length,p,b));if(e){n.push({code:'E_SACRED_SHORTCUT',chord:s,binding:b,platform:e,message:s});continue}if(t.length===1&&K(t[0])&&a.getDoor?.(b.command)==='one-way'){n.push({code:'E_BARE_ONE_WAY',chord:s,binding:b,message:s});continue}let i;for(const p of r){const r=t.map(s=>H(s,p));for(const t of u){if(t.b.command===null)continue;const e=t.st.map(s=>H(s,p));const n=Math.min(r.length,e.length);if(!r.slice(0,n).every((v,i)=>v===e[i])||!c(t.b.when,b.when))continue;if(u.some(u=>u.b.command===null&&u.rank>t.rank&&u.rank<=rank&&u.st.map(s=>H(s,p)).join(' ')===e.join(' ')&&!C([[t.w.a,true],[u.w.a,false]])))continue;if(r.length===e.length&&t.layer===o)i={code:'E_DUPLICATE_CHORD',chord:s,binding:b,existing:t.b,platform:p,message:s};else if(r.length!==e.length)i={code:'E_PREFIX_SHADOW',chord:s,binding:b,existing:t.b,platform:p,message:s};if(i)break}if(i)break}if(i){n.push(i);continue}}u.push({b,layer:o,rank,st:t,seq:t.map(s=>H(s,i)),canon:s,w,single:T(t[0])})}return{ok:u,bad:n}}
+const ve=(t,e={})=>$(t,e.platforms?.[0]??'other',{...e,platforms:e.platforms??['mac','other']}).bad;
 const fe=new Set('button link menuitem menuitemcheckbox menuitemradio option tab switch checkbox radio slider treeitem'.split(' '));
 const le=new Set('grid treegrid listbox tree tablist menu menubar toolbar radiogroup combobox'.split(' '));
-const G=(n)=>{let e=n;const t=new Set();return{s: {get value(){return e},peek: ()=>e,subscribe(e){t.add(e);return()=>{t.delete(e);}}},set(v){if(!Object.is(e,v)){e=v;for(const e of[...t])
-e(v);}}}};
-function me(L){const[v,T]=[L.platform??B(),L.now??Date.now];let[h,r]=[typeof L.chordTimeoutMs==='number'?L.chordTimeoutMs:J,1];const a=G(L.preset??'minimal');const x=G(null);const o=G(L.singleKeyPrefixesEnabled!==false);const t=G(L.chordTimeoutMs??J);const f=new Map();const l=new WeakMap();const s=[];const N=new Map([[Z.id,Z],...Object.entries(L.hydras??{})]);let[q,m,R,I]=[null,[],-1e9,0];let[d,y,k,z,g]=[[],null,null,null,null];let i;if(v==='mac'&&typeof navigator!=='undefined'){navigator.keyboard?.getLayoutMap?.().then((m)=>{q??=m},()=>{});}
-const p=()=>{clearTimeout(i);i=undefined;d=[];y=null;k=null;z=null;g=null;x.set(null);};const c=(e)=>e.timeoutMs??(t.s.value==='none'?'none':Math.round(oe*r));const b=(e=t.s.value)=>{clearTimeout(i);if(e!=='none'&&e>0)
-i=setTimeout(p,e);};const u=(t=a.s.value)=>{const e=L.getDoor;const r=$([..._[t],...s.flat()],v,{platforms: [v],...(e?{getDoor: (c)=>e(c,null)}:{})});m=r.ok;if(d.length)
-p();return r.bad};const w=()=>(typeof document!=='undefined'?P(document.activeElement):null);const j=(u)=>{const t=P(u);const e=t?.ownerDocument??(typeof document!=='undefined'?document:null);const[i,n,o]=[ee(t),t?.tagName.toLowerCase()??'',re(t)];const s=e?.defaultView?.getSelection?.();const r=P(e?.activeElement);const m=new Map([['focus.editable',o],['focus.capture',ie(t)||i.some((e)=>(e.hasAttribute('data-focus-capture')&&e.getAttribute('data-focus-capture')!=='false')||e.getAttribute('role')==='application')],['focus.activatable',Boolean(t&&!o&&(n==='button'||n==='summary'||(n==='a'&&t.hasAttribute('href'))||n==='input'||fe.has(t.getAttribute('role')??'')))],['focus.composite',i.some((e)=>le.has(e.getAttribute('role')??'')||e.hasAttribute('aria-activedescendant'))],['focus.layer',te(e??undefined)],['text.selected',Boolean((s&&!s.isCollapsed&&s.toString())||(r&&/^(INPUT|TEXTAREA)$/.test(r.tagName)&&(r.selectionEnd??0)>(r.selectionStart??0)))],['pane.kind',''],['pane.count',e?e.querySelectorAll('[data-pane-id]').length:0],['pane.zoomed',false],['view.id',''],['layout.tier','wide'],['overlay.open',ne(e??undefined)],['sync.offline',typeof navigator!=='undefined'&&navigator.onLine===false],['agent.driving',false],['platform.mac',v==='mac']]);for(const[k,v]of f)
-m.set(k,v);for(const e of[...i].reverse())
-for(const p of l.get(e)??[])
-for(const[k,v]of p)
-m.set(k,v);return m};const E=(e,s)=>(!e.single||o.s.value)&&e.w.eval((k)=>s.get(k));const A=(e,s)=>m.some((u)=>u.b.command===null&&u.rank>e.rank&&u.seq.join(' ')===e.seq.join(' ')&&u.w.eval((k)=>s.get(k)));const F=(e,t,s)=>e.w.eval((k)=>s.get(k))||!C([[t.w.a,true],[e.w.a,false]]);const S=(e)=>{x.set({prefix: [e.title],mode: 'hydra',options: e.heads.map((h)=>({key: M(h.key,v),label: h.label,command: h.command,isGroup: false}))});b(c(e));};const O=(n,t=w())=>{if(L.signal.aborted)
-return;const e=P(t);p();g=n;I++;y=e;k=Y(e);S(n);};const e=()=>Boolean((d.length||g)&&(p(),1));u();se(e,L.signal);const U=(c)=>{if(L.signal.aborted||c.defaultPrevented||c.isComposing||c.keyCode===229)
-return false;if((c.key==='Enter'||c.key==='Escape')&&T()-R<50)
-return false;const t=ae(c,v,q);if(!t)
-return false;if(g){const r=g;if(t==='Escape'||t==='Enter'){c.preventDefault();c.stopImmediatePropagation?.();p();return true}
-const h=r.heads.find((x)=>{const e=W(x.key);return e&&H(e,v)===t});if(h){c.preventDefault();const[e,t,n]=[y?.isConnected?y:(P(c.target)??w()),k,I];if(h.exit)
-p();else S(r);L.onDispatch({command: h.command,...(h.args?{args: h.args}:{}),target: e,paneId: t,chord: h.key,coalesceKey: `hydra:${r.id}:${n}:${h.command}`,coalesceWindowMs: ue});return true}
-p();}
-if(d.length&&t==='Escape'){c.preventDefault();c.stopImmediatePropagation?.();p();return true}
-const r=P(c.target)??w();const s=z??j(r);const a=s.get('focus.editable')===true&&s.get('focus.capture')!==true;if((c.key==='Dead'&&a)||(!d.length&&a&&Q[v].has(t)))
-return false;const n=[...d,t];const i=m.filter((e)=>e.b.command!==null&&e.seq.length>=n.length&&n.every((x,i)=>e.seq[i]===x)&&E(e,s)&&!A(e,s));const f=i.filter((e)=>e.seq.length>n.length);if(f.length){c.preventDefault();if(!d.length){y=r;k=Y(r);z=s}
-d=n;const t=new Map();for(const e of f){const[k,g,c]=[M(e.st[n.length].t,v),e.seq.length>n.length+1,e.b.command];t.set(e.seq[n.length],{key: k,isGroup: g||Boolean(t.get(e.seq[n.length])?.isGroup),label: g?`${k}…`:(L.getCommandTitle?.(c)??N.get(c)?.title??c),...(!g?{command: c}:{})});}
-x.set({prefix: n.map((x)=>M(x,v)),mode: 'prefix',options: Array.from(t.values())});b();return true}
-const e=i[i.length-1];if(!e){if(d.length)
-p();return false}
-const[o,l,u]=[d.length?y:r,d.length?k:Y(r),e.b.command];if(e.st.length===1&&K(e.st[0])&&L.getDoor?.(u,o)==='one-way'){if(d.length)
-p();return false}
-c.preventDefault();p();const h=N.get(u);if(h)
-O(h,o);else L.onDispatch({command: u,...(e.b.args?{args: e.b.args}:{}),target: o,paneId: l,chord: e.canon});return true};const n=L.target===undefined?(typeof window!=='undefined'?window:null):L.target;if(!L.signal.aborted){if(n){const[e,t]=[(e)=>{U(e);},()=>{R=T();}];n.addEventListener('keydown',e);n.addEventListener('compositionend',t,true);n.addEventListener('blur',p);L.signal.addEventListener('abort',()=>{p();n.removeEventListener('keydown',e);n.removeEventListener('compositionend',t,true);n.removeEventListener('blur',p);},{once: true});}else{L.signal.addEventListener('abort',p,{once: true});}}
-return{preset: a.s,activeChord: x.s,singleKeyPrefixesEnabled: o.s,chordTimeoutMs: t.s,register(t,{signal: n}){if(n.aborted)
-return[];s.push(t);n.addEventListener('abort',()=>{const i=s.indexOf(t);if(i>=0){s.splice(i,1);u();}},{once: true});const e=new Set(t);return u().filter((c)=>e.has(c.binding));},enterHydra: O,attachContext(e,n,{signal: t}){if(t.aborted)
-return;const m=new Map(Object.entries(n).filter(([k])=>X(k)));const a=l.get(e)??[];a.push(m);l.set(e,a);t.addEventListener('abort',()=>{const i=a.indexOf(m);if(i>=0)
-a.splice(i,1);},{once: true});},setContext(k,v){if(X(k)){if(v===undefined)
-f.delete(k);else f.set(k,v);}},inspectKey(i){const[e,s]=[V(i),j(w())];if(!e)
-return[];const n=e.map((x)=>H(x,v)).join(' ');const t=m.filter((e)=>e.seq.join(' ')===n);const r=[...t].reverse().find((e)=>(e.b.command===null?e.w.eval((k)=>s.get(k)):E(e,s)));return t.map((e)=>{const t=e.b.command!==null&&E(e,s);if(t&&e===r)
-return{binding: e.b,active: true};const n=t&&r?`${r.b.command??'unbound'} (${r.layer})`:e.single&&!o.s.value?'singleKeyPrefixesDisabled':undefined;return{binding: e.b,active: false,...(n?{shadowedBy: n}:{})}});},chordsFor(i){const[s,r]=[j(w()),[]];for(const e of[...m].reverse()){if(e.b.command!==i||(e.single&&!o.s.value)||r.includes(e.canon))
-continue;const t=e.seq.join(' ');const n=m.some((h)=>h.rank>e.rank&&h.seq.join(' ')===t&&(h.b.command===null||!h.single||o.s.value)&&F(h,e,s));if(!n)
-r.push(e.canon);}
-return r},formatChord: (c)=>M(c,v),setPreset(t){const e=u(t);a.set(t);return e},setSingleKeyPrefixesEnabled(v){o.set(v);if(!v&&d.length)
-p();},setChordTimeout(e){r=1;t.set(e==='none'?'none':(h=Math.max(100,e)));if(g)
-b(c(g));else if(d.length)
-b();},setChordTimeoutMultiplier(m){if(m==='none'){t.set('none');}else{r=Math.min(10,Math.max(1,m));t.set(Math.round(h*r));}
-if(g)
-b(c(g));else if(d.length)
-b();},setLayoutMap(m){q=m},cancelChord: e,evaluateWhen: (e,t)=>{const s=j(t===undefined?w():t);return D(e).eval((k)=>s.get(k));},handleKeyDown: U}}
+const G=n=>{let e=n;const t=new Set();return{s:{get value(){return e},peek:()=>e,subscribe(e){t.add(e);return()=>{t.delete(e)}}},set(v){if(!Object.is(e,v)){e=v;for(const e of[...t])e(v)}}}};
+function me(L){const[v,T]=[L.platform??B(),L.now??Date.now];let[h,r]=[typeof L.chordTimeoutMs==='number'?L.chordTimeoutMs:J,1];const a=G(L.preset??'minimal');const x=G(null);const o=G(L.singleKeyPrefixesEnabled!==false);const t=G(L.chordTimeoutMs??J);const f=new Map();const l=new WeakMap();const s=[];const N=new Map([[Z.id,Z],...Object.entries(L.hydras??{})]);let[q,m,R,I]=[null,[],-1e9,0];let[d,y,k,z,g]=[[],null,null,null,null];let i;if(v==='mac'&&typeof navigator!=='undefined'){navigator.keyboard?.getLayoutMap?.().then(m=>{q??=m},()=>{})}const p=()=>{clearTimeout(i);i=undefined;d=[];y=null;k=null;z=null;g=null;x.set(null)};const c=e=>e.timeoutMs??(t.s.value==='none'?'none':Math.round(oe*r));const b=(e=t.s.value)=>{clearTimeout(i);if(e!=='none'&&e>0)i=setTimeout(p,e)};const u=(t=a.s.value)=>{const e=L.getDoor;const r=$([..._[t],...s.flat()],v,{platforms:[v],...(e?{getDoor:c=>e(c,null)}:{})});m=r.ok;if(d.length)p();return r.bad};const w=()=>(typeof document!=='undefined'?P(document.activeElement):null);const j=u=>{const t=P(u);const e=t?.ownerDocument??(typeof document!=='undefined'?document:null);const[i,n,o]=[ee(t),t?.tagName.toLowerCase()??'',re(t)];const s=e?.defaultView?.getSelection?.();const r=P(e?.activeElement);const m=new Map([['focus.editable',o],['focus.capture',ie(t)||i.some(e=>(e.hasAttribute('data-focus-capture')&&e.getAttribute('data-focus-capture')!=='false')||e.getAttribute('role')==='application')],['focus.activatable',Boolean(t&&!o&&(n==='button'||n==='summary'||(n==='a'&&t.hasAttribute('href'))||n==='input'||fe.has(t.getAttribute('role')??'')))],['focus.composite',i.some(e=>le.has(e.getAttribute('role')??'')||e.hasAttribute('aria-activedescendant'))],['focus.layer',te(e??undefined)],['text.selected',Boolean((s&&!s.isCollapsed&&s.toString())||(r&&/^(INPUT|TEXTAREA)$/.test(r.tagName)&&(r.selectionEnd??0)>(r.selectionStart??0)))],['pane.kind',''],['pane.count',e?e.querySelectorAll('[data-pane-id]').length:0],['pane.zoomed',false],['view.id',''],['layout.tier','wide'],['overlay.open',ne(e??undefined)],['sync.offline',typeof navigator!=='undefined'&&navigator.onLine===false],['agent.driving',false],['platform.mac',v==='mac']]);for(const[k,v]of f)m.set(k,v);for(const e of[...i].reverse())for(const p of l.get(e)??[])for(const[k,v]of p)m.set(k,v);return m};const E=(e,s)=>(!e.single||o.s.value)&&e.w.eval(k=>s.get(k));const A=(e,s)=>m.some(u=>u.b.command===null&&u.rank>e.rank&&u.seq.join(' ')===e.seq.join(' ')&&u.w.eval(k=>s.get(k)));const F=(e,t,s)=>e.w.eval(k=>s.get(k))||!C([[t.w.a,true],[e.w.a,false]]);const S=e=>{x.set({prefix:[e.title],mode:'hydra',options:e.heads.map(h=>({key:M(h.key,v),label:h.label,command:h.command,isGroup:false}))});b(c(e))};const O=(n,t=w())=>{if(L.signal.aborted)return;const e=P(t);p();g=n;I++;y=e;k=Y(e);S(n)};const e=()=>Boolean((d.length||g)&&(p(),1));u();se(e,L.signal);const U=c=>{if(L.signal.aborted||c.defaultPrevented||c.isComposing||c.keyCode===229)return false;if((c.key==='Enter'||c.key==='Escape')&&T()-R<50)return false;const t=ae(c,v,q);if(!t)return false;if(g){const r=g;if(t==='Escape'||t==='Enter'){c.preventDefault();c.stopImmediatePropagation?.();p();return true}const h=r.heads.find(x=>{const e=W(x.key);return e&&H(e,v)===t});if(h){c.preventDefault();const[e,t,n]=[y?.isConnected?y:(P(c.target)??w()),k,I];if(h.exit)p();else S(r);L.onDispatch({command:h.command,...(h.args?{args:h.args}:{}),target:e,paneId:t,chord:h.key,coalesceKey:`hydra:${r.id}:${n}:${h.command}`,coalesceWindowMs:ue});return true}p()}if(d.length&&t==='Escape'){c.preventDefault();c.stopImmediatePropagation?.();p();return true}const r=P(c.target)??w();const s=z??j(r);const a=s.get('focus.editable')===true&&s.get('focus.capture')!==true;if((c.key==='Dead'&&a)||(!d.length&&a&&Q[v].has(t)))return false;const n=[...d,t];const i=m.filter(e=>e.b.command!==null&&e.seq.length>=n.length&&n.every((x,i)=>e.seq[i]===x)&&E(e,s)&&!A(e,s));const f=i.filter(e=>e.seq.length>n.length);if(f.length){c.preventDefault();if(!d.length){y=r;k=Y(r);z=s}d=n;const t=new Map();for(const e of f){const[k,g,c]=[M(e.st[n.length].t,v),e.seq.length>n.length+1,e.b.command];t.set(e.seq[n.length],{key:k,isGroup:g||Boolean(t.get(e.seq[n.length])?.isGroup),label:g?`${k}…`:(L.getCommandTitle?.(c)??N.get(c)?.title??c),...(!g?{command:c}:{})})}x.set({prefix:n.map(x=>M(x,v)),mode:'prefix',options:Array.from(t.values())});b();return true}const e=i[i.length-1];if(!e){if(d.length)p();return false}const[o,l,u]=[d.length?y:r,d.length?k:Y(r),e.b.command];if(e.st.length===1&&K(e.st[0])&&L.getDoor?.(u,o)==='one-way'){if(d.length)p();return false}c.preventDefault();p();const h=N.get(u);if(h)O(h,o);else L.onDispatch({command:u,...(e.b.args?{args:e.b.args}:{}),target:o,paneId:l,chord:e.canon});return true};const n=L.target===undefined?(typeof window!=='undefined'?window:null):L.target;if(!L.signal.aborted){if(n){const[e,t]=[e=>{U(e)},()=>{R=T()}];n.addEventListener('keydown',e);n.addEventListener('compositionend',t,true);n.addEventListener('blur',p);L.signal.addEventListener('abort',()=>{p();n.removeEventListener('keydown',e);n.removeEventListener('compositionend',t,true);n.removeEventListener('blur',p)},{once:true})}else{L.signal.addEventListener('abort',p,{once:true})}}return{preset:a.s,activeChord:x.s,singleKeyPrefixesEnabled:o.s,chordTimeoutMs:t.s,register(t,{signal:n}){if(n.aborted)return[];s.push(t);n.addEventListener('abort',()=>{const i=s.indexOf(t);if(i>=0){s.splice(i,1);u()}},{once:true});const e=new Set(t);return u().filter(c=>e.has(c.binding))},enterHydra:O,attachContext(e,n,{signal:t}){if(t.aborted)return;const m=new Map(Object.entries(n).filter(([k])=>X(k)));const a=l.get(e)??[];a.push(m);l.set(e,a);t.addEventListener('abort',()=>{const i=a.indexOf(m);if(i>=0)a.splice(i,1)},{once:true})},setContext(k,v){if(X(k)){if(v===undefined)f.delete(k);else f.set(k,v)}},inspectKey(i){const[e,s]=[V(i),j(w())];if(!e)return[];const n=e.map(x=>H(x,v)).join(' ');const t=m.filter(e=>e.seq.join(' ')===n);const r=[...t].reverse().find(e=>(e.b.command===null?e.w.eval(k=>s.get(k)):E(e,s)));return t.map(e=>{const t=e.b.command!==null&&E(e,s);if(t&&e===r)return{binding:e.b,active:true};const n=t&&r?`${r.b.command??'unbound'} (${r.layer})`:e.single&&!o.s.value?'singleKeyPrefixesDisabled':undefined;return{binding:e.b,active:false,...(n?{shadowedBy:n}:{})}})},chordsFor(i){const[s,r]=[j(w()),[]];for(const e of[...m].reverse()){if(e.b.command!==i||(e.single&&!o.s.value)||r.includes(e.canon))continue;const t=e.seq.join(' ');const n=m.some(h=>h.rank>e.rank&&h.seq.join(' ')===t&&(h.b.command===null||!h.single||o.s.value)&&F(h,e,s));if(!n)r.push(e.canon)}return r},formatChord:c=>M(c,v),setPreset(t){const e=u(t);a.set(t);return e},setSingleKeyPrefixesEnabled(v){o.set(v);if(!v&&d.length)p()},setChordTimeout(e){r=1;t.set(e==='none'?'none':(h=Math.max(100,e)));if(g)b(c(g));else if(d.length)b()},setChordTimeoutMultiplier(m){if(m==='none'){t.set('none')}else{r=Math.min(10,Math.max(1,m));t.set(Math.round(h*r))}if(g)b(c(g));else if(d.length)b()},setLayoutMap(m){q=m},cancelChord:e,evaluateWhen:(e,t)=>{const s=j(t===undefined?w():t);return D(e).eval(k=>s.get(k))},handleKeyDown:U}}
 export{ce as KEYMAP_PRESET_IDS,J as DEFAULT_CHORD_TIMEOUT_MS,oe as DEFAULT_HYDRA_TIMEOUT_MS,ue as HYDRA_COALESCE_MS,B as detectPlatform,he as canonicalizeChord,M as formatChord,ae as eventToStroke,pe as compileWhen,c as whenMayOverlap,Z as RESIZE_HYDRA,de as getPresetBindings,ve as validateBindings,me as createKeyEngine};

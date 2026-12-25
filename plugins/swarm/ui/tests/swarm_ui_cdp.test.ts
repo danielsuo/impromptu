@@ -43,6 +43,14 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  auditOverlayRoundtrip,
+  captureResidue,
+  diffResidue,
+  dispatchPointerTap,
+  dispatchTouchSwipe,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -4462,11 +4470,18 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       m1.querySelector('.swarm-rx-trigger').click();
       await new Promise((r) => requestAnimationFrame(r));
       document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const dl = performance.now() + 2000;
+      while (document.querySelector('.swarm-rx-picker')?.dataset.state !== 'open' && performance.now() < dl) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      await new Promise((r) => requestAnimationFrame(r));
     })()`);
     const sheetInfo = await cdp!.eval<{
+      tag: string;
       mode: string | null;
       hasScrim: boolean;
+      hasLegacyScrim: boolean;
+      searchFocused: boolean;
       hasCustomTab: boolean;
       rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
       unsafeHasImg: boolean;
@@ -4475,16 +4490,22 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const p = document.querySelector('.swarm-rx-picker');
       const r = p.getBoundingClientRect();
       return {
+        tag: p.tagName,
         mode: p.dataset.mode,
-        hasScrim: Boolean(document.querySelector('.swarm-rx-scrim')),
+        hasScrim: Boolean(document.querySelector('.imp-sheet-scrim[data-imp-sheet-scrim]')),
+        hasLegacyScrim: Boolean(document.querySelector('.swarm-rx-scrim')),
+        searchFocused: document.activeElement === p.querySelector('.swarm-rx-search'),
         hasCustomTab: Boolean(p.querySelector('.swarm-rx-tab[data-category="custom"]')),
         rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
         unsafeHasImg: Boolean(p.querySelector('[data-reaction-key="custom:acme:unsafe"] img')),
         shipitHasImg: Boolean(p.querySelector('[data-reaction-key="custom:acme:shipit"] img')),
       };
     })()`);
+    assert.equal(sheetInfo.tag, 'IMP-SHEET');
     assert.equal(sheetInfo.mode, 'sheet');
     assert.equal(sheetInfo.hasScrim, true);
+    assert.equal(sheetInfo.hasLegacyScrim, false);
+    assert.equal(sheetInfo.searchFocused, true, 'sheet picker focuses search input on open');
     assert.equal(sheetInfo.hasCustomTab, true);
     assert.equal(sheetInfo.unsafeHasImg, false, 'javascript: custom emoji must fall back to text, never <img>');
     assert.equal(sheetInfo.shipitHasImg, true, 'safe custom emoji renders <img>');
@@ -4584,7 +4605,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     })()`);
 
-    for (const [vw, vh, mobile] of [[375, 812, true], [851, 488, false], [851, 785, false], [1440, 900, false]] as const) {
+    for (const [vw, vh, mobile] of [[375, 812, true], [443, 862, true], [851, 488, false], [851, 785, false], [1440, 900, false]] as const) {
       await setViewport(cdp!, vw, vh, mobile);
       const vp = await cdp!.eval<{
         docOverflow: number;
@@ -4592,7 +4613,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         authorW: number;
         timeW: number;
         order: string[];
+        barTag: string;
         barRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+        pickerTag: string;
         pickerMode: string | null;
         pickerRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
       }>(`(async () => {
@@ -4608,15 +4631,23 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
 
         m2.querySelector('.swarm-rx-trigger').click();
         await tick();
-        const br = document.querySelector('.swarm-rx-bar').getBoundingClientRect();
-        document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+        const bar = document.querySelector('.swarm-rx-bar');
+        const br = bar.getBoundingClientRect();
+        const barTag = bar.tagName;
+        bar.querySelector('[data-action="open-emoji-picker"]').click();
+        const dl = performance.now() + 2000;
+        while (document.querySelector('.swarm-rx-picker')?.dataset.state !== 'open' && performance.now() < dl) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
         await tick();
         const pk = document.querySelector('.swarm-rx-picker');
         const pr = pk.getBoundingClientRect();
         const pickerMode = pk.dataset.mode;
         return {
           docOverflow, feedOverflow, authorW, timeW, order,
+          barTag,
           barRect: { left: br.left, top: br.top, right: br.right, bottom: br.bottom, width: br.width, height: br.height },
+          pickerTag: pk.tagName,
           pickerMode,
           pickerRect: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom, width: pr.width, height: pr.height },
         };
@@ -4625,6 +4656,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.ok(vp.feedOverflow <= 1, `${vw}x${vh}: entry horizontal overflow ${vp.feedOverflow}px`);
       assert.ok(vp.authorW >= 24 && vp.timeW >= 20, `${vw}x${vh}: author/time crushed (${vp.authorW}, ${vp.timeW})`);
       assert.deepEqual(vp.order, ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '🎉'], `${vw}x${vh}: deterministic firstCreatedAt order`);
+      assert.equal(vp.barTag, 'IMP-POPOVER', `${vw}x${vh}: quick bar uses <imp-popover>`);
+      assert.equal(vp.pickerTag, vw <= 600 ? 'IMP-SHEET' : 'IMP-POPOVER', `${vw}x${vh}: canonical picker host`);
       assertInViewport(vp.barRect, vw, vh, `quick bar ${vw}x${vh}`);
       assertInViewport(vp.pickerRect, vw, vh, `picker ${vw}x${vh}`);
       assert.equal(vp.pickerMode, vw <= 600 ? 'sheet' : 'popover');
@@ -5101,6 +5134,334 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.equal(desk.expandedClosed, 'false', 'aria-expanded=false after close');
     assert.equal(desk.closedAfterOutside, true, 'outside pointerdown closes quick bar');
     assert.ok(desk.overflow <= 0, `1440x900 overflow ${desk.overflow}px`);
+  });
+
+  it('9c. task-408: canonical <imp-popover>/<imp-sheet> reaction picker RTL/rail/VK clamp, Escape ladder, coarse >=44px, reduced motion & round-trip', async () => {
+    const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await setViewport(cdp!, 1440, 900, false);
+
+    const beforeListeners = await cdp!.eval<number>(`(async () => {
+      await Promise.all([
+        import('@imp/components/dialog.js'),
+        import('@imp/components/omnibox.js'),
+        import('@plugin/swarm/reactions.js'),
+      ]);
+      return window.__w4Stats().globalListeners;
+    })()`);
+
+    await cdp!.eval(`(async () => {
+      const { createHarness } = window.__w4;
+      const { createSwarmReactionsController } = await import('@plugin/swarm/reactions.js');
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      stage.style.cssText = 'position:relative;display:flex;block-size:calc(100dvh - 36px);inline-size:100%;overflow:hidden;';
+      const h = createHarness({ nodes: [], edges: [], tables: {}, selfId: 'jdoe' });
+      const ac = new AbortController();
+
+      const host = document.createElement('div');
+      host.id = 't408-host';
+      host.style.cssText = 'position:relative;flex:1;padding:16px;';
+      const art = document.createElement('article');
+      art.className = 'swarm-entry';
+      art.dataset.messageId = 't408-m1';
+      art.style.cssText = 'position:relative;padding:12px;inline-size:260px;';
+      const trig = document.createElement('button');
+      trig.id = 't408-trig';
+      trig.type = 'button';
+      trig.className = 'swarm-rx-trigger';
+      trig.setAttribute('aria-label', 'Add reaction');
+      trig.setAttribute('aria-haspopup', 'dialog');
+      trig.setAttribute('aria-expanded', 'false');
+      trig.style.cssText = 'inline-size:44px;block-size:44px;';
+      trig.textContent = '+';
+      art.appendChild(trig);
+
+      const rail = document.createElement('aside');
+      rail.dataset.slot = 'rail';
+      rail.style.cssText = 'position:fixed;inset-block:0;inset-inline-start:0;inline-size:72px;pointer-events:none;';
+      const railBtn = document.createElement('button');
+      railBtn.id = 't408-rail-btn';
+      railBtn.type = 'button';
+      railBtn.style.cssText = 'position:absolute;inset-block-start:120px;inset-inline-start:12px;inline-size:44px;block-size:44px;pointer-events:auto;';
+      railBtn.textContent = 'R';
+      rail.appendChild(railBtn);
+
+      const underBtn = document.createElement('button');
+      underBtn.id = 't408-under';
+      underBtn.type = 'button';
+      underBtn.style.cssText = 'position:fixed;inset-block-start:60px;inset-inline-start:120px;inline-size:120px;block-size:60px;';
+      underBtn.textContent = 'Under';
+      let underClicks = 0;
+      underBtn.addEventListener('click', () => { underClicks += 1; }, { signal: ac.signal });
+
+      host.append(art, rail, underBtn);
+      stage.appendChild(host);
+      const ctrl = createSwarmReactionsController({ host, state: h.state, getSelfId: () => 'jdoe', signal: ac.signal });
+      window.__t408 = { h, ac, host, art, trig, rail, railBtn, underBtn, ctrl, getUnderClicks: () => underClicks, createSwarmReactionsController };
+    })()`);
+
+    try {
+      // 1. Desktop 1440x900: canonical <imp-popover>, LTR/RTL + rail clamping, RTL grid nav, 0ms reduced-motion settle.
+      const baseDesk = await captureResidue(cdp!, undefined, undefined, '#t408-trig');
+      const rtBar = await auditOverlayRoundtrip(cdp!, {
+        label: 't408-rx-quickbar-1440',
+        triggerSelector: '#t408-trig',
+        overlaySelector: 'imp-popover.swarm-rx-bar[open]',
+        modality: 'mouse',
+      });
+      assert.equal(rtBar.ok, true, formatRoundtripReport(rtBar));
+
+      for (const dir of ['ltr', 'rtl'] as const) {
+        const probe = await cdp!.eval<{
+          tag: string;
+          role: string | null;
+          trigger: string | null;
+          popoverOpen: boolean;
+          state: string | undefined;
+          durMs: number;
+          transform: string;
+          searchFocused: boolean;
+          left: number;
+          right: number;
+          top: number;
+          bottom: number;
+          railLeft: number;
+          railRight: number;
+          overflow: number;
+          gridStepOk: boolean;
+          imeKeptOpen: boolean;
+          shiftKeptOpen: boolean;
+        }>(`(async () => {
+          const { ctrl, railBtn, rail } = window.__t408;
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          document.documentElement.dataset.motion = 'reduce';
+          document.documentElement.style.setProperty('--imp-reserve-start', '72px');
+          await new Promise((r) => requestAnimationFrame(r));
+          railBtn.focus();
+          ctrl.openPicker('t408-m1', railBtn, { returnFocus: railBtn });
+          const p = document.querySelector('.swarm-rx-picker');
+          const cs = getComputedStyle(p);
+          const state = p.dataset.state;
+          const durMs = parseFloat(cs.transitionDuration) * (cs.transitionDuration.endsWith('ms') ? 1 : 1000);
+          const transform = cs.transform;
+          const r = p.getBoundingClientRect();
+          const rr = rail.getBoundingClientRect();
+          const search = p.querySelector('.swarm-rx-search');
+          const searchFocused = document.activeElement === search;
+          search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+          const items = Array.from(p.querySelectorAll('.swarm-rx-item'));
+          const fwdKey = ${JSON.stringify(dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight')};
+          items[0].dispatchEvent(new KeyboardEvent('keydown', { key: fwdKey, bubbles: true, cancelable: true }));
+          const gridStepOk = document.activeElement === items[1];
+          search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+          const imeKeptOpen = Boolean(document.querySelector('.swarm-rx-picker'));
+          search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', shiftKey: true, bubbles: true, cancelable: true }));
+          const shiftKeptOpen = Boolean(document.querySelector('.swarm-rx-picker'));
+          return {
+            tag: p.tagName,
+            role: p.getAttribute('role'),
+            trigger: p.getAttribute('trigger'),
+            popoverOpen: p.matches(':popover-open'),
+            state, durMs, transform, searchFocused,
+            left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+            railLeft: rr.left, railRight: rr.right,
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            gridStepOk, imeKeptOpen, shiftKeptOpen,
+          };
+        })()`);
+        assert.equal(probe.tag, 'IMP-POPOVER', `${dir}: picker tag`);
+        assert.equal(probe.role, 'dialog', `${dir}: picker role`);
+        assert.equal(probe.trigger, 'manual', `${dir}: picker trigger`);
+        assert.equal(probe.popoverOpen, true, `${dir}: :popover-open`);
+        assert.equal(probe.state, 'open', `${dir}: 0ms reduced-motion open`);
+        assert.equal(probe.durMs, 0, `${dir}: 0ms reduced-motion transition-duration`);
+        assert.equal(probe.transform, 'none', `${dir}: reduced-motion transform none`);
+        assert.equal(probe.searchFocused, true, `${dir}: search focused`);
+        assert.ok(probe.overflow <= 0, `${dir}: overflow ${probe.overflow}px`);
+        assert.ok(probe.left >= 0 && probe.right <= 1440 && probe.top >= 0 && probe.bottom <= 900, `${dir}: bounds ${JSON.stringify(probe)}`);
+        if (dir === 'ltr') assert.ok(probe.left >= probe.railRight - 0.5, `ltr: overlaps rail (${probe.left} < ${probe.railRight})`);
+        else assert.ok(probe.right <= probe.railLeft + 0.5, `rtl: overlaps rail (${probe.right} > ${probe.railLeft})`);
+        assert.equal(probe.gridStepOk, true, `${dir}: directional arrow moves to next emoji`);
+        assert.equal(probe.imeKeptOpen && probe.shiftKeptOpen, true, `${dir}: IME/Shift Escape ignored`);
+        await sendKey(cdp!, 'Escape', 'Escape', 27);
+        await wait(30);
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-rail-btn"'), true, `${dir}: Escape closes & restores focus`);
+        assert.deepEqual(diffResidue(baseDesk, await captureResidue(cdp!, undefined, undefined, '#t408-trig')), [], `${dir}: zero residue`);
+      }
+
+      // Reset dir/reserve; verify Escape ladder inside <imp-dialog> and alongside open <imp-omnibox> popup.
+      await cdp!.eval(`(async () => {
+        document.documentElement.dir = 'ltr';
+        document.documentElement.style.removeProperty('--imp-reserve-start');
+        const { h, createSwarmReactionsController } = window.__t408;
+        const dlg = document.createElement('imp-dialog');
+        dlg.id = 't408-dlg';
+        dlg.title = 'Host dialog';
+        const dHost = document.createElement('div');
+        const dBtn = document.createElement('button');
+        dBtn.id = 't408-dlg-btn';
+        dBtn.type = 'button';
+        dBtn.textContent = 'React';
+        dHost.appendChild(dBtn);
+        dlg.appendChild(dHost);
+        document.getElementById('stage').appendChild(dlg);
+        dlg.show();
+        const dAc = new AbortController();
+        const dCtrl = createSwarmReactionsController({ host: dHost, state: h.state, getSelfId: () => 'jdoe', signal: dAc.signal });
+        dBtn.focus();
+        dCtrl.openPicker('t408-dm1', dBtn, { returnFocus: dBtn });
+        window.__t408.dlg = dlg;
+        window.__t408.dAc = dAc;
+      })()`);
+      assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector("#t408-dlg dialog[open] imp-popover.swarm-rx-picker[open]")) && document.activeElement?.classList.contains("swarm-rx-search")'), true, 'picker mounted & focused inside modal dialog');
+      await sendKey(cdp!, 'Escape', 'Escape', 27);
+      await wait(30);
+      assert.deepEqual(await cdp!.eval<boolean[]>('[!document.querySelector(".swarm-rx-picker"), Boolean(document.getElementById("t408-dlg")?.open), document.activeElement?.id === "t408-dlg-btn"]'), [true, true, true], '1st Escape closes only picker inside dialog');
+      await sendKey(cdp!, 'Escape', 'Escape', 27);
+      await wait(30);
+      assert.equal(await cdp!.eval<boolean>('!document.getElementById("t408-dlg")?.open'), true, '2nd Escape closes dialog');
+      await cdp!.eval('window.__t408.dAc.abort(); window.__t408.dlg.remove();');
+      assert.deepEqual(diffResidue(baseDesk, await captureResidue(cdp!, undefined, undefined, '#t408-trig')), [], 'post-dialog zero residue');
+
+      await cdp!.eval(`(async () => {
+        const { ctrl, trig } = window.__t408;
+        const omni = document.createElement('imp-omnibox');
+        omni.id = 't408-omni';
+        omni.providers = [{ id: 't408.slash', triggers: ['/'], query: () => [{ id: 'help', label: 'Help' }] }];
+        document.getElementById('stage').appendChild(omni);
+        omni.focus();
+        omni.inputElement.value = '/he';
+        omni.inputElement.setSelectionRange(3, 3);
+        omni.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        ctrl.openPicker('t408-m1', trig, { returnFocus: trig });
+        window.__t408.omni = omni;
+      })()`);
+      assert.equal(await cdp!.eval<boolean>('Boolean(window.__t408.omni.popupOpen && document.querySelector("imp-popover.swarm-rx-picker[open]"))'), true, 'omnibox popup and picker both open');
+      await sendKey(cdp!, 'Escape', 'Escape', 27);
+      await wait(30);
+      assert.deepEqual(await cdp!.eval<[boolean, boolean, string, boolean]>('[!document.querySelector(".swarm-rx-picker"), window.__t408.omni.popupOpen, window.__t408.omni.value, document.activeElement?.id === "t408-trig"]'), [true, true, '/he', true], '1st Escape closes picker, keeping omnibox popup & draft intact');
+      await cdp!.eval('window.__t408.omni.remove();');
+
+      // 2. Mobile 375x812 & 443x862: <imp-sheet>, >=44px coarse hit boxes, safe-area/VK clamp, scrim/close/swipe/Escape dismiss.
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      for (const [vw, vh] of [[375, 812], [443, 862]] as const) {
+        await setViewport(cdp!, vw, vh, true);
+        const baseMob = await captureResidue(cdp!, undefined, undefined, '#t408-trig');
+        const mob = await cdp!.eval<{
+          barMin: number;
+          barOverflow: number;
+          tag: string;
+          modal: string | null;
+          state: string | undefined;
+          overflow: number;
+          handle: { w: number; h: number; x: number; y: number };
+          close: { w: number; h: number; x: number; y: number };
+          tone: { w: number; h: number };
+          tab: { w: number; h: number };
+          item: { w: number; h: number };
+          searchH: number;
+          vkTop: number;
+          vkBottom: number;
+          underPt: { x: number; y: number };
+        }>(`(async () => {
+          const { ctrl, trig, underBtn } = window.__t408;
+          document.documentElement.dataset.motion = 'reduce';
+          ctrl.openQuickBar('t408-m1', trig, { returnFocus: trig });
+          const barBtns = Array.from(document.querySelectorAll('.swarm-rx-bar button')).map((b) => b.getBoundingClientRect());
+          const barMin = Math.min(...barBtns.flatMap((r) => [r.width, r.height]));
+          const barR = document.querySelector('.swarm-rx-bar').getBoundingClientRect();
+          const barOverflow = Math.max(0, barR.right - window.innerWidth, -barR.left);
+          ctrl.openPicker('t408-m1', trig, { returnFocus: trig });
+          const p = document.querySelector('.swarm-rx-picker');
+          const state = p.dataset.state;
+          const box = (el) => { const r = el.getBoundingClientRect(); return { w: r.width, h: r.height, x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+          const handle = box(p.querySelector('.imp-sheet-handle'));
+          const close = box(p.querySelector('.imp-sheet-close'));
+          const tone = box(p.querySelector('.swarm-rx-tone-btn'));
+          const tab = box(p.querySelector('.swarm-rx-tab'));
+          const item = box(p.querySelector('.swarm-rx-item'));
+          const searchH = p.querySelector('.swarm-rx-search-wrap').getBoundingClientRect().height;
+          const overflow = document.documentElement.scrollWidth - window.innerWidth;
+
+          document.documentElement.style.setProperty('--imp-inset-top', '24px');
+          document.documentElement.style.setProperty('--imp-inset-bottom', '34px');
+          document.documentElement.style.setProperty('--imp-inset-kb', '240px');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(r));
+          const vr = p.getBoundingClientRect();
+          document.documentElement.style.removeProperty('--imp-inset-top');
+          document.documentElement.style.removeProperty('--imp-inset-bottom');
+          document.documentElement.style.removeProperty('--imp-inset-kb');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(r));
+          const ur = underBtn.getBoundingClientRect();
+          return {
+            barMin, barOverflow, tag: p.tagName, modal: p.getAttribute('aria-modal'), state, overflow,
+            handle, close, tone, tab, item, searchH,
+            vkTop: vr.top, vkBottom: vr.bottom,
+            underPt: { x: ur.left + ur.width / 2, y: ur.top + ur.height / 2 },
+          };
+        })()`);
+        assert.equal(mob.tag, 'IMP-SHEET', `${vw}x${vh}: sheet tag`);
+        assert.equal(mob.modal, 'true', `${vw}x${vh}: aria-modal`);
+        assert.equal(mob.state, 'open', `${vw}x${vh}: 0ms reduced-motion sheet settle`);
+        assert.ok(mob.overflow <= 0 && mob.barOverflow <= 0, `${vw}x${vh}: 0px overflow (${mob.overflow}, ${mob.barOverflow})`);
+        assert.ok(mob.barMin >= 44, `${vw}x${vh}: quick bar button <44px (${mob.barMin})`);
+        assert.ok(mob.handle.w >= 44 && mob.handle.h >= 44, `${vw}x${vh}: handle <44px ${JSON.stringify(mob.handle)}`);
+        assert.ok(mob.close.w >= 44 && mob.close.h >= 44, `${vw}x${vh}: close <44px ${JSON.stringify(mob.close)}`);
+        assert.ok(mob.tone.w >= 44 && mob.tone.h >= 44, `${vw}x${vh}: tone <44px ${JSON.stringify(mob.tone)}`);
+        assert.ok(mob.tab.w >= 44 && mob.tab.h >= 44, `${vw}x${vh}: tab <44px ${JSON.stringify(mob.tab)}`);
+        assert.ok(mob.item.w >= 44 && mob.item.h >= 44, `${vw}x${vh}: item <44px ${JSON.stringify(mob.item)}`);
+        assert.ok(mob.searchH >= 44, `${vw}x${vh}: search <44px (${mob.searchH})`);
+        assert.ok(mob.vkTop >= 23 && mob.vkBottom <= vh - 34 - 240 + 1, `${vw}x${vh}: VK/safe-area clamp [${mob.vkTop}, ${mob.vkBottom}]`);
+
+        // (a) Scrim tap closes without click-through and restores focus.
+        const clicksBefore = await cdp!.eval<number>('window.__t408.getUnderClicks()');
+        await dispatchPointerTap(cdp!, mob.underPt, 'touch');
+        await wait(60);
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-trig"'), true, `${vw}x${vh}: scrim tap closes & restores focus`);
+        assert.equal(await cdp!.eval<number>('window.__t408.getUnderClicks()'), clicksBefore, `${vw}x${vh}: scrim swallows click-through`);
+        assert.deepEqual(diffResidue(baseMob, await captureResidue(cdp!, undefined, undefined, '#t408-trig')), [], `${vw}x${vh}: post-scrim zero residue`);
+
+        // (b) Close button tap.
+        await cdp!.eval('window.__t408.ctrl.openPicker("t408-m1", window.__t408.trig, { returnFocus: window.__t408.trig })');
+        await dispatchPointerTap(cdp!, { x: mob.close.x, y: mob.close.y }, 'touch');
+        await wait(60);
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-trig"'), true, `${vw}x${vh}: close button closes & restores focus`);
+
+        // (c) Swipe-down on drag handle.
+        await cdp!.eval('window.__t408.ctrl.openPicker("t408-m1", window.__t408.trig, { returnFocus: window.__t408.trig })');
+        await dispatchTouchSwipe(cdp!, { x: mob.handle.x, y: mob.handle.y }, { x: mob.handle.x, y: Math.min(vh - 4, mob.handle.y + 300) });
+        await wait(80);
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-trig"'), true, `${vw}x${vh}: swipe closes & restores focus`);
+        assert.deepEqual(diffResidue(baseMob, await captureResidue(cdp!, undefined, undefined, '#t408-trig')), [], `${vw}x${vh}: post-swipe zero residue`);
+
+        // (d) Synthetic + real Escape.
+        await cdp!.eval('window.__t408.ctrl.openPicker("t408-m1", window.__t408.trig, { returnFocus: window.__t408.trig }); document.querySelector(".swarm-rx-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));');
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-trig"'), true, `${vw}x${vh}: synthetic Escape closes sheet`);
+        await cdp!.eval('window.__t408.ctrl.openPicker("t408-m1", window.__t408.trig, { returnFocus: window.__t408.trig })');
+        await sendKey(cdp!, 'Escape', 'Escape', 27);
+        await wait(40);
+        assert.equal(await cdp!.eval<boolean>('!document.querySelector(".swarm-rx-picker") && document.activeElement?.id === "t408-trig"'), true, `${vw}x${vh}: real Escape closes sheet`);
+        assert.deepEqual(diffResidue(baseMob, await captureResidue(cdp!, undefined, undefined, '#t408-trig')), [], `${vw}x${vh}: post-Escape zero residue`);
+      }
+    } finally {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.eval(`(() => {
+        const t = window.__t408;
+        t?.dAc?.abort(); t?.dlg?.remove(); t?.omni?.remove();
+        t?.ac?.abort(); t?.h?.destroy();
+        document.getElementById('stage').replaceChildren();
+        document.documentElement.dir = 'ltr';
+        document.documentElement.dataset.motion = 'full';
+        for (const k of ['--imp-reserve-start', '--imp-inset-top', '--imp-inset-bottom', '--imp-inset-kb']) document.documentElement.style.removeProperty(k);
+        delete window.__t408;
+      })()`);
+    }
+    await wait(30);
+    assert.equal((await cdp!.eval<number>('window.__w4Stats().globalListeners')) - beforeListeners, 0, 'zero leaked global listeners');
   });
 
   it('10. task-6338: zero horizontal scroll & unclipped right column at 851x785 (dpr=2.44, fine+coarse, w/ #pane-rail), 768/1280/1440, and 375x812 mobile >=44px targets', async () => {

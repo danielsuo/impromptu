@@ -4,6 +4,13 @@
     from { opacity: 0; transform: translateX(var(--_x, var(--imp-space-2))); }
   }
 
+  html[data-imp-host='ios'] [data-slot='main'] :is(.swarm-thread, .swarm-agent-pane):has(> imp-feed:not([hidden])):not(:has(> :not([hidden], imp-tooltip, imp-dialog, [popover]) ~ imp-feed)) {
+    padding-block-start: 0;
+    > imp-feed .imp-feed-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
+    > imp-feed .imp-feed-log { padding-block-start: calc(var(--imp-space-1) + var(--imp-reserve-top, 0px)); }
+    > imp-feed .imp-feed-empty { padding-block-start: var(--imp-reserve-top, 0px); }
+  }
+
   @scope (.swarm-thread, .swarm-agent-pane) to (imp-frame, imp-markdown, imp-dialog) {
     :scope {
       display: flex;

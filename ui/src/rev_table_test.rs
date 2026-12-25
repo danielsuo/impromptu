@@ -1015,3 +1015,160 @@ fn unwrapped_memory_store_latches_drained_seq_until_reconciled() {
     assert_eq!(tbl.core_rev(CoreDomain::Tasks), t0 + 1);
     assert!(tbl.is_in_memory_fresh(false, false), "fresh after reconcile");
 }
+
+#[test]
+fn concurrent_in_process_ensure_table_never_triggers_ddl_reset() {
+    use impromptu_store::{ColSpec, ColType};
+    use std::sync::atomic::AtomicBool;
+
+    let raw = impromptu_store::in_memory_store();
+    let tbl = DomainRevTable::standalone("default", PathBuf::from(":memory:"));
+    let store = wrap_store_with_rev_table(&raw, Arc::clone(&tbl));
+    tbl.seed_from_store_sync(&store, None);
+    let feed0 = tbl.domain_rev("feed:main");
+    let chreg0 = tbl.channel_registry_rev();
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let tailer = s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                tbl.reconcile_store_sync(&store, None);
+            }
+        });
+        for i in 0..200 {
+            store
+                .ensure_table_spec(&TableSpec {
+                    name: format!("ddl_race_tbl_{i}"),
+                    primary_key: "id".into(),
+                    columns: vec![ColSpec::new("id", ColType::Text)],
+                    indexes: Vec::new(),
+                    versioned: false,
+                })
+                .unwrap();
+        }
+        done.store(true, Ordering::Release);
+        tailer.join().unwrap();
+    });
+
+    assert_eq!(tbl.ddl_reset_gen(), 0, "additive in-process DDL must not force bump-all");
+    assert_eq!(tbl.domain_rev("feed:main"), feed0);
+    assert_eq!(tbl.channel_registry_rev(), chreg0);
+}
+
+#[test]
+fn reconcile_publishes_domain_rev_before_fresh_mirror() {
+    use std::sync::atomic::AtomicBool;
+
+    let raw = impromptu_store::in_memory_store();
+    let tbl = DomainRevTable::standalone("default", PathBuf::from(":memory:"));
+    tbl.seed_from_store_sync(&raw, None);
+    let owner = Caller::new("human:owner");
+    let base_seq = tbl.head_seq.load(Ordering::Acquire);
+    let base_rev = tbl.core_rev(CoreDomain::Tasks);
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let seen_seq = tbl.head_seq.load(Ordering::Acquire);
+                let seen_rev = tbl.core_rev(CoreDomain::Tasks);
+                assert!(
+                    seen_rev.saturating_sub(base_rev) >= seen_seq.saturating_sub(base_seq),
+                    "head_seq advanced to {seen_seq} (base {base_seq}) before Tasks rev {seen_rev} (base {base_rev})"
+                );
+            }
+        });
+        for i in 0..400 {
+            raw.commit_as(
+                &owner,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(format!("t-order-{i}")),
+                    tags: vec![TAG_TASK.into()],
+                    owner: owner.principal.clone(),
+                    body: json!({ "title": format!("task {i}") }),
+                }],
+            )
+            .unwrap();
+            tbl.reconcile_store_sync(&raw, None);
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+    });
+
+    assert_eq!(tbl.core_rev(CoreDomain::Tasks), base_rev + 400);
+}
+
+#[test]
+fn brief_state_and_brief_note_rev_classification() {
+    let mem = Store::from_backend(Arc::new(MemoryBackend::new()));
+    let tbl = DomainRevTable::standalone("default", PathBuf::from("memory"));
+    let store = wrap_store_with_rev_table(&mem, Arc::clone(&tbl));
+    tbl.seed_from_store_sync(&store, None);
+    let owner = human_caller();
+    let alice = Caller::from_external("human:alice").unwrap();
+    let cos = Caller::agent("cos").unwrap();
+    let baseline: Vec<(&str, u64)> =
+        primary_ui_domains().into_iter().map(|d| (d, tbl.domain_rev(d))).collect();
+
+    // Direct caller-scoped swarm.brief state bumps only alice's viewer overlay.
+    let alice_id =
+        crate::brief_rpc::brief_state_node_id("human:alice", "default", "human:alice").unwrap();
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(alice_id),
+                tags: vec!["state".into()],
+                owner: alice.principal.clone(),
+                body: json!({ "schema_version": 1, "viewer_principal": "human:alice" }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(tbl.viewer_rev("human:alice", "brief"), 1);
+    assert_eq!(tbl.viewer_rev("human:bob", "brief"), 0);
+    assert_eq!(tbl.viewer_rev("human:owner", "brief"), 0);
+
+    // Proxy-scoped human:owner swarm.brief state routes to viewer_principal when present.
+    let proxy_id =
+        crate::brief_rpc::brief_state_node_id("human:owner", "default", "human:bob").unwrap();
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(proxy_id.clone()),
+                tags: vec!["state".into()],
+                owner: owner.principal.clone(),
+                body: json!({ "schema_version": 1, "viewer_principal": "human:bob" }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(tbl.viewer_rev("human:bob", "brief"), 1);
+    assert_eq!(tbl.viewer_rev("human:owner", "brief"), 0);
+    assert_eq!(
+        classify_viewer_state_node(&proxy_id, None),
+        Some(("human:owner".to_string(), vec!["brief".to_string()]))
+    );
+
+    // brief_note bumps plugin:swarm:brief and tags without bumping primary chat/task domains.
+    let tags_before = tbl.core_rev(CoreDomain::Tags);
+    store
+        .commit_as(
+            &cos,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("bn-rev-1".into()),
+                tags: vec![impromptu_swarm::BRIEF_NOTE_NODE_KIND.into()],
+                owner: cos.principal.clone(),
+                body: json!({ "summary": "Quiet morning.", "as_of_ms": 1_000 }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(tbl.domain_rev(&plugin_domain("swarm", "brief")), 1);
+    assert!(tbl.core_rev(CoreDomain::Tags) > tags_before);
+    for (dom, prev) in baseline {
+        assert_eq!(tbl.domain_rev(dom), prev, "unexpected bump on {dom}");
+    }
+}

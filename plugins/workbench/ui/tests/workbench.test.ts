@@ -1271,6 +1271,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(/\brgba?\s*\(|\bhsla?\s*\(/.test(css), false, `${file}: forbidden raw rgb/hsl color (use --imp-* tokens)`);
       assert.equal(/!important/.test(css), false, `${file}: forbidden !important`);
     }
+    const omniTs = readFileSync(resolve(WB_UI, 'omnibox.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const omniCss = readFileSync(resolve(WB_UI, 'omnibox.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.match(omniTs, /createElement\(\s*'imp-popover'\s*\)/, 'attach picker must use canonical <imp-popover>');
+    assert.doesNotMatch(omniTs, /setAttribute\(\s*['"]popover['"]|\b(?:showPopoverSafe|hidePopoverSafe)\b/, 'attach picker must not manage raw popover="manual"');
+    assert.doesNotMatch(omniCss, /\.imp-wb-attach-picker\s*\{[^}]*position\s*:\s*fixed\b/, 'attach picker must inherit positioning from <imp-popover>');
 
     const defaultLayout = JSON.parse(readFileSync(resolve(WB_UI, 'layouts/default.layout.json'), 'utf8')) as {
       document: {
@@ -7865,6 +7870,252 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(badgeCss, /:scope\[data-corner='bottom-end'\]\s*\{[\s\S]*?inset-block-end:\s*calc\(0px - var\(--imp-space-1\) - var\(--imp-space-0h\)\);/);
     assert.match(bottombarCss, /\.imp-wb-icon-wrap\[data-dual-badge='true'\]\s*>\s*\.imp-wb-nav-badge\[data-corner='top-end'\]/);
     assert.match(bottombarCss, /\.imp-wb-icon-wrap\[data-dual-badge='true'\]\s*>\s*\.imp-wb-nav-badge\[data-corner='bottom-end'\]/);
+  });
+
+  it('renders ChromeIndicator.gauge as a shared [data-imp-dial], suppresses count badges & More totals, and evicts stale L1 badges', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const shellMod = await import('../shell.ts');
+    const fmt = (shellMod as unknown as {
+      formatQuotaSummaryIndicator?: (q: unknown, title: string) => wb.ChromeIndicator;
+    }).formatQuotaSummaryIndicator;
+    assert.equal(typeof fmt, 'function', 'formatQuotaSummaryIndicator exported');
+
+    const cases: Array<[unknown, Partial<wb.ChromeIndicator> & { gauge: number | null }]> = [
+      [null, { tone: 'neutral', gauge: null, tooltip: 'Quota', ariaLabel: 'Quota' }],
+      [{ health: 'unmetered', pct: null, window: '' }, { tone: 'neutral', gauge: null, ariaLabel: 'Quota — unmetered' }],
+      [{ health: 'stale', pct: 82, window: '5m' }, { tone: 'neutral', gauge: null, glyph: 'ring', ariaLabel: 'Quota — stale (5m)' }],
+      [{ health: 'warn', pct: null, window: '5m' }, { tone: 'warn', gauge: null, glyph: 'triangle', ariaLabel: 'Quota — warn (5m)' }],
+      [{ health: 'ok', pct: 0, window: '5m' }, { tone: 'ok', gauge: 0, ariaLabel: 'Quota — 0% used (5m)' }],
+      [{ health: 'ok', pct: 0.3, window: '5m' }, { tone: 'ok', gauge: 0.3, ariaLabel: 'Quota — <1% used (5m)' }],
+      [{ health: 'ok', pct: 22, window: '20h' }, { tone: 'ok', gauge: 22, ariaLabel: 'Quota — 22% used (20h)' }],
+      [{ health: 'warn', pct: 82, window: '5h' }, { tone: 'warn', gauge: 82, glyph: 'triangle', ariaLabel: 'Quota — 82% used (5h)' }],
+      [{ health: 'danger', pct: 100, window: '5m' }, { tone: 'danger', gauge: 100, glyph: 'dot', ariaLabel: 'Quota — 100% used (5m)' }],
+      [{ health: 'blocked', pct: 50, window: '5m' }, { tone: 'danger', gauge: 100, glyph: 'dot', ariaLabel: 'Quota — blocked (5m)' }],
+      [{ health: 'exhausted', pct: null, window: '7d' }, { tone: 'danger', gauge: 100, glyph: 'dot', ariaLabel: 'Quota — exhausted (7d)' }],
+      [{ health: 'ok', pct: Number.NaN, window: '5m' }, { tone: 'neutral', gauge: null }],
+      [{ health: 'ok', pct: Number.POSITIVE_INFINITY, window: '5m' }, { tone: 'neutral', gauge: null }],
+      [{ health: 'ok', pct: -5, window: '5m' }, { tone: 'ok', gauge: 0, ariaLabel: 'Quota — 0% used (5m)' }],
+      [{ health: 'danger', pct: 125, window: '5m' }, { tone: 'danger', gauge: 100, glyph: 'dot', ariaLabel: 'Quota — 100% used (5m)' }],
+    ];
+    for (const [input, exp] of cases) {
+      const got = fmt!(input, 'Quota') as wb.ChromeIndicator & { gauge?: number | null };
+      assert.equal(got.count, undefined, `never sets count for ${JSON.stringify(input)}`);
+      assert.equal(got.tone, exp.tone, `tone for ${JSON.stringify(input)}`);
+      assert.equal(got.gauge, exp.gauge, `gauge for ${JSON.stringify(input)}`);
+      assert.equal(got.glyph, exp.glyph, `glyph for ${JSON.stringify(input)}`);
+      if (exp.ariaLabel) assert.equal(got.ariaLabel, exp.ariaLabel);
+      if (exp.tooltip) assert.equal(got.tooltip, exp.tooltip);
+    }
+
+    type Listener = (ev: unknown) => void;
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      className = '';
+      id = '';
+      type = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      toggleAttribute(k: string, force?: boolean): boolean {
+        const on = force ?? !this.attrs.has(k);
+        if (on) this.attrs.set(k, '');
+        else this.attrs.delete(k);
+        return on;
+      }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceWith(next: FakeEl): void {
+        if (!this.parentNode) return;
+        this.parentNode.insertBefore(next, this);
+        this.remove();
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      addEventListener(): void {}
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 443,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createElementNS(_ns: string, tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+    const findPart = (el: FakeEl, part: string): FakeEl | undefined => {
+      if (el.getAttribute('data-part') === part || el.dataset['part'] === part) return el;
+      for (const c of el.children) {
+        const hit = findPart(c, part);
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+
+    const kv = new Map<string, string>();
+    const cacheKey = 'imp-ui-v2:badges:inst:alice:default';
+    kv.set(cacheKey, JSON.stringify({
+      quota: { text: '22', tone: 'accent', variant: 'solid' },
+      tasks: { text: '1', tone: 'accent', variant: 'solid' },
+    }));
+    const storage = {
+      getItem: (k: string) => kv.get(k) ?? null,
+      setItem: (k: string, v: string) => { kv.set(k, v); },
+      removeItem: (k: string) => { kv.delete(k); },
+    } as unknown as Storage;
+
+    const doc = new FakeDoc();
+    const settled = signal(false);
+    const indicator = signal<wb.ChromeIndicator | null>(fmt!(null, 'Quota'));
+    const mkPage = (id: string, order: number) => ({
+      ...TEST_PAGES.byId.get('chat')!,
+      id,
+      title: id,
+      ariaLabel: id,
+      navOrder: order,
+    });
+    const pages = signal([
+      mkPage('p1', 1), mkPage('p2', 2), mkPage('p3', 3),
+      mkPage('p4', 4), mkPage('p5', 5),
+      { ...TEST_PAGES.byId.get('quota')!, navOrder: 6 },
+      wb.SETTINGS_PAGE_DESCRIPTOR,
+    ]);
+    const hooks = signal(new Map([['quota', { id: 'quota', indicator }]]));
+    const ac = new AbortController();
+    const mounted = wb.mountWorkbenchBottombar(doc.createElement('div') as unknown as HTMLElement, {
+      view: signal('p1'),
+      pages,
+      pageHooks: hooks,
+      pendingRestartCount: signal(0),
+      keyboardOpen: signal(false),
+      navigateView: () => {},
+      dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as never,
+      signal: ac.signal,
+      badgeCache: { storage, key: cacheKey, settled },
+      navLayout: {
+        layout: signal({ pinned: ['p1', 'p2', 'p3', 'p4', 'p5', 'quota'], unpinned: [] }),
+        onSetPinned: () => {},
+        onReset: () => {},
+      } as never,
+    });
+
+    const nav = mounted.navElement as unknown as FakeEl;
+    const btn = nav.children.find((c) => c.dataset['slotId'] === 'quota')!;
+    const wrap = btn.children[0]!;
+    const icon = wrap.children.find((c) => c.tagName === 'IMP-ICON')!;
+    const badge = findPart(wrap, 'count')!;
+    const pip = findPart(btn, 'indicator')!;
+    const stage = findPart(wrap, 'dial-stage')!;
+    assert.ok(stage && stage.hasAttribute('data-imp-dial'), 'mounts [data-imp-dial] stage');
+    assert.equal(btn.dataset['gauge'], 'true');
+    assert.equal(icon.hidden, true);
+    assert.equal(badge.hidden, true, 'legacy cached 22 badge never flashes before settle');
+    assert.equal(badge.textContent, '');
+    assert.deepEqual(JSON.parse(kv.get(cacheKey)!), { tasks: { text: '1', tone: 'accent', variant: 'solid' } });
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '\u2014');
+    assert.equal(findPart(stage, 'dial-pct-sym')!.hidden, true);
+    assert.equal(findPart(stage, 'dial-arc')!.hasAttribute('hidden'), true);
+    assert.equal(pip.hidden, true);
+
+    // 0% -> <1% -> 22% (even with stray count: 22) -> 82% warn -> 100% blocked -> stale preserves DOM.
+    indicator.value = fmt!({ health: 'ok', pct: 0, window: '5m' }, 'Quota');
+    assert.equal(findPart(wrap, 'dial-stage'), stage, 'preserveDom across updates');
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '0');
+    assert.equal(findPart(stage, 'dial-pct-sym')!.textContent, '%');
+    assert.equal(findPart(stage, 'dial-arc')!.hasAttribute('hidden'), true);
+    assert.equal(stage.getAttribute('data-tone'), 'ok');
+
+    indicator.value = fmt!({ health: 'ok', pct: 0.3, window: '5m' }, 'Quota');
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '<1');
+    assert.equal(findPart(stage, 'dial-arc')!.hasAttribute('hidden'), false);
+    assert.equal(findPart(stage, 'dial-arc')!.getAttribute('stroke-dasharray'), '0.3 100');
+
+    indicator.value = { ...fmt!({ health: 'ok', pct: 22, window: '20h' }, 'Quota'), count: 22 };
+    assert.equal(badge.hidden, true, 'gauge structurally suppresses primary count badge');
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '22');
+    assert.equal(findPart(stage, 'dial-arc')!.getAttribute('stroke-dasharray'), '22 100');
+    assert.equal(pip.hidden, true);
+    assert.equal(JSON.parse(kv.get(cacheKey)!)['quota'], undefined);
+
+    indicator.value = fmt!({ health: 'warn', pct: 82, window: '5h' }, 'Quota');
+    assert.equal(stage.getAttribute('data-tone'), 'warn');
+    assert.equal(pip.hidden, false);
+    assert.equal(pip.dataset['glyph'], 'triangle');
+    assert.equal(pip.dataset['tone'], 'warn');
+
+    indicator.value = fmt!({ health: 'blocked', pct: 100, window: '5m' }, 'Quota');
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '100');
+    assert.equal(findPart(stage, 'dial-pct')!.hasAttribute('data-wide'), true);
+    assert.equal(stage.getAttribute('data-tone'), 'danger');
+    assert.equal(pip.dataset['glyph'], 'dot');
+
+    indicator.value = fmt!({ health: 'stale', pct: 82, window: '5m' }, 'Quota');
+    assert.equal(findPart(stage, 'dial-pct-num')!.textContent, '\u2014');
+    assert.equal(stage.getAttribute('data-tone'), 'neutral');
+    assert.equal(pip.dataset['glyph'], 'ring');
+
+    // Switching back to null restores static icon and clears data-gauge.
+    indicator.value = null;
+    assert.equal(stage.hidden, true);
+    assert.equal(icon.hidden, false);
+    assert.equal(btn.dataset['gauge'], undefined);
+
+    // Overflow into More at 320px: gauge (even with stray count: 22) adds 0 to More count; warn shows pip only.
+    indicator.value = { ...fmt!({ health: 'ok', pct: 22, window: '5m' }, 'Quota'), count: 22 };
+    doc.defaultView.innerWidth = 320;
+    for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+    const more = nav.children.find((c) => c.dataset['part'] === 'nav-customize')!;
+    assert.equal(more.dataset['overflow'], 'true');
+    assert.equal(findPart(more, 'count')!.hidden, true, 'quota gauge adds 0 to More count');
+    assert.equal(findPart(more, 'indicator')!.hidden, true, 'ok gauge adds no More pip');
+    indicator.value = fmt!({ health: 'warn', pct: 82, window: '5m' }, 'Quota');
+    assert.equal(findPart(more, 'count')!.hidden, true);
+    assert.equal(findPart(more, 'indicator')!.hidden, false);
+    assert.equal(findPart(more, 'indicator')!.dataset['glyph'], 'triangle');
+    ac.abort();
   });
 
   it('builds workbench.omnibox.go (>) targets with active-view priority, disabled-plugin omission, and leading-> channel normalization (task-311)', async () => {
